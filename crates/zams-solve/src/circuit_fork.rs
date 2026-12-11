@@ -1,0 +1,353 @@
+//! Mutable solver and model storage for independent branch workers.
+use super::*;
+use crate::fingerprint::Digest;
+
+impl Circuit {
+    /// Share immutable topology and allocate private Newton, LU and OSDI storage.
+    /// The resulting circuit can initialize a simulator or resume a portable checkpoint.
+    pub fn worker_clone(&self) -> Result<Self> {
+        self.worker_clone_with_recipe(&[])
+    }
+
+    /// Build private native arenas with numeric instance parameter overrides.
+    /// Each tuple contains an OSDI assembly index, parameter name and absolute
+    /// value. Overrides are applied in order, as the final settings on the card.
+    /// Subsequent clones, including DC recovery lanes, replay the edited cards.
+    pub fn worker_clone_with_recipe(&self, overrides: &[(usize, &str, f64)]) -> Result<Self> {
+        let mut core = self.core.clone();
+        if !overrides.is_empty() {
+            let recipes = Arc::make_mut(&mut Arc::make_mut(&mut core).recipes);
+            for &(index, name, value) in overrides {
+                let (recipe, _) = recipes
+                    .get_mut(index)
+                    .ok_or_else(|| error(format!("unknown OSDI instance {index}")))?;
+                recipe
+                    .instance
+                    .retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+                recipe.instance.push((name.into(), value));
+                recipe.common_mode = None;
+            }
+        }
+
+        let mut arenas = Vec::with_capacity(core.recipes.len());
+        let mut changed = !overrides.is_empty();
+        let templates = core
+            .recipes
+            .iter()
+            .map(|(r, _)| r.configured.as_ref().expect("configured circuit recipe"));
+        let builders =
+            zams_osdi::InstanceTemplate::builders(templates).map_err(osdi::native_error)?;
+        for (index, builder) in builders.enumerate() {
+            let (recipe, report) = &core.recipes[index];
+            let layout = &core.layouts[index];
+            let arena = recipe.setup(builder)?;
+            changed |= arena.purity_report() != report;
+            if !layout.matches(&arena) {
+                return Err(error(format!(
+                    "worker OSDI setup changed node or Jacobian layout at instance {index}"
+                )));
+            }
+            arenas.push(arena);
+        }
+        if changed {
+            let core = Arc::make_mut(&mut core);
+            for ((_, report), arena) in Arc::make_mut(&mut core.recipes).iter_mut().zip(&arenas) {
+                report.clone_from(arena.purity_report());
+            }
+            core.stateful = arenas.iter().any(osdi::needs_snapshot);
+            core.checkpoint_key.take();
+        }
+        let pool = (!arenas.is_empty())
+            .then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(arenas))));
+        let mut workspace = Workspace::new(&core, &self.switches, &self.drivers, pool);
+        workspace.workers = self.workspace.lock().unwrap().workers;
+        if let Some(native) = &mut workspace.native {
+            native.set_workers(workspace.workers);
+        }
+        Ok(Self {
+            workspace: Arc::new(std::sync::Mutex::new(workspace)),
+            core,
+            transaction: Default::default(),
+            topology: Arc::new(()),
+            ..self.clone()
+        })
+    }
+
+    pub(super) fn fresh_workspace(&self) -> Arc<std::sync::Mutex<Workspace>> {
+        let pool = self
+            .workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .map(|n| n.pool.clone());
+        Arc::new(std::sync::Mutex::new(Workspace::new(
+            &self.core,
+            &self.switches,
+            &self.drivers,
+            pool,
+        )))
+    }
+
+    pub(crate) fn replay_circuit(&self) -> Result<Self> {
+        if self.stateful() {
+            // Stateful OSDI snapshots are bound to their originating arena.
+            Ok(Self {
+                workspace: self.fresh_workspace(),
+                ..self.clone()
+            })
+        } else {
+            self.worker_clone()
+        }
+    }
+
+    pub(crate) fn reset_replay_caches(&self) {
+        // A different probe's pivot history must not choose the arithmetic
+        // for this replay. Keep the workspace's assembly buffers allocated.
+        let mut w = self.workspace.lock().unwrap();
+        w.sparse = [None, None];
+        w.constant_devices = None;
+        w.cached_schur = None;
+        if let Some(native) = &mut w.native {
+            native.discard_trial();
+        }
+    }
+
+    pub(crate) fn prepare_branch(&self, osdi_workers: usize) {
+        let mut w = self.workspace.lock().unwrap();
+        w.workers = osdi_workers.max(1);
+        if let Some(native) = &mut w.native {
+            native.discard_trial();
+            native.set_workers(osdi_workers);
+        }
+    }
+
+    pub(crate) fn checkpoint_key(&self, launch_events: bool) -> Result<(Digest, Digest)> {
+        let (layout, params) = self
+            .core
+            .checkpoint_key
+            .get_or_init(|| self.core.fingerprint())
+            .clone()?;
+        let mut layout = Digest(layout);
+        let mut params = Digest(params);
+        if !self.channels.is_empty() {
+            layout.bytes(b"passive channels");
+            layout.word(self.channels.len() as u64);
+            for channel in self.channels.iter() {
+                channel.fingerprint(&mut layout, &mut params, launch_events);
+            }
+        }
+        for s in self.switches.iter() {
+            layout.nodes(&[s.p, s.n]);
+            layout.word(s.control.is_some() as u64);
+            if let Some((a, b)) = s.control {
+                layout.nodes(&[a, b]);
+            }
+            params.numbers(&[s.ron, s.roff, s.threshold, s.hysteresis]);
+        }
+        layout.word(self.switches.len() as u64);
+        for d in self.drivers.iter() {
+            layout.nodes(&[d.vdd, d.pad, d.vss]);
+            layout.words(&[d.coupling as u64, d.partition.into(), d.domain.into()]);
+            params.numbers(&[d.resistance, d.rz, d.transition, d.supply_tol]);
+        }
+        layout.word(self.drivers.len() as u64);
+        for t in self.transitions.iter() {
+            layout.nodes(&[t.branch]);
+            t.hash_params(&mut params);
+        }
+        layout.word(self.transitions.len() as u64);
+        Ok((layout, params))
+    }
+}
+
+impl Core {
+    fn fingerprint(&self) -> Result<(u64, u64)> {
+        if self.stateful {
+            return Err(error("native model requires an arena-local state snapshot"));
+        }
+        if !self.smooth.is_empty() {
+            return Err(error("smooth current callback has no portable identity"));
+        }
+        let mut layout = Digest::new();
+        let mut params = Digest::new();
+        layout.words(&[self.init.len() as u64, self.physical_unknowns as u64]);
+        for names in [&self.names, &self.branches] {
+            layout.word(names.len() as u64);
+            for (name, node) in names {
+                layout.bytes(name.as_bytes());
+                layout.nodes(&[*node]);
+            }
+        }
+        if !self.switch_branches.is_empty() {
+            layout.bytes(b"branch switches");
+            layout.word(self.switch_branches.len() as u64);
+            for (&index, &row) in &self.switch_branches {
+                layout.word(index as u64);
+                layout.nodes(&[row]);
+            }
+        }
+        layout.nodes(&self.ic_nodes);
+        layout.word(self.current_rows.len() as u64);
+        for &current in &self.current_rows {
+            layout.word(current as u64);
+        }
+        for pairs in [&self.caps, &self.shorts] {
+            layout.word(pairs.len() as u64);
+            for &(a, b) in pairs {
+                layout.nodes(&[a, b]);
+            }
+        }
+        for m in [&self.g, &self.q.lin, &self.q.pat] {
+            for i in 0..m.dim() {
+                layout.word(m.row(i).len() as u64);
+                for &(j, v) in m.row(i) {
+                    layout.word(j as u64);
+                    params.word(v.to_bits());
+                }
+            }
+        }
+        // The ringing discriminator also depends on the individual passive
+        // elements (two different decompositions can give the same MNA stamps).
+        params.word(self.passive_rlc as u64);
+        if !self.tlines.is_empty() {
+            layout.bytes(b"Branin lines");
+            layout.word(self.tlines.len() as u64);
+            for line in &self.tlines {
+                let s = line.spec;
+                layout.nodes(&[s.p1, s.n1, s.p2, s.n2]);
+                layout.nodes(&line.currents);
+                params.numbers(&[s.z0, s.td]);
+            }
+        }
+        if !self.delay_taps.is_empty() {
+            layout.bytes(b"Delay taps");
+            layout.word(self.delay_taps.len() as u64);
+            for tap in &self.delay_taps {
+                layout.nodes(&[tap.a, tap.y]);
+                params.numbers(&[tap.td]);
+            }
+        }
+        if !self.rf_ports.is_empty() {
+            layout.bytes(b"RF ports");
+            layout.word(self.rf_ports.len() as u64);
+            for port in &self.rf_ports {
+                layout.nodes(&[port.p, port.n]);
+                params.word(port.z0.to_bits());
+            }
+        }
+        if self.passive_rlc {
+            for elements in [&self.resistors, &self.capacitors] {
+                layout.word(elements.len() as u64);
+                for &(p, n, value) in elements {
+                    layout.nodes(&[p, n]);
+                    params.word(value.to_bits());
+                }
+            }
+            layout.word(self.inductors.len() as u64);
+            for &(p, n, branch, value) in &self.inductors {
+                layout.nodes(&[p, n, branch]);
+                params.word(value.to_bits());
+            }
+        }
+        params.numbers(&self.init);
+        params.numbers(&self.q.atol);
+        params.numbers(&self.tolerances);
+        params.word(self.gmin.to_bits());
+        layout.word(self.linear_branches.len() as u64);
+        for &(a, b, c, d, v) in &self.linear_branches {
+            layout.nodes(&[a, b, c, d]);
+            params.word(v.to_bits());
+        }
+        layout.word(self.diodes.len() as u64);
+        for d in &self.diodes {
+            layout.nodes(&[d.p, d.n]);
+            if d.kf != 0. {
+                params.numbers(&[d.kf, d.af]);
+            }
+            if let Some(b) = d.breakdown {
+                params.numbers(&[d.isat, d.vt, b.bv, b.ibv]);
+            } else {
+                params.numbers(&[d.isat, d.vt]);
+            }
+        }
+        layout.word(self.norton_ports.len() as u64);
+        for port in &self.norton_ports {
+            layout.nodes(&[port.node]);
+            params.numbers(&[port.g_pub, port.delta_abs, port.delta_rel]);
+        }
+        layout.word(self.sources.len() as u64);
+        for (a, b, src) in &self.sources {
+            layout.nodes(&[*a, *b]);
+            match src {
+                Source::Analytic(w) => w.fingerprint(&mut params),
+                Source::Dc(v) => {
+                    params.word(0);
+                    params.word(v.to_bits());
+                }
+                Source::Pulse(p) => {
+                    params.word(2);
+                    params.numbers(&[p.lo, p.hi, p.delay, p.rise, p.fall, p.width, p.period]);
+                }
+                Source::Pwl(points) => {
+                    params.words(&[1, points.len() as u64]);
+                    for &(t, v) in points {
+                        params.numbers(&[t, v]);
+                    }
+                }
+            }
+        }
+        layout.word(self.named_sources.len() as u64);
+        for (name, src) in &self.named_sources {
+            layout.bytes(name.as_bytes());
+            layout.word(src.index as u64);
+            params.numbers(&[src.ac.re, src.ac.im]);
+        }
+        layout.word(self.devices.len() as u64);
+        for d in &self.devices {
+            layout.nodes(d.0.nodes());
+            params.word(
+                d.0.checkpoint_fingerprint()
+                    .ok_or_else(|| error("device law has no portable fingerprint"))?,
+            );
+        }
+        layout.word(self.recipes.len() as u64);
+        for ((recipe, report), native_layout) in self.recipes.iter().zip(self.layouts.iter()) {
+            layout.bytes(recipe.model.as_bytes());
+            layout.word(recipe.first.into());
+            layout.word(recipe.terminals.len() as u64);
+            for &t in recipe.terminals.iter() {
+                layout.word(t.into());
+            }
+            native_layout.hash_layout(&mut layout);
+            params.word(report.gauge_slots.len() as u64);
+            for &i in &report.gauge_slots {
+                params.word(i as u64);
+            }
+            params.word(
+                recipe
+                    .library
+                    .file_hash()
+                    .ok_or_else(|| error("cannot fingerprint native library contents"))?,
+            );
+            params.numbers(&[recipe.temp_c, recipe.gmin]);
+            params.word(recipe.tnom_c.map_or(u64::MAX, f64::to_bits));
+            params.word(recipe.inputs.numeric.len() as u64);
+            for (name, bits) in &recipe.inputs.numeric {
+                params.bytes(name.as_bytes());
+                params.word(*bits);
+            }
+            params.word(recipe.instance.len() as u64);
+            for (name, v) in &recipe.instance {
+                params.bytes(name.as_bytes());
+                params.word(v.to_bits());
+            }
+            params.word(recipe.inputs.strings.len() as u64);
+            for (k, v) in &recipe.inputs.strings {
+                params.bytes(k.as_bytes());
+                params.bytes(v.as_bytes());
+            }
+        }
+        Ok((layout.0, params.0))
+    }
+}

@@ -1,0 +1,809 @@
+//! Level-1 Gummel-Poon model. Local rows 0..4 are C', B', E' and substrate.
+//! A nonzero series resistance adds its external terminal after these rows.
+use super::{depletion, diode_tangent, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use crate::{error, pnjlim, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BjtType {
+    Npn,
+    Pnp,
+}
+
+impl BjtType {
+    pub(crate) fn from_model(name: &str) -> Option<Self> {
+        match name {
+            "npn" => Some(Self::Npn),
+            "pnp" => Some(Self::Pnp),
+            _ => None,
+        }
+    }
+
+    fn sign(self) -> f64 {
+        match self {
+            Self::Npn => 1.,
+            Self::Pnp => -1.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BjtModel {
+    isat: f64,
+    eg: f64,
+    xti: f64,
+    nominal_kelvin: f64,
+    xtb: f64,
+    rb: f64,
+    rbm: Option<f64>,
+    irb: f64,
+    rc: f64,
+    re: f64,
+    trm: [f64; 2],
+    trc: [f64; 2],
+    tre: [f64; 2],
+    bf: f64,
+    br: f64,
+    nf: f64,
+    nr: f64,
+    vaf: f64,
+    var: f64,
+    ikf: f64,
+    ikr: f64,
+    ise: f64,
+    ne: f64,
+    isc: f64,
+    nc: f64,
+    cje: f64,
+    vje: f64,
+    mje: f64,
+    cjc: f64,
+    vjc: f64,
+    mjc: f64,
+    cjs: f64,
+    vjs: f64,
+    mjs: f64,
+    fc: f64,
+    tf: f64,
+    tr: f64,
+}
+
+impl Default for BjtModel {
+    fn default() -> Self {
+        Self {
+            isat: 1e-16,
+            eg: 1.11,
+            xti: 3.,
+            nominal_kelvin: 300.15,
+            xtb: 0.,
+            rb: 0.,
+            rbm: None,
+            irb: 0.,
+            rc: 0.,
+            re: 0.,
+            trm: [0.; 2],
+            trc: [0.; 2],
+            tre: [0.; 2],
+            bf: 100.,
+            br: 1.,
+            nf: 1.,
+            nr: 1.,
+            vaf: f64::INFINITY,
+            var: f64::INFINITY,
+            ikf: f64::INFINITY,
+            ikr: f64::INFINITY,
+            ise: 0.,
+            ne: 1.5,
+            isc: 0.,
+            nc: 2.,
+            cje: 0.,
+            vje: 0.75,
+            mje: 0.33,
+            cjc: 0.,
+            vjc: 0.75,
+            mjc: 0.33,
+            cjs: 0.,
+            vjs: 0.75,
+            mjs: 0.,
+            fc: 0.5,
+            tf: 0.,
+            tr: 0.,
+        }
+    }
+}
+
+impl BjtModel {
+    // Check cross-parameter constraints after all card assignments.
+    fn check_base_resistance(&self) -> Result<()> {
+        if self.rbm.is_some_and(|minimum| minimum > self.rb) {
+            return Err(error("BJT rbm must not exceed rb"));
+        }
+        Ok(())
+    }
+
+    /// Set a SPICE model parameter. Zero disables an Early or roll-off term.
+    pub fn set(&mut self, name: &str, value: f64) -> Result<()> {
+        let name = name.to_ascii_lowercase();
+        if name == "tnom" {
+            if !value.is_finite() || value <= -273.15 {
+                return Err(error("BJT tnom must exceed absolute zero"));
+            }
+            self.nominal_kelvin = value + 273.15;
+            return Ok(());
+        }
+        if name == "level" {
+            return if value == 1. {
+                Ok(())
+            } else {
+                Err(error("unsupported BJT level (expected 1)"))
+            };
+        }
+        let signed = matches!(
+            name.as_str(),
+            "xti" | "xtb" | "trm1" | "trm2" | "trc1" | "trc2" | "tre1" | "tre2"
+        );
+        let slot = match name.as_str() {
+            "is" => &mut self.isat,
+            "eg" => &mut self.eg,
+            "xti" => &mut self.xti,
+            "xtb" => &mut self.xtb,
+            "rc" => &mut self.rc,
+            "rb" => &mut self.rb,
+            "rbm" => {
+                if !value.is_finite() || value < 0. {
+                    return Err(error("BJT rbm must be finite and nonnegative"));
+                }
+                self.rbm = Some(value);
+                return Ok(());
+            }
+            "irb" => &mut self.irb,
+            "re" => &mut self.re,
+            "trm1" => &mut self.trm[0],
+            "trm2" => &mut self.trm[1],
+            "trc1" => &mut self.trc[0],
+            "trc2" => &mut self.trc[1],
+            "tre1" => &mut self.tre[0],
+            "tre2" => &mut self.tre[1],
+            "bf" => &mut self.bf,
+            "br" => &mut self.br,
+            "nf" => &mut self.nf,
+            "nr" => &mut self.nr,
+            "vaf" => &mut self.vaf,
+            "var" => &mut self.var,
+            "ikf" => &mut self.ikf,
+            "ikr" => &mut self.ikr,
+            "ise" => &mut self.ise,
+            "ne" => &mut self.ne,
+            "isc" => &mut self.isc,
+            "nc" => &mut self.nc,
+            "cje" => &mut self.cje,
+            "vje" => &mut self.vje,
+            "mje" => &mut self.mje,
+            "cjc" => &mut self.cjc,
+            "vjc" => &mut self.vjc,
+            "mjc" => &mut self.mjc,
+            "cjs" => &mut self.cjs,
+            "vjs" => &mut self.vjs,
+            "mjs" => &mut self.mjs,
+            "fc" => &mut self.fc,
+            "tf" => &mut self.tf,
+            "tr" => &mut self.tr,
+            _ => return Err(error(format!("unsupported BJT model parameter {name}"))),
+        };
+        if !value.is_finite() || (value < 0. && !signed) {
+            return Err(error(format!("BJT {name} must be finite and nonnegative")));
+        }
+        *slot = match name.as_str() {
+            "vaf" | "var" | "ikf" | "ikr" if value == 0. => f64::INFINITY,
+            "fc" if value >= 1. => return Err(error("BJT fc must be less than one")),
+            _ if signed => value,
+            "rb" | "rc" | "re" | "irb" | "eg" | "ise" | "isc" | "cje" | "cjc" | "cjs" | "mje"
+            | "mjc" | "mjs" | "fc" | "tf" | "tr" => value,
+            _ if value == 0. => return Err(error(format!("BJT {name} must be positive"))),
+            _ => value,
+        };
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Bjt {
+    nodes: Vec<Node>,
+    external: [usize; 3],
+    kelvin: f64,
+    isat_bc: f64,
+    kind: BjtType,
+    model: BjtModel,
+    vt: f64,
+}
+
+impl Bjt {
+    /// Unit-area intrinsic device. Use `with_prime_nodes` for series resistances.
+    pub fn new(kind: BjtType, terminals: [Node; 4], model: BjtModel, kelvin: f64) -> Result<Self> {
+        if model.rb != 0. || model.rc != 0. || model.re != 0. {
+            return Err(error(
+                "BJT series resistance requires with_prime_nodes and a node allocator",
+            ));
+        }
+        Self::with_prime_nodes(kind, terminals, model, kelvin, 1., || unreachable!())
+    }
+
+    /// Allocate one private circuit node per nonzero series resistance. Pass
+    /// `|| builder.private_node()` when constructing a device for a circuit.
+    pub fn with_prime_nodes(
+        kind: BjtType,
+        terminals: [Node; 4],
+        mut model: BjtModel,
+        kelvin: f64,
+        area: f64,
+        mut allocate: impl FnMut() -> Node,
+    ) -> Result<Self> {
+        model.check_base_resistance()?;
+        if !area.is_finite() || area <= 0. {
+            return Err(error("BJT area must be finite and positive"));
+        }
+        let vt = kelvin * (1.380649e-23 / 1.602176634e-19);
+        if [model.nf, model.nr, model.ne, model.nc].iter().any(|n| {
+            let v = vt * n;
+            !v.is_finite() || v <= 0.
+        }) {
+            return Err(error("invalid BJT junction thermal voltage"));
+        }
+        // SPICE scales transport IS with the bandgap and temperature exponent.
+        // Leakage junctions also include the inverse beta temperature factor.
+        let ratio = kelvin / model.nominal_kelvin;
+        let log_scale = model.eg * (ratio - 1.) / vt + model.xti * ratio.ln();
+        let beta_scale = ratio.powf(model.xtb);
+        model.bf *= beta_scale;
+        model.br *= beta_scale;
+        if [model.bf, model.br]
+            .iter()
+            .any(|b| !b.is_finite() || *b <= 0.)
+        {
+            return Err(error("invalid BJT beta after temperature scaling"));
+        }
+        for (current, emission, scale) in [
+            (&mut model.isat, 1., area),
+            (&mut model.ise, model.ne, area / beta_scale),
+            (&mut model.isc, model.nc, area / beta_scale),
+        ] {
+            if *current != 0. {
+                *current *= (log_scale / emission).exp() * scale;
+                if !current.is_finite() || *current <= 0. {
+                    return Err(error(
+                        "invalid BJT saturation current after temperature and area scaling",
+                    ));
+                }
+            }
+        }
+        // In ngspice-47's common-IS path, the BC transport junction takes
+        // the temperature/AREA-scaled IS times AREAB (AREAC for lateral BJTs).
+        // Both junction areas default to AREA. ISC only takes one area factor.
+        let isat_bc = model.isat * area;
+        if !isat_bc.is_finite() || isat_bc <= 0. {
+            return Err(error(
+                "invalid BJT BC saturation current after area scaling",
+            ));
+        }
+        for parameter in [
+            &mut model.cje,
+            &mut model.cjc,
+            &mut model.cjs,
+            &mut model.ikf,
+            &mut model.ikr,
+            &mut model.irb,
+        ] {
+            if parameter.is_finite() {
+                *parameter *= area;
+                if !parameter.is_finite() {
+                    return Err(error("invalid BJT area scaling"));
+                }
+            }
+        }
+        let dt = kelvin - model.nominal_kelvin;
+        if dt != 0. {
+            for (cap, potential, grading) in [
+                (&mut model.cje, &mut model.vje, model.mje),
+                (&mut model.cjc, &mut model.vjc, model.mjc),
+                (&mut model.cjs, &mut model.vjs, model.mjs),
+            ] {
+                if *cap != 0. {
+                    scale_depletion(cap, potential, grading, model.nominal_kelvin, kelvin)?;
+                }
+            }
+        }
+        let resistance = |r: f64, [tc1, tc2]: [f64; 2]| {
+            let scaled = r / area * (1. + dt * (tc1 + dt * tc2));
+            if scaled.is_finite() && scaled >= 0. {
+                Ok(scaled)
+            } else {
+                Err(error(
+                    "invalid BJT resistance after temperature and area scaling",
+                ))
+            }
+        };
+        model.rbm = Some(resistance(model.rbm.unwrap_or(model.rb), model.trm)?);
+        model.rb = resistance(model.rb, [0.; 2])?;
+        model.check_base_resistance()?;
+        model.rc = resistance(model.rc, model.trc)?;
+        model.re = resistance(model.re, model.tre)?;
+        let mut nodes = terminals.to_vec();
+        let mut external = [0, 1, 2];
+        for (pin, r) in [model.rc, model.rb, model.re].into_iter().enumerate() {
+            if r != 0. {
+                external[pin] = nodes.len();
+                nodes.push(terminals[pin]);
+                nodes[pin] = allocate();
+            }
+        }
+        Ok(Self {
+            nodes,
+            external,
+            kelvin,
+            isat_bc,
+            kind,
+            model,
+            vt,
+        })
+    }
+
+    fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
+        let n = self.nodes.len();
+        out.clear(n);
+        let m = self.model;
+        let [vbe, vbc] = self.junctions(x);
+        let (ifwd, gf) = junction(vbe, m.isat, m.nf * self.vt);
+        let (irev, gr) = junction(vbc, self.isat_bc, m.nr * self.vt);
+        let (ile, gle) = junction(vbe, m.ise, m.ne * self.vt);
+        let (ilc, glc) = junction(vbc, m.isc, m.nc * self.vt);
+
+        // 1/qb = (1 - Vbc/VAF - Vbe/VAR) / ((1 + sqrt(1 + 4*q2))/2).
+        // Use the reciprocal form to avoid a pole at a zero Early denominator.
+        let early = 1. - vbc / m.vaf - vbe / m.var;
+        // A quadratic transition joins the constant positive floor to the
+        // unmodified Early factor with matching first derivatives at both ends.
+        const KNEE: f64 = 1e-6;
+        let (early, early_slope) = if early >= KNEE {
+            (early, 1.)
+        } else {
+            let slope = (early / KNEE).max(0.);
+            (0.5 * KNEE * (1. + slope * slope), slope)
+        };
+        let q2 = ifwd / m.ikf + irev / m.ikr;
+        let root = (1. + 4. * q2).max(0.).sqrt();
+        let rolloff = 0.5 * (1. + root);
+        let inv_qb = early / rolloff;
+        let injection = (ifwd - irev) / rolloff;
+        let transport = injection * early;
+        // d(rolloff)/d(q2) is 1/root on the positive square-root branch.
+        let feedback = if root > 0. {
+            transport / rolloff / root
+        } else {
+            0.
+        };
+        let gt_be = gf * (inv_qb - feedback / m.ikf) - injection * early_slope / m.var;
+        let gt_bc = -gr * (inv_qb + feedback / m.ikr) - injection * early_slope / m.vaf;
+
+        let ibe = ifwd / m.bf + ile;
+        let ibc = irev / m.br + ilc;
+        let gbe = gf / m.bf + gle;
+        let gbc = gr / m.br + glc;
+        let sign = self.kind.sign();
+        out.f[0] = sign * (transport - ibc);
+        out.f[1] = sign * (ibe + ibc);
+        out.f[2] = -sign * (transport + ibe);
+
+        // Polarity factors from the current and the junction voltage cancel.
+        for (row, (be, bc)) in [(gt_be, gt_bc - gbc), (gbe, gbc), (-gt_be - gbe, -gt_bc)]
+            .into_iter()
+            .enumerate()
+        {
+            out.jf[n * row..n * row + 3].copy_from_slice(&[-bc, be + bc, -be]);
+        }
+        if self.has_nonlinear_charge() {
+            let vsc = sign * (x[3] - x[0]);
+            let (mut qbe, mut cbe) = depletion(vbe, m.cje, m.mje, m.vje, m.fc);
+            let (qbc, cbc) = depletion(vbc, m.cjc, m.mjc, m.vjc, m.fc);
+            // SPICE continues the collector-substrate capacitance from zero bias.
+            let (qsc, csc) = depletion(vsc, m.cjs, m.mjs, m.vjs, 0.);
+            let mut d_qbe_d_vbc = 0.;
+            if m.tf != 0. {
+                // Use the same inverse base charge on both sides of zero bias.
+                let qf = m.tf * ifwd / rolloff;
+                let feedback = if root > 0. { qf * inv_qb / root } else { 0. };
+                qbe += qf * early;
+                cbe += gf * (m.tf * inv_qb - feedback / m.ikf) - qf * early_slope / m.var;
+                d_qbe_d_vbc = -gr * (feedback / m.ikr) - qf * early_slope / m.vaf;
+            }
+            let qbc = qbc + m.tr * irev;
+            let cbc = cbc + m.tr * gr;
+            out.q[0] = -sign * (qbc + qsc);
+            out.q[1] = sign * (qbe + qbc);
+            out.q[2] = -sign * qbe;
+            out.q[3] = sign * qsc;
+            out.jq[0..4].copy_from_slice(&[cbc + csc, -cbc, 0., -csc]);
+            out.jq[n..n + 4].copy_from_slice(&[
+                -cbc - d_qbe_d_vbc,
+                cbe + cbc + d_qbe_d_vbc,
+                -cbe,
+                0.,
+            ]);
+            out.jq[2 * n..2 * n + 4].copy_from_slice(&[d_qbe_d_vbc, -cbe - d_qbe_d_vbc, cbe, 0.]);
+            out.jq[3 * n..3 * n + 4].copy_from_slice(&[-csc, 0., 0., csc]);
+        }
+        // Return Rb and its derivatives with respect to normalized Vbe and Vbc.
+        let rbm = m.rbm.unwrap_or(m.rb);
+        let span = m.rb - rbm;
+        if m.rb == 0. || span == 0. {
+            return (m.rb, 0., 0.);
+        }
+        if m.irb != 0. {
+            let ib = ibe + ibc;
+            let (weight, slope) = crowding(ib / m.irb);
+            let dr_di = if slope == 0. { 0. } else { span * slope / ib };
+            return (rbm + span * weight, dr_di * gbe, dr_di * gbc);
+        }
+        let d_early = -span * early_slope / rolloff;
+        let d_q2 = if root > 0. {
+            -span * inv_qb / (rolloff * root)
+        } else {
+            0.
+        };
+        (
+            rbm + span * inv_qb,
+            d_early / m.var + d_q2 * (gf / m.ikf),
+            d_early / m.vaf + d_q2 * (gr / m.ikr),
+        )
+    }
+
+    pub(crate) fn white_noise(&self, bias: &[f64]) -> Vec<(Node, Node, f64)> {
+        let mut stamp = LocalStamp::default();
+        let (rb, _, _) = self.stamp_intrinsic(bias, &mut stamp);
+        let (c, b, e) = (self.nodes[0], self.nodes[1], self.nodes[2]);
+        let mut sources = vec![
+            (c, e, super::shot_noise(stamp.f[0])),
+            (b, e, super::shot_noise(stamp.f[1])),
+        ];
+        for (pin, r) in [self.model.rc, rb, self.model.re].into_iter().enumerate() {
+            let ext = self.external[pin];
+            if ext != pin {
+                sources.push((
+                    self.nodes[ext],
+                    self.nodes[pin],
+                    super::thermal_noise(self.kelvin, r),
+                ));
+            }
+        }
+        sources
+    }
+
+    fn junctions(&self, x: &[f64]) -> [f64; 2] {
+        let sign = self.kind.sign();
+        [sign * (x[1] - x[2]), sign * (x[1] - x[0])]
+    }
+}
+
+/// SPICE default junction temperature law (TLEVC=0). Translate the built-in
+/// potential to the reference temperature before applying the operating shift.
+fn scale_depletion(
+    cap: &mut f64,
+    potential: &mut f64,
+    m: f64,
+    nominal: f64,
+    kelvin: f64,
+) -> Result<()> {
+    const REF: f64 = 300.15;
+    const K_OVER_Q: f64 = 1.380649e-23 / 1.602176634e-19;
+    let shift = |t: f64| {
+        let ratio = t / REF;
+        let eg = 1.16 - 7.02e-4 * t * t / (t + 1108.);
+        eg - ratio * 1.1150877 - 3. * K_OVER_Q * t * ratio.ln()
+    };
+    let p0 = (*potential - shift(nominal)) * REF / nominal;
+    let scaled = (kelvin / REF) * p0 + shift(kelvin);
+    let factor = |t, p| 1. + m * (4e-4 * (t - REF) - (p - p0) / p0);
+    *cap *= factor(kelvin, scaled) / factor(nominal, *potential);
+    *potential = scaled;
+    if cap.is_finite() && *cap > 0. && scaled.is_finite() && scaled > 0. {
+        Ok(())
+    } else {
+        Err(error(
+            "invalid BJT depletion parameters after temperature scaling",
+        ))
+    }
+}
+
+fn junction(v: f64, isat: f64, vt: f64) -> (f64, f64) {
+    let (knee, i, g) = diode_tangent(v, isat, vt);
+    (i + g * (v - knee), g)
+}
+
+/// Distributed base resistance weight and derivative w.r.t. ln(Ib/IRB).
+fn crowding(ratio: f64) -> (f64, f64) {
+    let x = ratio.max(1e-9);
+    // The SGP coefficients sqrt(14.59025)/2.4317 approximate pi/2.
+    // Use the limiting angle exactly: rounding it upward would drive Rb
+    // negative at high Ib/IRB for RBM=0. Rationalize both z and pi/2-z.
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let t = 14.59025_f64.sqrt() * x.sqrt();
+    let root = t.hypot(1.);
+    let complement = half_pi * (1. + (root + t).recip()) / (1. + root);
+    let z = if t <= 1. {
+        half_pi * t / (1. + root)
+    } else {
+        half_pi - complement
+    };
+    let (weight, dw_dz) = if z < 0.01 {
+        // Series of 3*cot(z)*(1/z - cot(z)), including its analytic slope.
+        let z2 = z * z;
+        (
+            1. - z2 * (4. / 15. + z2 * 4. / 105.),
+            -z * (8. / 15. + z2 * 16. / 105.),
+        )
+    } else {
+        let cot = if t <= 1. {
+            1. / z.tan()
+        } else {
+            complement.tan()
+        };
+        let u = 1. / z;
+        (
+            3. * cot * (u - cot),
+            3. * ((1. + cot * cot) * (2. * cot - u) - cot * u * u),
+        )
+    };
+    (
+        weight,
+        if ratio > 1e-9 {
+            dw_dz * z / (2. * root)
+        } else {
+            0.
+        },
+    )
+}
+
+impl DeviceEval for Bjt {
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        let mut h = crate::fingerprint::Digest::new();
+        let m = self.model;
+        h.bytes(b"Bjt");
+        h.numbers(&[
+            self.kind.sign(),
+            self.vt,
+            m.isat,
+            m.bf,
+            m.br,
+            m.nf,
+            m.nr,
+            m.vaf,
+            m.var,
+            m.ikf,
+            m.ikr,
+            m.ise,
+            m.ne,
+            m.isc,
+            m.nc,
+        ]);
+        if self.isat_bc != m.isat {
+            h.numbers(&[self.isat_bc]);
+        }
+        if self.nodes.len() > 4 {
+            h.numbers(&[m.rc, m.rb, m.rbm.unwrap_or(m.rb), m.irb, m.re, self.kelvin]);
+        }
+        if self.has_nonlinear_charge() {
+            h.numbers(&[
+                m.cje, m.vje, m.mje, m.cjc, m.vjc, m.mjc, m.cjs, m.vjs, m.mjs, m.fc, m.tf, m.tr,
+            ]);
+        }
+        Some(h.0)
+    }
+
+    fn check_sensitivity(&self) -> Result<()> {
+        Err(error("BJT parameter sensitivity is unsupported"))
+    }
+
+    fn white_noise_sources(&self, bias: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+        Ok(self.white_noise(bias))
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        let m = self.model;
+        m.cje != 0. || m.cjc != 0. || m.cjs != 0. || m.tf != 0. || m.tr != 0.
+    }
+    fn charge_entry(&self, row: usize, col: usize) -> bool {
+        let m = self.model;
+        let pair = |a, b| (row == a || row == b) && (col == a || col == b);
+        ((m.cje != 0. || m.tf != 0.) && pair(1, 2))
+            || ((m.cjc != 0. || m.tr != 0.) && pair(1, 0))
+            || (m.cjs != 0. && pair(3, 0))
+            || (m.tf != 0.
+                && (m.vaf.is_finite() || m.ikr.is_finite())
+                && matches!(row, 1 | 2)
+                && col == 0)
+    }
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        (row < 3 && col < 3)
+            || (row == self.external[1] && col < 3 && self.model.rbm != Some(self.model.rb))
+            || self
+                .external
+                .iter()
+                .enumerate()
+                .any(|(pin, &ext)| (row == pin || row == ext) && (col == pin || col == ext))
+    }
+
+    fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
+        let prev = self.junctions(old);
+        let next = self.junctions(new);
+        let mut alpha = 1f64;
+        for ((a, b), n) in prev
+            .into_iter()
+            .zip(next)
+            .zip([self.model.nf, self.model.nr])
+        {
+            if a != b {
+                let vt = n * self.vt;
+                let critical = vt * (vt / (2f64.sqrt() * self.model.isat)).ln();
+                alpha = alpha.min(((pnjlim(b, a, vt, critical) - a) / (b - a)).clamp(1e-12, 1.));
+            }
+        }
+        alpha
+    }
+
+    fn evaluate(&self, p: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        let (rb, dr_be, dr_bc) = self.stamp_intrinsic(p.x, out);
+        let stride = self.nodes.len();
+        for (pin, r) in [self.model.rc, rb, self.model.re].into_iter().enumerate() {
+            let ext = self.external[pin];
+            if ext == pin {
+                continue;
+            }
+            let current = (p.x[ext] - p.x[pin]) / r;
+            for (row, dir) in [(ext, 1.), (pin, -1.)] {
+                out.f[row] += dir * current;
+                out.jf[row * stride + ext] += dir / r;
+                out.jf[row * stride + pin] -= dir / r;
+                if pin == 1 {
+                    // d(V/R) = dV/R - (I/R) dR. Vbe and Vbc are polarity-normalized.
+                    let factor = dir * self.kind.sign() * current / r;
+                    let j = &mut out.jf[row * stride..];
+                    j[0] += factor * dr_bc;
+                    j[1] -= factor * (dr_be + dr_bc);
+                    j[2] += factor * dr_be;
+                }
+            }
+        }
+        EvalFlags::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conserving_stamp(device: &Bjt, x: &[f64; 4]) -> Result<LocalStamp> {
+        let mut out = LocalStamp::default();
+        device.evaluate(
+            &EvalPoint {
+                x,
+                time: 0.,
+                init_lim: false,
+                enable_lim: false,
+                tran: false,
+            },
+            &mut out,
+        );
+        out.validate(4, true)?;
+        let scale: f64 = out.q.iter().map(|q| q.abs()).sum();
+        assert!(out.q.iter().sum::<f64>().abs() <= 4. * f64::EPSILON * scale);
+        Ok(out)
+    }
+
+    #[test]
+    fn distributed_base_resistance_approaches_zero_from_above() {
+        let mut last = 1.;
+        for ratio in [1e-9_f64, 1e-6, 0.01, 1., 100., 1e6, 1e10, 1e30, 1e300] {
+            let (weight, slope) = crowding(ratio);
+            assert!(weight > 0. && weight < last && slope <= 0.);
+            last = weight;
+            // Compare to the SPICE angular formula within the precision
+            // of its tabulated coefficients, including the half-current point.
+            if (0.01..=1e6).contains(&ratio) {
+                let z = ((1. + 14.59025 * ratio).sqrt() - 1.) / (2.4317 * ratio.sqrt());
+                let tan = z.tan();
+                let reference = 3. * (tan - z) / (z * tan * tan);
+                assert!((weight - reference).abs() < 1.1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_charge_balances_under_large_forward_injection() -> Result<()> {
+        let mut model = BjtModel::default();
+        model.set("tf", 3e-9)?;
+        model.set("tr", 8e-9)?;
+        model.set("cjs", 1e-12)?;
+        let device = Bjt::new(
+            BjtType::Npn,
+            [Node(0), Node(1), Node(2), Node(3)],
+            model,
+            300.15,
+        )?;
+        for substrate in [0., 0.4] {
+            let op = conserving_stamp(&device, &[0., 1.6, 0.04, substrate])?;
+            if substrate == 0. {
+                assert_eq!(op.q[3], 0.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_charge_is_conserved_and_jacobian_matches_finite_differences() -> Result<()> {
+        let mut model = BjtModel::default();
+        for (name, value) in [
+            ("cje", 2e-12),
+            ("cjc", 3e-12),
+            ("cjs", 1e-12),
+            ("mje", 1.),
+            ("mjs", 0.4),
+            ("tf", 3e-9),
+            ("tr", 8e-9),
+            ("fc", 0.25),
+            ("ikf", 2e-4),
+            ("ikr", 5e-5),
+            ("vaf", 12.),
+            ("var", 23.),
+        ] {
+            model.set(name, value)?;
+        }
+        for kind in [BjtType::Npn, BjtType::Pnp] {
+            let device = Bjt::new(kind, [Node(0), Node(1), Node(2), Node(3)], model, 300.15)?;
+            for (be, bc, sc) in [
+                (-0.3, -0.2, 0.4),
+                (0.1875, 0.1875, 0.),
+                (0.68, -0.5, -1.),
+                (-0.2, 0.71, -0.3),
+                (0.78, 0.73, 0.2),
+            ] {
+                let x = [-bc, 0., -be, sc - bc].map(|v| 0.1 + kind.sign() * v);
+                let op = conserving_stamp(&device, &x)?;
+                for col in 0..4 {
+                    let h = 1e-6;
+                    let mut hi = x;
+                    let mut lo = x;
+                    hi[col] += h;
+                    lo[col] -= h;
+                    let hi = conserving_stamp(&device, &hi)?;
+                    let lo = conserving_stamp(&device, &lo)?;
+                    for row in 0..4 {
+                        let c = op.jq[4 * row + col];
+                        assert!(c == 0. || device.charge_entry(row, col));
+                        let fd = (hi.q[row] - lo.q[row]) / (2. * h);
+                        // The emitter charge is the sum of the other three terminals.
+                        let scale = |s: &LocalStamp| {
+                            if row == 2 {
+                                s.q.iter().map(|q| q.abs()).sum()
+                            } else {
+                                s.q[row].abs()
+                            }
+                        };
+                        let roundoff = f64::EPSILON * (scale(&hi) + scale(&lo)) / h;
+                        assert!(
+                            (c - fd).abs() <= 1e-7 * c.abs() + 4. * roundoff,
+                            "{kind:?} at {x:?}, C[{row},{col}]={c:e}, dQ/dV={fd:e}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

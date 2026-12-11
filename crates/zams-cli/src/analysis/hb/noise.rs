@@ -1,0 +1,599 @@
+//! Fold independent white processes about the forced orbit. For attribution,
+//! Fourier transform sqrt(S(t)) b(t)^T lambda(t) before taking powers.
+//! Squaring individual MNA rows or individual Jacobian bands loses cross terms.
+use super::*;
+use crate::{periodic::noise as devices, rf::NoiseChannel};
+use std::collections::BTreeMap;
+use zams_solve::{
+    floquet::{NoiseSource, NoiseSpectrum},
+    Complex64 as Z, Source, XfSource, XfTable,
+};
+
+const KB: f64 = 1.380649e-23;
+const T0: f64 = 290.;
+type Powers = BTreeMap<(String, i32), f64>;
+
+struct Attribution {
+    samples: usize,
+    envelopes: Vec<Vec<Z>>,
+    // Each device's independent processes retain their descriptor order.
+    signals: Vec<Vec<Vec<Z>>>,
+    columns: Vec<usize>,
+}
+
+impl Attribution {
+    fn new(xf: &XfTable, row_names: &[String], k: usize, devices: usize) -> Result<Self> {
+        let m = 2 * (4 * k + 1).next_power_of_two().max(16);
+        let columns: BTreeMap<_, _> = xf
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                XfSource::Current(name) => Some((name, i)),
+                _ => None,
+            })
+            .collect();
+        let mut envelopes = Vec::with_capacity(row_names.len());
+        let columns = row_names
+            .iter()
+            .map(|name| {
+                columns
+                    .get(name)
+                    .copied()
+                    .ok_or("missing HB noise row drive")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for &col in &columns {
+            let mut envelope = vec![Z::default(); m];
+            for (j, point) in xf.points.iter().enumerate() {
+                // FFT has negative exponent. Negate the harmonic index for synthesis.
+                envelope[(m + k - j) % m] = point.gains[col].conj();
+            }
+            crate::four::fft(&mut envelope);
+            envelopes.push(envelope);
+        }
+        Ok(Self {
+            samples: m,
+            envelopes,
+            columns,
+            signals: (0..devices).map(|_| Vec::new()).collect(),
+        })
+    }
+
+    fn sample(
+        &mut self,
+        device: usize,
+        i: usize,
+        sources: &[NoiseSource],
+    ) -> zams_solve::Result<()> {
+        let fail = |s: &str| zams_solve::api::AmsError::ProtocolViolation(s.into());
+        let m = self.samples;
+        // The solver can resample the orbit to verify convergence. Only the
+        // first uniform grid belongs in the attribution FFT.
+        if i >= m {
+            return Ok(());
+        }
+        let signals = &mut self.signals[device];
+        if i == 0 {
+            signals.resize_with(sources.len(), || vec![Z::default(); m])
+        }
+        if sources.len() != signals.len() {
+            return Err(fail("HB noise source layout changed"));
+        }
+        for (src, signal) in sources.iter().zip(signals) {
+            let NoiseSpectrum::White(s) = src.spectrum else {
+                return Err(fail("HB PNoise requires white sources"));
+            };
+            let mut gain = Z::default();
+            for &(row, weight) in &src.rows {
+                if row != GROUND {
+                    gain += self
+                        .envelopes
+                        .get(row.0)
+                        .ok_or_else(|| fail("unknown HB noise row"))?[i]
+                        * weight
+                }
+            }
+            signal[i] = gain * s.sqrt();
+        }
+        Ok(())
+    }
+
+    fn powers(self, devices: &[devices::Device]) -> Powers {
+        let mut powers = Powers::new();
+        for (device, signals) in devices.iter().zip(self.signals) {
+            for mut signal in signals {
+                let m = signal.len();
+                crate::four::fft(&mut signal);
+                for (j, z) in signal.into_iter().enumerate() {
+                    let h = if j < m / 2 {
+                        j as i32
+                    } else {
+                        j as i32 - m as i32
+                    };
+                    let psd = (z * (1. / m as f64)).abs().powi(2);
+                    if psd > 0. {
+                        *powers.entry((device.name.clone(), h)).or_default() += psd;
+                    }
+                }
+            }
+        }
+        powers
+    }
+}
+
+// For a reciprocal passive multiport the Bosma covariance contracted with a
+// transfer vector is 4kT times the real power dissipated under adjoint drive.
+// The series meters read each dual port current. Sum signed complex powers
+// before taking the real part, retaining correlations between all ports.
+struct LinePower {
+    name: String,
+    ports: Vec<[Node; 3]>,
+}
+
+impl LinePower {
+    fn collect(deck: &LoadedDeck, c: &Circuit) -> Result<Vec<Self>> {
+        // Native LTRA stamps an ideal Branin line with a named branch when
+        // lossless. Only scattering stamps have a Bosma source.
+        let meters: BTreeMap<_, _> = deck
+            .elements()
+            .iter()
+            .filter(|e| e.kind == 'v' && e.name == e.nodes[1])
+            .map(|e| (&e.name, &e.nodes[0]))
+            .collect();
+        deck.elements()
+            .iter()
+            .filter(|e| e.kind == 'o' && c.branch(&e.name).is_none())
+            .map(|e| {
+                let ports = e
+                    .nodes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| {
+                        let terminal = meters
+                            .get(&pair[0])
+                            .ok_or("missing native line power meter")?;
+                        let reference = c.node(&pair[1]).ok_or("missing line reference")?;
+                        if c.node(terminal) == Some(reference) {
+                            return Err(format!(
+                                "{}: scattering port requires distinct terminals",
+                                e.name
+                            )
+                            .into());
+                        }
+                        Ok([
+                            c.node(&pair[0]).ok_or("missing line terminal")?,
+                            reference,
+                            c.branch(&pair[0])
+                                .ok_or("missing native line power meter")?,
+                        ])
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Self {
+                    name: deck.display_name(&e.name).to_owned(),
+                    ports,
+                })
+            })
+            .collect()
+    }
+
+    fn add(&self, xf: &XfTable, columns: &[usize], kelvin: f64, powers: &mut Powers) -> Result<()> {
+        let k = xf.points.len() / 2;
+        for (j, pt) in xf.points.iter().enumerate() {
+            let gain = |r: Node| {
+                if r == GROUND {
+                    Z::default()
+                } else {
+                    pt.gains[columns[r.0]]
+                }
+            };
+            let loss: f64 = self
+                .ports
+                .iter()
+                .map(|&[p, n, meter]| ((gain(p) - gain(n)) * gain(meter).conj()).re)
+                .sum();
+            if !loss.is_finite() {
+                return Err(format!("non-finite line noise power for {}", self.name).into());
+            }
+            if loss > 0. {
+                powers.insert(
+                    (self.name.clone(), j as i32 - k as i32),
+                    4. * KB * kelvin * loss,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn channel_powers(
+    channels: &[NoiseChannel],
+    xf: &XfTable,
+    kelvin: f64,
+    powers: &mut Powers,
+) -> Result<()> {
+    for ch in channels {
+        let cols = ch
+            .drives
+            .iter()
+            .map(|(name, scale)| {
+                xf.sources
+                    .iter()
+                    .position(|s| matches!(s,XfSource::Voltage(v) if v==name))
+                    .map(|i| (i, *scale))
+                    .ok_or("missing HB wave drive")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let k = xf.points.len() / 2;
+        for (j, pt) in xf.points.iter().enumerate() {
+            let gains: Vec<_> = cols.iter().map(|&(i, scale)| pt.gains[i] * scale).collect();
+            let s = ch.model.frequency_scattering(pt.frequency_hz.abs())?;
+            // Form the loss matrix before contracting with the transfer gains.
+            // In particular, an ideal through has exactly zero covariance.
+            let mut loss = 0.;
+            let n = gains.len();
+            for (i, row) in s.chunks_exact(n).enumerate() {
+                for (j, other) in s.chunks_exact(n).enumerate().take(i + 1) {
+                    let overlap = row
+                        .iter()
+                        .zip(other)
+                        .fold(Z::default(), |sum, (&a, &b)| sum + a * b.conj());
+                    let covariance = Z::new(f64::from(i == j), 0.) - overlap;
+                    let covariance = if pt.frequency_hz < 0. {
+                        covariance.conj()
+                    } else {
+                        covariance
+                    };
+                    let term = gains[i] * covariance * gains[j].conj();
+                    loss += if i == j { term.re } else { 2. * term.re };
+                }
+            }
+            let psd = KB * kelvin * loss.max(0.);
+            if psd > 0. {
+                *powers
+                    .entry((ch.name.clone(), j as i32 - k as i32))
+                    .or_default() += psd
+            }
+        }
+    }
+    Ok(())
+}
+
+// The half-band fold retains the same orbit and adjoint. Cyclostationary
+// cross terms can make either fold larger, so check both directions.
+fn check_truncation(hz: f64, k: usize, full: f64, half: f64, tolerance: f64) -> Result<()> {
+    if (full - half).abs() > tolerance * full {
+        return Err(format!("HB noise sideband truncation at {hz} Hz (K={k}, output_psd={full}, half_band_psd={half}); increase --harmonics").into());
+    }
+    Ok(())
+}
+
+fn nf_rows(
+    mode: &str,
+    xf: &XfTable,
+    h: i32,
+    port: &crate::rf::Port,
+    dut: [f64; 2],
+    tolerance: f64,
+    powers: Option<&mut Powers>,
+) -> Result<(Vec<String>, f64)> {
+    let input = xf
+        .sources
+        .iter()
+        .position(|s| *s == XfSource::RfPort(0))
+        .ok_or("missing RF input port")?;
+    let source: Vec<_> = xf
+        .points
+        .iter()
+        .map(|p| 4. * KB * T0 * port.z0 * p.gains[input].abs().powi(2))
+        .collect();
+    let total = dut[0] + source.iter().sum::<f64>();
+    let k = source.len() / 2;
+    let hz = xf.points[k].frequency_hz;
+    let half = dut[1] + source[k - k / 2..=k + k / 2].iter().sum::<f64>();
+    check_truncation(hz, k, total, half, tolerance)?;
+    if let Some(powers) = powers {
+        for (j, &psd) in source.iter().enumerate().filter(|(_, p)| **p > 0.) {
+            powers.insert((port.name.clone(), j as i32 - k as i32), psd);
+        }
+    }
+    let mut rows = Vec::new();
+    let reference_band = band(h, k)?;
+    let ssb = source[reference_band];
+    let image = if h == 0 { 0. } else { source[band(-h, k)?] };
+    for (label, reference) in [("ssb", ssb), ("dsb", ssb + image)] {
+        if !mode.is_empty() && mode != label {
+            continue;
+        }
+        if reference <= 0. {
+            return Err(format!("zero {label} reference gain at {hz} Hz").into());
+        }
+        let db = 10. * (total / reference).log10();
+        if !db.is_finite() {
+            return Err("non-finite HB noise figure".into());
+        }
+        rows.push(format!(
+            "{hz},{h},{},\"{label}\",{T0},{total},\"V^2/Hz\",{reference},{db},{half}",
+            xf.points[reference_band].frequency_hz
+        ));
+    }
+    Ok((rows, total))
+}
+
+pub(super) fn run(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut Table,
+    workers: usize,
+    label: &str,
+    rf: bool,
+) -> Result<()> {
+    devices::validate(deck)?;
+    let tolerance = flags
+        .get("--noise-truncation-tol")
+        .map_or(Ok(0.01), |s| scalar(s))?;
+    if tolerance < 0. {
+        return Err("--noise-truncation-tol must be nonnegative".into());
+    }
+    let (fund, k) = prepare(deck, flags)?;
+    let card = deck.rf.hb_readouts.get("hbnoise");
+    let top = flags
+        .get("--top-k")
+        .map(|v| v.parse::<usize>())
+        .transpose()?;
+    let mut references = ["--sideband", "--ref-sideband", "--reference-sideband"]
+        .into_iter()
+        .filter_map(|key| flags.get(key));
+    let h = references
+        .next()
+        .map(|v| v.parse::<i32>())
+        .transpose()?
+        .or(card.and_then(|c| c.reference));
+    if references.next().is_some() {
+        return Err("supply one reference sideband".into());
+    }
+    if rf && h.is_none() {
+        return Err("--nf requires an explicit reference sideband (--ref-sideband H)".into());
+    }
+    let reference = band(h.unwrap_or(0), k)?;
+    let source = flags
+        .get("--source")
+        .or_else(|| card.and_then(|c| c.source.as_ref()));
+    let limit = card.filter(|_| !rf).and_then(|c| c.limit);
+    if limit.is_some_and(|m| m > k) {
+        return Err("maxsideband exceeds HB order".into());
+    }
+    let filter = h.filter(|_| source.is_none() && !rf);
+    let ranked = top.is_some_and(|v| v > 0) || filter.is_some() || limit.is_some();
+    let mode = flags.get("--nf").map_or("", String::as_str);
+    if !matches!(mode, "" | "ssb" | "dsb") {
+        return Err("--nf accepts ssb or dsb".into());
+    }
+    let mut channels = Vec::new();
+    let (mut b, typed) = deck.assemble(true, ranked.then_some(&mut channels))?;
+    let (p, n) = parse_signal(deck, label)?.builder_nodes(&b)?;
+    // A private readout row also handles differential voltage and branch currents.
+    let output = b.aux_unknown();
+    b.vccs(output, GROUND, output, GROUND, 1.);
+    b.vccs(output, GROUND, p, n, -1.);
+    let mut row_names = Vec::new();
+    if ranked {
+        for i in 0..output.0 {
+            let name = format!(" noise row {i}");
+            b.named_current(&name, GROUND, Node(i), Source::Dc(0.), Z::default())?;
+            row_names.push(name);
+        }
+    }
+    let mut circuit = deck.finish_circuit(b)?;
+    let native_lines = if ranked || deck.rf.native_line_meters {
+        LinePower::collect(deck, &circuit)?
+    } else {
+        Vec::new()
+    };
+    let mut models = devices::load(deck, &mut circuit, typed)?;
+    circuit.set_osdi_workers(workers);
+    let hb = circuit.harmonic_balance(fund, k)?;
+    deck.resistances(&circuit)?.check_hb(&hb)?;
+    let units = if label.starts_with("i(") {
+        "A^2/Hz"
+    } else {
+        "V^2/Hz"
+    };
+    let mut columns = vec!["frequency_hz", "output_psd", "units", "half_band_psd"];
+    if source.is_some() {
+        columns.extend(["source", "reference_sideband", "input_psd", "input_units"])
+    }
+    if rf {
+        columns = vec![
+            "output_hz",
+            "reference_sideband",
+            "input_hz",
+            "nf_mode",
+            "t0_k",
+            "output_psd",
+            "units",
+            "reference_psd",
+            "nf_db",
+            "half_band_psd",
+        ]
+    }
+    if top.is_some() || filter.is_some() {
+        columns.extend([
+            "rank",
+            "contributor",
+            "sideband",
+            "contributor_psd",
+            "others_psd",
+        ])
+    }
+    table.columns(columns.into_iter().map(str::to_owned))?;
+    let kelvin = deck
+        .options
+        .get("temp")
+        .map(|s| scalar(s))
+        .transpose()?
+        .unwrap_or(27.)
+        + 273.15;
+    let grid = if rf && card.is_none() && deck.rf.sweep.is_some() {
+        "sp"
+    } else {
+        "hbnoise"
+    };
+    for hz in frequencies(deck, flags, "--pnoise", grid)? {
+        let xf = (ranked || source.is_some() || rf)
+            .then(|| circuit.hb_pxf(&hb, hz, (output, GROUND)))
+            .transpose()?;
+        let mut attribution = xf
+            .as_ref()
+            .filter(|_| ranked)
+            .map(|xf| Attribution::new(xf, &row_names, k, models.len()))
+            .transpose()?;
+        let mut sample = 0;
+        let point = circuit.hb_pnoise(&hb, hz, output, |t, x| {
+            let mut sources = Vec::new();
+            for (j, device) in models.iter_mut().enumerate() {
+                let start = sources.len();
+                device.sample(&circuit, t, x, &mut sources)?;
+                if let Some(a) = &mut attribution {
+                    a.sample(j, sample, &sources[start..])?
+                }
+            }
+            sample += 1;
+            Ok(sources)
+        })?;
+        check_truncation(hz, k, point.output_psd, point.half_band_psd, tolerance)?;
+        let mut total = point.output_psd;
+        let mut powers = Powers::new();
+        if let Some(a) = attribution {
+            let xf = xf.as_ref().unwrap();
+            for line in &native_lines {
+                line.add(xf, &a.columns, kelvin, &mut powers)?;
+            }
+            powers.extend(a.powers(&models));
+            channel_powers(&channels, xf, kelvin, &mut powers)?;
+            let accounted: f64 = powers.values().sum();
+            if !accounted.is_finite()
+                || (accounted - total).abs() > (1e-8 * total).max(64. * KB * kelvin * f64::EPSILON)
+            {
+                return Err(format!(
+                    "HB noise attribution at {hz} Hz sums to {accounted}, expected {total}"
+                )
+                .into());
+            }
+            if let Some(limit) = limit {
+                powers.retain(|(_, h), _| h.unsigned_abs() as usize <= limit);
+                total = powers.values().sum();
+            }
+        }
+        let (base_rows, total) = if rf {
+            nf_rows(
+                mode,
+                xf.as_ref().unwrap(),
+                h.unwrap(),
+                &deck.rf.ports[0],
+                [total, point.half_band_psd],
+                tolerance,
+                ranked.then_some(&mut powers),
+            )?
+        } else {
+            let mut row = format!("{hz},{total},\"{units}\",{}", point.half_band_psd);
+            if let Some(source) = source {
+                let xf = xf.as_ref().unwrap();
+                let (i, (_, unit)) = xf
+                    .sources
+                    .iter()
+                    .map(|s| source_name(deck, s))
+                    .enumerate()
+                    .find(|(_, (name, _))| name.eq_ignore_ascii_case(source))
+                    .ok_or("unknown HB noise reference source")?;
+                let gain = xf.points[reference].gains[i].abs().powi(2);
+                if gain == 0. {
+                    return Err("zero HB noise reference gain".into());
+                }
+                let input = total / gain;
+                if !input.is_finite() {
+                    return Err("non-finite input-referred noise".into());
+                }
+                row.push_str(&format!(
+                    ",{},{},{input},\"{unit}^2/Hz\"",
+                    quoted(source, table.json),
+                    h.unwrap_or(0)
+                ));
+            }
+            (vec![row], total)
+        };
+        let suffixes = ranking(
+            powers,
+            top,
+            filter,
+            if ranked { 0. } else { total },
+            table.json,
+        );
+        for row in base_rows {
+            for suffix in &suffixes {
+                table.row(&format!("{row}{suffix}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ranking(
+    powers: Powers,
+    top: Option<usize>,
+    filter: Option<i32>,
+    mut others: f64,
+    json: bool,
+) -> Vec<String> {
+    if top.is_none() && filter.is_none() {
+        return vec![String::new()];
+    }
+    let mut rows: Vec<_> = powers.into_iter().collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut kept = 0;
+    rows.retain(|((_, h), power)| {
+        if kept < top.unwrap_or(usize::MAX) && filter.is_none_or(|f| *h == f) {
+            kept += 1;
+            true
+        } else {
+            others += power;
+            false
+        }
+    });
+    if rows.is_empty() {
+        let null = if json { "null" } else { "" };
+        return vec![format!(",{null},{null},{null},{null},{others}")];
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, ((name, h), power))| {
+            format!(",{},{},{h},{power},{others}", i + 1, quoted(&name, json))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attributed_sources_are_recorded_once_across_solver_verification_passes() {
+        let m = 4;
+        let mut a = Attribution {
+            samples: m,
+            envelopes: vec![vec![Z::new(1., 0.); m]],
+            signals: vec![vec![]],
+            columns: vec![0],
+        };
+        for (i, density) in [1., 4., 9., 16., 1., 2., 3., 4., 5.]
+            .into_iter()
+            .enumerate()
+        {
+            let source = NoiseSource::between(Node(0), GROUND, NoiseSpectrum::White(density));
+            a.sample(0, i, &[source]).unwrap();
+        }
+        let expected = [1., 2., 3., 4.].map(|gain| Z::new(gain, 0.));
+        assert_eq!(a.signals[0][0], expected);
+    }
+}

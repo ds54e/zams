@@ -1,0 +1,36 @@
+`timescale 1ps/1ps
+module top;
+    ams_pins pins();
+    logic sample, clk, cmp;
+    logic [9:0] trial, code;
+    task automatic exchange;
+        pins.exchange({trial, clk, sample}, cmp);
+    endtask
+
+    initial begin
+        for (int conv = 0; conv < @COUNT@; conv++) begin
+            clk = 0;
+            code = 0;
+            trial = 0;
+            sample = 1;
+            exchange;
+            #10000 sample = 0;
+            exchange;
+            #500;
+            for (int i = 9; i >= 0; i--) begin
+                trial = code | (1 << i);
+                exchange;
+                #6500 clk = 1;
+                exchange;
+                #1800;
+                exchange;
+                if (cmp) code = trial;
+                clk = 0;
+                exchange;
+                #1200;
+            end
+            $display("SAR %0d %0d", conv, code);
+            #500;
+        end
+    end
+endmodule

@@ -1,0 +1,346 @@
+//! Expand file-relative SPICE includes and selected library sections.
+use crate::Result;
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+use zams_solve::{SourceLine, SpiceLine};
+
+#[derive(Default)]
+pub struct Cards {
+    pub meter_native_lines: bool,
+    pub waves: crate::spectre::pwl::Files,
+    pub title: String,
+    pub statistics: Option<crate::spectre::statistics::Statistics>,
+    pub spectre: Option<crate::spectre::Template>,
+    pub lines: Vec<SpiceLine>,
+    pub inputs: BTreeSet<PathBuf>,
+}
+fn file_arg(s: &str) -> Result<(&str, &str)> {
+    let s = s.trim();
+    if let Some(q @ ('\'' | '"')) = s.chars().next() {
+        let (file, tail) = s[1..]
+            .split_once(q)
+            .ok_or("unterminated quoted file path")?;
+        Ok((file, tail.trim()))
+    } else {
+        Ok(split(s))
+    }
+}
+pub fn split(s: &str) -> (&str, &str) {
+    s.trim()
+        .split_once(char::is_whitespace)
+        .map(|(a, b)| (a, b.trim()))
+        .unwrap_or((s.trim(), ""))
+}
+/// Find a top-level scalar option and remove just its assignment from the card.
+pub(crate) fn take_scalar_option<'a>(
+    text: &'a str,
+    key: &str,
+) -> Result<(std::borrow::Cow<'a, str>, Option<&'a str>)> {
+    let Some((before, value, after)) = scalar_option(text, key)? else {
+        return Ok((text.into(), None));
+    };
+    let remaining = match (before.trim_end(), after.trim_start()) {
+        ("", rest) | (rest, "") => rest.into(),
+        (left, right) => format!("{left} {right}").into(),
+    };
+    Ok((remaining, Some(value)))
+}
+
+/// Return the original slices before, inside and after the scalar assignment.
+pub(crate) fn scalar_option<'a>(
+    text: &'a str,
+    key: &str,
+) -> Result<Option<(&'a str, &'a str, &'a str)>> {
+    if !text.contains('=') {
+        return Ok(None);
+    }
+    let fields = crate::front::tokens(text)?;
+    let mut assignments = fields
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].eq_ignore_ascii_case(key) && pair[1] == "=");
+    let Some((i, pair)) = assignments.next() else {
+        return Ok(None);
+    };
+    if assignments.next().is_some() {
+        return Err(format!("duplicate {key} assignment").into());
+    }
+    let value = *fields
+        .get(i + 2)
+        .ok_or_else(|| format!("missing {key} value"))?;
+    let start = pair[0].as_ptr() as usize - text.as_ptr() as usize;
+    let end = value.as_ptr() as usize - text.as_ptr() as usize + value.len();
+    let after = &text[end..];
+    // Splicing a dangling operator back into the law could silently change
+    // its gain. Multi-field option expressions must be grouped.
+    if let Some(next) = fields.get(i + 3) {
+        // A signed positional gain can also follow an option: E/G have two
+        // control pins before the gain, while M is parsed from the gain alone.
+        let gain_started = if key.eq_ignore_ascii_case("TD") {
+            i > 2
+        } else {
+            i > 0
+        };
+        if next.starts_with(['*', '/', '^', '=', '!', '<', '>', '&', '|', '?', ':'])
+            || matches!(*next, "+" | "-")
+            || (gain_started && next.starts_with(['+', '-']))
+        {
+            return Err(format!("group the {key} expression with braces").into());
+        }
+    }
+    Ok(Some((&text[..start], value, after)))
+}
+pub fn is_include(cmd: &str) -> bool {
+    [".include", ".inc", ".lib"]
+        .iter()
+        .any(|name| cmd.eq_ignore_ascii_case(name))
+}
+fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
+    let (cmd, args) = split(raw);
+    let cmd = cmd.to_ascii_lowercase();
+    let (file, tail) = if cmd == ".lib" || args.starts_with(['\'', '"']) {
+        file_arg(args)?
+    } else {
+        (args, "")
+    };
+    let section = if cmd == ".lib" && tail.split_whitespace().count() == 1 {
+        Some(tail)
+    } else if cmd != ".lib" && tail.is_empty() {
+        None
+    } else {
+        return Err(format!("invalid {raw}").into());
+    };
+    Ok((file, section))
+}
+impl Cards {
+    /// Read a selected include in the directory of the physical card.
+    pub fn included(line: &SpiceLine) -> Result<Self> {
+        let origin = line.source.as_ref().ok_or("missing include origin")?;
+        let mut cards = Self::default();
+        let mut stack = vec![(origin.file.to_path_buf(), None)];
+        cards.read_include(&line.text, origin, &mut stack)?;
+        Ok(cards)
+    }
+
+    pub fn spice_lines(&self) -> Result<&[SpiceLine]> {
+        if self.spectre.is_some() {
+            return Err("this operation requires SPICE source cards".into());
+        }
+        Ok(&self.lines)
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_line_meters(path, false)
+    }
+    pub fn load_with_line_meters(path: &Path, meter_native_lines: bool) -> Result<Self> {
+        let mut cards = Self {
+            meter_native_lines,
+            ..Self::default()
+        };
+        let path = path
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        cards.read(&path, None, &mut vec![])?;
+        // A conditional can disable the instance that owns a source, even if
+        // the file card itself is outside the lexical .if block.
+        if !cards.has_deferred_cards() {
+            for line in &mut cards.lines {
+                cards.waves.bind(line, &mut cards.inputs)?;
+            }
+        }
+        Ok(cards)
+    }
+    pub fn has_deferred_cards(&self) -> bool {
+        self.lines.iter().any(|line| {
+            let cmd = split(&line.text).0;
+            cmd.eq_ignore_ascii_case(".if") || is_include(cmd)
+        })
+    }
+
+    fn read_include(
+        &mut self,
+        raw: &str,
+        origin: &SourceLine,
+        stack: &mut Vec<(PathBuf, Option<String>)>,
+    ) -> Result<()> {
+        let (file, section) = include_args(raw).map_err(|e| format!("{origin}: {e}"))?;
+        let path = origin
+            .file
+            .parent()
+            .unwrap()
+            .join(file)
+            .canonicalize()
+            .map_err(|e| format!("{origin}: cannot open include {file}: {e}"))?;
+        self.read(&path, section, stack)
+    }
+
+    fn read(
+        &mut self,
+        path: &Path,
+        section: Option<&str>,
+        stack: &mut Vec<(PathBuf, Option<String>)>,
+    ) -> Result<()> {
+        let key = (path.to_owned(), section.map(str::to_ascii_lowercase));
+        if stack.contains(&key) {
+            return Err(format!("cyclic include or .lib at {}", path.display()).into());
+        }
+        let root = stack.is_empty();
+        self.inputs.insert(path.to_owned());
+        stack.push(key);
+        // Some foundry libraries use Latin-1 in their comments.
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let src = match std::str::from_utf8(&bytes) {
+            Ok(utf8) => std::borrow::Cow::Borrowed(utf8),
+            Err(_) => std::borrow::Cow::Owned(bytes.into_iter().map(char::from).collect()),
+        };
+        if root && crate::spectre::Template::read(&src, path, path.parent().unwrap(), self)? {
+            stack.pop();
+            return Ok(());
+        }
+        let file: std::sync::Arc<Path> = path.into();
+        let mut lines = src.lines().enumerate();
+        if root {
+            self.title = lines.next().map_or("", |(_, s)| s).into();
+        }
+        let mut active = None::<String>;
+        let mut found = false;
+        let dir = path.parent().unwrap();
+        let mut conditional_depth = 0usize;
+        let mut subckt_depth = 0usize;
+        let mut control = false;
+        let mut previous = None;
+        for (i, raw) in lines {
+            let card = |text| SpiceLine {
+                text,
+                source: Some(SourceLine {
+                    file: file.clone(),
+                    line: i + 1,
+                }),
+            };
+            let raw = raw.split(';').next().unwrap().trim();
+            if raw.is_empty() || raw.starts_with('*') {
+                continue;
+            }
+            let (command, args) = split(raw);
+            let cmd = command.to_ascii_lowercase();
+            if cmd == ".lib" && conditional_depth == 0 {
+                let (file, tail) = file_arg(args)?;
+                if tail.is_empty() {
+                    if active.is_some() || file.is_empty() {
+                        return Err(format!("invalid .lib section in {}", path.display()).into());
+                    }
+                    active = Some(file.into());
+                    if section.is_some_and(|s| s.eq_ignore_ascii_case(file)) {
+                        if found {
+                            return Err(format!("duplicate .lib section {file}").into());
+                        }
+                        found = true;
+                    }
+                    previous = None;
+                    continue;
+                }
+            }
+            if cmd == ".endl" {
+                let name = active.take().ok_or("unmatched .endl")?;
+                if !args.is_empty() && !args.eq_ignore_ascii_case(&name) {
+                    return Err(format!(".endl {args} does not match {name}").into());
+                }
+                previous = None;
+                continue;
+            }
+            if !match (&active, section) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            } {
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix('+') {
+                let index: usize = previous.ok_or("unexpected continuation")?;
+                self.lines[index].text.push(' ');
+                self.lines[index].text.push_str(rest.trim());
+                continue;
+            }
+            previous = None;
+            if !control {
+                match cmd.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".if" => conditional_depth += 1,
+                    ".endif" => conditional_depth = conditional_depth.saturating_sub(1),
+                    _ => (),
+                }
+            }
+            match cmd.as_str() {
+                ".control" => control = true,
+                ".endc" => control = false,
+                "pre_osdi" => self.lines.push(card(format!(
+                    "pre_osdi {}",
+                    dir.join(args.trim_matches(['\'', '"'])).display()
+                ))),
+                "fourier" if control => self.lines.push(card(format!(".four {args}"))),
+                "op" | "dc" | "tf" | "xf" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp"
+                | "hb" | "four" | "meas" | "measure"
+                    if control =>
+                {
+                    self.lines.push(card(format!(".{cmd} {args}")))
+                }
+                _ if control => (),
+                ".end" => break,
+                ".include" | ".inc" | ".lib" => {
+                    if conditional_depth > 0 || subckt_depth > 0 {
+                        previous = Some(self.lines.len());
+                        self.lines.push(card(raw.into()));
+                        continue;
+                    }
+                    let origin = SourceLine {
+                        file: file.clone(),
+                        line: i + 1,
+                    };
+                    self.read_include(raw, &origin, stack)?;
+                }
+                _ => {
+                    previous = Some(self.lines.len());
+                    // Foundry files use both spellings for parameter declarations.
+                    self.lines.push(card(if cmd == ".params" {
+                        format!(".param {args}")
+                    } else {
+                        raw.into()
+                    }));
+                }
+            }
+        }
+        if active.is_some() {
+            return Err(format!("unclosed .lib section in {}", path.display()).into());
+        }
+        if let Some(name) = section {
+            if !found {
+                return Err(format!("missing .lib section {name} in {}", path.display()).into());
+            }
+        }
+        stack.pop();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_scalar_option;
+
+    #[test]
+    fn scalar_options_keep_grouped_values_and_neighboring_assignments() {
+        let law = "TABLE {v(td)} = (0,0) (1,2)";
+        let tail = format!("{law} tD = {{lag + 3p}} interp=pchip");
+        let (rest, td) = take_scalar_option(&tail, "TD").unwrap();
+        assert_eq!(td, Some("{lag + 3p}"));
+        assert!(rest
+            .split_whitespace()
+            .eq(format!("{law} interp=pchip").split_whitespace()));
+        let (gain, _) = take_scalar_option("a b TD=1p -2", "TD").unwrap();
+        assert_eq!(gain, "a b -2");
+        assert!(take_scalar_option("a b 2 TD=1p m=2 td=3p", "TD").is_err());
+        assert!(take_scalar_option("a b 2 TD=", "TD").is_err());
+    }
+}

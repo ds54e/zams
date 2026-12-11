@@ -1,0 +1,1163 @@
+//! Small-signal analyses share the same frozen complex MNA matrix.
+use super::{terminal_bias, AcPoint, Circuit, Node, GROUND};
+use crate::linear::{parallel, Backend, Csc};
+use crate::passive::Channel;
+use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
+use crate::{error, Complex64 as Z, PowerLaw, Result};
+
+use std::sync::Arc;
+
+#[path = "port.rs"]
+mod port;
+pub use port::PortPoint;
+
+struct BiasNoise {
+    p: Node,
+    n: Node,
+    white: f64,
+    flicker: PowerLaw,
+}
+
+impl BiasNoise {
+    fn density(&self, hz: f64) -> f64 {
+        self.white + self.flicker.density(hz)
+    }
+}
+
+const SWEEP_CHUNKS: usize = 20;
+
+const ONE: Z = Z::new(1., 0.);
+
+#[derive(Clone, Copy, Debug)]
+pub struct NoisePoint {
+    pub frequency_hz: f64,
+    /// One-sided voltage power spectral density, V²/Hz.
+    pub output_psd: f64,
+    /// Referred to a unit phasor of the selected independent source.
+    pub input_psd: f64,
+}
+/// Largest independent source contributions to this frequency's output PSD.
+#[derive(Debug)]
+pub struct RankedNoisePoint {
+    pub point: NoisePoint,
+    /// (source label, V²/Hz), largest first. Equal powers retain assembly order.
+    pub contributors: Vec<(Arc<str>, f64)>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct StabilityPoint {
+    pub frequency_hz: f64,
+    /// Loop gain, with characteristic equation 1 + T = 0.
+    pub return_ratio: Z,
+}
+
+/// Unit excitations for a differential voltage readout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XfSource {
+    /// One volt in the independent voltage source's positive direction (gain in V/V).
+    Voltage(String),
+    /// One ampere from the source's positive to negative terminal (gain in V/A).
+    Current(String),
+    /// One volt open circuit at the RF port's reference impedance (gain in V/V).
+    /// The index is the one returned by `CircuitBuilder::rf_port`.
+    RfPort(usize),
+}
+
+#[derive(Debug)]
+pub struct XfTable {
+    /// Named independent sources in lexical order, then RF ports in registration order.
+    pub sources: Vec<XfSource>,
+    /// One row per frequency in the caller's order.
+    pub points: Vec<XfPoint>,
+}
+
+#[derive(Debug)]
+pub struct XfPoint {
+    pub frequency_hz: f64,
+    /// Complex output phasor per unit excitation, in `XfTable::sources` order.
+    pub gains: Vec<Z>,
+}
+
+pub(super) struct XfDrive {
+    rows: (Node, Node),
+    scale: f64,
+}
+
+impl XfDrive {
+    pub(super) fn project(&self, x: &[Z]) -> Z {
+        (value(x, self.rows.0) - value(x, self.rows.1)) * self.scale
+    }
+}
+
+pub(super) struct FrozenMatrix {
+    pattern: CscPattern,
+    conductance: Vec<f64>,
+    capacitance: Vec<f64>,
+    channels: std::sync::Arc<[Channel]>,
+    channel_slots: Vec<Vec<usize>>,
+    line_delays: Vec<(f64, Vec<(usize, f64)>)>,
+}
+
+impl FrozenMatrix {
+    fn new(circuit: &Circuit, bias: &[f64]) -> Result<Self> {
+        let (g, c) = circuit.ac_jacobians(0., bias)?;
+        let csc = Csc::from(&g);
+        let pattern = CscPattern {
+            n: g.dim(),
+            col_ptr: csc.offsets,
+            row_idx: csc.row_indices,
+        };
+        let mut capacitance = Vec::with_capacity(csc.values.len());
+        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+            for &i in &pattern.row_idx[col[0]..col[1]] {
+                capacitance.push(c.get(i, j));
+            }
+        }
+        let mut conductance = csc.values;
+        // The AC Jacobian contains the instantaneous branch law. Stamp the
+        // opposite port at each frequency using the exact propagation phase.
+        let mut line_delays = Vec::new();
+        circuit.core.for_each_delay_stamp(|td, stamp| {
+            let mut slots = Vec::new();
+            for &(row, col, g) in stamp {
+                if col == GROUND {
+                    continue;
+                }
+                let range = pattern.col_ptr[col.0]..pattern.col_ptr[col.0 + 1];
+                let k = range.start
+                    + pattern.row_idx[range]
+                        .binary_search(&row.0)
+                        .map_err(|_| error("missing propagation AC slot"))?;
+                slots.push((k, g));
+            }
+            line_delays.push((td, slots));
+            Ok(())
+        })?;
+        let mut channel_slots = Vec::new();
+        for channel in circuit.channels.iter() {
+            let mut slots = Vec::new();
+            let dc = channel.dc_gain();
+            for i in channel.waves.iter() {
+                for j in channel.waves.iter() {
+                    let col = pattern.col_ptr[j.0]..pattern.col_ptr[j.0 + 1];
+                    let pos = col.start
+                        + pattern.row_idx[col]
+                            .binary_search(&i.0)
+                            .map_err(|_| error("missing scattering AC slot"))?;
+                    conductance[pos] -= dc[slots.len()];
+                    slots.push(pos);
+                }
+            }
+            channel_slots.push(slots);
+        }
+        Ok(Self {
+            pattern,
+            conductance,
+            capacitance,
+            channels: circuit.channels.clone(),
+            channel_slots,
+            line_delays,
+        })
+    }
+
+    // Each worker owns its numeric LU, reusing the symbolic structure and
+    // pivots across its contiguous partition of frequencies.
+    fn sweep<T>(
+        &self,
+        freqs: &[f64],
+        mut sample: impl FnMut(usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut lu = ComplexGpLu::analyze(&self.pattern)?;
+        let mut work = vec![Z::default(); self.pattern.n];
+        let mut values = vec![Z::default(); self.conductance.len()];
+        let mut points = Vec::with_capacity(freqs.len());
+        let mut scattering = Vec::with_capacity(self.channels.len());
+        for (i, &hz) in freqs.iter().enumerate() {
+            if !hz.is_finite() || hz < 0. {
+                return Err(error("frequency must be finite and nonnegative"));
+            }
+            for ((v, &g), &c) in values
+                .iter_mut()
+                .zip(&self.conductance)
+                .zip(&self.capacitance)
+            {
+                *v = Z::new(g, (c * hz) * std::f64::consts::TAU);
+            }
+            for (td, slots) in &self.line_delays {
+                let (sin, cos) = (-(hz * td) * std::f64::consts::TAU).sin_cos();
+                for &(k, g) in slots {
+                    values[k] += Z::new(cos, sin) * g;
+                }
+            }
+            scattering.clear();
+            for (channel, slots) in self.channels.iter().zip(&self.channel_slots) {
+                let s = channel.scattering(hz)?;
+                for (&k, &entry) in slots.iter().zip(&s) {
+                    values[k] += entry;
+                }
+                scattering.push(s);
+            }
+            if i == 0 {
+                lu.factor(&values)
+            } else {
+                lu.refactor(&values).map(|_| ())
+            }
+            .map_err(|e| error(format!("AC at {hz} Hz: {e}")))?;
+            points.push(sample(i, hz, &lu, &mut work, &scattering)?);
+        }
+        Ok(points)
+    }
+    pub(super) fn parallel_sweep<T: Send>(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        sample: impl Fn(f64, &ComplexGpLu, &mut [Z]) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        self.indexed_sweep(frequencies, workers, |_, hz, lu, work, _| {
+            sample(hz, lu, work)
+        })
+    }
+
+    fn indexed_sweep<T: Send>(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        sample: impl Fn(usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        if !(1..=SWEEP_CHUNKS).contains(&workers) {
+            return Err(error("frequency sweep requires 1..=20 workers"));
+        }
+        // Fix the refactor boundaries independently of the scheduling width so
+        // each frequency sees the same sequence of pivots with 1..=20 workers.
+        let count = SWEEP_CHUNKS.min(frequencies.len());
+        if count == 1 {
+            return self.sweep(frequencies, sample);
+        }
+        let mut jobs = Vec::with_capacity(count);
+        let mut start = 0;
+        for i in 0..count {
+            let len = frequencies.len() / count + usize::from(i < frequencies.len() % count);
+            jobs.push((start, &frequencies[start..start + len], Vec::new()));
+            start += len;
+        }
+        parallel(&mut jobs, workers, 1, |_, (start, chunk, points)| {
+            *points = self.sweep(chunk, |i, hz, lu, work, s| {
+                sample(*start + i, hz, lu, work, s)
+            })?;
+            Ok(())
+        })?;
+        Ok(jobs.into_iter().flat_map(|(_, _, points)| points).collect())
+    }
+}
+
+fn value(x: &[Z], node: Node) -> Z {
+    if node == GROUND {
+        Z::default()
+    } else {
+        x[node.0]
+    }
+}
+
+// The transpose solve gives the transfer from each wave row directly.
+// A common sign on all rows of a mode cancels in the output covariance.
+fn wave_transfer(h: &[Z], rows: &[Node], mode: &[Z]) -> Z {
+    rows.iter()
+        .zip(mode)
+        .fold(Z::default(), |sum, (row, &a)| sum + h[row.0] * a)
+}
+
+impl Circuit {
+    pub(super) fn with_lti<T>(
+        &self,
+        backend: &Backend,
+        run: impl FnOnce(&Self, &[f64], FrozenMatrix) -> Result<T>,
+    ) -> Result<T> {
+        self.with_sweep_state(|circuit| {
+            let bias = circuit.operating_point(None, None, backend)?;
+            run(circuit, &bias, FrozenMatrix::new(circuit, &bias)?)
+        })
+    }
+
+    fn drive_rows(&self, source: &str) -> Result<(Node, Node)> {
+        let source = self
+            .core
+            .named_sources
+            .get(&source.to_ascii_lowercase())
+            .ok_or_else(|| error(format!("unknown independent source {source}")))?;
+        Ok(self.source_rows(source.index))
+    }
+
+    fn source_rows(&self, index: usize) -> (Node, Node) {
+        let (p, n, _) = self.core.sources[index];
+        (self.residual_row(p), self.residual_row(n))
+    }
+
+    pub(super) fn ac_rhs(&self, source: Option<&str>) -> Result<Vec<Z>> {
+        let mut rhs = vec![Z::default(); self.core.init.len()];
+        let mut drive = |(p, n): (Node, Node), v: Z| {
+            if p != GROUND {
+                rhs[p.0] += v;
+            }
+            if n != GROUND {
+                rhs[n.0] -= v;
+            }
+        };
+        if let Some(name) = source {
+            drive(self.drive_rows(name)?, ONE);
+        } else {
+            for src in self.core.named_sources.values() {
+                drive(self.source_rows(src.index), src.ac);
+            }
+        }
+        Ok(rhs)
+    }
+
+    /// Solve a caller-specified frequency grid in input order. A named source
+    /// overrides deck excitations with one unit phasor. Each of up to 20
+    /// workers projects its solutions before collection, so a single-probe
+    /// sweep need only retain one phasor per frequency.
+    pub fn map_ac_frequencies<T: Send>(
+        &self,
+        frequencies: &[f64],
+        source: Option<&str>,
+        workers: usize,
+        backend: &Backend,
+        project: impl Fn(AcPoint) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        if !(1..=20).contains(&workers) || frequencies.is_empty() {
+            return Err(error("AC requires frequencies and 1..=20 workers"));
+        }
+        let rhs = self.ac_rhs(source)?;
+        let matrix = self.with_lti(backend, |_, _, matrix| Ok(matrix))?;
+        let sample = |hz, lu: &ComplexGpLu, work: &mut [Z]| {
+            let mut x = rhs.clone();
+            lu.solve(&mut x, work);
+            if !x.iter().all(|z| z.is_finite()) {
+                return Err(error(format!("non-finite AC solution at {hz} Hz")));
+            }
+            Ok(project(AcPoint {
+                frequency_hz: hz,
+                x,
+            }))
+        };
+        matrix.parallel_sweep(frequencies, workers, sample)
+    }
+
+    /// Transfer from every unit excitation to V(output.0) - V(output.1) at
+    /// each frequency in Hz, including DC. Deck AC amplitudes are ignored.
+    pub fn xf_sweep(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        backend: &Backend,
+    ) -> Result<XfTable> {
+        self.xf_sweep_with_workers(frequencies, output, SWEEP_CHUNKS, backend)
+    }
+
+    /// As `xf_sweep`, using 1 to 20 frequency workers.
+    pub fn xf_sweep_with_workers(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<XfTable> {
+        if frequencies.is_empty() || !(1..=SWEEP_CHUNKS).contains(&workers) {
+            return Err(error("XF requires frequencies and 1..=20 workers"));
+        }
+        let selector = self.output_selector(output)?;
+        let (sources, drives) = self.xf_drives();
+        let matrix = self.with_lti(backend, |_, _, matrix| Ok(matrix))?;
+        let points = matrix.parallel_sweep(frequencies, workers, |frequency_hz, lu, work| {
+            let mut h = selector.clone();
+            lu.solve_transpose(&mut h, work);
+            // Each unit RHS has at most two entries. h^T b uses no conjugation.
+            let gains: Vec<_> = drives.iter().map(|drive| drive.project(&h)).collect();
+            if gains.iter().any(|gain| !gain.is_finite()) {
+                return Err(error(format!("non-finite XF gain at {frequency_hz} Hz")));
+            }
+            Ok(XfPoint {
+                frequency_hz,
+                gains,
+            })
+        })?;
+        Ok(XfTable { sources, points })
+    }
+
+    pub(super) fn xf_drives(&self) -> (Vec<XfSource>, Vec<XfDrive>) {
+        let mut sources = Vec::new();
+        let mut drives = Vec::new();
+        for (name, source) in &self.core.named_sources {
+            sources.push(if self.core.branches.contains_key(name) {
+                XfSource::Voltage(name.clone())
+            } else {
+                XfSource::Current(name.clone())
+            });
+            drives.push(XfDrive {
+                rows: self.source_rows(source.index),
+                scale: 1.,
+            });
+        }
+        for (i, port) in self.core.rf_ports.iter().enumerate() {
+            sources.push(XfSource::RfPort(i));
+            drives.push(XfDrive {
+                rows: (self.residual_row(port.p), self.residual_row(port.n)),
+                scale: port.z0.recip(),
+            });
+        }
+        (sources, drives)
+    }
+
+    pub(super) fn output_selector(&self, (p, n): (Node, Node)) -> Result<Vec<Z>> {
+        let mut selector = vec![Z::default(); self.core.init.len()];
+        for (node, sign) in [(p, 1.), (n, -1.)] {
+            if node != GROUND {
+                selector
+                    .get_mut(node.0)
+                    .ok_or_else(|| error("invalid output row"))?
+                    .re += sign;
+            }
+        }
+        Ok(selector)
+    }
+
+    /// Output and input-referred PSD using one complex transpose solve per
+    /// frequency. Both terminals of each source share a single noise realization.
+    pub fn noise_sweep(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        backend: &Backend,
+    ) -> Result<Vec<NoisePoint>> {
+        self.noise_sweep_with_workers(frequencies, output, source, SWEEP_CHUNKS, backend)
+    }
+
+    pub fn noise_sweep_with_workers(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<Vec<NoisePoint>> {
+        Ok(self
+            .ranked_noise_sweep(frequencies, output, source, 0, workers, backend)?
+            .into_iter()
+            .map(|ranked| ranked.point)
+            .collect())
+    }
+
+    /// Rank individual sources by transferred output PSD at each frequency.
+    /// K=0 returns totals only. Native labels include zero-based instance and
+    /// descriptor indices so repeated model and source names stay distinguishable.
+    /// Each `channel[i]` contribution includes all correlated waves from that channel.
+    pub fn ranked_noise_sweep(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        top_k: usize,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<Vec<RankedNoisePoint>> {
+        self.validate_noise_sweep(frequencies, workers)?;
+        let input = self.drive_rows(source)?;
+        let selector = self.output_selector(output)?;
+        self.with_lti(backend, |circuit, bias, matrix| {
+            let mut labels = Vec::new();
+            let sources = circuit.noise_at_bias(bias, (top_k != 0).then_some(&mut labels))?;
+
+            // A scalar total needs no persistent native table or source labels.
+            let scalar = frequencies.len() == 1 && top_k == 0;
+            let mut rows = Vec::new();
+            let mut result = Vec::with_capacity(frequencies.len());
+            let chunk_len = circuit.noise_chunk_len();
+            for chunk in frequencies.chunks(chunk_len) {
+                let native = if scalar {
+                    Vec::new()
+                } else {
+                    circuit.record_noise_tapes(bias, chunk, workers)?
+                };
+                if result.is_empty() {
+                    for (instance, tape) in native.iter().enumerate() {
+                        for (src, (name, p, n)) in tape.sources().iter().enumerate() {
+                            rows.push((circuit.noise_tape_row(*p), circuit.noise_tape_row(*n)));
+                            if top_k != 0 {
+                                labels.push(format!("osdi[{instance}].{name}[{src}]").into());
+                            }
+                        }
+                    }
+                    if top_k != 0 {
+                        labels.extend(
+                            (0..circuit.channels.len()).map(|i| format!("channel[{i}]").into()),
+                        );
+                    }
+                }
+                result.extend(matrix.indexed_sweep(
+                    chunk,
+                    workers,
+                    |index, hz, lu, work, scattering| {
+                        let mut h = selector.clone();
+                        lu.solve_transpose(&mut h, work);
+                        let transfer = |p, n| (value(&h, p) - value(&h, n)).norm2();
+                        let mut contributions = Vec::new();
+                        let mut contribute = |p, n, density| {
+                            let power = density * transfer(p, n);
+                            if top_k != 0 {
+                                contributions.push((contributions.len(), power));
+                            }
+                            power
+                        };
+                        let mut power: f64 = sources
+                            .iter()
+                            .map(|src| contribute(src.p, src.n, src.density(hz)))
+                            .sum();
+                        power += if scalar {
+                            circuit.native_noise_power(bias, hz, |p, n| {
+                                transfer(circuit.residual_row(p), circuit.residual_row(n))
+                            })?
+                        } else {
+                            let psds = native
+                                .iter()
+                                .flat_map(|tape| tape.densities(index).unwrap());
+                            rows.iter()
+                                .zip(psds)
+                                .map(|(&(p, n), &psd)| contribute(p, n, psd))
+                                .fold(0., |sum, power| sum + power)
+                        };
+                        for (channel, s) in circuit.channels.iter().zip(scattering) {
+                            let modes = channel.noise_modes(s, circuit.core.temperature)?;
+                            let channel_power = modes
+                                .iter()
+                                .map(|m| wave_transfer(&h, &channel.waves, m).norm2())
+                                .sum::<f64>();
+                            if top_k != 0 {
+                                contributions.push((contributions.len(), channel_power));
+                            }
+                            power += channel_power;
+                        }
+                        let gain2 = (value(&h, input.0) - value(&h, input.1)).norm2();
+                        let input_psd = power / gain2;
+                        if !input_psd.is_finite() || !power.is_finite() {
+                            return Err(error(format!(
+                                "undefined noise density or input referral at {hz} Hz"
+                            )));
+                        }
+                        let rank = |a: &(usize, f64), b: &(usize, f64)| {
+                            b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+                        };
+                        if contributions.len() > top_k {
+                            contributions.select_nth_unstable_by(top_k, rank);
+                            contributions.truncate(top_k);
+                        }
+                        contributions.sort_unstable_by(rank);
+                        Ok(RankedNoisePoint {
+                            point: NoisePoint {
+                                frequency_hz: hz,
+                                output_psd: power,
+                                input_psd,
+                            },
+                            contributors: contributions
+                                .into_iter()
+                                .map(|(i, psd)| (labels[i].clone(), psd))
+                                .collect(),
+                        })
+                    },
+                )?);
+            }
+            Ok(result)
+        })
+    }
+
+    fn noise_tape_row(&self, row: u32) -> Node {
+        if row == zams_osdi::abi::GROUND {
+            GROUND
+        } else {
+            self.residual_row(Node(row as usize))
+        }
+    }
+
+    fn validate_noise_sweep(&self, frequencies: &[f64], workers: usize) -> Result<()> {
+        if !(1..=SWEEP_CHUNKS).contains(&workers) {
+            return Err(error("noise sweep requires 1..=20 workers"));
+        }
+        if frequencies.iter().any(|hz| !hz.is_finite() || *hz <= 0.) {
+            return Err(error("noise requires positive finite frequencies"));
+        }
+        for (present, kind) in [
+            (!self.drivers.is_empty(), "mixed-signal driver"),
+            (!self.norton_drives.is_empty(), "Norton port"),
+        ] {
+            if present {
+                return Err(error(format!("unsupported noise model for {kind}")));
+            }
+        }
+        Ok(())
+    }
+
+    // Bound the live native density table to 8 MiB (or one frequency for
+    // circuits larger than that). Reuse labels across batches of up to 256
+    // frequencies. Non-native sweeps need no density table.
+    fn noise_chunk_len(&self) -> usize {
+        let workspace = self.workspace.lock().unwrap();
+        let Some(native) = &workspace.native else {
+            return usize::MAX;
+        };
+        let sources: usize = native
+            .pool
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|arena| arena.noise_source_count())
+            .sum();
+        (1usize << 20)
+            .checked_div(sources)
+            .unwrap_or(usize::MAX)
+            .clamp(1, 256)
+    }
+
+    fn noise_at_bias(
+        &self,
+        bias: &[f64],
+        mut labels: Option<&mut Vec<Arc<str>>>,
+    ) -> Result<Vec<BiasNoise>> {
+        let thermal = |r| crate::device::thermal_noise(self.core.temperature, r);
+        let mut sources = Vec::new();
+        let mut push = |p: Node,
+                        n: Node,
+                        white: f64,
+                        flicker: PowerLaw,
+                        label: std::fmt::Arguments<'_>|
+         -> Result<()> {
+            if !super::valid_noise_nodes(p, n, bias.len())
+                || !white.is_finite()
+                || white < 0.
+                || !flicker.pwr.is_finite()
+                || flicker.pwr < 0.
+            {
+                return Err(error("invalid noise source density"));
+            }
+            sources.push(BiasNoise {
+                p: self.residual_row(p),
+                n: self.residual_row(n),
+                white,
+                flicker,
+            });
+            if let Some(labels) = &mut labels {
+                labels.push(label.to_string().into());
+            }
+            Ok(())
+        };
+        for (i, &(p, n, r)) in self.core.resistors.iter().enumerate() {
+            push(
+                p,
+                n,
+                thermal(r),
+                PowerLaw::default(),
+                format_args!("resistor[{i}]"),
+            )?;
+        }
+        for (i, s) in self.switches.iter().enumerate() {
+            let (p, n, power) = self.switch_noise(i, s);
+            push(
+                p,
+                n,
+                power,
+                PowerLaw::default(),
+                format_args!("switch[{i}]"),
+            )?;
+        }
+        for (i, d) in self.core.diodes.iter().enumerate() {
+            let current = d.current(bias);
+            let flicker = if d.kf == 0. {
+                0.
+            } else {
+                d.kf * current.abs().powf(d.af)
+            };
+            push(
+                d.p,
+                d.n,
+                crate::device::shot_noise(current),
+                PowerLaw {
+                    pwr: flicker,
+                    exp: 1.,
+                },
+                format_args!("diode[{i}]"),
+            )?;
+        }
+        for (i, d) in self.core.devices.iter().enumerate() {
+            let local = terminal_bias(d.0.as_ref(), bias);
+            for (j, (p, n, psd)) in d.0.white_noise_sources(&local)?.into_iter().enumerate() {
+                push(
+                    p,
+                    n,
+                    psd,
+                    PowerLaw::default(),
+                    format_args!("device[{i}].source[{j}]"),
+                )?;
+            }
+            for (j, (p, n, law)) in d
+                .flicker_sources(&local, bias.len())?
+                .into_iter()
+                .enumerate()
+            {
+                push(p, n, 0., law, format_args!("device[{i}].flicker[{j}]"))?;
+            }
+        }
+
+        if let Some(labels) = labels {
+            for (name, device) in &self.core.sens_devices {
+                use super::sens::Device;
+                let index = match *device {
+                    Device::Resistor(i) => i,
+                    Device::Switch(i) => self.core.resistors.len() + i,
+                    Device::Diode { index, .. } => {
+                        self.core.resistors.len() + self.switches.len() + index
+                    }
+                    _ => continue,
+                };
+                labels[index] = name.as_str().into();
+            }
+        }
+
+        Ok(sources)
+    }
+
+    /// One-sided white power projected onto an interval's residual adjoint.
+    pub(crate) fn phase_noise_power(&self, t: f64, bias: &[f64], current: &[f64]) -> Result<f64> {
+        if self.has_diode_flicker() {
+            return Err(error(
+                "phase diffusion does not support diode 1/f noise (nonzero KF)",
+            ));
+        }
+        let mut power = 0.;
+        for src in self.noise_at_bias(bias, None)? {
+            if src.flicker.pwr > 0. {
+                return Err(error(
+                    "phase diffusion does not support nonzero device flicker noise",
+                ));
+            }
+            let gain = crate::voltage(current, src.p) - crate::voltage(current, src.n);
+            power += src.white * gain * gain;
+        }
+        Ok(power + self.native_phase_noise_power(t, bias, current)?)
+    }
+
+    fn record_noise_tapes<'g>(
+        &self,
+        bias: &[f64],
+        frequencies: &'g [f64],
+        workers: usize,
+    ) -> Result<Vec<zams_osdi::NoiseTape<'g>>> {
+        let workspace = self.workspace.lock().unwrap();
+        let Some(native) = &workspace.native else {
+            return Ok(Vec::new());
+        };
+        let mut pool = native.pool.lock().unwrap();
+        let mut jobs: Vec<_> = pool.devices.iter_mut().map(|arena| (arena, None)).collect();
+        parallel(&mut jobs, workers, 1, |_, (arena, tape)| {
+            let local: Vec<_> = arena
+                .scatter()
+                .local_to_external
+                .iter()
+                .map(|&row| bias[row as usize])
+                .collect();
+            *tape = Some(
+                arena
+                    .noise_tape(&local, frequencies)
+                    .map_err(super::osdi::native_error)?,
+            );
+            Ok(())
+        })?;
+        Ok(jobs.into_iter().map(|(_, tape)| tape.unwrap()).collect())
+    }
+
+    /// Bidirectional Tian return ratio at a series zero-volt probe. The DC loop
+    /// stays closed. Only the probe drives the two small-signal experiments.
+    pub fn stb_sweep(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        backend: &Backend,
+    ) -> Result<Vec<StabilityPoint>> {
+        self.stb_sweep_with_workers(frequencies, probe, SWEEP_CHUNKS, backend)
+    }
+
+    pub fn stb_sweep_with_workers(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<Vec<StabilityPoint>> {
+        self.loop_gain(frequencies, probe, workers, backend, false)
+    }
+
+    /// Directed double-injection gain. Insert the positive terminal on the
+    /// return side and the negative terminal on the drive side. Reciprocal
+    /// feedthrough cancels in (Y12 - Y21)/(Y11 + Y22 + 2 Y21).
+    pub fn directed_stb_sweep(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        backend: &Backend,
+    ) -> Result<Vec<StabilityPoint>> {
+        self.directed_stb_sweep_with_workers(frequencies, probe, SWEEP_CHUNKS, backend)
+    }
+
+    pub fn directed_stb_sweep_with_workers(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<Vec<StabilityPoint>> {
+        self.loop_gain(frequencies, probe, workers, backend, true)
+    }
+
+    fn loop_gain(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        workers: usize,
+        backend: &Backend,
+        directed: bool,
+    ) -> Result<Vec<StabilityPoint>> {
+        let source = self
+            .core
+            .named_sources
+            .get(&probe.to_ascii_lowercase())
+            .ok_or_else(|| error(format!("unknown independent source {probe}")))?;
+        let kvl = self
+            .core
+            .kvl
+            .iter()
+            .find(|k| k.source == Some(source.index))
+            .ok_or_else(|| error("STB probe must be an independent voltage source"))?;
+        let branch = kvl.row;
+        let (_, _, p, n, _) = self.core.linear_branches[kvl.voltage_term];
+        let (p, n) = (self.residual_row(p), self.residual_row(n));
+        if p == GROUND || n == GROUND || p == n || self.core.sources[source.index].2.value(0.) != 0.
+        {
+            return Err(error(
+                "STB requires a zero-volt probe between distinct non-ground ports",
+            ));
+        }
+        self.with_lti(backend, |_, _, matrix| {
+            matrix.parallel_sweep(frequencies, workers, |hz, lu, work| {
+                // In a reciprocal RLC network Y12 = Y21 identically. Avoid
+                // subtracting two rounded solves and assigning phase to noise.
+                if directed && self.core.passive_rlc {
+                    return Ok(StabilityPoint {
+                        frequency_hz: hz,
+                        return_ratio: Z::default(),
+                    });
+                }
+                let mut v = vec![Z::default(); work.len()];
+                let mut i = v.clone();
+                v[branch.0] = ONE; // V(p)-V(n) = 1, no external current
+                i[p.0] = ONE; // inject 1 A into p with the probe shorted
+                lu.solve(&mut v, work);
+                lu.solve(&mut i, work);
+                // S = sum(Y) for the opened two-port. The experiments give
+                // Vp=(Y12+Y22)/S, Vn=-(Y11+Y21)/S, Ib=(Y21+Y22)/S.
+                // Read Vn directly so the directed denominator never needs 1-k.
+                let ib = i[branch.0];
+                let vp = v[p.0];
+                let vn = v[n.0];
+                let return_ratio = if directed {
+                    (vp - ib) / (ib - vn)
+                } else {
+                    // Bidirectional Tian ratio. A current injection at n gives the
+                    // complementary branch response -(Y11+Y12)/S directly.
+                    i.fill(Z::default());
+                    i[n.0] = ONE;
+                    let minus_probe_current = v[branch.0] * -1.;
+                    lu.solve(&mut i, work);
+                    let det = minus_probe_current * i[n.0]; // det(Y)/S²
+                    let diagonal = i[branch.0] * vn + ib * vp + det * 2.;
+                    let cross = vp * i[branch.0] * -1. - vn * ib - det * 2.;
+                    cross / diagonal
+                };
+                if !return_ratio.is_finite() {
+                    return Err(error(format!("undefined loop gain at {hz} Hz")));
+                }
+                Ok(StabilityPoint {
+                    frequency_hz: hz,
+                    return_ratio,
+                })
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_netlist, CircuitBuilder, Mos1, MosType, Source};
+
+    // Uneven chunk lengths, repeats, and a grid that crosses several decades in both directions.
+    fn test_grid() -> Vec<f64> {
+        (0..47)
+            .map(|i| 10_f64.powf(f64::from((i * 13) % 43) / 7.))
+            .collect()
+    }
+
+    #[test]
+    fn matched_attenuator_noise_figure_at_290k() -> Result<()> {
+        use crate::passive::PassiveModel;
+        let z0 = 50.;
+        let grid = test_grid();
+        for gain in [0.25, 1.] {
+            let model = Arc::new(PassiveModel::from_modes(
+                vec![17e-9, 2e-9],
+                vec![0., gain, gain, 0.],
+                vec![],
+            )?);
+            for voltage_waves in [false, true] {
+                let mut b = CircuitBuilder::new();
+                b.temp_c = Some(290. - 273.15);
+                let input = b.node("input");
+                let output = b.node("output");
+                b.named_current("source", GROUND, input, Source::Dc(0.), ONE)?;
+                b.resistor(input, GROUND, z0);
+                b.rf_port(output, GROUND, z0, 0.)?;
+                if voltage_waves {
+                    b.passive_channel(&[input, output], z0, model.clone())?;
+                } else {
+                    b.passive_nport(&[(input, GROUND, z0), (output, GROUND, z0)], model.clone())?;
+                }
+                let circuit = b.build()?;
+                let sweep = |workers| {
+                    circuit.ranked_noise_sweep(
+                        &grid,
+                        (output, GROUND),
+                        "source",
+                        2,
+                        workers,
+                        &Backend::Auto,
+                    )
+                };
+                let serial = sweep(1)?;
+                let parallel = sweep(20)?;
+                for (a, b) in serial.iter().zip(parallel) {
+                    assert_eq!(a.point.output_psd.to_bits(), b.point.output_psd.to_bits());
+                    assert_eq!(a.point.input_psd.to_bits(), b.point.input_psd.to_bits());
+                    for ((label, psd), (other, replay)) in a.contributors.iter().zip(b.contributors)
+                    {
+                        assert_eq!(label, &other);
+                        assert_eq!(psd.to_bits(), replay.to_bits());
+                    }
+                    let kt = 1.380649e-23 * 290.;
+                    let nf = 10. * (a.point.input_psd / (4. * kt / z0)).log10();
+                    assert!(
+                        (nf + 20. * gain.log10()).abs() <= 0.02,
+                        "gain {gain}, NF {nf} dB"
+                    );
+                    let (_, added) = a
+                        .contributors
+                        .iter()
+                        .find(|(label, _)| &**label == "channel[0]")
+                        .unwrap();
+                    assert!((added / (kt * z0) - (1. - gain * gain)).abs() < 1e-12);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn noise_tape_parallel_psd_and_ranking() -> Result<()> {
+        use std::{path::Path, process::Command};
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+        let lib = std::env::temp_dir().join(format!("noise-tape-{}.osdi", std::process::id()));
+        assert!(Command::new("cc")
+            .args(["-O2", "-fPIC", "-shared", "-DVERSION_04"])
+            .arg(fixture)
+            .arg("-o")
+            .arg(&lib)
+            .status()
+            .unwrap()
+            .success());
+        let mut builder = CircuitBuilder::new();
+        unsafe { builder.load_osdi_library(&lib)? };
+        std::fs::remove_file(lib).unwrap();
+        let out = builder.node("out");
+        builder.named_current("itest", GROUND, out, Source::Dc(0.006), ONE)?;
+        builder.resistor(out, GROUND, 1000.);
+        builder.capacitor(out, GROUND, 1e-6);
+        for _ in 0..2 {
+            builder.add_osdi_instance("resistor", &[], &[], &[], &[out, GROUND], 27.)?;
+        }
+        let circuit = builder.build()?;
+        let grid = test_grid().repeat(6); // Cross a native tape batch boundary.
+        let sweep = |k, workers| {
+            circuit.ranked_noise_sweep(&grid, (out, GROUND), "itest", k, workers, &Backend::Auto)
+        };
+        let serial = sweep(usize::MAX, 1)?;
+        let parallel = sweep(3, 20)?;
+        let totals = circuit.noise_sweep(&grid, (out, GROUND), "itest", &Backend::Auto)?;
+        assert_eq!(
+            (serial.len(), parallel.len(), totals.len()),
+            (grid.len(), grid.len(), grid.len())
+        );
+        for (((&hz, all), top), total) in grid.iter().zip(serial).zip(parallel).zip(totals) {
+            let bits =
+                |p: NoisePoint| [p.frequency_hz, p.output_psd, p.input_psd].map(f64::to_bits);
+            assert_eq!(bits(all.point), bits(top.point));
+            assert_eq!(bits(all.point), bits(total));
+            assert_eq!(total.frequency_hz.to_bits(), hz.to_bits());
+            assert_eq!(all.contributors.len(), 11);
+            assert_eq!(top.contributors.len(), 3);
+            for (a, b) in all.contributors.iter().zip(&top.contributors) {
+                assert_eq!((&a.0, a.1.to_bits()), (&b.0, b.1.to_bits()));
+            }
+            let expected_label = if 1e-15 / hz > 2.5e-18 {
+                "igs[1]"
+            } else {
+                "idid[0]"
+            };
+            assert_eq!(&*top.contributors[0].0, format!("osdi[0].{expected_label}"));
+            assert_eq!(&*top.contributors[1].0, format!("osdi[1].{expected_label}"));
+            let input = 2. * (5e-18 + 1e-15 / hz) + 4. * 1.380649e-23 * 300.15 / 1000.;
+            let output = input / (0.003_f64.powi(2) + (std::f64::consts::TAU * hz * 1e-6).powi(2));
+            for (actual, expected) in [
+                (total.input_psd, input),
+                (total.output_psd, output),
+                (all.contributors.iter().map(|(_, v)| v).sum(), output),
+            ] {
+                assert!(
+                    (actual / expected - 1.).abs() <= 1e-9,
+                    "{hz}: {actual:e} vs {expected:e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ranking_uses_transferred_power_and_deck_names() -> Result<()> {
+        let c = parse_netlist("Vin in 0 1\nRshunt in 0 1\nRpath in out 1k\nCload out 0 1u")?;
+        let out = c.node("out").unwrap();
+        let ranked = c.ranked_noise_sweep(&[1e3], (out, GROUND), "vin", 2, 1, &Backend::Auto)?;
+        let row = &ranked[0];
+        assert_eq!(row.contributors[0], ("rpath".into(), row.point.output_psd));
+        assert_eq!(row.contributors[1], ("rshunt".into(), 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn stability_sweeps_are_bit_exact_across_workers() -> Result<()> {
+        let c = parse_netlist("Rp p 0 1k\nRn n 0 2k\nCp p 0 10n\nCcross p n 2n\nG1 p 0 n 0 5m\nG2 n 0 p 0 0.8m\nVprobe p n 0")?;
+        let grid = test_grid();
+        for sweep in [
+            Circuit::stb_sweep_with_workers,
+            Circuit::directed_stb_sweep_with_workers,
+        ] {
+            let sample = |workers| sweep(&c, &grid, "vprobe", workers, &Backend::Auto);
+            let bits = |p: StabilityPoint| {
+                [p.frequency_hz, p.return_ratio.re, p.return_ratio.im].map(f64::to_bits)
+            };
+            assert_eq!(
+                sample(1)?.into_iter().map(bits).collect::<Vec<_>>(),
+                sample(20)?.into_iter().map(bits).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase_noise_rejects_diode_flicker_when_current_power_underflows() -> Result<()> {
+        let circuit = parse_netlist("D1 p 0 dmod\n.model dmod D(IS=1e-14 KF=1e-10 AF=100)")?;
+        let bias = [-1.];
+        let sources = circuit.noise_at_bias(&bias, None)?;
+        assert!(sources[0].white > 0.);
+        assert_eq!(sources[0].flicker.pwr, 0.);
+        let err = circuit.phase_noise_power(0., &bias, &[1.]).unwrap_err();
+        assert!(err.to_string().contains("1/f"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn bjt_prime_nodes_receive_independent_johnson_noise() -> Result<()> {
+        use crate::{Bjt, BjtModel, BjtType, DeviceEval};
+        let mut builder = CircuitBuilder::new();
+        let mut model = BjtModel::default();
+        let resistances = [12., 350., 5.];
+        for (key, r) in ["rc", "rb", "re"].into_iter().zip(resistances) {
+            model.set(key, r)?;
+        }
+        let device = Bjt::with_prime_nodes(BjtType::Pnp, [GROUND; 4], model, 300.15, 1., || {
+            builder.private_node()
+        })?;
+        let primes = [device.nodes()[0], device.nodes()[1], device.nodes()[2]];
+        builder.bjt(device);
+        // With all terminals grounded and no bias, each prime sees its own R
+        // to ground. The junction shot sources have zero density.
+        for (name, prime) in ["ic", "ib", "ie"].into_iter().zip(primes) {
+            builder.named_current(name, prime, GROUND, Source::Dc(0.), ONE)?;
+        }
+        let circuit = builder.build()?;
+        for ((name, prime), r) in ["ic", "ib", "ie"].into_iter().zip(primes).zip(resistances) {
+            let points = circuit.noise_sweep(&[1., 1e6], (prime, GROUND), name, &Backend::Auto)?;
+            for point in points {
+                let expected = 4. * 1.380649e-23 * 300.15 * r;
+                assert!((point.output_psd / expected - 1.).abs() < 1e-9);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pnpmpa_phase_diffusion_projection_matches_device_attribution() -> Result<()> {
+        let model = include_str!("../tests/support/pnpmpa.lib");
+        let deck =
+            format!("* phase noise\n{model}\nXq c b 0 pnpMPA\nVc c 0 -1.5\nVb b 0 -.86\n.end");
+        // This fixture contains only the built-in SGP model and ideal sources.
+        let circuit = unsafe { crate::parse_spice_str(&deck, None)?.build_circuit()? };
+        let bias = circuit.dc(0., &Backend::Auto)?;
+        let adjoint: Vec<_> = (1..=bias.len()).map(|i| i as f64).collect();
+        let attributed: f64 = circuit
+            .bjt_white_noise(0, &bias)
+            .map(|(p, n, density)| {
+                let gain = crate::voltage(&adjoint, p) - crate::voltage(&adjoint, n);
+                density * gain * gain
+            })
+            .sum();
+        assert!(attributed > 0.);
+        assert_eq!(circuit.phase_noise_power(0., &bias, &adjoint)?, attributed);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_device_noise_is_reported() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        let node = builder.node("out");
+        builder.named_voltage("vin", node, GROUND, Source::Dc(1.), ONE)?;
+        builder.mos1(Mos1::new(MosType::Nmos, node, node, GROUND, GROUND));
+        let error = builder
+            .build()?
+            .noise_sweep(&[1e3], (node, GROUND), "vin", &Backend::Auto)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unsupported noise model") && error.contains("Mos1"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bilateral_ratio_retains_both_transadmittances() -> Result<()> {
+        for probe in ["p n", "n p"] {
+            let circuit = parse_netlist(&format!(
+                "Rp p 0 1t\nRn n 0 1t\nG1 p 0 n 0 1\nG2 n 0 p 0 1e-14\nVprobe {probe} 0"
+            ))?;
+            let t = circuit.stb_sweep(&[1.], "Vprobe", &Backend::Auto)?[0].return_ratio;
+            assert!((t.re / ((1. + 1e-14) / 2e-12) - 1.).abs() < 1e-6, "{t:?}");
+        }
+        Ok(())
+    }
+}

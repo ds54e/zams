@@ -1,0 +1,174 @@
+//! Power-wave scattering macromodels with explicit reference-plane delays.
+//! Matrices are row-major (outgoing port, incident port). Frequencies are Hz,
+//! delays seconds, and continuous-time poles radians/second.
+//!
+//! [`PassiveModel::fit`] removes a diagonal delay on each side of the
+//! scattering matrix before relocating common poles and fitting residues.
+//! The lossless delay factors preserve singular values. Enforcement scales
+//! the rational core by a full-band upper bound on its largest singular value.
+//!
+//! [`WaveState::advance`] integrates with the actual interval length. At fixed
+//! port count each midpoint update is linear in the pole count. Delayed input
+//! edges subdivide the interval; the output is its mean power wave.
+//! [`crate::CircuitBuilder::passive_nport`] connects the same law to MNA.
+//! In noise and RF port sweeps the model emits correlated power waves with
+//! one-sided covariance `k_B T (I - S S^H)` at the circuit temperature.
+//! Simulator snapshots share delay cells. Each branch prunes its history at
+//! the longest reference-plane delay behind its accepted time.
+mod fit;
+mod linalg;
+mod modal_bound;
+pub(crate) use linalg::eigen;
+mod noise;
+mod passivity;
+pub(crate) use passivity::sigma;
+mod rlgc;
+mod segmented;
+pub(crate) use rlgc::LegacyLines;
+pub use rlgc::{DjordjevicSarkar, RlgcLine, RlgcModel};
+mod transient;
+pub(crate) use transient::Channel;
+pub use transient::WaveState;
+
+use crate::{error, Complex64 as C, Result};
+use std::f64::consts::TAU;
+
+/// Handle returned when a channel is connected to a circuit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelId(pub(crate) usize);
+
+/// A non-real pole represents itself and its conjugate. The residue here is
+/// the physical residue divided by -Re(p), keeping the state well scaled.
+#[derive(Clone, Debug)]
+pub struct Mode {
+    pub pole: C,
+    pub residue: Vec<C>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PassiveModel {
+    delays: Vec<f64>,
+    direct: Vec<f64>,
+    modes: Vec<Mode>,
+    scale: f64,
+    // Physical frequency response for channels synthesized from a distributed line.
+    rlgc: Option<Box<rlgc::Distributed>>,
+}
+
+impl PassiveModel {
+    /// Validate a real, stable pole-residue realization and enforce bounded
+    /// realness over the full imaginary axis, including DC and feedthrough.
+    pub fn from_modes(delays: Vec<f64>, direct: Vec<f64>, modes: Vec<Mode>) -> Result<Self> {
+        let n = delays.len();
+        if !(1..=16).contains(&n)
+            || direct.len() != n * n
+            || delays.iter().any(|t| !t.is_finite() || *t < 0.)
+            || direct.iter().any(|v| !v.is_finite())
+            || modes.iter().any(|m| {
+                !m.pole.is_finite()
+                    || m.pole.re >= 0.
+                    || m.pole.im < 0.
+                    || m.residue.len() != n * n
+                    || m.residue
+                        .iter()
+                        .any(|r| !r.is_finite() || (m.pole.im == 0. && r.im != 0.))
+            })
+        {
+            return Err(error(
+                "invalid passive channel dimensions, delay, pole or residue",
+            ));
+        }
+        let mut model = Self {
+            delays,
+            direct,
+            modes,
+            scale: 1.,
+            rlgc: None,
+        };
+        model.enforce()?;
+        Ok(model)
+    }
+
+    /// Common-pole vector fit. Supply calibrated reference-plane flight times,
+    /// or extract them from the high-frequency unwrapped phase increments.
+    /// Extraction assumes the tail resolves the asymptotic group delay and
+    /// adjacent phase increments are less than pi. A through-only pair
+    /// identifies a total delay, split equally between its reference planes.
+    /// Supply 1..=16 ports and contiguous matrices in strictly increasing
+    /// frequency order. Without a DC sample, the lowest positive frequencies
+    /// must resolve the real-even and imaginary-odd response near zero.
+    /// The residue fit fixes the measured or extrapolated DC value before
+    /// full-band passivity enforcement scales the model.
+    pub fn fit(
+        ports: usize,
+        hz: &[f64],
+        samples: &[C],
+        poles: usize,
+        delays: Option<&[f64]>,
+    ) -> Result<Self> {
+        fit::fit(ports, hz, samples, poles, delays)
+    }
+
+    pub fn delays(&self) -> &[f64] {
+        &self.delays
+    }
+    pub fn ports(&self) -> usize {
+        self.delays.len()
+    }
+    pub fn pole_count(&self) -> usize {
+        self.modes
+            .iter()
+            .map(|m| if m.pole.im == 0. { 1 } else { 2 })
+            .sum()
+    }
+    /// Gain applied to the complete core during passivity enforcement.
+    pub fn passivity_scale(&self) -> f64 {
+        self.scale
+    }
+
+    fn core(&self, omega: f64) -> Vec<C> {
+        let mut h: Vec<_> = self.direct.iter().map(|&v| C::new(v, 0.)).collect();
+        let s = C::new(0., omega);
+        for m in &self.modes {
+            let a = C::new(-m.pole.re, 0.) / (s - m.pole);
+            let b = C::new(-m.pole.re, 0.) / (s - m.pole.conj());
+            for (v, &r) in h.iter_mut().zip(&m.residue) {
+                *v += r * a;
+                if m.pole.im != 0. {
+                    *v += r.conj() * b;
+                }
+            }
+        }
+        h
+    }
+
+    fn dc_scattering(&self) -> Vec<C> {
+        self.segmented()
+            .map_or_else(|| self.core(0.), |line| line.dc.clone())
+    }
+
+    /// Scattering of this realization. Frequency-only lines return NaNs for
+    /// unrepresentable inputs. Use `frequency_scattering` for checked evaluation.
+    pub fn scattering(&self, hz: f64) -> Vec<C> {
+        if self.frequency_only() {
+            return self
+                .frequency_scattering(hz)
+                .unwrap_or_else(|_| vec![C::new(f64::NAN, f64::NAN); self.direct.len()]);
+        }
+        self.realization_scattering(hz)
+    }
+
+    fn realization_scattering(&self, hz: f64) -> Vec<C> {
+        if let Some(line) = self.segmented() {
+            return line.scattering(hz);
+        }
+        let omega = TAU * hz;
+        let mut h = self.core(omega);
+        for (k, v) in h.iter_mut().enumerate() {
+            let phase = -omega * (self.delays[k / self.ports()] + self.delays[k % self.ports()]);
+            let (sin, cos) = phase.sin_cos();
+            *v = *v * C::new(cos, sin);
+        }
+        h
+    }
+}

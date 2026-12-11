@@ -1,0 +1,142 @@
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+use zams_solve::{linear::Backend, parse_spice_str, Circuit, Complex64 as Z, GROUND};
+
+fn circuit(body: &str) -> Circuit {
+    // All test decks use built-in elements.
+    unsafe {
+        parse_spice_str(body, None)
+            .unwrap()
+            .build_circuit()
+            .unwrap()
+    }
+}
+
+// Check independent full forward solves (including the new nonlinear bias),
+// real and imaginary components together. Exercise an RLC network with
+// voltage-source and inductor branch currents, and nonzero source phases.
+#[test]
+fn dc_and_ac_against_central_differences() {
+    let names = [
+        "v1.dc",
+        "v1.acmag",
+        "v1.acphase",
+        "i1.dc",
+        "i1.acmag",
+        "i1.acphase",
+        "r1",
+        "r2",
+        "d1.is",
+        "d1.vt",
+        "c1",
+        "l1",
+    ];
+    let nominal = [
+        0.77, 1.2, 31., 4e-5, 1e-4, -20., 1400., 700., 1e-13, 0.026, 3e-7, 0.012,
+    ];
+    let build = |p: &[f64; 12]| {
+        let [v, vm, vp, i, im, ip, r, s, is, vt, c, l] = *p;
+        circuit(&format!("diode filter\n.temp 65\nV1 in 0 DC {v} AC {vm} {vp}\nI1 a 0 DC {i} AC {im} {ip}\nR1 in a {r}\nR2 b 0 {s}\nD1 a 0 {is} {vt}\nC1 b a {c}\nL1 a b {l}\n.option reltol=1e-12 vntol=1e-13 abstol=1e-16"))
+    };
+    let base = build(&nominal);
+    let branch = base.branch("l1").unwrap();
+    let output = (branch, GROUND);
+    let dc = base.dc_sensitivity(output, &Backend::Auto).unwrap();
+    let hz = 1.2e4;
+    let ac = base.ac_sensitivity(&[hz], output, &Backend::Auto).unwrap();
+    let forward = |p: &[f64; 12]| {
+        let mut c = build(p);
+        let v = c.operating_point(None, None, &Backend::Auto).unwrap()[branch.0];
+        let z = c
+            .map_ac_frequencies(&[hz], None, 1, &Backend::Auto, |s| s.x[branch.0])
+            .unwrap()[0];
+        [Z::new(v, 0.), z]
+    };
+    let expected = forward(&nominal);
+    assert_eq!(ac.points[0].output, expected[1]);
+    assert!((dc.points[0].output - expected[0]).abs() < 1e-15);
+    let mut worst = 0.0_f64;
+    for (i, name) in names.iter().enumerate() {
+        let mut hi = nominal;
+        let mut lo = nominal;
+        let step = nominal[i].abs() * 1e-4;
+        hi[i] += step;
+        lo[i] -= step;
+        let plus = forward(&hi);
+        let minus = forward(&lo);
+        for (axis, t) in [&dc, &ac].into_iter().enumerate() {
+            if axis == 0 && name.contains(".ac") {
+                continue;
+            }
+            let k = t.parameters.iter().position(|p| p.0 == *name).unwrap();
+            let got = t.points[0].derivatives[k];
+            let fd = (plus[axis] - minus[axis]) * (1. / (hi[i] - lo[i]));
+            let relative = if fd.abs() == 0. {
+                got.abs()
+            } else {
+                (got - fd).abs() / fd.abs()
+            };
+            worst = worst.max(relative);
+            assert!(
+                relative <= 1e-6,
+                "{name} axis {axis}: {got:?} vs {fd:?}, relative {relative:e}"
+            );
+        }
+    }
+    println!("Maximum DC/AC central-difference error {worst:.3e}");
+}
+
+fn median(mut run: impl FnMut()) -> Duration {
+    run();
+    let mut times: Vec<_> = (0..11)
+        .map(|_| {
+            let start = Instant::now();
+            run();
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    times[times.len() / 2]
+}
+
+#[test]
+fn thousand_parameter_cost() {
+    // 500 series/shunt pairs. A driven line avoids measuring a trivial scalar
+    // solve with 1000 duplicate elements or including deck parsing in either time.
+    let mut body = String::from("loaded line\nV1 n0 0 DC 1 AC 1\n");
+    for i in 0..500 {
+        let j = i + 1;
+        body.push_str(&format!("R{i} n{i} n{j} 10\nRload{i} n{j} 0 1meg\n"));
+    }
+    let mut c = circuit(&body);
+    let node = c.node("n500").unwrap();
+    let backend = Backend::Auto;
+    for ac in [false, true] {
+        let forward = median(|| {
+            if ac {
+                black_box(
+                    c.map_ac_frequencies(&[1000.], None, 1, &backend, |p| p.x)
+                        .unwrap(),
+                );
+            } else {
+                black_box(c.operating_point(None, None, &backend).unwrap());
+            }
+        });
+        let adjoint = median(|| {
+            let table = if ac {
+                c.ac_sensitivity(&[1000.], (node, GROUND), &backend)
+            } else {
+                c.dc_sensitivity((node, GROUND), &backend)
+            }
+            .unwrap();
+            assert!(table.points[0].derivatives.len() >= 1000);
+            black_box(table);
+        });
+        let ratio = adjoint.as_secs_f64() / forward.as_secs_f64();
+        println!(
+            "{} forward {forward:?}, sensitivity {adjoint:?}, ratio {ratio:.3}",
+            if ac { "AC" } else { "DC" }
+        );
+        assert!(ratio <= 3.);
+    }
+}

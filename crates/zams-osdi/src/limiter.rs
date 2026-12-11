@@ -1,0 +1,314 @@
+use crate::abi::*;
+use crate::library::{invalid, name};
+use crate::{OsdiError, Result};
+use libloading::Library;
+use std::ffi::{CStr, c_char};
+use std::io::Write;
+
+unsafe extern "C" fn log(_handle: Data, msg: *mut c_char, level: u32) {
+    if msg.is_null() {
+        return;
+    }
+    // The native caller owns the message, including on formatting errors.
+    let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+    let (label, stderr) = match level & LOG_LVL_MASK {
+        LOG_LVL_DEBUG => ("OSDI(debug)", false),
+        LOG_LVL_DISPLAY => ("OSDI", false),
+        LOG_LVL_INFO => ("OSDI(info)", false),
+        LOG_LVL_WARN => ("OSDI(warn)", true),
+        LOG_LVL_ERR => ("OSDI(err)", true),
+        LOG_LVL_FATAL => ("OSDI(fatal)", true),
+        _ => ("OSDI(unknown)", true),
+    };
+    let display = |dst: &mut dyn Write| {
+        if level & LOG_FMT_ERR != 0 {
+            writeln!(dst, "{label}: failed to format\"{msg}\"")
+        } else {
+            write!(dst, "{label}: {msg}")
+        }
+    };
+    let _ = if stderr {
+        display(&mut std::io::stderr().lock())
+    } else {
+        display(&mut std::io::stdout().lock())
+    };
+}
+
+// OpenVAF passes the current Newton iterate first, then the prior iterate.
+unsafe extern "C" fn pnjlim(
+    init: bool,
+    check: *mut bool,
+    v: f64,
+    old: f64,
+    vt: f64,
+    crit: f64,
+) -> f64 {
+    let fallback = if old.is_finite() { old } else { 0.0 };
+    let (result, limited) = if init {
+        (if crit.is_finite() { crit } else { fallback }, true)
+    } else if !v.is_finite()
+        || !old.is_finite()
+        || !vt.is_finite()
+        || vt <= 0.0
+        || !crit.is_finite()
+    {
+        (fallback, true)
+    } else if v > crit && (v - old).abs() > vt + vt && (old > 0.0 || v > 0.0) {
+        let delta = (v - old) / vt;
+        let result = if old <= 0.0 {
+            let ratio = v / vt;
+            if ratio > 0.0 { vt * ratio.ln() } else { old }
+        } else if delta > 0.0 {
+            old + vt * (2.0 + (delta - 2.0).ln())
+        } else {
+            old - vt * (2.0 + (2.0 - delta).ln())
+        };
+        // Even finite inputs can overflow the ratios or the final voltage.
+        (if result.is_finite() { result } else { fallback }, true)
+    } else if v < 0.0 {
+        let floor = if old > 0.0 {
+            -old - 1.0
+        } else {
+            2.0 * old - 1.0
+        };
+        (v.max(floor), v < floor)
+    } else {
+        (v, false)
+    };
+    if limited {
+        unsafe { *check = true }
+    }
+    result
+}
+
+unsafe extern "C" fn limvds(init: bool, check: *mut bool, v: f64, old: f64) -> f64 {
+    let result = if init {
+        0.1
+    } else if old >= 3.5 {
+        if v > old {
+            v.min(3.0 * old + 2.0)
+        } else if v < 3.5 {
+            v.max(2.0)
+        } else {
+            v
+        }
+    } else if v > old {
+        v.min(4.0)
+    } else {
+        v.max(-0.5)
+    };
+    if init || result != v {
+        unsafe { *check = true }
+    }
+    result
+}
+
+unsafe extern "C" fn fetlim(init: bool, check: *mut bool, v: f64, old: f64, threshold: f64) -> f64 {
+    let over = old - threshold;
+    let high = 2.0 * over.abs() + 2.0;
+    let low = over.abs() + 1.0;
+    let on = threshold + 3.5;
+    let delta = v - old;
+    let result = if init {
+        threshold + 0.1
+    } else if old >= threshold && old >= on {
+        if delta <= 0.0 && v < on {
+            v.max(threshold + 2.0)
+        } else if -delta > low {
+            old - low
+        } else if delta >= high {
+            old + high
+        } else {
+            v
+        }
+    } else if old >= threshold {
+        if delta <= 0.0 {
+            v.max(threshold - 0.5)
+        } else {
+            v.min(threshold + 4.0)
+        }
+    } else if delta <= 0.0 {
+        if -delta > high { old - high } else { v }
+    } else if v <= threshold + 0.5 {
+        if delta > low { old + low } else { v }
+    } else {
+        threshold + 0.5
+    };
+    if init || result != v || !result.is_finite() {
+        unsafe { *check = true }
+    }
+    result
+}
+
+/// The caller serializes registration across handles. Identical slots are only
+/// read on subsequent loads, including when another arena is evaluating.
+pub(crate) unsafe fn register(lib: &Library) -> Result<()> {
+    unsafe {
+        let table = lib.get::<*mut OsdiLimFunction>(b"OSDI_LIM_TABLE");
+        let len = lib.get::<*const u32>(b"OSDI_LIM_TABLE_LEN");
+        match (table, len) {
+            (Ok(t), Ok(n)) => {
+                if n.is_null() || !n.is_aligned() || t.is_null() || !t.is_aligned() {
+                    return Err(invalid("limiter table"));
+                }
+                for i in 0..**n as usize {
+                    let entry = t.add(i);
+                    let key = name((*entry).name)?;
+                    let p = match (key.as_str(), (*entry).num_args) {
+                        ("pnjlim", 2) => pnjlim as *const () as Data,
+                        ("limvds", 0) => limvds as *const () as Data,
+                        ("fetlim", 1) => fetlim as *const () as Data,
+                        (_, n) => {
+                            return Err(OsdiError::UnsupportedFeature(format!(
+                                "limiter {key}/{n}"
+                            )));
+                        }
+                    };
+                    if (*entry).func_ptr != p {
+                        (*entry).func_ptr = p;
+                    }
+                }
+            }
+            (Ok(_), Err(_)) => return Err(OsdiError::MissingSymbol("OSDI_LIM_TABLE_LEN")),
+            (Err(_), Ok(n)) if n.is_null() || !n.is_aligned() || **n != 0 => {
+                return Err(OsdiError::MissingSymbol("OSDI_LIM_TABLE"));
+            }
+            _ => {}
+        }
+        for key in [b"osdi_log".as_slice(), b"OSDI_LOG"] {
+            if let Ok(slot) = lib.get::<*mut Data>(key) {
+                if slot.is_null() || !slot.is_aligned() {
+                    return Err(invalid("log slot"));
+                }
+                let p = log as *const () as Data;
+                if **slot != p {
+                    **slot = p
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_borrows_sender_owned_message() {
+        let msg = c"static OSDI message\n".as_ptr().cast_mut();
+        for level in [LOG_LVL_WARN, LOG_LVL_WARN | LOG_FMT_ERR] {
+            unsafe { log(std::ptr::null_mut(), msg, level) }
+        }
+    }
+
+    #[test]
+    fn fetlim_preserves_check_on_unclamped_input() {
+        let mut check = true;
+        assert_eq!(unsafe { fetlim(false, &mut check, 0.6, 0.5, 0.4) }, 0.6);
+        assert!(check);
+        check = false;
+        assert_eq!(unsafe { fetlim(true, &mut check, 0.5, 0.5, 0.4) }, 0.5);
+        assert!(check);
+    }
+
+    #[test]
+    fn limvds_matches_ngspice_in_both_regions() {
+        for (v, old, expected) in [
+            (16.0, 4.0, 14.0),
+            (-1.0, 3.5, 2.0),
+            (3.5, 4.0, 3.5),
+            (10.0, 3.0, 4.0),
+            (-2.0, 3.0, -0.5),
+        ] {
+            let mut check = false;
+            assert_eq!(unsafe { limvds(false, &mut check, v, old) }, expected);
+            assert_eq!(check, v != expected);
+        }
+    }
+
+    #[test]
+    fn limvds_initializes_and_preserves_check() {
+        let mut check = false;
+        assert_eq!(unsafe { limvds(true, &mut check, 0.1, 1.0) }, 0.1);
+        assert!(check);
+        assert_eq!(unsafe { limvds(false, &mut check, 0.2, 0.1) }, 0.2);
+        assert!(check);
+    }
+
+    #[test]
+    fn pnjlim_preserves_check_on_unclamped_input() {
+        let mut check = true;
+        assert_eq!(
+            unsafe { pnjlim(false, &mut check, 0.2, 0.1, 0.026, 0.6) },
+            0.2
+        );
+        assert!(check);
+    }
+
+    #[test]
+    fn pnjlim_initializes_to_finite_critical_voltage_or_fallback() {
+        for old in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for crit in [0.6, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut check = false;
+                let result = unsafe { pnjlim(true, &mut check, f64::NAN, old, f64::NAN, crit) };
+                let expected = if crit.is_finite() {
+                    crit
+                } else if old.is_finite() {
+                    old
+                } else {
+                    0.0
+                };
+                assert_eq!(result, expected);
+                assert!(check);
+            }
+        }
+    }
+
+    #[test]
+    fn pnjlim_guards_nonfinite_and_nonpositive_inputs() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (v, old, vt, crit, expected) in [
+                (invalid, -0.1, 0.026, 0.6, -0.1),
+                (0.8, invalid, 0.026, 0.6, 0.0),
+                (0.8, -0.1, invalid, 0.6, -0.1),
+                (0.8, -0.1, 0.026, invalid, -0.1),
+            ] {
+                let mut check = false;
+                assert_eq!(
+                    unsafe { pnjlim(false, &mut check, v, old, vt, crit) },
+                    expected
+                );
+                assert!(check);
+            }
+        }
+        for vt in [0.0, -0.026] {
+            let mut check = false;
+            assert_eq!(
+                unsafe { pnjlim(false, &mut check, 0.8, -0.1, vt, 0.6) },
+                -0.1
+            );
+            assert!(check);
+        }
+        for (v, expected, limited) in [(0.0, 0.0, false), (-0.2, -0.2, false), (-2.0, -1.2, true)] {
+            let mut check = false;
+            assert_eq!(
+                unsafe { pnjlim(false, &mut check, v, -0.1, 0.026, -3.0) },
+                expected
+            );
+            assert_eq!(check, limited);
+        }
+    }
+
+    #[test]
+    fn pnjlim_returns_fallback_on_overflow() {
+        for old in [-0.1, 0.1] {
+            let mut check = false;
+            assert_eq!(
+                unsafe { pnjlim(false, &mut check, f64::MAX, old, 0.026, 0.6) },
+                old
+            );
+            assert!(check);
+        }
+    }
+}

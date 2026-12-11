@@ -1,0 +1,88 @@
+//! Verilog-AMS subset frontend, auto-connectmodule elaborator, `AmsManifest` / `ams.toml`
+//! generator, and lowered analog IR for Xezim-AMS.
+
+pub mod ast;
+pub mod connect;
+pub mod elab;
+pub mod ir;
+pub mod lexer;
+pub mod lint;
+pub mod parser;
+pub mod typed;
+
+pub use ast::{
+    AccessKind, AnalogBlock, AnalogEvent, AnalogStmt, BinaryOp, BitRange, BranchAccess,
+    ConnectMode, ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic, DisciplineDecl,
+    DomainKind, Expr, InstanceDecl, ModuleDecl, NatureDecl, NetDecl, ParamDecl, PortConnection,
+    PortDecl, PortDir, Severity, SourceFile, Span, Timescale, TopItem, UnaryOp,
+};
+pub use elab::{
+    elaborate, emit_ams_toml, ElaborateOptions, ElaborationOutput, InsertedConnectModule,
+};
+pub use ir::{AnalogElement, AnalogIr};
+pub use lexer::{tokenize, Token, TokenKind};
+pub use lint::{lint_source, LintConfig};
+pub use parser::parse_vams;
+pub use typed::TypedAnalogIr;
+
+/// Compiles the analog contributions of the selected hierarchy for native evaluation.
+/// Branch endpoints must resolve to a declared net, a connected port, or ground.
+/// An omitted return terminal, numeric zero, and the SPICE ground name `gnd`
+/// (case-insensitive) denote the reference. A child formal follows its actual
+/// connection, including when that formal is named `gnd`.
+/// Each unconditional `idt(u)` introduces an auxiliary input after the node voltages.
+/// The DC equations must provide feedback for its state. This standalone entry point
+/// checks the selected hierarchy assuming independently terminated external ports.
+/// Unsupported expressions and analog statements produce source-located diagnostics.
+///
+/// ```
+/// use zams_vams::compile_typed_vams;
+/// let src = "module rc(inout electrical p); analog I(p) <+ V(p)/2 + 3*ddt(V(p)); endmodule";
+/// let ir = compile_typed_vams(src, &Default::default()).unwrap();
+/// let point = ir.evaluate(&[4.0]).unwrap();
+/// let branch = &point.branches[0];
+/// assert_eq!((branch.f, branch.q), (2.0, 12.0));
+/// assert_eq!((&branch.df_dv[..], &branch.dq_dv[..]), (&[0.5][..], &[3.0][..]));
+/// ```
+pub fn compile_typed_vams(
+    src: &str,
+    opts: &ElaborateOptions,
+) -> Result<TypedAnalogIr, Vec<Diagnostic>> {
+    compile_typed(src, opts, false)
+}
+
+/// Compile a partition whose top-level terminals may be coupled by external
+/// circuit elements. The binder must check the assembled DC Jacobian at the
+/// operating point to verify that those elements actually close the loop.
+pub fn compile_typed_vams_for_circuit(
+    src: &str,
+    opts: &ElaborateOptions,
+) -> Result<TypedAnalogIr, Vec<Diagnostic>> {
+    compile_typed(src, opts, true)
+}
+
+fn compile_typed(
+    src: &str,
+    opts: &ElaborateOptions,
+    external_feedback: bool,
+) -> Result<TypedAnalogIr, Vec<Diagnostic>> {
+    let ast = parser::parse_typed_source(src)?;
+    let mut typed = TypedAnalogIr::default();
+    elab::elaborate_inner(&ast, opts, Some(&mut typed))?;
+    typed
+        .validate_idt_feedback(external_feedback)
+        .map_err(|d| vec![d])?;
+    if opts.lint.strict_discontinuity {
+        typed.validate_current_continuity().map_err(|d| vec![d])?;
+    }
+    Ok(typed)
+}
+
+/// Convenience entry point: lexes, parses, lints, and elaborates a Verilog-AMS source string.
+pub fn compile_vams(
+    src: &str,
+    opts: &ElaborateOptions,
+) -> Result<ElaborationOutput, Vec<Diagnostic>> {
+    let ast = parse_vams(src)?;
+    elaborate(&ast, opts)
+}

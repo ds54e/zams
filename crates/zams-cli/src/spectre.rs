@@ -1,0 +1,779 @@
+//! Extend Spectre at the card boundary. The solver's Spectre front end still
+//! binds the ordinary instances and elaborates one shared hierarchy.
+mod front;
+mod input;
+mod laplace;
+mod mos;
+mod mtline;
+pub(crate) mod pwl;
+pub(crate) mod sampling;
+pub(crate) mod statistics;
+
+use crate::{cards::split, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+    path::{Path, PathBuf},
+};
+use zams_solve::{SourceLine, SpiceDeck, SpiceLine, SpiceTemplate, SweepGrid};
+
+fn fields(s: &str) -> Result<Vec<&str>> {
+    crate::front::grouped_fields(s, true)
+}
+
+fn error(s: impl Display) -> Box<dyn std::error::Error> {
+    s.to_string().into()
+}
+fn located(
+    origin: Option<&SourceLine>,
+    e: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match origin {
+        Some(o) => error(format!("{o}: {e}")),
+        None => e,
+    }
+}
+
+pub(super) fn number(s: &str) -> Result<f64> {
+    let i = s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+    let suffix = &s[i..];
+    let scale = ["Ohm", "Hz", "V", "A", "F", "H", "s", "m"]
+        .iter()
+        .filter(|&&u| u != "m" || suffix.len() > 1)
+        .find_map(|u| suffix.strip_suffix(u))
+        .unwrap_or(suffix);
+    let k = match scale {
+        "" => 1.,
+        "T" => 1e12,
+        "G" => 1e9,
+        "M" => 1e6,
+        "k" | "K" => 1e3,
+        "m" => 1e-3,
+        "u" => 1e-6,
+        "n" => 1e-9,
+        "p" => 1e-12,
+        "f" => 1e-15,
+        "a" => 1e-18,
+        _ => return Err(format!("unsupported Spectre scale factor {suffix}").into()),
+    };
+    let v = s[..i].parse::<f64>()? * k;
+    if !v.is_finite() {
+        return Err("non-finite Spectre number".into());
+    }
+    Ok(v)
+}
+
+enum Device {
+    Laplace(laplace::Filter),
+    Xf(String),
+    HbOutput {
+        voltage: bool,
+        current: Option<String>,
+        input: Option<String>,
+    },
+    Port,
+    Nport(PathBuf),
+    Mos1,
+    Mtline,
+    File(pwl::Points),
+}
+
+#[derive(Clone)]
+pub(crate) enum Spacing<T> {
+    Native,
+    Auto,
+    Log,
+    Step(T),
+}
+#[derive(Clone)]
+pub(crate) struct FrequencyGrid<T> {
+    pub spacing: Spacing<T>,
+    pub explicit: Vec<T>,
+    pub range: bool,
+}
+struct DcGrid {
+    tag: String,
+    top_level: bool,
+    origin: SourceLine,
+}
+
+fn grid_model(
+    deck: &mut SpiceDeck,
+    tag: &str,
+    analysis: &str,
+) -> Result<Option<zams_solve::ModelCard>> {
+    let suffix = format!(".{tag}");
+    let mut keys = deck
+        .models
+        .keys()
+        .filter(|k| *k == tag || k.ends_with(&suffix));
+    let Some(key) = keys.next().cloned() else {
+        return Ok(None);
+    };
+    if keys.next().is_some() {
+        return Err(format!("multiple instances of the {analysis} analysis").into());
+    }
+    Ok(deck.models.remove(&key))
+}
+
+impl DcGrid {
+    fn bind(&self, deck: &mut SpiceDeck) -> Result<()> {
+        let record = if self.top_level {
+            deck.models.remove(&self.tag).ok_or("missing DC grid")?
+        } else if let Some(record) = grid_model(deck, &self.tag, "dc")? {
+            record
+        } else {
+            return Ok(());
+        };
+        if let Some((key, _)) = record.strings.first() {
+            return Err(format!("DC {key} requires a numeric value").into());
+        }
+        let values: BTreeMap<_, _> = record.numeric.into_iter().collect();
+        for (suffix, axis) in [("", &mut deck.dc), ("2", &mut deck.dc2)] {
+            let Some(&lin) = values.get(&format!("lin{suffix}")) else {
+                continue;
+            };
+            if lin < 1.
+                || lin.fract() != 0.
+                || lin >= (1_u64 << 53) as f64
+                || lin >= usize::MAX as f64
+            {
+                return Err("DC lin requires a representable positive integer step count".into());
+            }
+            let axis = axis.as_mut().ok_or("missing DC sweep axis")?;
+            axis.stop = *values
+                .get(&format!("stop{suffix}"))
+                .ok_or_else(|| format!("DC stop{suffix} requires a numeric value"))?;
+            if axis.start != axis.stop {
+                let delta = axis.stop - axis.start;
+                axis.step = if delta.is_finite() {
+                    delta / lin
+                } else {
+                    axis.stop / lin - axis.start / lin
+                };
+                if !axis.step.is_finite() || axis.step == 0. {
+                    return Err("unrepresentable DC sweep increment".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SpAnalysis {
+    mixed_mode: bool,
+    scale: String,
+    ports: Vec<String>,
+    noise: Option<bool>,
+}
+
+pub struct Template {
+    pub(super) sampling: Option<sampling::Layout>,
+    sp: Option<SpAnalysis>,
+    dc_grids: Vec<DcGrid>,
+    hb_tags: Vec<String>,
+    pac_sources: BTreeMap<String, String>,
+    grids: Vec<(String, FrequencyGrid<String>, String)>,
+    inner: SpiceTemplate,
+    devices: Option<SpiceTemplate>,
+    bindings: BTreeMap<usize, Device>,
+    pub(super) osdi: Option<(String, SourceLine)>,
+    origins: Vec<Option<SourceLine>>,
+    // Local SPICE names introduced only for extensions with an arbitrary Spectre name.
+    names: BTreeMap<usize, (String, String)>,
+}
+const LOWERED: &str = "<translated-spectre>";
+impl Template {
+    pub fn read(
+        src: &str,
+        path: &Path,
+        dir: &Path,
+        cards: &mut crate::cards::Cards,
+    ) -> Result<bool> {
+        if !input::detected(src, path) {
+            return Ok(false);
+        }
+        let (mut lines, mut changed) = input::read(src, path, dir, &mut cards.inputs)?;
+        cards.statistics = statistics::Statistics::take(&mut lines)?;
+        // A Spectre statistics file can drive an otherwise SPICE foundry
+        // library. Keep the CLI's native bin and OSDI routing in that case.
+        if cards.statistics.is_some()
+            && lines.iter().any(|l| l.spice)
+            && lines
+                .iter()
+                .all(|l| l.spice || split(&l.text).0 == "parameters")
+        {
+            for line in lines {
+                let text = if line.spice {
+                    line.text
+                } else {
+                    let (_, args) = split(&line.text);
+                    fields(args)
+                        .and_then(|w| sampling::parameters(&w))
+                        .map_err(|e| located(Some(&line.origin), e))?
+                };
+                cards.lines.push(SpiceLine {
+                    text,
+                    source: Some(line.origin),
+                });
+            }
+            return Ok(true);
+        }
+        if cards.meter_native_lines {
+            changed |= crate::rf::insert_line_meters(
+                &mut lines,
+                |l| (&l.text, l.spice),
+                |l, text| l.text = text,
+            );
+        }
+        let sampling = cards
+            .statistics
+            .as_ref()
+            .map(|_| sampling::Layout::new(&lines, dir))
+            .transpose()?;
+        let mut template = Self::compile_lines(
+            &lines,
+            &mut cards.inputs,
+            dir,
+            (!changed && sampling.is_none()).then_some((src, path)),
+        )?;
+        template.sampling = sampling;
+        cards.spectre = Some(template);
+        Ok(true)
+    }
+
+    fn compile_lines(
+        lines: &[input::Line],
+        inputs: &mut BTreeSet<PathBuf>,
+        dir: &Path,
+        original: Option<(&str, &Path)>,
+    ) -> Result<Self> {
+        let mut changed = false;
+        let mut declarations = front::Declarations::new(lines)?;
+        let mut text = String::from("simulator lang=spectre\n");
+        let mut origins = vec![None];
+        let mut spice = false;
+        let mut names = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        let mut files = pwl::Files::default();
+        let shadowed_dc = declarations.shadowed_dc(lines)?;
+        for (index, line) in lines.iter().enumerate() {
+            if shadowed_dc.contains(&index) {
+                changed = true;
+                continue;
+            }
+            let mut card = SpiceLine {
+                text: line.text.clone(),
+                source: Some(line.origin.clone()),
+            };
+            let lang = if line.spice {
+                let (name, args) = split(&line.text);
+                if name.eq_ignore_ascii_case(".hb") {
+                    let (fund, k) =
+                        crate::rf::hb_fields(args).map_err(|e| located(Some(&line.origin), e))?;
+                    card.text = declarations.hb(fund, k);
+                    changed = true;
+                } else if name.eq_ignore_ascii_case(".xf") {
+                    let (probe, sweep) = args
+                        .split_once(')')
+                        .ok_or("expected .xf V(out[,ref]) sweep")?;
+                    let pins = crate::rf::voltage_nodes(&format!("{probe})"))?;
+                    let tag = declarations.grid_name("xf");
+                    declarations.grid_card = Some(format!(".model {tag} grid"));
+                    card.text = declarations.xf_instance(&pins, sweep, &tag)?;
+                    changed = true;
+                } else if name.starts_with(['e', 'E', 'g', 'G']) {
+                    if let Some(text) = declarations
+                        .spice_laplace(name, args)
+                        .map_err(|e| located(Some(&line.origin), e))?
+                    {
+                        card.text = text;
+                        changed = true;
+                    }
+                } else if name.starts_with(['y', 'Y']) {
+                    let (pins, file) = crate::touchstone::spice_args(args)
+                        .map_err(|e| located(Some(&line.origin), e))?;
+                    card.text = declarations.nport(name, &pins.join(" "), file, &line.origin)?;
+                    changed = true;
+                }
+                files.bind(&mut card, inputs)?;
+                if let Some((_, points)) = files.source(&card, inputs)? {
+                    card.text.push_str(" DC 0");
+                    declarations.device = Some(Device::File(points));
+                    changed = true;
+                }
+                true
+            } else if let Some((lang, lowered)) = declarations
+                .lower(line, index, inputs, &mut files)
+                .map_err(|e| located(Some(&line.origin), e))?
+            {
+                changed = true;
+                card.text = lowered;
+                lang
+            } else {
+                false
+            };
+            if lang != spice {
+                text.push_str(if lang {
+                    "simulator lang=spice\n"
+                } else {
+                    "simulator lang=spectre\n"
+                });
+                origins.push(None);
+                spice = lang;
+            }
+            if let Some(alias) = declarations.alias.take() {
+                names.insert(origins.len() + 1, alias);
+            }
+            if let Some(device) = declarations.device.take() {
+                bindings.insert(origins.len() + 1, device);
+            }
+            text.push_str(&card.text);
+            text.push('\n');
+            origins.push(Some(line.origin.clone()));
+            if let Some(params) = declarations.grid_card.take() {
+                text.push_str(&params);
+                text.push('\n');
+                origins.push(Some(line.origin.clone()));
+            }
+        }
+        let compile = |src: &str| -> Result<SpiceTemplate> {
+            SpiceTemplate::spectre(src, Path::new(LOWERED), dir, &mut BTreeSet::new())
+                .map_err(|e| remap(&origins, e))?
+                .ok_or_else(|| error("missing Spectre language header"))
+        };
+        // Elaborate terminal bindings and parameters for the devices stamped by
+        // the CLI. Omit these instances from the ordinary circuit builder.
+        let devices = if bindings.is_empty() {
+            None
+        } else {
+            let metadata = compile(&text)?;
+            text = text
+                .lines()
+                .enumerate()
+                .map(|(i, s)| {
+                    if bindings.contains_key(&(i + 1)) {
+                        ""
+                    } else {
+                        s
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(metadata)
+        };
+        let inner = if let Some((src, path)) = original.filter(|_| !changed) {
+            origins.clear();
+            SpiceTemplate::spectre(src, path, dir, inputs)?
+                .ok_or("missing Spectre language header")?
+        } else {
+            compile(&text)?
+        };
+        Ok(Self {
+            sampling: None,
+            inner,
+            sp: declarations.sp,
+            devices,
+            bindings,
+            osdi: declarations.osdi,
+            origins,
+            names,
+            grids: declarations.grids,
+            dc_grids: declarations.dc_grids,
+            hb_tags: declarations.hb_tags,
+            pac_sources: declarations.pac_sources,
+        })
+    }
+    pub fn grid(&self) -> &SweepGrid {
+        self.inner.grid()
+    }
+    pub fn point(
+        &self,
+        i: usize,
+        extra: &mut Vec<crate::devices::LocatedExtra>,
+        rf: &mut crate::rf::Deck,
+    ) -> Result<SpiceDeck> {
+        if let Some(devices) = &self.devices {
+            let metadata = devices.point(i).map_err(|e| remap(&self.origins, e))?;
+            for element in metadata.elements() {
+                let Some(line) = element.location.as_ref().map(|loc| loc.line) else {
+                    continue;
+                };
+                let Some(device) = self.bindings.get(&line) else {
+                    continue;
+                };
+                let origin = self.origins[line - 1].clone();
+                let stamp = match device {
+                    Device::Laplace(filter) => filter
+                        .bind(
+                            self.original(line, &element.name)
+                                .unwrap_or_else(|| element.name.clone()),
+                            element,
+                        )
+                        .map_err(|e| located(origin.as_ref(), e))?,
+                    Device::Mtline => {
+                        rf.lines.push(
+                            mtline::bind(
+                                element,
+                                &metadata.models[&element.args[0]],
+                                origin.clone(),
+                            )
+                            .map_err(|e| located(origin.as_ref(), e))?,
+                        );
+                        continue;
+                    }
+                    Device::Nport(file) => {
+                        rf.nports.push(crate::touchstone::Instance {
+                            name: self
+                                .original(line, &element.name)
+                                .unwrap_or_else(|| element.name.clone()),
+                            file: file.clone(),
+                            pins: element.nodes.clone(),
+                            origin: origin.ok_or("missing nport origin")?,
+                        });
+                        continue;
+                    }
+                    Device::HbOutput {
+                        voltage,
+                        current,
+                        input,
+                    } => {
+                        let model = &element.args[0];
+                        let (scope, tag) = model.split_at(model.rfind('.').map_or(0, |i| i + 1));
+                        let scoped = |s: &String| format!("{scope}{s}");
+                        let probe = if *voltage {
+                            let [p, n] = &element.nodes[..] else {
+                                return Err("expected two HB output terminals".into());
+                            };
+                            Some(format!("v({p},{n})"))
+                        } else {
+                            current.as_ref().map(|s| format!("i({})", scoped(s)))
+                        };
+                        if rf
+                            .hb_outputs
+                            .insert(tag.into(), (probe, input.as_ref().map(scoped)))
+                            .is_some()
+                        {
+                            return Err("multiple instances of the HB readout".into());
+                        }
+                        continue;
+                    }
+                    Device::Xf(scale) => {
+                        let params = &element.args[1..];
+                        let get = |key: &str| {
+                            let pair = params
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .find(|p| p[0] == key)
+                                .ok_or_else(|| format!("missing XF {key}"))?;
+                            crate::expr::scalar(&pair[1])
+                        };
+                        rf.set_xf(
+                            element
+                                .nodes
+                                .clone()
+                                .try_into()
+                                .map_err(|_| "expected two XF terminals")?,
+                            crate::rf::sweep(scale, get("count")?, get("start")?, get("stop")?)?,
+                        )?;
+                        continue;
+                    }
+                    Device::Port => {
+                        let mut port = crate::rf::Port {
+                            name: self
+                                .original(line, &element.name)
+                                .unwrap_or_else(|| element.name.clone()),
+                            pins: element
+                                .nodes
+                                .clone()
+                                .try_into()
+                                .map_err(|_| "expected two port terminals")?,
+                            number: None,
+                            z0: 50.,
+                            dc: 0.,
+                        };
+                        for pair in element.args[1..].as_chunks::<2>().0 {
+                            let value = crate::expr::scalar(&pair[1])?;
+                            match pair[0].as_str() {
+                                "num" => port.number = Some(crate::rf::positive_integer(value)?),
+                                "r" => port.z0 = value,
+                                "dc" => port.dc = value,
+                                _ => return Err("unexpected port operand".into()),
+                            }
+                        }
+                        rf.ports.push(port);
+                        continue;
+                    }
+                    Device::Mos1 => mos::device(element, &metadata.models[&element.args[0]])
+                        .map_err(|e| located(origin.as_ref(), e))?,
+                    Device::File(points) => crate::devices::Extra::FileSource {
+                        name: self
+                            .original(line, &element.name)
+                            .unwrap_or_else(|| element.name.clone()),
+                        voltage: element.kind == 'v',
+                        pins: element
+                            .nodes
+                            .clone()
+                            .try_into()
+                            .map_err(|_| "expected two source terminals")?,
+                        points: points.clone(),
+                        ac: element.ac.unwrap_or_default(),
+                        dc: None,
+                    },
+                };
+                extra.push((stamp, origin));
+            }
+        }
+        let mut deck = self.inner.point(i).map_err(|e| remap(&self.origins, e))?;
+        // Model records carry the evaluated PAC phasor in each source's instance scope.
+        if !self.pac_sources.is_empty() {
+            for (key, record) in deck.models.extract_if(.., |key, _| {
+                self.pac_sources
+                    .contains_key(key.rsplit('.').next().unwrap())
+            }) {
+                let (scope, tag) = key.split_at(key.rfind('.').map_or(0, |i| i + 1));
+                let param = |key: &str| {
+                    record
+                        .numeric
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| *v)
+                        .ok_or_else(|| error(format!("PAC source requires numeric {key}")))
+                };
+                let magnitude = param("mag")?;
+                let (sin, cos) = (param("phase")? % 360.).to_radians().sin_cos();
+                let source = zams_solve::escape_spice_name(&self.pac_sources[tag]);
+                rf.pac_sources.insert(
+                    format!("{scope}{source}"),
+                    zams_solve::Complex64::new(magnitude * cos, magnitude * sin),
+                );
+            }
+        }
+        for tag in &self.hb_tags {
+            if let Some(record) = grid_model(&mut deck, tag, "hb")? {
+                let number = |key: &str| {
+                    record
+                        .numeric
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| *v)
+                        .ok_or_else(|| error(format!("HB requires numeric {key}")))
+                };
+                rf.set_hb(number("fund")?, number("harmonics")?)?;
+            }
+        }
+        for grid in &self.dc_grids {
+            grid.bind(&mut deck)
+                .map_err(|e| located(Some(&grid.origin), e))?;
+        }
+        Ok(deck)
+    }
+    pub fn frequency_grids(
+        &self,
+        deck: &mut SpiceDeck,
+        rf: &mut crate::rf::Deck,
+    ) -> Result<BTreeMap<String, FrequencyGrid<f64>>> {
+        let mut grids = BTreeMap::new();
+        for (analysis, spec, tag) in &self.grids {
+            let mut values = BTreeMap::new();
+            if !tag.is_empty() {
+                let Some(record) = grid_model(deck, tag, analysis)? else {
+                    continue;
+                };
+                if let Some((key, _)) = record.strings.first() {
+                    return Err(format!("{analysis} {key} requires a numeric value").into());
+                }
+                values.extend(record.numeric);
+            }
+            let number = |key: &str| {
+                values
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| error(format!("invalid {analysis} frequency parameter {key}")))
+            };
+            if matches!(analysis.as_str(), "hbac" | "hbxf" | "hbnoise") {
+                let scale = ["lin", "oct", "dec"]
+                    .into_iter()
+                    .find(|s| values.contains_key(*s))
+                    .ok_or("missing HBAC sweep scale")?;
+                let sweep =
+                    crate::rf::sweep(scale, number(scale)?, number("start")?, number("stop")?)?;
+                let integer = |key, lo, hi| -> Result<Option<i32>> {
+                    values
+                        .get(key)
+                        .map(|&v| {
+                            if v.fract() != 0. || !(lo..=hi).contains(&v) {
+                                return Err(format!(
+                                    "{analysis} {key} requires an integer in {lo}..={hi}"
+                                )
+                                .into());
+                            }
+                            Ok(v as i32)
+                        })
+                        .transpose()
+                };
+                let limit = integer("maxsideband", 0., 31.)?.map(|v| v as usize);
+                if analysis == "hbac" {
+                    if rf.hbac.replace(sweep).is_some() {
+                        return Err("multiple HBAC analysis cards".into());
+                    }
+                    rf.max_sideband = limit;
+                } else {
+                    let (probe, source) = rf.hb_outputs.remove(tag).ok_or("missing HB readout")?;
+                    let card = crate::rf::HbReadout {
+                        sweep,
+                        limit,
+                        probe,
+                        source,
+                        reference: integer("refsideband", -31., 31.)?,
+                    };
+                    if rf.hb_readouts.insert(analysis.clone(), card).is_some() {
+                        return Err(format!("multiple {analysis} analysis cards").into());
+                    }
+                }
+            }
+            if analysis == "sp" {
+                let sp = self.sp.as_ref().ok_or("missing SP analysis")?;
+                rf.set_sweep(crate::rf::sweep(
+                    &sp.scale,
+                    number("count")?,
+                    number("start")?,
+                    number("stop")?,
+                )?)?;
+                rf.selection.clone_from(&sp.ports);
+                rf.noise = sp.noise;
+                rf.mixed_mode = sp.mixed_mode;
+            }
+            let spacing = match &spec.spacing {
+                Spacing::Step(_) => Spacing::Step(number("step")?),
+                Spacing::Native => Spacing::Native,
+                Spacing::Log => Spacing::Log,
+                Spacing::Auto => Spacing::Auto,
+            };
+            let explicit = (0..spec.explicit.len())
+                .map(|i| number(&format!("f{i}")))
+                .collect::<Result<_>>()?;
+            grids.insert(
+                analysis.clone(),
+                FrequencyGrid {
+                    range: spec.range,
+                    spacing,
+                    explicit,
+                },
+            );
+        }
+        Ok(grids)
+    }
+
+    fn original(&self, line: usize, name: &str) -> Option<String> {
+        let (internal, external) = self.names.get(&line)?;
+        Some(format!("{}{external}", name.strip_suffix(internal)?))
+    }
+    pub fn aliases(&self, deck: &SpiceDeck) -> BTreeMap<String, String> {
+        if self.names.is_empty() {
+            return BTreeMap::new();
+        }
+        deck.elements()
+            .iter()
+            .filter_map(|e| {
+                let name = self.original(e.location.as_ref()?.line, &e.name)?;
+                Some((name, e.name.clone()))
+            })
+            .collect()
+    }
+}
+
+fn remap(origins: &[Option<SourceLine>], err: impl Display) -> Box<dyn std::error::Error> {
+    let mut s = err.to_string();
+    if let Some(i) = s.find(LOWERED) {
+        let Some(tail) = s[i + LOWERED.len()..].strip_prefix(':') else {
+            return error(s);
+        };
+        let n = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if let Some(origin) = tail[..n]
+            .parse::<usize>()
+            .ok()
+            .and_then(|v| v.checked_sub(1))
+            .and_then(|v| origins.get(v))
+            .and_then(Option::as_ref)
+        {
+            s.replace_range(i..i + LOWERED.len() + 1 + n, &origin.to_string());
+        }
+    }
+    error(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowering_retains_each_linear_dc_cards_grid_and_origin() -> Result<()> {
+        let path = Path::new("deck.scs");
+        let src = "simulator lang=spectre
+subckt a (p)
+sweep dc dev=drive start=0 stop=2 lin=2
+ends a
+subckt b (p)
+sweep dc dev=drive start=1 stop=9 lin=4
+ends b";
+        let mut inputs = BTreeSet::new();
+        let (lines, _) = input::read(src, path, Path::new("."), &mut inputs)?;
+        let mut declarations = front::Declarations::new(&lines)?;
+        let mut files = pwl::Files::default();
+        let mut records = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            declarations.lower(line, i, &mut inputs, &mut files)?;
+            if let Some(record) = declarations.grid_card.take() {
+                records.push(record);
+            }
+        }
+        assert_eq!(records.len(), 2);
+        assert_eq!(declarations.dc_grids.len(), records.len());
+        for ((grid, record), (line, stop)) in declarations
+            .dc_grids
+            .iter()
+            .zip(records)
+            .zip([(3, 2.), (6, 9.)])
+        {
+            assert_eq!(grid.origin.line, line);
+            assert_eq!(record.split_whitespace().nth(1), Some(grid.tag.as_str()));
+            let src =
+                format!("grid\n.subckt cell p\n{record}\n.ends\nX1 p cell\nV1 p 0 1\n.dc V1 0 0 1");
+            let mut deck = zams_solve::parse_spice_str(&src, None)?;
+            for candidate in &declarations.dc_grids {
+                candidate.bind(&mut deck)?;
+            }
+            assert_eq!(deck.dc.unwrap().stop, stop);
+            assert!(deck.models.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_grid_reports_string_operands_on_either_axis() {
+        for key in ["stop", "stop2", "lin", "lin2"] {
+            let params = ["stop", "lin", "stop2", "lin2"]
+                .map(|k| {
+                    let value = if k == key { "\"invalid\"" } else { "2" };
+                    format!("{k}={value}")
+                })
+                .join(" ");
+            let src = format!("grid\nV1 a 0 1\nV2 b 0 1\n.dc V1 0 0 1 V2 0 0 1\n.model testgrid grid {params}\n.end");
+            let mut deck = zams_solve::parse_spice_str(&src, None).unwrap();
+            let grid = DcGrid {
+                tag: "testgrid".into(),
+                top_level: true,
+                origin: SourceLine {
+                    file: Path::new("deck.scs").into(),
+                    line: 4,
+                },
+            };
+            assert_eq!(
+                grid.bind(&mut deck).unwrap_err().to_string(),
+                format!("DC {key} requires a numeric value")
+            );
+        }
+    }
+}

@@ -1,0 +1,14 @@
+* KT5 closed-loop 10-bit capacitive SAR with the complete 61-MOS PSP103 AFE
+.include @BUNDLE@/oracle/kt5/kt5_psp103_afe_lib.sp
+.option temp=27 tnom=27 reltol=1e-4 abstol=1e-12 vntol=1e-6 method=trap
+Vref digital_vdd 0 1.2
+Ivdd 0 vdd 12
+Rvdd vdd 0 0.1
+Iin 0 vin 0.74
+Rin vin 0 1
+Xafe vin sample clk b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 cmp cmpn sh dac vdd 0 ihp_sar10_afe
+.control
+pre_osdi @BUNDLE@/osdi/psp103.osdi
+tran 20p @STOP@p
+.endc
+.end

@@ -1,0 +1,42 @@
+`timescale 1ps/1ps
+module top;
+    ams_pins pins();
+    logic [15:0] cfg;
+    logic [9:0] code, trial;
+    logic sample, clk, cmp, por, first, second_latch, release_ok, short_en;
+    task automatic exchange;
+        pins.exchange({short_en,trial,clk,sample}, cmp);
+    endtask
+    initial begin
+        pins.configuration(cfg);
+        clk = 0; sample = 1; short_en = 0; code = 0; trial = 0;
+        pins.sample({short_en,trial,clk,sample}, 1, por);
+        pins.check(!por);
+        #500;
+        pins.sample({short_en,trial,clk,sample}, 1, first);
+        second_latch = first;
+        @LATCH@
+        pins.check(first == second_latch);
+        release_ok = 0;
+        @RELEASE@
+        clk = release_ok;
+        short_en = @SHORT@;
+        exchange;
+        pins.check(!clk && !short_en);
+        #1000;
+        pins.sample({short_en,trial,clk,sample}, 1, por);
+        pins.check(por);
+        clk = 0; short_en = 0; exchange;
+        #10000 sample = 0; exchange;
+        #500;
+        for (integer i = 9; i >= 0; i--) begin
+            trial = code | (1 << i); exchange;
+            #6500 clk = 1; exchange;
+            #1800; exchange;
+            if (cmp) code = trial;
+            clk = 0; exchange;
+            #1200;
+        end
+        pins.result(code);
+    end
+endmodule

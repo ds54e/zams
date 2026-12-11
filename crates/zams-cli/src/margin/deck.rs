@@ -1,0 +1,300 @@
+//! Serialize the solver's elaborated primitives. A mismatch coordinate belongs
+//! to one physical instance, even when many instances share a subcircuit card.
+use super::{AxisRequest, Settings};
+use crate::Result;
+use std::{fmt::Write, sync::Arc};
+use zams_osdi::{abi, OsdiError, OsdiLibrary, ParamScope};
+use zams_solve::{adjoint::ScopedParam, ModelCard, SpiceDeck, SpiceElement};
+
+pub(crate) struct Axis {
+    pub spec: ScopedParam,
+    pub sigma: f64,
+    nominal: f64,
+}
+
+pub(crate) struct WitnessDeck {
+    // Each gap in these fragments is one signed physical parameter shift.
+    fragments: Vec<String>,
+    pub analysis: String,
+    pub axes: Vec<Axis>,
+}
+
+#[derive(Default)]
+struct Writer {
+    text: String,
+    fragments: Vec<String>,
+    axes: Vec<Axis>,
+}
+
+impl Writer {
+    fn model(&mut self, name: &str, card: &ModelCard, shifts: Vec<Axis>) -> Result<()> {
+        writeln!(self.text, ".model {name} {}", card.model_type)?;
+        for (key, value) in &card.numeric {
+            if !shifts.iter().any(|axis| axis.spec.name == *key) {
+                writeln!(self.text, "+ {key}={value:e}")?;
+            }
+        }
+        for (key, value) in &card.strings {
+            writeln!(self.text, "+ {key}=\"{value}\"")?;
+        }
+        for axis in shifts {
+            self.text.push_str("+ ");
+            self.shift(axis)?;
+            self.text.push('\n');
+        }
+        Ok(())
+    }
+
+    fn shift(&mut self, axis: Axis) -> Result<()> {
+        write!(
+            self.text,
+            "{}={{{}+margin_scale*(",
+            axis.spec.name, axis.nominal
+        )?;
+        self.fragments.push(std::mem::take(&mut self.text));
+        self.text.push_str(")}");
+        self.axes.push(axis);
+        Ok(())
+    }
+}
+
+fn device_shifts(
+    deck: &SpiceDeck,
+    e: &SpiceElement,
+    libs: &[Arc<OsdiLibrary>],
+    instance: usize,
+    requests: &[AxisRequest],
+    matched: &mut [bool],
+) -> Result<Vec<Axis>> {
+    // Local terminal IDs preserve ground and ties without building the full circuit.
+    let pins = e
+        .nodes
+        .iter()
+        .map(|name| {
+            if name == "0" {
+                Ok(abi::GROUND)
+            } else {
+                Ok(u32::try_from(
+                    e.nodes.iter().position(|n| n == name).unwrap(),
+                )?)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut arena = crate::native::configured_arena(deck, e, libs, &pins)?;
+    let mut shifts = vec![];
+    for (request, matched) in requests.iter().zip(matched) {
+        match arena.get_real_param(request.scope, &request.name) {
+            Ok(nominal) if nominal.is_finite() => {
+                // Scale the central difference in native units, including tiny currents such as IS.
+                let step = request
+                    .fixed_step
+                    .unwrap_or(nominal.abs().max(request.sigma) * f64::EPSILON.cbrt());
+                shifts.push(Axis {
+                    spec: ScopedParam {
+                        instance,
+                        scope: request.scope,
+                        name: request.name.clone(),
+                        step,
+                    },
+                    sigma: request.sigma,
+                    nominal,
+                });
+                *matched = true;
+            }
+            Ok(_) => {
+                return Err(format!("non-finite nominal {} on {}", request.name, e.name).into())
+            }
+            // Mixed-model circuits can contain devices without this scalar in this scope.
+            Err(OsdiError::UnknownParam(_) | OsdiError::UnsupportedFeature(_)) => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if shifts.len() > 1 {
+        // Two spellings of one descriptor slot cannot be independent axes.
+        // Label only the requested slots on a disposable, unconfigured builder.
+        let mut labels = crate::native::instance(libs, &deck.models[&e.args[0]].model_type)?;
+        for (i, axis) in shifts.iter().enumerate() {
+            labels.set_real_param(axis.spec.scope, &axis.spec.name, i as f64)?;
+        }
+        for (i, axis) in shifts.iter().enumerate() {
+            if labels.get_real_param(axis.spec.scope, &axis.spec.name)? != i as f64 {
+                return Err(format!(
+                    "duplicate --axis for the native parameter {}",
+                    axis.spec.name
+                )
+                .into());
+            }
+        }
+    }
+    Ok(shifts)
+}
+
+impl WitnessDeck {
+    pub fn new(deck: &SpiceDeck, settings: &Settings) -> Result<Self> {
+        Self::scaled(deck, settings, 1.)
+    }
+
+    pub fn scaled(deck: &SpiceDeck, settings: &Settings, cap_scale: f64) -> Result<Self> {
+        let (step, stop) = deck.tran.ok_or("margin requires a transient deck")?;
+        if settings.strobe > stop {
+            return Err("--strobe exceeds the deck transient stop".into());
+        }
+        let max_step = deck.transient_config()?.max_step;
+        let mut w = Writer::default();
+        for (key, val) in &deck.options {
+            if val == "true" {
+                writeln!(w.text, ".option {key}")?;
+            } else {
+                writeln!(w.text, ".option {key}={val}")?;
+            }
+        }
+        for (name, model) in &deck.models {
+            w.model(name, model, vec![])?;
+        }
+        for (node, val) in &deck.ic {
+            writeln!(w.text, ".ic v({node})={val:e}")?;
+        }
+        // As in the simulator, the deck's pre_osdi paths name trusted native code.
+        let libs = deck
+            .libraries
+            .iter()
+            .map(|p| unsafe { OsdiLibrary::load(p) })
+            .collect::<zams_osdi::Result<Vec<_>>>()?;
+        let mismatch = &settings.mismatch;
+        let mut matched = vec![false; mismatch.requests.len()];
+        let mut instance = 0;
+        let mut private_id = 0;
+        for e in deck.elements() {
+            if matches!(e.kind, 'n' | 'm') {
+                let (model, params) = e.args.split_first().ok_or("missing OSDI model")?;
+                let card = deck
+                    .models
+                    .get(model)
+                    .ok_or_else(|| format!("unknown OSDI model {model}"))?;
+                let shifts = if mismatch.psp_only && !card.model_type.starts_with("psp103") {
+                    vec![]
+                } else {
+                    device_shifts(deck, e, &libs, instance, &mismatch.requests, &mut matched)
+                        .map_err(|err| format!("{} ({model}): {err}", e.name))?
+                };
+                let (model_shifts, instance_shifts): (Vec<_>, Vec<_>) = shifts
+                    .into_iter()
+                    .partition(|axis| axis.spec.scope == ParamScope::Model);
+                let name = if model_shifts.is_empty() {
+                    model.clone()
+                } else {
+                    let private = loop {
+                        let candidate = format!("margin_model_{private_id}");
+                        private_id += 1;
+                        if !deck.models.contains_key(&candidate) {
+                            break candidate;
+                        }
+                    };
+                    w.model(&private, card, model_shifts)?;
+                    private
+                };
+                write!(w.text, "n.{} {} {name}", e.name, e.nodes.join(" "))?;
+                for [key, val] in params.as_chunks::<2>().0 {
+                    if !instance_shifts.iter().any(|axis| axis.spec.name == *key) {
+                        write!(w.text, " {key}={val}")?;
+                    }
+                }
+                for axis in instance_shifts {
+                    w.text.push(' ');
+                    w.shift(axis)?;
+                }
+                instance += 1;
+            } else {
+                write!(w.text, "{}.{} {}", e.kind, e.name, e.nodes.join(" "))?;
+                match (e.kind, e.args.as_slice()) {
+                    ('v' | 'i', [wave, offset, amplitude, rest @ ..]) if wave == "sin" => {
+                        // ngspice defaults a zero or omitted frequency to 1/TSTOP.
+                        // The witness ends at the strobe, earlier than the original deck.
+                        let frequency = match rest.first() {
+                            Some(f) if crate::expr::scalar(f)? != 0. => f.to_owned(),
+                            _ => format!("{:e}", stop.recip()),
+                        };
+                        write!(w.text, " sin({offset} {amplitude} {frequency}")?;
+                        for param in rest.iter().skip(1) {
+                            write!(w.text, " {param}")?;
+                        }
+                        w.text.push(')');
+                    }
+                    ('v' | 'i', [wave, rest @ ..]) if matches!(wave.as_str(), "pwl" | "pulse") => {
+                        write!(w.text, " {wave}({})", rest.join(" "))?
+                    }
+                    ('c', [value]) if cap_scale != 1. => {
+                        write!(w.text, " {:e}", crate::expr::scalar(value)? * cap_scale)?
+                    }
+                    ('s' | 'd', [_]) | ('r' | 'c' | 'l' | 'v' | 'i', _) => {
+                        write!(w.text, " {}", e.args.join(" "))?
+                    }
+                    _ => {
+                        return Err(
+                            format!("cannot export {} as a standalone SPICE card", e.name).into(),
+                        )
+                    }
+                }
+            }
+            w.text.push('\n');
+        }
+        for (r, found) in mismatch.requests.iter().zip(matched) {
+            if !found {
+                return Err(format!(
+                    "no matching scalar real {:?} parameter {} in the OSDI devices",
+                    r.scope, r.name
+                )
+                .into());
+            }
+        }
+        w.text.push_str(".control\n");
+        for lib in &deck.libraries {
+            writeln!(w.text, "pre_osdi {}", lib.canonicalize()?.display())?;
+        }
+        w.fragments.push(w.text);
+        let mut text = String::new();
+        let at = settings.strobe;
+        let voltage = |node: &str| {
+            if node == "0" {
+                "0".into()
+            } else {
+                format!("v({node})")
+            }
+        };
+        writeln!(text, "set numdgt=17\ntran {step:e} {at:e} 0 {max_step:e}")?;
+        writeln!(
+            text,
+            "if abs(time[length(time)-1] - {at:e}) <= {:e}",
+            at * 1e-12
+        )?;
+        writeln!(
+            text,
+            "let margin_diff = {} - {}",
+            voltage(&settings.p),
+            voltage(&settings.n)
+        )?;
+        writeln!(
+            text,
+            "let margin_sample = margin_diff[length(time)-1] - ({:e})",
+            settings.threshold
+        )?;
+        text.push_str("print margin_sample\nend\nquit\n.endc\n.end\n");
+        Ok(Self {
+            fragments: w.fragments,
+            axes: w.axes,
+            analysis: text,
+        })
+    }
+
+    pub fn render(&self, z: &[f64], scale: f64) -> String {
+        assert_eq!(z.len(), self.axes.len());
+        let mut out = format!("* zams margin WitnessDeck\n.param margin_scale={scale}\n");
+        out.push_str(&self.fragments[0]);
+        for ((axis, &zi), tail) in self.axes.iter().zip(z).zip(&self.fragments[1..]) {
+            write!(out, "{:e}", zi * axis.sigma).unwrap();
+            out.push_str(tail);
+        }
+        out.push_str(&self.analysis);
+        out
+    }
+}

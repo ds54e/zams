@@ -1,0 +1,981 @@
+mod dc;
+
+use super::{fields as tokens, input::Line, number, pwl, split};
+use crate::Result;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+fn pin_names(pins: &str) -> impl Iterator<Item = &str> {
+    pins.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|pin| !pin.is_empty())
+}
+
+// Only convert numeric literals. Parameter names (including embedded digits)
+// and quoted OSDI string parameters must reach the lexical evaluator intact.
+pub(super) fn expression(s: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let first = rest.as_bytes()[0];
+        if first.is_ascii_alphabetic() || first == b'_' {
+            let n = rest
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                .count();
+            out.push_str(&rest[..n]);
+            rest = &rest[n..];
+        } else if first.is_ascii_digit() || first == b'.' {
+            let mut n = rest
+                .bytes()
+                .take_while(|c| c.is_ascii_digit() || *c == b'.')
+                .count();
+            if matches!(rest.as_bytes().get(n), Some(b'e' | b'E')) {
+                n += 1;
+                n += usize::from(matches!(rest.as_bytes().get(n), Some(b'+' | b'-')));
+                n += rest[n..].bytes().take_while(u8::is_ascii_digit).count();
+            }
+            n += rest[n..]
+                .bytes()
+                .take_while(u8::is_ascii_alphabetic)
+                .count();
+            out.push_str(&format!("{:e}", number(&rest[..n])?));
+            rest = &rest[n..];
+        } else if b"+-*/(){} \t".contains(&first) {
+            out.push(char::from(first));
+            rest = &rest[1..];
+        } else {
+            return Err(format!("unsupported Spectre expression {s}").into());
+        }
+    }
+    Ok(out)
+}
+
+pub(super) struct Params(BTreeMap<String, String>);
+impl Params {
+    pub(super) fn read(fields: &[&str]) -> Result<Self> {
+        let inner;
+        let mut fields = if let [group] = fields {
+            if let Some(s) = group.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                inner = tokens(s)?;
+                &inner
+            } else {
+                fields
+            }
+        } else {
+            fields
+        };
+        let mut p = BTreeMap::new();
+        while let [key, "=", tail @ ..] = fields {
+            let n = tail
+                .windows(2)
+                .position(|w| w[1] == "=")
+                .unwrap_or(tail.len());
+            if n == 0
+                || p.insert(key.to_ascii_lowercase(), tail[..n].join(" "))
+                    .is_some()
+            {
+                return Err(format!("invalid or duplicate parameter {key}").into());
+            }
+            fields = &tail[n..];
+        }
+        if !fields.is_empty() {
+            return Err(format!("expected parameter assignment at {}", fields.join(" ")).into());
+        }
+        Ok(Self(p))
+    }
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+    pub(super) fn raw(&mut self, key: &str) -> Result<String> {
+        self.0
+            .remove(key)
+            .ok_or_else(|| format!("missing parameter {key}").into())
+    }
+    fn expr(&mut self, key: &str) -> Result<String> {
+        Ok(format!("{{{}}}", expression(&self.raw(key)?)?))
+    }
+    pub(super) fn optional(&mut self, key: &str, default: &str) -> Result<String> {
+        if self.0.contains_key(key) {
+            self.expr(key)
+        } else {
+            Ok(default.into())
+        }
+    }
+    pub(super) fn finish(self) -> Result<()> {
+        if let Some(k) = self.0.keys().next() {
+            return Err(format!("unsupported Spectre parameter {k}").into());
+        }
+        Ok(())
+    }
+    pub(super) fn render(self, model: bool) -> Result<String> {
+        self.0
+            .into_iter()
+            .map(|(k, v)| {
+                let v = if model && v.starts_with(['"', '\'']) {
+                    v
+                } else if model && k == "type" && matches!(v.as_str(), "n" | "p") {
+                    if v == "n" {
+                        "1".into()
+                    } else {
+                        "-1".into()
+                    }
+                } else {
+                    expression(&v)?
+                };
+                Ok(format!("{k}={v}"))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(|v| v.join(" "))
+    }
+    fn annotate(&mut self) -> Result<()> {
+        if let Some(value) = self.0.remove("annotate") {
+            if !matches!(
+                value.as_str(),
+                "no" | "status" | "sweep" | "steps" | "iters" | "detailed"
+            ) {
+                return Err(format!("invalid annotate={value}").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn voltage_output(&mut self, pins: Option<&str>) -> Result<[String; 2]> {
+        let raw = match pins {
+            Some(group) => group.to_owned(),
+            None => self.raw("output")?,
+        };
+        let words = tokens(&raw)?;
+        let group = match words.as_slice() {
+            [v, group] if v.eq_ignore_ascii_case("v") && group.starts_with('(') => *group,
+            [group] => *group,
+            [_, _] => raw.as_str(),
+            _ => return Err("expected one or two output nodes".into()),
+        };
+        let nodes = group
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(group);
+        let nodes = if nodes.contains(',') {
+            nodes.to_owned()
+        } else {
+            nodes.split_whitespace().collect::<Vec<_>>().join(",")
+        };
+        crate::rf::voltage_nodes(&format!("v({nodes})"))
+    }
+
+    fn transfer(mut self, pins: Option<&str>) -> Result<String> {
+        let input = self
+            .0
+            .remove("iprobe")
+            .or_else(|| self.0.remove("input"))
+            .ok_or("tf requires an input source")?;
+        let output = if let Some(group) = pins {
+            format!("v{group}")
+        } else if let Some(branch) = self.0.remove("oprobe") {
+            format!("i({branch})")
+        } else {
+            let raw = self.raw("output")?;
+            match tokens(&raw)?.as_slice() {
+                [kind, group]
+                    if matches!(kind.to_ascii_lowercase().as_str(), "v" | "i")
+                        && group.starts_with('(') =>
+                {
+                    format!("{kind}{group}")
+                }
+                [group] if group.starts_with('(') => format!("v{group}"),
+                [node] => format!("v({node})"),
+                _ => return Err("tf requires V(out[,ref]) or I(branch)".into()),
+            }
+        };
+        self.annotate()?;
+        self.finish()?;
+        Ok(format!(".tf {output} {input}"))
+    }
+
+    fn limits(&mut self) -> Result<(String, String)> {
+        if self.0.contains_key("center") {
+            let center = self.expr("center")?;
+            let span = self.optional("span", "0")?;
+            Ok((
+                format!("{{{center}-{span}/2}}"),
+                format!("{{{center}+{span}/2}}"),
+            ))
+        } else {
+            Ok((self.optional("start", "0")?, self.expr("stop")?))
+        }
+    }
+
+    fn sweep(&mut self) -> Result<(String, super::FrequencyGrid<String>)> {
+        use super::Spacing;
+        let explicit = self
+            .0
+            .remove("values")
+            .map(|v| -> Result<Vec<String>> {
+                let list = v
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or("expected values=[frequencies]")?;
+                let values = tokens(list)?
+                    .into_iter()
+                    .map(expression)
+                    .collect::<Result<Vec<_>>>()?;
+                if values.is_empty() {
+                    return Err("empty frequency vector".into());
+                }
+                Ok(values)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let (start, stop, range) = if self.0.contains_key("freq") {
+            let freq = self.expr("freq")?;
+            (freq.clone(), freq, true)
+        } else if !explicit.is_empty()
+            && !self.0.contains_key("center")
+            && !self.0.contains_key("start")
+            && !self.0.contains_key("stop")
+        {
+            // A scalar placeholder lets the native hierarchy bind the analysis terminals.
+            ("1".into(), "1".into(), false)
+        } else {
+            let (start, stop) = self.limits()?;
+            (start, stop, true)
+        };
+        let (scale, count, spacing) = if self.0.contains_key("dec") {
+            ("dec", self.expr("dec")?, Spacing::Native)
+        } else if self.0.contains_key("oct") {
+            ("oct", self.expr("oct")?, Spacing::Native)
+        } else if self.0.contains_key("log") {
+            ("lin", format!("{{{}+1}}", self.expr("log")?), Spacing::Log)
+        } else if self.0.contains_key("lin") {
+            (
+                "lin",
+                format!("{{{}+1}}", self.expr("lin")?),
+                Spacing::Native,
+            )
+        } else if self.0.contains_key("step") {
+            (
+                "lin",
+                "1".into(),
+                Spacing::Step(expression(&self.raw("step")?)?),
+            )
+        } else {
+            ("lin", "51".into(), Spacing::Auto)
+        };
+        Ok((
+            format!("{scale} {count} {start} {stop}"),
+            super::FrequencyGrid {
+                spacing,
+                explicit,
+                range,
+            },
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Master {
+    Cell(usize),
+    Diode,
+    Osdi,
+    Mos1,
+    Mtline,
+}
+#[derive(Default)]
+struct Scope {
+    parent: Option<usize>,
+    masters: BTreeMap<String, Master>,
+}
+pub(super) struct Declarations {
+    scopes: Vec<Scope>,
+    scope: usize,
+    scope_at: Vec<usize>,
+    dc_cards: Vec<usize>,
+    taken: BTreeSet<String>,
+    pub(super) osdi: Option<(String, zams_solve::SourceLine)>,
+    pub(super) grids: Vec<(String, super::FrequencyGrid<String>, String)>,
+    pub(super) hb_tags: Vec<String>,
+    pub(super) pac_sources: BTreeMap<String, String>,
+    pub(super) dc_grids: Vec<super::DcGrid>,
+    pub(super) grid_card: Option<String>,
+    pub(super) sp: Option<super::SpAnalysis>,
+    pub(super) device: Option<super::Device>,
+    pub(super) alias: Option<(String, String)>,
+}
+impl Declarations {
+    pub fn new(lines: &[Line]) -> Result<Self> {
+        let mut scopes = vec![Scope::default()];
+        let mut current = 0;
+        let mut taken = BTreeSet::new();
+        let mut scope_at = Vec::with_capacity(lines.len());
+        let mut dc_cards = Vec::new();
+        let mut instances = BTreeSet::new();
+        // SPICE folds node names. Check the original spellings before any
+        // extended instance is lowered to a SPICE card.
+        let globals: BTreeSet<_> = lines
+            .iter()
+            .filter_map(|l| {
+                let (cmd, args) = split(&l.text);
+                (cmd == "global" || (l.spice && cmd.eq_ignore_ascii_case(".global")))
+                    .then_some(args)
+            })
+            .flat_map(str::split_whitespace)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let mut spellings = BTreeMap::new();
+        for (index, line) in lines.iter().enumerate() {
+            scope_at.push(current);
+            let (cmd, _) = split(&line.text);
+            taken.insert(cmd.to_ascii_lowercase());
+            let words = tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
+            let name = words.get(1).copied().unwrap_or("");
+            if !line.spice
+                && matches!(words.as_slice(),[_,pins,master,..] if pins.starts_with('(') && !matches!(*master, "noise" | "tf" | "xf"))
+            {
+                if !instances.insert((current, words[0].to_ascii_lowercase())) {
+                    return Err(format!(
+                        "{}: duplicate Spectre instance {}",
+                        line.origin, words[0]
+                    )
+                    .into());
+                }
+                taken.insert(words[0].to_ascii_lowercase());
+            }
+            let keyword = if line.spice {
+                cmd.to_ascii_lowercase()
+            } else {
+                cmd.into()
+            };
+            match keyword.as_str() {
+                "subckt" | ".subckt" => {
+                    let child = scopes.len();
+                    if scopes[current]
+                        .masters
+                        .insert(name.to_ascii_lowercase(), Master::Cell(child))
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "{}: duplicate Spectre declaration {name}",
+                            line.origin
+                        )
+                        .into());
+                    }
+                    scopes.push(Scope {
+                        parent: Some(current),
+                        ..Default::default()
+                    });
+                    current = scopes.len() - 1;
+                }
+                "ends" | ".ends" => current = scopes[current].parent.unwrap_or(0),
+                "model" | ".model" => {
+                    taken.insert(name.to_ascii_lowercase());
+                    let ty = words.get(2).copied().unwrap_or("");
+                    let native = match ty.to_ascii_lowercase().as_str() {
+                        "mtline" if !line.spice => Master::Mtline,
+                        "diode" | "d" | "sw" => Master::Diode,
+                        "nmos" | "pmos" | "mos1" if !line.spice => Master::Mos1,
+                        _ => Master::Osdi,
+                    };
+                    if scopes[current]
+                        .masters
+                        .insert(name.to_ascii_lowercase(), native)
+                        .is_some()
+                    {
+                        return Err(format!("{}: duplicate model {name}", line.origin).into());
+                    }
+                }
+                "global" | "parameters" | ".global" | ".param" => (),
+                _ => {
+                    let sweep = if line.spice {
+                        matches!(keyword.as_str(), "dc" | ".dc")
+                    } else if let [_, "dc", args @ ..] = words.as_slice() {
+                        line.outer.is_some()
+                            || !Params::dc_params(args)
+                                .map_err(|e| super::located(Some(&line.origin), e))?
+                                .0
+                                .is_empty()
+                    } else {
+                        false
+                    };
+                    if sweep {
+                        dc_cards.push(index);
+                    }
+                }
+            }
+            if !line.spice {
+                let mut check = |n: &str| -> Result<()> {
+                    if n.is_empty()
+                        || !n
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.$!:#[]".contains(&b))
+                    {
+                        return Err(
+                            format!("{}: unsupported Spectre node {n:?}", line.origin).into()
+                        );
+                    }
+                    let key = n.to_ascii_lowercase();
+                    let scope = if globals.contains(&key) { 0 } else { current };
+                    let prior = spellings
+                        .entry((scope, key))
+                        .or_insert_with(|| n.to_owned());
+                    if prior != n {
+                        return Err(format!(
+                            "{}: case-distinct Spectre nets {prior} and {n}",
+                            line.origin
+                        )
+                        .into());
+                    }
+                    Ok(())
+                };
+                let pins = match words.as_slice() {
+                    ["subckt", _, group, ..] if group.starts_with('(') => Some(*group),
+                    [_, group, _, ..] if group.starts_with('(') => Some(*group),
+                    _ => None,
+                };
+                if let Some(pins) = pins {
+                    for n in pin_names(pins.trim_matches(['(', ')'])) {
+                        check(n)?;
+                    }
+                }
+                if let ["global", nodes @ ..] = words.as_slice() {
+                    for n in nodes.iter() {
+                        check(n)?;
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            scopes,
+            dc_cards,
+            scope: 0,
+            scope_at,
+            taken,
+            osdi: None,
+            grids: Default::default(),
+            dc_grids: Vec::new(),
+            hb_tags: Vec::new(),
+            pac_sources: BTreeMap::new(),
+            grid_card: None,
+            sp: None,
+            device: None,
+            alias: None,
+        })
+    }
+    pub(super) fn cell(&self, index: usize, master: &str) -> bool {
+        matches!(
+            self.master(self.scope_at[index], master),
+            Some(Master::Cell(_))
+        )
+    }
+    fn master(&self, from: usize, name: &str) -> Option<Master> {
+        let mut scope = Some(from);
+        while let Some(i) = scope {
+            if let Some(value) = self.scopes[i].masters.get(&name.to_ascii_lowercase()) {
+                return Some(*value);
+            }
+            scope = self.scopes[i].parent;
+        }
+        None
+    }
+    fn unique_name(&mut self, mut tag: String) -> String {
+        while !self.taken.insert(tag.clone()) {
+            tag.push('_');
+        }
+        tag
+    }
+    pub(super) fn grid_name(&mut self, analysis: &str) -> String {
+        self.unique_name(format!("__zams_{analysis}_grid"))
+    }
+    fn name(&mut self, name: &str, kind: char) -> String {
+        let name = name.to_ascii_lowercase();
+        if name.starts_with(kind) {
+            return name;
+        }
+        let internal = self.unique_name(format!("{kind}__{name}"));
+        self.alias = Some((internal.clone(), name));
+        internal
+    }
+    pub(super) fn xf_instance(
+        &mut self,
+        pins: &[String; 2],
+        sweep: &str,
+        model: &str,
+    ) -> Result<String> {
+        let parts = crate::front::tokens(sweep)?;
+        let [scale, count, start, stop] = parts[..] else {
+            return Err("expected XF sweep scale, count, start and stop".into());
+        };
+        self.device = Some(super::Device::Xf(scale.to_owned()));
+        let name = self.unique_name(format!("n{model}"));
+        Ok(format!(
+            "{name} {} {model} count={count} start={start} stop={stop}",
+            pins.join(" ")
+        ))
+    }
+
+    fn laplace(
+        &mut self,
+        name: &str,
+        pins: &str,
+        filter: super::laplace::Filter,
+        args: &str,
+    ) -> String {
+        let tag = self.grid_name("laplace");
+        self.grid_card = Some(format!(".model {tag} __cli_laplace"));
+        self.device = Some(super::Device::Laplace(filter));
+        format!("{} {pins} {tag}{args}", self.name(name, 'n'))
+    }
+
+    pub(super) fn spice_laplace(&mut self, name: &str, args: &str) -> Result<Option<String>> {
+        let (p, tail) = split(args);
+        let (n, tail) = split(tail);
+        let (tail, td) = crate::cards::take_scalar_option(tail, "TD")?;
+        let Some(card) = crate::devices::laplace::Card::recognize(&tail)? else {
+            return Ok(None);
+        };
+        if td.is_some() {
+            return Err("TD on LAPLACE is unsupported".into());
+        }
+        let [cp, cn] = card.input;
+        let [num, den] = card.polynomials;
+        let (filter, args) =
+            super::laplace::Filter::operands(name.starts_with(['E', 'e']), false, "1", &num, &den)?;
+        Ok(Some(self.laplace(
+            name,
+            &format!("{p} {n} {cp} {cn}"),
+            filter,
+            &args,
+        )))
+    }
+
+    pub(super) fn nport(
+        &mut self,
+        name: &str,
+        pins: &str,
+        file: &str,
+        origin: &zams_solve::SourceLine,
+    ) -> Result<String> {
+        let tag = self.grid_name("nport");
+        self.grid_card = Some(format!(".model {tag} __cli_nport"));
+        self.device = Some(super::Device::Nport(crate::touchstone::filename(
+            file, origin,
+        )?));
+        Ok(format!("{} {pins} {tag}", self.name(name, 'n')))
+    }
+
+    pub(super) fn hb(&mut self, fund: &str, harmonics: &str) -> String {
+        let tag = self.grid_name("hb");
+        self.hb_tags.push(tag.clone());
+        format!(".model {tag} grid fund={fund} harmonics={harmonics}")
+    }
+
+    pub fn lower(
+        &mut self,
+        line: &Line,
+        index: usize,
+        inputs: &mut BTreeSet<PathBuf>,
+        files: &mut pwl::Files,
+    ) -> Result<Option<(bool, String)>> {
+        self.scope = self.scope_at[index];
+        let w = tokens(&line.text)?;
+        let spice = |s| Ok(Some((true, s)));
+        match w.as_slice() {
+            ["model", name, "mtline", rest @ ..] => spice(format!(
+                ".model {name} __cli_mtline {}",
+                super::mtline::operands(Params::read(rest)?.0)?
+            )),
+            ["model", name, "diode", rest @ ..] => {
+                let params = Params::read(rest)?.render(false)?;
+                spice(format!(".model {name} d {params}"))
+            }
+            ["model", name, ty, rest @ ..] => {
+                let mut p = Params::read(rest)?;
+                if self.master(self.scope, name) == Some(Master::Mos1) {
+                    if let Some(level) = p.0.remove("level") {
+                        if number(&level)? != 1. {
+                            return Err(format!("unsupported {ty} level {level}").into());
+                        }
+                    }
+                    let polarity = p.0.remove("type").unwrap_or_else(|| {
+                        if *ty == "pmos" {
+                            "p".into()
+                        } else {
+                            "n".into()
+                        }
+                    });
+                    let model = match polarity.as_str() {
+                        "p" | "pmos" | "-1" => "__cli_pmos1",
+                        "n" | "nmos" | "1" | "+1" => "__cli_nmos1",
+                        _ => return Err(format!("invalid MOS polarity {polarity}").into()),
+                    };
+                    return spice(format!(".model {name} {model} {}", p.render(true)?));
+                }
+                let descriptor = match *ty {
+                    "osdi" => {
+                        p.0.remove("model")
+                            .or_else(|| p.0.remove("module"))
+                            .ok_or("expected OSDI model descriptor")?
+                    }
+                    "psp103" => "psp103va".into(),
+                    "pspnqs103" => "pspnqs103va".into(),
+                    _ => ty.to_string(),
+                };
+                self.osdi
+                    .get_or_insert_with(|| (descriptor.clone(), line.origin.clone()));
+                spice(format!(
+                    ".model {name} {} {}",
+                    descriptor.trim_matches('"'),
+                    p.render(true)?
+                ))
+            }
+            ["parameters" | "subckt" | "ends" | "global", ..] => Ok(None),
+            [_, "dc", rest @ ..] if !rest.is_empty() || line.outer.is_some() => {
+                spice(self.dc(rest, line)?)
+            }
+            [_, "hb", rest @ ..] => {
+                let mut p = Params::read(rest)?;
+                let mut operand = |keys: &[&str]| -> Result<String> {
+                    let raw = keys
+                        .iter()
+                        .find_map(|k| p.0.remove(*k))
+                        .ok_or_else(|| format!("hb requires {}", keys[0]))?;
+                    let scalar = raw
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(&raw)
+                        .trim();
+                    Ok(format!("{{{}}}", expression(scalar)?))
+                };
+                let fund = operand(&["fund", "fundfreqs"])?;
+                let k = operand(&["harmonics", "harms", "maxharms"])?;
+                p.annotate()?;
+                p.finish()?;
+                spice(self.hb(&fund, &k))
+            }
+            [_, "tf", rest @ ..] => spice(Params::read(rest)?.transfer(None)?),
+            [_, group, "tf", rest @ ..] if group.starts_with('(') => {
+                spice(Params::read(rest)?.transfer(Some(group))?)
+            }
+            [_, _, _, analysis @ ("noise" | "xf" | "hbxf" | "hbnoise"), rest @ ..]
+            | [_, _, analysis @ ("noise" | "xf" | "hbxf" | "hbnoise"), rest @ ..]
+            | [_, analysis @ ("ac" | "noise" | "stb" | "sp" | "xf" | "hbac" | "hbxf" | "hbnoise"), rest @ ..] =>
+            {
+                let terminals = &w[1..w.len() - rest.len() - 1];
+                let pins = (!terminals.is_empty()).then(|| terminals.join(" "));
+                let mut p = Params::read(rest)?;
+                let (sweep, grid) = p.sweep()?;
+                // The model-card IR already binds numeric expressions in their
+                // declaring subcircuit. Keep custom grid operands in a private
+                // data-only card until point elaboration has resolved that scope.
+                let mut operands = grid
+                    .explicit
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("f{i}={{{v}}}"))
+                    .collect::<Vec<_>>();
+                if let super::Spacing::Step(v) = &grid.spacing {
+                    operands.push(format!("step={{{v}}}"))
+                }
+                if matches!(*analysis, "sp" | "hbac" | "hbxf" | "hbnoise") {
+                    let parts = crate::front::tokens(&sweep)?;
+                    let [scale, count, start, stop] = parts[..] else {
+                        return Err(format!("invalid {analysis} sweep").into());
+                    };
+                    operands.extend([format!("start={start}"), format!("stop={stop}")]);
+                    if *analysis != "sp" {
+                        operands.push(format!("{scale}={count}"));
+                        if p.0.contains_key("maxsideband") {
+                            operands.push(format!("maxsideband={}", p.expr("maxsideband")?));
+                        }
+                        let tag = self.grid_name(analysis);
+                        let mut instance = None;
+                        if *analysis != "hbac" {
+                            if p.contains("refsideband") {
+                                operands.push(format!("refsideband={}", p.expr("refsideband")?));
+                            }
+                            let voltage = pins.is_some() || p.contains("output");
+                            let current = p.0.remove("oprobe");
+                            if voltage && current.is_some() {
+                                return Err("choose one HB output probe".into());
+                            }
+                            let nodes = if voltage {
+                                p.voltage_output(pins.as_deref())?
+                            } else {
+                                ["0".into(), "0".into()]
+                            };
+                            self.device = Some(super::Device::HbOutput {
+                                voltage,
+                                current,
+                                input: p.0.remove("iprobe"),
+                            });
+                            instance = Some(format!(
+                                "{} {} {tag}",
+                                self.unique_name(format!("n{tag}")),
+                                nodes.join(" ")
+                            ));
+                        }
+                        p.annotate()?;
+                        p.finish()?;
+                        self.grids.push((analysis.to_string(), grid, tag.clone()));
+                        let model = format!(".model {tag} grid {}", operands.join(" "));
+                        if let Some(instance) = instance {
+                            self.grid_card = Some(model);
+                            return spice(instance);
+                        }
+                        return spice(model);
+                    }
+                    operands.push(format!("count={count}"));
+                    let mut ports = Vec::new();
+                    if let Some(list) = p.0.remove("ports") {
+                        let list = list
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .ok_or("expected ports=[names]")?;
+                        ports = tokens(list)?
+                            .into_iter()
+                            .map(str::to_ascii_lowercase)
+                            .collect();
+                        if ports.is_empty() {
+                            return Err("empty SP ports list".into());
+                        }
+                    }
+                    let noise = match p.0.remove("donoise").as_deref() {
+                        None => None,
+                        Some("yes") => Some(true),
+                        Some("no") => Some(false),
+                        _ => return Err("SP donoise requires yes or no".into()),
+                    };
+                    if self
+                        .sp
+                        .replace(super::SpAnalysis {
+                            mixed_mode: match p.0.remove("mode").as_deref() {
+                                None | Some("ss") => false,
+                                Some("mm") => true,
+                                _ => return Err("SP mode requires ss or mm".into()),
+                            },
+                            scale: scale.into(),
+                            ports,
+                            noise,
+                        })
+                        .is_some()
+                    {
+                        return Err("multiple SP analysis cards".into());
+                    }
+                }
+                if *analysis == "xf" {
+                    let pins = p.voltage_output(pins.as_deref())?;
+                    p.annotate()?;
+                    p.finish()?;
+                    let tag = self.grid_name("xf");
+                    self.grids.push(("xf".into(), grid, tag.clone()));
+                    self.grid_card = Some(format!(".model {tag} grid {}", operands.join(" ")));
+                    return spice(self.xf_instance(&pins, &sweep, &tag)?);
+                }
+                let mut tag = String::new();
+                if !operands.is_empty() {
+                    tag = self.grid_name(analysis);
+                    self.grid_card = Some(format!(".model {tag} grid {}", operands.join(" ")));
+                }
+                self.grids.push((analysis.to_string(), grid, tag));
+                p.annotate()?;
+                let args = match *analysis {
+                    "noise" => {
+                        let nodes = p.voltage_output(pins.as_deref())?;
+                        let src =
+                            p.0.remove("iprobe")
+                                .or_else(|| p.0.remove("input"))
+                                .ok_or("noise requires iprobe=input source")?;
+                        format!("v({}) {src} {sweep}", nodes.join(","))
+                    }
+                    "stb" => format!("{} {sweep}", p.raw("probe")?),
+                    _ => sweep,
+                };
+                p.finish()?;
+                if *analysis == "sp" {
+                    return spice(self.grid_card.take().ok_or("missing SP sweep operands")?);
+                }
+                spice(format!(".{analysis} {args}"))
+            }
+            [name, group, master, rest @ ..] if group.starts_with('(') && group.ends_with(')') => {
+                let pins = &group[1..group.len() - 1];
+                if matches!(*master, "svcvs" | "svccs") && !self.cell(index, master) {
+                    let pins: Vec<_> = pin_names(pins).collect();
+                    if pins.len() != 4 {
+                        return Err(format!("{master} requires four terminals").into());
+                    }
+                    let (filter, args) =
+                        super::laplace::Filter::read(*master == "svcvs", Params::read(rest)?)?;
+                    return spice(self.laplace(name, &pins.join(" "), filter, &args));
+                }
+                if *master == "nport" {
+                    let mut params = Params::read(rest)?;
+                    let file = params.raw("file")?;
+                    params.finish()?;
+                    return spice(self.nport(name, pins, &file, &line.origin)?);
+                }
+                if self.master(self.scope, master) == Some(Master::Mtline)
+                    || (*master == "mtline" && self.master(self.scope, master).is_none())
+                {
+                    let model = if *master == "mtline" && self.master(self.scope, master).is_none()
+                    {
+                        let tag = self.grid_name("mtline");
+                        self.grid_card = Some(format!(".model {tag} __cli_mtline"));
+                        tag
+                    } else {
+                        master.to_string()
+                    };
+                    let params = super::mtline::operands(Params::read(rest)?.0)?;
+                    self.device = Some(super::Device::Mtline);
+                    return spice(format!("{} {pins} {model}{params}", self.name(name, 'n')));
+                }
+                if *master == "tline" {
+                    if pins.split_whitespace().count() != 4 {
+                        return Err("tline requires four terminals".into());
+                    }
+                    let mut params = Params::read(rest)?;
+                    let key = if params.0.contains_key("zo") {
+                        "zo"
+                    } else {
+                        "z0"
+                    };
+                    let z0 = params.optional(key, "50")?;
+                    let length = if params.0.contains_key("f") {
+                        format!(
+                            "F={} NL={}",
+                            params.expr("f")?,
+                            params.optional("nl", "0.25")?
+                        )
+                    } else {
+                        format!("TD={}", params.expr("td")?)
+                    };
+                    params.finish()?;
+                    return spice(format!("{} {pins} Z0={z0} {length}", self.name(name, 't')));
+                }
+                if *master == "port" {
+                    if pins.split_whitespace().count() != 2 {
+                        return Err("port requires two terminals".into());
+                    }
+                    let mut p = Params::read(rest)?;
+                    let number = if p.0.contains_key("num") {
+                        format!("num={}", p.expr("num")?)
+                    } else {
+                        String::new()
+                    };
+                    let z0 = p.optional("r", "50")?;
+                    let dc = p.optional("dc", "0")?;
+                    if let Some(ty) = p.0.remove("type") {
+                        if !matches!(ty.as_str(), "dc" | "sine") {
+                            return Err(format!("unsupported port type {ty}").into());
+                        }
+                    }
+                    p.finish()?;
+                    // The native hierarchy resolves terminals and instance expressions.
+                    // Only the metadata template sees this instance.
+                    let tag = self.grid_name("port");
+                    self.grid_card = Some(format!(".model {tag} __cli_port"));
+                    self.device = Some(super::Device::Port);
+                    return spice(format!(
+                        "{} {pins} {tag} {number} r={z0} dc={dc}",
+                        self.name(name, 'n')
+                    ));
+                }
+                if *master == "iprobe" {
+                    if !rest.is_empty() || pins.split_whitespace().count() != 2 {
+                        return Err("iprobe requires two terminals".into());
+                    }
+                    return Ok(Some((false, format!("{name} {group} vsource dc=0"))));
+                }
+                if let Some(kind @ (Master::Mos1 | Master::Osdi)) = self.master(self.scope, master)
+                {
+                    if kind == Master::Mos1 {
+                        self.device = Some(super::Device::Mos1);
+                    }
+                    let name = self.name(name, 'm');
+                    return spice(format!(
+                        "{name} {pins} {master} {}",
+                        Params::read(rest)?.render(false)?
+                    ));
+                }
+                if !matches!(*master, "vsource" | "isource") {
+                    return Ok(None);
+                }
+                let mut p = Params::read(rest)?;
+                if !["mag", "phase", "file", "pacmag", "pacphase"]
+                    .iter()
+                    .any(|k| p.0.contains_key(*k))
+                {
+                    return Ok(None);
+                }
+                if pins.split_whitespace().count() != 2 {
+                    return Err(format!("{master} requires two terminals").into());
+                }
+                let ac = if p.0.contains_key("mag") || p.0.contains_key("phase") {
+                    format!(
+                        " AC {} {}",
+                        p.optional("mag", "1")?,
+                        p.optional("phase", "0")?
+                    )
+                } else {
+                    String::new()
+                };
+                let ty = p.0.remove("type").unwrap_or_else(|| "dc".into());
+                let wave = match ty.as_str() {
+                    "dc" => p.optional("dc", "0")?,
+                    "pwl" | "pwlfile" if p.0.contains_key("file") => {
+                        let points = files.load(&p.raw("file")?, &line.origin, inputs, true)?;
+                        self.device = Some(super::Device::File(points));
+                        "0".into()
+                    }
+                    "pwl" => {
+                        let wave = p.raw("wave")?;
+                        let s = wave
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .ok_or("expected PWL wave vector")?;
+                        let v = s
+                            .split_whitespace()
+                            .map(|x| expression(x).map(|x| format!("{{{x}}}")))
+                            .collect::<Result<Vec<_>>>()?;
+                        format!("PWL({})", v.join(" "))
+                    }
+                    "pulse" => format!(
+                        "PULSE({} {} {} {} {} {} {})",
+                        p.expr("val0")?,
+                        p.expr("val1")?,
+                        p.optional("delay", "0")?,
+                        p.expr("rise")?,
+                        p.expr("fall")?,
+                        p.expr("width")?,
+                        p.expr("period")?
+                    ),
+                    "sine" => format!(
+                        "SIN({} {} {} {} 0 {})",
+                        p.optional("sinedc", "0")?,
+                        p.expr("ampl")?,
+                        p.expr("freq")?,
+                        p.optional("delay", "0")?,
+                        p.optional("sinephase", "0")?
+                    ),
+                    _ => return Err(format!("unsupported Spectre source type {ty}").into()),
+                };
+                let internal = self.name(name, master.chars().next().unwrap());
+                if p.0.contains_key("pacmag") || p.0.contains_key("pacphase") {
+                    let mag = p.optional("pacmag", "1")?;
+                    let phase = p.optional("pacphase", "0")?;
+                    let tag = self.grid_name("pac_source");
+                    let source = if self.device.is_some() {
+                        name.to_ascii_lowercase()
+                    } else {
+                        internal.clone()
+                    };
+                    self.pac_sources.insert(tag.clone(), source);
+                    self.grid_card = Some(format!(".model {tag} grid mag={mag} phase={phase}"));
+                }
+                p.finish()?;
+                spice(format!("{internal} {pins} {wave}{ac}"))
+            }
+            _ => Ok(None),
+        }
+    }
+}

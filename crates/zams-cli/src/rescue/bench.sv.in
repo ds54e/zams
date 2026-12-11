@@ -1,0 +1,32 @@
+// One simulation per conversion. The host returns only the ngspice comparator
+// pin for the DAC history emitted by this instance of the generated controller.
+module rescue_bench;
+    reg clk = 0, reset = 1, cmp = 0;
+    wire [@MSB@:0] trial_code, code;
+    wire sample_en, done;
+    integer pin;
+    `ifdef AMS_STDIN_FOPEN
+    integer replies;
+    `else
+    localparam integer replies = 32'h80000000;
+    `endif
+    zams_rescue dut(clk, reset, cmp, trial_code, sample_en, code, done);
+    initial begin
+        `ifdef AMS_STDIN_FOPEN
+        replies = $fopen("/dev/stdin", "r");
+        `endif
+        #1 clk = 1;
+        #1 clk = 0;
+        reset = 0;
+        while (done === 1'b0) begin
+            $display("TRIAL %0d %b", trial_code, sample_en);
+            $fflush();
+            if ($fscanf(replies, "%d", pin) != 1) $fatal(1, "missing pin");
+            cmp = pin[0];
+            #1 clk = 1;
+            #1 clk = 0;
+        end
+        $display("DONE %0d %b", code, done);
+        $finish;
+    end
+endmodule

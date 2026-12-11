@@ -1,0 +1,719 @@
+use std::fs::{self, File};
+use std::io::{BufRead, Cursor, Read};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+use zams_cli::xwf2::Writer;
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("xwf2-wave-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn writer(&self, name: &str, labels: &[&str]) -> Writer<File> {
+        Writer::new(
+            File::create(self.0.join(name)).unwrap(),
+            &labels.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .arg("wave")
+            .args(args)
+            .current_dir(&self.0)
+            .output()
+            .unwrap()
+    }
+    fn success(&self, args: &[&str]) -> Vec<u8> {
+        let o = self.run(args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        o.stdout
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn slice_and_export_preserve_window_endpoints_and_runs() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["step", "time_s", "v(out)", "x,y"]);
+    for step in [1., 2.] {
+        w.start_run();
+        for (i, t) in [0., 1., 1., 2.].into_iter().enumerate() {
+            w.row(&[step, t, i as f64, 4.]).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    assert_eq!(
+        f.success(&["slice", "a", "--run", "1", "--start", "1", "--end", "1"]),
+        b"step,time_s,v(out),\"x,y\"\n2,1,1,4\n2,1,2,4\n"
+    );
+    assert_eq!(
+        f.success(&[
+            "slice",
+            "--wave-in",
+            "a",
+            "--start",
+            "3",
+            "--probe",
+            "v(out)"
+        ]),
+        b"time_s,v(out)\n"
+    );
+    assert_eq!(
+        f.success(&[
+            "export",
+            "a",
+            "--format",
+            "csv",
+            "--start",
+            "2",
+            "--probe",
+            "v(out),step",
+            "--out",
+            "b.csv"
+        ]),
+        b""
+    );
+    assert_eq!(
+        fs::read(f.0.join("b.csv")).unwrap(),
+        b"time_s,v(out),step\n2,3,1\n2,3,2\n"
+    );
+    for args in [
+        vec!["slice", "a", "--out", "a"],
+        vec!["slice", "a", "--run", "2"],
+        vec!["slice", "a", "--end", "NaN"],
+        vec!["slice", "a", "--probe", "absent"],
+        vec!["export", "a", "--format", "vcd"],
+    ] {
+        assert!(!f.run(&args).status.success(), "{args:?}");
+    }
+}
+
+#[test]
+fn raw_round_trip_reads_each_plot_as_binary64() {
+    let f = Fixture::new();
+    let bits = [
+        0,
+        1 << 63,
+        1,
+        f64::MAX.to_bits(),
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        0x7ff0000000000123,
+        0xfff8000000000456,
+    ];
+    let mut w = f.writer("a", &["step", "time_s", "v(sig)", "i(src)"]);
+    for step in [1., 2.] {
+        w.start_run();
+        for (i, &v) in bits.iter().enumerate() {
+            w.row(&[step, i as f64, f64::from_bits(v), f64::from_bits(!v)])
+                .unwrap();
+        }
+    }
+    w.finish().unwrap();
+    let mut raw = Cursor::new(f.success(&["export", "a", "--format", "raw"]));
+    for run in 0..2 {
+        let mut header = String::new();
+        while !header.ends_with("Binary:\n") {
+            assert!(raw.read_line(&mut header).unwrap() > 0);
+        }
+        assert!(header.contains(&format!("Title: XWF2 run {run}\n")));
+        assert!(header.contains("Flags: real\nNo. Variables: 4\nNo. Points: 8\nVariables:\n\t0\ttime\ttime\n\t1\tstep\tnotype\n\t2\tv(sig)\tvoltage\n\t3\ti(src)\tcurrent\n"));
+        for (i, &v) in bits.iter().enumerate() {
+            for word in [(i as f64).to_bits(), ((run + 1) as f64).to_bits(), v, !v] {
+                let mut bytes = [0; 8];
+                raw.read_exact(&mut bytes).unwrap();
+                assert_eq!(u64::from_le_bytes(bytes), word);
+            }
+        }
+    }
+    assert_eq!(raw.position(), raw.get_ref().len() as u64);
+}
+
+#[test]
+fn find_handles_pruned_subtrees_boundaries_plateaus_and_gaps() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["time_s", "v(x)"]);
+    // Five leaves, with a jump between two constant leaves.
+    for i in 0..32770 {
+        let v = match i {
+            0..8192 => -1.,
+            8192..16384 => 1.,
+            16384..16390 => 0.,
+            16390..32764 => -1.,
+            32764 => f64::NAN,
+            32765 => 1.,
+            _ => -3.,
+        };
+        w.row(&[i as f64, v]).unwrap();
+    }
+    w.start_run();
+    w.row(&[0., 1.]).unwrap();
+    w.finish().unwrap();
+    let args = ["find", "a", "--probe", "v(x)", "--cross", "0"];
+    assert_eq!(
+        f.success(&args),
+        b"row,time_s,direction\n8192,8191.5,rise\n16384,16384,fall\n32766,32765.25,fall\n"
+    );
+    assert_eq!(
+        f.success(&[&args[..], &["--start", "8192", "--end", "16383"]].concat()),
+        b"row,time_s,direction\n"
+    );
+    assert_eq!(
+        f.success(&[&args[..], &["--run", "1"]].concat()),
+        b"row,time_s,direction\n"
+    );
+}
+
+#[test]
+fn diff_detects_one_ulp_at_the_correct_duplicate_timestamp() {
+    let f = Fixture::new();
+    let ulp = f64::from_bits(1f64.to_bits() + 1);
+    for (name, value, final_time) in [("a", 1., 2.), ("b", ulp, 2.), ("c", ulp, 3.)] {
+        let mut w = f.writer(name, &["time_s", "x"]);
+        for (t, x) in [(0., -0.), (1., 1.), (1., value), (final_time, f64::NAN)] {
+            w.row(&[t, x]).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let args = ["diff", "a", "b", "--probe", "x"];
+    let exact = f.run(&args);
+    assert!(!exact.status.success());
+    let summary = String::from_utf8(exact.stdout).unwrap();
+    let fields: Vec<&str> = summary.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(&fields[..3], &["x", "4", "1"]);
+    assert_eq!(fields[3].parse::<f64>().unwrap(), f64::EPSILON);
+    assert_eq!(fields[4].parse::<f64>().unwrap(), f64::EPSILON / 2.);
+    assert_eq!(fields[5], "1");
+    f.success(&[&args[..], &["--rtol", "1e-15"]].concat());
+    assert_eq!(
+        f.success(&["diff", "a", "a"]),
+        b"probe,samples,mismatches,max_abs,rms,time_s\nx,4,0,0,0,\n"
+    );
+    let err = f.run(&["diff", "a", "c"]);
+    assert!(!err.status.success());
+    assert!(String::from_utf8(err.stderr)
+        .unwrap()
+        .contains("time grids differ"));
+}
+
+#[test]
+fn diff_checks_every_run_and_requires_matching_run_counts() {
+    let f = Fixture::new();
+    for (name, values) in [("a", &[1., 2.][..]), ("b", &[1., 3.]), ("c", &[1.])] {
+        let mut w = f.writer(name, &["time_s", "x"]);
+        for value in values {
+            w.start_run();
+            w.row(&[0., *value]).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    assert!(!f.run(&["diff", "a", "b"]).status.success());
+    assert!(!f.run(&["diff", "a", "c"]).status.success());
+    f.success(&["diff", "a", "b", "--run", "0"]);
+    f.writer("empty", &["time_s", "x"]).finish().unwrap();
+    assert!(!f.run(&["diff", "empty", "empty"]).status.success());
+}
+
+#[test]
+fn diff_extreme_opposite_values_can_have_finite_rms() {
+    let f = Fixture::new();
+    for (name, x) in [("a", 1e308), ("b", -1e308)] {
+        let mut w = f.writer(name, &["time_s", "x"]);
+        for i in 0..4 {
+            w.row(&[f64::from(i), if i == 0 { x } else { 0. }]).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let csv = String::from_utf8(f.success(&["diff", "a", "b", "--rtol", "2"])).unwrap();
+    let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(fields[3], "inf");
+    assert_eq!(fields[4].parse::<f64>().unwrap(), 1e308);
+    let run = f.run(&["diff", "a", "b", "--start", "10"]);
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("empty"));
+}
+
+#[path = "../../zams-solve/tests/support/json.rs"]
+#[allow(dead_code)]
+mod json;
+
+impl Fixture {
+    /// Compare the complete round-trippable report, including signed zeros.
+    fn post(&self, args: &[&str]) -> json::Json {
+        let pruned = self.success(args);
+        let mut scan = args.to_vec();
+        scan.push("--no-prune");
+        assert_eq!(pruned, self.success(&scan), "{args:?}");
+        json::parse(std::str::from_utf8(&pruned).unwrap())
+    }
+}
+
+#[test]
+fn offline_matches_online_measurements_on_accepted_endpoints() {
+    let f = Fixture::new();
+    let cards = [
+        "tran trajectory find v(out,ref) at={123u + .45u}",
+        "tran slope deriv v(out) at=555.55u",
+        "tran crossing when v(out)=0.25 rise=last td=1m",
+        "tran edge_slope deriv i(vin) when v(out)=0 fall=2",
+        "tran delay trig v(out) val=0.2 rise=1 targ v(out) val=-0.2 fall=2",
+        "tran clock trig at=0 targ at=1.25m",
+        "tran minimum min v(out) from=1.33u to=2.4m",
+        "tran maximum max v(out) from=99u to=888u",
+        "tran average avg i(vin) from=33.333u to=2.4m",
+        "tran energy integ v(out,ref) from=13u to={1.75m * cos(2*pi)}",
+        "tran rms rms v(0,out)",
+    ];
+    let mut deck = String::from("measurement grid\nVin out 0 sin(0 1 1k)\nVref ref 0 1.3\nRload out 0 1k\n.tran 125u 2.5m\n");
+    for card in cards {
+        deck.push_str(&format!(".meas {card}\n"));
+    }
+    deck.push_str(".end\n");
+    fs::write(f.0.join("a.sp"), deck).unwrap();
+    let sim = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&f.0)
+        .args([
+            "sim",
+            "--netlist",
+            "a.sp",
+            "--probe",
+            "v(out),v(ref),i(vin)",
+            "--wave-out",
+            "a.xwf2",
+            "--wave-grid",
+            "accepted",
+            "--json-out",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sim.stderr)
+    );
+    let online = json::parse(std::str::from_utf8(&sim.stdout).unwrap());
+    fs::remove_file(f.0.join("a.sp")).unwrap();
+    for card in cards {
+        let name = card.split_whitespace().nth(1).unwrap();
+        let post = f.post(&["meas", "a.xwf2", "--meas", &format!(".meas {card}")]);
+        assert_eq!(
+            post["measurements"][name].number().to_bits(),
+            online["measurements"][name].number().to_bits(),
+            "{card}"
+        );
+    }
+}
+
+#[test]
+fn sampled_peaks_and_edges_across_pruned_subtrees() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(p)", "v(n)"]);
+    w.row(&[99999., -1000., 0.]).unwrap();
+    w.start_run();
+    // Non-power-of-two tree, partial end blocks, two arrivals precisely on
+    // storage boundaries and an equal-magnitude negative peak later.
+    let boundary = 8192 * 3 - 1;
+    for i in 0..8192 * 8 + 13 {
+        let v = if i < boundary {
+            -1.
+        } else if i < boundary + 8192 * 3 {
+            5.
+        } else {
+            -5.
+        };
+        w.row(&[i as f64, v + 1., 1.]).unwrap();
+    }
+    w.finish().unwrap();
+    let report = f.post(&[
+        "soa", "wave", "--probe", "v(p,n)", "--limit", "5", "--run", "1",
+    ]);
+    assert!(matches!(report["sampled_grid"], json::Json::True));
+    assert!(matches!(report["violated"], json::Json::False));
+    assert_eq!(report["value"].number(), 5.);
+    assert_eq!(report["time_s"].number(), boundary as f64);
+    for (op, expected) in [
+        ("when v(p,n)=0 rise=1", boundary as f64 - 1. + 1. / 6.),
+        (
+            "when v(p,n)=0 cross=last",
+            (boundary + 8192 * 3) as f64 - 0.5,
+        ),
+        (
+            "trig v(p,n) val=0 rise=1 targ at=17.5",
+            17.5 - (boundary as f64 - 1. + 1. / 6.),
+        ),
+        ("avg v(p,n) from=53000.25 to=60000.75", -5.),
+    ] {
+        let value = f.post(&[
+            "meas",
+            "wave",
+            "--meas",
+            &format!("tran m {op}"),
+            "--run",
+            "1",
+        ]);
+        assert_eq!(
+            value["measurements"]["m"].number().to_bits(),
+            expected.to_bits()
+        );
+    }
+    assert!(!f
+        .run(&[
+            "meas",
+            "wave",
+            "--run",
+            "1",
+            "--start",
+            &boundary.to_string(),
+            "--meas",
+            "tran m when v(p,n)=0 rise=1"
+        ])
+        .status
+        .success());
+}
+
+#[test]
+fn four_integrates_irregular_linear_segments_and_clips_the_final_period() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "signal"]);
+    // Early history lies outside the Fourier window. The final second is a
+    // symmetric triangle of amplitude 1, with its positive peak at phase 1/4.
+    for i in 0..25000 {
+        w.row(&[i as f64 / 30000., 10.]).unwrap();
+    }
+    let mut last = (0.875, 9.5);
+    for (t, y) in [
+        last,
+        (1.125, 10.5),
+        (1.25, 11.),
+        (1.37, 10.52),
+        (1.75, 9.),
+        (1.75, 9.),
+        (2., 10.),
+    ] {
+        for i in 1..=4 {
+            let u = f64::from(i) / 4.;
+            w.row(&[last.0 + (t - last.0) * u, last.1 + (y - last.1) * u])
+                .unwrap();
+        }
+        last = (t, y);
+    }
+    w.finish().unwrap();
+    let report = f.post(&[
+        "four",
+        "wave",
+        "--probe",
+        "signal",
+        "--fundamental",
+        "1",
+        "--harmonics",
+        "3",
+    ]);
+    let bins = report["harmonics"].array();
+    let fundamental = 8. / std::f64::consts::PI.powi(2);
+    for (k, expected) in [10., fundamental, 0., fundamental / 9.]
+        .into_iter()
+        .enumerate()
+    {
+        assert!((bins[k]["amplitude"].number() - expected).abs() < 1e-13);
+    }
+    assert!((bins[1]["phase_deg"].number() + 90.).abs() < 1e-12);
+    assert!((report["thd_percent"].number() - 100. / 9.).abs() < 1e-12);
+    for (flag, value) in [("--harmonics", "0"), ("--start", "1.1")] {
+        assert!(!f
+            .run(&[
+                "four",
+                "wave",
+                "--probe",
+                "signal",
+                "--fundamental",
+                "1",
+                flag,
+                value
+            ])
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn post_pruning_skips_payload_io() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)"]);
+    const BLOCK: usize = 8192;
+    for i in 0..8 * BLOCK {
+        let value = match i {
+            0 => -10.,
+            i if i >= 7 * BLOCK => (i % 100) as f64 / 100.,
+            _ => -1.,
+        };
+        w.row(&[i as f64, value]).unwrap();
+    }
+    w.finish().unwrap();
+    // Break only the payload checksum of the fourth signal block. The index
+    // remains valid, so reading this payload is observable even on a warm cache.
+    let path = f.0.join("wave");
+    let mut bytes = fs::read(&path).unwrap();
+    let footer = bytes.len() - 32;
+    let tree = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
+    let leaf_entry = tree + 36 * (15 + 10);
+    let offset = u64::from_le_bytes(bytes[leaf_entry..leaf_entry + 8].try_into().unwrap()) as usize;
+    bytes[offset + 1] ^= 1;
+    fs::write(path, bytes).unwrap();
+    for args in [
+        vec![
+            "eye",
+            "wave",
+            "--probe",
+            "v(out)",
+            "--ui",
+            "2",
+            "--threshold",
+            "-0.5",
+        ],
+        vec!["soa", "wave", "--probe", "v(out)", "--limit", "9"],
+        vec!["meas", "wave", "--meas", "tran hit when v(out)=0.5 rise=1"],
+        vec!["meas", "wave", "--meas", "tran trough min v(out)"],
+        vec!["four", "wave", "--probe", "v(out)", "--fundamental", "0.01"],
+    ] {
+        f.success(&args);
+        let mut scan = args.clone();
+        scan.push("--no-prune");
+        assert!(!f.run(&scan).status.success(), "{args:?}");
+    }
+}
+
+#[test]
+fn extrema_preserve_sampled_endpoints() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)"]);
+    for i in 0..5 * 8192 {
+        let value = if i == 0 {
+            0.5
+        } else if i < 4 * 8192 {
+            1e16
+        } else {
+            1.
+        };
+        w.row(&[i as f64, value]).unwrap();
+    }
+    w.finish().unwrap();
+    // The falling segment ends at 1. The first sample remains the true minimum.
+    let result = f.post(&["meas", "wave", "--meas", "tran trough min v(out)"]);
+    assert_eq!(
+        result["measurements"]["trough"].number().to_bits(),
+        0.5_f64.to_bits()
+    );
+}
+
+#[test]
+fn find_preserves_extreme_endpoints_and_interpolates_opposite_signs() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(x)"]);
+    w.row(&[0., f64::MAX]).unwrap();
+    w.row(&[1., -f64::MAX]).unwrap();
+    w.row(&[2., -1.]).unwrap();
+    w.finish().unwrap();
+    for (at, expected) in [(0., f64::MAX), (0.5, 0.), (1., -f64::MAX), (2., -1.)] {
+        let r = f.post(&[
+            "meas",
+            "wave",
+            "--meas",
+            &format!("tran x find v(x) at={at}"),
+        ]);
+        assert_eq!(r["measurements"]["x"].number(), expected);
+    }
+    let crossing = f.post(&["meas", "wave", "--meas", "tran edge when v(x)=0 fall=1"]);
+    assert_eq!(crossing["measurements"]["edge"].number(), 0.5);
+}
+
+#[test]
+fn soa_checks_every_selected_sample_for_nonfinite_values() {
+    let f = Fixture::new();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut w = f.writer("wave", &["time_s", "v(x)"]);
+        for i in 0..(4 * 8192) {
+            let value = match i {
+                0 => 9.,
+                25000 => bad,
+                _ => 1.,
+            };
+            w.row(&[i as f64, value]).unwrap();
+        }
+        w.finish().unwrap();
+        let args = ["soa", "wave", "--probe", "V(X)", "--limit", "10"];
+        for extra in [&[][..], &["--no-prune"]] {
+            let r = f.run(&[&args[..], extra].concat());
+            assert!(!r.status.success() && r.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&r.stderr).contains("non-finite SOA sample"));
+        }
+        assert_eq!(
+            f.post(&[&args[..], &["--end", "24999"]].concat())["value"].number(),
+            9.
+        );
+    }
+}
+
+#[test]
+fn post_queries_require_a_run_and_canonicalize_differential_probe_names() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "V(p, N)"]);
+    for gain in [1., 2.] {
+        w.start_run();
+        for i in 0..=16 {
+            w.row(&[i as f64, gain * i as f64]).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    for (args, key, expected) in [
+        (
+            vec!["soa", "wave", "--probe", " V(P, N) ", "--limit", "20"],
+            "value",
+            32.,
+        ),
+        (
+            vec![
+                "four",
+                "wave",
+                "--probe",
+                " V(P, N) ",
+                "--fundamental",
+                "0.0625",
+                "--harmonics",
+                "2",
+            ],
+            "harmonics",
+            16.,
+        ),
+        (
+            vec!["meas", "wave", "--meas", "tran hi max v(p,n)"],
+            "measurements",
+            32.,
+        ),
+    ] {
+        let r = f.run(&args);
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--run"));
+        let r = f.post(&[&args[..], &["--run", "1"]].concat());
+        if key != "measurements" {
+            assert_eq!(r["probe"].string(), "v(p,n)");
+        }
+        let val = match key {
+            "measurements" => r[key]["hi"].number(),
+            "harmonics" => r[key].array()[0]["amplitude"].number(),
+            _ => r[key].number(),
+        };
+        assert_eq!(val, expected);
+    }
+}
+
+#[test]
+fn four_uses_requested_period_at_large_absolute_times_and_rejects_sparse_samples() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "x"]);
+    for i in 0..=16 {
+        let t = f64::from(i);
+        w.row(&[2_f64.powi(52) + t, t]).unwrap();
+    }
+    // Duplicate timestamps cannot increase the sampling resolution.
+    for _ in 0..32 {
+        w.row(&[2_f64.powi(52) + 16., 16.]).unwrap();
+    }
+    w.finish().unwrap();
+    let hz = (1_f64 / 8.5).to_string();
+    let args = [
+        "four",
+        "wave",
+        "--probe",
+        "x",
+        "--fundamental",
+        &hz,
+        "--harmonics",
+    ];
+    let r = f.post(&[&args[..], &["1"]].concat());
+    assert!((r["harmonics"].array()[0]["amplitude"].number() - 11.75).abs() < 1e-13);
+    let r = f.run(&[&args[..], &["5"]].concat());
+    assert!(
+        !r.status.success() && String::from_utf8_lossy(&r.stderr).contains("samples per period")
+    );
+}
+
+#[test]
+fn four_checks_only_the_part_of_a_segment_inside_the_period() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "x"]);
+    w.row(&[0., 0.]).unwrap();
+    for i in 17..=32 {
+        let t = f64::from(i) / 16.;
+        w.row(&[t, t]).unwrap();
+    }
+    w.finish().unwrap();
+    let report = f.post(&[
+        "four",
+        "wave",
+        "--probe",
+        "x",
+        "--fundamental",
+        "1",
+        "--harmonics",
+        "2",
+    ]);
+    assert!((report["harmonics"].array()[0]["amplitude"].number() - 1.5).abs() < 1e-14);
+}
+
+#[test]
+fn find_retains_the_small_weight_near_the_right_endpoint() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(x)"]);
+    let span = 2_f64.powi(60);
+    w.row(&[-span, span]).unwrap();
+    w.row(&[1., 0.]).unwrap();
+    w.finish().unwrap();
+    let result = f.post(&["meas", "wave", "--meas", "tran x find v(x) at=0"]);
+    assert_eq!(result["measurements"]["x"].number(), 1.);
+}
+
+#[test]
+fn soa_uses_recorded_ground_samples_including_differential_probes() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(x)", "v(0)"]);
+    w.row(&[0., 1., f64::NAN]).unwrap();
+    w.finish().unwrap();
+    for probe in ["V(0)", "v(x,0)", "v(0,x)"] {
+        for extra in [&[][..], &["--no-prune"]] {
+            let r = f.run(
+                &[
+                    &["soa", "wave", "--probe", probe, "--limit", "3"][..],
+                    extra,
+                ]
+                .concat(),
+            );
+            assert!(!r.status.success());
+            assert!(
+                String::from_utf8_lossy(&r.stderr).contains("non-finite SOA sample NaN at row 0")
+            );
+        }
+    }
+    let mut implicit = f.writer("implicit", &["time_s", "v(x)"]);
+    implicit.row(&[0., 1.]).unwrap();
+    implicit.finish().unwrap();
+    assert_eq!(
+        f.post(&["soa", "implicit", "--probe", "v(0)", "--limit", "1"])["value"].number(),
+        0.
+    );
+}
+
+#[path = "wave/cdr.rs"]
+mod cdr;
+#[path = "wave/eye.rs"]
+mod eye;

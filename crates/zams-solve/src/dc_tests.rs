@@ -1,0 +1,493 @@
+use super::*;
+
+#[path = "../tests/support/control_probe.rs"]
+mod control_probe;
+
+struct Polynomial {
+    node: [Node; 1],
+    law: fn(f64) -> (f64, f64),
+}
+impl DeviceEval for Polynomial {
+    fn nodes(&self) -> &[Node] {
+        &self.node
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+        (s.f[0], s.jf[0]) = (self.law)(p.x[0]);
+        Default::default()
+    }
+}
+
+fn one_port(law: fn(f64) -> (f64, f64)) -> Result<Circuit> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.device(Box::new(Polynomial { node: [p], law }));
+    b.build()
+}
+
+fn search<'a>(c: &'a Circuit, stop: &'a AtomicBool) -> DcSearch<'a> {
+    DcSearch::new(c, 0., &Backend::Auto, DcTerms::CLEAN, stop)
+}
+
+#[test]
+fn watchdog_backtracks_until_terminal_residual_decreases() -> Result<()> {
+    let c = one_port(|x| (x.powi(3) - 2. * x + 2., 3. * x * x - 2.))?;
+    let mut w = c.workspace.lock().unwrap();
+    w.mode = DC_MODE;
+    w.stamp(&c, 0., &[1.], Equation::Dc(DcTerms::CLEAN));
+    let (next, _) = c.watchdog(
+        0.,
+        &[1.],
+        &[0.],
+        DcTerms::CLEAN,
+        1.,
+        1.,
+        &mut w,
+        None,
+        &[],
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(next, [0.75]);
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_a_device_sample_stops_recovery_loops() -> Result<()> {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    let c = one_port(|x| {
+        STOP.store(true, Ordering::Relaxed);
+        (x * x - 1., 2. * x)
+    })?;
+    let cancelled = error("DC candidate superseded");
+    let path = search(&c, &STOP);
+
+    STOP.store(false, Ordering::Relaxed);
+    let terms = DcTerms {
+        watchdog: false,
+        ..DcTerms::CLEAN
+    };
+    assert_eq!(path.newton(&[2.], terms).unwrap_err(), cancelled);
+
+    STOP.store(false, Ordering::Relaxed);
+    assert_eq!(path.pta(&[1.], 1e-9).unwrap_err(), cancelled);
+    STOP.store(false, Ordering::Relaxed);
+    assert_eq!(path.scc(&[1.]).unwrap_err(), cancelled);
+
+    let mut w = c.workspace.lock().unwrap();
+    w.stamp(&c, 0., &[2.], Equation::Dc(terms));
+    STOP.store(false, Ordering::Relaxed);
+    assert_eq!(
+        c.watchdog(0., &[2.], &[1.], terms, 1., 1., &mut w, None, &[], &STOP)
+            .unwrap_err(),
+        cancelled
+    );
+    Ok(())
+}
+
+#[test]
+fn bordered_solve_at_singular_fold_and_continuation_through_two_turns() -> Result<()> {
+    let c = one_port(|x| (x.powi(3) - 3. * x - 3., 3. * x * x - 3.))?;
+    let stop = AtomicBool::new(false);
+    let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+    let (dx, dl) = (0.2, -0.3);
+    let v = path.bordered(&Matrix::new(1), &[2.], &[1., 0.], &[2. * dl], dx)?;
+    assert_eq!(v, [dx, dl]);
+    // The largest old tangent component can be a singular choice of border
+    // at the new bias. The augmented system still has a unique solution.
+    let mut j = Matrix::new(2);
+    j.add(1, 1, 1.);
+    path.backend = &Backend::Auto;
+    let v = path.bordered(&j, &[1., 0.], &[0.5, 1., 0.], &[3., 2.], 2.5)?;
+    assert_eq!(v, [1., 2., 3.]);
+    assert_eq!(path.bordered_pivots, 3);
+    // F has extrema at -1 and +1. Along the zero curve from -2.5 to the
+    // only real root, the homotopy parameter must change direction twice.
+    let x = path.arclength(&[-2.5], 0.1, |_| ())?;
+    assert!(x[0] > 2. && (x[0].powi(3) - 3. * x[0] - 3.).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn bordered_tries_every_column_until_superseded() -> Result<()> {
+    let c = one_port(|x| (x, 1.))?;
+    let stop = AtomicBool::new(false);
+    let mut path = search(&c, &stop);
+    // Only the last state column can repair this fold's singular tangent.
+    let n = 64;
+    let mut j = Matrix::new(n);
+    for i in 0..n - 1 {
+        j.add(i, i, 1.);
+    }
+    let mut b = vec![0.; n];
+    b[n - 1] = 1.;
+    let mut tangent = vec![1.; n + 1];
+    tangent[n] = 0.;
+    let rhs = vec![0.; n];
+    let solution = path.bordered(&j, &b, &tangent, &rhs, 1.)?;
+    assert_eq!(solution[n - 1], 1.);
+    assert_eq!(path.bordered_pivots, n);
+
+    stop.store(true, Ordering::Relaxed);
+    assert!(path.bordered(&j, &b, &tangent, &rhs, 1.).is_err());
+    assert_eq!(path.bordered_pivots, n);
+    Ok(())
+}
+
+#[test]
+fn superseded_border_skips_the_second_rhs() -> Result<()> {
+    let c = one_port(|x| (x, 1.))?;
+    let stop = AtomicBool::new(true);
+    let mut j = Matrix::new(1);
+    j.add(0, 0, 1.);
+    // The pivot is already selected. The first RHS is valid, while trying
+    // the second RHS would produce a numerical failure instead of cancellation.
+    let err = search(&c, &stop)
+        .bordered_at(&j, &[f64::NAN], &[0., 1.], &[1.], 0., 1)
+        .unwrap_err();
+    assert_eq!(err, error("DC candidate superseded"));
+    Ok(())
+}
+
+#[test]
+fn rosenbrock_step_uses_off_diagonal_osdi_charge() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    let n = b.node("n");
+    b.current(GROUND, p, Source::Dc(1e-3));
+    b.resistor(p, GROUND, 1e3);
+    b.resistor(n, GROUND, 2e3);
+    // The test ABI model stamps 1 mS + model gmin and 2 fF between p and n.
+    unsafe {
+        b.load_osdi_library(control_probe::library(true))?;
+    }
+    b.add_osdi_instance(
+        "control_probe",
+        &[],
+        &[],
+        &[("size".into(), 1.)],
+        &[p, n],
+        27.,
+    )?;
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let path = search(&c, &stop);
+    let (r, _) = path.sample(&[0., 0.])?;
+    assert_eq!(c.excursion(&[0.8, -0.8]), 1.6);
+    let h = 2e-12;
+    let d = path.rosenbrock_step(&[0., 0.], &r, h)?;
+    let coupling = 1e-3 + 1e-12 + 2e-15 / h;
+    let det = 1e-3 * 0.5e-3 + 1.5e-3 * coupling;
+    let expected = [1e-3 * (0.5e-3 + coupling) / det, 1e-3 * coupling / det];
+    assert!(d.iter().zip(expected).all(|(v, w)| (v - w).abs() < 1e-13));
+    Ok(())
+}
+
+#[test]
+fn portfolio_commits_lowest_passing_lane_and_rejects_shunt_only_balance() -> Result<()> {
+    let c = one_port(|x| (x * x - 1., 2. * x))?;
+    for _ in 0..4 {
+        assert_eq!(c.dc(0., &Backend::Auto)?, [1.]);
+        assert_eq!(c.dc_stats().portfolio_index, Some(0));
+    }
+    let impossible = one_port(|_| (1e-6, 0.))?;
+    assert!(impossible.dc(0., &Backend::Auto).is_err());
+    assert!(impossible.dc_stats().portfolio_index.is_none());
+    Ok(())
+}
+
+#[test]
+fn scc_solves_in_dependency_order_despite_reverse_node_order() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let downstream = b.node("downstream");
+    let upstream = b.node("upstream");
+    b.device(Box::new(Polynomial {
+        node: [downstream],
+        law: |x| (x + x.powi(3), 1. + 3. * x * x),
+    }));
+    b.vccs(downstream, GROUND, upstream, GROUND, -1.);
+    b.resistor(upstream, GROUND, 1.);
+    b.current(GROUND, upstream, Source::Dc(2.));
+    let c = b.build()?;
+    assert_eq!(c.dc_blocks()?, &[vec![(1, 1)], vec![(0, 0)]]);
+    let stop = AtomicBool::new(false);
+    let x = search(&c, &stop).scc(&c.initial())?;
+    assert!((x[0] - 1.).abs() < 1e-10 && x[1] == 2.);
+    Ok(())
+}
+
+/// Track the orientation of accepted points, so a direct polish at a remote
+/// root cannot masquerade as following the unstable branch between the folds.
+fn through_folds(c: &Circuit, seed: &[f64]) -> Result<Vec<f64>> {
+    let stop = AtomicBool::new(false);
+    let mut previous = 0.;
+    let mut increasing = true;
+    let mut turns = 0;
+    let x = search(c, &stop).arclength(seed, 0.025, |lambda| {
+        let forward = lambda > previous;
+        if forward != increasing {
+            turns += 1;
+        }
+        previous = lambda;
+        increasing = forward;
+    })?;
+    assert!(turns >= 2, "only observed {turns} folds");
+    assert!(c.dc_residual(0., &x)?.iter().all(|v| v.abs() < 1e-10));
+    Ok(x)
+}
+
+#[test]
+fn arclength_follows_bandgap_startup_branch() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let unit = b.node("unit");
+    let ptat = b.node("ptat");
+    let area8 = b.node("area8");
+    let out = b.node("ref");
+    b.diode(unit, GROUND, 1e-15, 0.026);
+    b.diode(area8, GROUND, 8e-15, 0.026);
+    b.resistor(out, unit, 1e4);
+    b.resistor(out, ptat, 1e4);
+    b.resistor(ptat, area8, 1e3);
+    b.vcvs(out, GROUND, unit, ptat, 1e4);
+    b.current(GROUND, unit, Source::Dc(1e-6));
+    let c = b.build()?;
+    let x = through_folds(&c, &c.initial())?;
+    assert!((1.1..1.3).contains(&x[out.0]));
+    Ok(())
+}
+
+#[test]
+fn arclength_follows_sram_write_branch() -> Result<()> {
+    let cell = |write| -> Result<Circuit> {
+        let mut b = CircuitBuilder::new();
+        let dd = b.node("dd");
+        let q = b.node("q");
+        let qb = b.node("qb");
+        b.voltage(dd, GROUND, Source::Dc(1.2));
+        for (out, input) in [(q, qb), (qb, q)] {
+            b.mos1(Mos1::new(crate::MosType::Pmos, out, input, dd, dd));
+            b.mos1(Mos1::new(crate::MosType::Nmos, out, input, GROUND, GROUND));
+        }
+        b.mos1(Mos1::new(crate::MosType::Nmos, q, GROUND, dd, GROUND));
+        b.mos1(Mos1::new(crate::MosType::Nmos, qb, GROUND, GROUND, GROUND));
+        b.current(GROUND, q, Source::Dc(write));
+        b.build()
+    };
+    let before = cell(4e-4)?;
+    let seed = before.dc(0., &Backend::Auto)?;
+    let after = cell(-4e-4)?;
+    let x = through_folds(&after, &seed)?;
+    let q = after.node("q").unwrap().0;
+    assert!(seed[q] > 1. && x[q] < 0.);
+    Ok(())
+}
+
+#[test]
+fn recovery_lanes_share_the_sweep_thread_budget() -> Result<()> {
+    use std::{collections::HashSet, sync::Mutex, thread};
+
+    struct TrackedRoot {
+        node: [Node; 1],
+        threads: Arc<Mutex<HashSet<thread::ThreadId>>>,
+    }
+    impl DeviceEval for TrackedRoot {
+        fn nodes(&self) -> &[Node] {
+            &self.node
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+            self.threads.lock().unwrap().insert(thread::current().id());
+            let x = p.x[0];
+            // Singular initial tangent forces DC recovery on every cold start.
+            (s.f[0], s.jf[0]) = (x * x - 1., 2. * x);
+            Default::default()
+        }
+    }
+
+    let mut b = CircuitBuilder::new();
+    let root = b.node("root");
+    let threads = Arc::new(Mutex::new(HashSet::new()));
+    b.device(Box::new(TrackedRoot {
+        node: [root],
+        threads: threads.clone(),
+    }));
+    let p = b.node("p");
+    unsafe {
+        b.load_osdi_library(control_probe::library(false))?;
+    }
+    b.add_osdi_instance(
+        "control_probe",
+        &[],
+        &[],
+        &[("size".into(), 1.)],
+        &[p, GROUND],
+        27.,
+    )?;
+    let c = b.build()?;
+    c.set_osdi_workers(3);
+    let worker = c.worker_clone()?;
+    threads.lock().unwrap().clear();
+    worker.dc(0., &Backend::Sparse)?;
+    assert_eq!(worker.dc_stats().portfolio_index, Some(0));
+    assert_eq!(worker.workspace.lock().unwrap().workers, 3);
+    assert!(threads.lock().unwrap().len() <= 3);
+
+    let plan = PelgromMismatch::new(&c, &[])?;
+    for (trials, budget) in [(4, 1), (4, 2), (2, 4)] {
+        threads.lock().unwrap().clear();
+        let result = plan.run_dc(17, trials, budget, &Backend::Sparse)?;
+        assert!(result.iter().all(|x| x[root.0] == 1.));
+        assert!((trials.min(budget)..=budget).contains(&threads.lock().unwrap().len()));
+    }
+    Ok(())
+}
+
+#[test]
+fn large_native_recovery_is_ordered_through_a_fallback() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let root = b.node("root");
+    b.device(Box::new(Polynomial {
+        node: [root],
+        law: |x| (1e-3 * x.powi(3), 3e-3 * x * x),
+    }));
+    b.current(GROUND, root, Source::Dc(1e-3));
+    // The cubic's zero initial derivative defeats direct and zero-source Newton.
+    // Cancel the first Gmin shunt on another row so that PTA must win.
+    let shunt = b.node("shunt");
+    b.vccs(shunt, GROUND, shunt, GROUND, -1e-3);
+    let probe = b.node("probe");
+    b.current(GROUND, probe, Source::Pwl(vec![(0., 1e-3), (1e-12, 2e-3)]));
+    unsafe {
+        b.load_osdi_library(control_probe::library(false))?;
+    }
+    for _ in 0..256 {
+        b.add_osdi_instance(
+            "control_probe",
+            &[],
+            &[],
+            &[("size".into(), 1.)],
+            &[probe, GROUND],
+            27.,
+        )?;
+    }
+    let circuit = b.build()?;
+    let mut reference = None;
+    for workers in [1, 4, 20] {
+        let mut sim = crate::Simulator::new(
+            circuit.worker_clone()?,
+            crate::Config {
+                osdi_workers: workers,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let dc = sim.circuit.dc_stats();
+        assert_eq!(dc.portfolio_index, Some(2));
+        for (index, stats) in dc.candidates.iter().enumerate() {
+            assert_eq!(stats.attempts, usize::from(index <= 2));
+        }
+        let (step, _) = sim.step(1e-12)?;
+        assert!(step.last[probe.0] > step.first[probe.0]);
+        let state: Vec<_> = [step.start, step.middle, step.end]
+            .iter()
+            .chain(step.first.iter())
+            .chain(&step.stage)
+            .chain(step.last.iter())
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(reference.get_or_insert_with(|| state.clone()), &state);
+    }
+    Ok(())
+}
+
+#[test]
+fn large_stateful_recovery_replays_the_callers_history() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let root = b.node("root");
+    b.device(Box::new(Polynomial {
+        node: [root],
+        law: |x| (x * x - 1., 2. * x),
+    }));
+    let p = b.node("p");
+    unsafe { b.load_osdi_library(control_probe::library(false))? };
+    for i in 0..256 {
+        b.add_osdi_instance(
+            "control_probe",
+            &[],
+            &[],
+            &[("size".into(), if i == 0 { -3. } else { 1. })],
+            &[p, GROUND],
+            27.,
+        )?;
+    }
+    let c = b.build()?;
+    assert!(c.stateful());
+    let seed = c.initial();
+    c.terminal_balance(1e-12, &seed, DcTerms::CLEAN, true)?;
+    let cold = c.worker_clone()?.dc(0., &Backend::Sparse)?;
+    assert!(c.dc_residual(0., &cold)?[p.0].abs() >= 1e-5);
+
+    let x = c.dc(0., &Backend::Sparse)?;
+    assert_eq!(c.dc_stats().portfolio_index, Some(0));
+    assert_eq!(c.dc_stats().candidates[0].attempts, 2);
+    assert!((x[root.0] - 1.).abs() < 1e-10);
+    assert!(c.dc_residual(0., &x)?[p.0].abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn closed_loop_integrator_auxiliary_row_has_no_continuation_shunt() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let input = b.node("input");
+    let u = b.node("error");
+    let state = b.aux_unknown();
+    b.named_voltage(
+        "stim",
+        input,
+        GROUND,
+        Source::Dc(0.5),
+        crate::Complex64::new(1., 0.),
+    )?;
+    b.vcvs(u, GROUND, input, state, 1.);
+    b.diode(u, GROUND, 1e-15, 0.026);
+    // d(state)/dt = u = input - state.
+    b.vccs(state, GROUND, u, GROUND, -1.);
+    b.capacitor(state, GROUND, 1.);
+    let c = b.build()?;
+    let x = c.dc(0., &Backend::Auto)?;
+    assert!((x[state.0] - 0.5).abs() < 1e-12);
+    {
+        let mut w = c.workspace.lock().unwrap();
+        w.stamp(
+            &c,
+            0.,
+            &x,
+            Equation::Dc(DcTerms {
+                g: 1.,
+                ..DcTerms::CLEAN
+            }),
+        );
+        assert_eq!(w.matrix.get(input.0, input.0), 1.);
+        assert_eq!(w.matrix.get(state.0, state.0), 0.);
+    }
+    let response = c.map_ac_frequencies(
+        &[std::f64::consts::TAU.recip()],
+        None,
+        1,
+        &Backend::Auto,
+        |pt| pt.x[state.0],
+    )?;
+    assert!((response[0] - crate::Complex64::new(0.5, -0.5)).abs() < 1e-14);
+    Ok(())
+}

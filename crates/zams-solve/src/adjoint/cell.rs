@@ -1,0 +1,1024 @@
+//! Fixed-path transient adjoint. Clock decisions are sampled on the left of
+//! each edge. A controlled switch lands on its voltage guard in the simulator.
+mod ledger;
+mod monodromy;
+pub use ledger::{DefectEvaluator, ErrorLedger, LedgerWindow, Uncertified};
+pub use monodromy::Monodromy;
+
+use super::{factor, stage_history, step_linearize, Bias, History, ParamSpec, ScopedParam};
+use crate::{
+    api::AmsError, error, linear::Matrix, sparse_lu::GpLu, Circuit, DenseStep, Logic, Method, Node,
+    Simulator, Threshold, GROUND,
+};
+use std::{fmt, sync::Arc};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardId {
+    Switch(usize),
+    Monitor {
+        part: u32,
+        slot: u32,
+        driver: crate::api::AmsDriverHandle,
+    },
+}
+
+/// Discrete path signature. Guard times may move within the same path.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Clock {
+        time: f64,
+        switches: Vec<(usize, bool)>,
+    },
+    Guard {
+        id: GuardId,
+        level: Logic,
+    },
+}
+
+impl GuardId {
+    fn monitor(part: u32, slot: u32, driver: crate::api::AmsDriverHandle) -> Self {
+        Self::Monitor { part, slot, driver }
+    }
+}
+
+/// Reference signature for a fixed-path derivative, including the modes on entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellPath {
+    initial_switches: Vec<bool>,
+    initial_guards: Vec<(GuardId, Logic)>,
+    pub events: Vec<Event>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CellError {
+    /// First differing or ambiguous event, indexed in forward order.
+    PathChanged(usize),
+    /// The guard crossing is unresolved at this event.
+    Grazing(usize),
+    /// The post-event charge projection has no regular local inverse.
+    SingularProjection,
+    Solver(AmsError),
+}
+impl From<AmsError> for CellError {
+    fn from(e: AmsError) -> Self {
+        Self::Solver(e)
+    }
+}
+impl fmt::Display for CellError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PathChanged(i) => write!(f, "path changed at event {i}"),
+            Self::Grazing(i) => write!(f, "grazing at event {i}"),
+            Self::SingularProjection => write!(f, "singular jump projection"),
+            Self::Solver(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for CellError {}
+type Result<T> = std::result::Result<T, CellError>;
+
+#[derive(Clone)]
+struct Point {
+    t: f64,
+    x: Arc<[f64]>,
+}
+
+struct Guard {
+    event: usize,
+    normal: Vec<(Node, f64)>,
+    resolution: f64,
+}
+
+struct Step {
+    older: Option<Point>,
+    moving_older: bool,
+    interpolation: Option<Point>,
+    active: Vec<Node>,
+    end: Point,
+    method: Method,
+    moving_start: bool,
+    moving_end: bool,
+    corner_origin: Option<usize>,
+    guard: Option<Guard>,
+}
+
+impl Step {
+    fn middle(&self) -> Option<&Point> {
+        self.interpolation
+            .as_ref()
+            .filter(|_| self.method == Method::TrBdf2)
+    }
+}
+
+struct Segment {
+    circuit: Circuit,
+    start: Point,
+    steps: Vec<Step>,
+    // Transition ramps translated by a previous guard time.
+    ramp_origins: Vec<(usize, usize)>,
+}
+impl Segment {
+    fn new(sim: &Simulator) -> Self {
+        Self {
+            circuit: sim.circuit.clone(),
+            start: Point {
+                t: sim.time,
+                x: sim.x.clone(),
+            },
+            steps: vec![],
+            ramp_origins: vec![],
+        }
+    }
+    fn after_jump(&self, sim: &Simulator, origin: Option<usize>) -> Result<Self> {
+        let mut next = Self::new(sim);
+        for (i, (old, new)) in self
+            .circuit
+            .transitions
+            .iter()
+            .zip(sim.circuit.transitions.iter())
+            .enumerate()
+        {
+            if old == new {
+                next.ramp_origins
+                    .extend(self.ramp_origins.iter().filter(|(id, _)| *id == i));
+            } else if let Some(event) = origin {
+                if old.next_break(sim.time).is_some() {
+                    // Interrupting a queued ramp would also move its starting value.
+                    return Err(CellError::PathChanged(event));
+                }
+                next.ramp_origins.push((i, event));
+            } else if old.next_break(sim.time).is_some()
+                && self.ramp_origins.iter().any(|(id, _)| *id == i)
+            {
+                return Err(error("clock interrupts a guard-driven ramp").into());
+            }
+        }
+        Ok(next)
+    }
+
+    fn corner_origin(&self, t: f64, limit: f64, event: usize) -> Result<Option<usize>> {
+        let mut fixed = t == limit || self.circuit.fixed_corner(t);
+        let mut origin = None;
+        for (i, _) in self
+            .circuit
+            .transitions
+            .iter()
+            .enumerate()
+            .filter(|(_, tr)| tr.is_corner(t))
+        {
+            if let Some(&(_, id)) = self.ramp_origins.iter().find(|(k, _)| *k == i) {
+                if origin.replace(id).is_some_and(|old| old != id) {
+                    return Err(CellError::PathChanged(event));
+                }
+            } else {
+                fixed = true;
+            }
+        }
+        if fixed && origin.is_some() {
+            return Err(CellError::PathChanged(event));
+        }
+        Ok(origin)
+    }
+
+    fn accumulate_ramp_times(&self, t: f64, h: f64, wf: &[f64], event_bars: &mut [f64]) {
+        // KVL contains -V(t-tau). Its explicit tau derivative is +V'.
+        // Use the same time stencil as the mesh column at a ramp corner.
+        for &(i, event) in &self.ramp_origins {
+            let tr = &self.circuit.transitions[i];
+            let (lo, hi) = time_stencil(t, h);
+            event_bars[event] += wf[tr.branch.0] * (tr.value(hi) - tr.value(lo)) / (hi - lo);
+        }
+    }
+
+    fn last(&self) -> &Point {
+        self.steps.last().map_or(&self.start, |s| &s.end)
+    }
+}
+
+/// Accepted stage states and one circuit configuration per charge projection.
+/// The reverse sweep restamps one step at a time and releases its factors.
+pub struct CellTape {
+    segments: Vec<Segment>,
+    path: CellPath,
+    initial_dc: bool,
+}
+
+impl CellTape {
+    /// Advance through ordered, fixed clock times up to and including `until`.
+    /// At each clock, `drive` reads the left state and returns simultaneous
+    /// (externally controlled switch index, desired state) assignments.
+    /// Their ordered values form the decision word used by the path check.
+    /// The accepted step widths are frozen between landings. An isolated
+    /// affine guard moves its landing, subsequent free mesh points and any
+    /// transition ramp it starts, up to the next prescribed breakpoint.
+    /// Pass the nominal tape's `path()` when differentiating a replay.
+    pub fn record(
+        sim: &mut Simulator,
+        until: f64,
+        clocks: &[f64],
+        mut drive: impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
+    ) -> Result<Self> {
+        Self::record_inner(sim, until, clocks, &mut drive, false)
+    }
+
+    fn record_inner(
+        sim: &mut Simulator,
+        until: f64,
+        clocks: &[f64],
+        drive: &mut impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
+        ledger: bool,
+    ) -> Result<Self> {
+        if !until.is_finite()
+            || until <= sim.time
+            || clocks
+                .iter()
+                .any(|&t| !t.is_finite() || t <= sim.time || t > until)
+            || clocks.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(error("invalid cell tape clock mesh").into());
+        }
+        if !sim.circuit.supports_adjoint() {
+            return Err(error("device does not support ADJOINT recording").into());
+        }
+        if sim.config.white_noise_seed.is_some()
+            || (!ledger && (sim.circuit.tral.is_some() || sim.config.tral.is_some()))
+            || !sim.circuit.periodic_memoryless()
+        {
+            return Err(
+                error("cell tape requires deterministic memoryless devices and TRAL=off").into(),
+            );
+        }
+        let mut tape = Self {
+            segments: vec![Segment::new(sim)],
+            path: CellPath {
+                initial_switches: sim.circuit.switches.iter().map(|s| s.on).collect(),
+                initial_guards: sim
+                    .guards
+                    .iter()
+                    .map(|g| (GuardId::monitor(g.part, g.slot, g.driver), g.state()))
+                    .collect(),
+                events: vec![],
+            },
+            initial_dc: sim.at_initial_dc(),
+        };
+        let mut moving_start = false;
+        for (tick, end) in clocks.iter().copied().chain([until]).enumerate() {
+            while sim.time < end {
+                moving_start = tape.record_step(sim, end, moving_start, ledger)?;
+            }
+            if tick < clocks.len() {
+                let switches = drive(tick, sim);
+                tape.clock(sim, switches)?;
+            }
+        }
+        Ok(tape)
+    }
+
+    fn record_step(
+        &mut self,
+        sim: &mut Simulator,
+        end: f64,
+        moving_start: bool,
+        ledger: bool,
+    ) -> Result<bool> {
+        let segment = self.segments.last_mut().unwrap();
+        let c = &segment.circuit;
+        let left_guards = sim.guards.clone();
+        let previous = sim.previous_charge_sample().map(|p| Point {
+            t: p.time,
+            x: p.x.clone(),
+        });
+        let (s, edges) = sim.step(end)?;
+        let index = self.path.events.len();
+        if !Arc::ptr_eq(&s.first, &segment.last().x) {
+            // A left-endpoint cascade has no isolated root on this step.
+            return Err(CellError::PathChanged(index));
+        }
+        if left_guards.iter().any(|g| g.grazing(&s, sim.config.atol)) {
+            return Err(CellError::Grazing(index));
+        }
+        let (guard, observed) = landing(c, sim, &s, edges, index)?;
+        let jumped = !sim.circuit.same_devices(c);
+        let fixed = s.end == end || c.is_corner(s.end);
+        if (jumped && guard.is_none()) || (fixed && guard.is_some()) {
+            return Err(CellError::PathChanged(index));
+        }
+        let origin = guard.as_ref().map(|g| g.event);
+        let corner_origin = segment.corner_origin(s.end, end, index)?;
+        let moving_end = guard.is_some() || corner_origin.is_some() || (moving_start && !fixed);
+        self.path.events.extend(observed);
+        let DenseStep {
+            start,
+            end: t,
+            method,
+            stage,
+            middle,
+            last,
+            ..
+        } = s;
+        let moving_older = segment.steps.last().is_some_and(|s| s.moving_start);
+        // Multistep dense output may be linear or slope-limited. Reconstruct
+        // from its true previous endpoint when evaluating a smooth defect.
+        let interpolation = if ledger && matches!(method, Method::Gear2 | Method::SpiceTrap) {
+            previous.clone()
+        } else {
+            None
+        }
+        .or_else(|| {
+            (ledger || method == Method::TrBdf2).then(|| Point {
+                t: start + middle * (t - start),
+                x: stage.into(),
+            })
+        });
+        segment.steps.push(Step {
+            older: previous.filter(|_| method == Method::Gear2),
+            moving_older,
+            method,
+            moving_start,
+            moving_end,
+            corner_origin,
+            guard,
+            active: if ledger {
+                sim.active_tral_rows()
+            } else {
+                vec![]
+            },
+            interpolation,
+            end: Point { t, x: last },
+        });
+        if jumped {
+            let next = segment.after_jump(sim, origin)?;
+            self.segments.push(next);
+        }
+        Ok(moving_end)
+    }
+
+    fn clock(&mut self, sim: &mut Simulator, switches: Vec<(usize, bool)>) -> Result<()> {
+        for (k, &(i, _)) in switches.iter().enumerate() {
+            if sim
+                .circuit
+                .switches
+                .get(i)
+                .is_none_or(|s| s.control.is_some())
+                || switches[..k].iter().any(|&(j, _)| j == i)
+            {
+                return Err(error("invalid clock switch assignment").into());
+            }
+        }
+        if switches
+            .iter()
+            .any(|&(i, on)| sim.circuit.switches[i].on != on)
+        {
+            let seed = sim.jump_seed()?;
+            let old = sim.circuit.clone();
+            for &(i, on) in &switches {
+                sim.circuit.switch_mut(i).on = on;
+            }
+            let edges = match sim.jump_from(&seed) {
+                Ok(e) => e,
+                Err(e) => {
+                    sim.circuit = old;
+                    return Err(e.into());
+                }
+            };
+            let next = self.segments.last().unwrap().after_jump(sim, None)?;
+            self.segments.push(next);
+            self.path.events.push(Event::Clock {
+                time: sim.time,
+                switches,
+            });
+            for edge in edges {
+                self.path.events.push(Event::Guard {
+                    id: GuardId::monitor(edge.part, edge.slot, edge.driver),
+                    level: edge.value,
+                });
+            }
+            // Include any dependent switches that settled at this clock.
+            for (i, sw) in old.switches.iter().enumerate() {
+                if sw.control.is_some() && sw.on != sim.circuit.switches[i].on {
+                    self.path.events.push(Event::Guard {
+                        id: GuardId::Switch(i),
+                        level: if sw.on { Logic::Low } else { Logic::High },
+                    });
+                }
+            }
+        } else {
+            self.path.events.push(Event::Clock {
+                time: sim.time,
+                switches,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn path(&self) -> &CellPath {
+        &self.path
+    }
+
+    /// Compare against a reference run before differentiating a perturbed cell.
+    pub fn check_path(&self, expected: &CellPath) -> Result<()> {
+        if self.path.initial_switches != expected.initial_switches
+            || self.path.initial_guards != expected.initial_guards
+        {
+            return Err(CellError::PathChanged(0));
+        }
+        if let Some(i) = self
+            .path
+            .events
+            .iter()
+            .zip(&expected.events)
+            .position(|(a, b)| a != b)
+        {
+            return Err(CellError::PathChanged(i));
+        }
+        if self.path.events.len() != expected.events.len() {
+            return Err(CellError::PathChanged(
+                self.path.events.len().min(expected.events.len()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pull a terminal linear objective back to the initial state on this path.
+    pub fn backward(&self, objective: &[f64], expected: &CellPath) -> Result<Vec<f64>> {
+        self.reverse(objective, expected, &mut |_, _, _, _| Ok(()), None)
+    }
+
+    /// OSDI instance sensitivities, including the initial DC operating point
+    /// and both sides of every charge projection. Other starting states are
+    /// held fixed. Reductions are per parameter.
+    pub fn param_gradient(
+        &self,
+        objective: &[f64],
+        params: &[ParamSpec],
+        workers: usize,
+        expected: &CellPath,
+    ) -> Result<Vec<f64>> {
+        let params: Vec<_> = params.iter().map(ScopedParam::from).collect();
+        self.param_gradient_scoped(objective, &params, workers, expected)
+    }
+
+    /// As in [`Self::param_gradient`], with per-device model or instance scope.
+    pub fn param_gradient_scoped(
+        &self,
+        objective: &[f64],
+        params: &[ScopedParam],
+        workers: usize,
+        expected: &CellPath,
+    ) -> Result<Vec<f64>> {
+        self.check_path(expected)?;
+        if workers == 0 {
+            return Err(error("parameter gradient needs at least one worker").into());
+        }
+        let first = &self.segments[0];
+        let mut probes = vec![];
+        for p in params {
+            let probe = first.circuit.param_probe(p)?;
+            let rows = probe.rows().to_vec();
+            let dest: Vec<_> = rows
+                .iter()
+                .map(|&i| first.circuit.residual_row(Node(i as usize)))
+                .collect();
+            probes.push((probe, vec![0.; rows.len()], rows, dest, 0.));
+        }
+        let mut visit = |point: &Point, dc: bool, wf: &[f64], wq: &[f64]| {
+            crate::linear::parallel(
+                &mut probes,
+                workers,
+                1,
+                |_, (probe, local, rows, dest, grad)| {
+                    for (v, &row) in local.iter_mut().zip(rows.iter()) {
+                        *v = point.x[row as usize];
+                    }
+                    let partial = if dc {
+                        probe.dc_partial(local, point.t)
+                    } else {
+                        probe.partial(local, point.t)
+                    }
+                    .map_err(crate::native_error)?;
+                    for (&row, &(df, dq)) in dest.iter().zip(partial) {
+                        if row != GROUND {
+                            *grad += wf[row.0] * df + wq[row.0] * dq;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        };
+        let mut initial = self.reverse(objective, expected, &mut visit, None)?;
+        if self.initial_dc && !params.is_empty() {
+            let dc = super::linearize_initial_dc(&first.circuit, first.start.t, &first.start.x)?;
+            let zeros = vec![0.; initial.len()];
+            let mut work = vec![0.; initial.len()];
+            dc.solve_transpose(&mut initial, &mut work);
+            for v in &mut initial {
+                *v = -*v;
+            }
+            for node in first.circuit.dc_clamps() {
+                initial[node.0] = 0.;
+            }
+            visit(&first.start, true, &initial, &zeros)?;
+        }
+        let result: Vec<_> = probes.into_iter().map(|p| p.4).collect();
+        if result.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite cell parameter gradient").into());
+        }
+        Ok(result)
+    }
+
+    fn reverse(
+        &self,
+        objective: &[f64],
+        expected: &CellPath,
+        visit: &mut Visitor<'_>,
+        mut ledger: Option<&mut ledger::Accumulator<'_>>,
+    ) -> Result<Vec<f64>> {
+        self.check_path(expected)?;
+        if objective.len() != self.segments[0].start.x.len()
+            || !objective.iter().all(|v| v.is_finite())
+        {
+            return Err(error("invalid cell tape terminal objective").into());
+        }
+        let mut rhs = objective.to_vec();
+        let mut time_bar = 0.;
+        let mut event_bars = vec![0.; self.path.events.len()];
+        for (i, segment) in self.segments.iter().enumerate().rev() {
+            if let Some(post) = self.segments.get(i + 1) {
+                reverse_jump(
+                    segment,
+                    post,
+                    &mut rhs,
+                    &mut time_bar,
+                    &mut event_bars,
+                    visit,
+                )?;
+            }
+            let mut lag = None;
+            for (k, step) in segment.steps.iter().enumerate().rev() {
+                let start = if k == 0 {
+                    &segment.start
+                } else {
+                    &segment.steps[k - 1].end
+                };
+                let older = reverse_step(
+                    segment,
+                    start,
+                    step,
+                    &mut rhs,
+                    &mut time_bar,
+                    &mut event_bars,
+                    (visit, ledger.as_deref_mut()),
+                )?;
+                // The next BDF2 step also depends directly on this left endpoint.
+                if let Some((state, time)) = lag {
+                    for (r, bar) in rhs.iter_mut().zip(state) {
+                        *r += bar;
+                    }
+                    time_bar += time;
+                }
+                lag = older;
+            }
+        }
+        if !rhs.iter().all(|v| v.is_finite()) || !time_bar.is_finite() {
+            return Err(error("non-finite cell adjoint").into());
+        }
+        Ok(rhs)
+    }
+}
+
+fn landing(
+    c: &Circuit,
+    sim: &Simulator,
+    s: &DenseStep,
+    edges: Vec<crate::Crossing>,
+    index: usize,
+) -> Result<(Option<Guard>, Vec<Event>)> {
+    let mut guard = None;
+    let mut observed = vec![];
+    if edges.windows(2).any(|w| w[0].time == w[1].time) {
+        return Err(CellError::PathChanged(index));
+    }
+    for edge in edges {
+        let id = GuardId::monitor(edge.part, edge.slot, edge.driver);
+        let g = sim
+            .guards
+            .iter()
+            .find(|g| g.part == edge.part && g.slot == edge.slot && g.driver == edge.driver)
+            .ok_or(CellError::PathChanged(index))?;
+        if g.invasive {
+            if guard.is_some()
+                || (edge.time - s.end).abs() > 1e-12 * (s.end - s.start)
+                || g.tx != 0.
+                || !matches!(edge.value, Logic::High | Logic::Low)
+            {
+                return Err(CellError::PathChanged(index));
+            }
+            let mut normal = vec![(g.pad, 1.)];
+            match g.threshold {
+                Threshold::Absolute { .. } => {}
+                Threshold::Differential { reference, .. } => normal.push((reference, -1.)),
+                Threshold::Ratio {
+                    vdd,
+                    vss,
+                    low,
+                    high,
+                } => {
+                    let ratio = if edge.value == Logic::High { high } else { low };
+                    normal.extend([(vdd, -ratio), (vss, ratio - 1.)]);
+                }
+                _ => return Err(error("cell tape requires an affine landing guard").into()),
+            }
+            guard = Some(Guard {
+                event: index + observed.len(),
+                normal,
+                resolution: sim.config.atol,
+            });
+        }
+        observed.push(Event::Guard {
+            id,
+            level: edge.value,
+        });
+    }
+
+    for (i, sw) in c.switches.iter().enumerate() {
+        let Some((p, n)) = sw.control else { continue };
+        let level = sw.threshold + if sw.on { -sw.hysteresis } else { sw.hysteresis };
+        let poly = crate::Quadratic::through(
+            s.node_at(p, 0.) - s.node_at(n, 0.) - level,
+            s.node_at(p, s.middle) - s.node_at(n, s.middle) - level,
+            s.node_at(p, 1.) - s.node_at(n, 1.) - level,
+            s.middle,
+        );
+        if poly.grazing(sim.config.atol) {
+            return Err(CellError::Grazing(index + observed.len()));
+        }
+        let on = sim.circuit.switches[i].on;
+        if sw.on != on {
+            if guard.is_some()
+                || poly.at(1.).abs() > sim.config.atol.max(1e-12 * (1. + level.abs()))
+            {
+                return Err(CellError::PathChanged(index + observed.len()));
+            }
+            guard = Some(Guard {
+                event: index + observed.len(),
+                normal: vec![(p, 1.), (n, -1.)],
+                resolution: sim.config.atol,
+            });
+            observed.push(Event::Guard {
+                id: GuardId::Switch(i),
+                level: if on { Logic::High } else { Logic::Low },
+            });
+        }
+    }
+    Ok((guard, observed))
+}
+
+// Weights contract the raw device residual and charge partials at fixed bias.
+type Visitor<'a> = dyn FnMut(&Point, bool, &[f64], &[f64]) -> crate::Result<()> + 'a;
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn transpose_add(out: &mut [f64], m: &Matrix, rhs: &[f64], scale: f64) {
+    for (i, &v) in rhs.iter().enumerate() {
+        for &(j, a) in m.row(i) {
+            out[j] += a * (scale * v);
+        }
+    }
+}
+
+fn time_stencil(t: f64, h: f64) -> (f64, f64) {
+    let dt = (1e-5 * h).max(8. * f64::EPSILON * t.abs());
+    ((t - dt).max(0.), t + dt)
+}
+
+// Explicit time partials of unlimited residuals at fixed x, including devices
+// with time-dependent charge. Only evaluated for moving mesh points.
+fn time_partials(c: &Circuit, p: &Point, h: f64) -> crate::Result<(Vec<f64>, Vec<f64>)> {
+    let (lo, hi) = time_stencil(p.t, h);
+    let diff = |mut right: Vec<f64>, left: Vec<f64>| {
+        for (v, l) in right.iter_mut().zip(left) {
+            *v = (*v - l) / (hi - lo);
+        }
+        right
+    };
+    Ok((
+        diff(c.flow(hi, &p.x)?, c.flow(lo, &p.x)?),
+        diff(c.charges_at(hi, &p.x)?, c.charges_at(lo, &p.x)?),
+    ))
+}
+
+fn reverse_jump(
+    pre: &Segment,
+    post: &Segment,
+    rhs: &mut [f64],
+    time_bar: &mut f64,
+    event_bars: &mut [f64],
+    visit: &mut Visitor<'_>,
+) -> Result<()> {
+    let left = pre.last();
+    let right = &post.start;
+    let n = rhs.len();
+    let (projection, differential) = post.circuit.jump_linearization(right.t, &right.x)?;
+    let lu = factor(&projection).map_err(|_| CellError::SingularProjection)?;
+    lu.solve_transpose(rhs, &mut vec![0.; n]);
+    // Transfer only the conserved charge rows. S^T copies each floating
+    // group's summed KCL multiplier to all its constituent residual rows.
+    let mut flow: Vec<_> = rhs.iter().map(|v| -v).collect();
+    let mut charge = vec![0.; n];
+    for i in differential {
+        charge[i] = rhs[i];
+        flow[i] = 0.;
+    }
+    for group in post.circuit.floating_charge_groups() {
+        for &i in group {
+            flow[i] = -rhs[group[0]];
+        }
+    }
+    let negative_charge: Vec<_> = charge.iter().map(|v| -v).collect();
+    visit(right, false, &flow, &negative_charge)?;
+    visit(left, false, &vec![0.; n], &charge)?;
+    let h = left.t
+        - pre
+            .steps
+            .iter()
+            .rev()
+            .nth(1)
+            .map_or(pre.start.t, |s| s.end.t);
+    post.accumulate_ramp_times(right.t, h, &flow, event_bars);
+    if pre.steps.last().is_some_and(|s| s.guard.is_some()) {
+        let (ft, qt) = time_partials(&post.circuit, right, h)?;
+        let (_, left_qt) = time_partials(&pre.circuit, left, h)?;
+        *time_bar += dot(&flow, &ft) + dot(&negative_charge, &qt) + dot(&charge, &left_qt);
+    }
+    rhs.fill(0.);
+    transpose_add(rhs, &pre.circuit.capacitance(left.t, &left.x)?, &charge, 1.);
+    Ok(())
+}
+
+struct Stage {
+    lu: GpLu,
+    alpha: f64,
+    history: Vec<History>,
+    // Left, right and optional older mesh-time columns.
+    time: [Vec<f64>; 3],
+}
+
+fn linearize_step(
+    c: &Circuit,
+    points: &[&Point],
+    step: &Step,
+    h: f64,
+    map: impl Fn(Matrix) -> Matrix,
+) -> Result<(Vec<Bias>, Vec<Stage>)> {
+    let n = points[0].x.len();
+    let mut biases = vec![];
+    let mut temporal = vec![];
+    let moving = step.moving_start || step.moving_end;
+    for p in points {
+        let (f, q) = c.transient_jacobians(p.t, &p.x)?;
+        biases.push(Bias {
+            t: p.t,
+            x: p.x.clone(),
+            f: map(f),
+            q: map(q),
+        });
+        if moving && step.older.is_none() {
+            // Partial t at each sample is needed only in a moving column.
+            let fraction = (p.t - points[0].t) / h;
+            let (ft, qt) =
+                if (fraction != 0. && step.moving_end) || (fraction != 1. && step.moving_start) {
+                    time_partials(c, p, h)?
+                } else {
+                    (vec![0.; n], vec![0.; n])
+                };
+            temporal.push((fraction, ft, qt, c.flow(p.t, &p.x)?));
+        }
+    }
+    if let Some(old) = &step.older {
+        let hp = points[1].t - old.t;
+        let (alpha, history) = stage_history(step.method, h, 2, Some(hp));
+        let mut time = [vec![], vec![], vec![]];
+        if moving || step.moving_older {
+            // k=1/h+1/(h+hp), back=1/hp-1/(h+hp). Both widths move
+            // independently when the guard lands. Differentiate the actual residual.
+            let qo = c.charges_at(old.t, &old.x)?;
+            let ql = c.charges_at(points[1].t, &points[1].x)?;
+            let qe = c.charges_at(points[2].t, &points[2].x)?;
+            for (column, (j, active)) in [
+                (1, step.moving_start),
+                (2, step.moving_end),
+                (0, step.moving_older),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !active {
+                    continue;
+                }
+                let (ft, qt) = time_partials(c, points[j], if j == 0 { hp } else { h })?;
+                time[column] = (0..n)
+                    .map(|i| {
+                        let shared = (qe[i] - qo[i]) / (h + hp).powi(2);
+                        let dh = -(qe[i] - ql[i]) / h.powi(2) - shared;
+                        let dhp = (ql[i] - qo[i]) / hp.powi(2) - shared;
+                        match j {
+                            0 => -history[0].charge * qt[i] - dhp,
+                            1 => -history[1].charge * qt[i] + dhp - dh,
+                            _ => ft[i] + alpha * qt[i] + dh,
+                        }
+                    })
+                    .collect();
+            }
+        }
+        let lu = step_linearize(&biases[2].f, &biases[2].q, alpha, &[])?;
+        return Ok((
+            biases,
+            vec![Stage {
+                lu,
+                alpha,
+                history,
+                time,
+            }],
+        ));
+    }
+    let mut stages = vec![];
+    for (k, bias) in biases.iter().enumerate().skip(1) {
+        let (alpha, history) = stage_history(step.method, h, k, None);
+        let mut time = [vec![], vec![], vec![]];
+        for (end, column) in time[..2].iter_mut().enumerate() {
+            if ![step.moving_start, step.moving_end][end] {
+                continue;
+            }
+            column.resize(n, 0.);
+            // R = sum(a*f + b*q), b proportional to 1/h. At the accepted
+            // solution -(sum b*q)/h = (sum a*f)/h.
+            for (j, a, b) in std::iter::once((k, 1., alpha))
+                .chain(history.iter().map(|v| (v.parent, v.flow, -v.charge)))
+            {
+                let (frac, ft, qt, f) = &temporal[j];
+                let dt = if end == 1 { *frac } else { 1. - frac };
+                let dh = if end == 1 { 1. } else { -1. };
+                for i in 0..n {
+                    column[i] += dt * (a * ft[i] + b * qt[i]) + dh * a * f[i] / h;
+                }
+            }
+        }
+        stages.push(Stage {
+            lu: step_linearize(&bias.f, &bias.q, alpha, &[])?,
+            alpha,
+            history,
+            time,
+        });
+    }
+    Ok((biases, stages))
+}
+
+fn guard_velocity(
+    g: &Guard,
+    h: f64,
+    biases: &[Bias],
+    stages: &[Stage],
+    work: &mut [f64],
+) -> Result<(Vec<f64>, f64)> {
+    let n = work.len();
+    // Schur complement of the bordered system [R_x R_tau; g_x 0].
+    // Eliminate all implicit stages (including the intermediate TR stage)
+    // to obtain v = -R_x^-1 R_tau and the discrete crossing rate g_x v.
+    use crate::sparse_lu::SparseLuBackend;
+    let initial_count = biases.len() - stages.len();
+    let mut velocity = vec![vec![0.; n]; initial_count];
+    for stage in stages {
+        let mut v: Vec<_> = stage.time[1].iter().map(|r| -r).collect();
+        for hist in stage.history.iter().filter(|t| t.parent >= initial_count) {
+            let j = hist.parent;
+            let q = biases[j].q.product(&velocity[j]);
+            let f = biases[j].f.product(&velocity[j]);
+            for i in 0..n {
+                v[i] += hist.charge * q[i] - hist.flow * f[i];
+            }
+        }
+        stage.lu.solve(&mut v, work);
+        velocity.push(v);
+    }
+    let v = velocity.pop().unwrap();
+    let rate: f64 = g
+        .normal
+        .iter()
+        .map(|&(node, a)| a * crate::voltage(&v, node))
+        .sum();
+    if !rate.is_finite() || rate.abs() * h <= 8. * g.resolution {
+        return Err(CellError::Grazing(g.event));
+    }
+    Ok((v, rate))
+}
+
+fn apply_guard_border(
+    g: &Guard,
+    h: f64,
+    biases: &[Bias],
+    stages: &[Stage],
+    downstream: f64,
+    rhs: &mut [f64],
+    work: &mut [f64],
+) -> Result<()> {
+    let (v, rate) = guard_velocity(g, h, biases, stages, work)?;
+    let multiplier = (downstream + dot(rhs, &v)) / rate;
+    for &(node, a) in &g.normal {
+        if node != GROUND {
+            rhs[node.0] -= multiplier * a;
+        }
+    }
+    Ok(())
+}
+
+fn reverse_step(
+    segment: &Segment,
+    start: &Point,
+    step: &Step,
+    rhs: &mut Vec<f64>,
+    time_bar: &mut f64,
+    event_bars: &mut [f64],
+    (visit, mut ledger): (&mut Visitor<'_>, Option<&mut ledger::Accumulator<'_>>),
+) -> Result<Option<(Vec<f64>, f64)>> {
+    let c = &segment.circuit;
+    let points: Vec<_> = step
+        .older
+        .iter()
+        .chain([start])
+        .chain(step.middle())
+        .chain([&step.end])
+        .collect();
+    let n = rhs.len();
+    let h = step.end.t - start.t;
+    let (biases, stages) = linearize_step(c, &points, step, h, |m| m)?;
+    let mut work = vec![0.; n];
+    if let Some(g) = &step.guard {
+        apply_guard_border(
+            g,
+            h,
+            &biases,
+            &stages,
+            *time_bar + event_bars[g.event],
+            rhs,
+            &mut work,
+        )?;
+    }
+    let count = points.len();
+    let mut bars = vec![vec![0.; n]; count];
+    std::mem::swap(&mut bars[count - 1], rhs);
+    let mut weights = vec![(vec![0.; n], vec![0.; n]); count];
+    let mut times = [0., *time_bar, 0.];
+    for (j, stage) in stages.iter().enumerate().rev() {
+        let k = j + count - stages.len();
+        let (parents, tail) = bars.split_at_mut(k);
+        let lambda = &mut tail[0];
+        stage.lu.solve_transpose(lambda, &mut work);
+        if let Some(ledger) = ledger.as_deref_mut() {
+            ledger.stage(c, start, step, stage, &points[..=k], lambda)?;
+        }
+        for (time, col) in times.iter_mut().zip(&stage.time) {
+            *time -= dot(lambda, col);
+        }
+        for (i, &l) in lambda.iter().enumerate() {
+            weights[k].0[i] -= l;
+            weights[k].1[i] -= stage.alpha * l;
+        }
+        for hist in &stage.history {
+            let j = hist.parent;
+            transpose_add(&mut parents[j], &biases[j].q, lambda, hist.charge);
+            if hist.flow != 0. {
+                transpose_add(&mut parents[j], &biases[j].f, lambda, -hist.flow);
+            }
+            for (i, &l) in lambda.iter().enumerate() {
+                weights[j].0[i] -= hist.flow * l;
+                weights[j].1[i] += hist.charge * l;
+            }
+        }
+    }
+    for (p, (wf, wq)) in points.into_iter().zip(weights) {
+        if p.t < segment.start.t {
+            continue; // An accepted charge supplied on tape entry is fixed.
+        }
+        segment.accumulate_ramp_times(p.t, h, &wf, event_bars);
+        visit(p, false, &wf, &wq)?;
+    }
+    if let Some(event) = step.corner_origin {
+        event_bars[event] += times[1];
+    }
+    *time_bar = if step.moving_start {
+        times[0]
+            + if step.moving_end && step.guard.is_none() && step.corner_origin.is_none() {
+                times[1]
+            } else {
+                0.
+            }
+    } else {
+        0.
+    };
+    let left = usize::from(step.older.is_some());
+    *rhs = std::mem::take(&mut bars[left]);
+    Ok(step.older.as_ref().map(|_| (bars.swap_remove(0), times[2])))
+}

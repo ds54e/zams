@@ -1,0 +1,927 @@
+//! Integration tests for `zams-vams`:
+//! disciplines, connectrules/connectmodules, RC filter, SAR ADC, CP-PLL, Norton/Bidir,
+//! `ams.toml` round-trip, OpenVAF `.va` emission, and static lint diagnostics.
+
+#[path = "../../zams-solve/tests/support/osdi_dir.rs"]
+mod osdi_dir;
+
+use zams_api::{AmsManifest, Coupling, Direction};
+use zams_vams::{
+    compile_vams, lint_source, parse_vams, AnalogElement, ElaborateOptions, LintConfig, Severity,
+};
+
+const STD_DISCIPLINES: &str = r#"
+`timescale 1ns / 1ps
+
+nature Voltage;
+  units = "V";
+  access = V;
+  abstol = 1u;
+endnature
+
+nature Current;
+  units = "A";
+  access = I;
+  abstol = 1p;
+endnature
+
+discipline electrical;
+  potential Voltage;
+  flow Current;
+  domain continuous;
+enddiscipline
+
+discipline logic;
+  domain discrete;
+enddiscipline
+"#;
+
+#[test]
+fn parse_standard_disciplines_and_connectrules() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+connectmodule L2E_cm(input logic d, output electrical a);
+  parameter real vsup = 1.8;
+  parameter real tr = 100p;
+  parameter real tf = 100p;
+  parameter real rout = 50.0;
+  analog begin
+    V(a) <+ transition(vsup, 0, tr, tf);
+  end
+endmodule
+"#
+    );
+    // Notice `endmodule` instead of `endconnectmodule` should fail cleanly;
+    // test valid `endconnectmodule` below.
+    assert!(parse_vams(&src).is_err());
+
+    let valid = format!(
+        r#"{STD_DISCIPLINES}
+connectmodule L2E_cm(input logic d, output electrical a);
+  parameter real vsup = 1.8;
+  parameter real tr = 100p;
+  parameter real tf = 100p;
+  parameter real rout = 50.0;
+  analog begin
+    V(a) <+ transition(vsup, 0, tr, tf);
+  end
+endconnectmodule
+
+connectmodule E2L_cm(input electrical a, output logic d);
+  parameter real vsup = 1.8;
+  parameter real vthi = 1.2;
+  parameter real vtlo = 0.6;
+  analog begin
+    @(cross(V(a) - vthi, +1, 1p)) ;
+  end
+endconnectmodule
+
+connectmodule Bidir_cm(inout logic d, inout electrical a);
+  parameter real vsup = 1.8;
+  parameter real vthi = 1.2;
+  parameter real vtlo = 0.6;
+  parameter real rout = 50.0;
+  parameter real rz = 1G;
+endconnectmodule
+
+connectrules cr_1v8;
+  connect L2E_cm merged #(.vsup(1.8), .rout(50.0)) (logic, electrical);
+  connect E2L_cm merged #(.vsup(1.8), .vthi(1.2), .vtlo(0.6)) (electrical, logic);
+  connect Bidir_cm merged #(.vsup(1.8)) (logic, electrical);
+  resolve electrical;
+endconnectrules
+"#
+    );
+    let ast = parse_vams(&valid).expect("valid disciplines & connectrules should parse");
+    let diags = lint_source(&ast, LintConfig::default());
+    assert!(diags.is_empty(), "expected 0 lint diags, got: {diags:?}");
+}
+
+#[test]
+fn emitted_analog_ports_follow_the_source_even_when_unused() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module cell(z, spare, a);
+  inout z, spare, a;
+  electrical a, z, spare, mid;
+  analog begin
+    I(mid, a) <+ 1;
+    I(z, mid) <+ V(z, mid);
+  end
+endmodule"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default()).unwrap();
+    let va = out.analog_ir.emit_openvaf_va();
+    assert!(va.contains("module cell_analog(z, spare, a);"));
+    assert!(va.contains("electrical mid;"));
+    assert!(va.contains("I(mid, a) <+"));
+}
+
+#[test]
+fn rc_filter_lowers_to_ir_and_emits_openvaf_va() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module rc_filter(inout electrical vin, inout electrical vout, inout electrical gnd);
+  parameter real R = 1k;
+  parameter real C = 10p;
+  analog begin
+    I(vin, vout) <+ V(vin, vout) / R;
+    I(vout, gnd) <+ C * ddt(V(vout, gnd));
+  end
+endmodule
+"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("rc_filter should elaborate");
+    assert_eq!(out.top_module, "rc_filter");
+    assert_eq!(out.analog_ir.elements.len(), 2);
+
+    assert!(out.analog_ir.elements.iter().any(|e| matches!(
+        e,
+        AnalogElement::Resistor { p, n, resistance, .. }
+            if p == "vin" && n == "vout" && (*resistance - 1000.0).abs() < 1e-9
+    )));
+    assert!(out.analog_ir.elements.iter().any(|e| matches!(
+        e,
+        AnalogElement::Capacitor { p, n, capacitance, .. }
+            if p == "vout" && n == "gnd" && (*capacitance - 1e-11).abs() < 1e-20
+    )));
+
+    let va = out.analog_ir.emit_openvaf_va();
+    assert!(va.contains("`include \"disciplines.vams\""));
+    assert!(va.contains("I(vin, vout) <+ V(vin, vout) /"));
+    assert!(va.contains("ddt(V(vout, gnd))"));
+}
+
+#[test]
+fn sar_adc_auto_connectmodule_and_ams_toml_roundtrip() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+connectmodule L2E_1v2(input logic d, output electrical a);
+  parameter real vsup = 1.2;
+  parameter real tr = 50p;
+  parameter real tf = 50p;
+  parameter real rout = 50.0;
+endconnectmodule
+
+connectmodule E2L_1v2(input electrical a, output logic d);
+  parameter real vsup = 1.2;
+  parameter real vthi = 0.8;
+  parameter real vtlo = 0.4;
+endconnectmodule
+
+connectrules sar_cr;
+  connect L2E_1v2 merged #(.vsup(1.2)) (logic, electrical);
+  connect E2L_1v2 merged #(.vsup(1.2)) (electrical, logic);
+endconnectrules
+
+module sar_fsm(input logic cmp_out, output logic [9:0] dac_code);
+endmodule
+
+module sar_dac_cmp(input electrical [9:0] dac_in, output electrical cmp_v, inout electrical gnd);
+  parameter real R_dac = 2k;
+  parameter real C_dac = 1p;
+  analog begin
+    I(dac_in, cmp_v) <+ V(dac_in, cmp_v) / R_dac;
+    I(cmp_v, gnd) <+ C_dac * ddt(V(cmp_v, gnd));
+    @(cross(V(cmp_v) - 0.6, 0, 1p)) ;
+  end
+endmodule
+
+module sar_adc_top;
+  electrical gnd;
+  wire [9:0] dac_bus;
+  wire cmp_net;
+  sar_fsm u_fsm(.cmp_out(cmp_net), .dac_code(dac_bus));
+  sar_dac_cmp u_ana(.dac_in(dac_bus), .cmp_v(cmp_net), .gnd(gnd));
+endmodule
+"#
+    );
+
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("sar_adc_top should compile");
+    assert_eq!(out.top_module, "sar_adc_top");
+    assert_eq!(out.analog_ir.nodes, ["cmp_net", "dac_bus"]);
+    assert_eq!(out.inserted_connectmodules.len(), 2);
+    assert_eq!(out.manifest.boundaries.len(), 2);
+
+    // Verify L2E on dac_bus (with bit_range 9:0) and E2L on cmp_net
+    let l2e = out
+        .manifest
+        .boundaries
+        .iter()
+        .find(|b| b.hier_path == "sar_adc_top.dac_bus")
+        .expect("dac_bus boundary");
+    assert_eq!(l2e.direction, Direction::L2e);
+    assert_eq!(l2e.bit_range, Some((9, 0)));
+    assert_eq!(l2e.coupling, Coupling::Lumped);
+
+    let e2l = out
+        .manifest
+        .boundaries
+        .iter()
+        .find(|b| b.hier_path == "sar_adc_top.cmp_net")
+        .expect("cmp_net boundary");
+    assert_eq!(e2l.direction, Direction::E2l);
+    assert_eq!(e2l.coupling, Coupling::Lumped);
+
+    // Round-trip ams.toml through zams-api AmsManifest::parse!
+    let reparsed = AmsManifest::parse(&out.ams_toml).expect("emitted ams.toml must parse");
+    assert_eq!(reparsed, out.manifest);
+    assert_eq!(reparsed.content_hash(), out.manifest.content_hash());
+}
+
+#[test]
+fn cp_pll_mixed_signal_hierarchy_and_norton_bidir_boundaries() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module pfd_dig(input logic fb_clk, output logic up, output logic dn);
+endmodule
+
+module cp_lpf_vco(
+  input electrical up,
+  input electrical dn,
+  output electrical vco_out,
+  inout electrical lpf_tap,
+  inout electrical gnd
+);
+  parameter real R_lpf = 5k;
+  parameter real C_lpf = 20p;
+  analog begin
+    I(up, lpf_tap) <+ V(up, lpf_tap) / R_lpf;
+    I(lpf_tap, gnd) <+ C_lpf * ddt(V(lpf_tap, gnd));
+    V(vco_out) <+ transition(1.2, 0, 20p, 20p);
+    @(above(V(vco_out) - 0.6, 1p)) ;
+  end
+endmodule
+
+module rnm_pdn_load(inout norton tap);
+endmodule
+
+module cp_pll_top;
+  electrical gnd;
+  wire up_net, dn_net, fb_net;
+  electrical lpf_tap;
+  pfd_dig u_pfd(.fb_clk(fb_net), .up(up_net), .dn(dn_net));
+  cp_lpf_vco u_ana(.up(up_net), .dn(dn_net), .vco_out(fb_net), .lpf_tap(lpf_tap), .gnd(gnd));
+  rnm_pdn_load u_rnm(.tap(lpf_tap));
+endmodule
+"#
+    );
+
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("cp_pll_top should compile");
+    assert_eq!(out.manifest.boundaries.len(), 4);
+
+    // Norton <-> electrical bidirectional boundary
+    let norton_bnd = out
+        .manifest
+        .boundaries
+        .iter()
+        .find(|b| b.hier_path == "cp_pll_top.lpf_tap")
+        .expect("norton lpf_tap boundary");
+    assert_eq!(norton_bnd.direction, Direction::Bidir);
+
+    // IR contains Transition and AboveEvent
+    assert!(out
+        .analog_ir
+        .elements
+        .iter()
+        .any(|e| matches!(e, AnalogElement::Transition { .. })));
+    assert!(out
+        .analog_ir
+        .elements
+        .iter()
+        .any(|e| matches!(e, AnalogElement::AboveEvent { .. })));
+
+    let reparsed = AmsManifest::parse(&out.ams_toml).expect("cp_pll ams.toml must parse");
+    assert_eq!(reparsed.content_hash(), out.manifest.content_hash());
+}
+
+#[test]
+fn lint_rejects_unguarded_if_else_discontinuity_without_auto_injecting_cross() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module bad_cmp(input electrical vin, output electrical vout);
+  analog begin
+    if (V(vin) > 0.9)
+      V(vout) <+ 1.8;
+    else
+      V(vout) <+ 0.0;
+  end
+endmodule
+"#
+    );
+    let err = compile_vams(&src, &ElaborateOptions::default())
+        .expect_err("unguarded if/else must fail lint");
+    assert!(
+        err.iter()
+            .any(|d| d.code == "VAMS-L001" && d.severity == Severity::Error),
+        "expected VAMS-L001 error, got: {err:?}"
+    );
+
+    // With strict_discontinuity = false, it emits a Warning and does NOT auto-inject CrossEvent
+    let opts = ElaborateOptions {
+        lint: LintConfig {
+            strict_discontinuity: false,
+        },
+        ..Default::default()
+    };
+    let out = compile_vams(&src, &opts).expect("warning mode should elaborate");
+    assert!(out
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "VAMS-L001" && d.severity == Severity::Warning));
+    assert!(
+        !out.analog_ir
+            .elements
+            .iter()
+            .any(|e| matches!(e, AnalogElement::CrossEvent { .. })),
+        "must NEVER auto-inject cross() per RFC-0001 §1"
+    );
+}
+
+#[test]
+fn lint_rejects_invalid_domain_units_and_missing_supply() {
+    let src = r#"
+nature BadNature;
+  units = "";
+  abstol = -1e-6;
+endnature
+
+discipline bad_disc;
+  domain quantum;
+enddiscipline
+
+connectmodule BadCM(input logic d, output electrical a);
+  parameter real vthi = 0.4;
+  parameter real vtlo = 0.8;
+  parameter real rout = -10.0;
+endconnectmodule
+
+connectrules bad_cr;
+  connect Bidir_cm split (logic, electrical);
+endconnectrules
+"#;
+    let ast = parse_vams(src).expect("should parse for semantic linting");
+    let diags = lint_source(&ast, LintConfig::default());
+
+    assert!(diags.iter().any(|d| d.code == "VAMS-L002"));
+    assert!(diags.iter().any(|d| d.code == "VAMS-L003"));
+    assert!(diags.iter().any(|d| d.code == "VAMS-L004"));
+    assert!(diags
+        .iter()
+        .any(|d| d.code == "VAMS-L005" && d.severity == Severity::Warning));
+}
+
+#[test]
+fn guarded_if_else_inside_cross_passes_lint() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module good_cmp(input electrical vin, output electrical vout);
+  analog begin
+    @(cross(V(vin) - 0.9, 0, 1p)) begin
+      if (V(vin) > 0.9)
+        V(vout) <+ 1.8;
+      else
+        V(vout) <+ 0.0;
+    end
+  end
+endmodule
+"#
+    );
+    let ast = parse_vams(&src).unwrap();
+    assert!(lint_source(&ast, LintConfig::default()).is_empty());
+    let errors = compile_vams(&src, &ElaborateOptions::default()).unwrap_err();
+    assert_eq!(errors[0].code, "VAMS-ELAB006");
+}
+
+#[test]
+fn guarded_if_else_with_sibling_above_passes_lint() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module good_above_cmp(input electrical vin, output electrical vout);
+  analog begin
+    @(above(V(vin) - 0.9, 1p)) ;
+    if (V(vin) > 0.9)
+      V(vout) <+ 1.8;
+    else
+      V(vout) <+ 0.0;
+  end
+endmodule
+"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default())
+        .expect("if/else with sibling @(above) must pass lint");
+    assert!(out.diagnostics.is_empty());
+}
+
+#[test]
+fn parameter_only_if_else_in_analog_is_not_flagged() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module param_branch(inout electrical a, inout electrical b);
+  parameter real mode = 1.0;
+  parameter real R = 1k;
+  analog begin
+    if (mode > 0.5)
+      I(a, b) <+ V(a, b) / R;
+    else
+      I(a, b) <+ 0.0;
+  end
+endmodule
+"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default())
+        .expect("parameter-only if/else should not trigger VAMS-L001");
+    assert!(out.diagnostics.is_empty());
+}
+
+#[test]
+fn nested_hierarchical_connectmodule_insertion() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module dig_leaf(output logic dout, input logic din);
+endmodule
+
+module ana_leaf(input electrical ain, output electrical aout, inout electrical gnd);
+  parameter real R = 500.0;
+  analog begin
+    I(ain, aout) <+ V(ain, aout) / R;
+  end
+endmodule
+
+module sub_block(inout electrical gnd);
+  wire n_l2e, n_e2l;
+  dig_leaf u_d(.dout(n_l2e), .din(n_e2l));
+  ana_leaf u_a(.ain(n_l2e), .aout(n_e2l), .gnd(gnd));
+endmodule
+
+module nested_top;
+  electrical gnd;
+  sub_block u_sub0(.gnd(gnd));
+  sub_block u_sub1(.gnd(gnd));
+endmodule
+"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("nested_top should compile");
+    assert_eq!(out.manifest.boundaries.len(), 4);
+    assert!(out
+        .manifest
+        .boundaries
+        .iter()
+        .any(|b| b.hier_path == "nested_top.u_sub0.n_l2e" && b.direction == Direction::L2e));
+    assert!(out
+        .manifest
+        .boundaries
+        .iter()
+        .any(|b| b.hier_path == "nested_top.u_sub1.n_e2l" && b.direction == Direction::E2l));
+    let reparsed = AmsManifest::parse(&out.ams_toml).expect("nested ams.toml round-trip");
+    assert_eq!(reparsed.content_hash(), out.manifest.content_hash());
+}
+
+#[test]
+fn connectrules_selection_and_parameter_override_precedence() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+connectmodule L2E_fast(input logic d, output electrical a);
+  parameter real vsup = 1.8;
+  parameter real rout = 100.0;
+endconnectmodule
+
+connectrules cr_low_v;
+  connect L2E_fast merged #(.vsup(1.1), .rout(25.0)) (logic, electrical);
+endconnectrules
+
+connectrules cr_high_v;
+  connect L2E_fast merged #(.vsup(3.3), .rout(40.0)) (logic, electrical);
+endconnectrules
+
+module drv(output logic y); endmodule
+module rcv(input electrical a); endmodule
+module top;
+  wire sig;
+  drv u0(.y(sig));
+  rcv u1(.a(sig));
+endmodule
+"#
+    );
+    let opts = ElaborateOptions {
+        connectrules: Some("cr_high_v".into()),
+        ..Default::default()
+    };
+    let out = compile_vams(&src, &opts).expect("cr_high_v should elaborate");
+    assert_eq!(out.inserted_connectmodules.len(), 1);
+    let cm = &out.inserted_connectmodules[0];
+    assert_eq!(cm.connectmodule, "L2E_fast");
+    assert!((cm.params["vsup"] - 3.3).abs() < 1e-12);
+    assert!((cm.params["rout"] - 40.0).abs() < 1e-12);
+}
+
+#[test]
+fn wreal_to_electrical_inserts_real_sense_boundary() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module rnm_src(output wreal v_cmd); endmodule
+module ana_load(input electrical v_in); endmodule
+module wreal_top;
+  wreal cmd;
+  rnm_src u0(.v_cmd(cmd));
+  ana_load u1(.v_in(cmd));
+endmodule
+"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("wreal_top should elaborate");
+    assert_eq!(out.manifest.boundaries.len(), 1);
+    assert_eq!(out.manifest.boundaries[0].direction, Direction::RealSense);
+    assert_eq!(out.manifest.boundaries[0].coupling, Coupling::Sense);
+}
+
+#[test]
+fn pin4_coupling_option_propagates_to_manifest_and_toml() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module drv(output logic y); endmodule
+module rcv(input electrical a); endmodule
+module pin4_top;
+  wire pad;
+  drv u0(.y(pad));
+  rcv u1(.a(pad));
+endmodule
+"#
+    );
+    let opts = ElaborateOptions {
+        default_coupling: Coupling::Pin4,
+        default_domain: Some("vdd_io".into()),
+        ..Default::default()
+    };
+    let out = compile_vams(&src, &opts).expect("pin4_top should elaborate");
+    assert_eq!(out.manifest.boundaries[0].coupling, Coupling::Pin4);
+    assert_eq!(out.manifest.boundaries[0].domain.as_deref(), Some("vdd_io"));
+    assert!(out.ams_toml.contains("coupling = \"pin4\""));
+    let reparsed = AmsManifest::parse(&out.ams_toml).expect("pin4 ams.toml round-trip");
+    assert_eq!(reparsed, out.manifest);
+}
+
+#[test]
+fn full_disciplines_vams_subset_parses_cleanly() {
+    let src = r#"
+`timescale 1ns / 1fs
+
+nature Voltage;
+  units = "V";
+  access = V;
+  idt_nature = Flux;
+  abstol = 1e-6;
+endnature
+
+nature Flux;
+  units = "Wb";
+  access = Phi;
+  ddt_nature = Voltage;
+  abstol = 1e-9;
+endnature
+
+nature Current;
+  units = "A";
+  access = I;
+  idt_nature = Charge;
+  abstol = 1e-12;
+endnature
+
+nature Charge;
+  units = "coul";
+  access = Q;
+  ddt_nature = Current;
+  abstol = 1e-14;
+endnature
+
+discipline electrical;
+  potential Voltage;
+  flow Current;
+  domain continuous;
+enddiscipline
+
+discipline logic;
+  domain discrete;
+enddiscipline
+"#;
+    let ast = parse_vams(src).expect("full disciplines.vams subset should parse");
+    assert_eq!(ast.items.len(), 6);
+    assert!(lint_source(&ast, LintConfig::default()).is_empty());
+}
+
+#[test]
+fn si_scale_suffixes_and_expression_precedence() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module scale_test(inout electrical a, inout electrical b);
+  parameter real R1 = 1.5k + 500.0;
+  parameter real C1 = 2.5p * 2.0;
+  analog begin
+    I(a, b) <+ V(a, b) / R1;
+    I(a, b) <+ C1 * ddt(V(a, b));
+  end
+endmodule
+"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("scale_test should compile");
+    assert!(out.analog_ir.elements.iter().any(|e| matches!(
+        e,
+        AnalogElement::Resistor { resistance, .. } if (*resistance - 2000.0).abs() < 1e-9
+    )));
+    assert!(out.analog_ir.elements.iter().any(|e| matches!(
+        e,
+        AnalogElement::Capacitor { capacitance, .. } if (*capacitance - 5e-12).abs() < 1e-20
+    )));
+}
+
+#[test]
+fn nonlinear_behavioral_contrib_lowers_and_emits_va() {
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module nl_diode(inout electrical p, inout electrical n);
+  parameter real isat = 1e-14;
+  parameter real vt = 0.02585;
+  analog begin
+    I(p, n) <+ isat * (limexp(V(p, n) / vt) - 1.0);
+  end
+endmodule
+"#
+    );
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("nl_diode should compile");
+    assert!(out
+        .analog_ir
+        .elements
+        .iter()
+        .any(|e| matches!(e, AnalogElement::BehavioralContrib { .. })));
+    let va = out.analog_ir.emit_openvaf_va();
+    assert!(va.contains("limexp"));
+}
+
+#[test]
+fn adversarial_malformed_inputs_return_err_without_panicking() {
+    let cases = [
+        "/* unterminated comment",
+        "module m; parameter real s = \"unterminated;",
+        "module m(input electrical a; endmodule",
+        "nature N; abstol = ; endnature",
+        "discipline d; domain ; enddiscipline",
+        "connectrules cr; connect ; endconnectrules",
+        "module m; analog begin V(a) <+ ; end endmodule",
+        "module m; analog begin @(unknown_evt(V(a))) ; end endmodule",
+        "module m; @@@ $$$ ### endmodule",
+        "`timescale bad_scale",
+    ];
+    for case in cases {
+        assert!(
+            parse_vams(case).is_err(),
+            "malformed input should return Err cleanly: {case}"
+        );
+    }
+}
+
+#[test]
+fn empty_file_elaboration_returns_clean_error() {
+    let ast = parse_vams("").expect("empty file parses to empty SourceFile");
+    let err = zams_vams::elaborate(&ast, &ElaborateOptions::default())
+        .expect_err("empty file has no top module");
+    assert!(err.iter().any(|d| d.code == "VAMS-ELAB001"));
+}
+
+#[test]
+fn unknown_top_module_returns_clean_error() {
+    let ast = parse_vams("module a; endmodule").expect("parse");
+    let opts = ElaborateOptions {
+        top_module: Some("nonexistent".into()),
+        ..Default::default()
+    };
+    let err = zams_vams::elaborate(&ast, &opts).expect_err("missing top module");
+    assert!(err.iter().any(|d| d.code == "VAMS-ELAB002"));
+}
+
+#[test]
+fn unsupported_event_guards_report_the_event_token() {
+    for (guard, name) in [
+        ("timer(0, 1n)", "timer"),
+        ("initial_step", "initial_step"),
+        ("final_step", "final_step"),
+    ] {
+        let src = format!(
+            "module m(output electrical p);\n  analog begin\n    @({guard}) V(p) <+ 1;\n  end\nendmodule"
+        );
+        let errors = compile_vams(&src, &ElaborateOptions::default()).unwrap_err();
+        let diag = &errors[0];
+        assert_eq!(
+            (diag.code, diag.severity),
+            ("VAMS-ELAB004", Severity::Error)
+        );
+        assert_eq!((diag.span.line, diag.span.col), (3, 7));
+        assert_eq!(&src[diag.span.start..diag.span.end], name);
+        assert!(diag.message.contains(name));
+    }
+}
+
+#[test]
+fn unsupported_analog_assignment_reports_the_variable_token() {
+    let src = "module m(input electrical p);
+  real sample;
+  analog begin
+    sample = V(p);
+  end
+endmodule";
+    let errors = compile_vams(src, &ElaborateOptions::default()).unwrap_err();
+    let diag = &errors[0];
+    assert_eq!(
+        (diag.code, diag.severity),
+        ("VAMS-ELAB005", Severity::Error)
+    );
+    assert_eq!((diag.span.line, diag.span.col), (4, 5));
+    assert_eq!(&src[diag.span.start..diag.span.end], "sample");
+    assert!(diag.message.contains("sample"));
+}
+
+#[test]
+fn unknown_child_instance_returns_clean_error() {
+    let src = "module top; missing_mod u0(); endmodule";
+    let err = compile_vams(src, &ElaborateOptions::default()).expect_err("missing child module");
+    assert!(err.iter().any(|d| d.code == "VAMS-ELAB003"));
+}
+
+#[test]
+fn unknown_discipline_on_port_rejected_by_lint() {
+    let src = "module bad(input mystery_disc a); endmodule";
+    let err = compile_vams(src, &ElaborateOptions::default()).expect_err("unknown discipline");
+    assert!(err.iter().any(|d| d.code == "VAMS-L002"));
+}
+
+#[test]
+fn connectmodule_with_vdd_le_vss_rejected_by_lint() {
+    let src = r#"
+connectmodule bad_sup(input logic d, output electrical a);
+  parameter real vdd = 0.0;
+  parameter real vss = 0.0;
+endconnectmodule
+"#;
+    let ast = parse_vams(src).expect("parse");
+    let diags = lint_source(&ast, LintConfig::default());
+    assert!(diags.iter().any(|d| d.code == "VAMS-L004"));
+}
+
+fn openvaf_override(
+    mut read: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    read("ZAMS_OPENVAF_BIN")
+        .filter(|value| !value.is_empty())
+        .map(Into::into)
+}
+
+#[test]
+fn openvaf_override_prefers_nonempty_zams_setting() {
+    for (preferred, legacy, expected) in [
+        (Some("new"), Some("old"), Some("new")),
+        (Some(""), Some("old"), None),
+        (None, Some("old"), None),
+        (Some(""), Some(""), None),
+    ] {
+        let selected = openvaf_override(|key| match key {
+            "ZAMS_OPENVAF_BIN" => preferred.map(Into::into),
+            "XEZIM_OPENVAF_BIN" => legacy.map(Into::into),
+            _ => unreachable!(),
+        });
+        assert_eq!(selected.as_deref(), expected.map(std::path::Path::new));
+    }
+}
+
+/// Tier 2 live `openvaf-r` round-trip proof:
+/// Compiles a Verilog-AMS behavioral module (RC network + `ddt()` capacitor + nonlinear branch)
+/// through `zams-vams` -> `AnalogIr::emit_openvaf_va()` -> live `openvaf-r` -> `.osdi`!
+#[test]
+#[ignore = "Tier 2: requires local openvaf-r binary"]
+fn live_openvaf_r_va_to_osdi_roundtrip() {
+    use std::process::Command;
+
+    let openvaf = openvaf_override(|key| std::env::var_os(key))
+        .unwrap_or_else(|| osdi_dir::osdi_dir().join("bin/openvaf-r"));
+    assert!(openvaf.is_absolute(), "expected an absolute compiler path");
+    assert!(
+        openvaf.exists(),
+        "openvaf-r binary not found at {}",
+        openvaf.display()
+    );
+
+    let src = format!(
+        r#"{STD_DISCIPLINES}
+module rc_nl_stage(inout electrical p, inout electrical n);
+  parameter real R = 1k;
+  parameter real C = 10p;
+  analog begin
+    I(p, n) <+ V(p, n) / R;
+    I(p, n) <+ C * ddt(V(p, n));
+    I(p, n) <+ 1e-6 * V(p, n) * V(p, n) * V(p, n);
+  end
+endmodule
+"#
+    );
+
+    let out = compile_vams(&src, &ElaborateOptions::default()).expect("rc_nl_stage should compile");
+    let va_source = out.analog_ir.emit_openvaf_va();
+
+    let tmp_dir = std::env::temp_dir().join(format!("zams_vams_openvaf_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let va_path = tmp_dir.join("rc_nl_stage.va");
+    let osdi_path = tmp_dir.join("rc_nl_stage.osdi");
+    std::fs::write(&va_path, &va_source).expect("write .va");
+
+    let status = Command::new(&openvaf)
+        .arg(&va_path)
+        .arg("-o")
+        .arg(&osdi_path)
+        .output()
+        .expect("spawn openvaf-r");
+
+    let osdi_len = std::fs::metadata(&osdi_path).map(|m| m.len()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        status.status.success(),
+        "openvaf-r failed:\nstdout: {}\nstderr: {}\n.va:\n{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr),
+        va_source
+    );
+    assert!(
+        osdi_len > 1024,
+        "expected non-empty valid .osdi binary, got {osdi_len} bytes"
+    );
+}
+
+#[test]
+fn nested_if_emits_only_the_selected_contribution_and_declares_control_nodes() {
+    let src = format!(
+        "{STD_DISCIPLINES}
+module gated(inout electrical ctrl, inout electrical out);
+  parameter real threshold=0.5;
+  analog begin
+    @(cross(V(ctrl)-threshold,0));
+    if (V(ctrl)>threshold)
+      if (V(ctrl)>1.0) I(out)<+2.0;
+      else I(out)<+1.0;
+    else I(out)<+-1.0;
+  end
+endmodule"
+    );
+    let ir = compile_vams(&src, &ElaborateOptions::default())
+        .unwrap()
+        .analog_ir;
+    assert_eq!(ir.nodes, ["ctrl", "out"]);
+    let va = ir.emit_openvaf_va();
+    assert!(va.contains("    if ((V(ctrl) > gated_threshold)) begin\n      if ((V(ctrl) > 1e0)) begin\n        I(out) <+ 2e0;\n      end else begin\n        I(out) <+ 1e0;\n      end\n    end else begin\n      I(out) <+ -1e0;\n    end"),"{va}");
+}
+
+#[test]
+fn event_constants_follow_instance_parameters_and_survive_emission() {
+    let source = "module leaf(input electrical p);
+      parameter real DIR=1;
+      analog begin
+        @(cross(V(p), DIR, 2p, 0.25)) ;
+        @(above(V(p), 3p, 0.5)) begin end
+      end
+    endmodule
+    module top(input electrical p);
+      parameter integer SIGN=1;
+      leaf #(.DIR(-SIGN)) u(p);
+    endmodule";
+    let opts = ElaborateOptions {
+        top_module: Some("top".into()),
+        ..Default::default()
+    };
+    let out = compile_vams(source, &opts).unwrap();
+    let va = out.analog_ir.emit_openvaf_va();
+    assert!(va.contains("@(cross(V(p), -1, 2e-12, 2.5e-1))"), "{va}");
+    assert!(va.contains("@(above(V(p), 3e-12, 5e-1))"), "{va}");
+    for dir in ["2", "0.5", "V(p)", "1 / 0"] {
+        let errors = compile_vams(&source.replace("-SIGN", dir), &opts).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.code == "VAMS-ELAB007"),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn ir_rejects_nonempty_guards_and_dynamic_timing_arguments() {
+    for (stmt, code) in [
+        ("@(cross(V(p))) V(p) <+ 1;", "VAMS-ELAB006"),
+        ("@(above(V(p))) begin V(p) <+ 0; end", "VAMS-ELAB006"),
+        ("@(cross(V(p), 1, V(p))) ;", "VAMS-ELAB007"),
+        ("@(cross(V(p), 1, 1p, V(p))) ;", "VAMS-ELAB007"),
+        ("@(above(V(p), V(p))) ;", "VAMS-ELAB007"),
+        ("@(above(V(p), 1p, V(p))) ;", "VAMS-ELAB007"),
+        ("V(p) <+ transition(1, V(p));", "VAMS-ELAB007"),
+        ("I(p) <+ 2 * transition(1, V(p));", "VAMS-ELAB007"),
+        ("V(p) <+ transition(1, 1p, V(p));", "VAMS-ELAB007"),
+        ("V(p) <+ transition(1, 1p, 2p, V(p));", "VAMS-ELAB007"),
+    ] {
+        let src = format!("module top(inout electrical p); analog begin {stmt} end endmodule");
+        let err = compile_vams(&src, &Default::default()).unwrap_err();
+        assert_eq!(err[0].code, code, "{stmt}: {err:?}");
+    }
+}

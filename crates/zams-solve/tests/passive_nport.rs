@@ -1,0 +1,197 @@
+use std::sync::Arc;
+use zams_solve::{linear::Backend, passive::PassiveModel, Complex64 as C, *};
+
+// An asymmetric cyclic transfer with one real pole. At n=1 it reduces
+// to a dispersive reflection. Frequencies are normalized to the pole.
+fn response(n: usize, f: f64) -> Vec<C> {
+    let mut s = vec![C::default(); n * n];
+    for i in 0..n {
+        s[i * n + i].re = -0.12;
+        s[i * n + (i + 1) % n] += C::new(0.42 + 0.01 * i as f64, 0.) / C::new(1., f);
+    }
+    s
+}
+
+#[test]
+fn positive_frequency_fit_and_loaded_ac_for_every_port_count() -> Result<()> {
+    let hz: Vec<_> = (1..=31).map(|i| i as f64 * 0.12).collect();
+    let grid = [0., 0.07, 0.44, 1.01, 2.38, 3.7];
+    for n in 1..=16 {
+        let data: Vec<_> = hz.iter().flat_map(|&f| response(n, f)).collect();
+        let model = PassiveModel::fit(n, &hz, &data, 1, Some(&vec![0.; n]))?;
+        for &f in &grid {
+            for (got, want) in model.scattering(f).into_iter().zip(response(n, f)) {
+                assert!((got - want).abs() <= 0.02, "{n} ports at {f} Hz");
+            }
+        }
+
+        let mut b = CircuitBuilder::new();
+        let mut ports = Vec::new();
+        let mut incident = Vec::new();
+        for i in 0..n {
+            let p = b.node(&format!("p{i}"));
+            let ret = b.node(&format!("n{i}"));
+            let z0 = 25. + 7. * i as f64;
+            let a = C::new(0.1 + i as f64 * 0.025, -0.15);
+            b.voltage(ret, GROUND, Source::Dc(0.25 * i as f64));
+            b.resistor(p, ret, z0);
+            // A matched Norton source fixes a independently of the reflection.
+            b.named_current(
+                &format!("drive{i}"),
+                ret,
+                p,
+                Source::Dc(0.),
+                a * (2. / z0.sqrt()),
+            )?;
+            ports.push((p, ret, z0));
+            incident.push(a);
+        }
+        b.passive_nport(&ports, Arc::new(model))?;
+        let circuit = b.build()?;
+        circuit.map_ac_frequencies(&grid, None, 1, &Backend::Auto, |pt| {
+            let expected = response(n, pt.frequency_hz);
+            for (i, &(p, ret, z0)) in ports.iter().enumerate() {
+                let reflected = (pt.x[p.0] - pt.x[ret.0]) * z0.sqrt().recip() - incident[i];
+                let want = expected[i * n..(i + 1) * n]
+                    .iter()
+                    .zip(&incident)
+                    .fold(C::default(), |sum, (&s, &a)| sum + s * a);
+                assert!(
+                    (reflected - want).abs() < 1e-3,
+                    "{n} ports, row {i}, {reflected:?} vs {want:?}"
+                );
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_dc_checks_imaginary_scattering_amplitude_by_port_pair() -> Result<()> {
+    let hz = [0., 1.];
+    let mut data = [C::new(0.1, 0.); 8];
+    for sign in [-1., 1.] {
+        data[2].im = sign * 0.02;
+        let model = PassiveModel::fit(2, &hz, &data, 0, Some(&[0.; 2]))?;
+        assert_eq!(model.scattering(0.)[2], C::new(0.1, 0.));
+        data[2].im = sign * 0.02001;
+        let err = PassiveModel::fit(2, &hz, &data, 0, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("DC") && err.contains("imaginary") && err.contains("S(2,1)"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_extrapolation_checks_even_and_odd_convergence() -> Result<()> {
+    let hz = [0.3, 0.4, 0.5, 0.8, 1.2, 1.7];
+    let measured: Vec<_> = hz.iter().flat_map(|&f| response(1, f)).collect();
+    let dc = response(1, 0.)[0];
+    assert!((measured[0].re - dc.re).abs() > 0.02);
+    let fit = PassiveModel::fit(1, &hz, &measured, 1, Some(&[0.]))?;
+    assert!((fit.scattering(0.)[0] - dc).abs() < 0.002);
+
+    for bad in [
+        hz.map(|f| C::new(0.28 / f, 0.)),
+        hz.map(|f| C::new(0.1, 0.15 + 0.01 * f)),
+    ] {
+        let err = PassiveModel::fit(1, &hz, &bad, 1, Some(&[0.])).unwrap_err();
+        assert!(err.to_string().contains("DC sample required"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn common_mode_terminal_currents_below_one_picoamp() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let mut branches = Vec::new();
+    let mut ports = Vec::new();
+    for i in 0..3 {
+        let p = b.node(&format!("p{i}"));
+        let n = b.node(&format!("n{i}"));
+        let dc = 1.2 - 0.75 * i as f64;
+        let ac = C::new(dc, -0.3);
+        for (k, node) in [p, n].into_iter().enumerate() {
+            branches.push(b.named_voltage(
+                &format!("cm{i}_{k}"),
+                node,
+                GROUND,
+                Source::Dc(dc),
+                ac,
+            )?);
+        }
+        ports.push((p, n, [25., 50., 93.][i]));
+    }
+    let direct = response(3, 0.).iter().map(|z| z.re).collect();
+    let model = PassiveModel::from_modes(vec![0., 0.1, 0.2], direct, vec![])?;
+    b.passive_nport(&ports, Arc::new(model))?;
+    let c = b.build()?;
+    let dc = c.dc(0., &Backend::Auto)?;
+    for branch in &branches {
+        assert!(dc[branch.0].abs() <= 1e-12);
+    }
+    c.map_ac_frequencies(&[0.6, 3.], None, 1, &Backend::Auto, |pt| {
+        for branch in &branches {
+            assert!(pt.x[branch.0].abs() <= 1e-12);
+        }
+    })?;
+    Ok(())
+}
+
+#[test]
+fn exact_open_short_and_through_have_regular_loaded_dc_systems() -> Result<()> {
+    for (s, want_v) in [(1., 2.), (-1., 0.)] {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        let n = b.node("return");
+        let bias = b.voltage(n, GROUND, Source::Dc(0.4));
+        b.resistor(p, n, 50.);
+        b.current(n, p, Source::Dc(2. / 50.));
+        let model = PassiveModel::from_modes(vec![0.1], vec![s], vec![])?;
+        b.passive_nport(&[(p, n, 50.)], Arc::new(model))?;
+        let x = b.build()?.dc(0., &Backend::Auto)?;
+        assert!((x[p.0] - x[n.0] - want_v).abs() < 1e-12);
+        // The source, termination, and DUT form a differential loop.
+        assert!(x[bias.0].abs() <= 1e-12);
+    }
+    let mut b = CircuitBuilder::new();
+    let tx = b.node("tx");
+    let rx = b.node("rx");
+    let ret = b.node("return");
+    b.voltage(ret, GROUND, Source::Dc(-0.25));
+    b.resistor(tx, GROUND, 36.);
+    b.current(GROUND, tx, Source::Dc(2. / 36.));
+    b.resistor(rx, ret, 81.);
+    let model = PassiveModel::from_modes(vec![0., 0.1], vec![0., 1., 1., 0.], vec![])?;
+    b.passive_nport(&[(tx, GROUND, 36.), (rx, ret, 81.)], Arc::new(model))?;
+    let x = b.build()?.dc(0., &Backend::Auto)?;
+    assert!((x[tx.0] - 1.).abs() < 1e-12);
+    assert!((x[rx.0] - x[ret.0] - 1.5).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn matched_load_transient_energy_is_in_joules() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    let n = b.node("n");
+    b.voltage(n, GROUND, Source::Dc(0.7));
+    b.voltage(p, n, Source::Dc(2.));
+    let model = PassiveModel::from_modes(vec![0.], vec![0.], vec![])?;
+    let id = b.passive_nport(&[(p, n, 25.)], Arc::new(model))?;
+    let cfg = Config {
+        initial_step: 1e-9,
+        max_step: 1e-9,
+        adaptive: false,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(b.build()?, cfg, vec![], false)?;
+    sim.advance(5e-9)?;
+    let joules = 5e-9 * 4. / 25.;
+    assert!((sim.passive_channel_energy(id) - joules).abs() < joules * 1e-12);
+    Ok(())
+}

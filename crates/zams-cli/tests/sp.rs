@@ -1,0 +1,1573 @@
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+struct Bench(PathBuf);
+impl Bench {
+    fn new() -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "rf-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn run(&self, file: &str, deck: &str, args: &[&str]) -> Output {
+        self.analysis("sp", file, deck, args)
+    }
+    fn analysis(&self, analysis: &str, file: &str, deck: &str, args: &[&str]) -> Output {
+        fs::write(self.0.join(file), deck).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args([analysis, "--netlist", file])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.join(file)).unwrap()
+    }
+}
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn success(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn csv(text: &str) -> Vec<Vec<f64>> {
+    text.lines()
+        .skip(1)
+        .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
+        .collect()
+}
+fn close(a: f64, b: f64) {
+    assert!((a - b).abs() < 2e-12, "{a} != {b}");
+}
+
+#[test]
+fn matched_lattice_filter_noise_and_touchstone_round_trip() {
+    let bench = Bench::new();
+    let deck = include_str!("sp/lattice.sp");
+    for encoding in ["RI", "MA", "DB"] {
+        let result = csv(&success(bench.run(
+            "filter.sp",
+            deck,
+            &[
+                "--touchstone",
+                "filter.s2p",
+                "--touchstone-format",
+                encoding,
+            ],
+        )));
+        let file = bench.read("filter.s2p");
+        let mut lines = file.lines();
+        assert_eq!(lines.next().unwrap(), format!("# HZ S {encoding} R 50"));
+        assert_eq!(result.len(), 3);
+        for p in &result {
+            let x = std::f64::consts::TAU * p[0] * 1e-8;
+            // Z_a = 10 + jwL, Z_b = 50²/Z_a; S21 = (50-Z_a)/(50+Z_a).
+            close(p[5], (2400. - x * x) / (3600. + x * x));
+            close(p[6], -100. * x / (3600. + x * x));
+            let gain = p[5].hypot(p[6]);
+            for v in [p[1], p[2], p[7], p[8], p[12], p[13]] {
+                close(v, 0.);
+            }
+            close(p[9], -20. * gain.log10());
+            close(p[10], p[9]);
+            close(p[11], 12.5 * (1. / gain.powi(2) - gain.powi(2)));
+            close(p[14], (1. + gain.powi(4)) / (2. * gain.powi(2)));
+            close(p[15], gain * gain);
+            close(p[16], 1. / (gain * gain));
+            close(p[17], p[16]);
+
+            let record: Vec<f64> = lines
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+            assert_eq!(record.len(), 9);
+            assert_eq!(record[0].to_bits(), p[0].to_bits());
+            for (pair, idx) in record[1..].as_chunks::<2>().0.iter().zip([1, 5, 3, 7]) {
+                let [a, b] = *pair;
+                if encoding == "RI" {
+                    assert_eq!(
+                        [a.to_bits(), b.to_bits()],
+                        [p[idx].to_bits(), p[idx + 1].to_bits()]
+                    );
+                } else {
+                    let mag = if encoding == "DB" {
+                        10f64.powf(a / 20.)
+                    } else {
+                        a
+                    };
+                    close(mag * b.to_radians().cos(), p[idx]);
+                    close(mag * b.to_radians().sin(), p[idx + 1]);
+                }
+            }
+        }
+        assert!(lines.next().is_none());
+    }
+}
+
+#[test]
+fn spectre_and_spice_match_with_different_ac_and_sp_sweeps() {
+    let bench = Bench::new();
+    let spice="pad\n.param r=50\n.include ports.inc\nR1 a mid {r/3}\nR2 mid b {r/3}\nR3 mid 0 {4*r/3}\n.ac lin 1 400 400\n.sp lin 3 1meg 3meg";
+    fs::write(
+        bench.0.join("ports.inc"),
+        "Pout b 0 port=2 z0={r}\nPin a 0 port=1 z0={r}",
+    )
+    .unwrap();
+    let spec = "simulator lang=spectre
+parameters ref=50
+out (b 0) port r=ref num=2
+in (a 0) port r=ref num=1
+R1 (a mid) resistor r=ref/3
+R2 (mid b) resistor r=ref/3
+R3 (mid 0) resistor r=4*ref/3
+ac1 ac freq=400
+sp1 sp values=[3M 1M 2M] ports=[in out] donoise=yes";
+    let s = success(bench.run("pad.sp", spice, &[]));
+    assert_eq!(s, success(bench.run("pad.scs", spec, &[])));
+    let at290 = csv(&success(bench.run(
+        "pad.sp",
+        &format!("{spice}\n.temp 16.85"),
+        &[],
+    )));
+    for row in at290 {
+        close(row[9], 20. * 2f64.log10());
+        close(row[5], 0.5);
+    }
+}
+
+#[test]
+fn isolation_and_noiseless_gain_are_well_defined() {
+    let bench = Bench::new();
+    let deck="unilateral\nP2 b 0\nP1 a 0\nGain b 0 a 0 -0.08\nGin a 0 a 0 0.02\nGout b 0 b 0 0.02\n.sp lin 1 1k 1k";
+    let out = success(bench.run("gain.sp", deck, &["--touchstone", "gain.s2p"]));
+    let row = &csv(&out)[0];
+    close(row[5], 2.);
+    close(row[3], 0.);
+    assert_eq!(&row[9..14], &[0.; 5]);
+    assert_eq!(row[14], f64::INFINITY);
+    let file = bench.read("gain.s2p");
+    let fields: Vec<f64> = file
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(fields[3], row[5]);
+    assert_eq!(fields[5], row[3]);
+    let json = success(bench.run(
+        "gain.sp",
+        &deck.replace("-0.08", "0"),
+        &["--format", "json"],
+    ));
+    assert!(
+        json.contains("null,null,null,null,null") && !json.contains("NaN") && !json.contains("inf")
+    );
+}
+
+#[test]
+fn five_port_touchstone_wraps_each_matrix_row_after_four_pairs() {
+    let bench = Bench::new();
+    let mut deck = String::from("five ports\n.sp lin 1 1k 1k\nG51 n5 0 n1 0 -0.01\n");
+    for n in 1..=5 {
+        deck.push_str(&format!("P{n} n{n} 0\nR{n} n{n} 0 {}\n", 50 * n));
+    }
+    let rows = csv(&success(bench.run(
+        "five.sp",
+        &deck,
+        &["--touchstone", "five.s5p"],
+    )));
+    let file = bench.read("five.s5p");
+    let numbers: Vec<Vec<f64>> = file
+        .lines()
+        .skip(1)
+        .map(|l| l.split_whitespace().map(|n| n.parse().unwrap()).collect())
+        .collect();
+    assert_eq!(
+        numbers.iter().map(Vec::len).collect::<Vec<_>>(),
+        [9, 2, 8, 2, 8, 2, 8, 2, 8, 2]
+    );
+    assert_eq!(numbers.concat(), rows[0]);
+    let mut readback = String::from("Five ports\n.sp lin 1 1k 1k 0\nYdut");
+    for n in 1..=5 {
+        readback.push_str(&format!(" n{n} 0"));
+    }
+    readback.push_str(" nport file=\"five.s5p\"\n");
+    for n in 1..=5 {
+        readback.push_str(&format!("P{n} n{n} 0\n"));
+    }
+    let imported = csv(&success(bench.run("import.sp", &readback, &[])));
+    assert!(rms_db(&imported, &rows, 1..51) <= -60.);
+}
+
+#[test]
+fn invalid_ports_and_conflicting_touchstone_outputs_fail_before_writing() {
+    let bench = Bench::new();
+    let deck = "test\nP1 a 0 z0=50\nP2 b 0 z0=75\nR1 a b 10\n.sp lin 1 1k 1k";
+    for (source, args, reason) in [
+        (
+            deck.to_string(),
+            vec!["--touchstone", "dut.s2p"],
+            "common reference",
+        ),
+        (
+            deck.replace("P2", "Pout").replace("z0=75", "port=1"),
+            vec![],
+            "unique",
+        ),
+        (
+            deck.replace("z0=75", "z0=-1"),
+            vec![],
+            "invalid RF reference",
+        ),
+        (deck.replace("P1 a 0", "P1 a a"), vec![], "distinct"),
+        (deck.to_string(), vec!["--touchstone", "dut.s3p"], ".s2p"),
+        (
+            format!("{deck}\n.step param a list 1 2"),
+            vec!["--touchstone", "dut.s2p"],
+            "single deck point",
+        ),
+    ] {
+        let out = bench.run("test.sp", &source, &args);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        assert!(!bench.0.join("dut.s2p").exists());
+    }
+}
+
+#[test]
+fn spectre_port_list_selects_and_orders_a_terminated_subnetwork() {
+    let bench = Bench::new();
+    let network = "simulator lang=spectre
+left (a 0) port num=1
+right (b 0) port num=2
+load (c 0) port num=3
+Ra (a c) resistor r=25
+Rb (b c) resistor r=100";
+    let sweep = |args: &str| {
+        success(bench.run("three.scs", &format!("{network}\ns sp freq=1G {args}"), &[]))
+    };
+    let all = csv(&sweep(""));
+    let selected = sweep("ports=[right left] donoise=no");
+    assert!(!selected.contains("nf_db"));
+    let two = csv(&selected);
+    for (dst, src) in [(1, 9), (3, 7), (5, 3), (7, 1)] {
+        assert_eq!(two[0][dst..dst + 2], all[0][src..src + 2]);
+    }
+}
+
+#[test]
+fn behavioral_series_resistor_has_the_expected_two_port_noise_figure() {
+    let bench = Bench::new();
+    let deck = "series resistor\nP1 in 0 port=1\nP2 out 0 port=2\nVbias bias 0 1\nR1 in out r='50*(1+v(bias))'\n.temp 16.85\n.sp lin 1 1k 1k\n.end";
+    let row = &csv(&success(bench.run("series.sp", deck, &[])))[0];
+    // At the reference temperature, the 100 Ω resistor adds twice the
+    // noise power of the 50 Ω input termination at the output.
+    close(row[9], 10. * 3_f64.log10());
+}
+
+#[test]
+fn unselected_port_supplies_thermal_noise_and_dc_bias() {
+    let bench = Bench::new();
+    // Lossless three-way junction. P2 sees 100 || 100 = 50 ohms, so the
+    // other two ports contribute equal power and P2 has zero reflection.
+    let deck = "simulator lang=spectre
+third (tap 0) port num=3 r=100 dc=4
+first (tap 0) port num=1 r=100
+second (tap 0) port num=2 r=50
+s sp freq=1M ports=[first second] donoise=yes
+simulator lang=spice
+.temp 16.85";
+    let row = &csv(&success(bench.run("split.scs", deck, &[])))[0];
+    close(row[5], 0.5_f64.sqrt());
+    close(row[7], 0.);
+    close(row[9], 10. * 2_f64.log10());
+    let dc = success(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&bench.0)
+            .args(["dc", "--netlist", "split.scs", "--probe", "v(tap)"])
+            .output()
+            .unwrap(),
+    );
+    close(csv(&dc)[0][0], 1.);
+}
+
+#[test]
+fn noiseless_mutual_inductor_response_matches_impedance_matrix() {
+    use zams_solve::Complex64 as Z;
+    let bench = Bench::new();
+    let deck = "coupled coils\nP1 a 0\nP2 b 0\nL1 a 0 1u\nL2 b 0 1u\nK12 L1 L2 0.5\nIunused a 0 dc 0 ac 42\n.sp lin 1 1meg 1meg 0";
+    let out = success(bench.run("k.sp", deck, &[]));
+    assert!(!out.contains("nf_db"));
+    let row = &csv(&out)[0];
+    let diagonal = Z::new(50., std::f64::consts::TAU);
+    let mutual = Z::new(0., std::f64::consts::PI);
+    let expected = mutual * 100. / (diagonal * diagonal - mutual * mutual);
+    close(row[5], expected.re);
+    close(row[6], expected.im);
+}
+
+#[test]
+fn extracted_rf_port_pin_moves_the_reference_plane() {
+    let bench = Bench::new();
+    let deck = "port pin\nP1 a 0\nR1 a 0 50\n.sp lin 1 1meg 1meg 0";
+    fs::write(bench.0.join("pin.spef"), "*SPEF \"IEEE 1481-1998\"\n*DELIMITER :\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET a 0\n*CONN\n*P a I\n*I P1:p I\n*RES\n1 a P1:p 50\n*END\n").unwrap();
+    let row = &csv(&success(bench.run(
+        "p.sp",
+        deck,
+        &["--parasitics", "pin.spef"],
+    )))[0];
+    close(row[1], 1. / 3.);
+}
+
+#[test]
+fn extracted_nport_pin_uses_its_numbered_terminal() {
+    let bench = Bench::new();
+    fs::write(
+        bench.0.join("matched loads.s2p"),
+        "# Hz S RI\n0 0 0 0 0 0 0 0 0",
+    )
+    .unwrap();
+    fs::write(bench.0.join("pin.spef"), "*SPEF \"IEEE 1481-1998\"\n*DELIMITER :\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET b 0\n*CONN\n*P b I\n*I Ynet:3 I\n*RES\n1 b Ynet:3 50\n*END\n").unwrap();
+    let deck = "two matched loads\nYnet a 0 b 0 nport file=\"matched loads.s2p\"\nP1 a 0\nP2 b 0\n.sp lin 1 1meg 1meg 0";
+    let row = &csv(&success(bench.run(
+        "loads.sp",
+        deck,
+        &["--parasitics", "pin.spef"],
+    )))[0];
+    close(row[1], 0.);
+    close(row[7], 1. / 3.);
+}
+
+#[test]
+fn margin_rejects_a_touchstone_nport_before_writing_a_witness() {
+    let bench = Bench::new();
+    fs::write(bench.0.join("load.s1p"), "# Hz S RI\n0 0 0").unwrap();
+    let out = bench.analysis(
+        "margin",
+        "load.sp",
+        "margin with nport\nYnet a 0 nport file=\"load.s1p\"\nVa a 0 1\n.tran 1n 10n",
+        &[
+            "--vdiff",
+            "a,0",
+            "--strobe",
+            "5e-9",
+            "--out-witness",
+            "witness.sp",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("margin cannot export Touchstone nports"),
+        "{err}"
+    );
+    assert!(!bench.0.join("witness.sp").exists());
+}
+
+#[test]
+fn deep_isolation_reports_finite_noise_figures() {
+    let bench = Bench::new();
+    let deck = "isolation\n.temp 16.85\nP1 a 0\nP2 b 0\nGin a 0 a 0 0.02\nRout b 0 50\nGain b 0 a 0 -4e-202\n.sp lin 1 1meg 1meg";
+    let row = &csv(&success(bench.run("tiny.sp", deck, &[])))[0];
+    close(row[5] / 1e-200, 1.);
+    close(row[9], 4000.);
+    close(row[10], 4000.);
+}
+
+fn rms_db(actual: &[Vec<f64>], reference: &[Vec<f64>], columns: std::ops::Range<usize>) -> f64 {
+    assert_eq!(actual.len(), reference.len());
+    assert!(!reference.is_empty());
+    let (mut error, mut energy) = (0., 0.);
+    for (a, b) in actual.iter().zip(reference) {
+        if columns.start != 0 {
+            assert_eq!(a[0], b[0]);
+        }
+        for i in columns.clone() {
+            error += (a[i] - b[i]).powi(2);
+            energy += b[i].powi(2);
+        }
+    }
+    assert!(energy > 0.);
+    10. * (error / energy).log10()
+}
+
+#[test]
+fn measured_rc_network_round_trips_through_all_five_analyses() {
+    let bench = Bench::new();
+    let native = "Rlink a b 75\nCout b 0 1n\nRsh b 0 80";
+    let imported = "Yrc a 0 b 0 nport file=\"Channel RC.s2p\"";
+    let deck = |dut: &str, bench: &str| format!("RC network\n.temp 16.85\n{dut}\n{bench}\n.end");
+    let ports = "P1 a 0\nP2 b 0";
+    success(bench.run(
+        "original.sp",
+        &deck(native, &format!("{ports}\n.sp dec 8 1 1g")),
+        &["--touchstone", "Channel RC.s2p"],
+    ));
+    let drive = "Vin in 0 SIN(1 0.5 1meg) AC 1\nRsource in a 50\nRload b 0 50";
+    let ac = format!("{drive}\n.ac dec 3 10 100meg");
+    let transient = format!("{drive}\n.tran 2n 2u 0 100p");
+    let sp = format!("{ports}\n.sp dec 3 10 100meg");
+    for (cmd, setup, args, cols) in [
+        ("sp", sp.as_str(), &[][..], 1..9),
+        ("ac", ac.as_str(), &["--probe", "v(b)"], 1..3),
+        ("dc", drive, &["--probe", "v(b)"], 0..1),
+        ("sim", transient.as_str(), &["--probe", "v(b)"], 1..2),
+        (
+            "stb",
+            "Gloop a 0 b 0 0.04\nVprobe a b 0\n.stb Vprobe dec 3 10 100meg",
+            &[],
+            1..3,
+        ),
+    ] {
+        let run = |dut| {
+            let output = success(bench.analysis(cmd, "test.sp", &deck(dut, setup), args));
+            output
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    line.split(',')
+                        .map(|x| x.parse().unwrap_or(f64::NAN))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (got, want) = (run(imported), run(native));
+        let db = rms_db(&got, &want, cols);
+        assert!(db <= -60., "{cmd} relative RMS {db} dB");
+        if cmd == "sp" {
+            for (a, b) in got.iter().zip(&want) {
+                assert!((a[9] - b[9]).abs() <= 0.02, "NF {} vs {} dB", a[9], b[9]);
+            }
+        }
+    }
+}
+
+#[test]
+fn spectre_tline_export_import_preserves_delay_and_hierarchy() {
+    let bench = Bench::new();
+    let deck = |dut| {
+        format!("simulator lang=spectre\nparameters delay=1n\n{dut}\nleft (in 0) port num=1\nright (out 0) port num=2\ns sp start=1M stop=800M lin=48 donoise=no")
+    };
+    let line = "wire (in 0 out 0) tline z0=50 td=delay";
+    let reference = csv(&success(bench.run(
+        "wire.scs",
+        &deck(line),
+        &["--touchstone", "Wire.s2p", "--touchstone-format", "MA"],
+    )));
+    let imported = csv(&success(bench.run("wire.scs",&deck("subckt link (a b)\nmodelled (a 0 b 0) nport file=\"Wire.s2p\"\nends link\ninstance (in out) link"),&[])));
+    assert!(rms_db(&imported, &reference, 1..9) <= -60.);
+    for row in &reference {
+        let phase = -std::f64::consts::TAU * row[0] * 1e-9;
+        close(row[5], phase.cos());
+        close(row[6], phase.sin());
+    }
+}
+
+#[test]
+fn reference_impedances_and_differential_returns_survive_includes() {
+    let bench = Bench::new();
+    let dir = bench.0.join("models");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("Unequal.S2P"), "[Version] 2.0\n# Hz S DB R 50\n[Number of Ports] 2\n[Two-Port Data Order] 12_21\n[Number of Frequencies] 1\n[Reference]\n25\n100\n[Network Data]\n0 -8000 0 -20 0 -6 0 -8000 0\n[End]").unwrap();
+    fs::write(
+        dir.join("sub.inc"),
+        ".subckt link p n q m\nYch p n q m nport file=\"Unequal.S2P\"\n.ends",
+    )
+    .unwrap();
+    let deck = "Differential channel\n.include models/sub.inc\nXin a aret b bret link\nP1 a aret z0=25\nP2 b bret z0=100\nVa aret 0 1\nVb bret 0 2\n.sp lin 1 1k 1k";
+    let rows = csv(&success(bench.run("d.sp", deck, &[])));
+    close(rows[0][3], 0.1);
+    close(rows[0][5], 10f64.powf(-0.3));
+    let original = bench.read("models/Unequal.S2P");
+    let out = bench.run(
+        "d.sp",
+        &deck.replace("z0=25", "z0=100"),
+        &["--touchstone", "models/Unequal.S2P"],
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("also a deck input"));
+    assert!(!out.status.success());
+    assert_eq!(original, bench.read("models/Unequal.S2P"));
+}
+
+#[test]
+fn hb_on_distributed_networks_matches_ac_at_the_drive_frequency() {
+    let bench = Bench::new();
+    fs::write(
+        bench.0.join("load.s1p"),
+        "# MHz Y RI R 50\n0 1 0\n600 1 0\n",
+    )
+    .unwrap();
+    for (name, line) in [
+        ("Y", "Yload out 0 nport file=\"load.s1p\"\nRin in out 50"),
+        ("T", "T1 in 0 out 0 z0=50 td=1n\nRload out 0 50"),
+        (
+            "O",
+            "O1 in 0 out 0 wire\n.model wire LTRA (r=10 l=250n c=100p len=1)\nRload out 0 50",
+        ),
+    ] {
+        let deck = format!("{name} network\nVin src 0 SIN(0 1 120meg) AC 1\nRsrc src in 50\n{line}\n.hb 120meg 5\n.ac lin 1 1meg 1meg");
+        let ac = csv(&success(bench.analysis(
+            "ac",
+            "ref.sp",
+            &deck,
+            &[
+                "--probe", "v(out)", "--start", "120e6", "--stop", "600e6", "--points", "2",
+            ],
+        )));
+        let run = |threads| {
+            success(bench.analysis(
+                "hb",
+                "hb.sp",
+                &deck,
+                &["--probe", "v(out)", "--threads", threads],
+            ))
+        };
+        let serial = run("1");
+        assert_eq!(serial, run("20"));
+        let fundamental: Vec<f64> = serial
+            .lines()
+            .nth(2)
+            .unwrap()
+            .split(',')
+            .skip(1)
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert!(fundamental[3] > 0.1);
+        close(fundamental[3], ac[0][3]);
+        close(fundamental[4], ac[0][4] - 90.);
+        assert!(fundamental[5] < 1e-8);
+    }
+}
+
+#[test]
+fn spectre_hb_resolves_parameterized_frequency_and_source_current() {
+    let bench = Bench::new();
+    let deck = "simulator lang=spectre
+parameters carrier=1M count=5
+stim (in 0) vsource type=sine ampl=1 freq=carrier
+load (in 0) resistor r=50
+tone hb fundfreqs=[carrier] maxharms=[count]";
+    let run = |threads| {
+        success(bench.analysis(
+            "hb",
+            "tone.scs",
+            deck,
+            &["--probe", "i(stim)", "--threads", threads],
+        ))
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("20"));
+    assert_eq!(serial.lines().count(), 7);
+    let fundamental: Vec<f64> = serial
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split(',')
+        .skip(1)
+        .map(|s| s.parse().unwrap())
+        .collect();
+    close(fundamental[0], 1e6);
+    close(fundamental[3], 0.02);
+    close(fundamental[4], 90.);
+}
+
+#[test]
+fn spectre_hbac_converts_a_phased_probe_on_the_signed_frequency_grid() {
+    let bench = Bench::new();
+    let deck = r#"simulator lang=spectre
+parameters carrier=1M fp=1.25M
+subckt pump (x ref)
+parameters probe=1
+stim (x ref) vsource type=sine ampl=0.2 freq=carrier mag=7 pacmag=probe pacphase=90
+ends pump
+src (out ref) pump probe=2
+common (ref 0) vsource dc=0.8
+tone hb fund=carrier harms=3
+convert hbac values=[fp 1.75M] maxsideband=2"#;
+    let probe = ["--probe", "v(out,ref)"];
+    let run = |threads| {
+        success(bench.analysis(
+            "hb",
+            "convert.scs",
+            deck,
+            &[probe[0], probe[1], "--threads", threads],
+        ))
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("20"));
+    let rows = csv(&serial);
+    assert_eq!(rows.len(), 10);
+    for (i, row) in rows.iter().enumerate() {
+        let hz = if i < 5 { 1.25e6 } else { 1.75e6 };
+        let h = (i % 5) as i32 - 2;
+        let gain = if h == 0 { 1. } else { 0. };
+        assert_eq!(
+            &row[..3],
+            &[hz, f64::from(h), f64::from(h).mul_add(1e6, hz)]
+        );
+        close(row[3], 0.);
+        close(row[4], 2. * gain);
+        close(row[5], 2. * gain);
+        if gain != 0. {
+            close(row[6], 20. * gain.log10());
+            close(row[7], 90.);
+        }
+    }
+    let spectrum = success(bench.analysis(
+        "hb",
+        "convert.scs",
+        deck,
+        &["--probe", "v(out,ref)", "--spectrum"],
+    ));
+    let hb_only = deck
+        .lines()
+        .filter(|line| !line.starts_with("convert "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        spectrum,
+        success(bench.analysis("hb", "pump.scs", &hb_only, &probe))
+    );
+    assert!(spectrum.lines().next().unwrap().ends_with("thd_percent"));
+    let conflict = bench.analysis(
+        "hb",
+        "convert.scs",
+        deck,
+        &["--probe", "v(out,ref)", "--spectrum", "--pac"],
+    );
+    assert!(!conflict.status.success() && conflict.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("choose either --spectrum or --pac"));
+    let named = csv(&success(bench.analysis(
+        "hb",
+        "convert.scs",
+        deck,
+        &[
+            "--pac",
+            "1.1meg",
+            "--source",
+            "src.stim",
+            "--sideband",
+            "0",
+            probe[0],
+            probe[1],
+        ],
+    )));
+    assert_eq!(named.len(), 1);
+    close(named[0][3], 1.);
+    close(named[0][4], 0.);
+}
+
+#[test]
+fn hb_pac_cli_reports_zero_conversion_and_rejects_a_late_alias_atomically() {
+    let bench = Bench::new();
+    let deck = "linear load\nVin in 0 SIN(0 1 1meg) AC 1\nR1 in 0 50\n.hb 1meg 2";
+    let run = |args: &[&str]| {
+        let mut options = vec!["--pac", "--probe", "i(vin)"];
+        options.extend_from_slice(args);
+        bench.analysis("hb", "linear.sp", deck, &options)
+    };
+    let result = success(run(&["--frequency", "1.25meg", "--format", "json"]));
+    assert!(result.contains("1250000,-2,-750000,0,0,0,null,0"));
+    let out = run(&[
+        "--start", "1.25e6", "--stop", "1.5e6", "--scale", "lin", "--points", "2",
+    ]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("alias"));
+}
+
+#[test]
+fn hb_ip3_accounts_for_the_output_network_at_the_im3_frequency() {
+    let bench = Bench::new();
+    let f1 = 16_777_216.;
+    let mut touchstone = String::from("# Hz S RI R 50\n");
+    for i in 0..=32 {
+        let ratio = f64::from(i) / 4.;
+        let re = 0.7 / (1. + ratio * ratio);
+        let im = -ratio * re;
+        touchstone.push_str(&format!("{} 0 0 {re} {im} {re} {im} 0 0\n", ratio * f1));
+    }
+    fs::write(bench.0.join("low.s2p"), touchstone).unwrap();
+    for line in [
+        "Y1 near 0 out 0 nport file=\"low.s2p\"",
+        "T1 near 0 out 0 z0=20 td=12n",
+        "O1 near 0 out 0 cable\n.model cable LTRA (r=5 l=90n g=0.001 c=225p len=3)",
+    ] {
+        let network = format!("Rout internal near 80\n{line}");
+        let dut = format!("Filtered cubic DUT\nP1 in 0 port=1\nRin in 0 40\nP2 out 0 port=2\nBamp internal 0 V=4*v(in)-12*v(in)*v(in)*v(in)\n{network}");
+        let run = |threads| {
+            success(bench.analysis(
+                "rf",
+                "mix.sp",
+                &dut,
+                &[
+                    "--rs",
+                    "40",
+                    "--rl",
+                    "80",
+                    "--f1",
+                    "16777216",
+                    "--ip3",
+                    "20971520",
+                    "--engine",
+                    "hb",
+                    "--harmonics",
+                    "5",
+                    "--threads",
+                    threads,
+                    "--start-dbm",
+                    "-35",
+                    "--stop-dbm",
+                    "-32",
+                ],
+            ))
+        };
+        let serial = run("1");
+        assert_eq!(serial, run("20"));
+        let rows = csv(&serial);
+        let ac = format!("Output transfer\nVin internal 0 AC 1\n{network}\nRload out 0 80\n.ac lin 2 12582912 16777216");
+        let gains = csv(&success(bench.analysis(
+            "ac",
+            "link.sp",
+            &ac,
+            &["--probe", "v(out)"],
+        )));
+        // The loaded linear carrier is 4*x*H(F1), and IM3 is 9*x³*H(2F1-F2).
+        let (hm, h1) = (gains[0][3], gains[1][3]);
+        let expected = 10. * (1000. * 4. * h1 / (80. * 9. * hm)).log10();
+        let gain = 10. * (8. * h1 * h1).log10();
+        for (measured, exact) in [(rows[0][3], expected), (rows[0][4], expected + gain)] {
+            assert!(
+                (measured - exact).abs() <= 0.15,
+                "{line}: {measured} vs {exact}"
+            );
+        }
+    }
+}
+
+#[test]
+fn osdi_nonlinear_charge_ip3_matches_shooting_and_closed_form() {
+    let bench = Bench::new();
+    let src =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_diode.c");
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2"])
+        .arg(src)
+        .args(["-lm", "-o"])
+        .arg(bench.0.join("diode.osdi"))
+        .status()
+        .unwrap()
+        .success());
+    let deck = "Charge mixer\nP1 in 0 port=1\nRin in 0 40\nP2 out 0 port=2\nEcopy a 0 in 0 1\nVsense a b 0\nNdiode b 0 pd\n.model pd diode\nFout 0 out Vsense 1";
+    let run = |engine, threads, mesh: &[&str]| {
+        let mut args = vec![
+            "--rs",
+            "40",
+            "--rl",
+            "80",
+            "--f1",
+            "16777216",
+            "--ip3",
+            "20971520",
+            "--osdi",
+            "diode.osdi",
+            "--start-dbm",
+            "-35",
+            "--stop-dbm",
+            "-32",
+            "--engine",
+            engine,
+            "--threads",
+            threads,
+        ];
+        args.extend_from_slice(mesh);
+        success(bench.analysis("rf", "charge.sp", deck, &args))
+    };
+    let hb = run("hb", "1", &["--harmonics", "5"]);
+    assert_eq!(hb, run("hb", "20", &["--harmonics", "5"]));
+    let (hb, shooting) = (csv(&hb), csv(&run("shooting", "1", &["--samples", "256"])));
+    // q=0.01*(x+x³/3) dominates. Differentiation weights IM3 by 0.75*F1.
+    let expected = 10. * (1000.0_f64 * 4. / (0.75 * 80.)).log10();
+    assert!((hb[0][3] - expected).abs() <= 0.15);
+    for i in [3, 4] {
+        assert!((hb[0][i] - shooting[0][i]).abs() <= 0.2);
+    }
+}
+
+#[test]
+fn hb_ip3_rejects_a_fifth_order_mixing_product() {
+    let bench = Bench::new();
+    let quintic = include_str!("sp/cubic.sp").replace("12*v(in)*v(in)*v(in)", "200*v(in)^5");
+    let out = bench.analysis(
+        "rf",
+        "quintic.sp",
+        &quintic,
+        &[
+            "--engine",
+            "hb",
+            "--harmonics",
+            "5",
+            "--rs",
+            "40",
+            "--rl",
+            "80",
+            "--f1",
+            "1meg",
+            "--ip3",
+            "1.25meg",
+            "--start-dbm",
+            "-20",
+            "--stop-dbm",
+            "-17",
+        ],
+    );
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no resolved small-signal cubic"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn hb_pac_preserves_complex_conversion_at_negative_output_frequency() {
+    let bench = Bench::new();
+    let deck = "Cubic converter\nVin x 0 SIN(0 0.2 1meg 0 0 30) AC 2 90\nVref ref 0 0.8\nBamp out ref V=2*v(x)-4*v(x)*v(x)*v(x)\n.hb 1meg 3";
+    let rows = csv(&success(bench.analysis(
+        "hb",
+        "signed.sp",
+        deck,
+        &["--pac", "1.25meg", "--probe", "v(out,ref)"],
+    )));
+    assert_eq!(rows.len(), 7);
+    // d(2x - 4x³)/dx at h=±2 is 3 A² exp(±j 60°). The input phasor is 2j.
+    for h in [-2, 2] {
+        let row = &rows[(3 + h) as usize];
+        let angle = f64::from(90 + 30 * h).to_radians();
+        assert_eq!(row[2], 1.25e6 + f64::from(h) * 1e6);
+        close(row[3], 0.24 * angle.cos());
+        close(row[4], 0.24 * angle.sin());
+        close(row[6], 20. * 0.12_f64.log10());
+    }
+}
+
+#[test]
+fn opposing_pac_currents_cancel_on_the_ac_card_grid() {
+    let bench = Bench::new();
+    let deck = "Differential current probes\nI1 p n SIN(0 1m 1meg) AC 1\nI2 n p DC 0 AC 1\nRp p 0 40\nRn n 0 80\n.hb 1meg 2\n.ac lin 1 1.25meg 1.25meg";
+    let run = |extra: &[&str]| {
+        let mut flags = vec!["--pac", "--probe", "v(p,n)", "--sideband", "0"];
+        flags.extend_from_slice(extra);
+        success(bench.analysis("hb", "current.sp", deck, &flags))
+    };
+    let cancelled = run(&[]);
+    assert_eq!(cancelled.lines().nth(1), Some("1250000,0,1250000,0,0,0,,0"));
+    let named = csv(&run(&["--source", "i1"]));
+    close(named[0][3], -120.);
+    close(named[0][6], 20. * 120_f64.log10());
+}
+
+#[test]
+fn hb_pac_and_hbac_resolve_the_high_harmonic_mixer_jacobian() {
+    let bench = Bench::new();
+    // T_2n(x) = 2*T_n(x)^2 - 1. On the orbit p=0, the output is
+    // identically zero but its probe derivative is cos(16*w*t).
+    let mut t16 = String::from("v(lo)");
+    for _ in 0..4 {
+        t16 = format!("(2*({t16})^2-1)");
+    }
+    let mixer = format!("Vlo lo 0 SIN(0 1 1meg 0 0 90)\nVp p 0 DC 0 AC 1\nBout out 0 V=v(p)*{t16}");
+    // Spectre accepts the same law as a native model.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-I"])
+        .arg(root.join("../zams-osdi/tests/osdi_mock"))
+        .arg(root.join("tests/sp/chebyshev_mixer.c"))
+        .arg("-o")
+        .arg(bench.0.join("mixer.osdi"))
+        .status()
+        .unwrap()
+        .success());
+    for spectre in [false, true] {
+        let (file, deck, mut options) = if spectre {
+            (
+                "mix.scs",
+                String::from(
+                    "simulator lang=spectre
+lo (pump 0) vsource type=sine ampl=1 freq=1M sinephase=90 mag=0
+stim (p 0) vsource dc=0 pacmag=1
+load (out 0) resistor r=1
+pump_analysis hb fund=1M harms=4
+probe hbac values=[1.25M]
+simulator lang=spice
+Nmix out p pump 0 dut
+.model dut chebyshev",
+                ),
+                vec!["--osdi", "mixer.osdi"],
+            )
+        } else {
+            (
+                "mix.sp",
+                format!("Mixer\n{mixer}\n.hb 1meg 4"),
+                vec!["--pac", "1.25meg"],
+            )
+        };
+        options.extend(["--probe", "v(out)", "--sideband", "0"]);
+        let run = |k, threads| {
+            bench.analysis(
+                "hb",
+                file,
+                &deck,
+                &[&options[..], &["--harmonics", k, "--threads", threads]].concat(),
+            )
+        };
+        let coarse = run("2", "1");
+        assert!(!coarse.status.success() && coarse.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&coarse.stderr)
+                .contains("unresolved HB PAC Jacobian harmonic 0"),
+            "{coarse:?}"
+        );
+        let resolved = success(run("4", "1"));
+        assert_eq!(resolved, success(run("4", "20")));
+        let rows = csv(&resolved);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&rows[0][..3], &[1.25e6, 0., 1.25e6]);
+        assert!(rows[0][5].abs() < 1e-12, "{resolved}");
+    }
+}
+
+#[test]
+fn hb_pac_and_hbac_reject_rounded_half_harmonics_but_accept_detuning() {
+    let bench = Bench::new();
+    let linear = "Vin in 0 SIN(0 1 1000000.2) AC 1\nRin in 0 1";
+    for spectre in [false, true] {
+        let run = |hz| {
+            let mut options = vec!["--probe", "v(in)", "--sideband", "0"];
+            if spectre {
+                let deck = format!("simulator lang=spectre\npump hb fund=1000000.2 harms=2\nprobe hbac values=[{hz}]\nsimulator lang=spice\n{linear}");
+                bench.analysis("hb", "rounded.scs", &deck, &options)
+            } else {
+                options.extend(["--pac", hz]);
+                bench.analysis(
+                    "hb",
+                    "rounded.sp",
+                    &format!("Rounded half harmonic\n{linear}\n.hb 1000000.2 2"),
+                    &options,
+                )
+            }
+        };
+        let aliased = run("1500000.3");
+        assert!(!aliased.status.success() && aliased.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&aliased.stderr).contains("half-integer aliasing"),
+            "{aliased:?}"
+        );
+        let rows = csv(&success(run("1500000.3001")));
+        assert_eq!(rows.len(), 1);
+        close(rows[0][3], 1.);
+        close(rows[0][4], 0.);
+    }
+}
+
+#[test]
+fn hb_ip3_rejects_drifting_intercepts_within_the_slope_tolerance() {
+    let bench = Bench::new();
+    // At -30 and -27 dBm the quintic adds 2% and 4% to the cubic
+    // product. The slope is 3.056 dB/dB but the intercept moves 0.084 dB.
+    let deck =
+        include_str!("sp/cubic.sp").replace("12*v(in)*v(in)*v(in)", "12*v(in)^3-1800*v(in)^5");
+    let out = bench.analysis(
+        "rf",
+        "quintic.sp",
+        &deck,
+        &[
+            "--engine",
+            "hb",
+            "--f1",
+            "1meg",
+            "--ip3",
+            "1.25meg",
+            "--rs",
+            "40",
+            "--rl",
+            "80",
+            "--start-dbm",
+            "-30",
+            "--stop-dbm",
+            "-27",
+        ],
+    );
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no resolved small-signal cubic"),
+        "{out:?}"
+    );
+}
+
+const PAIR: &str = "W1 N=2 a b 0 c d 0 RLGCMODEL=pair L=0.1
+.model pair W MODELTYPE=RLGC N=2
++ Lo=250n 40n 250n Co=100p -10p 100p";
+
+#[test]
+fn mtline_reflections_and_checkpoint() {
+    let bench = Bench::new();
+    let deck = format!(
+        "W reflections
+{PAIR}
+Vin src 0 PWL(0 0 100p 0 200p 1)
+Ra src a 50
+Rb b 0 50
+Rc c 0 50
+Rd d 0 50
+.tran 5p 2n 0 2p"
+    );
+    let simulate = |threads, flags: &[&str]| {
+        success(bench.analysis(
+            "sim",
+            "w.sp",
+            &deck,
+            &[&["--probe", "v(b),v(d)", "--threads", threads][..], flags].concat(),
+        ))
+    };
+    let save = |workers| simulate(workers, &["--save-state", "state", "--save-at", "3.5e-10"]);
+    let resume = |workers| simulate(workers, &["--restart", "state"]);
+    let serial = save("1");
+    let suffix = resume("1");
+    assert_eq!(serial, save("20"));
+    assert_eq!(suffix, resume("20"));
+    assert!(fs::read(bench.0.join("state"))
+        .unwrap()
+        .starts_with(b"XAMSCKP2"));
+    assert!(suffix.lines().count() > 300);
+    assert!(serial.ends_with(suffix.split_once('\n').unwrap().1));
+    let mut worst = [0_f64; 2];
+    for row in csv(&serial) {
+        // Independent reflection series in the even/odd basis. Each returning
+        // wave makes one round trip and sees the same reflection at each end.
+        let mode = |l: f64, c: f64| {
+            let z = (l / c).sqrt();
+            let delay = 0.1 * (l * c).sqrt();
+            let r = (50. - z) / (50. + z);
+            let launch = |t: f64| {
+                z / (50. + z)
+                    * (0..4)
+                        .map(|k| {
+                            r.powi(2 * k)
+                                * ((t - 2. * f64::from(k) * delay - 100e-12) / 100e-12)
+                                    .clamp(0., 1.)
+                        })
+                        .sum::<f64>()
+            };
+            [
+                launch(row[0]) + r * launch(row[0] - 2. * delay),
+                (1. + r) * launch(row[0] - delay),
+            ]
+        };
+        let even = mode(290e-9, 90e-12);
+        let odd = mode(210e-9, 110e-12);
+        for j in 0..2 {
+            worst[j] = worst[j].max((row[j + 1] - (even[j] - odd[j]) / 2.).abs());
+        }
+    }
+    eprintln!("maximum NEXT/FEXT errors {worst:?} V");
+    assert!(worst.iter().all(|&err| err <= 1e-9));
+}
+
+#[test]
+fn mtline_spice_and_spectre_mixed_modes() {
+    let b = Bench::new();
+    let ports = "P1 a 0 port=1\nP2 b 0 port=2\nP3 c 0 port=3\nP4 d 0 port=4";
+    let deck = format!("W network\n{ports}\n{PAIR}\n.sp lin 5 1meg 1g 0");
+    let spice = success(b.run("w.sp", &deck, &["--mixed-mode"]));
+    let scs = "simulator lang=spectre
+p1 (a 0) port num=1
+p2 (b 0) port num=2
+p3 (c 0) port num=3
+p4 (d 0) port num=4
+subckt link (a b c d)
+parameters length=0.2
+tl (a c b d 0 0) pair len=length
+ends link
+model pair mtline n=2 l=[250n 40n 40n 250n] c=[100p -10p 100p]
+dut (a b c d) link length=0.1
+sweep sp start=1M stop=1G lin=4 mode=mm";
+    assert_eq!(spice, success(b.run("mt.scs", scs, &["--threads", "20"])));
+    let header: Vec<_> = spice.lines().next().unwrap().split(',').collect();
+    let col = |name: &str| header.iter().position(|&s| s == name).unwrap();
+    assert_eq!(
+        spice,
+        success(b.run("w.sp", &format!("{deck} mode=mm"), &["--threads", "1"]))
+    );
+    let mut worst = 0_f64;
+    for values in csv(&spice) {
+        worst = worst.max(values[col("scd21_re")].hypot(values[col("scd21_im")]));
+        for part in ["re", "im"] {
+            let s = |name: &str| values[col(&format!("{name}_{part}"))];
+            close(s("sdd21"), (s("s31") - s("s32") - s("s41") + s("s42")) / 2.);
+        }
+    }
+    eprintln!("maximum symmetric |Scd21| {worst:e}");
+    assert!(worst <= 1e-9);
+    let inline = scs.replace(
+        "pair len=length",
+        "mtline len=length l=[250n 40n 250n] c=[100p -10p 100p]",
+    );
+    assert_eq!(spice, success(b.run("inline.scs", &inline, &[])));
+}
+
+#[test]
+fn mtline_loss_and_w_switch_disambiguation() {
+    let b = Bench::new();
+    let passive = "R1 a 0 50\nR2 b 0 50\nR3 c 0 50\nR4 d 0 50";
+    for loss in ["Ro=1 0 1", "Go=1m 0 1m", "Rs=1m 0 1m", "Gd=1p 0 1p"] {
+        let deck = format!(
+            "lossy W
+{PAIR} {loss}
+{passive}
+Vin src 0 SIN(0 1 1meg) AC 1
+Rsrc src sense 50
+Vprobe sense a 0
+.stb Vprobe lin 1 1meg 1meg
+.op
+.tran 1n 1u
+.ac lin 1 1meg 1meg
+.hb 1meg 3
+.xf V(c) lin 1 1meg 1meg
+.noise V(c) Vin lin 1 1meg 1meg"
+        );
+        for (analysis, flags) in [
+            ("ac", &["--probe", "v(c)"][..]),
+            ("hb", &["--probe", "v(c)"]),
+            ("xf", &[]),
+            ("stb", &[]),
+            ("dc", &["--probe", "v(c)"]),
+            ("noise", &[]),
+        ] {
+            success(b.analysis(analysis, "loss.sp", &deck, flags));
+        }
+        let run = b.analysis("sim", "loss.sp", &deck, &["--probe", "v(c)"]);
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr)
+            .contains(".tran does not support lossy or dispersive coupled RLGC"));
+    }
+    let deck = format!(
+        "W switch and transmission line
+{PAIR}
+{passive}
+Ictrl 0 ctrl 1m
+Vctrl ctrl 0 0
+Iload 0 load 1m
+Wgate load 0 Vctrl gate
+.model gate CSW(it=0.5m ih=0 ron=10 roff=1meg)
+.op"
+    );
+    close(
+        csv(&success(b.analysis(
+            "dc",
+            "csw.sp",
+            &deck,
+            &["--probe", "v(load)"],
+        )))[0][0],
+        0.01,
+    );
+    for bad in [
+        deck.replace("RLGCMODEL=pair", "RLGCMODEL=gate"),
+        deck.replace("Vctrl gate", "Vctrl pair"),
+        deck.replace("MODELTYPE=RLGC", "MODELTYPE=TABLE"),
+        deck.replace("W1 N=2", "W1 N=1"),
+        deck.replace("W1 N=2", "P1 N=2"),
+    ] {
+        assert!(!b
+            .analysis("dc", "bad.sp", &bad, &["--probe", "v(load)"])
+            .status
+            .success());
+    }
+}
+
+fn cell(text: &str, row: usize, column: &str) -> f64 {
+    let mut lines = text.lines();
+    let header = lines.next().unwrap();
+    let i = header.split(',').position(|name| name == column).unwrap();
+    let record = lines.nth(row).unwrap();
+    record.split(',').nth(i).unwrap().parse().unwrap()
+}
+
+#[test]
+fn hb_readouts_match_rc_xf_noise_and_integrated_kt_over_c() {
+    let bench = Bench::new();
+    let deck="thermal RC\nVin in 0 SIN(0 0.01 1meg)\nR1 in out 1k\nC1 out 0 1n\n.hb 1meg 1\n.noise v(out) Vin lin 1 37123 37123\n.xf v(out) lin 1 37123 37123";
+    let run = |cmd, args: &[&str]| success(bench.analysis(cmd, "rc.sp", deck, args));
+    let x = run("xf", &[]);
+    let h = run(
+        "hb",
+        &["--pxf", "37123", "--probe", "v(out)", "--sideband", "0"],
+    );
+    for key in ["real", "imag"] {
+        close(cell(&h, 0, key), cell(&x, 0, key))
+    }
+    let n = run("noise", &[]);
+    let h = run(
+        "hb",
+        &[
+            "--pnoise", "37123", "--probe", "v(out)", "--source", "vin", "--top-k", "2",
+        ],
+    );
+    for key in ["output_psd", "input_psd"] {
+        close(cell(&h, 0, key) / cell(&n, 0, key), 1.)
+    }
+    close(
+        cell(&h, 0, "contributor_psd") / cell(&h, 0, "output_psd"),
+        1.,
+    );
+    assert!(h.contains("\"r1\",0,") && h.contains("\"V^2/Hz\""));
+    let i = run("hb", &["--pnoise", "37123", "--probe", "i(vin)"]);
+    assert!(i.contains("\"A^2/Hz\""));
+    let omega_c = std::f64::consts::TAU * 37123. * 1e-9;
+    close(
+        cell(&i, 0, "output_psd") / (omega_c.powi(2) * cell(&n, 0, "output_psd")),
+        1.,
+    );
+    let h = run(
+        "hb",
+        &[
+            "--pnoise", "--probe", "v(out)", "--start", "1", "--stop", "1e10", "--points", "321",
+        ],
+    );
+    let rows: Vec<_> = h
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let mut c = l.split(',');
+            [c.next().unwrap(), c.next().unwrap()].map(|v| v.parse::<f64>().unwrap())
+        })
+        .collect();
+    let variance = rows
+        .windows(2)
+        .map(|p| 0.5 * (p[1][1] + p[0][1]) * (p[1][0] - p[0][0]))
+        .sum::<f64>();
+    let relative = variance / (1.380649e-23 * 300.15 / 1e-9) - 1.;
+    eprintln!("RC kT/C relative error {relative:.6}");
+    assert!(relative.abs() <= 0.005);
+}
+
+#[test]
+fn hb_readouts_spectre_and_ideal_mixer_reference_sidebands() {
+    let bench = Bench::new();
+    let scs="simulator lang=spectre\nsource (in 0) vsource type=sine ampl=0.2 freq=1M\nr (in out) resistor r=1k\nc (out 0) capacitor c=1n\ntone hb fund=1M harms=2";
+    let run = |analysis: &str, flags: &[&str]| {
+        success(bench.analysis("hb", "rc.scs", &format!("{scs}\n{analysis}"), flags))
+    };
+    let x = run("xf1 (out 0) hbxf values=[37123] maxsideband=0", &[]);
+    let n = run(
+        "n1 (out 0) hbnoise freq=37123 iprobe=source refsideband=0",
+        &[],
+    );
+    assert!(x.contains("\"source\",\"V/V\""));
+    close(
+        cell(&n, 0, "output_psd") / cell(&n, 0, "input_psd"),
+        cell(&x, 0, "magnitude").powi(2),
+    );
+    let deck="ideal multiplier\nP1 in 0 port=1\nP2 out 0 port=2\nVlo lo 0 SIN(0 1 1meg)\nBmix out 0 V=v(in)*v(lo)\n.hb 1meg 2";
+    let rf = |args: &[&str]| {
+        let mut f = vec!["--engine", "hb", "--nf", "--frequency", "100k"];
+        f.extend(args);
+        bench.analysis("rf", "mixer.sp", deck, &f)
+    };
+    let invalid = rf(&[]);
+    assert!(
+        !invalid.status.success()
+            && String::from_utf8_lossy(&invalid.stderr).contains("reference sideband")
+    );
+    let one = success(rf(&["--sideband", "-1", "--threads", "1"]));
+    assert_eq!(one, success(rf(&["--sideband", "-1", "--threads", "20"])));
+    assert!(one.contains("\"ssb\",290") && one.contains("\"dsb\",290"));
+    close(cell(&one, 0, "nf_db"), 10. * 2f64.log10());
+    close(cell(&one, 1, "nf_db"), 0.);
+}
+
+#[test]
+fn hb_readouts_psp103_s2p_vs_ngspice47_and_shooting() {
+    let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
+    if zams_cli::env_compat::OSDI_DIR.get().is_none() && !bundle.exists() {
+        return;
+    }
+    let bench = Bench::new();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/sp/hb_mixer.py");
+    let output = Command::new("python3")
+        .current_dir(&bench.0)
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(bundle.canonicalize().unwrap())
+        .output()
+        .unwrap();
+    eprint!("{}", success(output));
+}
+
+#[test]
+fn hb_noise_truncation_rejects_underresolved_wideband_sampler_and_nf() {
+    let b = Bench::new();
+    // A lossless variable-ratio transformer switches the thermal resistor
+    // onto a hold capacitance. Its bandwidth greatly exceeds the pump.
+    let deck = "wideband sampler
+Vgate gate 0 SIN(0.5 0.5 1 0 0 -90)
+Bsense r 0 V=v(gate)*v(out)
+Bload out 0 I=-v(gate)*i(bsense)
+Rheat r 0 1k
+Chold out 0 1u
+P1 in 0 port=1
+P2 out 0 port=2 z0=1meg
+Rsig in out 50k
+.hb 1 1";
+    for (command, args) in [
+        ("hb", &["--pnoise", "0.123", "--probe", "v(out)"][..]),
+        (
+            "rf",
+            &[
+                "--nf",
+                "--engine",
+                "hb",
+                "--sideband",
+                "0",
+                "--frequency",
+                "0.123",
+            ],
+        ),
+    ] {
+        let out = b.analysis(command, "sampler.sp", deck, args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("sideband truncation") && err.contains("half_band_psd="),
+            "{err}"
+        );
+    }
+    let diagnostic = success(b.analysis(
+        "hb",
+        "sampler.sp",
+        deck,
+        &[
+            "--pnoise",
+            "0.123",
+            "--probe",
+            "v(out)",
+            "--noise-truncation-tol",
+            "1",
+        ],
+    ));
+    assert!(cell(&diagnostic, 0, "half_band_psd") < 0.8 * cell(&diagnostic, 0, "output_psd"));
+}
+
+#[test]
+fn hb_noise_linear_sweep_includes_dc_and_rejects_logarithmic_zero() {
+    let b = Bench::new();
+    let deck = "RC\nVin in 0 SIN(0 0.01 1meg)\nR1 in out 1k\nC1 out 0 1n\n.hb 1meg 1";
+    let grid = [
+        "--pnoise", "--probe", "v(out)", "--start", "0", "--stop", "1e6", "--points", "3",
+    ];
+    let run = |scale| {
+        b.analysis(
+            "hb",
+            "rc.sp",
+            deck,
+            &[&grid[..], &["--scale", scale]].concat(),
+        )
+    };
+    let sweep = success(run("lin"));
+    for (i, hz) in [0., 5e5, 1e6].into_iter().enumerate() {
+        assert_eq!(cell(&sweep, i, "frequency_hz"), hz);
+        assert_eq!(
+            cell(&sweep, i, "output_psd"),
+            cell(&sweep, i, "half_band_psd")
+        );
+    }
+    close(
+        cell(&sweep, 0, "output_psd") / (4. * 1.380649e-23 * 300.15 * 1000.),
+        1.,
+    );
+    let invalid = run("log");
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+}
+
+#[test]
+fn native_line_noise_matches_bosma_loss_in_hb_rf_and_periodic_readouts() {
+    let b = Bench::new();
+    let fixture = |model| {
+        format!(
+            "matched lossy line and ideal delay
+P1 a 0 port=1
+P2 y 0 port=2
+Vlo lo 0 SIN(0 1 1meg)
+.subckt link a y
+O1 (a 0 x 0) cable
+T1 x 0 y 0 z0=50 td=1n
+.model cable {model}
+.ends
+Xlink a y link
+.hb 1meg 2"
+        )
+    };
+    // Matched propagation amplitude exp(-R*length/Z0), followed by a noiseless T.
+    let gain2 = (-0.4_f64).exp();
+    let expected = 1.380649e-23 * 300.15 * 50. * (1. - gain2);
+    for model in [
+        "LTRA(len=1 r=10 l=250n g=0.004 c=100p)",
+        "MTL(len=1 r11=10 l11=250n g11=0.004 c11=100p)",
+    ] {
+        let deck = fixture(model);
+        for (command, mode) in [
+            ("hb", &["--pnoise", "37123"][..]),
+            (
+                "pnoise",
+                &["--period", "1u", "--start", "0", "--frequency", "37123"],
+            ),
+        ] {
+            let args = [mode, &["--probe", "v(y)", "--top-k", "2"]].concat();
+            let result = success(b.analysis(command, "lines.sp", &deck, &args));
+            assert_eq!(result.lines().count(), 2);
+            assert!(result.contains("\"xlink.o1\",0,"));
+            for field in ["output_psd", "half_band_psd", "contributor_psd"] {
+                close(cell(&result, 0, field) / expected, 1.);
+            }
+        }
+        let nf = success(b.analysis(
+            "rf",
+            "lines.sp",
+            &deck,
+            &[
+                "--nf",
+                "ssb",
+                "--engine",
+                "hb",
+                "--sideband",
+                "0",
+                "--frequency",
+                "37123",
+                "--top-k",
+                "2",
+            ],
+        ));
+        assert!(nf.contains("\"p1\",0,") && nf.contains("\"xlink.o1\",0,"));
+        close(cell(&nf, 1, "contributor_psd") / expected, 1.);
+        close(
+            cell(&nf, 0, "nf_db"),
+            10. * (1. + 300.15 / 290. * (1. / gain2 - 1.)).log10(),
+        );
+    }
+    let short = fixture("LTRA(len=1 r=10 l=250n g=0.004 c=100p)")
+        .replace("O1 (a 0 x 0)", "O1 (a y x 0)")
+        .replace("Xlink a y", "Xlink a a");
+    let invalid = b.analysis(
+        "hb",
+        "short.sp",
+        &short,
+        &["--pnoise", "37123", "--top-k", "1", "--probe", "v(a)"],
+    );
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("distinct"));
+
+    let scs = "simulator lang=spectre
+simulator lang=spice
+O1 a 0 x 0 cable
+.model cable LTRA(len=1 r=10 l=250n g=0.004 c=100p)
+simulator lang=spectre
+pa (a 0) port num=1 r=50
+py (y 0) port num=2 r=50
+delay (x 0 y 0) tline z0=50 td=1n
+pump (pump 0) vsource type=sine ampl=1 freq=1M
+tone hb fund=1M harms=2
+n1 (y 0) hbnoise freq=37123 maxsideband=1";
+    let result = success(b.analysis("hb", "lines.scs", scs, &["--top-k", "1"]));
+    close(cell(&result, 0, "contributor_psd") / expected, 1.);
+    assert!(result.contains("\"o1\",0,"));
+}
+
+#[test]
+fn native_mtl_noise_matches_w_at_both_mixer_sidebands() {
+    let b = Bench::new();
+    let run = |line| {
+        let deck = format!(
+            "coupled line and multiplier
+P1 a 0 port=1
+P2 b 0 port=2
+P3 c 0 port=3
+P4 d 0 port=4
+Vlo lo 0 SIN(0 1 1meg)
+Bmix mix 0 V=v(lo)*(v(c)-v(d))
+{line}
+.hb 1meg 3"
+        );
+        success(b.analysis(
+            "hb",
+            "mixer.sp",
+            &deck,
+            &["--pnoise", "371231", "--probe", "v(mix)", "--top-k", "2"],
+        ))
+    };
+    let native = run("O1 a 0 b 0 c 0 d 0 m
+.model m MTL(len=0.1 r11=3 r12=1 r22=4 l11=250n l12=40n l22=250n c11=100p c12=-10p c22=100p)");
+    let w = run(&format!("{PAIR} Ro=3 1 4"));
+    for (i, h) in [1., -1.].into_iter().enumerate() {
+        assert_eq!(cell(&native, i, "sideband"), h);
+        assert_eq!(cell(&w, i, "sideband"), h);
+        for field in ["output_psd", "contributor_psd"] {
+            close(cell(&native, i, field) / cell(&w, i, field), 1.);
+        }
+    }
+}
+
+#[test]
+fn hb_noise_accepts_thermal_roundoff_for_a_lossless_coupled_channel() {
+    let b = Bench::new();
+    let deck = format!(
+        "lossless coupled line\n{PAIR}
+P1 a 0 port=1
+P2 c 0 port=2
+P3 b 0 port=3
+P4 d 0 port=4
+Vlo lo 0 SIN(0 1 1meg)
+.hb 1meg 2"
+    );
+    let result = success(b.analysis(
+        "hb",
+        "lossless.sp",
+        &deck,
+        &["--pnoise", "1.2345", "--probe", "v(c)", "--top-k", "4"],
+    ));
+    assert!(cell(&result, 0, "output_psd") <= 64. * f64::EPSILON * 1.380649e-23 * 300.15);
+}
+
+#[test]
+fn csw_branch_accepts_an_ideal_contact_and_exposes_its_signed_current() {
+    let b = Bench::new();
+    let deck = "branch CSW
+Ictrl 0 ctrl 1m
+Vctrl ctrl 0 0
+Iload load 0 1m
+Fmonitor 0 out Wgate 2
+Rcheck out 0 1k
+Wgate load 0 Vctrl gate
+.model gate CSW(it=0.5m ih=0 ron=0 roff=1meg)
+.option switch=branch
+.op";
+    for (probe, expected) in [("i(wgate)", -0.001), ("v(out)", -2.)] {
+        let result = success(b.analysis("dc", "csw.sp", deck, &["--probe", probe]));
+        close(csv(&result)[0][0], expected);
+    }
+}

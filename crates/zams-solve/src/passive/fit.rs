@@ -1,0 +1,400 @@
+use super::{
+    linalg::{eigen, Qr},
+    Mode, PassiveModel,
+};
+use crate::{error, Complex64 as C, Result};
+use std::f64::consts::TAU;
+
+fn flight_times(n: usize, w: &[f64], data: &[C]) -> Vec<f64> {
+    // d(arg S_ij)/dw -> -(tau_i+tau_j) in the high-frequency tail of a
+    // proper real rational core. Phase increments must be unambiguous (< pi).
+    let mut equations = Vec::new();
+    for k in 0..n * n {
+        let mut increments = Vec::new();
+        let mut weight = 0.;
+        for j in (w.len() / 2).max(1)..w.len() {
+            let a = data[(j - 1) * n * n + k];
+            let b = data[j * n * n + k];
+            let cross = b * a.conj();
+            if cross.abs() > 1e-24 {
+                let t = -cross.im.atan2(cross.re) / (w[j] - w[j - 1]);
+                increments.push(((w[w.len() - 1] / (0.5 * w[j] + 0.5 * w[j - 1])).powi(2), t));
+                weight += cross.abs();
+            }
+        }
+        if increments.is_empty() {
+            continue;
+        }
+        let len = increments.len() as f64;
+        // For a real rational core the group-delay tail has even inverse
+        // powers of frequency. Extrapolate its intercept. Add curvature only
+        // when it explains a substantial part of the remaining phase error.
+        let mut columns = vec![vec![1.; increments.len()]];
+        let slopes: Vec<_> = increments.iter().map(|v| v.1).collect();
+        let mut target = slopes.iter().sum::<f64>() / len;
+        let mut residual: Vec<_> = slopes.iter().map(|v| v - target).collect();
+        let mut cost = residual.iter().map(|v| v * v).sum::<f64>();
+        for degree in 1..=3 {
+            if increments.len() < 2 * degree + 1 {
+                break;
+            }
+            columns.push(increments.iter().map(|v| v.0.powi(degree as i32)).collect());
+            let qr = Qr::new(columns.clone());
+            if qr.q.len() != columns.len() {
+                break;
+            }
+            residual.clone_from(&slopes);
+            qr.project_out(&mut residual);
+            let next = residual.iter().map(|v| v * v).sum();
+            if next >= 0.5 * cost {
+                break;
+            }
+            target = qr.solve(&slopes)[0];
+            cost = next;
+        }
+        equations.push((k / n, k % n, target.max(0.), weight / len));
+    }
+    // Solve the weighted incidence equations directly: a weak reflection
+    // can identify the two individual delays of a much stronger through.
+    // A tiny diagonal selects equal delays for an isolated through-only pair.
+    let rows = equations.len() + n;
+    let mut columns = vec![vec![0.; rows]; n];
+    let mut rhs = vec![0.; rows];
+    let mut lipschitz = vec![0.; n];
+    for (row, &(i, j, t, weight)) in equations.iter().enumerate() {
+        let w = weight.sqrt();
+        columns[i][row] += w;
+        columns[j][row] += w;
+        rhs[row] = t * w;
+        lipschitz[i] += 2. * weight;
+        lipschitz[j] += 2. * weight;
+    }
+    let mut qr = Qr::new(columns.clone());
+    if qr.q.len() < n {
+        for (i, col) in columns.iter_mut().enumerate() {
+            col[equations.len() + i] = 1e-8 * lipschitz[i].sqrt();
+        }
+        qr = Qr::new(columns);
+    }
+    let mut tau = qr.solve(&rhs);
+    if tau.iter().any(|v| *v < 0.) {
+        // Inconsistent/noisy measurements can put a reference plane outside
+        // the network. Minimize the original residual on the nonnegative cone.
+        for v in &mut tau {
+            *v = v.max(0.);
+        }
+        for _ in 0..1024 {
+            let mut grad = vec![0.; n];
+            for &(i, j, t, weight) in &equations {
+                let r = (tau[i] + tau[j] - t) * weight;
+                grad[i] += r;
+                grad[j] += r;
+            }
+            let mut changed = false;
+            for (i, v) in tau.iter_mut().enumerate() {
+                if lipschitz[i] > 0. {
+                    let next = (*v - grad[i] / lipschitz[i]).max(0.);
+                    changed |= (next - *v).abs() > 1e-14 * next.abs();
+                    *v = next;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    tau
+}
+
+// Columns represent Re(r), Im(r) of each conjugate residue pair. Each
+// frequency contributes two real equations; all coefficients stay real.
+fn basis(poles: &[C], w: &[f64]) -> Vec<Vec<f64>> {
+    let mut cols = vec![];
+    for &p in poles {
+        let mut re = Vec::with_capacity(2 * w.len());
+        let mut im = Vec::with_capacity(2 * w.len());
+        for &f in w {
+            let s = C::new(0., f);
+            let a = C::new(-p.re, 0.) / (s - p);
+            let b = if p.im == 0. {
+                C::default()
+            } else {
+                C::new(-p.re, 0.) / (s - p.conj())
+            };
+            let z = a + b;
+            re.extend([z.re, z.im]);
+            if p.im != 0. {
+                let z = a - b;
+                im.extend([-z.im, z.re]);
+            }
+        }
+        cols.push(re);
+        if p.im != 0. {
+            cols.push(im);
+        }
+    }
+    cols.push((0..2 * w.len()).map(|i| f64::from(i % 2 == 0)).collect());
+    cols
+}
+
+fn relocated(poles: &[C], c: &[f64]) -> Result<Vec<C>> {
+    // Zeros of sigma = 1 + C(sI-A)^-1 B are eig(A-BC).
+    let n = c.len();
+    let mut matrix = vec![vec![C::default(); n]; n];
+    let mut b = vec![0.; n];
+    let mut row = c.to_vec();
+    let mut i = 0;
+    for &p in poles {
+        matrix[i][i].re = p.re;
+        b[i] = -p.re;
+        if p.im != 0. {
+            matrix[i][i + 1].re = -p.im;
+            matrix[i + 1][i].re = p.im;
+            matrix[i + 1][i + 1].re = p.re;
+            row[i] *= 2.;
+            row[i + 1] *= -2.;
+            i += 1;
+        }
+        i += 1;
+    }
+    for (r, b) in matrix.iter_mut().zip(b) {
+        for (v, &c) in r.iter_mut().zip(&row) {
+            v.re -= b * c;
+        }
+    }
+    let roots = eigen(matrix)?;
+    let mut result = vec![];
+    for z in roots {
+        let re = -z.re.abs().max(1e-12 * (1. + z.im.abs()));
+        if z.im.abs() < 1e-8 * (1. + re.abs()) {
+            result.push(C::new(re, 0.));
+        } else if z.im > 0. {
+            result.push(C::new(re, z.im));
+        }
+    }
+    if result
+        .iter()
+        .map(|p| if p.im == 0. { 1 } else { 2 })
+        .sum::<usize>()
+        != n
+    {
+        return Err(error("pole relocation lost a conjugate partner"));
+    }
+    Ok(result)
+}
+
+const DC_TOL: f64 = 0.02; // absolute scattering amplitude
+
+// For a real causal core, Re H(jw) = d + c2 w² + ... and
+// Im H(jw) = c1 w + c3 w³ + ... . Work with ratios to keep the
+// extrapolation independent of frequency units and bandwidth.
+fn extrapolate_dc(w: &[f64], response: &[f64]) -> Option<f64> {
+    let intercept = |a: f64, b: f64, ratio: f64| a + (a - b) * (ratio / (1. - ratio));
+    let r = w[0] / w[1];
+    let dc = intercept(response[0], response[2], r * r);
+    let imag = intercept(response[1], response[3], r);
+    if w.len() == 2 {
+        return ((dc - response[0]).abs() <= DC_TOL && imag.abs() <= DC_TOL).then_some(dc);
+    }
+
+    // Compare with the next pair. Eliminating the leading interpolation
+    // error gives the quartic even intercept and the intercept of a cubic
+    // with zero quadratic term. The latter must approach zero. Require the
+    // even intercept to stabilize before using it as the DC constraint.
+    let t = w[1] / w[2];
+    let next_dc = intercept(response[2], response[4], t * t);
+    let next_imag = intercept(response[3], response[5], t);
+    let u = w[0] / w[2];
+    let refined = intercept(dc, next_dc, u * u);
+    let odd_offset = intercept(imag, next_imag, u * t * (1. + r) / (1. + t));
+    if (refined - dc).abs() <= DC_TOL && odd_offset.abs() <= DC_TOL {
+        Some(refined)
+    } else {
+        None
+    }
+}
+
+pub(super) fn fit(
+    n: usize,
+    hz: &[f64],
+    data: &[C],
+    order: usize,
+    delays: Option<&[f64]>,
+) -> Result<PassiveModel> {
+    if !(1..=16).contains(&n)
+        || hz.len() < 2
+        || order > 2 * hz.len() - 2
+        || data.len() != hz.len() * n * n
+        || data.iter().any(|z| !z.is_finite())
+        || hz
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0. || !(TAU * v).is_finite())
+        || hz.windows(2).any(|v| v[0] >= v[1])
+    {
+        return Err(error(
+            "invalid scattering sample grid, port count or fit order",
+        ));
+    }
+    if hz[0] == 0. {
+        for (k, z) in data[..n * n].iter().enumerate() {
+            if z.im.abs() > DC_TOL {
+                return Err(error(format!(
+                    "DC sample for S({},{}) has imaginary part {} exceeding tolerance {DC_TOL} in magnitude",
+                    k / n + 1, k % n + 1, z.im
+                )));
+            }
+        }
+    }
+    let mut w: Vec<_> = hz.iter().map(|f| f * TAU).collect();
+    let delays = delays.map_or_else(|| flight_times(n, &w, data), |d| d.to_vec());
+    if delays.len() != n || delays.iter().any(|v| !v.is_finite() || *v < 0.) {
+        return Err(error("expected a finite nonnegative delay for each port"));
+    }
+    let mut responses = vec![vec![0.; 2 * w.len()]; n * n];
+    for (idx, &z) in data.iter().enumerate() {
+        let (f, k) = (idx / (n * n), idx % (n * n));
+        let (s, c) = (w[f] * (delays[k / n] + delays[k % n])).sin_cos();
+        let h = z * C::new(c, s);
+        responses[k][2 * f] = h.re;
+        responses[k][2 * f + 1] = h.im;
+    }
+    let dc: Vec<_> = responses
+        .iter()
+        .enumerate()
+        .map(|(k, y)| {
+            if w[0] == 0. {
+                Ok(y[0])
+            } else {
+                extrapolate_dc(&w, y).ok_or_else(|| {
+                    error(format!(
+                        "DC sample required: low-frequency extrapolation diverges for S({},{})",
+                        k / n + 1,
+                        k % n + 1
+                    ))
+                })
+            }
+        })
+        .collect::<Result<_>>()?;
+    let unit = *w.last().unwrap();
+    for v in &mut w {
+        *v /= unit;
+    }
+    let lo = w.iter().copied().find(|&f| f > 0.).unwrap().max(1e-7);
+    let mut poles = Vec::new();
+    if order % 2 == 1 {
+        poles.push(C::new(-lo, 0.));
+    }
+    let pairs = order / 2;
+    for i in 0..pairs {
+        // Follow the measurement density on both linear and logarithmic grids.
+        let index = ((i as f64 + 0.5) * (w.len() - 1) as f64 / pairs as f64).round() as usize;
+        let f = w[index].max(lo);
+        poles.push(C::new(-0.1 * f, f));
+    }
+    // Tangential compression for pole identification. Four deterministic
+    // linear combinations see every transfer element. Only the common
+    // denominator is compressed; residues use all original matrix samples.
+    let mut seed = 712367u32;
+    let mut probes = vec![];
+    for _ in 0..4 {
+        let mut y = vec![0.; 2 * w.len()];
+        for r in &responses {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let weight = f64::from(seed) / f64::from(u32::MAX) - 0.5;
+            for (a, &b) in y.iter_mut().zip(r) {
+                *a += weight * b;
+            }
+        }
+        let dc = y[0];
+        for v in y.as_chunks_mut::<2>().0 {
+            v[0] -= dc;
+        }
+        let max = y.iter().copied().map(f64::abs).fold(0., f64::max);
+        if max > 1e-12 {
+            for v in &mut y {
+                *v /= max;
+            }
+            probes.push(y);
+        }
+    }
+    let mut best = poles.clone();
+    let mut best_error = f64::INFINITY;
+    for iter in 0..5 {
+        if order == 0 || probes.is_empty() {
+            break;
+        }
+        let cols = basis(&poles, &w);
+        let qr = Qr::new(cols.clone());
+        let mut rhs = vec![];
+        let mut lhs = vec![Vec::new(); order];
+        for y in &probes {
+            let mut residual = y.clone();
+            qr.project_out(&mut residual);
+            rhs.extend(residual);
+            for (col, dest) in cols.iter().zip(&mut lhs) {
+                let mut product: Vec<_> = col
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(y.as_chunks::<2>().0)
+                    .flat_map(|(a, b)| [a[1] * b[1] - a[0] * b[0], -a[1] * b[0] - a[0] * b[1]])
+                    .collect();
+                qr.project_out(&mut product);
+                dest.extend(product);
+            }
+        }
+        let err = rhs.iter().map(|v| v * v).sum::<f64>();
+        if err < best_error {
+            best_error = err;
+            best = poles.clone();
+        }
+        if err < 1e-22 || iter == 4 {
+            break;
+        }
+        let c = Qr::new(lhs).solve(&rhs);
+        let Ok(next) = relocated(&poles, &c) else {
+            break;
+        };
+        poles = next;
+    }
+    // Eliminate the feedthrough using H(0) = D + sum r_j B_j(0).
+    // Each free residue now multiplies B_j(w) - B_j(0), so the fit
+    // honors the DC constraint even when the measured band is dense.
+    let mut cols = basis(&best, &w);
+    cols.pop();
+    let at_dc = basis(&best, &[0.]);
+    for (col, value) in cols.iter_mut().zip(&at_dc) {
+        for z in col.as_chunks_mut::<2>().0 {
+            z[0] -= value[0];
+        }
+    }
+    let qr = Qr::new(cols);
+    let mut modes: Vec<_> = best
+        .iter()
+        .map(|p| Mode {
+            pole: *p * unit,
+            residue: Vec::with_capacity(n * n),
+        })
+        .collect();
+    let mut direct = Vec::with_capacity(n * n);
+    for (mut y, offset) in responses.into_iter().zip(dc) {
+        for a in y.as_chunks_mut::<2>().0 {
+            a[0] -= offset;
+        }
+        let x = qr.solve(&y);
+        let mut i = 0;
+        for m in &mut modes {
+            let re = x[i];
+            i += 1;
+            let im = if m.pole.im == 0. {
+                0.
+            } else {
+                i += 1;
+                x[i - 1]
+            };
+            m.residue.push(C::new(re, im));
+        }
+        direct.push(x.iter().zip(&at_dc).fold(offset, |d, (r, b)| d - r * b[0]));
+    }
+    PassiveModel::from_modes(delays, direct, modes)
+}

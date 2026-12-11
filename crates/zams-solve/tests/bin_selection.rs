@@ -1,0 +1,193 @@
+use std::path::Path;
+use zams_solve::{parse_spice_str, Result, SourceLine, SpiceLine, SpiceTemplate};
+
+fn template(cards: &str) -> Result<SpiceTemplate> {
+    SpiceTemplate::from_lines(
+        cards
+            .lines()
+            .enumerate()
+            .map(|(i, text)| SpiceLine {
+                text: text.trim().into(),
+                source: Some(SourceLine {
+                    file: Path::new("bins.sp").into(),
+                    line: i + 1,
+                }),
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn scoped_families_select_per_instance_and_sweep_point() -> Result<()> {
+    let template = template(
+        ".step param width list 1u 2u
+        .subckt parent p edge=2u
+        .subckt leaf q length=1u
+        M1 q 0 0 0 MOS L={length} W={width}
+        .ends
+        Xa p leaf
+        Xb p leaf length={edge}
+        .model mos.10 native lmin=1u lmax=3u wmin=1u wmax=3u gain=0
+        .model MOS.10 native (LMIN={edge} LMAX=3u WMIN=1u WMAX=3u gain=10)
+        .model mos.3 native LMIN=1u LMAX={edge} WMIN=2u WMAX=3u gain=3
+        .model mos.1 native LMIN=1u LMAX={edge} WMIN=1u WMAX=2u gain=1 file=\"card.dat\"
+        .ends
+        Xleft a parent
+        Xright b parent
+        Ntop a 0 mos L=1u W=1u
+        Nexplicit a 0 mos.42
+        Nordinary a 0 exact.5
+        .model mos.42 native LMIN=1u LMAX=2u WMIN=1u WMAX=2u gain=42
+        .model exact.5 native gain=5",
+    )?;
+    for (point, short) in ["1", "3"].iter().enumerate() {
+        for deck in [template.point(point)?, template.point_flat(point)?] {
+            let elements = deck.elements();
+            let selected: Vec<_> = elements.iter().map(|e| e.args[0].as_str()).collect();
+            assert_eq!(
+                selected,
+                [
+                    format!("xleft.mos%2e{short}"),
+                    "xleft.mos%2e10".into(),
+                    format!("xright.mos%2e{short}"),
+                    "xright.mos%2e10".into(),
+                    "mos%2e42".into(),
+                    "mos%2e42".into(),
+                    "exact%2e5".into(),
+                ]
+            );
+            assert_eq!(elements[0].nodes, ["a", "0", "0", "0"]);
+            assert_eq!(
+                elements[0].args[1..],
+                [
+                    "l",
+                    "0.000001",
+                    "w",
+                    if point == 0 { "0.000001" } else { "0.000002" }
+                ]
+            );
+            let card = &deck.models["xleft.mos%2e1"];
+            assert_eq!(card.numeric, [("gain".into(), 1.)]);
+            assert_eq!(card.strings, [("file".into(), "card.dat".into())]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_names_parent_members_and_outer_edges() -> Result<()> {
+    let t = template(
+        ".model mos.1 native lmin=0 lmax=1 wmin=0 wmax=2
+        .model mos.2 native lmin=1 lmax=2 wmin=0 wmax=2
+        .subckt cell d
+        .model mos.1 native lmin=0 lmax=1 wmin=0 wmax=3
+        M1 d 0 mos l=0.5 w=3
+        M2 d 0 mos l=1 w=1
+        M3 d 0 mos l=2 w=1
+        .ends
+        X1 d cell
+        Mtop d 0 mos l=2 w=2
+        .model plain native
+        .model plain.1 native lmin=0 lmax=1 wmin=0 wmax=1
+        Mexact d 0 plain",
+    )?;
+    for deck in [t.point(0)?, t.point_flat(0)?] {
+        let elements = deck.elements();
+        assert_eq!(
+            elements
+                .iter()
+                .map(|e| e.args[0].as_str())
+                .collect::<Vec<_>>(),
+            ["x1.mos%2e1", "mos%2e2", "mos%2e2", "mos%2e2", "plain"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn geometry_errors_report_instance_line_in_either_expansion() -> Result<()> {
+    for (geometry, diagnostic) in [
+        ("L=2 W=1", "bin overlap"),
+        ("L=4.01 W=1", "bin gap"),
+        ("L=1 W=2.01", "bin gap"),
+        ("W=1", "missing l"),
+        ("L=1", "missing w"),
+    ] {
+        let cards = format!(
+            ".model nch.1 native lmin=1 lmax=3 wmin=1 wmax=2
+            .model nch.2 native lmin=2 lmax=4 wmin=1 wmax=2
+            .subckt cell d
+            N1 d 0 nch {geometry}
+            .ends
+            X1 p cell"
+        );
+        let t = template(&cards)?;
+        for result in [t.point(0), t.point_flat(0)] {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("bins.sp:4") && err.contains(diagnostic) && err.contains("nch"),
+                "{err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_bin_metadata_reports_model_line() {
+    for (attrs, diagnostic) in [
+        ("lmin=1 lmax=2 wmin=1", "WMAX"),
+        ("lmin=2 lmax=2 wmin=1 wmax=2", "invalid bin bounds"),
+        (
+            "lmin=1 lmax=2 wmin=1 wmax=unknown",
+            "undefined parameter unknown",
+        ),
+        ("lmin=1 lmax=2 wmin=1 wmax=2 LMIN=0", "duplicate lmin"),
+    ] {
+        let err = parse_spice_str(&format!("title\n.model example.2 native {attrs}"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("<input>:2") && err.contains(diagnostic),
+            "{err}"
+        );
+    }
+}
+
+#[path = "support/osdi_dir.rs"]
+mod osdi_dir;
+
+#[test]
+#[ignore = "requires third_party/osdi toolchain"]
+fn automatic_bins_stamp_the_same_currents_as_explicit_members() -> Result<()> {
+    let library = osdi_dir::osdi_dir().join("oracle/osdi/mos1_smoke.osdi");
+    let cards = format!(
+        "pre_osdi {}
+        .model nch.1 mos1_smoke lmin=0 lmax=1u wmin=0 wmax=5u vto=0.25
+        .model nch.2 mos1_smoke lmin=1u lmax=2u wmin=0 wmax=5u vto=0.65
+        .subckt cell d g length=0.5u
+        M1 d g 0 0 nch w=2u l={{length}}
+        .ends
+        Xa a g cell
+        Xb b g cell length=1u
+        Nrefa refa g 0 0 nch.1 w=2u l=0.5u
+        Nrefb refb g 0 0 nch.2 w=2u l=1u
+        Vg g 0 1
+        Va a 0 1
+        Vb b 0 1
+        Vrefa refa 0 1
+        Vrefb refb 0 1",
+        library.display()
+    );
+    let t = template(&cards)?;
+    for deck in [t.point(0)?, t.point_flat(0)?] {
+        // The library is the repository's MOS oracle fixture.
+        let circuit = unsafe { deck.build_circuit()? };
+        let x = circuit.dc(0., &zams_solve::linear::Backend::Auto)?;
+        let current = |name| x[circuit.branch(name).unwrap().0];
+        assert_eq!(current("va"), current("vrefa"));
+        assert_eq!(current("vb"), current("vrefb"));
+        assert!(current("va") < current("vb") && current("vb") < 0.);
+    }
+    Ok(())
+}

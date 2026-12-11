@@ -1,0 +1,811 @@
+//! Globalization of the static MNA solve. Continuation parameters and pseudo-time
+//! affect the search only. Every exit goes through the original DC equations.
+use super::*;
+use crate::integrate::NativeImage;
+use std::sync::atomic::Ordering;
+
+pub(super) type Blocks = Vec<Vec<(usize, usize)>>;
+
+pub(super) const LANES: usize = 20;
+const DC_MODE: EvalMode = EvalMode {
+    analysis: Analysis::Dc,
+    ..EvalMode::SAMPLE
+};
+
+fn norm(v: &[f64]) -> f64 {
+    v.iter().fold(0.0, |s, a| a.hypot(s))
+}
+
+pub(super) fn check_stop(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        Err(error("DC candidate superseded"))
+    } else {
+        Ok(())
+    }
+}
+
+impl Circuit {
+    fn dc_row_balanced(&self, i: usize, residual: f64, scale: f64) -> bool {
+        residual.is_finite()
+            && scale.is_finite()
+            && residual.abs() <= self.residual_atol(i, 1e-12) + 1e-10 * scale
+    }
+
+    pub(super) fn balanced(&self, r: &[f64], scale: &[f64]) -> bool {
+        r.iter()
+            .zip(scale)
+            .enumerate()
+            .all(|(i, (&r, &s))| self.dc_row_balanced(i, r, s))
+    }
+
+    pub(super) fn excursion(&self, d: &[f64]) -> f64 {
+        self.core
+            .layouts
+            .iter()
+            .map(|l| l.voltage_excursion(|i| d[i], &self.core.thermal))
+            .chain(self.core.dc_voltage_rows.iter().map(|&i| d[i].abs()))
+            .chain(
+                self.core
+                    .temperature_rows
+                    .iter()
+                    .map(|&i| d[i].abs() / THERMAL_TRUST_RADIUS),
+            )
+            .fold(0., f64::max)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn watchdog(
+        &self,
+        time: f64,
+        x: &[f64],
+        y: &[f64],
+        terms: DcTerms,
+        mut alpha: f64,
+        radius: f64,
+        w: &mut Workspace,
+        mut arenas: Option<&mut osdi::Arenas>,
+        sample_history: &[(usize, zams_osdi::OsdiStateSnapshot)],
+        stop: &AtomicBool,
+    ) -> Result<(Vec<f64>, f64)> {
+        check_stop(stop)?;
+        let step: Vec<_> = y.iter().zip(x).map(|(b, a)| b - a).collect();
+        let size = self.excursion(&step);
+        if size > radius {
+            alpha = alpha.min(radius / size);
+        }
+        let history = arenas.as_ref().map(|p| p.snapshots()).unwrap_or_default();
+        // Unlimited merit samples are speculative. Preserve the device limiter's
+        // post-Newton history, including on errors or a rejected line search.
+        let mut sample = |v: &[f64]| -> Result<_> {
+            if let (Some(n), Some(p)) = (&mut w.native, arenas.as_deref_mut()) {
+                p.restore(sample_history)?;
+                n.eval_locked(time, v, DC_MODE, self.core.gmin, false, p)?;
+            }
+            Ok(self.physical_flow(time, v, terms, false, w.native.as_ref(), None))
+        };
+        let result = (|| {
+            let (r, _, _) = sample(x)?;
+            let initial = norm(&r);
+            let prediction = w.matrix.product(&step);
+            let mut trial = x.to_vec();
+            for _ in 0..32 {
+                check_stop(stop)?;
+                for ((v, &a), &d) in trial.iter_mut().zip(x).zip(&step) {
+                    *v = a + alpha * d;
+                }
+                if trial.iter().all(|v| v.is_finite()) {
+                    let (next, scale, _) = match sample(&trial) {
+                        Ok(point) => point,
+                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                        Err(_) => {
+                            alpha *= 0.5;
+                            continue;
+                        }
+                    };
+                    let actual = norm(&next);
+                    if actual < initial || (actual <= initial && self.balanced(&next, &scale)) {
+                        let predicted = r
+                            .iter()
+                            .zip(&prediction)
+                            .fold(0.0_f64, |s, (a, b)| s.hypot(a + alpha * b));
+                        let ratio = (initial - actual) / (initial - predicted);
+                        let radius = if !self.traits().osdi {
+                            radius
+                        } else if ratio < 0.25 {
+                            (0.5 * radius).max(1e-6)
+                        } else if ratio > 0.75 {
+                            (2. * radius).min(1.)
+                        } else {
+                            radius
+                        };
+                        return Ok((trial, radius));
+                    }
+                }
+                alpha *= 0.5;
+            }
+            Err(error("DC line search exhausted"))
+        })();
+        if let Some(pool) = arenas {
+            pool.restore(&history)?;
+        }
+        result
+    }
+
+    fn dc_blocks(&self) -> Result<&Blocks> {
+        self.core
+            .dc_blocks
+            .get()
+            .ok_or_else(|| error("no nonlinear DC blocks"))?
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    fn dc_newton(
+        &self,
+        t: f64,
+        x: &[f64],
+        backend: &Backend,
+        terms: DcTerms,
+        stop: &AtomicBool,
+    ) -> Result<Vec<f64>> {
+        self.newton(t, x, Equation::Dc(terms), backend, &mut None, stop)
+            .map(|v| v.0)
+            .map_err(|e| e.cause)
+    }
+
+    pub(super) fn dc_op_with_terms(
+        &self,
+        t: f64,
+        guess: &[f64],
+        backend: &Backend,
+        terms: DcTerms,
+    ) -> Result<Vec<f64>> {
+        if guess.len() != self.core.init.len()
+            || !t.is_finite()
+            || !guess.iter().all(|x| x.is_finite())
+        {
+            return Err(error("invalid DC time or initial state"));
+        }
+        self.workspace.lock().unwrap().dc_stats = DcStats::default();
+        let stop = AtomicBool::new(false);
+        let search = DcSearch::new(self, t, backend, terms, &stop);
+        let history = &search.history;
+        // On a reducible MNA pattern settle upstream SCCs before downstream loads.
+        // A failed local tangent can still be recovered by the full-system paths.
+        let mut seed = None;
+        if self.traits().nl_static && self.dc_blocks().is_ok_and(|b| b.len() > 1) {
+            match search.scc(guess) {
+                Ok(x) => seed = Some(x),
+                Err(e) if is_fatal_osdi_error(&e) => {
+                    self.native_restore(history)?;
+                    return Err(e);
+                }
+                Err(_) => (),
+            }
+            self.native_restore(history)?;
+        }
+        let direct = self.dc_newton(t, seed.as_deref().unwrap_or(guess), backend, terms, &stop);
+        if direct.is_ok() {
+            return direct;
+        }
+        self.native_restore(history)?;
+        if !self.traits().nonlinear() || direct.as_ref().is_err_and(is_fatal_osdi_error) {
+            return direct.map_err(|e| self.diagnose_dc_failure(t, terms, e));
+        }
+        let terms = DcTerms {
+            cold_init: false,
+            ..terms
+        };
+        // Each clone owns native arenas and LU storage. On large decks spend the
+        // whole budget inside one fresh clone, in portfolio order even at 1T.
+        let workers = search.workers;
+        let large_native = self.core.recipes.len() >= 256;
+        let (outer_lanes, inner_workers) = if large_native {
+            (1, workers)
+        } else {
+            (workers.min(LANES), 1)
+        };
+        let plan = backend.limited_workers(inner_workers);
+        let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant| {
+            let mut search = DcSearch::new(worker, t, &plan, terms, stop);
+            let root = search.lane(guess, index);
+            let elapsed = start.elapsed();
+            let mut w = self.workspace.lock().unwrap();
+            let stats = &mut w.dc_stats.candidates[index];
+            stats.attempts += 1;
+            stats.elapsed += elapsed;
+            stats.bordered_pivots += search.bordered_pivots;
+            root
+        };
+        let result = (|| {
+            let mut next = 0;
+            while next < LANES {
+                let count = outer_lanes.min(LANES - next);
+                let stops = [const { AtomicBool::new(false) }; LANES];
+                let mut candidates = vec![None; count];
+                crate::linear::parallel(&mut candidates, count, 1, |offset, slot| {
+                    if !stops[offset].load(Ordering::Relaxed) {
+                        let start = Instant::now();
+                        let result = self.worker_clone().and_then(|worker| {
+                            worker.set_osdi_workers(inner_workers);
+                            run(&worker, next + offset, &stops[offset], start)
+                                .map(|root| (root, worker.dc_stats().iterations))
+                        });
+                        if result.is_ok() || result.as_ref().is_err_and(is_fatal_osdi_error) {
+                            for stop in &stops[offset + 1..count] {
+                                stop.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        *slot = Some(result);
+                    }
+                    Ok(())
+                })?;
+                // Verification can use the caller's full budget once lanes join.
+                // If a provisional root fails verification, resume at the first
+                // cancelled lane with the original priority and native history.
+                for (offset, candidate) in candidates.into_iter().enumerate() {
+                    if stops[offset].load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next;
+                    next += 1;
+                    let result = candidate.unwrap();
+                    // Native images belong to their creating arena. Verify against
+                    // the caller's history and replay there if the clone misses a root.
+                    self.native_restore(history)?;
+                    let candidate = match result {
+                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                        Ok((root, iters)) if self.dc_balanced(t, &root, terms)? => {
+                            Some((root, iters))
+                        }
+                        _ if self.stateful() => {
+                            self.native_restore(history)?;
+                            match run(self, index, &stop, Instant::now()) {
+                                Ok(root) => {
+                                    self.native_restore(history)?;
+                                    self.dc_balanced(t, &root, terms)?.then_some((root, 0))
+                                }
+                                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                                Err(_) => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((root, iterations)) = candidate {
+                        let mut w = self.workspace.lock().unwrap();
+                        w.dc_stats.stage = index % 5 + 1;
+                        w.dc_stats.portfolio_index = Some(index);
+                        w.dc_stats.iterations += iterations;
+                        return Ok(root);
+                    }
+                }
+            }
+            Err(error(
+                "DC portfolio exhausted without a clean operating point",
+            ))
+        })();
+        if result.is_err() {
+            self.native_restore(history)?;
+        }
+        result.map_err(|e| self.diagnose_dc_failure(t, terms, e))
+    }
+}
+
+struct DcSearch<'a> {
+    circuit: &'a Circuit,
+    t: f64,
+    backend: &'a Backend,
+    terms: DcTerms,
+    // Continuation evaluations all start from the same native callback history.
+    history: Option<NativeImage>,
+    stop: &'a AtomicBool,
+    workers: usize,
+    bordered_pivots: usize,
+}
+
+impl<'a> DcSearch<'a> {
+    fn new(
+        circuit: &'a Circuit,
+        t: f64,
+        backend: &'a Backend,
+        terms: DcTerms,
+        stop: &'a AtomicBool,
+    ) -> Self {
+        let workers = circuit.workspace.lock().unwrap().workers;
+        Self {
+            circuit,
+            t,
+            backend,
+            terms,
+            history: circuit.native_snapshot(),
+            stop,
+            workers,
+            bordered_pivots: 0,
+        }
+    }
+
+    fn lane(&mut self, guess: &[f64], index: usize) -> Result<Vec<f64>> {
+        let variant = index / 5;
+        let mut seed = guess.to_vec();
+        for (k, &i) in self.circuit.core.dc_voltage_rows.iter().enumerate() {
+            seed[i] = match variant {
+                0 => seed[i],
+                1 => 0.,
+                2 => {
+                    if k % 2 == 0 {
+                        0.25
+                    } else {
+                        -0.25
+                    }
+                }
+                _ => {
+                    if k % 2 == 0 {
+                        -0.25
+                    } else {
+                        0.25
+                    }
+                }
+            };
+        }
+        let x = match index % 5 {
+            0 => self.gmin(&seed, [1e-3, 1e-2, 1e-4, 1e-1][variant])?,
+            1 => self.sources(&seed, 0.125 / (variant + 1) as f64)?,
+            2 => self.pta(&seed, [1e-9, 1e-10, 1e-8, 1e-7][variant])?,
+            3 => return self.arclength(&seed, 0.125 / (variant + 1) as f64, |_| ()),
+            _ => self.scc(&seed)?,
+        };
+        self.newton(&x, self.terms)
+    }
+
+    fn resume(&self) -> Result<()> {
+        check_stop(self.stop)?;
+        self.circuit.native_restore(&self.history)
+    }
+
+    fn newton(&self, x: &[f64], terms: DcTerms) -> Result<Vec<f64>> {
+        self.resume()?;
+        self.circuit
+            .dc_newton(self.t, x, self.backend, terms, self.stop)
+    }
+
+    fn sample(&self, x: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.resume()?;
+        let (r, s, _) = self
+            .circuit
+            .terminal_balance(self.t, x, self.terms, false)?;
+        Ok((finite_sample(r)?, finite_sample(s)?))
+    }
+
+    fn tangent(&self, x: &[f64]) -> Result<Matrix> {
+        let c = self.circuit;
+        self.resume()?;
+        let mut w = c.workspace.lock().unwrap();
+        w.mode = DC_MODE;
+        w.stamp(c, self.t, x, Equation::Dc(self.terms));
+        if let Some(e) = w.native_error.take() {
+            return Err(e);
+        }
+        w.dc_stats.iterations += 1;
+        Ok(w.matrix.clone())
+    }
+
+    fn gmin(&self, seed: &[f64], g: f64) -> Result<Vec<f64>> {
+        // Continuation already regularizes the tangent and reduces the gmin
+        // increment on failure. First allow native voltage limiters to guide
+        // Newton; fall back to the merit search from the same entry image.
+        if self.circuit.traits().osdi {
+            let direct = self.gmin_steps(seed, g, false);
+            if direct.is_ok() || direct.as_ref().is_err_and(is_fatal_osdi_error) {
+                return direct;
+            }
+        }
+        self.gmin_steps(seed, g, true)
+    }
+
+    fn gmin_steps(&self, seed: &[f64], mut g: f64, watchdog: bool) -> Result<Vec<f64>> {
+        let terms = DcTerms {
+            watchdog,
+            ..self.terms
+        };
+        let mut x = self.newton(seed, DcTerms { g, ..terms })?;
+        let mut decades = 1.;
+        // Near an inverter's switching point a long cascade can amplify a
+        // small conductance change enough to overflow its next tangent.
+        // The 20k MOS baseline needs one 1/2048-decade limiter-only step
+        // through that interval before full-decade progress resumes.
+        let min_decades = if watchdog { 1. / 128. } else { 1. / 2048. };
+        for _ in 0..2048 {
+            if g <= 1e-12 {
+                return Ok(x);
+            }
+            let next = (g * 10f64.powf(-decades)).max(1e-12);
+            match self.newton(&x, DcTerms { g: next, ..terms }) {
+                Ok(y) => {
+                    x = y;
+                    g = next;
+                    decades = (2. * decades).min(1.);
+                }
+                Err(e)
+                    if self.stop.load(Ordering::Relaxed)
+                        || decades <= min_decades
+                        || is_fatal_osdi_error(&e) =>
+                {
+                    return Err(e)
+                }
+                Err(_) => decades *= 0.5,
+            }
+        }
+        Err(error("Gmin continuation step limit"))
+    }
+
+    fn sources(&self, seed: &[f64], mut step: f64) -> Result<Vec<f64>> {
+        let mut alpha = 0.;
+        let mut x = self.newton(
+            seed,
+            DcTerms {
+                alpha,
+                ..self.terms
+            },
+        )?;
+        for _ in 0..2048 {
+            if alpha >= 1. {
+                return Ok(x);
+            }
+            let next = (alpha + step).min(1.);
+            match self.newton(
+                &x,
+                DcTerms {
+                    alpha: next,
+                    ..self.terms
+                },
+            ) {
+                Ok(y) => {
+                    x = y;
+                    alpha = next;
+                    step = (2. * step).min(0.25);
+                }
+                Err(e)
+                    if self.stop.load(Ordering::Relaxed)
+                        || step <= 1e-6
+                        || is_fatal_osdi_error(&e) =>
+                {
+                    return Err(e)
+                }
+                Err(_) => step *= 0.5,
+            }
+        }
+        Err(error("source continuation step limit"))
+    }
+
+    fn rosenbrock_step(&self, x: &[f64], r: &[f64], h: f64) -> Result<Vec<f64>> {
+        let j = self.tangent(x)?;
+        // Compact models can suppress storage in ANALYSIS_STATIC. Load the
+        // dynamic charge Jacobian at the same bias, time and callback history.
+        self.resume()?;
+        let q = self.circuit.capacitance(self.t, x)?;
+        let mut a = Matrix::new(x.len());
+        for i in 0..x.len() {
+            for &(col, v) in j.row(i) {
+                a.add(i, col, v);
+            }
+            if self.terms.clamp_ic && self.circuit.core.ic_nodes.contains(&Node(i)) {
+                continue;
+            }
+            let row = q.row(i);
+            for &(j, v) in row {
+                if v != 0. {
+                    a.add(i, j, v / h);
+                }
+            }
+            if row.iter().all(|v| v.1 == 0.)
+                && self.circuit.core.dc_voltage_rows.binary_search(&i).is_ok()
+                && self.circuit.core.representative(Node(i)) == Node(i)
+            {
+                a.add(i, i, 1e-12 / h);
+            }
+        }
+        let rhs: Vec<_> = r.iter().map(|v| -v).collect();
+        check_stop(self.stop)?;
+        Factorization::with_workers(&a, self.backend, self.workers)?
+            .solve(&a, &rhs)
+            .map(|(d, _)| d)
+    }
+
+    /// One linear solve per Rosenbrock-Euler attempt, (J_F + J_Q/h) d = -F.
+    /// Supply a pseudo-capacitance on voltage rows without physical storage.
+    fn pta(&self, seed: &[f64], mut h: f64) -> Result<Vec<f64>> {
+        let mut x = seed.to_vec();
+        let (mut r, mut scale) = self.sample(&x)?;
+        for _ in 0..160 {
+            check_stop(self.stop)?;
+            if self.circuit.balanced(&r, &scale) {
+                return Ok(x);
+            }
+            let step = self.rosenbrock_step(&x, &r, h);
+            if let Err(e) = &step {
+                if is_fatal_osdi_error(e) {
+                    return Err(e.clone());
+                }
+            }
+            if let Ok(d) = step {
+                let alpha = 1. / self.circuit.excursion(&d).max(1.);
+                let trial: Vec<_> = x.iter().zip(d).map(|(v, d)| v + alpha * d).collect();
+                let sample = self.sample(&trial);
+                if let Err(e) = &sample {
+                    if is_fatal_osdi_error(e) {
+                        return Err(e.clone());
+                    }
+                }
+                if let Ok((next, s)) = sample {
+                    let before = norm(&r);
+                    let after = norm(&next);
+                    if after < before {
+                        h = (h * (before / after).clamp(1.25, 8.)).min(1e9);
+                        (x, r, scale) = (trial, next, s);
+                        continue;
+                    }
+                }
+            }
+            h *= 0.25;
+            if h < 1e-22 {
+                break;
+            }
+        }
+        Err(error("pseudo-time continuation stalled"))
+    }
+
+    fn scc(&self, seed: &[f64]) -> Result<Vec<f64>> {
+        let mut x = seed.to_vec();
+        let blocks = self.circuit.dc_blocks()?;
+        let (mut r, mut s) = self.sample(&x)?;
+        let mut local = vec![usize::MAX; x.len()];
+        for block in blocks {
+            check_stop(self.stop)?;
+            for (k, &(_, j)) in block.iter().enumerate() {
+                local[j] = k;
+            }
+            for iter in 0..100 {
+                check_stop(self.stop)?;
+                if block
+                    .iter()
+                    .all(|&(i, _)| self.circuit.dc_row_balanced(i, r[i], s[i]))
+                {
+                    break;
+                }
+                if iter == 99 {
+                    return Err(error("DC block Newton iteration limit"));
+                }
+                let j = self.tangent(&x)?;
+                let mut a = Matrix::new(block.len());
+                let mut rhs = Vec::with_capacity(block.len());
+                for (k, &(i, _)) in block.iter().enumerate() {
+                    rhs.push(-r[i]);
+                    for &(col, v) in j.row(i) {
+                        if local[col] != usize::MAX {
+                            a.add(k, local[col], v);
+                        }
+                    }
+                }
+                check_stop(self.stop)?;
+                let (d, _) = Factorization::with_workers(&a, &Backend::Auto, self.workers)?
+                    .solve(&a, &rhs)?;
+                let mut step = vec![0.; x.len()];
+                for (&(_, col), v) in block.iter().zip(d) {
+                    step[col] = v;
+                }
+                let mut alpha = 1. / self.circuit.excursion(&step).max(1.);
+                let mut trial = x.clone();
+                loop {
+                    for &(_, j) in block {
+                        trial[j] = x[j] + alpha * step[j];
+                    }
+                    let (next, scale) = self.sample(&trial)?;
+                    let residual = block.iter().fold(0.0_f64, |s, &(i, _)| s.hypot(next[i]));
+                    if residual < norm(&rhs) {
+                        (x, r, s) = (trial, next, scale);
+                        break;
+                    }
+                    alpha *= 0.5;
+                    if alpha < 1e-12 {
+                        return Err(error("DC block line search exhausted"));
+                    }
+                }
+            }
+            for &(_, j) in block {
+                local[j] = usize::MAX;
+            }
+        }
+        Ok(x)
+    }
+
+    // H(x,lambda) = F(x) - (1-lambda) F(seed). Both the predictor and
+    // corrector allow lambda to reverse direction at a turning point.
+    fn arclength(
+        &mut self,
+        seed: &[f64],
+        mut ds: f64,
+        mut accepted: impl FnMut(f64),
+    ) -> Result<Vec<f64>> {
+        let (anchor, scale) = self.sample(seed)?;
+        if self.circuit.balanced(&anchor, &scale) {
+            return self.newton(seed, self.terms);
+        }
+        let mut x = seed.to_vec();
+        let mut lambda = 0.;
+        let mut tangent = vec![0.; x.len() + 1];
+        *tangent.last_mut().unwrap() = 1.;
+        for _ in 0..512 {
+            let j = self.tangent(&x)?;
+            let mut direction = self.bordered(&j, &anchor, &tangent, &vec![0.; x.len()], 1.)?;
+            let length = norm(&direction);
+            for v in &mut direction {
+                *v /= length;
+            }
+            let dl = direction[x.len()];
+            let mut y: Vec<_> = x.iter().zip(&direction).map(|(v, d)| v + ds * d).collect();
+            let mut param = lambda + ds * dl;
+            let mut converged = false;
+            for _ in 0..12 {
+                let (mut h, scale) = self.sample(&y)?;
+                for (v, a) in h.iter_mut().zip(&anchor) {
+                    *v -= (1. - param) * a;
+                }
+                let plane = y
+                    .iter()
+                    .zip(&x)
+                    .zip(&direction)
+                    .map(|((y, x), d)| (y - x) * d)
+                    .sum::<f64>()
+                    + (param - lambda) * dl
+                    - ds;
+                if self.circuit.balanced(&h, &scale) && plane.abs() < 1e-11 {
+                    converged = true;
+                    break;
+                }
+                let j = self.tangent(&y)?;
+                for v in &mut h {
+                    *v = -*v;
+                }
+                let Ok(delta) = self.bordered(&j, &anchor, &direction, &h, -plane) else {
+                    break;
+                };
+                if norm(&delta) > 2. * ds {
+                    break;
+                }
+                for (v, d) in y.iter_mut().zip(&delta) {
+                    *v += d;
+                }
+                param += delta[x.len()];
+            }
+            if converged {
+                accepted(param);
+                if param >= 1. {
+                    let frac = (1. - lambda) / (param - lambda);
+                    let endpoint: Vec<_> =
+                        x.iter().zip(&y).map(|(v, w)| v + frac * (w - v)).collect();
+                    return self.newton(&endpoint, self.terms);
+                }
+                x = y;
+                lambda = param;
+                tangent = direction;
+                ds = (1.4 * ds).min(0.5);
+            } else {
+                ds *= 0.5;
+                if ds < 1e-8 {
+                    break;
+                }
+            }
+        }
+        Err(error("pseudo-arclength path did not reach full bias"))
+    }
+
+    /// Solve [J b; t' beta] using a rank-one (Sherman-Morrison) correction.
+    /// Use the largest tangent component as the border variable. Exchanging its
+    /// column with b keeps the base factorization nonsingular at a simple fold
+    /// even when J itself is singular. Both RHS share a single factorization.
+    fn bordered(
+        &mut self,
+        j: &Matrix,
+        b: &[f64],
+        tangent: &[f64],
+        rhs: &[f64],
+        plane: f64,
+    ) -> Result<Vec<f64>> {
+        let n = j.dim();
+        check_stop(self.stop)?;
+        let mut pivots: Vec<_> = (0..=n).filter(|&k| tangent[k] != 0.).collect();
+        pivots.sort_unstable_by(|&i, &k| {
+            tangent[k]
+                .abs()
+                .total_cmp(&tangent[i].abs())
+                .then(i.cmp(&k))
+        });
+        for pivot in pivots {
+            check_stop(self.stop)?;
+            self.bordered_pivots += 1;
+            if let Ok(solution) = self.bordered_at(j, b, tangent, rhs, plane, pivot) {
+                return Ok(solution);
+            }
+        }
+        check_stop(self.stop)?;
+        Err(error("singular pseudo-arclength border"))
+    }
+
+    fn bordered_at(
+        &self,
+        j: &Matrix,
+        b: &[f64],
+        tangent: &[f64],
+        rhs: &[f64],
+        plane: f64,
+        pivot: usize,
+    ) -> Result<Vec<f64>> {
+        let n = j.dim();
+        let mut border = b.to_vec();
+        let mut bottom = tangent.to_vec();
+        bottom.swap(pivot, n);
+        let swapped;
+        let base = if pivot == n {
+            j
+        } else {
+            let mut a = Matrix::new(n);
+            for i in 0..n {
+                border[i] = j.get(i, pivot);
+                for &(k, v) in j.row(i) {
+                    if k != pivot {
+                        a.add(i, k, v);
+                    }
+                }
+                a.add(i, pivot, b[i]);
+            }
+            swapped = a;
+            &swapped
+        };
+        let mut lu = Factorization::with_workers(base, self.backend, self.workers)?;
+        let (mut u, _) = lu.solve(base, rhs)?;
+        check_stop(self.stop)?;
+        let (v, _) = lu.solve(base, &border)?;
+        // Eliminating the border variable gives (base - border*t'/beta).
+        let dot = |x: &[f64]| x.iter().zip(&bottom).map(|(x, t)| x * t).sum::<f64>();
+        let denominator = bottom[n] - dot(&v);
+        let z = (plane - dot(&u)) / denominator;
+        for (x, v) in u.iter_mut().zip(v) {
+            *x -= v * z;
+        }
+        u.push(z);
+        u.swap(pivot, n);
+        // The two inner solves are backward checked individually. A nearly zero
+        // Sherman-Morrison denominator can still lose precision in the update.
+        let u = finite_sample(u)?;
+        let accurate = |value: f64, scale: f64| {
+            value.is_finite()
+                && scale.is_finite()
+                && value.abs() <= 1e-10 * scale.max(f64::MIN_POSITIVE)
+        };
+        for i in 0..n {
+            let mut r = b[i] * u[n] - rhs[i];
+            let mut scale = (b[i] * u[n]).abs() + rhs[i].abs();
+            for &(k, a) in j.row(i) {
+                r += a * u[k];
+                scale += (a * u[k]).abs();
+            }
+            if !accurate(r, scale) {
+                return Err(error("inaccurate pseudo-arclength correction"));
+            }
+        }
+        let (r, scale) = u
+            .iter()
+            .zip(tangent)
+            .fold((-plane, plane.abs()), |(r, s), (x, t)| {
+                (r + x * t, s + (x * t).abs())
+            });
+        if !accurate(r, scale) {
+            return Err(error("inaccurate pseudo-arclength constraint"));
+        }
+        Ok(u)
+    }
+}
+
+#[cfg(test)]
+#[path = "dc_tests.rs"]
+mod tests;

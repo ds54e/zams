@@ -1,0 +1,36 @@
+// Synchronous reset starts a conversion. The DAC holds trial_code throughout
+// each tick. On a rising edge with sample_en high the comparator pin is sampled.
+module zams_rescue (
+    input wire clk, reset, cmp,
+    output wire [@MSB@:0] trial_code,
+    output wire sample_en,
+    output reg [@MSB@:0] code,
+    output reg done
+);
+    localparam [6:0] POLICY = 7'd@POLICY@;
+    reg [@MSB@:0] bit_mask;
+    reg [2:0] node;
+    reg waited;
+    wire in_window = (bit_mask <= @BITS@'d@WINDOW_MASK@);
+    assign trial_code = code | bit_mask;
+    assign sample_en = !done && !(in_window && POLICY[node] && !waited);
+    always @(posedge clk) begin
+        if (reset) begin
+            bit_mask <= @BITS@'d@FIRST@;
+            code <= 0;
+            node <= 0;
+            waited <= 0;
+            done <= 0;
+        end else if (!done) begin
+            if (sample_en) begin
+                if (cmp) code <= trial_code;
+                if (in_window && bit_mask != 1) node <= (node << 1) + 3'd1 + cmp;
+                done <= (bit_mask == 1);
+                bit_mask <= bit_mask >> 1;
+                waited <= 0;
+            end else begin
+                waited <= 1;
+            end
+        end
+    end
+endmodule

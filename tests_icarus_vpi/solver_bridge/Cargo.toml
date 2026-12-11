@@ -1,0 +1,17 @@
+[package]
+name = "kt5b-solver-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "kt5b_solver"
+crate-type = ["cdylib"]
+
+[dependencies]
+zams-api = { path = "../../crates/zams-api" }
+zams-solve = { path = "../../crates/zams-solve" }
+
+[profile.release]
+opt-level = 3
+
+[workspace]

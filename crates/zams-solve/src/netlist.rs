@@ -1,0 +1,1559 @@
+//! Line-oriented SPICE subset. S accepts Ron Roff Vt Vh inline or a SW
+//! model. D accepts IS and thermal voltage inline or a named junction model
+//! with area and sidewall geometry. A named semiconductor C model combines
+//! area and perimeter capacitance at the deck temperature.
+//! T accepts four differential terminals and Z0 with TD or F and optional NL.
+//! O accepts four terminals and a named LTRA model. LEN, L and C are
+//! required. R and G default to zero. RS and GD specify optional loss slopes.
+//! Constant scalar loss uses segmented Branin propagation in transient analysis.
+//! With nonzero RS or GD the automatic rational fit covers DC through 2/TD.
+//! Transient startup checks known source frequencies and PWL/PULSE edge
+//! bandwidth (0.35 divided by ramp duration) against that band.
+//! O also accepts an MTL frequency-domain model with 4M terminals (M=1..4).
+//! List near-end (+,-) pairs followed by far-end pairs. LEN is required and
+//! Z0 defaults to 50 ohms. Supply upper-triangular per-length coefficients,
+//! e.g. L11, L12, L22, C11, C12, C22. Omitted entries are zero. R and G
+//! follow the same convention. C denotes C_inf. For wideband dielectric
+//! loss specify FLO, FHI (Hz) and DCij = Cij(0) - Cij(infinity).
+//! Q accepts C B E [S] model [area | area=value] for a level-1 NPN or PNP.
+use crate::{
+    error, AcScale, AcSweep, Bjt, BjtModel, BjtType, Circuit, CircuitBuilder, Complex64,
+    DiodeModel, Result, Source, SourceLine, Switch, GROUND,
+};
+use std::collections::BTreeMap;
+
+fn number(s: &str) -> Result<f64> {
+    let s = s.to_ascii_lowercase();
+    if let Ok(v) = s.parse::<f64>() {
+        return Ok(v);
+    }
+    for (suffix, k) in [
+        ("meg", 1e6),
+        ("t", 1e12),
+        ("g", 1e9),
+        ("k", 1e3),
+        ("m", 1e-3),
+        ("u", 1e-6),
+        ("n", 1e-9),
+        ("p", 1e-12),
+        ("f", 1e-15),
+    ] {
+        if let Some(n) = s.strip_suffix(suffix) {
+            if let Ok(v) = n.parse::<f64>() {
+                return Ok(v * k);
+            }
+        }
+    }
+    Err(error(format!("invalid scalar {s}")))
+}
+const SOURCE_KEYWORDS: &[&str] = &["dc", "pwl", "pulse", "sin", "exp", "sffm", "am"];
+
+fn source(w: &[&str], (step, stop): (f64, f64)) -> Result<Source> {
+    match w {
+        [v] | ["dc", v] => Ok(Source::Dc(number(v)?)),
+        [name @ ("sin" | "exp" | "sffm" | "am"), args @ ..] => {
+            let nums = args.iter().map(|s| number(s)).collect::<Result<Vec<_>>>()?;
+            Ok(Source::Analytic(crate::AnalyticWaveform::parse(
+                name, &nums, step, stop,
+            )?))
+        }
+        ["pulse", params @ ..] => pulse_source(params, step),
+        ["pwl", points @ ..] if points.len() >= 2 && points.len() % 2 == 0 => Ok(Source::Pwl(
+            points
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| Ok((number(p[0])?, number(p[1])?)))
+                .collect::<Result<_>>()?,
+        )),
+        _ => Err(error("invalid independent source")),
+    }
+}
+fn ac_polar(values: &[f64]) -> Result<(f64, f64)> {
+    let (mag, phase) = match values {
+        [] => (1., 0.),
+        [mag] => (*mag, 0.),
+        [mag, phase] => (*mag, *phase),
+        _ => return Err(error("expected AC [magnitude [phase in degrees]]")),
+    };
+    if !(mag.is_finite() && phase.is_finite()) {
+        return Err(error("invalid AC source"));
+    }
+    Ok((mag, phase))
+}
+fn ac_phasor((mag, phase): (f64, f64)) -> Complex64 {
+    let (sin, cos) = (phase % 360.).to_radians().sin_cos();
+    Complex64::new(mag * cos, mag * sin)
+}
+
+// Remove the AC clause, keeping the DC value or waveform for the time-domain solver.
+fn split_ac<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, Option<&'a [&'a str]>) {
+    let Some(k) = args.iter().position(|s| s.eq_ignore_ascii_case("ac")) else {
+        return (args.to_vec(), None);
+    };
+    let tail = &args[k + 1..];
+    let end = tail
+        .iter()
+        .position(|s| SOURCE_KEYWORDS.iter().any(|w| s.eq_ignore_ascii_case(w)))
+        .unwrap_or(tail.len());
+    let mut bias = args[..k].to_vec();
+    bias.extend_from_slice(&tail[end..]);
+    if bias.is_empty() {
+        bias.push("0");
+    }
+    (bias, Some(&tail[..end]))
+}
+
+fn branch_switch_option(value: &str) -> Result<bool> {
+    if value.eq_ignore_ascii_case("branch") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("conductance") {
+        Ok(false)
+    } else {
+        Err(error(format!("unknown switch formulation {value}")))
+    }
+}
+
+fn add_switch(b: &mut CircuitBuilder, name: &str, branch: bool, s: Switch) {
+    if branch {
+        let (_, row) = b.branch_switch(s);
+        b.branches.insert(name.to_owned(), row);
+    } else {
+        b.switch(s);
+    }
+}
+
+/// Select SPICE cards in lexical order. Predicates in disabled branches are lazy.
+#[derive(Default)]
+pub struct SpiceConditions(Vec<Conditional>);
+
+struct Conditional {
+    active: bool,
+    remaining: bool,
+    seen_else: bool,
+}
+
+impl SpiceConditions {
+    pub fn select<E: From<crate::api::AmsError>>(
+        &mut self,
+        cmd: &str,
+        predicate: impl FnOnce() -> std::result::Result<f64, E>,
+    ) -> std::result::Result<bool, E> {
+        let enabled = self.0.last().is_none_or(|branch| branch.active);
+        match cmd {
+            ".if" => {
+                let yes = enabled && predicate()? != 0.;
+                self.0.push(Conditional {
+                    active: yes,
+                    remaining: enabled && !yes,
+                    seen_else: false,
+                });
+            }
+            ".elseif" | ".else" => {
+                let branch = self
+                    .0
+                    .last_mut()
+                    .ok_or_else(|| error(format!("unexpected {cmd}")))?;
+                if branch.seen_else {
+                    return Err(error(if cmd == ".else" {
+                        "duplicate .else"
+                    } else {
+                        ".elseif after .else"
+                    })
+                    .into());
+                }
+                let is_else = cmd == ".else";
+                branch.active = branch.remaining && (is_else || predicate()? != 0.);
+                branch.remaining &= !branch.active;
+                branch.seen_else = is_else;
+            }
+            ".endif" => {
+                self.0.pop().ok_or_else(|| error("unexpected .endif"))?;
+            }
+            _ => return Ok(enabled),
+        }
+        Ok(false)
+    }
+
+    pub fn finish(self) -> Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(error("missing .endif"))
+        }
+    }
+}
+
+const BASIC_DIODE_PARAMETERS: &[&str] = &[
+    "is", "n", "tnom", "xti", "eg", "rs", "bv", "ibv", "cjo", "vj", "m", "fc", "tt", "kf", "af",
+];
+
+fn diode_parameter(name: &str) -> Result<&str> {
+    match name {
+        "cj0" | "cj" => Ok("cjo"),
+        "cjsw" => Ok("cjp"),
+        "ikf" => Ok("ik"),
+        "pb" => Ok("vj"),
+        "mj" => Ok("m"),
+        basic if BASIC_DIODE_PARAMETERS.contains(&basic) => Ok(name),
+        "area" | "pj" | "jsw" | "ns" | "cjp" | "php" | "mjsw" | "fcs" | "isr" | "nr" | "ik"
+        | "ikp" | "rsw" | "level" | "nbv" | "tlev" | "tlevc" | "tcv" | "cta" | "ctp" | "tpb"
+        | "tphp" | "trs" | "trs2" => Ok(name),
+        _ => Err(error(format!("unknown diode model parameter {name}"))),
+    }
+}
+
+fn diode_model(isat: f64, vt: f64, get: impl Fn(&str) -> Option<f64>) -> Result<DiodeModel> {
+    let ibv = get("ibv").unwrap_or(1e-3);
+    if !ibv.is_finite() || ibv <= 0. {
+        return Err(error("diode IBV must be finite and positive"));
+    }
+    Ok(DiodeModel {
+        isat,
+        vt,
+        rs: get("rs").unwrap_or(0.),
+        kf: get("kf").unwrap_or(0.),
+        af: get("af").unwrap_or(1.),
+        breakdown: get("bv").map(|bv| (bv, ibv)),
+        foundry: None,
+        capacitance: crate::DiodeCapacitance::new(
+            get("cjo").unwrap_or(0.),
+            get("vj").unwrap_or(1.),
+            get("m").unwrap_or(0.5),
+            get("fc").unwrap_or(0.5),
+            get("tt").unwrap_or(0.),
+        )?,
+    })
+}
+
+fn instance_values<'a>(args: &'a [&'a str], allowed: &[&str]) -> Result<BTreeMap<&'a str, f64>> {
+    let mut result = BTreeMap::new();
+    for (k, v) in pairs(args)? {
+        if !allowed.contains(&k) {
+            return Err(error(format!("unsupported instance parameter {k}")));
+        }
+        let value = number(v)?;
+        if !value.is_finite() || result.insert(k, value).is_some() {
+            return Err(error(format!(
+                "invalid or duplicate instance parameter {k}"
+            )));
+        }
+    }
+    Ok(result)
+}
+
+fn semiconductor_cap(
+    card: &ModelCard,
+    args: &[&str],
+    temp: f64,
+    tnom: f64,
+    scale: f64,
+) -> Result<f64> {
+    if card.model_type != "c" {
+        return Err(error("expected semiconductor capacitor model"));
+    }
+    // IC is a UIC-start voltage. These deck entry points start from the operating point.
+    let v = instance_values(args, &["l", "w", "m", "scale", "tc1", "tc2", "ic"])?;
+    let get = |k, d| v.get(k).copied().unwrap_or(d);
+    let length = get("l", 0.);
+    let l = length * scale - card.get("short", 0.);
+    let default_width = card.get("defw", 10e-6);
+    let w = v.get("w").map_or(default_width, |w| w * scale) - card.get("narrow", 0.);
+    let dt = temp - card.get("tnom", tnom);
+    let factor = 1. + dt * (get("tc1", card.get("tc1", 0.)) + dt * get("tc2", card.get("tc2", 0.)));
+    let cj = card.get("cj", 0.);
+    let cjsw = card.get("cjsw", 0.);
+    let m = get("m", 1.);
+    let instance_scale = get("scale", 1.);
+    for (name, x) in [
+        ("l", length),
+        ("effective length", l),
+        ("effective width", w),
+        ("cj", cj),
+        ("cjsw", cjsw),
+        ("m", m),
+    ] {
+        if !x.is_finite() || x < 0. {
+            return Err(error(format!(
+                "capacitor {name} must be finite and nonnegative"
+            )));
+        }
+    }
+    for (name, x) in [
+        ("w", get("w", default_width)),
+        ("geometry scale", scale),
+        ("scale", instance_scale),
+        ("temperature factor", factor),
+    ] {
+        if !x.is_finite() || x <= 0. {
+            return Err(error(format!(
+                "capacitor {name} must be finite and positive"
+            )));
+        }
+    }
+    let c = (cj * l * w + 2. * cjsw * (l + w)) * factor * instance_scale * m;
+    if !c.is_finite() {
+        return Err(error(
+            "invalid semiconductor capacitor geometry or capacitance",
+        ));
+    }
+    Ok(c)
+}
+
+fn stamp_diode<'a>(
+    builder: &mut CircuitBuilder,
+    (p, n): (crate::Node, crate::Node),
+    name: &str,
+    params: &[&str],
+    lookup: impl Fn(&str) -> Option<&'a ModelCard>,
+    temperatures: Option<(f64, f64)>,
+) -> Result<()> {
+    const K_OVER_Q: f64 = 1.380649e-23 / 1.602176634e-19;
+    let card = params.first().and_then(|name| lookup(name));
+    if let Some(card) = card {
+        if card.model_type != "d" {
+            return Err(error("expected diode model"));
+        }
+        let instance = instance_values(&params[1..], &["area", "pj", "m", "off"])?;
+        if instance.get("off").is_some_and(|v| !matches!(*v, 0. | 1.)) {
+            return Err(error("diode OFF must be zero or one"));
+        }
+        let extended = instance.get("area").is_some_and(|&v| v != 1.)
+            || instance.get("m").is_some_and(|&v| v != 1.)
+            || instance.contains_key("pj")
+            || card
+                .numeric
+                .iter()
+                .any(|(k, _)| !BASIC_DIODE_PARAMETERS.contains(&k.as_str()));
+        if extended {
+            let pget = |key, default| instance.get(key).copied().unwrap_or(default);
+            let get = |key, default| card.get(key, default);
+            let selector = |key, default, allowed: &[u8]| {
+                let val = get(key, default);
+                allowed
+                    .iter()
+                    .copied()
+                    .find(|&n| f64::from(n) == val)
+                    .ok_or_else(|| error(format!("unsupported diode {key}={val}")))
+            };
+            let tlev = selector("tlev", 0., &[0, 1, 2])?;
+            let tnom = get("tnom", temperatures.map_or(27., |t| t.1));
+            let vt = get("n", 1.) * K_OVER_Q * (tnom + 273.15);
+            let mut model = diode_model(get("is", 1e-14), vt, |k| card.value(k))?;
+            model.foundry = Some(crate::FoundryDiodeModel {
+                area: pget("area", get("area", 1.)),
+                pj: pget("pj", get("pj", 0.)),
+                multiplier: pget("m", 1.),
+                jsw: get("jsw", 0.),
+                ns: card.value("ns"),
+                cjp: get("cjp", 0.),
+                php: get("php", 1.),
+                mjsw: get("mjsw", 0.33),
+                fcs: get("fcs", 0.5),
+                isr: get("isr", 0.),
+                nr: get("nr", 2.),
+                ik: get("ik", 0.),
+                ikp: get("ikp", 0.),
+                rsw: card.value("rsw"),
+                nbv: card.value("nbv"),
+                level: selector("level", 1., &[1, 3])?,
+                tnom,
+                tlev,
+                tlevc: selector("tlevc", 0., &[0, 1])?,
+                eg: get("eg", if tlev == 2 { 1.16 } else { 1.11 }),
+                xti: get("xti", 3.),
+                tcv: get("tcv", 0.),
+                cta: get("cta", 0.),
+                ctp: get("ctp", 0.),
+                tpb: get("tpb", 0.),
+                tphp: get("tphp", 0.),
+                trs: get("trs", 0.),
+                trs2: get("trs2", 0.),
+            });
+            return builder.diode_model(p, n, model);
+        }
+    } else if !matches!(params, [] | [_, _]) {
+        return Err(error("expected diode model or IS VT"));
+    }
+    let params = if card.is_some() { &params[..1] } else { params };
+    let param = |name: &str, default| card.map_or(default, |c| c.get(name, default));
+    let (temp, tnom) = temperatures.unwrap_or((27., 27.));
+    let nominal = param("tnom", tnom) + 273.15;
+    let kelvin = temp + 273.15;
+    let (nominal_is, vt_nom) = match params {
+        [isat, vt] => (number(isat)?, number(vt)?),
+        [] => (1e-14, 0.02585),
+        _ => {
+            // Compact cards without temperature information historically use 25.85 mV.
+            let thermal_voltage =
+                if temperatures.is_none() && card.and_then(|c| c.value("tnom")).is_none() {
+                    0.02585
+                } else {
+                    K_OVER_Q * nominal
+                };
+            (param("is", 1e-14), param("n", 1.) * thermal_voltage)
+        }
+    };
+    let ratio = kelvin / nominal;
+    let vt = vt_nom * ratio;
+    let emission = vt_nom / (K_OVER_Q * nominal);
+    let log_is_scale =
+        (ratio - 1.) * param("eg", 1.11) / vt + param("xti", 3.) / emission * ratio.ln();
+    let isat = nominal_is * log_is_scale.exp();
+    if nominal <= 0. || !isat.is_finite() || !vt.is_finite() {
+        return Err(error("invalid diode temperature scaling"));
+    }
+    let model = diode_model(nominal_is, vt_nom, |k| card.and_then(|c| c.value(k)))?;
+    builder.temperature_scaled_diode(p, n, model, ratio, log_is_scale)?;
+    builder.record_sens_diode(name, model.capacitance.tt);
+    Ok(())
+}
+
+fn bjt_pin_count(
+    fields: &[&str],
+    grouped: Option<usize>,
+    known_model: impl Fn(&str) -> bool,
+    numeric: impl Fn(&str) -> bool,
+) -> Result<usize> {
+    if let [positional @ .., key, "=", _] = fields {
+        if !key.eq_ignore_ascii_case("area") {
+            return Err(error(format!("unsupported BJT instance parameter {key}")));
+        }
+        let pins = positional.len().saturating_sub(1);
+        if matches!(pins, 3 | 4) && grouped.is_none_or(|count| count == pins) {
+            return Ok(pins);
+        }
+        return Err(error(
+            "expected Q collector base emitter [substrate] model area=value",
+        ));
+    }
+    if let Some(pins) = grouped {
+        if matches!(pins, 3 | 4) && matches!(fields.len() - pins, 1 | 2) {
+            return Ok(pins);
+        }
+        return Err(error(
+            "expected Q (collector base emitter [substrate]) model [area]",
+        ));
+    }
+    match fields {
+        [_, _, _, _] => Ok(3),
+        [_, _, _, model, area] if known_model(model) && numeric(area) => Ok(3),
+        [_, _, _, _, _] | [_, _, _, _, _, _] => Ok(4),
+        _ => Err(error(
+            "expected Q collector base emitter [substrate] model [area]",
+        )),
+    }
+}
+
+pub fn parse_netlist(input: &str) -> Result<Circuit> {
+    if let Some(template) = SpiceTemplate::spectre(
+        input,
+        Path::new("<input>"),
+        Path::new("."),
+        &mut Default::default(),
+    )? {
+        let deck = template.point(0)?;
+        if !deck.libraries.is_empty() {
+            return Err(error("native libraries require the explicit deck builder"));
+        }
+        // No native callbacks can be loaded by this entry point.
+        return unsafe { deck.build_circuit() };
+    }
+    let mut b = CircuitBuilder::new();
+    let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
+    let mut ic = vec![];
+    let lines: Vec<_> = input
+        .lines()
+        .map(|s| {
+            s.split([';', '$'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .map(|s| {
+            if s.starts_with(['q', 't', 'o', 'd', 'c'])
+                || matches!(s.split_whitespace().next(), Some(".param" | ".model"))
+            {
+                s
+            } else if matches!(s.split_whitespace().next(), Some(".option" | ".options")) {
+                s.replace(['(', ')', ','], " ").replace('=', " = ")
+            } else {
+                s.replace(['(', ')', ',', '='], " ")
+            }
+        })
+        .collect();
+    let mut models = BTreeMap::new();
+    let mut model_lines = Vec::new();
+    let mut geometry_scale = 1.;
+    let mut branch_switch = false;
+    let mut params = expr::Definitions::new();
+    let mut temp = None;
+    let mut tnom = None;
+    for s in &lines {
+        let w: Vec<_> = s.split_whitespace().collect();
+        if w.first() == Some(&".end") {
+            break;
+        }
+        if w.first() == Some(&".param") {
+            params.extend(hierarchy::assignments(&hierarchy::fields(
+                &s[".param".len()..],
+            )?)?);
+        }
+        if let [".temp", value] = w.as_slice() {
+            temp = Some(number(value)?);
+        }
+        if matches!(w.first(), Some(&".option" | &".options")) {
+            let mut options = &w[1..];
+            while let [key, tail @ ..] = options {
+                let needs_value = matches!(*key, "switch" | "temp" | "tnom" | "scale");
+                let (value, rest) = match tail {
+                    ["=", value, rest @ ..] if *key != "=" && *value != "=" => (value, rest),
+                    [value, rest @ ..] if needs_value && *value != "=" => (value, rest),
+                    _ if needs_value || *key == "=" || tail.first() == Some(&"=") => {
+                        return Err(error("malformed .options assignment"))
+                    }
+                    _ => {
+                        options = tail;
+                        continue;
+                    }
+                };
+                match *key {
+                    "switch" => branch_switch = branch_switch_option(value)?,
+                    "temp" => temp = Some(number(value)?),
+                    "tnom" => tnom = Some(number(value)?),
+                    "scale" => geometry_scale = number(value)?,
+                    _ => (),
+                }
+                options = rest;
+            }
+        }
+        if w.first() == Some(&".model") {
+            model_lines.push(s);
+        }
+    }
+    for s in model_lines {
+        let fields = hierarchy::fields(s)?;
+        let [_, model, kind, rest @ ..] = fields.as_slice() else {
+            return Err(error("malformed .model"));
+        };
+        let mut card = ModelCard {
+            model_type: (*kind).into(),
+            numeric: Vec::new(),
+            strings: Vec::new(),
+        };
+        for (key, value) in hierarchy::model_params(rest)? {
+            let name = card.numeric_parameter(&key)?;
+            let val = if matches!(card.model_type.as_str(), "ltra" | "mtl" | "c" | "d") {
+                expr::definition_value(&value, &params)?
+            } else {
+                number(&value)?
+            };
+            // Other compact-reader model types historically use the last assignment.
+            if let Some((_, old)) = card.numeric.iter_mut().find(|(k, _)| k == name) {
+                *old = val;
+            } else {
+                card.numeric.push((name.into(), val));
+            }
+        }
+        if BjtType::from_model(kind).is_some() {
+            card.bjt_model()?;
+        }
+        models.insert(*model, card);
+    }
+    let temperatures = temp
+        .or(tnom)
+        .map(|_| (temp.unwrap_or(27.), tnom.unwrap_or(27.)));
+    let (temp, tnom) = temperatures.unwrap_or((27., 27.));
+    if !temp.is_finite() || temp <= -273.15 {
+        return Err(error("temperature must exceed absolute zero"));
+    }
+    b.temp_c = Some(temp);
+    b.tnom = Some(tnom);
+    for (line, s) in lines.iter().enumerate() {
+        let mut grouped = None;
+        let w: Vec<_> = if s.starts_with(['q', 't', 'o', 'd', 'c']) {
+            let fields = hierarchy::fields(s)?;
+            let (pins, count) = hierarchy::ungroup_pins(&fields[1..])?;
+            grouped = count;
+            std::iter::once(fields[0])
+                .chain(pins.iter().copied())
+                .collect()
+        } else {
+            s.split_whitespace().collect()
+        };
+        if w.is_empty()
+            || w[0].starts_with('*')
+            || matches!(w[0], ".model" | ".param" | ".option" | ".options")
+            || matches!(w.as_slice(), [".temp", _])
+        {
+            continue;
+        }
+        if w[0] == ".end" {
+            break;
+        }
+        let parse = || -> Result<()> {
+            if w[0] == ".ic" {
+                for entry in w[1..].chunks(3) {
+                    if let [kind, name, value] = entry {
+                        ic.push((*kind, *name, number(value)?))
+                    } else {
+                        return Err(error("malformed .ic"));
+                    }
+                }
+                return Ok(());
+            }
+            if w.len() < 3 {
+                return Err(error("missing terminals"));
+            }
+            let location = SourceLine {
+                file: file.clone(),
+                line: line + 1,
+            };
+            let p = b.node_at(w[1], Some(&location));
+            let n = b.node_at(w[2], Some(&location));
+            let args = &w[3..];
+            let mut polar = None;
+            match (w[0].as_bytes()[0], args) {
+                (b'o', [rest @ .., model]) => {
+                    if grouped.is_some_and(|count| count != rest.len() + 2) {
+                        return Err(error("O line terminal group disagrees with pin list"));
+                    }
+                    let mut nodes = vec![p, n];
+                    nodes.extend(rest.iter().map(|s| b.node_at(s, Some(&location))));
+                    add_line(&mut b, &nodes, models.get(model), w[0], Some(&location))?;
+                }
+                (b't', [p2, n2, opts @ ..]) => {
+                    let q = b.node_at(p2, Some(&location));
+                    let m = b.node_at(n2, Some(&location));
+                    let fields = hierarchy::assignments(opts)?;
+                    let params = fields
+                        .iter()
+                        .map(|(k, v)| Ok((k.as_str(), expr::definition_value(v, &params)?)));
+                    add_tline(&mut b, [p, n, q, m], params, w[0], Some(&location))?;
+                }
+                (b'r', [r]) => b.resistor(p, n, number(r)?),
+                (b'c' | b'd', [model, rest @ ..]) if models.contains_key(model) => {
+                    let kind = w[0].as_bytes()[0];
+                    let mut values = vec![(*model).to_owned()];
+                    hierarchy::model_instance_args(kind, rest, &mut values, |s| {
+                        expr::definition_value(s, &params)
+                    })?;
+                    let fields: Vec<_> = values.iter().map(String::as_str).collect();
+                    if kind == b'd' {
+                        stamp_diode(
+                            &mut b,
+                            (p, n),
+                            w[0],
+                            &fields,
+                            |k| models.get(k),
+                            temperatures,
+                        )?;
+                    } else {
+                        b.semiconductor_capacitor(
+                            p,
+                            n,
+                            semiconductor_cap(
+                                &models[model],
+                                &fields[1..],
+                                temp,
+                                tnom,
+                                geometry_scale,
+                            )?,
+                        );
+                    }
+                }
+                (b'c', [c]) => b.capacitor(p, n, number(c)?),
+                (b'l', [l]) | (b'l', [l, "ic", _]) => {
+                    let k = b.inductor(p, n, number(l)?);
+                    b.branches.insert(w[0].to_owned(), k);
+                    if args.len() == 3 {
+                        b.ic(k, number(args[2])?)
+                    }
+                }
+                (kind @ (b'v' | b'i'), args) => {
+                    let (bias, ac) = split_ac(args);
+                    polar = ac
+                        .map(|fields| {
+                            let values = fields
+                                .iter()
+                                .map(|v| number(v))
+                                .collect::<Result<Vec<_>>>()?;
+                            ac_polar(&values)
+                        })
+                        .transpose()?;
+                    let ac = polar.map(ac_phasor).unwrap_or_default();
+                    if kind == b'v' {
+                        b.named_voltage(w[0], p, n, source(&bias, (1e-12, 1.))?, ac)?;
+                    } else {
+                        b.named_current(w[0], p, n, source(&bias, (1e-12, 1.))?, ac)?;
+                    }
+                }
+                (k @ (b'g' | b'e'), [cp, cn, g]) => {
+                    let c = b.node_at(cp, Some(&location));
+                    let d = b.node_at(cn, Some(&location));
+                    let gain = number(g)?;
+                    if k == b'g' {
+                        b.vccs(p, n, c, d, gain);
+                        b.record_sens_gain(w[0], (p, n), (c, d), gain, false)?;
+                    } else {
+                        let k = b.vcvs(p, n, c, d, gain);
+                        b.record_sens_gain(w[0], (k, GROUND), (c, d), gain, true)?;
+                        b.branches.insert(w[0].to_owned(), k);
+                    }
+                }
+                (b'q', _) => {
+                    let fields = &w[1..];
+                    let scalar = |s: &str| expr::definition_value(s, &params);
+                    let pins = bjt_pin_count(
+                        fields,
+                        grouped,
+                        |s| models.contains_key(s),
+                        |s| scalar(s).is_ok(),
+                    )?;
+                    let model = fields[pins];
+                    let area = fields[pins + 1..].last().map_or(Ok(1.), |s| scalar(s))?;
+                    let e = b.node_at(fields[2], Some(&location));
+                    let sub = if pins == 4 {
+                        b.node_at(fields[3], Some(&location))
+                    } else {
+                        GROUND
+                    };
+                    let card = models
+                        .get(model)
+                        .ok_or_else(|| error(format!("unknown BJT model {model}")))?;
+                    let device = card.bjt(&mut b, [p, n, e, sub], temp + 273.15, tnom, area)?;
+                    b.bjt(device);
+                }
+                (b'd', args) => {
+                    stamp_diode(&mut b, (p, n), w[0], args, |k| models.get(k), temperatures)?;
+                }
+                (b's', [cp, cn, params @ ..]) => {
+                    let (ron, roff, threshold, hysteresis) = match params {
+                        [a, b, c, d] => (number(a)?, number(b)?, number(c)?, number(d)?),
+                        [name] => {
+                            let card = models
+                                .get(name)
+                                .ok_or_else(|| error("unknown switch model"))?;
+                            if card.model_type != "sw" {
+                                return Err(error("expected SW model"));
+                            }
+                            (
+                                card.get("ron", 1.),
+                                card.get("roff", 1e12),
+                                card.get("vt", 0.),
+                                card.get("vh", 0.),
+                            )
+                        }
+                        _ => return Err(error("expected switch parameters")),
+                    };
+                    let control = Some((
+                        b.node_at(cp, Some(&location)),
+                        b.node_at(cn, Some(&location)),
+                    ));
+                    add_switch(
+                        &mut b,
+                        w[0],
+                        branch_switch,
+                        Switch {
+                            p,
+                            n,
+                            ron,
+                            roff,
+                            threshold,
+                            hysteresis,
+                            control,
+                            on: false,
+                        },
+                    );
+                }
+                _ => return Err(error(format!("unsupported or malformed element {}", w[0]))),
+            }
+            b.record_sens_primitive(w[0], char::from(w[0].as_bytes()[0]), polar);
+            if let Some(&branch) = b.branches.get(w[0]) {
+                b.record_source_line(branch, location);
+            }
+            Ok(())
+        };
+        let mut parse = parse;
+        parse().map_err(|e| error(format!("line {}: {e}", line + 1)))?;
+    }
+    for (kind, name, v) in ic {
+        let n = match kind {
+            "v" => b.node(name),
+            "i" => *b
+                .branches
+                .get(name)
+                .ok_or_else(|| error("unknown IC branch"))?,
+            _ => return Err(error("expected V or I in .ic")),
+        };
+        if n == GROUND {
+            return Err(error("cannot initialize ground"));
+        }
+        b.ic(n, v)
+    }
+    b.build()
+}
+
+fn located(source: Option<&SourceLine>, e: crate::api::AmsError) -> crate::api::AmsError {
+    match (source, e) {
+        (Some(loc), crate::api::AmsError::ProtocolViolation(msg)) => error(format!("{loc}: {msg}")),
+        (Some(loc), e) => error(format!("{loc}: {e}")),
+        (None, e) => e,
+    }
+}
+
+mod expr;
+mod hierarchy;
+mod spectre;
+pub use hierarchy::SpiceTemplate;
+
+/// Encode a literal SPICE identifier as one component of a dotted path.
+pub fn escape_spice_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains(['.', '%']) {
+        name.replace('%', "%25").replace('.', "%2e").into()
+    } else {
+        name.into()
+    }
+}
+mod grid;
+pub use grid::SweepGrid;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct ModelCard {
+    pub model_type: String,
+    pub numeric: Vec<(String, f64)>,
+    pub strings: Vec<(String, String)>,
+}
+impl ModelCard {
+    fn numeric_parameter<'a>(&self, key: &'a str) -> Result<&'a str> {
+        let (kind, key) = match self.model_type.as_str() {
+            "d" => ("diode", diode_parameter(key)?),
+            "c" => {
+                if !matches!(
+                    key,
+                    "cj" | "cjsw" | "tc1" | "tc2" | "tnom" | "defw" | "short" | "narrow"
+                ) {
+                    return Err(error(format!(
+                        "unsupported capacitor model parameter {key}"
+                    )));
+                }
+                ("capacitor", key)
+            }
+            "mtl" => ("MTL", key),
+            "ltra" => {
+                if !matches!(key, "r" | "l" | "g" | "c" | "len" | "rs" | "gd") {
+                    return Err(error(format!("unsupported LTRA parameter {key}")));
+                }
+                ("LTRA", key)
+            }
+            "npn" | "pnp" => {
+                if matches!(key, "kf" | "af" | "xcjc" | "itf" | "vtf" | "xtf") {
+                    return Err(error(format!("unsupported BJT model parameter {key}")));
+                }
+                ("BJT", key)
+            }
+            _ => return Ok(key),
+        };
+        if self.value(key).is_some() {
+            return Err(error(format!("duplicate {kind} model parameter {key}")));
+        }
+        Ok(key)
+    }
+
+    fn bjt_model(&self) -> Result<BjtModel> {
+        let mut model = BjtModel::default();
+        for (key, value) in &self.numeric {
+            model.set(key, *value)?;
+        }
+        if let Some((key, _)) = self.strings.first() {
+            return Err(error(format!("invalid BJT model parameter {key}")));
+        }
+        Ok(model)
+    }
+
+    fn bjt(
+        &self,
+        builder: &mut CircuitBuilder,
+        nodes: [crate::Node; 4],
+        kelvin: f64,
+        tnom: f64,
+        area: f64,
+    ) -> Result<Bjt> {
+        let kind = BjtType::from_model(&self.model_type)
+            .ok_or_else(|| error("expected NPN or PNP model"))?;
+        let mut model = self.bjt_model()?;
+        model.set("tnom", self.get("tnom", tnom))?;
+        Bjt::with_prime_nodes(kind, nodes, model, kelvin, area, || builder.private_node())
+    }
+
+    fn value(&self, key: &str) -> Option<f64> {
+        self.numeric
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, v)| *v)
+    }
+    fn get(&self, key: &str, default: f64) -> f64 {
+        self.value(key).unwrap_or(default)
+    }
+}
+/// A logical card after continuation folding. Generated declarations may omit their origin.
+#[derive(Clone, Debug)]
+pub struct SpiceLine {
+    pub text: String,
+    pub source: Option<SourceLine>,
+}
+
+/// A primitive after hierarchy expansion and numeric parameter substitution.
+#[derive(Clone, Debug)]
+pub struct SpiceElement {
+    pub location: Option<SourceLine>,
+    pub kind: char,
+    pub name: String,
+    pub nodes: Vec<String>,
+    pub args: Vec<String>,
+    /// Small-signal excitation of an independent voltage or current source.
+    pub ac: Option<Complex64>,
+}
+#[derive(Clone, Debug)]
+pub struct DcSweep {
+    pub source: String,
+    pub start: f64,
+    pub stop: f64,
+    pub step: f64,
+}
+#[derive(Clone, Debug)]
+pub struct TfAnalysis {
+    /// Differential voltage or current through an independent voltage source.
+    pub output: SensOutput,
+    pub input: String,
+}
+#[derive(Clone, Debug)]
+pub struct NoiseSweep {
+    pub output: (String, String),
+    pub input: String,
+    pub sweep: AcSweep,
+}
+#[derive(Clone, Debug)]
+pub struct SensAnalysis {
+    /// Flattened voltage node pair or current branch readout.
+    pub output: SensOutput,
+    /// None selects the DC operating point.
+    pub sweep: Option<AcSweep>,
+}
+#[derive(Clone, Debug)]
+pub enum SensOutput {
+    Voltage(String, String),
+    Current(String),
+}
+impl SensOutput {
+    pub fn resolve(&self, c: &Circuit) -> Result<(crate::Node, crate::Node)> {
+        let node = |name: &str| {
+            c.probe_node(name)
+                .ok_or_else(|| error(format!("unknown output node {name}")))
+        };
+        match self {
+            Self::Voltage(p, n) => Ok((node(p)?, node(n)?)),
+            Self::Current(b) => Ok((
+                c.branch(b)
+                    .ok_or_else(|| error(format!("unknown output branch {b}")))?,
+                GROUND,
+            )),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct StbSweep {
+    pub probe: String,
+    pub sweep: AcSweep,
+}
+#[derive(Clone, Debug, Default)]
+pub struct SpiceDeck {
+    /// Effective top-level parameters at this sweep point.
+    pub parameters: BTreeMap<String, f64>,
+    pub options: BTreeMap<String, String>,
+    pub models: BTreeMap<String, ModelCard>,
+    pub libraries: Vec<PathBuf>,
+    pub tran: Option<(f64, f64)>,
+    /// Earliest requested transient output time, in seconds.
+    pub tran_start: f64,
+    tran_max_step: Option<f64>,
+    pub dc: Option<DcSweep>,
+    /// Outer axis of a nested .dc. The first axis (`dc`) varies fastest.
+    pub dc2: Option<DcSweep>,
+    pub tf: Option<TfAnalysis>,
+    pub ac: Option<AcSweep>,
+    pub noise: Option<NoiseSweep>,
+    pub stb: Option<StbSweep>,
+    pub sens: Option<SensAnalysis>,
+    pub four: Vec<(f64, SensOutput)>,
+    pub op: bool,
+    pub ic: BTreeMap<String, f64>,
+    ic_lines: BTreeMap<String, SourceLine>,
+    elements: Vec<SpiceElement>,
+    expansion: hierarchy::Expansion,
+    flat_view: std::sync::OnceLock<Vec<SpiceElement>>,
+    // The phasor alone loses the phase at zero magnitude and the sign of magnitude.
+    ac_sources: BTreeMap<usize, (f64, f64)>,
+}
+pub fn parse_spice_file(path: impl AsRef<Path>) -> Result<SpiceDeck> {
+    let path = path.as_ref();
+    let src =
+        std::fs::read_to_string(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+    hierarchy::parse(&src, path, path.parent().unwrap_or(Path::new(".")))
+}
+pub fn parse_spice_str(src: &str, base_dir: Option<&Path>) -> Result<SpiceDeck> {
+    hierarchy::parse(
+        src,
+        Path::new("<input>"),
+        base_dir.unwrap_or(Path::new(".")),
+    )
+}
+
+/// Parse title-free, continuation-folded cards from a front end, preserving
+/// their physical locations through subcircuit expansion.
+pub fn parse_spice_lines(lines: Vec<SpiceLine>) -> Result<SpiceDeck> {
+    hierarchy::parse_lines(lines, Path::new("."))
+}
+
+fn pairs<'a>(tokens: &'a [&'a str]) -> Result<impl Iterator<Item = (&'a str, &'a str)>> {
+    if !tokens.len().is_multiple_of(2) {
+        return Err(error("expected parameter and value"));
+    }
+    Ok(tokens.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])))
+}
+
+fn add_mtl(builder: &mut CircuitBuilder, nodes: &[crate::Node], card: &ModelCard) -> Result<()> {
+    use crate::passive::{DjordjevicSarkar, PassiveModel, RlgcLine};
+    let m = nodes.len() / 4;
+    if !(1..=4).contains(&m) || nodes.len() != 4 * m {
+        return Err(error("MTL requires 4, 8, 12 or 16 terminals"));
+    }
+    let zero = vec![0.; m * m];
+    let mut line = RlgcLine {
+        length: card.value("len").ok_or_else(|| error("MTL requires len"))?,
+        r: zero.clone(),
+        l: zero.clone(),
+        g: zero.clone(),
+        c: zero.clone(),
+        rs: None,
+        gd: None,
+    };
+    let mut delta_c = None;
+    for (key, value) in &card.numeric {
+        if matches!(key.as_str(), "len" | "z0" | "flo" | "fhi") {
+            continue;
+        }
+        let [prefix @ .., i @ b'1'..=b'4', j @ b'1'..=b'4'] = key.as_bytes() else {
+            return Err(error(format!("invalid MTL parameter {key}")));
+        };
+        let (i, j) = (usize::from(i - b'1'), usize::from(j - b'1'));
+        if i > j || j >= m {
+            return Err(error(format!(
+                "MTL requires upper-triangular entries within {m} conductors: {key}"
+            )));
+        }
+        let a = match prefix {
+            b"r" => &mut line.r,
+            b"l" => &mut line.l,
+            b"g" => &mut line.g,
+            b"c" => &mut line.c,
+            b"dc" => delta_c.get_or_insert_with(|| zero.clone()),
+            _ => return Err(error(format!("unknown MTL coefficient {key}"))),
+        };
+        a[i * m + j] = *value;
+        a[j * m + i] = *value;
+    }
+    let ds = match (card.value("flo"), card.value("fhi"), delta_c) {
+        (Some(f_low), Some(f_high), Some(delta_c)) => Some(DjordjevicSarkar {
+            f_low,
+            f_high,
+            delta_c,
+        }),
+        (None, None, None) => None,
+        _ => return Err(error("MTL dielectric requires FLO, FHI and DCij")),
+    };
+    let z0 = card.get("z0", 50.);
+    let model = PassiveModel::from_rlgc_frequency(&line, z0, ds)?;
+    let ports: Vec<_> = nodes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[p, n]| (p, n, z0))
+        .collect();
+    builder.passive_nport(&ports, model.into())?;
+    Ok(())
+}
+
+fn add_line(
+    builder: &mut CircuitBuilder,
+    nodes: &[crate::Node],
+    card: Option<&ModelCard>,
+    name: &str,
+    loc: Option<&SourceLine>,
+) -> Result<()> {
+    use crate::passive::RlgcLine;
+    if let Some(card) = card.filter(|c| c.model_type == "mtl") {
+        return add_mtl(builder, nodes, card);
+    }
+    let &[p, n, q, m] = nodes else {
+        return Err(error("LTRA requires four terminals"));
+    };
+    let card = card
+        .filter(|c| c.model_type == "ltra")
+        .ok_or_else(|| error("O line requires an LTRA model or an MTL model"))?;
+    let required = |k| {
+        card.value(k)
+            .ok_or_else(|| error(format!("LTRA requires {k}")))
+    };
+    let mut line = RlgcLine::single(
+        required("len")?,
+        card.get("r", 0.),
+        required("l")?,
+        card.get("g", 0.),
+        required("c")?,
+    );
+    line.rs = card.value("rs").map(|v| vec![v]);
+    line.gd = card.value("gd").map(|v| vec![v]);
+    let model = line.ltra_model()?;
+    if let Some([i1, i2]) = model.stamp(builder, &[(p, n), (q, m)])? {
+        builder.branches.insert(name.to_owned(), i1);
+        if let Some(loc) = loc {
+            builder.record_source_line(i2, loc.clone());
+        }
+    }
+    Ok(())
+}
+
+fn add_tline<'a>(
+    b: &mut CircuitBuilder,
+    [p1, n1, p2, n2]: [crate::Node; 4],
+    opts: impl Iterator<Item = Result<(&'a str, f64)>>,
+    name: &str,
+    loc: Option<&SourceLine>,
+) -> Result<()> {
+    let (mut z0, mut td, mut f, mut nl) = (None, None, None, None);
+    for field in opts {
+        let (key, value) = field?;
+        let field = match key {
+            "z0" => &mut z0,
+            "td" => &mut td,
+            "f" => &mut f,
+            "nl" => &mut nl,
+            _ => return Err(error(format!("unknown Tline parameter {key}"))),
+        };
+        if !value.is_finite() || value <= 0. || field.replace(value).is_some() {
+            return Err(error(format!("invalid or repeated Tline parameter {key}")));
+        }
+    }
+    let z0 = z0.ok_or_else(|| error("Tline requires Z0"))?;
+    let td = match (td, f, nl) {
+        (Some(delay), None, None) => delay,
+        (None, Some(freq), length) => length.unwrap_or(0.25) / freq,
+        _ => return Err(error("Tline requires TD or F with optional NL")),
+    };
+    let [i1, i2] = b.tline(crate::Tline {
+        p1,
+        n1,
+        p2,
+        n2,
+        z0,
+        td,
+    })?;
+    b.branches.insert(name.to_owned(), i1);
+    if let Some(loc) = loc {
+        b.record_source_line(i2, loc.clone());
+    }
+    Ok(())
+}
+
+impl SpiceDeck {
+    /// Build the local stamp of an already expanded primitive at the deck temperature.
+    /// Terminal and model names here are canonical and must not be escaped again.
+    ///
+    /// # Safety
+    /// The native-library contract of `build_circuit` applies.
+    pub unsafe fn element_circuit(&self, element: &SpiceElement) -> Result<Circuit> {
+        let min_nodes = if matches!(element.kind, 's' | 'q' | 't' | 'o') {
+            4
+        } else {
+            2
+        };
+        if element.nodes.len() < min_nodes {
+            return Err(error(format!("missing terminals for {}", element.name)));
+        }
+        let mut local = Self {
+            options: self.options.clone(),
+            tran: self.tran,
+            elements: vec![element.clone()],
+            ..Self::default()
+        };
+        if let Some((name, model)) = element
+            .args
+            .first()
+            .and_then(|k| self.models.get_key_value(k))
+        {
+            local.models.insert(name.clone(), model.clone());
+        }
+        if matches!(element.kind, 'm' | 'n') {
+            local.libraries.clone_from(&self.libraries);
+        }
+        unsafe { local.build_circuit() }
+    }
+
+    /// Materialize and cache the ordered flat view on first access.
+    pub fn elements(&self) -> &[SpiceElement] {
+        if self.expansion.is_empty() {
+            &self.elements
+        } else {
+            self.flat_view.get_or_init(|| self.flatten())
+        }
+    }
+
+    fn flatten(&self) -> Vec<SpiceElement> {
+        let mut elements = Vec::with_capacity(self.elements.len() + self.expansion.element_count());
+        let Ok(()) = self.expansion.visit(&self.elements, |e| {
+            elements.push(e.to_element());
+            Ok::<(), std::convert::Infallible>(())
+        });
+        elements
+    }
+
+    fn elements_mut(&mut self) -> &mut [SpiceElement] {
+        if !self.expansion.is_empty() {
+            self.elements = self.flat_view.take().unwrap_or_else(|| self.flatten());
+            self.expansion = Default::default();
+        }
+        &mut self.elements
+    }
+
+    /// Update a flattened MOS instance and its four diffusion parasitics together.
+    pub fn set_mos_sizing(&mut self, name: &str, sizing: crate::dbeta::MosSizing) -> Result<()> {
+        let params = sizing.parameters()?;
+        let element = self
+            .elements_mut()
+            .iter_mut()
+            .find(|e| matches!(e.kind, 'n' | 'm') && e.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| error(format!("unknown MOS instance {name}")))?;
+        let (model, args) = element
+            .args
+            .split_first()
+            .ok_or_else(|| error("missing MOS model"))?;
+        let (pairs, remainder) = args.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(error("expected MOS parameter and value"));
+        }
+        let mut resized = vec![model.clone()];
+        for pair in pairs {
+            if !params
+                .iter()
+                .any(|(key, ..)| pair[0].eq_ignore_ascii_case(key))
+            {
+                resized.extend(pair.iter().cloned());
+            }
+        }
+        for (key, value, _, _) in params {
+            resized.extend([key.into(), value.to_string()]);
+        }
+        element.args = resized;
+        Ok(())
+    }
+
+    pub fn set_dc_source(&mut self, name: &str, val: f64) -> Result<()> {
+        let e = self
+            .elements_mut()
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case(name) && matches!(e.kind, 'v' | 'i'))
+            .ok_or_else(|| error("unknown independent source"))?;
+        if !val.is_finite() {
+            return Err(error("invalid source"));
+        }
+        e.args = vec![val.to_string()];
+        Ok(())
+    }
+    fn option(&self, k: &str, default: f64) -> Result<f64> {
+        self.options.get(k).map_or(Ok(default), |v| number(v))
+    }
+    pub fn transient_config(&self) -> Result<crate::Config> {
+        let (step, _) = self.tran.ok_or_else(|| error("missing .tran"))?;
+        Ok(crate::Config {
+            method: match self
+                .options
+                .get("method")
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("trap") => crate::Method::SpiceTrap,
+                Some("gear") => crate::Method::Gear2,
+                Some("be") => crate::Method::BackwardEuler,
+                Some("trbdf2") => crate::Method::TrBdf2,
+                Some(m) => return Err(error(format!("unsupported transient method {m}"))),
+            },
+            errpreset: self
+                .options
+                .get("errpreset")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or_default(),
+            trtol: self.options.get("trtol").map(|v| number(v)).transpose()?,
+            max_step: self.tran_max_step.unwrap_or(step),
+            initial_step: step * 0.01,
+            rtol: self.option("reltol", 1e-4)?,
+            atol: self.option("vntol", 1e-6)?,
+            ..Default::default()
+        })
+    }
+    /// Build a parsed netlist and load any named native libraries.
+    ///
+    /// # Safety
+    /// Each pre_osdi library in the deck and its includes must satisfy the
+    /// native callback contract of `OsdiLibrary::load`.
+    pub unsafe fn build_circuit(&self) -> Result<Circuit> {
+        unsafe { self.circuit_builder() }?.build()
+    }
+    /// Configure the builder before adding mixed-signal interfaces.
+    ///
+    /// # Safety
+    /// The native-library contract of `build_circuit` applies.
+    pub unsafe fn circuit_builder(&self) -> Result<CircuitBuilder> {
+        unsafe { self.circuit_builder_cached(&mut crate::DeckModelCache::default()) }
+    }
+    /// Build an independent circuit with model data shared across sweep points.
+    ///
+    /// # Safety
+    /// Each library must satisfy the native callback contract of `OsdiLibrary::load`.
+    pub unsafe fn circuit_builder_cached(
+        &self,
+        cache: &mut crate::DeckModelCache,
+    ) -> Result<CircuitBuilder> {
+        let mut b = CircuitBuilder::new();
+        let branch_switch = self
+            .options
+            .get("switch")
+            .map_or(Ok(false), |v| branch_switch_option(v))?;
+        let temp = self.option("temp", 27.)?;
+        if !temp.is_finite() || temp <= -273.15 {
+            return Err(error("temperature must exceed absolute zero"));
+        }
+        let gmin = self.option("gmin", 1e-12)?;
+        if !gmin.is_finite() || gmin < 0. {
+            return Err(error("invalid gmin"));
+        }
+        b.temp_c = Some(temp);
+        b.gmin = Some(gmin);
+        let tnom = self.option("tnom", 27.)?;
+        b.tnom = Some(tnom);
+        b.set_newton_tolerances(
+            self.option("reltol", 1e-4)?,
+            self.option("abstol", 1e-12)?,
+            self.option("vntol", 1e-6)?,
+        )?;
+        for lib in &self.libraries {
+            unsafe { cache.attach(&mut b, lib)? };
+        }
+        let mut ordinal = 0;
+        self.expansion
+            .visit(&self.elements, |element: hierarchy::ElementView| {
+                let polar = self.ac_sources.get(&ordinal).copied();
+                ordinal += 1;
+                let name = element.name;
+                let loc = element.location;
+                let p = b.node_at(element.nodes[0], loc);
+                let n = b.node_at(element.nodes[1], loc);
+                match (element.kind, element.args) {
+                    (kind @ ('r' | 'c'), ["table", v, t, y]) => {
+                        // Hierarchy expansion has evaluated each parenthesized vector.
+                        let vector = |s: &str| {
+                            s.trim_matches(['(', ')'])
+                                .split_whitespace()
+                                .map(number)
+                                .collect::<Result<Vec<_>>>()
+                        };
+                        let build = if kind == 'r' {
+                            crate::TabulatedPassive::resistor
+                        } else {
+                            crate::TabulatedPassive::capacitor
+                        };
+                        let device =
+                            build([p, n], temp + 273.15, &vector(v)?, &vector(t)?, &vector(y)?)
+                                .map_err(|e| located(loc, e))?;
+                        b.device(Box::new(device));
+                        return Ok(());
+                    }
+                    ('o', [model]) => {
+                        let nodes: Vec<_> =
+                            element.nodes.iter().map(|s| b.node_at(s, loc)).collect();
+                        add_line(&mut b, &nodes, self.models.get(*model), name, loc)
+                            .map_err(|e| located(loc, e))?;
+                    }
+                    ('t', opts) => {
+                        let [_, _, p2, n2] = element.nodes else {
+                            return Err(error("Tline requires four terminals"));
+                        };
+                        let q = b.node_at(p2, loc);
+                        let m = b.node_at(n2, loc);
+                        let params = pairs(opts)?.map(|(k, v)| Ok((k, number(v)?)));
+                        add_tline(&mut b, [p, n, q, m], params, name, loc)
+                            .map_err(|e| located(loc, e))?;
+                    }
+                    ('r', [r]) => b.resistor(p, n, number(r)?),
+                    ('c', [name, args @ ..]) if self.models.contains_key(*name) => {
+                        let c = semiconductor_cap(
+                            &self.models[*name],
+                            args,
+                            temp,
+                            tnom,
+                            self.option("scale", 1.)?,
+                        )
+                        .map_err(|e| located(loc, e))?;
+                        b.semiconductor_capacitor(p, n, c);
+                    }
+                    ('c', [c]) => b.capacitor(p, n, number(c)?),
+                    ('l', [l]) => {
+                        let id = b.inductor(p, n, number(l)?);
+                        b.branches.insert(name.to_string(), id);
+                    }
+                    (kind @ ('v' | 'i'), args) => {
+                        let s = source(args, self.tran.unwrap_or((1e-12, 1.)))
+                            .map_err(|e| located(loc, e))?;
+                        if kind == 'v' {
+                            b.named_voltage(name, p, n, s, element.ac.unwrap_or_default())?;
+                        } else {
+                            b.named_current(name, p, n, s, element.ac.unwrap_or_default())?;
+                        }
+                    }
+                    ('q', [model, args @ ..]) if args.len() <= 1 => {
+                        let card = self
+                            .models
+                            .get(*model)
+                            .ok_or_else(|| error(format!("unknown BJT model {model}")))?;
+                        let e = b.node_at(element.nodes[2], loc);
+                        let sub = b.node_at(element.nodes[3], loc);
+                        let device = card
+                            .bjt(
+                                &mut b,
+                                [p, n, e, sub],
+                                temp + 273.15,
+                                tnom,
+                                args.first().map_or(Ok(1.), |v| number(v))?,
+                            )
+                            .map_err(|e| located(loc, e))?;
+                        b.bjt(device);
+                    }
+                    ('d', params) => {
+                        stamp_diode(
+                            &mut b,
+                            (p, n),
+                            name,
+                            params,
+                            |k| self.models.get(k),
+                            Some((temp, tnom)),
+                        )
+                        .map_err(|e| located(loc, e))?;
+                    }
+                    ('s', params) => {
+                        let (ron, roff, threshold, hysteresis) = match params {
+                            [a, b, c, d] => (number(a)?, number(b)?, number(c)?, number(d)?),
+                            [model] => {
+                                let card = self
+                                    .models
+                                    .get(*model)
+                                    .filter(|c| c.model_type == "sw")
+                                    .ok_or_else(|| error("unknown switch model"))?;
+                                (
+                                    card.get("ron", 1.),
+                                    card.get("roff", 1e12),
+                                    card.get("vt", 0.),
+                                    card.get("vh", 0.),
+                                )
+                            }
+                            _ => return Err(error("expected switch parameters")),
+                        };
+                        let control = Some((
+                            b.node_at(element.nodes[2], loc),
+                            b.node_at(element.nodes[3], loc),
+                        ));
+                        add_switch(
+                            &mut b,
+                            name,
+                            branch_switch,
+                            Switch {
+                                p,
+                                n,
+                                ron,
+                                roff,
+                                threshold,
+                                hysteresis,
+                                control,
+                                on: false,
+                            },
+                        );
+                    }
+                    ('n' | 'm', [model, params @ ..]) => {
+                        let card = self
+                            .models
+                            .get(*model)
+                            .ok_or_else(|| error(format!("missing model {model} in {name}")))?;
+                        let terms: Vec<_> = element
+                            .nodes
+                            .iter()
+                            .map(|node| b.node_at(node, loc))
+                            .collect();
+                        let ip = pairs(params)?
+                            .map(|(k, v)| Ok((k.into(), number(v)?)))
+                            .collect::<Result<Vec<_>>>()?;
+                        b.add_osdi_instance(
+                            &card.model_type,
+                            &card.numeric,
+                            &card.strings,
+                            &ip,
+                            &terms,
+                            temp,
+                        )?;
+                    }
+                    _ => return Err(error(format!("unsupported element {name}"))),
+                }
+                b.record_sens_primitive(name, element.kind, polar);
+                if let (Some(loc), Some(&branch)) = (loc, b.branches.get(name)) {
+                    b.record_source_line(branch, loc.clone());
+                }
+                Ok(())
+            })?;
+        for (n, &v) in &self.ic {
+            b.initial_conditions
+                .push((n.clone(), v, self.ic_lines.get(n).cloned()));
+        }
+        Ok(b)
+    }
+}
+
+fn pulse_source(w: &[&str], step: f64) -> Result<Source> {
+    let [v1, v2, td, tr, tf, pw, per] = w else {
+        return Err(error("expected seven PULSE parameters"));
+    };
+    let (lo, hi, delay, rise, fall, width, period) = (
+        number(v1)?,
+        number(v2)?,
+        number(td)?,
+        number(tr)?,
+        number(tf)?,
+        number(pw)?,
+        number(per)?,
+    );
+    let rise = if rise == 0. { step } else { rise };
+    let fall = if fall == 0. { step } else { fall };
+    let pulse = crate::PulseWaveform {
+        lo,
+        hi,
+        delay,
+        rise,
+        fall,
+        width,
+        period,
+    };
+    if !pulse.valid() {
+        return Err(error("invalid PULSE timing or levels"));
+    }
+    Ok(Source::Pulse(pulse))
+}

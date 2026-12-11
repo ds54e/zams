@@ -1,0 +1,649 @@
+use crate::{compile, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use zams_solve::{linear::SparseFactor, Circuit, Node, SpiceDeck};
+use zams_vams::{compile_typed_vams_for_circuit, Diagnostic, ElaborateOptions, TypedAnalogIr};
+
+fn typed_diagnostic(path: &Path, d: Diagnostic) -> String {
+    format!(
+        "{}:{}:{}: {} [{}]",
+        path.display(),
+        d.span.line,
+        d.span.col,
+        d.message,
+        d.code
+    )
+}
+
+#[derive(Debug)]
+pub(super) enum Probe {
+    Voltage(String),
+    Current(String),
+}
+
+impl Probe {
+    pub(super) fn parse(label: &str) -> Result<Self> {
+        let label = label.to_ascii_lowercase();
+        let (kind, name) = label
+            .strip_suffix(')')
+            .and_then(|s| s.split_once('('))
+            .filter(|(_, name)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_.$:#-/%[]".contains(c))
+            })
+            .ok_or("expected --probe v(node) or i(branch)")?;
+        match kind {
+            "v" => Ok(Self::Voltage(name.into())),
+            "i" => Ok(Self::Current(name.into())),
+            _ => Err("expected --probe v(node) or i(branch)".into()),
+        }
+    }
+
+    pub(super) fn resolve(&self, circuit: &Circuit) -> Result<Node> {
+        match self {
+            Self::Voltage(name) => circuit.probe_node(name),
+            Self::Current(name) => circuit.branch(name),
+        }
+        .ok_or_else(|| format!("unknown probe {self}").into())
+    }
+}
+
+impl fmt::Display for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Voltage(name) => write!(f, "v({name})"),
+            Self::Current(name) => write!(f, "i({name})"),
+        }
+    }
+}
+
+// The worker and the decks it elaborates retain the same native model cache.
+pub(super) type ModelCache = Arc<Mutex<zams_solve::DeckModelCache>>;
+
+// Assembly index and contributor names for the bound typed device.
+pub(super) struct TypedNoise {
+    pub index: usize,
+    pub name: String,
+    labels: BTreeMap<String, String>,
+}
+
+impl TypedNoise {
+    pub fn label<'a>(&'a self, source: &'a str) -> &'a str {
+        self.labels.get(source).map_or(source, String::as_str)
+    }
+}
+
+pub(super) struct LoadedDeck {
+    pub base: SpiceDeck,
+    pub(super) line_domain: crate::mtline::Domain,
+    pub rf: crate::rf::Deck,
+    pub(super) nports: Vec<crate::touchstone::Bound>,
+    typed: Option<(Arc<TypedAnalogIr>, PathBuf)>,
+    pub four: Vec<crate::four::Request>,
+    pub soa: Vec<crate::soa::Monitor>,
+    pub measures: Vec<crate::measure::Measure>,
+    pub inputs: BTreeSet<std::path::PathBuf>,
+    pub(super) extra: Vec<crate::devices::LocatedExtra>,
+    coupled_windings: BTreeMap<String, f64>,
+    pub parasitics: Option<Arc<crate::rc::Network>>,
+    cache: ModelCache,
+    aliases: BTreeMap<String, String>,
+    pub grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
+    pub coordinates: BTreeMap<String, f64>,
+}
+impl std::ops::Deref for LoadedDeck {
+    type Target = SpiceDeck;
+    fn deref(&self) -> &SpiceDeck {
+        &self.base
+    }
+}
+impl std::ops::DerefMut for LoadedDeck {
+    fn deref_mut(&mut self) -> &mut SpiceDeck {
+        &mut self.base
+    }
+}
+impl LoadedDeck {
+    pub fn name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases
+            .get(&name.to_ascii_lowercase())
+            .map_or(name, String::as_str)
+    }
+    pub fn display_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases
+            .iter()
+            .find(|(_, v)| v.as_str() == name)
+            .map_or(name, |(k, _)| k.as_str())
+    }
+    pub fn resolve(&self, probe: &Probe, circuit: &Circuit) -> Result<Node> {
+        if let Probe::Current(name) = probe {
+            return circuit
+                .branch(self.name(name))
+                .ok_or_else(|| format!("unknown probe {probe}").into());
+        }
+        probe.resolve(circuit)
+    }
+    pub fn set_dc_source(&mut self, name: &str, value: f64) -> Result<()> {
+        for (extra, _) in &mut self.extra {
+            if let crate::devices::Extra::FileSource {
+                name: source, dc, ..
+            } = extra
+            {
+                if source.eq_ignore_ascii_case(name) {
+                    if !value.is_finite() {
+                        return Err("invalid DC source value".into());
+                    }
+                    *dc = Some(value);
+                    return Ok(());
+                }
+            }
+        }
+        Ok(self.base.set_dc_source(name, value)?)
+    }
+    /// Finish binding before an analysis starts. A voltage clamp or a dependent
+    /// feedback law can defeat a structurally possible match in the source IR.
+    pub fn circuit(&self) -> Result<Circuit> {
+        self.finish_circuit(self.builder()?)
+    }
+
+    pub fn finish_circuit(&self, builder: zams_solve::CircuitBuilder) -> Result<Circuit> {
+        self.finish_circuit_at(builder, 0.)
+    }
+
+    pub fn finish_circuit_at(
+        &self,
+        builder: zams_solve::CircuitBuilder,
+        time: f64,
+    ) -> Result<Circuit> {
+        let mut circuit = builder.build()?;
+        self.check_idt(|| {
+            let bias =
+                self.resistances(&circuit)?
+                    .operating_point(&mut circuit, time, None, None)?;
+            Self::factor_dc(&circuit, time, &bias)
+        })?;
+        Ok(circuit)
+    }
+
+    fn check_idt(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        if let Some((site, path)) = self
+            .typed
+            .as_ref()
+            .and_then(|(ir, path)| ir.integrator_sites().next().map(|site| (site, path)))
+        {
+            check().map_err(|e| format!(
+                "{}:{}:{}: cannot establish closed-loop idt DC operating point (open loop or DC-singular circuit): {e}",
+                path.display(), site.line, site.col))?;
+        }
+        Ok(())
+    }
+
+    fn factor_dc(circuit: &Circuit, time: f64, bias: &[f64]) -> Result<()> {
+        let (flow, _) = circuit.jacobians(time, bias)?;
+        Ok(SparseFactor::analyze(&flow)?.factor(&flow)?)
+    }
+
+    pub fn resistances(
+        &self,
+        circuit: &Circuit,
+    ) -> Result<crate::devices::resistance::Resistances> {
+        crate::devices::resistance::Resistances::bind(&self.extra, circuit)
+    }
+
+    pub fn check_swept_bias(&self, circuit: &Circuit, bias: &[f64]) -> Result<()> {
+        self.check_idt(|| Self::factor_dc(circuit, 0., bias))
+    }
+
+    pub fn builder(&self) -> Result<zams_solve::CircuitBuilder> {
+        Ok(self.assemble(false, None)?.0)
+    }
+
+    pub fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
+        let (builder, noise) = self.assemble(true, None)?;
+        Ok((self.finish_circuit(builder)?, noise))
+    }
+
+    pub(crate) fn assemble(
+        &self,
+        capture_noise: bool,
+        channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
+    ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
+        self.assemble_with_fingerprint(capture_noise, channels, false)
+    }
+
+    pub fn restart(
+        &self,
+        circuit: Circuit,
+        config: zams_solve::Config,
+        path: &Path,
+    ) -> Result<(zams_solve::Simulator, Vec<u8>)> {
+        use zams_solve::Simulator;
+        let mut image = std::fs::File::open(path)?;
+        match Simulator::from_analog_checkpoint(circuit, config.clone(), true, &mut image) {
+            Err(zams_api::AmsError::ProtocolViolation(msg))
+                if self.typed.is_some()
+                    && msg == "analog checkpoint circuit or configuration mismatch" =>
+            {
+                std::io::Seek::rewind(&mut image)?;
+                let (builder, _) = self.assemble_with_fingerprint(false, None, true)?;
+                Ok(Simulator::from_analog_checkpoint(
+                    self.finish_circuit(builder)?,
+                    config,
+                    true,
+                    image,
+                )?)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    fn assemble_with_fingerprint(
+        &self,
+        capture_noise: bool,
+        mut channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
+        legacy_fingerprint: bool,
+    ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
+        // DeckPlan validates native library paths before handing out a point.
+        let mut b = unsafe {
+            self.base
+                .circuit_builder_cached(&mut self.cache.lock().unwrap())?
+        };
+        self.rf.stamp(&mut b)?;
+        for line in &self.rf.lines {
+            line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
+                .map_err(|e| {
+                    format!(
+                        "{}: {}: {e}",
+                        line.origin
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                        line.name
+                    )
+                })?;
+        }
+        for instance in &self.nports {
+            instance.stamp(&mut b, channels.as_deref_mut())?;
+        }
+        let branch_switch = self
+            .options
+            .get("switch")
+            .is_some_and(|v| v.eq_ignore_ascii_case("branch"));
+        crate::devices::stamp(&self.coupled_windings, &self.extra, branch_switch, &mut b)?;
+        if let Some(rc) = &self.parasitics {
+            rc.stamp(&mut b);
+        }
+        let mut noise = None;
+        if let Some((ir, path)) = &self.typed {
+            let mut ports = BTreeMap::new();
+            let mut bound = BTreeSet::new();
+            for port in ir.top_ports() {
+                let node = b
+                    .probe_node(port)
+                    .ok_or_else(|| format!("undefined SPICE node for VAMS port {port}"))?;
+                if !bound.insert(node.0) {
+                    return Err(format!("VAMS port name collision at {port} in SPICE").into());
+                }
+                ports.insert(port, node);
+            }
+            let nodes = ir
+                .nodes()
+                .iter()
+                .map(|name| ports.get(name).copied().unwrap_or_else(|| b.private_node()))
+                .collect();
+            let temp_c = self
+                .options
+                .get("temp")
+                .map_or(Ok(27.), |value| crate::expr::scalar(value))?;
+            let mut device =
+                zams_cli::vams::TypedDevice::bind(&mut b, ir.clone(), nodes, temp_c + 273.15)
+                    .map_err(|d| typed_diagnostic(path, d))?;
+            if legacy_fingerprint {
+                device.use_legacy_checkpoint_fingerprint();
+            }
+            let index = b.device(Box::new(device));
+            if capture_noise && !(ir.noise_rows().is_empty() && ir.flicker_rows().is_empty()) {
+                let mut labels = BTreeMap::new();
+                for (kind, rows) in [("source", ir.noise_rows()), ("flicker", ir.flicker_rows())] {
+                    for (j, row) in rows.iter().enumerate() {
+                        if let Some(label) = &row.label {
+                            labels.insert(format!("device[{index}].{kind}[{j}]"), label.clone());
+                        }
+                    }
+                }
+                noise = Some(TypedNoise {
+                    index,
+                    name: path.display().to_string(),
+                    labels,
+                });
+            }
+        }
+        Ok((b, noise))
+    }
+}
+
+pub(super) fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
+    load_analysis_deck(path, flags, false)
+}
+
+pub(super) fn load_analysis_deck(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    noise_analysis: bool,
+) -> Result<LoadedDeck> {
+    let meters = noise_analysis
+        && flags.contains_key("--period")
+        && flags.contains_key("--top-k")
+        && !flags.contains_key("--autonomous");
+    let (cards, parasitics) = load_inputs_with_line_meters(path, flags, meters)?;
+    let mut plan = DeckPlan::new(&cards, flags, parasitics)?;
+    plan.noise_analysis = noise_analysis;
+    if plan.template.point_count() != 1 {
+        return Err("this command requires a single deck point".into());
+    }
+    plan.point(0, &ModelCache::default())
+}
+
+pub(super) struct DeckPlan<'a> {
+    pub template: crate::front::Template<'a>,
+    pub resample_params: bool,
+    pub noise_analysis: bool,
+    pub sp_analysis: bool,
+    pub hb_analysis: bool,
+    pub line_domain: crate::mtline::Domain,
+    spectre: Option<&'a crate::spectre::Template>,
+    statistics: Option<&'a crate::spectre::statistics::Statistics>,
+    variation: crate::spectre::statistics::Variation,
+    inputs: BTreeSet<PathBuf>,
+    verified: Mutex<BTreeSet<PathBuf>>,
+    networks: crate::touchstone::Cache,
+    routing_libraries: Mutex<BTreeMap<PathBuf, Arc<zams_osdi::OsdiLibrary>>>,
+    parasitics: Option<Arc<crate::rc::Network>>,
+    artifact: Option<compile::Artifact>,
+    pub typed: Option<Arc<TypedAnalogIr>>,
+    flags: &'a BTreeMap<String, String>,
+}
+type Inputs = (crate::cards::Cards, Option<Arc<crate::rc::Network>>);
+pub(super) fn load_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {
+    load_inputs_with_line_meters(path, flags, false)
+}
+pub(super) fn load_inputs_with_line_meters(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    meters: bool,
+) -> Result<Inputs> {
+    let mut cards = crate::cards::Cards::load_with_line_meters(path, meters)?;
+    // Only Spectre readout cards can implicitly select a sideband ranking.
+    if cards.spectre.is_none() {
+        cards.meter_native_lines &=
+            flags.contains_key("--top-k") || flags.contains_key("--sideband");
+    }
+    let network = if let Some(file) = flags.get("--parasitics") {
+        let path = Path::new(file).canonicalize()?;
+        let rc = crate::rc::Network::load(&path)?;
+        if rc.has_pins() {
+            cards.spice_lines()?;
+        }
+        cards.inputs.insert(path);
+        Some(Arc::new(rc))
+    } else {
+        None
+    };
+    Ok((cards, network))
+}
+impl<'a> DeckPlan<'a> {
+    pub fn new(
+        cards: &'a crate::cards::Cards,
+        flags: &'a BTreeMap<String, String>,
+        parasitics: Option<Arc<crate::rc::Network>>,
+    ) -> Result<Self> {
+        if flags.contains_key("--variation") && cards.statistics.is_none() {
+            return Err("--variation requires a Spectre statistics block".into());
+        }
+        let seed = flags
+            .get("--param-seed")
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or(0);
+        let template = crate::front::Template::with_pins(
+            cards,
+            seed,
+            parasitics.clone().filter(|rc| rc.has_pins()),
+        )?;
+        let mut inputs = cards.inputs.clone();
+        let typed = if let Some(path) = flags.get("--typed-vams") {
+            if flags.contains_key("--vams") {
+                return Err("choose one of --typed-vams and --vams".into());
+            }
+            let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let options = ElaborateOptions {
+                top_module: flags.get("--top").cloned(),
+                ..Default::default()
+            };
+            let located = |d| typed_diagnostic(Path::new(path), d);
+            let ir = compile_typed_vams_for_circuit(&source, &options)
+                .map_err(|ds| ds.into_iter().map(located).collect::<Vec<_>>().join("\n"))?;
+            // Delay sites become ordinary current contributions during instance binding.
+            if ir.delay_taps().is_empty() {
+                ir.validate_current_law().map_err(located)?;
+            }
+            inputs.insert(Path::new(path).canonicalize()?);
+            Some(Arc::new(ir))
+        } else {
+            None
+        };
+        let artifact = if flags.contains_key("--vams") {
+            Some(compile::build(flags)?)
+        } else {
+            if ["--cache-dir", "--openvaf-bin"]
+                .iter()
+                .any(|k| flags.contains_key(*k))
+            {
+                return Err("--cache-dir and --openvaf-bin require --vams".into());
+            }
+            if typed.is_none() && flags.contains_key("--top") {
+                return Err("--top requires --vams or --typed-vams".into());
+            }
+            None
+        };
+        Ok(Self {
+            template,
+            noise_analysis: false,
+            sp_analysis: false,
+            hb_analysis: false,
+            line_domain: crate::mtline::Domain::Transient,
+            resample_params: cards.statistics.is_some()
+                || cards.lines.iter().any(|line| {
+                    let (cmd, args) = crate::cards::split(&line.text);
+                    crate::cards::is_include(cmd) || crate::front::statistical_expression(args)
+                }),
+            spectre: cards.spectre.as_ref(),
+            statistics: cards.statistics.as_ref(),
+            variation: crate::spectre::statistics::Variation::parse(
+                flags.get("--variation").map_or("all", String::as_str),
+            )?,
+            inputs,
+            verified: Default::default(),
+            networks: Default::default(),
+            routing_libraries: Default::default(),
+            parasitics,
+            artifact,
+            typed,
+            flags,
+        })
+    }
+    pub fn point(&self, index: usize, cache: &ModelCache) -> Result<LoadedDeck> {
+        self.build_point(index, None, cache)
+    }
+    pub fn point_for_run(&self, index: usize, run: u64, cache: &ModelCache) -> Result<LoadedDeck> {
+        self.build_point(index, Some(run), cache)
+    }
+    fn build_point(
+        &self,
+        index: usize,
+        run: Option<u64>,
+        cache: &ModelCache,
+    ) -> Result<LoadedDeck> {
+        let coordinates = self.template.coordinates(index)?;
+        let stats = run
+            .and(self.statistics)
+            .map(|s| crate::spectre::statistics::Trial::new(s, self.variation));
+        let run = run.unwrap_or(0);
+        let elaborate = || {
+            let mut inputs = self.inputs.clone();
+            let sampled = match (
+                self.spectre.and_then(|t| t.sampling.as_ref()),
+                stats.as_ref(),
+            ) {
+                (Some(layout), Some(trial)) => Some(layout.sample(
+                    coordinates.clone(),
+                    self.template.draw_key(run),
+                    trial,
+                    &mut inputs,
+                )?),
+                _ => None,
+            };
+            let deck = self.template.elaborate_sample(
+                index,
+                run,
+                &mut inputs,
+                stats.as_ref(),
+                sampled.as_ref(),
+            )?;
+            Ok((sampled, deck, inputs))
+        };
+        let (sampled, (mut deck, extra, measures, mut four, soa, router, mut rf), mut inputs) =
+            match &stats {
+                Some(trial) => trial.replay(elaborate)?,
+                None => elaborate()?,
+            };
+        let spectre = sampled.as_ref().or(self.spectre);
+        if let Some(lib) = self.flags.get("--osdi") {
+            deck.libraries.insert(0, lib.into());
+        }
+        let mut libraries = BTreeSet::new();
+        for lib in &mut deck.libraries {
+            *lib = lib
+                .canonicalize()
+                .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
+            let mut verified = self.verified.lock().unwrap();
+            if !verified.contains(lib) {
+                compile::verify_osdi_digest(lib, false)?;
+                verified.insert(lib.clone());
+            }
+        }
+        deck.libraries.retain(|lib| libraries.insert(lib.clone()));
+        if let Some(artifact) = &self.artifact {
+            let used = deck
+                .elements()
+                .iter()
+                .filter(|e| matches!(e.kind, 'm' | 'n'))
+                .filter_map(|e| deck.models.get(&e.args[0]))
+                .any(|card| card.model_type.eq_ignore_ascii_case(&artifact.model));
+            if !used {
+                return Err(format!(
+                    "deck must instantiate the compiled model {}",
+                    artifact.model
+                )
+                .into());
+            }
+            deck.libraries.retain(|lib| lib != &artifact.path);
+            deck.libraries.insert(0, artifact.path.clone());
+        }
+        if deck.libraries.is_empty() {
+            if let Some((name, origin)) = spectre.and_then(|s| s.osdi.as_ref()) {
+                return Err(
+                    format!("{origin}: Spectre model {name} requires an OSDI library").into(),
+                );
+            }
+        }
+
+        inputs.extend(deck.libraries.iter().cloned());
+        let aliases = spectre.map(|t| t.aliases(&deck)).unwrap_or_default();
+        for (hz, output) in std::mem::take(&mut deck.four) {
+            use zams_solve::SensOutput;
+            let probe = match output {
+                SensOutput::Voltage(p, n) if n == "0" => format!("v({p})"),
+                SensOutput::Voltage(p, n) => format!("v({p},{n})"),
+                SensOutput::Current(b) => format!("i({b})"),
+            };
+            four.push(crate::four::Request::new(hz, &probe, str::to_owned, |b| {
+                aliases.get(b).cloned().unwrap_or_else(|| b.to_owned())
+            })?);
+        }
+        let resolve_alias = |name: &mut String| {
+            if let Some(internal) = aliases.get(name) {
+                name.clone_from(internal);
+            }
+        };
+        for name in [
+            deck.dc.as_mut().map(|v| &mut v.source),
+            deck.dc2.as_mut().map(|v| &mut v.source),
+            deck.tf.as_mut().map(|v| &mut v.input),
+            deck.noise.as_mut().map(|v| &mut v.input),
+            deck.stb.as_mut().map(|v| &mut v.probe),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            resolve_alias(name);
+        }
+        if let Some(zams_solve::SensOutput::Current(branch)) =
+            deck.tf.as_mut().map(|tf| &mut tf.output)
+        {
+            resolve_alias(branch);
+        }
+        let grids = spectre
+            .map(|t| t.frequency_grids(&mut deck, &mut rf))
+            .transpose()?
+            .unwrap_or_default();
+        rf.order_ports()?;
+        let needs_noise = self.noise_analysis
+            || (self.hb_analysis && rf.hb_readouts.contains_key("hbnoise"))
+            || (self.sp_analysis && rf.noise.unwrap_or(true) && rf.analyzed_ports().len() == 2);
+        router.bind(&mut deck, &self.routing_libraries, needs_noise)?;
+        let nports = rf
+            .nports
+            .drain(..)
+            .map(|instance| self.networks.bind(instance, &mut inputs))
+            .collect::<Result<_>>()?;
+        Ok(LoadedDeck {
+            line_domain: self.line_domain,
+            nports,
+            rf,
+            coupled_windings: crate::devices::coupled_windings(&deck, &extra)?,
+            typed: self
+                .typed
+                .clone()
+                .zip(self.flags.get("--typed-vams").map(PathBuf::from)),
+            aliases,
+            grids,
+            base: deck,
+            extra,
+            measures,
+            four,
+            soa,
+            parasitics: self.parasitics.clone(),
+            cache: cache.clone(),
+            coordinates,
+            inputs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_and_loaded_points_can_cross_worker_boundaries() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<DeckPlan<'_>>();
+        send_sync::<LoadedDeck>();
+    }
+}

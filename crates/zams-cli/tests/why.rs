@@ -1,0 +1,316 @@
+use std::{fs, path::PathBuf, process::Command};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("n4-{}-{name}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+        fs::write(self.0.join(name), contents).unwrap();
+    }
+
+    fn run(&self, args: &[&str], success: bool) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args(args)
+            .args(["--netlist", "test.sp"])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), success, "{args:?}: {text}");
+        text
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn eight_ideal_clamps_and_eight_finite_resistance_controls() {
+    let f = Fixture::new("bits");
+    // The selected card is continued, conditionally enabled and instantiated
+    // eight times. Its physical line differs from its flattened position.
+    f.write(
+        "pins.lib",
+        ".lib tt\n.subckt clamp p\n.if 1\nVpin p 0\n+ 0\n.endif\n.ends\n.endl\n",
+    );
+    let mut root = String::from("SAR pins\n.lib pins.lib tt\n");
+    for bit in 0..8 {
+        root.push_str(&format!("Xb{bit} bit{bit} clamp\n"));
+    }
+    for (bit, r) in [1e-6, 1e-3, 0.5, 1., 50., 1e3, 1e6, 1e12]
+        .into_iter()
+        .enumerate()
+    {
+        for ideal in [true, false] {
+            let pad = format!("bit{bit}");
+            let pin = if ideal { &pad } else { "driver" };
+            f.write("driver.vams", &format!("module drive(output electrical {pin});\n  analog begin\n    V({pin}) <+ transition(1);\n  end\nendmodule\n"));
+            let series = if ideal {
+                String::new()
+            } else {
+                format!("Rout driver {pad} {r}\n")
+            };
+            f.write("test.sp", &format!("{root}{series}.tran 1p 2p\n.end\n"));
+            for live in [false, true] {
+                let mut args = vec!["why", "--driver-vams", "driver.vams", "--module", "drive"];
+                if live {
+                    args.push("--live");
+                }
+                let text = f.run(&args, !live || !ideal);
+                if ideal {
+                    let witness = text
+                        .split_once("ideal constraint conflict (0 = ")
+                        .unwrap()
+                        .1;
+                    for label in ["pins.lib:4", "driver.vams:3", &format!("xb{bit}.vpin")] {
+                        assert!(witness.contains(label), "{text}");
+                    }
+                    for other in (0..8).filter(|b| *b != bit) {
+                        assert!(!witness.contains(&format!("xb{other}.vpin")), "{text}");
+                    }
+                } else {
+                    assert!(
+                        !text.contains("ideal constraint conflict (0 =")
+                            && !text.contains("structurally singular matrix"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hall_witness_when_drivers_agree_and_conflict_when_they_diverge() {
+    let f = Fixture::new("pwl");
+    f.write("drivers.inc", "* ramp\nVdrive x 0 PWL(0 0\n+ 1 1)\n");
+    f.write(
+        "test.sp",
+        "waveforms\n.include drivers.inc\nVref x 0 0\nVother unrelated 0 9\n.end\n",
+    );
+    for (args, success) in [(vec!["why"], true), (vec!["dc", "--probe", "v(x)"], false)] {
+        let text = f.run(&args, success);
+        for label in [
+            "structurally singular matrix",
+            "i(vdrive)",
+            "drivers.inc:2",
+            "i(vref)",
+            "test.sp:3",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+        assert!(
+            !text.contains("ideal constraint conflict") && !text.contains("vother"),
+            "{text}"
+        );
+    }
+    let text = f.run(&["why", "--live", "--time", "1"], false);
+    assert!(
+        text.contains("ideal constraint conflict") && text.contains("at t=1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn controlled_voltage_loop_and_initial_condition_keep_their_sources() {
+    let f = Fixture::new("controlled");
+    f.write(
+        "test.sp",
+        "controlled clamp\nVref p 0 2\nEbuf out 0 p 0 2\n.ic v(out)=1\n.tran 1p 2p\n.end\n",
+    );
+    for (args, success) in [
+        (vec!["why"], true),
+        (vec!["sim", "--probe", "v(out)"], false),
+    ] {
+        let text = f.run(&args, success);
+        for label in [
+            "ideal constraint conflict",
+            "initial condition out",
+            "test.sp:4",
+            "test.sp:3",
+            "test.sp:2",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+    }
+    let text = f.run(&["why", "--analysis", "tran"], true);
+    assert!(!text.contains("ideal constraint conflict (0 ="), "{text}");
+}
+
+#[test]
+fn live_transition_blames_the_effective_assignment_across_rollback() -> zams_solve::Result<()> {
+    use std::path::Path;
+    use zams_solve::{linear::Backend, parse_spice_str, Config, Simulator};
+
+    let deck = parse_spice_str("driver\nVref ref 0 3\nVclock clk 0 PWL(0 0 1 1)\n", None)?;
+    // This test deck uses only independent voltage sources.
+    let builder = unsafe { deck.circuit_builder()? };
+    let module = r#"module drive(input electrical clk, output electrical pad);
+    integer level;
+    analog begin
+        @(above(1 - V(clk))) level = 1;
+        @(cross(V(clk) - 0.5, +1)) level = 2;
+        V(pad) <+ transition(level, 0.25, 0.05);
+    end
+endmodule"#;
+    let (builder, guards) =
+        zams_cli::vams::bind_module_at(builder, module, Path::new("events.vams"), "drive", 0)?;
+    let mut sim = Simulator::new(
+        builder.build()?,
+        Config {
+            max_step: 0.1,
+            initial_step: 0.1,
+            ..Config::default()
+        },
+        guards,
+        true,
+    )?;
+    let pad = sim.circuit.node("pad").unwrap();
+    let rail = sim.circuit.node("ref").unwrap();
+    let failure = |sim: &mut Simulator, line| {
+        let msg = sim
+            .circuit
+            .close_contact_at_jump(sim.time, rail, pad, &sim.x, &Backend::Auto)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("ideal constraint conflict")
+                && msg.contains("events.vams:6")
+                && msg.contains(&format!("target assigned at events.vams:{line})")),
+            "{msg}"
+        );
+    };
+    sim.advance(0.6)?;
+    let snapshot = sim.snapshot()?;
+    failure(&mut sim, 4);
+    sim.advance(0.9)?;
+    failure(&mut sim, 5);
+    sim.restore(&snapshot)?;
+    failure(&mut sim, 4);
+    Ok(())
+}
+
+#[test]
+fn parameterized_cross_on_a_falling_input() -> zams_solve::Result<()> {
+    use zams_solve::{parse_spice_str, Config, Simulator};
+    let deck = parse_spice_str("falling clock\nVclock clk 0 PWL(0 1 1 0)\n", None)?;
+    for (dir, expected) in [("1", 0.), ("-1", 1.), ("0", 1.), ("2", 0.), ("0.5", 0.)] {
+        let module = format!(
+            "module drive(input electrical clk, output electrical pad);
+            parameter real DIR={dir};
+            integer level;
+            analog begin
+                @(cross(V(clk) - 0.5, DIR)) level = 1;
+                V(pad) <+ transition(level, 0, 0.05);
+            end
+        endmodule"
+        );
+        // The deck contains only an independent source.
+        let builder = unsafe { deck.circuit_builder()? };
+        let result = zams_cli::vams::bind_module(builder, &module, "drive", 0);
+        if matches!(dir, "2" | "0.5") {
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("cross direction"));
+            continue;
+        }
+        let (builder, guards) = result?;
+        let mut sim = Simulator::new(
+            builder.build()?,
+            Config {
+                initial_step: 0.1,
+                max_step: 0.1,
+                ..Default::default()
+            },
+            guards,
+            true,
+        )?;
+        sim.advance(1.)?;
+        assert_eq!(
+            sim.x[sim.circuit.node("pad").unwrap().0],
+            expected,
+            "DIR={dir}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Tier 2: requires third_party/osdi with the archived KT-5 PSP103 model bundle"]
+fn psp103_sar_reports_both_driver_lines_on_eight_bits() {
+    let f = Fixture::new("psp103");
+    let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
+    let deck = bundle
+        .join("oracle/kt5/kt5_psp103_comp_dac.sp")
+        .canonicalize()
+        .unwrap();
+    let source = fs::read_to_string(&deck).unwrap();
+    for bit in 0..8 {
+        let card = format!("Vb{bit} ");
+        let line = source.lines().position(|s| s.starts_with(&card)).unwrap() + 1;
+        for ideal in [true, false] {
+            let pad = format!("bit{bit}");
+            let pin = if ideal { &pad } else { "test_driver" };
+            let resistance = 10_f64.powi(bit - 3);
+            let series = if ideal {
+                String::new()
+            } else {
+                format!("Rout {pin} {pad} {resistance}\n")
+            };
+            f.write(
+                "test.sp",
+                &format!(
+                    "PSP103 SAR\n.include \"{}\"\n{series}.end\n",
+                    deck.display()
+                ),
+            );
+            f.write("driver.vams", &format!("module drive(output electrical {pin});\nanalog V({pin}) <+ transition({});\nendmodule\n", (bit + 1) as f64 / 8.));
+            for live in [false, true] {
+                let mut args = vec![
+                    "why",
+                    "--driver-vams",
+                    "driver.vams",
+                    "--module",
+                    "drive",
+                    "--analysis",
+                ];
+                if live && ideal {
+                    args.extend(["jump", "--live"]);
+                } else if live {
+                    args.extend(["tran", "--live", "--time", "1e-12"]);
+                } else {
+                    args.push("tran");
+                }
+                let text = f.run(&args, !live || !ideal);
+                if ideal {
+                    let witness = text
+                        .split_once("ideal constraint conflict (0 = ")
+                        .unwrap()
+                        .1;
+                    for expected in [
+                        format!("vb{bit} [row"),
+                        format!("{}:{line}", deck.display()),
+                        "driver.vams:2".into(),
+                    ] {
+                        assert!(witness.contains(&expected), "{text}");
+                    }
+                } else {
+                    assert!(!text.contains("ideal constraint conflict (0 ="), "{text}");
+                }
+            }
+        }
+    }
+}

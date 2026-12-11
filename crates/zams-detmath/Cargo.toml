@@ -1,0 +1,13 @@
+[package]
+repository.workspace = true
+name = "zams-detmath"
+version = "0.2.0-rc1"
+edition = "2024"
+license = "Apache-2.0 AND MIT AND BSD-2-Clause AND SunPro"
+description = "Deterministic binary64 math for unmodified OSDI models"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+call-counts = []

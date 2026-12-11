@@ -1,0 +1,25 @@
+`timescale 1ps/1ps
+module top;
+    ams_pins pins();
+    logic [15:0] cfg;
+    logic [11:0] code, trial, dac;
+    logic [5:0] trim;
+    logic cmp;
+    initial begin
+        pins.configuration(cfg);
+        trim = cfg[5:0];
+        @TRIM@
+        code = 0;
+        for (integer i = 11; i >= 0; i--) begin
+            trial = code | (1 << i);
+            dac = trial > trim ? trial - trim : 0;
+            @DELAY@
+            pins.exchange(dac, cmp);
+            #100;
+            pins.exchange(dac, cmp);
+            if (!cmp) code = trial;
+        end
+        @RESULT@
+        pins.result(code);
+    end
+endmodule

@@ -1,0 +1,167 @@
+//! Peak absolute stress on a terminal pair or a branch-current unknown.
+use crate::{error, voltage, DenseStep, Method, Node, Quadratic, Result, Simulator, GROUND};
+
+/// Signed value at the largest observed magnitude. Ties use the earliest time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoaPeak {
+    pub time: f64,
+    pub value: f64,
+    /// False when explicit forcing could have unresolved peaks between samples.
+    pub time_resolved: bool,
+}
+
+impl SoaPeak {
+    fn observe(&mut self, time: f64, value: f64) -> Result<()> {
+        if !value.is_finite() {
+            return Err(error("non-finite SOA stress"));
+        }
+        if value.abs() > self.value.abs() || (value.abs() == self.value.abs() && time < self.time) {
+            self.time = time;
+            self.value = value;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stress(Node, Node);
+
+impl Stress {
+    fn value(self, x: &[f64]) -> f64 {
+        voltage(x, self.0) - voltage(x, self.1)
+    }
+
+    fn candidate(self, s: &DenseStep, middle: f64, peak: SoaPeak) -> Result<Option<f64>> {
+        let poly = Quadratic::through(self.value(&s.first), middle, self.value(&s.last), s.middle);
+        if ![poly.a, poly.b, poly.c].iter().all(|v| v.is_finite()) {
+            return Err(error("non-finite SOA dense polynomial"));
+        }
+        let u = -0.5 * poly.b / poly.a;
+        let t = s.time_at(u);
+        Ok(
+            (u > 0. && u < 1. && t > s.start && t < s.end && poly.at(u).abs() > peak.value.abs())
+                .then_some(t),
+        )
+    }
+
+    fn endpoints(self, sim: &Simulator, step: &DenseStep, peak: &mut SoaPeak) -> Result<()> {
+        peak.observe(step.start, self.value(&step.first))?;
+        peak.observe(step.end, self.value(&step.last))?;
+        // A switch landing can have distinct left and right limits.
+        peak.observe(sim.time, self.value(&sim.x))
+    }
+}
+
+struct Monitor {
+    stress: Stress,
+    peak: SoaPeak,
+}
+
+impl Simulator {
+    /// Advance to stop while observing `|x[p] - x[n]|`. For a branch current use
+    /// its MNA unknown and GROUND. Interpolation only nominates interior peaks.
+    pub fn peak_soa(&mut self, p: Node, n: Node, stop: f64) -> Result<SoaPeak> {
+        Ok(self.peak_soa_batch(&[(p, n)], stop)?[0])
+    }
+
+    /// Advance to `stop` and return the signed peak for each terminal pair in
+    /// input order. All probes observe the same accepted steps and any solved
+    /// midpoint. Each predicted interior peak is verified from the step's left
+    /// endpoint on a private workspace. An empty batch just advances time.
+    pub fn peak_soa_batch(&mut self, probes: &[(Node, Node)], stop: f64) -> Result<Vec<SoaPeak>> {
+        let invalid = |v: Node| v != GROUND && v.0 >= self.x.len();
+        if !stop.is_finite()
+            || stop < self.time
+            || probes.iter().any(|&(p, n)| invalid(p) || invalid(n))
+        {
+            return Err(error("invalid SOA interval or monitor node"));
+        }
+        if probes.is_empty() {
+            self.advance(stop)?;
+            return Ok(Vec::new());
+        }
+        let time_resolved = stop == self.time || !self.circuit.has_opaque_time_law();
+        let mut monitors = Vec::with_capacity(probes.len());
+        for &(p, n) in probes {
+            let stress = Stress(p, n);
+            let mut peak = SoaPeak {
+                time: self.time,
+                value: 0.,
+                time_resolved,
+            };
+            peak.observe(self.time, stress.value(&self.x))?;
+            monitors.push(Monitor { stress, peak });
+        }
+        if !time_resolved {
+            let cap = (stop - self.time) / 1024.;
+            let mark = self.snapshot()?;
+            self.with_isolated_replay(&mark, &mut None, |refined| {
+                refined.peaks_on_mesh(&mut monitors, stop, cap)
+            })?;
+            self.advance(stop)?;
+        } else {
+            self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY)?;
+        }
+        Ok(monitors.into_iter().map(|m| m.peak).collect())
+    }
+
+    fn peaks_on_mesh(&mut self, monitors: &mut [Monitor], stop: f64, cap: f64) -> Result<()> {
+        let mut scratch = None;
+        while self.time < stop {
+            let left = self.snapshot()?;
+            let (step, _) = self.step(stop.min(self.time + cap))?;
+            for m in monitors.iter_mut() {
+                m.stress.endpoints(self, &step, &mut m.peak)?;
+                if matches!(step.method, Method::TrBdf2 | Method::Trapezoidal) {
+                    m.peak
+                        .observe(step.time_at(step.middle), m.stress.value(&step.stage))?;
+                }
+            }
+
+            // A chord (including the Euler restart of Trap/Gear) can hide a
+            // turning point. Solve to its midpoint once for the whole batch.
+            let midpoint = step.time_at(0.5);
+            let half =
+                if self.linear_midpoint(&step) && midpoint > step.start && midpoint < step.end {
+                    Some(self.with_isolated_replay(&left, &mut scratch, |sim| {
+                        sim.observe_to(midpoint, monitors)?;
+                        Ok(sim.x.clone())
+                    })?)
+                } else {
+                    None
+                };
+            let middle = half.as_deref().unwrap_or(&step.stage);
+            for m in monitors.iter_mut() {
+                let Some(t) = m.stress.candidate(&step, m.stress.value(middle), m.peak)? else {
+                    continue;
+                };
+                self.with_isolated_replay(&left, &mut scratch, |sim| {
+                    // Split the longer side to avoid a nearly zero DAE step
+                    // when the vertex is within a few ulps of the midpoint.
+                    let split = if t < midpoint {
+                        t + 0.5 * (step.end - t)
+                    } else if t > midpoint {
+                        step.start + 0.5 * (t - step.start)
+                    } else {
+                        t
+                    };
+                    for boundary in [split.min(t), split.max(t), step.end] {
+                        sim.observe_to(boundary, std::slice::from_mut(m))?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_to(&mut self, boundary: f64, monitors: &mut [Monitor]) -> Result<()> {
+        while self.time < boundary {
+            let (step, _) = self.step(boundary)?;
+            for m in monitors.iter_mut() {
+                m.stress.endpoints(self, &step, &mut m.peak)?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  # Tier 1: fast, zero-PDK checks on every push and PR.
+  tier1-rust-and-valgrind:
+    name: Tier 1 — Rust fmt, clippy, unit tests & OSDI Valgrind
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install C compiler, Icarus Verilog and Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc iverilog valgrind
+
+      - name: Cache Cargo registry & targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Workspace format and Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace unit and integration tests
+        run: cargo test --workspace -- --test-threads=2
+
+      - name: Valgrind Memcheck (zams-osdi mock FFI)
+        run: |
+          BIN=$(cargo test -p zams-osdi --test integration --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "integration") | .executable')
+          valgrind --leak-check=full --show-leak-kinds=definite,indirect --error-exitcode=1 "$BIN" --test-threads=1
+
+  # Tier 2: full silicon OSDI 0.4 (PSP103) + Icarus VPI oracle on nightly / manual dispatch.
+  tier2-silicon-and-icarus:
+    name: Tier 2 — IHP PSP103 OSDI 0.4 & Icarus VPI Oracle
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/tags/v0.2.0-rc1'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install system build dependencies & Icarus Verilog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ make autoconf automake libtool bison flex \
+            libreadline-dev libllvm18 iverilog valgrind curl git
+
+      - name: Cache OSDI toolchain bundle
+        id: cache-osdi
+        uses: actions/cache@v4
+        with:
+          path: third_party/osdi
+          key: osdi-v24.0.2mob-ngspice47-ihp-e73adb40
+
+      - name: Setup / verify OSDI toolchain
+        if: steps.cache-osdi.outputs.cache-hit != 'true'
+        run: ./scripts/setup_osdi_toolchain.sh
+
+      - name: Verify cached OSDI toolchain
+        if: steps.cache-osdi.outputs.cache-hit == 'true'
+        run: ./scripts/setup_osdi_toolchain.sh --check-only
+
+      - name: Verify the live CLI workflow and all 30 silicon corpus circuits
+        if: github.ref != 'refs/tags/v0.2.0-rc1'
+        env:
+          ZAMS_OSDI_DIR: ${{ github.workspace }}/third_party/osdi
+        run: cargo test --locked --release -p zams-cli --test workflow --test silicon_corpus -- --ignored --test-threads=2
+
+      - name: Verify dbeta, Floquet, LTI and operating-point silicon regressions
+        env:
+          ZAMS_OSDI_DIR: ${{ github.workspace }}/third_party/osdi
+        run: cargo test --locked --release -p zams-cli --test dbeta --test floquet --test k1_lti --test k12_core -- --ignored --test-threads=2
+
+      - name: Run KT-4a / KT-4 OSDI PSP103 & KT-5 hierarchical tests (release)
+        env:
+          ZAMS_OSDI_DIR: ${{ github.workspace }}/third_party/osdi
+          G1_S0_VERDICT: ${{ runner.temp }}/g1_s0_verdict.json
+        run: |
+          cd crates/zams-solve
+          cargo test --release -- --ignored --test-threads=2
+
+      - name: Run KT-5b Icarus Verilog VPI Scheduler Oracle
+        run: ./tests_icarus_vpi/run_kt5b.sh
+
+      - name: Run the RC1 release gate
+        if: github.ref == 'refs/tags/v0.2.0-rc1'
+        run: |
+          cargo fetch --locked
+          ./scripts/check_rc1.sh

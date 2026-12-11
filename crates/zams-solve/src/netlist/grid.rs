@@ -1,0 +1,150 @@
+//! Cartesian deck sweeps. Only the one-dimensional axes are materialized.
+use super::{hierarchy::fields, AcScale, AcSweep, BTreeMap, DcSweep};
+use crate::{error, Result};
+
+pub struct SweepGrid {
+    axes: Vec<(String, Vec<f64>)>,
+    points: usize,
+    scalar_temperature: Option<String>,
+}
+impl Default for SweepGrid {
+    fn default() -> Self {
+        Self {
+            axes: Vec::new(),
+            points: 1,
+            scalar_temperature: None,
+        }
+    }
+}
+impl SweepGrid {
+    pub fn axes(&self) -> &[(String, Vec<f64>)] {
+        &self.axes
+    }
+    pub fn point_count(&self) -> usize {
+        self.points
+    }
+
+    /// Consume a top-level sweep directive. A scalar .temp is evaluated with
+    /// ordinary cards because it can be a function of a swept parameter.
+    pub fn take_card(
+        &mut self,
+        cmd: &str,
+        args: &str,
+        mut number: impl FnMut(&str) -> Result<f64>,
+    ) -> Result<bool> {
+        let temp = cmd.eq_ignore_ascii_case(".temp");
+        if !temp && !cmd.eq_ignore_ascii_case(".step") {
+            return Ok(false);
+        }
+        let lower = args.to_ascii_lowercase();
+        let words = fields(&lower)?;
+        if temp
+            && (words.len() <= 1
+                || words
+                    .iter()
+                    .any(|s| matches!(*s, "+" | "-" | "*" | "/" | "^" | "**")))
+        {
+            self.scalar_temperature = Some(args.to_owned());
+            return Ok(false);
+        }
+        let (name, values) = if temp {
+            (
+                "temp",
+                words
+                    .iter()
+                    .map(|s| number(s))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        } else {
+            let (scale, words) = match words.as_slice() {
+                [scale @ ("dec" | "oct" | "lin"), rest @ ..] => (*scale, rest),
+                words => ("", words),
+            };
+            let words = words.strip_prefix(&["param"]).unwrap_or(words);
+            let (name, grid) = words
+                .split_first()
+                .ok_or_else(|| error("missing .step parameter"))?;
+            let values = match grid {
+                ["list", values @ ..] if scale.is_empty() && !values.is_empty() => values
+                    .iter()
+                    .map(|s| number(s))
+                    .collect::<Result<Vec<_>>>()?,
+                [start, stop, count] if matches!(scale, "dec" | "oct") => {
+                    let count = number(count)?;
+                    if count < 1. || count.fract() != 0. || count >= usize::MAX as f64 {
+                        return Err(error(
+                            "expected positive integral steps per decade or octave",
+                        ));
+                    }
+                    AcSweep {
+                        scale: if scale == "dec" {
+                            AcScale::Dec
+                        } else {
+                            AcScale::Oct
+                        },
+                        start: number(start)?,
+                        stop: number(stop)?,
+                        points: count as usize,
+                    }
+                    .frequencies()?
+                }
+                [start, stop, step] => DcSweep {
+                    source: String::new(),
+                    start: number(start)?,
+                    stop: number(stop)?,
+                    step: number(step)?,
+                }
+                .values()?,
+                _ => {
+                    return Err(error(
+                        "expected .step [param] NAME LIST values or START STOP INCREMENT",
+                    ))
+                }
+            };
+            (*name, values)
+        };
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(error(format!("invalid sweep parameter {name}")));
+        }
+        if self.axes.iter().any(|(k, _)| k == name) {
+            return Err(error(format!("duplicate sweep axis {name}")));
+        }
+        if values
+            .iter()
+            .any(|v| !v.is_finite() || (name == "temp" && *v <= -273.15))
+        {
+            return Err(error(format!("invalid {name} sweep value")));
+        }
+        self.points = self
+            .points
+            .checked_mul(values.len())
+            .ok_or_else(|| error("sweep size overflow"))?;
+        self.axes.push((name.into(), values));
+        Ok(true)
+    }
+
+    /// Bind a scalar .temp in the same parameter scope as a single temperature
+    /// taken from a list. Its expression may depend on the current .step point.
+    pub fn bind_temperature(&self, defaults: &mut BTreeMap<String, String>) {
+        if let Some(expr) = &self.scalar_temperature {
+            defaults
+                .entry("temp".into())
+                .or_insert_with(|| expr.clone());
+        }
+    }
+
+    /// The last declared axis varies fastest. Repeated values remain separate runs.
+    pub fn coordinates(&self, mut index: usize) -> Result<BTreeMap<String, f64>> {
+        if index >= self.points {
+            return Err(error("sweep index out of range"));
+        }
+        let mut coordinates = BTreeMap::new();
+        for (name, values) in self.axes.iter().rev() {
+            coordinates.insert(name.clone(), values[index % values.len()]);
+            index /= values.len();
+        }
+        Ok(coordinates)
+    }
+}

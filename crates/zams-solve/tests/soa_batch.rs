@@ -1,0 +1,190 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zams_solve::{
+    linear::Backend, AnalyticWaveform, CircuitBuilder, Config, Method, Node, Result, Simulator,
+    SoaPeak, Source, GROUND,
+};
+
+const H: f64 = 1. / 64.;
+
+fn config(method: Method) -> Config {
+    Config {
+        method,
+        adaptive: false,
+        max_step: H,
+        initial_step: H,
+        ..Config::default()
+    }
+}
+
+// Different RC delays give neighboring probes distinct extrema in the same step.
+fn filter_bank(method: Method) -> Result<(Simulator, Vec<(Node, Node)>)> {
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let wave = AnalyticWaveform::parse("sin", &[0.1, 1., 1., 0., 0., 7.], H, 1.)?;
+    let branch = b.voltage(input, GROUND, Source::Analytic(wave));
+    let mut nodes = Vec::new();
+    for i in 0..8 {
+        let node = b.node(&format!("rc{i}"));
+        b.resistor(input, node, 1.);
+        b.capacitor(node, GROUND, (i as f64 + 1.) * H / 3.);
+        nodes.push(node);
+    }
+    let mut probes = Vec::new();
+    for (i, &node) in nodes.iter().enumerate() {
+        probes.extend([
+            (node, GROUND),
+            (input, node),
+            (node, nodes[(i + 1) % nodes.len()]),
+            if i == 0 {
+                (branch, GROUND)
+            } else {
+                (nodes[(i + 3) % nodes.len()], node)
+            },
+        ]);
+    }
+    Ok((
+        Simulator::new(b.build()?, config(method), vec![], true)?,
+        probes,
+    ))
+}
+
+fn bits(p: SoaPeak) -> (u64, u64) {
+    (p.time.to_bits(), p.value.to_bits())
+}
+
+fn compare_32(method: Method) -> Result<(Duration, Duration)> {
+    let (mut batch, probes) = filter_bank(method)?;
+    let start = Instant::now();
+    let peaks = batch.peak_soa_batch(&probes, 1.)?;
+    let batch_time = start.elapsed();
+    assert_eq!(peaks.len(), 32);
+    assert!(
+        peaks.iter().any(|p| (p.time / H).fract() != 0.),
+        "{method:?}: {peaks:?}"
+    );
+
+    let mut single_time = Duration::ZERO;
+    for (peak, &(p, n)) in peaks.into_iter().zip(&probes) {
+        let (mut single, _) = filter_bank(method)?;
+        let start = Instant::now();
+        let expected = single.peak_soa(p, n, 1.)?;
+        single_time += start.elapsed();
+        assert_eq!(bits(peak), bits(expected), "{method:?} {p:?} {n:?}");
+    }
+    Ok((batch_time, single_time))
+}
+
+#[test]
+fn batch_matches_32_signed_single_peaks_bit_for_bit() -> Result<()> {
+    for method in [Method::BackwardEuler, Method::Gear2, Method::TrBdf2] {
+        compare_32(method)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_takes_at_most_twenty_percent_of_32_single_runs() -> Result<()> {
+    let mut batch = Duration::ZERO;
+    let mut single = Duration::ZERO;
+    for _ in 0..5 {
+        let (b, s) = compare_32(Method::BackwardEuler)?;
+        batch += b;
+        single += s;
+    }
+    println!(
+        "32 probes, five runs: batch {batch:?}, singles {single:?} ({:.2}%)",
+        100. * batch.as_secs_f64() / single.as_secs_f64()
+    );
+    assert!(batch * 5 <= single);
+    Ok(())
+}
+
+#[test]
+fn opaque_mesh_and_chord_replay_are_shared() -> Result<()> {
+    fn run(k: usize) -> Result<(usize, Vec<SoaPeak>)> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.resistor(p, GROUND, 1.);
+        b.smooth_current(GROUND, p, move |t| {
+            count.fetch_add(1, Ordering::Relaxed);
+            (t, 1.)
+        });
+        let mut s = Simulator::new(b.build()?, config(Method::BackwardEuler), vec![], true)?;
+        let peaks = s.peak_soa_batch(&vec![(p, GROUND); k], H)?;
+        assert_eq!(s.stats.accepted, 1);
+        Ok((calls.load(Ordering::Relaxed), peaks))
+    }
+    let (single_calls, single) = run(1)?;
+    let (batch_calls, batch) = run(32)?;
+    assert_eq!(batch_calls, single_calls);
+    assert_eq!(batch, vec![single[0]; 32]);
+    assert_eq!(bits(single[0]), (H.to_bits(), H.to_bits()));
+    Ok(())
+}
+
+#[test]
+fn main_sparse_workspace_and_continuation_match_bare_advance() -> Result<()> {
+    fn circuit() -> Result<(Simulator, Node)> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("in");
+        let wave = AnalyticWaveform::parse("sin", &[0., 0.1, 1., 0., 0., 7.], H, 1.)?;
+        b.voltage(p, GROUND, Source::Analytic(wave));
+        for i in 0..32 {
+            let n = b.node(&format!("load{i}"));
+            b.resistor(p, n, 1.);
+            b.capacitor(n, GROUND, H);
+            b.diode(n, GROUND, 1e-6, 0.026);
+        }
+        let mut cfg = config(Method::SpiceTrap);
+        cfg.backend = Backend::Sparse;
+        Ok((Simulator::new(b.build()?, cfg, vec![], true)?, p))
+    }
+    let (mut batch, p) = circuit()?;
+    let (mut bare, _) = circuit()?;
+    batch.advance(H)?;
+    bare.advance(H)?;
+    let peaks = batch.peak_soa_batch(&[(p, GROUND), (GROUND, p)], 0.5)?;
+    assert!((peaks[0].time / H).fract() != 0.);
+    assert_eq!(peaks[0].value, -peaks[1].value);
+    bare.advance(0.5)?;
+    for stop in [0.5, 0.75] {
+        batch.advance(stop)?;
+        bare.advance(stop)?;
+        let calls = bare.circuit.sparse_calls();
+        assert!(calls.0 + calls.1 > 0);
+        assert_eq!(batch.circuit.sparse_calls(), calls);
+        assert_eq!(batch.stats.accepted, bare.stats.accepted);
+        assert_eq!(batch.stats.rejected, bare.stats.rejected);
+        assert_eq!(batch.trajectory_hash, bare.trajectory_hash);
+        assert!(batch
+            .x
+            .iter()
+            .zip(bare.x.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_batch_is_rejected_before_advancing_and_empty_batch_advances() -> Result<()> {
+    let (mut s, probes) = filter_bank(Method::Trapezoidal)?;
+    for (pairs, stop) in [
+        (vec![probes[0], (GROUND, Node(s.x.len()))], H),
+        (vec![], f64::NAN),
+        (vec![], -H),
+    ] {
+        assert!(s.peak_soa_batch(&pairs, stop).is_err());
+        assert_eq!(s.time, 0.);
+    }
+    assert!(s.peak_soa_batch(&[], H)?.is_empty());
+    assert_eq!(s.time, H);
+    let (p, n) = probes[0];
+    let peaks = s.peak_soa_batch(&[(p, n), (p, p)], H)?;
+    assert_eq!(bits(peaks[0]), (H.to_bits(), s.voltage(p).to_bits()));
+    assert_eq!(bits(peaks[1]), (H.to_bits(), 0));
+    Ok(())
+}

@@ -1,0 +1,260 @@
+//! Public CLI gates against independent ngspice long transients of PSP103 VCOs.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const CORNERS: [&str; 3] = ["TT", "SS", "FF"];
+
+struct Bench(PathBuf);
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn success(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn cli(dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+    cmd.current_dir(dir);
+    cmd
+}
+
+fn reference(dir: &Path, deck: &str, v: f64, mesh: (f64, f64)) -> (f64, f64) {
+    let (h, stop) = mesh;
+    // ngspice integrates from t=0 but only writes the settled half of the run.
+    // Read full-precision samples to avoid rounding measured periods before df/dV.
+    let controls = format!(
+        "set numdgt=16\ntran {h:e} {stop:e} {:e} {h:e}\nwrdata wave.dat v(x)\nquit",
+        stop / 2.
+    );
+    fs::write(dir.join("wave.dat"), "").unwrap();
+    fs::write(
+        dir.join("ref.sp"),
+        deck.replace("@CONTROL@", &controls)
+            .replace("@VCTRL@", &v.to_string()),
+    )
+    .unwrap();
+    let out = Command::new(dir.join("bundle/bin/ngspice"))
+        .env("TMPDIR", dir)
+        .current_dir(dir)
+        .args(["-b", "ref.sp"])
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success() && !log.contains("aborted"), "{log}");
+    let mut hits = Vec::new();
+    let mut previous = None;
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for line in fs::read_to_string(dir.join("wave.dat")).unwrap().lines() {
+        let mut fields = line.split_whitespace();
+        let t: f64 = fields.next().unwrap().parse().unwrap();
+        let x: f64 = fields.next().unwrap().parse().unwrap();
+        low = low.min(x);
+        high = high.max(x);
+        if let Some((last_t, last_x)) = previous {
+            if last_x < 0.6 && x >= 0.6 {
+                hits.push(last_t + (t - last_t) * ((0.6 - last_x) / (x - last_x)));
+            }
+        }
+        previous = Some((t, x));
+    }
+    assert!(hits.len() >= 17, "too few settled ngspice crossings: {log}");
+    let last = hits.len() - 1;
+    let early: f64 = hits[last - 8] - hits[last - 16];
+    let late = hits[last] - hits[last - 8];
+    assert!(
+        (early / late - 1.).abs() < 1e-5,
+        "ngspice reference still settling"
+    );
+    (16. / (early + late), high - low)
+}
+
+fn gate(template: &str, name: &str, volts: [f64; 3], source: &str, mesh: (f64, f64)) {
+    let explicit = zams_cli::env_compat::OSDI_DIR.get();
+    let bundle = explicit
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/osdi"));
+    if explicit.is_none() && !bundle.try_exists().unwrap() {
+        eprintln!("Skipping PSP103 {name}: OSDI bundle unavailable");
+        return;
+    }
+    let dir = Bench(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pss-{name}-{}", std::process::id())),
+    );
+    fs::create_dir(&dir.0).unwrap();
+    std::os::unix::fs::symlink(bundle.canonicalize().unwrap(), dir.0.join("bundle")).unwrap();
+    fs::write(dir.0.join("x.spef"), "*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*D_NET x 1e-12\n*CAP\n1 x 1e-12\n*END\n").unwrap();
+    let mut cmd = cli(&dir.0);
+    cmd.args([
+        "pvt",
+        "pss",
+        "--osdi",
+        "bundle/osdi/psp103.osdi",
+        "--parasitics",
+        "x.spef",
+        "--probe",
+        "v(x)",
+        "--jobs",
+        "3",
+        "--source",
+        source,
+        "--vctrl",
+        &volts.map(|v| v.to_string()).join(","),
+    ]);
+    if name == "ring" {
+        cmd.args(["--period", "510p"]);
+    }
+    let decks = CORNERS.map(|corner| {
+        let file = format!("{corner}.sp");
+        let deck = template
+            .replace(
+                "@MODEL@",
+                &format!(
+                    "bundle/oracle/models/ihp_sg13g2_lv_flat_{}.mod",
+                    corner.to_lowercase()
+                ),
+            )
+            .replace("@OSDI@", "./bundle/osdi/psp103.osdi");
+        fs::write(
+            dir.0.join(&file),
+            deck.replace("pre_osdi ./bundle/osdi/psp103.osdi", "")
+                .replace("@VCTRL@", &volts[1].to_string())
+                .replace("@CONTROL@", ""),
+        )
+        .unwrap();
+        cmd.args(["--corner", &format!("{corner}={file}")]);
+        deck
+    });
+    let result = success(cmd.output().unwrap());
+    let mut rows = result.lines();
+    assert_eq!(
+        rows.next(),
+        Some("corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v")
+    );
+    for (corner, deck) in CORNERS.iter().zip(&decks) {
+        for v in volts {
+            let mut row = rows.next().unwrap().split(',');
+            assert_eq!(row.next(), Some(*corner));
+            let fields = row.map(|s| s.parse::<f64>().unwrap()).collect::<Vec<_>>();
+            let [bias, hz, swing, amplitude, gain]: [f64; 5] = fields.try_into().unwrap();
+            assert_eq!(bias, v);
+            let (ref_hz, ref_swing) = reference(&dir.0, deck, v, mesh);
+            // Differentiate the reference at each individual bias with an
+            // independent, much narrower stencil than the CLI voltage grid.
+            let dv = 0.002;
+            let hi = reference(&dir.0, deck, v + dv, mesh).0;
+            let lo = reference(&dir.0, deck, v - dv, mesh).0;
+            let ref_gain = (hi - lo) / (2. * dv);
+            let freq_err = (hz / ref_hz - 1.).abs();
+            let gain_err = (gain / ref_gain - 1.).abs();
+            eprintln!("{name} {corner} {v} V: f0={hz:.9e} Hz ref={ref_hz:.9e}, K_VCO={gain:.9e} Hz/V ref={ref_gain:.9e}, relative_errors={freq_err:.5e},{gain_err:.5e}");
+            assert!(freq_err <= 0.002 && gain_err <= 0.02);
+            assert!(
+                (swing / ref_swing - 1.).abs() < 0.005
+                    && (amplitude / (0.5 * swing) - 1.).abs() < 1e-12
+            );
+
+            if *corner == "TT" && v == volts[1] {
+                let mut cmd = cli(&dir.0);
+                cmd.args([
+                    "pss",
+                    "--autonomous",
+                    "--osdi",
+                    "bundle/osdi/psp103.osdi",
+                    "--parasitics",
+                    "x.spef",
+                    "--netlist",
+                    "TT.sp",
+                    "--probe",
+                    "v(x)",
+                ]);
+                if name == "ring" {
+                    cmd.args(["--period", &format!("{:e}", 1.02 / ref_hz)]);
+                }
+                let wave = success(cmd.output().unwrap());
+                let mut samples = wave.lines();
+                assert_eq!(samples.next(), Some("time_s,v(x)"));
+                let samples: Vec<(f64, f64)> = samples
+                    .map(|r| {
+                        let (t, x) = r.split_once(',').unwrap();
+                        (t.parse().unwrap(), x.parse().unwrap())
+                    })
+                    .collect();
+                let (start, first) = samples[0];
+                let (end, last) = *samples.last().unwrap();
+                assert!((first - last).abs() < 1e-6 && samples[1].1 > first);
+                assert!((1. / ((end - start) * ref_hz) - 1.).abs() < 0.002);
+            }
+        }
+    }
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn psp103_ring_tuning() {
+    gate(
+        include_str!("analysis/ring_vco.sp.in"),
+        "ring",
+        [1.18, 1.2, 1.22],
+        "Vctrl",
+        (0.5e-12, 40e-9),
+    );
+}
+
+#[test]
+fn psp103_lc_tuning() {
+    gate(
+        include_str!("analysis/lc_vco.sp.in"),
+        "lc",
+        [1.82, 1.8, 1.78],
+        "Vtune",
+        (0.2e-12, 24e-9),
+    );
+}
+
+#[test]
+fn rejects_unresolved_oscillation_and_duplicate_voltages() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join(format!("pss-dc-{}.sp", std::process::id()));
+    fs::write(&path, "Static bias\nVctrl out 0 1\n.tran 1n 1u\n.end\n").unwrap();
+    let out = cli(dir)
+        .args(["pss", "--autonomous", "--probe", "v(out)", "--netlist"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("no resolved periodic")
+    );
+    let out = cli(dir)
+        .args([
+            "pvt",
+            "pss",
+            "--probe",
+            "v(out)",
+            "--corner",
+            "TT=missing.sp",
+            "--vctrl",
+            "1,1.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("monotone"));
+}

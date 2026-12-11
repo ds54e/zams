@@ -1,0 +1,102 @@
+use crate::{error, Complex64 as C, Result};
+
+/// Columns of a square root of the one-sided Bosma covariance. Work in
+/// dimensionless power units until after checking the loss eigenvalues.
+pub(super) fn bosma_modes(s: &[C], n: usize, amplitude: f64) -> Result<Vec<Vec<C>>> {
+    let mut loss = vec![vec![C::default(); n]; n];
+    let mut modes = loss.clone(); // Eigenvectors stored as columns.
+    let mut scale = 0.0_f64;
+    for i in 0..n {
+        modes[i][i].re = 1.;
+        for j in 0..=i {
+            let product = s[i * n..(i + 1) * n]
+                .iter()
+                .zip(&s[j * n..(j + 1) * n])
+                .fold(C::default(), |sum, (&x, &y)| sum + x * y.conj());
+            let value = C::new(f64::from(i == j), 0.) - product;
+            if !value.is_finite() {
+                return Err(error("non-finite Bosma covariance"));
+            }
+            loss[i][j] = value;
+            loss[j][i] = value.conj();
+            scale = scale.max(value.abs());
+        }
+    }
+
+    // Cyclic Hermitian Jacobi, U^H loss U. The rotations use a fixed order
+    // and need no pivot choices for repeated or exactly zero eigenvalues.
+    for _ in 0..32 {
+        let mut rotated = false;
+        for q in 1..n {
+            for p in 0..q {
+                let z = loss[p][q];
+                let b = z.abs();
+                if b <= f64::EPSILON * scale {
+                    continue;
+                }
+                rotated = true;
+                let d = 0.5 * (loss[q][q].re - loss[p][p].re);
+                let t = b.copysign(d) / (d.abs() + d.hypot(b));
+                let c = 1. / t.hypot(1.);
+                let phase = C::new(z.re / b, z.im / b) * (t * c);
+                let rotate = |x: C, y: C| (x * c - y * phase.conj(), x * phase + y * c);
+                loss[p][p].re -= t * b;
+                loss[q][q].re += t * b;
+                loss[p][q] = C::default();
+                loss[q][p] = C::default();
+                for k in 0..n {
+                    (modes[p][k], modes[q][k]) = rotate(modes[p][k], modes[q][k]);
+                    if k != p && k != q {
+                        let (x, y) = rotate(loss[k][p], loss[k][q]);
+                        loss[k][p] = x;
+                        loss[p][k] = x.conj();
+                        loss[k][q] = y;
+                        loss[q][k] = y.conj();
+                    }
+                }
+            }
+        }
+        if !rotated {
+            // lambda_min(I - S S^H) = 1 - ||S||_2^2.
+            let min = (0..n).map(|i| loss[i][i].re).fold(f64::INFINITY, f64::min);
+            let tol = 16. * n as f64 * f64::EPSILON * (1. - min).max(1.);
+            if min < -tol || !min.is_finite() {
+                return Err(error(format!(
+                    "non-passive scattering matrix: minimum loss eigenvalue {min}"
+                )));
+            }
+            for (i, mode) in modes.iter_mut().enumerate() {
+                let gain = amplitude * loss[i][i].re.max(0.).sqrt();
+                for entry in mode {
+                    *entry = *entry * gain;
+                }
+            }
+            return Ok(modes);
+        }
+    }
+    Err(error("Bosma covariance eigensolver did not converge"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_collective_gain_with_passive_diagonals() {
+        // Both rows have power below one. Their correlation creates gain.
+        let s = [C::new(0.8, 0.), C::default(), C::new(0., 0.8), C::default()];
+        assert!(bosma_modes(&s, 2, 1.)
+            .unwrap_err()
+            .to_string()
+            .contains("non-passive"));
+    }
+
+    #[test]
+    fn only_negative_roundoff_is_clamped() -> Result<()> {
+        let mode = |s| bosma_modes(&[C::new(s, 0.)], 1, 1.);
+        assert_eq!(mode(1. + f64::EPSILON)?[0][0], C::default());
+        assert!(mode(1. - f64::EPSILON)?[0][0].re > 0.);
+        assert!(mode(1. + 1e-12).is_err());
+        Ok(())
+    }
+}

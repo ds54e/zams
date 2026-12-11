@@ -1,0 +1,238 @@
+//! Discrete one-period stability on a transient-warmstarted orbit.
+//! The caller supplies the period of the forcing (including the clock word).
+//! The accepted BE or TR-BDF2 mesh is held fixed between event landings.
+//! Multipliers are dimensionless. The growth rate in 1/s is `ln(|mu|)/period`.
+//!
+//! For a reciprocal coupling between the last and first nodes of the nominal
+//! cell, tag (last, first) with offset +1 and (first, last) with offset -1.
+//! Record the orbit once and reuse it for each permitted wave number.
+//!
+//! ```no_run
+//! use zams_solve::{Simulator, Node, adjoint::CellError, floquet::*};
+//! fn growth(sim: &mut Simulator, last: Node, first: Node, period: f64)
+//!     -> Result<Vec<f64>, CellError>
+//! {
+//!     let orbit = PeriodicOrbit::settle(sim, WarmStart {
+//!         period, max_periods: 400, atol: 1e-8, rtol: 1e-6,
+//!     })?;
+//!     let seam = [BlochEntry { row: last, column: first, offset: 1 },
+//!                 BlochEntry { row: first, column: last, offset: -1 }];
+//!     (0..4).map(|j| {
+//!         let k = std::f64::consts::TAU * f64::from(j) / 4.;
+//!         let map = orbit.monodromy(Boundary::Bloch { k, entries: &seam })?;
+//!         Ok(map.top_multipliers(32)?[0].abs().ln() / period)
+//!     }).collect()
+//! }
+//! ```
+use crate::adjoint::{CellError, CellPath, CellTape};
+use crate::{error, linear::Matrix, Complex64, Method, Node, Simulator};
+use std::collections::BTreeMap;
+
+pub use crate::adjoint::Monodromy;
+type Result<T> = std::result::Result<T, CellError>;
+
+/// A closed nominal unit-cell Jacobian entry whose column belongs to a
+/// translated cell. Both flow and charge stamps at (row, column) must come
+/// from this offset. Use a separate seam branch if local stamps overlap.
+/// For a reciprocal link also tag the reverse entry with the opposite offset.
+#[derive(Clone, Copy, Debug)]
+pub struct BlochEntry {
+    pub row: Node,
+    pub column: Node,
+    pub offset: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Boundary<'a> {
+    #[default]
+    Periodic,
+    /// k is radians per unit cell. A ring of L cells permits k=2*pi*j/L.
+    /// Tangents are packed [Re(x), Im(x)], including at k=0.
+    Bloch { k: f64, entries: &'a [BlochEntry] },
+}
+
+pub(crate) struct Phases(BTreeMap<(usize, usize), Complex64>);
+
+impl Phases {
+    pub(crate) fn new(k: f64, entries: &[BlochEntry], n: usize) -> Result<Self> {
+        if !k.is_finite() {
+            return Err(error("non-finite Bloch wave number").into());
+        }
+        let mut phases = BTreeMap::new();
+        for &BlochEntry {
+            row,
+            column,
+            offset,
+        } in entries
+        {
+            let (s, c) = (k * f64::from(offset)).sin_cos();
+            if row.0 >= n
+                || column.0 >= n
+                || !s.is_finite()
+                || phases
+                    .insert((row.0, column.0), Complex64::new(c, s))
+                    .is_some()
+            {
+                return Err(error("invalid or duplicate Bloch seam entry").into());
+            }
+        }
+        Ok(Self(phases))
+    }
+
+    pub(crate) fn lift(&self, a: Matrix) -> Matrix {
+        let n = a.dim();
+        let mut block = Matrix::new(2 * n);
+        for i in 0..n {
+            for &(j, v) in a.row(i) {
+                let z = self
+                    .0
+                    .get(&(i, j))
+                    .copied()
+                    .unwrap_or(Complex64::new(1., 0.))
+                    * v;
+                block.add(i, j, z.re);
+                block.add(i + n, j + n, z.re);
+                block.add(i, j + n, -z.im);
+                block.add(i + n, j, z.im);
+            }
+        }
+        block
+    }
+}
+
+/// Stroboscopic closure tolerances apply componentwise in native MNA units.
+#[derive(Clone, Copy, Debug)]
+pub struct WarmStart {
+    pub period: f64,
+    pub max_periods: usize,
+    pub atol: f64,
+    pub rtol: f64,
+}
+
+/// A settled cell trajectory can be reused across the entire wave-number sweep.
+pub struct PeriodicOrbit {
+    tape: CellTape,
+    pub period: f64,
+    /// Number of transient periods advanced, including the recorded period.
+    pub periods: usize,
+    /// Largest endpoint discrepancy divided by its componentwise tolerance.
+    pub closure_error: f64,
+}
+
+impl PeriodicOrbit {
+    /// Start at a phase where external sources already repeat. Advance an
+    /// additional startup transient first if the forcing has a delayed onset.
+    pub fn settle(sim: &mut Simulator, config: WarmStart) -> Result<Self> {
+        Self::settle_clocked(sim, config, &[], |_, _| vec![])
+    }
+
+    /// Each period, drive receives the index into the sorted clock offsets
+    /// (seconds in (0,T]) and the left state. It returns the fixed-path switch
+    /// word. The caller must repeat any external digital state every period.
+    /// Choose a strobe with completed transition ramps and no pending events.
+    pub fn settle_clocked(
+        sim: &mut Simulator,
+        config: WarmStart,
+        clocks: &[f64],
+        mut drive: impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
+    ) -> Result<Self> {
+        let WarmStart {
+            period,
+            max_periods,
+            atol,
+            rtol,
+        } = config;
+        if !period.is_finite()
+            || period <= 0.
+            || max_periods == 0
+            || !atol.is_finite()
+            || atol <= 0.
+            || !rtol.is_finite()
+            || rtol < 0.
+            || clocks
+                .iter()
+                .any(|&t| !t.is_finite() || t <= 0. || t > period)
+            || clocks.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(error("invalid Floquet period, clock offsets or closure tolerance").into());
+        }
+        if !matches!(sim.config.method, Method::BackwardEuler | Method::TrBdf2)
+            || sim.circuit.has_delay_history()
+            || sim.guards.iter().any(|g| g.tx != 0.)
+        {
+            return Err(error(
+                "Floquet requires a one-step BE or TR-BDF2 state without delayed history",
+            )
+            .into());
+        }
+        let origin = sim.time;
+        let mut closure_error = f64::INFINITY;
+        for periods in 1..=max_periods {
+            let start = sim.time;
+            let end = origin + periods as f64 * period;
+            let ticks: Vec<_> = clocks
+                .iter()
+                .map(|&t| if t == period { end } else { start + t })
+                .collect();
+            let x = sim.x.clone();
+            let circuit = sim.circuit.clone();
+            let guards = sim.guards.clone();
+            let tape = CellTape::record(sim, end, &ticks, &mut drive)?;
+            closure_error = x
+                .iter()
+                .zip(sim.x.iter())
+                .map(|(&a, &b)| (a - b).abs() / (atol + rtol * a.abs().max(b.abs())))
+                .fold(0., f64::max);
+            let closed = circuit
+                .switches
+                .iter()
+                .zip(sim.circuit.switches.iter())
+                .all(|(a, b)| a.on == b.on)
+                && guards
+                    .iter()
+                    .zip(sim.guards.iter())
+                    .all(|(a, b)| a.memory() == b.memory())
+                && circuit
+                    .transitions
+                    .iter()
+                    .zip(sim.circuit.transitions.iter())
+                    .all(|(a, b)| {
+                        a.next_break(start).is_none()
+                            && b.next_break(end).is_none()
+                            && a.value(start) == b.value(end)
+                    });
+            if closed && closure_error <= 1. {
+                return Ok(Self {
+                    tape,
+                    period,
+                    periods,
+                    closure_error,
+                });
+            }
+        }
+        Err(error(format!("Floquet orbit did not close in {max_periods} periods (scaled state discrepancy {closure_error:e})")).into())
+    }
+
+    /// Ordered clock decisions and switch/monitor crossings in the recorded period.
+    pub fn path(&self) -> &CellPath {
+        self.tape.path()
+    }
+
+    /// Factor the implicit tangent stages once for this boundary. Bloch sectors
+    /// support smooth stages and prescribed clock events. State-triggered
+    /// landings on a periodic boundary use the bordered guard equations.
+    pub fn monodromy(&self, boundary: Boundary<'_>) -> Result<Monodromy> {
+        self.tape.monodromy(boundary)
+    }
+}
+
+mod arnoldi;
+
+// Smooth forced analyses share the same implicit stage factors in both directions.
+#[path = "monodromy.rs"]
+mod shooting;
+pub(crate) use shooting::gmres;
+pub use shooting::{
+    AutonomousOrbit, AutonomousShooting, ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum,
+    PacPoint, PhaseDiffusion, Shooting,
+};

@@ -1,0 +1,75 @@
+//! Lower vector components into scalar metadata so the native Spectre hierarchy
+//! evaluates each coefficient in its declaring scope at each sweep point.
+use super::{front::expression, Result};
+use std::{collections::BTreeMap, fmt::Write};
+use zams_solve::{ModelCard, SourceLine, SpiceElement};
+
+pub(super) fn operands(params: BTreeMap<String, String>) -> Result<String> {
+    let mut text = String::new();
+    for (key, raw) in params {
+        match key.as_str() {
+            "len" | "n" => write!(text, " {key}={{{}}}", expression(&raw)?)?,
+            "r" | "l" | "g" | "c" | "rs" | "gd" | "rskin" | "gdloss" => {
+                let key = match key.as_str() {
+                    "rskin" => "rs",
+                    "gdloss" => "gd",
+                    k => k,
+                };
+                let values = crate::mtline::matrix_values(&raw)?;
+                if values.is_empty() || values.len() > 16 {
+                    return Err("invalid mtline matrix size".into());
+                }
+                for (i, v) in values.iter().enumerate() {
+                    write!(text, " {key}_{i}={{{}}}", expression(v)?)?;
+                }
+            }
+            _ => return Err(format!("unsupported mtline parameter {key}").into()),
+        }
+    }
+    Ok(text)
+}
+
+pub(super) fn bind(
+    e: &SpiceElement,
+    model: &ModelCard,
+    origin: Option<SourceLine>,
+) -> Result<crate::mtline::Line> {
+    if !model.strings.is_empty() {
+        return Err("mtline requires numeric model parameters".into());
+    }
+    let mut instance = BTreeMap::new();
+    for pair in e.args[1..].as_chunks::<2>().0 {
+        instance.insert(pair[0].clone(), crate::expr::scalar(&pair[1])?);
+    }
+    let model: BTreeMap<_, _> = model.numeric.iter().cloned().collect();
+    let get = |k: &str| instance.get(k).or_else(|| model.get(k)).copied();
+    let length = get("len").ok_or("mtline requires len")?;
+    let m = crate::mtline::dimension(get("n").unwrap_or(e.nodes.len() as f64 / 2. - 1.))?;
+    if e.nodes.len() != 2 * (m + 1) {
+        return Err("mtline terminal count disagrees with n".into());
+    }
+    let mut matrices = BTreeMap::new();
+    for k in ["r", "l", "g", "c", "rs", "gd"] {
+        let source = if instance.contains_key(&format!("{k}_0")) {
+            &instance
+        } else {
+            &model
+        };
+        let values: Vec<_> = (0..16)
+            .map_while(|i| source.get(&format!("{k}_{i}")).copied())
+            .collect();
+        if !values.is_empty() {
+            matrices.insert(k.to_owned(), values);
+        }
+    }
+    let pins = [0, 1]
+        .into_iter()
+        .flat_map(|end| e.nodes.iter().skip(end).step_by(2).cloned())
+        .collect();
+    Ok(crate::mtline::Line {
+        name: e.name.clone(),
+        pins,
+        data: crate::mtline::physical(m, length, matrices)?,
+        origin,
+    })
+}

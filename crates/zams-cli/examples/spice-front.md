@@ -1,0 +1,548 @@
+# SPICE models, parasitics and waveform output
+
+`sim`, `dc`, `ac` and `mc` accept a library section in the input deck. Paths inside the section resolve relative to the containing file. For example, an IHP inverter can use the PDK directly.
+
+```spice
+IHP inverter
+.lib "models/cornerMOSlv.lib" mos_tt
+Vdd vdd 0 1.2
+Vin in 0 PULSE(0 1.2 100p 50p 50p 450p 1n)
+Xp out in vdd vdd sg13_lv_pmos w=1u l=0.13u
+Xn out in 0 0 sg13_lv_nmos w=0.5u l=0.13u
+Cload out 0 10f
+.tran 10p 1.2n 0 0.5p
+.meas tran low find v(out) at=400p
+.end
+```
+
+```sh
+zams sim --netlist inverter.sp --osdi osdi/psp103.osdi \
+  --probe 'v(in),v(out),i(vdd)' --wave-out inverter.xwf --json-out stats.json
+```
+
+With `.option switch=branch`, the on-state equation uses a minimum resistance of 1e-12 Ω so the branch current remains determined during capacitor charge jumps.
+
+Behavioral sources take `Bname p n V=expr` or `I=expr`. Expressions can read time, parameters, node voltages and branch currents. E/G use a pair of control nodes and a gain. F/H use a named controlling branch and a gain. A K card takes two inductor names and their signed coupling coefficient. A voltage `.nodeset` supplies a Newton starting guess. A Gaussian in a global `.param` supplies one process draw to every instance in a trial. A Gaussian in a subcircuit parameter or device field supplies a mismatch draw keyed by its hierarchical name. The PDK expressions control variation through switches such as `mc_pr_switch`, `mc_mm_switch` and `mm_ok`. Reordering siblings or adding an unrelated draw preserves existing samples.
+
+Use `--param-seed N` to select the realization for a single analysis. For multiple dies, run `zams mc --netlist pair.sp --probe 'v(out)' --runs 100 --seed 7`. Trial zero uses the same deck draws as a single analysis with parameter seed 7. Each later trial gets a new realization, independent of worker count. An explicit `--param-seed` selects the deck seed when sampling a source with a separate `--seed`.
+
+Hierarchical probes use a dot between path components. Within a component, spell a literal dot as `%2e` and a percent sign as `%25`. For example, `v(x1.x2.m)` selects node `m` in nested instances `X1` and `X2`. The same node in an instance named `X1.X2` is `v(x1%2ex2.m)`.
+
+E and G sources also accept a `TABLE` of input and output pairs. E outputs volts and G outputs amperes. The default matches ngspice-47's piecewise-linear transfer, including its rounded corners. Use `interp=pchip` for a monotone cubic on each interval. It passes through every knot, has a continuous slope, and clamps to the endpoint values outside the table. AC uses the slope at the DC operating point.
+
+```spice
+Eclip out 0 TABLE {v(in,ref)} = (-1,-2) (0,0) (1,2)
+Gload p n TABLE {v(ctrl)} = (0,0) (1,2m) (3,3m) interp=pchip
+```
+
+E/G `LAPLACE` takes differential control pins followed by numerator and denominator coefficients in ascending powers of s. These cards implement a voltage low-pass and a current high-pass with the same time constant.
+
+```spice
+.param tau=1u
+Elow low 0 LAPLACE in ref 1 / 1,{tau}
+Ghigh out 0 LAPLACE in ref 0,{tau} / 1,{tau}
+```
+
+Spectre `svcvs` and `svccs` list the output terminals before the control terminals and specify coefficients in ascending powers of s. For example, `amplifier (low 0 in ref) svcvs numer=[2] denom=[4 4u] gain=3` has DC gain 3. Replacing `gain=3` with `gainfactor=3` multiplies the coefficient ratio directly, giving DC gain 1.5. Specify at most one. The default is `gain=1`. For a numerator with a zero at the origin, Spectre uses `gain` as a multiplier.
+
+The numerator degree can range from zero to the denominator degree, with a maximum denominator degree of eight. Each denominator must pass a strict Routh-Hurwitz stability check, including after frequency normalization. A pole on the imaginary axis or an inconclusive pivot produces a card diagnostic. The filter states add no independent noise sources.
+
+Use `TD=duration` on a linear, VALUE, POLY or TABLE E/G card to delay its output. For example, `Ebuf out 0 in ref 2 TD=37p` produces twice the differential input from 37 ps earlier. The duration can be a nonnegative constant expression using instance parameters. Zero delay uses the ordinary source stamp. A VALUE law such as `E1 out 0 VALUE = {2*v(in)} TD=37p` can read node voltages and branch currents. TABLE options can follow the delay. The ngspice-47 verification path rejects E/G cards with an explicit `TD`.
+
+With `--typed-vams`, each positive-duration `absdelay(u, td)` call has its own solver history. Both forms preserve in-flight samples in analog disk checkpoints. Smooth typed current and charge laws also support restart when the duration is zero. Restart requires the same law and tap durations.
+
+Measurements support `FIND ... AT`, `MIN`, `MAX`, `AVG`, `RMS`, `INTEG`, `WHEN` and `TRIG ... TARG`. Windows accept `FROM` and `TO`. Crossings accept `RISE`, `FALL`, `CROSS` and `TD`. The transient implementation interpolates between accepted solver endpoints. DC and AC use sweep points. Results appear on stderr and transient JSON includes a `measurements` object.
+
+## Fourier analysis
+
+A `.four` card measures one or more voltages or branch currents over the last complete period ending at the transient stop time. For example, these cards measure the first nine harmonics of a 1 kHz signal.
+
+```spice
+.tran 100u 2.125m
+.four 1k V(out,ref) I(Vin)
+```
+
+`zams four --netlist amp.sp` integrates the accepted dense steps using Hermite quadrature. `zams fft --netlist amp.sp` samples the same window on a uniform grid for a radix-2 FFT. Both commands accept `--harmonics N` and `--format csv|json`. A deck with only a `.tran` card can select a signal with `--fundamental 1000 --probe 'v(out)'`.
+
+Harmonic zero is the signed mean. Each higher row reports peak amplitude and phase in degrees, referenced to a cosine at the start of the window. THD in percent is 100 times the root-sum-square of harmonics 2 through N divided by the fundamental amplitude. A fundamental at or below one part per million of the AC excursion or distortion is numerically unresolved and produces an error. The print interval can be coarser than the analysis grid.
+
+`sim` also executes deck `.four` cards and includes each spectrum in its `--json-out` report. A restarted run needs checkpoint coverage from the start of the Fourier window.
+
+## Spectre input
+
+Pass an unencrypted `.scs` file to `--netlist`, or start the deck with
+`simulator lang=spectre`. For example, this circuit produces 1 V at `out`.
+
+```spectre
+simulator lang=spectre
+parameters unit=1k
+subckt divider (p q)
+  parameters ratio=2
+  top (p q) resistor r=ratio*unit
+  bottom (q 0) resistor r=unit
+ends divider
+supply (in 0) vsource dc=3
+I0 (in out) divider
+run tran step=1n stop=10n
+```
+
+```sh
+zams sim --netlist divider.scs --probe 'v(out),i(supply)'
+```
+
+The reader accepts R/C/L primitives, diode models, and independent voltage
+and current sources with DC, pulse, sine, or PWL waveforms. A named `dc`
+analysis requests an operating point or a source sweep with `dev`, `start`,
+`stop`, and `step`. Transient analysis accepts `stop`, `step`, `start`, and
+`maxstep`. When `step` is omitted, the print interval defaults to `maxstep`
+if supplied, otherwise to `stop/1000`.
+
+Use `include "models.scs" section=tt` to select a `section tt` /
+`endsection tt` block. Nested include paths resolve from the file containing
+each include. A plain include can supply shared parameters, models, and
+subcircuits. Instances can precede declarations. The shared IR folds names
+to lowercase, so use consistent spelling for identifiers. The scale factor in `1M` means one
+million, while `1m` means one thousandth. Lengths can carry units such as `1um` or `130nm`. Use `simulator lang=spice` and `simulator lang=spectre` to switch syntax within a file. Case-colliding parameter declarations, repeated analyses of the same kind, and the Spectre XOR operator `^` produce errors.
+
+### Spectre Monte Carlo
+
+```spectre
+simulator lang=spectre
+parameters r=1k
+statistics {
+    process { vary r dist=gauss std=5 percent=yes }
+    mismatch { vary r dist=gauss std=1 percent=yes }
+    truncate tr=3
+}
+subckt leg (p n)
+    load (p n) resistor r=r
+ends leg
+bias (top 0) vsource dc=1
+upper (top out) leg
+lower (out 0) leg
+```
+
+Save the deck as `divider.scs` and run
+`zams mc --netlist divider.scs --probe 'v(out)' --runs 1024 --seed 42 --variation all`.
+With `--variation process`, the legs share a draw each trial and the midpoint
+stays at 0.5 V. With `mismatch`, each leg draws independently around its nominal
+resistance. The default `all` applies mismatch around the process sample.
+
+Use `std` for Gaussian or lognormal variation and `N` for the half-width of a
+uniform distribution. For `dist=lnorm`, the Gaussian draw is in natural-log
+space and the nominal parameter must be positive. The default cutoff is four
+standard deviations for the Gaussian draw. A group can override the enclosing
+`truncate tr` limit. A negative limit disables truncation.
+
+To correlate process parameters, add `correlate param=[p q] cc=0.8` to the
+statistics block containing their Gaussian or lognormal laws. Inside a
+`mismatch` block, the same statement correlates the parameters separately
+within each instance. For the divider above,
+`correlate dev=[upper lower] param=[r] cc=0.8` correlates the two legs’
+resistance mismatch. Omitting `param` selects all mismatch parameters. Use
+dotted paths for nested instances.
+
+Each statement sets the coefficient for every pair in its list. Overlapping
+lists build one matrix, with zero for unspecified pairs. The matrix must be
+positive semidefinite. A coefficient can use a top-level parameter or sweep
+value. For lognormal laws, the coefficient applies in natural-log space.
+Finite truncation redraws the whole correlated vector whenever a member
+exceeds its limit, so tight cutoffs can change the observed correlation.
+If a vector exhausts one million candidates, the CLI reports a truncation error.
+
+### Small-signal transfer functions
+
+Run `zams xf --netlist filter.sp` with a card such as
+`.xf V(out,ref) DEC 10 1k 100meg`. The corresponding Spectre analysis is
+`gain (out ref) xf start=1kHz stop=100MHz dec=10`. A single output node
+uses ground as its reference. Use `--probe 'v(out,ref)'` to override the
+output and `--start`, `--stop`, `--points` and `--scale` to select a grid.
+
+Each frequency has one row per source. Voltage sources and RF ports use a
+unit voltage drive (V/V), with the port voltage defined open circuit. Current
+sources use a unit current from positive to negative (V/A). Real and imaginary
+gain, magnitude and phase in degrees use the deck's DC operating point and
+are independent of source AC magnitude and phase. Use `--format json` for the
+same columns and rows in JSON.
+
+### RF ports and Touchstone networks
+
+```sh
+zams sp --netlist crates/zams-cli/tests/sp/lattice.sp --touchstone filter.s2p
+```
+
+A SPICE port such as `P1 in 0 port=1 z0=50 dc=0.8` applies a DC Thevenin
+bias and a real reference impedance. Use `.sp dec 10 1meg 1g`
+for a decade sweep. The equivalent Spectre cards are `input (in 0) port
+num=1 r=50 dc=0.8` and `sweep sp start=1MHz stop=1GHz dec=10`. Reference
+impedances default to 50 Ω. Port numbers start at one. An explicit Spectre
+`ports=[input output]` list selects the measurement ports in the given order. Selected ports have noiseless reference
+terminations. Each unselected port contributes thermal noise from its termination
+at the deck temperature and retains its DC bias.
+
+The table reports rectangular S parameters and, for a two-port, matched NF and
+NFmin in dB, Rn in ohms, complex Γopt, Rollett K, |Δ|, μ and μ′. Port one
+is the input. The noise reference is 290 K at every deck temperature. Use
+`.temp 16.85` in SPICE to run the DUT at that temperature. A trailing `0`
+on the SPICE sweep, or `donoise=no` on a Spectre sweep, omits noise metrics.
+
+`--touchstone-format RI|MA|DB` selects the file encoding. RI preserves every
+binary64 component on readback. MA and DB use degrees. An exact zero magnitude
+is written as −8000 dB in DB files and decodes to zero in binary64. Touchstone
+export uses a common reference resistance and one frequency sweep per file.
+
+Import a passive channel with one positive and one negative terminal per port.
+
+```spice
+Ychannel in inp_ret out out_ret nport file="models/Channel.s2p"
+```
+
+The Spectre equivalent is `channel (in inp_ret out out_ret) nport file="models/Channel.s2p"`.
+Paths resolve relative to the file containing the instance. Both forms accept
+`.s1p` through `.s16p`. Legacy files use S11, S21, S12, S22 for two ports
+and row-major order for larger networks. Version 2.0 files can specify
+`[Reference]` values and the two-port data order. S, Y and Z data can use RI,
+MA or DB encoding. Legacy Y and Z values are normalized. Version 2.0 Y and Z
+values are in siemens and ohms.
+
+DC, AC, SP, STB, HB and transient share a fitted power-wave model. Supply a DC
+sample or enough low-frequency data to resolve the DC response. A single real
+matrix represents a frequency-independent network. The fit checks relative
+RMS scattering error across the supplied frequencies against −60 dB. Passive
+noise uses the Bosma covariance at the deck temperature.
+
+For an ideal delay line in Spectre, use
+`wire (in inp_ret out out_ret) tline z0=50 td=1n`. The native T element also
+accepts electrical length as `f` and optional `nl`.
+
+For a distributed SPICE line, use `Owire in inp_ret out out_ret cable` with
+`.model cable LTRA (R=10 L=250n G=0 C=100p LEN=1)`. The four numeric
+`--parasitics` pin indices follow the terminal order on the O card.
+
+### Coupled transmission lines
+
+HSPICE W lists the near-end signals and their return, then the far-end signals
+and their return. For example, this 10 cm pair uses per-metre matrices.
+
+```spice
+Wlink in1 in2 ref1 out1 out2 ref2 RLGCMODEL=pair N=2 L=0.1
+.model pair W MODELTYPE=RLGC N=2
++ Lo=250n 40n 250n Co=100p -10p 100p
+```
+
+Supply the lower triangle in row order or a full symmetric matrix. Optional
+`Ro`, `Go`, `Rs` and `Gd` default to zero. A positional W switch uses
+`Wname p n Vcontrol model [ON|OFF]` and a `CSW` model. P cards define RF ports.
+
+Spectre lists both ends of each signal conductor followed by both returns.
+Coefficients can appear on the instance or on a named model.
+
+```text
+wire (in1 out1 in2 out2 ref1 ref2) pair len=0.1
+model pair mtline n=2 l=[250n 40n 250n] c=[100p -10p 100p]
+```
+
+OP, AC, XF, SP, STB, noise and HB evaluate the distributed RLGC response.
+Lossless transient analysis connects one ideal delay line per mode for one
+through four signal conductors. Coupled transient lines require zero loss
+and dispersion. Analog checkpoints include waves in flight.
+
+Use `zams sp --netlist pair.sp --mixed-mode` or add `mode=mm` to the SP sweep.
+The table includes complex Sdd, Sdc, Scd and Scc for adjacent pairs of
+selected ports. The first port in each pair has positive differential polarity.
+Both ports of a pair must have the same reference impedance. For example,
+`scd21_re` and `scd21_im` give the common wave leaving pair 2 for a unit
+differential wave incident on pair 1. Touchstone v1 export uses physical ports.
+
+### Single-tone harmonic balance
+
+Run `zams hb --netlist amp.sp --fund 1meg --harmonics 9 --probe 'v(out,ref)' --format json`
+on a deck driven by a sinusoid at 1 MHz. A SPICE `.hb 1meg 9` card or Spectre
+`tone hb fundfreqs=[1M] maxharms=[9]` supplies the same grid. Command-line
+values override the card. HB accepts 1 through 31 harmonics and defaults to
+9. The spectrum gives signed DC, peak harmonic amplitudes, cosine-reference
+phase at source time zero, and THD in percent. Memoryless OSDI devices,
+Touchstone nports, ideal T lines and distributed O lines use the same circuit
+assembly as the other analyses.
+
+For conversion gain, add `--pac 1.25meg --source Vin` to the HB command.
+This applies a unit probe at 1.25 MHz and reports the complex response,
+magnitude, gain in dB, and phase at each signed frequency `1.25 MHz + h*FUND`.
+Use `--sideband -2` to select one row. A Spectre card such as
+`mix hbac start=1.1M stop=1.3M lin=2 maxsideband=2` selects the same
+analysis and reports five sidebands at each of three probe frequencies.
+Use `--spectrum` to read the HB spectrum and THD from the same deck.
+A deck can supply the probe through Spectre `pacmag` and `pacphase` or SPICE
+AC phasors. With one active source, gain is relative to its magnitude.
+With multiple active sources, the table reports their combined complex response
+and leaves the gain field empty. JSON uses `null` for undefined or infinite dB.
+
+For a DC-biased two-port amplifier, run
+`zams rf --engine hb --netlist amp.sp --p1db --rs 50 --rl 50 --fund 1meg --harmonics 15 --format json`.
+Each power step and bracket refinement uses the HB fundamental. The output
+reports available input power and delivered output power in dBm at the
+1 dB gain-compression point. Add `--ip3 1.25meg` to report per-tone IIP3
+and OIP3 in the same sweep. Both engines apply half the peak Norton current
+at positive F2 and measure the mixing product at F2 − 2 F1. The HB grid
+requires at least two harmonics. Two successive small-signal points must
+show an IM3 power slope within 0.1 dB/dB of 3 and intercepts within 0.05 dB of each other. Overlapping HB probe grids
+(`2*F2 = m*F1` for integer `|m| <= 2K`) produce an aliasing error.
+
+The `rf` tests in `pdk_certification` run the SG13G2 and Sky130 LNA decks at
+1, 2 and 3 GHz. They check forward gain against ngspice-47 and the noise
+parameters against separate input-referred voltage-noise sweeps with three
+source impedances. Build the Sky130 noise-capable descriptor with
+`pdk/prepare_bsim4.py` using `--sky130`.
+
+At 1 GHz, matched NF is 1.0725 dB for SG13G2. For the Sky130 deck, the prepared
+OSDI model gives 5.2581 dB and ngspice-47’s built-in BSIM4 gives 2.2108 dB.
+The 5.2581 dB OSDI reference uses TT bin 8 with BINUNIT=0. Reproducing
+it in ngspice-47 requires evaluating the TNOIMOD=1 thermal-noise derivatives
+unconditionally because its OSDI operating-point evaluation omits the
+`analysis("noise")` flag.
+
+### Small-signal analyses and model cards
+
+This Spectre deck drives an RC filter with a 90-degree AC voltage. Run it with
+`zams ac --netlist filter.scs --probe 'v(out)'` or
+`zams noise --netlist filter.scs`.
+
+```spectre
+simulator lang=spectre
+drive (in 0) vsource dc=0 mag=1 phase=90
+R1 (in out) resistor r=1k
+C1 (out 0) capacitor c=1n
+response ac start=10Hz stop=1MHz dec=10
+thermal (out 0) noise start=10Hz stop=1MHz dec=10 iprobe=drive
+```
+
+For stability analysis, place a two-terminal `iprobe` in series with the loop.
+For example, `sense (p n) iprobe` and `loop stb probe=sense start=1 stop=1M dec=10`
+select the directed probe used by `zams stb`. The frequency cards also
+accept `lin` and `log` step counts, `step` increments, `values=[...]` and
+single-frequency `freq`. Spectre `lin=2` and `log=2` each divide the sweep
+into two steps, giving three frequencies including the start and stop values.
+
+Level-one cards such as `model nch mos1 type=n vto=0.4 kp=200u` use the
+built-in four-terminal MOS device. Instances accept `w`, `l` and the parallel multiplier `m`. For a native
+compact model, pass its library with `--osdi` and use its descriptor as the model
+type. For example, these cards use the PSP103VA descriptor in `psp103.osdi`.
+
+```spectre
+channel (d g s b) nch w=1um l=130nm
+model nch psp103va type=n
+```
+
+Model and instance parameters bind in their declaring scope. Model declarations
+can follow their instances and can come from a selected library section.
+
+### Alternate runs and file waveforms
+
+In a SPICE deck, each top-level `.alter [title]` starts a case based on the
+original circuit. A matching element, model or subcircuit replaces the base
+definition. A new name adds a definition. Each case runs its own sweeps with
+fresh solver state. The numeric `alter` output column identifies the base as
+zero and the alternates in deck order.
+
+For `op`, `dc`, `ac`, `noise`, `stb` and `tf`, `--threads N` sets a budget of
+1 through 20 deck or frequency workers (default 20). Each worker elaborates
+and solves one deck point at a time. A single-point AC, noise or STB run can
+use the budget for frequencies. Sweep rows and measurement reports follow deck order at every
+worker count. If direct nonlinear DC convergence fails, the solver starts its
+own 20 recovery lanes independently of this CLI budget.
+
+```spice
+Sampled divider
+Vdrive in 0 PWL FILE="stimuli/input waveform.txt"
+Rtop in out 1k
+Rload out 0 1k
+.tran 1n 10n
+.alter heavier load
+Rload out 0 500
+.end
+```
+
+The corresponding Spectre source is
+`drive (in 0) vsource type=pwl file="stimuli/input waveform.txt"`. Voltage
+and current sources both accept files. Each row contains a nonnegative time
+and a finite value separated by whitespace or a comma. Times must increase
+strictly. Blank lines and comments beginning with `*`, `#`, `;` or `//` are
+accepted. Paths resolve relative to the file containing the source. The CLI
+loads the samples once per file and numeric dialect and shares them across
+instances and alternate runs.
+
+## Operating points and peak stress
+
+These examples use a deck that loads its model library with `pre_osdi`. You can also pass the library with `--osdi FILE`.
+
+```sh
+zams op --netlist inverter.sp --format json
+zams gm-id --netlist inverter.sp --source Vin --start 0 --stop 1.2 --step 0.05
+zams soa --netlist inverter.sp --probe 'v(in,out)' --limit 1.3
+```
+
+The operating-point table has one row per flattened native instance. Use `--instance NAME` to select a device. `gm-id` also accepts the deck's `.dc` sweep. For a `.op` deck, `dc` without a probe prints the operating-point table.
+
+For PSP103, `id_A` is the model's total drain current (`ide`) in its native polarity convention, and `vdsat_V` is `vdss`. Region 0 denotes cutoff (`vgt <= 0`), region 1 denotes linear operation (`vgt > 0` and `vsat < 0`), and region 2 denotes saturation. Other models retain their native region codes. The efficiency column reports `gm / |Id|`. Unsupported fields and gm/Id at `|Id| <= abstol` appear as empty CSV fields or JSON `null`.
+
+The SOA command scans the accepted transient from time zero, including the initial bias. It reports the signed value and time of the largest absolute terminal voltage or branch current, and sets `violated` when its magnitude exceeds the limit. When an explicit time law can have unresolved peaks and every observed value is within the limit, the verdict is `null` with an undecidable warning. An interior extremum in the quadratic dense output triggers a replay with steps at most half the original length and a solve at the candidate time.
+
+## Tabulated passives and geometry bins
+
+An R or C instance can supply a voltage axis, a temperature axis in kelvins, and one row of measurements per temperature. The resistance table contains ohms and the capacitor table contains charge in coulombs. Both axes ascend. Deck parameters and scale factors work in each vector.
+
+```spice
+Rmeasured p n TABLE (0 1) (280 320) (100 105 110 115)
+Cmeasured p n TABLE (0 1) (300) (0 2p)
+```
+
+For a numbered MOS model family such as `nfet.0`, `nfet.1`, and `nfet.2`, elaboration compares each device's scaled length and width with the visible bins' `lmin`, `lmax`, `wmin`, and `wmax`. It evaluates and emits each selected model body once in its declaring scope. An explicit model name such as `nfet.1` selects that card directly.
+
+The `sky130_288_bin_elaborated_size` test exercises the Sky130 01v8 TT geometry grid offline. Set `ZAMS_SKY130_MODELS` to a SkyWater `sky130-models` checkout to measure the full NMOS and PMOS cards in the same test.
+
+For live PDK certification, set `ZAMS_OSDI_DIR` to the bundle containing `pdk_manifest.json` and run `cargo test --offline -p zams-cli --test pdk_certification`. Gate 1 compares 14 stock OSDI DSOs and one BSIM4 adapter against ngspice-47. The adapter in `pdk/bsim4_junction.c` links the archived BSIM4 DSO and corrects its zero-bias junction stamp. To build it for use with `--osdi`, run `python3 crates/zams-cli/pdk/prepare_bsim4.py "$ZAMS_OSDI_DIR" /tmp/bsim4-adapter.osdi` from the workspace root.
+
+The SG13G2 passive certification checks SHA-256 for the upstream resistor and
+capacitor library files and their included models. It runs rppd and rhigh
+with the r3_cmc OSDI library and cap_cmim with the SPICE capacitor model at
+the typical, best and worst corners. Each geometry is checked against
+ngspice-47 for DC and complex AC admittance and transient voltage.
+
+Gate 2 also exercises the SHA-256-pinned `sg13_hv_svaricap` wrapper and
+`diodes.lib` directly. The wrapper's voltage-dependent well resistance uses
+the scoped terminal voltage divided by the resistance expression. Both native
+MOSVAR instances receive `dta=trise`. The X4 diode stamp handles the well's
+sidewall geometry and the Level-3 models in `dantenna` and `dpantenna`.
+
+Gate 3 uses a Sky130-specific BSIM4 VA build and ngspice-47's native BSIM4. It checks DC bin selection and mid-rail drain voltage across the 01v8 TT, SS and FF cards for both polarities. Its transient waveform and threshold-voltage mismatch Monte Carlo comparisons use the TT NFET.
+
+To check adjoining geometry bins, use a single-point SPICE deck whose top-level parameters `l` and `w` drive its normal model selection and instance geometry. This command elaborates it at 130 nm ± 1 pm, keeping width at 1 µm. It probes the selected instance at the same descriptor-node voltages on both sides. Unspecified bias nodes default to zero. Select intrinsic drain and gate rows for devices with access resistances.
+
+```sh
+zams check-bin --netlist mos.sp --instance m1 --axis l \
+  --length 130n --width 1u --step 1p --drain di --gate g \
+  --bias d=0.2,di=0.2,g=1 --charges d,g,s,b
+```
+
+A discontinuity beyond `--gm-atol` (siemens) or `--charge-atol` (coulombs) plus the `--rtol` allowance fails the check and identifies the quantity and boundary.
+
+## DC and AC sensitivities
+
+Add `.sens V(out)` to a deck for the DC operating point. Use `.sens V(out,ref) AC DEC 10 1 1meg` for a differential phasor, or `.sens I(Vin)` to read a branch current. Run the analysis with:
+
+```sh
+zams sens --netlist filter.sp --format csv
+```
+
+Each row gives a flattened element parameter, its nominal value, and the output derivative per unit change in that parameter. AC reports real and imaginary derivatives at each frequency and includes the change in nonlinear operating point. For instance, a capacitor row in an AC voltage table gives volts per farad. A `.step` sweep adds its coordinates to each row.
+
+The table covers individual R, C and L values, E/F/G/H gains, K coupling coefficients, built-in diode saturation currents and thermal voltages, and switch on/off resistances at the settled switch state. Independent sources contribute their scalar DC value and, in AC analysis, the magnitude and phase of an explicit AC excitation. Phase derivatives are per degree. Element values are differentiated independently at the elaborated deck point.
+
+For OSDI devices that expose real instance parameters `w` or `l`, rows such as `xamp.m1.w` give the output derivative per meter. The solver reruns instance setup on both sides of the nominal geometry at the same terminal and internal-node bias. If either perturbation changes which nodes collapse, the analysis reports the affected parameter.
+
+## Extracted RC networks
+
+```sh
+zams rc --netlist chip.spef
+zams sim --netlist driver.sp --parasitics chip.spef --probe 'v(out)'
+```
+
+The `rc` command reports the number of nodes, resistors and capacitors loaded. `--parasitics` connects a flat extraction to the deck by node name. DSPF uses SPICE R/C values and its declared ground net. SPEF import expands the name map, scales resistance and capacitance units, reads grounded and coupling capacitors, and selects the typical value in a min:typ:max triplet.
+
+Use `rc --reduce reduced.dspf --fmax 1g --rtol 0.01` with an input extraction to reduce internal nodes. TICER keeps a pivot when elimination would produce a negative capacitance. It checks the worst row-relative admittance error at four frequencies and halves the elimination time-constant cutoff if a check exceeds tolerance. After 16 unsuccessful attempts it exports the original branches. DSPF output retains the declared positional port order.
+
+## Binary format
+
+With explicit `--wave-format xwf1`, the file starts with the eight ASCII bytes `XEZIMWF1`, followed by a little-endian u32 column count. Each column label consists of a u32 byte length followed by its UTF-8 bytes. Sweep coordinates, when present, precede `time_s`. Probe columns follow in command-line order.
+
+Each group starts with a little-endian u32 row count. For each column in schema order, the group contains that many contiguous little-endian IEEE 754 binary64 values. A zero row count marks the end. The writer buffers up to 8 MiB of sample data for the 1,024-probe workload and publishes the file after the recording finishes.
+
+### Compressed XWF2 recordings
+
+`sim --wave-out FILE` writes XEZIMWF2 for any filename. Both `wave` and `zoom` can open it. The XWF2 writer preserves every binary64 bit, including signed zeros, infinities and NaN payloads in probe columns. Only the time column requires finite, nondecreasing values within each sweep point.
+
+```sh
+zams sim --netlist inverter.sp --probe 'v(in),v(out)' --wave-out run.xwf2
+zams zoom --wave-in run.xwf2 --probe 'v(out)' --start 1e-9 --end 4e-9
+```
+
+The query prints a CSV row with the sample count and extrema for the inclusive time interval. Use `--run N` to select a zero-based sweep point. Empty and all-NaN intervals have blank extrema. The Rust API in `zams_cli::xwf2::Reader` also provides exact sample reads and extrema by half-open row range. A min/max query reads at most two partial blocks and logarithmically many on-disk tree nodes.
+
+Use `wave` to extract samples, compare recordings, locate crossings, or write an ngspice rawfile.
+
+```sh
+zams wave slice run.xwf2 --probe 'v(in),v(out)' --start 1e-9 --end 4e-9
+zams wave diff reference.xwf2 run.xwf2 --probe 'v(out)' --atol 1e-6 --rtol 1e-4
+zams wave find run.xwf2 --probe 'v(out)' --cross 0.9
+zams wave export run.xwf2 --format raw --out run.raw
+zams wave export run.xwf2 --format csv --run 1 --out second.csv
+```
+
+Time windows include both endpoints and all samples at a repeated timestamp. Slice and find default to run 0. Diff and export process every run in recording order unless you select `--run N`. Diff requires equal run counts. Omitting `--out` writes to stdout. A probe selection on slice or export includes time as the first column. A full CSV retains the recording's column order. Binary RAW stores time first and writes one transient plot per run using little-endian binary64 values.
+
+Diff compares each pair of samples on the same time grid. Its CSV gives the sample count, count outside tolerance, maximum absolute error, RMS error, and the first time of maximum error (blank for identical values). The tolerance is `atol + rtol * max(abs(a), abs(b))`. Both tolerances default to zero. Signed zeros compare equal. Nonfinite values match when their bits agree. A grid mismatch or any sample outside tolerance gives a failing exit status.
+
+Find emits the absolute right-hand row, interpolated crossing time, and direction. A rising edge arrives at or passes the level from below. A falling edge arrives from above. Both samples must be finite and inside the selected window. A plateau on the level counts once on arrival. The segment tree skips intervals wholly on one side of the threshold and checks transitions between blocks.
+
+### Offline measurements, Fourier harmonics and SOA
+
+```sh
+zams sim --netlist inverter.sp --probe 'v(in),v(out)' --wave-grid accepted --wave-out run.xwf2
+zams wave meas run.xwf2 --meas '.meas tran delay trig v(in) val=0.5 rise=1 targ v(out) val=0.5 fall=1'
+zams wave four run.xwf2 --probe 'v(out)' --fundamental 1Meg --harmonics 5
+zams wave soa run.xwf2 --probe 'v(out,in)' --limit 1.8
+```
+
+Each query prints JSON from one run. Multi-run recordings require `--run N` to choose a sweep. Use `--start SEC --end SEC` to select an inclusive window of stored rows. Differential probes can use two recorded voltages. The reader decodes selected columns one block at a time. Use `--no-prune` to compare a full sequential scan of the window with the indexed result.
+
+`wave meas` accepts transient measurement operations, SPICE numeric suffixes, and constant expressions. Supply numeric values for deck parameters. Its `measurements` object contains the named result. It uses the online accumulator and interpolates window boundaries and threshold crossings between adjacent recorded endpoints. For bit-exact agreement with an online measurement, record its probe terminals with `sim --wave-grid accepted`. This includes the initial bias and every accepted endpoint, including those before the print start time. An accepted-grid restart emits only endpoints after the checkpoint. Existing print-grid recordings measure the piecewise-linear trajectory on their own grid.
+
+`wave four` integrates the linear segments over the final fundamental period ending at the last selected sample. Its JSON contains signed DC, peak harmonic amplitudes, cosine-reference phases in degrees, and THD in percent. A complete period and a numerically resolved fundamental are required. Each contributing sample interval must be shorter than half a period of the highest requested harmonic.
+
+`wave soa` returns the earliest sample attaining the greatest absolute value, its signed value and time, the limit, and a strict above-limit verdict. Its `"sampled_grid": true` field identifies the scope of the verdict. An empty window or any non-finite sample in the selected probe and window yields an error.
+
+### NRZ eye measurements
+
+```sh
+zams wave eye run.xwf2 --probe 'v(out)' --ui 100p --threshold 0.9
+zams wave eye run.xwf2 --probe 'v(p),v(n)' --ui 100p --phase 5p
+zams wave eye run.xwf2 --probe 'v(out)' --ui 100p --cdr pll --cdr-bw 20meg --target-ber 1e-12
+```
+
+`--phase` sets the time of an ideal bit edge and defaults to zero seconds. For a pair of columns, the reader subtracts the negative terminal at each recorded timestamp before interpolating. The default threshold is zero volts for a pair and the midpoint of the observed finite extrema for a single column.
+
+The JSON report gives `eye_width` in seconds for the threshold-free interval containing the UI center. A dwell at threshold occupies its entire interval. At the UI center, `eye_height` is the lowest upper-rail voltage minus the highest lower-rail voltage, in volts. Both measurements use linear interpolation between adjacent finite samples. Each threshold arrival contributes one timing error relative to the nearest ideal edge. `jitter_pp` is the range of those errors and `jitter_rms` is their root mean square about the supplied clock, both in seconds.
+
+By default the report combines all runs. Each run and each gap in finite samples breaks the trace. Use `--run N` to select one run or `--no-prune` to scan every selected block. A closed eye, missing crossings, or missing center rails produces a diagnostic and a failing exit status.
+
+With `--cdr pll`, the first crossing anchors a type-II clock recovery loop. `--ui` gives the nominal period. The default `--cdr-bw` is 0.01/UI in Hz (the continuous-time closed-loop −3 dB bandwidth), and `--cdr-damping` defaults to 1/√2. During the first `--cdr-lock-ui` bit intervals (default 128), a straight-line fit to the crossing times estimates the starting phase and period. Set the interval to zero to start tracking at the nominal period immediately.
+
+Between transitions the clock advances by an integer number of recovered UIs. An ambiguous count under ±1000 ppm holdover uncertainty, a repeated bit edge, or a phase wrap relative to the midpoint of the locked phase errors starts a new acquisition. Runs and nonfinite samples also start a fresh track. Only confirmed locked intervals contribute to recovered eye measurements. The report includes the mean recovered period `ui_hat` in seconds, `locked_transitions`, `lock_segments`, and `lock_losses`. Each locked transition contributes its TIE **before** phase and frequency correction.
+
+`--target-ber` fits the TIE samples from the selected clock to two equally weighted Gaussian components with a common standard deviation. The report gives their separation `dj_pp` and standard deviation `rj_rms` in seconds. When sample excess kurtosis is within one Gaussian standard error of zero, the fit assigns the spread to random jitter. Exact two-point samples retain their measured separation and zero random jitter. On a fixed clock, the fit uses the first crossing at each bit edge. The `repeat_crossings` field counts later crossings at the same edge, which still contribute to the raw eye measurements. The report estimates transition density `rho_t` from the number of complete inter-edge intervals divided by their total bit count. With F the fitted CDF, the solver finds the two crossings of `rho_t * (1 − F(x) + F(x − ui_hat)) = target_ber`. Their separation is `eye_width_at_ber`, and `tj_at_ber` is the remaining part of one UI, both in seconds. Zero random jitter uses the limiting step boundaries. Recovery and BER analysis require at least 64 qualifying transitions. A target below the modeled BER floor produces a closed-eye diagnostic. A target at or above the transition BER gives a full UI of opening.
+
+### XWF2 file layout
+
+All XWF2 multibyte fields are little-endian. The file has these sections in order.
+
+1. The header holds `XEZIMWF2`, the u32 column count, the u32 group capacity, and the length-prefixed column labels used in XWF1.
+2. Each group has one independent block per column. All groups except the last contain exactly the group capacity. The first block byte selects raw binary64 (0), one repeated binary64 (1), XOR deltas (2), or decimal integer deltas (3). The decimal mode stores a one-byte exponent before the LZ4 block. Reconstruction divides the signed integer by 10 to that exponent. The writer checks the reconstructed bits before selecting this encoding. Both delta modes start at zero, transpose the eight little-endian delta bytes into contiguous byte planes, and use independent raw LZ4 blocks.
+3. Each column has a segment tree of `2 * groups - 1` fixed-width entries, numbered from one. Leaves start at `groups` and follow recording order. Each entry holds a u64 payload offset, a u32 byte count, and two binary64 extrema. Internal entries have zero offset. A byte count of one on an internal root certifies that the entire column is finite. Other internal byte counts are zero. NaNs are skipped and an empty bound uses positive infinity for the minimum and negative infinity for the maximum.
+4. The run directory holds one u64 first-row index per run. A u64 metadata checksum follows it. The footer holds the u64 tree offset, total row count, run count, and the eight bytes `XWF2MET!`. On open, the reader verifies the FNV-1a of the header (including labels), run directory, and three numeric footer fields in that order. Each encoded block and each tree entry carries a trailing little-endian u64 FNV-1a of its preceding payload, verified on access. The reader also accepts the previous block-checksummed layout marked `XWF2FNV!` and the original checksum-free layout marked `XWF2END!`.
+
+### Analog disk restart
+
+```sh
+zams sim --netlist inverter.sp --probe 'v(out)' --save-state run.ckp --save-at 2e-9
+zams sim --netlist inverter.sp --probe 'v(out)' --restart run.ckp --wave-out suffix.xwf2
+```
+
+The first command writes the checkpoint at the first accepted solver endpoint at or after the requested time, reports the actual time on stderr, and continues to tstop. Omitting `--save-at` saves at tstop. Restart emits the remaining print samples on the deck's original time grid. Full-run transient measurements resume with their accumulated values. Each checkpoint applies to one analog run.
+
+The checksummed `XAMSCKP2` image binds the circuit topology, device parameters and integrator configuration. It includes charge and flux history, adaptive step control, switch states, passive delay lines, and native TRAL linearizations. Native models must support a portable checkpoint. Models with arena-private state and callbacks without a portable identity report an error. Mixed-signal scheduler state requires the mixed-signal replay workflow.
+
+The workspace test suite includes the million-row, 1,024-probe scale test. Its waveform contains a time ramp, a repeating decimal sawtooth and 1,023 DC probes. To print the compressed size and elapsed zoom time for an optimized build, run the following command.
+
+```sh
+cargo test --offline --release -p zams-cli --test xwf2 full_scale_xwf2 -- --nocapture
+```

@@ -1,0 +1,391 @@
+//! Numerical qualification of the unlimited device equations before simulation.
+use crate::abi::{ANALYSIS_DC, ANALYSIS_NOISE, ANALYSIS_STATIC, ANALYSIS_TRAN, CALC_NOISE, GROUND};
+use crate::library::invalid;
+use crate::{OsdiArena, OsdiStateSnapshot, Result, SlotClass};
+use std::collections::BTreeMap;
+
+struct FrozenRhs {
+    resist: [Vec<f64>; 2],
+    charge: Option<[Vec<f64>; 2]>,
+}
+
+// A unit column and its negation cancel the bias-dependent RHS offset.
+fn frozen_rhs_pair(
+    len: usize,
+    col: usize,
+    mut load: impl FnMut(&mut [f64], &mut [f64]),
+) -> [Vec<f64>; 2] {
+    let mut probe = vec![0.; len];
+    [1., -1.].map(|sign| {
+        probe[col] = sign;
+        let mut rhs = vec![0.; len];
+        load(&mut rhs, &mut probe);
+        rhs
+    })
+}
+
+impl OsdiArena {
+    /// Check static current and transient current/charge derivatives, including
+    /// both polarities of MOS gate drive. Each finite-difference sample starts
+    /// from the same snapshot, restored again on success and failure.
+    /// The relative FD tolerance is 0.1%, with absolute floors of 1e-10 S and
+    /// 1e-19 F and an allowance for cancellation in the residual difference.
+    pub fn qualify(&mut self) -> Result<()> {
+        let start = self.snapshot();
+        let n = self.active_nodes();
+        let result: Result<()> = (|| {
+            // With internal unknowns a forced terminal bias is not a solved
+            // operating point. Use zero excitation for the noise measurement.
+            self.check_noise(&vec![0.; n])?;
+            let mut biases = Vec::new();
+            for scale in [0.05, 0.75] {
+                let mut bias = vec![0.; n];
+                for &col in &self.scatter().terminal_columns {
+                    bias[col as usize] = scale / (1. + f64::from(col));
+                }
+                // Give internal contacts on collapsible branches distinct
+                // potentials too. Equal intrinsic collector voltages put the
+                // MEXTRAM epilayer exactly on its forward/reverse boundary.
+                for pair in self.model().pairs.iter().filter(|p| p.node_2 != GROUND) {
+                    for node in [pair.node_1, pair.node_2] {
+                        let slot = self.scatter().node_mapping[node as usize];
+                        if self.scatter().slot_class.get(slot as usize)
+                            == Some(&SlotClass::Internal)
+                        {
+                            bias[slot as usize] = scale / (1. + f64::from(slot));
+                        }
+                    }
+                }
+                biases.push(bias);
+            }
+            // For MOS descriptors drive the gate and drain relative to the
+            // source/body. Include intrinsic nodes behind access resistances.
+            let terminals = &self.node_names()[..self.model().terminals];
+            if ["d", "g", "s"]
+                .iter()
+                .all(|t| terminals.iter().any(|n| n.eq_ignore_ascii_case(t)))
+            {
+                for (source, body) in [(0.025, -0.05), (0., 0.)] {
+                    for polarity in [-1., 1.] {
+                        let mut bias = vec![0.; n];
+                        for (name, &slot) in
+                            self.node_names().iter().zip(&self.scatter().node_mapping)
+                        {
+                            let volts = match name.to_ascii_lowercase().as_str() {
+                                "g" | "gp" | "gi" => 1.,
+                                "d" | "di" => 0.75,
+                                "s" | "si" => source,
+                                "b" | "bi" | "sbulk" | "dbulk" => body,
+                                _ => continue,
+                            };
+                            if slot != GROUND {
+                                bias[slot as usize] = polarity * volts;
+                            }
+                        }
+                        biases.push(bias);
+                    }
+                }
+            }
+            for bias in biases {
+                self.restore(&start)?;
+                let transfer = self.psp_noise_transfer(&bias)?;
+                for analysis in [ANALYSIS_DC | ANALYSIS_STATIC, ANALYSIS_TRAN] {
+                    self.restore(&start)?;
+                    self.check_jacobians(&bias, &start, analysis, transfer.as_ref())?;
+                }
+                if self.scatter().terminal_columns.len() == n {
+                    self.restore(&start)?;
+                    self.check_noise(&bias)?;
+                }
+            }
+            Ok(())
+        })();
+        self.restore(&start)?;
+        result.map_err(|e| match e {
+            crate::OsdiError::InvalidDescriptor(reason) => crate::OsdiError::QualificationFailed {
+                model: self.model().name.clone(),
+                reason,
+            },
+            other => other,
+        })
+    }
+
+    fn check_noise(&mut self, bias: &[f64]) -> Result<()> {
+        if self.model().noise_sources.is_empty() {
+            return Ok(());
+        }
+        self.eval(bias, 0., ANALYSIS_NOISE | CALC_NOISE)?;
+        let mut psd = vec![0.; self.model().noise_sources.len()];
+        let mut log_density = Vec::new();
+        for hz in [1., 1e6] {
+            self.load_densities(hz, &mut psd, &mut log_density)?;
+        }
+        Ok(())
+    }
+
+    // The ABI residual loaders also accumulate the discarded ground row here.
+    fn residual_with_ground(&self, reactive: bool) -> &[f64] {
+        &self
+            .storage
+            .values(self.layout.residual[usize::from(reactive)])[..=self.active_nodes()]
+    }
+    // A tied/grounded row can also contain heat or an algebraic constraint.
+    // In that case recover just its electrical contributions from the ABI's
+    // declared reactive residual slots. Ordinary rows use the loaded residual.
+    pub(super) fn check_total_charge(&self) -> Result<()> {
+        let n = self.active_nodes();
+        let mut electrical = vec![false; n + 1];
+        let mut other = electrical.clone();
+        for (&node, &is_electrical) in self
+            .scatter()
+            .node_mapping
+            .iter()
+            .zip(&self.model().electrical)
+        {
+            let row = if node == GROUND { n } else { node as usize };
+            if is_electrical {
+                electrical[row] = true;
+            } else {
+                other[row] = true;
+            }
+        }
+
+        let mut q = self.residual_with_ground(true).to_vec();
+        for (row, value) in q.iter_mut().enumerate() {
+            if other[row] {
+                *value = 0.;
+            }
+        }
+        let m = self.model();
+        for (i, &slot) in self.scatter().node_mapping.iter().enumerate() {
+            let row = if slot == GROUND {
+                self.active_nodes()
+            } else {
+                slot as usize
+            };
+            let offset = m.charge_offsets[i];
+            if other[row] && m.electrical[i] && offset != u32::MAX {
+                // Model::read checks the extent and alignment of every offset.
+                q[row] += unsafe {
+                    self.storage
+                        .ptr::<f64>(self.layout.inst + offset as usize)
+                        .read()
+                };
+            }
+        }
+        balance(
+            q.iter()
+                .zip(&electrical)
+                .filter_map(|(&q, &keep)| keep.then_some(q)),
+            "charge",
+        )
+    }
+
+    // With eval frozen, the DC RHS is affine in prev_solve with slope G.
+    // The transient RHS has slope G + alpha*C. Subtract its alpha=0 load
+    // from its alpha=1 load to isolate charge for implicit noise equations.
+    fn noise_rhs_columns(&self, dynamic: bool) -> BTreeMap<usize, FrozenRhs> {
+        let mut columns = BTreeMap::new();
+        let m = self.model();
+        let Some(dc) = m.spice_rhs_dc else {
+            return columns;
+        };
+        let map = self.scatter();
+        let len = self.active_nodes() + 1; // ABI mapping includes ground.
+        let (inst, model) = self.data();
+        for &node in &m.noise_nodes {
+            let col = map.node_mapping[node] as usize;
+            if map.slot_class.get(col) != Some(&SlotClass::SmallSignal) {
+                continue;
+            }
+            columns.entry(col).or_insert_with(|| {
+                let resist = frozen_rhs_pair(len, col, |rhs, v| unsafe {
+                    dc(inst, model, rhs.as_mut_ptr(), v.as_mut_ptr())
+                });
+                let charge = m.spice_rhs_tran.filter(|_| dynamic).map(|tran| {
+                    frozen_rhs_pair(len, col, |rhs, v| {
+                        let mut base = vec![0.; len];
+                        unsafe {
+                            tran(inst, model, base.as_mut_ptr(), v.as_mut_ptr(), 0.);
+                            tran(inst, model, rhs.as_mut_ptr(), v.as_mut_ptr(), 1.);
+                        }
+                        for (value, base) in rhs.iter_mut().zip(base) {
+                            *value -= base;
+                        }
+                    })
+                });
+                FrozenRhs { resist, charge }
+            });
+        }
+        columns
+    }
+
+    // PSP's I(NOII) is a white_noise source. Its deterministic value is zero,
+    // but its linearized drain/source transfer is sdint * sqrt(MULT) * migid.
+    // The published noise outputs independently determine that gain:
+    // cigid = migid * sqrt(S_igig) / sqid, sid = MULT * sqid^2.
+    fn psp_noise_transfer(&mut self, bias: &[f64]) -> Result<Option<(usize, Vec<f64>)>> {
+        let m = self.model();
+        if !matches!(m.name.as_str(), "PSP103VA" | "PSP103TVA" | "PSPNQS103VA") {
+            return Ok(None);
+        }
+        let Some((source, (_, pair))) =
+            m.noise_sources.iter().enumerate().find(|(_, (name, p))| {
+                name == "igig"
+                    && p.node_2 == GROUND
+                    && m.nodes
+                        .get(p.node_1 as usize)
+                        .is_some_and(|n| n == "flow(NOII)")
+            })
+        else {
+            return Ok(None);
+        };
+        let col = self.scatter().node_mapping[pair.node_1 as usize] as usize;
+        if self.scatter().slot_class.get(col) != Some(&SlotClass::Flow) {
+            return Ok(None);
+        }
+        let mut density = vec![0.; m.noise_sources.len()];
+        self.eval(bias, 0., ANALYSIS_NOISE | CALC_NOISE)?;
+        // Only igig enters this calculation. The forced internal voltages
+        // need not be a solved operating point for other noise sources.
+        self.load_native_densities(1., &mut density, &mut Vec::new())?;
+        if !density[source].is_finite() || density[source] < 0. {
+            return Err(invalid("invalid PSP igig noise density"));
+        }
+        let corr = self.get_opvar("cigid")?;
+        let gain = if corr == 0. {
+            0.
+        } else {
+            self.get_opvar("sdint")? * corr * (self.get_opvar("sid")? / density[source]).sqrt()
+        };
+        let mut transfer = vec![0.; bias.len() + 1];
+        for (name, sign) in [("DI", 1.), ("SI", -1.)] {
+            let node = self
+                .node_names()
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| invalid("missing PSP intrinsic noise terminal"))?;
+            let slot = self.scatter().node_mapping[node];
+            transfer[if slot == GROUND {
+                bias.len()
+            } else {
+                slot as usize
+            }] += sign * gain;
+        }
+        Ok(Some((col, transfer)))
+    }
+
+    fn check_jacobians(
+        &mut self,
+        bias: &[f64],
+        start: &OsdiStateSnapshot,
+        analysis: u32,
+        psp_transfer: Option<&(usize, Vec<f64>)>,
+    ) -> Result<()> {
+        let n = bias.len();
+        // The last row accumulates current and charge returned to circuit ground.
+        let row_of = |r: u32| if r == GROUND { n } else { r as usize };
+        let out = self.eval_dae_with_gmin(bias, 0., analysis, self.gmin, true)?;
+        let mut columns = vec![Vec::new(); n];
+        for ((&(r, c), &g), &cap) in out.scatter.jacobian.iter().zip(out.jr).zip(out.jq) {
+            if !g.is_finite() || !cap.is_finite() {
+                return Err(invalid(format!("nonfinite Jacobian slot ({r}, {c})")));
+            }
+            if c != GROUND {
+                columns[c as usize].push((row_of(r), [g, cap]));
+            }
+        }
+        let (conserved, max) = crate::purity::conservation(out.scatter, out.jq, 1e-9);
+        if !conserved {
+            return Err(invalid(format!(
+                "nonconserving charge Jacobian column, max sum {max:e}"
+            )));
+        }
+        let noise_rhs = self.noise_rhs_columns(analysis & ANALYSIS_STATIC == 0);
+        let nominal = [false, true].map(|reactive| self.residual_with_ground(reactive).to_vec());
+        if nominal.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(invalid("nonfinite residual at qualification bias"));
+        }
+        self.check_total_charge()?;
+        let mut trial = bias.to_vec();
+        for (col, entries) in columns.iter().enumerate() {
+            let mut jac = vec![[0.; 2]; n + 1];
+            for &(row, values) in entries {
+                jac[row][0] += values[0];
+                jac[row][1] += values[1];
+            }
+            let h = 1e-6 * (1. + bias[col].abs());
+            let hi = bias[col] + h;
+            let lo = bias[col] - h;
+            trial[col] = hi;
+            self.restore(start)?;
+            // Differentiate the residual-only path used by the solver, with
+            // the same DAE equations and native history as the Newton stamp.
+            self.eval_dae_with_gmin(&trial, 0., analysis, self.gmin, false)?;
+            let plus = [false, true].map(|reactive| self.residual_with_ground(reactive).to_vec());
+            trial[col] = lo;
+            self.restore(start)?;
+            self.eval_dae_with_gmin(&trial, 0., analysis, self.gmin, false)?;
+            for (kind, (upper, floor)) in plus.iter().zip([1e-10, 1e-19]).enumerate() {
+                if kind == 1 && analysis & ANALYSIS_STATIC != 0 {
+                    continue;
+                }
+                let lower = self.residual_with_ground(kind == 1);
+                for row in 0..=n {
+                    let (mut plus, mut minus, mut step) = (upper[row], lower[row], hi - lo);
+                    // Only a flat noiseless residual can omit a noise transfer.
+                    // A varying residual always supplies its own derivative.
+                    let flat = plus == nominal[kind][row] && plus == minus;
+                    if flat
+                        && (row != col || plus == 0.)
+                        && let Some(rhs) = noise_rhs.get(&col)
+                    {
+                        let samples = if kind == 0 {
+                            Some(&rhs.resist)
+                        } else {
+                            rhs.charge.as_ref()
+                        };
+                        if let Some([hi_rhs, lo_rhs]) = samples {
+                            (plus, minus, step) = (hi_rhs[row], lo_rhs[row], 2.);
+                        }
+                    }
+                    let mut fd = (plus - minus) / step;
+                    if kind == 0
+                        && flat
+                        && row != col
+                        && let Some((flow, gains)) = psp_transfer
+                        && col == *flow
+                    {
+                        fd = gains[row];
+                    }
+                    let expected = jac[row][kind];
+                    // Include cancellation when a small derivative rides on a large DC offset.
+                    let roundoff = 16. * f64::EPSILON * plus.abs().max(minus.abs()) / step;
+                    let tol = floor + 1e-3 * fd.abs().max(expected.abs()) + roundoff;
+                    if !fd.is_finite() || !expected.is_finite() || (fd - expected).abs() > tol {
+                        let which = ["dF/dV", "dQ/dV"][kind];
+                        return Err(invalid(format!(
+                            "{which} row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
+                        )));
+                    }
+                }
+            }
+            trial[col] = bias[col];
+        }
+        Ok(())
+    }
+}
+
+fn balance(values: impl Iterator<Item = f64>, what: &str) -> Result<()> {
+    let mut sum = 0.;
+    let mut norm = 0.;
+    for value in values {
+        sum += value;
+        norm += value.abs();
+    }
+    if !norm.is_finite() || sum.abs() > 1e-18 + 1e-9 * norm {
+        Err(invalid(format!("nonconserving {what}, sum {sum:e}")))
+    } else {
+        Ok(())
+    }
+}

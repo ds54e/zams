@@ -1,0 +1,9 @@
+[package]
+repository.workspace = true
+name = "zams-osdi"
+version = "0.2.0-rc1"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+libloading = "0.8.9"

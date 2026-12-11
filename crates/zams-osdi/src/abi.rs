@@ -1,0 +1,254 @@
+//! OSDI wire types. The 0.4 descriptor has a different stride and noise signature.
+use std::ffi::{c_char, c_void};
+pub type Data = *mut c_void;
+pub const OSDI_VERSION_MAJOR_CURR: u32 = 0;
+pub const OSDI_VERSION_MINOR_CURR: u32 = 3;
+pub const PARA_TY_MASK: u32 = 3;
+pub const PARA_TY_REAL: u32 = 0;
+pub const PARA_TY_INT: u32 = 1;
+pub const PARA_TY_STR: u32 = 2;
+pub const PARA_KIND_MASK: u32 = 3 << 30;
+pub const PARA_KIND_MODEL: u32 = 0 << 30;
+pub const PARA_KIND_INST: u32 = 1 << 30;
+pub const PARA_KIND_OPVAR: u32 = 2 << 30;
+pub const ACCESS_FLAG_READ: u32 = 0;
+pub const ACCESS_FLAG_SET: u32 = 1;
+pub const ACCESS_FLAG_INSTANCE: u32 = 4;
+pub const JACOBIAN_ENTRY_RESIST_CONST: u32 = 1;
+pub const JACOBIAN_ENTRY_REACT_CONST: u32 = 2;
+pub const JACOBIAN_ENTRY_RESIST: u32 = 4;
+pub const JACOBIAN_ENTRY_REACT: u32 = 8;
+pub const CALC_RESIST_RESIDUAL: u32 = 1;
+pub const CALC_REACT_RESIDUAL: u32 = 2;
+pub const CALC_RESIST_JACOBIAN: u32 = 4;
+pub const CALC_REACT_JACOBIAN: u32 = 8;
+pub const NOISE_TYPE_WHITE: u32 = 0;
+pub const NOISE_TYPE_FLICKER: u32 = 1;
+pub const CALC_NOISE: u32 = 16;
+pub const CALC_OP: u32 = 32;
+pub const CALC_RESIST_LIM_RHS: u32 = 64;
+pub const CALC_REACT_LIM_RHS: u32 = 128;
+pub const ENABLE_LIM: u32 = 256;
+pub const INIT_LIM: u32 = 512;
+pub const ANALYSIS_NOISE: u32 = 1024;
+pub const ANALYSIS_DC: u32 = 2048;
+pub const ANALYSIS_AC: u32 = 4096;
+pub const ANALYSIS_TRAN: u32 = 8192;
+pub const ANALYSIS_IC: u32 = 16384;
+pub const ANALYSIS_STATIC: u32 = 32768;
+pub const ANALYSIS_NODESET: u32 = 65536;
+pub const EVAL_RET_FLAG_LIM: u32 = 1;
+pub const EVAL_RET_FLAG_FATAL: u32 = 2;
+pub const EVAL_RET_FLAG_FINISH: u32 = 4;
+pub const EVAL_RET_FLAG_STOP: u32 = 8;
+pub const LOG_LVL_MASK: u32 = 7;
+pub const LOG_LVL_DEBUG: u32 = 0;
+pub const LOG_LVL_DISPLAY: u32 = 1;
+pub const LOG_LVL_INFO: u32 = 2;
+pub const LOG_LVL_WARN: u32 = 3;
+pub const LOG_LVL_ERR: u32 = 4;
+pub const LOG_LVL_FATAL: u32 = 5;
+pub const LOG_FMT_ERR: u32 = 16;
+pub const INIT_ERR_OUT_OF_BOUNDS: u32 = 1;
+
+/// Host-side alias for a reactive contribution. There is no separate pointer flag
+/// in OSDI 0.3/0.4. The actual binding test is `react_ptr_off != u32::MAX`.
+pub const JACOBIAN_ENTRY_REACT_PTR: u32 = JACOBIAN_ENTRY_REACT;
+pub const GROUND: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiLimFunction {
+    pub name: *mut c_char,
+    pub num_args: u32,
+    pub func_ptr: Data,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiSimParas {
+    pub names: *mut *mut c_char,
+    pub vals: *mut f64,
+    pub names_str: *mut *mut c_char,
+    pub vals_str: *mut *mut c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiSimInfo {
+    pub paras: OsdiSimParas,
+    pub abstime: f64,
+    pub prev_solve: *mut f64,
+    pub prev_state: *mut f64,
+    pub next_state: *mut f64,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union OsdiInitErrorPayload {
+    pub parameter_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiInitError {
+    pub code: u32,
+    pub payload: OsdiInitErrorPayload,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiInitInfo {
+    pub flags: u32,
+    pub num_errors: u32,
+    pub errors: *mut OsdiInitError,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiNodePair {
+    pub node_1: u32,
+    pub node_2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiJacobianEntry {
+    pub nodes: OsdiNodePair,
+    pub react_ptr_off: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiNode {
+    pub name: *mut c_char,
+    pub units: *mut c_char,
+    pub residual_units: *mut c_char,
+    pub resist_residual_off: u32,
+    pub react_residual_off: u32,
+    pub resist_limit_rhs_off: u32,
+    pub react_limit_rhs_off: u32,
+    pub is_flow: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiParamOpvar {
+    pub name: *mut *mut c_char,
+    pub num_alias: u32,
+    pub description: *mut c_char,
+    pub units: *mut c_char,
+    pub flags: u32,
+    pub len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiNoiseSource {
+    pub name: *mut c_char,
+    pub nodes: OsdiNodePair,
+}
+
+/// Delay metadata from the OSDI 0.4 descriptor.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiAbsDelayInfo {
+    pub input_node_1: u32,
+    pub input_node_2: u32,
+    pub output_node: u32,
+    pub delay_offset: u32,
+    pub max_delay_offset: u32,
+}
+
+pub type Access = unsafe extern "C" fn(Data, Data, u32, u32) -> Data;
+pub type SetupModel = unsafe extern "C" fn(Data, Data, *mut OsdiSimParas, *mut OsdiInitInfo);
+pub type SetupInstance =
+    unsafe extern "C" fn(Data, Data, Data, f64, u32, *mut OsdiSimParas, *mut OsdiInitInfo);
+pub type Eval = unsafe extern "C" fn(Data, Data, Data, *mut OsdiSimInfo) -> u32;
+pub type Load = unsafe extern "C" fn(Data, Data, *mut f64);
+pub type Jacobian = unsafe extern "C" fn(Data, Data);
+pub type JacobianScaled = unsafe extern "C" fn(Data, Data, f64);
+pub type Noise03 = unsafe extern "C" fn(Data, Data, f64, *mut f64, *mut f64);
+pub type Noise04 = unsafe extern "C" fn(Data, Data, f64, *mut f64);
+pub type NoiseParams = unsafe extern "C" fn(Data, Data, *mut f64, *mut f64);
+pub type OsdiDescriptor = DescriptorFields<Noise03>;
+
+#[repr(C)]
+pub struct DescriptorFields<N> {
+    pub name: *mut c_char,
+    pub num_nodes: u32,
+    pub num_terminals: u32,
+    pub nodes: *mut OsdiNode,
+    pub num_jacobian_entries: u32,
+    pub jacobian_entries: *mut OsdiJacobianEntry,
+    pub num_collapsible: u32,
+    pub collapsible: *mut OsdiNodePair,
+    pub collapsed_offset: u32,
+    pub noise_sources: *mut OsdiNoiseSource,
+    pub num_noise_src: u32,
+    pub num_params: u32,
+    pub num_instance_params: u32,
+    pub num_opvars: u32,
+    pub param_opvar: *mut OsdiParamOpvar,
+    pub node_mapping_offset: u32,
+    pub jacobian_ptr_resist_offset: u32,
+    pub num_states: u32,
+    pub state_idx_off: u32,
+    pub bound_step_offset: u32,
+    pub instance_size: u32,
+    pub model_size: u32,
+    pub access: Option<Access>,
+    pub setup_model: Option<SetupModel>,
+    pub setup_instance: Option<SetupInstance>,
+    pub eval: Option<Eval>,
+    pub load_noise: Option<N>,
+    pub load_residual_resist: Option<Load>,
+    pub load_residual_react: Option<Load>,
+    pub load_limit_rhs_resist: Option<Load>,
+    pub load_limit_rhs_react: Option<Load>,
+    pub load_spice_rhs_dc: Option<unsafe extern "C" fn(Data, Data, *mut f64, *mut f64)>,
+    pub load_spice_rhs_tran: Option<unsafe extern "C" fn(Data, Data, *mut f64, *mut f64, f64)>,
+    pub load_jacobian_resist: Option<Jacobian>,
+    pub load_jacobian_react: Option<JacobianScaled>,
+    pub load_jacobian_tran: Option<JacobianScaled>,
+}
+
+#[repr(C)]
+pub struct OsdiDescriptor04 {
+    pub base: DescriptorFields<Noise04>,
+    pub given_flag_model: Option<unsafe extern "C" fn(Data, u32) -> u32>,
+    pub given_flag_instance: Option<unsafe extern "C" fn(Data, u32) -> u32>,
+    pub num_resistive_jacobian_entries: u32,
+    pub num_reactive_jacobian_entries: u32,
+    pub write_jacobian_array_resist: Option<Load>,
+    pub write_jacobian_array_react: Option<Load>,
+    pub num_inputs: u32,
+    pub inputs: *mut OsdiNodePair,
+    pub load_jacobian_with_offset_resist: Option<unsafe extern "C" fn(Data, Data, usize)>,
+    pub load_jacobian_with_offset_react: Option<unsafe extern "C" fn(Data, Data, usize)>,
+    pub unknown_nature: Data,
+    pub residual_nature: Data,
+    pub noise_source_type: *mut u32,
+    pub load_noise_params: Option<NoiseParams>,
+    pub absdelay_count: u32,
+    pub absdelay_info: *const OsdiAbsDelayInfo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OsdiAbsDelayInfo;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn absdelay_info_matches_osdi_0_4_header() {
+        assert_eq!(size_of::<OsdiAbsDelayInfo>(), 20);
+        assert_eq!(align_of::<OsdiAbsDelayInfo>(), align_of::<u32>());
+        assert_eq!(offset_of!(OsdiAbsDelayInfo, input_node_1), 0);
+        assert_eq!(offset_of!(OsdiAbsDelayInfo, input_node_2), 4);
+        assert_eq!(offset_of!(OsdiAbsDelayInfo, output_node), 8);
+        assert_eq!(offset_of!(OsdiAbsDelayInfo, delay_offset), 12);
+        assert_eq!(offset_of!(OsdiAbsDelayInfo, max_delay_offset), 16);
+    }
+}

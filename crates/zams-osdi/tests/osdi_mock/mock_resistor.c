@@ -1,0 +1,174 @@
+#define MODEL_NAME "resistor"
+#define N 2
+#define T 2
+#if defined(MISSING_CHARGE_RETURN) || defined(CONSTANT_CHARGE)
+#define HAS_CHARGE 1
+#else
+#define HAS_CHARGE 0
+#endif
+#define COLLAPSES 0
+#define PARAMS 3
+#define INST_PARAMS 1
+#define BOUND X
+#define STATES 0
+#include "device.h"
+
+static char *node_names[]={"p","n"};
+static OsdiParamOpvar params[]={
+    PARAM("label",PARA_KIND_INST,PARA_TY_STR),
+    {.name=(char *[]){"R","resistance"},.num_alias=1,.flags=PARA_TY_REAL},
+    PARAM("scale",PARA_KIND_MODEL,PARA_TY_INT),
+    PARAM("current",PARA_KIND_OPVAR,PARA_TY_REAL),
+};
+static void *access_param(void *inst,void *model,uint32_t id,uint32_t flags) {
+    Instance *i=inst; Model *m=model;
+    switch(id) {
+    case 0: return flags & ACCESS_FLAG_INSTANCE ? &i->label : &m->label;
+    case 1: if (flags & ACCESS_FLAG_SET) m->r_given=true; return &m->r;
+    case 2: return &m->scale;
+    case 3: return &i->op;
+    default: return NULL;
+    }
+}
+static void configure(Model *m,OsdiInitInfo *out) {
+    if (!m->r_given) m->r=1000.0;
+    if (m->r<=0) {
+        out->num_errors=1;
+        out->errors=calloc(1,sizeof(*out->errors));
+        out->errors[0]=(OsdiInitError){INIT_ERR_OUT_OF_BOUNDS,{.parameter_id=1}};
+    }
+    if (!m->scale) m->scale=1;
+    if (!m->label) m->label="default";
+}
+static void initialize(Instance *i,Model *m) {if (!i->label) i->label=m->label;}
+static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
+    double g=m->scale/m->r;
+    i->op=g*(s->prev_solve[i->mapping[0]]-s->prev_solve[i->mapping[1]]);
+#ifdef WRONG_RESIDUAL
+    if (!(s->flags & CALC_RESIST_JACOBIAN)) i->op *= 2;
+#endif
+#ifdef TIME_DEPENDENT
+    if (s->flags & ANALYSIS_TRAN) i->op+=s->abstime;
+#endif
+#ifdef TRANSIENT_HISTORY
+    if ((s->flags & ANALYSIS_TRAN) && s->abstime>0) {
+        i->op+=i->hidden;
+        i->hidden+=1e-5;
+    }
+#endif
+#ifdef LIMITED_TRANSIENT_HISTORY
+    if ((s->flags & ANALYSIS_TRAN) && (s->flags & ENABLE_LIM)) {
+        i->op+=i->hidden;
+        i->hidden+=1e-5;
+    }
+#endif
+#ifdef HIGH_BIAS_HISTORY
+    if ((s->flags & ANALYSIS_TRAN) && s->prev_solve[i->mapping[0]] > 0.5) {
+        i->op+=i->hidden;
+        i->hidden+=1e-5;
+    }
+#endif
+#ifdef TIME_STEP_HISTORY
+    if (s->flags & ANALYSIS_TRAN) {
+        if (i->hidden>0 && s->abstime>i->hidden) i->op+=1e-5;
+        i->hidden=s->abstime;
+    }
+#endif
+#ifdef MISSING_CHARGE_RETURN
+    i->q[0]=1e-14*s->prev_solve[i->mapping[0]];
+    i->c[0]=1e-14;
+#endif
+#ifdef TIME_ONLY_CHARGE
+    double t=fmax(s->abstime-2.0,0.0);
+    i->q[0]=1e-6*t*t*t;
+    i->q[1]=-i->q[0];
+#endif
+#ifdef CONSTANT_CHARGE
+    i->q[0]=1e-14;
+#endif
+#ifdef VERSION_04
+    if ((s->flags & (CALC_NOISE | ANALYSIS_NOISE)) == (CALC_NOISE | ANALYSIS_NOISE)) {
+        double v = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
+        i->bound = 1.e-18 * (1.0 + v*v);
+    } else {
+        i->bound = NAN;
+    }
+#endif
+    branch(i->f,i->g,0,1,i->op,g);
+#ifdef COLORED_FLOW
+    // Negative fixtures replace the physical flow dependence in row 0.
+#ifdef WRONG_FLOW_FD
+    // A genuine nonzero residual derivative must still be checked against g.
+    i->f[0] += g * 0.5 * s->prev_solve[i->mapping[1]];
+#elif defined(FLAT_FLOW_FD)
+    i->f[0] = g*s->prev_solve[i->mapping[0]];
+#endif
+#endif
+#ifdef WRONG_G
+    i->g[1] += 0.125;
+#endif
+#ifdef CARD_WRONG_G
+    if (m->scale == 2) i->g[1] += 0.125;
+#endif
+#ifdef REPORT_EVAL_FLAGS
+    i->op=s->flags;
+#endif
+    return 0;
+}
+#ifdef VERSION_04
+// The second source is colored. Even a source named igig is an ordinary
+// branch current for this model.
+static void load_noise(void *inst, void *model, double freq, double *dst) {
+    (void)model; (void)freq;
+    Instance *i = inst;
+    // Retain the analytic branch PSD of 1e-18 * (1 + V^2) in total.
+    dst[0] = 0.5 * i->bound;
+    dst[1] = 1.e-15 / freq;
+#ifdef ZERO_COLORED_PSD
+    dst[1] = 0.;
+#endif
+#ifdef BAND_COLORED_PSD
+    if (freq != ((Model *)model)->r) dst[1] = 0.;
+#endif
+#ifdef BAD_COLORED_PSD
+    if (freq > 100.) dst[1] = -1.e-20;
+#endif
+#ifdef BAD_WHITE_PSD
+    dst[0] = NAN;
+#endif
+    dst[2] = 0.25 * i->bound;
+    dst[3] = 0.125 * i->bound;
+    dst[4] = 0.125 * i->bound;
+}
+#ifdef ZERO_COLORED_PSD
+static void load_noise_params(void *inst, void *model, double *power, double *exponent) {
+    load_noise(inst, model, 1., power);
+    for (size_t k=0; k<5; k++) exponent[k] = k==1 ? 1. : 0.;
+}
+#endif
+static void set_noise(OsdiDescriptor *d) {
+    static OsdiNoiseSource src[] = {
+        {"idid", {0,1}}, {"igs", {0,1}}, {"flicker", {0,1}},
+        {"igig", {1,0}}, {"unlisted", {0,1}}
+    };
+    static uint32_t types[] = {
+        NOISE_TYPE_WHITE, NOISE_TYPE_FLICKER, NOISE_TYPE_WHITE,
+        NOISE_TYPE_WHITE, NOISE_TYPE_WHITE
+    };
+#ifdef COLORED_FLOW
+    nodes[1].is_flow = true;
+    for (size_t k=0; k<sizeof(src)/sizeof(src[0]); k++) {
+        src[k].nodes = (OsdiNodePair){k==1 ? 1 : 0, X};
+    }
+#endif
+    d->noise_sources = src;
+    d->num_noise_src = sizeof(src)/sizeof(src[0]);
+    d->noise_source_type = types;
+    d->load_noise = load_noise;
+#ifdef ZERO_COLORED_PSD
+    d->load_noise_params = load_noise_params;
+#endif
+}
+#define MOCK_NOISE
+#endif
+#include "descriptor.h"

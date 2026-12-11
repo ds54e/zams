@@ -1,0 +1,1256 @@
+//! Typed scalar expressions for branch contributions of the form `f(V) + ddt(q(V))`.
+//! Node indices and register operands are bound during elaboration. Parameters are
+//! resolved in the defining instance. Each contribution retains its branch orientation.
+//! The scalar subset includes arithmetic, powers, exp, ln, sqrt, sin, cos,
+//! tanh and limexp. `ddx(e, V(p))` differentiates a smooth scalar expression
+//! before voltage seeding, so current and charge Jacobians include its second
+//! partials. Time-differentiated quantities may be added, subtracted and
+//! scaled by time-independent constants. `$vt` and `$temperature` are constant at a deck point.
+//! Additive white and flicker noise on current branches have separate small-signal expressions.
+//! Each unconditional `idt(u)` reads an auxiliary state with residual `-u` and
+//! charge equal to the state. Feedback must determine its DC operating point.
+//! An unconditional `absdelay(u, td)` with positive constant duration reads a
+//! solver-owned delayed output. Its launch contribution supplies -u and the
+//! analytic derivatives. Zero duration lowers directly to u.
+//! Conditional current laws select the active arm's value and Jacobian. A
+//! differentiated contribution must be evaluated unconditionally. Strict compilation
+//! and solver binding reject a voltage-controlled current switch unless the compiler
+//! can establish that the branch currents agree at the threshold (VAMS-TYPE004).
+
+mod continuity;
+mod eval;
+mod feedback;
+pub use eval::{BranchValue, Evaluation, DEFAULT_TEMPERATURE_K};
+
+use crate::ast::{
+    AccessKind, AnalogStmt, BinaryOp as Binary, BranchAccess, Diagnostic, Expr, Span, UnaryOp,
+};
+use std::collections::BTreeMap;
+
+/// Features of a compiled program. Bits describe the local evaluator's contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities(u32);
+
+impl Capabilities {
+    /// The law has no time derivative.
+    pub const MEMORYLESS: u32 = 1 << 0;
+    /// Evaluation provides charge and its voltage derivatives for time integration.
+    pub const DDT: u32 = 1 << 1;
+    /// The deterministic law contains limexp sites.
+    pub const LIMEXP: u32 = 1 << 2;
+    /// Solver integration capabilities.
+    pub const TRAL: u32 = 1 << 3;
+    /// Smooth current/charge stamps support deterministic adjoint tape replay.
+    pub const ADJOINT: u32 = 1 << 4;
+    pub const CHECKPOINT: u32 = 1 << 5;
+    /// Evaluation uses the selected piece of a conditional law at the current bias.
+    pub const PIECEWISE: u32 = 1 << 6;
+    /// Evaluation also supplies an auxiliary equation for each idt call.
+    pub const IDT: u32 = 1 << 7;
+    /// The partition reads solver-owned transport delay outputs.
+    pub const ABSDELAY: u32 = 1 << 8;
+
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub fn contains(self, bits: u32) -> bool {
+        self.0 & bits == bits
+    }
+}
+
+/// One oriented contribution. An absent endpoint denotes the reference potential.
+#[derive(Clone, Debug)]
+pub struct Contribution {
+    pub kind: AccessKind,
+    span: Span,
+    pub positive: Option<usize>,
+    pub negative: Option<usize>,
+    f: usize,
+    q: Option<usize>,
+}
+
+type Terminals = (Option<usize>, Option<usize>);
+
+/// One independent, one-sided current noise source (A²/Hz at the operating bias).
+#[derive(Clone, Debug)]
+pub struct NoiseRow {
+    pub positive: Option<usize>,
+    pub negative: Option<usize>,
+    pub label: Option<String>,
+    pub span: Span,
+    ops: Vec<(Op, Span)>,
+    power: usize,
+    exponent: usize, // Register zero holds the white spectrum's constant exponent.
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Unary {
+    Not,
+    Neg,
+    Exp,
+    Ln,
+    Sqrt,
+    Sin,
+    Cos,
+    Tanh,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PowPartial {
+    Base,
+    Exponent,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Constant(f64),
+    ThermalVoltage,
+    Temperature,
+    /// Skip an inactive arm, including its domain checks and limiter updates.
+    Guard {
+        cond: usize,
+        when: bool,
+        end: usize,
+    },
+    Select {
+        cond: usize,
+        yes: usize,
+        no: usize,
+    },
+    Voltage(Option<usize>, Option<usize>),
+    State(usize),
+    Delayed(usize),
+    Unary(Unary, usize),
+    Binary(Binary, usize, usize),
+    /// Domain-aware scalar partials used by the symbolic power rule.
+    PowSlope(PowPartial, usize, usize),
+    LimExp {
+        arg: usize,
+        site: usize,
+    },
+}
+
+/// Register indices of the instantaneous part and optional differentiated quantity.
+/// A constant gain can be moved inside ddt when distributing products.
+#[derive(Clone, Copy)]
+struct Parts {
+    f: usize,
+    q: Option<usize>,
+    constant: bool,
+}
+
+impl Parts {
+    fn scalar(f: usize, constant: bool) -> Self {
+        Self {
+            f,
+            q: None,
+            constant,
+        }
+    }
+
+    fn scalar_arg(self, span: Span) -> Result<usize, Diagnostic> {
+        if self.q.is_some() {
+            Err(error(span, "nonlinear or nested use of ddt"))
+        } else {
+            Ok(self.f)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    map: &'a dyn Fn(&str) -> Option<String>,
+    params: &'a BTreeMap<String, f64>,
+    conditional: bool,
+    noise_power: bool,
+    differentiating: bool,
+}
+
+impl Scope<'_> {
+    fn conditional(self) -> Self {
+        Self {
+            conditional: true,
+            ..self
+        }
+    }
+}
+
+/// Evaluatable analog partition. Instructions are in dependency order.
+#[derive(Clone)]
+pub struct TypedAnalogIr {
+    pub(crate) top_ports: Vec<String>,
+    nodes: Vec<String>,
+    ops: Vec<(Op, Span)>,
+    contributions: Vec<Contribution>,
+    noise_rows: Vec<NoiseRow>,
+    flicker_rows: Vec<NoiseRow>,
+    integrators: Vec<Integrator>,
+    delay_taps: Vec<DelayTapSite>,
+    limiter_count: usize,
+    has_absdelay: bool,
+}
+
+/// One auxiliary equation with instantaneous residual -u and charge z.
+#[derive(Clone, Copy, Debug)]
+struct Integrator {
+    residual: usize,
+    state: usize,
+    span: Span,
+}
+
+/// One unconditional positive transport delay, in dependency order.
+#[derive(Clone, Copy, Debug)]
+pub struct DelayTapSite {
+    pub td: f64,
+    pub span: Span,
+    // Registers for -u(x) and the solver-owned delayed value.
+    launch: usize,
+    output: usize,
+}
+
+impl Default for TypedAnalogIr {
+    fn default() -> Self {
+        Self {
+            top_ports: Vec::new(),
+            nodes: Vec::new(),
+            ops: vec![(Op::Constant(0.), Span::default())],
+            contributions: Vec::new(),
+            noise_rows: Vec::new(),
+            flicker_rows: Vec::new(),
+            integrators: Vec::new(),
+            delay_taps: Vec::new(),
+            limiter_count: 0,
+            has_absdelay: false,
+        }
+    }
+}
+
+fn error(span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error("VAMS-TYPE001", span, message)
+}
+
+// The portable identity describes the executable registers and their wiring.
+// Source spans remain available on individual records for diagnostics.
+impl std::fmt::Debug for TypedAnalogIr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ops = |code: &[(Op, Span)]| code.iter().map(|&(op, _)| op).collect::<Vec<_>>();
+        let noise = |rows: &[NoiseRow]| {
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.positive,
+                        r.negative,
+                        r.label.clone(),
+                        ops(&r.ops),
+                        r.power,
+                        r.exponent,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        f.debug_struct("TypedAnalogIr")
+            .field("top_ports", &self.top_ports)
+            .field("nodes", &self.nodes)
+            .field("ops", &ops(&self.ops))
+            .field(
+                "contributions",
+                &self
+                    .contributions
+                    .iter()
+                    .map(|r| (r.kind, r.positive, r.negative, r.f, r.q))
+                    .collect::<Vec<_>>(),
+            )
+            .field("noise_rows", &noise(&self.noise_rows))
+            .field("flicker_rows", &noise(&self.flicker_rows))
+            .field(
+                "integrators",
+                &self
+                    .integrators
+                    .iter()
+                    .map(|r| (r.residual, r.state))
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "delay_taps",
+                &self
+                    .delay_taps
+                    .iter()
+                    .map(|r| (r.td, r.launch, r.output))
+                    .collect::<Vec<_>>(),
+            )
+            .field("limiter_count", &self.limiter_count)
+            .finish()
+    }
+}
+
+impl TypedAnalogIr {
+    /// FNV-1a identity of the elaborated law, independent of source locations.
+    pub fn fingerprint(&self) -> u64 {
+        Self::hash_law(&format!("{self:?}"))
+    }
+
+    /// IR portion of the 9a094ef typed-device checkpoint identity. That
+    /// writer hashed the expanded, span-free law before appending temperature.
+    pub fn legacy_fingerprint(&self) -> u64 {
+        Self::hash_law(&format!("{self:#?}"))
+    }
+
+    fn hash_law(law: &str) -> u64 {
+        law.bytes().fold(0xcbf29ce484222325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    /// External terminals declared by the top module, including unused ports.
+    pub fn top_ports(&self) -> &[String] {
+        &self.top_ports
+    }
+
+    /// Voltage input order, also used for Jacobian columns and branch terminals.
+    pub fn nodes(&self) -> &[String] {
+        &self.nodes
+    }
+
+    /// Branches in evaluation order. Multiple contributions to a branch are additive.
+    pub fn contributions(&self) -> &[Contribution] {
+        &self.contributions
+    }
+
+    /// White current noise sources in elaboration order.
+    pub fn noise_rows(&self) -> &[NoiseRow] {
+        &self.noise_rows
+    }
+
+    /// Power-law current noise sources in elaboration order.
+    pub fn flicker_rows(&self) -> &[NoiseRow] {
+        &self.flicker_rows
+    }
+
+    /// Whether this law declares a flicker process, independent of its power
+    /// at any particular operating point.
+    pub fn declares_flicker_noise(&self) -> bool {
+        !self.flicker_rows.is_empty()
+    }
+
+    /// Source locations of the idt states, in evaluator input order after the voltages.
+    pub fn integrator_sites(&self) -> impl ExactSizeIterator<Item = Span> + '_ {
+        self.integrators.iter().map(|eq| eq.span)
+    }
+
+    /// The last evaluator inputs are the delayed outputs, in this order.
+    pub fn delay_taps(&self) -> &[DelayTapSite] {
+        &self.delay_taps
+    }
+
+    /// Bind each site to its solver-allocated (launch, output) unknowns.
+    /// The returned local current law stamps -u(x) on the launch row and
+    /// reads the output voltage. The solver supplies both unit diagonals,
+    /// the transport equation, and all accepted-step history.
+    pub fn bind_delay_taps<N>(
+        mut self,
+        mut nodes: Vec<N>,
+        mut allocate: impl FnMut(DelayTapSite) -> Result<(N, N), Diagnostic>,
+    ) -> Result<(Self, Vec<N>), Diagnostic> {
+        if nodes.len() != self.nodes.len() {
+            return Err(error(
+                Span::default(),
+                "expected one terminal per typed node",
+            ));
+        }
+        for (i, site) in std::mem::take(&mut self.delay_taps).into_iter().enumerate() {
+            let (a, y) = allocate(site)?;
+            let launch = nodes.len();
+            nodes.extend([a, y]);
+            self.nodes
+                .extend([format!("@absdelay[{i}].a"), format!("@absdelay[{i}].y")]);
+            self.ops[site.output].0 = Op::Voltage(Some(launch + 1), None);
+            self.contributions.push(Contribution {
+                kind: AccessKind::Current,
+                positive: Some(launch),
+                negative: None,
+                f: site.launch,
+                q: None,
+                span: site.span,
+            });
+        }
+        Ok((self, nodes))
+    }
+
+    /// Node voltages followed by idt states and delayed output values.
+    pub fn input_count(&self) -> usize {
+        self.nodes.len() + self.integrators.len() + self.delay_taps.len()
+    }
+
+    pub fn capabilities(&self) -> Capabilities {
+        let mut bits = if !self.integrators.is_empty()
+            || self.contributions.iter().any(|row| row.q.is_some())
+        {
+            Capabilities::DDT
+        } else if self.delay_taps.is_empty() {
+            Capabilities::MEMORYLESS
+        } else {
+            0
+        };
+        if !self.delay_taps.is_empty() {
+            bits |= Capabilities::ABSDELAY;
+        }
+        if !self.integrators.is_empty() {
+            bits |= Capabilities::IDT;
+        }
+        if self.limiter_count > 0 {
+            bits |= Capabilities::LIMEXP;
+        }
+        if self.ops.iter().any(|(op, _)| {
+            matches!(
+                op,
+                Op::Guard { .. }
+                    | Op::Select { .. }
+                    | Op::Unary(Unary::Not, _)
+                    | Op::Binary(
+                        Binary::Eq
+                            | Binary::Ne
+                            | Binary::Lt
+                            | Binary::Le
+                            | Binary::Gt
+                            | Binary::Ge
+                            | Binary::And
+                            | Binary::Or,
+                        ..
+                    )
+            )
+        }) {
+            bits |= Capabilities::PIECEWISE;
+        }
+        // Smooth current/charge stamps replay their analytic Jacobians at any bias.
+        if bits & (Capabilities::PIECEWISE | Capabilities::IDT | Capabilities::ABSDELAY) == 0
+            && !self.contributions.is_empty()
+            && self
+                .contributions
+                .iter()
+                .all(|r| r.kind == AccessKind::Current)
+        {
+            bits |= Capabilities::ADJOINT;
+        }
+        if self.has_absdelay && bits & (Capabilities::PIECEWISE | Capabilities::IDT) == 0 {
+            bits |= Capabilities::CHECKPOINT;
+        }
+        Capabilities(bits)
+    }
+
+    /// Check the subset a stateless current/charge stamp can implement.
+    pub fn validate_current_law(&self) -> Result<(), Diagnostic> {
+        if let Some(site) = self.delay_taps.first() {
+            return Err(error(
+                site.span,
+                "absdelay requires binding solver delay taps before stamping a local current law",
+            ));
+        }
+        let caps = self.capabilities();
+        let solver_features = Capabilities::TRAL | Capabilities::ADJOINT | Capabilities::CHECKPOINT;
+        if !matches!(
+            caps.bits()
+                & !(solver_features
+                    | Capabilities::PIECEWISE
+                    | Capabilities::IDT
+                    | Capabilities::LIMEXP),
+            Capabilities::MEMORYLESS | Capabilities::DDT
+        ) {
+            return Err(error(
+                Span::default(),
+                "unsupported typed device capabilities",
+            ));
+        }
+        if self.contributions.is_empty() {
+            return Err(error(Span::default(), "expected a current contribution"));
+        }
+        if let Some(row) = self
+            .contributions
+            .iter()
+            .find(|row| row.kind != AccessKind::Current)
+        {
+            return Err(error(
+                row.span,
+                "typed device requires an I(p,n) contribution",
+            ));
+        }
+        self.validate_current_continuity()
+    }
+
+    /// Whether a deterministic stamp needs an implicit reference terminal.
+    pub fn uses_reference(&self) -> bool {
+        self.contributions
+            .iter()
+            .any(|c| c.positive.is_none() || c.negative.is_none())
+            || self
+                .ops
+                .iter()
+                .any(|(op, _)| matches!(op, Op::Voltage(None, _) | Op::Voltage(_, None)))
+    }
+
+    /// Structural voltage and state dependencies of each branch charge, including the reference
+    /// terminal (`None`). A zero slope at one bias does not remove a dependency.
+    pub fn charge_inputs(&self) -> Vec<Vec<Option<usize>>> {
+        let mut inputs = vec![Vec::new(); self.contributions.len()];
+        let mut depends = vec![false; self.ops.len()];
+        for col in (0..self.input_count()).map(Some).chain([None]) {
+            for (i, &(op, _)) in self.ops.iter().enumerate() {
+                depends[i] = match op {
+                    Op::Constant(_) | Op::Temperature | Op::ThermalVoltage | Op::Guard { .. } => {
+                        false
+                    }
+                    Op::Select { cond, yes, no } => depends[cond] || depends[yes] || depends[no],
+                    Op::Voltage(p, n) => p != n && (p == col || n == col),
+                    Op::State(site) => col == Some(self.nodes.len() + site),
+                    Op::Delayed(site) => {
+                        col == Some(self.nodes.len() + self.integrators.len() + site)
+                    }
+                    Op::Unary(_, arg) | Op::LimExp { arg, .. } => depends[arg],
+                    Op::Binary(_, a, b) | Op::PowSlope(_, a, b) => depends[a] || depends[b],
+                };
+            }
+            for (cols, row) in inputs.iter_mut().zip(&self.contributions) {
+                if row.q.is_some_and(|q| depends[q]) {
+                    cols.push(col);
+                }
+            }
+        }
+        inputs
+    }
+
+    fn emit(&mut self, op: Op, span: Span) -> usize {
+        let index = self.ops.len();
+        self.ops.push((op, span));
+        index
+    }
+
+    fn terminals(
+        &mut self,
+        branch: &BranchAccess,
+        map: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(Option<usize>, Option<usize>), Diagnostic> {
+        let mut index = |name: &str| {
+            let name = map(name).ok_or_else(|| {
+                error(
+                    branch.span,
+                    format!("undeclared or unconnected terminal '{name}'"),
+                )
+            })?;
+            if name == "0" {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.nodes
+                    .iter()
+                    .position(|n| n == &name)
+                    .unwrap_or_else(|| {
+                        self.nodes.push(name);
+                        self.nodes.len() - 1
+                    }),
+            ))
+        };
+        Ok((
+            index(&branch.p)?,
+            branch.n.as_deref().map(index).transpose()?.flatten(),
+        ))
+    }
+
+    pub(crate) fn lower_stmt(
+        &mut self,
+        stmt: &AnalogStmt,
+        map: &dyn Fn(&str) -> Option<String>,
+        params: &BTreeMap<String, f64>,
+    ) -> Result<(), Diagnostic> {
+        self.statement(
+            stmt,
+            Scope {
+                map,
+                params,
+                conditional: false,
+                noise_power: false,
+                differentiating: false,
+            },
+        )
+    }
+
+    fn statement(&mut self, stmt: &AnalogStmt, scope: Scope<'_>) -> Result<(), Diagnostic> {
+        match stmt {
+            AnalogStmt::Block { stmts, .. } => {
+                for stmt in stmts {
+                    self.statement(stmt, scope)?;
+                }
+            }
+            AnalogStmt::Contribute { lhs, rhs, .. } => {
+                let (positive, negative) = self.terminals(lhs, scope.map)?;
+                let branch = (lhs.kind == AccessKind::Current && !scope.conditional)
+                    .then_some((positive, negative));
+                let parts = self.expression(rhs, scope, branch)?;
+                self.contributions.push(Contribution {
+                    kind: lhs.kind,
+                    span: lhs.span,
+                    positive,
+                    negative,
+                    f: parts.f,
+                    q: parts.q,
+                });
+            }
+            AnalogStmt::Empty(_) => {}
+            AnalogStmt::Assign { lhs, span, .. } => {
+                return Err(error(
+                    *span,
+                    format!("unsupported analog assignment to '{lhs}'"),
+                ))
+            }
+            AnalogStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                self.conditional_statement(
+                    cond,
+                    then_branch,
+                    else_branch.as_deref(),
+                    *span,
+                    scope,
+                )?;
+            }
+            AnalogStmt::Event { span, .. } => return Err(error(*span, "unsupported analog event")),
+        }
+        Ok(())
+    }
+
+    fn conditional_statement(
+        &mut self,
+        cond: &Expr,
+        then_branch: &AnalogStmt,
+        else_branch: Option<&AnalogStmt>,
+        span: Span,
+        scope: Scope<'_>,
+    ) -> Result<(), Diagnostic> {
+        let scope = scope.conditional();
+        let test = self.lower_expr(cond, scope)?.scalar_arg(cond.span())?;
+        // Join like oriented contributions at the end of the conditional.
+        // A missing contribution in either arm supplies register zero.
+        let mut indices = BTreeMap::new();
+        let mut joined: Vec<(Contribution, [usize; 2])> = Vec::new();
+        for (arm, body) in [Some(then_branch), else_branch].into_iter().enumerate() {
+            if let Some(body) = body {
+                self.guarded(test, arm == 0, span, |ir| {
+                    let start = ir.contributions.len();
+                    ir.statement(body, scope)?;
+                    for row in ir.contributions.split_off(start) {
+                        let key = (row.kind, row.positive, row.negative);
+                        let value = row.f;
+                        let i = *indices.entry(key).or_insert_with(|| {
+                            joined.push((row, [0; 2]));
+                            joined.len() - 1
+                        });
+                        let slot = &mut joined[i].1[arm];
+                        *slot = if *slot == 0 {
+                            value
+                        } else {
+                            ir.emit(Op::Binary(Binary::Add, *slot, value), span)
+                        };
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        for (mut row, [yes, no]) in joined {
+            row.f = self.emit(
+                Op::Select {
+                    cond: test,
+                    yes,
+                    no,
+                },
+                span,
+            );
+            self.contributions.push(row);
+        }
+        Ok(())
+    }
+
+    fn guarded<T>(
+        &mut self,
+        cond: usize,
+        when: bool,
+        span: Span,
+        body: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<T, Diagnostic> {
+        let start = self.emit(Op::Guard { cond, when, end: 0 }, span);
+        let value = body(self)?;
+        self.ops[start].0 = Op::Guard {
+            cond,
+            when,
+            end: self.ops.len(),
+        };
+        Ok(value)
+    }
+
+    fn select_expr(
+        &mut self,
+        predicate: Parts,
+        span: Span,
+        then_expr: impl FnOnce(&mut Self) -> Result<Parts, Diagnostic>,
+        else_expr: impl FnOnce(&mut Self) -> Result<Parts, Diagnostic>,
+    ) -> Result<Parts, Diagnostic> {
+        let cond = predicate.scalar_arg(span)?;
+        let yes = self.guarded(cond, true, span, then_expr)?;
+        let no = self.guarded(cond, false, span, else_expr)?;
+        Ok(Parts::scalar(
+            self.emit(
+                Op::Select {
+                    cond,
+                    yes: yes.f,
+                    no: no.f,
+                },
+                span,
+            ),
+            predicate.constant && yes.constant && no.constant,
+        ))
+    }
+
+    fn lower_expr(&mut self, expr: &Expr, scope: Scope<'_>) -> Result<Parts, Diagnostic> {
+        self.expression(expr, scope, None)
+    }
+
+    // Only sums, differences, and unary signs preserve an independent additive source.
+    fn expression(
+        &mut self,
+        expr: &Expr,
+        scope: Scope<'_>,
+        noise_branch: Option<Terminals>,
+    ) -> Result<Parts, Diagnostic> {
+        let span = expr.span();
+        let parts = match expr {
+            Expr::Number(value, _) => self.constant(*value, span)?,
+            Expr::Ident(name, _) if matches!(name.as_str(), "$vt" | "$temperature") => {
+                self.call(name, &[], scope, span)?
+            }
+            Expr::Ident(name, _) => {
+                let value = *scope
+                    .params
+                    .get(name)
+                    .ok_or_else(|| error(span, format!("unresolved parameter '{name}'")))?;
+                self.constant(value, span)?
+            }
+            Expr::Branch(branch) => {
+                let (p, n) = self.terminals(branch, scope.map)?;
+                if branch.kind != AccessKind::Voltage {
+                    return Err(error(
+                        span,
+                        "branch current reads require a current unknown",
+                    ));
+                }
+                Parts::scalar(self.emit(Op::Voltage(p, n), span), false)
+            }
+            Expr::Unary { op, expr, .. } => {
+                let branch = if *op == UnaryOp::Not {
+                    None
+                } else {
+                    noise_branch
+                };
+                let arg = self.expression(expr, scope, branch)?;
+                match op {
+                    UnaryOp::Pos => arg,
+                    UnaryOp::Neg => {
+                        let mut neg = |slot| self.emit(Op::Unary(Unary::Neg, slot), span);
+                        Parts {
+                            f: neg(arg.f),
+                            q: arg.q.map(neg),
+                            constant: arg.constant,
+                        }
+                    }
+                    UnaryOp::Not => Parts::scalar(
+                        self.emit(Op::Unary(Unary::Not, arg.scalar_arg(span)?), span),
+                        arg.constant,
+                    ),
+                }
+            }
+            Expr::Binary {
+                op: op @ (Binary::And | Binary::Or),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let scope = scope.conditional();
+                let test = self.lower_expr(lhs, scope)?;
+                let rhs_bool = |ir: &mut Self| {
+                    let b = ir.lower_expr(rhs, scope)?;
+                    Ok(Parts::scalar(
+                        ir.emit(Op::Binary(Binary::Ne, b.f, 0), span),
+                        b.constant,
+                    ))
+                };
+                if *op == Binary::And {
+                    self.select_expr(test, span, rhs_bool, |_| Ok(Parts::scalar(0, true)))?
+                } else {
+                    self.select_expr(test, span, |ir| ir.constant(1., span), rhs_bool)?
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let branch = if matches!(op, Binary::Add | Binary::Sub) {
+                    noise_branch
+                } else {
+                    None
+                };
+                // Reversing an independent current source leaves its power unchanged.
+                let a = self.expression(lhs, scope, branch)?;
+                let b = self.expression(rhs, scope, branch)?;
+                self.binary(*op, a, b, span)?
+            }
+            Expr::Call { name, args, .. }
+                if matches!(name.as_str(), "white_noise" | "flicker_noise") =>
+            {
+                if scope.differentiating {
+                    return Err(error(
+                        span,
+                        format!("{name} inside ddx is not a smooth local expression"),
+                    ));
+                }
+                let branch = noise_branch.ok_or_else(|| {
+                    error(
+                        span,
+                        format!("{name} requires an unconditional additive I(p,n) contribution"),
+                    )
+                })?;
+                self.noise_source(name, branch, args, scope, span)?;
+                Parts::scalar(0, true)
+            }
+            Expr::Call { name, args, .. } => self.call(name, args, scope, span)?,
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let scope = scope.conditional();
+                let predicate = self.lower_expr(cond, scope)?;
+                self.select_expr(
+                    predicate,
+                    span,
+                    |ir| ir.lower_expr(then_expr, scope),
+                    |ir| ir.lower_expr(else_expr, scope),
+                )?
+            }
+            Expr::StringLit(..) => {
+                return Err(error(span, "unsupported string in scalar expression"))
+            }
+        };
+        Ok(parts)
+    }
+
+    fn noise_source(
+        &mut self,
+        name: &str,
+        (positive, negative): Terminals,
+        args: &[Expr],
+        scope: Scope<'_>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let (power, exponent, label) = match (name, args) {
+            ("white_noise", [p]) => (p, None, None),
+            ("white_noise", [p, label]) => (p, None, Some(label)),
+            ("flicker_noise", [p, e]) => (p, Some(e), None),
+            ("flicker_noise", [p, e, label]) => (p, Some(e), Some(label)),
+            ("white_noise", _) => return Err(error(span, "expected white_noise(power [, label])")),
+            _ => return Err(error(span, "expected flicker_noise(power, exp [, label])")),
+        };
+        let label = match label {
+            Some(Expr::StringLit(text, _)) => Some(text.clone()),
+            Some(expr) => {
+                return Err(error(
+                    expr.span(),
+                    format!("{name} label must be a string literal"),
+                ))
+            }
+            None => None,
+        };
+        // Both roots share node bindings with the deterministic law, but run
+        // in a separate register file only when the noise model is sampled.
+        let mut ops = vec![(Op::Constant(0.), span)];
+        std::mem::swap(&mut ops, &mut self.ops);
+        let mut lower = |expr: &Expr| {
+            self.lower_expr(
+                expr,
+                Scope {
+                    noise_power: true,
+                    ..scope
+                },
+            )?
+            .scalar_arg(expr.span())
+        };
+        let power = lower(power);
+        let exp = exponent.map(lower).transpose();
+        std::mem::swap(&mut ops, &mut self.ops);
+        let rows = if exponent.is_some() {
+            &mut self.flicker_rows
+        } else {
+            &mut self.noise_rows
+        };
+        rows.push(NoiseRow {
+            positive,
+            negative,
+            label,
+            span,
+            ops,
+            power: power?,
+            exponent: exp?.unwrap_or(0),
+        });
+        Ok(())
+    }
+
+    fn constant(&mut self, value: f64, span: Span) -> Result<Parts, Diagnostic> {
+        if !value.is_finite() {
+            return Err(error(span, "expected finite scalar constant"));
+        }
+        Ok(Parts::scalar(self.emit(Op::Constant(value), span), true))
+    }
+
+    fn call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        scope: Scope<'_>,
+        span: Span,
+    ) -> Result<Parts, Diagnostic> {
+        if scope.differentiating && matches!(name, "ddx" | "ddt" | "idt" | "limexp" | "absdelay") {
+            return Err(error(
+                span,
+                format!("{name} inside ddx requires a smooth local expression"),
+            ));
+        }
+        if matches!(name, "$temperature" | "$vt") {
+            if !args.is_empty() {
+                return Err(error(span, format!("{name} expects no arguments")));
+            }
+            let op = if name == "$vt" {
+                Op::ThermalVoltage
+            } else {
+                Op::Temperature
+            };
+            return Ok(Parts::scalar(self.emit(op, span), true));
+        }
+        if matches!(name, "ddt" | "idt" | "absdelay") && scope.noise_power {
+            return Err(error(
+                span,
+                format!("{name} is unsupported in a noise power expression or exponent"),
+            ));
+        }
+        if matches!(name, "ddt" | "idt" | "absdelay") && scope.conditional {
+            return Err(error(
+                span,
+                format!("{name} inside a conditional branch or condition is unsupported"),
+            ));
+        }
+        if name == "pow" {
+            let [a, b] = args else {
+                return Err(error(span, "pow expects two arguments"));
+            };
+            let a = self.lower_expr(a, scope)?;
+            let b = self.lower_expr(b, scope)?;
+            return self.binary(Binary::Pow, a, b, span);
+        }
+        let unary_arg = |ir: &mut Self| {
+            let [arg] = args else {
+                return Err(error(span, format!("{name} expects one argument")));
+            };
+            let arg = ir.lower_expr(arg, scope)?;
+            Ok((arg.scalar_arg(span)?, arg.constant))
+        };
+        let op = match name {
+            "exp" => Unary::Exp,
+            "ln" => Unary::Ln,
+            "sqrt" => Unary::Sqrt,
+            "sin" => Unary::Sin,
+            "cos" => Unary::Cos,
+            "tanh" => Unary::Tanh,
+            "idt" => {
+                let [arg] = args else {
+                    return Err(error(span, "idt expects exactly one argument, idt(u); initial conditions and reset arguments are unsupported"));
+                };
+                let u = self.lower_expr(arg, scope)?.scalar_arg(span)?;
+                let residual = self.emit(Op::Unary(Unary::Neg, u), span);
+                let state = self.emit(Op::State(self.integrators.len()), span);
+                self.integrators.push(Integrator {
+                    residual,
+                    state,
+                    span,
+                });
+                return Ok(Parts::scalar(state, false));
+            }
+            "ddx" => return self.ddx(args, scope, span),
+            "absdelay" => {
+                let [input, delay] = args else {
+                    return Err(error(span, "expected absdelay(u, td)"));
+                };
+                let td = crate::ir::eval_with_params(delay, scope.params)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
+                        error(
+                            delay.span(),
+                            "absdelay td must be a finite time-independent parameter expression",
+                        )
+                    })?;
+                if td < 0. {
+                    return Err(error(delay.span(), "absdelay td must be nonnegative"));
+                }
+                let u = self.lower_expr(input, scope)?;
+                let arg = u.scalar_arg(input.span())?;
+                self.has_absdelay = true;
+                if td == 0. {
+                    return Ok(u);
+                }
+                let launch = self.emit(Op::Unary(Unary::Neg, arg), input.span());
+                let output = self.emit(Op::Delayed(self.delay_taps.len()), span);
+                self.delay_taps.push(DelayTapSite {
+                    td,
+                    span,
+                    launch,
+                    output,
+                });
+                return Ok(Parts::scalar(output, false));
+            }
+            "ddt" => {
+                let (slot, _) = unary_arg(self)?;
+                return Ok(Parts {
+                    f: 0,
+                    q: Some(slot),
+                    constant: false,
+                });
+            }
+            "limexp" => {
+                let (arg, constant) = unary_arg(self)?;
+                let site = self.limiter_count;
+                if !scope.noise_power {
+                    self.limiter_count += 1;
+                }
+                return Ok(Parts::scalar(
+                    self.emit(Op::LimExp { arg, site }, span),
+                    constant,
+                ));
+            }
+            _ => return Err(error(span, format!("unsupported function '{name}'"))),
+        };
+        let (slot, constant) = unary_arg(self)?;
+        Ok(Parts::scalar(
+            self.emit(Op::Unary(op, slot), span),
+            constant,
+        ))
+    }
+
+    /// Differentiate the operand's freshly lowered DAG, sharing its primal registers.
+    /// The derivative program contains ordinary scalar ops, so the VM's existing
+    /// voltage seeds give the Jacobian of the derivative (including mixed partials).
+    fn ddx(&mut self, args: &[Expr], scope: Scope<'_>, span: Span) -> Result<Parts, Diagnostic> {
+        let [expr, variable] = args else {
+            return Err(error(span, "expected ddx(expr, V(p))"));
+        };
+        let var_error = || {
+            error(
+                variable.span(),
+                "ddx variable must be a single-ended voltage V(p)",
+            )
+        };
+        let Expr::Branch(branch) = variable else {
+            return Err(var_error());
+        };
+        if branch.kind != AccessKind::Voltage || branch.n.is_some() {
+            return Err(var_error());
+        }
+        let (Some(node), _) = self.terminals(branch, scope.map)? else {
+            return Err(var_error());
+        };
+        let start = self.ops.len();
+        let root = self
+            .lower_expr(
+                expr,
+                Scope {
+                    differentiating: true,
+                    ..scope
+                },
+            )?
+            .f;
+        let end = self.ops.len();
+        let mut derivatives = Vec::with_capacity(end - start);
+        let one = self.emit(Op::Constant(1.), span);
+        for i in start..end {
+            let (op, loc) = self.ops[i];
+            // A parameter expression can supply an integer (including zero)
+            // exponent at a signed or zero base. Fold it before the power rule.
+            let literal = |r: usize| match self.ops[r].0 {
+                Op::Constant(x) => Some(x),
+                _ => None,
+            };
+            let folded = match op {
+                Op::Unary(f, a) if !matches!(f, Unary::Not) => literal(a).map(|x| f.value(x)),
+                Op::Binary(
+                    f @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Pow),
+                    a,
+                    b,
+                ) => literal(a).zip(literal(b)).map(|(x, y)| f.value(x, y)),
+                _ => None,
+            };
+            if let Some(value) = folded.filter(|x| x.is_finite()) {
+                self.ops[i].0 = Op::Constant(value);
+                derivatives.push(0);
+                continue;
+            }
+            let d = |r| if r == 0 { 0 } else { derivatives[r - start] };
+            let derivative = match op {
+                Op::Constant(_) | Op::Temperature | Op::ThermalVoltage => 0,
+                Op::Voltage(p, n) if p == n => 0,
+                Op::Voltage(p, _) if p == Some(node) => one,
+                Op::Voltage(_, n) if n == Some(node) => self.emit(Op::Constant(-1.), loc),
+                Op::Voltage(..) => 0,
+                Op::Unary(Unary::Not, _) | Op::Select { .. } | Op::Guard { .. } => {
+                    return Err(error(loc, "piecewise expression inside ddx"));
+                }
+                Op::Unary(op, a) => {
+                    let da = d(a);
+                    if da == 0 {
+                        0
+                    } else {
+                        let slope = match op {
+                            Unary::Neg => self.emit(Op::Constant(-1.), loc),
+                            Unary::Exp => i,
+                            Unary::Ln => self.diff_binary(Binary::Div, one, a, loc),
+                            Unary::Sqrt => {
+                                let half = self.emit(Op::Constant(0.5), loc);
+                                self.diff_binary(Binary::Div, half, i, loc)
+                            }
+                            Unary::Sin => self.emit(Op::Unary(Unary::Cos, a), loc),
+                            Unary::Cos => {
+                                let sin = self.emit(Op::Unary(Unary::Sin, a), loc);
+                                self.emit(Op::Unary(Unary::Neg, sin), loc)
+                            }
+                            Unary::Tanh => {
+                                let yy = self.diff_binary(Binary::Mul, i, i, loc);
+                                self.diff_binary(Binary::Sub, one, yy, loc)
+                            }
+                            Unary::Not => unreachable!(),
+                        };
+                        self.diff_binary(Binary::Mul, da, slope, loc)
+                    }
+                }
+                Op::Binary(op, a, b) => {
+                    let (da, db) = (d(a), d(b));
+                    match op {
+                        Binary::Add | Binary::Sub => self.diff_binary(op, da, db, loc),
+                        Binary::Mul => {
+                            let left = self.diff_binary(Binary::Mul, da, b, loc);
+                            let right = self.diff_binary(Binary::Mul, a, db, loc);
+                            self.diff_binary(Binary::Add, left, right, loc)
+                        }
+                        Binary::Div => {
+                            let right = self.diff_binary(Binary::Mul, i, db, loc);
+                            let num = self.diff_binary(Binary::Sub, da, right, loc);
+                            self.diff_binary(Binary::Div, num, b, loc)
+                        }
+                        Binary::Pow => {
+                            let base = if da == 0 || matches!(self.ops[b].0, Op::Constant(0.)) {
+                                0
+                            } else if !matches!(self.ops[b].0, Op::Constant(_)) {
+                                let slope = self.emit(Op::PowSlope(PowPartial::Base, a, b), loc);
+                                self.diff_binary(Binary::Mul, da, slope, loc)
+                            } else {
+                                let exp = self.diff_binary(Binary::Sub, b, one, loc);
+                                let pow = self.diff_binary(Binary::Pow, a, exp, loc);
+                                let gain = self.diff_binary(Binary::Mul, b, da, loc);
+                                self.diff_binary(Binary::Mul, gain, pow, loc)
+                            };
+                            let exponent = if db == 0 || matches!(self.ops[a].0, Op::Constant(0.)) {
+                                0
+                            } else {
+                                let slope =
+                                    self.emit(Op::PowSlope(PowPartial::Exponent, a, b), loc);
+                                self.diff_binary(Binary::Mul, db, slope, loc)
+                            };
+                            self.diff_binary(Binary::Add, base, exponent, loc)
+                        }
+                        _ => return Err(error(loc, "piecewise expression inside ddx")),
+                    }
+                }
+                Op::LimExp { .. } | Op::State(_) | Op::Delayed(_) => {
+                    unreachable!("rejected while lowering ddx")
+                }
+                Op::PowSlope(..) => unreachable!("nested ddx is rejected"),
+            };
+            derivatives.push(derivative);
+        }
+        let f = if root == 0 {
+            0
+        } else {
+            derivatives[root - start]
+        };
+        Ok(Parts::scalar(f, self.is_voltage_independent(f)))
+    }
+
+    fn is_voltage_independent(&self, root: usize) -> bool {
+        // Shared subexpressions can occur many times in a derivative DAG.
+        let mut pending = vec![root];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(i) = pending.pop() {
+            if seen.insert(i) {
+                match self.ops[i].0 {
+                    Op::Constant(_) | Op::ThermalVoltage | Op::Temperature => (),
+                    Op::Unary(_, a) => pending.push(a),
+                    Op::Binary(_, a, b) | Op::PowSlope(_, a, b) => pending.extend([a, b]),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    // Drop structurally zero terms before constructing domain-sensitive slopes
+    // (in particular ln(base) in the variable-exponent power rule).
+    fn diff_binary(&mut self, op: Binary, a: usize, b: usize, span: Span) -> usize {
+        use Binary::*;
+        match (op, self.ops[a].0, self.ops[b].0) {
+            (Pow, _, Op::Constant(0.)) => self.emit(Op::Constant(1.), span),
+            (Mul | Div, Op::Constant(0.), _) | (Mul, _, Op::Constant(0.)) => 0,
+            (Add, Op::Constant(0.), _) | (Mul, Op::Constant(1.), _) => b,
+            (Add | Sub, _, Op::Constant(0.)) | (Mul | Div | Pow, _, Op::Constant(1.)) => a,
+            (_, Op::Constant(x), Op::Constant(y)) => {
+                let val = op.value(x, y);
+                if val == 0. {
+                    0
+                } else {
+                    self.emit(Op::Constant(val), span)
+                }
+            }
+            _ => self.emit(Op::Binary(op, a, b), span),
+        }
+    }
+
+    fn binary(&mut self, op: Binary, a: Parts, b: Parts, span: Span) -> Result<Parts, Diagnostic> {
+        // A noise-only term lowers to the implicit zero register. Keep the
+        // other term's exact deterministic value, charge and Jacobians.
+        if matches!(op, Binary::Add | Binary::Sub) && b.f == 0 && b.q.is_none() {
+            return Ok(a);
+        }
+        if op == Binary::Add && a.f == 0 && a.q.is_none() {
+            return Ok(b);
+        }
+        let mut emit = |left, right| self.emit(Op::Binary(op, left, right), span);
+        let q = match (op, a.q, b.q) {
+            (_, None, None) => None,
+            (Binary::Add | Binary::Sub, q1, q2) => Some(emit(q1.unwrap_or(0), q2.unwrap_or(0))),
+            (Binary::Mul | Binary::Div, Some(q), None) if b.constant => Some(emit(q, b.f)),
+            (Binary::Mul, None, Some(q)) if a.constant => Some(emit(a.f, q)),
+            _ => {
+                return Err(error(
+                    span,
+                    "ddt terms require an additive contribution with a constant gain",
+                ))
+            }
+        };
+        Ok(Parts {
+            f: emit(a.f, b.f),
+            q,
+            constant: a.constant && b.constant,
+        })
+    }
+}

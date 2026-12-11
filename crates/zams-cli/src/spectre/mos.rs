@@ -1,0 +1,79 @@
+use crate::{devices::Extra, expr::scalar, Result};
+use zams_solve::{ModelCard, Mos1, MosType, SpiceElement, GROUND};
+
+pub(super) fn device(e: &SpiceElement, card: &ModelCard) -> Result<Extra> {
+    let pins: &[String; 4] = e
+        .nodes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "MOS1 requires four terminals (D G S B)")?;
+    let kind = if card.model_type == "__cli_pmos1" {
+        MosType::Pmos
+    } else {
+        MosType::Nmos
+    };
+    let mut m = Mos1::new(kind, GROUND, GROUND, GROUND, GROUND);
+    if let Some((name, _)) = card.strings.first() {
+        return Err(format!("invalid MOS1 parameter {name}").into());
+    }
+    let mut threshold = None;
+    for (key, x) in &card.numeric {
+        match key.as_str() {
+            "vto" | "vt0" | "vth" => {
+                if let Some(previous) = threshold.replace(key) {
+                    return Err(format!(
+                        "conflicting MOS1 threshold parameters {previous} and {key}"
+                    )
+                    .into());
+                }
+                // vto is a signed gate-to-source voltage. vth uses the
+                // device's polarity-normalized threshold convention.
+                m.vth = match (key.as_str(), kind) {
+                    ("vth", _) => x.abs(),
+                    (_, MosType::Pmos) => -*x,
+                    (_, MosType::Nmos) => *x,
+                };
+            }
+            "kp" => m.kp = *x,
+            "lambda" => m.lambda = *x,
+            "cox" => m.cox = *x,
+            "cgso" => m.cgso = *x,
+            "cgdo" => m.cgdo = *x,
+            "cgbo" => m.cgbo = *x,
+            "cj" => m.cj = *x,
+            "mj" => m.mj = *x,
+            "pb" => m.pb = *x,
+            "gmin" => m.gmin = *x,
+            _ => return Err(format!("unsupported MOS1 model parameter {key}").into()),
+        }
+    }
+    let mut multiplier = 1.;
+    for pair in e.args[1..].as_chunks::<2>().0 {
+        let v = scalar(&pair[1])?;
+        match pair[0].as_str() {
+            "w" => m.w = v,
+            "l" => m.l = v,
+            "m" => multiplier = v,
+            k => return Err(format!("unsupported MOS1 instance parameter {k}").into()),
+        }
+    }
+    // Parallel instances add their channel current, charge and leakage.
+    m.kp *= multiplier;
+    m.cox *= multiplier;
+    m.cgso *= multiplier;
+    m.cgdo *= multiplier;
+    m.cgbo *= multiplier;
+    m.cj *= multiplier;
+    m.gmin *= multiplier;
+    if multiplier <= 0.
+        || m.w <= 0.
+        || m.l <= 0.
+        || m.pb <= 0.
+        || [m.kp, m.cox, m.cgso, m.cgdo, m.cgbo, m.cj, m.gmin]
+            .iter()
+            .any(|&v| !v.is_finite() || v < 0.)
+    {
+        return Err(format!("invalid MOS1 parameters for {}", e.name).into());
+    }
+    Ok(Extra::Mos1(pins.clone(), m))
+}

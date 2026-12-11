@@ -1,0 +1,653 @@
+use zams_solve::{api::*, linear::Backend, *};
+
+fn sample(d: &dyn DeviceEval, x: &[f64]) -> LocalStamp {
+    let mut out = LocalStamp::default();
+    d.evaluate(
+        &EvalPoint {
+            x,
+            time: 0.,
+            init_lim: false,
+            enable_lim: false,
+            tran: true,
+        },
+        &mut out,
+    );
+    out
+}
+fn finite_difference(d: &dyn DeviceEval, x: &[f64], max: &mut [f64; 2]) {
+    let stamp = sample(d, x);
+    assert!(stamp.q.iter().sum::<f64>().abs() <= 1e-15);
+    assert_eq!(stamp.f.iter().sum::<f64>(), 0.);
+    for j in 0..x.len() {
+        let h = 1e-6;
+        let mut v = x.to_vec();
+        v[j] += h;
+        let hi = sample(d, &v);
+        v[j] = x[j] - h;
+        let lo = sample(d, &v);
+        let mut sum = 0.;
+        for i in 0..x.len() {
+            let k = i * x.len() + j;
+            sum += stamp.jq[k];
+            let df = (hi.f[i] - lo.f[i]) / (2. * h);
+            let dq = (hi.q[i] - lo.q[i]) / (2. * h);
+            for (idx, fd, analytic, floor) in
+                [(0, df, stamp.jf[k], 1e-9_f64), (1, dq, stamp.jq[k], 1e-15)]
+            {
+                let error = (fd - analytic).abs();
+                max[idx] = max[idx].max(error);
+                assert!(
+                    error <= 1e-6 && error <= 1e-6 * floor.max(fd.abs()).max(analytic.abs()),
+                    "x={x:?} ({i},{j}) fd {fd:e} analytic {analytic:e}"
+                );
+            }
+        }
+        assert!(sum.abs() <= 1e-12);
+    }
+}
+#[test]
+fn analytical_terminal_jacobians() {
+    let mut mos_max = [0.; 2];
+    for (kind, sign) in [(MosType::Nmos, 1.), (MosType::Pmos, -1.)] {
+        let m = Mos1::new(kind, Node(0), Node(1), Node(2), Node(3));
+        for vd in [-1., -0.05, 0., 0.05, 0.45, 1.] {
+            for vg in [-0.2, 0.45, 0.65, 1.2] {
+                finite_difference(&m, &[sign * vd, sign * vg, 0., -0.1 * sign], &mut mos_max);
+            }
+        }
+    }
+    let mut diode_max = [0.; 2];
+    let d = NonlinearDiode::new(Node(0), Node(1), 1e-18, 0.026);
+    for v in [-1., 0., 0.4, 0.65, 0.9, 1.05, 1.1] {
+        finite_difference(&d, &[v, 0.], &mut diode_max);
+    }
+    println!(
+        "FD maximum absolute errors MOS Jf={:e} Jq={:e}, diode Jf={:e} Jq={:e}",
+        mos_max[0], mos_max[1], diode_max[0], diode_max[1]
+    );
+}
+#[test]
+fn ideal_contact_conserves_nonlinear_supernode_charge() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let a = b.node("a");
+    let n = b.node("n");
+    b.nonlinear_capacitor(NonlinearCapacitor::new(a, GROUND, 2e-12, 1e-12));
+    b.capacitor(n, GROUND, 1e-12);
+    b.ic(a, 1.);
+    let mut c = b.build()?;
+    let x = c.close_contact_at_jump(0., a, n, &c.initial(), &Backend::Auto)?;
+    let exact = 2. * (1.5_f64.asinh() / 3.).sinh();
+    let dv = (x[a.0] - exact).abs();
+    let dq = (c.charges(&x).unwrap()[a.0] - 3e-12).abs();
+    println!(
+        "nonlinear contact root={:.17} voltage error={dv:e} charge error={dq:e}",
+        x[a.0]
+    );
+    assert!(dv <= 1e-12 && dq <= 1e-24);
+    assert_eq!(x[a.0], x[n.0]);
+    Ok(())
+}
+#[test]
+fn floating_cutset_preserves_pre_edit_charge_and_rebuilds_flow() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let a = b.node("a");
+    let n = b.node("n");
+    b.ic(a, 1.);
+    b.nonlinear_capacitor(NonlinearCapacitor::new(a, n, 2e-12, 1e-12));
+    b.resistor(n, GROUND, 1.);
+    let switch = b.switch(Switch {
+        p: a,
+        n: GROUND,
+        control: None,
+        ron: 1.,
+        roff: 1e12,
+        threshold: 0.,
+        hysteresis: 0.,
+        on: false,
+    });
+    let mut sim = Simulator::new(b.build()?, Config::default(), vec![], false)?;
+    let seed = sim.jump_seed().unwrap();
+    sim.circuit.switch_mut(switch).on = true;
+    sim.jump_from(&seed)?;
+    assert!((sim.voltage(a) - 0.5).abs() < 1e-12 && (sim.voltage(n) + 0.5).abs() < 1e-12);
+    assert!((seed.q_minus[a.0] - 3e-12).abs() < 1e-24);
+    for (q, old) in sim.accepted_charge().iter().zip(seed.q_minus.iter()) {
+        assert!((q - old).abs() < 1e-24);
+    }
+    assert!((sim.accepted_qdot()[a.0] + 0.5).abs() < 1e-12);
+    Ok(())
+}
+fn fixed(h: f64) -> Config {
+    Config {
+        initial_step: h,
+        max_step: h,
+        adaptive: false,
+        ..Config::default()
+    }
+}
+#[test]
+fn manufactured_nonlinear_charge_step_halving() -> Result<()> {
+    let exact: f64 = 0.8;
+    let mut errors = Vec::new();
+    for n in [8, 16, 32] {
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        b.nonlinear_capacitor(NonlinearCapacitor::new(a, GROUND, 2e-12, 1e-12));
+        // Integral from zero to one is Q(0.8).
+        b.smooth_current(GROUND, a, move |t| {
+            let k = (2. * exact + exact.powi(3)) * 3e-12;
+            (k * t * t, 2. * k * t)
+        });
+        let mut sim = Simulator::new(b.build()?, fixed(1. / n as f64), vec![], false)?;
+        sim.advance(1.)?;
+        errors.push((sim.voltage(a) - exact).abs());
+    }
+    let ratios = [errors[0] / errors[1], errors[1] / errors[2]];
+    println!("nonlinear endpoint errors {errors:?}, ratios {ratios:?}");
+    assert!(ratios.iter().all(|r| (3.7..4.3).contains(r)));
+    Ok(())
+}
+
+fn inverter(b: &mut CircuitBuilder, dd: Node, input: Node, output: Node) {
+    b.mos1(Mos1::new(MosType::Nmos, output, input, GROUND, GROUND));
+    b.mos1(Mos1::new(MosType::Pmos, output, input, dd, dd));
+}
+#[test]
+fn mos_only_inverter_dc_and_transient() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("dd");
+    let input = b.node("in");
+    let out = b.node("out");
+    b.voltage(dd, GROUND, Source::Dc(1.2));
+    b.voltage(
+        input,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (0.1e-9, 0.), (0.6e-9, 1.2)]),
+    );
+    inverter(&mut b, dd, input, out);
+    let c = b.build()?;
+    let mut sim = Simulator::new(c, fixed(0.025e-9), vec![], true)?;
+    assert!(sim.circuit.dc_stats().iterations >= 2 && sim.voltage(out) > 1.19);
+    println!(
+        "inverter direct DC iterations={}",
+        sim.circuit.dc_stats().iterations
+    );
+    sim.advance(1e-9)?;
+    assert!(sim.voltage(out) < 0.01, "{}", sim.voltage(out));
+    for kind in [MosType::Nmos, MosType::Pmos] {
+        let source = if kind == MosType::Pmos { 1.2 } else { 0. };
+        let stamp = sample(
+            &Mos1::new(kind, out, input, dd, dd),
+            &[sim.voltage(out), sim.voltage(input), source, source],
+        );
+        assert_eq!(stamp.q.iter().sum::<f64>(), 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn stationary_mos_or_smooth_source_cannot_prove_infinite_quiescence() -> Result<()> {
+    for mos in [false, true] {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.resistor(p, GROUND, 1e3);
+        if mos {
+            inverter(&mut b, GROUND, GROUND, p);
+        } else {
+            b.smooth_current(GROUND, p, |t| (t * t, 2. * t));
+        }
+        let sim = Simulator::new(b.build()?, fixed(1e-9), vec![], true)?;
+        assert_eq!(sim.accepted_qdot()[p.0], 0.);
+        let mut bridge = AnalogSolverBridge::new(sim, 1e-9, 8)?;
+        bridge.set_speculation_depth(1);
+        bridge.add_producer(1);
+        assert_eq!(bridge.negotiate(None, 0)?, Certification::Pending);
+    }
+    Ok(())
+}
+#[test]
+fn high_gain_dc_continuation_and_clean_polish() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("dd");
+    let input = b.node("in");
+    let out = b.node("out");
+    b.voltage(dd, GROUND, Source::Dc(1.2));
+    b.voltage(input, GROUND, Source::Dc(0.6));
+    inverter(&mut b, dd, input, out);
+    let c = b.build()?;
+    let mut guess = c.initial();
+    guess[out.0] = 200.;
+    let x = c.dc_op(0., &guess, &Backend::Auto)?;
+    let stats = c.dc_stats();
+    let residual = c
+        .dc_residual(0., &x)
+        .unwrap()
+        .into_iter()
+        .map(f64::abs)
+        .fold(0., f64::max);
+    println!(
+        "bad-guess inverter stage={} iterations={} residual={residual:e}",
+        stats.stage, stats.iterations
+    );
+    assert!(stats.stage > 0 && residual <= 1e-11 && (x[out.0] - 0.6).abs() < 1e-9);
+    Ok(())
+}
+
+fn chain_rollback(depth: usize, sparse_lu_mode: SparseLuMode) -> Result<((u64, u64), u64)> {
+    use benchmarks::VpiSolverAdapter;
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("dd");
+    let input = b.node("in");
+    b.resistor(dd, GROUND, 1.);
+    b.current(GROUND, dd, Source::Dc(1.2));
+    b.ic(dd, 1.2);
+    let mut drive = SsL2e::new(dd, input, GROUND, 50., Coupling::Pin4);
+    drive.drive(0., Logic::Low, 6, 6);
+    b.l2e(drive);
+    let mut gate = input;
+    let mut outputs = vec![];
+    for i in 0..33 {
+        let out = b.node(&format!("out{i}"));
+        inverter(&mut b, dd, gate, out);
+        b.ic(out, if i % 2 == 0 { 1.2 } else { 0. });
+        outputs.push(out);
+        gate = out;
+    }
+    let guard = cross(
+        outputs[0],
+        Threshold::Absolute {
+            low: 0.4,
+            high: 0.8,
+        },
+        1,
+        1,
+        AmsDriverHandle {
+            net: AmsSignalId(0),
+            ordinal: 0,
+        },
+    );
+    let c = b.build()?;
+    let config = Config {
+        sparse_lu_mode,
+        ..fixed(5e-12)
+    };
+    let sim = Simulator::new(c.clone(), config, vec![guard], true)?;
+    let mut bridge = AnalogSolverBridge::new(sim, 1e-12, 256)?;
+    bridge.bind_input(0, 0)?;
+    bridge.set_speculation_depth(depth);
+    let mut adapter = VpiSolverAdapter::new(bridge, [1]);
+    let change = |value| BoundaryChange {
+        slot: 0,
+        value,
+        strength: vec![(6, 6)],
+        forced_bits: vec![],
+    };
+    adapter.put_digital(PhysTime(0), &[change(AmsValue::scalar_1())])?;
+    let middle = PhysTime::at(SvTick(153));
+    adapter.step_to(middle)?;
+    adapter.seal_at(SvTick(153), middle)?;
+    // Advance the shared workspace on the rising-input trajectory before
+    // rewinding to the interior checkpoint and reversing the input.
+    let end = PhysTime::at(SvTick(600));
+    adapter.bridge_mut().certify(middle, end, 0, &[99])?;
+    assert!(adapter.bridge().simulator().time > 153e-12);
+    adapter.bridge_mut().invalidate(1, &[0])?;
+    adapter.put_digital(middle, &[change(AmsValue::scalar_0())])?;
+    adapter.step_to(end)?;
+    adapter.seal_at(SvTick(600), end)?;
+    let b = adapter.bridge();
+    let (factor, refactor) = c.sparse_calls();
+    let (trajectory, events) = (b.committed_trajectory_hash(), b.event_hash());
+    println!("nonlinear rollback {sparse_lu_mode:?} depth={depth} factor_calls={factor} refactor_calls={refactor} trajectory={trajectory:016x} events={events:016x}");
+    assert!(
+        refactor > 0 && factor > 0 && b.metrics().rollback_count > 0 && b.metrics().a2d_events >= 2
+    );
+    Ok(((trajectory, events), factor))
+}
+#[test]
+fn sparse_nonlinear_rollback_is_bit_exact() -> Result<()> {
+    let (expected, full_calls) = chain_rollback(1, SparseLuMode::FullFactorPerStage)?;
+    for depth in [1, 8, 64] {
+        let (replay, calls) = chain_rollback(depth, SparseLuMode::CrossStageRefactor)?;
+        assert_eq!(replay, expected);
+        if depth == 1 {
+            assert!(calls < full_calls);
+        }
+    }
+    Ok(())
+}
+
+/// An odd, monotone resistor whose small-signal conductance vanishes at the origin.
+struct CubicResistor([Node; 2]);
+impl DeviceEval for CubicResistor {
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        s.clear(2);
+        let v = p.x[0] - p.x[1];
+        let i = 1e-3 * v.powi(3);
+        let g = 3e-3 * v * v;
+        s.f.copy_from_slice(&[i, -i]);
+        s.jf.copy_from_slice(&[g, -g, -g, g]);
+        EvalFlags::default()
+    }
+}
+#[test]
+fn gmin_and_pseudo_time_recover_singular_dc_start() -> Result<()> {
+    for expected_stage in [1, 3] {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.device(Box::new(CubicResistor([p, GROUND])));
+        b.current(GROUND, p, Source::Dc(1e-3));
+        if expected_stage == 3 {
+            // Cancels the initial Gmin shunt. Zero-source Newton also starts
+            // with the zero tangent of the cubic, forcing pseudo-time stepping.
+            let n = b.node("n");
+            b.vccs(n, GROUND, n, GROUND, -1e-3);
+        }
+        let c = b.build()?;
+        let x = c.dc(0., &Backend::Auto)?;
+        assert_eq!(c.dc_stats().stage, expected_stage);
+        assert!((x[p.0] - 1.).abs() < 1e-12);
+        assert!(c
+            .dc_residual(0., &x)
+            .unwrap()
+            .iter()
+            .all(|v| v.abs() < 1e-11));
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_sweep_continues_from_homotopy_root() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.device(Box::new(CubicResistor([p, GROUND])));
+    b.named_current("ibias", GROUND, p, Source::Dc(0.), Complex64::default())?;
+    let c = b.build()?;
+    let mut sweep = DcSweep {
+        source: "IBIAS".into(),
+        start: 1e-3,
+        stop: 1e-3,
+        step: 1e-3,
+    };
+    let first = c.dc_sweep(&sweep, &Backend::Sparse)?;
+    assert_eq!(c.dc_stats().stage, 1);
+    assert!((first[0].x[p.0] - 1.).abs() < 1e-12);
+    sweep.stop = 8e-3;
+    let points = c.dc_sweep(&sweep, &Backend::Sparse)?;
+    assert_eq!(points.len(), 8);
+    assert_eq!(c.dc_stats().stage, 0);
+    for point in points {
+        assert!((point.x[p.0] - (point.value * 1e3).cbrt()).abs() < 1e-11);
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_dc_row_start_recovers_the_previous_rows_negative_root() -> Result<()> {
+    // At zero current v^3-v=0 has roots at -1, 0, and +1. At 6 mA
+    // only the positive root remains, so the row's last point is a bad seed.
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.ic(p, -1.);
+    b.device(Box::new(CubicResistor([p, GROUND])));
+    b.vccs(p, GROUND, p, GROUND, -1e-3);
+    for name in ["inner", "outer"] {
+        b.named_current(name, GROUND, p, Source::Dc(0.), Complex64::default())?;
+    }
+    let axis = |name: &str, step| DcSweep {
+        source: name.into(),
+        start: 0.,
+        stop: step,
+        step,
+    };
+    let points =
+        b.build()?
+            .dc_sweep_nested(&axis("inner", 6e-3), &axis("outer", 1e-6), &Backend::Sparse)?;
+    assert_eq!(points.len(), 4);
+    for (j, point) in points.iter().enumerate() {
+        let v = point.x[p.0];
+        assert!((1e-3 * (v.powi(3) - v) - point.inner - point.outer).abs() < 1e-11);
+        assert!(
+            if j % 2 == 0 { v < -0.99 } else { v > 1.99 },
+            "row-major point {j}: {v}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_edit_storage_survives_l2e_and_device_parameter_change() -> Result<()> {
+    let circuit = |c0| {
+        let mut b = CircuitBuilder::new();
+        let dd = b.node("dd");
+        let pad = b.node("pad");
+        b.voltage(dd, GROUND, Source::Dc(1.));
+        b.nonlinear_capacitor(NonlinearCapacitor::new(pad, GROUND, c0, 1e-12));
+        b.ic(pad, 1.);
+        let mut d = SsL2e::new(dd, pad, GROUND, 100., Coupling::Pin4);
+        d.drive(0., Logic::Low, 6, 6);
+        b.l2e(d);
+        b.build()
+    };
+    let mut sim = Simulator::new(circuit(2e-12)?, Config::default(), vec![], false)?;
+    let seed = sim.jump_seed().unwrap();
+    sim.circuit = circuit(3e-12)?;
+    sim.circuit.driver_mut(0).drive(0., Logic::High, 6, 6);
+    let pad = sim.circuit.node("pad").unwrap();
+    assert!((sim.circuit.charges(&seed.x_minus).unwrap()[pad.0] - 4e-12).abs() < 1e-24);
+    sim.jump_from(&seed)?;
+    assert!((sim.accepted_charge()[pad.0] - 3e-12).abs() < 1e-24);
+    assert!((sim.voltage(pad) - 2. * (1.5_f64.asinh() / 3.).sinh()).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn singular_voltage_source_projection_recovers_nonlinear_displacement_current() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    let k = b.voltage(p, GROUND, Source::Pwl(vec![(0., 1.), (1e-9, 2.)]));
+    b.nonlinear_capacitor(NonlinearCapacitor::new(p, GROUND, 2e-12, 1e-12));
+    b.ic(p, 1.);
+    let c = b.build()?;
+    let seed = c.initial();
+    let q = c.charges(&seed).unwrap();
+    for guess in [seed, vec![0.; 2]] {
+        let x = c.jump_with_charge(0., &guess, &q, &Backend::Auto)?;
+        assert!((x[k.0] + 5e-3).abs() < 1e-14);
+        assert_eq!(x[p.0], 1.);
+    }
+    assert!(c
+        .jump_with_charge(0., &[1., 0.], &[0., 0.], &Backend::Auto)
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn flat_charge_tangent_retains_differential_row_on_switch_closure() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    let dd = b.node("dd");
+    b.voltage(dd, GROUND, Source::Dc(1.));
+    b.nonlinear_capacitor(NonlinearCapacitor::new(p, GROUND, 0., 1e-12));
+    let sw = b.switch(Switch {
+        p,
+        n: dd,
+        control: None,
+        ron: 10.,
+        roff: 1e12,
+        threshold: 0.,
+        hysteresis: 0.,
+        on: false,
+    });
+    let mut sim = Simulator::new(b.build()?, Config::default(), vec![], false)?;
+    let seed = sim.jump_seed().unwrap();
+    sim.circuit.switch_mut(sw).on = true;
+    sim.jump_from(&seed)?;
+    assert_eq!(sim.voltage(p), 0.);
+    assert!((sim.accepted_qdot()[p.0] - 0.1).abs() < 1e-14);
+    Ok(())
+}
+
+#[test]
+fn adaptive_nonlinear_charge_defect_controls_the_mesh() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.nonlinear_capacitor(NonlinearCapacitor::new(p, GROUND, 1e-9, 1e-9));
+    b.smooth_current(GROUND, p, |t| (6e-9 * t * t, 12e-9 * t));
+    b.charge_atol(p, 1e-19);
+    let c = b.build()?;
+    let mut previous = (0, f64::INFINITY);
+    for rtol in [1e-3, 1e-5] {
+        let cfg = Config {
+            adaptive: true,
+            rtol,
+            ..fixed(1.)
+        };
+        let mut sim = Simulator::new(c.clone(), cfg, vec![], false)?;
+        sim.advance(1.)?;
+        let error = (sim.voltage(p) - 1.).abs();
+        assert!(sim.stats.rejected > 0 && sim.stats.accepted > previous.0 && error < previous.1);
+        assert!((sim.accepted_qdot()[p.0] - 6e-9).abs() < 1e-22);
+        previous = (sim.stats.accepted, error);
+    }
+    Ok(())
+}
+
+/// A grounded one-port with i = -kt and q = Cv + I0 t.
+struct TimePort {
+    node: [Node; 1],
+    k: f64,
+    cap: f64,
+    i0: f64,
+    bound: Option<f64>,
+}
+impl DeviceEval for TimePort {
+    fn nodes(&self) -> &[Node] {
+        &self.node
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        self.cap != 0.
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        false
+    }
+    fn charge_conserving_terminals(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        s.f[0] = -self.k * p.time;
+        s.q[0] = self.cap * p.x[0] + self.i0 * p.time;
+        s.jq[0] = self.cap;
+        s.dq_dt.push(self.i0);
+        EvalFlags {
+            bound_step: if p.time > 0. { self.bound } else { None },
+            ..Default::default()
+        }
+    }
+}
+#[test]
+fn custom_ramp_current_has_a_finite_crossing() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.resistor(p, GROUND, 1.);
+    b.device(Box::new(TimePort {
+        node: [p],
+        k: 2.,
+        cap: 0.,
+        i0: 0.,
+        bound: None,
+    }));
+    let guard = cross(
+        p,
+        Threshold::Absolute { low: 0.5, high: 1. },
+        1,
+        0,
+        AmsDriverHandle {
+            net: AmsSignalId(0),
+            ordinal: 0,
+        },
+    );
+    let mut bridge = AnalogSolverBridge::new(
+        Simulator::new(b.build()?, fixed(0.125), vec![guard], true)?,
+        1.,
+        32,
+    )?;
+    let Certification::Earliest(events) = bridge.negotiate(None, 0)? else {
+        panic!("missed ramp crossing");
+    };
+    let t = events[0].at.diff_sec(PhysTime(0), 1.);
+    assert!((t - 0.5).abs() < 1e-14);
+    println!("custom i(t)=2t, 1 ohm, 1 V crossing at {t:.16} s");
+    Ok(())
+}
+#[test]
+fn explicit_charge_time_derivative_drives_jump_branch_current() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    let branch = b.voltage(p, GROUND, Source::Dc(0.));
+    b.device(Box::new(TimePort {
+        node: [p],
+        k: 0.,
+        cap: 1e-9,
+        i0: 2e-3,
+        bound: None,
+    }));
+    let mut sim = Simulator::new(b.build()?, fixed(1e-12), vec![], true)?;
+    sim.jump()?;
+    assert!((sim.x[branch.0] + 2e-3).abs() < 1e-15);
+    println!("dq_dt=2 mA, jump branch current {:.16e} A", sim.x[branch.0]);
+    Ok(())
+}
+#[test]
+fn endpoint_bound_step_caps_every_accepted_interval() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.resistor(p, GROUND, 1.);
+    b.device(Box::new(TimePort {
+        node: [p],
+        k: 0.,
+        cap: 0.,
+        i0: 0.,
+        bound: Some(1e-12),
+    }));
+    let mut s = Simulator::new(b.build()?, fixed(10e-12), vec![], true)?;
+    let mut max_h = 0f64;
+    while s.time < 10e-12 {
+        let (step, _) = s.step(10e-12)?;
+        max_h = max_h.max(step.end - step.start);
+    }
+    assert!(s.stats.rejected > 0 && max_h <= 1e-12);
+    println!(
+        "bound_step=1 ps maximum {max_h:e} s, {} accepted, {} rejected",
+        s.stats.accepted, s.stats.rejected
+    );
+    Ok(())
+}
+#[test]
+fn nonfinite_device_sample_is_an_error() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.resistor(p, GROUND, 1.);
+    b.device(Box::new(TimePort {
+        node: [p],
+        k: f64::MAX,
+        cap: 0.,
+        i0: 0.,
+        bound: None,
+    }));
+    let mut s = Simulator::new(b.build()?, fixed(4.), vec![], true)?;
+    assert!(s.circuit.flow(4., &s.x).is_err());
+    assert!(s.step(4.).is_err());
+    assert_eq!(s.time, 0.);
+    assert!(s.accepted_qdot().iter().all(|v| v.is_finite()));
+    Ok(())
+}

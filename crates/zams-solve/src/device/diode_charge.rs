@@ -1,0 +1,637 @@
+use super::{depletion, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+
+/// Built-in junction model. Voltages are in volts, currents in amperes and
+/// series resistance in ohms. BV and IBV refer to the intrinsic junction.
+#[derive(Clone, Copy, Debug)]
+pub struct DiodeModel {
+    pub isat: f64,
+    pub vt: f64,
+    pub rs: f64,
+    /// Flicker current PSD is KF * |I|^AF / frequency.
+    pub kf: f64,
+    pub af: f64,
+    /// Optional (BV, IBV) calibration point. IBV includes the junction leakage
+    /// at -BV. A SPICE card specifying BV alone uses IBV = 1 mA.
+    pub breakdown: Option<(f64, f64)>,
+    pub capacitance: DiodeCapacitance,
+    /// Geometry and process parameters for a foundry area/sidewall junction.
+    pub foundry: Option<FoundryDiodeModel>,
+}
+
+impl Default for DiodeModel {
+    fn default() -> Self {
+        Self {
+            isat: 1e-14,
+            vt: 0.02585,
+            rs: 0.,
+            kf: 0.,
+            af: 1.,
+            breakdown: None,
+            capacitance: DiodeCapacitance::default(),
+            foundry: None,
+        }
+    }
+}
+
+/// Avalanche adds A * (exp(-BV/VT) - exp(-(BV+V)/VT)) to the
+/// Shockley current. This vanishes at zero bias. Solving for A at -BV
+/// includes reverse saturation leakage and avoids exponentiating +BV/VT.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Breakdown {
+    pub bv: f64,
+    pub ibv: f64,
+    pub amplitude: f64,
+    pub zero_exp: f64,
+    pub normalization: f64,
+}
+
+impl Breakdown {
+    pub fn new(bv: f64, ibv: f64, isat: f64, vt: f64) -> crate::Result<Self> {
+        if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv <= 0. {
+            return Err(crate::error(
+                "diode breakdown requires finite BV > 0 and IBV > 0",
+            ));
+        }
+        let u = -bv / vt;
+        let normalization = -u.exp_m1();
+        let amplitude = ibv / normalization - isat;
+        if !amplitude.is_finite() || amplitude < 0. {
+            return Err(crate::error("diode IBV must cover junction leakage at -BV"));
+        }
+        Ok(Self {
+            bv,
+            ibv,
+            amplitude,
+            zero_exp: u.exp(),
+            normalization,
+        })
+    }
+
+    // Return current per unit amplitude and its voltage derivative. Continue
+    // linearly 80 thermal voltages beyond BV, as for the forward junction.
+    pub fn shape(self, v: f64, vt: f64) -> (f64, f64) {
+        let z = -(self.bv + v) / vt;
+        let e = z.min(80.).exp();
+        let current = if v.abs() < vt {
+            -self.zero_exp * (-v / vt).exp_m1()
+        } else {
+            self.zero_exp - e * (1. + (z - 80.).max(0.))
+        };
+        (current, e / vt)
+    }
+}
+
+/// SPICE depletion and diffusion parameters. Defaults are CJO=TT=0,
+/// VJ=1 V, M=0.5 and FC=0.5.
+#[derive(Clone, Copy, Debug)]
+pub struct DiodeCapacitance {
+    cjo: f64,
+    vj: f64,
+    m: f64,
+    fc: f64,
+    pub(crate) tt: f64,
+}
+
+impl Default for DiodeCapacitance {
+    fn default() -> Self {
+        Self {
+            cjo: 0.,
+            vj: 1.,
+            m: 0.5,
+            fc: 0.5,
+            tt: 0.,
+        }
+    }
+}
+
+impl DiodeCapacitance {
+    /// CJO in farads, VJ in volts and TT in seconds. FC is the fraction
+    /// of VJ where the depletion capacitance switches to its forward tangent.
+    pub fn new(cjo: f64, vj: f64, m: f64, fc: f64, tt: f64) -> crate::Result<Self> {
+        if cjo == 0. && tt == 0. {
+            return Ok(Self { cjo, vj, m, fc, tt });
+        }
+        if !cjo.is_finite() || cjo < 0. || !tt.is_finite() || tt < 0. {
+            return Err(crate::error(
+                "diode CJO and TT must be finite and nonnegative",
+            ));
+        }
+        if cjo != 0.
+            && (!vj.is_finite() || vj <= 0. || !m.is_finite() || m < 0. || !(0. ..1.).contains(&fc))
+        {
+            return Err(crate::error(
+                "diode depletion requires finite VJ > 0, M >= 0 and 0 <= FC < 1",
+            ));
+        }
+        Ok(Self { cjo, vj, m, fc, tt })
+    }
+
+    pub(crate) fn enabled(self) -> bool {
+        self.cjo != 0. || self.tt != 0.
+    }
+}
+
+// The built-in conduction diode and its stored diffusion charge must use
+// the same linear continuation above 80 thermal voltages.
+pub(crate) fn diode_tangent(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
+    let z = (v / vt).min(80.);
+    (v.min(80. * vt), isat * z.exp_m1(), isat / vt * z.exp())
+}
+
+pub(crate) struct DiodeCharge {
+    pub(crate) nodes: [Node; 2],
+    pub(crate) isat: f64,
+    pub(crate) vt: f64,
+    pub(crate) cap: DiodeCapacitance,
+}
+
+impl DeviceEval for DiodeCharge {
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        let mut h = crate::fingerprint::Digest::new();
+        h.bytes(b"DiodeCharge");
+        let c = self.cap;
+        h.numbers(&[self.isat, self.vt, c.cjo, c.vj, c.m, c.fc, c.tt]);
+        Some(h.0)
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn white_noise_sources(&self, _: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
+        Ok(Vec::new())
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        false
+    }
+    fn resist_entry(&self, _: usize, _: usize) -> bool {
+        false
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        let v = point.x[0] - point.x[1];
+        let cap = self.cap;
+        let (mut q, mut c) = if cap.cjo == 0. {
+            (0., 0.)
+        } else {
+            depletion(v, cap.cjo, cap.m, cap.vj, cap.fc)
+        };
+        if cap.tt != 0. {
+            let (v0, i0, g) = diode_tangent(v, self.isat, self.vt);
+            q += cap.tt * (i0 + g * (v - v0));
+            c += cap.tt * g;
+        }
+        out.pair(0., 0., q, c);
+        EvalFlags::default()
+    }
+}
+
+/// Foundry D card and instance geometry. IS, RS and CJO in the parent
+/// model are nominal, per-unit-area parameters. VT is N*k*TNOM/q.
+#[derive(Clone, Copy, Debug)]
+pub struct FoundryDiodeModel {
+    pub area: f64,
+    pub pj: f64,
+    pub multiplier: f64,
+    pub jsw: f64,
+    pub ns: Option<f64>,
+    pub cjp: f64,
+    pub php: f64,
+    pub mjsw: f64,
+    pub fcs: f64,
+    pub isr: f64,
+    pub nr: f64,
+    pub ik: f64,
+    pub ikp: f64,
+    pub rsw: Option<f64>,
+    pub nbv: Option<f64>,
+    pub level: u8,
+    /// Nominal temperature in degrees Celsius.
+    pub tnom: f64,
+    pub tlev: u8,
+    pub tlevc: u8,
+    pub eg: f64,
+    pub xti: f64,
+    pub tcv: f64,
+    pub cta: f64,
+    pub ctp: f64,
+    pub tpb: f64,
+    pub tphp: f64,
+    pub trs: f64,
+    pub trs2: f64,
+}
+
+impl Default for FoundryDiodeModel {
+    fn default() -> Self {
+        Self {
+            area: 1.,
+            pj: 0.,
+            multiplier: 1.,
+            jsw: 0.,
+            ns: None,
+            cjp: 0.,
+            php: 1.,
+            mjsw: 0.33,
+            fcs: 0.5,
+            isr: 0.,
+            nr: 2.,
+            ik: 0.,
+            ikp: 0.,
+            rsw: None,
+            nbv: None,
+            level: 1,
+            tnom: 27.,
+            tlev: 0,
+            tlevc: 0,
+            eg: 1.11,
+            xti: 3.,
+            tcv: 0.,
+            cta: 0.,
+            ctp: 0.,
+            tpb: 0.,
+            tphp: 0.,
+            trs: 0.,
+            trs2: 0.,
+        }
+    }
+}
+
+const K_OVER_Q: f64 = super::BOLTZMANN / 1.602176634e-19;
+const REF_TEMP: f64 = 300.15;
+
+impl FoundryDiodeModel {
+    fn bandgap(&self, kelvin: f64) -> f64 {
+        let intercept = if self.tlev == 2 { self.eg } else { 1.16 };
+        intercept - 7.02e-4 * kelvin * kelvin / (kelvin + 1108.)
+    }
+
+    fn saturation_scale(&self, temp: f64, nominal: f64, emission: f64) -> f64 {
+        let ratio = temp / nominal;
+        let activation = if self.tlev == 2 {
+            self.bandgap(nominal) / nominal - self.bandgap(temp) / temp
+        } else {
+            (ratio - 1.) * self.eg / temp
+        };
+        ((activation / K_OVER_Q + self.xti * ratio.ln()) / emission).exp()
+    }
+
+    fn junction_cap(
+        &self,
+        mut cap: DiodeCapacitance,
+        kelvin: f64,
+        temp_coeff: f64,
+        potential_coeff: f64,
+    ) -> crate::Result<DiodeCapacitance> {
+        let nominal = self.tnom + 273.15;
+        if self.tlevc == 1 {
+            cap.cjo *= 1. + temp_coeff * (kelvin - nominal);
+            cap.vj -= potential_coeff * (kelvin - nominal);
+        } else if kelvin != nominal {
+            let shift = |t: f64| {
+                self.bandgap(t) - t / REF_TEMP * 1.1150877 - 3. * K_OVER_Q * t * (t / REF_TEMP).ln()
+            };
+            let p0 = (cap.vj - shift(nominal)) * REF_TEMP / nominal;
+            let potential = shift(kelvin) + kelvin / REF_TEMP * p0;
+            let scale = |t, p| 1. + cap.m * (4e-4 * (t - REF_TEMP) - (p - p0) / p0);
+            cap.cjo *= scale(kelvin, potential) / scale(nominal, cap.vj);
+            cap.vj = potential;
+        }
+        DiodeCapacitance::new(cap.cjo, cap.vj, cap.m, cap.fc, cap.tt)
+    }
+
+    pub(crate) fn stamp(
+        self,
+        builder: &mut crate::CircuitBuilder,
+        nodes: [Node; 2],
+        model: DiodeModel,
+    ) -> crate::Result<()> {
+        let temp = builder.temp_c.unwrap_or(27.) + 273.15;
+        let nominal = self.tnom + 273.15;
+        let n = model.vt / (K_OVER_Q * nominal);
+        let ns = self.ns.unwrap_or(1.);
+        let nbv = self.nbv.unwrap_or(n);
+        if !matches!(self.level, 1 | 3)
+            || self.tlev > 2
+            || self.tlevc > 1
+            || [temp, nominal, n, ns, nbv, self.nr, self.multiplier]
+                .iter()
+                .any(|x| !x.is_finite() || *x <= 0.)
+            || [
+                self.area,
+                self.pj,
+                self.ik,
+                self.ikp,
+                model.rs,
+                self.rsw.unwrap_or(0.),
+                model.isat,
+                self.jsw,
+                self.isr,
+                model.kf,
+                self.cjp,
+            ]
+            .iter()
+            .any(|x| !x.is_finite() || *x < 0.)
+            || !model.af.is_finite()
+        {
+            return Err(crate::error(
+                "invalid foundry diode temperature, geometry or model parameter",
+            ));
+        }
+        let area = self.area * self.multiplier;
+        let perimeter = self.pj * self.multiplier;
+        let vt = K_OVER_Q * temp;
+        let scale = |density, size, emission| {
+            if density == 0. || size == 0. {
+                0.
+            } else {
+                density * size * self.saturation_scale(temp, nominal, emission)
+            }
+        };
+        let isat = scale(model.isat, area, n);
+        let jsw = scale(self.jsw, perimeter, ns);
+        let isr = scale(self.isr, area, self.nr);
+        let dt = temp - nominal;
+        let avalanche = model
+            .breakdown
+            .map(|(bv, ibv)| {
+                let bv = if self.tlev == 0 {
+                    bv - self.tcv * dt
+                } else {
+                    bv * (1. - self.tcv * dt)
+                };
+                let ibv = ibv
+                    * if self.level == 3 {
+                        area
+                    } else {
+                        self.multiplier
+                    };
+                Avalanche::new(bv, ibv, isat + jsw, nbv * vt, vt)
+            })
+            .transpose()?;
+        let mut cap = model.capacitance;
+        cap.cjo *= area;
+        let cap = self.junction_cap(cap, temp, self.cta, self.tpb)?;
+        let side_cap = self.junction_cap(
+            DiodeCapacitance::new(
+                self.cjp * perimeter,
+                self.php,
+                self.mjsw,
+                self.fcs,
+                if self.rsw.is_some() { 0. } else { cap.tt },
+            )?,
+            temp,
+            self.ctp,
+            self.tphp,
+        )?;
+        let bottom = FoundryJunction {
+            nodes,
+            isat,
+            vt: n * vt,
+            knee: self.ik * area,
+            isr,
+            vtr: self.nr * vt,
+            avalanche,
+            cap,
+            multiplier: self.multiplier,
+            kf: model.kf,
+            af: model.af,
+        };
+        let side = FoundryJunction {
+            nodes,
+            isat: jsw,
+            vt: ns * vt,
+            knee: self.ikp * perimeter,
+            isr: 0.,
+            vtr: vt,
+            avalanche,
+            cap: side_cap,
+            multiplier: self.multiplier,
+            kf: model.kf,
+            af: model.af,
+        };
+        bottom.validate()?;
+        side.validate()?;
+        let rs_factor = 1. + dt * (self.trs + dt * self.trs2);
+        let resistance = if area > 0. {
+            model.rs / area * rs_factor
+        } else {
+            0.
+        };
+        let rsw = if perimeter > 0. {
+            self.rsw.unwrap_or(0.) / perimeter * rs_factor
+        } else {
+            0.
+        };
+        if [resistance, rsw].iter().any(|r| !r.is_finite() || *r < 0.) {
+            return Err(crate::error("invalid scaled diode series resistance"));
+        }
+        let [p, n] = nodes;
+        let mut series = |r| {
+            if r == 0. {
+                p
+            } else {
+                let j = builder.private_node();
+                builder.resistor(p, j, r);
+                j
+            }
+        };
+        let j = series(resistance);
+        let js = if self.rsw.is_some() && (jsw != 0. || side_cap.cjo != 0.) {
+            series(rsw)
+        } else {
+            j
+        };
+        builder.device(Box::new(FoundryJunction {
+            nodes: [j, n],
+            ..bottom
+        }));
+        if jsw != 0. || side_cap.cjo != 0. {
+            builder.device(Box::new(FoundryJunction {
+                nodes: [js, n],
+                ..side
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// SPICE matches the exponential breakdown branch to the specified test current.
+/// Below the resolvable test current the unshifted BV is used.
+#[derive(Clone, Copy)]
+struct Avalanche {
+    onset: f64,
+    vt: f64,
+}
+
+impl Avalanche {
+    fn new(bv: f64, ibv: f64, isat: f64, vtb: f64, vt: f64) -> crate::Result<Self> {
+        if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv < 0. {
+            return Err(crate::error("invalid scaled diode breakdown parameters"));
+        }
+        let mut onset = bv;
+        if isat > 0. && ibv > isat * bv / vt {
+            let ratio = ibv / isat;
+            onset = bv - vtb * ratio.ln_1p();
+            for _ in 0..25 {
+                let next = bv - vtb * (ratio - onset / vt).ln_1p();
+                if next == onset {
+                    break;
+                }
+                onset = next;
+            }
+        }
+        Ok(Self { onset, vt: vtb })
+    }
+}
+
+struct FoundryJunction {
+    nodes: [Node; 2],
+    isat: f64,
+    vt: f64,
+    knee: f64,
+    isr: f64,
+    vtr: f64,
+    avalanche: Option<Avalanche>,
+    cap: DiodeCapacitance,
+    multiplier: f64,
+    kf: f64,
+    af: f64,
+}
+
+impl FoundryJunction {
+    fn validate(&self) -> crate::Result<()> {
+        if ![self.isat, self.isr, self.knee, self.cap.vj, self.cap.m]
+            .iter()
+            .all(|v| v.is_finite())
+            || (self.isr > 0. && (self.cap.vj <= 0. || self.cap.m < 0.))
+            || self.avalanche.is_some_and(|a| !a.onset.is_finite())
+        {
+            return Err(crate::error("invalid temperature-scaled diode junction"));
+        }
+        Ok(())
+    }
+
+    fn current(&self, v: f64) -> (f64, f64) {
+        let reverse = -3. * self.vt;
+        let (mut i, mut g) = if v >= reverse {
+            let (v0, i, g) = diode_tangent(v, self.isat, self.vt);
+            (i + g * (v - v0), g)
+        } else if let Some(a) = self.avalanche.filter(|a| v < -a.onset) {
+            let z = -(v + a.onset) / a.vt;
+            let e = self.isat * z.min(80.).exp();
+            (-e * (1. + (z - 80.).max(0.)), e / a.vt)
+        } else {
+            let r = (3. * self.vt / (std::f64::consts::E * v)).powi(3);
+            (-self.isat * (1. + r), 3. * self.isat * r / v)
+        };
+        if self.isr != 0. {
+            let u = v.max(reverse);
+            let (u0, ir, gr) = diode_tangent(u, self.isr, self.vtr);
+            let ir = ir + gr * (u - u0);
+            let x = 1. - u / self.cap.vj;
+            let denom = x * x + 0.005;
+            let generation = denom.powf(0.5 * self.cap.m);
+            i += ir * generation;
+            if v >= reverse {
+                g += generation * (gr - ir * self.cap.m * x / (self.cap.vj * denom));
+            }
+        }
+        if self.knee > 0. && i / self.multiplier > 1e-18 {
+            let s = (i / self.knee).sqrt();
+            i /= 1. + s;
+            g *= (1. + 0.5 * s) / (1. + s).powi(2);
+        }
+        (i, g)
+    }
+}
+
+impl DeviceEval for FoundryJunction {
+    fn check_sensitivity(&self) -> crate::Result<()> {
+        Err(crate::error(
+            "foundry diode parameter sensitivity is unsupported",
+        ))
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        self.isat != 0. || self.isr != 0.
+    }
+    fn resist_entry(&self, _: usize, _: usize) -> bool {
+        self.has_nonlinear_resist()
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        self.cap.enabled()
+    }
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        let mut h = crate::fingerprint::Digest::new();
+        h.bytes(b"FoundryDiode");
+        let cap = self.cap;
+        h.numbers(&[
+            self.isat, self.vt, self.knee, self.isr, self.vtr, cap.cjo, cap.vj, cap.m, cap.fc,
+            cap.tt, self.kf, self.af,
+        ]);
+        if self.multiplier != 1. {
+            h.numbers(&[self.multiplier]);
+        }
+        if let Some(a) = self.avalanche {
+            h.numbers(&[a.onset, a.vt]);
+        }
+        Some(h.0)
+    }
+    fn white_noise_sources(&self, bias: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
+        let [p, n] = self.nodes;
+        Ok(vec![(
+            p,
+            n,
+            super::shot_noise(self.current(bias[0] - bias[1]).0),
+        )])
+    }
+    fn flicker_noise_sources(
+        &self,
+        bias: &[f64],
+    ) -> crate::Result<Vec<(Node, Node, super::PowerLaw)>> {
+        if self.kf == 0. {
+            return Ok(Vec::new());
+        }
+        let [p, n] = self.nodes;
+        let unit_current = self.current(bias[0] - bias[1]).0 / self.multiplier;
+        Ok(vec![(
+            p,
+            n,
+            super::PowerLaw {
+                pwr: self.multiplier * (self.kf * unit_current.abs().powf(self.af)),
+                exp: 1.,
+            },
+        )])
+    }
+    fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        let v = point.x[0] - point.x[1];
+        let (i, g) = self.current(v);
+        let cap = self.cap;
+        let (q, c) = depletion(v, cap.cjo, cap.m, cap.vj, cap.fc);
+        out.pair(i, g, q + cap.tt * i, c + cap.tt * g);
+        EvalFlags::default()
+    }
+    fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
+        let a = old[0] - old[1];
+        let b = new[0] - new[1];
+        if a == b {
+            return 1.;
+        }
+        let limit = if let Some(br) = self.avalanche.filter(|x| b < -x.onset && b < a) {
+            -br.onset - super::pnjlim(-br.onset - b, -br.onset - a, br.vt, 0.)
+        } else {
+            let critical = self.vt * (self.vt / (2f64.sqrt() * self.isat)).ln();
+            super::pnjlim(b, a, self.vt, critical)
+        };
+        ((limit - a) / (b - a)).clamp(1e-12, 1.)
+    }
+}

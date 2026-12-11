@@ -1,0 +1,426 @@
+//! Recover independent source densities on the transient orbit. Native noise
+//! probes have private arenas so evaluating a density cannot move the orbit.
+use super::{node, scalar, Circuit, Extra, LoadedDeck, Node, Result, GROUND};
+use std::{collections::BTreeMap, sync::Arc};
+use zams_osdi::{abi, OsdiArena, OsdiLibrary};
+use zams_solve::{
+    api::AmsError,
+    floquet::{NoiseSource, NoiseSpectrum},
+    voltage, DeviceEval, SpiceElement, TabulatedPassive,
+};
+
+fn invalid(msg: impl Into<String>) -> AmsError {
+    AmsError::ProtocolViolation(msg.into())
+}
+fn option(deck: &LoadedDeck, key: &str, default: f64) -> Result<f64> {
+    deck.options.get(key).map_or(Ok(default), |s| scalar(s))
+}
+
+struct Native {
+    arena: OsdiArena,
+    bias_rows: Vec<Node>,
+    noise_rows: BTreeMap<u32, Node>,
+}
+
+impl Native {
+    fn new(
+        deck: &LoadedDeck,
+        e: &SpiceElement,
+        c: &Circuit,
+        instance: usize,
+        libs: &[Arc<OsdiLibrary>],
+    ) -> Result<Self> {
+        // Preserve the terminal ties/grounds of the elaborated instance.
+        // The private internal IDs need only be disjoint from its terminal IDs.
+        let pins = e
+            .nodes
+            .iter()
+            .map(|s| {
+                let n = node(c, s)?;
+                Ok(if n == GROUND {
+                    abi::GROUND
+                } else {
+                    u32::try_from(n.0)?
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let arena = crate::native::configured_arena(deck, e, libs, &pins)?;
+        let bias_rows = arena
+            .active_node_names()
+            .iter()
+            .map(|s| {
+                c.osdi_node(instance, s)
+                    .ok_or_else(|| format!("unknown native noise row {s}").into())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let noise_rows = arena
+            .scatter()
+            .local_to_external
+            .iter()
+            .copied()
+            .zip(bias_rows.iter().copied())
+            .collect();
+        Ok(Self {
+            arena,
+            bias_rows,
+            noise_rows,
+        })
+    }
+
+    fn sample(
+        &mut self,
+        t: f64,
+        x: &[f64],
+        sources: &mut Vec<NoiseSource>,
+    ) -> zams_solve::Result<()> {
+        let bias = self
+            .bias_rows
+            .iter()
+            .map(|&r| voltage(x, r))
+            .collect::<Vec<_>>();
+        let sample = self.arena.white_noise(&bias, t).map_err(|e| {
+            invalid(format!(
+                "PNoise requires typed white sources (non-white 1/f unsupported): {e}"
+            ))
+        })?;
+        if sample.has_nonzero_colored {
+            return Err(invalid(
+                "OSDI model contains non-white noise; periodic 1/f noise is unsupported",
+            ));
+        }
+        for src in sample.sources {
+            let rows = src
+                .rows
+                .into_iter()
+                .map(|(row, gain)| {
+                    self.noise_rows
+                        .get(&row)
+                        .map(|&r| (r, gain))
+                        .ok_or_else(|| invalid("invalid OSDI noise row"))
+                })
+                .collect::<zams_solve::Result<_>>()?;
+            sources.push(NoiseSource {
+                rows,
+                spectrum: NoiseSpectrum::White(src.density),
+            });
+        }
+        Ok(())
+    }
+}
+
+enum Law {
+    Resistor(Node, Node, f64),
+    BehavioralResistor(crate::devices::resistance::BoundResistance),
+    Device(Box<dyn DeviceEval>),
+    Typed(usize),
+    Bjt(usize),
+    Diode(usize),
+    Native(Box<Native>),
+}
+
+pub(crate) struct Device {
+    pub(crate) name: String,
+    law: Law,
+}
+
+// Validate source types even for totals-only runs, without opening native
+// libraries or setting up private attribution arenas.
+pub(crate) fn validate(deck: &LoadedDeck) -> Result<()> {
+    if deck.extra.iter().any(|(e, _)| matches!(e, Extra::Mos1(..))) {
+        return Err(
+            "MOS1 has no registered white noise model; non-white 1/f noise is unsupported".into(),
+        );
+    }
+    for e in deck.elements().iter().filter(|e| e.kind == 'd') {
+        if e.args
+            .first()
+            .and_then(|m| deck.models.get(m))
+            .is_some_and(|m| m.numeric.iter().any(|(k, v)| k == "kf" && *v != 0.))
+        {
+            return Err(format!("{}: non-white 1/f noise is unsupported", e.name).into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load(
+    deck: &LoadedDeck,
+    c: &mut Circuit,
+    typed: Option<crate::deck::TypedNoise>,
+) -> Result<Vec<Device>> {
+    let kelvin = option(deck, "temp", 27.)? + 273.15;
+    let mut devices = Vec::new();
+    if let Some(typed) = typed {
+        devices.push(Device {
+            name: typed.name,
+            law: Law::Typed(typed.index),
+        });
+    }
+    for law in deck.resistances(c)?.into_laws() {
+        devices.push(Device {
+            name: deck.display_name(&law.name).to_owned(),
+            law: Law::BehavioralResistor(law),
+        });
+    }
+    if let Some(rc) = &deck.parasitics {
+        for (i, (p, n, r)) in rc.resistances().enumerate() {
+            devices.push(Device {
+                name: format!("parasitic.R{i}({p}/{n})"),
+                law: Law::Resistor(node(c, p)?, node(c, n)?, 4. * 1.380649e-23 * kelvin / r),
+            });
+        }
+    }
+    for port in &deck.rf.ports[deck.rf.analyzed_ports().len()..] {
+        devices.push(Device {
+            name: port.name.clone(),
+            law: Law::Resistor(
+                node(c, &port.pins[0])?,
+                node(c, &port.pins[1])?,
+                4. * 1.380649e-23 * kelvin / port.z0,
+            ),
+        });
+    }
+    // load_deck verified the native paths used to build this circuit.
+    let libs = deck
+        .libraries
+        .iter()
+        .map(|p| unsafe { OsdiLibrary::load(p) })
+        .collect::<zams_osdi::Result<Vec<_>>>()?;
+    let mut instance = 0;
+    let mut diode_index = 0;
+    let mut bjt_index = 0;
+    let mut switch_index = 0;
+    for e in deck.elements() {
+        let p = node(c, &e.nodes[0])?;
+        let n = node(c, &e.nodes[1])?;
+        let law = match (e.kind, e.args.as_slice()) {
+            ('r', [r]) => Law::Resistor(p, n, 4. * 1.380649e-23 * kelvin / scalar(r)?),
+            ('r', [table, v, t, r]) if table == "table" => {
+                let parse = |s: &str| {
+                    s.trim_matches(['(', ')'])
+                        .split_whitespace()
+                        .map(scalar)
+                        .collect::<Result<Vec<_>>>()
+                };
+                Law::Device(Box::new(TabulatedPassive::resistor(
+                    [p, n],
+                    kelvin,
+                    &parse(v)?,
+                    &parse(t)?,
+                    &parse(r)?,
+                )?))
+            }
+            ('q', _) => {
+                let law = Law::Bjt(bjt_index);
+                bjt_index += 1;
+                law
+            }
+            ('s', _) => {
+                // Periodic shooting admits fixed switch states. Match the
+                // residual units of the solver's contact stamp in that state.
+                let branch = c.branch(&e.name);
+                let sw = c.switch_mut(switch_index);
+                switch_index += 1;
+                let thermal = 4. * 1.380649e-23 * kelvin;
+                if let Some(row) = branch {
+                    let density = if sw.on {
+                        thermal * sw.ron.max(1e-12)
+                    } else {
+                        thermal / sw.roff
+                    };
+                    Law::Resistor(row, GROUND, density)
+                } else {
+                    Law::Resistor(p, n, thermal / if sw.on { sw.ron } else { sw.roff })
+                }
+            }
+            ('d', _) => {
+                let law = Law::Diode(diode_index);
+                diode_index += 1;
+                law
+            }
+            ('m' | 'n', _) => {
+                let law = Law::Native(Box::new(Native::new(deck, e, c, instance, &libs)?));
+                instance += 1;
+                law
+            }
+            // Distributed-line noise is included by the HB solver's channel fold.
+            ('c' | 'l' | 'v' | 'i' | 't' | 'o', _) => continue,
+            _ => return Err(format!("missing periodic white noise model for {}", e.name).into()),
+        };
+        devices.push(Device {
+            name: deck.display_name(&e.name).to_owned(),
+            law,
+        });
+    }
+    Ok(devices)
+}
+
+pub(crate) fn at(
+    devices: &mut [Device],
+    circuit: &Circuit,
+    t: f64,
+    x: &[f64],
+) -> zams_solve::Result<Vec<NoiseSource>> {
+    let mut sources = Vec::new();
+    for device in devices {
+        device.sample(circuit, t, x, &mut sources)?;
+    }
+    Ok(sources)
+}
+
+impl Device {
+    pub(crate) fn sample(
+        &mut self,
+        circuit: &Circuit,
+        t: f64,
+        x: &[f64],
+        sources: &mut Vec<NoiseSource>,
+    ) -> zams_solve::Result<()> {
+        match &mut self.law {
+            Law::Resistor(p, n, s) => {
+                sources.push(NoiseSource::between(*p, *n, NoiseSpectrum::White(*s)))
+            }
+            Law::BehavioralResistor(law) => {
+                let [p, n] = law.pins;
+                sources.push(NoiseSource::between(
+                    p,
+                    n,
+                    NoiseSpectrum::White(law.white_density(t, x)?),
+                ));
+            }
+            Law::Device(device) => {
+                let bias = device
+                    .nodes()
+                    .iter()
+                    .map(|&n| voltage(x, n))
+                    .collect::<Vec<_>>();
+                for (p, n, psd) in device.white_noise_sources(&bias)? {
+                    sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
+                }
+            }
+            Law::Typed(index) => {
+                for (p, n, psd) in circuit.device_white_noise(*index, x)? {
+                    sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
+                }
+            }
+            Law::Bjt(index) => {
+                for (p, n, psd) in circuit.bjt_white_noise(*index, x) {
+                    sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
+                }
+            }
+            Law::Diode(index) => {
+                for (p, n, psd) in circuit.diode_white_noise(*index, x) {
+                    sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
+                }
+            }
+            Law::Native(native) => {
+                native.sample(t, x, sources)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn behavioral_resistor_white_density_tracks_time_and_branch_bias() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("resistor.sp");
+        std::fs::write(&path, "noise\nRheat p n r='1k*(2-1k*i(Vctrl)+time)'\nVctrl ctrl 0 0\nIload ctrl 0 2m\nVp p 0 2\nVn n 0 1\n.temp 47")?;
+        let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+        let mut circuit = deck.circuit()?;
+        let mut models = load(&deck, &mut circuit, None)?;
+        assert_eq!(models.len(), 1);
+        let p = node(&circuit, "p")?;
+        let n = node(&circuit, "n")?;
+        let thermal = 4. * 1.380649e-23 * 320.15;
+        for time in [0., 2.] {
+            let bias =
+                circuit.operating_point_at(time, None, None, &zams_solve::linear::Backend::Auto)?;
+            let expected = thermal / (1000. * (4. + time));
+            // The solver's bias-only hook also sees the sampled resistance.
+            let local = circuit.device_white_noise(0, &bias)?;
+            assert_eq!(local.len(), 1);
+            assert_eq!((local[0].0, local[0].1), (p, n));
+            assert!((local[0].2 / expected - 1.).abs() < 1e-12);
+            let sources = at(&mut models, &circuit, time, &bias)?;
+            assert_eq!(sources.len(), 1);
+            assert_eq!(
+                sources[0].rows,
+                NoiseSource::between(p, n, NoiseSpectrum::White(expected)).rows
+            );
+            assert!(
+                matches!(sources[0].spectrum, NoiseSpectrum::White(s) if (s / expected - 1.).abs() < 1e-12)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switch_noise_matches_conductance_and_branch_equations() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("contact.sp");
+        for form in ["conductance", "branch"] {
+            for (on, ctrl) in [(false, 0), (true, 2)] {
+                let deck_text = format!(
+                    "switch noise\n.option switch={form} temp=27\nVctrl c 0 {ctrl}\nS1 p 0 c 0 contact\n.model contact sw(ron=2 roff=1000 vt=1)\n.end"
+                );
+                std::fs::write(&path, deck_text)?;
+                let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+                let mut circuit = deck.circuit()?;
+                let bias =
+                    circuit.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+                let mut models = load(&deck, &mut circuit, None)?;
+                let sources = at(&mut models, &circuit, 0., &bias)?;
+                assert_eq!(sources.len(), 1);
+                let source = &sources[0];
+                let thermal = 4. * 1.380649e-23 * 300.15;
+                let branch = form == "branch";
+                let density = if branch && on {
+                    thermal * 2.
+                } else {
+                    thermal / if on { 2. } else { 1000. }
+                };
+                let row = if branch {
+                    circuit.branch("s1")
+                } else {
+                    circuit.node("p")
+                }
+                .unwrap();
+                let expected = NoiseSource::between(row, GROUND, NoiseSpectrum::White(density));
+                assert_eq!(source.rows, expected.rows);
+                assert!(matches!(source.spectrum, NoiseSpectrum::White(s) if s == density));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_biased_emitter_and_forward_bc_shot_noise_scale_with_area_squared() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("bjt.sp");
+        std::fs::write(
+            &path,
+            "BC current only\nQ1 c b 0 m 1\nQ2 c b 0 m 2\n.model m npn\n.end",
+        )?;
+        let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+        let mut circuit = deck.circuit()?;
+        let mut bias = circuit.initial();
+        bias[node(&circuit, "c")?.0] = -0.6;
+        let mut models = load(&deck, &mut circuit, None)?;
+        let sources = at(&mut models, &circuit, 0., &bias)?;
+        assert_eq!(sources.len(), 4);
+        for (small, large) in sources[..2].iter().zip(&sources[2..]) {
+            let (NoiseSpectrum::White(a), NoiseSpectrum::White(b)) =
+                (&small.spectrum, &large.spectrum)
+            else {
+                panic!("expected shot noise")
+            };
+            assert!(*a > 0. && (b / a - 4.).abs() < 1e-12);
+        }
+        Ok(())
+    }
+}

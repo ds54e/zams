@@ -1,0 +1,224 @@
+//! End-to-end dialect parity. Compare every MNA unknown (including branch
+//! currents) at bias and at common physical times through both pulse edges.
+use zams_solve::{linear::Backend, parse_spice_str, Simulator};
+
+const SPICE: &str = "SPICE reference
+Vdrive in 0 PULSE(0.1 0.8 1n 1n 1n 5n 10n)
+.options reltol=2e-5
+.tran 0.5n 16n 0 0.25n
+";
+const SPECTRE: &str = "// title-free Spectre input
+simulator lang=spectre
+drive (in 0) vsource type=pulse val0=0.1 val1=0.8 delay=1n rise=1n fall=1n width=5n period=10n
+simulatorOptions options reltol=2e-5
+transient tran stop=16n maxstep=0.25n step=0.5n
+";
+
+fn compare(sp: &str, scs: &str) {
+    let reference = parse_spice_str(&format!("{SPICE}{sp}"), None).unwrap();
+    let actual = parse_spice_str(&format!("{SPECTRE}{scs}"), None).unwrap();
+    assert_eq!(reference.tran, actual.tran);
+    let config = reference.transient_config().unwrap();
+    let actual_config = actual.transient_config().unwrap();
+    assert_eq!(actual_config.rtol, config.rtol);
+    assert_eq!(actual_config.max_step, config.max_step);
+    let reltol = config.rtol;
+
+    assert_eq!(reference.elements().len(), actual.elements().len());
+    for (a, b) in reference.elements().iter().zip(actual.elements()) {
+        assert_eq!((a.kind, &a.nodes), (b.kind, &b.nodes));
+    }
+    // Both decks use only built-in devices.
+    let a = unsafe { reference.build_circuit() }.unwrap();
+    let b = unsafe { actual.build_circuit() }.unwrap();
+    let out = b.node("out").unwrap();
+    assert_eq!(a.node("out"), Some(out));
+    assert_eq!(a.branch("vdrive"), b.branch("drive"));
+    let dc = a.dc(0., &Backend::Auto).unwrap();
+    let bias = b.dc(0., &Backend::Auto).unwrap();
+    assert_eq!(dc.len(), bias.len());
+    for (i, (a, b)) in dc.iter().zip(&bias).enumerate() {
+        assert!((a - b).abs() <= 1e-9, "DC unknown {i}: {a} != {b}");
+    }
+    let mut a = Simulator::new(a, config, vec![], true).unwrap();
+    let mut b = Simulator::new(b, actual_config, vec![], true).unwrap();
+    let mut excursion = 0.0_f64;
+    for sample in 1..=32 {
+        let t = f64::from(sample) * 0.5e-9;
+        a.advance(t).unwrap();
+        b.advance(t).unwrap();
+        for (i, (a, b)) in a.x.iter().zip(b.x.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= reltol * a.abs().max(b.abs()),
+                "transient unknown {i} at {t}: {a} != {b}"
+            );
+        }
+        excursion = excursion.max((b.voltage(out) - bias[out.0]).abs());
+    }
+    assert!(excursion > 1e-6, "output never responded to drive");
+}
+
+macro_rules! pair {
+    ($name:ident, $sp:literal, $scs:literal) => {
+        #[test]
+        fn $name() {
+            compare($sp, $scs);
+        }
+    };
+}
+
+pair!(
+    divider,
+    "R1 in out 1k\nR2 out 0 2k",
+    "top (in out) resistor r=1k\nbottom (out 0) resistor r=2k"
+);
+pair!(bridge,
+    "R1 in out 1k\nR2 out 0 1k\nR3 in mid 2k\nR4 mid 0 3k\nR5 mid out 4k",
+    "a (in out) resistor r=1k\nb (out 0) resistor r=1k\nc (in mid) resistor r=2k\nd (mid 0) resistor r=3k\ne (mid out) resistor r=4k");
+pair!(
+    current_bias,
+    "R1 in out 1k\nI1 0 out 200u",
+    "R1 (in out) resistor r=1k\nbias (0 out) isource type=dc dc=200u"
+);
+pair!(
+    series_battery,
+    "V2 out in 0.25\nRload out 0 1k",
+    "offset (out in) vsource dc=.25\nload (out 0) resistor r=1k"
+);
+pair!(
+    rc_lowpass,
+    "R1 in out 2k\nC1 out 0 1p",
+    "r (in out) resistor r=2k\nx (out 0) capacitor c=1p"
+);
+pair!(
+    rc_highpass,
+    "C1 in out 1p\nR1 out 0 2k",
+    "cap (in out) capacitor c=1p\nr (out 0) resistor r=2k"
+);
+pair!(
+    rl_lowpass,
+    "L1 in out 2u\nR1 out 0 1k",
+    "coil (in out) inductor l=2u\nload (out 0) resistor r=1k"
+);
+pair!(
+    rl_highpass,
+    "R1 in out 1k\nL1 out 0 2u",
+    "series (in out) resistor r=1k\ncoil (out 0) inductor l=2u"
+);
+pair!(
+    series_rlc,
+    "L1 in a 1u\nR1 a out 2k\nC1 out 0 2p",
+    "l (in a) inductor l=1u\nr (a out) resistor r=2k\nc (out 0) capacitor c=2p"
+);
+pair!(rc_ladder,
+    "R1 in a 1k\nR2 a out 2k\nC1 a 0 1p\nC2 out 0 .5p",
+    "r1 (in a) resistor r=1k\nr2 (a out) resistor r=2k\nc1 (a 0) capacitor c=1p\nc2 (out 0) capacitor c=.5p");
+pair!(capacitive_feedthrough,
+    "R1 in out 4k\nC1 in out .5p\nC2 out 0 2p\nR2 out 0 20k",
+    "r (in out) resistor r=4k\ncf (in out) capacitor c=.5p\ncl (out 0) capacitor c=2p\nrl (out 0) resistor r=20k");
+pair!(
+    diode_clamp,
+    "R1 in out 2k\nD1 out 0 limiter\n.model limiter D (IS=2e-14 N=1.1)",
+    "r (in out) resistor r=2k\nlimit (out 0) limiter\nmodel limiter diode (is=2e-14 n=1.1)"
+);
+pair!(diode_detector,
+    ".model rect D (IS=1e-13)\nD1 in out rect\nR1 out 0 2k\nC1 out 0 1p",
+    "model rect diode is=1e-13\ndetect (in out) rect\nr (out 0) resistor r=2k\nc (out 0) capacitor c=1p");
+pair!(scoped_model,
+    ".subckt clamp a b\n.param nlocal=1.3\n.model lim D (n=nlocal)\nD1 a b lim\n.ends\nX1 in out clamp\nR1 out 0 1k",
+    "subckt clamp (a b)\nparameters nlocal=1.3\nmodel lim diode n=nlocal\njunction (a b) lim\nends clamp\nX1 (in out) clamp\nload (out 0) resistor r=1k");
+pair!(
+    scale_factors,
+    "R1 in out 2meg\nR2 out 0 1meg\nI1 out 0 1n",
+    "r1 (in out) resistor r=2MOhm\nr2 (out 0) resistor r=(1M / 1m)*1m\nbias (out 0) isource dc=1n"
+);
+pair!(forward_parameters,
+    ".param unit={total/2} total=4k\nR1 in out {unit+1k}\nR2 out 0 total",
+    "parameters unit=(total / 2) total=4k\nr (in out) resistor r=unit + 1k\nload (out 0) resistor r=total");
+pair!(instance_overrides,
+    "X1 in a leg ratio=2\nX2 a out leg\n.subckt leg p q ratio=3\nR1 p q {ratio*1k}\n.ends\nRload out 0 1k",
+    "X1 (in a) leg ratio=2\nX2 (a out) leg\nsubckt leg p q\nparameters ratio=3\nr (p q) resistor r=ratio*1k\nends\nload (out 0) resistor r=1k");
+pair!(nested_global,
+    ".global rail\nVrail rail 0 .2\nX1 in out cell\n.subckt cell p q\nXinner p q leaf\n.subckt leaf a b\nR1 a b 1k\nR2 b rail 1k\n.ends\n.ends",
+    "global 0 rail\nrailSrc (rail 0) vsource dc=.2\nX1 (in out) cell\nsubckt cell (p q)\nXinner (p q) leaf\nsubckt leaf (a b)\nr1 (a b) resistor r=1k\nr2 (b rail) resistor r=1k\nends leaf\nends cell");
+pair!(pulse_current,
+    "R1 in out 1k\nI1 0 out pulse(0 1m 2n .5n .5n 2n 8n)",
+    "r (in out) resistor r=1k\nstim (0 out) isource type=pulse val1=1m val0=0 delay=2n rise=.5n fall=.5n width=2n period=8n");
+pair!(
+    sine_superposition,
+    "R1 in out 1k\nI1 0 out sin(50u 100u 100meg)",
+    "r (in out) resistor r=1k\nstim (0 out) isource type=sine sinedc=50u ampl=100u freq=100M"
+);
+
+#[test]
+fn pwl_at_the_circuit_entry_point() {
+    let c = zams_solve::parse_netlist("simulator lang=spectre\nfeed (out 0) vsource type=pwl wave=[0 0 1ns 2V 2ns 0]\nload (out 0) resistor r=1kOhm").unwrap();
+    let out = c.node("out").unwrap();
+    let mut sim = Simulator::new(c, Default::default(), vec![], true).unwrap();
+    sim.advance(0.5e-9).unwrap();
+    assert!((sim.voltage(out) - 1.).abs() < 1e-9);
+}
+
+#[test]
+fn malformed_instance_overrides_and_case_distinct_nets_are_located() {
+    for (body, line, detail) in [
+        ("subckt cell p n\nparameters gain=1\nr (p n) resistor r=gain\nends\ncall (a 0) cell typo=2", 6, "typo"),
+        ("parameters Rval=1k\nparameters rval=2k", 3, "case-distinct"),
+        ("parameters x=2^3", 2, "XOR"),
+        ("fine tran stop=2n step=1n\nslow tran stop=4n step=2n", 3, "duplicate tran"),
+        ("r (a A) resistor r=1", 2, "case-distinct"),
+        ("subckt cell p\nends cell\nI0 (a b) cell", 4, "port count"),
+        ("subckt cell p", 2, "missing ends"),
+        ("v (p 0) vsource type=pwl wave=[0 1 2]", 2, "pairs"),
+    ] {
+        let err = parse_spice_str(&format!("simulator lang=spectre\n{body}"), None).unwrap_err().to_string();
+        assert!(err.contains(&format!("<input>:{line}:")) && err.contains(detail), "{err}");
+    }
+}
+
+pair!(mixed_languages_and_length_units,
+    "R1 in out 130\nR2 out 0 1k",
+    "parameters w=1um l=130nm\nsimulator lang=spice\nR1 in out {1k*l/w} ; ratio\nsimulator lang=spectre\nr2 (out 0) resistor r=1k");
+
+pair!(spectre_call_to_spice_subcircuit,
+    "Xload in out cell\n.subckt cell p n\nR1 p n 2k\n.ends\nR2 out 0 1k",
+    "load (in out) cell\nsimulator lang=spice\n.SUBCKT Cell p n\nRcell p n\n+ 2k\n.ENDS CELL\nsimulator lang=spectre\nr2 (out 0) resistor r=1k");
+
+#[test]
+fn mixed_spice_skips_files_in_inactive_nested_branches() {
+    let src = "simulator lang=spectre\nload (out 0) resistor r=1k\nsimulator lang=spice\n.if 0\n.if undefined\n.include missing.inc\n.endif\n.else\nV1 out 0 1\n.endif";
+    let deck = parse_spice_str(src, None).unwrap();
+    assert_eq!(deck.elements().len(), 2);
+}
+
+#[test]
+fn elseif_selects_only_the_first_matching_branch() {
+    for (first, second, expected) in [(1, 1, 1.), (0, 1, 2.), (0, 0, 3.)] {
+        let src = format!(
+            "simulator lang=spectre
+load (out 0) resistor r=1k
+simulator lang=spice
+.if {first}
+V1 out 0 1
+.elseif {second}
+V2 out 0 2
+.elseif 0
+.include absent.inc
+.else
+V3 out 0 3
+.endif
+.if 0
+.if undefined
+.elseif undefined
+.else
+.include absent.inc
+.endif
+.endif"
+        );
+        let c = zams_solve::parse_netlist(&src).unwrap();
+        assert_eq!(
+            c.dc(0., &zams_solve::linear::Backend::Sparse).unwrap()[c.node("out").unwrap().0],
+            expected
+        );
+    }
+}

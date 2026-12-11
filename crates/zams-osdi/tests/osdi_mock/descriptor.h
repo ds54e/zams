@@ -1,0 +1,76 @@
+// Include after the device-specific definitions.
+uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=OSDI_VERSION_MINOR_CURR;
+uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor);
+#ifdef VERSION_04
+#define DESCRIPTOR_COUNT 2
+#else
+#define DESCRIPTOR_COUNT 1
+#endif
+uint32_t OSDI_NUM_DESCRIPTORS=DESCRIPTOR_COUNT;
+OsdiDescriptor OSDI_DESCRIPTORS[DESCRIPTOR_COUNT];
+
+__attribute__((constructor)) static void descriptor_init(void) {
+    for (size_t k=0;k<N;k++) {
+        nodes[k]=(OsdiNode){.name=node_names[k],.units="V",.residual_units="A",
+            .resist_residual_off=OFF(f)+8*k,.react_residual_off=OFF(q)+8*k,
+            .resist_limit_rhs_off=OFF(lr)+8*k,.react_limit_rhs_off=OFF(lq)+8*k};
+    }
+#ifdef NULL_RESIDUAL_UNITS
+    for (size_t k=0;k<N;k++) nodes[k].residual_units=NULL;
+#endif
+#ifdef EMPTY_RESIDUAL_UNITS
+    nodes[0].residual_units="";
+#endif
+#ifdef NO_ELECTRICAL_ROWS
+    for (size_t k=0;k<N;k++) nodes[k].is_flow=true;
+#endif
+    for (uint32_t k=0;k<NN;k++) {
+        jac[k]=(OsdiJacobianEntry){.nodes={k/N,k%N},
+            .react_ptr_off=HAS_CHARGE ? OFF(jq)+sizeof(double*)*k : X,
+            .flags=JACOBIAN_ENTRY_RESIST | (HAS_CHARGE ? JACOBIAN_ENTRY_REACT : 0)};
+    }
+    OsdiDescriptor d={
+        .name=MODEL_NAME,.num_nodes=N,.num_terminals=T,.nodes=nodes,
+        .num_jacobian_entries=NN,.jacobian_entries=jac,
+        .num_collapsible=COLLAPSES,.collapsible=pairs,.collapsed_offset=OFF(collapsed),
+        .num_params=PARAMS,.num_instance_params=INST_PARAMS,.num_opvars=1,.param_opvar=params,
+        .node_mapping_offset=OFF(mapping),.jacobian_ptr_resist_offset=OFF(jr),
+        .num_states=STATES,.state_idx_off=OFF(state),.bound_step_offset=BOUND,
+        .instance_size=sizeof(Instance),.model_size=sizeof(Model),
+        .access=access_param,.setup_model=setup_model,.setup_instance=setup_instance,.eval=eval,
+        .load_residual_resist=load_f,.load_residual_react=load_q,
+        .load_limit_rhs_resist=load_lr,.load_limit_rhs_react=load_lq,
+        .load_spice_rhs_dc=spice_dc,.load_spice_rhs_tran=spice_tran,
+        .load_jacobian_resist=load_g,.load_jacobian_react=load_c,
+    };
+#ifdef MOCK_NOISE
+    set_noise(&d);
+#endif
+#ifdef BAD_OFFSET
+    d.node_mapping_offset=d.instance_size;
+#endif
+#ifdef BAD_OVERLAP
+    d.node_mapping_offset=d.jacobian_ptr_resist_offset;
+#endif
+#ifdef BAD_NODE
+    jac[0].nodes.node_1=N;
+#endif
+#ifdef NULL_EVAL
+    d.eval=NULL;
+#endif
+#ifdef WRONG_SIZE
+    OSDI_DESCRIPTOR_SIZE--;
+#endif
+    OSDI_DESCRIPTORS[0]=d;
+#ifdef VERSION_04
+    d.name="resistor_2";
+    OSDI_DESCRIPTORS[1]=d;
+#endif
+}
+
+#ifdef REPORT_SNAPSHOT_FIELDS
+int main(void) {
+    printf("%zu %zu %zu\n",OFF(jr),OFF(jq),OFF(label));
+    return 0;
+}
+#endif

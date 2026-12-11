@@ -1,0 +1,472 @@
+//! Measurements of a piecewise-linear NRZ waveform against a fixed or recovered clock.
+use super::{
+    canonical_label, is_ground, terminal, Flags, Input, Probe, Recording, Segments, Window,
+};
+use crate::measure::{crossing_coordinate, interpolate};
+use crate::{expr::scalar, quoted, Result};
+use std::{fs::File, ops::Range, path::Path};
+
+mod bathtub;
+mod cdr;
+use cdr::Timing;
+
+struct Clock {
+    ui: f64,
+    phase: f64,
+    scale: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Fold {
+    edge: i64,
+    tie: f64,
+}
+
+impl Clock {
+    fn new(ui: f64, phase: f64) -> Self {
+        // Keep endpoint differences and edge-relative coordinates finite even
+        // for a ramp from -MAX to MAX. Ordinary recordings stay in seconds.
+        let scale = if ui >= f64::MAX / (1u64 << 54) as f64 {
+            0.25
+        } else {
+            1.
+        };
+        Self {
+            ui: ui * scale,
+            phase: phase * scale,
+            scale,
+        }
+    }
+
+    // Use local coordinates throughout interpolation. In particular, do not
+    // round a sub-sample crossing back onto a possibly very large timestamp.
+    fn fold(&self, t: f64) -> Result<Fold> {
+        let delta = t - self.phase;
+        let k = (delta / self.ui).round();
+        if k.abs() >= (1u64 << 52) as f64 || !k.is_finite() {
+            return Err("UI index exceeds clock resolution (choose a nearer --phase)".into());
+        }
+        // Recover the low part of t - phase before reducing to the nearest UI.
+        let v = t - delta;
+        let low = (t - (delta + v)) + (v - self.phase);
+        let r = (-k).mul_add(self.ui, delta) + low;
+        let mut edge = k as i64;
+        let mut tie = r;
+        if r >= self.ui * 0.5 {
+            edge += 1;
+            tie = r - self.ui;
+        } else if r < -self.ui * 0.5 {
+            edge -= 1;
+            tie = r + self.ui;
+        }
+        Ok(Fold { edge, tie })
+    }
+}
+
+const EMPTY_RANGE: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
+
+struct Opening {
+    threshold: f64,
+    low: f64,
+    high: f64,
+    occupied: (f64, f64),
+}
+
+impl Opening {
+    fn new(threshold: f64) -> Self {
+        Self {
+            threshold,
+            low: f64::NEG_INFINITY,
+            high: f64::INFINITY,
+            occupied: EMPTY_RANGE,
+        }
+    }
+
+    fn include(&mut self, other: &Self) {
+        self.low = self.low.max(other.low);
+        self.high = self.high.min(other.high);
+        self.occupied.0 = self.occupied.0.min(other.occupied.0);
+        self.occupied.1 = self.occupied.1.max(other.occupied.1);
+    }
+
+    fn center(&mut self, value: f64) {
+        if value <= self.threshold {
+            self.low = self.low.max(value);
+        }
+        if value >= self.threshold {
+            self.high = self.high.min(value);
+        }
+    }
+
+    fn occupy(&mut self, tie: f64) {
+        self.occupied.0 = self.occupied.0.min(tie);
+        self.occupied.1 = self.occupied.1.max(tie);
+    }
+
+    fn center_rails(&mut self, ui: f64, a: Fold, b: Fold, duration: f64, x: f64, y: f64) {
+        let half = ui * 0.5;
+        let first = a.edge - i64::from(a.tie == -half);
+        let last = b.edge - 1;
+        if first > last {
+            return;
+        }
+        if duration == 0. {
+            self.center(x);
+            self.center(y);
+            return;
+        }
+
+        // A line is monotone. Even if it spans many UIs, only the nearest
+        // rail on each side can affect the opening. Binary search centers
+        // only when the two end centers actually straddle the threshold.
+        let value = |i: i64| {
+            let left = ((i - a.edge) as f64).mul_add(ui, half - a.tie);
+            let right = ((b.edge - 1 - i) as f64).mul_add(ui, b.tie + half);
+            if left <= 0. {
+                x
+            } else if right <= 0. {
+                y
+            } else if left <= right {
+                interpolate(x, y, left / duration)
+            } else {
+                interpolate(y, x, right / duration)
+            }
+        };
+        let (mut l, mut r) = (first, last);
+        let (left, right) = (value(l), value(r));
+        self.center(left);
+        self.center(right);
+        if left.min(right) < self.threshold && self.threshold < left.max(right) {
+            while r - l > 1 {
+                let m = l + (r - l) / 2;
+                if (value(m) < self.threshold) == (left < right) {
+                    l = m;
+                } else {
+                    r = m;
+                }
+            }
+            self.center(value(l));
+            self.center(value(r));
+        }
+    }
+}
+
+struct Eye {
+    clock: Clock,
+    opening: Opening,
+    ties: (f64, f64),
+    arrivals: u64,
+    max_abs_tie: f64,
+    scaled_squares: f64,
+}
+
+impl Eye {
+    fn new(clock: Clock, threshold: f64) -> Self {
+        Self {
+            clock,
+            opening: Opening::new(threshold),
+            ties: EMPTY_RANGE,
+            arrivals: 0,
+            max_abs_tie: 0.,
+            scaled_squares: 0.,
+        }
+    }
+
+    fn segment(
+        &mut self,
+        t0: f64,
+        x: f64,
+        t1: f64,
+        y: f64,
+        mut timing: Option<&mut Timing>,
+    ) -> Result<()> {
+        if !t1.is_finite() || !y.is_finite() {
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.reset();
+            }
+            return Ok(());
+        }
+        // A finite point after a gap can itself be on the decision phase.
+        // Begin a fresh trace there with a zero-length, constant segment.
+        let (t0, x) = if t0.is_finite() && x.is_finite() && t0 <= t1 {
+            (t0, x)
+        } else {
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.reset();
+            }
+            (t1, y)
+        };
+        let ui = self.clock.ui;
+        let half = ui * 0.5;
+        let a = self.clock.fold(t0)?;
+        let b = self.clock.fold(t1)?;
+        let threshold = self.opening.threshold;
+        let arrives = (x < threshold && y >= threshold) || (x > threshold && y <= threshold);
+        let crossing = if !arrives {
+            None
+        } else if y == threshold {
+            Some(b)
+        } else {
+            // First locate the crossing's edge, then interpolate relative to it
+            // so that the residual retains precision even on long ramps.
+            let span = (b.edge - a.edge) as f64;
+            let end = span.mul_add(ui, b.tie);
+            let k = (crossing_coordinate(a.tie, end, x, y, threshold) / ui).round();
+            let left = (-k).mul_add(ui, a.tie);
+            let right = (span - k).mul_add(ui, b.tie);
+            let r = crossing_coordinate(left, right, x, y, threshold);
+            let offset = i64::from(r >= half) - i64::from(r < -half);
+            Some(Fold {
+                edge: a.edge + k as i64 + offset,
+                tie: r - offset as f64 * ui,
+            })
+        };
+        if let Some(timing) = timing {
+            if timing.segment(self, a, b, x, y, crossing)? {
+                return Ok(());
+            }
+        }
+        self.opening.center_rails(ui, a, b, t1 - t0, x, y);
+        if x == threshold {
+            self.opening.occupy(a.tie);
+        }
+        if y == threshold {
+            self.opening.occupy(b.tie);
+        }
+        if let Some(c) = crossing {
+            if c.tie == -half {
+                self.opening.center(threshold);
+            }
+            self.arrival(c.tie);
+        }
+        Ok(())
+    }
+
+    fn arrival(&mut self, tie: f64) {
+        self.opening.occupy(tie);
+        self.ties.0 = self.ties.0.min(tie);
+        self.ties.1 = self.ties.1.max(tie);
+        self.arrivals += 1;
+        if tie.abs() > self.max_abs_tie {
+            let ratio = self.max_abs_tie / tie.abs();
+            self.scaled_squares *= ratio * ratio;
+            self.max_abs_tie = tie.abs();
+        }
+        if self.max_abs_tie > 0. {
+            let normalized = tie / self.max_abs_tie;
+            self.scaled_squares = normalized.mul_add(normalized, self.scaled_squares);
+        }
+    }
+
+    fn scan(
+        &mut self,
+        r: &mut Recording,
+        rows: Range<u64>,
+        signal: Input,
+        prune: bool,
+        mut timing: Option<&mut Timing>,
+    ) -> Result<()> {
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.reset();
+        }
+        // Clock recovery and transition density must see every discontinuity.
+        let prune = prune && timing.is_none();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let time = r.time_column()?;
+        // Validate the clock range even for payloads the index can skip.
+        if let Some((lo, hi)) = r.min_max(time, rows.clone())? {
+            self.clock.fold(lo * self.clock.scale)?;
+            self.clock.fold(hi * self.clock.scale)?;
+        }
+        let mut segments = Segments::new(rows, [Input(Some(time), None), signal, Input::default()]);
+        while let Some(block) = segments.next_block(r, |r, span| {
+            if !prune {
+                return Ok(true);
+            }
+            Ok(signal.bounds(r, span, true)?.is_some_and(|(lo, hi)| {
+                // Interpolated values stay inside the endpoint hull. A hull
+                // wholly beyond an established rail cannot improve any metric.
+                !lo.is_finite()
+                    || !hi.is_finite()
+                    || !((hi < self.opening.threshold && hi <= self.opening.low)
+                        || (lo > self.opening.threshold && lo >= self.opening.high))
+            }))
+        })? {
+            for ((t0, x), (t1, y)) in block {
+                let scale = self.clock.scale;
+                self.segment(t0 * scale, x[0], t1 * scale, y[0], timing.as_deref_mut())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mid_swing(
+    r: &mut Recording,
+    signal: Input,
+    window: &Window,
+    runs: Range<u64>,
+    prune: bool,
+) -> Result<f64> {
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for run in runs {
+        let mut rows = window.rows(r, run)?;
+        if let (true, Input(Some(col), None)) = (prune, signal) {
+            let Some((lo, hi)) = r.min_max(col, rows.clone())? else {
+                continue;
+            };
+            if lo.is_finite() && hi.is_finite() {
+                low = low.min(lo);
+                high = high.max(hi);
+                continue;
+            }
+        }
+        while !rows.is_empty() {
+            let end = r.block_end(rows.start).min(rows.end);
+            for v in signal
+                .samples(r, rows.start..end)?
+                .into_iter()
+                .filter(|v| v.is_finite())
+            {
+                low = low.min(v);
+                high = high.max(v);
+            }
+            rows.start = end;
+        }
+    }
+    if low > high {
+        return Err("closed eye: no finite probe samples".into());
+    }
+    Ok(low.midpoint(high))
+}
+
+fn split_probe(label: &str) -> Result<(&str, Option<&str>)> {
+    let mut depth = 0_usize;
+    let mut comma = None;
+    for (i, c) in label.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1).ok_or("unmatched ')' in --probe")?,
+            ',' if depth == 0 && comma.is_some() => return Err("--probe requires P or P,N".into()),
+            ',' if depth == 0 => comma = Some(i),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("unclosed '(' in --probe".into());
+    }
+    let (p, n) = comma.map_or((label, None), |i| (&label[..i], Some(&label[i + 1..])));
+    if p.trim().is_empty() || n.is_some_and(|n| n.trim().is_empty()) {
+        return Err("--probe requires P or P,N".into());
+    }
+    Ok((p.trim(), n.map(str::trim)))
+}
+
+pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>) -> Result<()> {
+    let ui = scalar(flags.get("--ui").ok_or("missing --ui")?)?;
+    if ui <= 0. || ui * 0.5 == 0. {
+        return Err("--ui must have a positive, representable half-period".into());
+    }
+    let phase = flags
+        .get("--phase")
+        .map(|s| scalar(s))
+        .transpose()?
+        .unwrap_or(0.);
+    let label = flags.get("--probe").ok_or("missing --probe")?;
+    let (p, n) = split_probe(label)?;
+    let p = Probe::new(canonical_label(p.into()));
+    let n = n.map(|s| canonical_label(s.into()));
+    let mut wanted = vec!["time_s".into(), p.label.clone()];
+    if let Some(n) = &n {
+        wanted.push(n.clone());
+    } else if let Some(pair) = &p.terminals {
+        wanted.extend_from_slice(pair);
+    }
+    let mut r = Recording::open_projected_by(File::open(path)?, &wanted, canonical_label)?;
+    let signal = match &n {
+        Some(n) => Input(terminal(&r, &p.label)?, terminal(&r, n)?),
+        None => p.resolve(&r)?,
+    };
+    let runs = match run {
+        Some(i) if i < r.run_count() => i..i + 1,
+        Some(i) => return Err(format!("unknown waveform run {i}").into()),
+        None => 0..r.run_count(),
+    };
+    let prune = !flags.contains_key("--no-prune");
+    let pair = n
+        .as_ref()
+        .map(|n| [&p.label, n])
+        .or_else(|| p.terminals.as_ref().map(|pair| pair.each_ref()));
+    let differential = pair.is_some_and(|pins| pins.iter().all(|pin| !is_ground(pin)));
+    let threshold = match flags.get("--threshold") {
+        Some(s) => scalar(s)?,
+        None if differential => 0.,
+        None => mid_swing(&mut r, signal, window, runs.clone(), prune)?,
+    };
+    let mut timing = Timing::new(flags, ui, threshold)?;
+    let mut eye = Eye::new(Clock::new(ui, phase), threshold);
+    for run in runs {
+        let rows = window.rows(&mut r, run)?;
+        eye.scan(&mut r, rows, signal, prune, timing.as_mut())?;
+    }
+    let (ui_hat, extra) = match timing {
+        Some(timing) => timing.report(ui)?,
+        None => (ui, String::new()),
+    };
+    if eye.arrivals == 0 {
+        return Err("closed eye: no finite threshold crossings".into());
+    }
+    if !eye.opening.low.is_finite() || !eye.opening.high.is_finite() {
+        return Err("closed eye: both rails must be observed at the UI center".into());
+    }
+    let half = 0.5 * (ui_hat * eye.clock.scale);
+    let width =
+        ((half - eye.opening.occupied.1) + (half + eye.opening.occupied.0)) / eye.clock.scale;
+    let height = eye.opening.high - eye.opening.low;
+    if width <= 0. || height <= 0. {
+        return Err("closed eye: waveform reaches the threshold at the UI center".into());
+    }
+    if !height.is_finite() {
+        return Err("eye height exceeds the finite voltage range".into());
+    }
+    let pp = (eye.ties.1 - eye.ties.0) / eye.clock.scale;
+    let rms = (eye.scaled_squares / eye.arrivals as f64).sqrt() * eye.max_abs_tie / eye.clock.scale;
+    println!("{{\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", quoted(label), eye.arrivals);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zams_cli::xwf2::Writer;
+
+    #[test]
+    fn trailing_nan_does_not_mask_an_unresolvable_clock_index() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("eye.xwf2");
+        // Project an unchecked clock column to exercise recordings with gaps in time.
+        let mut w = Writer::new(File::create(&path)?, &["clock".into(), "P".into()])?;
+        for row in [[0., 0.], [1e30, f64::NAN], [f64::NAN, 0.]] {
+            w.row(&row)?;
+        }
+        w.finish()?;
+        let mut r =
+            Recording::open_projected_by(File::open(path)?, &["time_s".into(), "P".into()], |s| {
+                if s == "clock" {
+                    "time_s".into()
+                } else {
+                    s
+                }
+            })?;
+        for prune in [false, true] {
+            let mut eye = Eye::new(Clock::new(1., 0.), 0.);
+            let err = eye
+                .scan(&mut r, 0..3, Input(Some(1), None), prune, None)
+                .unwrap_err();
+            assert!(err.to_string().contains("clock resolution"));
+        }
+        Ok(())
+    }
+}

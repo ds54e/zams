@@ -1,0 +1,161 @@
+use super::mock_fixture::mock_mos;
+use super::*;
+
+fn qualification_evals(arena: &mut OsdiArena) -> Result<u64> {
+    let entry = arena.snapshot();
+    arena
+        .eval(&vec![0.; arena.active_nodes()], 0., abi::ANALYSIS_DC)
+        .map_err(native_error)?;
+    let callbacks = arena.snapshot().epoch() - 1;
+    arena.restore(&entry).map_err(native_error)?;
+    Ok(callbacks)
+}
+
+#[test]
+fn sweep_and_worker_share_certificates_and_witness_each_arena() -> Result<()> {
+    let mut deck = crate::parse_spice_str(
+        "mismatch sweep\n.model dut mos4\nM1 d g 0 0 dut delvto=0.01\nM2 d g 0 0 dut delvto=0.02",
+        None,
+    )?;
+    deck.libraries.push(mock_mos().into());
+    let mut cache = DeckModelCache::default();
+    let mut first = unsafe { deck.circuit_builder_cached(&mut cache)? };
+    assert!(qualification_evals(&mut first.arenas[0])? > 1);
+    assert!(qualification_evals(&mut first.arenas[1])? > 1);
+    let mut next = unsafe { deck.circuit_builder_cached(&mut cache)? };
+    assert_eq!(next.arenas.len(), first.arenas.len());
+    for (cached, full) in next.arenas.iter_mut().zip(&first.arenas) {
+        assert_eq!(qualification_evals(cached)?, 1);
+        assert_eq!(cached.purity_report(), full.purity_report());
+    }
+    let circuit = next.build()?;
+    let worker = circuit.worker_clone_with_recipe(&[(0, "delvto", 0.03)])?;
+    let workspace = worker.workspace.lock().unwrap();
+    let mut pool = workspace.native.as_ref().unwrap().pool.lock().unwrap();
+    assert!(qualification_evals(&mut pool.devices[0])? > 1);
+    assert_eq!(qualification_evals(&mut pool.devices[1])?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires third_party/osdi PSP103 library and archived 1,000-MOS deck"]
+fn psp103_pelgrom_build_speedup() -> Result<()> {
+    let path = crate::osdi_dir::osdi_dir().join("oracle/decks/psp103_1kmos_chain.sp");
+    let deck = crate::parse_spice_str(&crate::archived_deck::read_deck(&path), path.parent())?;
+    let nominal = unsafe { deck.build_circuit()? };
+    assert_eq!(nominal.core.recipes.len(), 1000);
+    // Compare both polarities with full K5 at both ends of the audited
+    // threshold range. Larger offsets still require individual qualification.
+    for (base, _) in nominal.core.recipes.iter().take(2) {
+        for offset in [-0.05, 0.05, 0.051] {
+            let mut recipe = base.clone();
+            let (_, v) = recipe
+                .instance
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case("delvto"))
+                .unwrap();
+            *v = offset;
+            let mut cached = recipe.build()?;
+            assert_eq!(qualification_evals(&mut cached)? == 1, offset <= 0.05);
+            recipe.certificates = Default::default();
+            let full = recipe.build()?;
+            assert!(cached.purity_report().max_col_sum.is_finite());
+            assert_eq!(cached.purity_report(), full.purity_report());
+        }
+    }
+    measure_pelgrom_builds(nominal, |round| round + 1)
+}
+
+#[test]
+fn pelgrom_certificate_build_speedup() -> Result<()> {
+    let mut builder = CircuitBuilder::new();
+    unsafe { builder.load_osdi_library(mock_mos())? };
+    let gate = builder.node("g");
+    for i in 0..1024 {
+        let drain = builder.node(&format!("d{}", i / 8));
+        builder.add_osdi_instance("mos4", &[], &[], &[], &[drain, gate, GROUND, GROUND], 27.)?;
+    }
+    measure_pelgrom_builds(builder.build()?, |_| 0)
+}
+
+fn measure_pelgrom_builds(nominal: Circuit, draw: impl Fn(u64) -> u64) -> Result<()> {
+    use std::time::Instant;
+    let count = nominal.core.recipes.len();
+    let specs: Vec<_> = (0..count)
+        .map(|instance| PelgromParameter {
+            instance,
+            parameter: "delvto",
+            coefficient: 1e-9,
+        })
+        .collect();
+    // Seed draw zero. The pinned PSP benchmark times five unseen draws.
+    // The arbitrary native fixture only qualifies for exact-card reuse.
+    PelgromMismatch::new(&nominal, &specs)?.worker(2718, 0)?;
+    let measure = |cached: bool, trial| -> Result<Duration> {
+        let mut template = nominal.clone();
+        if !cached {
+            // Private empty cache per device forces a full qualification
+            // on every draw. Library, model and topology sharing are identical.
+            let core = Arc::make_mut(&mut template.core);
+            for (recipe, _) in Arc::make_mut(&mut core.recipes) {
+                recipe.certificates = Default::default();
+            }
+        }
+        let plan = PelgromMismatch::new(&template, &specs)?;
+        let start = Instant::now();
+        let worker = plan.worker(2718, draw(trial))?;
+        let elapsed = start.elapsed();
+        std::hint::black_box(worker);
+        Ok(elapsed)
+    };
+    let (mut full, mut cached) = (Vec::new(), Vec::new());
+    for trial in 0..5 {
+        if trial % 2 == 0 {
+            cached.push(measure(true, trial)?);
+            full.push(measure(false, trial)?);
+        } else {
+            full.push(measure(false, trial)?);
+            cached.push(measure(true, trial)?);
+        }
+    }
+    full.sort();
+    cached.sort();
+    let speedup = full[2].as_secs_f64() / cached[2].as_secs_f64();
+    println!(
+        "{count}-device Pelgrom worker build medians (draws {first}..={last}): full {:?}, cached {:?}, {speedup:.1}x",
+        full[2], cached[2], first=draw(0), last=draw(4)
+    );
+    assert!(speedup >= 15., "build speedup {speedup:.1}x");
+    Ok(())
+}
+
+#[test]
+fn saturated_deck_cache_builds_uncached_libraries_and_model_cards() -> Result<()> {
+    let mut cache = DeckModelCache::default();
+    let mut builder = CircuitBuilder::new();
+    let library = unsafe { OsdiLibrary::load(mock_mos()) }.map_err(native_error)?;
+    for i in 0..MAX_LIBRARY_PATHS {
+        cache
+            .libraries
+            .insert(format!("cached-{i}").into(), library.clone());
+    }
+    unsafe {
+        cache.attach(&mut builder, mock_mos())?;
+    }
+    assert_eq!(cache.libraries.len(), MAX_LIBRARY_PATHS);
+    let gate = builder.node("g");
+    let pins = [gate, gate, GROUND, GROUND];
+    for i in 0..=MAX_MODEL_CARDS {
+        builder.add_osdi_instance(
+            "mos4",
+            &[("w".into(), (1 + i) as f64 * 1e-6)],
+            &[],
+            &[],
+            &pins,
+            27.,
+        )?;
+    }
+    assert_eq!(cache.models.lock().unwrap().len(), MAX_MODEL_CARDS);
+    assert_eq!(builder.arenas.len(), MAX_MODEL_CARDS + 1);
+    Ok(())
+}

@@ -1,0 +1,12 @@
+module comparator(input electrical vin, input electrical rc, output electrical out);
+  parameter real threshold = 0.55;
+  integer asserted;
+  analog begin
+    @(cross(V(vin) - threshold, +1, 0.1p)) asserted = 1;
+    @(cross(V(vin) - threshold, -1, 0.1p)) asserted = 0;
+    V(out) <+ transition(asserted ? 1.0 : 0.0, 7p, 20p, 36p);
+    @(cross(V(out) - 0.5, 0)) ;
+    @(above(V(rc) - 0.43, 0.1p)) ;
+    @(above(0.3 - V(rc))) ;
+  end
+endmodule

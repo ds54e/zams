@@ -1,0 +1,35 @@
+# Build artifacts
+**/target/
+target/
+**/*.rs.bk
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+xezim_cov.json
+
+# Third-party binary / GPL / BSD / MPL / Si2-CMC toolchain & PDK bundle (156 MB — rebuild via fetch script)
+third_party/osdi/
+
+# Separate upstream-fork Git repositories (tracked independently)
+xezim/
+xezim-core-patch/
+
+# Compiled shared libraries, VPI/VVP/OSDI binaries, object files, and profiling outputs
+*.so
+*.dylib
+*.dll
+*.vpi
+*.vvp
+*.osdi
+*.o
+*.a
+*.out
+callgrind.out.*
+*.log
+.DS_Store
+
+# Local dev factory worktrees, locks, targets, and atlases
+.farm
+
+crates/*/Cargo.lock

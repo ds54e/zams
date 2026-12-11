@@ -1,0 +1,427 @@
+//! RF deck data after lexical parameter and terminal binding.
+use crate::{front::tokens, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use zams_solve::{AcScale, AcSweep, CircuitBuilder};
+
+pub struct Port {
+    pub name: String,
+    pub pins: [String; 2],
+    pub number: Option<usize>,
+    pub z0: f64,
+    pub dc: f64,
+}
+
+pub struct HbReadout {
+    pub sweep: AcSweep,
+    pub probe: Option<String>,
+    pub source: Option<String>,
+    pub reference: Option<i32>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct Deck {
+    pub ports: Vec<Port>,
+    pub lines: Vec<crate::mtline::Line>,
+    pub native_line_meters: bool,
+    pub mixed_mode: bool,
+    pub nports: Vec<crate::touchstone::Instance>,
+    pub sweep: Option<AcSweep>,
+    pub hb: Option<(f64, usize)>,
+    pub hbac: Option<AcSweep>,
+    pub hb_outputs: BTreeMap<String, (Option<String>, Option<String>)>,
+    pub hb_readouts: BTreeMap<String, HbReadout>,
+    pub max_sideband: Option<usize>,
+    pub pac_sources: BTreeMap<String, zams_solve::Complex64>,
+    pub xf: Option<([String; 2], AcSweep)>,
+    pub noise: Option<bool>,
+    pub selection: Vec<String>,
+}
+
+impl Deck {
+    pub fn analyzed_ports(&self) -> &[Port] {
+        let n = if self.selection.is_empty() {
+            self.ports.len()
+        } else {
+            self.selection.len()
+        };
+        &self.ports[..n]
+    }
+
+    pub fn set_hb(&mut self, fund: f64, harmonics: f64) -> Result<()> {
+        let k = positive_integer(harmonics)?;
+        if !fund.is_finite() || fund <= 0. || k > 31 {
+            return Err(
+                "HB requires a finite positive fundamental and 1 through 31 harmonics".into(),
+            );
+        }
+        if self.hb.replace((fund, k)).is_some() {
+            return Err("multiple HB analysis cards".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_xf(&mut self, output: [String; 2], sweep: AcSweep) -> Result<()> {
+        if self.xf.replace((output, sweep)).is_some() {
+            return Err("multiple XF analysis cards".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_sweep(&mut self, sweep: AcSweep) -> Result<()> {
+        if self.sweep.replace(sweep).is_some() {
+            return Err("multiple SP analysis cards".into());
+        }
+        Ok(())
+    }
+
+    pub fn order_ports(&mut self) -> Result<()> {
+        let mut numbers = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for port in &self.ports {
+            if !names.insert(port.name.as_str()) {
+                return Err(format!("duplicate RF port {}", port.name).into());
+            }
+            if let Some(n) = port.number {
+                if !numbers.insert(n) || n == 0 || n > self.ports.len() {
+                    return Err(format!(
+                        "RF port numbers must be unique and in 1..={} ({} has {n})",
+                        self.ports.len(),
+                        port.name
+                    )
+                    .into());
+                }
+            }
+        }
+        let selected: std::collections::BTreeMap<_, _> = self
+            .selection
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        if selected.len() != self.selection.len()
+            || selected.keys().any(|name| !names.contains(name))
+        {
+            return Err("SP ports list contains a duplicate or unknown port".into());
+        }
+        let mut unused = (1..=self.ports.len()).filter(|i| !numbers.contains(i));
+        for p in &mut self.ports {
+            if p.number.is_none() {
+                p.number = unused.next();
+            }
+        }
+        if !selected.is_empty() {
+            // Unselected ports still terminate the circuit at their reference impedance.
+            self.ports
+                .sort_by_key(|p| selected.get(p.name.as_str()).copied().unwrap_or(usize::MAX));
+        } else {
+            self.ports.sort_by_key(|p| p.number);
+        }
+        Ok(())
+    }
+
+    pub fn stamp(&self, builder: &mut CircuitBuilder) -> Result<()> {
+        for (i, port) in self.ports.iter().enumerate() {
+            let [p, n] = port.pins.each_ref().map(|n| builder.node(n));
+            if i < self.analyzed_ports().len() {
+                builder
+                    .rf_port(p, n, port.z0, port.dc)
+                    .map_err(|e| format!("{}: {e}", port.name))?;
+            } else {
+                let current = port.dc / port.z0;
+                if p == n {
+                    return Err(
+                        format!("{}: RF port requires distinct terminals", port.name).into(),
+                    );
+                }
+                if !port.z0.is_finite()
+                    || port.z0 <= 0.
+                    || !port.z0.recip().is_finite()
+                    || !current.is_finite()
+                {
+                    return Err(format!(
+                        "{}: invalid RF reference impedance or DC voltage",
+                        port.name
+                    )
+                    .into());
+                }
+                builder.resistor(p, n, port.z0);
+                builder.current(n, p, zams_solve::Source::Dc(current));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn positive_integer(n: f64) -> Result<usize> {
+    if n < 1. || n.fract() != 0. || n >= usize::MAX as f64 {
+        return Err(format!("expected a positive integer, got {n}").into());
+    }
+    Ok(n as usize)
+}
+
+pub fn sweep(scale: &str, count: f64, start: f64, stop: f64) -> Result<AcSweep> {
+    let scale = match scale.to_ascii_lowercase().as_str() {
+        "lin" => AcScale::Lin,
+        "dec" => AcScale::Dec,
+        "oct" => AcScale::Oct,
+        _ => return Err("frequency sweep requires LIN, DEC or OCT".into()),
+    };
+    Ok(AcSweep {
+        scale,
+        points: positive_integer(count)?,
+        start,
+        stop,
+    })
+}
+
+pub fn voltage_nodes(probe: &str) -> Result<[String; 2]> {
+    let probe = probe.to_ascii_lowercase();
+    let nodes = probe
+        .strip_prefix("v(")
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or("expected V(out[,ref])")?;
+    let (p, n) = nodes.split_once(',').unwrap_or((nodes, "0"));
+    let pins = [p.trim(), n.trim()];
+    if pins
+        .iter()
+        .any(|s| s.is_empty() || s.contains([',', '(', ')']) || s.contains(char::is_whitespace))
+    {
+        return Err("expected V(out[,ref])".into());
+    }
+    Ok(pins.map(str::to_owned))
+}
+
+pub fn hb_fields(args: &str) -> Result<(&str, &str)> {
+    let fields = tokens(args)?;
+    match fields.as_slice() {
+        [fund, k] => Ok((fund, k)),
+        [a, "=", x, b, "=", y]
+            if a.eq_ignore_ascii_case("fund") && b.eq_ignore_ascii_case("harmonics") =>
+        {
+            Ok((x, y))
+        }
+        [a, "=", x, b, "=", y]
+            if b.eq_ignore_ascii_case("fund") && a.eq_ignore_ascii_case("harmonics") =>
+        {
+            Ok((y, x))
+        }
+        _ => Err("expected .hb FUND HARMONICS or .hb fund=F harmonics=K".into()),
+    }
+}
+
+pub fn spice_sweep(
+    args: &str,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<(AcSweep, Option<bool>, bool)> {
+    let fields = tokens(args)?;
+    let [scale, count, start, stop, rest @ ..] = fields.as_slice() else {
+        return Err("expected .sp LIN|DEC|OCT count start stop".into());
+    };
+    let (rest, mixed) = match rest {
+        [flags @ .., mode, "=", value] if mode.eq_ignore_ascii_case("mode") => (
+            flags,
+            match value.to_ascii_lowercase().as_str() {
+                "mm" => true,
+                "ss" => false,
+                _ => return Err("SP mode requires ss or mm".into()),
+            },
+        ),
+        _ => (rest, false),
+    };
+    let noise = match rest {
+        [] => None,
+        [flag] => match eval(flag)? {
+            0. => Some(false),
+            1. => Some(true),
+            _ => return Err("SP noise selector must be 0 or 1".into()),
+        },
+        _ => return Err("expected .sp scale count start stop [0|1]".into()),
+    };
+    Ok((
+        sweep(scale, eval(count)?, eval(start)?, eval(stop)?)?,
+        noise,
+        mixed,
+    ))
+}
+
+pub fn spice_port(name: &str, args: &str, eval: impl Fn(&str) -> Result<f64>) -> Result<Port> {
+    let t = tokens(args)?;
+    let [p, n, fields @ ..] = &t[..] else {
+        return Err(format!("{name} requires two port terminals").into());
+    };
+    let npos = fields
+        .iter()
+        .enumerate()
+        .position(|(i, s)| s.eq_ignore_ascii_case("dc") || fields.get(i + 1) == Some(&"="))
+        .unwrap_or(fields.len());
+    let (pos, mut rest) = fields.split_at(npos);
+    let mut dc = None;
+    let mut number = None;
+    let mut z0 = None;
+    match pos {
+        [] => (),
+        // HSPICE permits a bare DC bias before PORT= or Z0=.
+        [bias]
+            if rest
+                .windows(2)
+                .any(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("dc")) =>
+        {
+            dc = Some(eval(bias)?)
+        }
+        [r] => z0 = Some(eval(r)?),
+        [num, r] | [num, r, _] => {
+            number = Some(eval(num)?);
+            z0 = Some(eval(r)?);
+            dc = pos.get(2).map(|s| eval(s)).transpose()?;
+        }
+        _ => {
+            return Err(
+                format!("{name}: expected [number] Z0 [DC bias] or named port parameters").into(),
+            )
+        }
+    }
+    while let Some((&key, tail)) = rest.split_first() {
+        let tail = if let Some(t) = tail.strip_prefix(&["="]) {
+            t
+        } else if key.eq_ignore_ascii_case("dc") {
+            tail
+        } else {
+            return Err(format!("{name}: expected {key}=value").into());
+        };
+        let (&expr, tail) = tail
+            .split_first()
+            .ok_or("missing RF port parameter value")?;
+        let slot = match key.to_ascii_lowercase().as_str() {
+            "port" | "num" | "portnum" => &mut number,
+            "z0" | "r" => &mut z0,
+            "dc" => &mut dc,
+            _ => return Err(format!("{name}: unsupported port parameter {key}").into()),
+        };
+        if slot.replace(eval(expr)?).is_some() {
+            return Err(format!("{name}: duplicate port parameter {key}").into());
+        }
+        rest = tail;
+    }
+    let number = match number {
+        Some(v) => Some(positive_integer(v)?),
+        None => name.strip_prefix('p').and_then(|s| s.parse().ok()),
+    };
+    Ok(Port {
+        name: name.into(),
+        pins: [p.to_string(), n.to_string()],
+        number,
+        z0: z0.unwrap_or(50.),
+        dc: dc.unwrap_or(0.),
+    })
+}
+
+/// Series zero-volt probes expose the dual port currents of a native O stamp.
+/// Keep the solver's own LTRA/MTL parsing, modal coupling and model choices.
+pub(crate) fn insert_line_meters<L: Clone>(
+    lines: &mut Vec<L>,
+    view: impl Fn(&L) -> (&str, bool),
+    replace: impl Fn(&mut L, String),
+) -> bool {
+    let is_line = |card: &L| {
+        let (text, spice) = view(card);
+        spice && text.trim_start().starts_with(['o', 'O'])
+    };
+    if !lines.iter().any(is_line) {
+        return false;
+    }
+    let mut prefix = "vzams_line_meter_".to_owned();
+    let text = lines
+        .iter()
+        .map(|line| view(line).0)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    while text.contains(&prefix) {
+        prefix.push('_');
+    }
+    let mut metered = Vec::with_capacity(lines.len());
+    for (i, mut line) in lines.drain(..).enumerate() {
+        if is_line(&line) {
+            if let Some((device, sensors)) = line_meters(view(&line).0, &prefix, i) {
+                for sensor in sensors {
+                    let mut card = line.clone();
+                    replace(&mut card, sensor);
+                    metered.push(card);
+                }
+                replace(&mut line, device);
+            }
+        }
+        metered.push(line);
+    }
+    *lines = metered;
+    true
+}
+
+fn line_meters(text: &str, prefix: &str, i: usize) -> Option<(String, Vec<String>)> {
+    let fields = crate::front::grouped_fields(text, true).ok()?;
+    let (name, args) = fields.split_first()?;
+    let (model, pins) = args.split_last()?;
+    let group;
+    let pins = if let [grouped] = pins {
+        group = crate::front::comma_fields(grouped.strip_prefix('(')?.strip_suffix(')')?).ok()?;
+        &group[..]
+    } else {
+        pins
+    };
+    if !matches!(pins.len(), 4 | 8 | 12 | 16) {
+        return None; // Native parser supplies the card diagnostic.
+    }
+    let mut cards = Vec::new();
+    let mut line = (*name).to_owned();
+    for (j, pair) in pins.as_chunks::<2>().0.iter().enumerate() {
+        let meter = format!("{prefix}{i}_{j}");
+        cards.push(format!("{meter} {} {meter} 0", pair[0]));
+        line.push_str(&format!(" {meter} {}", pair[1]));
+    }
+    Some((format!("{line} {model}"), cards))
+}
+
+pub struct NoiseChannel {
+    pub name: String,
+    pub model: std::sync::Arc<zams_solve::passive::PassiveModel>,
+    pub drives: Vec<(String, f64)>,
+}
+
+pub fn stamp_channel(
+    b: &mut CircuitBuilder,
+    mut ports: Vec<(zams_solve::Node, zams_solve::Node, f64)>,
+    model: std::sync::Arc<zams_solve::passive::PassiveModel>,
+    name: &str,
+    channels: Option<&mut Vec<NoiseChannel>>,
+) -> Result<()> {
+    if let Some(channels) = channels {
+        let mut drives = Vec::new();
+        // An emitted power wave e adds sqrt(R)*e to the port voltage and
+        // subtracts e/sqrt(R) from the current entering the network.
+        for (j, (p, n, r)) in ports.iter_mut().enumerate() {
+            if *p == *n {
+                return Err("scattering port requires distinct terminals".into());
+            }
+            let internal = b.aux_unknown();
+            let test = format!(" wave {} {j}", channels.len());
+            b.named_voltage(
+                &test,
+                *p,
+                internal,
+                zams_solve::Source::Dc(0.),
+                Default::default(),
+            )?;
+            b.vccs(*n, *p, *p, internal, r.recip());
+            *p = internal;
+            drives.push((test, r.sqrt()));
+        }
+        channels.push(NoiseChannel {
+            name: name.into(),
+            model: model.clone(),
+            drives,
+        });
+    }
+    b.passive_nport(&ports, model)?;
+    Ok(())
+}

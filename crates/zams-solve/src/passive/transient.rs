@@ -1,0 +1,695 @@
+#[path = "checkpoint.rs"]
+mod checkpoint;
+use super::PassiveModel;
+use crate::{error, Complex64 as C, Node, Result};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug)]
+struct Cell {
+    end: f64,
+    values: Vec<f64>,
+    integral: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct History {
+    // Snapshots share the window until their next commit. Forking the deque
+    // copies only references to immutable cells.
+    cells: Arc<VecDeque<Arc<Cell>>>,
+}
+impl History {
+    fn push(&mut self, start: f64, end: f64, values: Vec<f64>) {
+        let cells = Arc::make_mut(&mut self.cells);
+        let integral = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| cells.back().map_or(0., |p| p.integral[i]) + (end - start) * v)
+            .collect();
+        cells.push_back(Arc::new(Cell {
+            end,
+            values,
+            integral,
+        }));
+    }
+
+    fn prune(&mut self, cutoff: f64) {
+        let cells = Arc::make_mut(&mut self.cells);
+        while cells.front().is_some_and(|c| c.end < cutoff) {
+            cells.pop_front();
+        }
+    }
+
+    // Oldest cell whose right edge lies strictly after t, or the tail when
+    // t is the accepted endpoint. Callers handle the constant prehistory.
+    fn at(&self, t: f64) -> Option<usize> {
+        let last = self.cells.len().checked_sub(1)?;
+        Some(self.cells.partition_point(|c| c.end <= t).min(last))
+    }
+    fn average_part(&self, lo: f64, hi: f64, port: usize, initial: f64, h: f64) -> f64 {
+        if hi <= lo {
+            return 0.;
+        }
+        let pre = (hi.min(0.) - lo.min(0.)) / h * initial;
+        if hi <= 0. {
+            return pre;
+        }
+        let lo = lo.max(0.);
+        let Some(a) = self.at(lo) else {
+            return pre;
+        };
+        let b = self.at(hi).unwrap();
+        if a == b {
+            return pre + (hi - lo) / h * self.cells[a].values[port];
+        }
+        let prev = &self.cells[b - 1];
+        let sum = (self.cells[a].end - lo) * self.cells[a].values[port]
+            + (prev.integral[port] - self.cells[a].integral[port])
+            + (hi - prev.end) * self.cells[b].values[port];
+        pre + sum / h
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Affine {
+    pub bias: Vec<f64>,
+    pub gain: Vec<f64>,
+}
+impl Affine {
+    fn zero(n: usize) -> Self {
+        Self {
+            bias: vec![0.; n],
+            gain: vec![0.; n * n],
+        }
+    }
+    fn eval(&self, u: &[f64]) -> Vec<f64> {
+        self.bias
+            .iter()
+            .zip(self.gain.chunks_exact(u.len()))
+            .map(|(&b, row)| row.iter().zip(u).fold(b, |s, (a, x)| s + a * x))
+            .collect()
+    }
+}
+#[derive(Debug)]
+struct Trial {
+    end: f64,
+    output: Affine,
+    subcells: Vec<(f64, Affine)>,
+    states: Vec<C>,
+    slopes: Vec<C>,
+}
+
+/// An accepted scattering trajectory. Clones share immutable model, state
+/// arrays and delay history. Each branch retains its own delay window.
+#[derive(Clone, Debug)]
+pub struct WaveState {
+    model: Arc<PassiveModel>,
+    time: f64,
+    supplied_energy: f64,
+    states: Arc<[C]>,
+    input: History,
+    core: History,
+    initial_input: Arc<[f64]>,
+    initial_output: Arc<[f64]>,
+    last_output: Arc<[f64]>,
+    last_input: Arc<[f64]>,
+}
+impl WaveState {
+    pub fn new(model: Arc<PassiveModel>) -> Self {
+        let zero = vec![0.; model.ports()];
+        Self::steady(model, &zero)
+    }
+    fn steady(model: Arc<PassiveModel>, u: &[f64]) -> Self {
+        let states = model
+            .modes
+            .iter()
+            .flat_map(|m| u.iter().map(|&v| C::new(m.pole.re * v, 0.) / m.pole))
+            .collect();
+        let y: Arc<[f64]> = model
+            .dc_scattering()
+            .chunks_exact(u.len())
+            .map(|row| row.iter().zip(u).map(|(r, v)| r.re * v).sum())
+            .collect();
+        Self {
+            model,
+            time: 0.,
+            supplied_energy: 0.,
+            states,
+            input: History::default(),
+            core: History::default(),
+            initial_input: u.into(),
+            initial_output: y.clone(),
+            last_output: y,
+            last_input: u.into(),
+        }
+    }
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+    /// Sum of accepted incident minus reflected wave energy in joules.
+    pub fn supplied_energy(&self) -> f64 {
+        self.supplied_energy
+    }
+    /// Hold incident power waves constant on (time,end], returning the mean
+    /// reflected waves on that interval. Discrete supplied energy is
+    /// h (||incident||² - ||reflected||²), in joules.
+    pub fn advance(&mut self, end: f64, incident: &[f64]) -> Result<Vec<f64>> {
+        if !end.is_finite()
+            || end <= self.time
+            || incident.len() != self.model.ports()
+            || incident.iter().any(|v| !v.is_finite())
+        {
+            return Err(error("invalid wave step"));
+        }
+        self.model.require_transient()?;
+        let trial = self.trial(end, false);
+        self.commit(&trial, incident)?;
+        Ok(self.last_output.to_vec())
+    }
+
+    fn transport_trial(
+        &self,
+        taps: &[super::segmented::WaveTap],
+        end: f64,
+        endpoints: bool,
+    ) -> Trial {
+        let h = end - self.time;
+        let mut output = Affine::zero(2);
+        for &(delay, r, t) in taps {
+            let mut bias = [0.; 2];
+            let mut gain = 0.;
+            if delay == 0. {
+                gain = 1.;
+            } else if end < delay || (end == delay && end != self.time) {
+                bias.copy_from_slice(&self.initial_input);
+            } else if !endpoints {
+                // WaveState::advance holds the launch constant on each cell
+                // and returns the mean received wave over the current cell.
+                gain = ((h - delay) / h).max(0.);
+                for (j, b) in bias.iter_mut().enumerate() {
+                    *b = self.input.average_part(
+                        self.time - delay,
+                        (end - delay).min(self.time),
+                        j,
+                        self.initial_input[j],
+                        h,
+                    );
+                }
+            } else if end > self.time + delay {
+                gain = ((end - (self.time + delay)) / h).clamp(0., 1.);
+                for (j, b) in bias.iter_mut().enumerate() {
+                    *b = (1. - gain) * self.last_input[j];
+                }
+            } else {
+                // Compare arrivals before subtracting times. Each interval
+                // stores its end-left and start-right launch, including jumps.
+                let cells = &self.input.cells;
+                let right = end == self.time;
+                let k = cells.partition_point(|c| {
+                    let arrival = c.end + delay;
+                    arrival < end || (right && arrival == end)
+                });
+                if let Some(cell) = cells.get(k) {
+                    let start = if k == 0 { 0. } else { cells[k - 1].end };
+                    let u = ((end - (start + delay)) / (cell.end - start)).clamp(0., 1.);
+                    for (j, b) in bias.iter_mut().enumerate() {
+                        *b = if cell.end + delay == end {
+                            cell.values[j]
+                        } else {
+                            cell.values[j + 2] + u * (cell.values[j] - cell.values[j + 2])
+                        };
+                    }
+                } else {
+                    bias.copy_from_slice(&self.last_input);
+                }
+            }
+            for j in 0..2 {
+                output.bias[j] += r * bias[j] + t * bias[1 - j];
+                output.gain[3 * j] += r * gain;
+                output.gain[1 + j] += t * gain;
+            }
+        }
+        Trial {
+            end,
+            output,
+            subcells: vec![],
+            states: vec![],
+            slopes: vec![],
+        }
+    }
+
+    fn trial(&self, end: f64, endpoints: bool) -> Trial {
+        if let Some((_, taps)) = self.model.transport_taps() {
+            return self.transport_trial(taps, end, endpoints);
+        }
+        let h = end - self.time;
+        let model = &self.model;
+        let n = model.ports();
+        let mut output = Affine::zero(n);
+        let mut cuts = vec![end];
+        for (i, &tau) in model.delays.iter().enumerate() {
+            let lo = self.time - tau;
+            let hi = end - tau;
+            // Avoid subtracting two nearly equal flight times when a very
+            // short first step lies entirely in the constant prehistory.
+            output.bias[i] = if end <= tau {
+                self.initial_output[i]
+            } else {
+                self.core
+                    .average_part(lo, hi.min(self.time), i, self.initial_output[i], h)
+            };
+            // Preserve true wave discontinuities across both delay operators.
+            // Averages at a coarse mesh edge would smear the wave backwards
+            // and allow two cascaded delays to respond before flight time.
+            if tau > self.time && tau < end {
+                cuts.push(tau);
+            }
+            if tau > 0. {
+                if let Some(k) = self.input.at(hi) {
+                    for cell in self.input.cells.range(..=k).rev() {
+                        let edge = cell.end + tau;
+                        if edge <= self.time {
+                            break;
+                        }
+                        if edge < end {
+                            cuts.push(edge);
+                        }
+                    }
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let mut states = self.states.to_vec();
+        let mut slopes = vec![C::default(); states.len()];
+        let mut subcells = vec![];
+        let mut left = self.time;
+        for right in cuts {
+            let dt = right - left;
+            let mut bias = vec![0.; n];
+            let mut gain = vec![0.; n];
+            for (j, &tau) in model.delays.iter().enumerate() {
+                // Compare right edges in the unshifted clock, including the
+                // exact representable landing at t+tau.
+                if right <= tau {
+                    bias[j] = self.initial_input[j];
+                } else if left >= self.time + tau {
+                    gain[j] = 1.;
+                } else {
+                    let t = (left - tau) + dt * 0.5;
+                    bias[j] = self
+                        .input
+                        .at(t)
+                        .map_or(self.initial_input[j], |k| self.input.cells[k].values[j]);
+                }
+            }
+            let mut cell = Affine::zero(n);
+            for (i, row) in model.direct.chunks_exact(n).enumerate() {
+                for (j, &d) in row.iter().enumerate() {
+                    cell.bias[i] += d * bias[j];
+                    cell.gain[i * n + j] = d * gain[j];
+                }
+            }
+            // x_mid = (x_left + h B u/2)/(1-h p/2);
+            // x_right = 2 x_mid - x_left, y = C x_mid + D u.
+            // The midpoint storage identity holds independently for each h.
+            for (k, m) in model.modes.iter().enumerate() {
+                let inv = C::new(1., 0.) / (C::new(1., 0.) - m.pole * (0.5 * dt));
+                let force = inv * (-m.pole.re * 0.5 * dt);
+                let mult = if m.pole.im == 0. { 1. } else { 2. };
+                for j in 0..n {
+                    let idx = k * n + j;
+                    let base = states[idx] * inv + force * bias[j];
+                    let slope = slopes[idx] * inv + force * gain[j];
+                    states[idx] = base * 2. - states[idx];
+                    slopes[idx] = slope * 2. - slopes[idx];
+                    for i in 0..n {
+                        let r = m.residue[i * n + j];
+                        cell.bias[i] += mult * (r * base).re;
+                        cell.gain[i * n + j] += mult * (r * slope).re;
+                    }
+                }
+            }
+            for (i, &tau) in model.delays.iter().enumerate() {
+                let fraction = ((end - tau).min(right) - (self.time - tau).max(left)).max(0.) / h;
+                output.bias[i] += fraction * cell.bias[i];
+                for j in 0..n {
+                    output.gain[i * n + j] += fraction * cell.gain[i * n + j];
+                }
+            }
+            subcells.push((right, cell));
+            left = right;
+        }
+        Trial {
+            end,
+            output,
+            subcells,
+            states,
+            slopes,
+        }
+    }
+    fn commit(&mut self, trial: &Trial, u: &[f64]) -> Result<()> {
+        let states: Vec<_> = trial
+            .states
+            .iter()
+            .zip(&trial.slopes)
+            .zip(u.iter().cycle())
+            .map(|((&b, &m), &v)| b + m * v)
+            .collect();
+        let y = trial.output.eval(u);
+        let cells: Vec<_> = trial
+            .subcells
+            .iter()
+            .map(|(t, law)| (*t, law.eval(u)))
+            .collect();
+        let power: f64 = u
+            .iter()
+            .zip(self.initial_input.iter())
+            .zip(y.iter().zip(self.initial_output.iter()))
+            .map(|((&a, &a0), (&b, &b0))| (a - a0).powi(2) - (b - b0).powi(2))
+            .sum();
+        let energy = self.supplied_energy + (trial.end - self.time) * power;
+        if !energy.is_finite()
+            || states.iter().any(|v| !v.is_finite())
+            || y.iter()
+                .chain(cells.iter().flat_map(|(_, v)| v))
+                .any(|v| !v.is_finite())
+        {
+            return Err(error("nonfinite passive channel state"));
+        }
+        let mut left = self.time;
+        for (t, v) in cells {
+            self.core.push(left, t, v);
+            left = t;
+        }
+        if let Some((_, taps)) = self.model.transport_taps() {
+            let mut launches = u.to_vec();
+            launches.extend_from_slice(&self.last_input);
+            self.input.push(self.time, trial.end, launches);
+            // Keep the interval bracketing the oldest tap and the preceding
+            // secant needed to estimate curvature at the next accept.
+            let delay = taps.last().unwrap().0;
+            let cells = Arc::make_mut(&mut self.input.cells);
+            while cells.len() > 3 && cells[1].end + delay < trial.end {
+                cells.pop_front();
+            }
+        } else {
+            self.input.push(self.time, trial.end, u.to_vec());
+            let max_delay = self.model.delays.iter().copied().fold(0., f64::max);
+            let cutoff = trial.end - max_delay;
+            self.input.prune(cutoff);
+            self.core.prune(cutoff);
+        }
+        self.last_input = u.into();
+        self.last_output = y.into();
+        self.states = states.into();
+        self.time = trial.end;
+        self.supplied_energy = energy;
+        Ok(())
+    }
+}
+
+/// The branch unknowns are incident waves. Power-wave states integrate joules
+/// directly. Legacy common-impedance voltage waves divide by Z0 for joules.
+#[derive(Clone, Debug)]
+pub(crate) struct Channel {
+    pub waves: Arc<[Node]>,
+    state: WaveState,
+    // Keep the construction grid for fresh runs and pre-refinement disk images.
+    original_model: Arc<PassiveModel>,
+    steady: bool,
+    // Launch times, kept through their last arrival. A continuous corner
+    // travels on the ballistic front; a jump also excites every echo tap.
+    corners: Arc<VecDeque<f64>>,
+    jumps: Arc<VecDeque<f64>>,
+    energy_divisor: f64,
+    // Memoize the affine law for repeated Newton iterations. Only this
+    // accepted state's trial is cached, never simulator or native arena data.
+    cache: Arc<Mutex<Option<Arc<Trial>>>>,
+}
+impl Channel {
+    pub fn new(waves: Vec<Node>, energy_divisor: f64, model: Arc<PassiveModel>) -> Self {
+        Self {
+            waves: waves.into(),
+            original_model: model.clone(),
+            state: WaveState::new(model),
+            steady: true,
+            corners: Default::default(),
+            jumps: Default::default(),
+            energy_divisor,
+            cache: Default::default(),
+        }
+    }
+    fn at(&self, time: f64) -> Arc<Trial> {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(t) = cache.as_ref().filter(|t| t.end == time) {
+            return t.clone();
+        }
+        let t = Arc::new(self.state.trial(time, true));
+        *cache = Some(t.clone());
+        t
+    }
+    pub fn stamp(&self, time: f64, dc: bool, mut f: impl FnMut(&Affine)) {
+        let n = self.waves.len();
+        if dc || self.steady {
+            f(&Affine {
+                bias: vec![0.; n],
+                gain: self.dc_gain(),
+            });
+        } else if time > self.state.time || self.flight_time().is_some() {
+            f(&self.at(time).output);
+        } else {
+            let mut law = Affine::zero(n);
+            law.bias.copy_from_slice(&self.state.last_output);
+            for (i, &di) in self.state.model.delays.iter().enumerate() {
+                for (j, &dj) in self.state.model.delays.iter().enumerate() {
+                    if di + dj == 0. {
+                        let d = self.state.model.direct[i * n + j];
+                        law.gain[i * n + j] = d;
+                        law.bias[i] -= d * self.state.last_input[j];
+                    }
+                }
+            }
+            f(&law);
+        }
+    }
+    pub fn supplied_energy(&self) -> f64 {
+        self.state.supplied_energy() / self.energy_divisor
+    }
+    pub(crate) fn flight_time(&self) -> Option<f64> {
+        self.state.model.transport_taps().map(|(td, _)| td)
+    }
+    pub(crate) fn fit_band_hz(&self) -> Option<f64> {
+        self.state.model.fit_band_hz()
+    }
+    pub(crate) fn prepare_band(&mut self, hz: f64) -> Result<()> {
+        if let Some(model) = self.original_model.refine_band(hz)? {
+            self.state = WaveState::new(model);
+        } else if let Some(band) = self.fit_band_hz().filter(|&band| hz > band) {
+            return Err(error(format!("out-of-band RLGC transient: source bandwidth {hz:e} Hz exceeds rational fit bandwidth of {band:e} Hz (automatic LTRA band is 2/td)")));
+        }
+        Ok(())
+    }
+    pub(crate) fn accept_jump(&mut self, x: &[f64]) {
+        if self.flight_time().is_some() {
+            let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
+            if u.as_slice() != self.state.last_input.as_ref()
+                && self.jumps.back() != Some(&self.state.time)
+            {
+                Arc::make_mut(&mut self.jumps).push_back(self.state.time);
+            }
+            self.state.last_output = self.at(self.state.time).output.eval(&u).into();
+            self.state.last_input = u.into();
+            self.cache = Default::default();
+        }
+    }
+
+    fn next_echo(&self, after: f64) -> Option<f64> {
+        let (_, taps) = self.state.model.transport_taps()?;
+        let taps = &taps[taps.partition_point(|tap| tap.0 == 0.)..];
+        self.jumps
+            .iter()
+            .filter_map(|&launch| {
+                taps.get(taps.partition_point(|tap| launch + tap.0 <= after))
+                    .map(|tap| launch + tap.0)
+            })
+            .min_by(f64::total_cmp)
+    }
+
+    pub(crate) fn jump_arrives(&self, time: f64) -> bool {
+        self.next_echo(time.next_down()) == Some(time)
+    }
+
+    pub(crate) fn next_break(&self, after: f64) -> Option<f64> {
+        let td = self.flight_time()?;
+        self.corners
+            .get(self.corners.partition_point(|&t| t + td <= after))
+            .map(|&t| t + td)
+            .into_iter()
+            .chain(self.next_echo(after))
+            .min_by(f64::total_cmp)
+    }
+
+    fn launch_corner(&mut self, t: f64, td: f64) {
+        if self
+            .corners
+            .back()
+            .is_none_or(|last| (t + td).to_bits().saturating_sub((last + td).to_bits()) > 4)
+        {
+            Arc::make_mut(&mut self.corners).push_back(t);
+        }
+    }
+
+    pub fn dc_gain(&self) -> Vec<f64> {
+        self.state
+            .model
+            .dc_scattering()
+            .iter()
+            .map(|z| z.re)
+            .collect()
+    }
+    pub fn scattering(&self, hz: f64) -> Result<Vec<C>> {
+        self.state.model.frequency_scattering(hz)
+    }
+    pub fn require_transient(&self) -> Result<()> {
+        self.state.model.require_transient()
+    }
+    /// Independent noise amplitudes on the incident-wave equation rows.
+    /// Power waves use kT directly. Legacy voltage waves multiply the PSD by Z0.
+    pub fn noise_modes(&self, scattering: &[C], temperature: f64) -> Result<Vec<Vec<C>>> {
+        let amplitude =
+            (crate::device::BOLTZMANN * temperature).sqrt() * self.energy_divisor.sqrt();
+        super::noise::bosma_modes(scattering, self.waves.len(), amplitude)
+    }
+    pub fn reset(&mut self, dc: bool) {
+        self.state = WaveState::new(self.original_model.clone());
+        self.steady = dc;
+        self.corners = Default::default();
+        self.jumps = Default::default();
+        self.cache = Default::default();
+    }
+    pub fn initialize(&mut self, dc: bool, x: &[f64]) {
+        if dc {
+            let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
+            self.state = WaveState::steady(self.state.model.clone(), &u);
+        } else {
+            self.accept_jump(x);
+        }
+        if let Some(td) = self.flight_time() {
+            self.launch_corner(0., td);
+        }
+        self.steady = false;
+    }
+    pub fn accept(
+        &mut self,
+        step: &crate::DenseStep,
+        source_corner: bool,
+        previous_source: bool,
+        tolerances: [f64; 3],
+    ) -> Result<()> {
+        let time = step.end;
+        let t = self.at(time);
+        let u: Vec<_> = self.waves.iter().map(|p| step.last[p.0]).collect();
+        if let Some((td, taps)) = self.state.model.transport_taps() {
+            let max_delay = taps.last().unwrap().0;
+            // Detect changes in the accepted incident wave, including the
+            // start of a ramp received from a previous channel. The flight
+            // time step bound lets the following secant identify its corner.
+            let previous_corner =
+                previous_source || self.next_break(step.start.next_down()) == Some(step.start);
+            let cells = &self.state.input.cells;
+            let changed = cells.back().is_some_and(|c| {
+                let start = cells.iter().rev().nth(1).map_or(0., |p| p.end);
+                let h = time - self.state.time;
+                let span = c.end - start;
+                u.iter().enumerate().any(|(j, &v)| {
+                    let old = (c.values[j] - c.values[j + 2]) / span;
+                    let new = (v - self.state.last_input[j]) / h;
+                    let scale = v
+                        .abs()
+                        .max(self.state.last_input[j].abs())
+                        .max(c.values[j + 2].abs());
+                    let tol = if previous_corner {
+                        0.
+                    } else {
+                        tolerances[2] + tolerances[0] * (new.abs().max(old.abs()) * h.min(span))
+                    };
+                    let previous_curvature = cells.len().checked_sub(2).map_or(0., |k| {
+                        let p = &cells[k];
+                        let left = k.checked_sub(1).map_or(0., |i| cells[i].end);
+                        let previous_span = p.end - left;
+                        let previous = (p.values[j] - p.values[j + 2]) / previous_span;
+                        (old - previous).abs() / (previous_span + span)
+                    });
+                    let curvature =
+                        2. * step.curvature(self.waves[j]).max(previous_curvature) * (h + span);
+                    ((new - old).abs() - curvature) * h.min(span) > tol + 64. * f64::EPSILON * scale
+                })
+            });
+            if changed {
+                self.launch_corner(self.state.time, td);
+            }
+            if source_corner {
+                self.launch_corner(time, td);
+            }
+            while self.corners.front().is_some_and(|&t| t + td < time) {
+                Arc::make_mut(&mut self.corners).pop_front();
+            }
+            while self.jumps.front().is_some_and(|&t| t + max_delay < time) {
+                Arc::make_mut(&mut self.jumps).pop_front();
+            }
+        }
+        self.state.commit(&t, &u)?;
+        self.cache = Default::default();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_corners_merge_on_the_arrival_clock() -> Result<()> {
+        let model = PassiveModel::from_modes(vec![0.; 2], vec![0.; 4], vec![])?;
+        let mut channel = Channel::new(vec![Node(0), Node(1)], 1., Arc::new(model));
+        let td = 8.;
+        // These launches are many ULPs apart, but their arrivals differ by
+        // only one ULP. A later, resolvable corner must remain distinct.
+        let delta = 9_f64.next_up() - 9.;
+        for t in [1., 1. + delta, 1. + 8. * delta] {
+            channel.launch_corner(t, td);
+        }
+        assert!(channel.corners.iter().copied().eq([1., 1. + 8. * delta]));
+        Ok(())
+    }
+
+    #[test]
+    fn delay_windows_prune_per_branch_and_preserve_waves_in_flight() -> Result<()> {
+        // Port 1 receives half the input on port 0 after a total delay of 3.
+        let model = PassiveModel::from_modes(vec![0.5, 2.5], vec![0., 0., 0.5, 0.], vec![])?;
+        let mut state = WaveState::new(Arc::new(model));
+        for k in 1..=8 {
+            state.advance(k.into(), &[k.into(), 0.])?;
+        }
+        let mut snapshot = state.clone();
+        for k in 9..=64 {
+            let t = f64::from(k);
+            let y = state.advance(t, &[t, 0.])?;
+            assert_eq!(y[1], 0.5 * (t - 3.));
+            for log in [&state.input, &state.core] {
+                assert!(log.cells.front().unwrap().end >= t - 2.5);
+                assert_eq!(log.cells.back().unwrap().end, t);
+            }
+        }
+        // The snapshot still carries its original in-flight waves. Newly
+        // launched input on this branch reaches port 1 three units later.
+        for k in 9..=16 {
+            let t = f64::from(k);
+            let y = snapshot.advance(t, &[-t, 0.])?;
+            let expected = if k <= 11 { t - 3. } else { -(t - 3.) };
+            assert_eq!(y[1], 0.5 * expected);
+        }
+        Ok(())
+    }
+}

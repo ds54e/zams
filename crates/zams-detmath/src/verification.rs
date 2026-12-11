@@ -1,0 +1,217 @@
+use super::{exp, exp2, floor, log, pow};
+
+const NAN: u64 = 0x7ff8_0000_0000_0000;
+
+// A one-ULP tolerance applies only to nonzero finite results of the same sign.
+// In particular, a flushed minimum subnormal or a premature overflow must fail.
+fn check_ulp(name: &str, inputs: &[f64], got: f64, expected: f64) {
+    let a = got.to_bits();
+    let b = expected.to_bits();
+    let same_sign_finite = got.is_finite()
+        && expected.is_finite()
+        && got != 0.0
+        && expected != 0.0
+        && got.is_sign_negative() == expected.is_sign_negative();
+    assert!(
+        a == b || (same_sign_finite && a.abs_diff(b) <= 1),
+        "{name}{inputs:?}: got {got:e} ({a:#018x}), expected {expected:e} ({b:#018x})"
+    );
+}
+
+#[test]
+fn exponential_reduction_boundaries() {
+    // Visit both sides of exp's half-ln(2) reduction throughout its output range.
+    for n in -1075..=1024 {
+        let mid = (f64::from(n) + 0.5) * std::f64::consts::LN_2;
+        for x in [mid.next_down(), mid, mid.next_up()] {
+            check_ulp("exp", &[x], exp(x), x.exp());
+        }
+    }
+    // All 256 exp2 table midpoints, including index wrap, in normal and subnormal bins.
+    for n in [-1075, -1074, -1040, -1023, -1022, -1, 0, 1, 1023] {
+        for i in 0..256 {
+            let mid = f64::from(n) + (f64::from(i) + 0.5) / 256.0;
+            for x in [mid.next_down(), mid, mid.next_up()] {
+                check_ulp("exp2", &[x], exp2(x), x.exp2());
+                check_ulp("pow", &[2.0, x], pow(2.0, x), x.exp2());
+            }
+        }
+    }
+}
+
+#[test]
+fn log_floor_and_power_across_binades() {
+    // A reproducible mantissa sample per exponent, plus both ends of every binade.
+    let fraction = (1_u64 << 52) - 1;
+    let mut state = 0x1c09_a34f_31b8_217d_u64;
+    for exponent in 0..0x7ff {
+        for i in 0..10 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mantissa = match i {
+                0 => 1,
+                1 => 0,
+                2 => fraction,
+                _ => state >> 12,
+            };
+            let x = f64::from_bits(exponent << 52 | mantissa);
+            for v in [x, -x] {
+                assert_eq!(floor(v).to_bits(), v.floor().to_bits(), "floor({v:e})");
+            }
+            if x != 0.0 {
+                check_ulp("log", &[x], log(x), x.ln());
+                for y in [-1.25, -0.5, 0.375, 1.5] {
+                    check_ulp("pow", &[x, y], pow(x, y), x.powf(y));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exponential_underflow_and_overflow_neighbors() {
+    // exp of the exact binary64 inputs, evaluated with 150-decimal-digit precision.
+    let underflow = -745.1332191019411_f64;
+    assert_eq!(exp(underflow.next_down()).to_bits(), 0);
+    assert_eq!(exp(underflow).to_bits(), 1);
+    let overflow = 709.782712893384_f64;
+    check_ulp(
+        "exp",
+        &[overflow],
+        exp(overflow),
+        f64::from_bits(0x7fef_ffff_ffff_ff2a),
+    );
+    assert_eq!(exp(overflow.next_up()), f64::INFINITY);
+
+    // Signed underflow and tie-to-even at half the minimum subnormal.
+    assert_eq!(pow(-2.0, -1073.0).to_bits(), (1 << 63) | 2);
+    assert_eq!(pow(-2.0, -1074.0).to_bits(), 1);
+    assert_eq!(pow(-2.0, -1075.0).to_bits(), 1 << 63);
+    assert_eq!(pow(-2.0, 1025.0), f64::NEG_INFINITY);
+    for x in [
+        (-1075.0_f64).next_down(),
+        -1075.0,
+        (-1075.0_f64).next_up(),
+        1024.0_f64.next_down(),
+        1024.0,
+        1024.0_f64.next_up(),
+    ] {
+        check_ulp("pow", &[2.0, x], pow(2.0, x), x.exp2());
+    }
+}
+
+#[test]
+fn pow_near_output_range_limits() {
+    // For non-power-of-two bases the rounding boundary falls between exponents.
+    // Bases adjacent to one also exercise the large-|y| log approximation.
+    for base in [
+        0.3,
+        0.875,
+        1.0_f64.next_down(),
+        1.0_f64.next_up(),
+        1.25,
+        1.5,
+        13.0,
+    ] {
+        for output_exponent in [-1075.0, -1074.0, -1022.0, 1023.0, 1024.0] {
+            let y = output_exponent / base.log2();
+            for v in [y.next_down(), y, y.next_up()] {
+                check_ulp("pow", &[base, v], pow(base, v), base.powf(v));
+            }
+        }
+    }
+}
+
+#[test]
+fn subnormal_inputs_and_nan_payloads() {
+    // Include every possible leading bit of a subnormal significand.
+    for bit in 0..52 {
+        for mantissa in [1 << bit, (2 << bit) - 1] {
+            let x = f64::from_bits(mantissa);
+            for v in [x, -x] {
+                assert_eq!(exp(v), 1.0);
+                assert_eq!(exp2(v), 1.0);
+                assert_eq!(pow(v, 1.0).to_bits(), v.to_bits());
+                assert_eq!(pow(0.5, v), 1.0);
+            }
+            check_ulp("log", &[x], log(x), x.ln());
+            assert_eq!(log(-x).to_bits(), NAN);
+        }
+    }
+    for sign in [0, 1 << 63] {
+        for payload in [1, 1 << 32, 1 << 51, 0x000f_ffff_ffff_ffff] {
+            let nan = f64::from_bits(sign | f64::INFINITY.to_bits() | payload);
+            for value in [
+                exp(nan),
+                exp2(nan),
+                log(nan),
+                floor(nan),
+                pow(nan, 1.0),
+                pow(0.0, nan),
+                pow(-1.0, nan),
+                pow(nan, nan),
+            ] {
+                assert_eq!(value.to_bits(), NAN, "NaN input {:#018x}", nan.to_bits());
+            }
+            assert_eq!(pow(1.0, nan), 1.0);
+            assert_eq!(pow(nan, 0.0), 1.0);
+            assert_eq!(pow(nan, -0.0), 1.0);
+        }
+    }
+}
+
+#[test]
+fn pow_parity_domains_and_signed_limits() {
+    // At 2^52 the spacing becomes one. At 2^53 every representable integer is even.
+    let two52 = (1_u64 << 52) as f64;
+    let two53 = 2.0 * two52;
+    for (magnitude, odd) in [
+        (0.5, false),
+        (2.0, false),
+        (3.0, true),
+        (two52.next_down(), false),
+        (two52, false),
+        (two52.next_up(), true),
+        (two53.next_down(), true),
+        (two53, false),
+        (two53.next_up(), false),
+    ] {
+        let zero: f64 = if odd { -0.0 } else { 0.0 };
+        let inf = if odd {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        for (x, y, expected) in [
+            (-0.0, magnitude, zero),
+            (-0.0, -magnitude, inf),
+            (f64::NEG_INFINITY, magnitude, inf),
+            (f64::NEG_INFINITY, -magnitude, zero),
+        ] {
+            assert_eq!(pow(x, y).to_bits(), expected.to_bits(), "pow({x}, {y})");
+        }
+        for y in [magnitude, -magnitude] {
+            let expected = if y.fract() != 0.0 {
+                NAN
+            } else if odd {
+                (-1.0_f64).to_bits()
+            } else {
+                1.0_f64.to_bits()
+            };
+            assert_eq!(pow(-1.0, y).to_bits(), expected);
+        }
+    }
+    for x in [1.0_f64.next_down(), 1.0_f64.next_up()] {
+        for base in [x, -x] {
+            for y in [
+                two52,
+                two52.next_up(),
+                two53,
+                -two53,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                check_ulp("pow", &[base, y], pow(base, y), base.powf(y));
+            }
+        }
+    }
+}

@@ -1,0 +1,336 @@
+#[path = "support/osdi_dir.rs"]
+mod osdi_dir;
+
+use std::f64::consts::TAU;
+use zams_solve::{linear::Backend, parse_netlist, parse_spice_str, Circuit, Result};
+
+fn spice(deck: &str) -> Result<Circuit> {
+    // All models in these decks are built in.
+    unsafe { parse_spice_str(deck, None)?.build_circuit() }
+}
+
+fn relative(got: f64, expected: f64, limit: f64) {
+    assert!(
+        (got - expected).abs() <= limit * expected.abs(),
+        "{got:e} vs {expected:e} (limit {limit:e})"
+    );
+}
+
+// Intrinsic cards from IHP diodes.lib (external RS removed for probing) and
+// sg13g2_svaricaphv_mod.lib. Oracle values are ngspice-47 @d[id], [gd], [cd]
+// with GMIN=1e-30. The stamp itself is also checked against independent
+// centered differences, including forward depletion continuation and TT.
+const AREA: &str = "level=3 tnom=27 is=2.315e-19 n=1.009 ik=1.434e-7 cj0=9.371e-16 m=.3036 vj=.696 fc=.5 bv=11.64 ibv=3.458e-7 tlev=1 tcv=-.001 isr=7.413e-19 xti=5.039 eg=1.20 tt=7.009e-7";
+const SIDE: &str = "is=2.45e-17 jsw=5.959e-10 n=4 ns=1.029 cjo=1.444e-15 vj=.3357 m=.1052 cjp=1.117e-9 php=.457 mjsw=.2595 fc=.95 cta=1e-6";
+
+#[test]
+fn ihp_area_and_sidewall_dc_ac_and_conservation() -> Result<()> {
+    for (params, geometry, t, v, expected) in [
+        (
+            AREA,
+            "area=2",
+            27.,
+            0.52,
+            [2.029775319e-10, 7.675079635e-9, 8.039743110e-15],
+        ),
+        (
+            AREA,
+            "area=2",
+            85.,
+            0.52,
+            [2.545459486e-8, 7.124370573e-7, 5.023751141e-13],
+        ),
+        (
+            SIDE,
+            "off area=8.2973e-12 pj=12.12u",
+            27.,
+            -0.4,
+            [-7.219448068e-15, 2.144949171e-17, 1.149993865e-14],
+        ),
+        (
+            SIDE,
+            "off area=8.2973e-12 pj=12.12u",
+            27.,
+            0.4,
+            [2.430744928e-8, 9.132991494e-7, 1.936227038e-14],
+        ),
+        (
+            SIDE,
+            "off area=8.2973e-12 pj=12.12u",
+            85.,
+            0.4,
+            [3.059364497e-6, 9.633400636e-5, 2.558972197e-14],
+        ),
+    ] {
+        for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+            let c = build(&format!("* intrinsic junction\n.temp {t}\nVx a k {v} AC 1\nVk k 0 .125\nD1 a k dm {geometry}\n.model dm D({params})"))?;
+            let a = c.node("a").unwrap().0;
+            let k = c.node("k").unwrap().0;
+            let branch = c.branch("vx").unwrap().0;
+            let sample = |v| -> Result<(f64, f64)> {
+                let mut x = c.initial();
+                x[k] = 0.125;
+                x[a] = x[k] + v;
+                let q = c.charges(&x)?;
+                assert_eq!(q[a], -q[k]);
+                Ok((c.dc_residual(0., &x)?[a], q[a]))
+            };
+            relative(sample(v)?.0, expected[0], 5e-5);
+            let y = c.map_ac_frequencies(&[1e3], None, 1, &Backend::Auto, |p| p.x[branch])?[0];
+            relative(-y.re, expected[1], 5e-5);
+            relative(-y.im / (TAU * 1e3), expected[2], 5e-5);
+            let h = 2e-6;
+            let (iplus, qplus) = sample(v + h)?;
+            let (iminus, qminus) = sample(v - h)?;
+            relative(-y.re, (iplus - iminus) / (2. * h), 1e-6);
+            relative(-y.im / (TAU * 1e3), (qplus - qminus) / (2. * h), 1e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn semiconductor_cap_uses_scoped_geometry_temperature_and_multiplier() -> Result<()> {
+    let lines = "Vx a b 1 AC 1\nVb b 0 .125\n.temp 40\n.options scale=2";
+    let model = ".model plate C(cj={density} cjsw=.5 tc1=.01 tc2=.001 tnom=30)";
+    let instance = "C1 a b plate l={length} w=4 m=2 scale=.25 ic=.125";
+    let flat = parse_netlist(&format!(
+        "* semi-cap\n.param density=3 length=2\n{lines}\n{instance}\n{model}"
+    ))?;
+    let scoped = spice(&format!("* semi-cap\n{lines}\n.model plate C(cj=1)\nX1 a b cell density=3\n.subckt cell a b density=1 length=2\n{instance}\n{model}\n.ends"))?;
+    for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+        let empty = build(
+            "* zero area
+V1 a 0 1
+C1 a 0 plate l=0 w=2u
+.model plate C(cj=1)",
+        )?;
+        assert_eq!(
+            empty.charges(&empty.dc(0., &Backend::Auto)?)?[empty.node("a").unwrap().0],
+            0.
+        );
+    }
+    let expected = (3. * 4. * 8. + 4. + 8.) * 0.5 * 1.2;
+    for c in [flat, scoped] {
+        let x = c.dc(0., &Backend::Auto)?;
+        let q = c.charges(&x)?;
+        relative(q[c.node("a").unwrap().0], expected, 1e-12);
+        assert_eq!(q[c.node("a").unwrap().0], -q[c.node("b").unwrap().0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn semiconductor_cap_validates_inputs_even_when_the_total_is_nonnegative() {
+    for (model, instance, field) in [
+        ("cj=-1 cjsw=2", "l=1 w=1", "cj"),
+        ("cj=8 cjsw=-1", "l=1 w=1", "cjsw"),
+        ("cj=0", "l=0 w=1 m=-1", "m"),
+        ("cj=0", "l=0 w=1 scale=0", "scale"),
+        ("cj=0 tnom=26 tc1=-1", "l=1 w=1", "temperature factor"),
+    ] {
+        let deck =
+            format!("* semiconductor cap\nV1 a 0 1\n.model cp C({model})\nC1 a 0 cp {instance}");
+        for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+            let Err(error) = build(&deck) else {
+                panic!("accepted invalid {field} in {deck}");
+            };
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+}
+
+#[test]
+fn breakdown_geometry_temperature_and_explicit_cap_coefficients() -> Result<()> {
+    let build = |level, tlev, tcv, v| {
+        spice(&format!("* breakdown\n.temp 57\nV1 a 0 {v}\nD1 a 0 dm 3 off\n.model dm D(level={level} is=1e-20 bv=5 ibv=10u tnom=27 tlev={tlev} tcv={tcv} cj=2p tlevc=1 cta=.01)"))
+    };
+    for (level, tlev, tcv, v, ibv) in [
+        (1, 0, -0.01, -5.3, 1e-5),
+        (3, 1, -0.01, -6.5, 3e-5),
+        (3, 2, 0.01, -3.5, 3e-5),
+    ] {
+        let c = build(level, tlev, tcv, v)?;
+        relative(
+            c.dc(0., &Backend::Auto)?[c.branch("v1").unwrap().0],
+            ibv,
+            1e-5,
+        );
+        let mut x = c.initial();
+        x[c.node("a").unwrap().0] = 1e-8;
+        relative(
+            c.charges(&x)?[c.node("a").unwrap().0] / 1e-8,
+            6e-12 * 1.3,
+            1e-7,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn intrinsic_anodes_and_noise_follow_netlist_instance_order() -> Result<()> {
+    let c = spice(
+        "* mixed\nD1 a 0 dm pj=1\nD2 b 0 1e-12 0.03\n.model dm D(level=3 rs=100 jsw=1e-15 rsw=200)",
+    )?;
+
+    assert_ne!(c.diode_anode(0), c.node("a").unwrap());
+    assert_eq!(c.diode_anode(1), c.node("b").unwrap());
+    assert_eq!(c.diode_white_noise(0, &c.initial()).count(), 4);
+    assert_eq!(c.diode_white_noise(1, &c.initial()).count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires third_party/osdi IHP SG13G2 diode models"]
+fn unmodified_ihp_antenna_subcircuits_match_ngspice47() -> Result<()> {
+    let library = osdi_dir::osdi_dir().join("pdk_models/ihp-sg13g2-models/models/diodes.lib");
+    let library = library.display();
+    for (temp, currents) in [
+        (
+            -40.,
+            [
+                [1.2419945e-12, 7.2839027e-11, 8.8117878e-9],
+                [8.8300552e-13, 5.1487050e-11, 8.3224704e-9],
+            ],
+        ),
+        (
+            27.,
+            [
+                [2.4164826e-9, 1.0915259e-7, 3.3512797e-7],
+                [1.6823548e-9, 6.2456938e-8, 9.5642047e-9],
+            ],
+        ),
+        (
+            125.,
+            [
+                [3.7166159e-7, 8.1288381e-6, 1.8608743e-6],
+                [3.3026486e-7, 4.4453604e-6, 4.6256288e-9],
+            ],
+        ),
+    ] {
+        let c = spice(&format!("* real antenna cells\n.include \"{library}\"\n.temp {temp}\n.options gmin=1e-22 reltol=1e-9 abstol=1e-20\nV1 a 0 .6 AC 1\nV2 b 0 .6 AC 1\nX1 a 0 dantenna l=.85u w=1.2u\nX2 b 0 dpantenna l=.85u w=1.2u"))?;
+        let bias = c.dc(0., &Backend::Auto)?;
+        for (name, [dc, g, b]) in ["v1", "v2"].into_iter().zip(currents) {
+            let row = c.branch(name).unwrap().0;
+            let y = c.map_ac_frequencies(&[1e6], None, 1, &Backend::Auto, |p| p.x[row])?[0];
+            relative(-bias[row], dc, 1e-3);
+            relative(-y.re, g, 1e-3);
+            relative(-y.im, b, 1e-3);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn area_and_sidewall_have_independent_temperature_scaled_series_resistances() -> Result<()> {
+    let c = spice("* separate junctions\n.temp 77\nV1 a 0 0 AC 1\nD1 a 0 dm area=3 pj=4\n.model dm D(level=3 tnom=27 eg=0 xti=0 is=2m jsw=7m n=1.2 ns=1.5 rs=3 rsw=5 trs=.02 trs2=.001)")?;
+    let vt = 1.380649e-23 / 1.602176634e-19 * 350.15;
+    let rs_factor = 1. + 50. * (0.02 + 50. * 0.001);
+    let expected =
+        3. / (1.2 * vt / 2e-3 + 3. * rs_factor) + 4. / (1.5 * vt / 7e-3 + 5. * rs_factor);
+    let row = c.branch("v1").unwrap().0;
+    let y = c.map_ac_frequencies(&[0.], None, 1, &Backend::Auto, |p| p.x[row])?[0];
+    relative(-y.re, expected, 1e-10);
+    Ok(())
+}
+
+#[test]
+fn breakdown_uses_both_calibrated_junctions_with_explicit_rsw() -> Result<()> {
+    for (params, reverse_bias, ibv, tol) in [
+        ("level=3 is=1e-14 jsw=1e-14 bv=5 ibv=1m", 5., 1e-3, 1e-8),
+        ("level=3 is=1e-14 jsw=1e-14 bv=5 ibv=1m rsw=0", 5., 1e-3, 1e-8),
+        // With only sidewall leakage, all of IBV crosses the 100 ohm resistor.
+        ("level=3 is=0 jsw=2e-14 bv=5 ibv=1m rsw=100", 5.1, 1e-3, 1e-8),
+        // IHP dinneredge_mod has separate bottom and sidewall series paths.
+        ("level=3 tnom=27 tlev=2 eg=1.11 ns=1 is=3.89e-20 jsw=7.239e-20 n=1.01 ik=3e-6 ikp=10e-6 xti=1.529 bv=9.7 ibv=1e-12 nbv=.1 tcv=698.557e-6 isr=20e-18 rs=5e4 rsw=12e3", 9.7, 1e-12, 1e-4),
+    ] {
+        let c = spice(&format!("* I(-BV)\nV1 a 0 -{reverse_bias}\nD1 a 0 dm area=1 pj=1\n.model dm D({params})\n.options gmin=1e-30 reltol=1e-10 abstol=1e-22"))?;
+        relative(c.dc(0., &Backend::Auto)?[c.branch("v1").unwrap().0], ibv, tol);
+    }
+    Ok(())
+}
+
+#[test]
+fn omitted_sidewall_emission_is_unity_in_voltage_and_temperature_laws() -> Result<()> {
+    // ngspice-47 @d1[id] with explicit NS=1, V(a)=0.15 and GMIN=1e-30.
+    for (temp, expected) in [(37., 1.6367634334130076e-12), (67., 1.385290945465382e-11)] {
+        let c = spice(&format!("* sidewall\n.temp {temp}\nD1 a 0 dm pj=2\n.model dm D(is=0 jsw=3e-15 n=2 tnom=37 eg=.7 xti=3.5)"))?;
+        let a = c.node("a").unwrap().0;
+        let mut bias = c.initial();
+        bias[a] = 0.15;
+        relative(c.dc_residual(0., &bias)?[a], expected, 5e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_capacitance_and_potential_coefficients_use_model_tnom() -> Result<()> {
+    for temp in [45., 65.] {
+        let c = spice(&format!("* bottom and sidewall capacitance\n.temp {temp}\nV1 a 0 -.3 AC 1\nD1 a 0 dm pj=2\n.model dm D(tnom=45 tlevc=1 cjo=2p vj=.7 m=.5 cta=.01 tpb=.002 cjp=3p php=.9 mjsw=.3 ctp=.02 tphp=.003)"))?;
+        let dt = temp - 45.;
+        let cap = |c0, potential, m: f64, tc, tp| {
+            let vj: f64 = potential - tp * dt;
+            c0 * (1. + tc * dt) * (1. + 0.3 / vj).powf(-m)
+        };
+        let expected = cap(2e-12, 0.7, 0.5, 0.01, 0.002) + cap(6e-12, 0.9, 0.3, 0.02, 0.003);
+        let row = c.branch("v1").unwrap().0;
+        let y = c.map_ac_frequencies(&[1e3], None, 1, &Backend::Auto, |p| p.x[row])?[0];
+        relative(-y.im / (TAU * 1e3), expected, 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn flicker_and_high_injection_match_parallel_unit_diodes() -> Result<()> {
+    let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
+    for unit_current in [0.75e-18, 3e-18] {
+        let bias = vt * (unit_current / 1e-18_f64).ln_1p();
+        let ik = 0.75e-18;
+        let corrected = if unit_current > 1e-18 {
+            unit_current / (1. + (unit_current / ik).sqrt())
+        } else {
+            unit_current
+        };
+        for instances in ["D1 a 0 dm m=2", "D1 a 0 dm\nD2 a 0 dm"] {
+            let c = spice(&format!("* parallel junctions\nV1 a 0 {bias} AC 1\n{instances}\n.model dm D(is=1e-18 ik={ik} tt=1n kf=.25 af=1.5)"))?;
+            let a = c.node("a").unwrap().0;
+            let branch = c.branch("v1").unwrap();
+            let mut x = c.initial();
+            x[a] = bias;
+            relative(c.dc_residual(0., &x)?[a], 2. * corrected, 1e-12);
+            relative(c.charges(&x)?[a], 2. * corrected * 1e-9, 1e-12);
+            let psd = c.noise_sweep(&[10.], (branch, zams_solve::GROUND), "v1", &Backend::Auto)?[0]
+                .output_psd;
+            let unit_psd = 2. * 1.602176634e-19 * corrected + 0.25 * corrected.powf(1.5) / 10.;
+            relative(psd, 2. * unit_psd, 1e-12);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unit_area_standard_diode_preserves_is_sensitivity() -> Result<()> {
+    for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+        for instance in ["area=1", "m=1", "area=1 m=1"] {
+            let c = build(&format!(
+                "* standard diode\nV1 a 0 .2\nD1 a 0 dm {instance}\n.model dm D(is=1e-14)"
+            ))?;
+            let table = c.dc_sensitivity(
+                (c.branch("v1").unwrap(), zams_solve::GROUND),
+                &Backend::Auto,
+            )?;
+            let i = table
+                .parameters
+                .iter()
+                .position(|(name, _)| name == "d1.is")
+                .unwrap();
+            relative(
+                table.points[0].derivatives[i].re * 1e-14,
+                table.points[0].output.re,
+                1e-12,
+            );
+            assert!(table.points[0].output.re < 0.);
+        }
+    }
+    Ok(())
+}

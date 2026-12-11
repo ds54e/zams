@@ -1,0 +1,2606 @@
+//! Specialize conditional subcircuits before the ordinary solver netlist pass.
+//! Each invocation retains its SPICE instance name and local model namespace.
+use crate::{
+    cards::{split, Cards},
+    devices::Extra,
+    expr::Expr,
+    measure::Measure,
+    Result,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use zams_solve::{
+    parse_spice_lines, SpiceConditions, SpiceDeck, SpiceLine, SpiceTemplate, SweepGrid,
+};
+
+mod bins;
+mod capacitor;
+mod statistics;
+use crate::spectre::statistics::{Trial, Variation};
+pub(crate) use statistics::sample_hierarchy;
+mod instance;
+mod w;
+use instance::{instance_text, mos_header, scale_geometry, vbic_instance};
+
+// An expression owns its SplitMix64 counter. Length-prefixed fields keep deck,
+// instance, card and parameter identities independent of traversal order.
+#[derive(Clone, Copy, Default, Ord, PartialOrd, PartialEq, Eq)]
+pub(crate) struct DrawKey(u64);
+
+impl DrawKey {
+    fn field(self, field: &[u8]) -> Self {
+        Self(
+            (field.len() as u64)
+                .to_le_bytes()
+                .iter()
+                .chain(field)
+                .fold(self.0, |h, &b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                }),
+        )
+    }
+
+    pub(crate) fn new(seed: u64, run: u64) -> Self {
+        Self(0xcbf29ce484222325)
+            .field(&seed.to_le_bytes())
+            .field(&run.to_le_bytes())
+    }
+
+    pub(crate) fn uniform(mut self) -> f64 {
+        crate::analysis::uniform(&mut self.0)
+    }
+
+    pub(crate) fn normal(self, retry: u64) -> f64 {
+        crate::analysis::standard_normal(&mut self.field(&retry.to_le_bytes()).0)
+    }
+
+    pub(crate) fn named(self, name: &str) -> Self {
+        self.field(name.as_bytes())
+    }
+}
+
+type Env = BTreeMap<String, f64>;
+
+type ParsedDeck = (
+    SpiceDeck,
+    Vec<crate::devices::LocatedExtra>,
+    Vec<Measure>,
+    Vec<crate::four::Request>,
+    Vec<crate::soa::Monitor>,
+    ModelRouter,
+    crate::rf::Deck,
+);
+
+/// One lexical hierarchy and one sweep grid for the entire invocation.
+pub struct Template<'a> {
+    meter_native_lines: bool,
+    body: Body<'a>,
+    seed: u64,
+    files: &'a crate::spectre::pwl::Files,
+    pins: Option<Arc<crate::rc::Network>>,
+}
+enum Body<'a> {
+    Alter {
+        cases: Vec<Template<'a>>,
+        ends: Vec<usize>,
+    },
+    Spectre(&'a crate::spectre::Template),
+    Native {
+        template: SpiceTemplate,
+        measurements: Vec<&'a str>,
+        four: Vec<&'a str>,
+        soa: Vec<&'a str>,
+    },
+    Specialized {
+        root: Block<'a>,
+        grid: SweepGrid,
+        needs_temperature_pass: bool,
+    },
+}
+
+fn meter_lines(lines: &mut Vec<SpiceLine>) {
+    crate::rf::insert_line_meters(lines, |l| (&l.text, true), |l, text| l.text = text);
+}
+
+impl<'a> Template<'a> {
+    pub fn new(cards: &'a Cards, seed: u64) -> Result<Self> {
+        Self::with_pins(cards, seed, None)
+    }
+    pub fn with_pins(
+        cards: &'a Cards,
+        seed: u64,
+        pins: Option<Arc<crate::rc::Network>>,
+    ) -> Result<Self> {
+        if let Some(template) = &cards.spectre {
+            return Ok(Self {
+                body: Body::Spectre(template),
+                seed,
+                files: &cards.waves,
+                meter_native_lines: cards.meter_native_lines,
+                pins,
+            });
+        }
+        if cards
+            .lines
+            .iter()
+            .any(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
+        {
+            return Self::alter(cards, seed, pins);
+        }
+        let mut specialize =
+            cards.statistics.is_some() || !cards.waves.is_empty() || pins.is_some();
+        let mut depth = 0;
+        let mut measurements = Vec::new();
+        let mut four = Vec::new();
+        let mut soa = Vec::new();
+        for l in &cards.lines {
+            let (cmd, args) = split(&l.text);
+            let c = cmd.to_ascii_lowercase();
+            specialize |= c.starts_with('p') && c != "pre_osdi"
+                || c.starts_with(['w', 'y'])
+                || matches!(c.as_str(), ".sp" | ".xf" | ".hb")
+                || dialect_expression(args)
+                || (c.starts_with('r') && behavioral_resistance(args))
+                || (c == ".model"
+                    && (args.contains(['{', '\''])
+                        || model_parts(args).0.eq_ignore_ascii_case("w")
+                        || foundry_kind(args).is_some()
+                        || model_parts(args).0.eq_ignore_ascii_case("c")
+                        || cmc_mfactor(args)
+                        || bins::base(split(args).0).is_some()))
+                || (matches!(c.as_str(), ".option" | ".options")
+                    && args.to_ascii_lowercase().contains("scale")
+                    && !take_options(args, &["scale"])?.0.is_empty())
+                || (c.starts_with('m')
+                    && args
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|s| {
+                            s.eq_ignore_ascii_case("length") || s.eq_ignore_ascii_case("width")
+                        }))
+                || (depth > 0 && !temperature_options(&c, args)?.is_empty())
+                || (c.starts_with(['r', 'c', 'd', 'q', 'l']) && args.contains('='));
+            match c.as_str() {
+                ".subckt" => depth += 1,
+                ".ends" => depth -= 1,
+                ".meas" | ".measure" => {
+                    measurements.push(args);
+                    specialize |= depth != 0;
+                }
+                ".four" => {
+                    four.push(args);
+                    specialize |= depth != 0;
+                }
+                ".soa" => {
+                    soa.push(args);
+                    specialize |= depth != 0;
+                }
+                ".if" | ".nodeset" | ".include" | ".inc" | ".lib" => specialize = true,
+                _ => {
+                    specialize |= matches!(
+                        c.as_bytes().first(),
+                        Some(b'b' | b'e' | b'f' | b'g' | b'h' | b'k')
+                    )
+                }
+            }
+        }
+        let body = if specialize {
+            Self::specialized(Block::read(&mut cards.lines.iter(), None)?, seed)?
+        } else {
+            capacitor::check_names(&cards.lines)?;
+            let mut lines = cards
+                .lines
+                .iter()
+                .filter(|l| {
+                    let cmd = split(&l.text).0;
+                    ![".meas", ".measure", ".four", ".soa"]
+                        .iter()
+                        .any(|c| cmd.eq_ignore_ascii_case(c))
+                })
+                .cloned()
+                .collect();
+            if cards.meter_native_lines {
+                meter_lines(&mut lines);
+            }
+            Body::Native {
+                template: SpiceTemplate::from_lines(lines)?,
+                measurements,
+                four,
+                soa,
+            }
+        };
+        Ok(Self {
+            body,
+            seed,
+            files: &cards.waves,
+            meter_native_lines: cards.meter_native_lines,
+            pins,
+        })
+    }
+    fn specialized(mut root: Block<'a>, seed: u64) -> Result<Body<'a>> {
+        let mut grid = SweepGrid::default();
+        let mut constants = Env::new();
+        let rng = DrawKey::new(seed, 0).named("");
+        // Sweep axes must be known before selecting a point. Only unconditional
+        // top-level directives participate in this first overlay.
+        let axes = Block::merge(root.grid_lines.clone(), root.grid_changes.clone());
+        let mut swept_temp = false;
+        for line in axes {
+            let (cmd, args) = split(&line.text);
+            // Spaces around a comparison or ternary do not make a scalar .temp a list.
+            if cmd.eq_ignore_ascii_case(".temp")
+                && dialect_expression(args)
+                && Expr::parse_with_seed(args, Some(rng.0)).is_ok()
+            {
+                continue;
+            }
+            let consumed = grid.take_card(cmd, args, |s| {
+                constant(s, Some(rng.named(s)), &mut |k| {
+                    resolve(k, &root.defaults, &mut constants, &mut BTreeSet::new(), rng)
+                })
+                .map_err(|e| zams_solve::api::AmsError::ProtocolViolation(e.to_string()))
+            })?;
+            swept_temp |= consumed && cmd.eq_ignore_ascii_case(".temp");
+        }
+        let retain = |l: &&SpiceLine| {
+            let cmd = split(&l.text).0;
+            !cmd.eq_ignore_ascii_case(".step") && !(swept_temp && cmd.eq_ignore_ascii_case(".temp"))
+        };
+        root.lines.retain(retain);
+        root.changes.retain(retain);
+        root.grid_lines.retain(retain);
+        root.grid_changes.retain(retain);
+        Ok(Body::Specialized {
+            needs_temperature_pass: root.needs_temperature_pass(),
+            root,
+            grid,
+        })
+    }
+
+    fn alter(cards: &'a Cards, seed: u64, pins: Option<Arc<crate::rc::Network>>) -> Result<Self> {
+        let mut sections = cards
+            .lines
+            .split(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"));
+        let base = Block::read(&mut sections.next().unwrap().iter(), None)?;
+        let mut cases = Vec::new();
+        let mut ends = Vec::new();
+        let mut count = 0usize;
+        for section in std::iter::once(None).chain(sections.map(Some)) {
+            let mut root = base.clone();
+            if let Some(lines) = section {
+                let overlay = Block::read(&mut lines.iter(), None)?;
+                root.overlay(overlay);
+            }
+            let case = Self {
+                body: Self::specialized(root, seed)?,
+                seed,
+                files: &cards.waves,
+                meter_native_lines: cards.meter_native_lines,
+                pins: pins.clone(),
+            };
+            if case.axes().iter().any(|k| k == "alter") {
+                return Err("the alter sweep axis is already in use".into());
+            }
+            count = count
+                .checked_add(case.point_count())
+                .ok_or(".alter point count overflow")?;
+            ends.push(count);
+            cases.push(case);
+        }
+        Ok(Self {
+            body: Body::Alter { cases, ends },
+            files: &cards.waves,
+            meter_native_lines: cards.meter_native_lines,
+            pins,
+            seed,
+        })
+    }
+
+    fn case(&self, index: usize) -> Result<(&Self, usize, Option<usize>)> {
+        if let Body::Alter { cases, ends } = &self.body {
+            let n = ends.partition_point(|&end| end <= index);
+            let case = cases.get(n).ok_or(".alter point index out of range")?;
+            return Ok((case, index - if n == 0 { 0 } else { ends[n - 1] }, Some(n)));
+        }
+        Ok((self, index, None))
+    }
+    pub fn point_count(&self) -> usize {
+        match &self.body {
+            Body::Alter { ends, .. } => *ends.last().unwrap(),
+            _ => self.grid().point_count(),
+        }
+    }
+    pub fn axes(&self) -> Vec<String> {
+        match &self.body {
+            Body::Alter { cases, .. } => {
+                let mut names = vec![String::from("alter")];
+                for k in cases.iter().flat_map(Self::axes) {
+                    if !names.contains(&k) {
+                        names.push(k);
+                    }
+                }
+                names
+            }
+            _ => self.grid().axes().iter().map(|(k, _)| k.clone()).collect(),
+        }
+    }
+    pub fn coordinates(&self, index: usize) -> Result<Env> {
+        let (case, index, alter) = self.case(index)?;
+        let mut env = case.grid().coordinates(index)?;
+        if let Some(n) = alter {
+            env.insert("alter".into(), n as f64);
+        }
+        Ok(env)
+    }
+    fn grid(&self) -> &SweepGrid {
+        match &self.body {
+            Body::Alter { .. } => unreachable!("grid belongs to an individual case"),
+            Body::Spectre(template) => template.grid(),
+            Body::Native { template, .. } => template.grid(),
+            Body::Specialized { grid, .. } => grid,
+        }
+    }
+
+    pub fn reference_lines<'b>(
+        &self,
+        index: usize,
+        cards: &'b Cards,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<std::borrow::Cow<'b, [SpiceLine]>> {
+        self.reference_at(index, cards, inputs, None)
+    }
+
+    // A source inserted into a shared .subckt would affect every sibling.
+    // Return the private definition belonging to the requested instance path.
+    pub fn reference_at<'b>(
+        &self,
+        index: usize,
+        cards: &'b Cards,
+        inputs: &mut BTreeSet<PathBuf>,
+        instance: Option<(&str, &mut String)>,
+    ) -> Result<std::borrow::Cow<'b, [SpiceLine]>> {
+        let (case, point, _) = self.case(index)?;
+        let specialized;
+        let body = if instance.is_some() && matches!(case.body, Body::Native { .. }) {
+            specialized =
+                Template::specialized(Block::read(&mut cards.lines.iter(), None)?, case.seed)?;
+            &specialized
+        } else {
+            &case.body
+        };
+        if let Body::Specialized {
+            root,
+            grid,
+            needs_temperature_pass,
+        } = body
+        {
+            let mut data = Expansion {
+                reference: true,
+                reference_instance: instance,
+                seed: DrawKey::new(case.seed, 0),
+                waves: Some(self.files),
+                pins: case.pins.as_deref(),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let coordinates = grid.coordinates(point)?;
+            data.temperature =
+                data.point_temperature(root, &coordinates, *needs_temperature_pass, inputs)?;
+            data.render(root, &[], Scope::point(coordinates), &mut out)?;
+            data.finish_bins(&mut out)?;
+            inputs.append(&mut data.inputs);
+            return Ok(out.into());
+        }
+        Ok(cards.spice_lines()?.into())
+    }
+    pub fn elaborate(&self, index: usize, inputs: &mut BTreeSet<PathBuf>) -> Result<ParsedDeck> {
+        self.elaborate_run(index, 0, inputs)
+    }
+
+    pub fn elaborate_run(
+        &self,
+        index: usize,
+        run: u64,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<ParsedDeck> {
+        self.elaborate_sample(index, run, inputs, None, None)
+    }
+
+    pub(super) fn draw_key(&self, run: u64) -> DrawKey {
+        DrawKey::new(self.seed, run)
+    }
+
+    pub(super) fn elaborate_sample(
+        &self,
+        index: usize,
+        run: u64,
+        inputs: &mut BTreeSet<PathBuf>,
+        statistics: Option<&Trial>,
+        sampled: Option<&crate::spectre::Template>,
+    ) -> Result<ParsedDeck> {
+        let expansion = || Expansion {
+            statistics,
+            seed: self.draw_key(run),
+            waves: Some(self.files),
+            pins: self.pins.as_deref(),
+            ..Default::default()
+        };
+        let mut data = expansion();
+        let deck = match &self.body {
+            Body::Alter { .. } => {
+                let (case, point, _) = self.case(index)?;
+                return case.elaborate_sample(point, run, inputs, statistics, None);
+            }
+            Body::Spectre(template) => {
+                let (template, index) = sampled.map_or((*template, index), |t| (t, 0));
+                template.point(index, &mut data.extra, &mut data.rf)?
+            }
+            Body::Native {
+                template,
+                measurements,
+                four,
+                soa,
+            } => {
+                let deck = template.point(index)?;
+                let scope = Scope {
+                    env: deck.parameters.clone(),
+                    ..Default::default()
+                };
+                for &args in measurements {
+                    data.measure(args, &scope)?;
+                }
+                for &args in four {
+                    data.four(args, &scope)?;
+                }
+                for &args in soa {
+                    data.soa(args, &scope)?;
+                }
+                deck
+            }
+            Body::Specialized {
+                root,
+                grid,
+                needs_temperature_pass,
+            } => {
+                let overrides = grid.coordinates(index)?;
+                let temp =
+                    data.point_temperature(root, &overrides, *needs_temperature_pass, inputs)?;
+                data.temperature = temp;
+                let mut out = Vec::new();
+                let scope = || Scope::point(overrides.clone());
+                data.render(root, &[], scope(), &mut out)?;
+                // Global names apply throughout the elaborated circuit, including
+                // cards preceding the declaration. Only selected declarations count.
+                let globals = out
+                    .iter()
+                    .filter_map(|line| {
+                        let (cmd, args) = split(&line.text);
+                        cmd.eq_ignore_ascii_case(".global").then_some(args)
+                    })
+                    .flat_map(str::split_whitespace)
+                    .map(str::to_ascii_lowercase)
+                    .collect::<BTreeSet<_>>();
+                if let Some(node) = data.router.folded_thermal.intersection(&globals).next() {
+                    return Err(format!("VBIC thermal node {node} is global").into());
+                }
+                if !globals.is_empty()
+                    && !(data.extra.is_empty()
+                        && data.rf.xf.is_none()
+                        && data.rf.ports.is_empty()
+                        && data.rf.nports.is_empty()
+                        && data.rf.lines.is_empty()
+                        && data.measures.is_empty()
+                        && data.soa.is_empty()
+                        && data.four.is_empty())
+                {
+                    data = expansion();
+                    data.globals = globals;
+                    data.temperature = temp;
+                    out.clear();
+                    data.render(root, &[], scope(), &mut out)?;
+                }
+                data.check_statistics()?;
+                inputs.append(&mut data.inputs);
+                data.finish_bins(&mut out)?;
+                if let Some(scale) = data.scale {
+                    scale_geometry(&mut out, scale)?;
+                }
+                if self.meter_native_lines {
+                    meter_lines(&mut out);
+                }
+                parse_spice_lines(out)?
+            }
+        };
+        data.rf.native_line_meters = self.meter_native_lines;
+        Ok((
+            deck,
+            data.extra,
+            data.measures,
+            data.four,
+            data.soa,
+            data.router,
+            data.rf,
+        ))
+    }
+}
+
+pub(super) fn statistical_expression(s: &str) -> bool {
+    function_calls(s)
+        .any(|name| name.eq_ignore_ascii_case("gauss") || name.eq_ignore_ascii_case("agauss"))
+}
+
+fn function_calls(s: &str) -> impl Iterator<Item = &str> {
+    s.match_indices('(').map(|(i, _)| {
+        s[..i]
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("")
+    })
+}
+
+fn behavioral_resistance(expr: &str) -> bool {
+    function_calls(expr)
+        .any(|name| name.eq_ignore_ascii_case("v") || name.eq_ignore_ascii_case("i"))
+        || expr
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word.eq_ignore_ascii_case("time"))
+}
+
+// Keep ordinary decks on the compact native elaborator.
+fn dialect_expression(s: &str) -> bool {
+    s.contains(['?', '<', '>'])
+        || ["&&", "||", "==", "!="].iter().any(|op| s.contains(op))
+        || s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word.eq_ignore_ascii_case("temper"))
+        || function_calls(s).any(|name| {
+            [
+                "if", "max", "min", "pow", "sqrt", "int", "floor", "ceil", "exp", "abs", "ln",
+                "log", "sin", "cos", "tanh", "gauss", "agauss",
+            ]
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f))
+        })
+}
+
+fn temperature_options(cmd: &str, args: &str) -> Result<Defs> {
+    if cmd.eq_ignore_ascii_case(".temp") {
+        Ok(Defs::from([("temp".into(), args.into())]))
+    } else if cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options") {
+        Ok(take_options(args, &["temp", "tnom"])?.0)
+    } else {
+        Ok(Defs::new())
+    }
+}
+
+// Extract selected options while retaining the other fields in their original order.
+fn take_options(args: &str, names: &[&str]) -> Result<(Defs, String)> {
+    let fields = tokens(args)?;
+    let mut values = Defs::new();
+    let mut other = Vec::new();
+    let mut rest = fields.as_slice();
+    while let Some((&key, tail)) = rest.split_first() {
+        if !names.iter().any(|name| key.eq_ignore_ascii_case(name)) || tail.first() != Some(&"=") {
+            other.push(key);
+            rest = tail;
+            continue;
+        }
+        rest = &tail[1..];
+        if rest.is_empty() {
+            return Err(format!("missing {key} option value").into());
+        }
+        let mut n = 1;
+        while n < rest.len()
+            && (rest[n - 1].ends_with(['+', '-', '*', '/', '^', '?', ':', '<', '>', '=', '&', '|'])
+                || matches!(
+                    rest[n],
+                    "+" | "-"
+                        | "*"
+                        | "/"
+                        | "**"
+                        | "^"
+                        | "?"
+                        | ":"
+                        | "<"
+                        | ">"
+                        | "<="
+                        | ">="
+                        | "=="
+                        | "!="
+                        | "&&"
+                        | "||"
+                )
+                || (rest[n].starts_with('(') && rest[n - 1].ends_with(char::is_alphabetic)))
+        {
+            n += 1;
+        }
+        values.insert(key.to_ascii_lowercase(), rest[..n].join(" "));
+        rest = &rest[n..];
+    }
+    Ok((values, other.join(" ")))
+}
+
+// Keep grouped expressions and quoted values intact across whitespace.
+pub(super) fn tokens(s: &str) -> Result<Vec<&str>> {
+    grouped_fields(s, false)
+}
+pub(super) fn grouped_fields(s: &str, spectre: bool) -> Result<Vec<&str>> {
+    scan_fields(
+        s,
+        if spectre {
+            Fields::Spectre
+        } else {
+            Fields::Spice
+        },
+    )
+}
+pub(super) fn laplace_fields(s: &str) -> Result<Vec<&str>> {
+    scan_fields(s, Fields::Laplace)
+}
+pub(super) fn comma_fields(s: &str) -> Result<Vec<&str>> {
+    scan_fields(s, Fields::Comma)
+}
+// TABLE lists use parentheses to group pairs, including adjacent pairs.
+// Keep braces and quoted scalar expressions intact inside those lists.
+pub(super) fn table_fields(s: &str) -> Result<Vec<&str>> {
+    scan_fields(s, Fields::Table)
+}
+#[derive(PartialEq)]
+enum Fields {
+    Spice,
+    Spectre,
+    Comma,
+    Laplace,
+    Table,
+}
+fn scan_fields(s: &str, mode: Fields) -> Result<Vec<&str>> {
+    let spectre = mode == Fields::Spectre;
+    let commas = mode != Fields::Spice;
+    let mut out = vec![];
+    let mut start = None;
+    let mut closes = vec![];
+    for (i, c) in s.char_indices() {
+        if closes.last() == Some(&c) {
+            closes.pop();
+            continue;
+        }
+        if matches!(closes.last(), Some('\'' | '"')) {
+            continue;
+        }
+        if closes.is_empty()
+            && ((mode == Fields::Table && matches!(c, '(' | ')'))
+                || (mode == Fields::Laplace && c == '/'))
+        {
+            if let Some(a) = start.take() {
+                out.push(&s[a..i]);
+            }
+            out.push(&s[i..i + 1]);
+            continue;
+        }
+        match c {
+            '=' if s[..i].ends_with(['!', '<', '>', '=']) || s[i + 1..].starts_with('=') => {
+                start.get_or_insert(i);
+            }
+            '[' if spectre => {
+                start.get_or_insert(i);
+                closes.push(']');
+            }
+            ']' if spectre => return Err("unmatched vector delimiter".into()),
+            '(' | '{' | '\'' | '"' => {
+                if spectre && c == '(' && closes.is_empty() {
+                    if let Some(a) = start {
+                        let name: &str = &s[a..i];
+                        if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                            out.push(name);
+                            start = Some(i);
+                        }
+                    }
+                }
+                start.get_or_insert(i);
+                closes.push(match c {
+                    '(' => ')',
+                    '{' => '}',
+                    c => c,
+                });
+            }
+            ')' | '}' => return Err("unmatched expression delimiter".into()),
+            _ if closes.is_empty() && (c.is_whitespace() || c == '=' || (commas && c == ',')) => {
+                if let Some(a) = start.take() {
+                    out.push(&s[a..i]);
+                }
+                if c == '=' {
+                    out.push(&s[i..i + 1]);
+                }
+            }
+            _ => {
+                start.get_or_insert(i);
+            }
+        }
+    }
+    if !closes.is_empty() {
+        return Err("unclosed expression".into());
+    }
+    if let Some(i) = start {
+        out.push(&s[i..]);
+    }
+    Ok(out)
+}
+type Defs = BTreeMap<String, String>;
+pub(super) fn header(s: &str) -> Result<(Vec<String>, Defs)> {
+    let t = tokens(s)?;
+    let i = t.windows(2).position(|w| w[1] == "=").unwrap_or(t.len());
+    let pos = t[..i]
+        .iter()
+        .filter(|s| !s.eq_ignore_ascii_case("params:"))
+        .flat_map(|s| {
+            s.trim_matches(['(', ')'])
+                .split(|c: char| c == ',' || c.is_whitespace())
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    Ok((pos, assignments(&t[i..])?))
+}
+type OrderedParams = Vec<(String, String)>;
+
+fn ordered_assignments(rest: &[&str]) -> Result<OrderedParams> {
+    let mut defs = Vec::new();
+    visit_assignments(rest, |name, expr| {
+        defs.push((name.to_ascii_lowercase(), expr.join(" ")));
+        Ok(())
+    })?;
+    Ok(defs)
+}
+
+fn assignments(rest: &[&str]) -> Result<Defs> {
+    Ok(ordered_assignments(rest)?.into_iter().collect())
+}
+
+fn visit_assignments(
+    mut rest: &[&str],
+    mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
+) -> Result<()> {
+    while let [name, "=", tail @ ..] = rest {
+        let n = tail
+            .windows(2)
+            .position(|w| w[1] == "=")
+            .unwrap_or(tail.len());
+        if n == 0 {
+            return Err("missing parameter value".into());
+        }
+        visit(name, &tail[..n])?;
+        rest = &tail[n..];
+    }
+    if !rest.is_empty() {
+        return Err("invalid parameter assignments".into());
+    }
+    Ok(())
+}
+
+fn param_defs(args: &str) -> Result<Defs> {
+    let (pos, defs) = header(args)?;
+    if !pos.is_empty() {
+        return Err("invalid .param".into());
+    }
+    Ok(defs)
+}
+
+#[derive(Clone, Default)]
+struct Block<'a> {
+    name: String,
+    ports: Vec<String>,
+    defaults: Defs,
+    lines: Vec<&'a SpiceLine>,
+    changes: Vec<&'a SpiceLine>,
+    deferred_temperature: bool,
+    grid_lines: Vec<&'a SpiceLine>,
+    grid_changes: Vec<&'a SpiceLine>,
+    children: BTreeMap<String, Arc<Block<'a>>>,
+}
+impl<'a> Block<'a> {
+    fn needs_temperature_pass(&self) -> bool {
+        self.lines.iter().chain(&self.changes).any(|line| {
+            let (cmd, args) = split(&line.text);
+            match cmd.to_ascii_lowercase().as_str() {
+                ".temp" => !self.name.is_empty() || self.deferred_temperature,
+                ".option" | ".options" => {
+                    (!self.name.is_empty() || self.deferred_temperature)
+                        && args.to_ascii_lowercase().contains("temp")
+                }
+                _ => crate::cards::is_include(cmd),
+            }
+        }) || self
+            .children
+            .values()
+            .any(|child| child.needs_temperature_pass())
+    }
+    // A call or include can select a temperature from another lexical block.
+    fn may_select_temperature(&self) -> bool {
+        self.lines.iter().chain(&self.changes).any(|line| {
+            let (cmd, args) = split(&line.text);
+            cmd.starts_with(['x', 'X'])
+                || crate::cards::is_include(cmd)
+                || cmd.eq_ignore_ascii_case(".temp")
+                || ([".option", ".options"]
+                    .iter()
+                    .any(|c| cmd.eq_ignore_ascii_case(c))
+                    && args.to_ascii_lowercase().contains("temp"))
+        })
+    }
+    fn overlay(&mut self, overlay: Self) {
+        self.defaults.extend(overlay.defaults);
+        self.children.extend(overlay.children);
+        self.deferred_temperature |= overlay.deferred_temperature;
+        self.grid_changes = overlay.grid_lines;
+        self.changes = overlay.lines;
+    }
+    fn key(line: &SpiceLine) -> Option<String> {
+        let (cmd, args) = split(&line.text);
+        let cmd = cmd.to_ascii_lowercase();
+        match cmd.as_str() {
+            ".step" => {
+                let lower = args.to_ascii_lowercase();
+                let mut w = lower.split_whitespace();
+                let mut key = w.next()?;
+                if matches!(key, "lin" | "oct" | "dec") {
+                    key = w.next()?;
+                }
+                if key == "param" {
+                    key = w.next()?;
+                }
+                Some(format!(".step {key}"))
+            }
+            ".model" => Some(format!(".model {}", split(args).0.to_ascii_lowercase())),
+            ".meas" | ".measure" => Some(format!(
+                ".meas {}",
+                args.split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+            )),
+            ".op" | ".dc" | ".tf" | ".ac" | ".noise" | ".stb" | ".tran" | ".temp" | ".sens"
+            | ".four" | ".soa" | ".sp" | ".xf" | ".hb" => Some(cmd),
+            _ if !cmd.starts_with('.') && cmd != "pre_osdi" => Some(cmd),
+            _ => None,
+        }
+    }
+    fn selected_lines(
+        &self,
+        mut enabled: impl FnMut(&mut SpiceConditions, &SpiceLine) -> Result<bool>,
+    ) -> Result<Vec<&'a SpiceLine>> {
+        let mut select = |lines: &[&'a SpiceLine]| -> Result<Vec<&'a SpiceLine>> {
+            let mut selected = Vec::new();
+            let mut conditions = SpiceConditions::default();
+            for &line in lines {
+                if enabled(&mut conditions, line)? {
+                    selected.push(line);
+                }
+            }
+            conditions.finish()?;
+            Ok(selected)
+        };
+        Ok(Self::merge(select(&self.lines)?, select(&self.changes)?))
+    }
+    fn merge(lines: Vec<&'a SpiceLine>, changes: Vec<&'a SpiceLine>) -> Vec<&'a SpiceLine> {
+        if changes.is_empty() {
+            return lines;
+        }
+        // Replace a group at its first position. In particular a case can
+        // supply several .four cards in place of the base Fourier requests.
+        let mut groups = BTreeMap::<String, Vec<&SpiceLine>>::new();
+        for &l in &changes {
+            if let Some(k) = Self::key(l) {
+                groups.entry(k).or_default().push(l);
+            }
+        }
+        let mut replaced = BTreeSet::new();
+        let mut merged = Vec::new();
+        for l in lines {
+            if let Some(k) = Self::key(l).filter(|k| groups.contains_key(k)) {
+                if replaced.insert(k.clone()) {
+                    merged.extend_from_slice(&groups[&k]);
+                }
+            } else {
+                merged.push(l);
+            }
+        }
+        merged.extend(
+            changes
+                .into_iter()
+                .filter(|l| Self::key(l).is_none_or(|k| !replaced.contains(&k))),
+        );
+        merged
+    }
+    fn read(lines: &mut std::slice::Iter<'a, SpiceLine>, name: Option<&str>) -> Result<Self> {
+        let mut b = Self {
+            name: name.unwrap_or_default().into(),
+            ..Default::default()
+        };
+        let mut deferred_declaration = false;
+        let mut conditional_depth = 0usize;
+        while let Some(l) = lines.next() {
+            let (c, a) = split(&l.text);
+            if c.eq_ignore_ascii_case(".if") {
+                conditional_depth += 1;
+            }
+            if c.eq_ignore_ascii_case(".endif") {
+                conditional_depth = conditional_depth.saturating_sub(1);
+            }
+            if conditional_depth > 0 && c.eq_ignore_ascii_case(".step") {
+                return Err(".step requires the top level of the deck".into());
+            }
+            if conditional_depth > 0 && c.eq_ignore_ascii_case(".subckt") {
+                return Err(format!("unsupported conditional declaration {}", l.text).into());
+            }
+            if c.eq_ignore_ascii_case(".subckt") {
+                let (mut names, defaults) = header(a)?;
+                if names.is_empty() {
+                    return Err("missing subcircuit name".into());
+                }
+                let name = names.remove(0);
+                let mut child = Self::read(lines, Some(split(a).0))?;
+                child.ports = names;
+                for (k, v) in defaults {
+                    child.defaults.entry(k).or_insert(v);
+                }
+                b.children.insert(name, Arc::new(child));
+            } else if c.eq_ignore_ascii_case(".ends") {
+                if name.is_none_or(|n| !a.is_empty() && !a.eq_ignore_ascii_case(n)) {
+                    return Err("unexpected .ends".into());
+                }
+                return Ok(b);
+            } else if conditional_depth == 0 && c.eq_ignore_ascii_case(".param") {
+                b.defaults.extend(param_defs(a)?);
+                // Hoist defaults for forward references, but replay declarations
+                // after a conditional definition or include in source order.
+                if deferred_declaration {
+                    b.lines.push(l);
+                }
+            } else {
+                deferred_declaration |=
+                    c.eq_ignore_ascii_case(".param") || crate::cards::is_include(c);
+                if [".step", ".temp", ".option", ".options"]
+                    .iter()
+                    .any(|cmd| c.eq_ignore_ascii_case(cmd))
+                {
+                    if conditional_depth == 0 {
+                        b.grid_lines.push(l);
+                    } else {
+                        b.deferred_temperature = true;
+                    }
+                }
+                b.lines.push(l);
+            }
+        }
+        if name.is_some() {
+            return Err("missing .ends".into());
+        }
+        Ok(b)
+    }
+}
+
+fn constant(
+    s: &str,
+    seed: Option<DrawKey>,
+    lookup: &mut impl FnMut(&str) -> Result<f64>,
+) -> Result<f64> {
+    let e = Expr::parse_with_seed(s, seed.map(|key| key.0))?;
+    eval_constant(e, s, lookup)
+}
+
+fn eval_constant(
+    mut e: Expr,
+    s: &str,
+    lookup: &mut impl FnMut(&str) -> Result<f64>,
+) -> Result<f64> {
+    e.bind(&mut |e| match e {
+        Expr::Name(n) => Ok(Expr::Number(lookup(n)?)),
+        _ => Err("expected constant expression".into()),
+    })?;
+    if e.uses_time() {
+        return Err("time in constant expression".into());
+    }
+    let x = e.eval(&[], 0., usize::MAX).0;
+    if !x.is_finite() {
+        return Err(format!("non-finite value of {s}").into());
+    }
+    Ok(x)
+}
+fn lookup(env: &Env, k: &str) -> Result<f64> {
+    env.get(k)
+        .copied()
+        .or(match k {
+            "pi" => Some(std::f64::consts::PI),
+            "temper" => Some(27.),
+            _ => None,
+        })
+        .ok_or_else(|| format!("undefined parameter {k}").into())
+}
+/// Evaluate a standalone card without deck parameters or statistical draws.
+pub(super) fn standalone_value(s: &str) -> Result<f64> {
+    constant(s, None, &mut |k| lookup(&Env::new(), k))
+}
+
+fn value(s: &str, env: &Env, seed: DrawKey) -> Result<f64> {
+    constant(s, Some(seed), &mut |k| lookup(env, k))
+}
+fn resolve(
+    k: &str,
+    defs: &Defs,
+    env: &mut Env,
+    active: &mut BTreeSet<String>,
+    seed: DrawKey,
+) -> Result<f64> {
+    if let Some(x) = env.get(k) {
+        return Ok(*x);
+    }
+    let Some(s) = defs.get(k) else {
+        return lookup(env, k);
+    };
+    if !active.insert(k.into()) {
+        return Err(format!("circular .param dependency at {k}").into());
+    }
+    let x = constant(s, Some(seed.named(k)), &mut |k| {
+        resolve(k, defs, env, active, seed)
+    })?;
+    active.remove(k);
+    env.insert(k.into(), x);
+    Ok(x)
+}
+#[derive(Default)]
+struct Scope {
+    process_values: statistics::ProcessValues,
+    // Call arguments that already include the process draw for their formal.
+    process_args: BTreeSet<String>,
+    definition: String,
+    path: String,
+    ports: BTreeMap<String, String>,
+    env: Env,
+    overrides: Env,
+    deferred_args: BTreeSet<String>,
+    tnom: f64,
+}
+impl Scope {
+    fn point(overrides: Env) -> Self {
+        Self {
+            overrides,
+            tnom: 27.,
+            ..Self::default()
+        }
+    }
+    fn declare(&mut self, defs: &mut Defs, mut declarations: Defs) {
+        declarations.retain(|k, rhs| defs.get(k) != Some(rhs));
+        if declarations.is_empty() {
+            return;
+        }
+        // Guards can have cached a forward reference. Invalidate its dependents
+        // while retaining unrelated statistical draws and instance overrides.
+        let mut changed: BTreeSet<_> = declarations.keys().cloned().collect();
+        loop {
+            let size = changed.len();
+            for (key, rhs) in defs.iter() {
+                if self.env.contains_key(key)
+                    && !self.overrides.contains_key(key)
+                    && rhs
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| changed.contains(&word.to_ascii_lowercase()))
+                {
+                    changed.insert(key.clone());
+                }
+            }
+            if changed.len() == size {
+                break;
+            }
+        }
+        for key in changed {
+            if !self.overrides.contains_key(&key) {
+                self.env.remove(&key);
+            }
+        }
+        defs.extend(declarations);
+    }
+
+    fn name(&self, n: &str) -> String {
+        self.path_to(&zams_solve::escape_spice_name(&n.to_ascii_lowercase()))
+    }
+    fn path_to(&self, name: &str) -> String {
+        if self.path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}.{name}", self.path)
+        }
+    }
+    fn probe_node(&self, n: &str, globals: &BTreeSet<String>) -> String {
+        if n.contains(['.', '%']) && !globals.contains(n) && !self.ports.contains_key(n) {
+            self.path_to(&n.to_ascii_lowercase())
+        } else {
+            self.node(n, globals)
+        }
+    }
+    fn node(&self, n: &str, globals: &BTreeSet<String>) -> String {
+        let n = n.to_ascii_lowercase();
+        if n == "0" || n == "gnd" {
+            return "0".into();
+        }
+        if globals.contains(&n) {
+            return zams_solve::escape_spice_name(&n).into_owned();
+        }
+        self.ports.get(&n).cloned().unwrap_or_else(|| self.name(&n))
+    }
+}
+// Emit each specialized definition in its lexical parent. A call through
+// another subcircuit must not capture that caller's local models or parameters.
+#[derive(Clone, Copy)]
+struct Frame<'a, 'b> {
+    block: &'b Block<'a>,
+    scope: &'b Scope,
+    models: &'b BTreeMap<String, Option<FoundryModel>>,
+    declarations: &'b BTreeMap<String, &'b SpiceLine>,
+    definitions: &'b RefCell<Vec<SpiceLine>>,
+}
+fn located(line: &SpiceLine, message: impl std::fmt::Display) -> String {
+    match &line.source {
+        Some(source) => format!("{source}: {message}"),
+        None => message.to_string(),
+    }
+}
+
+fn cmc_mfactor(model_args: &str) -> bool {
+    let kind = model_parts(model_args).0;
+    kind.eq_ignore_ascii_case("r3_cmc") || kind.eq_ignore_ascii_case("mosvar")
+}
+
+fn model_parts(args: &str) -> (&str, &str) {
+    let (_, tail) = split(args);
+    let end = tail
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(tail.len());
+    let (kind, params) = tail.split_at(end);
+    (kind, params.trim())
+}
+
+fn visit_model_params(
+    params: &str,
+    mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
+) -> Result<()> {
+    let params = params
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(params);
+    let fields = grouped_fields(params, true)?;
+    let mut rest = fields.as_slice();
+    while let Some((&key, tail)) = rest.split_first() {
+        let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
+        if key == "=" || tail.is_empty() || tail[0] == "=" {
+            return Err("expected model parameter and value".into());
+        }
+        // The next name starts a parameter after a complete operand. Keep
+        // function argument lists and names following expression operators
+        // in the current value, including when '=' is omitted or mixed in.
+        let end = tail
+            .windows(2)
+            .position(|w| {
+                let (prev, next) = (w[0], w[1]);
+                next.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && !prev.ends_with([
+                        '+', '-', '*', '/', '^', '?', ':', '<', '>', '=', '&', '|', '!',
+                    ])
+            })
+            .map_or(tail.len(), |i| i + 1);
+        visit(key, &tail[..end])?;
+        rest = &tail[end..];
+    }
+    Ok(())
+}
+
+fn foundry_kind(args: &str) -> Option<(&str, &str)> {
+    let (kind, params) = model_parts(args);
+    (["nmos", "pmos", "npn", "pnp"]
+        .iter()
+        .any(|k| kind.eq_ignore_ascii_case(k))
+        && params.to_ascii_lowercase().contains("level"))
+    .then_some((kind, params.trim()))
+}
+
+struct FoundryModel {
+    descriptor: &'static str,
+    params: OrderedParams,
+}
+
+impl FoundryModel {
+    fn is_vbic(&self) -> bool {
+        self.descriptor == "vbic13_4t"
+    }
+
+    fn parse(args: &str, env: &Env, seed: DrawKey) -> Result<Option<Self>> {
+        let Some((kind, raw)) = foundry_kind(args) else {
+            return Ok(None);
+        };
+        let mut params = Vec::new();
+        visit_model_params(raw, |key, expr| {
+            params.push((key.to_ascii_lowercase(), expr.join(" ")));
+            Ok(())
+        })?;
+        let Some((_, level)) = params.iter().rev().find(|(key, _)| key == "level") else {
+            return Ok(None);
+        };
+        let level = value(level, env, seed.named("level"))?;
+        let kind = kind.to_ascii_lowercase();
+        let descriptor = match (kind.as_str(), level) {
+            ("nmos" | "pmos", 54.) => "bsim4va",
+            ("nmos" | "pmos", 103.6) => "PSP103VA",
+            ("nmos" | "pmos", 72.) => "bsimcmg_va",
+            ("nmos" | "pmos", 77.) => "bsimbulk",
+            ("nmos" | "pmos", 70.) => "bsimsoi_va",
+            ("npn" | "pnp", 9.) => "vbic13_4t",
+            _ => return Ok(None),
+        };
+        let polarity = if kind.starts_with('p') { "-1" } else { "1" };
+        if !params.iter().any(|(k, _)| k == "type") {
+            params.push(("type".into(), polarity.into()));
+        }
+        for (key, expr) in &mut params {
+            match key.as_str() {
+                "type" => *expr = polarity.into(),
+                // PSP's integer LEVEL denotes the major family.
+                "level" => {
+                    *expr = if descriptor == "PSP103VA" {
+                        "103".into()
+                    } else {
+                        level.to_string()
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(Some(Self { descriptor, params }))
+    }
+}
+
+// Keep the source and bounds of emitted cards for descriptor binding. The
+// native parser consumes bin metadata even when the DSO accepts those fields.
+#[derive(Default)]
+pub(super) struct ModelRouter {
+    cards: BTreeMap<String, (Option<zams_solve::SourceLine>, Env)>,
+    folded_thermal: BTreeSet<String>,
+}
+
+const BIN_BOUNDS: [&str; 4] = ["lmin", "lmax", "wmin", "wmax"];
+
+impl ModelRouter {
+    fn model(
+        &mut self,
+        name: &str,
+        model: &FoundryModel,
+        scope: &Scope,
+        seed: DrawKey,
+        line: &SpiceLine,
+    ) -> Result<String> {
+        let mut text = format!(".model {name} {}", model.descriptor);
+        let mut bounds = Env::new();
+        for (key, expr) in &model.params {
+            let seed = seed.named(key);
+            if BIN_BOUNDS.contains(&key.as_str()) {
+                let x = value(expr, &scope.env, seed)?;
+                bounds.insert(key.clone(), x);
+                write!(text, " {key}={x:e}")?;
+            } else if key == "version"
+                && expr.matches('.').count() > 1
+                && expr.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            {
+                write!(text, " {key}=\"{expr}\"")?;
+            } else {
+                write!(text, " {key}={}", model_value(expr, &scope.env, seed)?)?;
+            }
+        }
+        self.cards
+            .insert(scope.name(name), (line.source.clone(), bounds));
+        Ok(text)
+    }
+
+    // This is called only after DeckPlan has verified all selected library paths.
+    pub(super) fn bind(
+        self,
+        deck: &mut SpiceDeck,
+        cache: &std::sync::Mutex<BTreeMap<PathBuf, Arc<zams_osdi::OsdiLibrary>>>,
+        noise_analysis: bool,
+    ) -> Result<()> {
+        use zams_osdi::{OsdiError, OsdiLibrary, ParamScope};
+        if self.cards.is_empty() {
+            return Ok(());
+        }
+        let libraries = {
+            let mut loaded = cache.lock().unwrap();
+            let mut libraries = Vec::new();
+            for path in &deck.libraries {
+                let library = match loaded.entry(path.clone()) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                        unsafe { OsdiLibrary::load(path) }
+                            .map_err(|e| format!("{}: {e}", path.display()))?,
+                    ),
+                };
+                libraries.push(library.clone());
+            }
+            libraries
+        };
+        let mut missing = BTreeMap::new();
+        for (name, (source, bounds)) in self.cards {
+            let card = deck
+                .models
+                .get_mut(&name)
+                .ok_or_else(|| format!("missing routed model {name}"))?;
+            let origin = source.map(|loc| format!("{loc}: ")).unwrap_or_default();
+            let Some(lib) = libraries.iter().find(|lib| {
+                lib.model_names()
+                    .any(|n| n.eq_ignore_ascii_case(&card.model_type))
+            }) else {
+                let error = format!(
+                    "{origin}model {name} requires loaded OSDI descriptor {}",
+                    card.model_type
+                );
+                missing.insert(name, error);
+                continue;
+            };
+            let mut builder = lib.instance(&card.model_type)?;
+            for (key, val) in bounds {
+                if !card.numeric.iter().any(|(k, _)| k == &key) {
+                    card.numeric.push((key, val));
+                }
+            }
+            // Query the same parameter table (including aliases) used by device
+            // setup. Only an absent, known SPICE field is eligible for removal.
+            let keep = |key: &str, result: std::result::Result<(), OsdiError>| -> Result<bool> {
+                match result {
+                    Ok(()) => Ok(true),
+                    Err(OsdiError::UnknownParam(_)) if spice_metadata(key) => Ok(false),
+                    // LINTNOI corrects the effective length for flicker noise.
+                    // The VA port omits it. Only noise analysis needs it.
+                    Err(OsdiError::UnknownParam(_))
+                        if !noise_analysis && card.model_type == "bsim4va" && key == "lintnoi" =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(format!("{origin}model {name}, parameter {key}: {e}").into()),
+                }
+            };
+            for (key, mut val) in std::mem::take(&mut card.numeric) {
+                // SPICE BINUNIT=2 and bsim4va BINUNIT=0 select SI inverse lengths.
+                if card.model_type == "bsim4va" && key == "binunit" && val == 2. {
+                    val = 0.;
+                }
+                if keep(
+                    &key,
+                    builder.set_param_numeric(ParamScope::Model, &key, val),
+                )? {
+                    card.numeric.push((key, val));
+                }
+            }
+            for (key, val) in std::mem::take(&mut card.strings) {
+                if keep(
+                    &key,
+                    builder.set_string_param(ParamScope::Model, &key, &val),
+                )? {
+                    card.strings.push((key, val));
+                }
+            }
+        }
+        // Foundry libraries may declare several families while the circuit uses
+        // only one. Match the native builder's lazy resolution of unused models.
+        if !missing.is_empty() {
+            for e in deck
+                .elements()
+                .iter()
+                .filter(|e| matches!(e.kind, 'm' | 'n'))
+            {
+                if let Some(error) = missing.remove(&e.args[0]) {
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spice_metadata(key: &str) -> bool {
+    BIN_BOUNDS.contains(&key)
+        || matches!(
+            key,
+            "level"
+                | "version"
+                | "vgs_max"
+                | "vgd_max"
+                | "vgb_max"
+                | "vds_max"
+                | "vbs_max"
+                | "vbd_max"
+                | "vgsr_max"
+                | "vgdr_max"
+                | "vgbr_max"
+                | "vbsr_max"
+                | "vbdr_max"
+                | "vbe_max"
+                | "vbc_max"
+                | "vce_max"
+                | "vsub_max"
+                | "pd_max"
+                | "ic_max"
+                | "ib_max"
+                | "te_max"
+        )
+}
+
+fn model_value(expr: &str, env: &Env, key: DrawKey) -> Result<String> {
+    if statistical_expression(expr) || (!expr.starts_with(['\'', '"']) && dialect_expression(expr))
+    {
+        Ok(format!("{:e}", value(expr, env, key)?))
+    } else {
+        group_values(expr, env, key)
+    }
+}
+
+// Keep statistical fields in reference and native models on the same named
+// draw as the corresponding field in a routed model.
+fn native_model(line: &SpiceLine, env: &Env, key: DrawKey) -> Result<String> {
+    let (_, args) = split(&line.text);
+    let (kind, params) = model_parts(args);
+    if !dialect_expression(params) {
+        return group_values(&line.text, env, key);
+    }
+    let mut text = format!(".model {} {kind}", split(args).0);
+    visit_model_params(params, |name, expr| {
+        let value = model_value(&expr.join(" "), env, key.named(&name.to_ascii_lowercase()))?;
+        write!(text, " {name}={value}")?;
+        Ok(())
+    })?;
+    Ok(text)
+}
+
+// AC fields are independent draws. A scalar DC operand always retains its
+// card key, including when a small-signal excitation follows it.
+fn ac_values(fields: &[&str], env: &Env, key: DrawKey) -> Result<(f64, f64)> {
+    if fields.len() > 2 {
+        return Err("expected AC magnitude and optional phase".into());
+    }
+    let field = |index, name, default| {
+        fields
+            .get(index)
+            .map_or(Ok(default), |s: &&str| value(s, env, key.named(name)))
+    };
+    Ok((field(0, "ac_mag", 1.)?, field(1, "ac_phase", 0.)?))
+}
+
+fn scalar_ac_source(rhs: &str, env: &Env, key: DrawKey) -> Result<Option<String>> {
+    let fields = tokens(rhs)?;
+    let Some(i) = fields.iter().position(|s| s.eq_ignore_ascii_case("ac")) else {
+        return Ok(None);
+    };
+    let (before, ac) = fields.split_at(i);
+    let after = &ac[1..];
+    let (dc, ac) = if let Some(j) = after.iter().position(|s| s.eq_ignore_ascii_case("dc")) {
+        if !before.is_empty() {
+            return Ok(None);
+        }
+        (&after[j + 1..], &after[..j])
+    } else {
+        (before, after)
+    };
+    let bias = if dc.is_empty() {
+        0.
+    } else if let Ok(x) = value(&dc.join(" "), env, key) {
+        x
+    } else {
+        return Ok(None);
+    };
+    // Leave extended waveform and grouped AC grammar to the native reader.
+    Ok(ac_values(ac, env, key)
+        .ok()
+        .map(|(mag, phase)| format!("{bias:e} AC {mag:e} {phase:e}")))
+}
+
+// Substitute grouped SPICE values without treating model parentheses as an
+// expression. Native models may also contain quoted identifiers or filenames.
+fn group_values(mut s: &str, env: &Env, seed: DrawKey) -> Result<String> {
+    let mut text = String::new();
+    let mut group_index = 0u64;
+    while let Some(i) = s.find(['{', '\'', '"']) {
+        text.push_str(&s[..i]);
+        s = &s[i..];
+        let open = s.as_bytes()[0];
+        let end = if open == b'{' {
+            let mut depth = 1usize;
+            s[1..].bytes().position(|c| {
+                match c {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => (),
+                }
+                depth == 0
+            })
+        } else {
+            s[1..].bytes().position(|c| c == open)
+        }
+        .ok_or("unclosed expression or string")?
+            + 2;
+        let group = &s[..end];
+        let seed = seed.field(&group_index.to_le_bytes());
+        group_index += 1;
+        match open {
+            b'{' => write!(text, "{:e}", value(group, env, seed)?)?,
+            b'\'' => match value(group, env, seed) {
+                Ok(x) => write!(text, "{x:e}")?,
+                Err(_) => text.push_str(group),
+            },
+            _ => text.push_str(group),
+        }
+        s = &s[end..];
+    }
+    text.push_str(s);
+    Ok(text)
+}
+
+#[derive(Default)]
+struct Expansion<'a> {
+    capacitors: capacitor::Capacitors,
+    rf: crate::rf::Deck,
+    statistics: Option<&'a Trial<'a>>,
+    bound_statistics: BTreeSet<String>,
+    bound_devices: BTreeMap<String, BTreeSet<String>>,
+    spectre_hierarchy: bool,
+    reference: bool,
+    reference_instance: Option<(&'a str, &'a mut String)>,
+    collecting_temperature: bool,
+    temperature: Option<f64>,
+    selected_temperature: Option<f64>,
+    deferred_temperature_error: Option<String>,
+    router: ModelRouter,
+    bins: bins::Bins,
+    scale: Option<f64>,
+    waves: Option<&'a crate::spectre::pwl::Files>,
+    pins: Option<&'a crate::rc::Network>,
+    extra: Vec<crate::devices::LocatedExtra>,
+    measures: Vec<Measure>,
+    four: Vec<crate::four::Request>,
+    soa: Vec<crate::soa::Monitor>,
+    globals: BTreeSet<String>,
+    serial: u64,
+    seed: DrawKey,
+    active: Vec<*const ()>,
+    inputs: BTreeSet<PathBuf>,
+    includes: BTreeSet<(Arc<Path>, usize)>,
+}
+impl<'a> Expansion<'a> {
+    fn select_line(
+        &mut self,
+        conditions: &mut SpiceConditions,
+        cmd: &str,
+        line: &SpiceLine,
+        predicate: impl FnOnce() -> Result<f64>,
+    ) -> Result<bool> {
+        let mut unresolved = false;
+        let selected = conditions.select(cmd, || match predicate() {
+            Err(e) if self.collecting_temperature => {
+                self.deferred_temperature_error
+                    .get_or_insert_with(|| located(line, e));
+                unresolved = true;
+                Ok(1.)
+            }
+            result => result,
+        })?;
+        if unresolved {
+            // Consume the unresolved arm, then move past it. This disables the
+            // whole remaining chain until its .endif, including a possible .else.
+            conditions.select(".elseif", || -> Result<f64> { Ok(0.) })?;
+        }
+        Ok(selected)
+    }
+
+    fn point_temperature(
+        &self,
+        root: &Block<'_>,
+        coordinates: &Env,
+        needs_temperature_pass: bool,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<Option<f64>> {
+        if let Some(&temp) = coordinates.get("temp") {
+            return Ok(Some(temp));
+        }
+        if !needs_temperature_pass {
+            return Ok(None);
+        }
+        // The solver has one operating temperature. Walk selected declarations
+        // in instance order before evaluating any temperature-dependent devices.
+        let mut temperature = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            let mut declarations = Expansion {
+                collecting_temperature: true,
+                statistics: self.statistics,
+                temperature,
+                seed: self.seed,
+                ..Default::default()
+            };
+            declarations.render(
+                root,
+                &[],
+                Scope::point(coordinates.clone()),
+                &mut Vec::new(),
+            )?;
+            inputs.append(&mut declarations.inputs);
+            let selected = declarations.selected_temperature;
+            if temperature == selected {
+                if let Some(error) = declarations.deferred_temperature_error {
+                    return Err(error.into());
+                }
+                return Ok(selected);
+            }
+            // A temperature-dependent guard can enable a different declaration
+            // at the selected temperature. Require the same selection semantics
+            // as the device pass, and diagnose circular temperature definitions.
+            if !seen.insert(selected.map(f64::to_bits)) || seen.len() > 64 {
+                return Err("conditional temperature declarations do not settle".into());
+            }
+            temperature = selected;
+        }
+    }
+
+    fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
+        self.capacitors
+            .finish(out, self.scale.unwrap_or(1.), self.reference)?;
+        std::mem::take(&mut self.bins).render(
+            out,
+            self.scale.unwrap_or(1.),
+            self.seed,
+            self.reference,
+            &mut self.router,
+        )
+    }
+    fn passive(
+        &mut self,
+        line: &SpiceLine,
+        scope: &Scope,
+        seed: DrawKey,
+    ) -> Result<Option<String>> {
+        let (cmd, args) = split(&line.text);
+        let cmd = cmd.to_ascii_lowercase();
+        let env = &scope.env;
+        let fields = tokens(args)?;
+        let pin_count = if fields.first().is_some_and(|s| s.starts_with('(')) {
+            1
+        } else {
+            2
+        };
+        let (pins, tail) = fields
+            .split_at_checked(pin_count)
+            .ok_or("missing passive terminals")?;
+        if tail
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("table"))
+        {
+            return Ok(Some(format!("{cmd} {}", group_values(args, env, seed)?)));
+        }
+        let begin = tail
+            .windows(2)
+            .position(|w| w[1] == "=")
+            .unwrap_or(tail.len());
+        let mut params = assignments(&tail[begin..])?;
+        let kind = &cmd[..1];
+        let nominal = match (params.remove(kind), &tail[..begin]) {
+            (Some(expr), []) => expr,
+            (None, [_, ..]) => tail[..begin].join(" "),
+            _ => return Err(format!("expected one {kind} value on {cmd}").into()),
+        };
+        let number = |expr: &str, key: &str| value(expr, env, seed.named(key));
+        let mut coefficient = |key| params.remove(key).map_or(Ok(0.), |s| number(&s, key));
+        let tc1 = coefficient("tc1")?;
+        let tc2 = coefficient("tc2")?;
+        let ic = if kind == "c" {
+            params
+                .remove("ic")
+                .map(|rhs| number(&rhs, "ic"))
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(key) = params.keys().next() {
+            return Err(format!("unsupported {cmd} parameter {key}").into());
+        }
+        let temp = lookup(env, "temper")?;
+        let delta = temp - scope.tnom;
+        let factor = 1. + delta * (tc1 + delta * tc2);
+        if !factor.is_finite() || factor <= 0. {
+            return Err(
+                format!("{cmd}: TC1/TC2 temperature factor must be finite and positive").into(),
+            );
+        }
+        if kind == "r" && behavioral_resistance(&nominal) {
+            if self.reference {
+                return Ok(Some(line.text.clone()));
+            }
+            let pins = pins.join(" ");
+            let pins: Vec<_> = pins
+                .trim_matches(['(', ')'])
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .map(|s| scope.node(s, &self.globals))
+                .collect();
+            let [p, n] = pins.as_slice() else {
+                return Err(format!("expected two terminals on {cmd}").into());
+            };
+            let mut resistance = Expr::parse_with_seed(&nominal, Some(seed.named(kind).0))?;
+            resistance.bind(&mut |e| match e {
+                Expr::Voltage(a, b) => Ok(Expr::Voltage(
+                    scope.node(a, &self.globals),
+                    scope.node(b, &self.globals),
+                )),
+                Expr::Current(branch) => Ok(Expr::Current(scope.name(branch))),
+                Expr::Name(k) => Ok(Expr::Number(lookup(env, k)?)),
+                _ => unreachable!(),
+            })?;
+            if factor != 1. {
+                resistance = Expr::Op(
+                    "*".into(),
+                    Box::new(resistance),
+                    Box::new(Expr::Number(factor)),
+                );
+            }
+            self.extra.push((
+                Extra::Behavior {
+                    name: scope.name(&cmd),
+                    p: p.clone(),
+                    n: n.clone(),
+                    kind: crate::devices::BehaviorKind::Resistance {
+                        kelvin: temp + 273.15,
+                    },
+                    expr: resistance,
+                    td: None,
+                },
+                line.source.clone(),
+            ));
+            return Ok(None);
+        }
+        let x = number(&nominal, kind)? * factor;
+        let mut text = format!("{cmd} {} {x:e}", pins.join(" "));
+        capacitor::initial_voltage(&mut text, ic, self.reference, &scope.name(&cmd))?;
+        Ok(Some(text))
+    }
+    fn soa(&mut self, args: &str, scope: &Scope) -> Result<()> {
+        let fields = tokens(args)?;
+        let (probe, limit) = match fields.as_slice() {
+            [probe, limit] => (*probe, *limit),
+            [probe, key, "=", limit] if key.eq_ignore_ascii_case("limit") => (*probe, *limit),
+            _ => return Err("expected .soa PROBE LIMIT or .soa PROBE limit=LIMIT".into()),
+        };
+        let signal = crate::measure::Signal::parse(
+            &probe.to_ascii_lowercase(),
+            "tran",
+            &|n| scope.probe_node(n, &self.globals),
+            &|b| scope.path_to(b),
+        )?;
+        self.soa.push(crate::soa::Monitor::new(
+            signal.label(),
+            value(limit, &scope.env, self.seed.named(&scope.path).named(args))?,
+        )?);
+        Ok(())
+    }
+    fn four(&mut self, a: &str, scope: &Scope) -> Result<()> {
+        let fields = tokens(a)?;
+        let (frequency, probes) = fields
+            .split_first()
+            .ok_or("expected .four FREQ PROBE ...")?;
+        if probes.is_empty() {
+            return Err("missing .four probe".into());
+        }
+        let hz = value(frequency, &scope.env, self.seed.named(&scope.path).named(a))?;
+        for probe in probes {
+            self.four.push(crate::four::Request::new(
+                hz,
+                probe,
+                |n| scope.probe_node(n, &self.globals),
+                |b| scope.path_to(&b.to_ascii_lowercase()),
+            )?);
+        }
+        Ok(())
+    }
+    fn measure(&mut self, args: &str, scope: &Scope) -> Result<()> {
+        let mut m = Measure::parse(
+            args,
+            |s| scope.probe_node(s, &self.globals),
+            |s| scope.path_to(&s.to_ascii_lowercase()),
+            |s| {
+                value(
+                    s,
+                    &scope.env,
+                    self.seed.named(&scope.path).named(args).named(s),
+                )
+            },
+        )?;
+        m.name = scope.name(&m.name);
+        if self
+            .measures
+            .iter()
+            .any(|p| p.name == m.name && p.analysis == m.analysis)
+        {
+            return Err(format!("duplicate measurement {}", m.name).into());
+        }
+        self.measures.push(m);
+        Ok(())
+    }
+    // Includes introduce declarations into the caller. Carry their parameter
+    // values into subsequent predicates and keep subcircuit bodies lexical.
+    fn expand_includes(
+        &mut self,
+        lines: &[&SpiceLine],
+        scope: &mut Scope,
+        defs: &mut Defs,
+        selected: &mut BTreeSet<(Arc<Path>, usize)>,
+    ) -> Result<Vec<SpiceLine>> {
+        let mut out = Vec::new();
+        let mut conditions = SpiceConditions::default();
+        let scope_key = self.seed.named(&scope.path);
+        let mut depth = 0usize;
+        for &line in lines {
+            let (cmd, args) = split(&line.text);
+            let cmd = cmd.to_ascii_lowercase();
+            if cmd == ".subckt" {
+                depth += 1;
+            }
+            if depth != 0 {
+                out.push(line.clone());
+                if cmd == ".ends" {
+                    depth -= 1;
+                }
+                continue;
+            }
+            if !self.select_line(&mut conditions, &cmd, line, || {
+                constant(args, Some(scope_key.named(args)), &mut |k| {
+                    resolve(k, defs, &mut scope.env, &mut BTreeSet::new(), scope_key)
+                })
+            })? {
+                continue;
+            }
+            if !crate::cards::is_include(&cmd) {
+                if cmd == ".param" {
+                    scope.declare(defs, param_defs(args)?);
+                } else {
+                    if let Some(temp) = temperature_options(&cmd, args)?.remove("temp") {
+                        let mut temperatures = Defs::from([("temper".into(), temp)]);
+                        if cmd == ".temp" && scope.path.is_empty() && !defs.contains_key("temp") {
+                            temperatures.insert("temp".into(), "temper".into());
+                        }
+                        scope.declare(defs, temperatures);
+                    }
+                    out.push(line.clone());
+                }
+                continue;
+            }
+            let loc = line.source.as_ref().ok_or("missing include origin")?;
+            let key = (loc.file.clone(), loc.line);
+            if !self.includes.insert(key.clone()) {
+                return Err(format!("{loc}: cyclic conditional include").into());
+            }
+            let mut file = Cards::included(line)?;
+            self.inputs.append(&mut file.inputs);
+            let block = Block::read(&mut file.lines.iter(), None)?;
+            scope.declare(defs, block.defaults);
+            let lines: Vec<_> = file.lines.iter().collect();
+            out.extend(self.expand_includes(&lines, scope, defs, selected)?);
+            self.includes.remove(&key);
+            selected.insert(key);
+        }
+        conditions.finish()?;
+        Ok(out)
+    }
+
+    fn render(
+        &mut self,
+        b: &Block<'_>,
+        outer: &[Frame<'_, '_>],
+        mut scope: Scope,
+        out: &mut Vec<SpiceLine>,
+    ) -> Result<()> {
+        let identity = std::ptr::from_ref(b).cast();
+        if self.active.contains(&identity) {
+            return Err("recursive subcircuit cycle".into());
+        }
+        self.active.push(identity);
+        if let Some((path, definition)) = &mut self.reference_instance {
+            if scope.path == *path {
+                definition.clone_from(&scope.definition);
+            }
+        }
+        if let Some(temp) = self.temperature {
+            scope.overrides.insert("temper".into(), temp);
+        }
+        // Hoist unconditional temperatures for forward references. After include
+        // and conditional selection this same pass sees the effective cards.
+        let mut defaults = std::borrow::Cow::Borrowed(&b.defaults);
+        // An argument unavailable at the provisional temperature still shadows its
+        // formal default and any lexical binding. A temperature declaration that
+        // reads it must resolve it, while device-only arguments can wait.
+        for name in &scope.deferred_args {
+            defaults.to_mut().remove(name);
+            scope.env.remove(name);
+        }
+        let mut tnom = None;
+        for line in Block::merge(b.grid_lines.clone(), b.grid_changes.clone()) {
+            let (cmd, args) = split(&line.text);
+            let options = temperature_options(cmd, args)?;
+            if let Some(temp) = options.get("temp") {
+                defaults.to_mut().insert("temper".into(), temp.clone());
+                if cmd.eq_ignore_ascii_case(".temp")
+                    && outer.is_empty()
+                    && !b.defaults.contains_key("temp")
+                {
+                    defaults.to_mut().insert("temp".into(), "temper".into());
+                }
+            }
+            if let Some(expr) = options.get("tnom") {
+                tnom = Some(expr.clone());
+            }
+        }
+        if outer.is_empty() && !defaults.contains_key("temper") {
+            defaults.to_mut().insert("temper".into(), "27".into());
+        }
+        for k in defaults.keys() {
+            scope.env.remove(k);
+        }
+        if b.deferred_temperature
+            || b.lines.iter().chain(&b.changes).any(|l| {
+                let cmd = split(&l.text).0;
+                cmd.eq_ignore_ascii_case(".param") || crate::cards::is_include(cmd)
+            })
+        {
+            let mut selected = BTreeSet::new();
+            let mut defs = defaults.into_owned();
+            scope.env.extend(scope.overrides.clone());
+            let lines = self.expand_includes(&b.lines, &mut scope, &mut defs, &mut selected)?;
+            let changes = self.expand_includes(&b.changes, &mut scope, &mut defs, &mut selected)?;
+            let mut block = Block::read(&mut lines.iter(), None)?;
+            block.overlay(Block::read(&mut changes.iter(), None)?);
+            block.defaults = defs;
+            block.name.clone_from(&b.name);
+            block.ports.clone_from(&b.ports);
+            for (name, child) in &b.children {
+                block
+                    .children
+                    .entry(name.clone())
+                    .or_insert_with(|| child.clone());
+            }
+            self.includes.extend(selected.iter().cloned());
+            self.render(&block, outer, scope, out)?;
+            for key in selected {
+                self.includes.remove(&key);
+            }
+            self.active.pop();
+            return Ok(());
+        }
+        let scope_key = self.seed.named(&scope.path);
+        if let Some(trial) = self.statistics {
+            self.bind_statistics(&mut scope, &defaults, trial)?;
+        }
+        let locals = defaults
+            .keys()
+            .chain(scope.overrides.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        scope.env.append(&mut scope.overrides);
+        for k in locals {
+            let x = resolve(
+                &k,
+                &defaults,
+                &mut scope.env,
+                &mut BTreeSet::new(),
+                scope_key,
+            );
+            if self.collecting_temperature {
+                // A device-only parameter may be undefined at the preliminary
+                // temperature. Required temperature dependencies must resolve.
+                if k == "temper" {
+                    x?;
+                }
+            } else {
+                let x = x?;
+                out.push(SpiceLine {
+                    text: format!(".param {k}={x:e}"),
+                    source: None,
+                });
+            }
+        }
+        if outer.is_empty() && !self.collecting_temperature {
+            if let Some(temp) = self.temperature {
+                out.push(SpiceLine {
+                    text: format!(".option temp={temp:e}"),
+                    source: None,
+                });
+            }
+        }
+        if let Some(expr) = tnom.filter(|_| !self.collecting_temperature) {
+            scope.tnom = value(&expr, &scope.env, scope_key.named("tnom"))?;
+        }
+        let mut frames = outer.to_vec();
+        let definitions = RefCell::new(vec![]);
+        let merged;
+        let bjt_pins = outer.is_empty() && self.pins.is_some_and(|rc| rc.has_bjt_pins());
+        let routing = !self.reference
+            && b.lines.iter().chain(&b.changes).any(|l| {
+                let (cmd, args) = split(&l.text);
+                cmd.eq_ignore_ascii_case(".model") && foundry_kind(args).is_some()
+            });
+        let parent_vbic = outer
+            .iter()
+            .any(|f| f.models.values().flatten().any(FoundryModel::is_vbic));
+        let lines = if b.changes.is_empty()
+            && !bjt_pins
+            && !routing
+            && !parent_vbic
+            && !b
+                .lines
+                .iter()
+                .any(|l| split(&l.text).0.eq_ignore_ascii_case(".if"))
+        {
+            &b.lines
+        } else {
+            merged = b.selected_lines(|conditions, line| {
+                let (cmd, args) = split(&line.text);
+                self.select_line(conditions, &cmd.to_ascii_lowercase(), line, || {
+                    value(args, &scope.env, scope_key.named(args))
+                })
+            })?;
+            &merged
+        };
+        let mut declarations = BTreeMap::new();
+        for &line in lines {
+            let (cmd, args) = split(&line.text);
+            if !self.collecting_temperature && cmd.eq_ignore_ascii_case(".model") {
+                declarations.insert(split(args).0.to_ascii_lowercase(), line);
+            }
+        }
+        let mut models = BTreeMap::new();
+        let mut local_bins = BTreeMap::new();
+        for (name, &line) in &declarations {
+            let key = scope_key.named(name);
+            let bin = self
+                .bins
+                .read(line, name, &scope.env, key)
+                .map_err(|e| located(line, e))?;
+            let route = if let Some(bin) = bin {
+                local_bins.insert(name.clone(), bin);
+                None
+            } else if routing {
+                FoundryModel::parse(split(&line.text).1, &scope.env, key)
+                    .map_err(|e| located(line, e))?
+            } else {
+                None
+            };
+            models.insert(name.clone(), route);
+        }
+        frames.push(Frame {
+            block: b,
+            scope: &scope,
+            models: &models,
+            declarations: &declarations,
+            definitions: &definitions,
+        });
+        let vbic = parent_vbic || models.values().flatten().any(FoundryModel::is_vbic);
+        let dummy = if vbic {
+            b.private_thermal_dummy(lines, &frames)
+        } else {
+            None
+        };
+        let mut conditions = SpiceConditions::default();
+        let mut bindings = self
+            .pins
+            .filter(|_| outer.is_empty())
+            .map(|rc| rc.pin_bindings());
+        let mut w_names = BTreeSet::new();
+        for &l in lines {
+            let (cmd, args) = split(&l.text);
+            let c = cmd.to_ascii_lowercase();
+            let key = self.seed.named(&scope.name(&c));
+            if !conditions.select(&c, || value(args, &scope.env, scope_key.named(args)))? {
+                continue;
+            }
+            if self.collecting_temperature && !c.starts_with('x') {
+                if let Some(expr) = temperature_options(&c, args)?.get("temp") {
+                    self.selected_temperature =
+                        Some(value(expr, &scope.env, scope_key.named("temper"))?);
+                }
+                continue;
+            }
+            if let Some((shunt, node)) = &dummy {
+                if std::ptr::eq(*shunt, l) {
+                    self.router.folded_thermal.insert(node.clone());
+                    continue;
+                }
+            }
+            let rebound = if let Some(pins) = &mut bindings {
+                pins.bind(
+                    l,
+                    |sub| b.children.get(sub).map(|child| child.ports.as_slice()),
+                    |model, area| {
+                        models.contains_key(&model.to_ascii_lowercase())
+                            && value(area, &scope.env, key).is_ok()
+                    },
+                )?
+            } else {
+                None
+            };
+            let l = rebound.as_ref().unwrap_or(l);
+            let (_, a) = split(&l.text);
+            let rendered = |text| SpiceLine {
+                text,
+                source: l.source.clone(),
+            };
+            if let Some((text, points)) = self
+                .waves
+                .map(|w| w.source(l, &mut self.inputs))
+                .transpose()?
+                .flatten()
+            {
+                let fields = tokens(split(&text).1)?;
+                let [p, n, ac @ ..] = fields.as_slice() else {
+                    return Err("missing source terminals".into());
+                };
+                let (mag, phase) = match ac {
+                    [] => (0., 0.),
+                    [keyword, values @ ..]
+                        if keyword.eq_ignore_ascii_case("ac") && values.len() <= 2 =>
+                    {
+                        ac_values(values, &scope.env, key)?
+                    }
+                    _ => {
+                        return Err("expected PWL FILE with optional AC magnitude and phase".into())
+                    }
+                };
+                if self.reference {
+                    let mut source = format!("{c} {p} {n}");
+                    if !ac.is_empty() {
+                        write!(source, " AC {mag:e} {phase:e}")?;
+                    }
+                    out.push(SpiceLine {
+                        text: crate::spectre::pwl::Files::inline(&source, &points)?,
+                        source: None,
+                    });
+                }
+                let (sin, cos) = (phase % 360.).to_radians().sin_cos();
+                self.extra.push((
+                    Extra::FileSource {
+                        name: scope.name(&c),
+                        pins: [scope.node(p, &self.globals), scope.node(n, &self.globals)],
+                        voltage: c.starts_with('v'),
+                        points: points.clone(),
+                        dc: None,
+                        ac: zams_solve::Complex64::new(mag * cos, mag * sin),
+                    },
+                    l.source.clone(),
+                ));
+
+                continue;
+            }
+            match c.as_str() {
+                ".meas" | ".measure" => {
+                    self.measure(a, &scope)?;
+                }
+                ".four" => self.four(a, &scope)?,
+                ".soa" => self.soa(a, &scope)?,
+                ".hb" => {
+                    let (fund, k) = crate::rf::hb_fields(a).map_err(|e| located(l, e))?;
+                    self.rf
+                        .set_hb(
+                            value(fund, &scope.env, key.named("fund"))?,
+                            value(k, &scope.env, key.named("harmonics"))?,
+                        )
+                        .map_err(|e| located(l, e))?;
+                }
+                ".xf" => {
+                    let fields = tokens(a)?;
+                    let [output, scale, count, start, stop] = fields.as_slice() else {
+                        return Err(located(
+                            l,
+                            "expected .xf V(out[,ref]) LIN|DEC|OCT count start stop",
+                        )
+                        .into());
+                    };
+                    let pins = crate::rf::voltage_nodes(output)?
+                        .map(|n| scope.probe_node(&n, &self.globals));
+                    let eval = |s| value(s, &scope.env, key);
+                    self.rf.set_xf(
+                        pins,
+                        crate::rf::sweep(scale, eval(count)?, eval(start)?, eval(stop)?)?,
+                    )?;
+                }
+                ".sp" => {
+                    let (sweep, noise, mixed) =
+                        crate::rf::spice_sweep(a, |s| value(s, &scope.env, key))
+                            .map_err(|e| located(l, e))?;
+                    self.rf.set_sweep(sweep).map_err(|e| located(l, e))?;
+                    self.rf.noise = noise;
+                    self.rf.mixed_mode = mixed;
+                    if self.reference {
+                        out.push(l.clone());
+                    }
+                }
+                _ if c.starts_with('w') => {
+                    if !w_names.insert(c.clone()) {
+                        return Err(located(l, format!("duplicate W instance {c}")).into());
+                    }
+                    w::bind(self, a, &c, l, &frames, key).map_err(|e| located(l, e))?;
+                    if self.reference {
+                        out.push(l.clone());
+                    }
+                }
+                _ if c.starts_with('y') => {
+                    let (pins, file) =
+                        crate::touchstone::spice_args(a).map_err(|e| located(l, e))?;
+                    let origin = l.source.clone().ok_or("missing nport source location")?;
+                    let file = crate::touchstone::filename(file, &origin)?;
+                    if self.reference {
+                        out.push(rendered(format!(
+                            "{c} {} nport file=\"{}\"",
+                            pins.join(" "),
+                            file.display()
+                        )));
+                    }
+                    self.rf.nports.push(crate::touchstone::Instance {
+                        name: scope.name(&c),
+                        pins: pins.iter().map(|n| scope.node(n, &self.globals)).collect(),
+                        file,
+                        origin,
+                    });
+                }
+                _ if c.starts_with('p') && c != "pre_osdi" => {
+                    let port = crate::rf::spice_port(&c, a, |s| value(s, &scope.env, key))
+                        .map_err(|e| located(l, e))?;
+                    self.rf.ports.push(crate::rf::Port {
+                        name: scope.name(&c),
+                        pins: port.pins.map(|n| scope.node(&n, &self.globals)),
+                        ..port
+                    });
+                    if self.reference {
+                        out.push(l.clone());
+                    }
+                }
+                ".nodeset" => {
+                    if self.reference {
+                        out.push(l.clone());
+                    }
+                    let (pos, defs) = header(a)?;
+                    if !pos.is_empty() || defs.is_empty() {
+                        return Err("expected .nodeset V(node)=value".into());
+                    }
+                    for (k, v) in defs {
+                        let n = k
+                            .strip_prefix("v(")
+                            .and_then(|s| s.strip_suffix(')'))
+                            .ok_or("invalid .nodeset")?;
+                        self.extra.push((
+                            Extra::Nodeset(
+                                scope.probe_node(n, &self.globals),
+                                value(&v, &scope.env, key.named(&k))?,
+                            ),
+                            l.source.clone(),
+                        ));
+                    }
+                }
+                _ if c.starts_with('x') => {
+                    let (mut pos, defs) = header(a)?;
+                    let sub = pos.pop().ok_or("missing subcircuit name")?;
+                    let (i, child) = frames
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(i, f)| f.block.children.get(&sub).map(|child| (i, child)))
+                        .ok_or_else(|| format!("unknown subcircuit {sub}"))?;
+                    if pos.len() != child.ports.len() {
+                        return Err(format!("port count mismatch for {sub}").into());
+                    }
+                    if self.collecting_temperature && !child.may_select_temperature() {
+                        continue;
+                    }
+                    let mut overrides = Env::new();
+                    let mut process_args = BTreeSet::new();
+                    let mut deferred_args = BTreeSet::new();
+                    for (name, expr) in defs {
+                        match scope.call_argument(&name, &expr, key.named(&name)) {
+                            Ok((x, forwarded)) => {
+                                if forwarded {
+                                    process_args.insert(name.clone());
+                                }
+                                overrides.insert(name, x);
+                            }
+                            Err(_) if self.collecting_temperature => {
+                                deferred_args.insert(name);
+                            }
+                            Err(e) => return Err(located(l, e).into()),
+                        }
+                    }
+                    let ports = child
+                        .ports
+                        .iter()
+                        .cloned()
+                        .zip(pos.iter().map(|n| scope.node(n, &self.globals)))
+                        .collect();
+                    self.serial += 1;
+                    let id = format!("__zams_instance_{}", self.serial);
+                    out.push(rendered(format!("{c} {} {id}", pos.join(" "))));
+                    let mut definition =
+                        vec![rendered(format!(".subckt {id} {}", child.ports.join(" ")))];
+                    let child_scope = Scope {
+                        process_values: frames[i].scope.process_values.clone(),
+                        process_args,
+                        definition: id.clone(),
+                        path: scope.name(if self.spectre_hierarchy { &c[1..] } else { &c }),
+                        ports,
+                        env: frames[i].scope.env.clone(),
+                        overrides,
+                        deferred_args,
+                        tnom: scope.tnom,
+                    };
+                    // A guard can depend on a later sibling's temperature. Keep
+                    // walking from this caller if the provisional child fails,
+                    // then require an error-free pass at the settled temperature.
+                    let checkpoint = self
+                        .collecting_temperature
+                        .then(|| (self.active.len(), self.includes.clone()));
+                    if let Err(e) = self.render(child, &frames[..=i], child_scope, &mut definition)
+                    {
+                        let error = located(l, e);
+                        if let Some((depth, includes)) = checkpoint {
+                            self.active.truncate(depth);
+                            self.includes = includes;
+                            self.deferred_temperature_error.get_or_insert(error);
+                            continue;
+                        }
+                        return Err(error.into());
+                    }
+                    definition.push(rendered(format!(".ends {id}")));
+                    frames[i].definitions.borrow_mut().extend(definition);
+                }
+                _ if matches!(
+                    c.as_bytes().first(),
+                    Some(b'b' | b'k' | b'e' | b'g' | b'f' | b'h')
+                ) =>
+                {
+                    let extra = Extra::parse(
+                        &scope.name(&c),
+                        &c,
+                        a,
+                        |s| scope.node(s, &self.globals),
+                        |s| scope.name(s),
+                        |s| value(s, &scope.env, key),
+                        |index, s| value(s, &scope.env, key.field(&(index as u64).to_le_bytes())),
+                    )
+                    .map_err(|e| located(l, e))?;
+                    if self.reference {
+                        if matches!(
+                            &extra,
+                            Extra::Behavior { td: Some(_), .. }
+                                | Extra::Linear {
+                                    control: crate::devices::Control::Voltage { td: Some(_), .. },
+                                    ..
+                                }
+                        ) {
+                            return Err(located(l, "ngspice-47 does not support E/G TD=").into());
+                        }
+                        if let Extra::Behavior {
+                            expr: Expr::Table(table, _),
+                            ..
+                        } = &extra
+                        {
+                            let text = table.reference(&c, a).map_err(|e| located(l, e))?;
+                            out.push(rendered(text));
+                        } else if let Extra::Laplace { transfer, .. } = &extra {
+                            let mut tag = format!("__zams_laplace_{}_", self.extra.len());
+                            // Protect generated element and node names in the reference deck.
+                            while lines
+                                .iter()
+                                .any(|l| l.text.to_ascii_lowercase().contains(&tag))
+                                || self.globals.iter().any(|s| s.contains(&tag))
+                            {
+                                tag.push('_');
+                            }
+                            out.extend(transfer.reference(&c, a, &tag)?.into_iter().map(rendered));
+                        } else {
+                            out.push(l.clone());
+                        }
+                    }
+                    self.extra.push((extra, l.source.clone()));
+                }
+                ".temp" => out.push(rendered(format!(
+                    ".temp {:e}",
+                    lookup(&scope.env, "temper")?
+                ))),
+                ".option" | ".options" => {
+                    let (options, remaining) = take_options(a, &["scale", "temp", "tnom"])?;
+                    if let Some(expr) = options.get("scale") {
+                        let scale = value(expr, &scope.env, key).map_err(|e| {
+                            located(l, format!("scale must be finite and positive ({e})"))
+                        })?;
+                        if !scale.is_finite() || scale <= 0. {
+                            return Err(located(l, "scale must be finite and positive").into());
+                        }
+                        self.scale = Some(scale);
+                    }
+                    let mut options_text = group_values(&remaining, &scope.env, key)?;
+                    if self.reference {
+                        if let Some(scale) = options.get("scale") {
+                            write!(options_text, " scale={scale}")?;
+                        }
+                    }
+                    if options.contains_key("temp") {
+                        write!(options_text, " temp={:e}", lookup(&scope.env, "temper")?)?;
+                    }
+                    if options.contains_key("tnom") && outer.is_empty() {
+                        write!(options_text, " tnom={:e}", scope.tnom)?;
+                    }
+                    if !options_text.is_empty() {
+                        out.push(rendered(format!("{c} {}", options_text.trim())));
+                    }
+                }
+                ".model" => {
+                    let name = split(a).0.to_ascii_lowercase();
+                    if local_bins.contains_key(&name) || !std::ptr::eq(l, declarations[&name]) {
+                        continue;
+                    }
+                    if ["w", "csw"]
+                        .iter()
+                        .any(|k| model_parts(a).0.eq_ignore_ascii_case(k))
+                    {
+                        if self.reference {
+                            out.push(l.clone());
+                        }
+                        continue;
+                    }
+                    if model_parts(a).0.eq_ignore_ascii_case("c") {
+                        // Geometry is evaluated when a C instance binds. Keep the
+                        // type in lexical lookup for other consumers of this name.
+                        out.push(rendered(format!(".model {name} C")));
+                    } else if let Some(Some(model)) = models.get(&name) {
+                        out.push(rendered(self.router.model(
+                            &name,
+                            model,
+                            &scope,
+                            scope_key.named(&name),
+                            l,
+                        )?));
+                    } else {
+                        out.push(rendered(native_model(
+                            l,
+                            &scope.env,
+                            scope_key.named(&name),
+                        )?));
+                    }
+                }
+                _ if c.starts_with('q') && (vbic || a.contains('=')) => {
+                    let instance = if vbic {
+                        vbic_instance(
+                            &c,
+                            a,
+                            &frames,
+                            dummy.as_ref().map(|(_, node)| node.as_str()),
+                            key,
+                        )
+                        .map_err(|e| located(l, e))?
+                    } else {
+                        None
+                    };
+                    if let Some(text) = instance {
+                        let name = split(&text).0;
+                        if lines
+                            .iter()
+                            .any(|line| split(&line.text).0.eq_ignore_ascii_case(name))
+                        {
+                            return Err(located(
+                                l,
+                                format!("routed instance name collision: {name}"),
+                            )
+                            .into());
+                        }
+                        out.push(rendered(text));
+                    } else {
+                        let (pos, params) = instance::device_header(a)?;
+                        if let [(field, expr)] = params.as_slice() {
+                            if field == "area" {
+                                let area = value(expr, &scope.env, key.named(field))?;
+                                out.push(rendered(format!("{c} {} {area:e}", pos.join(" "))));
+                                continue;
+                            }
+                        }
+                        out.push(rendered(group_values(&l.text, &scope.env, key)?));
+                    }
+                }
+                _ if c.starts_with('c') => {
+                    let text = self
+                        .capacitors
+                        .bind(&c, a, &frames, self.seed, key)
+                        .map_err(|e| located(l, e))?;
+                    let card = match text {
+                        Some(text) => Some(text),
+                        None if a.contains('=') || dialect_expression(a) => {
+                            self.passive(l, &scope, key).map_err(|e| located(l, e))?
+                        }
+                        None => Some(l.text.clone()),
+                    };
+                    out.extend(card.map(rendered));
+                }
+                _ if c.starts_with(['r', 'l']) && a.contains('=')
+                    || c.starts_with('r')
+                        && (dialect_expression(a) || behavioral_resistance(a)) =>
+                {
+                    let text = self.passive(l, &scope, key).map_err(|e| located(l, e))?;
+                    out.extend(text.map(rendered));
+                }
+                _ if c.starts_with('d') && a.contains('=') => {
+                    // Keep AREA, PJ, M and OFF on the instance. The solver binds the
+                    // lexical model and applies geometry to its area and sidewall laws.
+                    out.push(rendered(instance::diode_text(&c, a, &scope.env, key)?));
+                }
+                _ if c.starts_with(['n', 'm']) => {
+                    let (pos, mut defs) = mos_header(a, &frames)?;
+                    if !self.reference && !defs.is_empty() {
+                        let model = pos.last().and_then(|name| {
+                            frames.iter().rev().find_map(|f| f.declarations.get(name))
+                        });
+                        // These native CMC models expose Verilog-A $mfactor
+                        // for SPICE M. Resolve the model in the instance scope.
+                        if model.is_some_and(|l| cmc_mfactor(split(&l.text).1)) {
+                            for (k, _) in &mut defs {
+                                if k == "m" {
+                                    *k = "$mfactor".into();
+                                }
+                            }
+                        }
+                    }
+                    out.push(rendered(instance_text(&c, &pos, defs, &scope.env, key)?));
+                }
+                _ if c.starts_with(['v', 'i', 'l']) && dialect_expression(a) => {
+                    let (p, rest) = split(a);
+                    let (n, rhs) = split(rest);
+                    let (kind, rest) = split(rhs);
+                    let rhs = if kind.eq_ignore_ascii_case("dc") {
+                        rest
+                    } else {
+                        rhs
+                    };
+                    if c.starts_with(['v', 'i']) {
+                        if let Some(bias) = scalar_ac_source(rhs, &scope.env, key)? {
+                            out.push(rendered(format!("{c} {p} {n} {bias}")));
+                            continue;
+                        }
+                    }
+                    // A scalar source can contain a bare expression. Waveform
+                    // and AC source cards retain their native argument grammar.
+                    // The trial takes a copy of the draw key, so fallback replays independently.
+                    if let Ok(x) = value(rhs, &scope.env, key) {
+                        out.push(rendered(format!("{c} {p} {n} {x:e}")));
+                    } else {
+                        out.push(rendered(group_values(&l.text, &scope.env, key)?));
+                    }
+                }
+                _ if dialect_expression(a) && a.contains(['{', '\'']) => {
+                    out.push(rendered(group_values(&l.text, &scope.env, key)?));
+                }
+                _ => out.push(l.clone()),
+            }
+        }
+        conditions.finish()?;
+        if let Some(pins) = bindings {
+            pins.finish()?;
+        }
+        if !models.is_empty() {
+            self.bins.register(scope, models.into_keys(), local_bins);
+        }
+        out.extend(definitions.into_inner());
+        self.active.pop();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod router_tests;

@@ -1,0 +1,22 @@
+[package]
+repository.workspace = true
+name = "zams-solve"
+version = "0.2.0-rc1"
+edition = "2021"
+license = "Apache-2.0"
+
+[features]
+# Compare every indexed driver breakpoint query with the original linear scan.
+verify-driver-breaks = []
+
+[dependencies]
+zams-api = { path = "../zams-api" }
+zams-osdi = { path = "../zams-osdi" }
+
+[[bench]]
+name = "k8_heap"
+harness = false
+
+[[bench]]
+name = "hierarchy"
+harness = false

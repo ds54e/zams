@@ -1,0 +1,769 @@
+use crate::{
+    cards::split,
+    expr::{scalar, Expr},
+    Result,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use zams_solve::{
+    CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node, Source, SpiceDeck, GROUND,
+};
+
+pub(crate) mod laplace;
+pub(crate) mod poly;
+pub(crate) mod resistance;
+pub(crate) mod table;
+
+pub enum Control {
+    Voltage {
+        p: String,
+        n: String,
+        td: Option<f64>,
+    },
+    Current(String),
+}
+pub type LocatedExtra = (Extra, Option<zams_solve::SourceLine>);
+
+pub enum BehaviorKind {
+    Voltage,
+    Current,
+    Resistance { kelvin: f64 },
+}
+
+pub enum Extra {
+    FileSource {
+        name: String,
+        voltage: bool,
+        pins: [String; 2],
+        points: crate::spectre::pwl::Points,
+        ac: zams_solve::Complex64,
+        dc: Option<f64>,
+    },
+    CurrentSwitch {
+        name: String,
+        pins: [String; 2],
+        control: String,
+        switch: zams_solve::Switch,
+    },
+    Mos1([String; 4], zams_solve::Mos1),
+    Nodeset(String, f64),
+    Linear {
+        name: String,
+        p: String,
+        n: String,
+        voltage: bool,
+        control: Control,
+        gain: f64,
+    },
+    Behavior {
+        name: String,
+        p: String,
+        n: String,
+        kind: BehaviorKind,
+        expr: Expr,
+        td: Option<f64>,
+    },
+    Laplace {
+        name: String,
+        p: String,
+        n: String,
+        voltage: bool,
+        input: [String; 2],
+        transfer: laplace::Transfer,
+    },
+    Mutual(String, String, String, f64),
+}
+
+pub(crate) fn eg_value(tail: &str) -> Option<&str> {
+    let (lhs, rhs) = tail.split_once('=')?;
+    lhs.trim().eq_ignore_ascii_case("value").then_some(rhs)
+}
+
+impl Extra {
+    pub fn parse(
+        name: &str,
+        cmd: &str,
+        args: &str,
+        node: impl Fn(&str) -> String,
+        branch: impl Fn(&str) -> String,
+        value: impl Fn(&str) -> Result<f64>,
+        coefficient: impl Fn(usize, &str) -> Result<f64>,
+    ) -> Result<Self> {
+        let (p, tail) = split(args);
+        let (n, tail) = split(tail);
+        if n.is_empty() || tail.is_empty() {
+            return Err(format!("missing fields on {name}").into());
+        }
+        let kind = cmd.as_bytes()[0];
+        if kind == b'k' {
+            let k = value(tail)?;
+            if k.abs() > 1. || p.eq_ignore_ascii_case(n) {
+                return Err(format!("invalid mutual coupling on {name}").into());
+            }
+            return Ok(Self::Mutual(name.into(), branch(p), branch(n), k));
+        }
+        let (p, n) = (node(p), node(n));
+        let (tail, td) = if matches!(kind, b'e' | b'g') {
+            // Reserve a distinct draw from the gain, POLY/TABLE coefficients and TABLE M.
+            let (law, delay) = crate::cards::take_scalar_option(tail, "TD")?;
+            let td = delay
+                .map(|s| coefficient(usize::MAX - 1, s))
+                .transpose()
+                .map_err(|e| format!("invalid TD: {e}"))?;
+            if td.is_some_and(|td| !td.is_finite() || td < 0.) {
+                return Err("TD must be finite and nonnegative".into());
+            }
+            (law, td)
+        } else {
+            (tail.into(), None)
+        };
+        let tail = tail.trim();
+        let behavior = if matches!(kind, b'e' | b'g') {
+            if let Some(card) = laplace::Card::recognize(tail)? {
+                if td.is_some() {
+                    return Err("TD on LAPLACE is unsupported".into());
+                }
+                return Ok(Self::Laplace {
+                    name: name.into(),
+                    p,
+                    n,
+                    voltage: kind == b'e',
+                    input: card.input.map(node),
+                    transfer: card
+                        .transfer(coefficient)
+                        .map_err(|e| format!("{name} LAPLACE: {e}"))?,
+                });
+            }
+            if let Some(args) = poly::arguments(tail) {
+                let expr = poly::expression(args, node, coefficient)
+                    .map_err(|err| format!("{name} POLY: {err}"))?;
+                return Ok(Self::Behavior {
+                    name: name.into(),
+                    p,
+                    n,
+                    kind: if kind == b'e' {
+                        BehaviorKind::Voltage
+                    } else {
+                        BehaviorKind::Current
+                    },
+                    expr,
+                    td,
+                });
+            }
+            if let Some(rhs) = eg_value(tail) {
+                Some((kind == b'e', Expr::parse(rhs)?))
+            } else {
+                table::Card::recognize(tail)
+                    .map(|card| card.expression(kind == b'g', &coefficient))
+                    .transpose()
+                    .map_err(|err| format!("{name} TABLE: {err}"))?
+                    .map(|expr| (kind == b'e', expr))
+            }
+        } else if kind == b'b' {
+            let (mode, rhs) = tail.split_once('=').ok_or("expected B source V= or I=")?;
+            let voltage = match mode.trim().to_ascii_lowercase().as_str() {
+                "v" => true,
+                "i" => false,
+                _ => return Err("expected B source V= or I=".into()),
+            };
+            Some((voltage, Expr::parse(rhs)?))
+        } else {
+            None
+        };
+        if let Some((voltage, mut expr)) = behavior {
+            expr.bind(&mut |e| match e {
+                Expr::Voltage(p, n) => Ok(Expr::Voltage(node(p), node(n))),
+                Expr::Current(n) => Ok(Expr::Current(branch(n))),
+                Expr::Name(k) => Ok(Expr::Number(value(k)?)),
+                _ => unreachable!(),
+            })?;
+            return Ok(Self::Behavior {
+                name: name.into(),
+                p,
+                n,
+                kind: if voltage {
+                    BehaviorKind::Voltage
+                } else {
+                    BehaviorKind::Current
+                },
+                expr,
+                td,
+            });
+        }
+        let (a, tail) = split(tail);
+        let (control, gain) = if matches!(kind, b'e' | b'g') {
+            let (b, gain) = split(tail);
+            let gain = if kind == b'g' {
+                let (gain, m) = crate::cards::take_scalar_option(gain, "M")?;
+                let multiplier = m
+                    .map(|s| coefficient(usize::MAX, s))
+                    .transpose()?
+                    .unwrap_or(1.);
+                let gain = value(gain.trim())? * multiplier;
+                if !gain.is_finite() {
+                    return Err(format!("{name}: non-finite multiplied gain").into());
+                }
+                gain
+            } else {
+                value(gain)?
+            };
+            (
+                Control::Voltage {
+                    p: node(a),
+                    n: node(b),
+                    td,
+                },
+                gain,
+            )
+        } else {
+            (Control::Current(branch(a)), value(tail)?)
+        };
+        Ok(Self::Linear {
+            name: name.into(),
+            p,
+            n,
+            voltage: matches!(kind, b'e' | b'h'),
+            control,
+            gain,
+        })
+    }
+}
+/// Resolve K cards once per elaborated deck point, before any analysis builds a circuit.
+pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTreeMap<String, f64>> {
+    let mut neighbors = BTreeMap::<&str, Vec<(&str, f64)>>::new();
+    for (card, _) in extra {
+        if let Extra::Mutual(_, a, b, k) = card {
+            neighbors.entry(a).or_default().push((b, *k));
+            neighbors.entry(b).or_default().push((a, *k));
+        }
+    }
+    let mut inductances = BTreeMap::new();
+    if neighbors.is_empty() {
+        return Ok(inductances);
+    }
+    for winding in deck
+        .elements()
+        .iter()
+        .filter(|e| e.kind == 'l' && neighbors.contains_key(e.name.as_str()))
+    {
+        let value = winding
+            .args
+            .first()
+            .ok_or_else(|| format!("missing inductance for coupled inductor {}", winding.name))?;
+        let l = scalar(value)?;
+        if l <= 0. {
+            return Err(format!(
+                "coupled inductor {} must have positive inductance",
+                winding.name
+            )
+            .into());
+        }
+        inductances.insert(winding.name.clone(), l);
+    }
+
+    let mut visited = BTreeSet::new();
+    for &start in neighbors.keys() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut i = 0;
+        while i < group.len() {
+            let name = group[i];
+            if !inductances.contains_key(name) {
+                return Err(format!("unknown coupled inductor {name}").into());
+            }
+            for &(next, _) in &neighbors[name] {
+                if visited.insert(next) {
+                    group.push(next);
+                }
+            }
+            i += 1;
+        }
+        group.sort_unstable();
+        let n = group.len();
+        // L = diag(sqrt(Li)) K diag(sqrt(Li)). This congruence preserves
+        // inertia and avoids a tolerance in henries that loses small windings.
+        let mut matrix = vec![vec![0.; n]; n];
+        for (i, name) in group.iter().enumerate() {
+            matrix[i][i] = 1.;
+            for &(other, k) in &neighbors[name] {
+                // Multiple cards for one pair contribute additive flux stamps.
+                matrix[i][group.binary_search(&other).unwrap()] += k;
+            }
+        }
+        let rank = passive_rank(matrix).ok_or_else(|| {
+            format!(
+                "indefinite inductance matrix for K group [{}]",
+                group.join(", ")
+            )
+        })?;
+        if rank < n {
+            eprintln!(
+                "K group [{}]: positive semidefinite inductance matrix (rank {rank}/{n})",
+                group.join(", ")
+            );
+        }
+    }
+    Ok(inductances)
+}
+
+/// Diagonally pivoted LDLᵀ on the normalized symmetric matrix. Each update
+/// leaves the Schur complement of the positive pivots in the trailing block.
+fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
+    let n = a.len();
+    let tol = 8. * n as f64 * f64::EPSILON;
+    for k in 0..n {
+        if (k..n).any(|i| a[i][i] < -tol) {
+            return None;
+        }
+        let p = (k..n).max_by(|&i, &j| a[i][i].total_cmp(&a[j][j])).unwrap();
+        let pivot = a[p][p];
+        if pivot <= tol {
+            // A PSD residual obeys |a_ij|² <= a_ii a_jj. Once all its
+            // diagonals vanish, any remaining off-diagonal implies negative energy.
+            return a[k..]
+                .iter()
+                .all(|row| row[k..].iter().all(|x| x.abs() <= tol))
+                .then_some(k);
+        }
+        a.swap(k, p);
+        for row in &mut a {
+            row.swap(k, p);
+        }
+        for i in k + 1..n {
+            let multiplier = a[i][k] / pivot;
+            for j in k + 1..=i {
+                let updated = (-multiplier).mul_add(a[j][k], a[i][j]);
+                a[i][j] = updated;
+                a[j][i] = updated;
+            }
+        }
+    }
+    Some(n)
+}
+
+pub fn stamp(
+    inductances: &BTreeMap<String, f64>,
+    extra: &[LocatedExtra],
+    branch_switch: bool,
+    b: &mut CircuitBuilder,
+) -> Result<()> {
+    let mut contact_nodes = BTreeMap::new();
+    for (e, location) in extra {
+        if let Extra::CurrentSwitch { name, pins, .. } = e {
+            if branch_switch {
+                // The switch allocates a private current row. Register its
+                // series sense branch before binding any current controls.
+                let p = b.node_at(&pins[0], location.as_ref());
+                let contact = b.aux_unknown();
+                let row = b.dependent_voltage(name, p, contact)?;
+                if let Some(loc) = location {
+                    b.record_source_line(row, loc.clone());
+                }
+                contact_nodes.insert(name, contact);
+            }
+        }
+        if let Extra::FileSource {
+            name,
+            voltage,
+            pins,
+            points,
+            ac,
+            dc,
+        } = e
+        {
+            let [p, n] = pins.each_ref().map(|s| b.node_at(s, location.as_ref()));
+            let wave = dc.map_or_else(|| Source::Pwl(points.to_vec()), Source::Dc);
+            if *voltage {
+                let id = b.named_voltage(name, p, n, wave, *ac)?;
+                if let Some(loc) = location {
+                    b.record_source_line(id, loc.clone())
+                }
+            } else {
+                b.named_current(name, p, n, wave, *ac)?;
+            }
+        }
+        if let Extra::Linear {
+            name,
+            p,
+            n,
+            voltage: true,
+            ..
+        }
+        | Extra::Laplace {
+            name,
+            p,
+            n,
+            voltage: true,
+            ..
+        }
+        | Extra::Behavior {
+            name,
+            p,
+            n,
+            kind: BehaviorKind::Voltage,
+            ..
+        } = e
+        {
+            let (p, n) = (
+                b.node_at(p, location.as_ref()),
+                b.node_at(n, location.as_ref()),
+            );
+            let id = b.dependent_voltage(name, p, n)?;
+            if let Some(loc) = location {
+                b.record_source_line(id, loc.clone());
+            }
+        }
+    }
+    for (e, location) in extra {
+        let loc = location.as_ref();
+        match e {
+            Extra::FileSource { .. } => (),
+            Extra::Mos1(pins, model) => {
+                let mut model = model.clone();
+                model.terminals = pins.each_ref().map(|n| b.node_at(n, loc));
+                b.mos1(model);
+            }
+            Extra::Nodeset(..) => (),
+            Extra::CurrentSwitch {
+                name,
+                pins,
+                control,
+                switch,
+            } => {
+                let mut s = switch.clone();
+                [s.p, s.n] = pins.each_ref().map(|n| b.node_at(n, loc));
+                s.control = Some((b.lookup_branch(control)?, GROUND));
+                if let Some(&contact) = contact_nodes.get(name) {
+                    s.p = contact;
+                    b.branch_switch(s);
+                } else {
+                    b.switch(s);
+                }
+            }
+            Extra::Laplace {
+                name,
+                p,
+                n,
+                voltage,
+                input,
+                transfer,
+            } => {
+                // A voltage law contributes -H*u to its KVL branch.
+                let output = if *voltage {
+                    [GROUND, b.lookup_branch(name)?]
+                } else {
+                    [b.node_at(p, loc), b.node_at(n, loc)]
+                };
+                let input = input.each_ref().map(|s| b.node_at(s, loc));
+                transfer.stamp(b, output, input);
+            }
+            Extra::Linear {
+                name,
+                p,
+                n,
+                voltage,
+                control,
+                gain,
+            } => {
+                let (out, ret) = if *voltage {
+                    (b.lookup_branch(name)?, GROUND)
+                } else {
+                    (b.node_at(p, loc), b.node_at(n, loc))
+                };
+                let (cp, cn) = match control {
+                    Control::Voltage { p, n, td } => {
+                        let (cp, cn) = (b.node_at(p, loc), b.node_at(n, loc));
+                        if let Some(td) = td.filter(|td| *td > 0.) {
+                            let tap = b.delay_tap(td)?;
+                            b.vccs(tap.a, GROUND, cp, cn, -1.);
+                            (tap.y, GROUND)
+                        } else {
+                            (cp, cn)
+                        }
+                    }
+                    Control::Current(n) => (b.lookup_branch(n)?, GROUND),
+                };
+                b.record_sens_gain(name, (out, ret), (cp, cn), *gain, *voltage)?;
+                if *voltage {
+                    b.add_voltage_control(out, cp, cn, *gain)?;
+                } else {
+                    b.vccs(out, ret, cp, cn, *gain);
+                }
+            }
+            Extra::Mutual(name, a, c, k) => {
+                let (la, lb) = (inductances[a], inductances[c]);
+                let (a, b2) = (b.lookup_branch(a)?, b.lookup_branch(c)?);
+                b.record_sens_mutual(name, (a, b2), (la, lb), *k);
+                b.device(Box::new(Mutual([a, b2], k * la.sqrt() * lb.sqrt())));
+            }
+            Extra::Behavior {
+                name,
+                p,
+                n,
+                kind,
+                expr,
+                td,
+            } => {
+                let voltage = matches!(kind, BehaviorKind::Voltage);
+                let mut nodes = if voltage {
+                    vec![GROUND, b.lookup_branch(name)?]
+                } else {
+                    vec![b.node_at(p, loc), b.node_at(n, loc)]
+                };
+                if let Some(td) = td.filter(|td| *td > 0.) {
+                    let tap = b.delay_tap(td)?;
+                    if voltage {
+                        b.add_voltage_control(nodes[1], tap.y, GROUND, 1.)?;
+                    } else {
+                        b.vccs(nodes[0], nodes[1], tap.y, GROUND, 1.);
+                    }
+                    nodes = vec![GROUND, tap.a];
+                }
+                let mut expr = expr.clone();
+                expr.bind(&mut |e| {
+                    let mut input = |id| {
+                        let i = nodes.iter().position(|&n| n == id).unwrap_or_else(|| {
+                            nodes.push(id);
+                            nodes.len() - 1
+                        });
+                        Expr::Input(i)
+                    };
+                    match e {
+                        Expr::Voltage(p, n) => Ok(Expr::Op(
+                            "-".into(),
+                            Box::new(input(b.node_at(p, loc))),
+                            Box::new(input(b.node_at(n, loc))),
+                        )),
+                        Expr::Current(n) => Ok(input(b.lookup_branch(n)?)),
+                        _ => Err("unresolved source expression".into()),
+                    }
+                })?;
+                let mut fingerprint =
+                    zams_solve::fnv1a(zams_solve::FNV_OFFSET, format!("B:{expr:?}").as_bytes());
+                let resistor = if let BehaviorKind::Resistance { kelvin } = kind {
+                    fingerprint = zams_solve::fnv1a(fingerprint, b"resistor");
+                    fingerprint = zams_solve::fnv1a(fingerprint, &kelvin.to_le_bytes());
+                    // The solver's device noise callback receives only the local
+                    // bias. Expose an explicitly time-dependent R as an algebraic
+                    // unknown so that bias includes R at its own sample time.
+                    let resistance_row = expr.uses_time().then(|| {
+                        nodes.push(b.aux_unknown());
+                        nodes.len() - 1
+                    });
+                    Some(PhysicalResistor {
+                        resistance_row,
+                        name: name.clone(),
+                        kelvin: *kelvin,
+                    })
+                } else {
+                    None
+                };
+                let mut tones = Vec::new();
+                let periodic = expr.forcing_tones(&mut tones);
+                b.device(Box::new(Behavior {
+                    resistor,
+                    periodic,
+                    tones,
+                    nodes,
+                    expr,
+                    fingerprint,
+                }));
+            }
+        }
+    }
+    for (extra, _) in extra {
+        if let Extra::Nodeset(name, value) = extra {
+            let id = b
+                .probe_node(name)
+                .ok_or_else(|| format!("unknown .nodeset node {name}"))?;
+            if id == GROUND {
+                return Err("cannot seed ground".into());
+            }
+            b.ic(id, *value);
+        }
+    }
+    Ok(())
+}
+
+struct Mutual([Node; 2], f64);
+impl DeviceEval for Mutual {
+    // This deterministic constitutive law adds no independent noise source.
+    fn white_noise_sources(&self, _: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
+        Ok(Vec::new())
+    }
+
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        let tag = zams_solve::fnv1a(zams_solve::FNV_OFFSET, b"K");
+        Some(zams_solve::fnv1a(tag, &self.1.to_le_bytes()))
+    }
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        false
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn charge_entry(&self, r: usize, c: usize) -> bool {
+        r != c
+    }
+    fn charge_conserving_terminals(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        s.q.copy_from_slice(&[-self.1 * p.x[1], -self.1 * p.x[0]]);
+        s.jq[1] = -self.1;
+        s.jq[2] = -self.1;
+        EvalFlags::default()
+    }
+}
+struct PhysicalResistor {
+    resistance_row: Option<usize>,
+    name: String,
+    kelvin: f64,
+}
+struct Behavior {
+    resistor: Option<PhysicalResistor>,
+    tones: Vec<f64>,
+    periodic: bool,
+    nodes: Vec<Node>,
+    expr: Expr,
+    fingerprint: u64,
+}
+impl DeviceEval for Behavior {
+    fn white_noise_sources(&self, bias: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
+        let Some(resistor) = &self.resistor else {
+            return Ok(Vec::new());
+        };
+        let r = match resistor.resistance_row {
+            Some(row) => bias[row],
+            None => self.expr.eval(bias, 0., usize::MAX).0, // time-invariant law
+        };
+        Ok(vec![(
+            self.nodes[0],
+            self.nodes[1],
+            resistance::white_density(&resistor.name, resistor.kelvin, r)?,
+        )])
+    }
+
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        Some(self.fingerprint)
+    }
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn is_time_invariant(&self) -> bool {
+        !self.expr.uses_time()
+    }
+    fn soa_time_resolved(&self) -> bool {
+        self.resistor.is_none() && self.expr.soa_time_resolved()
+    }
+    fn forcing_tones(&self) -> (&[f64], bool) {
+        (&self.tones, self.periodic)
+    }
+    fn forcing_harmonic_order(&self) -> usize {
+        self.expr.forcing_harmonic_order()
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        let m = self.nodes.len();
+        for j in 0..m {
+            let (v, d) = self.expr.eval(p.x, p.time, j);
+            let (v, d) = if let Some(resistor) = &self.resistor {
+                if let Some(row) = resistor.resistance_row {
+                    // Zero also marks a nonfinite trial R for the noise validator.
+                    let (r, dr) = if v.is_finite() { (v, d) } else { (0., 0.) };
+                    s.f[row] = p.x[row] - r;
+                    s.jf[row * m + j] = f64::from(j == row) - dr;
+                }
+                // Use a finite trial conductance at a pole so an independent
+                // control can reach its bias. Check the actual law at acceptance.
+                let (v, d) = if !v.is_finite() || v == 0. {
+                    (1., 0.)
+                } else {
+                    (v, d)
+                };
+                let current = (p.x[0] - p.x[1]) / v;
+                let dv = f64::from(j == 0) - f64::from(j == 1);
+                (current, (dv - current * d) / v)
+            } else {
+                (v, d)
+            };
+            s.f[0] = v;
+            s.f[1] = -v;
+            s.jf[j] = d;
+            s.jf[m + j] = -d;
+        }
+        EvalFlags::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::passive_rank;
+
+    #[test]
+    fn transient_resistor_noise_matches_a_fixed_resistor_at_the_same_bias() -> crate::Result<()> {
+        use zams_solve::{Config, Method, Simulator};
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("noise.sp");
+        let trace = |resistance| -> crate::Result<_> {
+            std::fs::write(
+                &path,
+                format!(
+                    "RC noise\nR1 out 0 {resistance}\nC1 out 0 1p\nVctrl ctrl 0 2\n.temp 47\n.end"
+                ),
+            )?;
+            let deck = crate::deck::load_deck(&path, &Default::default())?;
+            let circuit = deck.circuit()?;
+            let out = circuit.node("out").unwrap();
+            let step = 1e-10;
+            let config = Config {
+                method: Method::SpiceTrap,
+                white_noise_seed: Some(12345),
+                initial_step: step,
+                max_step: step,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit, config, vec![], true)?;
+            let mut samples = Vec::new();
+            for i in 1..=16 {
+                sim.advance(i as f64 * step)?;
+                samples.push(sim.voltage(out));
+            }
+            Ok(samples)
+        };
+        let reference = trace("3k")?;
+        assert!(reference.iter().any(|v| v.abs() > 1e-6));
+        for (actual, expected) in trace("r='1k*(1+v(ctrl))'")?.iter().zip(reference) {
+            assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_three_winding_inertia() {
+        for (ab, ac, bc, rank) in [
+            (0.5, -0.2, 0., Some(3)),
+            (-0.5, -0.5, -0.5, Some(2)),
+            (1., -1., -1., Some(1)),
+            (0.9, 0., 0.9, None),
+            // Zero residual diagonals with a nonzero residual cross term.
+            (1., 1., -1., None),
+        ] {
+            let matrix = vec![vec![1., ab, ac], vec![ab, 1., bc], vec![ac, bc, 1.]];
+            assert_eq!(passive_rank(matrix), rank, "{ab}, {ac}, {bc}");
+        }
+    }
+}

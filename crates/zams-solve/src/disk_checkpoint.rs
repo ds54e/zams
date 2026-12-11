@@ -1,0 +1,328 @@
+//! Versioned, little-endian continuation at an accepted analog step. Bind to
+//! the destination circuit before installing any state. Diagnostic timing and
+//! scratch factorization caches belong to the destination process.
+use super::*;
+use crate::disk_io::{invalid, Decoder, Encoder};
+use std::io::{Read, Write};
+
+const MAGIC: &[u8; 8] = b"XAMSCKP2";
+const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
+
+impl Encoder {
+    fn sample(&mut self, s: &ChargeSample) {
+        self.float(s.time);
+        self.floats(&s.x);
+        self.floats(&s.q);
+    }
+}
+impl Decoder<'_> {
+    fn sample(&mut self, n: usize, q: usize) -> Result<ChargeSample> {
+        Ok(ChargeSample {
+            time: self.float()?,
+            x: self.floats(n)?,
+            q: self.floats(q)?,
+        })
+    }
+}
+
+impl Simulator {
+    fn disk_template(&self) -> Result<PortableCheckpoint> {
+        if !self.guards.is_empty()
+            || !self.circuit.drivers.is_empty()
+            || !self.circuit.transitions.is_empty()
+            || !self.norton.is_empty()
+            || !self.reports.is_empty()
+        {
+            return Err(error("disk restart requires an analog-only circuit"));
+        }
+        self.capture_checkpoint(&[])
+    }
+
+    /// Write numerical continuation state for an independently built compatible
+    /// analog simulator. The caller owns atomic file publication.
+    pub fn save_analog(&self, out: impl Write) -> Result<()> {
+        self.save_analog_with_context(out, &[])
+    }
+
+    /// Include caller-owned continuation data (for example, measurement integrals)
+    /// in the same checksummed image as the numerical state.
+    pub fn save_analog_with_context(&self, mut out: impl Write, context: &[u8]) -> Result<()> {
+        let cp = self.disk_template()?;
+        let mut w = Encoder(MAGIC.to_vec());
+        for v in [
+            cp.layout_hash,
+            cp.static_params_hash,
+            self.config.osdi_workers as u64,
+            cp.trajectory_hash,
+        ] {
+            w.word(v);
+        }
+        w.float(cp.time);
+        w.flag(cp.initial_dc);
+        w.float(cp.bound_step);
+        for v in [&cp.x, &cp.q, &cp.qdot] {
+            w.floats(v);
+        }
+        w.flag(cp.truncation.is_some());
+        if let Some(v) = &cp.truncation {
+            w.floats(v);
+        }
+        for channel in self.circuit.channels.iter() {
+            channel.encode(&mut w);
+        }
+        w.flag(cp.tral.is_some());
+        if let Some(image) = &cp.tral {
+            image.encode(&mut w);
+        }
+        let ts = self.tral_stats();
+        for v in [
+            ts.total_device_evals,
+            ts.active_evals,
+            ts.latent_hits,
+            ts.wake_events,
+        ] {
+            w.word(v);
+        }
+        let c = &cp.controller;
+        w.float(c.next_h);
+        w.float(c.previous_error);
+        w.floats(&c.delta);
+        for &a in c.alternating.iter() {
+            w.word(a as u64);
+        }
+        w.word(c.damp as u64);
+        w.flag(c.previous.is_some());
+        if let Some(s) = &c.previous {
+            w.sample(s);
+        }
+        w.word(c.charge_history.len() as u64);
+        for s in &c.charge_history {
+            w.sample(s);
+        }
+        for s in cp.switches.iter() {
+            w.flag(s.on);
+        }
+        w.word(cp.probes.len() as u64);
+        for p in cp.probes.iter() {
+            w.word(p.p.0 as u64);
+            w.word(p.n.0 as u64);
+            for v in [p.conductance, p.charge, p.min_n] {
+                w.float(v);
+            }
+        }
+        let s = cp.stats;
+        for v in [s.accepted, s.rejected, s.lte_rejected, s.damping_steps] {
+            w.word(v);
+        }
+        w.float(s.min_accepted);
+        w.float(s.max_c_igid_squared);
+        let counts = s.rejection_reasons;
+        for count in [counts.newton, counts.bound_step, counts.ringing] {
+            w.word(count);
+        }
+        if !self.circuit.line_history.is_empty() {
+            w.word(LINE_HISTORY);
+            let length_at = w.0.len();
+            w.word(0);
+            self.circuit.encode_line_history(&mut w)?;
+            let length = (w.0.len() - length_at - 8) as u64;
+            w.0[length_at..length_at + 8].copy_from_slice(&length.to_le_bytes());
+        }
+        w.word(context.len() as u64);
+        w.0.extend_from_slice(context);
+        w.word(fnv1a(FNV_OFFSET, &w.0));
+        out.write_all(&w.0)
+            .and_then(|_| out.flush())
+            .map_err(|e| error(format!("writing analog checkpoint: {e}")))
+    }
+
+    fn historical_disk_circuit(&self, expected: (u64, u64)) -> Result<(Circuit, bool)> {
+        let mut circuit = self.circuit.clone();
+        if !circuit.channels.is_empty() {
+            // The destination itself may already be running a legacy image.
+            use crate::passive::LegacyLines;
+            // Only the current realization needs source-band refinement. A
+            // matching historical fingerprint binds the original operator.
+            if circuit
+                .reset_channels(self.accepted.initial_dc, true)
+                .is_ok()
+            {
+                if key(&circuit, &self.config, &self.guards, true)? == expected {
+                    return Ok((circuit, true));
+                }
+                for channel in Arc::make_mut(&mut circuit.channels) {
+                    channel.use_legacy_model(LegacyLines::HalfDelay, self.accepted.initial_dc)?;
+                }
+                circuit.refresh_line_bound();
+                if key(&circuit, &self.config, &self.guards, true)? == expected {
+                    return Ok((circuit, true));
+                }
+            }
+            for version in [LegacyLines::Mixed, LegacyLines::Segmented] {
+                for channel in Arc::make_mut(&mut circuit.channels) {
+                    channel.use_legacy_model(version, self.accepted.initial_dc)?;
+                }
+                circuit.refresh_line_bound();
+                for queues in [true, false] {
+                    if key(&circuit, &self.config, &self.guards, queues)? == expected {
+                        return Ok((circuit, queues));
+                    }
+                }
+            }
+        }
+        Err(error("analog checkpoint circuit or configuration mismatch"))
+    }
+
+    /// Open an analog checkpoint directly, including historical line models
+    /// whose source bandwidth exceeds the fresh-run synthesis budget. Returns
+    /// the restored simulator and the caller-owned checkpoint context.
+    pub fn from_analog_checkpoint(
+        circuit: Circuit,
+        config: Config,
+        dc: bool,
+        input: impl Read,
+    ) -> Result<(Self, Vec<u8>)> {
+        let mut sim = Self::initialize(circuit, config, vec![], dc, false)?;
+        let context = sim.read_analog(input, false)?;
+        Ok((sim, context))
+    }
+
+    /// Verify the checksum, topology, parameters, integration settings and
+    /// array dimensions before replacing the destination's accepted state.
+    pub fn restart_analog(&mut self, input: impl Read) -> Result<()> {
+        self.restart_analog_with_context(input).map(drop)
+    }
+
+    /// Restore the solver and return the caller-owned part of the verified image.
+    pub fn restart_analog_with_context(&mut self, input: impl Read) -> Result<Vec<u8>> {
+        self.read_analog(input, true)
+    }
+
+    fn read_analog(&mut self, mut input: impl Read, prepared: bool) -> Result<Vec<u8>> {
+        let mut cp = self.disk_template()?;
+        let mut bytes = Vec::new();
+        input
+            .read_to_end(&mut bytes)
+            .map_err(|e| error(format!("reading analog checkpoint: {e}")))?;
+        let (body, tail) = bytes.split_last_chunk::<8>().ok_or_else(invalid)?;
+        if !body.starts_with(MAGIC) || *tail != fnv1a(FNV_OFFSET, body).to_le_bytes() {
+            return Err(invalid());
+        }
+        let mut r = Decoder(&body[8..]);
+        let layout = r.word()?;
+        let params = r.word()?;
+        if layout != cp.layout_hash || r.size()? != self.config.osdi_workers {
+            return Err(error("analog checkpoint circuit or configuration mismatch"));
+        }
+        let (mut circuit, launch_events) =
+            if params == cp.static_params_hash && (prepared || self.circuit.channels.is_empty()) {
+                (self.circuit.clone(), true)
+            } else {
+                self.historical_disk_circuit((layout, params))?
+            };
+        cp.trajectory_hash = r.word()?;
+        cp.time = r.float()?;
+        cp.initial_dc = r.flag()?;
+        cp.bound_step = r.float()?;
+        let n = self.x.len();
+        let storage = self.circuit.truncation_size();
+        cp.x = r.floats(n)?;
+        cp.q = r.floats(n)?;
+        cp.qdot = r.floats(n)?;
+        cp.truncation = r.flag()?.then(|| r.floats(storage)).transpose()?;
+        for channel in Arc::make_mut(&mut circuit.channels) {
+            channel.decode(&mut r, cp.time, launch_events)?;
+        }
+        cp.tral = r
+            .flag()?
+            .then(|| self.circuit.decode_tral(&mut r))
+            .transpose()?;
+        let tral_stats = crate::TralStats {
+            total_device_evals: r.word()?,
+            active_evals: r.word()?,
+            latent_hits: r.word()?,
+            wake_events: r.word()?,
+        };
+        let c = &mut cp.controller;
+        c.next_h = r.float()?;
+        c.previous_error = r.float()?;
+        c.delta = r.floats(n)?;
+        c.alternating = (0..n).map(|_| r.size()).collect::<Result<_>>()?;
+        c.damp = r.size()?;
+        c.previous = r.flag()?.then(|| r.sample(n, n)).transpose()?;
+        let history = r.size()?;
+        if history > 2 {
+            return Err(invalid());
+        }
+        c.charge_history = (0..history)
+            .map(|_| r.sample(n, storage))
+            .collect::<Result<Vec<_>>>()?
+            .into();
+        for s in Arc::make_mut(&mut cp.switches) {
+            s.on = r.flag()?;
+        }
+        let count = r.size()?;
+        if count > r.0.len() / 40 {
+            return Err(invalid());
+        }
+        let mut probes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let p = Node(r.size()?);
+            let n_node = Node(r.size()?);
+            if [p, n_node]
+                .iter()
+                .any(|&node| node != crate::GROUND && node.0 >= n)
+            {
+                return Err(invalid());
+            }
+            probes.push(CurrentProbe {
+                p,
+                n: n_node,
+                conductance: r.float()?,
+                charge: r.float()?,
+                min_n: r.float()?,
+            });
+        }
+        cp.probes = probes.into();
+        cp.stats = Stats {
+            accepted: r.word()?,
+            rejected: r.word()?,
+            lte_rejected: r.word()?,
+            damping_steps: r.word()?,
+            min_accepted: r.float()?,
+            max_c_igid_squared: r.float()?,
+            ..Default::default()
+        };
+        let counts = &mut cp.stats.rejection_reasons;
+        counts.lte = cp.stats.lte_rejected;
+        counts.newton = r.word()?;
+        counts.bound_step = r.word()?;
+        counts.ringing = r.word()?;
+        counts.other = [counts.lte, counts.newton, counts.bound_step, counts.ringing]
+            .into_iter()
+            .try_fold(cp.stats.rejected, u64::checked_sub)
+            .ok_or_else(invalid)?;
+        if !circuit.line_history.is_empty() {
+            if r.word()? != LINE_HISTORY {
+                return Err(invalid());
+            }
+            let len = r.size()?;
+            let mut section = Decoder(r.0.split_off(..len).ok_or_else(invalid)?);
+            circuit.decode_line_history(&mut section, cp.time)?;
+            if !section.0.is_empty() {
+                return Err(invalid());
+            }
+        }
+        let context_len = r.size()?;
+        if r.0.len() != context_len
+            || !cp.time.is_finite()
+            || cp.time < 0.
+            || !(c.next_h > 0. && c.next_h.is_finite())
+        {
+            return Err(invalid());
+        }
+        self.install_checkpoint(&cp, circuit);
+        self.circuit.restore_tral_stats(tral_stats);
+        Ok(r.0.to_vec())
+    }
+}

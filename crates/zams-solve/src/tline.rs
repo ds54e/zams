@@ -1,0 +1,585 @@
+//! Transport delay taps and Branin's lossless two-port share accepted endpoint history.
+//! Both branch currents of a two-port point into the line.
+#[path = "tline/checkpoint.rs"]
+mod checkpoint;
+use super::*;
+use std::{ops::Range, sync::Mutex};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tline {
+    pub p1: Node,
+    pub n1: Node,
+    pub p2: Node,
+    pub n2: Node,
+    /// Characteristic impedance in ohms.
+    pub z0: f64,
+    /// One-way propagation time in seconds.
+    pub td: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Line {
+    pub spec: Tline,
+    pub currents: [Node; 2],
+}
+
+/// Private unknowns of a unidirectional transport delay. Stamp the input
+/// expression as a current `-u(x)` on `a`. The solver supplies the unit
+/// diagonal on `a` and the complete delayed output equation on `y`.
+#[derive(Clone, Copy, Debug)]
+pub struct DelayTap {
+    pub a: Node,
+    pub y: Node,
+    pub td: f64,
+}
+
+impl CircuitBuilder {
+    /// Allocate a tap. At zero delay the output aliases the launch unknown.
+    pub fn delay_tap(&mut self, td: f64) -> Result<DelayTap> {
+        if !td.is_finite() || td < 0. {
+            return Err(error("delay tap requires a finite nonnegative delay"));
+        }
+        let a = self.aux_unknown();
+        self.stamp_vccs(a, GROUND, a, GROUND, 1.);
+        let y = if td == 0. { a } else { self.aux_unknown() };
+        let tap = DelayTap { a, y, td };
+        if td > 0. {
+            self.stamp_vccs(y, GROUND, y, GROUND, 1.);
+            self.delay_taps.push(tap);
+        }
+        Ok(tap)
+    }
+
+    /// Connect a differential lossless line and return its two port-current unknowns.
+    pub fn tline(&mut self, spec: Tline) -> Result<[Node; 2]> {
+        let Tline {
+            p1,
+            n1,
+            p2,
+            n2,
+            z0,
+            td,
+        } = spec;
+        if !(z0.is_finite() && z0 > 0. && td.is_finite() && td > 0.) {
+            return Err(error("Tline requires finite positive Z0 and TD"));
+        }
+        if [p1, n1, p2, n2]
+            .iter()
+            .any(|p| *p != GROUND && p.0 >= self.init.len())
+        {
+            return Err(error("unallocated Tline terminal"));
+        }
+        let currents = [self.branch(), self.branch()];
+        for ((p, n), i) in [(p1, n1), (p2, n2)].into_iter().zip(currents) {
+            self.stamp_vccs(p, n, i, GROUND, 1.);
+        }
+        self.tlines.push(Line { spec, currents });
+        Ok(currents)
+    }
+}
+
+type Term = (Node, Node, f64);
+
+impl Line {
+    fn ports(&self) -> [(Node, Node); 2] {
+        [(self.spec.p1, self.spec.n1), (self.spec.p2, self.spec.n2)]
+    }
+    // The DC limit is an ideal differential through, even at nonzero DC current.
+    pub fn dc_terms(&self) -> [Term; 6] {
+        let [a, b] = self.currents;
+        let [(p, n), (q, m)] = self.ports();
+        [
+            (a, p, 1.),
+            (a, n, -1.),
+            (a, q, -1.),
+            (a, m, 1.),
+            (b, a, 1.),
+            (b, b, 1.),
+        ]
+    }
+    // V_k - Z0 I_k = (V_other + Z0 I_other)(t - td).
+    pub fn wave_terms(&self, remote: bool) -> [Term; 6] {
+        let ports = self.ports();
+        let sign = if remote { -1. } else { 1. };
+        std::array::from_fn(|i| {
+            let k = i / 3;
+            let j = if remote { 1 - k } else { k };
+            let (col, gain) = match i % 3 {
+                0 => (ports[j].0, sign),
+                1 => (ports[j].1, -sign),
+                _ => (self.currents[j], -self.spec.z0),
+            };
+            (self.currents[k], col, gain)
+        })
+    }
+    fn outgoing(&self, x: &[f64]) -> [f64; 2] {
+        std::array::from_fn(|k| {
+            let (p, n) = self.ports()[k];
+            voltage(x, p) - voltage(x, n) + self.spec.z0 * x[self.currents[k].0]
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Endpoint {
+    time: f64,
+    left: [f64; 2],
+    right: [f64; 2],
+}
+
+// Snapshots retain a slice of an append-only log. The leading trajectory
+// extends it in place. A diverging writer detaches once, and ordinary pruning
+// compacts only after enough entries expire to pay for copying the live slice.
+#[derive(Clone, Debug)]
+struct Window<T> {
+    log: Arc<Mutex<Vec<T>>>,
+    range: Range<usize>,
+}
+
+impl<T> Default for Window<T> {
+    fn default() -> Self {
+        Self {
+            log: Default::default(),
+            range: 0..0,
+        }
+    }
+}
+
+impl<T: Copy> Window<T> {
+    fn read<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        f(&self.log.lock().unwrap()[self.range.clone()])
+    }
+
+    fn push(&mut self, value: T) {
+        let mut log = self.log.lock().unwrap();
+        if self.range.end != log.len() || self.range.start > self.range.len() {
+            let mut live = log[self.range.clone()].to_vec();
+            drop(log);
+            live.push(value);
+            self.range = 0..live.len();
+            self.log = Arc::new(Mutex::new(live));
+        } else {
+            log.push(value);
+            self.range.end += 1;
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub(crate) struct LineHistory {
+    // The newest endpoint can still acquire a right limit at the same time.
+    // Publish it to the shared log only when the next endpoint is accepted.
+    samples: Window<Endpoint>,
+    last: Option<Endpoint>,
+    breaks: Window<f64>,
+}
+
+#[derive(Default)]
+struct Corners {
+    current: bool,
+    previous_strict: bool,
+    // Departure of the accepted scalar launch from its endpoint secant.
+    // A smooth curved waveform changes secant slope at every mesh point.
+    curvature: Option<f64>,
+}
+
+impl LineHistory {
+    fn bracket(&self, before: impl Fn(&Endpoint) -> bool) -> (Option<Endpoint>, Option<Endpoint>) {
+        if self.last.as_ref().is_some_and(&before) {
+            return (self.last, None);
+        }
+        self.samples.read(|samples| {
+            let (lo, hi) = samples.split_at(samples.partition_point(before));
+            (lo.last().copied(), hi.first().copied().or(self.last))
+        })
+    }
+
+    // Compare arrival times directly: (launch + td) - td can round below launch.
+    // Integrate up to a discontinuity on its left; once that endpoint is
+    // accepted, the charge-conserving jump at the same time sees its right limit.
+    fn delayed(&self, time: f64, td: f64) -> [f64; 2] {
+        match self.bracket(|s| s.time + td <= time) {
+            (None, hi) => hi.map_or([0.; 2], |s| s.left),
+            (Some(lo), _) if time == lo.time + td && self.last.is_some_and(|s| s.time < time) => {
+                lo.left
+            }
+            (Some(lo), Some(hi)) => {
+                let u = ((time - (lo.time + td)) / (hi.time - lo.time)).clamp(0., 1.);
+                std::array::from_fn(|k| lo.right[k] + u * (hi.left[k] - lo.right[k]))
+            }
+            (Some(lo), None) => lo.right,
+        }
+    }
+    pub fn incoming(&self, time: f64, td: f64) -> [f64; 2] {
+        let wave = self.delayed(time, td);
+        [wave[1], wave[0]]
+    }
+    pub fn tap_value(&self, time: f64, td: f64) -> f64 {
+        self.delayed(time, td)[0]
+    }
+    fn jump_arrives(&self, t: f64, td: f64) -> bool {
+        self.bracket(|s| s.time + td < t)
+            .1
+            .is_some_and(|s| s.time + td == t && s.left != s.right)
+    }
+    fn schedule(&mut self, t: f64, jump: bool) {
+        // Each accept schedules last.time + td before t + td. Launch times
+        // never decrease, including repeated accepts at a resolved jump.
+        if self.breaks.read(|b| {
+            b.last()
+                .is_none_or(|&last| t > last && (jump || t.to_bits() - last.to_bits() > 4))
+        }) {
+            self.breaks.push(t);
+        }
+    }
+    pub fn next_break(&self, t: f64) -> Option<f64> {
+        self.breaks
+            .read(|b| b.get(b.partition_point(|&v| v <= t)).copied())
+    }
+    pub fn corner(&self, t: f64) -> bool {
+        self.breaks
+            .read(|b| b.binary_search_by(|v| v.total_cmp(&t)).is_ok())
+    }
+    fn accept(&mut self, t: f64, wave: [f64; 2], td: f64, tol: [f64; 3], corners: Corners) {
+        let [rel, _, abs] = tol;
+        self.breaks.range.start += self
+            .breaks
+            .read(|b| b.iter().take_while(|&&v| v < t).count());
+        if let Some(last) = &mut self.last {
+            if last.time == t {
+                // A resolved jump has distinct left and right limits, even for
+                // a small signal. The slope heuristic applies to smooth steps.
+                last.right = wave;
+                if wave != last.left {
+                    self.schedule(t + td, true);
+                }
+                return;
+            }
+            let last = *last;
+            let h = t - last.time;
+            let (prev, older) = self.samples.read(|s| {
+                let mut it = s.iter().rev().copied();
+                (it.next(), it.next())
+            });
+            let mut kink = false;
+            let mut moving = false;
+            for (k, w) in wave.into_iter().enumerate() {
+                let delta = w - last.right[k];
+                let slope = delta / h;
+                let (old, span) = prev.map_or((0., h), |p| {
+                    let span = last.time - p.time;
+                    ((last.left[k] - p.right[k]) / span, span)
+                });
+                let rounding = 64.
+                    * f64::EPSILON
+                    * w.abs()
+                        .max(last.right[k].abs())
+                        .max(prev.map_or(0., |p| p.right[k].abs()));
+                let slope_tol = if corners.previous_strict {
+                    0.
+                } else {
+                    abs / h.min(span) + rel * slope.abs().max(old.abs())
+                };
+                // Single-stage methods can supply a linear dense interpolant.
+                // Estimate smooth curvature on the preceding cells as well.
+                let curvature = corners.curvature.map_or(0., |dense| {
+                    let before = prev.zip(older).map_or(0., |(p, q)| {
+                        let previous_h = p.time - q.time;
+                        let previous_slope = (p.left[k] - q.right[k]) / previous_h;
+                        (old - previous_slope).abs() / (span + previous_h)
+                    });
+                    2. * dense.max(before) * (h + span)
+                });
+                kink |= (slope - old).abs() > rounding / h.min(span) + curvature + slope_tol;
+                // Starting/stopping a ramp is distinguishable from small
+                // changes in a nonzero secant on an otherwise smooth signal.
+                kink |=
+                    ((old == 0.) != (slope == 0.)) && delta.abs().max(old.abs() * span) > rounding;
+                moving |= delta.abs() > rounding + abs + rel * w.abs().max(last.right[k].abs());
+            }
+            // Two consecutive secants locate the change at their shared endpoint.
+            // At a known corner we can also propagate the end of a ramp immediately.
+            if kink && last.time + td >= t {
+                self.schedule(last.time + td, false);
+            }
+            if moving && corners.current {
+                self.schedule(t + td, false);
+            }
+        }
+        if let Some(previous) = self.last.replace(Endpoint {
+            time: t,
+            left: wave,
+            right: wave,
+        }) {
+            self.samples.push(previous);
+        }
+        // Retain the bracketing left endpoint and at least one before last.
+        self.samples.range.start += self
+            .samples
+            .read(|s| s.iter().skip(1).take_while(|p| p.time + td < t).count());
+    }
+}
+
+impl Core {
+    // Trace each launch equation back to delayed outputs through the stamped
+    // Jacobian pattern. A tap output is fixed by its history during a step:
+    // stop there, before traversing its reserved DC coupling to the input.
+    pub(super) fn tap_upstream(&self, pattern: &Matrix) -> Vec<Vec<usize>> {
+        if self.delay_taps.is_empty() {
+            return Vec::new();
+        }
+        let mut outputs = vec![None; pattern.dim()];
+        for (i, tap) in self.delay_taps.iter().enumerate() {
+            outputs[tap.y.0] = Some(self.tlines.len() + i);
+        }
+        let mut visited = vec![usize::MAX; pattern.dim()];
+        self.delay_taps
+            .iter()
+            .enumerate()
+            .map(|(index, tap)| {
+                let mut upstream = Vec::new();
+                let mut pending = vec![tap.a.0];
+                while let Some(row) = pending.pop() {
+                    if visited[row] == index {
+                        continue;
+                    }
+                    visited[row] = index;
+                    if let Some(history) = outputs[row] {
+                        upstream.push(history);
+                    } else {
+                        pending.extend(pattern.row(row).iter().map(|&(col, _)| col));
+                    }
+                }
+                upstream
+            })
+            .collect()
+    }
+
+    // TLINHST1 order is stable: two-port lines first, then scalar taps.
+    fn delays(&self) -> impl Iterator<Item = f64> + '_ {
+        self.tlines
+            .iter()
+            .map(|line| line.spec.td)
+            .chain(self.delay_taps.iter().map(|tap| tap.td))
+    }
+
+    fn launches<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = (f64, [f64; 2])> + 'a {
+        self.tlines
+            .iter()
+            .map(|line| (line.spec.td, line.outgoing(x)))
+            .chain(self.delay_taps.iter().map(|tap| (tap.td, [x[tap.a.0], 0.])))
+    }
+
+    /// Visit one transport operator at a time so all terms share one phase.
+    pub(super) fn for_each_delay_stamp(
+        &self,
+        mut stamp: impl FnMut(f64, &[Term]) -> Result<()>,
+    ) -> Result<()> {
+        for line in &self.tlines {
+            stamp(line.spec.td, &line.wave_terms(true))?;
+        }
+        for tap in &self.delay_taps {
+            stamp(tap.td, &[(tap.y, tap.a, -1.)])?;
+        }
+        Ok(())
+    }
+}
+
+impl Circuit {
+    // A disk image can restore a historical realization with a different
+    // propagation bound than the one built for a fresh simulation.
+    pub(crate) fn refresh_line_bound(&mut self) {
+        let bound = self
+            .core
+            .delays()
+            .chain(self.channels.iter().filter_map(|c| c.flight_time()))
+            .fold(f64::INFINITY, f64::min);
+        if self.core.line_bound != bound {
+            Arc::make_mut(&mut self.core).line_bound = bound;
+        }
+    }
+    /// Whether continuation depends on accepted delay or scattering history.
+    pub fn has_delay_history(&self) -> bool {
+        !self.line_history.is_empty() || !self.channels.is_empty()
+    }
+    pub(crate) fn tap_histories(&self) -> impl Iterator<Item = (&DelayTap, &LineHistory)> + Clone {
+        self.core
+            .delay_taps
+            .iter()
+            .zip(&self.line_history[self.core.tlines.len()..])
+    }
+    pub(crate) fn initialize_lines(&mut self, dc: bool, x: &[f64]) {
+        let source_corner = !self.core.delay_taps.is_empty() && self.source_corner(0.);
+        for (i, ((td, wave), history)) in self
+            .core
+            .launches(x)
+            .zip(Arc::make_mut(&mut self.line_history))
+            .enumerate()
+        {
+            let left = if dc { wave } else { [0.; 2] };
+            *history = LineHistory::default();
+            history.last = Some(Endpoint {
+                time: 0.,
+                left,
+                right: wave,
+            });
+            if left != wave || (source_corner && i >= self.core.tlines.len()) {
+                history.schedule(td, left != wave);
+            }
+        }
+    }
+    pub(crate) fn line_jump_arrives(&self, t: f64) -> bool {
+        self.core
+            .delays()
+            .zip(self.line_history.iter())
+            .any(|(td, h)| h.jump_arrives(t, td))
+            || self.channels.iter().any(|channel| channel.jump_arrives(t))
+    }
+    pub(crate) fn accept_wave_step(&mut self, step: &crate::DenseStep) -> Result<()> {
+        if !self.channels.is_empty() {
+            let previous_source = self.source_corner(step.start);
+            let source_corner = self.source_corner(step.end);
+            for channel in Arc::make_mut(&mut self.channels) {
+                channel.accept(step, source_corner, previous_source, self.core.tolerances)?;
+            }
+        }
+        self.accept_lines(step.end, &step.last, Some(step));
+        Ok(())
+    }
+    pub(crate) fn accept_lines(&mut self, t: f64, x: &[f64], step: Option<&crate::DenseStep>) {
+        if self.line_history.is_empty() {
+            return;
+        }
+        let source_corner = self.source_corner(t);
+        let corner = self.is_corner(t);
+        let previous_arrival = !self.core.delay_taps.is_empty()
+            && self.line_history[0]
+                .last
+                .is_some_and(|p| self.is_corner(p.time));
+        let upstream_corners = if previous_arrival {
+            let previous = self.line_history[0].last.unwrap().time;
+            self.workspace
+                .lock()
+                .unwrap()
+                .tap_upstream
+                .iter()
+                .map(|deps| deps.iter().any(|&j| self.line_history[j].corner(previous)))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for (i, ((td, wave), hist)) in self
+            .core
+            .launches(x)
+            .zip(Arc::make_mut(&mut self.line_history))
+            .enumerate()
+        {
+            let tap = i >= self.core.tlines.len();
+            // A tap can verify a launch from the next accepted secant,
+            // since the solver caps its step at the smallest positive TD.
+            // A known upstream kink changes the secant abruptly. Subtracting
+            // curvature inferred across the preceding kink can hide this one.
+            let curvature =
+                if tap && !(previous_arrival && upstream_corners[i - self.core.tlines.len()]) {
+                    let a = self.core.delay_taps[i - self.core.tlines.len()].a;
+                    step.map(|s| s.curvature(a))
+                } else {
+                    None
+                };
+            hist.accept(
+                t,
+                wave,
+                td,
+                self.core.tolerances,
+                Corners {
+                    current: !tap && corner,
+                    previous_strict: tap && previous_arrival,
+                    curvature,
+                },
+            );
+            // Source times are known even at the start of a ramp, before
+            // the first nonzero secant, and for sub-tolerance amplitudes.
+            if source_corner && tap {
+                hist.schedule(t + td, false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearby_smooth_arrivals_merge_but_a_step_lands_at_its_exact_time() {
+        let mut h = LineHistory::default();
+        h.schedule(2., false);
+        h.schedule(2_f64.next_up(), false);
+        h.breaks.read(|b| assert_eq!(b, [2.]));
+        h.schedule(2_f64.next_up(), true);
+        h.breaks.read(|b| assert_eq!(b, [2., 2_f64.next_up()]));
+    }
+
+    #[test]
+    fn accepted_steps_share_the_log_until_a_replay_diverges() {
+        let mut history = LineHistory::default();
+        let td = 2048.;
+        let tol = [0.; 3];
+        let log = history.samples.log.clone();
+        let mut saved = None;
+        for i in 0..1024 {
+            let old = history.clone();
+            let t = f64::from(i);
+            history.accept(
+                t,
+                [t, -t],
+                td,
+                tol,
+                Corners {
+                    current: true,
+                    ..Default::default()
+                },
+            );
+            assert!(Arc::ptr_eq(&history.samples.log, &log));
+            assert!(Arc::ptr_eq(&history.breaks.log, &old.breaks.log));
+            if i == 256 {
+                saved = Some(history.clone());
+            }
+        }
+        let mut fork = saved.unwrap();
+        assert_eq!(fork.incoming(td + 257., td), [-256., 256.]);
+        assert_eq!(fork.next_break(td + 256.), None);
+        fork.accept(
+            257.,
+            [10., -20.],
+            td,
+            tol,
+            Corners {
+                current: true,
+                ..Default::default()
+            },
+        );
+        assert!(!Arc::ptr_eq(&history.samples.log, &fork.samples.log));
+        assert_eq!(fork.incoming(td + 257.5, td), [-20., 10.]);
+        assert_eq!(history.incoming(td + 257.5, td), [-257.5, 257.5]);
+    }
+
+    #[test]
+    fn accepted_secants_interpolate_both_ports_and_only_propagate_corners() {
+        let mut history = LineHistory::default();
+        let tol = [1e-4, 1e-12, 1e-6];
+        for (t, w) in [
+            (0., 0.),
+            (0.25, 0.),
+            (0.75, 2.),
+            (1., 3.),
+            (1.25, 4. + 1e-8),
+        ] {
+            history.accept(t, [w, -2. * w], 2., tol, Corners::default());
+        }
+        assert_eq!(history.incoming(2.5, 2.), [-2., 1.]);
+        history.breaks.read(|b| assert_eq!(b, [2.25]));
+        history.accept(1.5, [4., -8.], 2., tol, Corners::default());
+        history.breaks.read(|b| assert_eq!(b, [2.25, 3.25]));
+    }
+}

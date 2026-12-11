@@ -1,0 +1,541 @@
+use std::path::Path;
+#[path = "support/osdi_dir.rs"]
+mod osdi_dir;
+use osdi_dir::osdi_dir;
+#[path = "support/control_probe.rs"]
+mod control_probe;
+fn control_probe() -> &'static Path {
+    control_probe::library(false)
+}
+use zams_solve::{linear::Backend, parse_spice_str, Simulator};
+
+#[test]
+fn diode_temperature_dc_sweep_and_initial_conditions() {
+    let mut deck = parse_spice_str(
+        "D1 title text\n.temp -40\n.options tnom=27 reltol = 1e-4\n\
+         .model MyDiode D (IS=2e-14\n+ N=1.2) ; continuation\n\
+         Vbias In 0 DC 0.1\nD1 IN 0 myDiode\nR1 Out 0 1k\nC1 Out 0 1p\n\
+         .ic V(OUT)=0.4 v(Aux)=0.7\nR2 aux 0 2k\n.control\n\
+         dc vbias 0 0.24 0.12\ntran 1p 1n\n.endc\n.end",
+        None,
+    )
+    .unwrap();
+    assert_eq!(deck.dc.as_ref().unwrap().source, "vbias");
+    deck.set_dc_source("VBIAS", 0.24).unwrap();
+    // This deck contains only built-in elements.
+    let circuit = unsafe { deck.build_circuit() }.unwrap();
+    let x = circuit.dc(0., &Backend::Auto).unwrap();
+    let vt = 1.2 * (1.380649e-23 / 1.602176634e-19) * (273.15 - 40.);
+    let ratio: f64 = (273.15 - 40.) / 300.15;
+    let isat = 2e-14 * ratio.powf(3. / 1.2) * ((ratio - 1.) * 1.11 / vt).exp();
+    let current = isat * (0.24_f64 / vt).exp_m1();
+    assert!((x[circuit.branch("Vbias").unwrap().0] + current).abs() < 1e-20);
+    let out = circuit.node("out").unwrap();
+    let aux = circuit.node("aux").unwrap();
+    let mut sim = Simulator::new(circuit, deck.transient_config().unwrap(), vec![], true).unwrap();
+    assert_eq!(sim.voltage(out), 0.4);
+    assert_eq!(sim.voltage(aux), 0.7);
+    sim.advance(1e-12).unwrap();
+    assert!(sim.voltage(out) < 0.4);
+    assert_eq!(sim.voltage(aux), 0.);
+}
+
+#[test]
+#[ignore = "requires third_party/osdi toolchain"]
+fn relative_include_top_level_library_m_prefix_and_clipped_pulse() {
+    let base = osdi_dir().join("oracle");
+    let deck = parse_spice_str(
+        "PSP103 pulsed transistor\n.include models/ihp_sg13g2_lv_flat_tt.mod\n\
+         pre_osdi ../osdi/psp103.osdi\nVd d 0 DC 1.2\n\
+         Vg g 0 PULSE(0 1 1n 2n 2n 1n 8n)\n\
+         M1 D G 0 0 SG13G2_LV_NMOS_PSP w=0.5u l=0.13u\n.tran 0.1n 10n\n.end",
+        Some(&base),
+    )
+    .unwrap();
+    // The library is the pinned IHP artifact in the local oracle.
+    let circuit = unsafe { deck.build_circuit() }.unwrap();
+    let g = circuit.node("G").unwrap();
+    assert_eq!(circuit.next_break(0.), Some(1e-9));
+    let (step, stop) = deck.tran.unwrap();
+    let mut config = deck.transient_config().unwrap();
+    config.initial_step = step;
+    config.adaptive = false;
+    let mut sim = Simulator::new(circuit, config, vec![], true).unwrap();
+    sim.advance(stop).unwrap();
+    assert!((sim.voltage(g) - 0.5).abs() < 1e-12);
+}
+
+#[test]
+fn portable_native_checkpoint_checks_instance_size() -> zams_solve::Result<()> {
+    let build = |size| {
+        let source = format!(
+            "native checkpoint\npre_osdi {}\n.model probe control_probe\nV1 p 0 0.1\nN1 p 0 probe size={size}\n.end",
+            control_probe().display()
+        );
+        let deck = parse_spice_str(&source, None)?;
+        Simulator::new(
+            unsafe { deck.build_circuit()? },
+            Default::default(),
+            vec![],
+            true,
+        )
+    };
+    let original = build(1.)?;
+    let cp = original.checkpoint(&[])?;
+    let mut same = build(1.)?;
+    same.resume(&cp)?;
+    let mut resized = build(2.)?;
+    assert_eq!(cp.layout_hash(), resized.checkpoint(&[])?.layout_hash());
+    assert!(resized.resume(&cp).is_err());
+    // Seed the nominal key before forking. The worker must recompute the
+    // parameter hash from its edited recipe, including on a second fork.
+    let changed = original
+        .circuit
+        .worker_clone_with_recipe(&[(0, "size", 2.)])?;
+    let mut worker = Simulator::new(changed.worker_clone()?, Default::default(), vec![], true)?;
+    assert!(worker.resume(&cp).is_err());
+    worker.resume(&resized.checkpoint(&[])?)?;
+    Ok(())
+}
+
+#[test]
+fn native_gmin_bound_step_and_fatal_endpoint() -> zams_solve::Result<()> {
+    use zams_solve::Method;
+    let so = control_probe();
+    for (options, gmin, trtol) in [
+        ("", 1e-12, None),
+        (".option gmin=2e-7 trtol=3", 2e-7, Some(3.)),
+    ] {
+        let source = format!(
+            "native control probe\n{options}\npre_osdi {}\n.model probe control_probe\n\
+             V1 p 0 1 AC 1\nN1 p 0 probe\n.ac lin 1 1k 1k\n.tran 10p 10p\n.end",
+            so.display()
+        );
+        let deck = parse_spice_str(&source, None)?;
+        let mut circuit = unsafe { deck.build_circuit() }?;
+        let bias = circuit.operating_point(None, None, &Backend::Auto)?;
+        let p = circuit.node("p").unwrap().0;
+        let (_, q_dc) = circuit.jacobians(0., &bias)?;
+        let (_, q_ac) = circuit.ac_jacobians(0., &bias)?;
+        // The mock returns 1 nF only when the OSDI AC flag is set.
+        assert_eq!(q_dc.get(p, p), 0.);
+        assert_eq!(q_ac.get(p, p), 1e-9);
+        assert_eq!(circuit.jacobians(0., &bias)?.1.get(p, p), 0.);
+        for adaptive in [false, true] {
+            let c = unsafe { deck.build_circuit() }?;
+            let k = c.branch("v1").unwrap();
+            let current = c.ac_sweep(&deck.ac.unwrap(), &Backend::Sparse)?[0].x[k.0];
+            assert_eq!(current.re, -gmin);
+            assert!((current.im + std::f64::consts::TAU * 1e-6).abs() < 1e-18);
+            let mut cfg = deck.transient_config()?;
+            assert_eq!(cfg.trtol, trtol);
+            cfg.initial_step = 10e-12;
+            cfg.adaptive = adaptive;
+            cfg.method = Method::TrBdf2;
+            let mut s = Simulator::new(c, cfg, vec![], true)?;
+            assert_eq!(s.x[k.0], -gmin);
+            for _ in 0..2 {
+                let (d, _) = s.step(10e-12)?;
+                assert!(d.end - d.start <= 1e-12);
+            }
+            let t = s.time;
+            let x = s.x.clone();
+            let err = s.step(3e-12).unwrap_err();
+            assert!(err.to_string().contains("OSDI fatal:"), "{err}");
+            assert_eq!(s.stats.rejected, 0);
+            assert_eq!(t, s.time);
+            assert_eq!(x, s.x);
+            println!(
+                "OSDI gmin={gmin:e} I(V1)={:e} A trtol={trtol:?} adaptive={adaptive}, 1 ps bound and fatal endpoint at 3 ps",
+                s.x[k.0]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hierarchical_instances_resolve_scoped_values_before_stamping() -> zams_solve::Result<()> {
+    use zams_solve::GROUND;
+    let mut deck = parse_spice_str(
+        "two independent copies
+         .global rail
+         XA a outer size=2
+         XB b outer
+         .param unit = {base / 2} base = 2K
+         + amplitude = '2^3^2 / 512' eps=1.5e-6
+         .subckt outer p params: size=3
+         .subckt inner y scale=1
+         .param r = {gain * unit} gain=scale
+         Vbias feed GND DC amplitude
+         R1 feed y r
+         R2 y 0 unit
+         R3 mid rail 1MEG
+         C1 mid gnd {2p * scale}
+         .ic v(mid) = '{(-2^2 + 2**3) * scale / 10}'
+         .ends inner
+         Xleaf p inner params: scale = {size + 1}
+         .ends outer
+         Vrail rail 0 2
+         .option vntol={eps * 2}
+         .tran {2p} {3 * 10n} 0 {1n}
+         .dc xa.xleaf.vbias 0 {amplitude} {amplitude/4}
+         .end",
+        None,
+    )?;
+    assert!((deck.ic["xa.xleaf.mid"] - 1.2).abs() < 1e-14);
+    assert!((deck.ic["xb.xleaf.mid"] - 1.6).abs() < 1e-14);
+    assert_eq!(deck.transient_config()?.atol, 3e-6);
+    assert_eq!(deck.dc.as_ref().unwrap().step, 0.25);
+    deck.set_dc_source("XA.XLEAF.VBIAS", 2.)?;
+    let c = unsafe { deck.build_circuit() }?;
+    let x = c.dc(0., &Backend::Auto)?;
+    assert_eq!(c.node("gnd"), Some(GROUND));
+    assert!(c.node("xa.xleaf.rail").is_none());
+    assert!(c.node("xa.xleaf.gnd").is_none());
+    assert!(c.branch("xa.xleaf.vbias").is_some());
+    assert!((x[c.node("a").unwrap().0] - 0.5).abs() < 1e-12);
+    assert!((x[c.node("b").unwrap().0] - 0.2).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires third_party/osdi toolchain"]
+fn hierarchical_osdi_models_includes_and_both_mos_prefixes() -> zams_solve::Result<()> {
+    use zams_solve::parse_spice_file;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = root
+        .join("target")
+        .join(format!("spice-hierarchy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mos.inc"), ".model local mos1_smoke(type=1 vto={vt} kp='2 * 100u')\nM1 d g 0 gnd local w={w_n} l={l_min}\nN2 d g gnd 0 local w={w_n/2} l=l_min").unwrap();
+    std::fs::write(
+        dir.join("cell.inc"),
+        ".subckt cell d g vt=0.35\n.param w_n=0.5u l_min=0.18u\n.include mos.inc\n.ends cell",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.sp"),format!("two scoped models\npre_osdi {}\n.include cell.inc\nX1 d1 gate cell\nX2 d2 gate cell vt=0.6\nV1 d1 0 1\nV2 d2 0 1\nVg gate 0 1",osdi_dir().join("oracle/osdi/mos1_smoke.osdi").display())).unwrap();
+    let deck = parse_spice_file(dir.join("main.sp"))?;
+    let c = unsafe { deck.build_circuit() }?;
+    let x = c.dc(0., &Backend::Auto)?;
+    let (a, b) = (x[c.branch("v1").unwrap().0], x[c.branch("v2").unwrap().0]);
+    assert!(a < b && b < 0., "{a}, {b}");
+    std::fs::remove_dir_all(dir).unwrap();
+    Ok(())
+}
+
+#[test]
+fn expression_and_hierarchy_diagnostics() {
+    for (card, diagnostic) in [
+        ("R1 p 0 {missing}", "undefined parameter missing"),
+        (".param a=b b={c} c=a", "circular .param"),
+        (".param broken = 1/(2-2)", "division by zero"),
+        (".param bad=1e300^2", "non-finite"),
+        (".option custom=missing/2", "undefined parameter missing"),
+        (".model local native gain=NaN", "non-finite"),
+        (".param bad='4**'", "syntax"),
+        (
+            ".subckt a x\nXb x b\n.ends\n.subckt b y\nXa y a\n.ends\nXtop 0 a",
+            "recursive subcircuit",
+        ),
+        (".subckt a x y\n.ends\nXbad 0 a k=1", "port count mismatch"),
+        ("Xmissing 0 mystery", "unknown subcircuit mystery"),
+        (".subckt a x\n.ends b", "unmatched .ends"),
+    ] {
+        let err = parse_spice_str(&format!("title\n{card}"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(diagnostic), "{card}: {err}");
+    }
+}
+
+#[test]
+fn expressions_in_sources_switches_and_diodes() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "components
+        .param z=0 h=1n r=1k
+        .model sw1 sw(ron={r/100} roff='r^4' vt={1/2} vh=z)
+        .model pn d(is={10f} n={1+0.2})
+        V1 p 0 pulse(z {1+1} h h h {2*h} {6*h})
+        I1 0 p pwl(z z {5*h} '1m/2')
+        S1 p a p 0 sw1
+        S2 a b p 0 {r/2} {1g} {1/2} z
+        D1 a 0 pn
+        D2 b 0 {10f} {25m}
+        L1 a c {2u}
+        R1 c 0 r
+        .tran h {10*h}",
+        None,
+    )?;
+    let c = unsafe { deck.build_circuit() }?;
+    let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+    sim.advance(2e-9)?;
+    assert_eq!(sim.voltage(sim.circuit.node("p").unwrap()), 2.);
+    Ok(())
+}
+
+#[test]
+fn local_definitions_are_lexical_and_overrides_support_forward_dependencies(
+) -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "scopes
+        .param a=2
+        .subckt outer p
+        .subckt leaf y
+        R1 y 0 900
+        .ends
+        Xfirst p top a={a*3} b={c+1} c=4
+        Xlast p leaf
+        .ends
+        .subckt leaf y
+        R1 y 0 {a+b}
+        .ends
+        .subckt top x
+        Xinner x leaf a=a b=b
+        .ends
+        Xo pad outer
+        .dc v1 -1 2* (a+1) 0.1
+        .option custom=1 + 2 reltol = 2 * 1e-5 klu
+        V1 pad 0 dc (1 + 2)",
+        None,
+    )?;
+    let e = deck.elements();
+    assert_eq!(e[0].name, "xo.xfirst.xinner.r1");
+    assert_eq!(e[0].nodes, ["pad", "0"]);
+    assert_eq!(e[0].args, ["11"]);
+    assert_eq!(e[1].args, ["900"]);
+    assert_eq!(deck.dc.as_ref().unwrap().stop, 6.);
+    assert_eq!(deck.options["custom"], "3");
+    assert_eq!(deck.options["klu"], "true");
+    unsafe { deck.build_circuit() }?;
+    Ok(())
+}
+
+#[test]
+fn control_commands_do_not_create_elements_or_declarations() {
+    let deck = parse_spice_str(
+        "controls\n.subckt cell p\n.control\nlet a = 1\n.include missing\n.param v=7\n\
+         .endc\nR1 p 0 v\n.ends\n.param v=3\nX1 p cell\nV1 p 0 1\n\
+         .CONTROL\nlet a = 1\npre_osdi mock.osdi\ndc v1 0 1 0.1\ntran 1p 1n\n.ENDC",
+        None,
+    )
+    .unwrap();
+    assert_eq!(deck.elements().len(), 2);
+    assert_eq!(deck.elements()[0].args, ["3"]);
+    assert_eq!(deck.dc.unwrap().source, "v1");
+    assert_eq!(deck.tran, Some((1e-12, 1e-9)));
+    assert_eq!(deck.libraries, [Path::new("./mock.osdi")]);
+}
+
+#[test]
+fn parameter_free_variables_use_the_definition_scope() {
+    let deck = parse_spice_str(
+        "lexical capture\n.param scale=2\n.subckt outer p scale=3\n\
+         .subckt leaf p offset=0\n.param r={scale+offset}\nR1 p 0 r\n.ends\n\
+         .subckt caller p\n.param scale=100\nX1 p leaf offset=scale\n.ends\n\
+         X2 p caller\n.ends\nXa a outer\nXb b outer scale=4",
+        None,
+    )
+    .unwrap();
+    assert_eq!(deck.elements()[0].args, ["103"]);
+    assert_eq!(deck.elements()[1].args, ["104"]);
+}
+
+#[test]
+fn shadow_gradient_includes_dc_charge_and_stage_history() -> zams_solve::Result<()> {
+    use zams_solve::{
+        adjoint::{AdjointTape, ParamSpec},
+        Config, Method,
+    };
+    let h = 0.25e-12;
+    let stop = 7. * h;
+    let nominal = 0.8;
+    for method in [
+        Method::BackwardEuler,
+        Method::Trapezoidal,
+        Method::TrBdf2,
+        Method::SpiceTrap,
+    ] {
+        for ic in ["", ".ic v(p)=0.4"] {
+            let sim = |size| {
+                let text = format!(
+                    "parameter-dependent RC
+pre_osdi {}
+.model probe control_probe
+V1 in 0 PWL(0 1 1p 1.5)
+R1 in p 1k
+N1 p 0 probe size={size:.17e}
+{ic}
+.end",
+                    control_probe().display()
+                );
+                let d = parse_spice_str(&text, None)?;
+                Simulator::new(
+                    unsafe { d.build_circuit() }?,
+                    Config {
+                        method,
+                        adaptive: false,
+                        initial_step: h,
+                        max_step: h,
+                        ..Default::default()
+                    },
+                    vec![],
+                    true,
+                )
+            };
+            let mut base = sim(nominal)?;
+            let node = base.circuit.node("p").unwrap();
+            let mut objective = vec![0.; base.x.len()];
+            objective[node.0] = 1.;
+            let spec = ParamSpec {
+                instance: 0,
+                name: "size".into(),
+                step: 1e-5,
+            };
+            let tape = AdjointTape::record(&mut base, stop)?;
+            let adj = tape.param_gradient(&objective, &[spec], 1)?[0];
+            let output = |size| -> zams_solve::Result<f64> {
+                let mut s = sim(size)?;
+                s.advance(stop)?;
+                Ok(s.voltage(node))
+            };
+            let dp = 2e-5;
+            let fd = (output(nominal + dp)? - output(nominal - dp)?) / (2. * dp);
+            assert!(
+                (adj / fd - 1.).abs() < 1e-7,
+                "{method:?} {ic} adj={adj:e} fd={fd:e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_limits_voltage_steps_with_only_native_devices() {
+    let net = format!(
+        "Native DC step\npre_osdi {}\n.model m control_probe\nV1 p 0 4\nN1 p 0 m size=1\n.end",
+        control_probe().display()
+    );
+    let deck = parse_spice_str(&net, None).unwrap();
+    let circuit = unsafe { deck.build_circuit() }.unwrap();
+    let x = circuit.dc(0., &Backend::Auto).unwrap();
+    assert_eq!(x[circuit.node("p").unwrap().0], 4.);
+    // From a cold start this needs four updates of at most one volt and
+    // a final unlimited residual check at the solution.
+    assert!(circuit.dc_stats().iterations >= 5);
+}
+
+#[test]
+fn stateless_dc_portfolio_propagates_a_native_fatal() -> zams_solve::Result<()> {
+    use zams_solve::{CircuitBuilder, GROUND};
+    let mut b = CircuitBuilder::new();
+    unsafe { b.load_osdi_library(control_probe())? };
+    let p = b.node("p");
+    b.add_osdi_instance(
+        "control_probe",
+        &[],
+        &[],
+        &[("size".into(), 1.)],
+        &[p, GROUND],
+        27.,
+    )?;
+    let nominal = b.build()?;
+    assert_eq!(nominal.dc(0., &Backend::Auto)?, [0.]);
+    let c = nominal.worker_clone_with_recipe(&[(0, "size", -2.)])?;
+    let err = c.dc(0., &Backend::Auto).unwrap_err();
+    assert!(err.to_string().contains("OSDI fatal:"), "{err}");
+    assert_eq!(c.dc_op(0., &[0.25], &Backend::Auto)?, [0.25]);
+    Ok(())
+}
+
+#[test]
+fn floating_terminals_can_cross_an_absolute_device_threshold() -> zams_solve::Result<()> {
+    use zams_solve::{CircuitBuilder, Config, Method, Source, TralConfig, GROUND};
+    let mut b = CircuitBuilder::new();
+    unsafe { b.load_osdi_library(control_probe())? };
+    let p = b.node("p");
+    let n = b.node("n");
+    let h = 2f64.powi(-41);
+    let end = 32. * h;
+    let ramp = Source::Pwl(vec![(0., 0.9), (end, 1.1)]);
+    let branch = b.voltage(p, GROUND, ramp.clone());
+    b.voltage(n, GROUND, ramp);
+    b.add_osdi_instance(
+        "control_probe",
+        &[],
+        &[],
+        &[("size".into(), -1.)],
+        &[p, n],
+        27.,
+    )?;
+    let cfg = Config {
+        method: Method::BackwardEuler,
+        adaptive: false,
+        initial_step: h,
+        max_step: h,
+        tral: Some(TralConfig::default()),
+        ..Config::default()
+    };
+    let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+    // An exact synchronization at the horizon would hide stale intermediate stamps.
+    while sim.time < end {
+        sim.step(end)?;
+        let expected = if sim.voltage(p) > 1. { -0.01 } else { 0. };
+        assert!((sim.x[branch.0] - expected).abs() < 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn floating_native_branches_conserve_current_and_charge_during_droop() {
+    use zams_solve::{CircuitBuilder, Config, Method, Source, TralConfig, GROUND};
+    // 32 devices per parallel chunk exercise all 64 workers.
+    let h = 2f64.powi(-41);
+    let end = 32. * h;
+    let mut builder = CircuitBuilder::new();
+    unsafe { builder.load_osdi_library(control_probe()) }.unwrap();
+    let p = builder.node("p");
+    let n = builder.node("n");
+    let positive = builder.voltage(p, GROUND, Source::Pwl(vec![(0., 1.), (end, 0.92)]));
+    let negative = builder.voltage(n, GROUND, Source::Pwl(vec![(0., 0.875), (end, 0.795)]));
+    let size = [("size".into(), 1.)];
+    for instance in 0..2048 {
+        builder
+            .add_osdi_instance("control_probe", &[], &[], &size, &[p, n], 27.)
+            .unwrap();
+        builder
+            .declare_osdi_common_mode(instance, &["p", "n"])
+            .unwrap();
+    }
+    let circuit = builder.build().unwrap();
+    let mut reference = None;
+    for workers in [1, 8, 64] {
+        let config = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: h,
+            max_step: h,
+            osdi_workers: workers,
+            tral: Some(TralConfig::default()),
+            ..Config::default()
+        };
+        let mut sim =
+            Simulator::new(circuit.worker_clone().unwrap(), config, vec![], true).unwrap();
+        let before = sim.tral_stats();
+        while sim.time < end {
+            sim.step(end).unwrap();
+            assert_ne!(sim.x[positive.0], 0.);
+            assert_eq!(sim.x[positive.0] + sim.x[negative.0], 0.);
+            let q = sim.accepted_charge();
+            assert_eq!(q[p.0] + q[n.0], 0.);
+        }
+        let after = sim.tral_stats();
+        let hits = after.latent_hits - before.latent_hits;
+        let total = after.total_device_evals - before.total_device_evals;
+        assert!(100 * hits >= 82 * total && total > 0, "{hits}/{total}");
+        assert_eq!(
+            *reference.get_or_insert(sim.trajectory_hash),
+            sim.trajectory_hash
+        );
+    }
+}

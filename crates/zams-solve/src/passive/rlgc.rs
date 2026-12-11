@@ -1,0 +1,1034 @@
+//! Uniform single and coupled transmission lines. Each end has one differential
+//! terminal pair per conductor. Port order is near conductors, then far conductors.
+mod minors;
+
+use super::{
+    segmented::{Segmented, WaveTap, MAX_SECTIONS},
+    PassiveModel,
+};
+use crate::{error, CircuitBuilder, Complex64 as C, Node, Result, Tline};
+use std::{f64::consts::TAU, ops::RangeInclusive, sync::Arc};
+
+/// Per-unit-length matrices in row-major order (1 to 4 conductors). All
+/// matrices use the same length unit as `length`. Frequencies are in Hz.
+#[derive(Clone, Debug)]
+pub struct RlgcLine {
+    pub length: f64,
+    pub r: Vec<f64>,
+    pub l: Vec<f64>,
+    pub g: Vec<f64>,
+    pub c: Vec<f64>,
+    /// Series impedance increment (1+j) Rs sqrt(f).
+    pub rs: Option<Vec<f64>>,
+    /// Shunt conductance increment Gd f.
+    pub gd: Option<Vec<f64>>,
+}
+
+/// Wideband dielectric with logarithmically distributed Debye relaxation rates.
+/// `RlgcLine::c` is C_inf. `delta_c` is C(0) - C_inf in the same units.
+/// At s = j 2πf its contribution to C is delta_c times
+/// log((f_high + jf)/(f_low + jf)) / log(f_high/f_low).
+#[derive(Clone, Debug)]
+pub struct DjordjevicSarkar {
+    pub f_low: f64,
+    pub f_high: f64,
+    pub delta_c: Vec<f64>,
+}
+
+impl DjordjevicSarkar {
+    fn validate(&self, m: usize) -> Result<()> {
+        if !(self.f_low > 0. && self.f_high > self.f_low && self.f_high.is_finite()) {
+            return Err(error(
+                "expected finite dielectric corners 0 < f_low < f_high",
+            ));
+        }
+        validate_matrix(&self.delta_c, m, false)
+    }
+
+    fn dispersion(&self, f: f64) -> C {
+        let (lo, hi) = (self.f_low, self.f_high);
+        let width = hi - lo;
+        let log_ratio = |a: f64, b: f64| {
+            let q = (a - b) / b;
+            if q.is_finite() {
+                q.ln_1p()
+            } else {
+                a.ln() - b.ln()
+            }
+        };
+        let span = log_ratio(hi, lo);
+        let scale = f.max(lo);
+        let (x, y) = (lo / scale, f / scale);
+        // Separate scales keep the angle difference accurate both far above
+        // the band and for adjacent floating-point corner frequencies.
+        let top = f.max(hi);
+        let angle = (y * (width / top)).atan2(x * (hi / top) + y * (f / top));
+        let q = width / scale;
+        let re = if q < 1e150 {
+            0.5 * (q * (hi / scale + x) / (x * x + y * y)).ln_1p()
+        } else {
+            log_ratio(top, scale) + (hi / top).hypot(f / top).ln() - x.hypot(y).ln()
+        };
+        C::new(re / span, -angle / span)
+    }
+}
+
+fn validate_matrix(a: &[f64], m: usize, strict: bool) -> Result<()> {
+    if a.len() != m * m || a.iter().any(|v| !v.is_finite()) {
+        return Err(error("invalid RLGC matrix dimensions or coefficient"));
+    }
+    let mut coupled = false;
+    for i in 0..m {
+        let d = a[i * m + i];
+        if d < 0. || (strict && d == 0.) {
+            return Err(error("invalid RLGC diagonal"));
+        }
+        for j in 0..i {
+            if a[i * m + j] != a[j * m + i] {
+                return Err(error("expected symmetric RLGC matrices"));
+            }
+            coupled |= a[i * m + j] != 0.;
+        }
+    }
+    if coupled && !minors::definite(a, m, strict) {
+        return Err(error(
+            "expected positive definite L,C and positive semidefinite loss matrices",
+        ));
+    }
+    Ok(())
+}
+
+impl RlgcLine {
+    pub fn single(length: f64, r: f64, l: f64, g: f64, c: f64) -> Self {
+        Self {
+            length,
+            r: vec![r],
+            l: vec![l],
+            g: vec![g],
+            c: vec![c],
+            rs: None,
+            gd: None,
+        }
+    }
+
+    fn validate(&self) -> Result<usize> {
+        let m = (1..=4)
+            .find(|m| m * m == self.r.len())
+            .ok_or_else(|| error("expected one to four RLGC conductors"))?;
+        if !self.length.is_finite() || self.length <= 0. {
+            return Err(error("RLGC length must be finite and positive"));
+        }
+        for (a, strict) in [
+            (&self.r, false),
+            (&self.l, true),
+            (&self.g, false),
+            (&self.c, true),
+        ]
+        .into_iter()
+        .chain(self.rs.iter().chain(&self.gd).map(|a| (a, false)))
+        {
+            validate_matrix(a, m, strict)?;
+        }
+        Ok(m)
+    }
+
+    fn scalar_impedance_delay(&self) -> (f64, f64) {
+        // Neither L*C nor L/C need be representable. Apply a large length
+        // to the smaller root first, and a small length to the larger one.
+        let l = self.l[0].sqrt();
+        let c = self.c[0].sqrt();
+        let td = if self.length > 1. {
+            (self.length * l.min(c)) * l.max(c)
+        } else {
+            (self.length * l.max(c)) * l.min(c)
+        };
+        (l / c, td)
+    }
+
+    /// General dispersive O cards fit two cycles of flight-time phase.
+    pub(crate) fn ltra_model(&self) -> Result<RlgcModel> {
+        self.validate()?;
+        let (z0, td) = self.scalar_impedance_delay();
+        let band = 2. / td;
+        let hz: Vec<_> = (0..=96).map(|k| band * (f64::from(k) / 96.)).collect();
+        if let Some(model) = self.scalar_model(z0, &hz)? {
+            return Ok(model);
+        }
+        if !band.is_finite() {
+            return Err(error("unrepresentable RLGC transient synthesis band"));
+        }
+        self.fit_transient(1, z0, &hz, 12..=20)
+    }
+
+    /// Exact distributed response at a common positive real reference impedance.
+    pub fn scattering(&self, hz: f64, z0: f64) -> Result<Vec<C>> {
+        let m = self.validate()?;
+        self.response(m, hz, z0, None)
+    }
+
+    fn balanced(&self) -> bool {
+        [&self.r, &self.l, &self.g, &self.c]
+            .into_iter()
+            .chain(&self.rs)
+            .chain(&self.gd)
+            .all(|a| a[0] == a[3])
+    }
+
+    fn response(
+        &self,
+        m: usize,
+        hz: f64,
+        z0: f64,
+        ds: Option<&DjordjevicSarkar>,
+    ) -> Result<Vec<C>> {
+        if !hz.is_finite() || !z0.is_finite() || z0 <= 0. {
+            return Err(error("invalid RLGC frequency or reference impedance"));
+        }
+        let negative = hz < 0.;
+        let hz = hz.abs();
+        let dispersion = ds.map(|d| d.dispersion(hz));
+        let n = 2 * m;
+        if hz == 0. && m > 1 && self.g.iter().all(|&g| g == 0.) {
+            let (r, t) = minors::series_dc(&self.r, m, self.length, z0);
+            return port_scattering(&r, &t, m, false);
+        }
+        // Wave transfer acts on [forward; backward] with a common current
+        // orientation. Its generator has blocks [-A, B; -B, A], where
+        // A=(Z/Zref + Y Zref)/2 and B=(Z/Zref - Y Zref)/2.
+        let mut k = Matrix::default();
+        for i in 0..m {
+            for j in 0..m {
+                let idx = i * m + j;
+                let skin = self.rs.as_ref().map_or(0., |a| a[idx] * hz.sqrt());
+                let diel = self.gd.as_ref().map_or(0., |a| a[idx] * hz);
+                let z = C::new(self.r[idx] + skin, TAU * hz * self.l[idx] + skin);
+                let mut y = C::new(self.g[idx] + diel, TAU * hz * self.c[idx]);
+                if let Some((d, weight)) = ds.zip(dispersion) {
+                    y += C::new(-weight.im, weight.re) * (TAU * hz * d.delta_c[idx]);
+                }
+                // A normalized length can overflow or underflow even when
+                // the scaled impedance and admittance are representable.
+                let dissipative = z.re > 0. || y.re > 0.;
+                let z_scale = self.length / z0;
+                let z = if z_scale.is_normal() {
+                    z * z_scale
+                } else {
+                    C::new(z.re * self.length / z0, z.im * self.length / z0)
+                };
+                let y_scale = self.length * z0;
+                let y = if y_scale.is_normal() {
+                    y * y_scale
+                } else {
+                    (y * self.length) * z0
+                };
+                let a = z * 0.5 + y * 0.5;
+                if i == j && dissipative && a.re == 0. {
+                    return Err(error("RLGC propagation loss underflow"));
+                }
+                let b = z * 0.5 - y * 0.5;
+                k[i][j] = a * -1.;
+                k[i][m + j] = b;
+                k[m + i][j] = b * -1.;
+                k[m + i][m + j] = a;
+            }
+        }
+        if k.iter().flatten().any(|z| !z.is_finite()) {
+            return Err(error("unrepresentable RLGC propagation"));
+        }
+
+        // Connected components of the symmetric series/shunt matrices
+        // propagate independently. Extract both wave directions for each
+        // component before choosing its section length and passivity scale.
+        let mut out = if m == 1 {
+            scattering_block(k, 1, hz == 0. && self.g[0] == 0., false)?
+        } else {
+            let mut out = vec![C::default(); n * n];
+            let mut graph = crate::sparse_lu::CscPattern {
+                n: m,
+                col_ptr: vec![0],
+                row_idx: Vec::new(),
+            };
+            for row in &k[..m] {
+                graph.row_idx.extend(
+                    (0..m).filter(|&j| row[j] != C::default() || row[m + j] != C::default()),
+                );
+                graph.col_ptr.push(graph.row_idx.len());
+            }
+            for indices in graph.diagonal_blocks() {
+                let count = indices.len();
+                let ports: Vec<_> = indices
+                    .iter()
+                    .copied()
+                    .chain(indices.iter().map(|i| m + i))
+                    .collect();
+                let mut block = Matrix::default();
+                for (i, &row) in ports.iter().enumerate() {
+                    for (j, &col) in ports.iter().enumerate() {
+                        block[i][j] = k[row][col];
+                    }
+                }
+                let series_dc = hz == 0. && indices.iter().all(|&i| self.g[i * m + i] == 0.);
+                let balanced = count == 2
+                    && block[0][0] == block[1][1]
+                    && block[0][count] == block[1][count + 1];
+                let scattering = if series_dc && count > 1 {
+                    let r: Vec<_> = indices
+                        .iter()
+                        .flat_map(|&i| indices.iter().map(move |&j| self.r[i * m + j]))
+                        .collect();
+                    let (r, t) = minors::series_dc(&r, count, self.length, z0);
+                    port_scattering(&r, &t, count, false)?
+                } else {
+                    scattering_block(block, count, series_dc, balanced)?
+                };
+                for (i, &row) in ports.iter().enumerate() {
+                    for (j, &col) in ports.iter().enumerate() {
+                        out[row * n + col] = scattering[i * ports.len() + j];
+                    }
+                }
+            }
+            out
+        };
+        if negative {
+            for v in &mut out {
+                *v = v.conj();
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn scattering_block(mut k: Matrix, m: usize, series_dc: bool, balanced: bool) -> Result<Vec<C>> {
+    let n = 2 * m;
+    let (transfer, steps) = if series_dc {
+        // A scalar series impedance has K²=0, so I+K is exact.
+        for (i, row) in k.iter_mut().enumerate().take(n) {
+            row[i].re += 1.;
+        }
+        (k, 0)
+    } else {
+        short_section(k, n)?
+    };
+    let (r, t) = cascade(&transfer, m, steps)?;
+    port_scattering(&r, &t, m, balanced)
+}
+
+fn port_scattering(r: &Matrix, t: &Matrix, m: usize, balanced: bool) -> Result<Vec<C>> {
+    let n = 2 * m;
+    let mut out = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n {
+            let (a, b) = (i % m, j % m);
+            let (a, b) = if balanced && a == b {
+                (0, 0)
+            } else {
+                (a.min(b), a.max(b))
+            };
+            out.push(if i / m == j / m { r[a][b] } else { t[a][b] });
+        }
+    }
+    // The physical star product is contractive. Doubling can accumulate
+    // roundoff on a nearly lossless mode, which would make its thermal
+    // noise covariance indefinite. Only correct a numerical overshoot.
+    let norm = if m == 1 {
+        (r[0][0] + t[0][0]).abs().max((r[0][0] - t[0][0]).abs())
+    } else {
+        super::passivity::sigma(&out, n)
+    };
+    if !norm.is_finite() || norm > 1. + 1e-9 {
+        return Err(error("ill-conditioned RLGC scattering matrix"));
+    }
+    if norm > 1. {
+        let scale = norm.recip().next_down();
+        for v in &mut out {
+            *v = *v * scale;
+        }
+    }
+    Ok(out)
+}
+
+type Matrix = [[C; 8]; 8];
+
+fn identity(n: usize) -> Matrix {
+    let mut a = Matrix::default();
+    for (i, row) in a.iter_mut().take(n).enumerate() {
+        row[i].re = 1.;
+    }
+    a
+}
+
+fn product(a: &Matrix, b: &Matrix, n: usize) -> Matrix {
+    let mut c = Matrix::default();
+    for i in 0..n {
+        for (k, row) in b.iter().enumerate().take(n) {
+            for (v, &y) in c[i][..n].iter_mut().zip(row) {
+                *v += a[i][k] * y;
+            }
+        }
+    }
+    c
+}
+
+// Convert the short section to scattering before composing any long sections.
+// [b_far; a_far] = transfer [a_near; b_near]. With identical ends the
+// S-matrix is [R, T; T, R], with T = D^-1 and R = -T C for lower blocks C,D.
+// End-exchange symmetry follows from longitudinal uniformity. Reciprocity
+// makes each block symmetric even when no conductor matrices commute.
+fn cascade(transfer: &Matrix, m: usize, steps: i32) -> Result<(Matrix, Matrix)> {
+    let mut d = Matrix::default();
+    let mut minus_c = Matrix::default();
+    for i in 0..m {
+        for j in 0..m {
+            d[i][j] = transfer[m + i][m + j];
+            minus_c[i][j] = transfer[m + i][j] * -1.;
+        }
+    }
+    let mut t = solve(d, identity(m), m)?;
+    let mut r = product(&t, &minus_c, m);
+    // Redheffer star product of two identical sections. Eliminate the
+    // internal waves with X = (I - R R)^-1 T, then double the length.
+    for _ in 0..steps {
+        let rr = product(&r, &r, m);
+        let mut lhs = identity(m);
+        for i in 0..m {
+            for j in 0..m {
+                lhs[i][j] -= rr[i][j];
+            }
+        }
+        let x = solve(lhs, t, m)?;
+        let reflected = product(&t, &product(&r, &x, m), m);
+        t = product(&t, &x, m);
+        for i in 0..m {
+            for j in 0..m {
+                r[i][j] += reflected[i][j];
+            }
+        }
+    }
+    Ok((r, t))
+}
+
+fn solve(mut a: Matrix, mut b: Matrix, n: usize) -> Result<Matrix> {
+    for k in 0..n {
+        let p = (k..n)
+            .max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))
+            .unwrap();
+        a.swap(k, p);
+        b.swap(k, p);
+        let d = a[k][k];
+        if !d.is_finite() || d.abs() == 0. {
+            return Err(error("singular RLGC wave conversion"));
+        }
+        for j in 0..n {
+            a[k][j] = a[k][j] / d;
+            b[k][j] = b[k][j] / d;
+        }
+        for i in 0..n {
+            if i == k {
+                continue;
+            }
+            let factor = a[i][k];
+            for j in 0..n {
+                a[i][j] -= a[k][j] * factor;
+                b[i][j] -= b[k][j] * factor;
+            }
+        }
+    }
+    if b.iter().flatten().any(|z| !z.is_finite()) {
+        return Err(error("unrepresentable RLGC response"));
+    }
+    Ok(b)
+}
+
+// [6/6] Pade: exp(A) ~ P(-A)^-1 P(A). Scale the infinity norm to
+// at most 1/2 so the first omitted (degree 13) term is below roundoff.
+fn short_section(mut a: Matrix, n: usize) -> Result<(Matrix, i32)> {
+    let norm = a[..n]
+        .iter()
+        .map(|r| r[..n].iter().map(|z| z.abs()).sum())
+        .fold(0., f64::max);
+    if !norm.is_finite() || norm > 2_f64.powi(50) {
+        return Err(error("unresolvable RLGC propagation"));
+    }
+    let steps = (norm.log2() + 1.).ceil().max(0.) as i32;
+    let scale = 2_f64.powi(-steps);
+    for (i, row) in a.iter_mut().take(n).enumerate() {
+        let loss = row[i].re.abs();
+        let half_loss = 0.5 * (loss * scale);
+        // Diagnose a loss resolvable on the full line that is erased by
+        // scaling, rather than sub-roundoff loss of the full section.
+        if (loss > f64::EPSILON && 1. - half_loss == 1.) || (loss > 0. && half_loss == 0.) {
+            return Err(error("insufficient precision for RLGC short-section loss"));
+        }
+        for v in &mut row[..n] {
+            *v = *v * scale;
+        }
+    }
+    let mut power = identity(n);
+    let mut num = power;
+    let mut den = power;
+    let mut coeff = 1.;
+    for k in 1..=6 {
+        coeff *= f64::from(7 - k) / f64::from(k * (13 - k));
+        power = product(&power, &a, n);
+        for i in 0..n {
+            for j in 0..n {
+                let term = power[i][j] * coeff;
+                num[i][j] += term;
+                den[i][j] += if k % 2 == 0 { term } else { term * -1. };
+            }
+        }
+    }
+    Ok((solve(den, num, n)?, steps))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Distributed {
+    pub line: RlgcLine,
+    pub reference: f64,
+    pub dielectric: Option<DjordjevicSarkar>,
+    transient: Transient,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyLines {
+    HalfDelay,
+    Mixed,
+    Segmented,
+}
+
+#[derive(Clone, Debug)]
+enum Transient {
+    FrequencyOnly,
+    LegacyPureDelay,
+    PureDelay { tap: [WaveTap; 1] },
+    Segmented(Segmented),
+    Rational { band_hz: f64 },
+}
+
+/// Circuit realization of a physical line. A lossy wave model carries its
+/// port reference impedance and a segmented or rational transient response.
+/// A lossless Branin line carries its characteristic impedance.
+#[derive(Clone, Debug)]
+pub enum RlgcModel {
+    Branin { z0: f64, td: f64 },
+    Fitted { z0: f64, model: Arc<PassiveModel> },
+}
+
+impl RlgcModel {
+    /// Connect near-end ports followed by far-end ports. An ideal line returns
+    /// its two MNA branch currents for SPICE branch probes.
+    pub fn stamp(
+        &self,
+        b: &mut CircuitBuilder,
+        ports: &[(Node, Node)],
+    ) -> Result<Option<[Node; 2]>> {
+        match self {
+            Self::Branin { z0, td } => {
+                let &[(p1, n1), (p2, n2)] = ports else {
+                    return Err(error("expected two Branin ports"));
+                };
+                b.tline(Tline {
+                    p1,
+                    n1,
+                    p2,
+                    n2,
+                    z0: *z0,
+                    td: *td,
+                })
+                .map(Some)
+            }
+            Self::Fitted { z0, model } => {
+                let ports: Vec<_> = ports.iter().map(|&(p, n)| (p, n, *z0)).collect();
+                b.passive_nport(&ports, model.clone())?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl PassiveModel {
+    /// Exact distributed line for operating-point, small-signal, noise and
+    /// harmonic-balance analyses. No sampling grid or transient fit is needed.
+    /// Stamp the resulting model at its common real port reference `z0`.
+    pub fn from_rlgc_frequency(
+        line: &RlgcLine,
+        z0: f64,
+        dielectric: Option<DjordjevicSarkar>,
+    ) -> Result<Self> {
+        let m = line.validate()?;
+        if let Some(d) = &dielectric {
+            d.validate(m)?;
+            if line.gd.iter().flatten().any(|&g| g != 0.) {
+                return Err(error(
+                    "select either Djordjevic-Sarkar or GD dielectric loss",
+                ));
+            }
+        }
+        let dc = line.response(m, 0., z0, dielectric.as_ref())?;
+        Ok(Self {
+            delays: vec![0.; 2 * m],
+            direct: dc.into_iter().map(|v| v.re).collect(),
+            modes: Vec::new(),
+            scale: 1.,
+            rlgc: Some(Box::new(Distributed {
+                line: line.clone(),
+                reference: z0,
+                dielectric,
+                transient: Transient::FrequencyOnly,
+            })),
+        })
+    }
+
+    pub(super) fn require_transient(&self) -> Result<()> {
+        if self.frequency_only() {
+            return Err(error(
+                "frequency-domain RLGC line requires a transient realization for time stepping",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn frequency_only(&self) -> bool {
+        matches!(
+            self.rlgc.as_deref().map(|p| &p.transient),
+            Some(Transient::FrequencyOnly)
+        )
+    }
+
+    /// Physical S matrix used by circuit frequency analyses, including when
+    /// the time-domain realization of an RLGC line is an approximation.
+    pub fn frequency_scattering(&self, hz: f64) -> Result<Vec<C>> {
+        match self.rlgc.as_deref() {
+            Some(p) => p
+                .line
+                .response(self.ports() / 2, hz, p.reference, p.dielectric.as_ref()),
+            None if hz.is_finite() => Ok(self.realization_scattering(hz)),
+            None => Err(error("non-finite scattering frequency")),
+        }
+    }
+
+    pub(super) fn segmented(&self) -> Option<&Segmented> {
+        match &self.rlgc.as_ref()?.transient {
+            Transient::Segmented(line) => Some(line),
+            _ => None,
+        }
+    }
+    // Recreate the realization whose coefficients were bound into XAMSCKP2.
+    // Old input cells must be interpreted by the operator that wrote them.
+    pub(super) fn legacy_model(&self, version: LegacyLines) -> Result<Option<Self>> {
+        let Some(p) = self.rlgc.as_deref() else {
+            return Ok(None);
+        };
+        if version != LegacyLines::Segmented && matches!(p.transient, Transient::PureDelay { .. }) {
+            // Earlier distortionless lines used two half-delay histories and
+            // interval means. Preserve their in-flight waves and replay.
+            let mut model = self.clone();
+            model.rlgc.as_mut().unwrap().transient = Transient::LegacyPureDelay;
+            return Ok(Some(model));
+        }
+        if version != LegacyLines::HalfDelay
+            && p.line.r.len() == 1
+            && !self.frequency_only()
+            && p.line
+                .rs
+                .iter()
+                .chain(&p.line.gd)
+                .flatten()
+                .all(|&v| v == 0.)
+        {
+            let (z0, td) = p.line.scalar_impedance_delay();
+            let Some(line) = Segmented::legacy(&p.line, z0, td, p.reference)? else {
+                return Ok(None);
+            };
+            let reflection = line.taps[0].1;
+            let mut model =
+                Self::from_modes(vec![0.; 2], vec![reflection, 0., 0., reflection], vec![])?;
+            model.rlgc = self.rlgc.clone();
+            model.rlgc.as_mut().unwrap().transient = Transient::Segmented(line);
+            return Ok(Some(model));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn refine_band(&self, band: f64) -> Result<Option<Arc<Self>>> {
+        let Some(line) = self.segmented() else {
+            return Ok(None);
+        };
+        if band <= line.band_hz {
+            return Ok(None);
+        }
+        // Resolve the distributed flight phase between verification samples.
+        let cycles = band * line.td;
+        if 4. * cycles <= MAX_SECTIONS as f64 {
+            let intervals = (4. * cycles).ceil().max(96.) as usize;
+            let grid: Vec<_> = (0..=intervals)
+                .map(|i| band * (i as f64 / intervals as f64))
+                .collect();
+            let physical = self.rlgc.as_ref().unwrap();
+            if let Some(RlgcModel::Fitted { model, .. }) =
+                physical.line.scalar_model(physical.reference, &grid)?
+            {
+                return Ok(Some(model));
+            }
+        }
+        Err(error(format!("out-of-band RLGC transient: cannot verify segmented line through source bandwidth {band:e} Hz within the section budget")))
+    }
+    pub(super) fn transport_taps(&self) -> Option<(f64, &[WaveTap])> {
+        match &self.rlgc.as_ref()?.transient {
+            Transient::PureDelay { tap } => Some((tap[0].0, tap)),
+            Transient::Segmented(line) => Some((line.td, &line.taps)),
+            _ => None,
+        }
+    }
+    pub(super) fn fit_band_hz(&self) -> Option<f64> {
+        match self.rlgc.as_ref()?.transient {
+            Transient::Rational { band_hz } => Some(band_hz),
+            Transient::Segmented(ref s) => Some(s.band_hz),
+            Transient::PureDelay { .. } | Transient::LegacyPureDelay | Transient::FrequencyOnly => {
+                None
+            }
+        }
+    }
+
+    /// Synthesize on a strictly increasing grid beginning at DC. The order
+    /// counts real poles and both members of each complex pair. Reject fits
+    /// that require gain scaling or exceed 0.002 absolute S error at training
+    /// frequencies or quarter-interval holdouts. Constant scalar lines use their
+    /// native Branin impedance and lumped R/G sections when lossy. Zero-G coupled
+    /// transient fits require balanced conductors for the full-band modal
+    /// passivity check. For frequency analyses alone, use
+    /// [`Self::from_rlgc_frequency`] to evaluate the distributed response directly.
+    pub fn from_rlgc(line: &RlgcLine, z0: f64, hz: &[f64], order: usize) -> Result<RlgcModel> {
+        line.synthesize(z0, hz, order..=order)
+    }
+}
+
+impl RlgcLine {
+    fn fitted(&self, z0: f64, mut model: PassiveModel, transient: Transient) -> RlgcModel {
+        model.rlgc = Some(Box::new(Distributed {
+            line: self.clone(),
+            reference: z0,
+            dielectric: None,
+            transient,
+        }));
+        RlgcModel::Fitted {
+            z0,
+            model: Arc::new(model),
+        }
+    }
+
+    fn scalar_model(&self, reference: f64, hz: &[f64]) -> Result<Option<RlgcModel>> {
+        let (z0, td) = self.scalar_impedance_delay();
+        if !td.is_finite() || td <= 0. || !z0.is_finite() || z0 <= 0. {
+            return Err(error("unrepresentable RLGC impedance or delay"));
+        }
+        if self.rs.iter().chain(&self.gd).flatten().any(|&v| v != 0.) {
+            return Ok(None);
+        }
+        if self.r[0] == 0. && self.g[0] == 0. {
+            return Ok(Some(RlgcModel::Branin { z0, td }));
+        }
+        let matched = |a: f64, b: f64| {
+            a.is_finite()
+                && b.is_finite()
+                && (a - b).abs() <= 4. * f64::EPSILON * a.abs().max(b.abs())
+        };
+        let alpha = self.r[0] / z0;
+        if matched(reference, z0) && matched(alpha, self.g[0] * z0) {
+            let gain = (-self.length * alpha).exp();
+            let model =
+                PassiveModel::from_modes(vec![td * 0.5; 2], vec![0., gain, gain, 0.], vec![])?;
+            return Ok(Some(self.fitted(
+                reference,
+                model,
+                Transient::PureDelay {
+                    tap: [(td, 0., gain)],
+                },
+            )));
+        }
+        let Some(segmented) = Segmented::new(self, z0, td, reference, hz)? else {
+            return Ok(None);
+        };
+        let reflection = segmented.taps[0].1;
+        let model =
+            PassiveModel::from_modes(vec![0.; 2], vec![reflection, 0., 0., reflection], vec![])?;
+        Ok(Some(self.fitted(
+            reference,
+            model,
+            Transient::Segmented(segmented),
+        )))
+    }
+
+    fn synthesize(&self, z0: f64, hz: &[f64], orders: RangeInclusive<usize>) -> Result<RlgcModel> {
+        let m = self.validate()?;
+        if !z0.is_finite()
+            || z0 <= 0.
+            || hz.len() < 2
+            || hz[0] != 0.
+            || hz.iter().any(|f| !f.is_finite())
+            || hz.windows(2).any(|p| p[1] <= p[0])
+        {
+            return Err(error("invalid RLGC reference impedance or synthesis grid"));
+        }
+        if m == 1 {
+            if let Some(model) = self.scalar_model(z0, hz)? {
+                return Ok(model);
+            }
+        } else if self.g.iter().all(|&v| v == 0.) && (m != 2 || !self.balanced()) {
+            // DC touches unit gain. The four-port modal passivity certificate
+            // at that boundary requires conductor-exchange symmetry.
+            return Err(error(
+                "zero-G coupled RLGC synthesis requires balanced conductors",
+            ));
+        }
+        self.fit_transient(m, z0, hz, orders)
+    }
+
+    fn fit_transient(
+        &self,
+        m: usize,
+        z0: f64,
+        hz: &[f64],
+        orders: RangeInclusive<usize>,
+    ) -> Result<RlgcModel> {
+        // A midpoint alone could alias an even number of entire wavelengths.
+        // Bound the longest lossless flight time by the two matrix norms.
+        let norm = |a: &[f64]| {
+            a.chunks(m)
+                .map(|row| row.iter().map(|v| v.abs()).sum())
+                .fold(0., f64::max)
+        };
+        let flight = self.length * norm(&self.l).sqrt() * norm(&self.c).sqrt();
+        if hz.windows(2).any(|p| (p[1] - p[0]) * flight >= 0.5) {
+            return Err(error("frequency grid does not resolve RLGC flight times"));
+        }
+        let n = 2 * m;
+        let mut data = Vec::with_capacity(hz.len() * n * n);
+        for &f in hz {
+            data.extend(self.response(m, f, z0, None)?);
+        }
+        let delays = vec![0.; n];
+
+        // Retry the LTRA card's automatic order on the same physical data.
+        // Different orders can have different out-of-band feedthrough.
+        let mut failure = error("unresolved RLGC fit");
+        for order in orders {
+            let model = match PassiveModel::fit(n, hz, &data, order, Some(&delays)) {
+                Ok(model) => model,
+                Err(e) => {
+                    failure = e;
+                    continue;
+                }
+            };
+            if model.passivity_scale() != 1. {
+                failure = error(format!(
+                    "RLGC fit requires passivity scaling ({})",
+                    model.passivity_scale()
+                ));
+                continue;
+            }
+            // For G=0, a matched far end gives 2 Zref S11 = length R S21.
+            // Check the inferred series drop separately: an absolute S tolerance
+            // alone would allow substantial relative error on a low-ohm line.
+            if self.g.iter().all(|&v| v == 0.) && self.r.iter().any(|&v| v != 0.) {
+                let dc = model.scattering(0.);
+                let mut series = 0_f64;
+                let mut residual = 0_f64;
+                for i in 0..m {
+                    for j in 0..m {
+                        let drop: f64 = (0..m)
+                            .map(|k| self.length * self.r[i * m + k] * dc[(m + k) * n + j].re)
+                            .sum();
+                        series = series.max(drop.abs());
+                        residual = residual.max((2. * z0 * dc[i * n + j].re - drop).abs());
+                    }
+                }
+                if residual > 1e-9 * series {
+                    failure = error("unresolved RLGC DC series resistance");
+                    continue;
+                }
+            }
+            let agrees = |f, exact: &[C]| {
+                model
+                    .scattering(f)
+                    .iter()
+                    .zip(exact)
+                    .all(|(&a, &b)| (a - b).abs() <= 2e-3)
+            };
+            if !hz
+                .iter()
+                .zip(data.chunks_exact(n * n))
+                .all(|(&f, s)| agrees(f, s))
+            {
+                failure = error("unresolved RLGC fit on sample grid");
+                continue;
+            }
+            let mut resolved = true;
+            'grid: for interval in hz.windows(2) {
+                for fraction in [0.25, 0.5, 0.75] {
+                    let f = interval[0] + (interval[1] - interval[0]) * fraction;
+                    if !agrees(f, &self.response(m, f, z0, None)?) {
+                        resolved = false;
+                        break 'grid;
+                    }
+                }
+            }
+            if resolved {
+                return Ok(self.fitted(
+                    z0,
+                    model,
+                    Transient::Rational {
+                        band_hz: hz[hz.len() - 1],
+                    },
+                ));
+            }
+            failure = error("unresolved RLGC dispersion between samples");
+        }
+        Err(failure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn three_conductors() -> RlgcLine {
+        let identity = vec![1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        RlgcLine {
+            length: 1.,
+            r: vec![0.; 9],
+            l: identity.clone(),
+            g: vec![0.; 9],
+            c: identity,
+            rs: None,
+            gd: None,
+        }
+    }
+
+    #[test]
+    fn independent_blocks_preserve_weak_attenuation_and_bosma_noise() -> Result<()> {
+        let mut line = three_conductors();
+        // Put the isolated, strongly attenuated conductor between the weak
+        // conductors to exercise port ordering for a non-contiguous block.
+        line.r = vec![0.125, 0., 0., 0., 2_f64.powi(50), 0., 0., 0., 0.125];
+        for coupling in [0., 0.0625] {
+            line.r[2] = coupling;
+            line.r[6] = coupling;
+            line.g = line.r.clone();
+            let s = line.scattering(0., 1.)?;
+            let noise = super::super::noise::bosma_modes(&s, 6, 1.)?;
+            for (sign, attenuation) in [(1., 0.125 + coupling), (-1., 0.125 - coupling)] {
+                let t = s[3] + s[5] * sign;
+                assert!((t.re - (-attenuation).exp()).abs() < 2e-14);
+                assert!(s[0].abs() + s[2].abs() < 1e-14);
+                let power: f64 = noise
+                    .iter()
+                    .map(|v| (v[0] + v[2] * sign).abs().powi(2) / 2.)
+                    .sum();
+                assert!((power - (1. - (-2. * attenuation).exp())).abs() < 5e-14);
+            }
+            assert_eq!(s[10], C::default());
+        }
+        // In a coupled block the short section must signal precision loss
+        // if its weak diagonal attenuation would disappear in the Pade sum.
+        line.r[1] = 0.03125;
+        line.r[3] = 0.03125;
+        line.g = line.r.clone();
+        assert!(line
+            .scattering(0., 1.)
+            .unwrap_err()
+            .to_string()
+            .contains("precision"));
+        let subnormal = f64::from_bits(1);
+        assert!(RlgcLine::single(1., subnormal, 1., subnormal, 1.)
+            .scattering(0., 1.)
+            .unwrap_err()
+            .to_string()
+            .contains("underflow"));
+        Ok(())
+    }
+
+    #[test]
+    fn dielectric_semidefinite_boundary_and_large_series_nullspace() -> Result<()> {
+        let mut line = three_conductors();
+        line.r.fill(2_f64.powi(54));
+        let delta = |off| DjordjevicSarkar {
+            f_low: 1e6,
+            f_high: 1e9,
+            delta_c: vec![1., off, 1., off, 1., 1., 1., 1., 2.],
+        };
+        // (1,1,-1) is a null vector at zero and has energy -2^-54
+        // after the perturbation, despite a rounded zero Schur pivot.
+        assert!(
+            PassiveModel::from_rlgc_frequency(&line, 1., Some(delta(-2_f64.powi(-55)))).is_err()
+        );
+        let model = PassiveModel::from_rlgc_frequency(&line, 1., Some(delta(0.)))?;
+        let s = model.frequency_scattering(0.)?;
+        let rho = 1. / (3. + 2_f64.powi(-53));
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((s[i * 6 + j].re - rho).abs() < 1e-15);
+                assert!((s[i * 6 + j + 3].re - (f64::from(i == j) - rho)).abs() < 1e-15);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sections_adapt_to_the_grid_and_report_the_bragg_frequency() -> Result<()> {
+        let line = RlgcLine::single(1., 10., 250e-9, 0., 100e-12);
+        let (reference, td) = line.scalar_impedance_delay();
+        let mut bragg_frequencies = vec![];
+        for cycles in [2., 48.] {
+            let grid: Vec<_> = (0..=96)
+                .map(|i| (f64::from(i) / 96.) * cycles / td)
+                .collect();
+            let RlgcModel::Fitted { model, .. } =
+                PassiveModel::from_rlgc(&line, reference, &grid, 0)?
+            else {
+                panic!()
+            };
+            let s = model.segmented().unwrap();
+            assert!(s.taps.len() <= 8193);
+            // The first reflection travels two sections. Its round-trip time
+            // is the reciprocal of the section Bragg frequency N/(2*td).
+            let bragg_hz = 1. / s.taps[1].0;
+            bragg_frequencies.push(bragg_hz);
+            let verified_hz = model.fit_band_hz().unwrap();
+            assert_eq!(Some(verified_hz), grid.last().copied());
+            assert!(verified_hz < bragg_hz);
+            for interval in grid.windows(2) {
+                let f = interval[0] + 0.37 * (interval[1] - interval[0]);
+                for (a, b) in model
+                    .scattering(f)
+                    .into_iter()
+                    .zip(line.scattering(f, reference)?)
+                {
+                    assert!((a - b).abs() <= 0.002);
+                }
+            }
+        }
+        assert!(bragg_frequencies[1] > bragg_frequencies[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn diffusive_and_trapped_lines_bypass_segment_synthesis() -> Result<()> {
+        let diffusive = RlgcLine::single(0.02, 3162. * 50. / 0.02, 250e-9, 0., 100e-12);
+        let trapped = RlgcLine::single(1., 10., 250e-9, 0., 100e-12);
+        for (line, reference) in [(&diffusive, 50.), (&trapped, 50_000.)] {
+            assert!(line.scalar_model(reference, &[0., 1e6])?.is_none());
+        }
+        let RlgcModel::Fitted { model, .. } = diffusive.ltra_model()? else {
+            panic!()
+        };
+        assert!(model.segmented().is_none() && model.pole_count() > 0);
+        let grid: Vec<_> = (0..=96).map(|i| f64::from(i) * 1e4).collect();
+        let RlgcModel::Fitted { model, .. } = PassiveModel::from_rlgc(&trapped, 50_000., &grid, 8)?
+        else {
+            panic!()
+        };
+        assert!(model.segmented().is_none() && model.pole_count() > 0);
+        Ok(())
+    }
+}

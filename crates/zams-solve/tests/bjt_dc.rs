@@ -1,0 +1,646 @@
+use zams_solve::{linear::Backend, *};
+
+const KELVIN: f64 = 300.15;
+const VT: f64 = KELVIN * (1.380649e-23 / 1.602176634e-19);
+
+fn stamp(device: &Bjt, x: &[f64]) -> LocalStamp {
+    let mut out = LocalStamp::default();
+    device.evaluate(
+        &EvalPoint {
+            x,
+            time: 0.,
+            init_lim: false,
+            enable_lim: false,
+            tran: false,
+        },
+        &mut out,
+    );
+    out
+}
+
+fn bjt(kind: BjtType, model: BjtModel) -> Bjt {
+    Bjt::new(kind, [Node(0), Node(1), Node(2), Node(3)], model, KELVIN).unwrap()
+}
+
+fn close(actual: f64, expected: f64, tol: f64) {
+    assert!(
+        (actual - expected).abs() <= tol,
+        "actual {actual:e}, expected {expected:e}, tolerance {tol:e}"
+    );
+}
+
+#[test]
+fn jacobian_matches_terminal_finite_differences() -> Result<()> {
+    let mut model = BjtModel::default();
+    for (name, value) in [
+        ("IS", 3e-15),
+        ("BF", 70.),
+        ("BR", 2.5),
+        ("NF", 1.04),
+        ("NR", 1.13),
+        ("VAF", 54.),
+        ("VAR", 22.),
+        ("IKF", 1e-3),
+        ("IKR", 8e-4),
+        ("ISE", 5e-13),
+        ("NE", 1.7),
+        ("ISC", 7e-13),
+        ("NC", 1.9),
+    ] {
+        model.set(name, value)?;
+    }
+    for (kind, sign) in [(BjtType::Npn, 1.), (BjtType::Pnp, -1.)] {
+        let device = bjt(kind, model);
+        for (vbe, vbc) in [
+            (0., 0.),
+            (-0.15, -0.09),
+            (0.62, -0.4),
+            (-0.35, 0.68),
+            (0.73, 0.68),
+            (0.84, 0.75),
+            (0.71, 0.86),
+        ] {
+            let x = [0.13 - sign * vbc, 0.13, 0.13 - sign * vbe, -0.24];
+            let op = stamp(&device, &x);
+            close(op.f.iter().sum(), 0., 1e-15);
+            assert_eq!(op.f[3], 0.);
+            assert!(op.q.iter().chain(&op.jq).all(|&v| v == 0.));
+            for col in 0..4 {
+                let h = 1e-6;
+                let mut hi = x;
+                let mut lo = x;
+                hi[col] += h;
+                lo[col] -= h;
+                let hi = stamp(&device, &hi);
+                let lo = stamp(&device, &lo);
+                for row in 0..4 {
+                    let fd = (hi.f[row] - lo.f[row]) / (2. * h);
+                    let g = op.jf[4 * row + col];
+                    // Check every entry against the row scale, then against its own
+                    // scale down to the precision of subtracting two DC currents.
+                    let scale = op.jf[4 * row..4 * row + 4]
+                        .iter()
+                        .map(|g| g.abs())
+                        .fold(0., f64::max);
+                    close(g, fd, 1e-7 * scale.min(1.));
+                    let roundoff = 4. * f64::EPSILON * (hi.f[row].abs() + lo.f[row].abs()) / h;
+                    close(g, fd, 1e-7 * g.abs() + roundoff);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn each_junction_limits_independently_and_uses_the_80_vt_tangent() -> Result<()> {
+    for (kind, sign) in [(BjtType::Npn, 1.), (BjtType::Pnp, -1.)] {
+        let mut model = BjtModel::default();
+        model.set("nr", 1.25)?;
+        let device = bjt(kind, model);
+        let old = [0.; 4];
+        let be_only = [0., 0., -2. * sign, 0.];
+        let bc_only = [-3. * sign, 0., 0., 0.];
+        let be = device.damping(&old, &be_only);
+        let bc = device.damping(&old, &bc_only);
+        close(be, VT * (2. / VT).ln() / 2., 1e-15);
+        close(bc, 1.25 * VT * (3. / (1.25 * VT)).ln() / 3., 1e-15);
+        assert_eq!(
+            device.damping(&old, &[bc_only[0], 0., be_only[2], 0.]),
+            be.min(bc)
+        );
+        assert_eq!(device.damping(&old, &old), 1.);
+        for (pin, scale) in [(2, VT), (0, 1.25 * VT)] {
+            for z in [79.99_f64, 80., 80.01, 1e3] {
+                let mut x = old;
+                x[pin] = -sign * z * scale;
+                let op = stamp(&device, &x);
+                let i = 1e-16 * (z.min(80.).exp_m1() + 80f64.exp() * (z - 80.).max(0.));
+                let g = 1e-16 * z.min(80.).exp() / scale;
+                // For BE excitation IC is the transport current. For BC excitation IE
+                // is its opposite. Both have unit gain in the default transport model.
+                let row = if pin == 2 { 0 } else { 2 };
+                close(op.f[row], sign * i, 1e-13 * i);
+                close(op.jf[4 * row + pin], -g, 1e-13 * g);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn spice(s: &str) -> Result<Circuit> {
+    unsafe { parse_spice_str(s, None)?.build_circuit() }
+}
+
+#[test]
+fn q_cards_match_gummel_poon_terminal_currents() -> Result<()> {
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        for (kind, sign) in [("NPN", 1.), ("PNP", -1.)] {
+            for (be, bc) in [(0.72, -0.2), (0.74, 0.66), (-0.2, 0.74)] {
+                let c = build(&format!(
+                    "* intrinsic Q\nVB b 0 {}\nVC c 0 {}\nVE e 0 0\nVS s 0 -0.4\nQ1 c b e s model\n.model model {kind}(IS=2f BF=64 BR=3 NF=1.02 NR=1.06 VAF=70 VAR=25 IKF=2m IKR=3m ISE=4p NE=1.4 ISC=3p NC=1.8)",
+                    sign*be, sign*(be-bc)
+                ))?;
+                let x = c.dc(0., &Backend::Auto)?;
+                let f = 2e-15 * (be / (1.02 * VT)).exp_m1();
+                let r = 2e-15 * (bc / (1.06 * VT)).exp_m1();
+                let qb = (1. + (1. + 4. * (f / 2e-3 + r / 3e-3)).sqrt())
+                    / (2. * (1. - bc / 70. - be / 25.));
+                let ibe = f / 64. + 4e-12 * (be / (1.4 * VT)).exp_m1();
+                let ibc = r / 3. + 3e-12 * (bc / (1.8 * VT)).exp_m1();
+                let transport = (f - r) / qb;
+                for (name, i) in [
+                    ("vc", transport - ibc),
+                    ("vb", ibe + ibc),
+                    ("ve", -transport - ibe),
+                    ("vs", 0.),
+                ] {
+                    close(
+                        x[c.branch(name).unwrap().0],
+                        -sign * i,
+                        1e-12 + 1e-7 * i.abs(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_q_model_cards_and_scoped_models() -> Result<()> {
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        for key in [
+            "KF", "AF", "XCJC", "ITF", "VTF", "XTF", "RCO", "VO", "PTF", "TYPO",
+        ] {
+            let e = build(&format!("* bad\n.model bad PNP({key}=0)\nQ1 c b e 0 bad"))
+                .err()
+                .unwrap();
+            let msg = e.to_string().to_ascii_lowercase();
+            assert!(
+                msg.contains("unsupported") && msg.contains(&key.to_ascii_lowercase()),
+                "{msg}"
+            );
+        }
+        for params in [
+            "TNOM=-273.15",
+            "LEVEL=2",
+            "RC=-1",
+            "RBM=-1",
+            "EG=-1",
+            "NF=0",
+            "IS=-1",
+            "ISC=-1",
+            "BF=20 bf=30",
+            "CJE=-1p",
+            "VJC=0",
+            "MJS=-.1",
+            "FC=1",
+            "TF=-2n",
+            "TR=-1n",
+        ] {
+            assert!(build(&format!("* bad\n.model bad NPN({params})\nQ1 c b e 0 bad")).is_err());
+        }
+        assert!(build("* bad\n.model sw1 SW\nQ1 c b e 0 sw1").is_err());
+    }
+    let c = spice("* scoped Q\n.subckt cell c b\nQ1 c b 0 local\n.model local NPN(IS=3f)\n.ends\nX1 a b cell\nX2 d b cell\nVC a 0 1\nVD d 0 1\nVB b 0 0.6")?;
+    let x = c.dc(0., &Backend::Auto)?;
+    let current = x[c.branch("vc").unwrap().0];
+    assert!(current < -1e-6);
+    close(current, x[c.branch("vd").unwrap().0], 1e-14);
+    Ok(())
+}
+
+#[test]
+fn cold_dc_solves_a_diode_connected_q_at_deck_temperature() -> Result<()> {
+    let kelvin = 75. + 273.15;
+    let vt = VT * kelvin / KELVIN;
+    let isat = 1e-15 * (kelvin / KELVIN).powi(3) * (1.11 * (VT.recip() - vt.recip())).exp();
+    let vbe = vt * (2e-3 / (isat * (1. + 1. / 79.))).ln_1p();
+    for (kind, sign) in [("NPN", 1.), ("PNP", -1.)] {
+        let c = spice(&format!(
+            "* tied collector and base\n.temp 75\nI1 0 b {}\nQ1 b b 0 dm\n.model dm {kind}(IS=1f BF=79)",
+            sign * 2e-3
+        ))?;
+        let x = c.dc(0., &Backend::Auto)?;
+        close(x[c.node("b").unwrap().0], sign * vbe, 1e-7);
+    }
+    Ok(())
+}
+
+#[test]
+fn temperature_sweep_matches_ngspice_47() -> Result<()> {
+    // ngspice-47 .op (reltol=1e-10): VBE at 2 mA and IC at VBE=.62 V, VCE=1 V.
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        for (kind, sign) in [("NPN", 1.), ("PNP", -1.)] {
+            for (options, params, vbe, ic) in [
+                (".options temp=27", "", 0.73227691, 2.5724086e-5),
+                (".temp 75", "", 0.65851928, 5.4697369e-4),
+                (
+                    ".options temp=20 tnom=15",
+                    "EG=.98 XTI=2.1",
+                    0.69728133,
+                    9.2674635e-5,
+                ),
+                (
+                    ".options temp=80 tnom=15",
+                    "EG=.98 XTI=2.1",
+                    0.62751625,
+                    1.5427773e-3,
+                ),
+                (
+                    ".options temp=80 tnom=15",
+                    "EG=.98 XTI=2.1 TNOM=35",
+                    0.70975808,
+                    1.0342738e-4,
+                ),
+            ] {
+                let c = build(&format!("* temperature sweep\n{options}\nI1 0 b {}\nQ1 b b 0 dm\nVC c 0 {sign}\nVB vb 0 {}\nQ2 c vb 0 dm\n.model dm {kind}(IS=1f BF=79 {params})", sign*2e-3, sign*0.62))?;
+                let x = c.dc(0., &Backend::Auto)?;
+                close(x[c.node("b").unwrap().0], sign * vbe, 2e-6);
+                close(x[c.branch("vc").unwrap().0], -sign * ic, ic * 5e-5);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn q_area_scales_currents_and_charges_in_both_readers() -> Result<()> {
+    let model = ".model dut npn (IS=1f BF=50 IKF=.3m CJE=1p CJC=2p CJS=3p TF=1n)";
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        let measure = |instance: &str| -> Result<(f64, Complex64)> {
+            // A node named 'dut' also exercises the 4-terminal interpretation.
+            let c = build(&format!("* area\n.param scale=2.5\nVC c 0 1 AC 1\nVB b 0 .69\nVS sub 0 0\nVother dut 0 0\nQ1 c b 0 {instance}\n{model}"))?;
+            let vc = c.branch("vc").unwrap().0;
+            let dc = c.dc(0., &Backend::Auto)?[vc];
+            let ac = c.map_ac_frequencies(&[1e6], None, 1, &Backend::Auto, |p| p.x[vc])?;
+            Ok((dc, ac[0]))
+        };
+        let (unit_dc, unit_ac) = measure("dut dut")?;
+        for instance in [
+            "dut 2.5",
+            "dut AREA = scale",
+            "sub dut area={scale}",
+            "dut scale",
+            "dut {scale}",
+            "dut { (scale + 2.5) / 2 }",
+            "sub dut 2.5",
+            "sub dut {scale}",
+        ] {
+            let (dc, ac) = measure(instance)?;
+            close(dc, 2.5 * unit_dc, 1e-12);
+            close(ac.im, 2.5 * unit_ac.im, 1e-14);
+        }
+        for area in ["0", "-1", "missing"] {
+            assert!(build(&format!("* bad area\nQ1 c b 0 dut {area}\n{model}")).is_err());
+        }
+    }
+    let c = spice("* scoped area\nVC c 0 1\nVD d 0 1\nVB b 0 .65\n.subckt cell c b scale=1\nQ1 c b 0 local {scale}\n.model local NPN(IS=1f)\n.ends\nX1 c b cell\nX2 d b cell scale=3")?;
+    let x = c.dc(0., &Backend::Auto)?;
+    close(
+        x[c.branch("vd").unwrap().0],
+        3. * x[c.branch("vc").unwrap().0],
+        1e-12,
+    );
+    // An override can make a lexically valid model name numeric in one instance.
+    let deck = parse_spice_str("* ambiguous substrate\n.model sa npn\n.model nscale npn\n.subckt cell c b sa\nQ1 c b 0 sa nscale\n.ends\nX1 c b s cell\nX2 c b s cell nscale=2", None)?;
+    let pins = deck.elements();
+    assert_eq!(
+        (pins[0].nodes[3].as_str(), pins[1].nodes[3].as_str()),
+        ("s", "0")
+    );
+    Ok(())
+}
+
+#[test]
+fn shot_noise_at_clamped_junctions_matches_terminal_currents() -> Result<()> {
+    const Q: f64 = 1.602176634e-19;
+    const H: f64 = 1e-9;
+    for (kind, sign) in [("npn", 1.), ("pnp", -1.)] {
+        let circuit = spice(&format!("* isolated shot noise\nVC c 0 {sign}\nVB b 0 {}\nVD d 0 .62\nIC 0 c 0\nIB 0 b 0\nID 0 d 0\nQ1 c b 0 m\nD1 d 0 dm\n.model m {kind}(IS=1f BF=80)\n.model dm D(IS=2f)", sign*0.62))?;
+        let rows = ["vc", "vb", "vd"].map(|name| circuit.branch(name).unwrap());
+        let bias = circuit.dc(0., &Backend::Auto)?;
+        let expected = rows.map(|n| 2. * Q * bias[n.0].abs());
+        for ((row, input), psd) in rows.into_iter().zip(["ic", "ib", "id"]).zip(expected) {
+            let noise = circuit.noise_sweep(&[1e3], (row, GROUND), input, &Backend::Auto)?;
+            close(noise[0].output_psd, psd, 1e-10 * psd);
+        }
+
+        let mut sim = Simulator::new(
+            circuit,
+            Config {
+                method: Method::SpiceTrap,
+                initial_step: H,
+                max_step: H,
+                adaptive: false,
+                white_noise_seed: Some(7345),
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        sim.step(H)?;
+        let mut squares = [0.; 3];
+        let mut cross = 0.;
+        const N: usize = 2048;
+        for i in 1..=N {
+            let left = rows.map(|n| sim.voltage(n));
+            sim.step((i + 1) as f64 * H)?;
+            let sample: [f64; 3] = std::array::from_fn(|k| {
+                let average = 0.5 * (left[k] + sim.voltage(rows[k])) - bias[rows[k].0];
+                average * (2. * H / expected[k]).sqrt()
+            });
+            for (sq, z) in squares.iter_mut().zip(sample) {
+                *sq += z * z;
+            }
+            cross += sample[0] * sample[1];
+        }
+        for sq in squares {
+            close(sq / N as f64, 1., 0.12);
+        }
+        close(cross / N as f64, 0., 0.1);
+    }
+    Ok(())
+}
+
+#[test]
+fn sensitivity_reports_unsupported_bjt_in_a_mixed_deck() -> Result<()> {
+    let circuit = spice("* sensitivity\nV1 v 0 1 AC 1\nR1 v b 1k\nQ1 b b 0 m\n.model m NPN")?;
+    let output = (circuit.node("b").unwrap(), GROUND);
+    for result in [
+        circuit.dc_sensitivity(output, &Backend::Auto),
+        circuit.ac_sensitivity(&[1e3], output, &Backend::Auto),
+    ] {
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("BJT") && message.contains("unsupported"),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn periodic_shot_noise_uses_junction_sources_at_orbit_bias() -> Result<()> {
+    use floquet::{ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum, Shooting};
+    let mut builder = CircuitBuilder::new();
+    let [c, b, d] = ["c", "b", "d"].map(|s| builder.node(s));
+    let vc = builder.voltage(c, GROUND, Source::Dc(1.));
+    let vb = builder.voltage(b, GROUND, Source::Dc(0.62));
+    let vd = builder.voltage(d, GROUND, Source::Dc(0.60));
+    let q = Bjt::new(
+        BjtType::Npn,
+        [c, b, GROUND, GROUND],
+        BjtModel::default(),
+        KELVIN,
+    )?;
+    let index = builder.bjt(q);
+    builder.diode_model(d, GROUND, DiodeModel::default())?;
+    let sim = Simulator::new(
+        builder.build()?,
+        Config {
+            method: Method::BackwardEuler,
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            adaptive: false,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    let orbit = ForcedOrbit::shoot(
+        &sim,
+        Shooting {
+            period: 32e-9,
+            atol: 1e-9,
+            rtol: 1e-7,
+            max_newton: 3,
+        },
+    )?;
+    for sense in [vc, vb, vd] {
+        let psd = orbit.pnoise(0., sense, NoiseReadout::TimeAverage, |_, x| {
+            Ok(sim
+                .circuit
+                .bjt_white_noise(index, x)
+                .chain(sim.circuit.diode_white_noise(0, x))
+                .map(|(p, n, s)| NoiseSource::between(p, n, NoiseSpectrum::White(s)))
+                .collect())
+        })?;
+        let expected = 2. * 1.602176634e-19 * sim.voltage(sense).abs();
+        close(psd, expected, 1e-10 * expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_substrate_wins_when_model_is_also_an_area_parameter() -> Result<()> {
+    let deck = "* grouped pins\n.param pm=3\n.model sub npn\n.model pm pnp\nVb b 0 -0.6\nVc c 0 -1\nQ1 (c b 0 sub) pm\nRs sub 0 1";
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        let c = build(deck)?;
+        let x = c.dc(0., &Backend::Auto)?;
+        assert!(x[c.branch("vc").unwrap().0] > 1e-7);
+        let three = build(&deck.replace("(c b 0 sub) pm", "(c b 0) pm 2"))?;
+        let y = three.dc(0., &Backend::Auto)?;
+        assert!(
+            (y[three.branch("vc").unwrap().0] / x[c.branch("vc").unwrap().0] - 2.).abs() < 1e-8
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn base_resistance_tangent_matches_terminal_differences() -> Result<()> {
+    let terminals = [Node(0), Node(1), Node(2), Node(3)];
+    for (kind, sign) in [(BjtType::Npn, 1.), (BjtType::Pnp, -1.)] {
+        for irb in [0., 1e-5] {
+            let mut model = BjtModel::default();
+            for (k, v) in [
+                ("rc", 10.),
+                ("re", 5.),
+                ("rb", 500.),
+                ("rbm", 20.),
+                ("irb", irb),
+                ("vaf", 15.),
+                ("var", 8.),
+                ("ikf", 2e-4),
+                ("ikr", 5e-5),
+            ] {
+                model.set(k, v)?;
+            }
+            let mut primes = (4..7).map(Node);
+            let device = Bjt::with_prime_nodes(kind, terminals, model, KELVIN, 2., || {
+                primes.next().unwrap()
+            })?;
+            assert_eq!(
+                device.nodes(),
+                &[
+                    Node(4),
+                    Node(5),
+                    Node(6),
+                    Node(3),
+                    Node(0),
+                    Node(1),
+                    Node(2)
+                ]
+            );
+            for (be, bc) in [(-0.1, -0.2), (0.24, -0.1), (0.7, 0.6), (0.86, -0.1)] {
+                let x = [-bc, 0., -be, 0., -bc + 0.023, 0.09, -be - 0.013].map(|v| sign * v);
+                let op = stamp(&device, &x);
+                assert!(op.f.iter().sum::<f64>().abs() <= 1e-13);
+                for col in 0..7 {
+                    let mut hi = x;
+                    let mut lo = x;
+                    let h = 5e-7;
+                    hi[col] += h;
+                    lo[col] -= h;
+                    let hi = stamp(&device, &hi);
+                    let lo = stamp(&device, &lo);
+                    for row in 0..7 {
+                        let fd = (hi.f[row] - lo.f[row]) / (2. * h);
+                        let g = op.jf[row * 7 + col];
+                        assert!(g == 0. || device.resist_entry(row, col));
+                        close(
+                            fd,
+                            g,
+                            2e-7 * g.abs()
+                                + 4. * f64::EPSILON * (hi.f[row].abs() + lo.f[row].abs()) / h,
+                        );
+                    }
+                }
+                // Intrinsic shot noise uses junction currents even off the circuit solution.
+                let noise = device.white_noise_sources(&x)?;
+                for (source, ext) in [(0, 4), (1, 5)] {
+                    assert_eq!(
+                        (noise[source].0, noise[source].1),
+                        (device.nodes()[source], Node(6))
+                    );
+                    let expected = 2. * 1.602176634e-19 * (op.f[source] + op.f[ext]).abs();
+                    close(noise[source].2, expected, 1e-33 + expected * 1e-12);
+                }
+                for (pin, &(p, n, psd)) in noise[2..].iter().enumerate() {
+                    assert_eq!((p, n), (terminals[pin], device.nodes()[pin]));
+                    let ext = 4 + pin;
+                    let r = (x[ext] - x[pin]) / op.f[ext];
+                    close(psd, 4. * 1.380649e-23 * KELVIN / r, psd * 1e-14);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn collapsed_series_nodes_and_quadratic_temperature_coefficients() -> Result<()> {
+    let terminals = [Node(0), Node(1), Node(2), Node(3)];
+    let kelvin = KELVIN + 50.;
+    for mask in 0u32..8 {
+        let mut model = BjtModel::default();
+        for (pin, key) in ["rc", "rb", "re"].into_iter().enumerate() {
+            if mask & (1 << pin) != 0 {
+                model.set(key, 100.)?;
+                if key == "rb" {
+                    model.set("rbm", 60.)?;
+                }
+            }
+        }
+        for (key, value) in [
+            ("trc1", -0.01),
+            ("trc2", 2e-4),
+            ("trm1", 0.01),
+            ("trm2", -1e-4),
+            ("tre1", 0.02),
+            ("tre2", 3e-4),
+            ("irb", 1e-9),
+        ] {
+            model.set(key, value)?;
+        }
+        let mut next = (4..).map(Node);
+        let device = Bjt::with_prime_nodes(BjtType::Npn, terminals, model, kelvin, 2., || {
+            next.next().unwrap()
+        })?;
+        assert_eq!(device.nodes().len(), 4 + mask.count_ones() as usize);
+        let x = vec![0.; device.nodes().len()];
+        let noise = device.white_noise_sources(&x)?;
+        assert_eq!(noise.len(), 2 + mask.count_ones() as usize);
+        // At zero current the distributed base term is at its low-current
+        // limit (RB). Exercise TRM at high injection separately below.
+        for (pin, r) in [50., 50., 137.5].into_iter().enumerate() {
+            if mask & (1 << pin) == 0 {
+                assert_eq!(device.nodes()[pin], terminals[pin]);
+            } else {
+                let &(_, _, psd) = noise[2..]
+                    .iter()
+                    .find(|&&(p, _, _)| p == terminals[pin])
+                    .unwrap();
+                close(psd, 4. * 1.380649e-23 * kelvin / r, psd * 1e-8);
+            }
+        }
+        if mask & 2 != 0 {
+            let mut on = x;
+            on[1] = 0.8;
+            let psd = device
+                .white_noise_sources(&on)?
+                .into_iter()
+                .find(|&(p, _, _)| p == terminals[1])
+                .unwrap()
+                .2;
+            let rbm = 30. * (1. + 0.01 * 50. - 1e-4 * 50. * 50.);
+            close(psd, 4. * 1.380649e-23 * kelvin / rbm, psd * 1e-4);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn in_circuit_extrinsic_noise_uses_prime_nodes_and_bc_transport_area_squared() -> Result<()> {
+    // The charged diode occupies the first generic device slot. The BJT
+    // accessor follows BJT assembly order even in a mixed deck.
+    let circuit = spice("* extrinsic noise\nD1 b 0 dmod\n.model dmod D(cjo=1p)\nQ1 c b 0 qmod 3\n.model qmod NPN(rb=90 rc=30 re=12 br=2 is=1e-16)\nVc c 0 0\nVb b 0 0")?;
+    let nodes = circuit.bjt_nodes(0);
+    assert_eq!(nodes.len(), 7);
+    let (cp, bp, ep) = (nodes[0], nodes[1], nodes[2]);
+    assert_eq!(
+        &nodes[3..],
+        &[
+            GROUND,
+            circuit.node("c").unwrap(),
+            circuit.node("b").unwrap(),
+            GROUND
+        ]
+    );
+    let mut x = circuit.dc(0., &Backend::Auto)?;
+    x[cp.0] = -0.49;
+    x[bp.0] = 0.03;
+    x[ep.0] = 0.03;
+    let sources: Vec<_> = circuit.bjt_white_noise(0, &x).collect();
+    assert_eq!(circuit.device_white_noise(1, &x)?, sources);
+    let irev = 3. * 3. * 1e-16 * (0.52 / VT).exp_m1();
+    let shot = 2. * 1.602176634e-19;
+    let thermal = 4. * 1.380649e-23 * KELVIN;
+    let expected = [
+        (cp, ep, shot * irev * 1.5),
+        (bp, ep, shot * irev * 0.5),
+        (nodes[4], cp, thermal / 10.),
+        (nodes[5], bp, thermal / 30.),
+        (GROUND, ep, thermal / 4.),
+    ];
+    assert_eq!(sources.len(), expected.len());
+    for ((p, n, density), (a, b, want)) in sources.into_iter().zip(expected) {
+        assert_eq!((p, n), (a, b));
+        close(density, want, want * 1e-13);
+    }
+    Ok(())
+}
+
+#[test]
+fn base_resistance_bounds_are_checked_after_card_assignment_and_scaling() -> Result<()> {
+    let build = |card: &str| spice(&format!("* rb bounds\nQ1 c b 0 q\n.model q npn({card})"));
+    for card in ["rbm=11 rb=10", "rb=10 rbm=11", "rbm=1"] {
+        assert!(build(card).unwrap_err().to_string().contains("rbm"));
+    }
+    build("rbm=10 rb=10")?;
+    let hot = spice("* scaled rbm\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=10 rbm=9 trm1=0.01)");
+    assert!(hot.unwrap_err().to_string().contains("rbm"));
+    Ok(())
+}

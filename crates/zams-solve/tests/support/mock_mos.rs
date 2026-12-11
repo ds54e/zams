@@ -1,0 +1,33 @@
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+};
+
+pub fn mock_mos() -> &'static Path {
+    static DSO: OnceLock<PathBuf> = OnceLock::new();
+    DSO.get_or_init(|| compile_mock("mos4"))
+}
+
+pub fn compile_mock(model: &str) -> PathBuf {
+    // Parallel tests may load the same model while another linker is running.
+    static BUILD_ID: AtomicUsize = AtomicUsize::new(0);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target = root.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let build = BUILD_ID.fetch_add(1, Ordering::Relaxed);
+    let output = target.join(format!("mock_{model}-{}-{build}.osdi", std::process::id()));
+    assert!(Command::new("cc")
+        .args(["-O2", "-fPIC", "-shared"])
+        .arg(root.join(format!("../zams-osdi/tests/osdi_mock/mock_{model}.c")))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&output)
+        .status()
+        .unwrap()
+        .success());
+    output
+}

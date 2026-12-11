@@ -1,0 +1,331 @@
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+
+use std::{fs, path::PathBuf, process::Command};
+
+struct Deck(PathBuf);
+impl Deck {
+    fn new(name: &str, text: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("four-{name}-{}.sp", std::process::id()));
+        fs::write(&path, text).unwrap();
+        Self(path)
+    }
+
+    fn run(&self, cmd: &str, args: &[&str]) -> Result<String, String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args([cmd, "--netlist"])
+            .arg(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        if output.status.success() {
+            Ok(String::from_utf8(output.stdout).unwrap())
+        } else {
+            Err(String::from_utf8(output.stderr).unwrap())
+        }
+    }
+}
+impl Drop for Deck {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).unwrap();
+    }
+}
+
+fn close(actual: f64, reference: f64) {
+    let error = (actual / reference - 1.).abs();
+    assert!(
+        error <= 1e-4,
+        "{actual} vs {reference}, relative error {error}"
+    );
+}
+
+#[test]
+fn nonlinear_transfer_and_clean_current_on_a_shifted_window() {
+    // x = sin(wt). Squaring and cubing produce known distortion and DC.
+    // Only five print samples fit in the measurement period.
+    let deck = Deck::new(
+        "nonlinear",
+        "polynomial distortion
+.param tone=1k
+Vin in 0 sin(0 1 1k)
+Rin in 0 2k
+Vref ref 0 2
+Bout out 0 V=v(in)+0.12*v(in)^2+0.4*v(in)^3
+.tran 200u 2.125m
+.FOUR {tone} v(out, ref) I(Vin)
+.end",
+    );
+    for method in ["four", "fft"] {
+        let csv = deck.run(method, &["--harmonics", "5"]).unwrap();
+        assert_eq!(csv.lines().count(), 13);
+        let rows: Vec<Vec<f64>> = csv
+            .lines()
+            .skip(1)
+            .map(|row| {
+                let (_, values) = row.rsplit_once('"').unwrap();
+                values[1..].split(',').map(|v| v.parse().unwrap()).collect()
+            })
+            .collect();
+        for (k, row) in rows[..6].iter().enumerate() {
+            assert_eq!(&row[..3], &[1000., k as f64, 1000. * k as f64]);
+            close(row[5], 100. * 0.06_f64.hypot(0.10) / 1.30);
+        }
+        for (k, expected) in [-1.94, 1.30, 0.06, 0.10].into_iter().enumerate() {
+            close(rows[k][3], expected);
+        }
+        close(rows[1][4], -45.);
+        close(rows[2][4], -90.);
+        close(rows[3][4], -135.);
+        close(rows[7][3], 0.0005);
+        assert!(rows[7][5] <= 0.01, "clean sine THD {}%", rows[7][5]);
+    }
+    let report = json::parse(&deck.run("sim", &["--json-out", "-"]).unwrap());
+    let spectra = report["four"].array();
+    assert_eq!(spectra.len(), 2);
+    assert_eq!(spectra[0]["probe"].string(), "v(out,ref)");
+    assert_eq!(spectra[1]["probe"].string(), "i(vin)");
+    close(
+        spectra[0]["thd_percent"].number(),
+        100. * 0.06_f64.hypot(0.10) / 1.30,
+    );
+    assert_eq!(spectra[0]["harmonics"].array().len(), 10);
+}
+
+#[test]
+fn triangle_spectrum_on_adaptive_steps_and_cli_selected_window() {
+    // The initial irregular PWL excursion is outside the final period.
+    // A zero-mean triangle has odd amplitudes 8/(pi*k)^2 and no even harmonics.
+    let deck = Deck::new(
+        "triangle",
+        "triangle
+V1 a 0 PWL(0 7 0.1m -2 0.37m 0 0.62m 1 1.12m -1 1.37m 0)
+R1 a 0 1k
+.tran 270u 1.37m 100u
+.end",
+    );
+    for method in ["four", "fft"] {
+        let csv = deck
+            .run(method, &["--fundamental", "1000", "--probe", "v(a)"])
+            .unwrap();
+        let rows: Vec<Vec<f64>> = csv
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.split(',')
+                    .skip(1)
+                    .map(|v| v.parse().unwrap())
+                    .collect()
+            })
+            .collect();
+        for (k, row) in rows.iter().enumerate() {
+            if k % 2 == 1 {
+                close(row[3], 8. / (std::f64::consts::PI * k as f64).powi(2));
+            } else {
+                assert!(row[3].abs() < 1e-6, "{row:?}");
+            }
+        }
+        let expected = (3..=9)
+            .step_by(2)
+            .map(|k| (k as f64).powi(-4))
+            .sum::<f64>()
+            .sqrt()
+            * 100.;
+        close(rows[1][5], expected);
+    }
+}
+
+#[test]
+fn invalid_window_and_undefined_thd_are_errors() {
+    let deck = Deck::new(
+        "invalid",
+        "dc only\nV1 a 0 1\nR1 a 0 1k\n.tran 100u 1m\n.four 1k v(a)",
+    );
+    for method in ["four", "fft"] {
+        assert!(deck
+            .run(method, &["--fundamental", "999", "--probe", "v(a)"])
+            .unwrap_err()
+            .contains("complete fundamental period"));
+        assert!(deck
+            .run(method, &[])
+            .unwrap_err()
+            .contains("zero fundamental"));
+        assert!(deck
+            .run(method, &["--harmonics", "0"])
+            .unwrap_err()
+            .contains("--harmonics"));
+    }
+}
+
+#[test]
+fn swept_fundamental_is_elaborated_per_corner() {
+    let deck = Deck::new(
+        "sweep",
+        "swept tone
+.step param tone list 1k 2k
+V1 a 0 sin(0 1 {tone})
+R1 a 0 1k
+.tran 200u 1m
+.control
+fourier {tone} v(a)
+.endc",
+    );
+    let report = json::parse(
+        &deck
+            .run("four", &["--harmonics", "2", "--format", "json"])
+            .unwrap(),
+    );
+    assert_eq!(report["columns"].array()[0].string(), "tone");
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 6);
+    for (point, hz) in [(0, 1000.), (1, 2000.)] {
+        let row = &rows[point * 3 + 1];
+        assert_eq!((row.at(0), row.at(2), row.at(4)), (hz, hz, hz));
+        close(row.at(5), 1.);
+        assert!(row.at(7) <= 0.01);
+    }
+}
+
+#[test]
+fn missing_fundamental_with_an_out_of_band_tone() {
+    let deck = Deck::new(
+        "missing-tone",
+        "higher tone
+V1 a 0 SIN(2 1 2k 0 0 33)
+.tran 1m 1m
+.four 1k v(a)",
+    );
+    for cmd in ["four", "fft"] {
+        assert!(deck
+            .run(cmd, &["--harmonics", "1"])
+            .unwrap_err()
+            .contains("zero fundamental"));
+    }
+}
+
+#[test]
+fn mixed_spectre_spice_four_card() {
+    let deck = Deck::new(
+        "mixed",
+        "simulator lang=spectre
+parameters tone=1k
+supply (a 0) vsource type=sine ampl=1 freq=tone
+load (a 0) resistor r=1k
+simulator lang=spice
+.tran 100u 1m
+.four {tone} V(a) I(supply)",
+    );
+    let result = deck
+        .run("four", &["--harmonics", "1", "--format", "json"])
+        .unwrap();
+    let report = json::parse(&result);
+    let rows = report["rows"].array();
+    close(rows[1].at(4), 1.);
+    close(rows[3].at(4), 1e-3);
+}
+
+#[test]
+fn fft_resolves_narrow_pwl_and_pulse_between_coarse_samples() {
+    let rise = 1. / 8192.;
+    let start = 1. / 1024.;
+    let end = start + 2. * rise;
+    for (name, source) in [
+        (
+            "pwl",
+            format!("PWL(0 0 {start} 0 {} 1 {end} 0)", start + rise),
+        ),
+        ("pulse", format!("PULSE(0 1 {start} {rise} {rise} 0 1)")),
+    ] {
+        let deck = Deck::new(
+            name,
+            &format!(
+                "narrow triangle
+V1 a 0 {source}
+.tran .01 1
+.four 1 v(a)"
+            ),
+        );
+        let result = deck
+            .run("fft", &["--harmonics", "1", "--format", "json"])
+            .unwrap();
+        let parsed = json::parse(&result);
+        let rows = parsed["rows"].array();
+        close(rows[0].at(4), rise);
+        close(rows[1].at(4), 2. * rise);
+    }
+}
+
+#[test]
+fn tiny_fundamental_remains_measurable_beside_a_large_harmonic() {
+    let deck = Deck::new(
+        "tiny",
+        "two tones\nV1 a 0 SIN(0 1e-7 1)\nV2 out a SIN(0 1 2)\n.tran .01 1\n.four 1 v(out)",
+    );
+    for cmd in ["four", "fft"] {
+        let csv = deck.run(cmd, &["--harmonics", "2"]).unwrap();
+        let row: Vec<_> = csv.lines().nth(2).unwrap().split(',').collect();
+        close(row[4].parse().unwrap(), 1e-7);
+        close(row[6].parse().unwrap(), 1e9);
+    }
+}
+
+#[test]
+fn fft_refuses_unrepresentable_and_impractical_grids() {
+    for edge in ["1e-10", "1e-30"] {
+        let deck = Deck::new(
+            "overflow",
+            &format!("fast edge\nV1 a 0 PWL(0 0 {edge} 1)\n.tran 0.01 1\n.four 1 v(a)"),
+        );
+        assert!(deck
+            .run("fft", &[])
+            .unwrap_err()
+            .contains("FFT grid is too large"));
+    }
+}
+
+#[test]
+fn alter_replaces_fourier_cards() {
+    let deck = Deck::new("alter", "new fundamental\nV1 a 0 SIN(0 1 1)\n.tran .01 1\n.four 1 v(a)\n.alter\nV1 a 0 SIN(0 1 2)\n.four 2 v(a)");
+    let csv = deck.run("four", &["--harmonics", "1"]).unwrap();
+    assert_eq!(csv.lines().count(), 5);
+    assert!(csv.lines().last().unwrap().starts_with("1,\"v(a)\",2,1,2,"));
+}
+
+#[test]
+fn hb_card_and_cli_overrides_preserve_peak_amplitudes_phase_and_thd() {
+    let deck = Deck::new(
+        "hb",
+        "distortion
+.param f0=1k
+Vin in 0 SIN(0 1 {f0})
+Vref ref 0 2
+Bout out 0 V=v(in)+0.12*v(in)^2+0.4*v(in)^3
+.hb fund={f0} harmonics=4",
+    );
+    let run = |args: &[&str]| {
+        let mut flags = vec!["--probe", "v(out,ref)", "--format", "json"];
+        flags.extend_from_slice(args);
+        deck.run("hb", &flags)
+    };
+    let serial = run(&["--threads", "1"]).unwrap();
+    assert_eq!(serial, run(&["--threads", "20"]).unwrap());
+    let parsed = json::parse(&serial);
+    let rows = parsed["rows"].array();
+    assert_eq!(rows.len(), 5);
+    for (h, (row, amp)) in rows.iter().zip([-1.94, 1.30, 0.06, 0.10]).enumerate() {
+        assert_eq!(row.array()[0].string(), "v(out,ref)");
+        assert_eq!((row.at(2), row.at(3)), (h as f64, 1e3 * h as f64));
+        close(row.at(4), amp);
+        close(row.at(6), 100. * 0.06_f64.hypot(0.1) / 1.3);
+    }
+    close(rows[1].at(5), -90.);
+    close(rows[3].at(5), 90.);
+    let override_grid = run(&["--harmonics", "7", "--fund", "1k"]).unwrap();
+    assert_eq!(json::parse(&override_grid)["rows"].array().len(), 8);
+    for args in [
+        &["--fund", "2k"][..],
+        &["--harmonics", "32"],
+        &["--harmonics", "1"],
+    ] {
+        assert!(run(args).is_err(), "{args:?}");
+    }
+}

@@ -1,0 +1,240 @@
+//! Device-resolved timing variance on an autonomous shooting orbit.
+use super::{autonomous, load_analysis_deck, noise, scalar, Result};
+use std::{collections::BTreeMap, io::Write, path::Path};
+use zams_solve::{
+    adjoint::step_linearize,
+    floquet::{AutonomousOrbit, NoiseSpectrum},
+    linear::{solve, Backend, Matrix},
+    sparse_lu::SparseLuBackend,
+    voltage, Circuit, Node, GAMMA,
+};
+
+pub(super) fn run(
+    flags: &BTreeMap<String, String>,
+    options: &autonomous::Options,
+    mut out: impl Write,
+) -> Result<()> {
+    if flags.contains_key("--readout") {
+        return Err("--readout is only supported for forced PNoise".into());
+    }
+    let offsets = flags
+        .get("--frequency")
+        .ok_or("missing --frequency")?
+        .split(',')
+        .map(|s| scalar(s.trim()))
+        .collect::<Result<Vec<_>>>()?;
+    if offsets.iter().any(|f| !f.is_finite() || *f < 0.) {
+        return Err("phase noise offsets must be nonnegative and finite".into());
+    }
+    let k: usize = flags.get("--top-k").map_or(Ok(5), |s| s.parse())?;
+    let deck = load_analysis_deck(
+        Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
+        flags,
+        true,
+    )?;
+    noise::validate(&deck)?;
+    let (mut circuit, typed) = deck.noise_circuit()?;
+    let (orbit, probe) = options.shoot_circuit(&deck, circuit.clone())?;
+    let diffusion = orbit.phase_diffusion()?;
+    let variance = diffusion.c * orbit.period;
+    let (ranked, coverage, others) = rank(k, variance, || {
+        let mut models = noise::load(&deck, &mut circuit, typed)?;
+        contributions(&circuit, &orbit, probe, &mut models)
+    })?;
+    writeln!(
+        out,
+        "offset_hz,l_dbc_per_hz,f0_hz,diffusion_s,sigma_dT_s,rank,device,period_variance_s2,coverage,others_variance_s2"
+    )?;
+    for offset in offsets {
+        let total = format!(
+            "{offset:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
+            diffusion.l_dbc_per_hz(offset)?,
+            diffusion.f0_hz,
+            diffusion.c,
+            variance.sqrt()
+        );
+        if ranked.is_empty() {
+            writeln!(out, "{total},,,,{coverage:.15e},{others:.15e}")?;
+        }
+        for (i, (name, power)) in ranked.iter().enumerate() {
+            writeln!(
+                out,
+                "{total},{},\"{}\",{power:.15e},{coverage:.15e},{others:.15e}",
+                i + 1,
+                name.replace('"', "\"\"")
+            )?;
+        }
+    }
+    Ok(())
+}
+
+type Contributions = Vec<(String, f64)>;
+
+fn rank(
+    k: usize,
+    total: f64,
+    compute: impl FnOnce() -> Result<Contributions>,
+) -> Result<(Contributions, f64, f64)> {
+    if !total.is_finite() || total < 0. {
+        return Err("invalid total phase noise variance".into());
+    }
+    if k == 0 {
+        return Ok((Vec::new(), f64::from(total == 0.), total));
+    }
+    let mut ranked = compute()?;
+    ranked.retain(|(_, v)| *v > 0.);
+    ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
+    let (top, rest) = ranked.split_at(k.min(ranked.len()));
+    let shown: f64 = top.iter().map(|(_, v)| v).sum();
+    let others: f64 = rest.iter().map(|(_, v)| v).sum();
+    let sum = shown + others;
+    if !sum.is_finite() || (sum - total).abs() > 1e-3 * total {
+        return Err(format!(
+            "device phase noise variance sum {sum:e} disagrees with c*T {total:e}"
+        )
+        .into());
+    }
+    let coverage = if sum == 0. { 1. } else { shown / sum };
+    ranked.truncate(k);
+    Ok((ranked, coverage, others))
+}
+
+// The solver exposes the total diffusion. For attribution, differentiate the
+// same two implicit residuals per interval with periodic endpoints and the
+// shooting phase section. One transposed solve supplies d(log T)/d(RHS) for
+// every current, including coherent multi-row OSDI sources.
+fn contributions(
+    c: &Circuit,
+    orbit: &AutonomousOrbit,
+    probe: Node,
+    models: &mut [noise::Device],
+) -> Result<Vec<(String, f64)>> {
+    let samples = orbit.samples().collect::<Vec<_>>();
+    let n = samples[0].1.len();
+    let border = 2 * (samples.len() - 1) * n;
+    let mut adjoint = Matrix::new(border + 1);
+    let mut biases = Vec::with_capacity(samples.len() - 1);
+    // Endpoint j and middle stage j share a block of 2*n columns. Residual
+    // multipliers are stored in pairs (middle, end) for each interval.
+    let w = 1. / (GAMMA * (2. - GAMMA));
+    for (j, pair) in samples.windows(2).enumerate() {
+        let ((t0, x0), (te, xe)) = (pair[0], pair[1]);
+        let h = te - t0;
+        let alpha = 2. / (GAMMA * h);
+        let tm = t0 + GAMMA * h;
+        let charge0 = c.charges_at(t0, x0)?;
+        let stage = middle_state(c, tm, x0, xe, &charge0, &c.flow(t0, x0)?, alpha)?;
+        let (f0, q0) = c.transient_jacobians(t0, x0)?;
+        let (fm, qm) = c.transient_jacobians(tm, &stage)?;
+        let (fe, qe) = c.transient_jacobians(te, xe)?;
+        let left = j * 2 * n;
+        let mid = left + n;
+        let end = (left + 2 * n) % border;
+        let mut block = |equation, state, jac: &Matrix, scale| {
+            for row in 0..n {
+                for &(column, v) in jac.row(row) {
+                    adjoint.add(state + column, equation + row, scale * v);
+                }
+            }
+        };
+        // Fm+F0 + alpha*(Qm-Q0) = 2*I; Fe+alpha*(Qe-Q0-w*(Qm-Q0)) = I.
+        block(left, left, &f0, 1.);
+        block(left, left, &q0, -alpha);
+        block(left, mid, &fm, 1.);
+        block(left, mid, &qm, alpha);
+        block(mid, left, &q0, alpha * (w - 1.));
+        block(mid, mid, &qm, -alpha * w);
+        block(mid, end, &fe, 1.);
+        block(mid, end, &qe, alpha);
+        let qm = c.charges_at(tm, &stage)?;
+        let qe = c.charges_at(te, xe)?;
+        for i in 0..n {
+            // alpha is proportional to 1/T on a fixed phase mesh.
+            let delta = qm[i] - charge0[i];
+            adjoint.add(border, left + i, -alpha * delta);
+            adjoint.add(border, mid + i, -alpha * ((qe[i] - charge0[i]) - w * delta));
+        }
+        biases.push((tm, h, stage));
+    }
+    adjoint.add(probe.0, border, 1.);
+    let mut rhs = vec![0.; border + 1];
+    rhs[border] = 1.;
+    let (lambda, _) = solve(&adjoint, &rhs, &Backend::Sparse)?;
+    let mut power: Vec<_> = models.iter().map(|d| (d.name.clone(), 0.)).collect();
+    let mut sources = Vec::new();
+    for ((time, h, bias), interval) in biases.iter().zip(lambda.chunks_exact(2 * n)) {
+        let (mid, end) = interval.split_at(n);
+        for (device, (_, variance)) in models.iter_mut().zip(&mut power) {
+            device.sample(c, *time, bias, &mut sources)?;
+            for source in sources.drain(..) {
+                let NoiseSpectrum::White(density) = source.spectrum else {
+                    return Err("non-white phase noise".into());
+                };
+                let gain = orbit.period
+                    * source
+                        .rows
+                        .iter()
+                        .map(|&(row, weight)| weight * (2. * voltage(mid, row) + voltage(end, row)))
+                        .sum::<f64>();
+                // A one-sided white density yields variance S/(2h) for
+                // the interval-average current. Sum independent variances.
+                *variance += interval_variance(density, gain, *h);
+            }
+        }
+    }
+    if power.iter().any(|(_, v)| !v.is_finite() || *v < 0.) {
+        return Err("invalid device phase noise contribution".into());
+    }
+    Ok(power)
+}
+
+fn interval_variance(density: f64, gain: f64, h: f64) -> f64 {
+    use crate::scaled::Scaled;
+    let gain = Scaled::new(gain);
+    let mut variance = Scaled::new(density).mul(gain).mul(gain).div(Scaled::new(h));
+    variance.exponent -= 1;
+    variance.value()
+}
+
+// Recover the unexposed TR stage from its implicit equation at the verified
+// left endpoint. Evaluating this equation directly keeps even redundant flat
+// source knots from splitting the autonomous shooting mesh.
+fn middle_state(
+    c: &Circuit,
+    tm: f64,
+    x0: &[f64],
+    xe: &[f64],
+    q0: &[f64],
+    f0: &[f64],
+    alpha: f64,
+) -> Result<Vec<f64>> {
+    let mut x: Vec<_> = x0
+        .iter()
+        .zip(xe)
+        .map(|(a, b)| a + GAMMA * (b - a))
+        .collect();
+    let mut work = vec![0.; x.len()];
+    for _ in 0..12 {
+        let q = c.charges_at(tm, &x)?;
+        let mut delta = c.flow(tm, &x)?;
+        for i in 0..x.len() {
+            delta[i] = -(delta[i] + f0[i] + alpha * (q[i] - q0[i]));
+        }
+        let (f, q) = c.transient_jacobians(tm, &x)?;
+        step_linearize(&f, &q, alpha, &[])?.solve(&mut delta, &mut work);
+        let converged = delta
+            .iter()
+            .zip(&x)
+            .all(|(dx, v)| dx.abs() <= 1e-13 + 1e-9 * v.abs());
+        for (v, dx) in x.iter_mut().zip(delta) {
+            *v += dx;
+        }
+        if converged {
+            return Ok(x);
+        }
+    }
+    Err("autonomous noise intermediate stage did not converge".into())
+}
+
+#[cfg(test)]
+mod tests;
