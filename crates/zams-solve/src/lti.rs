@@ -1,6 +1,6 @@
 //! Small-signal analyses share the same frozen complex MNA matrix.
 use super::{terminal_bias, AcPoint, Circuit, Node, GROUND};
-use crate::linear::{parallel, Backend, Csc};
+use crate::linear::{parallel, two_sum, Backend, Csc};
 use crate::passive::Channel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{error, Complex64 as Z, PowerLaw, Result};
@@ -10,6 +10,9 @@ use std::sync::Arc;
 #[path = "port.rs"]
 mod port;
 pub use port::PortPoint;
+#[path = "pole_zero.rs"]
+mod pole_zero;
+pub use pole_zero::PoleZero;
 
 struct BiasNoise {
     p: Node,
@@ -24,7 +27,7 @@ impl BiasNoise {
     }
 }
 
-const SWEEP_CHUNKS: usize = 20;
+pub(super) const SWEEP_CHUNKS: usize = 20;
 
 const ONE: Z = Z::new(1., 0.);
 
@@ -46,8 +49,24 @@ pub struct RankedNoisePoint {
 #[derive(Clone, Copy, Debug)]
 pub struct StabilityPoint {
     pub frequency_hz: f64,
-    /// Loop gain, with characteristic equation 1 + T = 0.
+    /// Complex loop gain in the negative-feedback sign convention.
     pub return_ratio: Z,
+}
+
+impl StabilityPoint {
+    // S = sum(Y) for the opened two-port. Voltage injection gives Vp, Vn,
+    // Iv. The shorted current injections give Ib_p, Ib_n and common voltage.
+    // Reconstruct (Y12 + Y21)/(Y11 + Y22) without dividing by a port gain.
+    pub(crate) fn tian_ratio(voltage: [Z; 3], current: [Z; 3]) -> Z {
+        Self::tian_parts(voltage, current).0
+    }
+
+    pub(super) fn tian_parts([vp, vn, iv]: [Z; 3], [ib_p, ib_n, vshort]: [Z; 3]) -> (Z, Z) {
+        let twice_det = (iv * -1.) * vshort * 2.; // 2 det(Y)/S²
+        let diagonal = ib_n * vn + ib_p * vp + twice_det;
+        let cross = vp * ib_n * -1. - vn * ib_p - twice_det;
+        (cross / diagonal, diagonal)
+    }
 }
 
 /// Unit excitations for a differential voltage readout.
@@ -60,6 +79,20 @@ pub enum XfSource {
     /// One volt open circuit at the RF port's reference impedance (gain in V/V).
     /// The index is the one returned by `CircuitBuilder::rf_port`.
     RfPort(usize),
+}
+
+impl XfSource {
+    fn index(&self, sources: &[Self]) -> Result<usize> {
+        sources
+            .iter()
+            .position(|s| match (s, self) {
+                (Self::Voltage(a), Self::Voltage(b)) | (Self::Current(a), Self::Current(b)) => {
+                    a.eq_ignore_ascii_case(b)
+                }
+                _ => s == self,
+            })
+            .ok_or_else(|| error(format!("unknown XF source {self:?}")))
+    }
 }
 
 #[derive(Debug)]
@@ -159,19 +192,42 @@ impl FrozenMatrix {
         })
     }
 
+    // Plain transpose contraction with the very same C used to factor G+jωC.
+    pub(super) fn charge_product(&self, lambda: &[Z], x: &[Z]) -> Z {
+        let mut sum = Z::default();
+        for (col, &v) in self.pattern.col_ptr.windows(2).zip(x) {
+            for k in col[0]..col[1] {
+                sum += lambda[self.pattern.row_idx[k]] * (v * self.capacitance[k]);
+            }
+        }
+        sum
+    }
+
     // Each worker owns its numeric LU, reusing the symbolic structure and
     // pivots across its contiguous partition of frequencies.
     fn sweep<T>(
         &self,
         freqs: &[f64],
-        mut sample: impl FnMut(usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T>,
+        sample: impl FnMut(usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T>,
     ) -> Result<Vec<T>> {
+        let mut next = self.sampler(sample)?;
+        let mut points = Vec::with_capacity(freqs.len());
+        for &hz in freqs {
+            points.push(next(hz)?);
+        }
+        Ok(points)
+    }
+
+    pub(super) fn sampler<'a, T>(
+        &'a self,
+        mut sample: impl FnMut(usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T> + 'a,
+    ) -> Result<impl FnMut(f64) -> Result<T> + 'a> {
         let mut lu = ComplexGpLu::analyze(&self.pattern)?;
         let mut work = vec![Z::default(); self.pattern.n];
         let mut values = vec![Z::default(); self.conductance.len()];
-        let mut points = Vec::with_capacity(freqs.len());
+        let mut i = 0;
         let mut scattering = Vec::with_capacity(self.channels.len());
-        for (i, &hz) in freqs.iter().enumerate() {
+        Ok(move |hz: f64| {
             if !hz.is_finite() || hz < 0. {
                 return Err(error("frequency must be finite and nonnegative"));
             }
@@ -202,9 +258,10 @@ impl FrozenMatrix {
                 lu.refactor(&values).map(|_| ())
             }
             .map_err(|e| error(format!("AC at {hz} Hz: {e}")))?;
-            points.push(sample(i, hz, &lu, &mut work, &scattering)?);
-        }
-        Ok(points)
+            let point = sample(i, hz, &lu, &mut work, &scattering)?;
+            i += 1;
+            Ok(point)
+        })
     }
     pub(super) fn parallel_sweep<T: Send>(
         &self,
@@ -223,29 +280,51 @@ impl FrozenMatrix {
         workers: usize,
         sample: impl Fn(usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
+        self.sweep_with_workers(
+            frequencies,
+            workers,
+            || Ok(()),
+            |_, i, hz, lu, work, s| sample(i, hz, lu, work, s),
+        )
+    }
+
+    // Each lane initializes its own context once. Fix LU refactor boundaries
+    // independently of scheduling width and collect results in caller order.
+    pub(super) fn sweep_with_workers<T: Send, W>(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        init: impl Fn() -> Result<W> + Sync,
+        sample: impl Fn(&W, usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
         if !(1..=SWEEP_CHUNKS).contains(&workers) {
             return Err(error("frequency sweep requires 1..=20 workers"));
         }
-        // Fix the refactor boundaries independently of the scheduling width so
-        // each frequency sees the same sequence of pivots with 1..=20 workers.
-        let count = SWEEP_CHUNKS.min(frequencies.len());
-        if count == 1 {
-            return self.sweep(frequencies, sample);
+        let chunks = SWEEP_CHUNKS.min(frequencies.len());
+        if chunks <= 1 {
+            let worker = init()?;
+            return self.sweep(frequencies, |i, hz, lu, work, s| {
+                sample(&worker, i, hz, lu, work, s)
+            });
         }
-        let mut jobs = Vec::with_capacity(count);
-        let mut start = 0;
-        for i in 0..count {
-            let len = frequencies.len() / count + usize::from(i < frequencies.len() % count);
-            jobs.push((start, &frequencies[start..start + len], Vec::new()));
-            start += len;
-        }
-        parallel(&mut jobs, workers, 1, |_, (start, chunk, points)| {
-            *points = self.sweep(chunk, |i, hz, lu, work, s| {
-                sample(*start + i, hz, lu, work, s)
-            })?;
+        let lanes = workers.min(chunks);
+        let partition = |len: usize, count: usize, i: usize| {
+            let start = |j: usize| j * (len / count) + j.min(len % count);
+            start(i)..start(i + 1)
+        };
+        let mut rows: Vec<_> = (0..lanes).map(|_| Vec::new()).collect();
+        parallel(&mut rows, lanes, 1, |lane, points| {
+            let worker = init()?;
+            for chunk in partition(chunks, lanes, lane) {
+                let range = partition(frequencies.len(), chunks, chunk);
+                let start = range.start;
+                points.extend(self.sweep(&frequencies[range], |i, hz, lu, work, s| {
+                    sample(&worker, start + i, hz, lu, work, s)
+                })?);
+            }
             Ok(())
         })?;
-        Ok(jobs.into_iter().flat_map(|(_, _, points)| points).collect())
+        Ok(rows.into_iter().flatten().collect())
     }
 }
 
@@ -286,27 +365,70 @@ impl Circuit {
         Ok(self.source_rows(source.index))
     }
 
-    fn source_rows(&self, index: usize) -> (Node, Node) {
+    pub(super) fn source_rows(&self, index: usize) -> (Node, Node) {
         let (p, n, _) = self.core.sources[index];
         (self.residual_row(p), self.residual_row(n))
     }
 
     pub(super) fn ac_rhs(&self, source: Option<&str>) -> Result<Vec<Z>> {
-        let mut rhs = vec![Z::default(); self.core.init.len()];
-        let mut drive = |(p, n): (Node, Node), v: Z| {
+        if let Some(name) = source {
+            let mut rhs = vec![Z::default(); self.core.init.len()];
+            let (p, n) = self.drive_rows(name)?;
             if p != GROUND {
-                rhs[p.0] += v;
+                rhs[p.0] += ONE;
             }
             if n != GROUND {
-                rhs[n.0] -= v;
+                rhs[n.0] -= ONE;
             }
-        };
-        if let Some(name) = source {
-            drive(self.drive_rows(name)?, ONE);
-        } else {
-            for src in self.core.named_sources.values() {
-                drive(self.source_rows(src.index), src.ac);
+            return Ok(rhs);
+        }
+        self.sum_drives(
+            self.core
+                .named_sources
+                .values()
+                .map(|s| Ok((self.source_rows(s.index), s.ac))),
+        )
+    }
+
+    pub(super) fn xf_rhs(&self, terms: &[(XfSource, Z)]) -> Result<Vec<Z>> {
+        if terms.is_empty() {
+            return Err(error("empty XF excitation"));
+        }
+        let (sources, drives) = self.xf_drives();
+        self.sum_drives(terms.iter().map(|(source, weight)| {
+            let i = source.index(&sources)?;
+            let drive = &drives[i];
+            let value = *weight * drive.scale;
+            if !value.is_finite() {
+                return Err(error("non-finite XF excitation"));
             }
+            Ok((drive.rows, value))
+        }))
+    }
+
+    fn sum_drives(
+        &self,
+        drives: impl Iterator<Item = Result<((Node, Node), Z)>>,
+    ) -> Result<Vec<Z>> {
+        let mut rhs = vec![Z::default(); self.core.init.len()];
+        // Keep the low words of both quadratures until all sources sharing
+        // a residual row have been summed in input order.
+        let mut tail = vec![Z::default(); rhs.len()];
+        for drive in drives {
+            let ((p, n), z) = drive?;
+            for (row, v) in [(p, z), (n, z * -1.)] {
+                if row == GROUND {
+                    continue;
+                }
+                let sum = &mut rhs[row.0];
+                let (re, dr) = two_sum(sum.re, v.re);
+                let (im, di) = two_sum(sum.im, v.im);
+                *sum = Z::new(re, im);
+                tail[row.0] += Z::new(dr, di);
+            }
+        }
+        for (sum, correction) in rhs.iter_mut().zip(tail) {
+            *sum += correction;
         }
         Ok(rhs)
     }
@@ -681,7 +803,7 @@ impl Circuit {
                 crate::device::shot_noise(current),
                 PowerLaw {
                     pwr: flicker,
-                    exp: 1.,
+                    exp: if d.kf == 0. { 0. } else { 1. },
                 },
                 format_args!("diode[{i}]"),
             )?;
@@ -710,7 +832,7 @@ impl Circuit {
             for (name, device) in &self.core.sens_devices {
                 use super::sens::Device;
                 let index = match *device {
-                    Device::Resistor(i) => i,
+                    Device::Resistor(i) | Device::DiodeSeries(i) => i,
                     Device::Switch(i) => self.core.resistors.len() + i,
                     Device::Diode { index, .. } => {
                         self.core.resistors.len() + self.switches.len() + index
@@ -721,6 +843,29 @@ impl Circuit {
             }
         }
 
+        Ok(sources)
+    }
+
+    pub(super) fn hb_local_noise(&self, bias: &[f64]) -> Result<Vec<crate::floquet::NoiseSource>> {
+        use crate::floquet::{NoiseSource, NoiseSpectrum};
+        let mut sources = Vec::new();
+        for s in self.noise_at_bias(bias, None)? {
+            let white = if s.flicker.exp == 0. {
+                s.density(1.)
+            } else {
+                s.white
+            };
+            if white != 0. {
+                sources.push(NoiseSource::between(s.p, s.n, NoiseSpectrum::White(white)));
+            }
+            if s.flicker.exp != 0. {
+                sources.push(NoiseSource::between(
+                    s.p,
+                    s.n,
+                    NoiseSpectrum::PowerLaw(s.flicker),
+                ));
+            }
+        }
         Ok(sources)
     }
 
@@ -816,14 +961,10 @@ impl Circuit {
         self.loop_gain(frequencies, probe, workers, backend, true)
     }
 
-    fn loop_gain(
+    pub(crate) fn stability_probe(
         &self,
-        frequencies: &[f64],
         probe: &str,
-        workers: usize,
-        backend: &Backend,
-        directed: bool,
-    ) -> Result<Vec<StabilityPoint>> {
+    ) -> Result<(Node, Node, Node, &super::Source)> {
         let source = self
             .core
             .named_sources
@@ -838,8 +979,33 @@ impl Circuit {
         let branch = kvl.row;
         let (_, _, p, n, _) = self.core.linear_branches[kvl.voltage_term];
         let (p, n) = (self.residual_row(p), self.residual_row(n));
-        if p == GROUND || n == GROUND || p == n || self.core.sources[source.index].2.value(0.) != 0.
-        {
+        let waveform = &self.core.sources[source.index].2;
+        if p == GROUND || n == GROUND || p == n {
+            return Err(error(
+                "STB requires a zero-volt probe between distinct non-ground ports",
+            ));
+        }
+        if kvl.control_term.is_some() {
+            return Err(error("STB probe must be an independent voltage source"));
+        }
+        if self.branch_used_by_other_element(kvl) {
+            return Err(error(
+                "STB probe branch current is used by another circuit element",
+            ));
+        }
+        Ok((branch, p, n, waveform))
+    }
+
+    fn loop_gain(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        workers: usize,
+        backend: &Backend,
+        directed: bool,
+    ) -> Result<Vec<StabilityPoint>> {
+        let (branch, p, n, waveform) = self.stability_probe(probe)?;
+        if waveform.value(0.) != 0. {
             return Err(error(
                 "STB requires a zero-volt probe between distinct non-ground ports",
             ));
@@ -873,12 +1039,8 @@ impl Circuit {
                     // complementary branch response -(Y11+Y12)/S directly.
                     i.fill(Z::default());
                     i[n.0] = ONE;
-                    let minus_probe_current = v[branch.0] * -1.;
                     lu.solve(&mut i, work);
-                    let det = minus_probe_current * i[n.0]; // det(Y)/S²
-                    let diagonal = i[branch.0] * vn + ib * vp + det * 2.;
-                    let cross = vp * i[branch.0] * -1. - vn * ib - det * 2.;
-                    cross / diagonal
+                    StabilityPoint::tian_ratio([vp, vn, v[branch.0]], [ib, i[branch.0], i[n.0]])
                 };
                 if !return_ratio.is_finite() {
                     return Err(error(format!("undefined loop gain at {hz} Hz")));
@@ -902,6 +1064,25 @@ mod tests {
         (0..47)
             .map(|i| 10_f64.powf(f64::from((i * 13) % 43) / 7.))
             .collect()
+    }
+
+    #[test]
+    fn ac_rhs_preserves_both_quadratures_between_cancelling_sources() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let (p, n) = (b.node("p"), b.node("n"));
+        let large = Z::new(1e20, -1e20);
+        let small = Z::new(1., -2.);
+        b.named_current("ia", p, n, Source::Dc(0.), large)?;
+        b.named_current("ib", p, n, Source::Dc(0.), small)?;
+        b.named_current("ic", n, p, Source::Dc(0.), large)?;
+        let c = b.build()?;
+        let rhs = c.ac_rhs(None)?;
+        assert_eq!(rhs[p.0], small * -1.);
+        assert_eq!(rhs[n.0], small);
+        let unit = c.ac_rhs(Some("ic"))?;
+        assert_eq!(unit[p.0], ONE);
+        assert_eq!(unit[n.0], ONE * -1.);
+        Ok(())
     }
 
     #[test]

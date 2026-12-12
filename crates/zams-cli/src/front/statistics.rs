@@ -11,7 +11,7 @@ impl Scope {
         rhs: &str,
         key: DrawKey,
     ) -> Result<(f64, bool)> {
-        let expr = Expr::parse_with_seed(rhs, Some(key.0))?;
+        let expr = Expr::parse_with_seed(rhs, Some(key))?;
         let forwarded =
             matches!(&expr, Expr::Name(k) if k == formal && self.process_values.contains_key(k));
         let value = eval_constant(expr, rhs, &mut |k| match self.process_values.get(k) {
@@ -31,7 +31,7 @@ struct Bindings<'a> {
     overrides: &'a Env,
     process_args: &'a BTreeSet<String>,
     process: &'a ProcessValues,
-    key: DrawKey,
+    key: DrawKey<'a>,
     path: &'a str,
     trial: &'a Trial<'a>,
     draw_process: bool,

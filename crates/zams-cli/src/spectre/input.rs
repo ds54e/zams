@@ -102,11 +102,24 @@ impl Selection<'_> {
     }
 }
 
+pub(super) struct Section {
+    pub path: PathBuf,
+    pub origin: SourceLine,
+    pub span: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Flat {
+    pub lines: Vec<Line>,
+    pub sections: Vec<Section>,
+    pub translated: bool,
+}
+
 struct Reader<'a> {
     inputs: &'a mut BTreeSet<PathBuf>,
     stack: Vec<(PathBuf, Option<String>)>,
-    lines: Vec<Line>,
-    translated: bool,
+    flat: Flat,
+    in_section_include: bool,
 }
 
 impl Reader<'_> {
@@ -176,7 +189,7 @@ impl Reader<'_> {
                 })
                 .map_err(at)?
             {
-                self.translated = true;
+                self.flat.translated = true;
                 previous = None;
                 continue;
             }
@@ -190,11 +203,11 @@ impl Reader<'_> {
                     previous = None;
                 }
                 _ if cmd.starts_with('+') => {
-                    self.translated |= !spice;
+                    self.flat.translated |= !spice;
                     let index =
                         previous.ok_or_else(|| at(error("unexpected netlist continuation")))?;
-                    self.lines[index].text.push(' ');
-                    self.lines[index].text.push_str(line.text[1..].trim());
+                    self.flat.lines[index].text.push(' ');
+                    self.flat.lines[index].text.push_str(line.text[1..].trim());
                 }
                 _ if spice && cmd.eq_ignore_ascii_case(".end") => break,
                 _ if spice && cmd.eq_ignore_ascii_case(".control") => {
@@ -207,31 +220,20 @@ impl Reader<'_> {
                 }
                 _ if spice
                     && control
-                    && (cmd.eq_ignore_ascii_case("tf")
-                        || cmd.eq_ignore_ascii_case("xf")
-                        || cmd.eq_ignore_ascii_case("hb")) =>
+                    && matches!(
+                        directive.as_str(),
+                        "op" | "tran" | "dc" | "ac" | "noise" | "sens" | "stb" | "tf" | "xf" | "hb"
+                    ) =>
                 {
-                    self.translated = true;
-                    previous = Some(self.lines.len());
-                    self.lines.push(Line {
+                    // Preserve command identity after removing .control/.endc.
+                    self.flat.translated = true;
+                    previous = Some(self.flat.lines.len());
+                    self.flat.lines.push(Line {
                         text: format!(".{cmd} {args}"),
                         ..line
                     });
                 }
-                _ if spice
-                    && control
-                    && !matches!(
-                        cmd.to_ascii_lowercase().as_str(),
-                        "op" | "tran"
-                            | "dc"
-                            | "ac"
-                            | "noise"
-                            | "sens"
-                            | "stb"
-                            | "fourier"
-                            | "pre_osdi"
-                    ) =>
-                {
+                _ if spice && control && !matches!(directive.as_str(), "fourier" | "pre_osdi") => {
                     previous = None;
                 }
                 _ if (!spice && cmd == "include")
@@ -239,20 +241,20 @@ impl Reader<'_> {
                         && (cmd.eq_ignore_ascii_case(".include")
                             || cmd.eq_ignore_ascii_case(".inc"))) =>
                 {
-                    self.include(args, dir, spice).map_err(at)?;
+                    self.include(args, dir, spice, &line.origin).map_err(at)?;
                     previous = None;
                 }
                 _ if spice && cmd.eq_ignore_ascii_case("pre_osdi") => {
                     let path = dir.join(args.trim_matches(['\'', '"']));
-                    self.lines.push(Line {
+                    self.flat.lines.push(Line {
                         text: format!("pre_osdi {}", path.display()),
                         ..line
                     });
                     previous = None;
                 }
                 _ => {
-                    previous = Some(self.lines.len());
-                    self.lines.push(line);
+                    previous = Some(self.flat.lines.len());
+                    self.flat.lines.push(line);
                 }
             }
         }
@@ -276,7 +278,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn include(&mut self, args: &str, dir: &Path, spice: bool) -> Result<()> {
+    fn include(&mut self, args: &str, dir: &Path, spice: bool, origin: &SourceLine) -> Result<()> {
         let words = fields(args)?;
         let (file, section) = match words.as_slice() {
             [file] => (file, None),
@@ -299,9 +301,20 @@ impl Reader<'_> {
         let src = std::fs::read_to_string(&path)
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
         self.inputs.insert(path.clone());
+        let owner = !self.in_section_include && !spice && section.is_some();
+        let start = self.flat.lines.len();
+        self.in_section_include |= owner;
         self.stack.push(key);
         self.read(&src, &path, path.parent().unwrap(), section, spice)?;
         self.stack.pop();
+        if owner {
+            self.in_section_include = false;
+            self.flat.sections.push(Section {
+                path,
+                origin: origin.clone(),
+                span: start..self.flat.lines.len(),
+            });
+        }
         Ok(())
     }
 }
@@ -311,54 +324,13 @@ pub(super) fn read(
     path: &Path,
     dir: &Path,
     inputs: &mut BTreeSet<PathBuf>,
-) -> Result<(Vec<Line>, bool)> {
+) -> Result<Flat> {
     let mut reader = Reader {
         inputs,
         stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
-        lines: Vec::new(),
-        translated: false,
+        flat: Flat::default(),
+        in_section_include: false,
     };
     reader.read(src, path, dir, None, false)?;
-    if !reader
-        .lines
-        .iter()
-        .any(|line| !line.spice && line.text.ends_with('{'))
-    {
-        return Ok((reader.lines, reader.translated));
-    }
-    // A Spectre sweep block supplies the slow axis of its enclosed DC card.
-    let mut cards = Vec::with_capacity(reader.lines.len());
-    let mut lines = reader.lines.into_iter();
-    while let Some(line) = lines.next() {
-        let (_, args) = super::split(&line.text);
-        let (kind, args) = super::split(args);
-        if let Some(header) = args
-            .strip_suffix('{')
-            .filter(|_| !line.spice && kind == "sweep")
-        {
-            let mut dc = lines
-                .next()
-                .ok_or_else(|| error(format!("{}: missing dc in sweep block", line.origin)))?;
-            if dc.spice || super::split(&dc.text).1.split_whitespace().next() != Some("dc") {
-                return Err(error(format!(
-                    "{}: expected a dc analysis in sweep block",
-                    dc.origin
-                )));
-            }
-            if !lines
-                .next()
-                .is_some_and(|end| !end.spice && end.text == "}")
-            {
-                return Err(error(format!(
-                    "{}: expected a single dc analysis and closing brace",
-                    line.origin
-                )));
-            }
-            dc.outer = Some(Box::new((header.trim().to_owned(), line.origin)));
-            cards.push(dc);
-        } else {
-            cards.push(line);
-        }
-    }
-    Ok((cards, reader.translated))
+    Ok(reader.flat)
 }

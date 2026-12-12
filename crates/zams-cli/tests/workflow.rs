@@ -598,6 +598,55 @@ fn ngspice_verification_rejects_an_interior_mismatch() {
 }
 
 #[test]
+fn profile_reports_exclusive_stages_without_changing_samples() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "RC transient\nVbias rail 0 PWL(0 0 1n 1)\nR1 rail out 1k\nC1 out 0 1p\n.tran 1n 8n",
+    )
+    .unwrap();
+    let plain = f.run(SIM);
+    let profiled = f.run(&[SIM, &["--profile"]].concat());
+    let log = String::from_utf8(profiled.stderr).unwrap();
+    assert!(profiled.status.success() && plain.status.success(), "{log}");
+    assert_eq!(plain.stdout, profiled.stdout);
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile phase="));
+    for phase in ["initialization", "transient"] {
+        let line = log
+            .lines()
+            .find(|l| l.starts_with(&format!("profile phase={phase} ")))
+            .unwrap();
+        let seconds = |name| log_field(line, name).parse::<f64>().unwrap();
+        let mut accounted = 0.;
+        for field in [
+            "Eval_s=",
+            "Scatter_s=",
+            "Assembly_s=",
+            "Factor_s=",
+            "Refactor_s=",
+            "Solve_s=",
+            "Lte_s=",
+            "Other_s=",
+        ] {
+            let elapsed = seconds(field);
+            assert!(elapsed.is_finite() && elapsed >= 0.);
+            accounted += elapsed;
+        }
+        let wall = seconds("wall_s=");
+        assert!(wall > 0. && accounted > 0.);
+        assert!((wall - accounted - seconds("closure_error_s=")).abs() < 6e-9);
+        if phase == "transient" {
+            assert_eq!(
+                wall,
+                log_field(&log, "transient_s=").parse::<f64>().unwrap()
+            );
+            assert!(seconds("Lte_s=") > 0.);
+        }
+    }
+    assert_eq!(log_field(&log, "trajectory_hash=").len(), 16);
+}
+
+#[test]
 fn sim_rejects_invalid_tral_value() {
     let f = Fixture::new();
     let run = f.run(&[SIM, &["--tral", "auto"]].concat());
@@ -755,7 +804,10 @@ fn compiler_discovery_ignores_cwd_bundle_and_relative_path_entries() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&run.stderr).contains("cwd-compiler"));
-    assert!(!f.0.join(".farm").exists());
+    assert!(fs::read_dir(&f.0).unwrap().all(|entry| {
+        let entry = entry.unwrap();
+        !entry.file_name().to_string_lossy().starts_with('.') || !entry.path().is_dir()
+    }));
 }
 
 #[test]
@@ -1358,7 +1410,7 @@ esac
     let preferred = f.0.join("preferred");
     fs::create_dir(&preferred).unwrap();
 
-    for script in ["setup_osdi_toolchain.sh", "check_rc1.sh"] {
+    for script in ["setup_osdi_toolchain.sh", "check_release.sh"] {
         let mut cmd = Command::new("bash");
         cmd.arg(scripts.join(script));
         if script == "setup_osdi_toolchain.sh" {
@@ -1909,12 +1961,30 @@ Ef out 0 LAPLACE in 0 1 / 1,3.23606797749979e-6,5.23606797749979e-12,
 }
 
 #[test]
+fn laplace_origin_pole_in_unity_feedback_matches_closed_loop_ac() {
+    let f = Fixture::new();
+    let deck = "unity feedback\nV1 in 0 DC 1 AC 1\nEf out 0 LAPLACE in out 2 / 0,3,0.5\n.ac dec 4 0.01 100";
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let csv = f.success(&["ac", "--netlist", "bench.sp", "--probe", "v(out)"]);
+    assert_eq!(csv.lines().count(), 18);
+    for row in csv.lines().skip(1) {
+        use zams_solve::Complex64 as Z;
+        let v: Vec<f64> = row.split(',').map(|s| s.parse().unwrap()).collect();
+        let w = std::f64::consts::TAU * v[0];
+        let expected = Z::new(2., 0.) / Z::new(2. - 0.5 * w * w, 3. * w);
+        assert!((Z::new(v[1], v[2]) - expected).abs() < 1e-9, "{row}");
+    }
+}
+
+#[test]
 fn laplace_rejects_bad_laws_at_the_card_and_preserves_uic_diagnostic() {
     let f = Fixture::new();
     let deck = "invalid filter\nVd in 0 2\nEf y 0 LAPLACE in 0 LAW\n.tran 1n 3n";
     let args = ["sim", "--netlist", "bench.sp", "--probe", "v(y)"];
     for law in [
-        "1 / 0,1",
+        "1 / 0,0,1",
+        "0,1 / 0,1",
+        "1 / 0,1,-1",
         "0 / 1,-1",
         "1 / 1,0,1",
         "1 / 1,1,1,1",

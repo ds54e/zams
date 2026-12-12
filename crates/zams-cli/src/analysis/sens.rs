@@ -1,6 +1,16 @@
 use super::{circuit, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
 use zams_solve::{SensOutput, GROUND};
 
+pub(super) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
+    let label = deck.display_name(name);
+    if label == name {
+        if let Some((device, parameter)) = name.rsplit_once('.') {
+            return format!("{}.{parameter}", deck.display_name(device));
+        }
+    }
+    label.to_owned()
+}
+
 pub(super) fn run(deck: &LoadedDeck, flags: &Flags, table: &mut Table) -> Result<()> {
     let ac = deck.sens.as_ref().and_then(|s| s.sweep).is_some() || lti::sweep_override(flags);
     let grid = ac
@@ -45,12 +55,7 @@ pub(super) fn run(deck: &LoadedDeck, flags: &Flags, table: &mut Table) -> Result
     table.columns(cols.iter().map(|s| s.to_string()))?;
     for point in result.points {
         for ((name, value), d) in result.parameters.iter().zip(point.derivatives) {
-            let mut label = deck.display_name(name).to_owned();
-            if label == *name {
-                if let Some((device, parameter)) = name.rsplit_once('.') {
-                    label = format!("{}.{parameter}", deck.display_name(device));
-                }
-            }
+            let label = parameter_label(deck, name);
             let name = if table.json {
                 crate::quoted(&label)
             } else {

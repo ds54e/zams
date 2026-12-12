@@ -1,0 +1,432 @@
+//! Structural connectivity of the assembled circuit in its original MNA coordinates.
+use super::{Circuit, Kvl, Node, SmoothCurrent, Source, GROUND};
+use crate::{error, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// An independent source fixing a rail relative to ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DcBoundary {
+    pub rail: Node,
+    /// Source current in the original positive-to-negative orientation.
+    pub branch: Node,
+    /// V(rail) relative to ground, including the source polarity.
+    pub voltage: f64,
+}
+
+/// Every MNA unknown occurs once, either in a component or in a DC boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircuitComponents {
+    /// Each component is sorted by row index. Components are ordered by first row.
+    pub components: Vec<Vec<Node>>,
+    /// Shared supplies, in rail index order. Ground is implicit.
+    pub dc_boundaries: Vec<DcBoundary>,
+}
+
+/// Why a voltage law cannot be removed as a grounded, independent DC supply.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum BoundaryVetoReason {
+    /// The law lacks a single non-ground terminal.
+    NotGroundReferenced,
+    Probed(Node),
+    InitialCondition(Node),
+    ClosedContact(Node),
+    CurrentRowAsRail,
+    CompetingVoltageLaws,
+    AcExcitation,
+    TimeDependentSource,
+    NotIndependentVoltageSource,
+    ControlledVoltageLaw,
+    /// Another element reads the branch current or contributes to its equation.
+    BranchUsedByOtherElement,
+}
+
+/// Rejected KVL branch with its original positive and negative terminals.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundaryVeto {
+    pub branch: Node,
+    pub positive: Node,
+    pub negative: Node,
+    /// Distinct vetoes, in enum order and then row order.
+    pub reasons: Vec<BoundaryVetoReason>,
+}
+
+/// Structural partition and the voltage laws that remain inside its components.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IslandReport {
+    pub topology: CircuitComponents,
+    /// One entry per rejected KVL branch, in branch row order.
+    pub vetoes: Vec<BoundaryVeto>,
+}
+
+#[derive(Clone, Copy)]
+enum Stamp {
+    Linear(usize),
+    Source(usize),
+    Other,
+}
+
+impl Stamp {
+    // branch_kvl emits the terminal KCL term immediately before the KVL term.
+    fn belongs_to(self, k: &Kvl) -> bool {
+        match self {
+            Self::Linear(i) => i == k.voltage_term - 1 || i == k.voltage_term,
+            Self::Source(i) => k.source == Some(i),
+            Self::Other => false,
+        }
+    }
+}
+
+impl Circuit {
+    /// Find electrically decoupled groups using structural device connections.
+    /// Pass every externally probed voltage or branch current. Ground always
+    /// separates groups. A directly grounded independent DC voltage source
+    /// also separates groups when neither its rail nor its current is probed
+    /// and no other element uses its current row. A nonzero AC excitation,
+    /// time-dependent drive or controlled voltage law stays in the graph.
+    ///
+    /// Includes private and isolated unknowns. Multi-terminal models and
+    /// switches conservatively couple all their terminals in every state.
+    /// This query uses topology alone and does not evaluate device laws.
+    pub fn connected_components(&self, probes: &[Node]) -> Result<CircuitComponents> {
+        self.component_analysis(probes, |_| {})
+    }
+
+    /// Explain the same cuts as [Self::connected_components] for the same probes.
+    /// Reasons and memberships refer to original MNA rows. Other elements retain
+    /// their structural connections and are never candidates for a DC rail cut.
+    pub fn island_report(&self, probes: &[Node]) -> Result<IslandReport> {
+        let mut vetoes = Vec::new();
+        let topology = self.component_analysis(probes, |veto| vetoes.push(veto))?;
+        Ok(IslandReport { topology, vetoes })
+    }
+
+    fn component_analysis(
+        &self,
+        probes: &[Node],
+        veto: impl FnMut(BoundaryVeto),
+    ) -> Result<CircuitComponents> {
+        let dim = self.core.init.len();
+        let dc_boundaries = self.dc_boundaries(probes, veto)?;
+        let mut boundary = vec![false; dim];
+        for b in &dc_boundaries {
+            boundary[b.rail.0] = true;
+            boundary[b.branch.0] = true;
+        }
+        let mut sets = Components::new(dim);
+        self.visit_connections(|_, pins| {
+            let mut local = pins
+                .iter()
+                .copied()
+                .filter(|&p| p != GROUND && !boundary[p.0]);
+            if let Some(first) = local.next() {
+                for p in local {
+                    sets.join(first.0, p.0);
+                }
+            }
+        });
+        Ok(CircuitComponents {
+            components: sets.groups(&boundary),
+            dc_boundaries,
+        })
+    }
+
+    fn dc_boundaries(
+        &self,
+        probes: &[Node],
+        mut veto: impl FnMut(BoundaryVeto),
+    ) -> Result<Vec<DcBoundary>> {
+        use BoundaryVetoReason::*;
+        let core = &self.core;
+        let dim = core.init.len();
+        let mut protected = BTreeMap::<Node, Vec<BoundaryVetoReason>>::new();
+        let mut protect = |row, reason| {
+            let reasons = protected.entry(row).or_default();
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        };
+        for &p in probes.iter().filter(|&&p| p != GROUND) {
+            if p.0 >= dim {
+                return Err(error("unknown component probe row"));
+            }
+            protect(p, Probed(p));
+        }
+        if core.kvl.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &p in &core.ic_nodes {
+            protect(p, InitialCondition(p));
+        }
+        for t in self.transitions.iter() {
+            protect(t.branch, TimeDependentSource);
+        }
+        for (name, &row) in &core.branches {
+            match core.named_sources.get(name) {
+                None => protect(row, NotIndependentVoltageSource),
+                Some(s) if s.ac != Default::default() => protect(row, AcExcitation),
+                _ => {}
+            }
+        }
+        for &(keep, tie) in &core.shorts {
+            for p in [keep, tie].into_iter().filter(|&p| p != GROUND) {
+                protect(p, ClosedContact(p));
+            }
+        }
+
+        let mut rails = vec![false; dim];
+        let mut owner = vec![None; dim];
+        for k in &core.kvl {
+            let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
+            if let Some((rail, _)) = grounded_rail(p, n) {
+                if std::mem::replace(&mut rails[rail.0], true) {
+                    protect(rail, CompetingVoltageLaws);
+                }
+            }
+            owner[k.row.0] = Some(k);
+        }
+        let mut used_by_other = vec![false; dim];
+        self.visit_connections(|stamp, pins| {
+            for &p in pins.iter().filter(|&&p| p != GROUND) {
+                if let Some(k) = owner[p.0] {
+                    let own_control =
+                        matches!(stamp, Stamp::Linear(i) if Some(i) == k.control_term);
+                    if !own_control && !stamp.belongs_to(k) {
+                        used_by_other[p.0] = true;
+                    }
+                }
+            }
+        });
+
+        let mut dc_boundaries = Vec::new();
+        for k in &core.kvl {
+            let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
+            let mut reasons = protected.get(&k.row).cloned().unwrap_or_default();
+            if used_by_other[k.row.0] {
+                reasons.push(BranchUsedByOtherElement);
+            }
+            let rail = grounded_rail(p, n);
+            if let Some((rail, _)) = rail {
+                if let Some(others) = protected.get(&rail) {
+                    reasons.extend_from_slice(others);
+                }
+                if core.current_rows[rail.0] {
+                    reasons.push(CurrentRowAsRail);
+                }
+            } else {
+                reasons.push(NotGroundReferenced);
+            }
+            if k.control_term.is_some() {
+                reasons.push(ControlledVoltageLaw);
+            }
+            match k.source.map(|i| &core.sources[i].2) {
+                Some(Source::Dc(v)) => {
+                    if let Some((rail, sign)) = rail.filter(|_| reasons.is_empty()) {
+                        dc_boundaries.push(DcBoundary {
+                            rail,
+                            branch: k.row,
+                            voltage: sign * v,
+                        });
+                        continue;
+                    }
+                }
+                Some(_) => reasons.push(TimeDependentSource),
+                None if k.control_term.is_none() => reasons.push(NotIndependentVoltageSource),
+                None => {}
+            }
+            reasons.sort_unstable();
+            reasons.dedup();
+            veto(BoundaryVeto {
+                branch: k.row,
+                positive: p,
+                negative: n,
+                reasons,
+            });
+        }
+        dc_boundaries.sort_unstable_by_key(|b| b.rail);
+
+        Ok(dc_boundaries)
+    }
+
+    pub(super) fn branch_used_by_other_element(&self, kvl: &Kvl) -> bool {
+        let mut used = false;
+        self.visit_connections(|stamp, pins| {
+            used |= !stamp.belongs_to(kvl) && pins.contains(&kvl.row);
+        });
+        used
+    }
+
+    // Include controls, history and private rows even where an instantaneous
+    // Jacobian has a zero entry (an open switch or the far end of a line).
+    fn visit_connections(&self, mut visit: impl FnMut(Stamp, &[Node])) {
+        let c = &self.core;
+        for (i, &(p, n, a, b, _)) in c.linear_branches.iter().enumerate() {
+            visit(Stamp::Linear(i), &[p, n, a, b]);
+        }
+        for (i, &(p, n, _)) in c.sources.iter().enumerate() {
+            visit(Stamp::Source(i), &[p, n]);
+        }
+        let mut element = |pins: &[Node]| visit(Stamp::Other, pins);
+        for &(p, n, _) in &c.capacitors {
+            element(&[p, n]);
+        }
+        for d in &c.diodes {
+            element(&[d.p, d.n]);
+        }
+        for d in &c.devices {
+            element(d.0.nodes());
+        }
+        let mut pins = Vec::new();
+        for layout in c.layouts.iter() {
+            pins.clear();
+            pins.extend(layout.rows().iter().copied().map(Node));
+            element(&pins);
+        }
+        for SmoothCurrent(p, n, _) in &c.smooth {
+            element(&[*p, *n]);
+        }
+        for &(p, n) in &c.shorts {
+            element(&[p, n]);
+        }
+        for (i, s) in self.switches.iter().enumerate() {
+            let (a, b) = s.control.unwrap_or((GROUND, GROUND));
+            element(&[
+                s.p,
+                s.n,
+                a,
+                b,
+                c.switch_branches.get(&i).copied().unwrap_or(GROUND),
+            ]);
+        }
+        for d in self.drivers.iter() {
+            element(&[d.vdd, d.pad, d.vss]);
+        }
+        for port in &c.ports {
+            element(&[port.dd, port.currents[0]]);
+            element(&[port.ss, port.currents[1]]);
+            for &i in &port.drivers {
+                let d = &self.drivers[i];
+                element(&[d.pad, port.currents[0], port.currents[1]]);
+            }
+        }
+        for line in &c.tlines {
+            let s = line.spec;
+            element(&[s.p1, s.n1, s.p2, s.n2, line.currents[0], line.currents[1]]);
+        }
+        for tap in &c.delay_taps {
+            element(&[tap.a, tap.y]);
+        }
+        for waves in &c.wave_rows {
+            element(waves);
+        }
+        for port in &c.norton_ports {
+            element(&[port.node, port.return_node, port.ref_node]);
+        }
+    }
+}
+
+impl Circuit {
+    /// Check ideal connections after all elements are known, including a proposed
+    /// contact closure before it mutates either the topology or stored charge.
+    pub(super) fn check_norton_shorts(&self, closure: Option<(Node, Node)>) -> Result<()> {
+        let c = &self.core;
+        let mut floating = c.norton_ports.iter().filter(|p| p.return_node != GROUND);
+        if floating.clone().next().is_none() {
+            return Ok(());
+        }
+        let ground = c.init.len();
+        let mut sets = Components::new(ground + 1);
+        for (p, n) in c.shorts.iter().copied().chain(closure) {
+            sets.join(p.0.min(ground), n.0.min(ground));
+        }
+        let ac: BTreeSet<_> = c
+            .named_sources
+            .values()
+            .filter(|s| s.ac != Default::default())
+            .map(|s| s.index)
+            .collect();
+        let moving: BTreeSet<_> = self.transitions.iter().map(|tr| tr.branch).collect();
+        let mut wires = BTreeMap::new();
+        for k in &c.kvl {
+            let Some(i) = k.source else { continue };
+            if matches!(c.sources[i].2, Source::Dc(0.))
+                && k.control_term.is_none()
+                && !ac.contains(&i)
+                && !moving.contains(&k.row)
+            {
+                wires.insert(k.row, k);
+            }
+        }
+        // Another element may write to the branch equation of an apparent
+        // zero-volt source. Reading its current as a control is harmless.
+        if !wires.is_empty() {
+            self.visit_connections(|stamp, pins| {
+                let rows = match stamp {
+                    Stamp::Linear(_) => &pins[..2],
+                    _ => pins,
+                };
+                for row in rows {
+                    if wires.get(row).is_some_and(|k| !stamp.belongs_to(k)) {
+                        wires.remove(row);
+                    }
+                }
+            });
+            for k in wires.values() {
+                let (_, _, p, n, _) = c.linear_branches[k.voltage_term];
+                sets.join(p.0.min(ground), n.0.min(ground));
+            }
+        }
+        if floating.any(|port| sets.root(port.node.0) == sets.root(port.return_node.0)) {
+            return Err(error("Norton terminals are shorted together"));
+        }
+        Ok(())
+    }
+}
+
+fn grounded_rail(p: Node, n: Node) -> Option<(Node, f64)> {
+    match (p, n) {
+        (GROUND, rail) if rail != GROUND => Some((rail, -1.)),
+        (rail, GROUND) if rail != GROUND => Some((rail, 1.)),
+        _ => None,
+    }
+}
+
+struct Components {
+    parent: Vec<usize>,
+}
+
+impl Components {
+    fn new(dim: usize) -> Self {
+        Self {
+            parent: (0..dim).collect(),
+        }
+    }
+
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            self.parent[i] = self.parent[self.parent[i]];
+            i = self.parent[i];
+        }
+        i
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let a = self.root(a);
+        let b = self.root(b);
+        self.parent[b] = a;
+    }
+
+    fn groups(mut self, boundary: &[bool]) -> Vec<Vec<Node>> {
+        let mut groups = Vec::<Vec<Node>>::new();
+        let mut index = vec![None; self.parent.len()];
+        for (i, &skip) in boundary.iter().enumerate() {
+            if !skip {
+                let group = index[self.root(i)].get_or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                groups[*group].push(Node(i));
+            }
+        }
+        groups
+    }
+}

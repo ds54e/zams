@@ -1,0 +1,7 @@
+{
+  "sample_ps": 50000,
+  "vdd": "vdd",
+  "d2a": [{"port": "high_side", "node": "sw", "rhi": 0.25, "rlo": 0.25}],
+  "a2d": [{"port": "above_target", "node": "buck", "low_ratio": 0.46, "high_ratio": 0.50}],
+  "probes": ["ldo"]
+}

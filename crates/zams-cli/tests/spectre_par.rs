@@ -846,3 +846,795 @@ fn mixed_language_laplace_rejects_td_at_source_card() {
         );
     }
 }
+
+#[test]
+fn correlated_rows_match_every_sample_of_six_manually_expanded_analyses() {
+    let circuit = "drive (in 0) vsource dc=bias mag=bias
+sense (in p) iprobe
+load (p out) resistor r=rload
+bottom (out 0) resistor r=2k
+cap (out 0) capacitor c=1n";
+    let probe = &["--probe", "v(out)"][..];
+    let rows = [(2, 3000), (1, 1000), (2, 3000)];
+    for (cmd, card, args) in [
+        ("dc", "d dc dev=drive start=0 stop=bias lin=2", probe),
+        ("sim", "t tran step=1n stop=bias*2n", probe),
+        ("ac", "a ac values=[1k rload]", probe),
+        ("noise", "n (out 0) noise freq=rload iprobe=drive", &[]),
+        ("stb", "s stb probe=sense freq=rload", &[]),
+        ("sp", "s sp ports=[p1 p2] freq=rload donoise=no", &[]),
+    ] {
+        let circuit = if cmd == "sp" {
+            "p1 (p 0) port num=1 r=50\np2 (out 0) port num=2 r=bias*50\nload (p out) resistor r=rload"
+        } else {
+            circuit
+        };
+        let base = format!("simulator lang=spectre\nparameters bias=42 rload=5k\n{circuit}");
+        let deck = format!("{base}\nsw sweep paramset=corners {{\n{card}\n}}\ncorners paramset {{\nbias rload\n2 3k\n1 1k\n2 3k\n}}");
+        let mut expected = Vec::new();
+        for (i, (bias, r)) in rows.iter().enumerate() {
+            let manual = format!(
+                "simulator lang=spectre\nparameters bias={bias} rload={r}\n{circuit}\n{card}"
+            );
+            let output = success(run(cmd, &manual, args));
+            let mut lines = output.lines();
+            let header = lines.next().unwrap();
+            if i == 0 {
+                expected.push(format!("corners,bias,rload,{header}"));
+            }
+            for line in lines {
+                let coords = if cmd == "sim" {
+                    format!("{:.17e},{:.17e},{:.17e}", i as f64, *bias as f64, *r as f64)
+                } else {
+                    format!("{i},{bias},{r}")
+                };
+                expected.push(format!("{coords},{line}"));
+            }
+        }
+        let native_card = match cmd {
+            "dc" => ".dc Vdrive 0 {bias} {bias/2}",
+            "sim" => ".tran 1n {bias*2n}",
+            "ac" => ".ac lin 2 1k {rload}",
+            "noise" => ".noise V(out) Vdrive lin 1 {rload} {rload}",
+            "stb" => ".stb Vsense lin 1 {rload} {rload}",
+            "sp" => ".sp lin 1 {rload} {rload} 0",
+            _ => unreachable!(),
+        };
+        let native_circuit = if cmd == "sp" {
+            "P1 p 0 port=1 z0=50\nP2 out 0 port=2 z0={bias*50}\nRload p out {rload}"
+        } else {
+            "Vdrive in 0 DC {bias} AC {bias}\nVsense in p 0\nRload p out {rload}\nRbottom out 0 2k\nCout out 0 1n"
+        };
+        let hspice = format!("row test\n{native_circuit}\n{native_card} SWEEP DATA=corners\n.DATA corners\n+ bias rload\n2 3k\n1 1k\n2 3k\n.ENDDATA");
+        for source in [deck, hspice] {
+            let mut serial = None;
+            for threads in ["1", "20"] {
+                let mut args = args.to_vec();
+                args.extend(["--threads", threads]);
+                let output = run(cmd, &source, &args);
+                if let Some(log) = serial.as_ref() {
+                    assert_eq!(log, &output.stderr);
+                } else {
+                    serial = Some(output.stderr.clone());
+                }
+                assert_eq!(
+                    success(output).trim_end(),
+                    expected.join("\n"),
+                    "{cmd} {threads}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hspice_data_preserves_named_rows_duplicates_and_inner_steps() {
+    let deck = "data test
+.param bias=42 load=1
+V1 a 0 {bias}
+R1 a out {load}
+R2 out 0 {bottom}
+.step bottom list 1k 2k
+.DC DATA = pairs
+.DATA PAIRS Bias Load
++ 2 1k
+1 2k
++ 2 1k
+.ENDDATA";
+    let args = ["--probe", "v(out)"];
+    let base = "reference\nV1 a 0 {bias}\nR1 a out {load}\nR2 out 0 {bottom}";
+    let mut expected = vec![String::from("pairs,bias,load,bottom,v(out)")];
+    for (i, (bias, load)) in [(2, 1000), (1, 2000), (2, 1000)].into_iter().enumerate() {
+        for bottom in [1000, 2000] {
+            let manual = format!("{base}\n.param bias={bias} load={load} bottom={bottom}\n.op");
+            let out = success(run("dc", &manual, &args));
+            expected.push(format!(
+                "{i},{bias},{load},{bottom},{}",
+                out.lines().nth(1).unwrap()
+            ));
+        }
+    }
+    for t in ["1", "20"] {
+        let out = success(run("dc", deck, &["--probe", "v(out)", "--threads", t]));
+        assert_eq!(out.trim_end(), expected.join("\n"));
+    }
+}
+
+#[test]
+fn scalar_spectre_sweeps_are_local_to_the_selected_analysis() {
+    let deck = "simulator lang=spectre
+parameters bias=5 n=2
+drive (out 0) vsource dc=bias mag=1
+sw sweep param=bias start=n stop=0 lin=n {
+ op1 dc
+}
+other sweep dev=drive param=mag values=[3 1] {
+ a ac freq=1k
+}";
+    let dc = success(run("dc", deck, &["--probe", "v(out)"]));
+    assert_eq!(dc, "bias,v(out)\n2,2\n1,1\n0,0\n");
+    let ac = success(run("ac", deck, &["--probe", "v(out)"]));
+    for (line, mag) in ac.lines().skip(1).zip([3, 1]) {
+        let manual =
+            format!("simulator lang=spectre\ndrive (out 0) vsource dc=5 mag={mag}\na ac freq=1k");
+        let reference = success(run("ac", &manual, &["--probe", "v(out)"]));
+        assert_eq!(line, format!("{mag},{}", reference.lines().nth(1).unwrap()));
+    }
+    assert_eq!(ac.lines().count(), 3);
+}
+
+fn assert_dc_error(deck: &str, line: usize, message: &str) {
+    let out = run("dc", deck, &["--probe", "v(out)"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && err.contains(&format!(".sp:{line}:"))
+            && err.contains(message),
+        "{err}"
+    );
+}
+
+#[test]
+fn row_errors_report_the_offending_physical_line() {
+    for (deck, line, needle) in [
+        (
+            "simulator lang=spectre\nchange altergroup {\n}",
+            2,
+            "empty Spectre altergroup",
+        ),
+        (
+            "simulator lang=spectre\nparameters a=0 b=0\nx paramset {\na b\n1 2\n3\n}",
+            6,
+            "expected 2 table values",
+        ),
+        (
+            "bad table\n.data batch a b\n+ 1 2\n+ nan 2\n.enddata\n.dc data=batch",
+            4,
+            "invalid a value",
+        ),
+        ("bad table\n.dc data=missing", 2, "unknown .data table"),
+    ] {
+        assert_dc_error(deck, line, needle);
+    }
+}
+
+#[test]
+fn inactive_data_references_leave_the_nominal_operating_point() {
+    let base = "lexical data\n.param bias=7\nV1 out 0 {bias}\nR1 out 0 1k\n.op";
+    for inactive in [
+        ".if (0)\n.dc data=corners\n.endif",
+        ".subckt unused p\n.dc data=corners\n.ends",
+        ".if (1)\n.if (0)\n.dc data=corners\n.endif\n.endif",
+    ] {
+        let deck = format!("{base}\n{inactive}\n.data corners bias\n2\n3\n.enddata");
+        assert_eq!(
+            success(run("dc", &deck, &["--probe", "v(out)"])),
+            "v(out)\n7\n"
+        );
+    }
+}
+
+#[test]
+fn row_axes_cannot_escape_their_lexical_scope() {
+    for (deck, line, message) in [
+        ("scope\n.dc Vdrive 1 2 1 sweep data=corners\n.data corners supply\n1\n.enddata\n.alter other\n.dc Vdrive 2 4 1", 7, "replacing a .data analysis in an .alter case"),
+        ("scope\n.dc data=corners\n.if (0)\n.data corners supply\n1\n.enddata\n.endif", 2, "unknown .data table corners"),
+        ("scope\n.if (1)\n.dc data=corners\n.endif\n.data corners supply\n1\n.enddata", 3, "unconditional top level"),
+        ("simulator lang=spectre\nparameters supply=1\nsubckt unused p\ncorners paramset {\nsupply\n2\n}\nends unused\ns sweep paramset=corners {\nop1 dc\n}", 9, "unknown paramset corners"),
+    ] {
+        assert_dc_error(deck, line, message);
+    }
+}
+
+#[test]
+fn row_dependent_inner_steps_fail_before_emitting_nominal_values() {
+    for expr in ["bias", "alias"] {
+        for (deck, line) in [
+            (format!("inner sweep\n.param bias=1 alias={{bias*2}}\nV1 out 0 {{load}}\n.step param load list {{{expr}}}\n.dc data=corners\n.data corners bias\n2\n3\n.enddata"), 4),
+            (format!("simulator lang=spectre\nparameters bias=1 alias=bias*2\ndrive (out 0) vsource dc=load\nsimulator lang=spice\n.step param load list {{{expr}}}\nsimulator lang=spectre\ns sweep param=bias values=[2 3] {{\nop1 dc\n}}"), 5),
+        ] {
+            assert_dc_error(&deck, line, "inner sweep grid depends on row parameter bias");
+        }
+    }
+}
+
+#[test]
+fn spectre_sweep_targets_require_top_level_parameters() {
+    let base = "simulator lang=spectre\nparameters supply=1\nsubckt cell p\nparameters localbias=5\nr (p 0) resistor r=localbias\nends cell\ndrive (out 0) vsource dc=supply";
+    for bad in ["suply", "localbias"] {
+        for (cards, line) in [
+            (format!("s sweep param={bad} values=[1 2] {{\nop1 dc\n}}"), 8),
+            (format!("batch paramset {{\n{bad} temp\n2 50\n}}\ns sweep paramset=batch {{\nop1 dc\n}}"), 9),
+        ] {
+            assert_dc_error(&format!("{base}\n{cards}"), line, &format!("unknown top-level sweep parameter {bad}"));
+        }
+    }
+}
+
+#[test]
+fn spectre_top_level_sweep_uses_the_global_paramset_when_a_local_name_matches() {
+    let deck = "simulator lang=spectre
+parameters supply=5
+drive (out 0) vsource dc=supply
+subckt unused p
+corners paramset {
+supply
+99
+}
+ends unused
+s sweep paramset=corners {
+op1 dc
+}
+corners paramset {
+supply
+2
+3
+}";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "corners,supply,v(out)\n0,2,2\n1,3,3\n"
+    );
+}
+
+#[test]
+fn inner_steps_resolve_effective_temperature_before_materializing_the_grid() {
+    let deck = |temperature: &str, expr: &str| {
+        format!(
+            "temperature grid
+.param bias=1
+.step param load list {{{expr}}}
+{temperature}
+V1 out 0 {{load}}
+.dc data=corners
+.data corners bias
+2
+3
+.enddata"
+        )
+    };
+    for (temperature, expr) in [
+        (".option temp={bias}", "temper"),
+        (".temp {bias}", "temper"),
+        (".temp {bias}", "temp"),
+        (".param ambient={bias*2}\n.options temp={ambient}", "temper"),
+    ] {
+        assert_dc_error(
+            &deck(temperature, expr),
+            3,
+            "inner sweep grid depends on row parameter bias",
+        );
+    }
+    assert_dc_error(
+        &deck(".if (bias == 3)\n.option temp=41\n.endif", "temper"),
+        3,
+        "inner sweep grid depends on row-selected temperature",
+    );
+    assert_eq!(
+        success(run(
+            "dc",
+            &deck(".if (bias >= 2)\n.temp 41\n.endif", "temp"),
+            &["--probe", "v(out)"]
+        )),
+        "corners,bias,load,v(out)\n0,2,41,41\n1,3,41,41\n"
+    );
+    for temperature in [
+        ".option temp={bias}\n.options temp=41",
+        ".temp 41",
+        ".if (bias >= 2)\n.option temp=41\n.endif",
+    ] {
+        assert_eq!(
+            success(run(
+                "dc",
+                &deck(temperature, "temper"),
+                &["--probe", "v(out)"]
+            )),
+            "corners,bias,load,v(out)\n0,2,41,41\n1,3,41,41\n"
+        );
+    }
+}
+
+#[test]
+fn step_selected_temperature_must_match_the_temperature_used_for_the_axis() {
+    for name in ["temper", "temp"] {
+        let deck = format!(
+            "temperature grid
+.param choose=0 derived={{{name}+1}}
+.step param load list {{derived}}
+.step param choose list 0 1
+.if (choose == 1)
+.temp 51
+.else
+.temp 27
+.endif
+V1 out 0 {{load}}
+.op"
+        );
+        assert_dc_error(&deck, 3, "sweep axis depends on .step-selected temperature");
+        let same = deck.replace(".temp 51", ".temp 27");
+        assert_eq!(
+            success(run("dc", &same, &["--probe", "v(out)"])),
+            "load,choose,v(out)\n28,0,28\n28,1,28\n"
+        );
+    }
+}
+
+#[test]
+fn unconditional_temperature_must_match_the_grid_at_each_point() {
+    let deck = "temperature grid
+.param choose=27
+.option temp={choose}
+.step param load list {temper}
+.step param choose list 27 51
+.if (1)
+V1 out 0 {load}
+.endif
+.op";
+    assert_dc_error(
+        deck,
+        4,
+        "sweep axis depends on .step-selected temperature (temper)",
+    );
+    let default_temper = deck
+        .replace(".option temp={choose}", ".param alias={temper}")
+        .replace("list {temper}", "list {alias}")
+        .replace(".step param choose list 27 51", ".temp 27 51");
+    assert_dc_error(
+        &default_temper,
+        4,
+        "sweep axis depends on .step-selected temperature (temper)",
+    );
+    let constant = deck.replace("temp={choose}", "temp={choose-choose+27}");
+    assert_eq!(
+        success(run("dc", &constant, &["--probe", "v(out)"])),
+        "load,choose,v(out)\n27,27,27\n27,51,27\n"
+    );
+}
+
+#[test]
+fn mixed_language_inner_step_follows_temperature_to_the_row_parameter() {
+    let deck = "simulator lang=spectre\nparameters bias=1\nsimulator lang=spice\n.step param load list {temper}\n.option temp={bias}\nsimulator lang=spectre\ns sweep param=bias values=[2 3] {\nop1 dc\n}";
+    assert_dc_error(deck, 4, "inner sweep grid depends on row parameter bias");
+}
+
+#[test]
+fn alter_replacements_of_data_analyses_follow_conditional_selection() {
+    let base = "conditional alter\nV1 out 0 {bias}\n.dc data=corners\n.data corners bias\n2\n3\n.enddata\n.alter other";
+    let deck = format!("{base}\n.if (0)\n.dc V1 1 2 1\n.op\n.endif");
+    assert_eq!(
+        success(run("dc", &deck, &["--probe", "v(out)"])),
+        "alter,corners,bias,v(out)\n0,0,2,2\n0,1,3,3\n1,0,2,2\n1,1,3,3\n"
+    );
+    for cmd in [".op", ".dc V1 1 2 1"] {
+        let deck = format!("{base}\n.if (bias == 3)\n{cmd}\n.endif");
+        assert_dc_error(&deck, 10, "replacing a .data analysis in an .alter case");
+    }
+}
+
+#[test]
+fn local_tables_must_close_before_the_enclosing_scope() {
+    for (open, close) in [(".subckt unused p", ".ENDS unused"), (".if (0)", ".endif")] {
+        let deck = format!("unclosed data\n{open}\n.data local bias\n1\n{close}\n.data corners bias\n2\n.enddata\n.dc data=corners");
+        assert_dc_error(&deck, 3, "missing .enddata");
+    }
+    for close in [
+        "ends unused",
+        "simulator lang=spice\n.ENDS unused\nsimulator lang=spectre",
+    ] {
+        let deck = format!("simulator lang=spectre\nparameters bias=1\nsubckt unused p\nlocal paramset {{\nbias\n1\n{close}\ncorners paramset {{\nbias\n2\n}}\ns sweep paramset=corners {{\nop1 dc\n}}");
+        assert_dc_error(&deck, 4, "unclosed paramset local");
+    }
+}
+
+#[test]
+fn altergroup_and_scalar_alters_retain_prior_changes() {
+    let base = |bias, r, dc, is, n, temp| {
+        format!(
+            "simulator lang=spectre
+parameters bias={bias} load={r}
+setup options temp={temp} tnom=27
+drive (in 0) vsource dc={dc} mag=1
+series (in out) resistor r=load
+junction (out 0) clamp
+model clamp diode is={is} n={n}
+op1 dc
+gain ac freq=10k"
+        )
+    };
+    let manual = [
+        base(1, 100, "bias", "1p", 1, 27),
+        base(2, 100, "bias", "1p", 1, 27),
+        base(2, 500, "bias+1", "5p", 1, 75),
+        base(2, 500, "bias+1", "5p", 2, 75),
+        base(2, 500, "bias+2", "5p", 2, 75),
+        base(2, 500, "bias+2", "5p", 2, -20),
+        base(2, 500, "bias+2", "3p", 1, -20),
+    ];
+    let deck = format!(
+        "{}
+raise alter param=bias value=2
+loadChange altergroup {{
+parameters load=500
+drive (in 0) vsource dc=bias+1
+model clamp diode is=5p
+t options temp=75
+}}
+emission alter mod=clamp param=n value=2
+raiseAgain alter dev=drive param=dc value=bias+2
+cold alter param=temp value=-20
+resetModel altergroup {{
+model clamp diode is=3p
+}}",
+        manual[0]
+    );
+    for (cmd, probe) in [("dc", "v(out)"), ("dc", "i(drive)"), ("ac", "v(out)")] {
+        let args = ["--probe", probe];
+        let mut expected = String::new();
+        for (i, standalone) in manual.iter().enumerate() {
+            let single = success(run(cmd, standalone, &args));
+            let (header, data) = single.trim_end().split_once('\n').unwrap();
+            if i == 0 {
+                expected = format!("alter,{header}\n");
+            }
+            expected.push_str(&format!("{i},{data}\n"));
+        }
+        for threads in ["1", "20"] {
+            assert_eq!(
+                success(run(cmd, &deck, &["--probe", probe, "--threads", threads])),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn selected_sections_replace_exact_flattened_spans() {
+    let dir = std::env::temp_dir().join(format!("spectre-alter-spans-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let lib = dir.join("lib.scs");
+    let alias = dir.join("alias.scs");
+    fs::write(dir.join("shared.scs"), "parameters shared=7").unwrap();
+    fs::write(
+        dir.join("tt.scs"),
+        "parameters tt_only=2 k=40\ninclude \"shared.scs\"\nparameters section_value=3",
+    )
+    .unwrap();
+    fs::write(&lib, "section tt\ninclude \"tt.scs\"\nendsection\nsection ff\nparameters k=51 section_value=9\nendsection\nsection empty\nendsection\nsection bad\nsubckt swap (p)\nends swap\nendsection").unwrap();
+    std::os::unix::fs::symlink(&lib, &alias).unwrap();
+    let include = |file: &std::path::Path, section| {
+        format!("include \"{}\" section={section}", file.display())
+    };
+    let deck = format!(
+        "simulator lang=spectre
+include \"{}\"
+parameters k=1 section_value=4
+{}
+parameters k=99
+drive (out 0) vsource dc=shared+k+section_value
+one altergroup {{
+{}
+}}
+two altergroup {{
+{}
+}}
+three altergroup {{
+{}
+}}",
+        dir.join("shared.scs").display(),
+        include(&lib, "tt"),
+        include(&alias, "ff"),
+        include(&lib, "empty"),
+        include(&alias, "tt")
+    );
+    let args = ["--probe", "v(out)"];
+    assert_eq!(
+        success(run("dc", &deck, &args)),
+        "alter,v(out)\n0,109\n1,115\n2,110\n3,109\n"
+    );
+    let err = |deck: &str, needle: &str| {
+        let out = run("dc", deck, &args);
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && msg.contains(needle),
+            "{msg}"
+        );
+    };
+    err(
+        &deck.replace("dc=shared+k+section_value", "dc=tt_only"),
+        "tt_only",
+    );
+    err(
+        &deck.replace("section=ff", "section=bad"),
+        &format!("{}:10:", lib.display()),
+    );
+    err(
+        &deck.replacen("section=tt", "section=bad", 1),
+        &format!("{}:10:", lib.display()),
+    );
+    err(
+        &deck.replace("section=ff", "section=absent"),
+        "missing section absent",
+    );
+    err(
+        &deck.replace("parameters k=99", &include(&alias, "empty")),
+        "ambiguous section ownership",
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn altergroup_analyses_use_their_lexical_epoch_and_grid() {
+    let deck = "simulator lang=spectre
+parameters v=1
+drive (out 0) vsource dc=v mag=v
+nominal dc dev=drive start=v stop=v lin=1
+fast alter param=v value=2
+response ac freq=(2k)
+slow alter param=v value=3
+scan dc dev=drive start=v stop=v+1 lin=2";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "alter,source_value,v(out)\n0,1,1\n2,3,3\n2,3.5,3.5\n2,4,4\n"
+    );
+    let ac = success(run("ac", deck, &["--probe", "v(out)"]));
+    assert_eq!(ac.lines().count(), 2);
+    assert!(ac.lines().nth(1).unwrap().starts_with("1,2000,2,"), "{ac}");
+}
+
+#[test]
+fn alter_epochs_keep_spice_xf_instance_and_schedule_control_commands() {
+    let deck = "simulator lang=spectre
+parameters unused=1
+simulator lang=spice
+V1 in 0 1
+R1 in out 1k
+.subckt loadcell a b
+Rload a b 1k
+.ends
+XF out 0 loadcell
+.control
+op
+.endc
+simulator lang=spectre
+change alter param=unused value=2
+simulator lang=spice
+.OP";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "alter,v(out)\n0,0.5\n1,0.5\n"
+    );
+}
+
+#[test]
+fn selected_section_analyses_run_in_the_base_epoch() {
+    let lib = std::env::temp_dir().join(format!("spectre-epoch-{}.scs", std::process::id()));
+    fs::write(
+        &lib,
+        "section tt
+parameters(gain=1)
+base ac freq=1k
+baseSweep sweep param=gain values=[2 3] {
+op1 dc
+}
+endsection
+section ff
+parameters gain=4
+endsection",
+    )
+    .unwrap();
+    let deck = format!(
+        "simulator lang=spectre
+include \"{0}\" section=tt
+drive (out 0) vsource dc=gain mag=gain
+change altergroup {{
+include \"{0}\" section=ff
+}}
+corner dc",
+        lib.display()
+    );
+    let args = ["--probe", "v(out)"];
+    assert_eq!(
+        success(run("dc", &deck, &args)),
+        "alter,gain,v(out)\n0,2,2\n0,3,3\n1,,4\n"
+    );
+    let ac = success(run("ac", &deck, &args));
+    assert_eq!(ac.lines().count(), 2, "{ac}");
+    assert!(ac.lines().nth(1).unwrap().starts_with("0,1000,1,"), "{ac}");
+    fs::remove_file(lib).unwrap();
+}
+
+#[test]
+fn parenthesized_parameter_overrides_belong_to_the_selected_section() {
+    let lib = std::env::temp_dir().join(format!("spectre-grouped-{}.scs", std::process::id()));
+    for separator in ["", " "] {
+        fs::write(&lib, format!("section tt\nparameters{separator}(a=1 b=2)\nendsection\nsection ff\nparameters(a=3 b=4)\nendsection")).unwrap();
+        let deck = format!(
+            "simulator lang=spectre
+include \"{0}\" section=tt
+drive (out 0) vsource dc=a+b
+scalar alter param=a value=10
+group altergroup {{
+parameters(b=20)
+}}
+switch altergroup {{
+include \"{0}\" section=ff
+}}",
+            lib.display()
+        );
+        assert_eq!(
+            success(run("dc", &deck, &["--probe", "v(out)"])),
+            "alter,v(out)\n0,3\n1,12\n2,30\n3,7\n"
+        );
+    }
+    fs::remove_file(lib).unwrap();
+}
+
+#[test]
+fn altergroup_topology_and_scope_errors_precede_output() {
+    let base = "simulator lang=spectre\nparameters v=1\ndrive (out 0) vsource dc=v\n";
+    for (change, line, message) in [
+        ("a altergroup {\nsubckt x (out)\nends\n}", 5, "subckt"),
+        (
+            "a altergroup {\ndrive (0 out) vsource dc=2\n}",
+            5,
+            "topology",
+        ),
+        (
+            "a altergroup {\ndrive (out 0) resistor r=4\n}",
+            5,
+            "topology",
+        ),
+        (
+            "a altergroup {\nextra (out 0) resistor r=4\n}",
+            5,
+            "unknown top-level",
+        ),
+        ("a altergroup {\nb altergroup {\n}\n}", 5, "nested"),
+        ("a altergroup {\nsweep ac freq=2k\n}", 5, "analyses"),
+        ("a altergroup {\nparameters v=2", 4, "unclosed"),
+        (
+            "a altergroup {\nparameters a = = 1\n}",
+            5,
+            "invalid parameter assignment",
+        ),
+        (
+            "x sweep param=v values=[1] {\na alter param=v value=2\n}",
+            5,
+            "top level",
+        ),
+        (
+            "subckt cell (out)\na altergroup {\nparameters v=2\n}\nends",
+            5,
+            "top level",
+        ),
+        ("a alter param=absent value=2", 4, "unknown top-level"),
+        (
+            "a alter dev=absent param=dc value=2",
+            4,
+            "unknown top-level",
+        ),
+    ] {
+        assert_dc_error(&format!("{base}{change}"), line, message);
+    }
+}
+
+#[test]
+fn altergroup_wraps_row_sweeps_with_epoch_local_defaults() {
+    let deck = "simulator lang=spectre
+parameters bias=1 n=2
+drive (out 0) vsource dc=bias mag=1
+nominal sweep param=bias values=[n n] {
+op1 dc
+}
+next alter param=n value=3
+gain (out 0) tf iprobe=drive
+second sweep param=bias values=[n 0] {
+op2 dc
+}";
+    let expected = "alter,bias,v(out)\n0,2,2\n0,2,2\n1,3,3\n1,0,0\n";
+    for threads in ["1", "20"] {
+        assert_eq!(
+            success(run(
+                "dc",
+                deck,
+                &["--probe", "v(out)", "--threads", threads]
+            )),
+            expected
+        );
+    }
+    // The TF card belongs to epoch 1 even though the DC sweeps have four points.
+    let tf = success(run("tf", deck, &[]));
+    assert_eq!(tf.lines().count(), 2, "{tf}");
+    assert!(tf.lines().nth(1).unwrap().starts_with("1,"), "{tf}");
+}
+
+#[test]
+fn alter_epochs_schedule_terminal_prefixed_xf() {
+    let deck = "simulator lang=spectre
+parameters r=1k
+drive (in 0) vsource dc=1
+link (in out) resistor r=r
+load (out 0) resistor r=1k
+base dc
+corner alter param=r value=3k
+transfer (out 0) xf freq=2k";
+    let expected = success(run("xf", deck, &[]));
+    assert!(
+        expected.lines().nth(1).unwrap().starts_with("1,2000,"),
+        "{expected}"
+    );
+    for pins in ["out", "out 0"] {
+        let ungrouped = deck.replace("transfer (out 0)", &format!("transfer {pins}"));
+        assert_eq!(success(run("xf", &ungrouped, &[])), expected);
+    }
+}
+
+#[test]
+fn frequency_keywords_are_valid_terminals_and_cell_names_in_alter_epochs() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+V1 (ac 0) vsource dc=bias
+R1 ac noise resistor r=1k
+R2 noise sp resistor r=1k
+R3 sp stb resistor r=1k
+R4 stb xf resistor r=1k
+X1 (xf 0) xf
+subckt xf(a b)
+R5 (a b) resistor r=1k
+ends xf
+base dc
+change alter param=bias value=2
+next dc";
+    let args = ["--probe", "v(xf)"];
+    let reference = deck
+        .replace("X1 (xf 0) xf", "X1 (xf 0) loadcell")
+        .replace("subckt xf", "subckt loadcell")
+        .replace("ends xf", "ends loadcell")
+        .replace("ac noise", "(ac noise)")
+        .replace("noise sp", "(noise sp)")
+        .replace("sp stb", "(sp stb)")
+        .replace("stb xf", "(stb xf)");
+    assert_eq!(
+        success(run("dc", deck, &args)),
+        success(run("dc", &reference, &args))
+    );
+}
+
+#[test]
+fn forward_declared_tf_cell_persists_across_alter_epochs() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+drive (in 0) vsource dc=bias
+src (in out) resistor r=1k
+X1 (out 0) tf
+subckt tf(a b)
+load (a b) resistor r=1k
+ends tf
+base dc
+change alter param=bias value=2
+next dc";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "alter,v(out)\n0,0.5\n1,1\n"
+    );
+}

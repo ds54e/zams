@@ -1,10 +1,10 @@
 [package]
 repository.workspace = true
 name = "zams-vams"
-version = "0.2.0-rc1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Verilog-AMS subset frontend, auto-connectmodule elaborator, AmsManifest/ams.toml generator, and analog IR lowering for Xezim-AMS."
+description = "Verilog-AMS subset frontend, auto-connectmodule elaborator, AmsManifest/ams.toml generator, and analog IR lowering for zams."
 
 [dependencies]
 zams-api = { path = "../zams-api" }

@@ -1,5 +1,11 @@
+#[path = "k1_lti/diff_stb.rs"]
+mod diff_stb;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
+#[path = "k1_lti/pstb.rs"]
+mod pstb;
+#[path = "k1_lti/typed_laplace.rs"]
+mod typed_laplace;
 
 use std::f64::consts::TAU;
 use std::fs;
@@ -31,16 +37,17 @@ impl Bench {
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
-    fn cli(&self, body: &str, cmd: &str, flags: &[&str]) -> Vec<Vec<f64>> {
+    fn output(&self, body: &str, cmd: &str, flags: &[&str]) -> Output {
         fs::write(self.0.join("test.sp"), body).unwrap();
-        let csv = success(
-            Command::new(env!("CARGO_BIN_EXE_zams"))
-                .current_dir(&self.0)
-                .args([cmd, "--netlist", "test.sp"])
-                .args(flags)
-                .output()
-                .unwrap(),
-        );
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args([cmd, "--netlist", "test.sp"])
+            .args(flags)
+            .output()
+            .unwrap()
+    }
+    fn cli(&self, body: &str, cmd: &str, flags: &[&str]) -> Vec<Vec<f64>> {
+        let csv = success(self.output(body, cmd, flags));
         csv.lines()
             .skip(1)
             .map(|row| {
@@ -289,10 +296,7 @@ fn directed_gain_resolves_high_gain_and_reciprocal_bridge() {
     }
 }
 
-#[test]
-fn three_pole_loop_reports_both_interpolated_margins() {
-    let bench = Bench::new("margins");
-    let loop_deck = "three identical buffered poles
+const THREE_POLES: &str = "three identical buffered poles
 Rp p 0 1k
 Rn n 0 1k
 E1 a 0 n 0 1
@@ -307,8 +311,12 @@ C3 f 0 1u
 Gforward p 0 f 0 8m
 Vprobe p n 0
 .stb Vprobe dec 100 1 100k";
-    let rows = bench.cli(loop_deck, "stb", &["--threads", "20"]);
-    let serial = bench.cli(loop_deck, "stb", &["--threads", "1"]);
+
+#[test]
+fn three_pole_loop_reports_both_interpolated_margins() {
+    let bench = Bench::new("margins");
+    let rows = bench.cli(THREE_POLES, "stb", &["--threads", "20"]);
+    let serial = bench.cli(THREE_POLES, "stb", &["--threads", "1"]);
     assert!(rows
         .iter()
         .flatten()
@@ -620,13 +628,30 @@ fn laplace_ngspice47_s_xfer() {
         "ac",
         &["--probe", "v(y)"],
     );
+    fs::write(
+        bench.0.join("filter.va"),
+        "module m(inout electrical in,y);
+        analog V(y) <+ laplace_nd(V(in), {2,3u,-1p}, {4,2u,1p}); endmodule",
+    )
+    .unwrap();
+    let typed = |input: &str, card: &str, analysis| {
+        bench.cli(
+            &format!("{input}\nIport y 0 0\n.{card}"),
+            analysis,
+            &["--probe", "v(y)", "--typed-vams", "filter.va"],
+        )
+    };
     // XSPICE lists coefficients in descending powers of s.
     let xspice = "A1 in y filt
 .model filt s_xfer(num_coeff=[-1 3 2] den_coeff=[1 2 4] int_ic=[0 0] denormalized_freq=1e6)";
     let reference = bench.oracle(&format!("{src}\n{xspice}"), "", cmd, "v(y)");
-    assert_eq!(actual.len(), reference.len());
-    for (row, ng) in actual.iter().zip(reference) {
-        assert!((phasor(row) - phasor(&ng)).abs() < 1e-9, "{row:?} {ng:?}");
+    assert_eq!(reference.len(), 19);
+    for rows in [actual, typed(src, cmd, "ac")] {
+        assert_eq!(rows.len(), reference.len());
+        for (row, ng) in rows.iter().zip(&reference) {
+            assert!((row[0] / ng[0] - 1.).abs() < 1e-12);
+            assert!((phasor(row) - phasor(ng)).abs() < 1e-9, "{row:?} {ng:?}");
+        }
     }
     let drive = "Slew-limited pulse\nVin in 0 PWL(0 0 .5u 1 1.5u 1 2u 0)";
     let reference = bench.oracle(
@@ -640,13 +665,15 @@ fn laplace_ngspice47_s_xfer() {
         "sim",
         &["--probe", "v(y)"],
     );
-    assert_eq!(rows.len(), 100);
-    assert_eq!(reference.len(), rows.len() + 1);
-    for (row, ng) in rows.iter().zip(&reference[1..]) {
-        assert!(
-            (row[0] - ng[0]).abs() < 1e-17 && (row[1] - ng[1]).abs() < 1e-5,
-            "{row:?} {ng:?}"
-        );
+    assert_eq!(reference.len(), 101);
+    for actual in [rows, typed(drive, "tran 20n 2u 0 1n", "sim")] {
+        assert_eq!(reference.len(), actual.len() + 1);
+        for (row, ng) in actual.iter().zip(&reference[1..]) {
+            assert!(
+                (row[0] - ng[0]).abs() < 1e-17 && (row[1] - ng[1]).abs() < 1e-5,
+                "{row:?} {ng:?}"
+            );
+        }
     }
     // The exported reference must also start at the nonzero DC bias.
     let biased = format!(
@@ -726,3 +753,6 @@ fn laplace_ideal_drive_adds_exactly_zero_noise() {
     );
     assert!(noiseless.iter().all(|row| row[1] == 0.));
 }
+
+#[path = "k1_lti/trannoise.rs"]
+mod trannoise;

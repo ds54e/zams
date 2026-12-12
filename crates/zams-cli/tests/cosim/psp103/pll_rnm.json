@@ -1,0 +1,7 @@
+{
+  "sample_ps": 5,
+  "a2d_real": [{"port":"feedback", "node":"y", "delta_abs":0.1}],
+  "d2a_real": [{"port":"up", "node":"up", "r_ohm":50, "dc_v":0},
+               {"port":"down", "node":"down", "r_ohm":50, "dc_v":0}],
+  "probes":["ctrl"]
+}

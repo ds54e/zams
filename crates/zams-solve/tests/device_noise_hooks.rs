@@ -60,6 +60,33 @@ fn close(actual: f64, expected: f64) {
 }
 
 #[test]
+fn legacy_power_law_without_a_declaration_is_unknown_to_hb() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("out");
+    let pump = AnalyticWaveform::parse("sin", &[0., 1., 1e6], 1e-9, 1.)?;
+    b.voltage(p, GROUND, Source::Analytic(pump));
+    b.device(Box::new(NoiseDevice {
+        nodes: [GROUND, p],
+        law: PowerLaw { pwr: 0., exp: 1. },
+    }));
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(1e6, 1)?;
+    for err in [
+        c.hb_pnoise(&orbit, 1e5, p, |_, _| {
+            panic!("sampled an undeclared device")
+        })
+        .unwrap_err(),
+        c.hb_auto_pnoise(&orbit).unwrap_err(),
+    ] {
+        assert!(
+            err.to_string().contains("unknown device noise capability"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn stationary_sweeps_transfer_and_rank_the_frozen_power_law() -> Result<()> {
     let (c, p, _) = fixture(PowerLaw {
         pwr: 8e-18,
@@ -122,23 +149,20 @@ fn white_only_analyses_check_device_power_even_without_shot_noise() -> Result<()
         let forced = orbit.pnoise(0., p, NoiseReadout::TimeAverage, |_, _| Ok(vec![]));
         sim.config.white_noise_seed = Some(1);
         sim.config.method = Method::SpiceTrap;
-        let transient = sim.advance(1e-9);
+        let err = sim.advance(1e-9).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown device noise capability"),
+            "{err}"
+        );
+        assert_eq!(sim.time, 0.);
         if pwr > 0. {
-            for err in [
-                device.unwrap_err(),
-                forced.unwrap_err(),
-                transient.unwrap_err(),
-            ] {
+            for err in [device.unwrap_err(), forced.unwrap_err()] {
                 assert!(err.to_string().contains("flicker"), "{err}");
             }
             assert_eq!(sim.time, 0.);
         } else {
             assert_eq!(device?, vec![(p, GROUND, 2e-18)]);
             assert_eq!(forced?, 0.);
-            transient?;
-            // The RF port provides a noiseless termination. Only the device
-            // white source can move this otherwise constant DC voltage.
-            assert_ne!(sim.voltage(p), bias[p.0]);
         }
     }
     Ok(())
@@ -156,15 +180,12 @@ fn transient_white_noise_rejects_mos1_before_retrying() -> Result<()> {
         ..Default::default()
     };
     let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
-    let err = sim.advance(1e-9).unwrap_err().to_string();
+    let err = sim.advance(1e-9).unwrap_err();
+    assert_eq!((sim.time, sim.stats.rejected), (0., 0));
     assert!(
-        err.contains("OSDI fatal:")
-            && err.contains("unsupported noise model")
-            && err.contains("Mos1"),
+        err.to_string().contains("unknown device noise capability"),
         "{err}"
     );
-    assert_eq!(sim.time, 0.);
-    assert_eq!(sim.stats.rejected, 0);
     Ok(())
 }
 

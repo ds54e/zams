@@ -1,7 +1,8 @@
-//! Time-averaged, one-sided white noise about a single-tone forced HB orbit.
+//! One-sided cyclostationary noise about a single-tone HB orbit.
 use super::{fft, pac::conversion_grid, synthesize, Circuit, HarmonicBalance, GROUND, Z};
 use crate::floquet::NoiseSource;
-use crate::{error, Node, Result};
+use crate::{error, Node, PowerLaw, Result};
+use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 /// Time-averaged PSD and its sideband truncation diagnostic.
 #[derive(Clone, Copy, Debug)]
@@ -14,6 +15,32 @@ pub struct HbNoisePoint {
     pub half_band_psd: f64,
 }
 
+type Psd = [[Z; 2]; 2];
+
+/// Hermitian PSD matrices in probe order. Entry [a][b] is E[Y_a conj(Y_b)].
+#[derive(Clone, Copy, Debug)]
+pub struct HbCrossNoisePoint {
+    pub output_psd: Psd,
+    pub half_band_psd: Psd,
+}
+
+/// Linearized free-running phase spectrum at a positive offset.
+#[derive(Clone, Copy, Debug)]
+pub struct HbPhaseNoisePoint {
+    /// Total one-sided phase density in rad²/Hz.
+    pub phase_psd: f64,
+    /// Contribution from power-law sources, including translated bands.
+    pub flicker_phase_psd: f64,
+    /// Single-sideband phase noise, 10 log10(phase_psd / 2).
+    pub l_dbc_per_hz: f64,
+}
+
+impl From<Node> for (Node, Node) {
+    fn from(node: Node) -> Self {
+        (node, GROUND)
+    }
+}
+
 impl HarmonicBalance {
     /// Number of uniform samples in the PSD and attribution grid. The source
     /// callback sees these phases first, then a verification pass of M+1 phases.
@@ -23,134 +50,372 @@ impl HarmonicBalance {
 }
 
 impl Circuit {
-    /// Continuous, time-averaged PSD at `hz` for a stable forced HB orbit.
-    /// The callback supplies independent one-sided white sources at each
-    /// (time in seconds, instantaneous MNA bias) over one period from time zero.
-    /// It may select a subset for attribution. Passive channel thermal noise is
-    /// included automatically. Active flicker noise is unsupported.
-    ///
-    /// One adjoint solve supplies all signed input bands f_h = hz + h*f0.
-    /// The time-domain correlation uses M = 2N >= 8K+2 samples, where N is
-    /// the conversion Jacobian grid. The caller's density and row modulation
-    /// must give consistent averages on this grid and a second grid of M+1 phases.
+    /// Continuous PSD of a node or a differential pair on a stable forced orbit.
+    /// The callback supplies independent white and power-law sources at each
+    /// (time in seconds, instantaneous MNA bias). Passive channels are automatic.
+    /// Power-law sources must keep their order, terminals and exponent on both
+    /// grids. Their powers and signed row weights may vary over the period.
+    /// Both grids must agree on the complex power-law amplitudes at a common
+    /// phase origin, since aliasing can preserve the folded power.
+    /// After modulation, fold all distinct signed bin pairs below Nyquist.
+    /// Any zero-frequency power-law bin is an error, even at zero gain.
+    /// For circuits with intrinsic flicker use [Self::hb_pnoise_devices].
     pub fn hb_pnoise(
         &self,
         orbit: &HarmonicBalance,
         hz: f64,
-        probe: Node,
-        mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+        probe: impl Into<(Node, Node)>,
+        sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<HbNoisePoint> {
-        if !hz.is_finite() || hz < 0. || probe.0 >= self.core.init.len() {
-            return Err(error("invalid HB PNoise frequency or probe"));
+        let probe = probe.into();
+        let point = self.hb_pnoise_cross(orbit, hz, probe, probe, sources)?;
+        Ok(HbNoisePoint {
+            output_psd: point.output_psd[0][0].re,
+            half_band_psd: point.half_band_psd[0][0].re,
+        })
+    }
+
+    /// Two differential readouts of the same realizations, sampled once per phase.
+    pub fn hb_pnoise_cross(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        a: (Node, Node),
+        b: (Node, Node),
+        mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+    ) -> Result<HbCrossNoisePoint> {
+        // Attribution callbacks cannot certify coverage of intrinsic flicker.
+        self.require_white_declarations("HB PNoise", false)?;
+        self.forced_noise(orbit, hz, [a, b], |t, bias| {
+            self.require_white_device_noise(bias, "HB PNoise")?;
+            self.visit_native_white_noise(t, bias, "HB PNoise", |_| {})?;
+            sources(t, bias)
+        })
+    }
+
+    /// Include all circuit noise hooks, including diode, device and PSP103 flicker.
+    pub fn hb_pnoise_devices(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        probes: [(Node, Node); 2],
+    ) -> Result<HbCrossNoisePoint> {
+        self.forced_noise(orbit, hz, probes, |t, x| self.periodic_device_noise(t, x))
+    }
+
+    fn forced_noise(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        [a, b]: [(Node, Node); 2],
+        sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+    ) -> Result<HbCrossNoisePoint> {
+        if !hz.is_finite() || hz < 0. || !orbit.frequency_hz.recip().is_finite() {
+            return Err(error("invalid HB PNoise frequency or orbit period"));
         }
-        if !orbit.frequency_hz.recip().is_finite() {
-            return Err(error("HB PNoise requires a finite orbit period"));
+        if [a, b].contains(&(GROUND, GROUND)) {
+            return Err(error("invalid HB PNoise probe"));
         }
-        if self.has_diode_flicker() {
-            return Err(error("HB PNoise does not support diode 1/f flicker noise"));
+        let system = self.hb_sideband_system(orbit, hz, super::pac::SidebandAnalysis::Noise)?;
+        let mut adjoints = vec![system.readout_adjoint(&self.output_selector(a)?)?];
+        if a != b {
+            adjoints.push(system.readout_adjoint(&self.output_selector(b)?)?);
         }
-        let system = self.hb_sideband_system(orbit, hz, false)?;
-        let selector = self.output_selector((probe, GROUND))?;
-        let lambda = system.readout_adjoint(&selector)?;
         let k = orbit.harmonics.len() - 1;
-        let dim = selector.len();
-        let m = orbit.pnoise_sample_count();
-        let mut average = |m| -> Result<_> {
-            let full = envelope(&lambda, dim, m, k);
-            let half = envelope(&lambda, dim, m, k / 2);
-            let mut power = [0.; 2];
-            let mut roundoff = [0.; 2];
+        let dim = self.core.init.len();
+        let [full, half] = self.project_noise(orbit, hz, &adjoints, sources)?;
+        let mut power = [full.total(), half.total()];
 
-            // For a source with real injection vector b(t) and one-sided S(t),
-            // Parseval gives mean(S(t) |b(t)^T Σ_h λ_h exp(+jhωt)|²).
-            // Every row shares the same realization, including time-varying weights.
-            for (i, bias) in synthesize(&orbit.harmonics, m).iter().enumerate() {
-                let t = (i as f64 / m as f64) / orbit.frequency_hz;
-                self.require_white_device_noise(bias, "HB PNoise")?;
-                self.visit_native_white_noise(t, bias, "HB PNoise", |_| {})?;
-                for source in sources(t, bias)? {
-                    let amplitude = source.white_density(dim)?.sqrt();
-                    let mut gain = [Z::default(); 2];
-                    let mut magnitude = [0.; 2];
-                    for (node, weight) in source.rows {
-                        let row = self.residual_row(node);
-                        if row != GROUND {
-                            gain[0] += full[row.0][i] * weight;
-                            gain[1] += half[row.0][i] * weight;
-                            magnitude[0] += full[row.0][i].abs() * weight.abs();
-                            magnitude[1] += half[row.0][i].abs() * weight.abs();
-                        }
-                    }
-                    for j in 0..2 {
-                        power[j] += (gain[j] * amplitude).norm2();
-                        roundoff[j] += (32. * f64::EPSILON * magnitude[j] * amplitude).powi(2);
-                    }
-                }
-            }
-            for sum in power.iter_mut().chain(&mut roundoff) {
-                *sum /= m as f64;
-            }
-
-            Ok((power, roundoff))
-        };
-        let (mut power, floor) = average(m)?;
-        let (check, check_floor) = average(m + 1)?;
-        for j in 0..2 {
-            if !check[j].is_finite()
-                || !floor[j].is_finite()
-                || !check_floor[j].is_finite()
-                || (power[j] - check[j]).abs()
-                    > 1e-8 * power[j].max(check[j]) + floor[j] + check_floor[j]
-            {
-                return Err(error(format!(
-                    "unresolved HB PNoise white-noise average on {m} and {} samples",
-                    m + 1
-                )));
-            }
-        }
-
-        // Stationary sources correlate only h=h'. Each Bosma mode is
-        // coherent across its wave rows. At negative frequency the physical
-        // scattering matrix and its noise amplitudes are complex conjugated.
-        for (j, (fh, block)) in system
-            .frequencies()
-            .zip(lambda.chunks_exact(dim))
-            .enumerate()
-        {
+        // Each Bosma mode is coherent across its wave rows. Negative
+        // frequency conjugates both the scattering matrix and noise amplitudes.
+        for (j, fh) in system.frequencies().enumerate() {
             for channel in self.channels.iter() {
                 let scattering = channel.scattering(fh.abs())?;
                 for mode in channel.noise_modes(&scattering, self.core.temperature)? {
-                    let mut gain = Z::default();
-                    for (&row, amplitude) in channel.waves.iter().zip(mode) {
-                        let amplitude = if fh < 0. { amplitude.conj() } else { amplitude };
-                        gain += block[row.0].conj() * amplitude;
-                    }
-                    let psd = gain.norm2();
-                    power[0] += psd;
+                    let gain = std::array::from_fn(|i| {
+                        let block = &adjoints[i % adjoints.len()][j * dim..];
+                        let mut gain = Z::default();
+                        for (&row, &amplitude) in channel.waves.iter().zip(&mode) {
+                            let amplitude = if fh < 0. { amplitude.conj() } else { amplitude };
+                            gain += block[row.0].conj() * amplitude;
+                        }
+                        gain
+                    });
+                    add_mode(&mut power[0], gain);
                     if j.abs_diff(k) <= k / 2 {
-                        power[1] += psd;
+                        add_mode(&mut power[1], gain);
                     }
                 }
             }
         }
-        if power.iter().any(|s| !s.is_finite()) {
+        if power.iter().flatten().flatten().any(|s| !s.is_finite()) {
             return Err(error("non-finite HB PNoise spectrum"));
         }
-        Ok(HbNoisePoint {
+        Ok(HbCrossNoisePoint {
             output_psd: power[0],
             half_band_psd: power[1],
         })
     }
+
+    /// PPV phase noise with all device sources. Integrating the fractional
+    /// frequency fluctuation multiplies its PSD by (f0/offset)². This is the
+    /// small-perturbation spectrum, without Lorentzian linewidth regularization.
+    pub fn hb_auto_pnoise_at(
+        &self,
+        orbit: &HarmonicBalance,
+        offset_hz: f64,
+    ) -> Result<HbPhaseNoisePoint> {
+        if !offset_hz.is_finite() || offset_hz <= 0. {
+            return Err(error("expected positive HB phase noise offset"));
+        }
+        let ppv = self.hb_auto_adjoint(orbit)?;
+        let h = &ppv.harmonics;
+        let lambda = h[1..]
+            .iter()
+            .rev()
+            .flatten()
+            .map(|z| z.conj())
+            .chain(h.iter().flatten().copied())
+            .collect();
+        let [full, _] = self.project_noise(orbit, offset_hz, &[lambda], |t, x| {
+            self.periodic_device_noise(t, x)
+        })?;
+        let scale = (orbit.frequency_hz / offset_hz).powi(2);
+        let phase_psd = full.total()[0][0].re * scale;
+        if !phase_psd.is_finite() {
+            return Err(error("non-finite HB phase noise"));
+        }
+        Ok(HbPhaseNoisePoint {
+            phase_psd,
+            flicker_phase_psd: full.colored[0][0].re * scale,
+            l_dbc_per_hz: 10. * (phase_psd * 0.5).log10(),
+        })
+    }
+
+    fn project_noise(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        adjoints: &[Vec<Z>],
+        mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+    ) -> Result<[Band; 2]> {
+        let k = orbit.harmonics.len() - 1;
+        let dim = self.core.init.len();
+        let m = orbit.pnoise_sample_count();
+        let mut laws = Vec::new();
+        let mut average = |n: usize, shift: f64| -> Result<[Band; 2]> {
+            let offset = TAU * shift / n as f64;
+            let weights = [k, k / 2].map(|limit| {
+                adjoints
+                    .iter()
+                    .map(|lambda| envelope(lambda, dim, n, limit, offset))
+                    .collect::<Vec<_>>()
+            });
+            let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
+            let mut bands: [Band; 2] = Default::default();
+            let mut traces: Vec<Trace> = Vec::new();
+            for (i, bias) in synthesize(&shifted, n).iter().enumerate() {
+                let t = ((i as f64 + shift) / n as f64) / orbit.frequency_hz;
+                let mut index = 0;
+                for source in sources(t, bias)? {
+                    let (amplitude, trace) = if let Some(law) = source.power_law(dim)? {
+                        if i == 0 && n == m {
+                            laws.push((
+                                law.exp,
+                                source.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                            ));
+                        }
+                        if !laws.get(index).is_some_and(|(exp, nodes)| {
+                            *exp == law.exp
+                                && nodes.iter().copied().eq(source.rows.iter().map(|r| r.0))
+                        }) {
+                            return Err(error("inconsistent HB power-law sources"));
+                        }
+                        if i == 0 {
+                            traces.push(Trace::default());
+                        }
+                        index += 1;
+                        (law.pwr.sqrt(), Some(index - 1))
+                    } else {
+                        (source.white_density(dim)?.sqrt(), None)
+                    };
+                    for (j, band) in bands.iter_mut().enumerate() {
+                        let gains = std::array::from_fn(|a| {
+                            let w = &weights[j][a % adjoints.len()];
+                            let mut gain = Z::default();
+                            let mut magnitude = 0.;
+                            for &(node, weight) in &source.rows {
+                                let row = self.residual_row(node);
+                                if row != GROUND {
+                                    gain += w[row.0][i] * weight;
+                                    magnitude += w[row.0][i].abs() * weight.abs();
+                                }
+                            }
+                            band.floor[usize::from(trace.is_some())][a] +=
+                                (32. * f64::EPSILON * magnitude * amplitude).powi(2);
+                            gain * amplitude
+                        });
+                        if let Some(id) = trace {
+                            for (samples, gain) in traces[id][j].iter_mut().zip(gains) {
+                                samples.push(gain);
+                            }
+                        } else {
+                            add_mode(&mut band.white, gains.map(Z::conj));
+                        }
+                    }
+                }
+                if index != laws.len() {
+                    return Err(error("inconsistent HB power-law source count"));
+                }
+            }
+            for band in &mut bands {
+                for v in band.white.iter_mut().flatten() {
+                    *v = *v * (1. / n as f64);
+                }
+                for v in band.floor.iter_mut().flatten() {
+                    *v /= n as f64;
+                }
+            }
+            for (mut trace, &(exp, _)) in traces.into_iter().zip(&laws) {
+                for (bins, band) in trace.iter_mut().zip(&mut bands) {
+                    band.fold(bins, exp, hz, orbit.frequency_hz, offset)?;
+                }
+            }
+            Ok(bands)
+        };
+        let power = average(m, 0.)?;
+        let check = average(m + 1, FRAC_1_SQRT_2)?;
+        for (a, b) in power.iter().zip(check) {
+            if !a.agrees(&b) {
+                return Err(error(format!(
+                    "unresolved HB PNoise average on {m} and {} samples",
+                    m + 1
+                )));
+            }
+        }
+        Ok(power)
+    }
+}
+
+type Trace = [[Vec<Z>; 2]; 2];
+
+#[derive(Default)]
+struct Band {
+    white: Psd,
+    colored: Psd,
+    // Power-law amplitudes in source order, then signed frequency order.
+    modes: Vec<[Z; 2]>,
+    // Keep cancellation floors separate so white power cannot mask aliased flicker.
+    floor: [[f64; 2]; 2],
+}
+
+fn add_mode(power: &mut Psd, [a, b]: [Z; 2]) {
+    power[0][0].re += a.norm2();
+    power[1][1].re += b.norm2();
+    power[0][1] += a * b.conj();
+    power[1][0] = power[0][1].conj();
+}
+
+impl Band {
+    fn fold(
+        &mut self,
+        bins: &mut [Vec<Z>; 2],
+        exp: f64,
+        hz: f64,
+        f0: f64,
+        offset: f64,
+    ) -> Result<()> {
+        let n = bins[0].len();
+        // DFT of sqrt(pwr) bᵀ λ gives the conjugated transfer
+        // from each stationary frequency.
+        for samples in bins.iter_mut() {
+            fft(samples, false);
+        }
+        let limit = (n / 2) as i32;
+        for r in -limit..=limit {
+            // The even grid omits Nyquist. Pad both ends to align with the
+            // distinct ±M/2 modes on the M+1 verification grid.
+            if 2 * r.unsigned_abs() as usize == n {
+                self.modes.push([Z::default(); 2]);
+                continue;
+            }
+            let f = (hz + f64::from(r) * f0).abs();
+            if f == 0. || !f.is_finite() {
+                return Err(error("singular HB 1/f sideband frequency"));
+            }
+            let scale = PowerLaw {
+                pwr: 1.,
+                exp: exp * 0.5,
+            }
+            .density(f);
+            let bin = r.rem_euclid(n as i32) as usize;
+            let gains = bins.each_ref().map(|b| b[bin].conj() * scale);
+            add_mode(&mut self.colored, gains);
+            // The outer product loses common phase. Refer the conjugated
+            // coefficients to time zero so an alias retains its phase error.
+            self.modes.push(if offset == 0. {
+                gains
+            } else {
+                let rotation = super::phase(f64::from(r) * offset);
+                gains.map(|g| g * rotation)
+            });
+        }
+        Ok(())
+    }
+
+    fn total(&self) -> Psd {
+        let mut sum = self.white;
+        for (v, c) in sum
+            .iter_mut()
+            .flatten()
+            .zip(self.colored.into_iter().flatten())
+        {
+            *v += c;
+        }
+        sum
+    }
+
+    fn agrees(&self, other: &Self) -> bool {
+        if self.modes.len() != other.modes.len() {
+            return false;
+        }
+        // Compare the power of the complex residual before independent
+        // sources or opposite sidebands can hide each other's errors.
+        let mut residual = [0.; 2];
+        for (a, b) in self.modes.iter().zip(&other.modes) {
+            for i in 0..2 {
+                residual[i] += (a[i] - b[i]).norm2();
+            }
+        }
+        [(self.white, other.white), (self.colored, other.colored)]
+            .into_iter()
+            .enumerate()
+            .all(|(j, (a, b))| {
+                let p = [0, 1].map(|i| a[i][i].re.max(b[i][i].re));
+                let floor = [0, 1].map(|i| self.floor[j][i] + other.floor[j][i]);
+                let cross = 1e-8 * p[0].sqrt() * p[1].sqrt()
+                    + floor[0].sqrt() * p[1].sqrt()
+                    + floor[1].sqrt() * p[0].sqrt();
+                (0..2).all(|i| {
+                    let tolerance = 1e-8 * p[i] + floor[i];
+                    floor[i].is_finite()
+                        && p[i].is_finite()
+                        && (a[i][i].re - b[i][i].re).abs() <= tolerance
+                        && (j == 0 || residual[i] <= tolerance)
+                }) && (a[0][1] - b[0][1]).abs() <= cross
+            })
+    }
 }
 
 // The adjoint envelope is complex. Negative and positive bins are independent.
-fn envelope(lambda: &[Z], dim: usize, m: usize, limit: usize) -> Vec<Vec<Z>> {
+fn envelope(lambda: &[Z], dim: usize, m: usize, limit: usize, offset: f64) -> Vec<Vec<Z>> {
     let k = (lambda.len() / dim) / 2;
     (0..dim)
         .map(|row| {
             let mut bins = vec![Z::default(); m];
             for j in k - limit..=k + limit {
-                bins[(j + m - k) % m] = lambda[j * dim + row];
+                bins[(j + m - k) % m] =
+                    lambda[j * dim + row] * super::phase((j as f64 - k as f64) * offset);
             }
             fft(&mut bins, true);
             bins

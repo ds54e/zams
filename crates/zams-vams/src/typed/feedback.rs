@@ -78,6 +78,10 @@ impl TypedAnalogIr {
                     value: None,
                     slope: Some(f64::from(col == self.nodes.len() + site)),
                 },
+                Op::Laplace(site) => Partial {
+                    value: None,
+                    slope: Some(f64::from(col == self.input_count() + site)),
+                },
                 Op::Delayed(site) => Partial {
                     value: None,
                     slope: Some(f64::from(
@@ -120,15 +124,19 @@ impl TypedAnalogIr {
         }
     }
 
-    pub(crate) fn validate_idt_feedback(&self, external: bool) -> Result<(), Diagnostic> {
-        if self.integrators.is_empty() {
+    pub(crate) fn validate_dc_feedback(&self, external: bool) -> Result<(), Diagnostic> {
+        // Elaboration owns this check. Bound launch and output rows belong to the solver.
+        debug_assert!(!self.laplace_bound);
+        let origin = self.laplace_sites.iter().find(|s| s.denominator[0] == 0.);
+        if self.integrators.is_empty() && origin.is_none() {
             return Ok(());
         }
         let n = self.nodes.len();
         // A potential contribution constrains a voltage difference and
         // supplies one branch current in KCL. Collect like oriented laws.
         let mut voltage_rows = BTreeMap::new();
-        let mut rows = vec![Row::new(); self.input_count()];
+        let dc_inputs = self.input_count() + self.laplace_sites.len();
+        let mut rows = vec![Row::new(); dc_inputs];
         let mut stamps = Vec::new();
         for branch in &self.contributions {
             if branch.kind == AccessKind::Voltage {
@@ -165,9 +173,18 @@ impl TypedAnalogIr {
             add(&mut rows[row], row, Some(1.));
             stamps.push((row, site.launch, 1.));
         }
+        // D(0)y - N(0)u = 0. An origin pole leaves y free, so the circuit
+        // must independently constrain its input, as for an idt state.
+        for (i, site) in self.laplace_sites.iter().enumerate() {
+            let row = self.input_count() + i;
+            add(&mut rows[row], row, Some(site.denominator[0]));
+            if site.numerator[0] != 0. {
+                stamps.push((row, site.input, -site.numerator[0]));
+            }
+        }
         let size = rows.len();
         let mut partials = vec![Partial::default(); self.ops.len()];
-        for col in 0..self.input_count() {
+        for col in 0..dc_inputs {
             self.dc_partials(col, &mut partials);
             for &(r, slot, sign) in &stamps {
                 add(&mut rows[r], col, partials[slot].slope.map(|v| sign * v));
@@ -195,10 +212,18 @@ impl TypedAnalogIr {
         let mut owner = vec![None; size];
         for r in 0..size {
             if !match_row(r, &rows, &mut owner, &mut vec![false; size]) {
-                let site = self
-                    .integrators
-                    .get(r.saturating_sub(n))
-                    .unwrap_or(&self.integrators[0]);
+                let idt = r.checked_sub(n).and_then(|i| self.integrators.get(i));
+                let laplace = r
+                    .checked_sub(self.input_count())
+                    .and_then(|i| self.laplace_sites.get(i))
+                    .filter(|site| site.denominator[0] == 0.);
+                if let Some(site) = laplace.or(origin.filter(|_| idt.is_none())) {
+                    return Err(error(
+                        site.span,
+                        "open-loop or DC-singular Laplace origin pole requires feedback",
+                    ));
+                }
+                let site = idt.unwrap_or_else(|| &self.integrators[0]);
                 return Err(error(site.span, "open-loop or DC-singular idt: feedback must determine each state independently when its input is zero"));
             }
         }

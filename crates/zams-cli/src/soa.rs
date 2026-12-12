@@ -89,6 +89,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         &flags,
     )?;
+    crate::sim::noise::reject_unsupported(&deck, "soa")?;
     let requested = probes
         .into_iter()
         .zip(limits)

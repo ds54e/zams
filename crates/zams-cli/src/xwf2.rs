@@ -2,7 +2,7 @@
 //! See the binary layout in `examples/spice-front.md`.
 mod codec;
 mod crossings;
-mod lz4;
+pub(crate) mod lz4;
 mod prune;
 pub use prune::TreeSpan;
 
@@ -190,6 +190,51 @@ impl<W: Write> Writer<W> {
             words.clear();
         }
         Ok(())
+    }
+
+    /// Exact finished prefix size, including the encoded partial group and index.
+    pub fn snapshot_len(&self) -> u64 {
+        let groups = self.leaves[0].len() + usize::from(!self.columns[0].is_empty());
+        let entries = (2 * groups).saturating_sub(1) as u64 * self.columns.len() as u64;
+        let partial: u64 = self
+            .columns
+            .iter()
+            .filter(|words| !words.is_empty())
+            .map(|words| (codec::encode(words).len() + CHECKSUM) as u64)
+            .sum();
+        self.offset
+            + partial
+            + entries * (ENTRY + CHECKSUM) as u64
+            + 8 * self.runs.len() as u64
+            + FOOTER
+            + END.len() as u64
+    }
+
+    /// Finish a separate recording of the rows written so far. The source
+    /// reads the live file from its start. Its partial group stays open so
+    /// subsequent rows keep exactly the same block boundaries.
+    pub fn snapshot(&mut self, mut source: impl Read, mut dest: impl Write) -> Result<()> {
+        self.out.flush()?;
+        if io::copy(&mut (&mut source).take(self.offset), &mut dest)? != self.offset
+            || source.read(&mut [0])? != 0
+        {
+            return Err(invalid());
+        }
+        Writer {
+            out: BufWriter::new(dest),
+            write_failed: self.write_failed,
+            columns: self.columns.clone(),
+            leaves: self.leaves.clone(),
+            all_finite: self.all_finite.clone(),
+            group_size: self.group_size,
+            rows: self.rows,
+            offset: self.offset,
+            runs: self.runs.clone(),
+            schema_hash: self.schema_hash,
+            time_column: self.time_column,
+            last_time: self.last_time,
+        }
+        .finish()
     }
 
     pub fn finish(mut self) -> Result<()> {

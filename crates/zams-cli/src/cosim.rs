@@ -1,47 +1,137 @@
-//! Sample-synchronous pipe coupling of ordinary SV ports to the analog solver.
+//! Conservative event-driven and sampled pipe coupling of ordinary SV ports to the analog solver.
+mod adc;
+mod checkpoint;
+#[cfg(all(test, unix))]
+mod event_tests;
+mod io;
+mod islands;
+mod jitter;
+mod timing;
+pub(crate) use islands::{address, paths as deck_paths};
 mod map;
+mod ports;
+mod profile;
+mod recording;
+mod scalar;
+use scalar::ScalarSink;
+pub(crate) use scalar::{check_columns, qualified};
+pub(crate) mod rnm;
+mod tick;
+mod transcript;
 use crate::{
-    deck::{load_deck, LoadedDeck},
-    digital::{drive_changes, open_sample, BoundaryRun, DigitalBackend, SV_FLAGS},
-    output_path, parse_flags, Result, Scratch, PS,
+    deck::LoadedDeck,
+    digital::{
+        drive_changes, open_sample, BoundaryRun, DigitalBackend, PeerOutput, PreparedSv, SV_FLAGS,
+    },
+    output_path, parse_flags, Result, Scratch,
 };
-use map::{Map, Port};
+use io::{PadActivity, Participant};
+pub(crate) use map::Map;
+use map::Port;
+use profile::{Phase, Profile};
+use rnm::Rnm;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::{self, File},
     io::{BufWriter, Write},
-    path::Path,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
 };
+pub(crate) use tick::Tick;
 use zams_api::*;
 use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
     xwf2,
 };
-use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET, GROUND};
+use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
 use zams_vams::connect::RailDrive;
 
 const HELP: &str =
-    "Usage: zams cosim --netlist FILE.cir|FILE.scs --sv FILE.sv --top MODULE --connect MAP.json
+    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] --sv FILE.sv --top MODULE --connect MAP.json
+  --sweep                        Run trial zero at each deck corner, scalar output only
+  --format csv|json              Sweep table format (default csv)
+  --mode event|sampled           Event-driven (default) or fixed-period exchanges
+  --sync sv|vpi|auto             Synchronization (default sv, VPI requires Unix and cc)
+  --tick 1ps|100fs|10fs|1fs       Exchange quantum (default 1ps, 1fs requires VPI)
   --sv-backend icarus|xezim|cmd   Digital simulator (default icarus)
   --sv-bin PATH                  Simulator executable, required for cmd
   --wave-out FILE, --wave FILE   Unified XWF2 recording (default cosim.xwf2)
+  --wave-grid uniform|adaptive   Event mode defaults to adaptive mesh and exchange rows
+                                 Sampled mode uses uniform sample_ps rows (10,000,000 max on any uniform grid)
   --event-log FILE               Boundary transitions (default cosim.events)
+  --vcd-out FILE                 Export boundary transitions and sampled voltages at 1 fs
+  --fst-out FILE.fst             Export the same merged trace as a binary FST
+  --min-pulse-ps WIDTH           Fail on a shorter completed high or low boundary pulse
+  --save-at T_PS FILE            Save at the first settled SV exchange at or after T_PS
+  --restore FILE                 Replay the saved SV prefix and resume analog simulation
+  --max-step SEC                 Override the analog transient maximum step (e.g. 20n)
+  --errpreset PRESET             Override the deck LTE budget: liberal, moderate or conservative
+  --probe LIST                   Final v(node), d(port), r(port) scalars, followed by .meas tran
+  --islands [report]             Report structural components, DC rail cuts and vetoes per deck
+  --profile                      Print exclusive wall times in milliseconds
+  --noise-fmax HZ                White noise bandwidth (cell width = 1/(2*fmax))
+  --noise-seed N                 Base noise seed mixed with each named island (u64, default 0)
+  --noise-scale GAIN             Nonnegative noise current multiplier (default 1)
   --osdi FILE                    Load an OSDI model library
   --parasitics FILE              Apply an extracted RC network
   --param-seed N                 Seed for deck parameters
   --variation all|process|mismatch  Select Spectre variation
   --threads N                    Analog solver worker budget, 1..20 (default 20)
-The deck supplies the transient stop. The JSON map binds DUT ports, e.g.
+Use an islands object in MAP.json to load named decks relative to the map.
+Use vams entries with island, typed and top, or island, driver and module.
+Qualify nodes as island.node. The decks share a transient stop. The JSON map binds DUT ports, e.g.
   {\"vdd\":\"dd\",\"d2a\":[{\"port\":\"dac\",\"nodes\":[\"b0\",\"b1\"]}],
    \"a2d\":[{\"port\":\"cmp\",\"node\":\"out\"}],\"sample_ps\":1}
+Use io entries with out, oe, in and node for a bidirectional pad.
+Use d2a_real, a2d_real and split io_real entries for packed [63:0] IEEE-754 ports.
+Use io_udn with port and node (scalar) or nodes (EEnet [0:N-1], N <= 256) under xezim.
+Use return on real drives for a two-terminal source (default ground).
+Use jitter with node and period_ps for committed-edge period, c2c and TIE RMS and matched floors.
+In event mode, adc_spectrum captures unsigned or signed codes with a coherent odd bin.
+Use power_rails to measure delivered charge, energy and average power on committed spans.
+Combine power_rails with adc_spectrum for aperture-matched Walden and Schreier FoM.
+Use timing_checks to measure physical and wire-visible setup/hold slack on mapped bits.
 Array nodes are LSB first. See examples/cosim.md for timing and electrical parameters.";
+
+const STEP_BUDGET: usize = 256;
+
+// seal_with_dense_groups charges four state vectors per dense span plus
+// allocation and staging metadata. Include spare stage capacity and round
+// the fixed charge up. Leave one endpoint span per island for OPEN.
+fn dense_step_budget(dimensions: impl ExactSizeIterator<Item = usize>) -> Result<usize> {
+    if dimensions.len() <= 1 {
+        return Ok(STEP_BUDGET);
+    }
+    let mut remaining: usize = 64 * 1024 * 1024;
+    let mut largest = 0;
+    for dim in dimensions {
+        let span = dim
+            .saturating_mul(5 * size_of::<f64>())
+            .saturating_add(1024);
+        remaining = remaining.saturating_sub(span);
+        largest = largest.max(span);
+    }
+    let steps = (remaining / largest).min(STEP_BUDGET);
+    if steps == 0 {
+        return Err(
+            "multi-island dense recording cannot fit one step in the 64 MiB staging budget".into(),
+        );
+    }
+    Ok(steps)
+}
 
 fn width(ports: &[Port]) -> usize {
     ports.iter().map(|port| port.nodes.len()).sum()
 }
 
-fn harness(map: &Map, top: &str, stop: SvTick) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Event,
+    Sampled,
+}
+
+fn harness(map: &Map, top: &str, stop: SvTick, mode: Mode, quantum: Tick, period: u64) -> String {
     let mut connections = Vec::new();
     let mut checks = String::new();
     for (ports, bus) in [(&map.d2a, "drives"), (&map.a2d, "senses")] {
@@ -64,15 +154,161 @@ fn harness(map: &Map, top: &str, stop: SvTick) -> String {
     }
     let d = width(&map.d2a);
     let a = width(&map.a2d);
-    include_str!("cosim/harness.sv.in")
-        .replace("@TOP@", top)
-        .replace("@CONNECTIONS@", &connections.join(", "))
-        .replace("@CHECK_WIDTHS@", &checks)
-        .replace("@DRIVE_MSB@", &d.saturating_sub(1).to_string())
-        .replace("@SENSE_MSB@", &a.saturating_sub(1).to_string())
-        .replace("@DRIVES@", if d == 0 { "1'b0" } else { "drives" })
-        .replace("@STOP@", &stop.0.to_string())
-        .replace("@PERIOD@", &map.sample_ps.to_string())
+    let mut decl = String::new();
+    let mut drive_args = String::new();
+    let mut watched_signals = Vec::new();
+    let mut read_args = String::new();
+    let mut deliver = String::new();
+    if map.udn != 0 {
+        decl.push_str(
+            "import zams_ee_pkg::*;
+            EEnet canary;
+            assign canary = ee_host(3.0);
+            assign canary = ee_thv(1, 2.0, 4.0);
+            assign canary = ee_thv(0, 1.0, 0.0);
+            assign canary = ee_isrc(1, -0.5);
+            assign canary = ee_isrc(1, 1e-12);
+            assign canary = ee_isrc(1, 1e16);
+            assign canary = ee_isrc(1, -1e16);\n",
+        );
+        checks.push_str(
+            r#"
+            #0;
+            if (canary.role !== EE_HOST || $realtobits(canary.V) !== $realtobits(3.0)
+                || $realtobits(canary.G) !== $realtobits(0.25)
+                || $realtobits(canary.J) !== $realtobits(1e-12))
+                $fatal(1, "COSIM-UDN-BACKEND: EEnet resolution failed");
+            `ifndef ZAMS_VPI
+            else $display("\nZAMS_COSIM_UDN_V1");
+            `endif
+        "#,
+        );
+    }
+    let output_ports = map.packed_drives();
+    for (i, name) in output_ports.enumerate() {
+        let wire = format!("real_drive_{i}");
+        connections.push(format!(".{name}({wire})"));
+        writeln!(decl, "wire [63:0] {wire};").unwrap();
+        watched_signals.push(wire.clone());
+        write!(drive_args, ", {wire}").unwrap();
+    }
+    for (i, port) in map.a2d_real.iter().enumerate() {
+        if i < map.packed_senses().len() {
+            connections.push(format!(".{}(real_sense_{i})", port.port));
+        }
+        writeln!(decl, "reg [63:0] real_sense_{i}, real_reply_{i};").unwrap();
+        write!(read_args, ", real_reply_{i}").unwrap();
+        writeln!(deliver, "real_sense_{i} = real_reply_{i};").unwrap();
+    }
+    for (k, port) in map.udn_ports().iter().enumerate() {
+        let i = map.packed_senses().len() + k;
+        let pad = if let Some((base, element)) = port.port.split_once('[') {
+            let index = element.trim_end_matches(']');
+            connections.push(format!(".__zams_{base}_{index}(real_sense_{i})"));
+            format!("dut.{}", port.port)
+        } else {
+            let pad = format!("ee_pad_{k}");
+            connections.push(format!(".{}({pad})", port.port));
+            writeln!(
+                decl,
+                "EEnet {pad}; assign {pad} = ee_host($bitstoreal(real_sense_{i}));"
+            )
+            .unwrap();
+            pad
+        };
+        // Poison the settled wire sample on a malformed contribution, missing
+        // host or duplicate host. Avoid reporting transient initialization Xs.
+        for field in ["G", "J"] {
+            let wire = format!("real_drive_{}", watched_signals.len());
+            writeln!(decl, "wire [63:0] {wire} = ({pad}.role === EE_HOST) ? $realtobits({pad}.{field}) : 64'h7ff8000000000000;").unwrap();
+            write!(drive_args, ", {wire}").unwrap();
+            watched_signals.push(wire);
+        }
+    }
+    for name in map
+        .packed_drives()
+        .chain(map.packed_senses().iter().map(|p| &p.port))
+    {
+        writeln!(
+            checks,
+            "if ($bits(dut.{name}) != 64) $fatal(1, \"width mismatch on port {name}\");"
+        )
+        .unwrap();
+    }
+    let real_count = watched_signals.len();
+    let mut adc_args = String::new();
+    if let Some(adc) = &map.adc {
+        writeln!(decl, "wire adc_strobe = dut.{};", adc.strobe).unwrap();
+        writeln!(
+            checks,
+            "if ($bits(dut.{}) != 1) $fatal(1, \"ADC strobe must be one bit\");",
+            adc.strobe
+        )
+        .unwrap();
+        writeln!(checks, "if ($bits(dut.{0}) < 1 || $bits(dut.{0}) > 53) $fatal(1, \"ADC code must be 1..53 bits\");", adc.code).unwrap();
+        write!(adc_args, ", adc_strobe, dut.{}", adc.code).unwrap();
+        watched_signals.push("adc_strobe".into());
+    }
+    let watched_width = d.max(1) + 64 * real_count + usize::from(map.adc.is_some());
+    let watch = if watched_signals.is_empty() {
+        "drives"
+    } else {
+        watched_signals.push("drives".into());
+        writeln!(
+            decl,
+            "wire [{}:0] watched = {{{}}};",
+            watched_width - 1,
+            watched_signals.join(", ")
+        )
+        .unwrap();
+        "watched"
+    };
+    let split_only = |sv| if map.io.is_empty() { "" } else { sv };
+    match mode {
+        Mode::Sampled => include_str!("cosim/harness.sv.in"),
+        Mode::Event => include_str!("cosim/event.sv.in"),
+    }
+    .replace(
+        "@PRE_DECL@",
+        split_only("reg [@DRIVE_MSB@:0] before_reply, after_reply; reg pre_nba = 0;"),
+    )
+    // Preserve the split-pad reply's position after the first NBA pass.
+    // Later independent NBAs can still change the postponed drive sample.
+    .replace(
+        "@PRE_CAPTURE@",
+        split_only("pre_nba <= ~pre_nba; @(pre_nba); #0; before_reply = drives;"),
+    )
+    // Keep the peer in this time slot for another NBA pass so DUT processes
+    // awakened by the reply run before the harness advances to read its ACK.
+    .replace(
+        "@POST_CAPTURE@",
+        split_only("#0; after_reply = drives; pre_nba <= ~pre_nba; @(pre_nba);"),
+    )
+    .replace("@CAPTURE_FORMAT@", split_only(" %b %b"))
+    .replace("@CAPTURE_ARGS@", split_only(", before_reply, after_reply"))
+    .replace("@REAL_DECL@", &decl)
+    .replace("@WATCH@", watch)
+    .replace("@WATCH_MSB@", &(watched_width - 1).to_string())
+    .replace("@REAL_FORMAT@", &" %016x".repeat(real_count))
+    .replace("@REAL_ARGS@", &drive_args)
+    .replace(
+        "@ADC_FORMAT@",
+        if map.adc.is_some() { " %b %b" } else { "" },
+    )
+    .replace("@ADC_ARGS@", &adc_args)
+    .replace("@READ_FORMAT@", &" %h".repeat(map.a2d_real.len()))
+    .replace("@READ_ARGS@", &read_args)
+    .replace("@READ_COUNT@", &(1 + map.a2d_real.len()).to_string())
+    .replace("@REAL_DELIVER@", &deliver)
+    .replace("@TOP@", top)
+    .replace("@CONNECTIONS@", &connections.join(", "))
+    .replace("@CHECK_WIDTHS@", &checks)
+    .replace("@DRIVE_MSB@", &d.saturating_sub(1).to_string())
+    .replace("@SENSE_MSB@", &a.saturating_sub(1).to_string())
+    .replace("@DRIVES@", if d == 0 { "1'b0" } else { "drives" })
+    .replace("@QUANTUM_FS@", &quantum.fs().to_string())
+    .replace("@STOP@", &stop.0.to_string())
+    .replace("@PERIOD@", &period.to_string())
 }
 
 fn digit(bit: Logic) -> char {
@@ -84,112 +320,444 @@ fn digit(bit: Logic) -> char {
     }
 }
 
-struct Circuit {
+// Errors from building a sampled circuit or initializing its operating point.
+#[derive(Debug)]
+pub(crate) struct TrialCircuitError(String);
+
+impl std::fmt::Display for TrialCircuitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for TrialCircuitError {}
+
+impl TrialCircuitError {
+    // Simulator initialization also validates the step controller and device
+    // noise capabilities. Propagate those errors from the nominal preflight.
+    pub(crate) fn numerical(&self) -> bool {
+        [
+            "singular",
+            "operating point",
+            "did not settle",
+            "behavioral resistance",
+            "non-finite matrix",
+            "non-finite CSC residual",
+        ]
+        .iter()
+        .any(|msg| self.0.contains(msg))
+    }
+}
+
+struct Circuit<'a> {
+    island_report: Vec<u8>,
+    scalars: ScalarSink<'a>,
+    rnm: Rnm,
     bridge: ConnectModuleBridge,
-    resistances: crate::devices::resistance::Resistances,
-    voltages: Vec<(String, Node)>,
+    resistances: Vec<crate::devices::resistance::Resistances>,
+    producers: Vec<u32>,
+    named_islands: bool,
+    step_budget: usize,
+    reservation_ticks: u64,
+    slot_groups: Vec<usize>,
+    cross_island_rollbacks: u64,
+    noisy: bool,
+    voltages: Vec<(String, (usize, Node))>,
     labels: Vec<String>,
     drives: Vec<Option<Logic>>,
     senses: Vec<Logic>,
+    io: Vec<Participant>,
+    pad_count: usize,
+    quantum: Tick,
+    feedback_gap: RangeInclusive<u64>,
     generation: u64,
-    at: PhysTime,
+    sealed: SvTick,
 }
 
-impl Circuit {
-    fn new(deck: &LoadedDeck, map: &Map, stop: SvTick, workers: usize) -> Result<Self> {
-        let mut b = deck.builder()?;
-        let lookup = |name: &str| {
-            b.probe_node(name)
-                .ok_or_else(|| format!("unknown analog node {name:?}"))
-        };
-        let vdd = lookup(&map.vdd)?;
-        let vss = lookup(&map.vss)?;
-        if vdd == vss {
-            return Err("supply rails must be distinct".into());
-        }
-        let mut voltages = BTreeMap::from([(vdd, map.vdd.clone()), (vss, map.vss.clone())]);
+impl<'a> Circuit<'a> {
+    fn new(
+        decks: Vec<(&str, &'a LoadedDeck, zams_solve::Config)>,
+        map: &Map,
+        stop: SvTick,
+        mode: Mode,
+        quantum: Tick,
+        named_islands: bool,
+        flags: &Flags,
+    ) -> Result<Self> {
+        let mut island_report = Vec::new();
+        let mut groups = decks
+            .iter()
+            .enumerate()
+            .map(|(i, (name, deck, _))| islands::Island::new(name, deck, map, i.try_into()?))
+            .collect::<Result<Vec<_>>>()?;
         let mut labels = Vec::new();
         let mut pads = Vec::new();
-        for port in map.d2a.iter().chain(&map.a2d) {
-            for (bit, name) in port.nodes.iter().enumerate() {
-                let pad = lookup(name)?;
-                voltages.entry(pad).or_insert_with(|| name.clone());
-                pads.push(pad);
-                labels.push(if port.nodes.len() == 1 {
-                    port.name.clone()
-                } else {
-                    format!("{}[{bit}]", port.name)
-                });
+        let mut parameters = Vec::new();
+        let mut loads = BTreeMap::new();
+        for islands::Pin {
+            group,
+            local,
+            bit,
+            port,
+            dd,
+            ss,
+        } in islands::pins(&mut groups, map)?
+        {
+            let e = &port.electrical;
+            let differential = if let Some((name, low, high)) = &port.differential {
+                Some(zams_solve::Threshold::Differential {
+                    reference: islands::local_node(&mut groups, group, name)?,
+                    low: *low,
+                    high: *high,
+                })
+            } else {
+                None
+            };
+            let pad = groups[group].observe(local)?;
+            let load = port.load();
+            if (load.cap.is_some() || load.up.is_some() || load.down.is_some())
+                && loads.insert((group, pad), (dd, ss, load)).is_some()
+            {
+                return Err(
+                    format!("duplicate map load owner for pad {:?}", port.nodes[bit]).into(),
+                );
+            }
+            pads.push((group, pad));
+            parameters.push((e, dd, ss, differential));
+            labels.push(if port.nodes.len() == 1 {
+                port.name.clone()
+            } else {
+                format!("{}[{bit}]", port.name)
+            });
+        }
+        for name in &map.probes {
+            islands::observe(&mut groups, name, None)?;
+        }
+        let (rnm, real_ports) = Rnm::build(map, &mut groups, labels.len())?;
+        for ((group, pad), (dd, ss, load)) in loads {
+            let b = &mut groups[group].builder;
+            if let Some(c) = load.cap.filter(|&c| c > 0.) {
+                b.capacitor(pad, ss, c);
+            }
+            if let Some(r) = load.up {
+                b.resistor(pad, dd, r);
+            }
+            if let Some(r) = load.down {
+                b.resistor(pad, ss, r);
             }
         }
         let n = width(&map.d2a);
+        let simple = n - 2 * map.io.len();
+        let first_sense = pads.len() - n - map.io.len();
+        let mut watched_nodes = BTreeMap::new();
+        let mut io = Vec::new();
+        for (i, &model) in map.io.iter().enumerate() {
+            let out = simple + 2 * i;
+            let next = watched_nodes.len();
+            let pad = *watched_nodes.entry(pads[out]).or_insert(next);
+            io.push(Participant::new(model, out, pad, first_sense + i));
+        }
+        let is_oe = |slot: usize| (simple..n).contains(&slot) && (slot - simple) % 2 == 1;
         let mut pins = Vec::new();
-        for &pad in &pads[..n] {
-            if [GROUND, vdd, vss].contains(&pad) {
+        let mut domains = vec![BTreeMap::new(); groups.len()];
+        for (slot, &(group, pad)) in pads[..n].iter().enumerate() {
+            if is_oe(slot) {
+                continue; // OE controls the preceding output's driver.
+            }
+            if groups[group].rails.contains(&pad) {
                 return Err("d2a cannot drive ground or a supply rail".into());
             }
-            let driver = SsL2e::new(vdd, pad, vss, map.model.rhi, Coupling::Pin4);
-            pins.push(LogicPin::insert(
-                &mut b,
-                map.model,
-                driver,
-                RailDrive::Released,
+            let (e, dd, ss, _) = parameters[slot];
+            let mut driver = SsL2e::new(dd, pad, ss, e.model.rhi, Coupling::Pin4);
+            let domains = &mut domains[group];
+            let next = domains.len();
+            driver.domain = (*domains.entry((dd, ss)).or_insert(next)).try_into()?;
+            driver.trise = (e.rise != 0.).then_some(e.rise);
+            driver.tfall = (e.fall != 0.).then_some(e.fall);
+            pins.push((
+                group,
+                slot,
+                LogicPin::insert(
+                    &mut groups[group].builder,
+                    e.model,
+                    driver,
+                    RailDrive::Released,
+                ),
             ));
         }
-        let mut guards = Vec::new();
-        for (i, &pad) in pads[n..].iter().enumerate() {
+        for (i, &(group, pad)) in pads[n..].iter().enumerate() {
             let slot = n + i;
             let id = AmsDriverHandle {
                 net: AmsSignalId(slot),
                 ordinal: 0,
             };
-            guards.push(receiver(
-                map.model,
-                [vdd, pad, vss],
-                0,
+            let (e, dd, ss, differential) = parameters[slot];
+            let mut guard = receiver(
+                e.model,
+                [dd, pad, ss],
+                group.try_into()?,
                 slot.try_into()?,
                 id,
-            ));
+            );
+            if let Some(threshold) = differential {
+                guard.threshold = threshold;
+            }
+            guard.policy = e.policy;
+            guard.tx = e.tx;
+            guard.tx_x = e.tx_x;
+            guard.min_span = e.min_span;
+            groups[group].guards.push(guard);
         }
-        let mut config = deck.transient_config()?;
-        config.osdi_workers = workers;
-        let circuit = deck.finish_circuit(b)?;
-        let resistances = deck.resistances(&circuit)?;
-        let sim = resistances.start(circuit, config, guards)?;
-        let senses = sim.guards.iter().map(|g| g.state()).collect();
-        let mut solver = AnalogSolverBridge::new(sim, PS, 8)?;
+        let mut scalars = ScalarSink {
+            timing: map
+                .timing
+                .iter()
+                .map(|req| {
+                    timing::Check::bind(req, quantum, |name| {
+                        let slot = labels
+                            .iter()
+                            .position(|label| label == name)
+                            .ok_or_else(|| format!("unknown timing check port {name:?}"))?;
+                        let (group, pad) = pads[slot];
+                        let (e, dd, ss, differential) = parameters[slot];
+                        let (reference, rail, levels) = match differential {
+                            Some(zams_solve::Threshold::Differential {
+                                reference,
+                                low,
+                                high,
+                            }) => (reference, None, [low, high]),
+                            _ => (ss, Some(dd), [e.model.low_ratio, e.model.high_ratio]),
+                        };
+                        Ok(timing::Pin {
+                            wire_only: is_oe(slot),
+                            group,
+                            pad,
+                            slot,
+                            reference,
+                            rail,
+                            levels,
+                        })
+                    })
+                })
+                .collect::<Result<_>>()?,
+            aperture_energy: map.adc_fom().then(adc::Energy::default),
+            jitter: map
+                .jitter
+                .as_ref()
+                .map(|j| jitter::Meter::bind(j, &groups, quantum, stop))
+                .transpose()?,
+            adc: map.adc.as_ref().map(adc::Aperture::new),
+            probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
+            groups: Vec::new(),
+        };
+        let mut voltages = Vec::new();
+        let mut resistances = Vec::new();
+        let mut senses = vec![Logic::X; pads.len() - n];
+        let mut solver: Option<AnalogSolverBridge> = None;
+        let mut noisy = false;
+        let mut prepared = Vec::with_capacity(groups.len());
+        for (i, (mut group, (_, deck, mut config))) in groups.into_iter().zip(decks).enumerate() {
+            let report_rows = flags
+                .contains_key("--islands")
+                .then(|| group.probes().collect::<Vec<_>>());
+            voltages.extend(group.columns(i));
+            let mut circuit = group
+                .builder
+                .build()
+                .map_err(|e| TrialCircuitError(e.to_string()))?;
+            scalars
+                .groups
+                .push(crate::measure::start(&deck.measures, "tran", &circuit)?);
+            if !scalars.groups[i].is_empty() {
+                crate::sim::limit_measurement_step(&mut config, &circuit);
+            }
+            for (drive, &(owner, id)) in map.d2a_real.iter().zip(&real_ports[map.a2d_real.len()..])
+            {
+                if owner == i {
+                    if let Some((dc_g, dc_j)) = drive.dc {
+                        AnalogSolverBridge::register_dc_drive(
+                            &mut circuit,
+                            id,
+                            zams_solve::DcDrive::Norton { dc_g, dc_j },
+                        )?;
+                    }
+                }
+            }
+            // A real port's initial Norton stamp may close the only DC path.
+            deck.validate_feedback_dc(&mut circuit, 0.)
+                .map_err(|e| TrialCircuitError(e.to_string()))?;
+            if let Some(mut rows) = report_rows {
+                rows.extend(scalars.probes.iter().filter_map(|(_, probe)| match probe {
+                    scalar::Probe::Voltage(owner, row) if *owner == i => Some(*row),
+                    _ => None,
+                }));
+                let pairs: Vec<_> = scalars.groups[i]
+                    .iter()
+                    .flat_map(crate::measure::Reading::probe_pairs)
+                    .chain(group.couplings)
+                    .chain(scalars.timing.iter().filter_map(|check| check.pair(i)))
+                    .chain(
+                        scalars
+                            .jitter
+                            .iter()
+                            .filter(|m| m.group == i)
+                            .map(|m| m.nodes),
+                    )
+                    .collect();
+                islands::report(
+                    group.name,
+                    &circuit,
+                    deck,
+                    rows,
+                    &group.guards,
+                    &pairs,
+                    &mut island_report,
+                )?;
+            }
+            if named_islands && circuit.traits().osdi && circuit.initial().len() > 32 {
+                // Native sparse assembly can depend on a previously populated LU
+                // cache. Use the rail-bordered solve at every stage, including
+                // the first after a disk restore with fresh numerical scratch.
+                let rail = group
+                    .rails
+                    .iter()
+                    .find(|&&n| n != zams_solve::GROUND)
+                    .map_or(0, |n| n.0);
+                config.backend = zams_solve::linear::Backend::Schur {
+                    border: vec![rail],
+                    num_workers: config.osdi_workers,
+                };
+            }
+            noisy |= config.noise_fmax.is_some();
+            deck.validate_noise_config(&circuit, &config)?;
+            let checks = deck.resistances(&circuit)?;
+            prepared.push((circuit, config, group.guards, checks));
+        }
+        // Bind every island's measurements before a numerical failure on one
+        // die can interrupt initialization of the remaining groups.
+        for (i, (circuit, config, guards, checks)) in prepared.into_iter().enumerate() {
+            let sim = checks.start(circuit, config, guards).map_err(|err| {
+                let detail = err.to_string();
+                if detail.contains("singular") || detail.contains("operating point") {
+                    let nodes: Vec<_> = map.d2a_real.iter().zip(&real_ports[map.a2d_real.len()..])
+                        .filter(|(drive, (owner, _))| *owner == i && drive.dc.is_none_or(|(g, _)| g == 0.))
+                        .map(|(drive, _)| drive.node.as_str()).collect();
+                    if !nodes.is_empty() {
+                        return TrialCircuitError(format!("{err}. COSIM-FLOATING-DC-NODE: check {nodes:?} for a floating DC node. \
+                            Supply a DC path or configure dc_v or dc_g/dc_j with positive conductance."));
+                    }
+                }
+                TrialCircuitError(detail)
+            })?;
+            for guard in sim.boundary_guards() {
+                senses[guard.slot as usize - n] = guard.state();
+            }
+            if let Some(solver) = &mut solver {
+                solver.add_group(sim)?;
+            } else {
+                solver = Some(AnalogSolverBridge::new(
+                    sim,
+                    quantum.seconds(),
+                    if mode == Mode::Event { 260 } else { 8 },
+                )?);
+            }
+
+            resistances.push(checks);
+        }
+        let mut solver = solver.ok_or("missing analog deck")?;
+        let mut step_budget = STEP_BUDGET;
+        let mut reservation_ticks = u64::MAX;
+        if mode == Mode::Event {
+            let groups = 0..resistances.len();
+            step_budget =
+                dense_step_budget(groups.clone().map(|i| solver.group(i).unwrap().x.len()))?;
+            let max_step = groups
+                .map(|i| solver.group(i).unwrap().config.max_step)
+                .fold(f64::INFINITY, f64::min);
+            reservation_ticks =
+                ((step_budget as f64 * max_step / quantum.seconds()).ceil() as u64).max(1);
+            solver.set_speculation_depth(64);
+            solver.set_post_crossing_prefetch(false);
+        }
+        if mode == Mode::Event || scalars.active() || resistances.iter().any(|r| !r.is_empty()) {
+            for i in 0..resistances.len() {
+                solver.enable_dense_stream(i)?;
+            }
+        }
+        // Logic and RNM changes use the same global slot numbering as the wire.
+        let slot_groups = pads
+            .iter()
+            .map(|p| p.0)
+            .chain(real_ports.iter().map(|p| p.0))
+            .collect();
+        rnm.bind(&mut solver, real_ports)?;
+        let producers = (0..u32::try_from(resistances.len())?).collect::<Vec<_>>();
+        if producers.len() > 1 {
+            // A quiet group also spends steps covering a public reservation.
+            for &group in &producers {
+                solver.add_producer(group);
+            }
+        }
         solver.stop_at(PhysTime::at(stop))?;
         let mut bridge = ConnectModuleBridge::new(solver);
-        for (i, pin) in pins.into_iter().enumerate() {
-            bridge.bind_pin(i.try_into()?, 0, pin)?;
+        for (group, slot, pin) in pins {
+            bridge.bind_group_pin(group, slot.try_into()?, 0, pin)?;
         }
-        let mut voltages: Vec<_> = voltages
-            .into_iter()
-            .map(|(node, name)| (name, node))
-            .collect();
         voltages.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Self {
+            island_report,
+            scalars,
+            rnm,
             bridge,
             resistances,
+            producers,
+            named_islands,
+            step_budget,
+            reservation_ticks,
+            slot_groups,
+            cross_island_rollbacks: 0,
+            noisy,
             voltages,
             labels,
             drives: vec![None; n],
             senses,
+            io,
+            pad_count: watched_nodes.len(),
+            quantum,
+            feedback_gap: if quantum == Tick::Ps && mode == Mode::Sampled {
+                // The legacy sampled protocol counts consecutive full periods.
+                map.sample_ps..=map.sample_ps
+            } else {
+                1..=quantum.per_ps()
+            },
             generation: 0,
-            at: PhysTime(0),
+            sealed: SvTick(0),
         })
+    }
+
+    fn needs_dense(&self) -> bool {
+        self.scalars.active() || self.resistances.iter().any(|r| !r.is_empty())
+    }
+
+    fn sample_seal(&mut self) -> Result<()> {
+        self.scalars
+            .sample_seal(self.bridge.solver(), self.sealed, self.quantum)
     }
 
     fn schema(&self) -> Vec<String> {
         std::iter::once("time_s".into())
             .chain(self.voltages.iter().map(|(name, _)| format!("v({name})")))
             .chain(self.labels.iter().map(|name| format!("d({name})")))
+            .chain(self.rnm.columns())
             .collect()
     }
 
-    fn observe(&mut self, events: Vec<AmsBoundaryEvent>, log: &mut EventLog) -> Result<()> {
+    fn observe(&mut self, events: &[AmsBoundaryEvent], log: &mut EventLog) -> Result<()> {
         for e in events {
             let slot = e.slot as usize;
+            if let AmsValue::Norton { j, .. } = e.drive.value {
+                self.rnm.observe(slot, j, e.at, log)?;
+                continue;
+            }
             let bit = Logic::from_value(&e.drive.value)?;
             self.senses[slot - self.drives.len()] = bit;
             log.event(e.at, "a2d", &self.labels[slot], bit)?;
@@ -197,125 +765,516 @@ impl Circuit {
         Ok(())
     }
 
-    fn sense(&mut self, tick: SvTick, log: &mut EventLog) -> Result<String> {
-        let events = open_sample(&mut self.bridge, self.at, tick, self.generation)?;
-        // The bridge retains the previous sample interval until seal. Read its
-        // source corners before the new digital drives change the boundary.
-        if !self.resistances.is_empty() {
-            let solver = self.bridge.solver();
-            let mut time = self.at.diff_sec(PhysTime(0), PS);
-            let end = tick.0 as f64 * PS;
-            while let Some(corner) = solver
-                .simulator()
-                .circuit
-                .next_break(time)
-                .filter(|&t| t < end)
-            {
-                let at = PhysTime::from_sec(corner, PS)?;
-                if at > self.at && at < PhysTime::at(tick) {
-                    self.resistances
-                        .check_sample(corner, |node| Ok(solver.voltage_at(at, node)?))?;
-                }
-                time = corner;
-            }
+    fn open(&mut self, tick: SvTick) -> Result<Vec<AmsBoundaryEvent>> {
+        open_sample(
+            &mut self.bridge,
+            PhysTime::at(self.sealed),
+            tick,
+            self.generation,
+            &self.producers,
+        )
+    }
+
+    // Save the preceding latches before OPEN publishes senses or DRIVE changes them.
+    fn interval_row(&self, tick: SvTick, uniform: Option<u64>) -> Result<Option<Vec<f64>>> {
+        if self.sealed == tick
+            || (!self.needs_dense()
+                && uniform.is_some_and(|p| {
+                    (self.sealed.0 - self.sealed.0 % p).saturating_add(p) >= tick.0
+                }))
+        {
+            return Ok(None);
         }
-        self.observe(events, log)?;
-        Ok(if self.senses.is_empty() {
+        let mut row = vec![0.; 1 + self.voltages.len()];
+        row.extend(self.drives.iter().map(|v| logic_number(v.unwrap())));
+        row.extend(self.senses.iter().copied().map(logic_number));
+        for value in self.rnm.values() {
+            row.push(value?);
+        }
+        Ok(Some(row))
+    }
+
+    fn sense_bits(&self) -> Result<String> {
+        let mut frame = if self.senses.is_empty() {
             "0".into()
         } else {
             self.senses.iter().rev().copied().map(digit).collect()
-        })
+        };
+        self.rnm.reply(&mut frame)?;
+        Ok(frame)
     }
 
-    fn drive(
-        &mut self,
-        tick: SvTick,
-        bits: &str,
-        log: &mut EventLog,
-        wave: &mut xwf2::Writer<File>,
-    ) -> Result<()> {
+    fn drive(&mut self, tick: SvTick, frame: &str, log: &mut EventLog) -> Result<Settlement> {
         let at = PhysTime::at(tick);
+        let mut fields = frame.split(' ');
+        let bits = fields.next().unwrap();
         let bits = if self.drives.is_empty() {
             bits.strip_prefix('0')
                 .ok_or("invalid empty drive placeholder")?
         } else {
             bits
         };
-        let changes = drive_changes(&mut self.drives, bits)?;
+        let mut changes = drive_changes(&mut self.drives, bits)?;
         for change in &changes {
             let slot = change.slot as usize;
             log.event(at, "d2a", &self.labels[slot], self.drives[slot].unwrap())?;
         }
-        self.generation += u64::from(!changes.is_empty());
-        let events = self.bridge.settle(at, self.generation, &changes)?;
-        self.observe(events, log)?;
+        // The OPEN reply is now on the SV inputs. The DRIVE frame carries the
+        // settled outputs of that same exchange, before any analog corrections.
+        for check in &mut self.scalars.timing {
+            check.wire(tick, &self.drives, &self.senses);
+        }
+        let mut activity = vec![PadActivity::default(); self.pad_count];
+        if let Some(first) = self.io.first() {
+            changes.retain(|c| (c.slot as usize) < first.out);
+            let mut capture = || -> Result<&[u8]> {
+                let word = fields.next().ok_or("missing split-pad drive capture")?;
+                if word.len() != bits.len() || !word.bytes().all(|b| b"01xz".contains(&b)) {
+                    return Err("invalid split-pad drive capture".into());
+                }
+                Ok(word.as_bytes())
+            };
+            let before = capture()?;
+            let after = capture()?;
+            for pin in &mut self.io {
+                if let Some(change) = pin.change(&self.drives).map_err(|e| {
+                    format!(
+                        "{} at {}: {e}",
+                        self.labels[pin.out + 1],
+                        self.quantum.display(tick.0)
+                    )
+                })? {
+                    let end = bits.len() - pin.out;
+                    let pair = end - 2..end;
+                    let immediate = &after[pair.clone()];
+                    let responded =
+                        immediate != &before[pair.clone()] && immediate == &bits.as_bytes()[pair];
+                    activity[pin.pad].drive_changed(responded);
+                    changes.push(change);
+                }
+            }
+        }
+        self.rnm.drive(&mut fields, at, log, &mut changes)?;
+        if fields.next().is_some() {
+            return Err("unexpected fields in cosim drive frame".into());
+        }
+        self.generation = self
+            .generation
+            .checked_add(u64::from(!changes.is_empty()))
+            .ok_or("cosim generation overflow")?;
+        let feedback = self
+            .io
+            .iter()
+            .map(|pin| (activity[pin.pad], self.senses[pin.receiver.sense]))
+            .collect();
+        let mut events = self.settle_islands(at, &changes)?;
+        if !changes.is_empty() && self.noisy {
+            // The shortened analog step can discover a crossing while replaying
+            // the incoming interval. The peer first observes this correction at
+            // settlement. Apply it before the instantaneous drive response.
+            let replayed = self.bridge.drain_settled(at)?;
+            if !replayed.is_empty() {
+                events.extend(replayed);
+                events.sort_by_key(|e| (e.at, e.part, e.seq));
+                for event in &mut events {
+                    event.at = at;
+                }
+            }
+        }
+        let deliver_next = !events.is_empty();
+        self.observe(&events, log)?;
+        Ok(Settlement {
+            deliver_next,
+            feedback,
+        })
+    }
+
+    fn settle_islands(
+        &mut self,
+        at: PhysTime,
+        changes: &[BoundaryChange],
+    ) -> Result<Vec<AmsBoundaryEvent>> {
+        if self.producers.len() == 1 {
+            return Ok(self.bridge.settle(at, self.generation, changes)?);
+        }
+        // Only groups receiving an electrical edit may discard lookahead.
+        // Keep before/after counters for all the other groups.
+        let rollbacks = |bridge: &ConnectModuleBridge, i| {
+            bridge.solver().group_metrics(i).unwrap().rollback_count
+        };
+        let mut untouched: Vec<_> = (0..self.producers.len())
+            .map(|i| Some(rollbacks(&self.bridge, i)))
+            .collect();
+        for change in changes {
+            untouched[self.slot_groups[change.slot as usize]] = None;
+        }
+        let events = self.bridge.settle(at, self.generation, changes)?;
+        for (i, before) in untouched.into_iter().enumerate() {
+            if let Some(before) = before {
+                self.cross_island_rollbacks += rollbacks(&self.bridge, i) - before;
+            }
+        }
+        Ok(events)
+    }
+
+    fn check_feedback(&mut self, tick: SvTick, result: &Settlement) -> Result<()> {
+        for (pin, &(activity, before)) in self.io.iter_mut().zip(&result.feedback) {
+            let watch = &mut pin.receiver;
+            if watch.sealed(
+                tick,
+                &self.feedback_gap,
+                activity,
+                before,
+                self.senses[watch.sense],
+            ) {
+                return Err(format!(
+                    "COSIM-OSC: {} at {} after sustained feedback (maximum interval {})",
+                    self.labels[self.drives.len() + watch.sense],
+                    self.quantum.display(tick.0),
+                    self.quantum.display(*self.feedback_gap.end())
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self, cap: SvTick, depth: usize) -> std::result::Result<Certification, AmsError> {
+        let saved = self.bridge.solver().speculation_depth();
+        self.bridge.solver_mut().set_speculation_depth(depth);
+        let result = self.bridge.negotiate(Some(cap), self.generation);
+        self.bridge.solver_mut().set_speculation_depth(saved);
+        result
+    }
+
+    // Look ahead without publishing a crossing. Only open() consumes an
+    // interval, after the digital peer has actually reached its upper bound.
+    fn reserve(
+        &mut self,
+        limit: SvTick,
+        cause: Cause,
+        private: Option<(u64, usize)>,
+    ) -> Result<Grant> {
+        let solver = self.bridge.solver();
+        let mut cap = limit.min(SvTick(self.sealed.0.saturating_add(self.reservation_ticks)));
+        let depth = self.bridge.solver().speculation_depth();
+        // Each accepted count belongs to its own sealed anchor.
+        let quantum = self.quantum;
+        let frontier = |solver: &AnalogSolverBridge| {
+            let groups = solver.lookahead_frontier();
+            if groups.len() == 1 {
+                // Preserve the wire deadline of older single-deck checkpoints.
+                let tick = (solver.simulator().time / quantum.seconds()).floor() as u64;
+                return (tick, groups.map(|(_, ahead)| ahead).sum());
+            }
+            groups.fold((u64::MAX, 0u64), |(through, steps), (at, ahead)| {
+                (
+                    through.min((at.0 >> 64) as u64),
+                    steps.saturating_add(ahead),
+                )
+            })
+        };
+        let mut slice_start = frontier(solver).1;
+        let public =
+            |cap: SvTick| Grant::new(cap, if cap == limit { cause } else { Cause::Budget });
+        // Keep the public anchor and budget across slices. A sub-tick slice
+        // must continue locally until it can prove a later whole tick clear.
+        let slice = private.map_or(self.step_budget, |(_, steps)| steps.min(self.step_budget));
+        let earliest = SvTick(private.map_or(self.sealed.0, |(last, _)| last) + 1);
+        loop {
+            // Cached speculative steps and regenerated steps spend the same budget.
+            let (floor, ahead) = frontier(self.bridge.solver());
+            let remaining = (self.step_budget as u64).saturating_sub(ahead);
+            if remaining == 0 {
+                cap = cap.min(SvTick(floor).max(earliest));
+                if cap == earliest {
+                    return Ok(public(cap));
+                }
+            }
+            let poll = depth.min(slice).min(remaining.max(1) as usize);
+            let mut result = self.poll(cap, poll);
+            if let (Ok(Certification::Pending), Some((last, _))) = (&result, private) {
+                let (floor, ahead) = frontier(self.bridge.solver());
+                if slice < self.step_budget && ahead.saturating_sub(slice_start) >= slice as u64 {
+                    slice_start = ahead;
+                    // negotiate(k+1) covers k and the outgoing step at a corner.
+                    // Probe inside the explored mesh, without consuming events.
+                    let k = floor.saturating_sub(1).min(cap.0 - 1);
+                    if k > last {
+                        result = self.poll(SvTick(k + 1), poll);
+                        if matches!(result, Ok(Certification::Clear(_))) {
+                            return Ok(Grant::new(SvTick(k), Cause::Private));
+                        }
+                    }
+                }
+            }
+            match result {
+                Err(AmsError::LookaheadFailed { before, .. }) => {
+                    return Ok(Grant::new(
+                        retry_deadline(before, cap, earliest),
+                        Cause::Retry,
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+                Ok(Certification::Pending) => continue,
+                Ok(Certification::Clear(_)) => return Ok(public(cap)),
+                Ok(Certification::Earliest(batch)) => {
+                    let at = batch.first().ok_or("empty negotiated crossing batch")?.at;
+                    // Senses at an integer tick include crossings through that
+                    // instant. A prediction in (n, n+1) is first visible at n+1.
+                    let tick = at.0.div_ceil(ONE_TICK);
+                    return Ok(Grant::new(
+                        SvTick(u64::try_from(tick)?).max(earliest),
+                        Cause::Crossing,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn seal(&mut self, tick: SvTick) -> Result<()> {
+        let at = PhysTime::at(tick);
         self.bridge.seal(tick, at)?;
-        self.resistances.check_sample(tick.0 as f64 * PS, |node| {
-            Ok(self.bridge.solver().voltage_at(at, node)?)
-        })?;
-        self.at = at;
-        let mut row = vec![tick.0 as f64 * PS];
-        for &(_, node) in &self.voltages {
-            row.push(self.bridge.solver().voltage_at(at, node)?);
+        for (i, checks) in self.resistances.iter().enumerate() {
+            checks.check_sample(tick.0 as f64 * self.quantum.seconds(), |node| {
+                Ok(self.bridge.solver().group_voltage_at(i, at, node)?)
+            })?;
+        }
+        self.sealed = tick;
+        self.sample_seal()
+    }
+
+    fn record(&self, wave: &mut xwf2::Writer<File>, mode: Mode) -> Result<()> {
+        let tick = self.sealed;
+        let at = PhysTime::at(tick);
+        let time = match mode {
+            Mode::Event => wave_seconds(tick.0, self.quantum)?,
+            Mode::Sampled => tick.0 as f64 * self.quantum.seconds(),
+        };
+        let mut row = vec![time];
+        for &(_, (group, node)) in &self.voltages {
+            row.push(self.bridge.solver().group_voltage_at(group, at, node)?);
         }
         row.extend(
             self.drives
                 .iter()
                 .map(|v| v.unwrap())
                 .chain(self.senses.iter().copied())
-                .map(|v| match v {
-                    Logic::Low => 0.,
-                    Logic::High => 1.,
-                    Logic::X => 2.,
-                    Logic::Z => 3.,
-                }),
+                .map(logic_number),
         );
+        for value in self.rnm.values() {
+            row.push(value?);
+        }
         wave.row(&row)?;
         Ok(())
     }
 }
 
+fn logic_number(v: Logic) -> f64 {
+    match v {
+        Logic::Low => 0.,
+        Logic::High => 1.,
+        Logic::X => 2.,
+        Logic::Z => 3.,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Cause {
+    Startup,
+    Digital,
+    Crossing,
+    Delivery,
+    Budget,
+    Retry,
+    Sample,
+    Stop,
+    Private,
+    Replay,
+}
+
+#[derive(Clone, Copy)]
+struct Grant {
+    tick: u64,
+    cause: Cause,
+}
+
+impl Grant {
+    fn new(tick: SvTick, cause: Cause) -> Self {
+        Self {
+            tick: tick.0,
+            cause,
+        }
+    }
+
+    fn ack(self) -> String {
+        if self.cause == Cause::Private {
+            format!("-{}", self.tick)
+        } else {
+            self.tick.to_string()
+        }
+    }
+}
+
+struct Settlement {
+    deliver_next: bool,
+    feedback: Vec<(PadActivity, Logic)>,
+}
+
 struct EventLog {
-    out: BufWriter<File>,
+    out: Option<BufWriter<File>>,
     hash: u64,
 }
 impl EventLog {
     fn event(&mut self, time: PhysTime, direction: &str, label: &str, bit: Logic) -> Result<()> {
+        self.write(time, direction, label, digit(bit))
+    }
+
+    fn write(
+        &mut self,
+        time: PhysTime,
+        direction: &str,
+        label: &str,
+        value: impl std::fmt::Display,
+    ) -> Result<()> {
         let line = format!(
-            "{}.{:016x}\t{direction}\t{label}\t{}\n",
+            "{}.{:016x}\t{direction}\t{label}\t{value}\n",
             time.0 >> 64,
-            time.0 as u64,
-            digit(bit)
+            time.0 as u64
         );
-        self.out.write_all(line.as_bytes())?;
+        self.append(&line)
+    }
+
+    fn append(&mut self, line: &str) -> Result<()> {
+        if let Some(out) = &mut self.out {
+            out.write_all(line.as_bytes())?;
+        }
         self.hash = fnv1a(self.hash, line.as_bytes());
         Ok(())
     }
 }
 
-fn next_tick(tick: u64, period: u64, stop: u64) -> Result<Option<u64>> {
+// A failure can end the explored prefix between two ticks or at the sealed
+// boundary itself. The peer must advance beyond its most recent renewal.
+fn retry_deadline(before: PhysTime, cap: SvTick, earliest: SvTick) -> SvTick {
+    let floor = SvTick((before.0 / ONE_TICK) as u64);
+    floor.clamp(earliest, cap)
+}
+
+fn wave_seconds(tick: u64, quantum: Tick) -> Result<f64> {
+    let time = tick as f64 * quantum.seconds();
+    // Multiplication by the quantum can alias adjacent integers even before
+    // the tick itself stops being exactly representable in binary64.
+    if tick > 1 << 53
+        || tick >= 1 << 51
+            && (time == (tick - 1) as f64 * quantum.seconds()
+                || time == (tick + 1) as f64 * quantum.seconds())
+    {
+        return Err("cosim XWF2 timestamp precision loss".into());
+    }
+    Ok(time)
+}
+
+fn next_tick(tick: u64, period: u64, stop: u64, quantum: Tick) -> Result<Option<u64>> {
     if tick == stop {
         return Ok(None);
     }
     let next = tick.saturating_add(period).min(stop);
-    if next as f64 * PS <= tick as f64 * PS {
+    if next as f64 * quantum.seconds() <= tick as f64 * quantum.seconds() {
         return Err("cosim sample times must be strictly increasing in XWF2".into());
     }
     Ok(Some(next))
 }
 
-fn send_reply(pipe: &mut impl Write, value: &str, tick: u64) -> Result<()> {
+fn send_reply(pipe: &mut impl Write, value: &str, tick: u64, quantum: Tick) -> Result<()> {
     match writeln!(pipe, "{value}").and_then(|()| pipe.flush()) {
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-            Err(format!("SV stopped before exchange at {tick} ps: {e}").into())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(format!(
+            "SV stopped before exchange at {}: {e}",
+            quantum.display(tick)
+        )
+        .into()),
         result => Ok(result?),
     }
 }
 
-pub(super) fn run(args: Vec<String>) -> Result<()> {
-    const DECK_FLAGS: [&str; 4] = ["--osdi", "--parasitics", "--param-seed", "--variation"];
+// Translate the keyed SplitMix64 permutation so run zero maps to the base
+// seed. The permutation gives every other run a distinct full-width key.
+fn mix64(base: u64, run: u64) -> u64 {
+    use crate::analysis::splitmix64;
+    base ^ splitmix64(base) ^ splitmix64(base ^ run)
+}
+
+fn configure(
+    deck: &LoadedDeck,
+    flags: &BTreeMap<String, String>,
+    end: f64,
+) -> Result<zams_solve::Config> {
+    let workers = crate::analysis::threads(flags)?;
+    let mut config = deck.transient_noise_settings(flags, end)?;
+    config.osdi_workers = workers;
+    if let Some(step) = flags.get("--max-step") {
+        let value = step.strip_suffix('s').unwrap_or(step);
+        let numeric = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        if !matches!(&value[numeric.len()..], "" | "m" | "u" | "n" | "p" | "f") {
+            return Err(format!("--max-step expects seconds, got {step:?}").into());
+        }
+        config.max_step = crate::expr::scalar(value).map_err(|e| format!("--max-step: {e}"))?;
+        if config.max_step < config.min_step {
+            return Err(format!("--max-step must be >= {:e} seconds", config.min_step).into());
+        }
+    }
+    if let Some(preset) = flags.get("--errpreset") {
+        config.errpreset = preset.parse()?;
+    }
+    Ok(config)
+}
+
+const DECK_FLAGS: [&str; 5] = [
+    "--osdi",
+    "--parasitics",
+    "--param-seed",
+    "--variation",
+    "--noise-fmax",
+];
+type Flags = BTreeMap<String, String>;
+
+pub(crate) fn read_map(flags: &Flags) -> Result<(PathBuf, Map)> {
+    let connect = Path::new(flags.get("--connect").ok_or("missing --connect")?).canonicalize()?;
+    let map_text = fs::read_to_string(&connect)?;
+    let map = Map::parse_at(&map_text, connect.parent().unwrap())
+        .map_err(|e| format!("{}: {e}", connect.display()))?;
+    Ok((connect, map))
+}
+
+pub(crate) fn deck_flags(flags: &Flags) -> Flags {
+    DECK_FLAGS
+        .into_iter()
+        .filter_map(|k| flags.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect()
+}
+
+fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
+    map.add_rail_measures(decks)?;
+    let tran = decks
+        .iter()
+        .find_map(|(_, deck)| deck.tran)
+        .ok_or("cosim requires a transient stop time")?;
+    for (name, deck) in decks {
+        map.attach_laws(name, deck);
+        if deck.tran.get_or_insert(tran).1 != tran.1 {
+            return Err(format!("island {name:?} has a different transient stop time").into());
+        }
+    }
+    Ok(tran.1)
+}
+
+pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let mut options = vec![
+        "--sweep",
+        "--format",
+        "--tick",
+        "--mode",
+        "--sync",
         "--netlist",
         "--sv",
         "--top",
@@ -323,10 +1282,23 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--wave-out",
         "--wave",
         "--event-log",
+        "--wave-grid",
+        "--max-step",
+        "--noise-seed",
+        "--noise-scale",
+        "--errpreset",
+        "--profile",
+        "--islands",
+        "--probe",
+        "--vcd-out",
+        "--fst-out",
+        "--min-pulse-ps",
         "--threads",
+        "--restore",
     ];
     options.extend(DECK_FLAGS);
     options.extend(SV_FLAGS);
+    let save = checkpoint::save_option(&mut args)?;
     let Some(mut flags) = parse_flags(args, &options)? else {
         println!("{HELP}");
         return Ok(());
@@ -336,123 +1308,1163 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             return Err("choose one of --wave and --wave-out".into());
         }
     }
-    let required = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
-    let backend = DigitalBackend::from_flags(&flags, None)?;
-    let top = required("--top")?;
-    map::identifier(top)?;
-    let source = Path::new(required("--sv")?).canonicalize()?;
-    let connect = Path::new(required("--connect")?).canonicalize()?;
-    let map = Map::parse(&fs::read_to_string(&connect)?)
-        .map_err(|e| format!("{}: {e}", connect.display()))?;
-    let deck_flags = DECK_FLAGS
-        .into_iter()
-        .filter_map(|k| flags.get(k).map(|v| (k.to_owned(), v.clone())))
-        .collect();
-    let deck = load_deck(Path::new(required("--netlist")?), &deck_flags)?;
-    let end = deck.tran.ok_or("cosim requires a transient stop time")?.1;
-    let stop = PhysTime::from_sec(end, PS)?.tick_rn()?;
-    if stop.0 > u64::MAX / 1000 || (stop.0 as f64 * PS - end).abs() > 8. * f64::EPSILON * end {
-        return Err(
-            "transient stop must be a whole picosecond representable at 1 fs precision".into(),
-        );
-    }
-    let mut circuit = Circuit::new(&deck, &map, stop, crate::analysis::threads(&flags)?)?;
-    let output = |key: &str, default: &str| -> Result<_> {
-        let requested = Path::new(flags.get(key).map_or(default, String::as_str));
-        match requested.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(output_path(requested)?),
-            Err(e) => Err(e.into()),
-            Ok(_) => {
-                Err(format!("existing or conflicting {key} path {}", requested.display()).into())
+    if flags.contains_key("--sweep") {
+        if save.is_some() {
+            return Err("--save-at is incompatible with scalar-only --sweep".into());
+        }
+        for key in [
+            "--wave-out",
+            "--wave-grid",
+            "--event-log",
+            "--vcd-out",
+            "--fst-out",
+            "--min-pulse-ps",
+            "--restore",
+            "--profile",
+            "--islands",
+        ] {
+            if flags.contains_key(key) {
+                return Err(format!("{key} is incompatible with scalar-only --sweep").into());
             }
         }
-    };
-    let wave_path = output("--wave-out", "cosim.xwf2")?;
-    let event_path = output("--event-log", "cosim.events")?;
-    if wave_path == event_path {
-        return Err("conflicting wave and event log paths".into());
+        return crate::analysis::cosim_sweep(&flags);
     }
-    let wave_stage = Scratch::in_dir(wave_path.parent().ok_or("missing wave directory")?)?;
-    let event_stage = Scratch::in_dir(event_path.parent().ok_or("missing event directory")?)?;
-    let dir = Scratch::new()?;
-    let wrapper = dir.0.join("cosim.sv");
-    fs::write(&wrapper, harness(&map, top, stop))?;
-    let runner = backend.prepare(
-        dir,
-        "zams_cosim_harness",
-        &[&source, &wrapper],
-        Some(BoundaryRun::Sampled { stop }),
+    if flags.contains_key("--format") {
+        return Err("--format requires --sweep".into());
+    }
+    let profile = Profile::new(flags.contains_key("--profile"));
+    let clock = Clock::from_flags(&flags)?;
+    let (connect, map) = read_map(&flags)?;
+    let deck_flags = deck_flags(&flags);
+    let mut decks = islands::load(
+        flags.get("--netlist"),
+        connect.parent().unwrap(),
+        &map,
+        &deck_flags,
     )?;
-    let wave_file = wave_stage.0.join("wave");
-    let event_file = event_stage.0.join("events");
-    let mut wave = xwf2::Writer::new(File::create(&wave_file)?, &circuit.schema())?;
+    let end = prepare_decks(&mut decks, &map)?;
+    let session = Session::new(&flags, map, end, clock)?;
+    check_columns(&session.scalar_labels(&decks, &flags))?;
+    session.check_wave_grid()?;
+    let trial = session.bind(&decks, &flags, save.is_some(), 0)?;
+    let recording = CliRecording::new(&flags, save, profile, &session)?;
+    let runner = session.prepare_sv(&flags)?;
+    let scalars = session.run(&runner, trial, Some(recording))?;
+    let mut stdout = std::io::stdout().lock();
+    for (label, value) in scalars.values {
+        match value {
+            Some(v) => writeln!(stdout, "{label} = {v:.17e}")?,
+            None => writeln!(stdout, "{label} = unresolved")?,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Clock {
+    pub(crate) quantum: Tick,
+    vpi: bool,
+}
+
+impl Clock {
+    pub(crate) fn from_flags(flags: &Flags) -> Result<Self> {
+        let quantum = Tick::parse(flags.get("--tick").map_or("1ps", String::as_str))?;
+        let vpi = match flags.get("--sync").map(String::as_str).unwrap_or("sv") {
+            "sv" => false,
+            sync @ ("auto" | "vpi") => {
+                let cmd = matches!(
+                    DigitalBackend::from_flags(flags, None)?,
+                    DigitalBackend::Cmd(_)
+                );
+                if sync == "vpi" {
+                    if cmd {
+                        return Err("--sync vpi does not support --sv-backend cmd".into());
+                    }
+                    if !cfg!(unix) {
+                        return Err("--sync vpi requires Unix".into());
+                    }
+                }
+                let supported = cfg!(unix) && !cmd;
+                if let ("auto", Some(path)) = (sync, flags.get("--restore")) {
+                    supported
+                        && checkpoint::uses_vpi(path)
+                            .map_err(|e| format!("{}: {e}", checkpoint::DIVERGED))?
+                } else {
+                    supported
+                }
+            }
+            _ => return Err("--sync requires sv, vpi or auto".into()),
+        };
+        if quantum == Tick::Fs1 && !vpi {
+            return Err("--tick 1fs requires --sync vpi or auto with VPI support. The --sync sv ACK delay races the next exchange in the IEEE 1800 Active region".into());
+        }
+        Ok(Self { quantum, vpi })
+    }
+}
+
+/// Immutable boundary mapping and clock shared by independent trials.
+#[derive(Clone)]
+pub(crate) struct Session {
+    map: std::sync::Arc<Map>,
+    pub(crate) end: f64,
+    stop: SvTick,
+    period: u64,
+    quantum: Tick,
+    mode: Mode,
+    vpi: bool,
+    adaptive: bool,
+}
+
+impl Session {
+    pub(crate) fn new(flags: &Flags, map: Map, end: f64, clock: Clock) -> Result<Self> {
+        let mode = match flags.get("--mode").map(String::as_str).unwrap_or("event") {
+            "event" => Mode::Event,
+            "sampled" => Mode::Sampled,
+            name => {
+                return Err(
+                    format!("unknown cosim mode {name:?} (expected event or sampled)").into(),
+                )
+            }
+        };
+        let Clock { quantum, mut vpi } = clock;
+        if map.udn != 0 {
+            if matches!(
+                DigitalBackend::from_flags(flags, None)?,
+                DigitalBackend::Icarus(_)
+            ) {
+                return Err("COSIM-UDN-BACKEND: io_udn requires SystemVerilog nettype resolution (use xezim)".into());
+            }
+            // Xezim 0.11.7's VPI path can silently leave struct nets at zero.
+            if flags.get("--sync").is_some_and(|s| s == "auto") && quantum != Tick::Fs1 {
+                vpi = false;
+            }
+        }
+        if map.adc.is_some() && mode == Mode::Sampled {
+            return Err("adc_spectrum requires --mode event to observe every strobe edge".into());
+        }
+        let adaptive = match flags.get("--wave-grid").map(String::as_str) {
+            None => mode == Mode::Event,
+            Some("uniform") => false,
+            Some("adaptive") => true,
+            _ => return Err("--wave-grid requires uniform or adaptive".into()),
+        };
+        if adaptive && mode == Mode::Sampled {
+            return Err("adaptive wave grid requires event mode".into());
+        }
+        let period = map
+            .sample_ps
+            .checked_mul(quantum.per_ps())
+            .ok_or("sample_ps exceeds tick range")?;
+        let mut session = Self {
+            map: map.into(),
+            end,
+            stop: SvTick(0),
+            period,
+            quantum,
+            mode,
+            vpi,
+            adaptive,
+        };
+        session.set_end(end)?;
+        Ok(session)
+    }
+
+    pub(crate) fn for_decks(&self, decks: &mut [(String, LoadedDeck)]) -> Result<Self> {
+        let end = prepare_decks(decks, &self.map)?;
+        let mut session = self.clone();
+        if session.end != end {
+            session.set_end(end)?;
+        }
+        Ok(session)
+    }
+
+    fn set_end(&mut self, end: f64) -> Result<()> {
+        let stop = SvTick(
+            self.quantum
+                .nearest_tick(end)
+                .ok_or("invalid transient stop or time exceeds the 64-bit tick range")?,
+        );
+        // Keep the entire run in the guaranteed binary64 round-trip range,
+        // including sampled mode and retimed sweep/Monte Carlo trials.
+        if self.quantum == Tick::Fs1 && stop.0 >= 1 << 51 {
+            return Err(
+                "cosim XWF2 timestamp precision loss: --tick 1fs requires a stop < 2^51 fs".into(),
+            );
+        }
+        if self.mode == Mode::Event {
+            wave_seconds(stop.0, self.quantum)?;
+        }
+        if stop.0 > u64::MAX / self.quantum.fs()
+            || (stop.0 as f64 * self.quantum.seconds() - end).abs() > 8. * f64::EPSILON * end
+        {
+            return Err(
+                "transient stop must be a whole number of selected ticks representable at 1 fs precision".into(),
+            );
+        }
+        self.stop = stop;
+        self.end = end;
+        Ok(())
+    }
+
+    fn check_wave_grid(&self) -> Result<()> {
+        if !self.adaptive {
+            // Startup plus the grid through the stop, including a final partial period.
+            let rows = 1 + self.stop.0.div_ceil(self.period);
+            if rows > 10_000_000 {
+                let min_ps = self
+                    .stop
+                    .0
+                    .div_ceil(9_999_999)
+                    .div_ceil(self.quantum.per_ps());
+                return Err(format!(
+                "uniform wave grid requires {rows} rows (limit 10,000,000). Set sample_ps to at least {min_ps} or use --mode event --wave-grid adaptive"
+            ).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_fs(&self) -> u64 {
+        self.stop.0 * self.quantum.fs()
+    }
+
+    pub(crate) fn prepare_sv(&self, flags: &Flags) -> Result<PreparedSv> {
+        let Self {
+            ref map,
+            stop,
+            mode,
+            quantum,
+            period,
+            ..
+        } = *self;
+        let required = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
+        let backend = DigitalBackend::from_flags(flags, None)?;
+        let top = required("--top")?;
+        map::identifier(top)?;
+        let source = Path::new(required("--sv")?).canonicalize()?;
+        let (check_timescales, lowered) = ports::validate(&source, top, map, &backend)?;
+        let mut sv = harness(map, top, stop, mode, quantum, period);
+        let (dir, vpi) = if self.vpi {
+            #[cfg(unix)]
+            {
+                use crate::digital::vpi;
+                let dir = vpi::private_dir()?;
+                let words = map.d2a_real.iter().flat_map(|p| p.source.ports()).count();
+                let lib = vpi::compile(
+                    &dir,
+                    &backend,
+                    &[
+                        format!("-DEVENT={}", u8::from(mode == Mode::Event)),
+                        map.adc.as_ref().map_or_else(
+                            || "-UADC_CODE".into(),
+                            |adc| format!("-DADC_CODE=\"zams_cosim_harness.dut.{}\"", adc.code),
+                        ),
+                        format!("-DQUANTUM={}", quantum.fs()),
+                        format!("-DDRIVES={}", width(&map.d2a)),
+                        format!("-DSENSES={}", width(&map.a2d)),
+                        format!("-DSPLIT={}", u8::from(!map.io.is_empty())),
+                        format!("-DREAL_IN={}", map.a2d_real.len()),
+                        format!("-DREAL_OUT={words}"),
+                    ],
+                )?;
+                sv.insert_str(0, "`define ZAMS_VPI\n");
+                (dir, Some(lib))
+            }
+            #[cfg(not(unix))]
+            return Err("--sync vpi requires Unix".into());
+        } else {
+            (Scratch::new()?, None)
+        };
+        let wrapper = dir.0.join("cosim.sv");
+        fs::write(&wrapper, sv)?;
+        let package = dir.0.join("zams_ee_pkg.sv");
+        let mut sources = Vec::new();
+        if map.udn != 0 {
+            fs::write(&package, include_str!("cosim/zams_ee_pkg.sv"))?;
+            sources.push(package.as_path());
+        }
+        let dut = dir.0.join("dut.sv");
+        if let Some(text) = &lowered {
+            fs::write(&dut, text)?;
+            sources.push(dut.as_path());
+        } else {
+            sources.push(source.as_path());
+        }
+        sources.push(&wrapper);
+        backend.prepare(
+            dir,
+            "zams_cosim_harness",
+            &sources,
+            Some(BoundaryRun::Harness {
+                stop_fs: self.stop_fs(),
+                check_timescales,
+                include_dir: lowered.and_then(|_| source.parent().map(Path::to_owned)),
+                vpi,
+            }),
+        )
+    }
+
+    /// Run a fresh trial against a previously compiled peer. Scalar workers pass None.
+    pub(crate) fn run(
+        &self,
+        runner: &PreparedSv,
+        mut trial: Trial<'_>,
+        recording: Option<CliRecording>,
+    ) -> Result<TrialResult> {
+        let mut floor = None;
+        if let Some(circuit) = trial.floor.take() {
+            let companion = Trial {
+                circuit,
+                decks: trial.decks,
+                key: String::new(),
+                replay: None,
+                floor: None,
+            };
+            floor = exchange(self, runner, companion, None, true)?.jitter;
+        }
+        let mut result = exchange(self, runner, trial, recording, false)?;
+        if let Some(measured) = &result.jitter {
+            result
+                .values
+                .extend(measured.report(floor.as_ref().unwrap_or(measured)));
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) struct CliRecording {
+    wave_path: PathBuf,
+    event_path: PathBuf,
+    vcd_path: Option<PathBuf>,
+    fst_path: Option<PathBuf>,
+    wave_stage: Scratch,
+    event_stage: Scratch,
+    save: Option<checkpoint::Save>,
+    min_pulse: Option<String>,
+    profile: Option<Profile>,
+}
+
+impl CliRecording {
+    fn new(
+        flags: &Flags,
+        mut save: Option<checkpoint::Save>,
+        profile: Profile,
+        session: &Session,
+    ) -> Result<Self> {
+        let quantum = session.quantum;
+        let stop = session.stop;
+        if let Some(save) = &mut save {
+            save.target = save
+                .target
+                .checked_mul(quantum.per_ps())
+                .ok_or("--save-at exceeds tick range")?;
+            if save.target > stop.0 {
+                return Err("--save-at exceeds transient stop".into());
+            }
+        }
+        let min_pulse = flags.get("--min-pulse-ps").map(String::as_str);
+        if let Some(width) = min_pulse {
+            crate::wave::vcd::pulse_limit(width, quantum)?;
+        }
+
+        let wave_path = new_output(
+            "--wave-out",
+            flags.get("--wave-out").map_or("cosim.xwf2", String::as_str),
+        )?;
+        let event_path = new_output(
+            "--event-log",
+            flags
+                .get("--event-log")
+                .map_or("cosim.events", String::as_str),
+        )?;
+        if wave_path == event_path {
+            return Err("conflicting wave and event log paths".into());
+        }
+        let vcd_path = flags
+            .get("--vcd-out")
+            .map(|v| new_output("--vcd-out", v))
+            .transpose()?;
+        if vcd_path
+            .as_ref()
+            .is_some_and(|v| v == &wave_path || v == &event_path)
+        {
+            return Err("conflicting VCD and recording paths".into());
+        }
+        if flags.get("--fst-out").is_some_and(|p| p == "-") {
+            return Err("--fst-out requires a file destination".into());
+        }
+        let fst_path = flags
+            .get("--fst-out")
+            .map(|v| new_output("--fst-out", v))
+            .transpose()?;
+        if fst_path
+            .as_ref()
+            .is_some_and(|p| p == &wave_path || p == &event_path || Some(p) == vcd_path.as_ref())
+        {
+            return Err("conflicting FST and recording paths".into());
+        }
+        if let Some(save) = &save {
+            if [&wave_path, &event_path]
+                .into_iter()
+                .chain(&vcd_path)
+                .chain(&fst_path)
+                .any(|p| p == &save.path)
+            {
+                return Err("conflicting checkpoint and recording paths".into());
+            }
+        }
+        let wave_stage = Scratch::in_dir(wave_path.parent().ok_or("missing wave directory")?)?;
+        let event_stage = Scratch::in_dir(event_path.parent().ok_or("missing event directory")?)?;
+        Ok(Self {
+            wave_path,
+            event_path,
+            vcd_path,
+            fst_path,
+            wave_stage,
+            event_stage,
+            save,
+            min_pulse: min_pulse.map(str::to_owned),
+            profile: Some(profile),
+        })
+    }
+
+    fn publish(self) -> Result<()> {
+        let Self {
+            wave_path,
+            event_path,
+            vcd_path,
+            fst_path,
+            wave_stage,
+            event_stage,
+            min_pulse,
+            ..
+        } = self;
+        let wave_file = wave_stage.0.join("wave");
+        let event_file = event_stage.0.join("events");
+        let (vcd_stage, fst_stage) = stage_traces(
+            vcd_path.as_deref(),
+            fst_path.as_deref(),
+            &wave_file,
+            &event_file,
+            min_pulse.as_deref(),
+        )?;
+        if let Some(path) = &vcd_path {
+            ensure_new("--vcd-out", path)?;
+        }
+        if let Some(path) = &fst_path {
+            ensure_new("--fst-out", path)?;
+        }
+        publish_pair(&wave_file, &wave_path, &event_file, &event_path)?;
+        for (stage, path) in vcd_stage
+            .zip(vcd_path)
+            .into_iter()
+            .chain(fst_stage.zip(fst_path))
+        {
+            fs::hard_link(stage.0.join("trace"), &path).map_err(|e| {
+                format!(
+                    "wave and event log published, publishing {}: {e}",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct TrialResult {
+    jitter: Option<jitter::Statistics>,
+    pub values: Vec<(String, Option<f64>)>,
+    pub trajectory_hash: u64,
+    pub event_hash: u64,
+}
+
+pub(crate) struct Trial<'a> {
+    floor: Option<Circuit<'a>>,
+    decks: &'a [(String, LoadedDeck)],
+    circuit: Circuit<'a>,
+    key: String,
+    replay: Option<checkpoint::Replay>,
+}
+
+impl Session {
+    pub(crate) fn bind<'a>(
+        &self,
+        decks: &'a [(String, LoadedDeck)],
+        flags: &Flags,
+        save: bool,
+        run: u64,
+    ) -> Result<Trial<'a>> {
+        let Self {
+            ref map,
+            end,
+            quantum,
+            stop,
+            mode,
+            adaptive,
+            ..
+        } = *self;
+        if save {
+            map.check_save()?;
+        }
+        let replay = flags
+            .get("--restore")
+            .map(|path| checkpoint::Replay::load(Path::new(path), self.vpi))
+            .transpose()
+            .map_err(|e| format!("{}: {e}", checkpoint::DIVERGED))?;
+        let named_islands =
+            !map.islands.is_empty() && replay.as_ref().is_none_or(|p| p.named_islands);
+        let mut inputs = Vec::new();
+        let mut keys = Vec::new();
+        for (name, deck) in decks {
+            let mut config = configure(deck, flags, end)?;
+            config.white_noise_seed = config.white_noise_seed.map(|base| mix64(base, run));
+            if named_islands {
+                config.white_noise_seed = config
+                    .white_noise_seed
+                    .map(|base| islands::noise_seed(base, name));
+            }
+            if save || replay.is_some() {
+                keys.push(checkpoint::identity(
+                    deck,
+                    &map.source,
+                    mode,
+                    adaptive,
+                    &config,
+                    quantum.fs(),
+                    flags,
+                )?);
+            }
+            inputs.push((name.as_str(), deck, config));
+        }
+        let key = match keys.len() {
+            n if named_islands && n > 0 => {
+                // Ordered fixed-width digests bind each island to its parsed map
+                // declaration. Version the named stream and native solve policy.
+                crate::compile::digest(format!("named-islands-1\n{}", keys.concat()).as_bytes())?
+            }
+            0 => String::new(),
+            1 => keys.pop().unwrap(),
+            _ => crate::compile::digest(keys.concat().as_bytes())?,
+        };
+        let mut key = map.checkpoint_key(key)?;
+        if self.vpi && !key.is_empty() {
+            key = crate::compile::digest(format!("sync=vpi\n{key}").as_bytes())?;
+        }
+        if let Some(prefix) = &replay {
+            prefix.check_identity(&key)?;
+        }
+        let floor = if map.jitter.is_some()
+            && inputs
+                .iter()
+                .any(|(_, _, c)| c.noise_fmax.is_some() && c.noise_scale != 0.)
+        {
+            let mut quiet = inputs.clone();
+            for (_, _, config) in &mut quiet {
+                config.noise_scale = 0.;
+            }
+            Some(Circuit::new(
+                quiet,
+                map,
+                stop,
+                mode,
+                quantum,
+                named_islands,
+                flags,
+            )?)
+        } else {
+            None
+        };
+        let circuit = Circuit::new(inputs, map, stop, mode, quantum, named_islands, flags)?;
+        Ok(Trial {
+            floor,
+            decks,
+            circuit,
+            key,
+            replay,
+        })
+    }
+}
+
+fn exchange(
+    session: &Session,
+    runner: &PreparedSv,
+    trial: Trial,
+    mut recording: Option<CliRecording>,
+    floor_only: bool,
+) -> Result<TrialResult> {
+    let Session {
+        ref map,
+        stop,
+        period,
+        quantum,
+        mode,
+        adaptive,
+        ..
+    } = *session;
+    let mut profile = recording
+        .as_mut()
+        .and_then(|r| r.profile.take())
+        .unwrap_or_else(|| Profile::new(false));
+    let mut save = recording.as_mut().and_then(|r| r.save.take());
+    let Trial {
+        decks,
+        mut circuit,
+        key,
+        mut replay,
+        ..
+    } = trial;
+    let wave_file = recording.as_ref().map(|r| r.wave_stage.0.join("wave"));
+    let event_file = recording.as_ref().map(|r| r.event_stage.0.join("events"));
+    let mut wave = wave_file
+        .as_ref()
+        .map(|p| xwf2::Writer::new(File::create(p)?, &circuit.schema()))
+        .transpose()?;
     let mut log = EventLog {
-        out: BufWriter::new(File::create(&event_file)?),
+        out: event_file
+            .as_ref()
+            .map(File::create)
+            .transpose()?
+            .map(BufWriter::new),
         hash: FNV_OFFSET,
     };
-    for (i, &bit) in circuit.senses.iter().enumerate() {
-        log.event(
-            PhysTime(0),
-            "a2d",
-            &circuit.labels[circuit.drives.len() + i],
-            bit,
-        )?;
+    let mut discard = std::io::sink();
+    let mut stdout = std::io::stdout();
+    let out: &mut dyn Write = if recording.is_some() {
+        &mut stdout
+    } else {
+        &mut discard
+    };
+    out.write_all(&std::mem::take(&mut circuit.island_report))?;
+    if replay.is_none() {
+        if quantum != Tick::Ps {
+            log.append(&format!("#tick_fs={}\n", quantum.fs()))?;
+        }
+        for (i, &bit) in circuit.senses.iter().enumerate() {
+            log.event(
+                PhysTime(0),
+                "a2d",
+                &circuit.labels[circuit.drives.len() + i],
+                bit,
+            )?;
+        }
     }
-    let mut expected = Some(0);
+    // An OPEN may preempt the reservation. Its postponed drive frame must
+    // then match that exact tick. None denotes the final ACK.
+    let mut allowed = Some(0..=0);
     let mut awaiting_drives = false;
+    let uniform = (!adaptive).then_some(period);
+    if circuit.producers.len() > 1 {
+        if let Some(period) = uniform {
+            // Bound the complete public interval, including private renewals.
+            circuit.reservation_ticks = circuit
+                .reservation_ticks
+                .min(recording::uniform_window(circuit.voltages.len(), period));
+        }
+    }
+    let mut interval: Option<(Vec<f64>, Vec<AmsBoundaryEvent>)> = None;
+    let mut peak_history = circuit.bridge.solver().max_history_len();
+    let mut ipc_exchanges = 0_u64;
     let mut pending_blank = false;
-    runner.exchange_lines(|line, reply| {
+    let mut renewable = false;
+    // R1 checkpoints witnessed the ACK for a fixed 16-step slice.
+    let fixed_slice = replay.as_ref().is_some_and(|p| p.wire.fixed_slice());
+    let mut slice = STEP_BUDGET;
+    let mut grant = Grant::new(SvTick(0), Cause::Startup);
+    let mut causes = BTreeMap::<Cause, u64>::new();
+    let mut private_renewals = 0_u64;
+    profile.switch(Phase::SvWaitIo);
+    // Allow the timestamp, the drive vector, both split-pad captures and
+    // every space-prefixed 16-digit RNM word, plus room for ordinary messages.
+    let words = map.d2a_real.iter().flat_map(|p| p.source.ports()).count();
+    let copies = if map.io.is_empty() { 1 } else { 3 };
+    let adc_bytes = if map.adc.is_some() { 56 } else { 0 };
+    let limit = (64 + adc_bytes + copies * width(&map.d2a).max(1) + 17 * words).max(8192);
+    let scalar_only = recording.is_none();
+    let mute = session.vpi && replay.is_some();
+    let mut need_canary = map.udn != 0 && !session.vpi;
+    let result = runner.exchange_wire_lines(scalar_only, mute, limit, |output, reply| {
+        let raw = match output {
+            PeerOutput::Line(raw) => raw,
+            PeerOutput::Text(chunk) => {
+                if replay.is_none() {
+                    if pending_blank {
+                        writeln!(out)?;
+                        pending_blank = false;
+                    }
+                    out.write_all(chunk)?;
+                }
+                return Ok(());
+            }
+        };
+        let line = crate::digital::line_body(raw);
+        let ending = raw.len() - line.len();
+        if need_canary && line == "ZAMS_COSIM_UDN_V1" {
+            need_canary = false;
+            pending_blank = false;
+            return Ok(());
+        }
+        if line == "ZAMS_COSIM_RENEW_V1" {
+            if mode != Mode::Event || renewable || awaiting_drives || ipc_exchanges != 0 {
+                return Err("unexpected cosim renewal advertisement".into());
+            }
+            renewable = replay.as_ref().is_none_or(|p| p.wire.renewals());
+            if renewable {
+                if let Some(save) = &mut save {
+                    save.wire.enable_renewals(fixed_slice);
+                }
+            }
+            pending_blank = false;
+            return Ok(());
+        }
         let Some(frame) = line.strip_prefix("ZAMS_COSIM ") else {
+            if replay.is_some() {
+                // A damaged protocol tag can leave the peer waiting for stdin.
+                // Catch a single flipped bit even in the otherwise fixed header.
+                let tag = b"ZAMS_COSIM ";
+                if line.as_bytes().get(..tag.len()).is_some_and(|prefix| {
+                    prefix
+                        .iter()
+                        .zip(tag)
+                        .map(|(a, b)| (a ^ b).count_ones())
+                        .sum::<u32>()
+                        == 1
+                }) && line
+                    .as_bytes()
+                    .get(tag.len())
+                    .is_some_and(u8::is_ascii_digit)
+                {
+                    return Err("damaged SV frame header".into());
+                }
+                return Ok(());
+            }
             // Each generated frame begins with a newline to terminate DUT
             // $write output. Suppress only the blank line before a frame.
             if pending_blank {
-                println!();
+                writeln!(out)?;
             }
             pending_blank = line.is_empty();
             if !pending_blank {
-                println!("{line}");
+                writeln!(out, "{line}")?;
             }
             return Ok(());
         };
         pending_blank = false;
+        if need_canary {
+            return Err("unexpected cosim frame".into());
+        }
         let (time, drives) = frame
             .split_once(' ')
             .map_or((frame, None), |(t, b)| (t, Some(b)));
+        let renewal = drives == Some("RENEW");
+        let witness = if let Some(prefix) = &mut replay {
+            if prefix.wire.renewals() && !renewable {
+                return Err("missing cosim renewal advertisement".into());
+            }
+            Some(prefix.wire.verify(frame, ending, awaiting_drives)?)
+        } else {
+            None
+        };
         let tick: u64 = time.parse()?;
-        if expected != Some(tick) || drives.is_some() != awaiting_drives {
-            return Err(
-                format!("unexpected cosim frame {frame:?} at expected tick {expected:?}").into(),
-            );
+        // Rebuild the aperture from the replayed DRIVE prefix as well. The
+        // checkpoint transcript verifies the original frame, including the ADC.
+        let drives = match (&mut circuit.scalars.adc, drives) {
+            (Some(adc), Some(bits)) if awaiting_drives && !renewal && bits != "UNSETTLED" => {
+                let (pins, strobe, code) = adc::split_frame(bits)?;
+                if !floor_only {
+                    adc.observe(tick, strobe, code)?;
+                }
+                Some(pins)
+            }
+            _ => drives,
+        };
+        if let (Some(prefix), Some(answer)) = (&replay, &witness) {
+            if !prefix.wire.done() {
+                send_reply(
+                    reply.as_mut().ok_or("cosim pipe closed")?,
+                    answer,
+                    tick,
+                    quantum,
+                )?;
+                if let Some(save) = &mut save {
+                    save.wire.record(frame, ending, answer)?;
+                }
+                if renewal {
+                    private_renewals += 1;
+                } else {
+                    if awaiting_drives {
+                        ipc_exchanges += 1;
+                        *causes.entry(Cause::Replay).or_default() += 1;
+                    }
+                    awaiting_drives = !awaiting_drives;
+                }
+                return Ok(());
+            }
+            if !awaiting_drives {
+                return Err("checkpoint ends at OPEN".into());
+            }
         }
         let pipe = reply.as_mut().ok_or("cosim pipe closed")?;
+        if renewal {
+            if !renewable || awaiting_drives || grant.cause != Cause::Private || tick != grant.tick
+            {
+                return Err(format!("unexpected private renewal at tick {tick}").into());
+            }
+            profile.switch(Phase::AnalogReserve);
+            if !fixed_slice {
+                slice = (slice * 2).min(STEP_BUDGET);
+            }
+            grant = circuit.reserve(stop, Cause::Stop, Some((tick, slice)))?;
+            profile.switch(Phase::SvWaitIo);
+            let ack = grant.ack();
+            if let Some(save) = &mut save {
+                save.wire.record(frame, ending, &ack)?;
+            }
+            private_renewals += 1;
+            // A drive in a later delta of this same time slot is a public OPEN.
+            allowed = Some(tick..=grant.tick);
+            return send_reply(pipe, &ack, tick, quantum);
+        }
+        // An event watcher can hit the change limit before OPEN, including
+        // while it is coalescing a fractional-tick drive.
+        let early_osc = drives == Some("UNSETTLED");
+        if witness.is_none() && !allowed.as_ref().is_some_and(|range| range.contains(&tick))
+            || (drives.is_some() != awaiting_drives && !early_osc)
+        {
+            return Err(
+                format!("unexpected cosim frame {frame:?}, allowed ticks {allowed:?}").into(),
+            );
+        }
         if let Some(bits) = drives {
             if bits == "UNSETTLED" {
-                return Err(format!("cosim drives did not settle at {tick} ps").into());
+                return Err(format!(
+                    "COSIM-OSC: cosim drives did not settle at {}",
+                    quantum.display(tick)
+                )
+                .into());
             }
-            circuit.drive(SvTick(tick), bits, &mut log, &mut wave)?;
-            send_reply(pipe, "0", tick)?;
-            expected = next_tick(tick, map.sample_ps, stop.0)?;
-            if expected.is_none() {
+            let deliver_next = if let Some(prefix) = &mut replay {
+                if save.as_ref().is_some_and(|s| s.target < tick) {
+                    return Err("--save-at precedes the restored boundary".into());
+                }
+                prefix.install(
+                    &mut circuit,
+                    tick,
+                    (!adaptive).then_some((period, stop)),
+                    wave.as_mut().ok_or("missing restore wave")?,
+                    &mut log,
+                )?
+            } else {
+                profile.switch(Phase::AnalogSettle);
+                let result = circuit.drive(SvTick(tick), bits, &mut log)?;
+                profile.switch(Phase::GridSealRecord);
+                peak_history = peak_history.max(circuit.bridge.solver().max_history_len());
+                if let Some((row, events)) = interval.take() {
+                    circuit.commit_interval(SvTick(tick), &events, row, wave.as_mut(), uniform)?;
+                }
+                circuit.seal(SvTick(tick))?;
+                circuit.check_feedback(SvTick(tick), &result)?;
+                if adaptive || tick.is_multiple_of(period) || tick == stop.0 {
+                    if let Some(wave) = &mut wave {
+                        circuit.record(wave, mode)?;
+                    }
+                }
+                result.deliver_next
+            };
+            let staged = save
+                .as_ref()
+                .filter(|s| tick >= s.target)
+                .map(|s| {
+                    checkpoint::Staged::capture(
+                        &s.path,
+                        &key,
+                        session.vpi,
+                        &circuit,
+                        deliver_next,
+                        log.hash,
+                    )
+                })
+                .transpose()?;
+            let deadline = match mode {
+                Mode::Sampled => next_tick(tick, period, stop.0, quantum)?.map(|end| {
+                    Grant::new(
+                        SvTick(end),
+                        if end == stop.0 {
+                            Cause::Stop
+                        } else {
+                            Cause::Sample
+                        },
+                    )
+                }),
+                Mode::Event if tick == stop.0 => None,
+                Mode::Event => {
+                    let cap = if deliver_next { SvTick(tick + 1) } else { stop };
+                    profile.switch(Phase::AnalogReserve);
+                    let cause = if deliver_next {
+                        Cause::Delivery
+                    } else {
+                        Cause::Stop
+                    };
+                    // After the first rollback, give the peer a short opportunity
+                    // to preempt. Each uninterrupted renewal doubles that window.
+                    // A sealed checkpoint contains the rollback counter, so the
+                    // first grant after restore uses exactly the cold-run budget.
+                    slice = if fixed_slice {
+                        16
+                    } else if circuit.bridge.solver().metrics().rollback_count > 0 {
+                        8
+                    } else {
+                        STEP_BUDGET
+                    };
+                    Some(circuit.reserve(cap, cause, renewable.then_some((tick, slice)))?)
+                }
+            };
+            profile.switch(Phase::SvWaitIo);
+            let ack = match mode {
+                Mode::Sampled => "0".into(),
+                Mode::Event => deadline.unwrap_or(Grant::new(stop, Cause::Stop)).ack(),
+            };
+            if let Some(expected) = witness {
+                *causes.entry(Cause::Replay).or_default() += 1;
+                if expected != ack {
+                    return Err(format!(
+                        "at {} expected ACK {expected:?}, computed {ack:?}",
+                        quantum.display(tick)
+                    )
+                    .into());
+                }
+            }
+            if let Some(save) = &mut save {
+                save.wire.record(frame, ending, &ack)?;
+            }
+            if let Some(staged) = staged {
+                staged.publish(
+                    &save.take().unwrap(),
+                    checkpoint::Recordings {
+                        wave: wave.as_mut().ok_or("missing checkpoint wave")?,
+                        log: &mut log,
+                        wave_path: wave_file.as_deref().ok_or("missing checkpoint wave path")?,
+                        event_path: event_file
+                            .as_deref()
+                            .ok_or("missing checkpoint event path")?,
+                    },
+                )?;
+                eprintln!("saved cosim checkpoint at {}", quantum.display(tick));
+            }
+            // The cut marker belongs only on the live VPI socket, never in the journal.
+            if mute && replay.is_some() {
+                pipe.write_all(b"!")?;
+            }
+            send_reply(pipe, &ack, tick, quantum)?;
+            replay = None;
+            ipc_exchanges += 1;
+            allowed = deadline.map(|next| {
+                grant = next;
+                match mode {
+                    Mode::Event => tick + 1..=next.tick,
+                    Mode::Sampled => next.tick..=next.tick,
+                }
+            });
+            if allowed.is_none() {
                 reply.take();
             }
         } else {
-            let senses = circuit.sense(SvTick(tick), &mut log)?;
-            send_reply(pipe, &senses, tick)?;
+            let cause = if tick != grant.tick || grant.cause == Cause::Private {
+                Cause::Digital
+            } else {
+                grant.cause
+            };
+            *causes.entry(cause).or_default() += 1;
+            profile.switch(Phase::AnalogOpen);
+            let events = circuit.open(SvTick(tick))?;
+            peak_history = peak_history.max(circuit.bridge.solver().max_history_len());
+            let row = if wave.is_some() {
+                circuit.interval_row(SvTick(tick), uniform)?
+            } else {
+                (circuit.sealed.0 != tick && circuit.needs_dense()).then(Vec::new)
+            };
+            circuit.observe(&events, &mut log)?;
+            interval = row.map(|row| (row, events));
+            profile.switch(Phase::SvWaitIo);
+            let senses = circuit.sense_bits()?;
+            if let Some(save) = &mut save {
+                save.wire.record(frame, ending, &senses)?;
+            }
+            send_reply(pipe, &senses, tick, quantum)?;
+            allowed = Some(tick..=tick);
         }
         awaiting_drives = !awaiting_drives;
         Ok(())
-    })?;
+    });
+    if need_canary {
+        return Err(format!(
+            "COSIM-UDN-BACKEND: missing EEnet runtime canary ({})",
+            result
+                .err()
+                .map_or_else(|| "SV exited".to_owned(), |e| e.to_string())
+        )
+        .into());
+    }
+    if replay.is_some() {
+        return Err(format!(
+            "{}: {}",
+            checkpoint::DIVERGED,
+            result.err().map_or_else(
+                || "SV stopped before the checkpoint".into(),
+                |e| e.to_string()
+            )
+        )
+        .into());
+    }
+    result?;
     if pending_blank {
-        println!();
+        writeln!(out)?;
     }
-    if let Some(t) = expected {
-        return Err(format!("SV stopped before exchange at {t} ps").into());
+    if let Some(range) = allowed {
+        return Err(format!(
+            "SV stopped before exchange at {}",
+            quantum.display(*range.end())
+        )
+        .into());
     }
-    wave.finish()?;
-    log.out.flush()?;
-    publish_pair(&wave_file, &wave_path, &event_file, &event_path)?;
-    println!("event_log_hash={:016x}", log.hash);
-    Ok(())
+    profile.switch(Phase::GridSealRecord);
+    let scalars = TrialResult {
+        jitter: circuit.scalars.jitter.take().map(|meter| meter.stats),
+        values: if floor_only {
+            Vec::new()
+        } else {
+            ScalarSink::finish(&mut circuit, map.adc_fom(), decks)?
+        },
+        trajectory_hash: circuit.bridge.solver().committed_trajectory_hash(),
+        event_hash: log.hash,
+    };
+    let Some(recording) = recording else {
+        return Ok(scalars);
+    };
+    wave.ok_or("missing recording wave")?.finish()?;
+    log.out.as_mut().ok_or("missing event log")?.flush()?;
+    recording.publish()?;
+    profile.report(out)?;
+    if map.udn != 0 {
+        let mut audit = zams_solve::Conservation::default();
+        for i in 0..decks.len() {
+            let stats = circuit.bridge.solver().group(i).unwrap().conservation_stats;
+            audit.intervals += stats.intervals;
+            audit.r_v = audit.r_v.max(stats.r_v);
+            audit.r_i = audit.r_i.max(stats.r_i);
+            audit.r_q = audit.r_q.max(stats.r_q);
+            audit.r_e = audit.r_e.max(stats.r_e);
+        }
+        writeln!(out, "conservation_intervals={}", audit.intervals)?;
+        writeln!(out, "conservation_r_v={:e}", audit.r_v)?;
+        writeln!(out, "conservation_r_i={:e}", audit.r_i)?;
+        writeln!(out, "conservation_r_q={:e}", audit.r_q)?;
+        writeln!(out, "conservation_r_e={:e}", audit.r_e)?;
+    }
+    let metrics = circuit.bridge.solver().metrics();
+    writeln!(out, "rollback_count={}", metrics.rollback_count)?;
+    if !map.islands.is_empty() {
+        for (i, (name, _)) in decks.iter().enumerate() {
+            let group = circuit.bridge.solver().group_metrics(i).unwrap();
+            writeln!(
+                out,
+                "island[{name}].accepted_steps={}",
+                group.accepted_steps
+            )?;
+            writeln!(
+                out,
+                "island[{name}].rollback_count={}",
+                group.rollback_count
+            )?;
+        }
+        writeln!(
+            out,
+            "cross_island_rollbacks={}",
+            circuit.cross_island_rollbacks
+        )?;
+    }
+    writeln!(
+        out,
+        "mesh_evictions={}",
+        circuit.bridge.solver().mesh_evictions()
+    )?;
+    writeln!(out, "peak_history={peak_history}")?;
+    writeln!(out, "wasted_steps={}", metrics.wasted_steps)?;
+    writeln!(out, "ipc_exchanges={ipc_exchanges}")?;
+    writeln!(out, "private_renewals={private_renewals}")?;
+    writeln!(out, "committed_steps={}", metrics.committed_steps)?;
+    writeln!(out, "replayed_steps={}", metrics.replayed_steps)?;
+    for cause in [
+        Cause::Startup,
+        Cause::Digital,
+        Cause::Crossing,
+        Cause::Delivery,
+        Cause::Budget,
+        Cause::Retry,
+        Cause::Sample,
+        Cause::Stop,
+        Cause::Replay,
+    ] {
+        writeln!(
+            out,
+            "exchanges_{}={}",
+            format!("{cause:?}").to_lowercase(),
+            causes.get(&cause).unwrap_or(&0)
+        )?;
+    }
+    writeln!(
+        out,
+        "committed_trajectory_hash={:016x}",
+        scalars.trajectory_hash
+    )?;
+    writeln!(out, "event_log_hash={:016x}", scalars.event_hash)?;
+    Ok(scalars)
+}
+
+fn ensure_new(key: &str, path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(format!("existing or conflicting {key} path {}", path.display()).into()),
+    }
+}
+
+fn new_output(key: &str, name: &str) -> Result<std::path::PathBuf> {
+    let path = Path::new(name);
+    ensure_new(key, path)?;
+    output_path(path)
+}
+
+fn stage_traces(
+    vcd_path: Option<&Path>,
+    fst_path: Option<&Path>,
+    wave: &Path,
+    events: &Path,
+    min_pulse: Option<&str>,
+) -> Result<(Option<Scratch>, Option<Scratch>)> {
+    if vcd_path.is_none() && fst_path.is_none() && min_pulse.is_none() {
+        return Ok((None, None));
+    }
+    let stage = |path: &Path| -> Result<_> {
+        let dir = Scratch::in_dir(path.parent().ok_or("missing trace directory")?)?;
+        let out = BufWriter::new(File::create(dir.0.join("trace"))?);
+        Ok((dir, out))
+    };
+    let (vcd_stage, mut writer) = vcd_path.map(stage).transpose()?.unzip();
+    let (fst_stage, fst) = fst_path.map(stage).transpose()?.unzip();
+    let mut recording = xwf2::Reader::open(File::open(wave)?)?;
+    let cols: Vec<_> = (0..recording.labels().len()).collect();
+    crate::wave::vcd::export(
+        crate::wave::vcd::Outputs {
+            vcd: writer.as_mut().map(|w| w as &mut dyn Write),
+            fst,
+        },
+        &mut recording,
+        &cols,
+        events,
+        min_pulse,
+        (None, None),
+    )?;
+    Ok((vcd_stage, fst_stage))
 }
 
 // Linking from a staging directory on the same filesystem atomically refuses
@@ -460,11 +2472,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 fn publish_pair(wave: &Path, wave_path: &Path, events: &Path, event_path: &Path) -> Result<()> {
     // Catch an existing conflict before publishing either file. Once linked,
     // a public pathname can be replaced. There is no conditional unlink.
-    match event_path.symlink_metadata() {
-        Ok(_) => return Err(format!("event log already exists: {}", event_path.display()).into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
-    }
+    ensure_new("--event-log", event_path)?;
     fs::hard_link(wave, wave_path)?;
     publish_events_after_wave(events, event_path, wave_path)
 }
@@ -482,6 +2490,156 @@ fn publish_events_after_wave(events: &Path, event_path: &Path, wave_path: &Path)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_restore_uses_only_the_immediate_sync_header() -> Result<()> {
+        let dir = Scratch::new()?;
+        let file = dir.0.join("image");
+        let flags = Flags::from([
+            ("--sync".into(), "auto".into()),
+            ("--sv-backend".into(), "icarus".into()),
+            ("--restore".into(), file.to_string_lossy().into_owned()),
+        ]);
+        fs::write(&file, b"ZAMSCOSIMCKP1abcdef123sync=vpi\n")?;
+        assert!(!Clock::from_flags(&flags)?.vpi);
+        fs::write(&file, b"ZAMSCOSIMCKP1sync=vpi\n")?;
+        assert!(Clock::from_flags(&flags)?.vpi);
+        Ok(())
+    }
+
+    fn test_island<'a>(deck: &'a LoadedDeck, map: &Map) -> Result<Circuit<'a>> {
+        Circuit::new(
+            vec![("die", deck, deck.transient_config()?)],
+            map,
+            SvTick(8),
+            Mode::Event,
+            Tick::Ps,
+            true,
+            &Flags::from([("--islands".into(), "report".into())]),
+        )
+    }
+
+    #[test]
+    fn typed_feedback_sees_initial_real_drive() -> Result<()> {
+        let dir = Scratch::new()?;
+        let file = dir.0.join("loop.sp");
+        fs::write(
+            &file,
+            "feedback\nIbias a 0 0\nRctrl ctrl 0 1\n.tran 1p 8p\n.end",
+        )?;
+        fs::write(
+            dir.0.join("law.va"),
+            "module m(inout electrical a,ctrl); analog I(a) <+ V(ctrl)*idt(V(a)); endmodule",
+        )?;
+        let source = r#"{"islands":{"die":"loop.sp"},
+            "vams":[{"island":"die","typed":"law.va","top":"m"}],
+            "d2a_real":[{"node":"ctrl","port":"v","r_ohm":1,"dc_v":1}]}"#;
+        let mut deck = crate::deck::load_cosim_deck(&file, &Flags::new())?;
+        let map = Map::parse_at(source, &dir.0)?;
+        map.attach_laws("die", &mut deck);
+        test_island(&deck, &map)?;
+        let released = Map::parse_at(&source.replace(r#","dc_v":1"#, ""), &dir.0)?;
+        let err = test_island(&deck, &released).err().unwrap();
+        assert!(err.to_string().contains("closed-loop idt"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn drivers_have_private_nets_and_distinct_slots_per_island() -> Result<()> {
+        let dir = Scratch::new()?;
+        let file = dir.0.join("die.sp");
+        fs::write(
+            &file,
+            "locals\nVdd vdd 0 1\nRtmp tmp 0 1\nRa a 0 1\nRb b 0 1\n.tran 1p 8p\n.end",
+        )?;
+        for out in ["a", "b"] {
+            fs::write(
+                dir.0.join(format!("{out}.va")),
+                format!(
+                    "module m(output electrical {out}); electrical tmp; integer k;
+                 analog begin V(tmp) <+ transition(1);
+                 @(cross(V(tmp)-0.5)) k=1;
+                 V({out}) <+ transition(k); end endmodule"
+                ),
+            )?;
+        }
+        let map = Map::parse_at(
+            r#"{"islands":{"die":"die.sp"},
+            "vams":[{"island":"die","driver":"a.va","module":"m"},
+                    {"island":"die","driver":"b.va","module":"m"}],
+            "a2d":[{"port":"sense","node":"a"}]}"#,
+            &dir.0,
+        )?;
+        let deck = crate::deck::load_cosim_deck(&file, &Flags::new())?;
+        let group = islands::Island::new("die", &deck, &map, 3)?;
+        let guards = &group.guards;
+        assert_ne!(guards[0].pad, guards[1].pad);
+        for (i, g) in guards.iter().enumerate() {
+            assert_ne!(Some(g.pad), group.builder.probe_node("tmp"));
+            assert_eq!((g.part, g.slot, g.driver.net.0), (3, i as u32, i));
+            assert_eq!(group.couplings[i][0], g.pad);
+        }
+        let report = String::from_utf8(test_island(&deck, &map)?.island_report)?;
+        assert!(report.contains("islands[die] components=3 "), "{report}");
+        Ok(())
+    }
+
+    #[test]
+    fn timing_joins_physical_pads_but_oe_only_tracks_the_wire() -> Result<()> {
+        let dir = Scratch::new()?;
+        let file = dir.0.join("die.sp");
+        fs::write(
+            &file,
+            "timing\nVdd vdd 0 1\nRa a 0 1k\nRb b 0 1k\nRp pad 0 1k\n.tran 1p 8p\n.end",
+        )?;
+        let deck = crate::deck::load_cosim_deck(&file, &Flags::new())?;
+        let map = Map::parse(
+            r#"{"a2d":[{"port":"data","node":"a"},{"port":"clk","node":"b"}],
+            "io":[{"out":"o","oe":"enable","in":"sense","node":"pad"}],
+            "timing_checks":[{"name":"rx","data":"data","clock":"clk"},
+                             {"name":"tx","data":"enable","clock":"clk"}]}"#,
+        )?;
+        let mut c = test_island(&deck, &map)?;
+        let report = String::from_utf8(c.island_report)?;
+        assert!(
+            report
+                .lines()
+                .any(|l| l.contains("v(a)") && l.contains("v(b)") && !l.contains("v(pad)")),
+            "{report}"
+        );
+        let check = &mut c.scalars.timing[1];
+        assert_eq!(check.pair(0), None);
+        use Logic::{High, Low};
+        for (tick, oe, clk) in [
+            (0, Low, Low),
+            (1, High, Low),
+            (3, High, High),
+            (4, Low, High),
+        ] {
+            check.wire(SvTick(tick), &[Some(Low), Some(oe)], &[Low, clk, Low]);
+        }
+        let slack: Vec<_> = check.report(Tick::Ps).map(|(_, v)| v).collect();
+        assert_eq!(slack, [None, None, Some(2e-12), Some(1e-12)]);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_island_step_budget_fits_dense_staging() -> Result<()> {
+        assert_eq!(dense_step_budget([32, 4].into_iter())?, STEP_BUDGET);
+        for dims in [[16_384, 16_384], [128, 32_768]] {
+            let steps = dense_step_budget(dims.into_iter())?;
+            assert!((1..STEP_BUDGET).contains(&steps));
+            let span_bytes = dims.map(|n| 4 * n * size_of::<f64>() + 1024);
+            assert!(
+                steps * span_bytes.iter().max().unwrap() + span_bytes.iter().sum::<usize>()
+                    <= 64 * 1024 * 1024
+            );
+        }
+        assert!(dense_step_budget([usize::MAX, 1].into_iter()).is_err());
+        assert_eq!(dense_step_budget([usize::MAX].into_iter())?, STEP_BUDGET);
+        Ok(())
+    }
 
     #[test]
     fn failed_event_publish_restores_or_removes_wave() -> Result<()> {
@@ -534,10 +2692,41 @@ mod tests {
     }
 
     #[test]
+    fn failed_lookahead_deadline_stays_within_the_cap_and_advances() {
+        let earliest = SvTick(5);
+        let cap = SvTick(10);
+        for (tick, frac, expected) in [(4, 0, 5), (4, u64::MAX, 5), (8, u64::MAX, 8), (12, 0, 10)] {
+            let before = PhysTime::from_tick_and_frac(tick, frac);
+            assert_eq!(retry_deadline(before, cap, earliest), SvTick(expected));
+        }
+        // The peer renewed at 8, while the analog seal is still at 4.
+        let before = PhysTime::from_tick_and_frac(8, u64::MAX);
+        assert_eq!(retry_deadline(before, cap, SvTick(9)), SvTick(9));
+    }
+
+    #[test]
+    fn timestamps_round_once_to_the_nearest_even_tick() {
+        let q = Tick::Fs1;
+        for tick in [2_251_799_813_684_833, 2_251_799_813_684_834, (1 << 51) - 1] {
+            assert_eq!(q.nearest_tick(wave_seconds(tick, q).unwrap()), Some(tick));
+        }
+        // 10^15 / 2^16 = 15258789062.5 exactly.
+        assert_eq!(q.nearest_tick(1. / 65536.), Some(15_258_789_062));
+        assert_eq!(q.nearest_tick(3. / 65536.), Some(45_776_367_188));
+        assert_eq!(q.nearest_tick(f64::from_bits(1)), Some(0));
+        for invalid in [-1e-18, f64::NAN, f64::INFINITY, 18447., f64::MAX] {
+            assert_eq!(q.nearest_tick(invalid), None);
+        }
+    }
+
+    #[test]
     fn final_tick_must_remain_distinct_in_the_recording() {
         let t = 1 << 53;
-        assert!(next_tick(t, 4, t + 1).is_err());
-        assert_eq!(next_tick(t, 4, t + 2).unwrap(), Some(t + 2));
-        assert_eq!(next_tick(t, 4, t).unwrap(), None);
+        for tick in [t, t + 1, t + 2] {
+            assert!(wave_seconds(tick, Tick::Fs10).is_err());
+        }
+        assert!(next_tick(t, 4, t + 1, Tick::Ps).is_err());
+        assert_eq!(next_tick(t, 4, t + 2, Tick::Ps).unwrap(), Some(t + 2));
+        assert_eq!(next_tick(t, 4, t, Tick::Ps).unwrap(), None);
     }
 }

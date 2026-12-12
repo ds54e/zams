@@ -18,6 +18,7 @@ struct Point {
 struct Output {
     columns: Vec<String>,
     rows: Vec<String>,
+    mc_files: Vec<std::path::PathBuf>,
 }
 
 impl Output {
@@ -35,15 +36,38 @@ impl Output {
         if let Some(error) = point.error {
             return Err(error.into());
         }
+        for path in &table.mc_files {
+            io::copy(
+                &mut std::fs::File::open(path.with_extension("err"))?,
+                &mut err,
+            )?;
+        }
+        self.mc_files.extend(table.mc_files);
         if !table.rows.is_empty() {
             self.rows.push(table.rows);
         }
         Ok(())
     }
 
-    fn finish(self, axes: Vec<String>, json: bool) -> Result<()> {
+    fn spool_scalar(&mut self, mut table: Table, spool: &mut impl io::Write) -> Result<()> {
+        let comma = table.json && !self.columns.is_empty();
+        let rows = std::mem::take(&mut table.rows);
+        self.commit(Point { table, error: None })?;
+        if comma {
+            spool.write_all(b",")?;
+        }
+        Ok(spool.write_all(rows.as_bytes())?)
+    }
+
+    fn finish(
+        self,
+        axes: Vec<String>,
+        json: bool,
+        envelope_files: impl Iterator<Item = std::path::PathBuf>,
+        writer: impl io::Write,
+    ) -> Result<()> {
         let columns = axes.into_iter().chain(self.columns);
-        let mut out = io::BufWriter::new(io::stdout().lock());
+        let mut out = io::BufWriter::new(writer);
         if json {
             let columns = columns
                 .map(|s| crate::quoted(&s))
@@ -59,11 +83,68 @@ impl Output {
             }
             out.write_all(rows.as_bytes())?;
         }
+        for (i, path) in self.mc_files.into_iter().chain(envelope_files).enumerate() {
+            if json && i != 0 {
+                out.write_all(b",")?;
+            }
+            io::copy(&mut std::fs::File::open(path)?, &mut out)?;
+        }
         if json {
             writeln!(out, "]}}")?;
         }
         Ok(out.flush()?)
     }
+}
+
+// A CLI process runs one command. For structured MC rows, reserve the original
+// stdout for the result writer before any trial can load a native model.
+// OSDI display callbacks (and native stdio at process exit) then go to stderr.
+#[cfg(unix)]
+fn mc_output() -> io::Result<std::fs::File> {
+    use std::os::fd::{AsFd, AsRawFd};
+    unsafe extern "C" {
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+    }
+    let stdout = io::stdout();
+    stdout.lock().flush()?;
+    let result = stdout.as_fd().try_clone_to_owned()?;
+    // SAFETY: both descriptors are live standard streams. dup2 atomically
+    // replaces fd 1 while the owned duplicate keeps the result stream open.
+    if unsafe { dup2(io::stderr().as_raw_fd(), stdout.as_raw_fd()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result.into())
+}
+
+/// Stage scalar tables until every point has validated its schema. Reserve
+/// stdout before the callback loads any native models.
+pub(super) fn write_mc_tables(
+    json: bool,
+    scalar_sweep: bool,
+    build: impl FnOnce(&mut dyn FnMut(Table) -> Result<()>) -> Result<Vec<String>>,
+) -> Result<()> {
+    #[cfg(unix)]
+    let writer = mc_output()?;
+    let mut output = Output::default();
+    // All scalar corners share one spool, so neither rows nor one path per
+    // corner accumulate while we wait for the final schema check.
+    let dir = scalar_sweep.then(crate::Scratch::new).transpose()?;
+    let path = dir.as_ref().map(|dir| dir.0.join("rows"));
+    let mut spool = path
+        .as_ref()
+        .map(std::fs::File::create)
+        .transpose()?
+        .map(io::BufWriter::new);
+    let axes = build(&mut |table| match &mut spool {
+        Some(rows) => output.spool_scalar(table, rows),
+        None => output.commit(Point { table, error: None }),
+    })?;
+    if let Some(mut rows) = spool {
+        rows.flush()?;
+    }
+    #[cfg(not(unix))]
+    let writer = io::stdout().lock();
+    output.finish(axes, json, path.into_iter(), writer)
 }
 
 pub(super) fn worker_counts(points: usize, budget: usize) -> (usize, usize) {
@@ -78,15 +159,31 @@ pub(super) fn run(
     json: bool,
     budget: usize,
 ) -> Result<()> {
+    let mismatch = super::mismatch(command);
+    #[cfg(unix)]
+    let mc_writer = (mismatch || command == "mc" && flags.contains_key("--analysis"))
+        .then(mc_output)
+        .transpose()?;
     let count = plan.template.point_count();
     let (outer, inner) = worker_counts(count, budget);
+    let spool = (command == "mc")
+        .then(|| super::mc::Spool::new(inner))
+        .transpose()?;
+    // Stage one envelope table per deck point until the whole sweep succeeds.
+    let envelope_dir = (command == "envlp").then(crate::Scratch::new).transpose()?;
     let axes = plan.template.axes();
     let point = |i, cache: &ModelCache| {
         let mut table = Table {
             json,
             ..Default::default()
         };
-        let result = plan.point(i, cache).and_then(|deck| {
+        let ledger = crate::front::DrawLedger::default();
+        let deck = if mismatch {
+            plan.frozen_point(i, &ledger, cache)
+        } else {
+            plan.point(i, cache)
+        };
+        let result = deck.and_then(|mut deck| {
             for axis in &axes {
                 if let Some(value) = deck.coordinates.get(axis) {
                     write!(table.prefix, "{value}")?;
@@ -98,9 +195,31 @@ pub(super) fn run(
             if !axes.is_empty() {
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }
-            if command == "mc" {
-                let probe = super::Probe::parse(super::required(flags, "--probe")?)?;
-                super::mc::run(plan, i, deck, &probe, flags, &mut table, inner)
+            if mismatch {
+                super::dcmatch::run(
+                    &deck,
+                    ledger,
+                    super::dcmatch::Readout {
+                        probe: if command == "stbmatch" {
+                            super::lti::stb_probe(&deck, flags)?
+                        } else {
+                            plan.mismatch_probe(i)?
+                        },
+                        flags,
+                        command,
+                    },
+                    &mut table,
+                    inner,
+                    |side| plan.frozen_point(i, side, cache),
+                )
+            } else if let Some(spool) = &spool {
+                table.mc_files = super::mc::run(plan, i, deck, flags, &mut table, spool)?;
+                Ok(())
+            } else if let Some(dir) = &envelope_dir {
+                let file = std::fs::File::create(dir.0.join(i.to_string()))?;
+                let mut rows = io::BufWriter::new(file);
+                super::envelope::run(&mut deck, flags, &mut table, inner, &mut rows)?;
+                Ok(rows.flush()?)
             } else {
                 run_point(command, deck, flags, &mut table, inner)
             }
@@ -120,7 +239,14 @@ pub(super) fn run(
     } else {
         run_parallel(count, outer, point, &mut output)?;
     }
-    output.finish(axes, json)
+    let envelope_files = envelope_dir
+        .iter()
+        .flat_map(|dir| (0..count).map(|i| dir.0.join(i.to_string())));
+    #[cfg(unix)]
+    if let Some(writer) = mc_writer {
+        return output.finish(axes, json, envelope_files, writer);
+    }
+    output.finish(axes, json, envelope_files, io::stdout().lock())
 }
 
 fn run_parallel(
@@ -187,6 +313,27 @@ fn run_parallel(
     })?;
     if let Some(error) = queue.into_inner().unwrap().error {
         return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_sweep_spools_every_completed_row() -> Result<()> {
+    let mut output = Output::default();
+    let mut spool = Vec::new();
+    for point in 0..256 {
+        let mut table = Table {
+            json: true,
+            ..Default::default()
+        };
+        table.columns(["point".into()])?;
+        table.row(&point.to_string());
+        spool.clear();
+        output.spool_scalar(table, &mut spool)?;
+        let separator = if point == 0 { "" } else { "," };
+        assert_eq!(spool, format!("{separator}[{point}]\n").as_bytes());
+        assert!(output.rows.is_empty() && output.mc_files.is_empty());
     }
     Ok(())
 }

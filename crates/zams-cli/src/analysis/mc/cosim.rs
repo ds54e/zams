@@ -1,0 +1,320 @@
+//! Reuse the compiled peer across trials and deck corners.
+//! Each trial owns its analog state, child process and temporary files.
+use super::*;
+use crate::{
+    cosim::{self as boundary, Session},
+    deck::ModelCache,
+    digital::{PeerStartError, PreparedSv},
+};
+
+type Decks = Vec<(String, LoadedDeck)>;
+
+#[derive(Clone)]
+struct Batch<'a> {
+    plans: &'a [(String, DeckPlan<'a>)],
+    axes: &'a [String],
+    session: Session,
+    runner: PreparedSv,
+    flags: &'a Flags,
+}
+
+fn load_point(
+    plans: &[(String, DeckPlan)],
+    mut point: usize,
+    run: Option<u64>,
+    cache: &ModelCache,
+) -> Result<Decks> {
+    plans
+        .iter()
+        .map(|(name, plan)| {
+            let count = plan.template.point_count();
+            let index = point % count;
+            point /= count;
+            let deck = match run {
+                Some(run) => plan.point_for_run(index, run, cache)?,
+                None => plan.point(index, cache)?,
+            };
+            Ok((name.clone(), deck))
+        })
+        .collect()
+}
+
+impl Batch<'_> {
+    // A qualified source selects its named island. Otherwise use the
+    // unnamed netlist, or the sole deck, as for unqualified voltage probes.
+    fn set_draw(decks: &mut Decks, source: &str, value: f64) -> Result<()> {
+        let (i, local) = boundary::address(
+            decks.iter().map(|(name, _)| name.as_str()),
+            source,
+            None,
+            |i, local| decks[i].1.has_dc_source(local),
+        )
+        .map_err(|e| format!("--source: {e}"))?;
+        let deck = &mut decks[i].1;
+        let name = deck.name(local).to_owned();
+        deck.set_dc_source(&name, value)
+    }
+
+    fn use_session(&mut self, session: Session) -> Result<()> {
+        if self.session.end != session.end && !self.runner.retime_harness(session.stop_fs()) {
+            self.runner = session.prepare_sv(self.flags)?;
+        }
+        self.session = session;
+        Ok(())
+    }
+
+    fn corner(&self, decks: &Decks, json: bool) -> Table {
+        let mut table = Table {
+            json,
+            ..Default::default()
+        };
+        for ((_, deck), (_, plan)) in decks.iter().zip(self.plans) {
+            for axis in plan.template.axes() {
+                if let Some(v) = deck.coordinates.get(&axis) {
+                    table.prefix.push_str(&v.to_string());
+                } else if json {
+                    table.prefix.push_str("null");
+                }
+                table.prefix.push(',');
+            }
+        }
+        table
+    }
+
+    fn columns(
+        &self,
+        table: &mut Table,
+        mut columns: Vec<String>,
+        scalars: &[String],
+    ) -> Result<()> {
+        columns.extend_from_slice(scalars);
+        columns.extend(["committed_trajectory_hash".into(), "event_log_hash".into()]);
+        boundary::check_columns(self.axes.iter().chain(&columns))?;
+        table.columns(columns)
+    }
+
+    fn trials(
+        &self,
+        point: usize,
+        template: Decks,
+        mut table: Table,
+        spool: &Spool,
+        distribution: &Distribution,
+        runs: u64,
+    ) -> Result<Table> {
+        let scalars = self.session.scalar_labels(&template, self.flags);
+        let mut columns = vec!["run".to_owned()];
+        if distribution.source.is_some() {
+            columns.push("source_value".into());
+        }
+        columns.push("status".into());
+        self.columns(&mut table, columns, &scalars)?;
+        table.mc_files = spool.batches(point, runs, &table, |trials, writer| {
+            let cache = ModelCache::default();
+            // Workers share the compiled image but own their peer stop arguments.
+            let mut worker = self.clone();
+            for run in trials {
+                let draw = distribution.draw(run);
+                let build = || -> Result<(Decks, Session)> {
+                    let mut decks = load_point(self.plans, point, Some(run), &cache)?;
+
+                    if let (Some((source, _, _)), Some(value)) = (&distribution.source, draw) {
+                        Self::set_draw(&mut decks, source, value)?;
+                    }
+                    let session = worker.session.for_decks(&mut decks)?;
+                    Ok((decks, session))
+                };
+                let result = match build() {
+                    Ok((decks, session)) => {
+                        if session.scalar_labels(&decks, self.flags) != scalars {
+                            return Err(format!("MC run {run} changed the measurement columns"));
+                        }
+                        worker
+                            .use_session(session)
+                            .map_err(|e| format!("MC run {run}: {e}"))?;
+                        match worker.session.bind(&decks, self.flags, false, run) {
+                            Ok(trial) => worker.session.run(&worker.runner, trial, None),
+                            Err(e) if e.is::<boundary::TrialCircuitError>() => Err(e),
+                            Err(e) => return Err(format!("MC run {run}: {e}")),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                let (values, hashes) = match result {
+                    Ok(r) => (
+                        Ok(r.values.into_iter().map(|(_, v)| v).collect()),
+                        Some([r.trajectory_hash, r.event_hash]),
+                    ),
+                    Err(e) if e.is::<PeerStartError>() => return Err(e.to_string()),
+                    Err(e) => (Err(e), None),
+                };
+                writer.scalar_row(run, draw, values, hashes)?;
+            }
+            Ok(())
+        })?;
+        Ok(table)
+    }
+}
+
+/// Prefer the unsampled deck for the schema. Native SPICE parameters can still
+/// draw during elaboration, so recover from a bad template using a loadable die.
+/// Every actual draw is evaluated by the worker and keeps its original row.
+fn prepare_corner(
+    plans: &[(String, DeckPlan)],
+    point: usize,
+    settings: &Session,
+    cache: &ModelCache,
+    flags: &Flags,
+    mc: Option<(u64, &Distribution)>,
+) -> Result<(Decks, Session)> {
+    let load = |candidate| -> Result<_> {
+        let mut decks = load_point(plans, point, candidate, cache)?;
+        let session = settings.for_decks(&mut decks)?;
+        Ok((decks, session))
+    };
+    let Some((runs, distribution)) = mc else {
+        return load(Some(0));
+    };
+    let mut first_error = None;
+    let retries = if plans.iter().any(|(_, plan)| plan.resample_params) {
+        runs
+    } else {
+        0
+    };
+    for candidate in std::iter::once(None).chain((0..retries).map(Some)) {
+        let err = match load(candidate) {
+            Ok((mut decks, session)) => {
+                if let Some((source, mean, _)) = &distribution.source {
+                    Batch::set_draw(&mut decks, source, *mean)?;
+                }
+                let validation = session
+                    .bind(&decks, flags, false, candidate.unwrap_or(0))
+                    .map(drop);
+                match validation {
+                    Ok(()) => return Ok((decks, session)),
+                    Err(e) => match e.downcast_ref::<boundary::TrialCircuitError>() {
+                        Some(err) if err.numerical() => return Ok((decks, session)),
+                        Some(_) => e,
+                        None => return Err(e),
+                    },
+                }
+            }
+            Err(e) => e,
+        };
+        first_error.get_or_insert(err);
+    }
+    Err(first_error.expect("nominal deck was attempted"))
+}
+
+fn grid(
+    flags: &Flags,
+    json: bool,
+    mc: Option<(u64, &Distribution)>,
+    mut evaluate: impl FnMut(&Batch, usize, Decks, Table) -> Result<Table>,
+) -> Result<()> {
+    sweep::write_mc_tables(json, mc.is_none(), |emit| {
+        let clock = boundary::Clock::from_flags(flags)?;
+        let (connect, map) = boundary::read_map(flags)?;
+        let deck_flags = boundary::deck_flags(flags);
+        let paths = boundary::deck_paths(
+            flags.get("--netlist"),
+            connect.parent().unwrap(),
+            &map,
+            &deck_flags,
+        )?;
+        let inputs = paths
+            .into_iter()
+            .map(|(name, path)| {
+                Ok((
+                    name,
+                    crate::deck::load_inputs(&path, &deck_flags, false, Some("tran"))?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let plans = inputs
+            .iter()
+            .map(|(name, (cards, rc))| {
+                Ok((name.clone(), DeckPlan::new(cards, &deck_flags, rc.clone())?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let points = plans.iter().try_fold(1usize, |n, (_, p)| {
+            n.checked_mul(p.template.point_count())
+                .ok_or("cosim sweep point count overflow")
+        })?;
+        let axes: Vec<_> = plans
+            .iter()
+            .flat_map(|(name, plan)| {
+                plan.template
+                    .axes()
+                    .into_iter()
+                    .map(|a| boundary::qualified(name, &a))
+            })
+            .collect();
+        let cache = ModelCache::default();
+        // The peer is retimed to each actual trial. Its initial configuration
+        // and the scalar schema do not require draw zero to have a valid stop.
+        let settings = Session::new(flags, map, clock.quantum.seconds(), clock)?;
+        let mut corners =
+            (0..points).map(|point| prepare_corner(&plans, point, &settings, &cache, flags, mc));
+        let first = corners.next().ok_or("empty cosim sweep")??;
+        let mut batch = Batch {
+            plans: &plans,
+            axes: &axes,
+            runner: first.1.prepare_sv(flags)?,
+            session: first.1.clone(),
+            flags,
+        };
+        for (point, corner) in std::iter::once(Ok(first)).chain(corners).enumerate() {
+            let (decks, session) = corner?;
+            batch.use_session(session)?;
+            let table = batch.corner(&decks, json);
+            emit(
+                evaluate(&batch, point, decks, table)
+                    .map_err(|e| format!("cosim sweep point {point}: {e}"))?,
+            )?;
+        }
+        Ok(axes)
+    })
+}
+
+pub(in crate::analysis) fn run(flags: &Flags, json: bool) -> Result<()> {
+    let spool = Spool::new(threads(flags)?)?;
+    let runs = count(flags, "--runs")?;
+    let distribution = Distribution::new(flags, true)?;
+    // The thread budget is spent on independent digital/analog trials.
+    let mut flags = flags.clone();
+    flags.insert("--threads".into(), "1".into());
+    grid(
+        &flags,
+        json,
+        Some((runs, &distribution)),
+        |batch, point, decks, table| batch.trials(point, decks, table, &spool, &distribution, runs),
+    )
+}
+
+/// A standalone sweep evaluates the same die as ordinary cosim at every corner.
+pub(in crate::analysis) fn scalar_sweep(flags: &Flags, json: bool) -> Result<()> {
+    grid(flags, json, None, |batch, point, decks, mut table| {
+        batch.columns(
+            &mut table,
+            vec!["point".into()],
+            &batch.session.scalar_labels(&decks, flags),
+        )?;
+        let trial = batch.session.bind(&decks, flags, false, 0)?;
+        let result = batch.session.run(&batch.runner, trial, None)?;
+        let mut fields = vec![point.to_string()];
+        for (_, value) in result.values {
+            fields.push(match value {
+                Some(v) if v.is_finite() => v.to_string(),
+                Some(_) => return Err(format!("non-finite scalar in sweep point {point}").into()),
+                None => table.missing().to_owned(),
+            });
+        }
+        for hash in [result.trajectory_hash, result.event_hash] {
+            let hex = format!("{hash:016x}");
+            fields.push(if json { crate::quoted(&hex) } else { hex });
+        }
+        table.row(&fields.join(","));
+        Ok(table)
+    })
+}

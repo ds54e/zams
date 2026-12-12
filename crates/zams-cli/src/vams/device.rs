@@ -165,6 +165,10 @@ impl TypedDevice {
 }
 
 impl DeviceEval for TypedDevice {
+    fn noise_capability(&self) -> zams_solve::NoiseCapability {
+        self.ir.noise_capability()
+    }
+
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         if !Self::supports_checkpoint(&self.ir) {
             return None;
@@ -360,7 +364,12 @@ mod tests {
         ).unwrap();
         let mut builder = CircuitBuilder::new();
         let p = builder.node("p");
-        builder.device(Box::new(TypedDevice::new(Arc::new(ir), vec![p]).unwrap()));
+        let device = TypedDevice::new(Arc::new(ir), vec![p]).unwrap();
+        assert_eq!(
+            device.noise_capability(),
+            zams_solve::NoiseCapability::Colored
+        );
+        builder.device(Box::new(device));
         let config = Config {
             method: Method::SpiceTrap,
             white_noise_seed: Some(1),
@@ -406,6 +415,10 @@ mod tests {
         let mut b = CircuitBuilder::new();
         let p = b.node("p");
         let device = TypedDevice::new(Arc::new(ir), vec![p]).unwrap();
+        assert_eq!(
+            device.noise_capability(),
+            zams_solve::NoiseCapability::WhiteOnly
+        );
         assert!(device.supports_adjoint());
         let alpha = device.damping(&[0., 0.], &[5., 0.]);
         assert!(alpha > 0. && alpha < 1.);

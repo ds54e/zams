@@ -1,11 +1,13 @@
 //! Prepare a digital design once and start a fresh simulation for each execution.
+#[cfg(unix)]
+pub(crate) mod vpi;
 use crate::{env_compat, Result, Scratch};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 use zams_api::{AmsBoundaryEvent, AmsBridge, BoundaryChange, Certification, PhysTime, SvTick};
 use zams_solve::Logic;
@@ -17,6 +19,7 @@ pub(super) fn open_sample(
     mut from: PhysTime,
     tick: SvTick,
     generation: u64,
+    producers: &[u32],
 ) -> Result<Vec<AmsBoundaryEvent>> {
     let at = PhysTime::at(tick);
     if at < from {
@@ -24,7 +27,7 @@ pub(super) fn open_sample(
     }
     let mut events = Vec::new();
     while from < at {
-        match bridge.certify(from, at, generation, &[0])? {
+        match bridge.certify(from, at, generation, producers)? {
             Certification::Pending => continue,
             Certification::Clear(_) => break,
             Certification::Earliest(batch) => {
@@ -67,6 +70,9 @@ pub(super) fn drive_changes(
     Ok(changes)
 }
 
+pub(super) const XEZIM_HARNESS_DEFINES: [&str; 4] =
+    ["-D", "AMS_XEZIM=1", "-D", "AMS_STDIN_FOPEN=1"];
+
 pub(super) enum DigitalBackend {
     Icarus(PathBuf),
     Xezim(PathBuf),
@@ -76,8 +82,16 @@ pub(super) enum DigitalBackend {
 pub(super) enum BoundaryRun {
     /// The DUT initiates exchanges. An independent root limits its runtime.
     DutDriven { width: usize, stop: SvTick },
-    /// The generated harness samples the DUT and calls $finish after its last reply.
-    Sampled { stop: SvTick },
+    /// The generated cosim harness owns exchanges and calls $finish after its last reply.
+    Harness {
+        stop_fs: u64,
+        /// Xezim preprocessing can strip effective time units. Check these modules
+        /// against the diagnostics from compiling the shared harness image.
+        check_timescales: Vec<String>,
+        // Original include root when the DUT was lowered into scratch.
+        include_dir: Option<PathBuf>,
+        vpi: Option<PathBuf>,
+    },
 }
 
 pub(super) const SV_FLAGS: &[&str] = &["--sv-backend", "--sv-bin", "--xezim-bin"];
@@ -151,27 +165,45 @@ impl DigitalBackend {
         boundary: Option<BoundaryRun>,
     ) -> Result<PreparedSv> {
         let mut args: Vec<OsString> = vec!["-s".into(), top.into()];
-        let mut coverage = None;
-        match (self, boundary) {
+        let vpi = match &boundary {
+            Some(BoundaryRun::Harness { vpi, .. }) => vpi.as_ref(),
+            _ => None,
+        };
+        let mut harness_modules = None;
+        let harness_stop_fs = match (self, &boundary) {
+            (Self::Icarus(_) | Self::Xezim(_), Some(BoundaryRun::Harness { stop_fs, .. })) => {
+                Some(*stop_fs)
+            }
+            _ => None,
+        };
+        match (self, boundary.as_ref()) {
             (Self::Xezim(_), Some(run)) => {
                 let max_ns = match run {
                     BoundaryRun::DutDriven { stop, .. } => stop.0.div_ceil(1000),
                     // Include the final NBA updates and the harness's 1 fs exit delay.
-                    BoundaryRun::Sampled { stop } => stop.0 / 1000 + 1,
+                    BoundaryRun::Harness {
+                        stop_fs,
+                        check_timescales,
+                        include_dir,
+                        ..
+                    } => {
+                        if let Some(dir) = include_dir {
+                            args.extend(["-I".into(), dir.as_os_str().to_owned()]);
+                        }
+                        harness_modules = Some(check_timescales);
+                        stop_fs / 1_000_000 + 1
+                    }
                 };
-                args.splice(
-                    0..0,
-                    [
-                        "--error-exit".into(),
-                        "--max-time".into(),
-                        format!("{max_ns}ns").into(),
-                    ],
-                );
-                args.extend(["-D", "AMS_XEZIM=1", "-D", "AMS_STDIN_FOPEN=1"].map(Into::into));
+                let runtime = [
+                    "--error-exit".into(),
+                    "--max-time".into(),
+                    format!("{max_ns}ns").into(),
+                ];
+                args.splice(0..0, runtime);
+                args.extend(XEZIM_HARNESS_DEFINES.map(Into::into));
                 if let BoundaryRun::DutDriven { width, .. } = run {
                     args.extend(["-D".into(), format!("AMS_WIDTH={width}").into()]);
                 }
-                coverage = Some(dir.0.join("coverage.json"));
             }
             (_, Some(BoundaryRun::DutDriven { width, stop })) => {
                 args.extend([
@@ -184,8 +216,8 @@ impl DigitalBackend {
             _ => {}
         }
         args.extend(sources.iter().map(|path| path.as_os_str().to_owned()));
-        let program = match self {
-            Self::Icarus(compiler) => {
+        let program = match (self, harness_modules) {
+            (Self::Icarus(compiler), _) => {
                 let image = dir.0.join("sim.vvp");
                 let build = Command::new(compiler)
                     .args(["-g2012", "-o"])
@@ -201,6 +233,9 @@ impl DigitalBackend {
                     .into());
                 }
                 args = vec!["-n".into(), image.into_os_string()];
+                if let Some(lib) = vpi {
+                    args.splice(1..1, ["-m".into(), lib.as_os_str().to_owned()]);
+                }
                 compiler
                     .parent()
                     .filter(|dir| !dir.as_os_str().is_empty())
@@ -208,70 +243,270 @@ impl DigitalBackend {
                     .filter(|vvp| vvp.is_file())
                     .unwrap_or_else(|| "vvp".into())
             }
-            Self::Xezim(bin) | Self::Cmd(bin) => bin.clone(),
+            (Self::Xezim(bin), Some(modules)) => {
+                let image = dir.0.join("cosim.xezbc");
+                let mut libraries = Vec::new();
+                if let Some(lib) = vpi {
+                    libraries.extend([OsString::from("--vpi-lib"), lib.as_os_str().to_owned()]);
+                }
+                let build = Command::new(bin)
+                    .args(["--compile", "-o"])
+                    .arg(&image)
+                    .args(&libraries)
+                    .args(&args)
+                    .env("XEZIM_COV_DB", dir.0.join("compile-coverage.json"))
+                    .output()
+                    .map_err(|e| format!("starting {}: {e}", bin.display()))?;
+                if !build.status.success() {
+                    return Err(format!(
+                        "Xezim compilation failed: {}",
+                        String::from_utf8_lossy(&build.stderr)
+                    )
+                    .into());
+                }
+                let diagnostics = String::from_utf8_lossy(&build.stderr);
+                for module in modules {
+                    if diagnostics
+                        .contains(&format!("module '{module}' has no timescale directive"))
+                    {
+                        return Err(untimed_delay(module).into());
+                    }
+                }
+                args = libraries;
+                args.push(image.into_os_string());
+                bin.clone()
+            }
+            (Self::Xezim(bin) | Self::Cmd(bin), _) => bin.clone(),
         };
         Ok(PreparedSv {
-            _dir: dir,
+            _dir: dir.into(),
             program,
             args,
-            coverage,
+            xezim: matches!(self, Self::Xezim(_)),
+            vpi: vpi.is_some(),
+            harness_stop_fs,
         })
     }
 }
 
+#[derive(Clone)]
 pub(super) struct PreparedSv {
-    _dir: Scratch,
+    _dir: std::sync::Arc<Scratch>,
     program: PathBuf,
     args: Vec<OsString>,
-    coverage: Option<PathBuf>,
+    xezim: bool,
+    vpi: bool,
+    harness_stop_fs: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PeerStartError(String);
+
+impl std::fmt::Display for PeerStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for PeerStartError {}
+
+pub(super) enum PeerOutput<'a> {
+    Line(&'a str),
+    // Ordinary DUT output too long to buffer as a line. All chunks, including
+    // the last, stay on this path so their contents cannot impersonate a frame.
+    Text(&'a [u8]),
+}
+
+fn read_peer_output(
+    mut reader: impl BufRead,
+    limit: usize,
+    mut handle: impl FnMut(PeerOutput<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut line = Vec::new();
+    let mut streaming = false;
+    loop {
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if streaming || n > limit {
+            if !streaming && line.starts_with(b"ZAMS_COSIM") {
+                return Err("SV protocol line exceeds frame size limit".into());
+            }
+            handle(PeerOutput::Text(&line))?;
+            streaming = !line.ends_with(b"\n");
+        } else {
+            handle(PeerOutput::Line(std::str::from_utf8(&line)?))?;
+        }
+    }
+}
+
+type Reply = Option<Box<dyn std::io::Write>>;
+
+fn finish(mut child: Child, result: Result<()>) -> Result<()> {
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() {
+        return Err(format!("SV simulation exited with {status}").into());
+    }
+    Ok(())
 }
 
 impl PreparedSv {
-    pub(super) fn command(&self) -> Command {
-        let mut command = Command::new(&self.program);
-        command.args(&self.args);
-        if let Some(path) = &self.coverage {
-            command.env("XEZIM_COV_DB", path);
+    /// Command wrappers own their compilation and receive a regenerated harness.
+    pub(super) fn retime_harness(&mut self, stop_fs: u64) -> bool {
+        if let Some(stop) = &mut self.harness_stop_fs {
+            *stop = stop_fs;
+            true
+        } else {
+            false
         }
-        command
+    }
+
+    pub(super) fn command(&self, dir: &Scratch, isolated: bool) -> Result<Command> {
+        let program = if isolated && self.program.components().count() > 1 {
+            std::path::absolute(&self.program)?
+        } else {
+            self.program.clone()
+        };
+        let mut command = Command::new(program);
+        command.env("TMPDIR", &dir.0);
+        if let Some(fs) = self.harness_stop_fs {
+            if self.xezim {
+                command.args([
+                    "--error-exit",
+                    "--max-time",
+                    &format!("{}ns", fs / 1_000_000 + 1),
+                ]);
+            }
+            command.args(&self.args).arg(format!("+ZAMS_STOP_FS={fs}"));
+        } else {
+            command.args(&self.args);
+        }
+        if self.xezim || isolated {
+            command.env("XEZIM_COV_DB", dir.0.join("coverage.json"));
+            command.env("XEZIM_CACHE_DIR", dir.0.join("cache"));
+        }
+        Ok(command)
     }
 
     /// Process stdout in order, with a live reply pipe for boundary requests.
     /// Reap the simulator even when the peer sends an invalid frame.
     pub(super) fn exchange_lines(
         &self,
-        mut handle: impl FnMut(&str, &mut Option<ChildStdin>) -> Result<()>,
+        mut handle: impl FnMut(&str, &mut Reply) -> Result<()>,
     ) -> Result<()> {
-        let mut child = self.spawn()?;
-        let mut reply = child.stdin.take();
-        let result = BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .try_for_each(|line| handle(&line?, &mut reply));
-        drop(reply);
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
-        result?;
-        if !status.success() {
-            return Err(format!("SV simulation exited with {status}").into());
-        }
-        Ok(())
+        self.exchange_wire_lines(false, false, 1024 * 1024, |output, reply| match output {
+            PeerOutput::Line(raw) => handle(line_body(raw), reply),
+            PeerOutput::Text(_) => Err("SV output line exceeds 1 MiB".into()),
+        })
     }
 
-    pub(super) fn spawn(&self) -> Result<Child> {
-        Ok(self
-            .command()
+    /// Preserve the peer's exact line terminator for checkpoint verification.
+    pub(super) fn exchange_wire_lines(
+        &self,
+        isolated: bool,
+        mute: bool,
+        max_line: usize,
+        mut handle: impl FnMut(PeerOutput, &mut Reply) -> Result<()>,
+    ) -> Result<()> {
+        if self.vpi {
+            #[cfg(unix)]
+            return vpi::exchange(self, isolated, mute, max_line, handle);
+            #[cfg(not(unix))]
+            return Err("--sync vpi requires Unix".into());
+        }
+        let (_dir, mut child) = self
+            .spawn(isolated)
+            .map_err(|e| PeerStartError(e.to_string()))?;
+        let mut reply: Reply = child.stdin.take().map(|p| Box::new(p) as _);
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let result = read_peer_output(stdout, max_line, |output| handle(output, &mut reply));
+        drop(reply);
+        finish(child, result)
+    }
+
+    pub(super) fn spawn(&self, isolated: bool) -> Result<(Scratch, Child)> {
+        let dir = Scratch::new()?;
+        let child = self
+            .command(&dir, isolated)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("starting {}: {e}", self.program.display()))?)
+            .map_err(|e| format!("starting {}: {e}", self.program.display()))?;
+        Ok((dir, child))
     }
+}
+
+pub(super) fn untimed_delay(module: &str) -> String {
+    format!(
+        "COSIM-UNTIMED-DELAY: {module} uses a delay without an effective `timescale or timeunit"
+    )
+}
+
+pub(super) fn line_body(raw: &str) -> &str {
+    raw.strip_suffix('\n')
+        .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_dut_output_streams_without_treating_its_tail_as_a_frame() -> Result<()> {
+        let text = [b'a'; 65];
+        let input = [&text[..], b"ZAMS_COSIM 0\n", b"ZAMS_COSIM 1\r\n"].concat();
+        let mut chunks = Vec::new();
+        let mut lines = Vec::new();
+        read_peer_output(&input[..], 64, |output| {
+            match output {
+                PeerOutput::Text(chunk) => {
+                    assert!(chunk.len() <= 65);
+                    chunks.extend_from_slice(chunk);
+                }
+                PeerOutput::Line(line) => lines.push(line.to_owned()),
+            }
+            Ok(())
+        })?;
+        assert_eq!(lines, ["ZAMS_COSIM 1\r\n"]);
+        assert_eq!(chunks, input[..input.len() - lines[0].len()]);
+        let oversized = [b"ZAMS_COSIM 0 ".as_slice(), &text].concat();
+        let mut unread = oversized.as_slice();
+        let err =
+            read_peer_output(&mut unread, 64, |_| panic!("accepted oversized frame")).unwrap_err();
+        assert!(err.to_string().contains("frame size limit"));
+        assert_eq!(unread.len(), oversized.len() - 65);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simultaneous_spawns_have_private_coverage_files() -> Result<()> {
+        let peer = PreparedSv {
+            _dir: Scratch::new()?.into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), r#"pwd > "$XEZIM_COV_DB""#.into()],
+            xezim: true,
+            harness_stop_fs: None,
+            vpi: false,
+        };
+        let (first, mut a) = peer.spawn(true)?;
+        let (second, mut b) = peer.spawn(true)?;
+        assert!(a.wait()?.success() && b.wait()?.success());
+        assert_ne!(first.0, second.0);
+        for dir in [first, second] {
+            let path = std::fs::read_to_string(dir.0.join("coverage.json"))?;
+            assert_eq!(Path::new(path.trim_end()), std::env::current_dir()?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn icarus_image_can_spawn_again_after_the_source_is_removed() -> Result<()> {
@@ -285,7 +520,8 @@ mod tests {
             DigitalBackend::Icarus("iverilog".into()).prepare(dir, "bench", &[&source], None)?;
         std::fs::remove_file(source)?;
         for _ in 0..2 {
-            let run = prepared.spawn()?.wait_with_output()?;
+            let (_dir, child) = prepared.spawn(true)?;
+            let run = child.wait_with_output()?;
             assert!(run.status.success());
             assert_eq!(run.stdout, b"fresh\n");
         }

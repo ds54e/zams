@@ -3,6 +3,9 @@
 mod fixture;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
+#[path = "support/geometry_probe.rs"]
+mod probe;
+use probe::geometry_probe;
 use zams_solve::{
     linear::Backend, Circuit, CircuitBuilder, PelgromMismatch, PelgromParameter, Result, Source,
     GROUND,
@@ -121,31 +124,6 @@ fn reject_rd_collapse_without_changing_nominal_or_sibling() -> Result<()> {
     Ok(())
 }
 
-fn geometry_probe(switch: bool) -> std::path::PathBuf {
-    use std::{path::Path, process::Command};
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lib = std::env::temp_dir().join(format!(
-        "geometry_probe-{switch}-{}-{}.osdi",
-        std::process::id(),
-        std::thread::current().name().unwrap()
-    ));
-    let mut cc = Command::new("cc");
-    if switch {
-        cc.arg("-DGEOMETRY_SWITCH");
-    }
-    assert!(cc
-        .args(["-fPIC", "-shared", "-I"])
-        .arg(root.join("../zams-osdi/tests/osdi_mock"))
-        .arg(root.join("tests/support/geometry_probe.c"))
-        .arg("-lm")
-        .arg("-o")
-        .arg(&lib)
-        .status()
-        .unwrap()
-        .success());
-    lib
-}
-
 fn geometry_circuit(lib: &std::path::Path, model_params: &str) -> Result<Circuit> {
     let deck = zams_solve::parse_spice_str(&format!(
         "geometry\npre_osdi {}\n.model geom geometry_probe {model_params}\nV1 d 0 1\nN1 d 0 geom w=2 width=3 l=1 mult=1 nf=1",
@@ -155,7 +133,7 @@ fn geometry_circuit(lib: &std::path::Path, model_params: &str) -> Result<Circuit
 
 #[test]
 fn configured_alias_multiplicity_and_fingers_reach_sensitivity_and_mismatch() -> Result<()> {
-    let lib = geometry_probe(false);
+    let lib = geometry_probe(None);
     let c = geometry_circuit(&lib, "")?;
     let worker = c.worker_clone_with_recipe(&[(0, "width", 5.)])?;
     for (c, width) in [(&c, 3.), (&worker, 5.)] {
@@ -176,7 +154,7 @@ fn configured_alias_multiplicity_and_fingers_reach_sensitivity_and_mismatch() ->
 
 #[test]
 fn swgeo_selects_per_finger_or_total_width() -> Result<()> {
-    let lib = geometry_probe(true);
+    let lib = geometry_probe(Some("-DGEOMETRY_SWITCH"));
     for mode in [0, 1] {
         let c = geometry_circuit(&lib, &format!("swgeo={mode}"))?;
         check_finger_scaling(&c, mode == 0)?;
@@ -190,7 +168,12 @@ fn psp103_total_width_gives_the_same_draw_for_one_and_four_fingers() -> Result<(
     let root = osdi_dir::osdi_dir();
     let offline = std::env::var_os("ZAMS_OSDI_DIR").is_none() && !root.try_exists().unwrap();
     let (lib, model, pins, parameter) = if offline {
-        (geometry_probe(true), "geometry_probe", "d 0", "l")
+        (
+            geometry_probe(Some("-DGEOMETRY_SWITCH")),
+            "geometry_probe",
+            "d 0",
+            "l",
+        )
     } else {
         (
             root.join("osdi/psp103.osdi"),
@@ -244,5 +227,35 @@ fn check_finger_scaling(c: &Circuit, per_finger: bool) -> Result<()> {
         let invalid = c.worker_clone_with_recipe(&[(0, name, 0.)])?;
         assert!(PelgromMismatch::new(&invalid, &param).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn hb_geometry_partial_checks_aliased_flow_and_charge_independently() -> Result<()> {
+    let lib = geometry_probe(Some("-DGEOMETRY_ALIAS"));
+    let deck = zams_solve::parse_spice_str(&format!(
+        "alias\npre_osdi {}\n.model geom geometry_probe\nV1 d 0 SIN(0 1 1 0 0 90)\nN1 d 0 geom w=1 l=1",
+        lib.display()), None)?;
+    let c = unsafe { deck.build_circuit()? };
+    std::fs::remove_file(lib).unwrap();
+    let output = (c.branch("v1").unwrap(), GROUND);
+    let orbit = c.harmonic_balance(1., 1)?;
+    for (h, kind) in [
+        (0, "flow projection for n1.w"),
+        (1, "charge projection for n1.l"),
+    ] {
+        let e = c.hb_sensitivity(&orbit, h, output).unwrap_err();
+        let diagnostic = e.to_string();
+        for expected in [kind, &format!("output harmonic {h} (K=1)"), "--harmonics 2"] {
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+        }
+    }
+    let resolved = c.hb_sensitivity(&c.harmonic_balance(1., 5)?, 0, output)?;
+    let w = resolved
+        .parameters
+        .iter()
+        .position(|(p, _)| p == "n1.w")
+        .unwrap();
+    assert!((resolved.points[0].derivatives[w].re + 1.).abs() < 1e-9);
     Ok(())
 }

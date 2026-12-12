@@ -1,0 +1,326 @@
+use super::{column, success, Bench};
+
+#[test]
+fn live_rail_divider_uses_one_split_pad_load_and_pin_overrides() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "module sar(output o, en, input i, diff); assign o = 1; assign en = 1; endmodule",
+    );
+    b.put("dut.sp", "loaded divider\nVlo low 0 0.75\nVss ss 0 0.2\nVhi raw 0 1.8\nRrail raw hi 20\nRpad p ss 1e12\n.tran 1p 10p\n.end");
+    b.put("map.json", r#"{
+        "io":[{"out":"o","oe":"en","in":"i","node":"p","rule":"output","domain":"high",
+               "rhi":80,"pull_down_ohm":220}],
+        "a2d":[{"port":"diff","node":"p","ref_node":"low","rule":"differential","vdiff_high":0.2}],
+        "rhi":50, "rules":{"output":{"rhi":100,"domain":"low"},"differential":{"vdiff_low":0.1,"vdiff_high":0.3,"domain":"low"}},
+        "domains":{"high":{"vdd":"hi","vss":"ss"},"low":{"vdd":"low","vss":"0"}}
+    }"#);
+    success(b.cosim("dut.sp", &["--wave-grid", "uniform"]));
+    let mut w = b.wave("cosim.xwf2");
+    let r = 1. / (1. / 220. + 1e-12);
+    let current = (1.8 - 0.2) / (20. + 80. + r);
+    for (node, expected) in [("v(hi)", 1.8 - 20. * current), ("v(p)", 0.2 + r * current)] {
+        for v in column(&mut w, node) {
+            assert!((v - expected).abs() < 1e-8, "{node}: {v} vs {expected}");
+        }
+    }
+    assert_eq!(column(&mut w, "d(diff)"), vec![1.; 11]);
+}
+
+#[test]
+fn receiver_dwell_uvlo_and_differential_follow_independent_live_nodes() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input dwell, valid, diff); endmodule");
+    b.put("dut.sp", "moving thresholds\nVdd dd 0 PWL(0 1 10p 1 12p 0.1 15p 0.1 17p 1)\nVp p 0 PWL(0 0 1p 1 2p 0 3p 0.5 5p 0.5 6p 1)\nVref n 0 PWL(0 0 7p 0 8p 1.3 17p 1.3 18p 0)\n.tran 0.2p 20p\n.end");
+    b.put("map.json", r#"{
+       "domains":{"supply":{"vdd":"dd","vss":"0"}},
+       "rules":{"sense":{"domain":"supply","low_ratio":0.25,"high_ratio":0.75,"x_policy":"x","tx_x_ps":0.625}},
+       "a2d":[{"port":"dwell","node":"p","rule":"sense"},
+              {"port":"valid","node":"dd","domain":"supply","min_span_v":0.4},
+              {"port":"diff","node":"p","domain":"supply","ref_node":"n","vdiff_low":-0.1,"vdiff_high":0.1}]}"#);
+    success(b.cosim("dut.sp", &["--wave-grid", "adaptive"]));
+    let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+    let mut mesh = b.wave("cosim.xwf2");
+    let times = column(&mut mesh, "time_s");
+    let mut check = |port: &str, expected: &[(f64, &str)]| {
+        let events: Vec<_> = log
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split('\t').collect();
+                let (ps, fraction) = fields[0].split_once('.')?;
+                let time = ps.parse::<f64>().unwrap()
+                    + u64::from_str_radix(fraction, 16).unwrap() as f64 * 2f64.powi(-64);
+                (fields[2] == port).then_some((time, fields[3]))
+            })
+            .collect();
+        assert_eq!(events.len(), expected.len(), "{port} {events:?}");
+        let samples = column(&mut mesh, &format!("d({port})"));
+        for (&time, bit) in times.iter().zip(samples) {
+            let last = events.iter().rfind(|(t, _)| t * 1e-12 <= time).unwrap().1;
+            let level = match last {
+                "0" => 0.,
+                "1" => 1.,
+                "x" => 2.,
+                _ => unreachable!(),
+            };
+            assert_eq!(level, bit, "{port} at {time:e}");
+        }
+        for ((time, bit), (at, value)) in events.iter().zip(expected) {
+            assert!(
+                (time - at).abs() < 1e-8 && bit == value,
+                "{port} {events:?}"
+            );
+        }
+    };
+    check(
+        "dwell",
+        &[
+            (0., "0"),
+            (0.75, "1"),
+            (1.75, "0"),
+            (3.125, "x"),
+            (5.5, "1"),
+        ],
+    );
+    check(
+        "valid",
+        &[
+            (0., "1"),
+            (10. + 2. * 0.6 / 0.9, "x"),
+            (15. + 2. * 0.3 / 0.9, "1"),
+        ],
+    );
+    check(
+        "diff",
+        &[
+            (0., "x"),
+            (0.1, "1"),
+            (7. + 1.1 / 1.3, "0"),
+            (17. + 0.4 / 1.3, "1"),
+        ],
+    );
+}
+
+#[test]
+fn rejects_conflicting_loads_invalid_parameters_and_unrelated_driven_rails() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(output o, input i); endmodule");
+    b.put(
+        "dut.sp",
+        "rails\nVdd vdd 0 1\nVlo lo 0 0.8\nRp p 0 1k\n.tran 1p 10p\n.end",
+    );
+    for (extra, error) in [
+        (r#""d2a":[{"port":"o","node":"LO"}]"#, "supply rail"),
+        (
+            r#""d2a":[{"port":"o","node":"p","rule":"absent"}]"#,
+            "unknown rule",
+        ),
+        (
+            r#""a2d":[{"port":"i","node":"p","domain":"absent"}]"#,
+            "unknown domain",
+        ),
+        (r#""a2d":[{"port":"i","node":"p","vdd":"GND"}]"#, "distinct"),
+        (
+            r#""a2d":[{"port":"i","node":"p","c_pad_f":-1}]"#,
+            "nonnegative",
+        ),
+        (
+            r#""a2d":[{"port":"i","node":"p","vdiff_low":0}]"#,
+            "differential",
+        ),
+        (
+            r#""d2a":[{"port":"o","node":"p","trise_ps":1e999}]"#,
+            "finite",
+        ),
+        (
+            r#""d2a":[{"port":"o","node":"p","pull_up_ohm":0}]"#,
+            "resistance",
+        ),
+        (
+            r#""a2d":[{"port":"i","node":"p","c_pad_f":1e-14}],"d2a":[{"port":"o","node":"P","pull_up_ohm":100}]"#,
+            "duplicate map load owner",
+        ),
+    ] {
+        b.put(
+            "map.json",
+            &format!(r#"{{"domains":{{"core":{{"vdd":"lo","vss":"0"}}}},{extra}}}"#),
+        );
+        let out = b.cosim("dut.sp", &[]);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(error),
+            "{extra}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn adaptive_checks_interior_validation_grid_and_fractional_source_corners() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input sense); endmodule");
+    for (law, center_ps, radius_ps) in [
+        ("r='(time/1p-4)^2-0.25'", 4., 0.5),
+        // Positive endpoints and midpoint; the minimum is off the output grid.
+        ("r='(time/1p-4)^2-1e-6'", 4., 0.001),
+        ("r='if(v(ctrl)<-0.999999,-1,1k)'", 4.5, 1e-8),
+    ] {
+        b.put(
+            "map.json",
+            r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}]}"#,
+        );
+        b.put("dut.sp", &format!("interior resistance\nVdd vdd 0 1\nVctrl ctrl 0 PWL(0 1 4.5p -1 8p 1)\nRbad vdd 0 {law}\n.tran 1p 20p\n.end"));
+        let out = b.cosim("dut.sp", &["--wave-grid", "adaptive"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("rbad: behavioral resistance"),
+            "{err}"
+        );
+        let (_, time) = err.trim().rsplit_once(" at t=").unwrap();
+        let ps = time.parse::<f64>().unwrap() * 1e12;
+        assert!((ps - center_ps).abs() <= radius_ps, "{err}");
+    }
+}
+
+#[test]
+fn behavioral_resistance_ignores_the_preempted_end_of_a_dense_step() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule sar(output reg drive=0); initial #4 drive=1; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"sample_ps":10,"d2a":[{"port":"drive","node":"pad"}]}"#,
+    );
+    // The low drive makes Rbad negative after 4.1 ps. The arrival at 4 ps
+    // cuts the outstanding step and changes the load for the remaining time.
+    b.put("dut.sp", "preempted load\nVdd vdd 0 1\nRpull pad 0 1k\nRbad vdd 0 r='if(v(pad)>0.5,1k,4.1-time/1p)'\n.tran 2p 10p\n.end");
+    success(b.cosim("dut.sp", &[]));
+    b.put(
+        "dut.sv",
+        "module sar(output drive); assign drive=0; endmodule",
+    );
+    let out = b.cosim(
+        "dut.sp",
+        &["--wave", "low.xwf2", "--event-log", "low.events"],
+    );
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("rbad: behavioral resistance")
+    );
+}
+
+#[test]
+fn adaptive_vcd_orders_fractional_threshold_and_whole_ps_exchange() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule sar(output reg o=0, input i); initial #11 o=1; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"a2d":[{"port":"i","node":"p","high_ratio":0.59}],"d2a":[{"port":"o","node":"q"}]}"#,
+    );
+    // At the 590 fs corner the fixed-point time reconstructs slightly earlier
+    // from the mesh row's seconds. The exchange at 11 ps owns its settled row.
+    b.put("dut.sp", "mesh\nVdd vdd 0 1\nVp p 0 PWL(0 0 5.9e-13 0.59 1p 1 11.000000000000002p 1 12p 0)\nRq q 0 1k\n.tran 0.1p 16p\n.end");
+    success(b.cosim(
+        "dut.sp",
+        &["--wave-grid", "adaptive", "--vcd-out", "mesh.vcd"],
+    ));
+    let mut wave = b.wave("cosim.xwf2");
+    let times = column(&mut wave, "time_s");
+    let corner = times
+        .iter()
+        .position(|&t| (t - 5.9e-13).abs() < 1e-27)
+        .unwrap();
+    assert_eq!(column(&mut wave, "d(i)")[corner..=corner + 1], [0., 1.]);
+    let boundary = 11. * 1e-12;
+    let i = times.iter().position(|&t| t == boundary).unwrap();
+    assert!(times[i - 1] < boundary && boundary < times[i + 1]);
+    assert_eq!(column(&mut wave, "d(o)")[i - 1..=i], [0., 1.]);
+    let vcd = String::from_utf8(b.bytes("mesh.vcd")).unwrap();
+    for stamp in ["#590", "#11000", "#16000"] {
+        assert_eq!(vcd.lines().filter(|&line| line == stamp).count(), 1);
+    }
+}
+
+#[test]
+fn drive_rewind_records_the_clipped_rc_polynomial_and_preceding_latches() {
+    let b = Bench::new();
+    b.put(
+        "map.json",
+        r#"{"sample_ps":1,"d2a":[{"port":"drive","node":"pad"}],"probes":["out"]}"#,
+    );
+    let run = |name: &str, corner: &str, toggle: &str| {
+        b.put("dut.sp", &format!("RC ramp\nVdd vdd 0 1\nRpad pad 0 1k\nVr in 0 PWL(0 0 {corner} 64p 1)\nR1 in out 100\nC1 out 0 200f\n.option method=be reltol=0.1 vntol=0.01\n.tran 100p 64p 0 8p\n.end"));
+        b.put("dut.sv", &format!("`timescale 1ps/1fs\nmodule sar(output reg drive=0); initial #13 drive={toggle}; endmodule"));
+        let file = format!("{name}.xwf2");
+        success(b.cosim(
+            "dut.sp",
+            &[
+                "--wave-grid",
+                "uniform",
+                "--wave",
+                &file,
+                "--event-log",
+                &format!("{name}.events"),
+            ],
+        ));
+        let mut wave = b.wave(&file);
+        (column(&mut wave, "v(out)"), column(&mut wave, "d(drive)"))
+    };
+    // An explicit collinear source corner forces an independent solve to end at 13 ps.
+    let (reference, _) = run("corner", "13p 0.203125", "0");
+    let (natural, _) = run("natural", "", "0");
+    let (driven, bits) = run("driven", "", "1");
+    assert!(
+        (reference[12] - natural[12]).abs() > 1e-8,
+        "reference={} natural={}",
+        reference[12],
+        natural[12]
+    );
+    assert!(
+        (driven[12] - reference[12]).abs() < 1e-12,
+        "driven={} reference={}",
+        driven[12],
+        reference[12]
+    );
+    assert_eq!(&bits[12..=13], &[0., 1.]);
+}
+
+#[test]
+fn both_grids_reject_a_negative_cubic_between_drive_ticks() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input sense); endmodule");
+    b.put(
+        "map.json",
+        r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}]}"#,
+    );
+    for law in [
+        "1+32*v(x)*(v(x)-0.5)*(v(x)-1)",
+        "if(v(x)>0.60 && v(x)<0.61,-1,1)",
+        "-20+120000*(v(x)-3/28)^2*((v(x)-1)^2+0.001)",
+    ] {
+        b.put(
+            "dut.sp",
+            &format!(
+                "resistance pocket
+Vdd vdd 0 1
+Vctrl x 0 PWL(0 0 1p 1)
+Rbad vdd 0 r='{law}'
+.tran 100p 20p
+.end"
+            ),
+        );
+        for grid in ["uniform", "adaptive"] {
+            let out = b.cosim("dut.sp", &["--wave-grid", grid]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success()
+                    && err.contains("rbad: behavioral resistance must be finite and positive"),
+                "{grid}: {law}: {err}"
+            );
+        }
+    }
+}

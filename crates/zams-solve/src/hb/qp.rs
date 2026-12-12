@@ -1,0 +1,732 @@
+//! Two independent source phases on a rectangular collocation torus.
+use super::{
+    add_waves, fft, is_fatal_osdi_error, phase, sample_grid, Blocks, Circuit, DcTerms, HbDevices,
+    HbNewton, Jacobian, NewtonSample, SampleMode, Simulator, Spectrum, WaveTerm, Z,
+};
+use crate::sparse_lu::SparseLuBackend;
+use crate::{error, Node, Result};
+use std::f64::consts::TAU;
+
+#[path = "qp_conversion.rs"]
+mod conversion;
+#[path = "qp_limits.rs"]
+mod limits;
+pub use limits::QpOptions;
+
+const LEGACY_SAMPLES: usize = 1024;
+
+/// Truncation in the integer Fourier indices of the two source phases.
+#[derive(Debug, Clone, Copy)]
+pub enum QpLattice {
+    /// Keep |k1| + |k2| <= order.
+    Diamond { order: usize },
+    /// Keep |k1| <= k1_max and |k2| <= k2_max.
+    Box { k1_max: usize, k2_max: usize },
+}
+
+impl QpLattice {
+    fn orders(self) -> [usize; 2] {
+        match self {
+            Self::Diamond { order } => [order; 2],
+            Self::Box { k1_max, k2_max } => [k1_max, k2_max],
+        }
+    }
+
+    fn grid_size(self, max_samples: usize) -> Result<[usize; 2]> {
+        let orders = self.orders();
+        // Bound both axes before arithmetic. More than 4*K points keeps
+        // cubic products through 3*K off the retained endpoints.
+        if orders.iter().any(|k| !(1..=1024).contains(k)) {
+            return Err(error("QP HB requires positive bounded lattice orders"));
+        }
+        let size = orders.map(|k| (4 * k + 1).next_power_of_two());
+        if size[0] * size[1] > max_samples {
+            return Err(error(format!(
+                "QP HB initial torus exceeds {max_samples} samples"
+            )));
+        }
+        Ok(size)
+    }
+
+    // DC and one representative of each conjugate pair. grid_size has
+    // already bounded both orders when sizing storage or enumerating bins.
+    fn retained_count(self) -> usize {
+        let [a, b] = self.orders();
+        match self {
+            Self::Diamond { .. } => 1 + a * (a + 1),
+            Self::Box { .. } => 1 + a + b + 2 * a * b,
+        }
+    }
+}
+
+// grid_size bounds both axes before this doubling.
+fn verification_size(size: [usize; 2]) -> [usize; 2] {
+    size.map(|n| 2 * n + 1)
+}
+
+/// Normalized Fourier coefficients referred to the SIN sources' time origin.
+#[derive(Debug, Clone)]
+pub struct QpHarmonicBalance {
+    pub frequencies_hz: [f64; 2],
+    pub fft_size: [usize; 2],
+    /// Largest normalized residual over all rows and bins of the independently
+    /// shifted odd verification grid, after allowing for sampling roundoff. DC uses
+    /// the row's bias scale. AC uses its retained signal and drive scales.
+    pub truncation_defect: f64,
+    /// DC first, then lexicographic (k1, k2) with k1 > 0 or k1 = 0, k2 > 0.
+    /// The physical frequency k1*f1 + k2*f2 of a stored bin can be negative.
+    pub indices: Vec<(i32, i32)>,
+    /// Indexed by position in `indices`, then MNA unknown. A real sinusoid
+    /// with peak amplitude A has coefficient magnitude A/2.
+    pub harmonics: Vec<Vec<Z>>,
+}
+
+impl QpHarmonicBalance {
+    /// Look up either member of a conjugate pair in the retained lattice.
+    pub fn coefficient(&self, k1: i32, k2: i32, node: Node) -> Option<Z> {
+        let conjugate = (k1, k2) < (0, 0);
+        let key = if conjugate {
+            (k1.checked_neg()?, k2.checked_neg()?)
+        } else {
+            (k1, k2)
+        };
+        let i = self.indices.binary_search(&key).ok()?;
+        let z = *self.harmonics.get(i)?.get(node.0)?;
+        Some(if conjugate { z.conj() } else { z })
+    }
+}
+
+#[derive(Clone)]
+struct Torus {
+    size: [usize; 2],
+    indices: Vec<(i32, i32)>,
+    omega: Vec<f64>,
+}
+
+impl Torus {
+    fn new(f1: f64, f2: f64, lattice: QpLattice) -> Result<Self> {
+        Self::from_size(f1, f2, lattice, lattice.grid_size(LEGACY_SAMPLES)?)
+    }
+
+    fn from_size(f1: f64, f2: f64, lattice: QpLattice, size: [usize; 2]) -> Result<Self> {
+        if [f1, f2].iter().any(|f| !f.is_finite() || *f <= 0.) {
+            return Err(error("QP HB requires two finite positive frequencies"));
+        }
+        let [k1, k2] = lattice.orders().map(|k| k as i32);
+        // A collision in the full signed lattice has a nonzero difference
+        // vector in L-L. Check the box or diamond of differences, including
+        // aliases between a stored bin and the conjugate of another.
+        for a in 0..=2 * k1 {
+            for b in 0..=2 * k2 {
+                if (a, b) == (0, 0)
+                    || matches!(lattice, QpLattice::Diamond { .. }) && a + b > 2 * k1
+                {
+                    continue;
+                }
+                let (u, v) = (f64::from(a) * f1, f64::from(b) * f2);
+                if (u - v).abs() <= 64. * f64::EPSILON * u.max(v).max(f1).max(f2) {
+                    return Err(error(format!(
+                        "commensurate QP HB tones: {a}*f1 and {b}*f2 overlap"
+                    )));
+                }
+            }
+        }
+        let bands = lattice.retained_count();
+        let mut indices = Vec::with_capacity(bands);
+        let mut omega = Vec::with_capacity(bands);
+        for a in 0..=k1 {
+            for b in (if a == 0 { 0 } else { -k2 })..=k2 {
+                if matches!(lattice, QpLattice::Diamond { .. }) && a + b.abs() > k1 {
+                    continue;
+                }
+                indices.push((a, b));
+                let w = TAU * f64::from(a).mul_add(f1, f64::from(b) * f2);
+                if !w.is_finite() {
+                    return Err(error("QP HB frequency grid overflow"));
+                }
+                omega.push(w);
+            }
+        }
+        Ok(Self {
+            size,
+            indices,
+            omega,
+        })
+    }
+
+    fn verification_grid(&self) -> Self {
+        let mut grid = self.clone();
+        grid.size = verification_size(self.size);
+        grid
+    }
+
+    fn rotation(&self, (a, b): (i32, i32)) -> Z {
+        let [n1, n2] = self.size;
+        phase(
+            TAU * (f64::from(a) * std::f64::consts::FRAC_1_SQRT_2 / n1 as f64
+                + f64::from(b) / (3_f64.sqrt() * n2 as f64)),
+        )
+    }
+
+    // The second phase is contiguous. Transform complete rows followed by
+    // complete columns in a fixed order for both synthesis and analysis.
+    fn transform(&self, bins: &mut [Z], synthesis: bool) {
+        let [n1, n2] = self.size;
+        for row in bins.chunks_exact_mut(n2) {
+            fft(row, synthesis);
+        }
+        let mut col = vec![Z::default(); n1];
+        for j in 0..n2 {
+            for (v, row) in col.iter_mut().zip(bins.chunks_exact(n2)) {
+                *v = row[j];
+            }
+            fft(&mut col, synthesis);
+            for (row, &v) in bins.chunks_exact_mut(n2).zip(&col) {
+                row[j] = v;
+            }
+        }
+    }
+
+    fn slot(&self, a: i32, b: i32) -> usize {
+        let [n1, n2] = self.size;
+        a.rem_euclid(n1 as i32) as usize * n2 + b.rem_euclid(n2 as i32) as usize
+    }
+
+    fn synthesize(&self, x: &[Vec<Z>]) -> Vec<Vec<f64>> {
+        let count = self.size.iter().product();
+        let mut samples = vec![vec![0.; x[0].len()]; count];
+        let mut bins = vec![Z::default(); count];
+        for row in 0..x[0].len() {
+            bins.fill(Z::default());
+            // Add the DC bias once, after reconstructing the AC waveform.
+            for (&(a, b), block) in self.indices[1..].iter().zip(&x[1..]) {
+                bins[self.slot(a, b)] = block[row];
+                bins[self.slot(-a, -b)] = block[row].conj();
+            }
+            self.transform(&mut bins, true);
+            for (sample, v) in samples.iter_mut().zip(&bins) {
+                sample[row] = x[0][row].re + v.re;
+            }
+        }
+        samples
+    }
+
+    // Hold the other phase fixed. A mixed sideband is also a resolved
+    // response to the tone, even when its fundamental is zero by symmetry.
+    fn check_inputs(
+        &self,
+        x: &[Vec<Z>],
+        states: &[Vec<f64>],
+        inputs: &[usize],
+        tones: &[(usize, usize)],
+    ) -> Result<()> {
+        let n2 = self.size[1];
+        for &row in inputs {
+            if x[1..].iter().any(|band| band[row] != Z::default())
+                && states.iter().all(|s| s[row] == states[0][row])
+            {
+                return Err(error(format!(
+                    "QP HB retained AC rounds to a constant at nonlinear device input {row}"
+                )));
+            }
+            for &(axis, i) in tones {
+                if x[i][row] != Z::default()
+                    && states.iter().enumerate().all(|(k, s)| {
+                        let reference = if axis == 0 { k % n2 } else { k - k % n2 };
+                        s[row] == states[reference][row]
+                    })
+                {
+                    return Err(error(format!("QP HB retained AC rounds away at nonlinear device input {row} for tone {:?}", self.indices[i])));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn row_spectra(&self, row: usize, flow: &[Vec<f64>], charge: &[Vec<f64>]) -> (Vec<Z>, Vec<Z>) {
+        let mut f: Vec<_> = flow.iter().map(|s| Z::new(s[row], 0.)).collect();
+        let mut q: Vec<_> = charge
+            .iter()
+            .map(|s| Z::new(s[row] - charge[0][row], 0.))
+            .collect();
+        self.transform(&mut f, false);
+        self.transform(&mut q, false);
+        (f, q)
+    }
+
+    fn balance(&self, flow: &[Vec<f64>], charge: &[Vec<f64>]) -> Spectrum {
+        let mut r = vec![vec![Z::default(); flow[0].len()]; self.indices.len()];
+        for row in 0..flow[0].len() {
+            let (f, q) = self.row_spectra(row, flow, charge);
+            for ((block, &(a, b)), &w) in r.iter_mut().zip(&self.indices).zip(&self.omega) {
+                let slot = self.slot(a, b);
+                block[row] = f[slot] + Z::new(0., w) * q[slot];
+            }
+        }
+        r
+    }
+}
+
+struct QpSystem {
+    dc_jacobian: Jacobian,
+    devices: HbDevices,
+    workers: Vec<Circuit>,
+    grid: Torus,
+    drive: Spectrum,
+    waves: Vec<Vec<WaveTerm>>,
+}
+
+// A worker owns its native arenas and evaluates a contiguous range of phase
+// pairs. Only maxima are reduced across workers. FFTs and Jacobian averages
+// always consume samples in the same lexicographic order.
+#[derive(Clone)]
+struct Samples {
+    flow: Vec<Vec<f64>>,
+    charge: Vec<Vec<f64>>,
+    jacobians: Vec<Jacobian>,
+    peak_f: Vec<f64>,
+    peak_q: Vec<f64>,
+    ac_scale: Vec<f64>,
+}
+
+impl Samples {
+    fn new(dim: usize) -> Self {
+        Self {
+            flow: Vec::new(),
+            charge: Vec::new(),
+            jacobians: Vec::new(),
+            peak_f: vec![0.; dim],
+            peak_q: vec![0.; dim],
+            ac_scale: vec![0.; dim],
+        }
+    }
+
+    fn push(
+        &mut self,
+        circuit: &Circuit,
+        s: &[f64],
+        mode: SampleMode,
+        ac: Option<&[(f64, f64)]>,
+    ) -> Result<()> {
+        let (f, magnitudes, _) = circuit.terminal_balance(0., s, DcTerms::CLEAN, true)?;
+        let q = circuit.charges(s)?;
+        for (i, value) in magnitudes.into_iter().enumerate() {
+            self.peak_f[i] = self.peak_f[i].max(value);
+            self.peak_q[i] = self.peak_q[i].max(q[i].abs());
+        }
+        if mode != SampleMode::LineSearch {
+            let (g, c) = circuit.transient_jacobians(0., s)?;
+            let magnitude = |entries: &[(usize, f64)]| {
+                entries.iter().map(|&(j, v)| (v * s[j]).abs()).sum::<f64>()
+            };
+            for i in 0..s.len() {
+                self.peak_f[i] = self.peak_f[i].max(magnitude(g.row(i)));
+                self.peak_q[i] = self.peak_q[i].max(magnitude(c.row(i)));
+                if let Some(ac) = ac {
+                    let flow: f64 = g.row(i).iter().map(|&(j, v)| v.abs() * ac[j].0).sum();
+                    let charge: f64 = c.row(i).iter().map(|&(j, v)| v.abs() * ac[j].1).sum();
+                    self.ac_scale[i] = self.ac_scale[i].max(flow + charge);
+                }
+            }
+            if mode == SampleMode::Newton {
+                self.jacobians.push((g, c));
+            }
+        }
+        self.flow.push(f);
+        self.charge.push(q);
+        Ok(())
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.flow.append(&mut other.flow);
+        self.charge.append(&mut other.charge);
+        self.jacobians.append(&mut other.jacobians);
+        for (a, b) in [
+            (&mut self.peak_f, other.peak_f),
+            (&mut self.peak_q, other.peak_q),
+            (&mut self.ac_scale, other.ac_scale),
+        ] {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x = x.max(y);
+            }
+        }
+    }
+}
+
+impl QpSystem {
+    fn sample(
+        &self,
+        states: &[Vec<f64>],
+        mode: SampleMode,
+        ac: Option<&[(f64, f64)]>,
+    ) -> Result<Samples> {
+        let batches = sample_grid(
+            &self.workers,
+            states,
+            Samples::new(states[0].len()),
+            |circuit, state, batch| batch.push(circuit, state, mode, ac),
+        )?;
+        let mut batches = batches.into_iter();
+        let mut samples = batches.next().unwrap();
+        for batch in batches {
+            samples.append(batch);
+        }
+        Ok(samples)
+    }
+
+    fn forcing(&self, i: usize, x: &[Z], gain: f64) -> Vec<(Z, f64)> {
+        super::harmonic_rhs(&self.drive[i], &self.waves[i], x, gain)
+    }
+
+    fn check_forced_row(&self, i: usize, row: usize) -> bool {
+        matches!(self.grid.indices[i], (1, 0) | (0, 1))
+            && (self.devices.linear_rows[row] || self.drive[i][row] != Z::default())
+    }
+
+    // A sampled sum of DC and AC may have lost the entire drive to rounding.
+    // For a structurally linear row evaluate its local F + jwQ directly.
+    // Nonlinear rows must resolve the forced coefficient on the sample grid.
+    fn forced_balance(
+        &self,
+        i: usize,
+        row: usize,
+        x: &[Z],
+        local: Z,
+        rhs: (Z, f64),
+    ) -> Result<(Z, f64)> {
+        let (residual, scale) = if self.devices.linear_rows[row] {
+            super::linear_harmonic_balance(&self.dc_jacobian, row, self.grid.omega[i], x, rhs)
+        } else {
+            (local - rhs.0, rhs.1 + local.abs())
+        };
+        if !residual.is_finite() || !scale.is_finite() {
+            return Err(error("non-finite QP HB forced residual"));
+        }
+        Ok((residual, scale))
+    }
+
+    fn solve_nonlinear(&self, dc: Spectrum, blocks: &mut Blocks) -> Result<Spectrum> {
+        match self.continue_drive(dc.clone(), blocks, |a| [a, a]) {
+            Ok(x) => Ok(x),
+            Err(e) if is_fatal_osdi_error(&e) => Err(e),
+            Err(_) => {
+                let pump = self.continue_drive(dc, blocks, |a| [a, 0.])?;
+                self.continue_drive(pump, blocks, |a| [1., a])
+            }
+        }
+    }
+
+    fn verify(&self, x: &[Vec<Z>], hz: [f64; 2]) -> Result<f64> {
+        let fine = self.grid.verification_grid();
+        let [n1, n2] = fine.size;
+        let mut shifted = x.to_vec();
+        let forcing: Vec<_> = x
+            .iter()
+            .enumerate()
+            .map(|(i, block)| self.forcing(i, block, 1.))
+            .collect();
+        let mut ac = vec![(0_f64, 0_f64); x[0].len()];
+        let mut wave_scale = vec![0_f64; ac.len()];
+        let rotations: Vec<_> = fine.indices.iter().map(|&key| fine.rotation(key)).collect();
+        for (i, &rotation) in rotations.iter().enumerate() {
+            for j in 0..ac.len() {
+                shifted[i][j] = x[i][j] * rotation;
+                if i != 0 {
+                    let mag = x[i][j].abs();
+                    ac[j].0 = ac[j].0.max(mag);
+                    ac[j].1 = ac[j].1.max(fine.omega[i].abs() * mag);
+                    wave_scale[j] = wave_scale[j].max(forcing[i][j].1);
+                }
+            }
+        }
+        let states = fine.synthesize(&shifted);
+        let s = self.sample(&states, SampleMode::Verify, Some(&ac))?;
+        let signed = |j: usize, n: usize| {
+            if j <= n / 2 {
+                j as i32
+            } else {
+                j as i32 - n as i32
+            }
+        };
+        let mut peak = 0_f64;
+        let mut worst = (0, 0, 0);
+        for row in 0..ac.len() {
+            let (f, q) = fine.row_spectra(row, &s.flow, &s.charge);
+            let mut expected = vec![Z::default(); n1 * n2];
+            for (i, &(a, b)) in fine.indices.iter().enumerate() {
+                let slot = fine.slot(a, b);
+                let rhs = forcing[i][row].0 * rotations[i];
+                expected[slot] = rhs;
+                expected[fine.slot(-a, -b)] = rhs.conj();
+                if !self.check_forced_row(i, row) {
+                    continue;
+                }
+                let local = f[slot] + Z::new(0., fine.omega[i]) * q[slot];
+                let (r, scale) = self.forced_balance(
+                    i,
+                    row,
+                    &x[i],
+                    local * rotations[i].conj(),
+                    forcing[i][row],
+                )?;
+                let defect = if scale == 0. { 0. } else { r.abs() / scale };
+                if defect > peak {
+                    peak = defect;
+                    worst = (a, b, row);
+                }
+            }
+            for (slot, rhs) in expected.into_iter().enumerate() {
+                let (a, b) = (signed(slot / n2, n1), signed(slot % n2, n2));
+                let w = TAU * f64::from(a).mul_add(hz[0], f64::from(b) * hz[1]);
+                let residual = (f[slot] + Z::new(0., w) * q[slot] - rhs).abs();
+                // The AC normalization is independent of DC bias and of the
+                // omitted bin's frequency. Only the arithmetic floor grows
+                // with |w| when differentiating sampled charge.
+                let scale = if slot == 0 {
+                    s.peak_f[row] + rhs.abs()
+                } else {
+                    s.ac_scale[row] + wave_scale[row]
+                };
+                let floor =
+                    32. * f64::EPSILON * (s.peak_f[row] + w.abs() * s.peak_q[row] + rhs.abs());
+                if !residual.is_finite() || !scale.is_finite() || !floor.is_finite() {
+                    return Err(error("non-finite QP HB verification"));
+                }
+                let defect = (residual - floor).max(0.) / scale.max(f64::MIN_POSITIVE);
+                if defect > peak {
+                    peak = defect;
+                    worst = (a, b, row);
+                }
+            }
+        }
+        if peak > super::VERIFY_RTOL {
+            return Err(error(format!(
+                "QP HB truncation defect {peak:e} exceeds 1e-6 at (k1,k2,row)={worst:?}"
+            )));
+        }
+        if !self.devices.nonlinear_inputs.is_empty() {
+            let driven: Vec<_> = [(1, 0), (0, 1)]
+                .map(|key| self.grid.indices.binary_search(&key).unwrap())
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, i)| self.drive[i].iter().any(|&z| z != Z::default()))
+                .collect();
+            let inputs = &self.devices.nonlinear_inputs;
+            fine.check_inputs(&shifted, &states, inputs, &driven)?;
+            self.grid
+                .check_inputs(x, &self.grid.synthesize(x), inputs, &driven)?;
+        }
+        Ok(peak)
+    }
+}
+
+impl HbNewton for QpSystem {
+    type Gain = [f64; 2];
+
+    fn newton_sample(
+        &self,
+        x: &[Vec<Z>],
+        gain: Self::Gain,
+        mode: SampleMode,
+    ) -> Result<NewtonSample> {
+        let samples = self.sample(&self.grid.synthesize(x), mode, None)?;
+        let mut residual = self.grid.balance(&samples.flow, &samples.charge);
+        let mut converged = true;
+        for (i, block) in residual.iter_mut().enumerate() {
+            let gain = match self.grid.indices[i] {
+                (1, 0) => gain[0],
+                (0, 1) => gain[1],
+                _ => 1.,
+            };
+            let rhs = self.forcing(i, &x[i], gain);
+            for (row, r) in block.iter_mut().enumerate() {
+                let sample_scale = samples.peak_f[row]
+                    + self.grid.omega[i].abs() * samples.peak_q[row]
+                    + rhs[row].1;
+                if !sample_scale.is_finite() {
+                    return Err(error("non-finite QP HB residual scale"));
+                }
+                let roundoff = 32. * f64::EPSILON * sample_scale;
+                if self.check_forced_row(i, row) {
+                    let (value, scale) = self.forced_balance(i, row, &x[i], *r, rhs[row])?;
+                    *r = value;
+                    // Only sampled equations incur DC-to-AC roundoff. Bound
+                    // that allowance by the independently verified tone tolerance.
+                    let tolerance = if self.devices.linear_rows[row] {
+                        1e-11 * scale
+                    } else {
+                        (1e-11 * scale + roundoff).min(super::VERIFY_RTOL * scale)
+                    };
+                    converged &= r.abs() <= tolerance;
+                    continue;
+                }
+                *r -= rhs[row].0;
+                if !r.is_finite() {
+                    return Err(error("non-finite QP HB residual"));
+                }
+                converged &= r.abs() <= roundoff;
+            }
+        }
+        Ok(NewtonSample {
+            residual,
+            jacobians: samples.jacobians,
+            converged,
+        })
+    }
+
+    fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {
+        blocks.factor(self.workers.len(), jacobians, &self.waves, |i| {
+            self.grid.omega[i]
+        })
+    }
+
+    fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum {
+        let (f, q): (Vec<_>, Vec<_>) = self
+            .grid
+            .synthesize(x)
+            .iter()
+            .zip(jacobians)
+            .map(|(v, (g, c))| (g.product(v), c.product(v)))
+            .unzip();
+        let mut r = self.grid.balance(&f, &q);
+        add_waves(&self.waves, &mut r, x);
+        r
+    }
+}
+
+impl Circuit {
+    /// Solve projected F + dQ/dt = 0 on two independent SIN source phases.
+    /// Both frequencies are in Hz. Reject frequency collisions within the
+    /// retained signed lattice and initial grids larger than 1024 samples.
+    /// If joint source continuation stalls, ramp the first tone alone, then
+    /// hold it at full amplitude while ramping the second. Verify all bins
+    /// on a (2N1+1) by (2N2+1) torus with independent phase offsets and
+    /// reject a normalized truncation defect above 1e-6.
+    pub fn harmonic_balance_qp(
+        &self,
+        f1: f64,
+        f2: f64,
+        lattice: QpLattice,
+    ) -> Result<QpHarmonicBalance> {
+        self.solve_qp(f1, f2, lattice, None)
+    }
+
+    /// Solve the same two-phase equations with explicit collocation and
+    /// workspace budgets. The shifted odd-grid defect tolerance is 1e-6.
+    pub fn harmonic_balance_qp_with_options(
+        &self,
+        f1: f64,
+        f2: f64,
+        lattice: QpLattice,
+        options: QpOptions,
+    ) -> Result<QpHarmonicBalance> {
+        self.solve_qp(f1, f2, lattice, Some(options))
+    }
+
+    fn solve_qp(
+        &self,
+        f1: f64,
+        f2: f64,
+        lattice: QpLattice,
+        options: Option<QpOptions>,
+    ) -> Result<QpHarmonicBalance> {
+        if let Some(control) = self.hb_transient_control {
+            return Err(error(format!("QP HB does not support {control}")));
+        }
+        let (grid, worker_limit) = match options {
+            Some(opts) => {
+                let (size, workers) = opts.check_grid(self, lattice)?;
+                (Torus::from_size(f1, f2, lattice, size)?, workers)
+            }
+            None => {
+                let grid = Torus::new(f1, f2, lattice)?;
+                let samples = grid.size.iter().product();
+                (grid, samples)
+            }
+        };
+        let (bias, tones) = self.hb_drives([f1, f2])?;
+        let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
+        let mut drive = vec![vec![Z::default(); dc.len()]; grid.indices.len()];
+        drive[0] = dc_drive.into_iter().map(|r| Z::new(r, 0.)).collect();
+        for (key, tone) in [(1, 0), (0, 1)].into_iter().zip(tones) {
+            drive[grid.indices.binary_search(&key).unwrap()] = tone;
+        }
+        let waves = grid
+            .indices
+            .iter()
+            .map(|&(a, b)| self.hb_wave_terms(f64::from(a).mul_add(f1, f64::from(b) * f2)))
+            .collect::<Result<_>>()?;
+        let jacobian = circuit.transient_jacobians(0., &dc)?;
+        let mut blocks = Blocks::new(&jacobian.0, grid.indices.len())?;
+        let nonlinear = circuit.traits().nonlinear();
+        let devices = HbDevices::new(&circuit);
+        let system = QpSystem {
+            dc_jacobian: jacobian,
+            devices,
+            workers: circuit.into_phase_workers(worker_limit)?,
+            grid,
+            drive,
+            waves,
+        };
+        let mut x = vec![vec![Z::default(); dc.len()]; system.grid.indices.len()];
+        x[0] = dc.iter().map(|&v| Z::new(v, 0.)).collect();
+        if nonlinear {
+            x = system.solve_nonlinear(x, &mut blocks)?;
+        } else {
+            system.factor(&mut blocks, std::slice::from_ref(&system.dc_jacobian))?;
+            let mut work = vec![Z::default(); dc.len()];
+            for (i, block) in x.iter_mut().enumerate().skip(1) {
+                block.copy_from_slice(&system.drive[i]);
+                blocks.factors[i].solve(block, &mut work);
+            }
+        }
+        let truncation_defect = system.verify(&x, [f1, f2])?;
+        Ok(QpHarmonicBalance {
+            frequencies_hz: [f1, f2],
+            fft_size: system.grid.size,
+            truncation_defect,
+            indices: system.grid.indices,
+            harmonics: x,
+        })
+    }
+}
+
+impl Simulator {
+    /// Apply two-tone harmonic balance with this simulator's analysis controls.
+    pub fn harmonic_balance_qp(
+        &self,
+        f1: f64,
+        f2: f64,
+        lattice: QpLattice,
+    ) -> Result<QpHarmonicBalance> {
+        self.check_qp_controls()?;
+        self.circuit.harmonic_balance_qp(f1, f2, lattice)
+    }
+
+    /// Apply budgeted two-tone harmonic balance with this simulator's controls.
+    pub fn harmonic_balance_qp_with_options(
+        &self,
+        f1: f64,
+        f2: f64,
+        lattice: QpLattice,
+        options: QpOptions,
+    ) -> Result<QpHarmonicBalance> {
+        self.check_qp_controls()?;
+        self.circuit
+            .harmonic_balance_qp_with_options(f1, f2, lattice, options)
+    }
+
+    fn check_qp_controls(&self) -> Result<()> {
+        if !self.guards.is_empty() {
+            return Err(error("QP HB does not support guards"));
+        }
+        if let Some(control) = self.config.hb_unsupported_control() {
+            return Err(error(format!("QP HB does not support {control}")));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "qp_tests.rs"]
+mod tests;

@@ -1,7 +1,6 @@
 //! Linux release gate using GNU time (`/usr/bin/time`) and the IHP PSP103 bundle.
-//! Set `ZAMS_OSDI_DIR` to the bundle root and run on an idle 20-thread host:
-//! `cargo test --release -p zams-cli --test rc_mismatch_scaling -- --nocapture`.
-//! Append `--ignored` to run the Tier 2 50k case separately.
+//! Set `ZAMS_OSDI_DIR` to the bundle root and run the scaling tests on an idle 20-thread host.
+//! `cargo test --release -p zams-cli --test rc_mismatch_scaling -- --ignored --nocapture --test-threads=1`
 #![cfg(target_os = "linux")]
 
 #[path = "support/osdi_dir.rs"]
@@ -200,10 +199,7 @@ fn dspf_pins_match_explicit_gate_connections() {
 }
 
 #[test]
-#[cfg_attr(
-    debug_assertions,
-    ignore = "Tier 2: requires third_party/osdi with the IHP PSP103 bundle and a release build for timing"
-)]
+#[ignore = "Tier 2: requires third_party/osdi with the IHP PSP103 bundle and a release build for timing"]
 fn rc_mismatch_10k_and_20k() {
     for mos in [10_000, 20_000] {
         scale(mos);

@@ -405,7 +405,7 @@ fn stamp_diode<'a>(
     }
     let model = diode_model(nominal_is, vt_nom, |k| card.and_then(|c| c.value(k)))?;
     builder.temperature_scaled_diode(p, n, model, ratio, log_is_scale)?;
-    builder.record_sens_diode(name, model.capacitance.tt);
+    builder.record_sens_diode(name, model.capacitance);
     Ok(())
 }
 
@@ -1059,6 +1059,8 @@ fn add_mtl(builder: &mut CircuitBuilder, nodes: &[crate::Node], card: &ModelCard
             b"l" => &mut line.l,
             b"g" => &mut line.g,
             b"c" => &mut line.c,
+            b"rs" => line.rs.get_or_insert_with(|| zero.clone()),
+            b"gd" => line.gd.get_or_insert_with(|| zero.clone()),
             b"dc" => delta_c.get_or_insert_with(|| zero.clone()),
             _ => return Err(error(format!("unknown MTL coefficient {key}"))),
         };
@@ -1075,14 +1077,28 @@ fn add_mtl(builder: &mut CircuitBuilder, nodes: &[crate::Node], card: &ModelCard
         _ => return Err(error("MTL dielectric requires FLO, FHI and DCij")),
     };
     let z0 = card.get("z0", 50.);
-    let model = PassiveModel::from_rlgc_frequency(&line, z0, ds)?;
+    if !z0.is_finite() || z0 <= 0. || !z0.recip().is_finite() {
+        return Err(error("invalid MTL reference impedance"));
+    }
     let ports: Vec<_> = nodes
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|&[p, n]| (p, n, z0))
+        .map(|&[p, n]| (p, n))
         .collect();
-    builder.passive_nport(&ports, model.into())?;
+    match line.transient_model(ds.as_ref()) {
+        Ok(model) => {
+            model.stamp(builder, &ports)?;
+        }
+        Err(reason) => {
+            // OP and frequency analyses can evaluate a general coupled line,
+            // including when the transient modal test or scalar fitting fails.
+            let mut frequency = PassiveModel::from_rlgc_frequency(&line, z0, ds)?;
+            frequency.transient_unavailable(reason.to_string());
+            let ports: Vec<_> = ports.into_iter().map(|(p, n)| (p, n, z0)).collect();
+            builder.passive_nport(&ports, frequency.into())?;
+        }
+    }
     Ok(())
 }
 

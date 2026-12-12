@@ -1,4 +1,4 @@
-//! Discrete terminal sensitivities on smooth intervals and fixed event paths.
+//! Discrete transient sensitivities on smooth intervals and fixed event paths.
 //! Step sizes and source breakpoints are held fixed. Devices
 //! must have smooth, memoryless f(t,x), q(t,x) with unlimited bias
 //! Jacobians sampled in the corresponding analysis (e.g. MOS1 and quasi-static PSP103).
@@ -6,16 +6,22 @@
 
 use crate::linear::{Csc, Matrix};
 use crate::sparse_lu::{CscPattern, GpLu, SparseLuBackend};
+use crate::DcMismatchDerivative;
 use crate::{error, Circuit, Method, Node, Result, Simulator, GAMMA};
+pub use crate::{
+    DcMismatchParameter as TransientParameter, DcMismatchProjection as TransientMismatch,
+};
 use std::sync::Arc;
 pub use zams_osdi::ParamScope;
 
 mod cell;
+mod crossing;
 pub use cell::Monodromy;
 pub use cell::{
     CellError, CellPath, CellTape, DefectEvaluator, ErrorLedger, Event, GuardId, LedgerWindow,
     Uncertified,
 };
+pub use crossing::{CrossingDirection, CrossingSpec, TimingSensitivity};
 
 struct Bias {
     t: f64,
@@ -189,9 +195,10 @@ impl From<&ParamSpec> for ScopedParam {
     }
 }
 
-/// Reusable factors for any linear terminal objective on the recorded interval.
+/// Reusable factors for linear stage and terminal objectives on the recorded interval.
 pub struct AdjointTape {
     circuit: Circuit,
+    atol: f64,
     initial_dc: Option<GpLu>,
     biases: Vec<Bias>,
     stages: Vec<Stage>,
@@ -238,12 +245,14 @@ impl AdjointTape {
         }
         // The DC initialization is another implicit equation on the tape. An
         // explicit IC replaces its KCL row with a parameter-independent clamp.
-        let initial_dc = (sim.at_initial_dc() && sim.circuit.traits().osdi)
+        let initial_dc = sim
+            .at_initial_dc()
             .then(|| linearize_initial_dc(&sim.circuit, start.t, &start.x))
             .transpose()?;
         let mut tape = Self {
             initial_dc,
             circuit: sim.circuit.clone(),
+            atol: sim.config.atol,
             biases: vec![start],
             stages: vec![],
             steps: vec![],
@@ -301,18 +310,28 @@ impl AdjointTape {
         Ok(())
     }
 
-    fn reverse(
-        &self,
-        objective: &[f64],
-        mut visit: impl FnMut(usize, &Stage, &[f64]),
-    ) -> Result<Vec<f64>> {
+    /// Initial sample, followed by every implicit stage in chronological order.
+    /// TR-BDF2 includes both its intermediate stage and its endpoint.
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = (f64, &[f64])> {
+        self.biases.iter().map(|b| (b.t, b.x.as_ref()))
+    }
+
+    fn terminal_weights(&self, objective: &[f64]) -> Result<Vec<Vec<f64>>> {
         let n = self.injectable.len();
         if objective.len() != n || !objective.iter().all(|v| v.is_finite()) {
             return Err(error("invalid adjoint terminal objective"));
         }
-        let mut work = vec![0.; n];
         let mut rhs = vec![vec![0.; n]; self.biases.len()];
         rhs.last_mut().unwrap().copy_from_slice(objective);
+        Ok(rhs)
+    }
+
+    fn reverse(
+        &self,
+        mut rhs: Vec<Vec<f64>>,
+        mut visit: impl FnMut(usize, &Stage, &[f64]),
+    ) -> Vec<f64> {
+        let mut work = vec![0.; self.injectable.len()];
         for (k, stage) in self.stages.iter().enumerate().rev() {
             let (parents, tail) = rhs.split_at_mut(k + 1);
             let lambda = &mut tail[0];
@@ -332,7 +351,7 @@ impl AdjointTape {
                 }
             }
         }
-        Ok(rhs.swap_remove(0))
+        rhs.swap_remove(0)
     }
 
     /// Derivatives of a linear terminal objective on the accepted mesh, in
@@ -357,6 +376,66 @@ impl AdjointTape {
         params: &[ScopedParam],
         workers: usize,
     ) -> Result<Vec<f64>> {
+        let params: Vec<_> = params
+            .iter()
+            .cloned()
+            .map(TransientParameter::Osdi)
+            .collect();
+        Ok(self
+            .derivatives(self.terminal_weights(objective)?, &params, workers)?
+            .into_iter()
+            .map(|p| p.derivative)
+            .collect())
+    }
+
+    /// Physical derivatives of J = sum_k w_kᵀ x_k in request order. Supply one
+    /// row of state weights per entry of [Self::samples], including the initial
+    /// state. Primitive axes use flattened names R, C, L, V.dc, I.dc or D.is,
+    /// D.vt, D.rs and active depletion parameters D.cjo, D.vj, D.m.
+    pub fn stage_gradient(
+        &self,
+        objective: &[Vec<f64>],
+        params: &[TransientParameter],
+        workers: usize,
+    ) -> Result<Vec<DcMismatchDerivative>> {
+        if objective.len() != self.biases.len()
+            || objective
+                .iter()
+                .any(|w| w.len() != self.injectable.len() || w.iter().any(|v| !v.is_finite()))
+        {
+            return Err(error("invalid adjoint stage objective"));
+        }
+        self.derivatives(objective.to_vec(), params, workers)
+    }
+
+    /// Project stage-objective derivatives onto sparse draw columns (parameter
+    /// index, signed loading in card units), optionally with correlated draws.
+    pub fn mismatch_projected(
+        &self,
+        objective: &[Vec<f64>],
+        params: &[TransientParameter],
+        draws: &[impl AsRef<[(usize, f64)]>],
+        correlation: Option<&[Vec<f64>]>,
+        workers: usize,
+    ) -> Result<TransientMismatch> {
+        TransientMismatch::project(params.len(), draws, correlation, || {
+            let parameters = self.stage_gradient(objective, params, workers)?;
+            let output = self
+                .samples()
+                .zip(objective)
+                .flat_map(|((_, x), w)| x.iter().zip(w).map(|(x, w)| x * w))
+                .sum();
+            Ok((output, parameters))
+        })
+    }
+
+    fn derivatives(
+        &self,
+        objective: Vec<Vec<f64>>,
+        params: &[TransientParameter],
+        workers: usize,
+    ) -> Result<Vec<DcMismatchDerivative>> {
+        use zams_osdi::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN};
         if workers == 0 {
             return Err(error("parameter gradient needs at least one worker"));
         }
@@ -371,47 +450,32 @@ impl AdjointTape {
                     weights[h.parent][i].1 += h.charge * l;
                 }
             }
-        })?;
-        if let Some(dc) = &self.initial_dc {
+        });
+        let dc_weights = self.initial_dc.as_ref().map(|dc| {
             dc.solve_transpose(&mut initial, &mut vec![0.; n]);
             for node in self.circuit.dc_clamps() {
                 initial[node.0] = 0.;
             }
-        }
-        let mut result = vec![0.; params.len()];
+            initial.into_iter().map(|l| (-l, 0.)).collect::<Vec<_>>()
+        });
+        let mut result = vec![DcMismatchDerivative::default(); params.len()];
         crate::linear::parallel(&mut result, workers, 1, |index, value| {
-            let mut probe = self.circuit.param_probe(&params[index])?;
-            let rows = probe.rows().to_vec();
-            let residual_rows: Vec<_> = rows
-                .iter()
-                .map(|&i| self.circuit.residual_row(Node(i as usize)))
-                .collect();
-            let mut local = vec![0.; rows.len()];
-            for (k, bias) in self.biases.iter().enumerate() {
-                for (v, &i) in local.iter_mut().zip(&rows) {
-                    *v = bias.x[i as usize];
-                }
-                if k == 0 && self.initial_dc.is_some() {
-                    let partial = probe
-                        .dc_partial(&local, bias.t)
-                        .map_err(crate::native_error)?;
-                    for (&row, &(df, _)) in residual_rows.iter().zip(partial) {
-                        if row != crate::GROUND {
-                            *value -= initial[row.0] * df;
-                        }
-                    }
-                }
-                let partial = probe.partial(&local, bias.t).map_err(crate::native_error)?;
-                for (&row, &(df, dq)) in residual_rows.iter().zip(partial) {
-                    if row != crate::GROUND {
-                        let (wf, wq) = weights[k][row.0];
-                        *value += wf * df + wq * dq;
-                    }
-                }
-            }
-            if !value.is_finite() {
-                return Err(error("non-finite parameter gradient"));
-            }
+            let first = &self.biases[0];
+            let dc = dc_weights.as_ref().map(|w| {
+                (
+                    first.t,
+                    first.x.as_ref(),
+                    ANALYSIS_DC | ANALYSIS_STATIC,
+                    w.as_slice(),
+                )
+            });
+            let tran = self
+                .samples()
+                .zip(&weights)
+                .map(|((t, x), w)| (t, x, ANALYSIS_TRAN, w.as_slice()));
+            *value = self
+                .circuit
+                .transient_derivative(&params[index], dc.into_iter().chain(tran))?;
             Ok(())
         })?;
         Ok(result)
@@ -422,7 +486,7 @@ impl AdjointTape {
     pub fn backward(&self, objective: &[f64]) -> Result<AdjointHeatmap> {
         let n = self.injectable.len();
         let mut current = vec![vec![0.; n]; self.biases.len()];
-        self.reverse(objective, |k, stage, lambda| {
+        self.reverse(self.terminal_weights(objective)?, |k, stage, lambda| {
             for (i, &l) in lambda.iter().enumerate() {
                 current[k][i] += l;
                 for hist in &stage.history {
@@ -431,7 +495,7 @@ impl AdjointTape {
                     }
                 }
             }
-        })?;
+        });
         let samples = self
             .biases
             .iter()

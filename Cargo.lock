@@ -26,11 +26,11 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "zams-api"
-version = "0.2.0-rc1"
+version = "0.2.0"
 
 [[package]]
 name = "zams-cli"
-version = "0.2.0-rc1"
+version = "0.2.0"
 dependencies = [
  "zams-api",
  "zams-osdi",
@@ -40,18 +40,18 @@ dependencies = [
 
 [[package]]
 name = "zams-detmath"
-version = "0.2.0-rc1"
+version = "0.2.0"
 
 [[package]]
 name = "zams-osdi"
-version = "0.2.0-rc1"
+version = "0.2.0"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "zams-solve"
-version = "0.2.0-rc1"
+version = "0.2.0"
 dependencies = [
  "zams-api",
  "zams-osdi",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "zams-vams"
-version = "0.2.0-rc1"
+version = "0.2.0"
 dependencies = [
  "zams-api",
 ]

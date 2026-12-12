@@ -12,6 +12,7 @@ mod floquet;
 mod forall;
 mod four;
 mod front;
+mod help;
 mod ledger;
 mod margin;
 mod measure;
@@ -25,6 +26,7 @@ mod rc;
 mod rerun;
 mod rescue;
 mod rf;
+mod rows;
 mod scaled;
 mod sim;
 mod soa;
@@ -50,46 +52,6 @@ use zams_solve::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FC: f64 = 1e-15;
 const PS: f64 = 1e-12;
-const HELP: &str = "Usage: zams COMMAND [OPTIONS]
-  compile   Compile Verilog-AMS to a native OSDI library and ams.toml
-  check-bin Compare native gm and charge across a deck geometry bin boundary
-  rc        Inspect or reduce a DSPF/SPEF parasitic RC network
-  forall    Explore concrete AMS boundary assignments and tick policies
-  cosim     Run closed-loop analog and SystemVerilog simulation from a JSON pin map
-  rerun     Replay edited SV against a checkpointed analog transient
-  wave      Measure, analyze, compare, or export indexed XWF2 recordings
-  zoom      Query the minimum and maximum of a recorded XWF2 time window
-  sim       Simulate a SPICE transient and print a probe waveform
-  pss       Shoot a forced or autonomous periodic steady-state orbit
-  pac       Compute small-signal frequency conversion on a periodic orbit
-  pnoise    Compute periodic white noise or autonomous oscillator phase noise
-  floquet   Compute Bloch multipliers and verify clock-loop instability thresholds
-  ledger    Estimate transient measurement error and report device and time-window blame
-  dbeta     KT5 SAR sizing demo for worst-decision reliability (alias: synthesize)
-  why       Explain structural singularities and conflicting ideal drivers
-  op        Tabulate native device operating-point variables
-  gm-id     Tabulate gm/|Id| over an independent-source DC sweep
-  soa       Monitor peak absolute voltage or branch current during a transient
-  dc        Solve a SPICE operating point or independent-source sweep
-  xf        Sweep complex gain from every independent source to a voltage output
-  tf        Report DC transfer gain and input and output resistances
-  sens      Tabulate DC and AC adjoint sensitivities
-  hb        Solve harmonic balance for a spectrum, PAC, PXF, or periodic noise
-  four      Integrate transient harmonics and report THD
-  fft       Compute the same harmonic table with a radix-2 FFT
-  noise     Compute output and input-referred noise power spectra
-  rf        Extract RF P1dB and third-order intercepts from a power sweep
-  sp        Compute RF scattering parameters, two-port noise figures and stability
-  stb       Measure directed loop gain and stability margins
-  ac        Compute the small-signal response around the DC operating point
-  mc        Sample DC operating points with seeded deck or source variations
-  prove     Estimate SAR decision risk and replay a counterexample in ngspice-47
-  rescue    Synthesize and verify a bounded SAR sampling policy
-  margin    Find a mismatch-driven decision flip and write a SPICE witness
-  multiverse Sweep transient load steps from a shared checkpoint
-  pvt       Run sim, upset or oscillator tuning curves across corner decks
-  upset     Rank sensitivities and bracket a decision flip
-Run zams COMMAND --help for arguments.";
 const UPSET_HELP: &str = "\
 Usage: zams upset --netlist FILE --strobe SEC --vdiff NODE_P,NODE_N [OPTIONS]
 
@@ -154,19 +116,32 @@ fn parse_flags_with(
         if !allowed.contains(&flag.as_str()) {
             return Err(format!("unknown option {flag}").into());
         }
-        // HB readouts and NF accept an optional inline operand.
-        let bare_mode = matches!(flag.as_str(), "--pac" | "--pxf" | "--pnoise" | "--nf")
-            && args
-                .peek()
-                .is_none_or(|next| next.starts_with("--") || next == "-h");
+        if flag == "--islands" {
+            args.next_if(|next| next == "report");
+        }
+        // These analysis modes accept an optional operand.
+        let bare_mode = matches!(
+            flag.as_str(),
+            "--pac" | "--pxf" | "--pnoise" | "--nf" | "--blocker" | "--load-pull"
+        ) && args
+            .peek()
+            .is_none_or(|next| next.starts_with("--") || next == "-h");
         let value = if bare_mode
             || matches!(
                 flag.as_str(),
                 "--p1db"
+                    | "--hot-s"
                     | "--mixed-mode"
+                    | "--sweep"
+                    | "--sp"
                     | "--spectrum"
                     | "--profile"
+                    | "--islands"
+                    | "--envelope"
+                    | "--adaptive"
+                    | "--periodic"
                     | "--autonomous"
+                    | "--cross-check"
                     | "--verify-ngspice"
                     | "--mc-2000"
                     | "--demo"
@@ -355,6 +330,7 @@ struct Deck {
 impl Deck {
     fn load(opts: &Options, cards: &cards::Cards) -> Result<Self> {
         let original = parse_spice_file(&opts.netlist)?;
+        crate::sim::noise::reject_unsupported(&original, "upset")?;
         if original
             .elements()
             .iter()
@@ -689,14 +665,16 @@ fn bracket(seed: f64, mut flips: impl FnMut(f64) -> Result<bool>) -> Result<(f64
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Result<Self> {
-        Self::in_dir(&env::temp_dir())
+        Self::in_dir(&std::path::absolute(env::temp_dir())?)
     }
 
     fn in_dir(parent: &Path) -> Result<Self> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let path = parent.join(format!("zams-{}-{stamp}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = parent.join(format!("zams-{}-{stamp}-{id}", std::process::id()));
         fs::create_dir(&path)?;
         Ok(Self(path))
     }
@@ -946,8 +924,9 @@ fn run() -> Result<()> {
         Some("compile") => compile::run(args.collect()),
         Some("soa") => soa::run(args.collect()),
         Some(
-            cmd @ ("hb" | "four" | "fft" | "dc" | "tf" | "xf" | "ac" | "sens" | "noise" | "stb"
-            | "sp" | "rf" | "mc" | "op" | "gm-id"),
+            cmd @ ("hb" | "four" | "fft" | "dc" | "tf" | "xf" | "ac" | "acmatch" | "dcmatch"
+            | "tranmatch" | "stbmatch" | "sens" | "noise" | "stb" | "sp" | "rf" | "mc"
+            | "op" | "gm-id"),
         ) => analysis::run(cmd, args.collect()),
         Some("multiverse") => multiverse::run(args.collect()),
         Some("forall" | "symbolic-x") => forall::run(args.collect()),
@@ -979,10 +958,10 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("--help" | "-h") => {
-            println!("{HELP}");
+            println!("{}", help::usage());
             Ok(())
         }
-        Some(cmd) => Err(format!("unknown subcommand {cmd:?} (see --help)").into()),
+        Some(cmd) => Err(help::unknown(cmd).into()),
     }
 }
 

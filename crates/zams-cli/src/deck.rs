@@ -1,3 +1,4 @@
+mod typed;
 use crate::{compile, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
@@ -5,8 +6,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+pub(crate) use typed::TypedLaw;
 use zams_solve::{linear::SparseFactor, Circuit, Node, SpiceDeck};
-use zams_vams::{compile_typed_vams_for_circuit, Diagnostic, ElaborateOptions, TypedAnalogIr};
+use zams_vams::Diagnostic;
 
 fn typed_diagnostic(path: &Path, d: Diagnostic) -> String {
     format!(
@@ -84,7 +86,7 @@ pub(super) struct LoadedDeck {
     pub(super) line_domain: crate::mtline::Domain,
     pub rf: crate::rf::Deck,
     pub(super) nports: Vec<crate::touchstone::Bound>,
-    typed: Option<(Arc<TypedAnalogIr>, PathBuf)>,
+    pub(crate) typed: Vec<(Arc<TypedLaw>, PathBuf)>,
     pub four: Vec<crate::four::Request>,
     pub soa: Vec<crate::soa::Monitor>,
     pub measures: Vec<crate::measure::Measure>,
@@ -128,6 +130,11 @@ impl LoadedDeck {
         }
         probe.resolve(circuit)
     }
+    pub fn has_dc_source(&self, local: &str) -> bool {
+        let name = self.name(local);
+        self.base.elements().iter().any(|e| matches!(e.kind, 'v' | 'i') && e.name.eq_ignore_ascii_case(name))
+            || self.extra.iter().any(|(extra, _)| matches!(extra, crate::devices::Extra::FileSource { name: source, .. } if source.eq_ignore_ascii_case(name)))
+    }
     pub fn set_dc_source(&mut self, name: &str, value: f64) -> Result<()> {
         for (extra, _) in &mut self.extra {
             if let crate::devices::Extra::FileSource {
@@ -161,23 +168,27 @@ impl LoadedDeck {
         time: f64,
     ) -> Result<Circuit> {
         let mut circuit = builder.build()?;
-        self.check_idt(|| {
-            let bias =
-                self.resistances(&circuit)?
-                    .operating_point(&mut circuit, time, None, None)?;
-            Self::factor_dc(&circuit, time, &bias)
-        })?;
+        self.validate_feedback_dc(&mut circuit, time)?;
         Ok(circuit)
     }
 
-    fn check_idt(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
-        if let Some((site, path)) = self
+    pub fn validate_feedback_dc(&self, circuit: &mut Circuit, time: f64) -> Result<()> {
+        self.check_feedback_dc(|| {
+            let bias = self
+                .resistances(circuit)?
+                .operating_point(circuit, time, None, None)?;
+            Self::factor_dc(circuit, time, &bias)
+        })
+    }
+
+    fn check_feedback_dc(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        if let Some((path, (site, operator))) = self
             .typed
-            .as_ref()
-            .and_then(|(ir, path)| ir.integrator_sites().next().map(|site| (site, path)))
+            .iter()
+            .find_map(|(law, path)| law.dc_feedback_site().map(|site| (path, site)))
         {
             check().map_err(|e| format!(
-                "{}:{}:{}: cannot establish closed-loop idt DC operating point (open loop or DC-singular circuit): {e}",
+                "{}:{}:{}: cannot establish closed-loop {operator} DC operating point (open loop or DC-singular circuit): {e}",
                 path.display(), site.line, site.col))?;
         }
         Ok(())
@@ -196,11 +207,15 @@ impl LoadedDeck {
     }
 
     pub fn check_swept_bias(&self, circuit: &Circuit, bias: &[f64]) -> Result<()> {
-        self.check_idt(|| Self::factor_dc(circuit, 0., bias))
+        self.check_feedback_dc(|| Self::factor_dc(circuit, 0., bias))
     }
 
     pub fn builder(&self) -> Result<zams_solve::CircuitBuilder> {
         Ok(self.assemble(false, None)?.0)
+    }
+
+    pub fn builder_from(&self, base: &SpiceDeck) -> Result<zams_solve::CircuitBuilder> {
+        Ok(self.assemble_with_fingerprint(base, false, None, false)?.0)
     }
 
     pub fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
@@ -213,7 +228,7 @@ impl LoadedDeck {
         capture_noise: bool,
         channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
     ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
-        self.assemble_with_fingerprint(capture_noise, channels, false)
+        self.assemble_with_fingerprint(&self.base, capture_noise, channels, false)
     }
 
     pub fn restart(
@@ -226,11 +241,11 @@ impl LoadedDeck {
         let mut image = std::fs::File::open(path)?;
         match Simulator::from_analog_checkpoint(circuit, config.clone(), true, &mut image) {
             Err(zams_api::AmsError::ProtocolViolation(msg))
-                if self.typed.is_some()
+                if !self.typed.is_empty()
                     && msg == "analog checkpoint circuit or configuration mismatch" =>
             {
                 std::io::Seek::rewind(&mut image)?;
-                let (builder, _) = self.assemble_with_fingerprint(false, None, true)?;
+                let (builder, _) = self.assemble_with_fingerprint(&self.base, false, None, true)?;
                 Ok(Simulator::from_analog_checkpoint(
                     self.finish_circuit(builder)?,
                     config,
@@ -242,17 +257,28 @@ impl LoadedDeck {
         }
     }
 
+    pub fn check_transient_noise(&self) -> Result<()> {
+        if self
+            .typed
+            .iter()
+            .any(|(law, _)| !law.ir.flicker_rows().is_empty())
+        {
+            return Err(
+                "typed transient noise does not support a declared 1/f flicker source".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn assemble_with_fingerprint(
         &self,
+        base: &SpiceDeck,
         capture_noise: bool,
         mut channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
         legacy_fingerprint: bool,
     ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
         // DeckPlan validates native library paths before handing out a point.
-        let mut b = unsafe {
-            self.base
-                .circuit_builder_cached(&mut self.cache.lock().unwrap())?
-        };
+        let mut b = unsafe { base.circuit_builder_cached(&mut self.cache.lock().unwrap())? };
         self.rf.stamp(&mut b)?;
         for line in &self.rf.lines {
             line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
@@ -279,7 +305,8 @@ impl LoadedDeck {
             rc.stamp(&mut b);
         }
         let mut noise = None;
-        if let Some((ir, path)) = &self.typed {
+        for (law, path) in &self.typed {
+            let ir = &law.ir;
             let mut ports = BTreeMap::new();
             let mut bound = BTreeSet::new();
             for port in ir.top_ports() {
@@ -291,11 +318,12 @@ impl LoadedDeck {
                 }
                 ports.insert(port, node);
             }
-            let nodes = ir
-                .nodes()
+            let mut nodes = law
+                .terminals()
                 .iter()
                 .map(|name| ports.get(name).copied().unwrap_or_else(|| b.private_node()))
                 .collect();
+            law.stamp_filters(&mut b, &mut nodes);
             let temp_c = self
                 .options
                 .get("temp")
@@ -331,6 +359,19 @@ pub(super) fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result
     load_analysis_deck(path, flags, false)
 }
 
+/// A standalone cosimulation uses the same die as trial zero of a batch.
+pub(super) fn load_cosim_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
+    let (cards, parasitics) = load_inputs(path, flags, false, Some("tran"))?;
+    let plan = DeckPlan::new(&cards, flags, parasitics)?;
+    if plan.template.point_count() != 1 {
+        return Err(
+            "this command requires a single deck point; use cosim --sweep for scalar results"
+                .into(),
+        );
+    }
+    plan.point_for_run(0, 0, &ModelCache::default())
+}
+
 pub(super) fn load_analysis_deck(
     path: &Path,
     flags: &BTreeMap<String, String>,
@@ -340,7 +381,7 @@ pub(super) fn load_analysis_deck(
         && flags.contains_key("--period")
         && flags.contains_key("--top-k")
         && !flags.contains_key("--autonomous");
-    let (cards, parasitics) = load_inputs_with_line_meters(path, flags, meters)?;
+    let (cards, parasitics) = load_inputs(path, flags, meters, None)?;
     let mut plan = DeckPlan::new(&cards, flags, parasitics)?;
     plan.noise_analysis = noise_analysis;
     if plan.template.point_count() != 1 {
@@ -356,7 +397,7 @@ pub(super) struct DeckPlan<'a> {
     pub sp_analysis: bool,
     pub hb_analysis: bool,
     pub line_domain: crate::mtline::Domain,
-    spectre: Option<&'a crate::spectre::Template>,
+    mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
     variation: crate::spectre::statistics::Variation,
     inputs: BTreeSet<PathBuf>,
@@ -365,21 +406,19 @@ pub(super) struct DeckPlan<'a> {
     routing_libraries: Mutex<BTreeMap<PathBuf, Arc<zams_osdi::OsdiLibrary>>>,
     parasitics: Option<Arc<crate::rc::Network>>,
     artifact: Option<compile::Artifact>,
-    pub typed: Option<Arc<TypedAnalogIr>>,
+    typed: Option<Arc<TypedLaw>>,
     flags: &'a BTreeMap<String, String>,
 }
 type Inputs = (crate::cards::Cards, Option<Arc<crate::rc::Network>>);
-pub(super) fn load_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {
-    load_inputs_with_line_meters(path, flags, false)
-}
-pub(super) fn load_inputs_with_line_meters(
+pub(super) fn load_inputs(
     path: &Path,
     flags: &BTreeMap<String, String>,
     meters: bool,
+    analysis: Option<&str>,
 ) -> Result<Inputs> {
-    let mut cards = crate::cards::Cards::load_with_line_meters(path, meters)?;
+    let mut cards = crate::cards::Cards::load_with_line_meters(path, meters, analysis)?;
     // Only Spectre readout cards can implicitly select a sideband ranking.
-    if cards.spectre.is_none() {
+    if cards.spectre.is_empty() {
         cards.meter_native_lines &=
             flags.contains_key("--top-k") || flags.contains_key("--sideband");
     }
@@ -397,43 +436,63 @@ pub(super) fn load_inputs_with_line_meters(
     Ok((cards, network))
 }
 impl<'a> DeckPlan<'a> {
+    pub fn typed_ir(&self) -> Option<&zams_vams::TypedAnalogIr> {
+        self.typed.as_ref().map(|law| law.ir.as_ref())
+    }
+
     pub fn new(
         cards: &'a crate::cards::Cards,
         flags: &'a BTreeMap<String, String>,
         parasitics: Option<Arc<crate::rc::Network>>,
     ) -> Result<Self> {
-        if flags.contains_key("--variation") && cards.statistics.is_none() {
-            return Err("--variation requires a Spectre statistics block".into());
+        Self::with_grid_ledger(cards, flags, parasitics, None)
+    }
+
+    pub fn with_grid_ledger(
+        cards: &'a crate::cards::Cards,
+        flags: &'a BTreeMap<String, String>,
+        parasitics: Option<Arc<crate::rc::Network>>,
+        grid: Option<&crate::front::DrawLedger>,
+    ) -> Result<Self> {
+        let spice_draws = cards.lines.iter().any(|line| {
+            let (cmd, args) = crate::cards::split(&line.text);
+            crate::cards::is_include(cmd) || crate::front::statistical_expression(args)
+        });
+        if flags.contains_key("--variation")
+            && cards.statistics.is_none()
+            && !(cards.spectre.is_empty() && spice_draws && flags["--variation"] == "mismatch")
+        {
+            return Err(
+                "--variation requires a Spectre statistics block or SPICE mismatch draws".into(),
+            );
         }
         let seed = flags
             .get("--param-seed")
             .map(|s| s.parse())
             .transpose()?
             .unwrap_or(0);
+        let key = crate::front::DrawKey::new(seed, 0);
         let template = crate::front::Template::with_pins(
             cards,
             seed,
             parasitics.clone().filter(|rc| rc.has_pins()),
+            grid.map_or(key, |ledger| key.frozen(ledger)),
         )?;
+        if grid.is_some_and(|g| !g.is_empty()) {
+            return Err(
+                "mismatch analysis requires sweep coordinates independent of statistical draws"
+                    .into(),
+            );
+        }
         let mut inputs = cards.inputs.clone();
         let typed = if let Some(path) = flags.get("--typed-vams") {
             if flags.contains_key("--vams") {
                 return Err("choose one of --typed-vams and --vams".into());
             }
             let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let options = ElaborateOptions {
-                top_module: flags.get("--top").cloned(),
-                ..Default::default()
-            };
-            let located = |d| typed_diagnostic(Path::new(path), d);
-            let ir = compile_typed_vams_for_circuit(&source, &options)
-                .map_err(|ds| ds.into_iter().map(located).collect::<Vec<_>>().join("\n"))?;
-            // Delay sites become ordinary current contributions during instance binding.
-            if ir.delay_taps().is_empty() {
-                ir.validate_current_law().map_err(located)?;
-            }
+            let law = TypedLaw::compile(&source, Path::new(path), flags.get("--top").cloned())?;
             inputs.insert(Path::new(path).canonicalize()?);
-            Some(Arc::new(ir))
+            Some(Arc::new(law))
         } else {
             None
         };
@@ -457,12 +516,8 @@ impl<'a> DeckPlan<'a> {
             sp_analysis: false,
             hb_analysis: false,
             line_domain: crate::mtline::Domain::Transient,
-            resample_params: cards.statistics.is_some()
-                || cards.lines.iter().any(|line| {
-                    let (cmd, args) = crate::cards::split(&line.text);
-                    crate::cards::is_include(cmd) || crate::front::statistical_expression(args)
-                }),
-            spectre: cards.spectre.as_ref(),
+            resample_params: cards.statistics.is_some() || spice_draws,
+            mismatch: &cards.mismatch,
             statistics: cards.statistics.as_ref(),
             variation: crate::spectre::statistics::Variation::parse(
                 flags.get("--variation").map_or("all", String::as_str),
@@ -478,31 +533,60 @@ impl<'a> DeckPlan<'a> {
         })
     }
     pub fn point(&self, index: usize, cache: &ModelCache) -> Result<LoadedDeck> {
-        self.build_point(index, None, cache)
+        self.build_point(index, None, self.template.draw_key(0), cache)
     }
     pub fn point_for_run(&self, index: usize, run: u64, cache: &ModelCache) -> Result<LoadedDeck> {
-        self.build_point(index, Some(run), cache)
+        self.build_point(
+            index,
+            Some(self.variation),
+            self.template.draw_key(run),
+            cache,
+        )
+    }
+    pub fn mismatch_probe(&self, index: usize) -> Result<&str> {
+        let template = self.template.spectre_at(index)?;
+        self.flags
+            .get("--probe")
+            .map(String::as_str)
+            .or_else(|| template.and_then(|t| t.mismatch.probe.as_deref()))
+            .or(self.mismatch.probe.as_deref())
+            .ok_or_else(|| {
+                "mismatch analysis requires --probe or an output on the selected Spectre card"
+                    .into()
+            })
+    }
+
+    pub fn frozen_point(
+        &self,
+        index: usize,
+        ledger: &crate::front::DrawLedger,
+        cache: &ModelCache,
+    ) -> Result<LoadedDeck> {
+        self.build_point(
+            index,
+            Some(crate::spectre::statistics::Variation::Mismatch),
+            self.template.draw_key(0).frozen(ledger),
+            cache,
+        )
     }
     fn build_point(
         &self,
         index: usize,
-        run: Option<u64>,
+        variation: Option<crate::spectre::statistics::Variation>,
+        key: crate::front::DrawKey,
         cache: &ModelCache,
     ) -> Result<LoadedDeck> {
         let coordinates = self.template.coordinates(index)?;
-        let stats = run
-            .and(self.statistics)
-            .map(|s| crate::spectre::statistics::Trial::new(s, self.variation));
-        let run = run.unwrap_or(0);
+        let spectre = self.template.spectre_at(index)?;
+        let stats = variation
+            .zip(self.statistics)
+            .map(|(v, s)| crate::spectre::statistics::Trial::new(s, v));
         let elaborate = || {
             let mut inputs = self.inputs.clone();
-            let sampled = match (
-                self.spectre.and_then(|t| t.sampling.as_ref()),
-                stats.as_ref(),
-            ) {
+            let sampled = match (spectre.and_then(|t| t.sampling.as_ref()), stats.as_ref()) {
                 (Some(layout), Some(trial)) => Some(layout.sample(
-                    coordinates.clone(),
-                    self.template.draw_key(run),
+                    self.template.point_parameters(index)?,
+                    key,
                     trial,
                     &mut inputs,
                 )?),
@@ -510,7 +594,7 @@ impl<'a> DeckPlan<'a> {
             };
             let deck = self.template.elaborate_sample(
                 index,
-                run,
+                key,
                 &mut inputs,
                 stats.as_ref(),
                 sampled.as_ref(),
@@ -522,7 +606,8 @@ impl<'a> DeckPlan<'a> {
                 Some(trial) => trial.replay(elaborate)?,
                 None => elaborate()?,
             };
-        let spectre = sampled.as_ref().or(self.spectre);
+        let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
+        let spectre = sampled.as_ref().or(spectre);
         if let Some(lib) = self.flags.get("--osdi") {
             deck.libraries.insert(0, lib.into());
         }
@@ -598,12 +683,17 @@ impl<'a> DeckPlan<'a> {
         {
             resolve_alias(branch);
         }
-        let grids = spectre
+        let mut grids = spectre
             .map(|t| t.frequency_grids(&mut deck, &mut rf))
             .transpose()?
             .unwrap_or_default();
+        if let Some(grid) = mismatch.bind(&mut deck)? {
+            grids.insert("ac".into(), grid);
+        }
         rf.order_ports()?;
-        let needs_noise = self.noise_analysis
+        let needs_noise = self.flags.contains_key("--noise-fmax")
+            || deck.options.contains_key("trannoise_fmax")
+            || self.noise_analysis
             || (self.hb_analysis && rf.hb_readouts.contains_key("hbnoise"))
             || (self.sp_analysis && rf.noise.unwrap_or(true) && rf.analyzed_ports().len() == 2);
         router.bind(&mut deck, &self.routing_libraries, needs_noise)?;
@@ -620,7 +710,9 @@ impl<'a> DeckPlan<'a> {
             typed: self
                 .typed
                 .clone()
-                .zip(self.flags.get("--typed-vams").map(PathBuf::from)),
+                .zip(self.flags.get("--typed-vams").map(PathBuf::from))
+                .into_iter()
+                .collect(),
             aliases,
             grids,
             base: deck,

@@ -1,0 +1,574 @@
+use super::{success, xezim, Bench};
+use std::process::Output;
+
+const DECK: &str = "noisy randomized die
+.param offset=agauss(0.5,0.2,1)
+Vdie die 0 {offset}
+Vdd vdd 0 1
+Rpad pad out 1k
+Cout out 0 10f
+.tran 0.5p 80p
+.meas tran peak max v(out)
+.end";
+const SV: &str = "`timescale 1ps/1fs
+module dut(input sense, output reg drive);
+initial begin drive=0; #17 drive=1; #39 drive=0; end
+endmodule";
+const INPUT: &[&str] = &[
+    "--netlist",
+    "dut.sp",
+    "--sv",
+    "dut.sv",
+    "--top",
+    "dut",
+    "--connect",
+    "map.json",
+];
+const PROBES: &str = "v(die),v(out),d(drive),d(sense)";
+const NOISE: &[&str] = &[
+    "--noise-fmax",
+    "50g",
+    "--noise-seed",
+    "18446744073709551615",
+    "--param-seed",
+    "137",
+];
+
+fn bench() -> Bench {
+    let b = Bench::new();
+    b.put("dut.sp", DECK);
+    b.put("dut.sv", SV);
+    b.put(
+        "map.json",
+        r#"{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}"#,
+    );
+    b
+}
+
+pub(super) fn mc(b: &Bench, runs: &str, threads: &str, flags: &[&str]) -> Output {
+    b.run(
+        &[
+            &[
+                "mc",
+                "--analysis",
+                "cosim",
+                "--runs",
+                runs,
+                "--threads",
+                threads,
+            ],
+            INPUT,
+            flags,
+        ]
+        .concat(),
+    )
+}
+
+fn backends() -> Vec<(&'static str, String)> {
+    let mut bins = vec![("icarus", "iverilog".into())];
+    if let Some(bin) = xezim::binary() {
+        bins.push(("xezim", bin.to_str().unwrap().into()));
+    }
+    bins
+}
+
+#[test]
+fn run_zero_matches_standalone_and_batch_bytes_match_across_backends() {
+    let b = bench();
+    let mut baseline = None;
+    for (backend, bin) in backends() {
+        let flags = [
+            &["--sv-backend", backend, "--sv-bin", &bin, "--probe", PROBES][..],
+            NOISE,
+        ]
+        .concat();
+        let standalone = success(
+            b.run(
+                &[
+                    &["cosim"][..],
+                    INPUT,
+                    &flags,
+                    &[
+                        "--wave",
+                        &format!("{backend}.xwf2"),
+                        "--event-log",
+                        &format!("{backend}.events"),
+                    ],
+                ]
+                .concat(),
+            ),
+        );
+        let csv = success(mc(&b, "1", "1", &flags));
+        let mut lines = csv.lines();
+        let columns = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        let row = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(lines.next(), None);
+        assert_eq!(
+            columns,
+            [
+                "run",
+                "status",
+                "v(die)",
+                "v(out)",
+                "d(drive)",
+                "d(sense)",
+                "peak",
+                "committed_trajectory_hash",
+                "event_log_hash"
+            ]
+        );
+        assert_eq!(row.len(), columns.len());
+        assert_eq!(&row[..2], ["0", "ok"]);
+        for (&label, &v) in columns[2..].iter().zip(&row[2..]) {
+            let (_, reference) = standalone
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(name, _)| name.trim() == label)
+                .unwrap();
+            if label.ends_with("_hash") {
+                assert_eq!(v, reference, "{label}");
+            } else {
+                assert_eq!(
+                    v.parse::<f64>().unwrap().to_bits(),
+                    reference.trim().parse::<f64>().unwrap().to_bits(),
+                    "{label}"
+                );
+            }
+        }
+        let csv = success(mc(&b, "24", "1", &flags));
+        let json_flags = [&flags[..], &["--format", "json"]].concat();
+        let json = success(mc(&b, "24", "1", &json_flags));
+        assert_eq!(csv, success(mc(&b, "24", "20", &flags)));
+        assert_eq!(json, success(mc(&b, "24", "20", &json_flags)));
+        let rows = csv
+            .lines()
+            .skip(1)
+            .map(|r| r.split(',').collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 24);
+        assert_eq!(rows[0], row);
+        assert_ne!(rows[0][2], rows[1][2]);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[0], i.to_string());
+            assert_eq!(row[1], "ok");
+            // Check string hashes and numeric fields in the JSON rendering.
+            assert!(json.contains(&format!(
+                r#"[{},"ok",{},"{}","{}"]"#,
+                row[0],
+                row[2..7].join(","),
+                row[7],
+                row[8]
+            )));
+        }
+        if let Some(expected) = baseline.replace((csv.clone(), json.clone())) {
+            assert_eq!(expected, (csv, json));
+        }
+    }
+    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+}
+
+#[test]
+fn deck_noise_stream_is_independent_of_parameter_draws() {
+    let b = bench();
+    b.put(
+        "dut.sp",
+        &DECK.replace(
+            ".end",
+            ".trannoise fmax=50g seed=18446744073709551615\n.end",
+        ),
+    );
+    let run = |param| {
+        success(mc(
+            &b,
+            "4",
+            "2",
+            &["--param-seed", param, "--probe", "v(die),v(out)"],
+        ))
+    };
+    let first = run("1");
+    let second = run("2");
+    let fields = |s: &str, column| {
+        s.lines()
+            .skip(1)
+            .map(|r| r.split(',').nth(column).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_ne!(fields(&first, 2), fields(&second, 2));
+    assert_eq!(fields(&first, 3), fields(&second, 3));
+    assert_ne!(fields(&first, 3)[0], fields(&first, 3)[1]);
+    b.put(
+        "dut.sp",
+        &DECK.replace(".end", ".trannoise fmax=50g seed=1\n.end"),
+    );
+    let other_noise = run("1");
+    assert_eq!(fields(&first, 2), fields(&other_noise, 2));
+    assert_ne!(fields(&first, 3), fields(&other_noise, 3));
+}
+
+#[test]
+fn fatal_dies_keep_their_row_and_schema_errors_leave_stdout_empty() {
+    let b = bench();
+    b.put(
+        "dut.sv",
+        &SV.replace(
+            "#17 drive=1;",
+            "#2 if (sense === 1'b1) $fatal(1, \"bad die\"); #15 drive=1;",
+        ),
+    );
+    let flags = [
+        "--source", "Vdie", "--mean", "0.5", "--sigma", "0.5", "--seed", "123", "--probe",
+        "v(die)", "--format", "json",
+    ];
+    let mut baseline = None;
+    for (backend, bin) in backends() {
+        let flags = [&flags[..], &["--sv-backend", backend, "--sv-bin", &bin]].concat();
+        let out = mc(&b, "24", "20", &flags);
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        let json = success(out);
+        let failed = json.matches(r#""failed",null,null,null,null"#).count();
+        assert!(failed > 0 && failed < 24, "{json}");
+        assert_eq!(failed, errors.matches("MC run ").count());
+        assert_eq!(json, success(mc(&b, "24", "1", &flags)));
+        if let Some(expected) = baseline.replace(json.clone()) {
+            assert_eq!(expected, json);
+        }
+    }
+    for (flag, value) in [("--probe", "d(absent)"), ("--errpreset", "invalid")] {
+        let out = mc(&b, "4", "4", &[flag, value]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    }
+    b.put("dut.sp", &DECK.replace(".end", ".options reltol=-1\n.end"));
+    let invalid = mc(&b, "4", "4", &[]);
+    assert!(
+        !invalid.status.success() && invalid.stdout.is_empty(),
+        "{invalid:?}"
+    );
+    b.put("dut.sp", DECK);
+    b.put("dut.sv", &SV.replace("drive=1", "drive=invalid_expr"));
+    let out = mc(&b, "4", "4", &[]);
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn cosim_startup_and_protocol_failures_are_trial_local() {
+    let b = bench();
+    b.put("dut.sp", "capacitive load\nCload gate 0 1p\n.tran 1p 4p");
+    b.put(
+        "dut.sv",
+        "module dut(output [63:0] v); assign v=$realtobits(1.0); endmodule",
+    );
+    for (dc, code) in [
+        ("", "COSIM-FLOATING-DC-NODE"),
+        (r#","dc_v":0"#, "COSIM-DC-MISMATCH"),
+    ] {
+        b.put(
+            "map.json",
+            &format!(r#"{{"d2a_real":[{{"port":"v","node":"gate","r_ohm":1{dc}}}]}}"#),
+        );
+        let output = mc(&b, "4", "4", &["--probe", "r(v)"]);
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        let csv = success(output);
+        assert_eq!(errors.matches(code).count(), 4, "{errors}");
+        for i in 0..4 {
+            assert_eq!(csv.lines().nth(i + 1).unwrap(), format!("{i},failed,,,"));
+        }
+        let invalid = mc(&b, "4", "4", &["--probe", "r(absent)"]);
+        assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn one_compile_and_bounded_parent_rss_through_256_isolated_trials() {
+    use std::{
+        collections::BTreeSet,
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+
+    for (backend, bin) in backends() {
+        let b = bench();
+        // Every invocation records its parent zams process's high-water RSS.
+        // A wrapper delegates to the real compiled simulator for all 256 dies.
+        let compile = r#"echo compile >> "$here/builds""#;
+        let sample = r#"awk -v dir="$TMPDIR" '/^VmHWM:/ {print $2, dir}' "/proc/$PPID/status" >> "$here/starts""#;
+        let script = |name, body: &str| {
+            b.put(
+                name,
+                &format!("#!/bin/sh\nset -eu\nhere=$(dirname \"$0\")\n{body}\n"),
+            );
+            fs::set_permissions(b.0.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        if backend == "icarus" {
+            script("compiler", &format!("{compile}\nexec iverilog \"$@\""));
+            script("vvp", &format!("{sample}\nexec vvp \"$@\""));
+        } else {
+            symlink(bin, b.0.join("xezim")).unwrap();
+            script("compiler", &format!("if [ \"$1\" = --compile ]; then {compile}; else {sample}; fi\nexec \"$here/xezim\" \"$@\""));
+        }
+        let flags = [
+            &[
+                "--sv-backend",
+                backend,
+                "--sv-bin",
+                "./compiler",
+                "--probe",
+                PROBES,
+            ][..],
+            NOISE,
+        ]
+        .concat();
+        let csv = success(mc(&b, "256", "4", &flags));
+        assert_eq!(csv.lines().count(), 257);
+        assert_eq!(csv.matches(",ok,").count(), 256);
+        assert_eq!(b.bytes("builds"), b"compile\n");
+        let starts = String::from_utf8(b.bytes("starts")).unwrap();
+        let rows: Vec<_> = starts
+            .lines()
+            .map(|line| line.split_once(' ').unwrap())
+            .collect();
+        assert_eq!(rows.len(), 256);
+        assert_eq!(
+            rows.iter()
+                .map(|(_, dir)| dir)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            256
+        );
+        let rss = |range: std::ops::Range<usize>| {
+            rows[range]
+                .iter()
+                .map(|(kb, _)| kb.parse::<usize>().unwrap())
+                .max()
+                .unwrap()
+        };
+        let warm = rss(0..64);
+        let final_peak = rss(192..256);
+        eprintln!("{backend} 4 workers, 256 trials: parent peak {warm} KiB by launch 64, {final_peak} KiB by launch 256");
+        assert!(
+            final_peak <= warm + 2048,
+            "{backend} parent RSS grew {warm} -> {final_peak} KiB"
+        );
+    }
+}
+
+#[test]
+fn named_spectre_dies_and_unresolved_measures_match_standalone() {
+    let b = bench();
+    b.put(
+        "source.scs",
+        "simulator lang=spectre
+parameters p=0.5
+statistics { process { vary p dist=gauss std=0.2 } }
+Bias (die 0) vsource dc=p
+Supply (vdd 0) vsource dc=1
+",
+    );
+    b.put("load.sp", "load island\nVdd vdd 0 1\nR1 pad out 1k\nC1 out 0 10f\n.tran 1p 80p\n.meas tran miss when v(out)=2 rise=1");
+    b.put(
+        "map.json",
+        r#"{"islands":{"src":"source.scs","load":"load.sp"},"sample_ps":3,
+        "d2a":[{"port":"drive","node":"load.pad"}],"a2d":[{"port":"sense","node":"src.die"}]}"#,
+    );
+    let flags = &[
+        "--sv",
+        "dut.sv",
+        "--top",
+        "dut",
+        "--connect",
+        "map.json",
+        "--mode",
+        "sampled",
+        "--probe",
+        "v(src.die),v(load.out)",
+        "--param-seed",
+        "12",
+    ];
+    let cold = success(b.run(&[&["cosim"][..], flags].concat()));
+    let csv = success(b.run(&[&["mc", "--analysis", "cosim", "--runs", "8"][..], flags].concat()));
+    let rows = csv
+        .lines()
+        .skip(1)
+        .map(|s| s.split(',').collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 8);
+    assert_ne!(rows[0][2], rows[1][2]);
+    assert!(rows.iter().all(|r| r[1] == "unresolved" && r[4].is_empty()));
+    assert!(cold.contains("load.miss = unresolved"));
+    for (i, name) in [(2, "v(src.die)"), (3, "v(load.out)")] {
+        let reference = cold
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} = ")))
+            .unwrap();
+        assert_eq!(
+            rows[0][i].parse::<f64>().unwrap().to_bits(),
+            reference.parse::<f64>().unwrap().to_bits()
+        );
+    }
+    assert!(cold.contains(&format!("committed_trajectory_hash={}", rows[0][5])));
+    assert!(cold.contains(&format!("event_log_hash={}", rows[0][6])));
+}
+
+#[test]
+fn swept_stops_and_relative_rom_reads_follow_each_point() {
+    let b = bench();
+    b.put("rom.hex", "1\n");
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module dut(input sense, output reg drive);
+reg rom[0:0];
+initial begin $readmemh(\"rom.hex\", rom); drive=rom[0]; #15 drive=0; end
+endmodule",
+    );
+    b.put(
+        "dut.sp",
+        &DECK.replace(".tran 0.5p 80p", ".step param k list 1 2\n.tran 1p {k*10p}"),
+    );
+    for mode in ["event", "sampled"] {
+        let csv = success(mc(&b, "2", "2", &["--mode", mode, "--probe", "d(drive)"]));
+        let rows: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|s| s.split(',').take(4).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ["1", "0", "ok", "1"],
+                ["1", "1", "ok", "1"],
+                ["2", "0", "ok", "0"],
+                ["2", "1", "ok", "0"]
+            ]
+        );
+    }
+}
+
+#[test]
+fn sampled_stops_retime_each_peer_and_invalid_stops_fail_only_their_row() {
+    let b = bench();
+    // drive rises at 17 ps, so its final value distinguishes the two valid stops.
+    b.put(
+        "dut.sp",
+        &DECK.replace("80p", "{if(offset<0.4,10p,if(offset>0.6,10.5p,20p))}"),
+    );
+    for mode in ["event", "sampled"] {
+        let flags = [
+            "--mode",
+            mode,
+            "--probe",
+            "v(die),d(drive)",
+            "--param-seed",
+            "2",
+        ];
+        let out = mc(&b, "24", "4", &flags);
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        let csv = success(out);
+        assert_eq!(csv, success(mc(&b, "24", "1", &flags)));
+        assert!(csv.lines().nth(1).unwrap().starts_with("0,failed,"));
+        assert!(csv.lines().nth(2).unwrap().starts_with("1,ok,"));
+        let mut counts = [0; 3];
+        for (run, line) in csv.lines().skip(1).enumerate() {
+            let row: Vec<_> = line.split(',').collect();
+            assert_eq!(row[0], run.to_string());
+            if row[1] == "failed" {
+                assert!(row[2..].iter().all(|field| field.is_empty()), "{line}");
+                assert!(
+                    errors.contains(&format!(
+                        "MC run {run}: transient stop must be a whole number"
+                    )),
+                    "{errors}"
+                );
+                counts[2] += 1;
+            } else {
+                assert_eq!(row[1], "ok");
+                let offset: f64 = row[2].parse().unwrap();
+                assert!(offset <= 0.6);
+                let high = usize::from(offset >= 0.4);
+                assert_eq!(row[3], high.to_string());
+                counts[high] += 1;
+            }
+        }
+        assert_eq!(counts.iter().sum::<usize>(), 24);
+        assert!(counts.iter().all(|n| *n > 0), "{counts:?}");
+    }
+}
+
+#[test]
+fn failed_first_deck_elaboration_still_publishes_later_draws() {
+    let b = bench();
+    b.put(
+        "dut.sp",
+        &DECK.replace("Vdie die 0 {offset}", "Vdie die 0 {sqrt(0.6-offset)}"),
+    );
+    let out = mc(&b, "2", "2", &["--param-seed", "2", "--probe", "v(die)"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("MC run 0:"),
+        "{out:?}"
+    );
+    let csv = success(out);
+    assert!(csv.lines().nth(1).unwrap().starts_with("0,failed,"));
+    assert!(csv.lines().nth(2).unwrap().starts_with("1,ok,"));
+}
+
+#[test]
+fn invalid_sampled_diode_model_fails_only_its_trial() {
+    let b = bench();
+    b.put(
+        "dut.sp",
+        "sampled diode
+Vdd vdd 0 1
+Vdie die 0 0.5
+Rpad pad 0 1k
+Dsample 0 die md
+.param x=agauss(1u,1u,1)
+.model md D(bv=5 ibv={x})
+.tran 1p 5p",
+    );
+    let out = mc(&b, "32", "4", &[]);
+    let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+    let csv = success(out);
+    assert_eq!(csv.lines().count(), 33);
+    let failed = csv.matches(",failed,").count();
+    assert!(failed > 0 && failed < 32, "{csv}");
+    assert_eq!(
+        errors
+            .matches("diode IBV must be finite and positive")
+            .count(),
+        failed,
+        "{errors}"
+    );
+}
+
+#[test]
+fn qualified_source_checks_hierarchical_and_island_owners() {
+    let b = bench();
+    b.put(
+        "dut.sp",
+        &DECK.replace(
+            ".end",
+            ".subckt cell p\nVbias p 0 0.25\n.ends\nX1 voltage cell\n.end",
+        ),
+    );
+    b.put("map.json", r#"{"islands":{"x1":"die.sp"},"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}"#);
+    let flags = [
+        "--source",
+        "x1.vbias",
+        "--mean",
+        "0.75",
+        "--sigma",
+        "0",
+        "--probe",
+        "v(voltage)",
+    ];
+    b.put("die.sp", "second die\nVbias vdd 0 1");
+    let out = mc(&b, "1", "1", &flags);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ambiguous"),
+        "{out:?}"
+    );
+    b.put("die.sp", "second die\nVdd vdd 0 1");
+    let csv = success(mc(&b, "1", "1", &flags));
+    assert!(csv.contains("0,0.75,ok,0.75,"), "{csv}");
+}

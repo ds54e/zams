@@ -135,6 +135,7 @@ impl WitnessDeck {
     }
 
     pub fn scaled(deck: &SpiceDeck, settings: &Settings, cap_scale: f64) -> Result<Self> {
+        crate::sim::noise::reject_unsupported(deck, "margin witness")?;
         let (step, stop) = deck.tran.ok_or("margin requires a transient deck")?;
         if settings.strobe > stop {
             return Err("--strobe exceeds the deck transient stop".into());

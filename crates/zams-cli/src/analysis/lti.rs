@@ -1,3 +1,4 @@
+mod diff_stb;
 use super::*;
 use zams_solve::{AcSweep, Complex64, Node, GROUND};
 
@@ -16,7 +17,7 @@ pub(super) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> 
             .as_ref()
             .map_or((deck.ac, "ac"), |xf| (Some(xf.1), "xf")),
         "sp" => (deck.rf.sweep, "sp"),
-        "hbxf" | "hbnoise" => deck
+        "hbxf" | "hbnoise" | "qpac" | "qpxf" => deck
             .rf
             .hb_readouts
             .get(command)
@@ -48,49 +49,15 @@ fn frequency_grid(
 ) -> Result<Vec<f64>> {
     if !sweep_override(flags) {
         let card = card.ok_or("missing frequency sweep card or --start")?;
-        let Some(spec) = spectre else {
+        if spectre.is_none() {
             return Ok(card.frequencies()?);
-        };
-        use crate::spectre::Spacing;
-        let log = matches!(spec.spacing, Spacing::Log)
-            || (matches!(spec.spacing, Spacing::Auto)
-                && card.start > 0.
-                && card.stop / card.start >= 10.);
-        let mut points = if !spec.range {
-            Vec::new()
-        } else if log {
-            if card.start <= 0. {
-                return Err("logarithmic sweeps require a positive start".into());
-            }
-            if card.start == card.stop {
-                vec![card.start]
-            } else {
-                fixed_grid(card.start, card.stop, card.points as u64, true)?
-            }
-        } else if let Spacing::Step(step) = spec.spacing {
-            if step <= 0. {
-                return Err("frequency step must be positive".into());
-            }
-            DcSweep {
-                source: String::new(),
-                start: card.start,
-                stop: card.stop,
-                step,
-            }
-            .values()?
-        } else {
-            card.frequencies()?
-        };
-        if !spec.explicit.is_empty() {
-            for &f in &spec.explicit {
-                if f < 0. {
-                    return Err("negative sweep frequency".into());
-                }
-                points.push(f);
-            }
-            points.sort_by(f64::total_cmp);
-            points.dedup();
         }
+        let mut points = Vec::new();
+        super::grid::frequencies(card, spectre, |hz| {
+            points.try_reserve(1)?;
+            points.push(hz);
+            Ok(())
+        })?;
         return Ok(points);
     }
     let start = scalar(flags, "--start")?;
@@ -120,7 +87,7 @@ fn frequency_grid(
     }
     fixed_grid(start, stop, points, log)
 }
-fn fixed_grid(start: f64, stop: f64, points: u64, log: bool) -> Result<Vec<f64>> {
+pub(crate) fn fixed_grid(start: f64, stop: f64, points: u64, log: bool) -> Result<Vec<f64>> {
     let mut frequencies = Vec::new();
     frequencies.try_reserve_exact(usize::try_from(points)?)?;
     for i in 0..points {
@@ -144,6 +111,14 @@ fn fixed_grid(start: f64, stop: f64, points: u64, log: bool) -> Result<Vec<f64>>
     Ok(frequencies)
 }
 
+pub(super) fn stb_probe<'a>(deck: &'a LoadedDeck, flags: &'a Flags) -> Result<&'a str> {
+    flags
+        .get("--probe")
+        .map(|s| deck.name(s))
+        .or_else(|| deck.stb.as_ref().map(|s| s.probe.as_str()))
+        .ok_or_else(|| "missing STB probe".into())
+}
+
 pub(super) fn run(
     command: &str,
     deck: &LoadedDeck,
@@ -152,6 +127,15 @@ pub(super) fn run(
     workers: usize,
 ) -> Result<()> {
     let freqs = prepare_sweep(deck, command, flags)?;
+    if flags.contains_key("--periodic") {
+        return periodic_stb(deck, flags, table, workers, &freqs);
+    }
+    if let Some(pair) = flags.get("--diff-probes") {
+        if flags.contains_key("--probe") {
+            return Err("select either --probe or --diff-probes".into());
+        }
+        return diff_stb::run(deck, &freqs, pair, workers, table);
+    }
     let (c, typed_noise) = if command == "noise" && flags.contains_key("--top-k") {
         deck.noise_circuit()?
     } else {
@@ -169,23 +153,10 @@ pub(super) fn run(
                 workers,
                 &Backend::Auto,
                 |point| {
-                    let value = |n: Node| {
-                        if n == GROUND {
-                            Complex64::default()
-                        } else {
-                            point.x[n.0]
-                        }
-                    };
-                    let readings = measures
-                        .iter()
-                        .map(|m| {
-                            m.values(|n| {
-                                let z = value(n);
-                                (z.re, z.im)
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    (phasor_row(point.frequency_hz, value(node)), readings)
+                    (
+                        phasor_row(point.frequency_hz, ac_value(&point, node)),
+                        ac_readings(&point, &measures),
+                    )
                 },
             )?;
             let mut rows = Vec::with_capacity(points.len());
@@ -208,12 +179,7 @@ pub(super) fn run(
             )
         }
         "stb" => {
-            let card = deck.stb.as_ref();
-            let probe = flags
-                .get("--probe")
-                .map(|s| deck.name(s))
-                .or_else(|| card.map(|s| s.probe.as_str()))
-                .ok_or("missing STB probe")?;
+            let probe = stb_probe(deck, flags)?;
             let points =
                 c.directed_stb_sweep_with_workers(&freqs, probe, workers, &Backend::Auto)?;
             stability_table(&points, table)
@@ -291,6 +257,29 @@ pub(super) fn run(
         }
         _ => unreachable!(),
     }
+}
+
+pub(super) fn ac_value(point: &zams_solve::AcPoint, node: Node) -> Complex64 {
+    if node == GROUND {
+        Complex64::default()
+    } else {
+        point.x[node.0]
+    }
+}
+
+pub(super) fn ac_readings(
+    point: &zams_solve::AcPoint,
+    measures: &[crate::measure::Reading],
+) -> Vec<[f64; 2]> {
+    measures
+        .iter()
+        .map(|m| {
+            m.values(|n| {
+                let z = ac_value(point, n);
+                (z.re, z.im)
+            })
+        })
+        .collect()
 }
 
 pub(super) fn xf(
@@ -377,26 +366,106 @@ fn xf_table(deck: &LoadedDeck, xf: zams_solve::XfTable, table: &mut Table) -> Re
     Ok(())
 }
 
+fn periodic_stb(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut Table,
+    workers: usize,
+    frequencies: &[f64],
+) -> Result<()> {
+    let probe = stb_probe(deck, flags)?;
+    let period = crate::periodic::forced_period(required(flags, "--period")?)?;
+    let config = crate::periodic::forced_config(deck, period, flags)?;
+    if config.method != zams_solve::Method::TrBdf2 {
+        return Err("stb --periodic requires --method trbdf2".into());
+    }
+    let circuit = circuit(deck)?;
+    if circuit.initial().len() > 64 {
+        return Err("PSTB supports at most 64 MNA unknowns".into());
+    }
+    let resistances = deck.resistances(&circuit)?;
+    let sim = resistances.start(circuit, config, vec![])?;
+    let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
+    let report = orbit.pstb_with_workers(frequencies, probe, workers)?;
+
+    table.columns(
+        ["record", "frequency_hz", "real", "imag", "magnitude"]
+            .into_iter()
+            .chain(STB_COLUMNS[3..].iter().copied())
+            .map(str::to_owned),
+    )?;
+    let mut trace = StabilityTrace::default();
+    for point in report.points {
+        let fields = trace.fields(point.frequency_hz, point.return_ratio, table.json)?;
+        table.row(&format!(
+            "\"tian_sideband_0\",{},{fields}",
+            point.frequency_hz
+        ));
+    }
+    // Each spectrum belongs to the same deck point and orbit as its trace.
+    // Include algebraic (zero) modes, even for a sweep without any crossings.
+    let missing = table.missing();
+    let margin_fields = [missing; 5].join(",");
+    for mu in &report.multipliers {
+        table.row(&format!(
+            "\"floquet_multiplier\",{missing},{},{},{},{margin_fields}",
+            mu.re,
+            mu.im,
+            mu.abs()
+        ));
+    }
+    writeln!(table.diagnostics,
+        "warning: scalar Tian sideband-0 phase margin alone cannot establish LPTV stability. Floquet multipliers are discrete on the shooting mesh. Closed-loop Floquet |mu_max|={}",
+        report.multipliers[0].abs())?;
+    Ok(())
+}
+
 fn stability_table(points: &[zams_solve::StabilityPoint], table: &mut Table) -> Result<()> {
     table.columns(
-        [
-            "frequency_hz",
-            "real(T)",
-            "imag(T)",
-            "magnitude",
-            "phase_deg",
-            "unity_gain_hz",
-            "phase_margin_deg",
-            "phase_crossing_hz",
-            "gain_margin_db",
-        ]
-        .map(str::to_owned),
+        std::iter::once("frequency_hz")
+            .chain(STB_COLUMNS)
+            .map(str::to_owned),
     )?;
-    let mut previous = None;
+    let mut trace = StabilityTrace::default();
     for s in points {
-        let [hz, re, im, mag, mut phase] = phasor_row(s.frequency_hz, s.return_ratio);
+        let fields = trace.fields(s.frequency_hz, s.return_ratio, table.json)?;
+        table.row(&format!("{},{fields}", s.frequency_hz));
+    }
+    Ok(())
+}
+
+pub(super) const STB_COLUMNS: [&str; 8] = [
+    "real(T)",
+    "imag(T)",
+    "magnitude",
+    "phase_deg",
+    "unity_gain_hz",
+    "phase_margin_deg",
+    "phase_crossing_hz",
+    "gain_margin_db",
+];
+
+#[derive(Default)]
+pub(super) struct StabilityTrace {
+    previous: Option<(f64, f64, f64)>,
+}
+
+impl StabilityTrace {
+    fn fields(&mut self, hz: f64, gain: Complex64, json: bool) -> Result<String> {
+        Ok(self
+            .sample(hz, gain)?
+            .map(|v| match v {
+                Some(v) => v.to_string(),
+                None if json => "null".into(),
+                None => String::new(),
+            })
+            .join(","))
+    }
+
+    pub(super) fn sample(&mut self, hz: f64, gain: Complex64) -> Result<[Option<f64>; 8]> {
+        let [_, re, im, mag, mut phase] = phasor_row(hz, gain);
         if !mag.is_finite() {
-            return Err("non-finite STB magnitude".into());
+            return Err(format!("non-finite STB magnitude at {hz} Hz").into());
         }
         let mut margins = [None; 4];
         if mag > 0. {
@@ -404,15 +473,15 @@ fn stability_table(points: &[zams_solve::StabilityPoint], table: &mut Table) -> 
             if phase == 180. {
                 phase = -180.;
             }
-            let (last_hz, last_db, last_phase) = previous.unwrap_or((hz, db, phase));
-            if previous.is_some() {
+            let (last_hz, last_db, last_phase) = self.previous.unwrap_or((hz, db, phase));
+            if self.previous.is_some() {
                 phase = last_phase + (phase - last_phase + 180.).rem_euclid(360.) - 180.;
             }
             // Interpolate dB and unwrapped phase against log frequency.
             // Attribute each crossing to its right-hand row, counting a
             // crossing exactly on a grid point only on arrival.
             let fraction = |left: f64, right: f64, target: f64| {
-                if right == target && (previous.is_none() || left != target) {
+                if right == target && (self.previous.is_none() || left != target) {
                     Some(1.)
                 } else if left.min(right) < target && target < left.max(right) {
                     Some((target - left) / (right - left))
@@ -436,22 +505,22 @@ fn stability_table(points: &[zams_solve::StabilityPoint], table: &mut Table) -> 
                 margins[2] = Some(frequency(u));
                 margins[3] = Some(-(last_db + u * (db - last_db)));
             }
-            previous = Some((hz, db, phase));
+            self.previous = Some((hz, db, phase));
         } else {
-            previous = None;
+            self.previous = None;
         }
-        let mut row = format!("{hz},{re},{im},{mag},{phase}");
-        for value in margins {
-            row.push(',');
-            if let Some(v) = value {
-                row.push_str(&v.to_string());
-            } else if table.json {
-                row.push_str("null");
-            }
-        }
-        table.row(&row);
+        let [unity, pm, crossing, gm] = margins;
+        Ok([
+            Some(re),
+            Some(im),
+            Some(mag),
+            Some(phase),
+            unity,
+            pm,
+            crossing,
+            gm,
+        ])
     }
-    Ok(())
 }
 
 fn phasor_row(hz: f64, z: Complex64) -> [f64; 5] {

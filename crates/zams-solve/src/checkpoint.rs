@@ -1,4 +1,6 @@
 //! Value-only continuation of an accepted transient on a compatible worker.
+#[path = "boundary_checkpoint.rs"]
+mod boundary;
 #[path = "disk_checkpoint.rs"]
 mod disk;
 use super::*;
@@ -27,7 +29,7 @@ pub struct PortableCheckpoint {
     switches: Arc<[Switch]>,
     guards: Arc<[GuardMemory]>,
     norton: Arc<[NortonObservation]>,
-    norton_drives: Arc<[(f64, f64)]>,
+    norton_drives: Arc<[crate::NortonRamp]>,
     reports: Arc<[((u32, u32), PortReport)]>,
     probes: Arc<[CurrentProbe]>,
     stats: Stats,
@@ -69,6 +71,9 @@ impl PortableCheckpoint {
             + slice(&self.qdot)
             + self.truncation.as_deref().map_or(0, slice)
             + self.tral.as_ref().map_or(0, |image| image.heap_bytes())
+            + c.noise_cell
+                .as_ref()
+                .map_or(0, |cell| slice(&cell.current) + slice(&cell.banks))
             + slice(&c.delta)
             + slice(&c.alternating)
             + c.previous.as_ref().map_or(0, |p| slice(&p.x) + slice(&p.q))
@@ -172,6 +177,7 @@ fn key(
     guards: &[SsE2l],
     launch_events: bool,
 ) -> Result<(u64, u64)> {
+    config.check_noise_declarations(circuit)?;
     let (mut layout, mut params) = circuit.checkpoint_key(launch_events)?;
     layout.word(guards.len() as u64);
     for g in guards {
@@ -196,7 +202,16 @@ fn key(
     params.word(config.trtol.map_or(u64::MAX, f64::to_bits));
     if let Some(seed) = config.white_noise_seed {
         params.word(seed);
+        if config.noise_scale != 1. {
+            params.words(&[
+                u64::from_le_bytes(*b"NOISEAMP"),
+                config.noise_scale.to_bits(),
+            ]);
+        }
         circuit.hash_noise_sources(&mut params);
+    }
+    if let Some(fmax) = config.noise_fmax {
+        params.words(&[u64::from_le_bytes(*b"NOISECLK"), fmax.to_bits()]);
     }
     match &config.backend {
         Backend::Auto => params.word(0),

@@ -1,0 +1,405 @@
+//! Phase-sensitive power-wave scattering about a driven orbit.
+use super::super::RfPort;
+use super::pac::{Conversion, PreparedConversion, SidebandAnalysis};
+use super::{phase, tangent::Tangent, Circuit, HarmonicBalance, Z};
+use crate::{error, Node, Result, GROUND};
+
+/// Scattering from harmonic `k` to harmonic `h`. All matrices use registered
+/// port order `[output][input]` and dimensionless power-wave ratios.
+#[derive(Clone, Debug)]
+pub struct HotPortPoint {
+    pub input_harmonic: usize,
+    pub output_harmonic: usize,
+    /// Coefficient of the incident wave in the orbit's time coordinates.
+    pub s: Vec<Vec<Z>>,
+    /// Coefficient of the conjugate incident wave in the orbit's time coordinates.
+    pub t: Vec<Vec<Z>>,
+    /// Pump-referenced direct coefficient, S times P^(k-h).
+    pub s0: Vec<Vec<Z>>,
+    /// Pump-referenced conjugate coefficient, T times P^(-(h+k)).
+    pub t0: Vec<Vec<Z>>,
+}
+
+/// Power-wave scattering at two distinct positive frequencies about the pump.
+#[derive(Clone, Debug)]
+pub struct HbSpPoint {
+    /// Upper sideband, f0 + offset, in Hz.
+    pub signal_hz: f64,
+    /// Lower sideband, f0 - offset, in Hz.
+    pub image_hz: f64,
+    /// Maps `[a_signal, conj(a_image)]` to `[b_signal, conj(b_image)]`.
+    /// Both axes list all signal ports followed by all image ports, each in
+    /// registration order. Entries are indexed `[output][input]`.
+    pub s: Vec<Vec<Z>>,
+}
+
+/// A conversion-matrix block at signed frequency `m * f0 + offset_hz`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HbSpBand {
+    pub m: i32,
+    /// Physical frequency is `signed_hz.abs()`. A negative value denotes
+    /// conjugated incident and outgoing waves at that physical frequency.
+    pub signed_hz: f64,
+}
+
+/// Power-wave conversion between selected sidebands of a driven HB orbit.
+#[derive(Clone, Debug)]
+pub struct HbSpFullPoint {
+    /// Block order on both matrix axes, as requested by the caller.
+    pub bands: Vec<HbSpBand>,
+    /// Maps incident to outgoing waves in the orbit's time coordinates.
+    /// Both axes are band-major with RF ports in registration order within
+    /// each band. Entries are indexed `[output][input]`.
+    pub s: Vec<Vec<Z>>,
+}
+
+/// Reusable finite-offset scattering analysis about one driven HB orbit.
+///
+/// Construct with [Circuit::hb_sp_plan]. The plan retains the checked Fourier
+/// coefficients and the samples needed to check omitted bands. Sideband
+/// factors are built for each offset and released before the next offset.
+pub struct HbSpPlan<'a> {
+    circuit: &'a Circuit,
+    f0: f64,
+    k: usize,
+    prepared: PreparedConversion,
+}
+
+fn signal_image(point: HbSpFullPoint) -> HbSpPoint {
+    HbSpPoint {
+        signal_hz: point.bands[0].signed_hz,
+        image_hz: -point.bands[1].signed_hz,
+        s: point.s,
+    }
+}
+
+impl RfPort {
+    // Half-unit incident power wave, using the same convention as port_sweep.
+    fn hb_excite(self, circuit: &Circuit, rhs: &mut [Z], incident: Z) {
+        for (terminal, sign) in [(self.p, 1.), (self.n, -1.)] {
+            let row = circuit.residual_row(terminal);
+            if row != GROUND {
+                rhs[row.0] += incident * (sign * self.inv_root());
+            }
+        }
+    }
+
+    fn hb_wave_sum(self, block: &[Z]) -> Z {
+        let value = |n: Node| block.get(n.0).copied().unwrap_or_default();
+        (value(self.p) - value(self.n)) * self.inv_root() * 2.
+    }
+}
+
+impl HotPortPoint {
+    /// Differential reflection at port 2 for a probe at the same harmonic.
+    /// `phi` is its phase in radians relative to k times the pump phase.
+    pub fn hot_s22(&self, phi: f64) -> Result<Z> {
+        if self.input_harmonic != self.output_harmonic || !phi.is_finite() {
+            return Err(error(
+                "Hot-S22 requires equal harmonics and a finite probe phase",
+            ));
+        }
+        let entry = |m: &[Vec<Z>]| {
+            m.get(1)
+                .and_then(|row| row.get(1))
+                .copied()
+                .ok_or_else(|| error("Hot-S22 requires a second RF port"))
+        };
+        let rotation = phase(-phi);
+        Ok(entry(&self.s0)? + entry(&self.t0)? * (rotation * rotation))
+    }
+}
+
+// Account for each output point and its separately allocated matrix rows.
+fn check_output<T>(k: usize, ports: usize, matrices: usize, bands: usize) -> Result<()> {
+    const LIMIT: usize = 128 * 1024 * 1024;
+    let bytes = ports
+        .checked_mul(size_of::<Z>())
+        .and_then(|n| n.checked_add(size_of::<Vec<Z>>()))
+        .and_then(|n| n.checked_mul(ports))
+        .and_then(|n| n.checked_mul(matrices))
+        .and_then(|n| n.checked_add(size_of::<T>()))
+        .and_then(|n| n.checked_add(bands.checked_mul(size_of::<HbSpBand>())?))
+        .and_then(|n| n.checked_mul(k));
+    if bytes.is_none_or(|n| n > LIMIT) {
+        return Err(error("HB hot port output exceeds memory limit"));
+    }
+    Ok(())
+}
+
+impl Circuit {
+    /// Finite-offset HBSP at matched RF ports for `0 < offset_hz < f0/2`.
+    /// The PAC grid is centered at the offset. Its +1 and -1 blocks carry
+    /// the signal and conjugated image in the orbit's time coordinates.
+    /// All incident columns use the same sampled Jacobian and sideband factors.
+    /// PAC's roundoff check rejects overlapping probe grids. For a probe
+    /// exactly at the pump, use [Self::hb_hot_ports].
+    pub fn hb_sp(&self, orbit: &HarmonicBalance, offset_hz: f64) -> Result<HbSpPoint> {
+        self.hb_sp_full(orbit, offset_hz, &[1, -1])
+            .map(signal_image)
+    }
+
+    /// Finite-offset conversion matrix for an ordered, nonempty selection of
+    /// distinct sideband indices in `-K..=K`, where `0 < offset_hz < f0/2`.
+    /// Index zero is the unconjugated complex baseband IF at `offset_hz`.
+    /// For `m >= 0` the coordinates are ordinary power waves at
+    /// `m*f0 + offset_hz`. For `m < 0` they are the complex conjugates
+    /// of the waves at `-(m*f0 + offset_hz)`.
+    ///
+    /// Each selected port and band drives one column. All columns share the
+    /// full PAC system, so unselected bands still participate in conversion.
+    /// An unresolved response outside the retained grid returns a harmonic
+    /// truncation error. Increase the orbit's K to retain more bands.
+    pub fn hb_sp_full(
+        &self,
+        orbit: &HarmonicBalance,
+        offset_hz: f64,
+        sidebands: &[i32],
+    ) -> Result<HbSpFullPoint> {
+        check_offset(orbit.frequency_hz, offset_hz)?;
+        let bands = self.hb_sp_bands(sidebands, orbit.harmonics.len(), 1)?;
+        let system = self.hb_sideband_system(orbit, offset_hz, SidebandAnalysis::Scattering)?;
+        self.hb_sp_readout(&system, orbit.frequency_hz, sidebands, &bands)
+    }
+
+    /// Prepare scattering for multiple offsets about the verified orbit
+    /// returned by [Self::harmonic_balance] for this circuit.
+    pub fn hb_sp_plan(&self, orbit: &HarmonicBalance) -> Result<HbSpPlan<'_>> {
+        if self.core.rf_ports.is_empty() {
+            return Err(error("HBSP requires registered RF ports"));
+        }
+        let prepared = self.prepare_hb_conversion(orbit, SidebandAnalysis::Scattering)?;
+        Ok(HbSpPlan {
+            circuit: self,
+            f0: orbit.frequency_hz,
+            k: orbit.harmonics.len() - 1,
+            prepared,
+        })
+    }
+
+    fn hb_sp_bands(
+        &self,
+        sidebands: &[i32],
+        harmonics: usize,
+        points: usize,
+    ) -> Result<Vec<usize>> {
+        let ports = self.core.rf_ports.len();
+        if ports == 0 {
+            return Err(error("HBSP requires registered RF ports"));
+        }
+        let size = sidebands
+            .len()
+            .checked_mul(ports)
+            .ok_or_else(|| error("HB hot port output exceeds memory limit"))?;
+        check_output::<HbSpFullPoint>(points, size, 1, sidebands.len())?;
+        if sidebands.is_empty() {
+            return Err(error("HBSP requires at least one sideband"));
+        }
+        for (i, &m) in sidebands.iter().enumerate() {
+            if m.unsigned_abs() as usize >= harmonics {
+                return Err(error(format!("HBSP sideband {m} outside retained range")));
+            }
+            if sidebands[..i].contains(&m) {
+                return Err(error(format!("duplicate HBSP sideband {m}")));
+            }
+        }
+        Ok(sidebands
+            .iter()
+            .map(|&m| ((harmonics - 1) as isize + m as isize) as usize)
+            .collect())
+    }
+
+    fn hb_sp_readout(
+        &self,
+        system: &Conversion,
+        f0: f64,
+        sidebands: &[i32],
+        bands: &[usize],
+    ) -> Result<HbSpFullPoint> {
+        let ports = &self.core.rf_ports;
+        let size = bands.len() * ports.len();
+        let dim = self.core.init.len();
+        let mut s = vec![vec![Z::default(); size]; size];
+        for (input_side, &input_band) in bands.iter().enumerate() {
+            for (q, port) in ports.iter().enumerate() {
+                let col = input_side * ports.len() + q;
+                let x = system.forward_at(input_band, |rhs| {
+                    port.hb_excite(self, rhs, Z::new(1., 0.));
+                })?;
+                system.check_tail(&x, f0)?;
+                for (output_side, &band) in bands.iter().enumerate() {
+                    let block = &x[band * dim..(band + 1) * dim];
+                    for (p, out) in ports.iter().enumerate() {
+                        let row = output_side * ports.len() + p;
+                        let mut wave = out.hb_wave_sum(block);
+                        wave.re -= f64::from(row == col);
+                        if !wave.is_finite() {
+                            return Err(error("non-finite HBSP response"));
+                        }
+                        s[row][col] = wave;
+                    }
+                }
+            }
+        }
+        let frequencies: Vec<_> = system.frequencies().collect();
+        Ok(HbSpFullPoint {
+            bands: sidebands
+                .iter()
+                .zip(bands)
+                .map(|(&m, &band)| HbSpBand {
+                    m,
+                    signed_hz: frequencies[band],
+                })
+                .collect(),
+            s,
+        })
+    }
+
+    /// Linearize the matched RF ports about this circuit's driven HB solution.
+    /// Excite each port at positive harmonic `input_harmonic` (1..=K). The
+    /// returned points run from output harmonic 1 through K in ascending order.
+    /// The raw response obeys db = S da + T conj(da). For the phase-normalized
+    /// matrices P is the unit phasor of the caller's nonzero fundamental
+    /// `pump_reference`, expressed in the same time coordinates as the orbit.
+    pub fn hb_hot_ports(
+        &self,
+        orbit: &HarmonicBalance,
+        input_harmonic: usize,
+        pump_reference: Z,
+    ) -> Result<Vec<HotPortPoint>> {
+        let ports = &self.core.rf_ports;
+        if ports.is_empty() || !(1..orbit.harmonics.len()).contains(&input_harmonic) {
+            return Err(error(
+                "HB hot ports require registered ports and a retained positive input harmonic",
+            ));
+        }
+        if !pump_reference.is_finite() || pump_reference == Z::default() {
+            return Err(error(
+                "HB hot ports require a nonzero finite pump phase reference",
+            ));
+        }
+        check_output::<HotPortPoint>(orbit.harmonics.len() - 1, ports.len(), 4, 0)?;
+        let tangent = Tangent::new(self, orbit)?;
+        let angle = pump_reference.im.atan2(pump_reference.re);
+        let matrix = || vec![vec![Z::default(); ports.len()]; ports.len()];
+        let mut points: Vec<_> = (1..orbit.harmonics.len())
+            .map(|h| HotPortPoint {
+                input_harmonic,
+                output_harmonic: h,
+                s: matrix(),
+                t: matrix(),
+                s0: matrix(),
+                t0: matrix(),
+            })
+            .collect();
+        let j = Z::new(0., 1.);
+        for (q, port) in ports.iter().enumerate() {
+            // Match port_sweep's half-unit incident wave. The differential
+            // Norton column is 1/sqrt(Zq) and readout doubles V/sqrt(Zp).
+            let excite = |incident: Z| {
+                let mut rhs = vec![vec![Z::default(); self.core.init.len()]; orbit.harmonics.len()];
+                port.hb_excite(self, &mut rhs[input_harmonic], incident);
+                tangent.solve(rhs)
+            };
+            let u = excite(Z::new(1., 0.))?;
+            let v = excite(j)?;
+            for point in &mut points {
+                let h = point.output_harmonic;
+                let direct_phase = phase((input_harmonic as f64 - h as f64) * angle);
+                let conjugate_phase = phase(-((h + input_harmonic) as f64) * angle);
+                for (p, out) in ports.iter().enumerate() {
+                    let incident = f64::from(p == q && h == input_harmonic);
+                    let u = out.hb_wave_sum(&u[h]) - Z::new(incident, 0.);
+                    let v = out.hb_wave_sum(&v[h]) - j * incident;
+                    let s = (u - j * v) * 0.5;
+                    let t = (u + j * v) * 0.5;
+                    point.s[p][q] = s;
+                    point.t[p][q] = t;
+                    point.s0[p][q] = s * direct_phase;
+                    point.t0[p][q] = t * conjugate_phase;
+                    if !point.s0[p][q].is_finite() || !point.t0[p][q].is_finite() {
+                        return Err(error("non-finite HB hot port response"));
+                    }
+                }
+            }
+        }
+        Ok(points)
+    }
+}
+
+fn check_offset(f0: f64, hz: f64) -> Result<()> {
+    if !(hz > 0. && hz < f0 * 0.5) {
+        return Err(error("HBSP requires 0 < offset_hz < f0/2"));
+    }
+    Ok(())
+}
+
+impl HbSpPlan<'_> {
+    /// Evaluate [Circuit::hb_sp] at each offset in Hz, preserving order and duplicates.
+    pub fn sweep(&self, offsets: &[f64]) -> Result<Vec<HbSpPoint>> {
+        self.sweep_points(offsets, &[1, -1], signal_image)
+    }
+
+    /// Evaluate [Circuit::hb_sp_full] at each offset with the same ordered
+    /// sideband selection. An empty offset slice returns an empty result.
+    pub fn sweep_full(&self, offsets: &[f64], sidebands: &[i32]) -> Result<Vec<HbSpFullPoint>> {
+        self.sweep_points(offsets, sidebands, std::convert::identity)
+    }
+
+    fn sweep_points<T>(
+        &self,
+        offsets: &[f64],
+        sidebands: &[i32],
+        point: impl Fn(HbSpFullPoint) -> T,
+    ) -> Result<Vec<T>> {
+        let bands = self
+            .circuit
+            .hb_sp_bands(sidebands, self.k + 1, offsets.len())?;
+        for &hz in offsets {
+            check_offset(self.f0, hz)?;
+            SidebandAnalysis::Scattering.check_center(self.f0, hz, self.k)?;
+        }
+        offsets
+            .iter()
+            .map(|&hz| {
+                let system = self.prepared.at_center(self.circuit, self.f0, self.k, hz)?;
+                self.circuit
+                    .hb_sp_readout(&system, self.f0, sidebands, &bands)
+                    .map(&point)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_output_preflight_accounts_for_all_harmonics_and_matrices() {
+        assert!(check_output::<HotPortPoint>(1, 1024, 4, 0).is_ok());
+        assert!(check_output::<HotPortPoint>(31, 1024, 4, 0).is_err());
+        assert!(check_output::<HotPortPoint>(1, usize::MAX, 4, 0).is_err());
+    }
+    #[test]
+    fn offset_scattering_preflights_signal_and_image_ports_before_conversion() -> Result<()> {
+        assert!(check_output::<HbSpPoint>(1, 2048, 1, 0).is_ok());
+        let mut builder = crate::CircuitBuilder::new();
+        let node = builder.node("port");
+        for _ in 0..1450 {
+            builder.rf_port(node, GROUND, 50., 0.)?;
+        }
+        let circuit = builder.build()?;
+        let orbit = HarmonicBalance {
+            frequency_hz: 1.,
+            harmonics: vec![],
+            fft_size: 0,
+        };
+        let err = circuit.hb_sp(&orbit, 0.25).unwrap_err();
+        assert!(
+            err.to_string().contains("output exceeds memory limit"),
+            "{err}"
+        );
+        Ok(())
+    }
+}

@@ -13,7 +13,7 @@ fn length(out: &mut Vec<u8>, n: usize) {
     }
 }
 
-pub(super) fn compress(src: &[u8]) -> Vec<u8> {
+pub(crate) fn compress(src: &[u8]) -> Vec<u8> {
     let mut table = [usize::MAX; 4096];
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);

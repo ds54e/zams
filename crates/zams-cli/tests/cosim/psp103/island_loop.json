@@ -1,0 +1,14 @@
+{
+  "islands": {"ldo":"ldo.sp","vco":"dut.sp"},
+  "sample_ps": 5,
+  "low_ratio": 0.30, "high_ratio": 0.45,
+  "d2a": [
+    {"port":"up","node":"vco.up"}, {"port":"down","node":"vco.down"},
+    {"port":"load","node":"ldo.load"}
+  ],
+  "a2d": [
+    {"port":"feedback","node":"vco.y"},
+    {"port":"good","node":"ldo.out","ref_node":"ref","vdiff_low":-0.02,"vdiff_high":-0.005}
+  ],
+  "probes": ["vco.ctrl","ldo.gate"]
+}

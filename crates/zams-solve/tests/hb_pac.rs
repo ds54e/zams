@@ -269,7 +269,7 @@ fn rejects_unresolved_jacobian_harmonics_on_a_resolved_orbit() -> Result<()> {
         let p = b.node("pump");
         let u = b.node("probe");
         b.voltage(p, GROUND, tone(0., 1., F0, phase)?);
-        b.resistor(u, GROUND, 0.5);
+        b.rf_port(u, GROUND, 0.5, 0.)?;
         b.device(Box::new(Mixer {
             nodes: [p, u],
             degree,
@@ -280,6 +280,15 @@ fn rejects_unresolved_jacobian_harmonics_on_a_resolved_orbit() -> Result<()> {
         let mut rhs = vec![Z::default(); c.initial().len()];
         rhs[u.0].re = 1.;
         let harmonic = if degree == 14 { 2 } else { 0 };
+        let reference = orbit.harmonics[1][p.0];
+        let hot_error = c.hb_hot_ports(&orbit, 1, reference).unwrap_err();
+        let kind = if charge { "charge" } else { "flow" };
+        assert!(
+            hot_error.to_string().contains(&format!(
+                "unresolved HB tangent {kind} Jacobian harmonic {harmonic}"
+            )),
+            "{hot_error}"
+        );
         for err in [
             c.hb_pac(&orbit, F2, &rhs).unwrap_err(),
             c.hb_pxf(&orbit, F2, (u, GROUND)).unwrap_err(),
@@ -295,6 +304,35 @@ fn rejects_unresolved_jacobian_harmonics_on_a_resolved_orbit() -> Result<()> {
         let k = (degree / 4).max(4);
         let orbit = c.harmonic_balance(F0, k)?;
         let bands = c.hb_pac(&orbit, F2, &rhs)?;
+        // Resolving G's coefficients does not close the tangent sidebands.
+        // For flow mixing, V = I/(2+cos(dθ)), so S = 4/√3 - 1.
+        match c.hb_hot_ports(&orbit, 1, reference) {
+            Err(err) => assert!(
+                err.to_string().contains("tangent harmonic truncation"),
+                "{err}"
+            ),
+            Ok(hot) if !charge => {
+                let exact = 4. / 3_f64.sqrt() - 1.;
+                assert!((hot[0].s[0][0] - Z::new(exact, 0.)).abs() < 1e-8);
+                assert!(hot[0].t[0][0].abs() < 1e-8);
+            }
+            Ok(_) => panic!("unresolved charge sidebands accepted"),
+        }
+        if degree == 16 && !charge {
+            match c.hb_sp(&orbit, F0 / 4.) {
+                Err(err) => assert!(
+                    err.to_string().contains("tangent harmonic truncation"),
+                    "{err}"
+                ),
+                Ok(point) => {
+                    let exact = Z::new(4. / 3_f64.sqrt() - 1., 0.);
+                    for side in 0..2 {
+                        assert!((point.s[side][side] - exact).abs() < 1e-8);
+                        assert!(point.s[side][1 - side].abs() < 1e-8);
+                    }
+                }
+            }
+        }
         for (index, band) in bands.iter().enumerate() {
             let expected = Z::new(if index == k { 0.5 } else { 0. }, 0.);
             assert!((band[u.0] - expected).abs() < 1e-12);

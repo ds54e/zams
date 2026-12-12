@@ -4,6 +4,16 @@ use crate::{error, Result};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+pub(crate) const CHUNK_ROWS: usize = 2048;
+pub(crate) const CHUNK_CSC: usize = 4096;
+
+// Error-free sum of two binary64 values (in the absence of overflow).
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let bb = sum - a;
+    (sum, (a - (sum - bb)) + (b - bb))
+}
+
 #[derive(Clone, Debug)]
 pub struct Matrix {
     rows: Vec<Vec<(usize, f64)>>,
@@ -55,11 +65,22 @@ impl Matrix {
         });
     }
     pub(crate) fn slot(&self, i: usize, j: usize) -> usize {
-        self.flat.as_ref().unwrap().offsets[i]
-            + self.row(i).binary_search_by_key(&j, |p| p.0).unwrap()
+        self.row_slots(i).start + self.row(i).binary_search_by_key(&j, |p| p.0).unwrap()
+    }
+    pub(crate) fn checked_entry_mut(&mut self, i: usize, j: usize) -> Option<&mut f64> {
+        let flat = self.flat.as_mut()?;
+        let row = flat
+            .entries
+            .get_mut(*flat.offsets.get(i)?..*flat.offsets.get(i + 1)?)?;
+        let index = row.binary_search_by_key(&j, |p| p.0).ok()?;
+        Some(&mut row[index].1)
     }
     pub(crate) fn column_at(&self, slot: usize) -> usize {
         self.flat.as_ref().unwrap().entries[slot].0
+    }
+    pub(crate) fn row_slots(&self, row: usize) -> std::ops::Range<usize> {
+        let offsets = &self.flat.as_ref().unwrap().offsets;
+        offsets[row]..offsets[row + 1]
     }
     pub(crate) fn entries_mut(&mut self) -> &mut [(usize, f64)] {
         &mut self.flat.as_mut().unwrap().entries
@@ -83,6 +104,14 @@ impl Matrix {
         self.rows()
             .map(|r| r.iter().map(|&(j, v)| v * x[j]).sum())
             .collect()
+    }
+    pub(crate) fn product_into(&self, x: &[f64], out: &mut [f64], workers: usize) -> Result<()> {
+        assert_eq!(out.len(), self.dim());
+        parallel_chunks(out, CHUNK_ROWS, workers, |start, rows| {
+            for (i, value) in rows.iter_mut().enumerate() {
+                *value = self.row(start + i).iter().map(|&(j, v)| v * x[j]).sum();
+            }
+        })
     }
     pub(crate) fn replace_row(&mut self, i: usize, row: Vec<(usize, f64)>) {
         self.rows[i] = row
@@ -336,14 +365,21 @@ pub struct SparseFactor {
 
 impl SparseFactor {
     pub fn analyze(a: &Matrix) -> Result<Self> {
+        Self::analyze_matrix(a, true)
+    }
+
+    fn analyze_matrix(a: &Matrix, numeric_matching: bool) -> Result<Self> {
         let slots = CscPattern::from_matrix(a)?;
         let mut values = vec![0.; a.nnz()];
         let mut csc_to_csr = vec![0; values.len()];
         for (csr, ((_, v), &dst)) in a.rows().flatten().zip(&slots.csr_to_csc).enumerate() {
-            values[dst] = *v;
+            if numeric_matching {
+                values[dst] = *v;
+            }
             csc_to_csr[dst] = csr;
         }
-        let backend = HelixLu::analyze(&slots.pattern, &values, 1)?;
+        let backend =
+            HelixLu::analyze_pattern(&slots.pattern, numeric_matching.then_some(&values), 1)?;
         // Split long rail rows once. Their dot products and absolute scales use
         // identical segment boundaries for all worker counts.
         let mut long_rows = Vec::new();
@@ -668,6 +704,45 @@ impl Worker {
 thread_local! {
     static WORKERS: std::cell::RefCell<Vec<Worker>> = const {std::cell::RefCell::new(Vec::new())};
 }
+// The matrix dimensions determine chunk boundaries. The pool only decides
+// which worker owns each complete chunk, including a short final chunk.
+pub(crate) fn parallel_chunks<T: Send>(
+    values: &mut [T],
+    size: usize,
+    workers: usize,
+    op: impl Fn(usize, &mut [T]) + Sync,
+) -> Result<()> {
+    if workers <= 1 || values.len() <= size {
+        for (chunk, part) in values.chunks_mut(size).enumerate() {
+            op(chunk * size, part);
+        }
+    } else {
+        let mut chunks: Vec<_> = values.chunks_mut(size).collect();
+        parallel(&mut chunks, workers, 1, |chunk, part| {
+            op(chunk * size, part);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn all_rows(
+    rows: usize,
+    workers: usize,
+    predicate: impl Fn(usize) -> bool + Sync,
+) -> Result<bool> {
+    if workers <= 1 || rows <= CHUNK_ROWS {
+        return Ok((0..rows).all(predicate));
+    }
+    let mut passed = vec![false; rows.div_ceil(CHUNK_ROWS)];
+    parallel(&mut passed, workers, 1, |chunk, ok| {
+        let start = chunk * CHUNK_ROWS;
+        *ok = (start..rows.min(start + CHUNK_ROWS)).all(&predicate);
+        Ok(())
+    })?;
+    Ok(passed.into_iter().all(|ok| ok))
+}
+
 pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
     items: &mut [T],
     workers: usize,
@@ -869,6 +944,20 @@ impl Factorization {
             workers,
         })
     }
+    // Newton scratch can be rebuilt at any accepted state. Its matching and
+    // scaling must depend only on the pattern, including on a warm DC start.
+    pub(crate) fn symbolic_sparse(a: &Matrix, workers: usize) -> Result<Self> {
+        let factor = SparseFactor::analyze_matrix(a, false)?;
+        Ok(Self {
+            factors: Factors::Direct(Lu::Sparse(Box::new(factor))),
+            metrics: Metrics {
+                structural_nnz: a.nnz(),
+                ..Default::default()
+            },
+            workers,
+        })
+    }
+
     pub(crate) fn sparse_numeric(&mut self) -> Option<&mut SparseFactor> {
         if let Factors::Direct(Lu::Sparse(f)) = &mut self.factors {
             Some(f)
@@ -1380,6 +1469,32 @@ mod worker_tests {
             assert!(matches!(&f.factors, Factors::Star(star) if star.aggregates.len()==2));
             assert_eq!(f.solve(&a, &rhs).unwrap().0, solution);
         }
+    }
+
+    #[test]
+    fn chunked_product_preserves_row_order_and_empty_rows() -> Result<()> {
+        let n = 2 * CHUNK_ROWS + 1;
+        let mut a = Matrix::new(n);
+        for j in 0..n {
+            a.add(CHUNK_ROWS, j, [1e16, 1., -1e16][j % 3]);
+        }
+        a.add(n - 1, 0, -1.);
+        let x = vec![1.; n];
+        let reference = a.product(&x);
+        let mut out = vec![f64::NAN; n];
+        let check = |a: &Matrix, out: &mut [f64]| -> Result<()> {
+            for workers in [1, 3, 7, 13, 20] {
+                a.product_into(&x, out, workers)?;
+                assert!(reference
+                    .iter()
+                    .zip(&*out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            Ok(())
+        };
+        check(&a, &mut out)?;
+        a.freeze();
+        check(&a, &mut out)
     }
 
     #[test]

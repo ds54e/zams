@@ -9,7 +9,7 @@ use zams_solve::{
     api::{AmsDriverHandle, AmsError, AmsSignalId},
     cross,
     vams::EventKind,
-    CircuitBuilder, Result, SourceLine, SsE2l, Threshold, GROUND,
+    CircuitBuilder, Node, Result, SourceLine, SsE2l, Threshold, GROUND,
 };
 use zams_vams::{
     parse_vams, AccessKind, AnalogEvent, AnalogStmt, BinaryOp, Expr, TopItem, UnaryOp,
@@ -186,6 +186,27 @@ pub fn bind_module_at(
     name: &str,
     part: u32,
 ) -> Result<(CircuitBuilder, Vec<SsE2l>)> {
+    let mut events = DriverEvents::default();
+    bind_driver(&mut builder, source, file, name, part, &mut events)?;
+    Ok((builder, events.guards))
+}
+
+/// Event slots and guard-to-transition dependencies for one analog island.
+#[derive(Default)]
+pub struct DriverEvents {
+    pub guards: Vec<SsE2l>,
+    pub couplings: Vec<[Node; 2]>,
+}
+
+/// Append a flat driver in declaration order, retaining module-local electrical nets.
+pub fn bind_driver(
+    builder: &mut CircuitBuilder,
+    source: &str,
+    file: &Path,
+    name: &str,
+    part: u32,
+    events: &mut DriverEvents,
+) -> Result<()> {
     let file: Arc<Path> = file.into();
     let location = |span: zams_vams::Span| SourceLine {
         file: file.clone(),
@@ -199,19 +220,35 @@ pub fn bind_module_at(
                 .join("\n"),
         )
     })?;
-    let (params, nets, blocks) = ast
+    let (ports, params, nets, blocks) = ast
         .items
         .iter()
         .find_map(|item| match item {
             TopItem::Module(m) if m.name == name && m.instances.is_empty() => {
-                Some((&m.params, &m.nets, &m.analog_blocks))
+                Some((&m.ports, &m.params, &m.nets, &m.analog_blocks))
             }
             TopItem::ConnectModule(m) if m.name == name => {
-                Some((&m.params, &m.nets, &m.analog_blocks))
+                Some((&m.ports, &m.params, &m.nets, &m.analog_blocks))
             }
             _ => None,
         })
         .ok_or_else(|| error(format!("expected a flat VAMS module named {name}")))?;
+    let mut locals = BTreeMap::new();
+    for net in nets.iter().filter(|net| net.discipline == "electrical") {
+        for name in &net.names {
+            if !ports.iter().any(|port| port.name == *name)
+                && name != "0"
+                && !name.eq_ignore_ascii_case("gnd")
+            {
+                locals.insert(name.as_str(), None);
+            }
+        }
+    }
+    // Allocate on first use so an unused declaration adds no floating row.
+    let mut node = |builder: &mut CircuitBuilder, name: &str| match locals.get_mut(name) {
+        Some(local) => *local.get_or_insert_with(|| builder.private_node()),
+        None => builder.node(name),
+    };
     let mut values = Values::new();
     for param in params {
         values.insert(param.name.clone(), constant(&param.default, &values)?);
@@ -261,18 +298,19 @@ pub fn bind_module_at(
         let rise = arg(2, 1e-12)?;
         let fall = arg(3, rise)?;
         let line = location(*span);
-        let p = builder.node_at(&lhs.p, Some(&line));
-        let n = lhs
-            .n
-            .as_ref()
-            .map_or(GROUND, |s| builder.node_at(s, Some(&line)));
+        let p = node(builder, &lhs.p);
+        let n = lhs.n.as_deref().map_or(GROUND, |s| node(builder, s));
+        builder.record_source_line(p, line.clone());
+        builder.record_source_line(n, line.clone());
         let id = builder.transition_voltage(p, n, initial, delay, rise, fall)?;
         builder.record_transition_line(id, line)?;
         if let Some(v) = variable {
-            outputs.entry(v).or_default().push((id, operand));
+            outputs
+                .entry(v)
+                .or_default()
+                .push((id, operand, if p == GROUND { n } else { p }));
         }
     }
-    let mut guards = vec![];
     for s in stmts {
         if matches!(s, AnalogStmt::Contribute { .. }) {
             continue;
@@ -321,9 +359,9 @@ pub fn bind_module_at(
         // The solver refines the voltage root to floating-point resolution.
         tolerance(vtol)?;
         let (p, n, level) = voltage_guard(expr, &values)?;
-        let p = builder.node(p);
-        let n = builder.node(n);
-        let slot = u32::try_from(guards.len()).map_err(|_| error("too many VAMS events"))?;
+        let p = node(builder, p);
+        let n = node(builder, n);
+        let slot = u32::try_from(events.guards.len()).map_err(|_| error("too many VAMS events"))?;
         let driver = AmsDriverHandle {
             net: AmsSignalId(slot as usize),
             ordinal: part,
@@ -359,7 +397,11 @@ pub fn bind_module_at(
                     value
                 },
             );
-            for &(id, operand) in ids {
+            for &(id, operand, output) in ids {
+                // The voltage stamp already connects both output terminals.
+                events
+                    .couplings
+                    .push([if p == GROUND { n } else { p }, output]);
                 guard.drive_transition_at(
                     id,
                     constant(operand, &assigned)?,
@@ -367,7 +409,7 @@ pub fn bind_module_at(
                 )?;
             }
         }
-        guards.push(guard);
+        events.guards.push(guard);
     }
-    Ok((builder, guards))
+    Ok(())
 }

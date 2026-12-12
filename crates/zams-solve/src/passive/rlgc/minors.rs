@@ -11,6 +11,12 @@ struct Product {
 }
 
 impl Product {
+    const ONE: Self = Self {
+        limbs: [1, 0, 0, 0, 0, 0, 0, 0],
+        exponent: 0,
+        negative: false,
+    };
+
     fn times(mut self, x: f64) -> Self {
         let bits = x.to_bits();
         let exp = ((bits >> 52) & 0x7ff) as i32;
@@ -121,37 +127,57 @@ fn minor(
         pos: [0; 264],
         neg: [0; 264],
     };
-    sum.expand(
-        rows,
-        cols,
-        0,
-        Product {
-            limbs: [1, 0, 0, 0, 0, 0, 0, 0],
-            exponent: 0,
-            negative: false,
-        },
-    );
-    let negative = sum.pos.iter().rev().cmp(sum.neg.iter().rev()).is_lt();
+    sum.expand(rows, cols, 0, Product::ONE);
+    difference(sum.pos, sum.neg)
+}
+
+fn difference(mut pos: Magnitude, mut neg: Magnitude) -> (f64, i32) {
+    let negative = pos.iter().rev().cmp(neg.iter().rev()).is_lt();
     if negative {
-        std::mem::swap(&mut sum.pos, &mut sum.neg);
+        std::mem::swap(&mut pos, &mut neg);
     }
     let mut borrow = false;
-    for (p, q) in sum.pos.iter_mut().zip(sum.neg) {
+    for (p, q) in pos.iter_mut().zip(neg) {
         let (diff, b1) = p.overflowing_sub(q);
         let (diff, b2) = diff.overflowing_sub(u64::from(borrow));
         *p = diff;
         borrow = b1 || b2;
     }
-    let Some(i) = sum.pos.iter().rposition(|v| *v != 0) else {
+    let Some(i) = pos.iter().rposition(|v| *v != 0) else {
         return (0., 0);
     };
     let lower = if i > 0 {
-        sum.pos[i - 1] as f64 * 2_f64.powi(-64)
+        pos[i - 1] as f64 * 2_f64.powi(-64)
     } else {
         0.
     };
-    let value = sum.pos[i] as f64 + lower;
+    let value = pos[i] as f64 + lower;
     (if negative { -value } else { value }, BASE + 64 * i as i32)
+}
+
+// For a PSD matrix its rank is the largest positive principal minor order.
+pub(super) fn rank(a: &[f64], n: usize) -> usize {
+    (1usize..1 << n)
+        .filter(|&mask| minor(a, n, mask, mask, 0, None).0 > 0.)
+        .map(|mask| mask.count_ones() as usize)
+        .max()
+        .unwrap_or(0)
+}
+
+// Accumulate the quadratic form of the actual binary64 transformer column
+// before rounding. A rounded intermediate A*b can destroy all weak-mode bits.
+pub(super) fn quadratic(a: &[f64], b: &[f64]) -> (f64, i32) {
+    let mut pos = [0; 264];
+    let mut neg = [0; 264];
+    for (row, &x) in a.chunks_exact(b.len()).zip(b) {
+        for (&v, &y) in row.iter().zip(b) {
+            if x != 0. && v != 0. && y != 0. {
+                let term = Product::ONE.times(x).times(v).times(y);
+                accumulate(if term.negative { &mut neg } else { &mut pos }, term);
+            }
+        }
+    }
+    difference(pos, neg)
 }
 
 pub(super) fn definite(a: &[f64], n: usize, strict: bool) -> bool {

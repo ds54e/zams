@@ -1,0 +1,415 @@
+use super::{inverter, rnm::mixed_fixture, success, xezim, Bench};
+use std::path::PathBuf;
+
+pub(super) fn peers() -> Vec<(&'static str, PathBuf)> {
+    let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
+    peers.extend(xezim::binary().map(|exe| ("xezim", exe)));
+    peers
+}
+
+#[test]
+fn sampled_split_real_matches_sv_and_restores_across_backends() {
+    split_real("sampled");
+}
+
+#[test]
+fn event_split_real_matches_sv_and_restores_across_backends() {
+    split_real("event");
+}
+
+fn split_real(mode: &str) {
+    let peers = peers();
+    for tick in ["1ps", "100fs", "10fs"] {
+        let b = mixed_fixture();
+        let options = ["--mode", mode, "--tick", tick];
+        for (writer, bin) in &peers {
+            let backend = ["--sv-backend", writer, "--sv-bin", bin.to_str().unwrap()];
+            for sync in ["sv", "vpi"] {
+                let id = format!("{writer}-{sync}");
+                let flags = ["--sync", sync, "--save-at", "6", &id];
+                b.recording(
+                    "mixed.sp",
+                    "sar",
+                    &id,
+                    &[&options[..], &backend, &flags].concat(),
+                );
+                if sync == "vpi" {
+                    assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP1sync=vpi\n"));
+                }
+                let other = if sync == "sv" { "vpi" } else { "sv" };
+                let reject = ["--sync", other, "--restore", &id];
+                let out = b.cosim("mixed.sp", &[&options[..], &reject].concat());
+                assert!(!out.status.success());
+                assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-RESTORE-DIVERGED"));
+            }
+        }
+        for (reader, bin) in &peers {
+            let writer = peers.iter().find(|p| p.0 != *reader).unwrap_or(&peers[0]).0;
+            let flags = [
+                "--sync",
+                "auto",
+                "--sv-backend",
+                reader,
+                "--sv-bin",
+                bin.to_str().unwrap(),
+                "--restore",
+                &format!("{writer}-vpi"),
+            ];
+            b.recording("mixed.sp", "sar", reader, &[&options[..], &flags].concat());
+            for ext in ["xwf2", "events"] {
+                let expected = b.bytes(&format!("icarus-sv.{ext}"));
+                for suffix in ["", "-sv", "-vpi"] {
+                    assert!(
+                        expected == b.bytes(&format!("{reader}{suffix}.{ext}")),
+                        "{tick} {reader}{suffix} {ext}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sampled_change_limit_and_stdout_isolation() {
+    change_limit("sampled");
+}
+
+#[test]
+fn event_change_limit_and_stdout_isolation() {
+    change_limit("event");
+}
+
+fn change_limit(mode: &str) {
+    for (backend, bin) in peers() {
+        let b = Bench::new();
+        inverter(&b);
+        for count in [63, 64] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1fs
+module sar(input cmp,rail,zero, output logic drv=0);
+    integer changes=0;
+    initial $display(\"ZAMS_COSIM 0 UNSETTLED\");
+    always @(posedge cmp or drv) if (cmp && changes < {count}) begin
+        changes = changes + 1;
+        drv <= ~drv;
+    end
+endmodule"
+                ),
+            );
+            let out = b.cosim(
+                "inverter.cir",
+                &[
+                    "--mode",
+                    mode,
+                    "--sync",
+                    "vpi",
+                    "--sv-backend",
+                    backend,
+                    "--sv-bin",
+                    bin.to_str().unwrap(),
+                    "--wave",
+                    &format!("w{count}"),
+                    "--event-log",
+                    &format!("e{count}"),
+                ],
+            );
+            if count == 63 {
+                assert!(success(out).contains("ZAMS_COSIM 0 UNSETTLED"));
+            } else {
+                assert!(!out.status.success());
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("COSIM-OSC"),
+                    "{out:?}"
+                );
+                assert!(!b.0.join("w64").exists() && !b.0.join("e64").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn high_time_word_four_states_and_negative_zero() {
+    let b = Bench::new();
+    b.put(
+        "pad.sp",
+        "high time\nVdd vdd 0 1\nRp p 0 1k\nRn n 0 1k\n.tran 1u 11u\n.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"sample_ps":5000000,"d2a":[{"node":"p","port":"q"}],
+        "d2a_real":[{"node":"n","port":"drive","r_ohm":1}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1us/1fs
+module sar(output reg q = 0, output reg [63:0] drive = 64'h0000000000000001);
+    initial begin #5 q <= 1'bx; drive <= 64'h8000000000000000; #5 q <= 1'bz; end
+endmodule"#,
+    );
+    let args = ["--mode", "sampled", "--tick", "10fs"];
+    b.recording(
+        "pad.sp",
+        "sar",
+        "sv",
+        &[&args[..], &["--sync", "sv"]].concat(),
+    );
+    let expected = String::from_utf8(b.bytes("sv.events")).unwrap();
+    assert!(
+        expected.contains("8000000000000000")
+            && expected.contains("\tq\tx")
+            && expected.contains("\tq\tz"),
+        "{expected}"
+    );
+    for (backend, bin) in peers() {
+        let flags = [
+            "--sync",
+            "vpi",
+            "--sv-backend",
+            backend,
+            "--sv-bin",
+            bin.to_str().unwrap(),
+        ];
+        b.recording("pad.sp", "sar", backend, &[&args[..], &flags].concat());
+        assert_eq!(b.bytes(&format!("{backend}.events")), expected.as_bytes());
+        assert!(b.bytes(&format!("{backend}.xwf2")) == b.bytes("sv.xwf2"));
+    }
+}
+
+#[test]
+fn unsupported_sync_and_missing_or_broken_compiler_fail_closed() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    let b = Bench::new();
+    inverter(&b);
+    for (args, why) in [
+        (&["--sync", "bad"][..], "--sync"),
+        (
+            &[
+                "--mode",
+                "sampled",
+                "--sync",
+                "vpi",
+                "--sv-backend",
+                "cmd",
+                "--sv-bin",
+                "/bin/true",
+            ],
+            "cmd",
+        ),
+    ] {
+        let out = b.cosim("inverter.cir", args);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(why),
+            "{out:?}"
+        );
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+    cmd.current_dir(&b.0)
+        .args(
+            "cosim --netlist inverter.cir --sv dut.sv --top sar --connect map.json"
+                .split_whitespace(),
+        )
+        .args(["--mode", "sampled", "--sync", "vpi"])
+        .args(["--sv-backend", "icarus", "--sv-bin", "iverilog"]);
+    let out = cmd.env("PATH", &b.0).output().unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cc"),
+        "{out:?}"
+    );
+    b.put(
+        "cc",
+        "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\necho broken > \"$2\"\n",
+    );
+    fs::set_permissions(b.0.join("cc"), fs::Permissions::from_mode(0o700)).unwrap();
+    let out = cmd
+        .env(
+            "PATH",
+            format!("{}:{}", b.0.display(), std::env::var("PATH").unwrap()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("VPI startup failed"),
+        "{out:?}"
+    );
+    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+}
+
+#[test]
+fn event_glitches_and_64_bit_timer_carry() {
+    let b = Bench::new();
+    b.put(
+        "pad.sp",
+        "timer carry\nVdd vdd 0 1\nRp p 0 1k\nRn n 0 1k\n.tran 1u 14u\n.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"d2a":[{"node":"p","port":"q"}],
+        "d2a_real":[{"node":"n","port":"drive","r_ohm":1}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1fs/1fs
+module sar(output reg q = 0, output reg [63:0] drive = 64'h0000000000000001);
+    // Both pulses return to zero before sampling but must each cause an OPEN.
+    initial begin #1 q <= 1; #2 q <= 0; #997 q <= 1; end
+    always @(posedge q) if ($time == 1000) q <= 0;
+    initial begin
+        #(64'd4294967295) drive <= 64'h8000000000000000;
+        #2 q <= 1'bx;
+        #(64'd4294967296) q <= 1'bz;
+    end
+endmodule"#,
+    );
+    let mut baseline = None;
+    for (backend, bin) in peers() {
+        let options = [
+            "--mode",
+            "event",
+            "--sync",
+            "vpi",
+            "--tick",
+            "10fs",
+            "--sv-backend",
+            backend,
+            "--sv-bin",
+            bin.to_str().unwrap(),
+        ];
+        let report = b.recording("pad.sp", "sar", backend, &options);
+        assert!(report.contains("ipc_exchanges=6\n"), "{report}");
+        let log = String::from_utf8(b.bytes(&format!("{backend}.events"))).unwrap();
+        for edge in [
+            "429496730.0000000000000000\td2a_real\tdrive\t8000000000000000",
+            "429496730.0000000000000000\td2a\tq\tx",
+            "858993460.0000000000000000\td2a\tq\tz",
+        ] {
+            assert!(log.contains(edge), "{log}");
+        }
+        let trace = (log, b.bytes(&format!("{backend}.xwf2")));
+        assert!(baseline.get_or_insert_with(|| trace.clone()) == &trace);
+    }
+}
+
+#[test]
+fn event_oscillation_before_open_and_split_feedback_fail_closed() {
+    for (backend, bin) in peers() {
+        let options = [
+            "--sync",
+            "vpi",
+            "--sv-backend",
+            backend,
+            "--sv-bin",
+            bin.to_str().unwrap(),
+        ];
+        let b = Bench::new();
+        inverter(&b);
+        b.put(
+            "dut.sv",
+            r#"`timescale 1fs/1fs
+module sar(input cmp,rail,zero, output reg drv=0);
+    initial #1 drv <= 1;
+    always @(drv) if ($time != 0) drv <= ~drv;
+endmodule"#,
+        );
+        let check = |path, message: &str| {
+            let out = b.cosim(path, &options);
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(message),
+                "{out:?}"
+            );
+            assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+        };
+        check(
+            "inverter.cir",
+            "COSIM-OSC: cosim drives did not settle at 1 ps",
+        );
+        b.put(
+            "pad.sp",
+            "pad\nVdd vdd 0 1\nRpull vdd p 2k\n.tran 1p 100p\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"io":[{"out":"o","oe":"e","in":"i","node":"p"}]}"#,
+        );
+        b.put(
+            "dut.sv",
+            "module sar(output o,e,input i); assign e=1; assign o=~i; endmodule",
+        );
+        check("pad.sp", "COSIM-OSC: i at 32 ps");
+    }
+}
+
+#[test]
+fn restore_mutes_through_cut_ack_and_resumes_immediately() {
+    for (backend, bin) in peers() {
+        for mode in ["event", "sampled"] {
+            let b = Bench::new();
+            inverter(&b);
+            b.put(
+                "dut.sv",
+                r#"`timescale 1fs/1fs
+module sar(input cmp,rail,zero, output reg drv=0);
+    initial begin
+        $display("prefix");
+        #1000 drv <= 1;
+        $write("cut-text");
+        #1 $display("suffix");
+    end
+endmodule"#,
+            );
+            let args = [
+                "--mode",
+                mode,
+                "--sv-backend",
+                backend,
+                "--sv-bin",
+                bin.to_str().unwrap(),
+            ];
+            let save = ["--sync", "vpi", "--save-at", "1", "image"];
+            let cold = b.recording("inverter.cir", "sar", "cold", &[&args[..], &save].concat());
+            assert!(
+                cold.contains("prefix") && cold.contains("cut-text") && cold.contains("suffix"),
+                "{cold}"
+            );
+            let restore = ["--sync", "vpi", "--restore", "image"];
+            let hot = b.recording(
+                "inverter.cir",
+                "sar",
+                "hot",
+                &[&args[..], &restore].concat(),
+            );
+            assert!(
+                !hot.contains("prefix") && !hot.contains("cut-text"),
+                "{backend} {mode}: {hot}"
+            );
+            assert_eq!(hot.matches("suffix").count(), 1, "{backend} {mode}: {hot}");
+        }
+    }
+}
+
+#[test]
+fn sampled_sv_unsettled_before_open_is_an_oscillation() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Bench::new();
+    inverter(&b);
+    b.put("peer", "#!/bin/sh\necho 'ZAMS_COSIM 0 UNSETTLED'\n");
+    std::fs::set_permissions(b.0.join("peer"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = b.cosim(
+        "inverter.cir",
+        &[
+            "--mode",
+            "sampled",
+            "--sv-backend",
+            "cmd",
+            "--sv-bin",
+            "./peer",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("COSIM-OSC"),
+        "{out:?}"
+    );
+}

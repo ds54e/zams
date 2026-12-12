@@ -30,7 +30,7 @@ fn conversion(
     s: &Settings,
     input: f64,
 ) -> Result<Conversion> {
-    let mut child = prepared.spawn()?;
+    let (_dir, mut child) = prepared.spawn(false)?;
     let result: Result<Conversion> = (|| {
         let mut pins = child.stdin.take().ok_or("missing Icarus stdin")?;
         let lines = BufReader::new(child.stdout.take().ok_or("missing Icarus stdout")?).lines();

@@ -66,7 +66,7 @@ impl<'a> CoSim<'a> {
         Ok(())
     }
     fn advance(&mut self, tick: SvTick) -> Result<()> {
-        let events = open_sample(self.bridge, self.phi, tick, self.generation)?;
+        let events = open_sample(self.bridge, self.phi, tick, self.generation, &[0])?;
         self.observe(events)?;
         self.phi = PhysTime::at(tick);
         Ok(())

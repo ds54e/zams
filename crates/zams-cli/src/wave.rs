@@ -3,6 +3,7 @@
 //! starts with a u32 row count followed by contiguous f64s for column 0,
 //! then column 1, etc. A zero count terminates a complete recording.
 mod query;
+pub(crate) mod vcd;
 pub(super) use query::run;
 
 use std::io::{self, Write};

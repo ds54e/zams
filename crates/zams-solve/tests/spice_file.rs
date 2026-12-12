@@ -539,3 +539,92 @@ fn floating_native_branches_conserve_current_and_charge_during_droop() {
         );
     }
 }
+
+#[test]
+fn single_deck_sparse_native_checkpoints_replay_bit_exactly() -> zams_solve::Result<()> {
+    use std::fmt::Write;
+    use zams_solve::{api::*, AnalogSolverBridge, BridgeCheckpoint, Config, Method};
+
+    let mut source = format!(
+        "native sparse ladder\npre_osdi {}\n.model probe control_probe\nVdrive n0 0 PWL(0 0.17 2p 0.91)\n",
+        control_probe().display()
+    );
+    for i in 1..36 {
+        writeln!(
+            source,
+            "R{i} n{} n{i} {}\nN{i} n{i} 0 probe size=1.3",
+            i - 1,
+            17 + i
+        )
+        .unwrap();
+    }
+    // Cross-links keep the pattern out of numerical star dispatch.
+    source.push_str("Rlink n1 n34 120\nClink n5 n23 0.7f\n.end");
+    let deck = parse_spice_str(&source, None)?;
+    let make = |dc| {
+        // All native instances use the in-tree control probe.
+        let c = unsafe { deck.build_circuit()? };
+        assert!(c.initial().len() > 32);
+        Simulator::new(
+            c,
+            Config {
+                method: Method::TrBdf2,
+                adaptive: false,
+                initial_step: 0.25e-12,
+                max_step: 0.25e-12,
+                ..Default::default()
+            },
+            vec![],
+            dc,
+        )
+    };
+    let mut original = make(true)?;
+    original.advance(1e-12)?;
+    let mut bytes = Vec::new();
+    original.save_analog(&mut bytes)?;
+    assert!(bytes.starts_with(b"XAMSCKP2"));
+    // The destination has never factored the DC pencil.
+    let mut restored = make(false)?;
+    restored.restart_analog(bytes.as_slice())?;
+    while original.time < 2e-12 {
+        let a = original.step(2e-12)?.0;
+        let b = restored.step(2e-12)?.0;
+        for (left, right) in [
+            (&*a.first, &*b.first),
+            (&*a.stage, &*b.stage),
+            (&*a.last, &*b.last),
+        ] {
+            assert!(left
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(right.iter().map(|v| v.to_bits())));
+        }
+        assert_eq!(original.trajectory_hash, restored.trajectory_hash);
+    }
+
+    let bridge = || AnalogSolverBridge::new(make(true)?, 1e-12, 2);
+    let mut live = bridge()?;
+    let cut = PhysTime::from_sec(0.875e-12, 1e-12)?;
+    live.seal(SvTick(0), cut)?;
+    let image = live.checkpoint()?;
+    assert!(image.as_bytes().starts_with(b"ZAMSBRCKP1"));
+    let mut resumed = bridge()?;
+    resumed.restore_checkpoint(&BridgeCheckpoint::read_from(image.as_bytes())?)?;
+    for at in [cut, PhysTime::at(SvTick(2))] {
+        for b in [&mut live, &mut resumed] {
+            b.seal(SvTick(0), at)?;
+        }
+        assert_eq!(
+            live.committed_trajectory_hash(),
+            resumed.committed_trajectory_hash()
+        );
+        for i in 0..original.x.len() {
+            let node = zams_solve::Node(i);
+            assert_eq!(
+                live.voltage_at(at, node)?.to_bits(),
+                resumed.voltage_at(at, node)?.to_bits()
+            );
+        }
+    }
+    Ok(())
+}

@@ -9,7 +9,7 @@ mod error;
 mod library;
 mod limiter;
 mod noise;
-pub use noise::{NoiseTape, WhiteNoiseSample, WhiteNoiseSource};
+pub use noise::{NoiseCapability, NoiseTape, WhiteNoiseSample, WhiteNoiseSource};
 mod purity;
 mod scatter;
 pub use arena::{

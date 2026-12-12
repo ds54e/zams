@@ -298,6 +298,95 @@ fn rollback_preserves_close_edges_and_pending_dwell() {
 }
 
 #[test]
+fn preempting_a_pin4_ramp_keeps_the_mid_band_deadline() -> Result<()> {
+    fn run(depth: usize, workers: usize) -> Result<Vec<(PhysTime, AmsValue)>> {
+        let mut builder = CircuitBuilder::new();
+        let dd = builder.node("dd");
+        let pad = builder.node("pad");
+        builder.voltage(dd, GROUND, Source::Dc(1.));
+        builder.resistor(pad, GROUND, 50.);
+        let mut d = SsL2e::new(dd, pad, GROUND, 50., Coupling::Pin4);
+        d.trise = Some(1.);
+        d.tfall = Some(4.);
+        d.drive(-4., Logic::Low, 6, 6);
+        builder.l2e(d);
+        let mut g = cross(
+            pad,
+            Threshold::Ratio {
+                vdd: dd,
+                vss: GROUND,
+                low: 0.125,
+                high: 0.375,
+            },
+            0,
+            0,
+            handle(0),
+        );
+        g.tx_x = 0.75;
+        g.min_span = 0.25;
+        g.policy = GuardPolicy::X;
+        let config = Config {
+            osdi_workers: workers,
+            ..fixed(0.25)
+        };
+        let mut bridge = AnalogSolverBridge::new(
+            Simulator::new(builder.build()?, config, vec![g], true)?,
+            1.,
+            2,
+        )?;
+        bridge.set_speculation_depth(depth);
+        bridge.bind_input(9, 0)?;
+        let mut phi = PhysTime(0);
+        let mut trace = Vec::new();
+        // The fall enters the band at 2. Reversing the ramp at 2.5
+        // leaves the pad in the band through its original deadline, 2.75.
+        for (t, logic) in [
+            (0., Some(Logic::High)),
+            (1., Some(Logic::Low)),
+            (2.5, Some(Logic::High)),
+            (4., None),
+        ] {
+            let at = PhysTime::from_sec(t, 1.)?;
+            while phi < at {
+                match bridge.certify(phi, at, 0, &[0])? {
+                    Certification::Pending => continue,
+                    Certification::Clear(_) => break,
+                    Certification::Earliest(events) => {
+                        phi = events[0].at;
+                        trace.extend(events.into_iter().map(|e| (e.at, e.drive.value)));
+                    }
+                }
+            }
+            phi = at;
+            if let Some(level) = logic {
+                // Speculate beyond each physical input before imposing it.
+                while let Certification::Pending =
+                    bridge.certify(phi, PhysTime::from_sec(5., 1.)?, 0, &[99])?
+                {}
+                let mut edit = stimulus(9);
+                edit.value = level.value();
+                assert!(bridge.settle(phi, 0, &[edit])?.is_empty());
+            }
+        }
+        Ok(trace)
+    }
+    let expected = run(1, 1)?;
+    assert_eq!(expected.len(), 3);
+    for ((at, value), (t, level)) in expected.iter().zip([
+        (0.75, Logic::High),
+        (2.75, Logic::X),
+        (2.5 + 1. / 3., Logic::High),
+    ]) {
+        assert!((at.diff_sec(PhysTime(0), 1.) - t).abs() < 1e-14);
+        assert_eq!(*value, level.value());
+    }
+    for depth in [1, 8, 64] {
+        assert_eq!(run(depth, 20)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn quiet_ring_and_one_fixed_point_lsb_at_ten_microseconds() {
     fn run(capacity: usize, rewind: bool) -> (u64, u64) {
         let mut builder = CircuitBuilder::new();
@@ -521,7 +610,7 @@ fn physical_input_at_a_published_pwl_corner_keeps_guard_state() {
         );
         c.resistor(load, GROUND, 50.);
         c.l2e(SsL2e::new(p, load, GROUND, 50., Coupling::Pin4));
-        let mut guard = cross(
+        let receiver = cross(
             p,
             Threshold::Absolute {
                 low: 0.25,
@@ -531,18 +620,20 @@ fn physical_input_at_a_published_pwl_corner_keeps_guard_state() {
             0,
             handle(0),
         );
+        let mut guards = vec![receiver.clone()];
         let out = if with_transition {
             let out = c.node("out");
             let id = c
                 .transition_voltage(out, GROUND, 0., 0.05, 0.2, 0.1)
                 .unwrap();
-            guard = guard.vams_event(vams::EventKind::Rising, 0.).unwrap();
+            let mut guard = receiver.vams_event(vams::EventKind::Rising, 0.).unwrap();
             guard.drive_transition(id, 1.).unwrap();
+            guards.push(guard);
             Some(out)
         } else {
             None
         };
-        let s = Simulator::new(c.build().unwrap(), fixed(0.25), vec![guard], false).unwrap();
+        let s = Simulator::new(c.build().unwrap(), fixed(0.25), guards, false).unwrap();
         let mut b = AnalogSolverBridge::new(s, 1., 4).unwrap();
         b.bind_input(9, 0).unwrap();
         let end = PhysTime::from_sec(0.49, 1.).unwrap();
@@ -742,5 +833,465 @@ fn sub_femtoamp_capacitive_ramp_crosses_in_two_seconds() -> Result<()> {
         Certification::Earliest(peek)
     );
     println!("1 pF + 0.5 fA crosses +1 mV at {crossing:.15} s");
+    Ok(())
+}
+
+#[test]
+fn picosecond_seals_replay_each_evicted_step_at_most_once() -> Result<()> {
+    const PS: f64 = 1e-12;
+    const END: u64 = 9600;
+    fn backfill(capacity: usize, workers: usize) -> Result<Vec<(u64, u64)>> {
+        let circuit = parse_netlist("V1 in 0 PWL(0 0 10n 1)\nR1 in out 100\nC1 out 0 10p")?;
+        let sim = Simulator::new(
+            circuit,
+            Config {
+                osdi_workers: workers,
+                ..fixed(32. * PS)
+            },
+            vec![],
+            false,
+        )?;
+        let mut bridge = AnalogSolverBridge::new(sim, PS, capacity)?;
+        let end = PhysTime::at(SvTick(END));
+        bridge.certify(PhysTime(0), end, 0, &[0])?;
+        let steps = bridge.simulator().stats.accepted;
+        assert!(steps >= 300);
+        let mut trace = Vec::new();
+        for ps in 1..=END {
+            let tick = SvTick(ps);
+            let at = PhysTime::at(tick);
+            bridge.seal(tick, at)?;
+            trace.push((
+                bridge.voltage_at(at, Node(1))?.to_bits(),
+                bridge.committed_trajectory_hash(),
+            ));
+            if ps < 31 {
+                let before = bridge.metrics().replayed_steps;
+                bridge.voltage_at(PhysTime::at(SvTick(ps + 1)), Node(1))?;
+                assert_eq!(bridge.metrics().replayed_steps, before);
+            }
+            if ps == 31 {
+                assert_eq!(bridge.metrics().replayed_steps, u64::from(capacity == 2));
+            }
+        }
+        let replays = bridge.metrics().replayed_steps;
+        if capacity == 2 {
+            assert!(replays > 0 && replays <= steps);
+        } else {
+            assert_eq!(replays, 0);
+        }
+        assert_eq!(bridge.metrics().wasted_steps, 0);
+        Ok(trace)
+    }
+    let expected = backfill(512, 1)?;
+    for workers in [1, 20] {
+        assert_eq!(backfill(2, workers)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn streamed_mesh_matches_accepted_steps_and_coincident_right_limits() -> Result<()> {
+    let at = |t| PhysTime::from_sec(t, 1.).unwrap();
+    let pad = Node(1);
+    let first = 0.6875; // Cuts the step from .625 to .75.
+    let second = 0.9375; // Exactly on the new mesh.
+    let end = 1.3125;
+    let mut expected = Vec::new();
+    let mut sim = controlled(0);
+    for (time, drive) in [
+        (first, Some(Logic::High)),
+        (second, Some(Logic::Low)),
+        (end, None),
+    ] {
+        while sim.time < time {
+            sim.step(time)?;
+            if sim.time < time {
+                expected.push((at(sim.time), sim.voltage(pad).to_bits()));
+            }
+        }
+        if let Some(logic) = drive {
+            let seed = sim.jump_seed()?;
+            sim.circuit.driver_mut(0).drive(time, logic, 6, 6);
+            sim.jump_from(&seed)?;
+        }
+        expected.push((at(time), sim.voltage(pad).to_bits()));
+    }
+
+    let run = |depth, observe| -> Result<_> {
+        let mut bridge = AnalogSolverBridge::new(controlled(0), 1., 2)?;
+        bridge.set_speculation_depth(depth);
+        bridge.bind_input(0, 0)?;
+        let mut rows = Vec::new();
+        let mut phi = PhysTime(0);
+        for (time, high) in [(first, true), (second, false)] {
+            while let Certification::Pending = bridge.certify(phi, at(2.), 0, &[99])? {}
+            phi = at(time);
+            let mut change = stimulus(0);
+            if !high {
+                change.value = AmsValue::scalar_0();
+            }
+            bridge.settle(phi, 0, &[change])?;
+        }
+        if observe {
+            bridge.seal_with_mesh(at(end), 0, &[pad], |time, row| {
+                rows.push((time, row[0].to_bits()))
+            })?;
+        } else {
+            bridge.seal(SvTick(1), at(end))?;
+        }
+        Ok((
+            rows,
+            bridge.committed_trajectory_hash(),
+            bridge.event_hash(),
+        ))
+    };
+    let (_, trajectory, events) = run(1, false)?;
+    for depth in [1, 8, 64] {
+        let (rows, hash, event_hash) = run(depth, true)?;
+        assert_eq!(rows, expected);
+        assert_eq!((hash, event_hash), (trajectory, events));
+    }
+    Ok(())
+}
+
+#[test]
+fn committed_segments_end_at_the_settled_input_and_resume_after_restore() -> Result<()> {
+    for capacity in [2, 64] {
+        settled_segments(capacity)?;
+    }
+    Ok(())
+}
+
+fn settled_segments(capacity: usize) -> Result<()> {
+    let at = |t| PhysTime::from_sec(t, 1.).unwrap();
+    let mut b = AnalogSolverBridge::new(controlled(0), 1., capacity)?;
+    b.enable_dense_stream(0)?;
+    b.bind_input(0, 0)?;
+    b.certify(at(0.), at(2.), 0, &[99])?;
+    let pad = Node(1);
+    let input = at(0.6875);
+    let mut low = stimulus(0);
+    low.value = AmsValue::scalar_0();
+    for change in [stimulus(0), low, stimulus(0)] {
+        b.settle(input, 0, &[change])?;
+    }
+    let end = at(0.75);
+    let mut cursor = at(0.);
+    let mut edges = 0;
+    b.seal_with_dense(end, 0, |s| {
+        assert_eq!(s.start, cursor);
+        cursor = s.end;
+        if s.end == input {
+            assert!(s.step.last[pad.0] < 0.1);
+            assert!(s.right_limit.unwrap()[pad.0] > 0.9);
+            edges += 1;
+        } else if s.end > input {
+            assert_eq!(s.start, input);
+            assert!(s.step.first[pad.0] > 0.9);
+            assert!(s.right_limit.is_none());
+        }
+    })?;
+    assert_eq!((cursor, edges), (end, 1));
+    let cp = b.checkpoint()?;
+    b.restore_checkpoint(&cp)?;
+    let replays = b.metrics().replayed_steps;
+    b.seal_with_dense(at(1.), 0, |s| {
+        assert_eq!(s.start, cursor);
+        cursor = s.end;
+        assert!(s.step.node_at(pad, s.fraction(s.start)) > 0.9);
+    })?;
+    assert_eq!(cursor, at(1.));
+    assert_eq!(b.mesh_evictions() > 0, capacity == 2);
+    assert!(b.history_len() <= capacity);
+    assert_eq!(b.metrics().replayed_steps > replays, capacity == 2);
+    Ok(())
+}
+
+#[test]
+fn a_settle_preempts_the_cached_successor_even_at_its_exact_endpoint() -> Result<()> {
+    let at = |t| PhysTime::from_sec(t, 1.).unwrap();
+    for input in [0.0625, 0.09375, 0.125] {
+        let mut b = AnalogSolverBridge::new(controlled(0), 1., 2)?;
+        b.bind_input(0, 0)?;
+        b.certify(at(0.), at(2.), 0, &[99])?;
+        b.seal(SvTick(0), at(0.0625))?;
+        let lo = b.voltage_at(at(0.0625), Node(1))?.to_bits();
+        let high = stimulus(0);
+        let mut low = high.clone();
+        low.value = AmsValue::scalar_0();
+        for change in [high.clone(), low, high] {
+            b.settle(at(input), 0, &[change])?;
+        }
+        let hi = b.simulator().voltage(Node(1)).to_bits();
+        assert_ne!(hi, lo);
+        let mut rows = Vec::new();
+        let final_at = at(input + 0.1875);
+        b.seal_with_mesh(final_at, 0, &[GROUND, Node(1)], |time, row| {
+            assert_eq!(row[0].to_bits(), 0);
+            rows.push((time, row[1].to_bits()));
+        })?;
+        assert_eq!(
+            rows,
+            [(at(input), hi), (at(input + 0.125), hi), (final_at, hi)]
+        );
+        assert_eq!(b.voltage_at(final_at, Node(1))?.to_bits(), hi);
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_group_slot_kind_conflicts_are_rejected_in_either_bind_order() -> Result<()> {
+    let norton = || -> Result<_> {
+        let mut c = CircuitBuilder::new();
+        let node = c.node("pad");
+        c.resistor(node, GROUND, 1.);
+        let port = c.norton_port(node, None, 0.1, 0.)?;
+        Ok((
+            Simulator::new(c.build()?, fixed(0.125), vec![], true)?,
+            port,
+        ))
+    };
+    for norton_first in [true, false] {
+        let (sim, port) = norton()?;
+        let mut b = AnalogSolverBridge::new(sim, 1., 4)?;
+        b.add_group(controlled(1))?;
+        if norton_first {
+            b.bind_norton_port(0, 3, port, handle(3))?;
+            assert!(b.bind_group_bus_input(1, 3, 0, 0).is_err());
+            // The same check applies to guard slots introduced by a new group.
+            assert!(b.add_group(wave(2, 3, 0.5)).is_err());
+            b.bind_group_input(1, 4, 0)?;
+        } else {
+            b.bind_group_input(1, 3, 0)?;
+            assert!(b.bind_norton_port(0, 3, port, handle(3)).is_err());
+            assert!(b.bind_norton_port(0, 11, port, handle(11)).is_err());
+            b.bind_norton_port(0, 4, port, handle(4))?;
+        }
+        assert_eq!(b.open(SvTick(0))?.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn group_frontiers_and_dense_right_limits_follow_only_the_driven_island() -> Result<()> {
+    let at = |t| PhysTime::from_sec(t, 1.).unwrap();
+    let mut b = AnalogSolverBridge::new(controlled(12), 1., 8)?;
+    b.add_group(controlled(5))?;
+    b.bind_group_input(1, 9, 0)?;
+    b.add_producer(5);
+    assert_eq!(b.producers(), [5, 12]);
+    b.open(SvTick(0))?;
+    b.seal_with_dense_groups(at(0.), |_, _| unreachable!())?;
+    b.search_prefix_slice(at(0.75), &[5], 6)?;
+    assert_eq!(
+        b.lookahead_frontier().collect::<Vec<_>>(),
+        [(at(0.), 0), (at(0.75), 6)]
+    );
+    assert_eq!(b.history_len(), 1);
+    assert_eq!(b.group_history_len(1), Some(7));
+    assert_eq!(b.max_history_len(), 7);
+
+    b.search_prefix_slice(at(0.75), &[12], 6)?;
+    let root = b.group_metrics(0).unwrap();
+    let input = at(0.3125);
+    let events = b.settle(input, 1, &[stimulus(9)])?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].part, 5);
+    assert_eq!(b.group_metrics(0), Some(root));
+    assert_eq!(b.group_metrics(1).unwrap().rollback_count, 1);
+    let mut limits = Vec::new();
+    b.seal_with_dense_groups(input, |i, s| {
+        if s.end == input {
+            limits.push((i, s.step.last[1], s.right_limit.map(|x| x[1])));
+        }
+    })?;
+    assert_eq!(limits.len(), 2);
+    assert_eq!(limits[0].0, 0);
+    assert_eq!(limits[0].2, None); // Still inside the quiet island's step.
+    assert_eq!(limits[1].0, 1);
+    assert!(limits[1].1 < 0.1 && limits[1].2.unwrap() > 0.9);
+    assert!(b.group_voltage_at(0, input, Node(1))? < 0.1);
+    assert_eq!(
+        b.group_voltage_at(1, input, Node(1))?.to_bits(),
+        limits[1].2.unwrap().to_bits()
+    );
+    assert_eq!(
+        b.lookahead_frontier().collect::<Vec<_>>(),
+        [(at(0.75), 4), (input, 0)]
+    );
+    b.seal_with_dense_groups(input, |_, _| unreachable!())?;
+    Ok(())
+}
+
+#[test]
+fn fast_island_d2a_spam_preserves_isolated_slow_island_step_count() -> Result<()> {
+    const INPUT: u32 = 27;
+    const EDGES: u64 = 256;
+    const TICK_SEC: f64 = 1. / 64.;
+    let slow = || {
+        Simulator::new(
+            parse_netlist("V1 in 0 PWL(0 0 8 2)\nR1 in out 2\nC1 out 0 1")?,
+            Config {
+                initial_step: 0.125,
+                max_step: 0.25,
+                adaptive: true,
+                ..Config::default()
+            },
+            vec![],
+            false,
+        )
+    };
+    let mut isolated = slow()?;
+    let mut bridge = AnalogSolverBridge::new(controlled(3), TICK_SEC, 8)?;
+    let quiet = bridge.add_group(slow()?)?;
+    bridge.bind_input(INPUT, 0)?;
+    bridge.open(SvTick(0))?;
+
+    for i in 1..=EDGES {
+        let tick = SvTick(i);
+        let at = PhysTime::at(tick);
+        let seconds = i as f64 * TICK_SEC;
+        // Both islands cover the host time. Only the fast island looks
+        // further ahead, so every drive preempts genuine speculative work.
+        assert!(bridge.open(tick)?.is_empty());
+        let ahead = PhysTime::at(SvTick(i + 16));
+        assert_eq!(
+            bridge.search_prefix_slice(ahead, &[3], 8)?,
+            PrefixSearch::Clear
+        );
+        bridge.invalidate(i, &[INPUT])?;
+        let mut change = stimulus(INPUT);
+        if i % 2 == 0 {
+            change.value = AmsValue::scalar_0();
+        }
+        let events = bridge.settle(at, i, std::slice::from_ref(&change))?;
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].at, &events[0].drive.value), (at, &change.value));
+        bridge.seal(tick, at)?;
+
+        // The standalone solver knows neither the D2A times nor the seals.
+        while isolated.time < seconds {
+            isolated.step(f64::MAX)?;
+        }
+        let metrics = bridge.group_metrics(quiet).unwrap();
+        assert_eq!(metrics.accepted_steps, isolated.stats.accepted, "edge {i}");
+        assert_eq!((metrics.rollback_count, metrics.wasted_steps), (0, 0));
+        assert_eq!(
+            bridge.group(quiet).unwrap().trajectory_hash,
+            isolated.trajectory_hash
+        );
+    }
+    assert!(isolated.stats.accepted > 1 && isolated.stats.accepted < EDGES);
+    assert!(isolated.voltage(isolated.circuit.node("out").unwrap()) > 0.);
+    assert_eq!(bridge.metrics().d2a_changes, EDGES);
+    assert!(bridge.group_metrics(0).unwrap().rollback_count >= EDGES);
+    Ok(())
+}
+
+#[test]
+fn simultaneous_crossings_have_canonical_order_across_island_registration_orders() -> Result<()> {
+    // Slot 1 belongs to the later producer. Within producer 2 the lower
+    // slot wins, even when it lives on the last registered island.
+    let islands = [(8, 1), (2, 9), (2, 5)];
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        for depth in [1, 32] {
+            let mut sims = order
+                .map(|index| {
+                    let (part, slot) = islands[index];
+                    wave(part, slot, 0.5)
+                })
+                .into_iter();
+            let mut b = AnalogSolverBridge::new(sims.next().unwrap(), 1., 4)?;
+            for sim in sims {
+                b.add_group(sim)?;
+            }
+            b.set_speculation_depth(depth);
+            b.open(SvTick(0))?;
+            let mut log = Vec::new();
+            for (tick, seconds, logic, seq2, seq8) in
+                [(1, 0.5, Logic::High, 1, 1), (2, 1.5, Logic::Low, 3, 2)]
+            {
+                let at = PhysTime::from_sec(seconds, 1.)?;
+                let mut polls = 0;
+                let preview = loop {
+                    polls += 1;
+                    assert!(polls <= 64, "lookahead stalled before {seconds}");
+                    match b.negotiate(Some(SvTick(3)), 0)? {
+                        Certification::Pending => continue,
+                        Certification::Earliest(batch) => break batch,
+                        Certification::Clear(_) => panic!("missing crossing at {seconds}"),
+                    }
+                };
+                assert_eq!(preview.len(), 3);
+                for (event, (part, slot, seq)) in
+                    preview
+                        .iter()
+                        .zip([(2, 5, seq2), (2, 9, seq2 + 1), (8, 1, seq8)])
+                {
+                    assert_eq!(
+                        (event.at, event.part, event.slot, event.seq),
+                        (at, part, slot, seq)
+                    );
+                    assert_eq!(event.drive.value, logic.value());
+                    assert_eq!(event.driver, handle(slot));
+                }
+                let batch = b.open(SvTick(tick))?;
+                assert_eq!(batch, preview);
+                log.extend(batch);
+                b.seal(SvTick(tick), PhysTime::at(SvTick(tick)))?;
+            }
+            assert_eq!(b.event_hash(), event_log_hash(&log));
+            assert_eq!(b.metrics().a2d_events, 6);
+        }
+    }
+    Ok(())
+}
+
+#[path = "protocol/island_decision.rs"]
+mod island_decision;
+
+#[test]
+fn internal_vams_guard_leaves_norton_slot_available_in_either_bind_order() -> Result<()> {
+    let build = |norton_first| -> Result<_> {
+        let mut c = CircuitBuilder::new();
+        let node = c.node("port");
+        c.resistor(node, GROUND, 1.);
+        let port = c.norton_port(node, None, 0.1, 0.)?;
+        let root = Simulator::new(c.build()?, fixed(0.125), vec![], true)?;
+        let mut bridge = AnalogSolverBridge::new(root, 1., 4)?;
+        if norton_first {
+            bridge.bind_norton_port(0, 3, port, handle(3))?;
+        }
+
+        let mut c = CircuitBuilder::new();
+        let pad = c.node("pad");
+        c.voltage(pad, GROUND, Source::Dc(1.));
+        let guard = cross(
+            pad,
+            Threshold::Absolute { low: 0., high: 0. },
+            0,
+            3,
+            handle(3),
+        )
+        .vams_event(vams::EventKind::Above, 0.)?;
+        bridge.add_group(Simulator::new(c.build()?, fixed(0.125), vec![guard], true)?)?;
+        if !norton_first {
+            assert!(bridge.producers().is_empty());
+            bridge.bind_norton_port(0, 3, port, handle(3))?;
+        }
+        Ok(bridge)
+    };
+    for norton_first in [false, true] {
+        let mut b = build(norton_first)?;
+        let mut resumed = build(!norton_first)?;
+        resumed.restore_checkpoint(&b.checkpoint()?)?;
+        let events = b.open(SvTick(0))?;
+        assert_eq!(events, resumed.open(SvTick(0))?);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0].drive.value, AmsValue::Norton { .. }));
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(b.event_hash(), event_log_hash(&events));
+    }
     Ok(())
 }

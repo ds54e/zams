@@ -11,6 +11,9 @@ const C: f64 = H / (2. * R);
 // endpoints. The integrator must discard those completed SpiceTrap trials.
 struct StepBound(Node);
 impl DeviceEval for StepBound {
+    fn noise_capability(&self) -> NoiseCapability {
+        NoiseCapability::WhiteOnly
+    }
     fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
         Ok(vec![])
     }
@@ -229,24 +232,27 @@ quit
     })
 }
 
-fn noisy_builder(colored: bool) -> Result<CircuitBuilder> {
+fn colored_resistor() -> Result<CircuitBuilder> {
+    native_fixture(
+        "../zams-osdi/tests/osdi_mock/mock_resistor.c",
+        &["-DBAND_COLORED_PSD"],
+    )
+}
+
+fn native_fixture(source: &str, flags: &[&str]) -> Result<CircuitBuilder> {
     use std::{path::Path, process::Command};
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let library = std::env::temp_dir().join(format!(
         "x4-native-{}-{}.osdi",
         std::process::id(),
         std::thread::current().name().unwrap()
     ));
     let mut cc = Command::new("cc");
-    cc.arg(if colored {
-        "-DBAND_COLORED_PSD"
-    } else {
-        "-DZERO_COLORED_PSD"
-    });
     assert!(cc
-        .args(["-O2", "-fPIC", "-shared", "-DVERSION_04"])
-        .arg(fixture)
+        .args(flags)
+        .args(["-O2", "-fPIC", "-shared", "-DVERSION_04", "-I"])
+        .arg(root.join("../zams-osdi/tests/osdi_mock"))
+        .arg(root.join(source))
         .arg("-o")
         .arg(&library)
         .status()
@@ -264,11 +270,11 @@ fn noisy_builder(colored: bool) -> Result<CircuitBuilder> {
 // worker count must reproduce every accepted state and the post-restore path.
 #[test]
 fn native_noise_replays_bit_exactly_across_workers() -> Result<()> {
-    let mut b = noisy_builder(false)?;
+    let mut b = native_fixture("tests/support/clock_noise.c", &["-DBIAS_WHITE"])?;
     let v = b.node("v");
     b.capacitor(v, GROUND, 1e-9);
     for _ in 0..512 {
-        b.add_osdi_instance("resistor", &[], &[], &[], &[v, GROUND], 27.)?;
+        b.add_osdi_instance("clock_resistor", &[], &[], &[], &[v, GROUND], 27.)?;
     }
     let template = b.build()?;
     let mut reference = Vec::new();
@@ -315,7 +321,7 @@ fn native_noise_replays_bit_exactly_across_workers() -> Result<()> {
 
 #[test]
 fn transient_white_noise_rejects_nonzero_osdi_flicker_without_retry() -> Result<()> {
-    let mut b = noisy_builder(true)?;
+    let mut b = colored_resistor()?;
     let v = b.node("v");
     // The mock's colored source is active only at 2 Hz, between the old probes.
     b.add_osdi_instance(
@@ -328,15 +334,14 @@ fn transient_white_noise_rejects_nonzero_osdi_flicker_without_retry() -> Result<
     )?;
     let config = Config {
         method: Method::SpiceTrap,
-        white_noise_seed: Some(42),
+        white_noise_seed: None,
         ..Default::default()
     };
     let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+    sim.config.white_noise_seed = Some(42);
     let err = sim.advance(H).unwrap_err().to_string();
     assert!(
-        err.contains("transient white noise")
-            && err.contains("colored OSDI noise")
-            && err.contains("1/f"),
+        err.contains("colored OSDI noise") && err.contains("1/f"),
         "{err}"
     );
     assert_eq!(sim.time, 0.);
@@ -348,17 +353,17 @@ fn transient_white_noise_rejects_nonzero_osdi_flicker_without_retry() -> Result<
 
 #[test]
 fn ito_variance_uses_the_left_bias_at_startup_and_on_later_steps() -> Result<()> {
-    // The mock contributes conductance 1 mS and white PSD proportional
+    // The mock contributes conductance 1/1024 S and white PSD proportional
     // to 1+V². Equal seeds must give equal standardized charge increments
     // even while two different initial voltages decay through the resistor.
     let mut reference = Vec::new();
     for bias in [0., 2.] {
-        let mut b = noisy_builder(false)?;
+        let mut b = native_fixture("tests/support/clock_noise.c", &["-DBIAS_WHITE"])?;
         let v = b.node("v");
-        let cap = H / 1000.;
+        let cap = H / 1024.;
         b.capacitor(v, GROUND, cap);
         b.ic(v, bias);
-        b.add_osdi_instance("resistor", &[], &[], &[], &[v, GROUND], 27.)?;
+        b.add_osdi_instance("clock_resistor", &[], &[], &[], &[v, GROUND], 27.)?;
         let mut sim = Simulator::new(
             b.build()?,
             Config {
@@ -381,7 +386,7 @@ fn ito_variance_uses_the_left_bias_at_startup_and_on_later_steps() -> Result<()>
             } else {
                 (left + right) * 0.5
             };
-            let impulse = cap * (right - left) + H * drift / 1000.;
+            let impulse = cap * (right - left) + H * drift / 1024.;
             let normalized = impulse / (0.5e-18 * H * (1. + left * left)).sqrt();
             if bias == 0. {
                 reference.push(normalized);
@@ -441,3 +446,26 @@ fn switch_transient_noise_matches_resistor_at_active_resistance() -> Result<()> 
     }
     Ok(())
 }
+
+fn clock_noise_builder(initial_voltage: f64) -> Result<(CircuitBuilder, Node)> {
+    let mut b = native_fixture("tests/support/clock_noise.c", &[])?;
+    let v = b.node("v");
+    b.capacitor(v, GROUND, H / 100.);
+    b.ic(v, initial_voltage);
+    // Twenty independent noise evaluation chunks, reduced in descriptor order.
+    for _ in 0..160 {
+        b.add_osdi_instance("clock_resistor", &[], &[], &[], &[v, GROUND], 27.)?;
+    }
+    Ok((b, v))
+}
+
+fn clock_noise_load(initial_voltage: f64) -> Result<(Circuit, Node)> {
+    let (b, v) = clock_noise_builder(initial_voltage)?;
+    Ok((b.build()?, v))
+}
+
+#[path = "x4_white_noise/clock.rs"]
+mod clock;
+
+#[path = "x4_white_noise/bridge.rs"]
+mod bridge;

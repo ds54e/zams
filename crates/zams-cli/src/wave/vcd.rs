@@ -1,0 +1,657 @@
+//! Streaming merge of a single cosim recording and its boundary event log.
+use crate::{cosim::Tick, Result};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Write},
+    path::Path,
+};
+use zams_api::{PhysTime, SvTick, HALF_TICK, ONE_TICK};
+use zams_cli::{
+    fst::{Kind, Writer},
+    xwf2::Reader,
+};
+
+pub(crate) fn pulse_limit(s: &str, quantum: Tick) -> Result<PhysTime> {
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    if whole.is_empty() && frac.is_empty()
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err("--min-pulse-ps expects a nonnegative decimal width in ps".into());
+    }
+    // Shift the decimal point from ps to ticks before rounding to Q64.64.
+    let mut whole: u64 = if whole.is_empty() { 0 } else { whole.parse()? };
+    let mut digits = frac.trim_end_matches('0').bytes();
+    for _ in 0..quantum.per_ps().ilog10() {
+        let digit = digits.next().unwrap_or(b'0') - b'0';
+        whole = whole
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit.into()))
+            .ok_or("--min-pulse-ps exceeds the Q64.64 range")?;
+    }
+    // Convert the decimal fraction by long division in base two. Round UP:
+    // a representable width is below the decimal limit iff it is below this integer.
+    let mut decimal: Vec<_> = digits.map(|b| b - b'0').collect();
+    let mut q = u128::from(whole);
+    for _ in 0..64 {
+        let mut carry = 0;
+        for digit in decimal.iter_mut().rev() {
+            let twice = *digit * 2 + carry;
+            *digit = twice % 10;
+            carry = twice / 10;
+        }
+        q = (q << 1) | u128::from(carry);
+    }
+    Ok(PhysTime(
+        q.checked_add(u128::from(decimal.iter().any(|&d| d != 0)))
+            .ok_or("--min-pulse-ps exceeds the Q64.64 range")?,
+    ))
+}
+
+fn femtoseconds(t: PhysTime, quantum: Tick) -> Result<u64> {
+    let fraction = u128::from(t.0 as u64) * u128::from(quantum.fs());
+    let lower = (t.0 >> 64) * u128::from(quantum.fs()) + (fraction >> 64);
+    let rest = fraction % ONE_TICK;
+    let up = rest > HALF_TICK || rest == HALF_TICK && lower % 2 == 1;
+    (lower + u128::from(up))
+        .try_into()
+        .map_err(|_| "trace timestamp exceeds u64 femtoseconds".into())
+}
+
+pub(crate) fn sample_time(s: f64, quantum: Tick) -> Result<PhysTime> {
+    let tick_sec = quantum.seconds();
+    // Recover the whole tick when the seconds match the cosim recorder's
+    // tick * tick_sec. The multiplication can land just below an exact boundary.
+    // Once rounding seconds can lose a tick, find the first integer tick
+    // that could have produced this sample and require a unique preimage.
+    if s >= (1_u64 << 51) as f64 * tick_sec {
+        let mut low = 0_u64;
+        let mut high = u64::MAX;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if (mid as f64) * tick_sec < s {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        if low as f64 * tick_sec == s {
+            if low == u64::MAX || (low + 1) as f64 * tick_sec == s {
+                return Err(
+                    "trace timestamp precision loss: multiple ticks map to the same XWF2 time"
+                        .into(),
+                );
+            }
+            return Ok(PhysTime::at(SvTick(low)));
+        }
+    }
+    let ticks = (s / tick_sec).round();
+    if ticks >= 0. && ticks < ONE_TICK as f64 && ticks * tick_sec == s {
+        return Ok(PhysTime::at(SvTick(ticks as u64)));
+    }
+    Ok(PhysTime::from_sec(s, tick_sec)?)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Direction {
+    A2d,
+    D2a,
+}
+
+struct Event {
+    at: PhysTime,
+    col: usize,
+    value: Value,
+    direction: Direction,
+}
+
+struct Events {
+    input: BufReader<File>,
+    line: String,
+    previous: PhysTime,
+    number: usize,
+}
+
+impl Events {
+    fn next(&mut self, pins: &BTreeMap<&str, usize>) -> Result<Option<Event>> {
+        self.line.clear();
+        if self.input.read_line(&mut self.line)? == 0 {
+            return Ok(None);
+        }
+        self.number += 1;
+        let invalid = || format!("invalid cosim event at line {}", self.number);
+        let mut fields = self.line.trim_end_matches(['\r', '\n']).split('\t');
+        let (tick, frac) = fields
+            .next()
+            .and_then(|s| s.split_once('.'))
+            .ok_or_else(invalid)?;
+        if !tick.bytes().all(|b| b.is_ascii_digit())
+            || frac.len() != 16
+            || !frac.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid().into());
+        }
+        let at = PhysTime::from_tick_and_frac(
+            tick.parse().map_err(|_| invalid())?,
+            u64::from_str_radix(frac, 16)?,
+        );
+        if at < self.previous {
+            return Err(format!("event time moved backwards at line {}", self.number).into());
+        }
+        self.previous = at;
+        let (direction, real) = match fields.next() {
+            Some("a2d") => (Direction::A2d, false),
+            Some("a2d_real") => (Direction::A2d, true),
+            Some("d2a") if at.0 as u64 == 0 => (Direction::D2a, false),
+            Some("d2a_real") if at.0 as u64 == 0 => (Direction::D2a, true),
+            _ => return Err(invalid().into()),
+        };
+        let pin = fields.next().ok_or_else(invalid)?;
+        let col = *pins
+            .get(pin)
+            .ok_or_else(|| format!("unknown boundary pin {pin:?} at line {}", self.number))?;
+        let value = match fields.next() {
+            Some(s) if real => {
+                let bits = crate::cosim::rnm::hex64(s)?;
+                if !f64::from_bits(bits).is_finite() {
+                    return Err(invalid().into());
+                }
+                Value::Real(bits)
+            }
+            Some(s @ ("0" | "1" | "x" | "z")) => Value::Bit(char::from(s.as_bytes()[0])),
+            _ => return Err(invalid().into()),
+        };
+        if fields.next().is_some() {
+            return Err(invalid().into());
+        }
+        Ok(Some(Event {
+            at,
+            col,
+            value,
+            direction,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Pin {
+    direction: Option<Direction>,
+    value: Option<Value>,
+    edge: Option<PhysTime>,
+}
+
+impl Pin {
+    fn change(
+        &mut self,
+        e: &Event,
+        name: &str,
+        limit: Option<PhysTime>,
+        quantum: Tick,
+    ) -> Result<()> {
+        if self
+            .direction
+            .replace(e.direction)
+            .is_some_and(|d| d != e.direction)
+        {
+            return Err(format!("event direction changed for {name}").into());
+        }
+        if self.value == Some(e.value) {
+            return Ok(());
+        }
+        if let (Some(Value::Bit(old @ ('0' | '1'))), Value::Bit('0' | '1')) = (self.value, e.value)
+        {
+            if let (Some(start), Some(limit)) = (self.edge, limit) {
+                if e.at.0 - start.0 < limit.0 {
+                    let polarity = if old == '1' { "high" } else { "low" };
+                    return Err(format!("{name} {polarity} pulse below --min-pulse-ps from {}.{:016x} to {}.{:016x} ({} fs ticks)",
+                        start.0 >> 64, start.0 as u64, e.at.0 >> 64, e.at.0 as u64, quantum.fs()).into());
+                }
+            }
+            self.edge = Some(e.at);
+        } else {
+            self.edge = None;
+        }
+        self.value = Some(e.value);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Value {
+    Bit(char),
+    Real(u64),
+}
+
+impl Value {
+    fn sample(self) -> f64 {
+        match self {
+            Self::Bit('0') => 0.,
+            Self::Bit('1') => 1.,
+            Self::Bit('x') => 2.,
+            Self::Bit(_) => 3.,
+            Self::Real(bits) => f64::from_bits(bits),
+        }
+    }
+}
+
+pub(crate) struct Outputs<'a> {
+    pub vcd: Option<&'a mut dyn Write>,
+    pub fst: Option<BufWriter<File>>,
+}
+
+trait TraceSink {
+    fn time(&mut self, fs: u64) -> Result<()>;
+    fn change(&mut self, fs: u64, col: usize, value: Value, anchor: bool) -> Result<()>;
+    fn finish(self: Box<Self>) -> Result<()>;
+}
+
+struct Vcd<'a> {
+    out: &'a mut dyn Write,
+    stamp: Option<u64>,
+}
+
+impl TraceSink for Vcd<'_> {
+    fn time(&mut self, fs: u64) -> Result<()> {
+        if self.stamp != Some(fs) {
+            writeln!(self.out, "#{fs}")?;
+            self.stamp = Some(fs);
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, fs: u64, col: usize, value: Value, anchor: bool) -> Result<()> {
+        if !anchor {
+            self.time(fs)?;
+            match value {
+                Value::Bit(bit) => writeln!(self.out, "{bit}s{col}")?,
+                Value::Real(bits) => writeln!(self.out, "r{:e} s{col}", f64::from_bits(bits))?,
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<()> {
+        Ok(self.out.flush()?)
+    }
+}
+
+struct Fst {
+    out: Writer<BufWriter<File>>,
+    handles: Vec<usize>,
+}
+
+impl TraceSink for Fst {
+    fn time(&mut self, fs: u64) -> Result<()> {
+        Ok(self.out.time(fs)?)
+    }
+
+    fn change(&mut self, fs: u64, col: usize, value: Value, _: bool) -> Result<()> {
+        Ok(self.out.change_at(fs, self.handles[col], value.sample())?)
+    }
+
+    fn finish(self: Box<Self>) -> Result<()> {
+        Ok(self.out.finish()?)
+    }
+}
+
+// Seed a clipped trace with the last known value of each selected signal.
+// Consume and check events in physical order even when several project to one fs.
+struct Trace<'a> {
+    quantum: Tick,
+    sinks: Vec<Box<dyn TraceSink + 'a>>,
+    start: PhysTime,
+    end: PhysTime,
+    begun: bool,
+    values: Vec<Option<(Value, PhysTime)>>,
+}
+
+impl Trace<'_> {
+    fn begin(&mut self) -> Result<()> {
+        if !self.begun {
+            let fs = femtoseconds(self.start, self.quantum)?;
+            for sink in &mut self.sinks {
+                sink.time(fs)?;
+                for (col, v) in self.values.iter().enumerate() {
+                    if let Some((value, _)) = v {
+                        sink.change(fs, col, *value, false)?;
+                    }
+                }
+            }
+            self.begun = true;
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, at: PhysTime, col: usize, v: Value, anchor: bool) -> Result<()> {
+        self.begin()?;
+        let fs = femtoseconds(at, self.quantum)?;
+        for sink in &mut self.sinks {
+            sink.change(fs, col, v, anchor)?;
+        }
+        Ok(())
+    }
+
+    fn anchor(&mut self, prev: PhysTime, col: usize, next: f64) -> Result<()> {
+        if let Some((Value::Real(bits), changed)) = self.values[col] {
+            if changed < prev && bits != next.to_bits() {
+                self.emit(prev, col, Value::Real(bits), true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, at: PhysTime, col: usize, v: Value) -> Result<()> {
+        if at <= self.end && self.values[col].map(|(old, _)| old) != Some(v) {
+            if at >= self.start {
+                self.emit(at, col, v, false)?;
+            }
+            self.values[col] = Some((v, at));
+        }
+        Ok(())
+    }
+}
+
+fn reference(label: &str) -> String {
+    // VCD escaped references terminate at whitespace. Percent-encode bytes
+    // outside printable ASCII and the escape marker itself without collisions.
+    let mut name = String::from("\\");
+    for b in label.bytes() {
+        if b.is_ascii_graphic() && b != b'%' {
+            name.push(char::from(b));
+        } else {
+            use std::fmt::Write;
+            write!(name, "%{b:02X}").unwrap();
+        }
+    }
+    name
+}
+
+struct Signals<'a> {
+    quantum: Tick,
+    labels: &'a [String],
+    selected: Vec<bool>,
+    pins: BTreeMap<&'a str, usize>,
+    states: Vec<Option<Pin>>,
+    read: Vec<usize>,
+    voltages: Vec<(usize, usize)>, // batch index and waveform column
+}
+
+impl<'a> Signals<'a> {
+    fn declare(
+        labels: &'a [String],
+        quantum: Tick,
+        time: usize,
+        cols: &[usize],
+        tracing: bool,
+    ) -> Result<Self> {
+        let mut selected = vec![false; labels.len()];
+        for &col in cols {
+            selected[col] = col != time;
+        }
+        let mut signals = Self {
+            quantum,
+            labels,
+            selected,
+            pins: BTreeMap::new(),
+            states: (0..labels.len()).map(|_| None).collect(),
+            read: vec![time],
+            voltages: Vec::new(),
+        };
+        for (col, label) in labels.iter().enumerate().filter(|(col, _)| *col != time) {
+            if let Some(pin) = label
+                .strip_prefix("d(")
+                .or_else(|| label.strip_prefix("r("))
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                if signals.pins.insert(pin, col).is_some() {
+                    return Err(format!("duplicate boundary pin {pin:?}").into());
+                }
+                signals.states[col] = Some(Pin::default());
+                signals.read.push(col); // Check the sidecar against all settled boundary samples.
+            } else if label.starts_with("v(") && label.ends_with(')') {
+                if signals.selected[col] && tracing {
+                    signals.voltages.push((signals.read.len(), col));
+                    signals.read.push(col);
+                }
+            } else {
+                return Err(format!("unexpected cosim waveform column {label:?}").into());
+            }
+        }
+        if signals.pins.is_empty() || !signals.selected.iter().any(|&s| s) {
+            return Err("trace requires boundary pins and a selected signal".into());
+        }
+        Ok(signals)
+    }
+
+    fn sinks<'w>(&self, outputs: Outputs<'w>) -> Result<Vec<Box<dyn TraceSink + 'w>>> {
+        let mut sinks: Vec<Box<dyn TraceSink + 'w>> = Vec::new();
+        let mut vars = Vec::new();
+        let mut handles = vec![0; self.labels.len()];
+        let mut vcd = outputs.vcd;
+        if let Some(out) = &mut vcd {
+            writeln!(out, "$timescale 1fs $end\n$scope module cosim $end")?;
+        }
+        for (col, label) in self
+            .labels
+            .iter()
+            .enumerate()
+            .filter(|(c, _)| self.selected[*c])
+        {
+            handles[col] = vars.len();
+            let (kind, declaration) = if label.starts_with("d(") {
+                (Kind::Wire, "wire 1")
+            } else {
+                (Kind::Real, "real 64")
+            };
+            vars.push((label.as_str(), kind));
+            if let Some(out) = &mut vcd {
+                writeln!(out, "$var {declaration} s{col} {} $end", reference(label))?;
+            }
+        }
+        if let Some(out) = vcd {
+            writeln!(out, "$upscope $end\n$enddefinitions $end")?;
+            sinks.push(Box::new(Vcd { out, stamp: None }));
+        }
+        if let Some(out) = outputs.fst {
+            sinks.push(Box::new(Fst {
+                out: Writer::new(out, &vars)?,
+                handles,
+            }));
+        }
+        Ok(sinks)
+    }
+
+    fn event(
+        &mut self,
+        event: &Event,
+        limit: Option<PhysTime>,
+        trace: &mut Option<Trace>,
+    ) -> Result<()> {
+        let col = event.col;
+        if matches!(event.value, Value::Real(_)) != self.labels[col].starts_with("r(") {
+            return Err(format!("event type disagrees with {}", self.labels[col]).into());
+        }
+        self.states[col].as_mut().unwrap().change(
+            event,
+            &self.labels[col],
+            limit.filter(|_| self.selected[col]),
+            self.quantum,
+        )?;
+        if let Some(t) = trace.as_mut().filter(|_| self.selected[col]) {
+            t.change(event.at, col, event.value)?;
+        }
+        Ok(())
+    }
+
+    fn sample(
+        &self,
+        col: usize,
+        value: f64,
+        at: PhysTime,
+        trace: &mut Option<Trace>,
+    ) -> Result<()> {
+        if let Some(pin) = &self.states[col] {
+            let expected = pin
+                .value
+                .ok_or_else(|| format!("missing initial event for {}", self.labels[col]))?
+                .sample();
+            if value.to_bits() != expected.to_bits() {
+                return Err(format!(
+                    "event log disagrees with {} at {}.{:016x} ({} fs ticks)",
+                    self.labels[col],
+                    at.0 >> 64,
+                    at.0 as u64,
+                    self.quantum.fs()
+                )
+                .into());
+            }
+        } else if let Some(t) = trace {
+            if !value.is_finite() {
+                return Err(format!("nonfinite cosim voltage in {}", self.labels[col]).into());
+            }
+            t.change(at, col, Value::Real(value.to_bits()))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn export(
+    outputs: Outputs,
+    r: &mut Reader<File>,
+    cols: &[usize],
+    event_file: &Path,
+    limit: Option<&str>,
+    window: (Option<f64>, Option<f64>),
+) -> Result<()> {
+    if r.run_count() != 1 || r.rows() == 0 {
+        return Err("unified trace requires a single nonempty cosim run".into());
+    }
+    let mut events = Events {
+        input: BufReader::new(File::open(event_file)?),
+        line: String::new(),
+        previous: PhysTime(0),
+        number: 0,
+    };
+    // A headerless recording uses the original 1 ps wire format.
+    let quantum = if events.input.fill_buf()?.first() == Some(&b'#') {
+        events.input.read_line(&mut events.line)?;
+        events.number += 1;
+        match events.line.trim_end_matches(['\r', '\n']) {
+            "#tick_fs=1" => Tick::Fs1,
+            "#tick_fs=10" => Tick::Fs10,
+            "#tick_fs=100" => Tick::Fs100,
+            "#tick_fs=1000" => Tick::Ps,
+            _ => return Err("invalid cosim tick_fs header".into()),
+        }
+    } else {
+        Tick::Ps
+    };
+    let limit = limit.map(|s| pulse_limit(s, quantum)).transpose()?;
+    let labels = r.labels().to_vec();
+    let start = sample_time(window.0.unwrap_or(0.).max(0.), quantum)?;
+    let end = window
+        .1
+        .map(|s| sample_time(s, quantum))
+        .transpose()?
+        .unwrap_or(PhysTime(u128::MAX));
+    if start > end {
+        return Err("trace start exceeds end".into());
+    }
+    let pwl = outputs.fst.is_some();
+    let tracing = pwl || outputs.vcd.is_some();
+    let mut signals = Signals::declare(&labels, quantum, r.time_column()?, cols, tracing)?;
+    let sinks = signals.sinks(outputs)?;
+    let mut trace = tracing.then(|| Trace {
+        quantum,
+        sinks,
+        start,
+        end,
+        begun: false,
+        values: vec![None; labels.len()],
+    });
+    let mut next = events.next(&signals.pins)?;
+    let mut previous = None;
+    let mut first = 0;
+    while first < r.rows() {
+        let end = r
+            .block_end(first)
+            .min(first + ((1 << 20) / signals.read.len()).max(1) as u64);
+        let batch = signals
+            .read
+            .iter()
+            .map(|&c| r.samples(c, first..end))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for (i, &sec) in batch[0].iter().enumerate() {
+            let at = sample_time(sec, quantum)?;
+            if previous.map_or(at != PhysTime(0), |p| at <= p) {
+                return Err("cosim row times must start at zero and increase".into());
+            }
+            // Before consuming intervening edges, anchor the last flat voltage
+            // sample before a slope. A boundary event is never a voltage sample.
+            if let (Some(prev), Some(t)) = (previous, trace.as_mut()) {
+                if pwl && prev > t.start && at <= t.end {
+                    for &(index, col) in &signals.voltages {
+                        t.anchor(prev, col, batch[index][i])?;
+                    }
+                }
+            }
+            previous = Some(at);
+            while let Some(event) = next.as_ref().filter(|e| e.at <= at) {
+                signals.event(event, limit, &mut trace)?;
+                next = events.next(&signals.pins)?;
+            }
+            for (&col, data) in signals.read[1..].iter().zip(&batch[1..]) {
+                signals.sample(col, data[i], at, &mut trace)?;
+            }
+        }
+        first = end;
+    }
+    if next.is_some() {
+        return Err("boundary event after the final waveform row".into());
+    }
+    if let Some(mut t) = trace {
+        let last = t.end.min(previous.unwrap());
+        if t.start <= last {
+            t.begin()?;
+            for sink in &mut t.sinks {
+                sink.time(femtoseconds(last, quantum)?)?;
+            }
+        }
+        for sink in t.sinks {
+            sink.finish()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PS;
+
+    #[test]
+    fn sampled_seconds_must_identify_a_unique_tick() {
+        let first = 1_u64 << 53;
+        assert_eq!(first as f64 * PS, (first + 1) as f64 * PS);
+        assert!(sample_time((first + 1) as f64 * PS, Tick::Ps)
+            .unwrap_err()
+            .to_string()
+            .contains("precision loss"));
+        // Below 2^53, division can also round to the wrong integer even
+        // though multiplication maps just one tick to these seconds.
+        let tick = (1_u64 << 52) - 15;
+        let seconds = tick as f64 * PS;
+        assert_eq!(
+            sample_time(seconds, Tick::Ps).unwrap(),
+            PhysTime::at(SvTick(tick))
+        );
+        let unique = first + 2;
+        assert_eq!(
+            sample_time(unique as f64 * PS, Tick::Ps).unwrap(),
+            PhysTime::at(SvTick(unique))
+        );
+    }
+}

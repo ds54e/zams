@@ -20,7 +20,10 @@
 mod continuity;
 mod eval;
 mod feedback;
+mod laplace;
 pub use eval::{BranchValue, Evaluation, DEFAULT_TEMPERATURE_K};
+pub(crate) use laplace::is_laplace;
+pub use laplace::{LaplaceSite, LaplaceTolerance};
 
 use crate::ast::{
     AccessKind, AnalogStmt, BinaryOp as Binary, BranchAccess, Diagnostic, Expr, Span, UnaryOp,
@@ -49,6 +52,8 @@ impl Capabilities {
     pub const IDT: u32 = 1 << 7;
     /// The partition reads solver-owned transport delay outputs.
     pub const ABSDELAY: u32 = 1 << 8;
+    /// The partition contains a solver-owned Laplace transfer function.
+    pub const LAPLACE: u32 = 1 << 9;
 
     pub fn bits(self) -> u32 {
         self.0
@@ -96,6 +101,20 @@ enum Unary {
     Tanh,
 }
 
+impl Unary {
+    fn math(name: &str) -> Option<Self> {
+        Some(match name {
+            "exp" => Self::Exp,
+            "ln" => Self::Ln,
+            "sqrt" => Self::Sqrt,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tanh" => Self::Tanh,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PowPartial {
     Base,
@@ -121,6 +140,7 @@ enum Op {
     Voltage(Option<usize>, Option<usize>),
     State(usize),
     Delayed(usize),
+    Laplace(usize),
     Unary(Unary, usize),
     Binary(Binary, usize, usize),
     /// Domain-aware scalar partials used by the symbolic power rule.
@@ -162,6 +182,7 @@ impl Parts {
 struct Scope<'a> {
     map: &'a dyn Fn(&str) -> Option<String>,
     params: &'a BTreeMap<String, f64>,
+    nature_tolerances: &'a BTreeMap<String, Option<f64>>,
     conditional: bool,
     noise_power: bool,
     differentiating: bool,
@@ -187,6 +208,8 @@ pub struct TypedAnalogIr {
     flicker_rows: Vec<NoiseRow>,
     integrators: Vec<Integrator>,
     delay_taps: Vec<DelayTapSite>,
+    laplace_sites: Vec<LaplaceSite>,
+    laplace_bound: bool,
     limiter_count: usize,
     has_absdelay: bool,
 }
@@ -220,6 +243,8 @@ impl Default for TypedAnalogIr {
             flicker_rows: Vec::new(),
             integrators: Vec::new(),
             delay_taps: Vec::new(),
+            laplace_sites: Vec::new(),
+            laplace_bound: false,
             limiter_count: 0,
             has_absdelay: false,
         }
@@ -249,8 +274,8 @@ impl std::fmt::Debug for TypedAnalogIr {
                 })
                 .collect::<Vec<_>>()
         };
-        f.debug_struct("TypedAnalogIr")
-            .field("top_ports", &self.top_ports)
+        let mut law = f.debug_struct("TypedAnalogIr");
+        law.field("top_ports", &self.top_ports)
             .field("nodes", &self.nodes)
             .field("ops", &ops(&self.ops))
             .field(
@@ -279,8 +304,25 @@ impl std::fmt::Debug for TypedAnalogIr {
                     .map(|r| (r.td, r.launch, r.output))
                     .collect::<Vec<_>>(),
             )
-            .field("limiter_count", &self.limiter_count)
-            .finish()
+            .field("limiter_count", &self.limiter_count);
+        if !self.laplace_sites.is_empty() {
+            let bits = |poly: &[f64]| poly.iter().map(|k| k.to_bits()).collect::<Vec<_>>();
+            let sites: Vec<_> = self
+                .laplace_sites
+                .iter()
+                .map(|s| {
+                    (
+                        s.input,
+                        s.output,
+                        bits(&s.numerator),
+                        bits(&s.denominator),
+                        &s.tolerance,
+                    )
+                })
+                .collect();
+            law.field("laplace_sites", &sites);
+        }
+        law.finish()
     }
 }
 
@@ -324,13 +366,21 @@ impl TypedAnalogIr {
 
     /// Power-law current noise sources in elaboration order.
     pub fn flicker_rows(&self) -> &[NoiseRow] {
-        &self.flicker_rows
+        if zams_api::noise::report_declaration(self.noise_capability()) {
+            &[]
+        } else {
+            &self.flicker_rows
+        }
     }
 
     /// Whether this law declares a flicker process, independent of its power
     /// at any particular operating point.
-    pub fn declares_flicker_noise(&self) -> bool {
-        !self.flicker_rows.is_empty()
+    pub fn noise_capability(&self) -> zams_api::noise::NoiseCapability {
+        if self.flicker_rows.is_empty() {
+            zams_api::noise::NoiseCapability::WhiteOnly
+        } else {
+            zams_api::noise::NoiseCapability::Colored
+        }
     }
 
     /// Source locations of the idt states, in evaluator input order after the voltages.
@@ -341,6 +391,21 @@ impl TypedAnalogIr {
     /// The last evaluator inputs are the delayed outputs, in this order.
     pub fn delay_taps(&self) -> &[DelayTapSite] {
         &self.delay_taps
+    }
+
+    /// Unconditional transfer functions in dependency order.
+    pub fn laplace_sites(&self) -> &[LaplaceSite] {
+        &self.laplace_sites
+    }
+
+    fn require_bound_laplace(&self) -> Result<(), Diagnostic> {
+        if let Some(site) = self.laplace_sites.first().filter(|_| !self.laplace_bound) {
+            return Err(error(
+                site.span,
+                "unbound Laplace site requires a solver transfer stamp",
+            ));
+        }
+        Ok(())
     }
 
     /// Bind each site to its solver-allocated (launch, output) unknowns.
@@ -387,11 +452,14 @@ impl TypedAnalogIr {
             || self.contributions.iter().any(|row| row.q.is_some())
         {
             Capabilities::DDT
-        } else if self.delay_taps.is_empty() {
+        } else if self.delay_taps.is_empty() && self.laplace_sites.is_empty() {
             Capabilities::MEMORYLESS
         } else {
             0
         };
+        if !self.laplace_sites.is_empty() {
+            bits |= Capabilities::LAPLACE;
+        }
         if !self.delay_taps.is_empty() {
             bits |= Capabilities::ABSDELAY;
         }
@@ -423,7 +491,12 @@ impl TypedAnalogIr {
             bits |= Capabilities::PIECEWISE;
         }
         // Smooth current/charge stamps replay their analytic Jacobians at any bias.
-        if bits & (Capabilities::PIECEWISE | Capabilities::IDT | Capabilities::ABSDELAY) == 0
+        if bits
+            & (Capabilities::PIECEWISE
+                | Capabilities::IDT
+                | Capabilities::ABSDELAY
+                | Capabilities::LAPLACE)
+            == 0
             && !self.contributions.is_empty()
             && self
                 .contributions
@@ -432,7 +505,9 @@ impl TypedAnalogIr {
         {
             bits |= Capabilities::ADJOINT;
         }
-        if self.has_absdelay && bits & (Capabilities::PIECEWISE | Capabilities::IDT) == 0 {
+        if (self.has_absdelay || !self.laplace_sites.is_empty())
+            && bits & (Capabilities::PIECEWISE | Capabilities::IDT) == 0
+        {
             bits |= Capabilities::CHECKPOINT;
         }
         Capabilities(bits)
@@ -440,22 +515,26 @@ impl TypedAnalogIr {
 
     /// Check the subset a stateless current/charge stamp can implement.
     pub fn validate_current_law(&self) -> Result<(), Diagnostic> {
+        self.require_bound_laplace()?;
         if let Some(site) = self.delay_taps.first() {
             return Err(error(
                 site.span,
                 "absdelay requires binding solver delay taps before stamping a local current law",
             ));
         }
-        let caps = self.capabilities();
         let solver_features = Capabilities::TRAL | Capabilities::ADJOINT | Capabilities::CHECKPOINT;
-        if !matches!(
-            caps.bits()
-                & !(solver_features
-                    | Capabilities::PIECEWISE
-                    | Capabilities::IDT
-                    | Capabilities::LIMEXP),
-            Capabilities::MEMORYLESS | Capabilities::DDT
-        ) {
+        let mut local = self.capabilities().bits()
+            & !(solver_features
+                | Capabilities::PIECEWISE
+                | Capabilities::IDT
+                | Capabilities::LIMEXP);
+        let expected = if self.laplace_bound {
+            local &= !Capabilities::LAPLACE;
+            0
+        } else {
+            Capabilities::MEMORYLESS
+        };
+        if local != expected && local != Capabilities::DDT {
             return Err(error(
                 Span::default(),
                 "unsupported typed device capabilities",
@@ -502,6 +581,7 @@ impl TypedAnalogIr {
                     Op::Select { cond, yes, no } => depends[cond] || depends[yes] || depends[no],
                     Op::Voltage(p, n) => p != n && (p == col || n == col),
                     Op::State(site) => col == Some(self.nodes.len() + site),
+                    Op::Laplace(site) => depends[self.laplace_sites[site].input],
                     Op::Delayed(site) => {
                         col == Some(self.nodes.len() + self.integrators.len() + site)
                     }
@@ -560,12 +640,14 @@ impl TypedAnalogIr {
         stmt: &AnalogStmt,
         map: &dyn Fn(&str) -> Option<String>,
         params: &BTreeMap<String, f64>,
+        nature_tolerances: &BTreeMap<String, Option<f64>>,
     ) -> Result<(), Diagnostic> {
         self.statement(
             stmt,
             Scope {
                 map,
                 params,
+                nature_tolerances,
                 conditional: false,
                 noise_power: false,
                 differentiating: false,
@@ -834,6 +916,7 @@ impl TypedAnalogIr {
                     |ir| ir.lower_expr(else_expr, scope),
                 )?
             }
+            Expr::Array(..) => return Err(error(span, "array in scalar expression")),
             Expr::StringLit(..) => {
                 return Err(error(span, "unsupported string in scalar expression"))
             }
@@ -915,7 +998,8 @@ impl TypedAnalogIr {
         scope: Scope<'_>,
         span: Span,
     ) -> Result<Parts, Diagnostic> {
-        if scope.differentiating && matches!(name, "ddx" | "ddt" | "idt" | "limexp" | "absdelay") {
+        let stateful = is_laplace(name) || matches!(name, "ddt" | "idt" | "absdelay");
+        if scope.differentiating && (stateful || matches!(name, "ddx" | "limexp")) {
             return Err(error(
                 span,
                 format!("{name} inside ddx requires a smooth local expression"),
@@ -932,17 +1016,20 @@ impl TypedAnalogIr {
             };
             return Ok(Parts::scalar(self.emit(op, span), true));
         }
-        if matches!(name, "ddt" | "idt" | "absdelay") && scope.noise_power {
+        if stateful && scope.noise_power {
             return Err(error(
                 span,
                 format!("{name} is unsupported in a noise power expression or exponent"),
             ));
         }
-        if matches!(name, "ddt" | "idt" | "absdelay") && scope.conditional {
+        if stateful && scope.conditional {
             return Err(error(
                 span,
                 format!("{name} inside a conditional branch or condition is unsupported"),
             ));
+        }
+        if is_laplace(name) {
+            return self.laplace(name, args, scope, span);
         }
         if name == "pow" {
             let [a, b] = args else {
@@ -960,12 +1047,6 @@ impl TypedAnalogIr {
             Ok((arg.scalar_arg(span)?, arg.constant))
         };
         let op = match name {
-            "exp" => Unary::Exp,
-            "ln" => Unary::Ln,
-            "sqrt" => Unary::Sqrt,
-            "sin" => Unary::Sin,
-            "cos" => Unary::Cos,
-            "tanh" => Unary::Tanh,
             "idt" => {
                 let [arg] = args else {
                     return Err(error(span, "idt expects exactly one argument, idt(u); initial conditions and reset arguments are unsupported"));
@@ -1031,7 +1112,8 @@ impl TypedAnalogIr {
                     constant,
                 ));
             }
-            _ => return Err(error(span, format!("unsupported function '{name}'"))),
+            _ => Unary::math(name)
+                .ok_or_else(|| error(span, format!("unsupported function '{name}'")))?,
         };
         let (slot, constant) = unary_arg(self)?;
         Ok(Parts::scalar(
@@ -1172,7 +1254,7 @@ impl TypedAnalogIr {
                         _ => return Err(error(loc, "piecewise expression inside ddx")),
                     }
                 }
-                Op::LimExp { .. } | Op::State(_) | Op::Delayed(_) => {
+                Op::LimExp { .. } | Op::State(_) | Op::Delayed(_) | Op::Laplace(_) => {
                     unreachable!("rejected while lowering ddx")
                 }
                 Op::PowSlope(..) => unreachable!("nested ddx is rejected"),

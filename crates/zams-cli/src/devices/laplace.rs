@@ -6,6 +6,7 @@ use std::fmt::Write;
 use zams_solve::{CircuitBuilder, Node, GROUND};
 
 const MAX_ORDER: usize = 8;
+const DEFAULT_OUTPUT_ATOL: f64 = 1e-12;
 
 pub(crate) struct Card<'a> {
     pub input: [&'a str; 2],
@@ -88,6 +89,7 @@ pub(crate) struct Transfer {
     numer: Vec<f64>,
     denom: Vec<f64>,
     tau: f64,
+    charge_atol: f64,
 }
 
 fn representable(x: Scaled) -> Result<f64> {
@@ -100,6 +102,26 @@ fn representable(x: Scaled) -> Result<f64> {
 
 impl Transfer {
     pub fn new(numer: &[f64], denom: &[f64], gain: Gain) -> Result<Self> {
+        Self::with_tolerance(numer, denom, gain, DEFAULT_OUTPUT_ATOL)
+    }
+
+    pub fn from_site(site: &zams_vams::LaplaceSite) -> Result<Self> {
+        use zams_vams::LaplaceTolerance;
+        let atol = match &site.tolerance {
+            None => DEFAULT_OUTPUT_ATOL,
+            Some(LaplaceTolerance::Absolute(v)) => *v,
+            Some(LaplaceTolerance::Nature(name)) => match name.as_str() {
+                "Voltage" => 1e-6,
+                "Current" => 1e-12,
+                "Charge" => 1e-14,
+                "Flux" => 1e-9,
+                _ => return Err(format!("unknown Laplace tolerance nature {name}").into()),
+            },
+        };
+        Self::with_tolerance(&site.numerator, &site.denominator, Gain::Factor(1.), atol)
+    }
+
+    fn with_tolerance(numer: &[f64], denom: &[f64], gain: Gain, atol: f64) -> Result<Self> {
         if numer.is_empty() || denom.is_empty() {
             return Err("empty LAPLACE coefficient vector".into());
         }
@@ -112,16 +134,26 @@ impl Transfer {
                 "invalid LAPLACE coefficients or zero highest denominator coefficient".into(),
             );
         }
-        if denom[0] == 0. {
-            return Err("LAPLACE denominator has a pole at the origin".into());
+        let k0 = denom.iter().take_while(|&&d| d == 0.).count();
+        if k0 > 1 {
+            return Err("LAPLACE denominator has multiple poles at the origin".into());
         }
-        let ratio = Scaled::new(denom[0].abs()).div(Scaled::new(denom[order].abs()));
-        let omega = if order == 0 {
+        if k0 == 1 {
+            if numer[0] == 0. {
+                return Err("LAPLACE numerator and denominator share a zero at the origin".into());
+            }
+            if matches!(gain, Gain::Dc(_)) {
+                return Err("LAPLACE pole at the origin requires gainfactor for Spectre".into());
+            }
+        }
+        let cofactor = &denom[k0..];
+        let omega = if cofactor.len() == 1 {
             Scaled::new(1.)
         } else {
-            // Extract the binary exponent before taking the root. d0/dn and
-            // omega^n need never fit into a single floating-point number.
-            let n = order as i32;
+            // Balance the constant and leading terms of D_tilde. Their
+            // ratio need never fit into a single floating-point number.
+            let ratio = Scaled::new(cofactor[0].abs()).div(Scaled::new(denom[order].abs()));
+            let n = (order - k0) as i32;
             let radicand = ratio.mantissa * 2f64.powi(ratio.exponent.rem_euclid(n));
             Scaled::from_parts(
                 radicand.powf(1. / f64::from(n)),
@@ -129,17 +161,23 @@ impl Transfer {
             )
         };
         let tau = representable(Scaled::new(1.).div(omega))?;
-        certify(denom, omega.exponent)?;
+        certify(cofactor, omega.exponent)?;
         let normalize = |poly: &[f64], divisor, gain| -> Result<Vec<f64>> {
             let mut frequency = Scaled::new(1.);
             poly.iter()
-                .map(|&x| {
-                    let scaled = Scaled::new(x)
-                        .div(Scaled::new(divisor))
-                        .mul(frequency)
-                        .mul(Scaled::new(gain));
-                    frequency = frequency.mul(omega);
-                    representable(scaled)
+                .enumerate()
+                .map(|(i, &x)| {
+                    // The frequency multiplier is omega^(i-k0) in both
+                    // polynomials. Only the constant can have a negative power.
+                    let coefficient = Scaled::new(x).div(Scaled::new(divisor));
+                    let scaled = if i < k0 {
+                        coefficient.div(omega)
+                    } else {
+                        let scaled = coefficient.mul(frequency);
+                        frequency = frequency.mul(omega);
+                        scaled
+                    };
+                    representable(scaled.mul(Scaled::new(gain)))
                 })
                 .collect()
         };
@@ -147,12 +185,34 @@ impl Transfer {
         // the origin the documented convention uses it as a constant factor.
         let (divisor, factor) = match gain {
             Gain::Dc(g) if numer[0] != 0. => (numer[0], g),
-            Gain::Dc(g) | Gain::Factor(g) => (denom[0], g),
+            Gain::Dc(g) | Gain::Factor(g) => (cofactor[0], g),
         };
         let numer = normalize(numer, divisor, factor)?;
-        let denom = normalize(denom, denom[0], 1.)?;
-        certify(&denom, 0)?;
-        Ok(Self { numer, denom, tau })
+        let denom = normalize(denom, cofactor[0], 1.)?;
+        certify(&denom[k0..], 0)?;
+        let charge_atol = Self::state_charge_atol(&numer, tau, atol);
+        Ok(Self {
+            numer,
+            denom,
+            tau,
+            charge_atol,
+        })
+    }
+
+    fn state_charge_atol(numer: &[f64], tau: f64, atol: f64) -> f64 {
+        // y = sum(k_i*x_i), Q_i = tau*x_i. The gain sum can exceed f64.
+        let gain = numer
+            .iter()
+            .fold(Scaled::default(), |sum, k| sum.add(Scaled::new(k.abs())));
+        if gain.mantissa == 0. {
+            // No state contributes to the output. Keep the default state tolerance.
+            return (DEFAULT_OUTPUT_ATOL * tau).max(f64::from_bits(1));
+        }
+        Scaled::new(atol)
+            .mul(Scaled::new(tau))
+            .div(gain)
+            .value()
+            .clamp(f64::from_bits(1), f64::MAX)
     }
 
     /// ngspice-47's s_xfer takes fixed integrator ICs even in an operating
@@ -204,7 +264,7 @@ impl Transfer {
         let x: Vec<_> = self.denom.iter().map(|_| b.aux_unknown()).collect();
         for pair in x.windows(2) {
             b.capacitor(pair[0], GROUND, self.tau);
-            b.charge_atol(pair[0], (1e-12 * self.tau).max(f64::from_bits(1)));
+            b.charge_atol(pair[0], self.charge_atol);
             b.vccs(pair[0], GROUND, pair[1], GROUND, -1.);
         }
         let row = x[x.len() - 1];
@@ -298,7 +358,7 @@ mod tests {
     fn strict_stability_includes_roundoff_and_original_denominator() {
         let stable = |d: &[f64]| Transfer::new(&[1.], d, Gain::Factor(1.)).is_ok();
         for d in [
-            &[0., 1.][..],
+            &[0., 0., 1.][..],
             &[1., -1.],
             &[1., 0., 1.],
             &[1., 1., 1., 1.],
@@ -311,11 +371,84 @@ mod tests {
         // nominally positive last pivot must be proved strictly positive.
         for d0 in [1f64.next_down(), 1., 1f64.next_up()] {
             assert!(!stable(&[d0, 1., 1., 1.]));
+            assert!(!stable(&[0., d0, 1., 1., 1.]));
         }
         assert!(stable(&[0.999999999, 1., 1., 1.]));
+        assert!(stable(&[0., 0.999999999, 1., 1., 1.]));
         assert!(stable(&[-1., -2., -1.]));
         // d0/dn overflows, but every normalized stamp is representable.
         assert!(stable(&[1e200, 2., 1e-200]));
+    }
+
+    #[test]
+    fn no_origin_pole_preserves_binary64_normalization() -> Result<()> {
+        // This denominator rounds just above unity with the original
+        // divide-then-multiply order of operations.
+        for (gain, expected) in [
+            (Gain::Factor(1.7), [6.2333333333333325, 1.2999999999999998]),
+            (Gain::Dc(1.7), [1.7, 0.3545454545454546]),
+        ] {
+            let t = Transfer::new(&[11., 13.], &[3., 17.], gain)?;
+            assert_eq!(t.tau, 5.666666666666666);
+            assert_eq!(t.denom, [1., 1.0000000000000002]);
+            assert_eq!(t.numer, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_output_tolerance_scales_to_normalized_state_charge() -> Result<()> {
+        use zams_vams::{LaplaceSite, LaplaceTolerance};
+        // omega = 4, tau = 1/4, and the normalized output is 2*x0 - x1.
+        let mut site = LaplaceSite {
+            numerator: vec![2., -0.25],
+            denominator: vec![1., 0.25],
+            input: 0,
+            output: 1,
+            span: Default::default(),
+            tolerance: None,
+        };
+        assert_eq!(Transfer::from_site(&site)?.charge_atol, 1e-12 / 12.);
+        for (tol, expected) in [
+            (LaplaceTolerance::Absolute(0.75), 0.75),
+            (LaplaceTolerance::Nature("Voltage".into()), 1e-6),
+            (LaplaceTolerance::Nature("Current".into()), 1e-12),
+            (LaplaceTolerance::Nature("Flux".into()), 1e-9),
+            (LaplaceTolerance::Nature("Charge".into()), 1e-14),
+        ] {
+            site.tolerance = Some(tol);
+            assert_eq!(Transfer::from_site(&site)?.charge_atol, expected / 12.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn origin_pole_normalizes_both_polynomials() -> Result<()> {
+        let pure = Transfer::new(&[3.], &[0., -2.], Gain::Factor(2.))?;
+        assert_eq!(pure.tau, 1.);
+        assert_eq!(pure.numer, [-3.]);
+        assert_eq!(pure.charge_atol, 1e-12 / 3.);
+        assert_eq!(pure.denom, [0., 1.]);
+
+        // omega = 4. The common divisor is d1 * omega = -32.
+        let t = Transfer::new(&[16., -4., 2.], &[-0., -8., -2.], Gain::Factor(3.))?;
+        assert_eq!(t.tau, 0.25);
+        assert_eq!(t.numer, [-1.5, 1.5, -3.]);
+        assert_eq!(t.denom, [0., 1., 1.]);
+
+        // d1 * omega overflows f64, but every normalized value fits.
+        let d1 = 2f64.powi(800);
+        let large = Transfer::new(&[d1], &[0., d1, 1.], Gain::Factor(1.))?;
+        assert_eq!(large.tau, 1. / d1);
+        assert_eq!(large.numer, [1. / d1]);
+        assert_eq!(large.denom, [0., 1., 1.]);
+        Ok(())
+    }
+
+    #[test]
+    fn origin_pole_requires_factor_gain_and_nonzero_constant_numerator() {
+        assert!(Transfer::new(&[1.], &[0., 1.], Gain::Dc(1.)).is_err());
+        assert!(Transfer::new(&[-0., 1.], &[0., 1.], Gain::Factor(1.)).is_err());
     }
 
     #[test]

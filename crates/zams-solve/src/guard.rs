@@ -151,6 +151,11 @@ pub struct SsE2l {
     pub pad: Node,
     pub threshold: Threshold,
     pub tx: f64,
+    /// Mid-band X dwell in seconds under GuardPolicy::X. Zero inherits `tx`.
+    pub tx_x: f64,
+    /// For ratio thresholds, force X below this live VDD−VSS span (volts).
+    /// Zero disables undervoltage lockout.
+    pub min_span: f64,
     pub policy: GuardPolicy,
     pub invasive: bool,
     pub epsilon_g: f64,
@@ -179,6 +184,30 @@ pub(crate) struct GuardMemory {
     armed: [bool; 2],
     pending: Option<(f64, Logic)>,
 }
+impl GuardMemory {
+    pub(crate) fn encode(self, w: &mut crate::disk_io::Encoder) {
+        w.word(self.state as u64);
+        for armed in self.armed {
+            w.flag(armed);
+        }
+        w.flag(self.pending.is_some());
+        if let Some((deadline, logic)) = self.pending {
+            w.float(deadline);
+            w.word(logic as u64);
+        }
+    }
+    pub(crate) fn decode(r: &mut crate::disk_io::Decoder) -> Result<Self> {
+        Ok(Self {
+            state: Logic::from_tag(r.word()?)?,
+            armed: [r.flag()?, r.flag()?],
+            pending: r
+                .flag()?
+                .then(|| Ok((r.nonnegative()?, Logic::from_tag(r.word()?)?)))
+                .transpose()?,
+        })
+    }
+}
+
 impl SsE2l {
     pub(crate) fn hash_definition(
         &self,
@@ -225,6 +254,14 @@ impl SsE2l {
             }
         }
         params.numbers(&[self.tx, self.epsilon_g, self.epsilon_arm]);
+        if self.tx_x != 0. {
+            params.bytes(b"tx_x");
+            params.word(self.tx_x.to_bits());
+        }
+        if self.min_span != 0. {
+            params.bytes(b"min_span");
+            params.word(self.min_span.to_bits());
+        }
         params.words(&[
             self.policy as u64,
             self.invasive as u64,
@@ -237,7 +274,13 @@ impl SsE2l {
         layout.word(self.actions.len() as u64);
         for action in &self.actions {
             layout.word(action.id.0 as u64);
-            params.word(action.target.to_bits());
+            match action.target {
+                crate::vams::Target::Constant(v) => params.word(v.to_bits()),
+                crate::vams::Target::Voltage(p, n) => {
+                    layout.bytes(b"sample V(p,n)");
+                    layout.nodes(&[p, n]);
+                }
+            }
         }
         Ok(())
     }
@@ -267,6 +310,8 @@ impl SsE2l {
             slot,
             driver,
             tx: 0.,
+            tx_x: 0.,
+            min_span: 0.,
             policy: GuardPolicy::Snap,
             invasive: false,
             epsilon_g: 0.,
@@ -281,6 +326,8 @@ impl SsE2l {
     }
     /// Interpret a single voltage threshold as a directional Verilog-AMS event.
     /// The time tolerance is in seconds. A zero requests machine precision.
+    /// The simulator reports these crossings to analog callers. In a solver bridge
+    /// they run their analog assignments without driving an SV boundary slot.
     pub fn vams_event(mut self, kind: crate::vams::EventKind, time_tol: f64) -> Result<Self> {
         match self.threshold {
             Threshold::Absolute { low, high } | Threshold::Differential { low, high, .. }
@@ -312,7 +359,31 @@ impl SsE2l {
         target: f64,
         source: Option<crate::SourceLine>,
     ) -> Result<()> {
-        if self.vams.is_none() || !target.is_finite() {
+        if !target.is_finite() {
+            return Err(error("invalid VAMS event assignment"));
+        }
+        self.add_assignment(id, crate::vams::Target::Constant(target), source)
+    }
+
+    /// Sample V(p,n) when this event fires and hold it as the transition
+    /// target, including throughout any transport delay and output ramp.
+    pub fn drive_transition_sampled_at(
+        &mut self,
+        id: crate::vams::TransitionId,
+        p: Node,
+        n: Node,
+        source: Option<crate::SourceLine>,
+    ) -> Result<()> {
+        self.add_assignment(id, crate::vams::Target::Voltage(p, n), source)
+    }
+
+    fn add_assignment(
+        &mut self,
+        id: crate::vams::TransitionId,
+        target: crate::vams::Target,
+        source: Option<crate::SourceLine>,
+    ) -> Result<()> {
+        if self.vams.is_none() {
             return Err(error("invalid VAMS event assignment"));
         }
         self.actions
@@ -323,11 +394,36 @@ impl SsE2l {
     pub(crate) fn actions(&self) -> &[crate::vams::Assignment] {
         &self.actions
     }
+    /// Whether crossings from this guard are published to the digital boundary.
+    pub fn is_boundary_guard(&self) -> bool {
+        self.vams.is_none()
+    }
     fn publishes(&self, level: Logic) -> bool {
         self.vams.is_none_or(|(kind, _)| kind.accepts(level))
     }
     pub fn state(&self) -> Logic {
         self.state
+    }
+    fn uvlo_rails(&self) -> Option<(Node, Node)> {
+        if self.min_span > 0. {
+            if let Threshold::Ratio { vdd, vss, .. } = self.threshold {
+                return Some((vdd, vss));
+            }
+        }
+        None
+    }
+    fn undervoltage(&self, v: impl Fn(Node) -> f64) -> bool {
+        self.uvlo_rails()
+            .is_some_and(|(dd, ss)| v(dd) - v(ss) < self.min_span)
+    }
+    pub(crate) fn supply_surface(&self, s: &DenseStep) -> Option<(Quadratic, f64)> {
+        let (dd, ss) = self.uvlo_rails()?;
+        let margin = |u| (s.node_at(dd, u) - s.node_at(ss, u)) - self.min_span;
+        let last = margin(1.);
+        Some((
+            Quadratic::through(margin(0.), margin(s.middle), last, s.middle),
+            last,
+        ))
     }
     fn guards(&self, v: impl Fn(Node) -> f64) -> [f64; 2] {
         let p = match self.threshold {
@@ -358,6 +454,12 @@ impl SsE2l {
         [p - l, p - h]
     }
     pub(crate) fn grazing(&self, s: &DenseStep, resolution: f64) -> bool {
+        if self
+            .supply_surface(s)
+            .is_some_and(|(p, _)| p.grazing(resolution))
+        {
+            return true;
+        }
         if matches!(
             self.threshold,
             Threshold::Nonlinear { .. } | Threshold::Periodic { .. }
@@ -396,6 +498,13 @@ impl SsE2l {
         let first = self.guards(|n| voltage(x, n));
         let last = self.guards(|n| voltage(dc, n));
         let margin = self.epsilon_g.abs().max(self.epsilon_arm.abs()) + 1e-9;
+        if let Some((dd, ss)) = self.uvlo_rails() {
+            let span = |v: &[f64]| voltage(v, dd) - voltage(v, ss) - self.min_span;
+            let (a, b) = (span(x), span(dc));
+            if !((a > 0. && b > 0.) || (a < 0. && b < 0.)) {
+                return false;
+            }
+        }
         first
             .into_iter()
             .zip(last)
@@ -433,7 +542,8 @@ impl SsE2l {
         self.armed = [true; 2];
         self.state = Logic::X;
         let g = self.guards(|n| voltage(x, n));
-        self.state = if self.vams.is_some() && g[1] == 0. {
+        self.state = if self.undervoltage(|n| voltage(x, n)) || (self.vams.is_some() && g[1] == 0.)
+        {
             Logic::X
         } else {
             self.target(g)
@@ -473,26 +583,36 @@ impl SsE2l {
         if target == self.state {
             self.pending = None
         } else if !self.pending.is_some_and(|(_, v)| v == target) {
-            self.pending = Some((t + self.tx, target))
+            let delay = if target == Logic::X && self.tx_x != 0. {
+                self.tx_x
+            } else {
+                self.tx
+            };
+            self.pending = Some((t + delay, target))
         }
     }
-    fn flush(&mut self, t: f64, out: &mut Vec<Crossing>) {
-        if let Some((due, v)) = self.pending {
-            if due <= t {
-                let previous = self.state;
-                let e = self.emit(due, v);
-                if self.publishes(v)
-                    && !(self.vams.is_some() && previous == Logic::X && !self.initial_above)
-                {
-                    out.push(e);
-                }
-            }
+    fn request_sample(&mut self, t: f64, v: impl Fn(Node) -> f64) {
+        if self.undervoltage(&v) {
+            // Power loss preempts even an already pending mid-band X. Arm
+            // both levels so the pad can return to its pre-lockout level.
+            self.armed = [true; 2];
+            self.pending = (self.state != Logic::X).then_some((t, Logic::X));
+        } else {
+            let target = self.target(self.guards(v));
+            self.request(t, target);
         }
     }
-    pub(crate) fn jump(&mut self, t: f64, x: &[f64], out: &mut Vec<Crossing>) {
-        let target = self.target(self.guards(|n| voltage(x, n)));
-        self.request(t, target);
-        self.flush(t, out)
+    fn flush(&mut self, t: f64) -> Option<Crossing> {
+        let (due, value) = self.pending.filter(|(due, _)| *due <= t)?;
+        let previous = self.state;
+        let edge = self.emit(due, value);
+        (self.publishes(value)
+            && !(self.vams.is_some() && previous == Logic::X && !self.initial_above))
+            .then_some(edge)
+    }
+    pub(crate) fn jump(&mut self, t: f64, x: &[f64]) -> Option<Crossing> {
+        self.request_sample(t, |n| voltage(x, n));
+        self.flush(t)
     }
     pub fn observe(&mut self, s: &DenseStep) -> Result<Vec<Crossing>> {
         self.observe_interval(s, true)
@@ -556,10 +676,10 @@ impl SsE2l {
             edges.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut out = Vec::new();
             for (t, target) in edges {
-                self.flush(t, &mut out);
+                out.extend(self.flush(t));
                 self.request(t, target);
             }
-            self.flush(through, &mut out);
+            out.extend(self.flush(through));
             return Ok(out);
         }
         let mut cuts = vec![0., 1.];
@@ -630,6 +750,12 @@ impl SsE2l {
                 cuts.extend(Quadratic::through(g(0.), g(s.middle), g(1.), s.middle).roots());
             }
         }
+        // The supply can dip below lockout and recover within one dense
+        // step, even while both pad threshold functions keep their signs.
+        let supply = self.supply_surface(s);
+        if let Some((p, _)) = supply {
+            cuts.extend(p.roots());
+        }
         cuts.sort_by(f64::total_cmp);
         cuts.dedup();
         let mut out = vec![];
@@ -640,14 +766,22 @@ impl SsE2l {
                 continue;
             }
             let u = (w[0] + w[1]) * 0.5;
-            let target = self.target(self.guards(|n| s.node_at(n, u)));
-            self.request(a.max(from), target);
-            self.flush(b.min(through), &mut out);
+            self.request_sample(a.max(from), |n| s.node_at(n, u));
+            out.extend(self.flush(b.min(through)));
         }
         // Open intervals decide on which side a signal actually lies. At an
         // exact endpoint the following interval distinguishes a crossing from
         // a PWL corner that merely touches the surface.
 
+        if let Some((p, last)) = supply.filter(|_| through >= s.end) {
+            if last < 0. {
+                return Ok(out);
+            }
+            if last == 0. && 2. * p.a + p.b > 0. {
+                self.request_sample(s.end, |n| s.node_at(n, 1.));
+                out.extend(self.flush(s.end));
+            }
+        }
         if smooth_end && through >= s.end {
             let g = self.guards(|n| s.node_at(n, 1.));
             let slope = |i: usize| {
@@ -669,7 +803,7 @@ impl SsE2l {
             };
             if let Some(target) = target {
                 self.request(s.end, target);
-                self.flush(s.end, &mut out);
+                out.extend(self.flush(s.end));
             }
         }
         Ok(out)
@@ -701,6 +835,96 @@ pub fn above(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ratio_receiver() -> SsE2l {
+        SsE2l::new(
+            Node(0),
+            Threshold::Ratio {
+                vdd: Node(1),
+                vss: Node(2),
+                low: 0.25,
+                high: 0.75,
+            },
+            0,
+            0,
+            AmsDriverHandle {
+                net: crate::api::AmsSignalId(0),
+                ordinal: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn uvlo_finds_interior_dip_and_rearms_after_power_returns() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.min_span = 0.25;
+        g.tx = 0.125;
+        // VDD−VSS = (2u−1)^2. The pad stays above VIH the entire step.
+        let step = DenseStep {
+            start: 0.,
+            end: 1.,
+            middle: 0.5,
+            method: crate::Method::TrBdf2,
+            first: vec![2.5, 2., 1.].into(),
+            stage: vec![2.5, 1., 1.],
+            last: vec![2.5, 2., 1.].into(),
+        };
+        g.initialize(&step.first);
+        let edges = g.observe(&step)?;
+        assert_eq!(
+            edges.iter().map(|e| (e.time, e.value)).collect::<Vec<_>>(),
+            [(0.25, Logic::X), (0.875, Logic::High)]
+        );
+        assert_eq!(g.state(), Logic::High);
+        Ok(())
+    }
+
+    #[test]
+    fn uvlo_preempts_pending_x_on_jump_and_accepts_exact_minimum_span() {
+        let mut g = ratio_receiver();
+        g.min_span = 0.25;
+        g.tx_x = 1.;
+        g.policy = GuardPolicy::X;
+        g.initialize(&[2., 2., 2.]);
+        assert_eq!(g.state(), Logic::X);
+        let mut edges = Vec::new();
+        edges.extend(g.jump(0., &[2., 2., 1.75]));
+        assert_eq!(g.state(), Logic::High);
+        edges.extend(g.jump(1., &[1.5, 2., 1.]));
+        assert!(g.waiting());
+        edges.extend(g.jump(1.25, &[2., 2., 2.]));
+        assert_eq!(g.state(), Logic::X);
+        assert!(!g.waiting());
+        edges.extend(g.jump(1.5, &[2., 2., 1.75]));
+        assert_eq!(
+            edges.iter().map(|e| (e.time, e.value)).collect::<Vec<_>>(),
+            [(0., Logic::High), (1.25, Logic::X), (1.5, Logic::High)]
+        );
+    }
+
+    #[test]
+    fn optional_guard_parameters_preserve_legacy_definition_hash() -> Result<()> {
+        let hash = |g: &SsE2l| -> Result<_> {
+            let mut layout = crate::fingerprint::Digest::new();
+            let mut params = crate::fingerprint::Digest::new();
+            g.hash_definition(&mut layout, &mut params)?;
+            Ok((layout.0, params.0))
+        };
+        let mut g = ratio_receiver();
+        let legacy = (0x06d6_d91f_2fcc_e742, 0x9ff2_df1d_fd7d_076f);
+        assert_eq!(hash(&g)?, legacy);
+        g.min_span = -0.;
+        assert_eq!(hash(&g)?, legacy);
+        g.min_span = 0.25;
+        let uvlo = hash(&g)?;
+        assert_ne!(uvlo.1, legacy.1);
+        g.min_span = 0.;
+        g.tx_x = 0.25;
+        let dwell = hash(&g)?;
+        assert_ne!(dwell.1, legacy.1);
+        assert_ne!(dwell.1, uvlo.1);
+        Ok(())
+    }
     #[test]
     fn quadratic_stable_near_zero_and_double_root() {
         let p = Quadratic {

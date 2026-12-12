@@ -1,0 +1,203 @@
+//! Ordered final probes and streaming transient measurements for one trial.
+use super::*;
+
+pub(crate) fn qualified(island: &str, name: &str) -> String {
+    if island.is_empty() {
+        name.into()
+    } else {
+        format!("{island}.{name}")
+    }
+}
+
+pub(crate) fn check_columns<'a>(columns: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for name in columns {
+        if !seen.insert(name) {
+            return Err(format!("duplicate cosim output column {name:?}").into());
+        }
+    }
+    Ok(())
+}
+
+impl Session {
+    pub(crate) fn scalar_labels(
+        &self,
+        decks: &[(String, LoadedDeck)],
+        flags: &Flags,
+    ) -> Vec<String> {
+        let probes = flags
+            .get("--probe")
+            .into_iter()
+            .flat_map(|s| s.split(',').map(|v| v.trim().to_owned()));
+        probes
+            .chain(decks.iter().flat_map(|(name, deck)| {
+                deck.measures
+                    .iter()
+                    .filter(|m| m.analysis == "tran")
+                    .map(|m| qualified(name, &m.name))
+            }))
+            .chain(
+                self.map
+                    .adc
+                    .iter()
+                    .flat_map(|_| adc::LABELS.map(String::from)),
+            )
+            .chain(
+                self.map
+                    .adc_fom()
+                    .then_some(adc::FOM_LABELS)
+                    .into_iter()
+                    .flatten()
+                    .map(String::from),
+            )
+            .chain(self.map.timing.iter().flat_map(timing::Request::labels))
+            .chain(self.map.jitter.iter().flat_map(|_| jitter::labels()))
+            .collect()
+    }
+}
+
+pub(super) struct ScalarSink<'a> {
+    pub timing: Vec<timing::Check>,
+    pub aperture_energy: Option<adc::Energy>,
+    pub jitter: Option<jitter::Meter>,
+    pub adc: Option<adc::Aperture>,
+    pub groups: Vec<Vec<crate::measure::Reading<'a>>>,
+    pub probes: Vec<(String, Probe)>,
+}
+
+pub(super) enum Probe {
+    Voltage(usize, Node),
+    Digital(usize),
+    Real(usize),
+}
+
+pub(super) fn bind(
+    selected: Option<&String>,
+    groups: &[islands::Island],
+    labels: &[String],
+    rnm: &Rnm,
+) -> Result<Vec<(String, Probe)>> {
+    let mut probes = Vec::new();
+    for label in selected
+        .into_iter()
+        .flat_map(|s| s.split(',').map(str::trim))
+    {
+        let (kind, name) = label
+            .strip_suffix(')')
+            .and_then(|s| s.split_once('('))
+            .ok_or_else(|| format!("invalid cosim probe {label:?}"))?;
+        let probe = match kind {
+            "v" => {
+                let (group, node) = islands::probe(groups, name, None)?;
+                Probe::Voltage(group, node)
+            }
+            "d" => Probe::Digital(
+                labels
+                    .iter()
+                    .position(|s| s == name)
+                    .ok_or_else(|| format!("unknown cosim probe {label}"))?,
+            ),
+            "r" => Probe::Real(
+                rnm.columns()
+                    .position(|s| s == label)
+                    .ok_or_else(|| format!("unknown cosim probe {label}"))?,
+            ),
+            _ => return Err(format!("expected v(node), d(port) or r(port), got {label:?}").into()),
+        };
+        probes.push((label.to_string(), probe));
+    }
+    Ok(probes)
+}
+
+impl ScalarSink<'_> {
+    pub fn active(&self) -> bool {
+        !self.timing.is_empty()
+            || self.jitter.is_some()
+            || self.groups.iter().any(|g| !g.is_empty())
+    }
+
+    pub fn sample_segment(
+        &mut self,
+        group: usize,
+        segment: &zams_solve::CommittedSegment<'_>,
+        quantum: Tick,
+    ) {
+        if let Some(meter) = self.jitter.as_mut().filter(|m| m.group == group) {
+            meter.segment(segment);
+        }
+        for check in &mut self.timing {
+            check.segment(group, segment);
+        }
+        let window = self.adc.as_ref().and_then(adc::Aperture::window);
+        for measure in &mut self.groups[group] {
+            if let (Some(energy), Some(window)) = (&mut self.aperture_energy, window) {
+                if let Some(de) = measure.aperture_energy(segment, quantum, window) {
+                    energy.add(de);
+                }
+            }
+            measure.sample_committed(segment, quantum);
+        }
+    }
+
+    pub fn sample_seal(
+        &mut self,
+        solver: &AnalogSolverBridge,
+        tick: SvTick,
+        quantum: Tick,
+    ) -> Result<()> {
+        let at = PhysTime::at(tick);
+        for check in &mut self.timing {
+            check.seal(solver, at)?;
+        }
+        if let Some(meter) = &mut self.jitter {
+            meter.seal(solver, at)?;
+        }
+        for (i, group) in self.groups.iter_mut().enumerate() {
+            for measure in group {
+                measure.sample_seal(solver, i, at, quantum.measure_seconds(at))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        circuit: &mut Circuit,
+        include_fom: bool,
+        decks: &[(String, LoadedDeck)],
+    ) -> Result<Vec<(String, Option<f64>)>> {
+        let mut values = Vec::new();
+        for (label, probe) in std::mem::take(&mut circuit.scalars.probes) {
+            let value = match probe {
+                Probe::Voltage(i, n) => {
+                    circuit
+                        .bridge
+                        .solver()
+                        .group_voltage_at(i, PhysTime::at(circuit.sealed), n)?
+                }
+                Probe::Digital(i) if i < circuit.drives.len() => {
+                    logic_number(circuit.drives[i].unwrap())
+                }
+                Probe::Digital(i) => logic_number(circuit.senses[i - circuit.drives.len()]),
+                Probe::Real(i) => circuit.rnm.values().nth(i).ok_or("unknown RNM probe")??,
+            };
+            values.push((label, Some(value)));
+        }
+        for ((island, _), measures) in decks.iter().zip(&circuit.scalars.groups) {
+            for measure in measures {
+                let name = qualified(island, measure.name());
+                values.push((name, measure.value().filter(|v| v.is_finite())));
+            }
+        }
+        if let Some(adc) = circuit.scalars.adc.take() {
+            values.extend(adc.finish_with_fom(
+                include_fom,
+                circuit.scalars.aperture_energy,
+                circuit.sealed.0,
+            )?);
+        }
+        for check in &circuit.scalars.timing {
+            values.extend(check.report(circuit.quantum));
+        }
+        Ok(values)
+    }
+}

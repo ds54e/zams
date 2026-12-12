@@ -1,0 +1,15 @@
+simulator lang=spectre
+parameters pole=1k r=1k phase=0
+statistics {
+  mismatch {
+    vary r dist=gauss std=10
+    vary phase dist=gauss std=0.5
+    correlate param=[r phase] cc=0.5
+  }
+  truncate tr=-1
+}
+drive (in 0) vsource dc=0 mag=1 phase=phase
+load (in out) resistor r=r
+cap (out 0) capacitor c=159.15494309189535n
+response ac freq=pole
+spread (out 0) acmatch values=[100 pole 10k]

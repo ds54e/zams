@@ -10,7 +10,8 @@
 use std::collections::BTreeSet;
 use zams_api::*;
 use zams_solve::{
-    AnalogSolverBridge, Circuit, CircuitBuilder, Logic, Node, SsE2l, SsL2e, Threshold,
+    benchmarks::VpiSolverAdapter, AnalogSolverBridge, BridgeCheckpoint, Circuit, CircuitBuilder,
+    Logic, Node, SsE2l, SsL2e, Threshold,
 };
 use zams_vams::connect::{LogicConnectModule, RailDrive};
 
@@ -34,10 +35,14 @@ impl LogicPin {
         up.resistance = model.rhi;
         // Start the upper leg fully off. Only the lower leg owns Z leakage.
         let (pull_up, pull_down, state) = leg_controls(initial);
-        up.drive(-up.transition, Logic::High, 0, pull_up);
+        let initial_time = -template
+            .transition
+            .max(template.trise.unwrap_or(0.))
+            .max(template.tfall.unwrap_or(0.));
+        up.drive(initial_time, Logic::High, 0, pull_up);
         template.resistance = model.rlo;
         template.rz = model.rz;
-        template.drive(-template.transition, state, pull_down, 0);
+        template.drive(initial_time, state, pull_down, 0);
         Self {
             up: builder.l2e(up),
             down: builder.l2e(template),
@@ -85,20 +90,53 @@ pub fn receiver(
 /// slots each HDL bit i becomes two internal driver controls at 2*i and 2*i+1.
 /// Both edits reach the solver in the same settle and rollback record.
 pub struct ConnectModuleBridge {
-    solver: AnalogSolverBridge,
+    timeline: VpiSolverAdapter,
     slots: BTreeSet<u32>,
 }
 
 impl ConnectModuleBridge {
     pub fn new(solver: AnalogSolverBridge) -> Self {
+        let mut producers = solver.producers().to_vec();
+        if !producers.contains(&0) {
+            producers.push(0);
+        }
         Self {
-            solver,
+            timeline: VpiSolverAdapter::new(solver, producers),
             slots: BTreeSet::new(),
         }
     }
 
     pub fn solver(&self) -> &AnalogSolverBridge {
-        &self.solver
+        self.timeline.bridge()
+    }
+
+    pub fn solver_mut(&mut self) -> &mut AnalogSolverBridge {
+        self.timeline.bridge_mut()
+    }
+
+    /// Collect observations from all configured producers regenerated while landing on a drive.
+    pub fn drain_settled(&mut self, at: PhysTime) -> Result<Vec<AmsBoundaryEvent>, AmsError> {
+        self.timeline.step_to(at)
+    }
+
+    /// Capture the solver state at a sealed boundary.
+    pub fn checkpoint(&self) -> Result<BridgeCheckpoint, AmsError> {
+        self.solver().checkpoint()
+    }
+
+    /// Restore into a bridge configured with the same circuit and pin bindings.
+    pub fn restore_checkpoint(&mut self, checkpoint: &BridgeCheckpoint) -> Result<(), AmsError> {
+        self.solver_mut().restore_checkpoint(checkpoint)
+    }
+
+    /// Stream the primary analog partition's committed endpoints in time order.
+    pub fn seal_with_mesh(
+        &mut self,
+        at: PhysTime,
+        nodes: &[Node],
+        visit: impl FnMut(PhysTime, &[f64]),
+    ) -> Result<(), AmsError> {
+        self.solver_mut().seal_with_mesh(at, 0, nodes, visit)
     }
 
     /// Register all pins on a slot here, including each bit of a packed bus.
@@ -119,9 +157,10 @@ impl ConnectModuleBridge {
             .ok_or_else(|| AmsError::ProtocolViolation("dual-rail bit index overflow".into()))?;
         // The two indices are consecutive. Validate the higher one first so a
         // pin from an incompatible circuit cannot register just its upper leg.
-        self.solver
+        self.solver_mut()
             .bind_group_bus_input(group, slot, up + 1, pin.down)?;
-        self.solver.bind_group_bus_input(group, slot, up, pin.up)?;
+        self.solver_mut()
+            .bind_group_bus_input(group, slot, up, pin.up)?;
         self.slots.insert(slot);
         Ok(())
     }
@@ -192,7 +231,7 @@ impl ConnectModuleBridge {
 
 impl AmsBridge for ConnectModuleBridge {
     fn open(&mut self, k: SvTick) -> Result<Vec<AmsBoundaryEvent>, AmsError> {
-        self.solver.open(k)
+        self.solver_mut().open(k)
     }
     fn settle(
         &mut self,
@@ -201,7 +240,7 @@ impl AmsBridge for ConnectModuleBridge {
         changes: &[BoundaryChange],
     ) -> Result<Vec<AmsBoundaryEvent>, AmsError> {
         if !changes.iter().any(|c| self.slots.contains(&c.slot)) {
-            return self.solver.settle(phi, generation, changes);
+            return self.solver_mut().settle(phi, generation, changes);
         }
         let controls = changes
             .iter()
@@ -213,10 +252,10 @@ impl AmsBridge for ConnectModuleBridge {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.solver.settle(phi, generation, &controls)
+        self.solver_mut().settle(phi, generation, &controls)
     }
     fn invalidate(&mut self, g: u64, slots: &[u32]) -> Result<(), AmsError> {
-        self.solver.invalidate(g, slots)
+        self.solver_mut().invalidate(g, slots)
     }
     fn certify(
         &mut self,
@@ -225,12 +264,12 @@ impl AmsBridge for ConnectModuleBridge {
         g: u64,
         parts: &[u32],
     ) -> Result<Certification, AmsError> {
-        self.solver.certify(phi, upper, g, parts)
+        self.solver_mut().certify(phi, upper, g, parts)
     }
     fn seal(&mut self, k: SvTick, phi: PhysTime) -> Result<(), AmsError> {
-        self.solver.seal(k, phi)
+        self.solver_mut().seal(k, phi)
     }
     fn negotiate(&mut self, digital: Option<SvTick>, g: u64) -> Result<Certification, AmsError> {
-        self.solver.negotiate(digital, g)
+        self.solver_mut().negotiate(digital, g)
     }
 }

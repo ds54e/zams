@@ -148,6 +148,6 @@ impl Layout {
                 outer: None,
             });
         }
-        Template::compile_lines(&lines, inputs, &self.directory, None)
+        Template::compile_lines(&lines, inputs, &self.directory, None, false)
     }
 }

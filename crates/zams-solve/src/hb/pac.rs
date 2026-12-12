@@ -7,6 +7,7 @@ use crate::linear::parallel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{error, Node, Result, XfPoint, XfTable};
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 struct Sideband {
     frequency_hz: f64,
@@ -27,12 +28,51 @@ enum Operator {
     Adjoint,
 }
 
+// In both one and two dimensions, real time-domain Jacobians supply the
+// conjugate coefficient for the opposite shift. Store each pair only once.
+struct MixingShift {
+    pairs: Vec<(usize, usize)>,
+    terms: Vec<Coupling>,
+}
+
+pub(super) struct FourierBin {
+    pub fine: usize,
+    pub coarse: usize,
+    pub derotate: Z,
+}
+
+pub(super) struct ConversionLayout {
+    // First bin is DC. Each subsequent bin is the difference hi - lo for
+    // every (lo, hi) pair at the corresponding position in pairs.
+    pub bins: Vec<FourierBin>,
+    pub pairs: Vec<Vec<(usize, usize)>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SidebandAnalysis {
+    Probe,
+    Noise,
+    Scattering,
+}
+
+pub(super) struct PreparedConversion {
+    pattern: CscPattern,
+    means: Vec<(f64, f64)>,
+    terms: Arc<ConversionTerms>,
+}
+
+struct ConversionTerms {
+    // Fine, unshifted Jacobians for the HBSP omitted-band residual.
+    tail_samples: Vec<Jacobian>,
+    // Sparse Fourier coefficients for positive h-l. Negative differences
+    // use their conjugates, since the time-domain Jacobians are real.
+    shifts: Vec<MixingShift>,
+}
+
 pub(super) struct Conversion {
     dim: usize,
     bands: Vec<Sideband>,
-    // Sparse Fourier coefficients for positive h-l. Negative differences
-    // use their conjugates, since the time-domain Jacobians are real.
-    shifts: Vec<Vec<Coupling>>,
+    terms: Arc<ConversionTerms>,
 }
 
 fn overlapping_grids(f0: f64, f_in: f64, k: usize) -> bool {
@@ -66,16 +106,7 @@ impl Circuit {
             return Err(error("invalid HB PAC drive"));
         }
         let system = self.hb_conversion(orbit, f_in)?;
-        let k = orbit.harmonics.len() - 1;
-        let mut drive = vec![Z::default(); (2 * k + 1) * dim];
-        for (i, &v) in rhs.iter().enumerate() {
-            let row = self.residual_row(Node(i));
-            if row != GROUND {
-                drive[k * dim + row.0] += v;
-            }
-        }
-        let x = system.solve(drive, Operator::Forward)?;
-        Ok(x.chunks_exact(dim).map(<[_]>::to_vec).collect())
+        system.pac(self, rhs)
     }
 
     /// Transfer to V(output.0) - V(output.1) at `f_out` Hz about a forced HB orbit.
@@ -98,24 +129,38 @@ impl Circuit {
         Ok(XfTable { sources, points })
     }
 
-    fn hb_conversion(&self, orbit: &HarmonicBalance, hz: f64) -> Result<Conversion> {
-        self.hb_sideband_system(orbit, hz, true)
+    pub(super) fn hb_conversion(&self, orbit: &HarmonicBalance, hz: f64) -> Result<Conversion> {
+        self.hb_sideband_system(orbit, hz, SidebandAnalysis::Probe)
     }
 
     pub(super) fn hb_sideband_system(
         &self,
         orbit: &HarmonicBalance,
         center_hz: f64,
-        isolated_probe: bool,
+        analysis: SidebandAnalysis,
     ) -> Result<Conversion> {
+        let k = orbit.harmonics.len().saturating_sub(1);
+        analysis.check_center(orbit.frequency_hz, center_hz, k)?;
+        self.prepare_hb_conversion(orbit, analysis)?.at_center(
+            self,
+            orbit.frequency_hz,
+            k,
+            center_hz,
+        )
+    }
+
+    pub(super) fn prepare_hb_conversion(
+        &self,
+        orbit: &HarmonicBalance,
+        analysis: SidebandAnalysis,
+    ) -> Result<PreparedConversion> {
         let dim = self.core.init.len();
         let k = orbit.harmonics.len().saturating_sub(1);
         let f0 = orbit.frequency_hz;
         if let Some(control) = self.hb_transient_control {
             return Err(error(format!("HB conversion does not support {control}")));
         }
-        if !(1..=31).contains(&k)
-            || !center_hz.is_finite()
+        if !(1..=super::MAX_HARMONICS).contains(&k)
             || orbit
                 .harmonics
                 .iter()
@@ -124,24 +169,6 @@ impl Circuit {
             return Err(error("invalid HB conversion orbit or frequency"));
         }
         self.hb_forcing(f0, k)?;
-        // PAC/PXF distinguish a real probe from its conjugate. Time-average
-        // noise uses the covariance on one signed grid, even at DC or f0/2.
-        if isolated_probe && overlapping_grids(f0, center_hz, k) {
-            return Err(error(
-                "HB conversion half-integer aliasing: 2*center_hz = m*f0 with |m| <= 2K",
-            ));
-        }
-        if !isolated_probe {
-            let mut bias: Vec<_> = orbit.harmonics[0].iter().map(|z| z.re).collect();
-            for band in &orbit.harmonics[1..] {
-                for (v, z) in bias.iter_mut().zip(band) {
-                    *v += 2. * z.re;
-                }
-            }
-            zams_api::noise::with_white_noise_requirement("HB PNoise", || {
-                self.require_white_device_noise(&bias, "HB PNoise")
-            })?;
-        }
         let n = conversion_grid(k);
         let mut local = self.worker_clone()?;
         if !local.osdi_periodic_memoryless() {
@@ -151,13 +178,7 @@ impl Circuit {
         // Offset by an irrational fraction of the coarse spacing. Aliasing
         // a pump harmonic into DC now changes its sampled phase.
         let offset = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
-        let mut shifted = orbit.harmonics.clone();
-        for (h, column) in shifted.iter_mut().enumerate().skip(1) {
-            let rotation = super::phase(h as f64 * offset);
-            for v in column {
-                *v = *v * rotation;
-            }
-        }
+        let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
         let sample = |harmonics: &[Vec<Z>], count| {
             synthesize(harmonics, count)
                 .into_iter()
@@ -168,29 +189,75 @@ impl Circuit {
         // A multiple of the coarse grid need not be DC on the fine grid.
         let samples = sample(&orbit.harmonics, (2 * n).max(64) + 1)?;
         let check = sample(&shifted, n)?;
-        if !isolated_probe {
-            super::stability::check(self, &samples, &check, f0)?;
+        if matches!(analysis, SidebandAnalysis::Noise) {
+            super::stability::check(self, orbit, &samples, &check, |count| {
+                sample(&orbit.harmonics, count)
+            })?;
         }
-        Conversion::new(self, samples, check, offset, k, f0, center_hz)
+        let layout = ConversionLayout {
+            bins: (0..=2 * k)
+                .map(|h| FourierBin {
+                    fine: h,
+                    coarse: h,
+                    derotate: super::phase(-(h as f64) * offset),
+                })
+                .collect(),
+            pairs: (1..=2 * k)
+                .map(|d| (d..=2 * k).map(|hi| (hi - d, hi)).collect())
+                .collect(),
+        };
+        let check_tail =
+            matches!(analysis, SidebandAnalysis::Scattering) && self.traits().nonlinear();
+        let count = samples.len();
+        let system = PreparedConversion::from_samples(
+            samples,
+            check,
+            layout,
+            check_tail,
+            |fine, coarse| {
+                fft(coarse, false);
+                fft(fine, false);
+            },
+        )?;
+        super::tangent::verify_regions(self, &orbit.harmonics, count)?;
+        Ok(system)
+    }
+}
+
+impl SidebandAnalysis {
+    pub(super) fn check_center(self, f0: f64, center_hz: f64, k: usize) -> Result<()> {
+        if !center_hz.is_finite() || !(1..=super::MAX_HARMONICS).contains(&k) {
+            return Err(error("invalid HB conversion orbit or frequency"));
+        }
+        // PAC/PXF distinguish a real probe from its conjugate. Time-average
+        // noise uses the covariance on one signed grid, even at DC or f0/2.
+        if !matches!(self, SidebandAnalysis::Noise) && overlapping_grids(f0, center_hz, k) {
+            return Err(error(
+                "HB conversion half-integer aliasing: 2*center_hz = m*f0 with |m| <= 2K",
+            ));
+        }
+        Ok(())
     }
 }
 
 // Compare each retained coefficient, allowing relative error and the roundoff
 // of transforming this particular matrix entry (in its own physical units).
-fn checked_fft(fine: &mut [Z], coarse: &mut [Z], rotations: &[Z]) -> Result<()> {
+fn checked_spectrum(
+    fine: &mut [Z],
+    coarse: &mut [Z],
+    bins: &[FourierBin],
+    transform: &impl Fn(&mut [Z], &mut [Z]),
+) -> Result<()> {
     let peak = fine
         .iter()
         .chain(coarse.iter())
         .map(|z| z.re.abs())
         .fold(0., f64::max);
-    fft(coarse, false);
-    fft(fine, false);
+    transform(fine, coarse);
     let floor = 32. * f64::EPSILON * peak;
-    for (h, &rotation) in rotations.iter().enumerate() {
-        if !fine[h].is_finite()
-            || !coarse[h].is_finite()
-            || (fine[h] - coarse[h] * rotation).abs() > floor + 1e-8 * fine[h].abs()
-        {
+    for (h, bin) in bins.iter().enumerate() {
+        let (a, b) = (fine[bin.fine], coarse[bin.coarse] * bin.derotate);
+        if !a.is_finite() || !b.is_finite() || (a - b).abs() > floor + 1e-8 * a.abs() {
             return Err(error(format!(
                 "unresolved HB PAC Jacobian harmonic {h} on {} and {} samples",
                 coarse.len(),
@@ -201,27 +268,29 @@ fn checked_fft(fine: &mut [Z], coarse: &mut [Z], rotations: &[Z]) -> Result<()> 
     Ok(())
 }
 
-impl Conversion {
-    fn new(
-        circuit: &Circuit,
+impl PreparedConversion {
+    pub(super) fn from_samples(
         samples: Vec<Jacobian>,
         check: Vec<Jacobian>,
-        offset: f64,
-        k: usize,
-        f0: f64,
-        center_hz: f64,
+        layout: ConversionLayout,
+        check_tail: bool,
+        transform: impl Fn(&mut [Z], &mut [Z]),
     ) -> Result<Self> {
         // The stamped MNA pattern reserves all device and remote-wave slots.
         let pattern = CscPattern::from_matrix(&samples[0].0)?.pattern;
         let mut means = Vec::with_capacity(pattern.row_idx.len());
-        let mut shifts: Vec<Vec<Coupling>> = (0..2 * k).map(|_| Vec::new()).collect();
+        let mut shifts: Vec<_> = layout
+            .pairs
+            .into_iter()
+            .map(|pairs| MixingShift {
+                pairs,
+                terms: Vec::new(),
+            })
+            .collect();
         let mut g = vec![Z::default(); samples.len()];
         let mut c = g.clone();
         let mut check_g = vec![Z::default(); check.len()];
         let mut check_c = check_g.clone();
-        let rotations: Vec<_> = (0..=2 * k)
-            .map(|h| super::phase(-(h as f64) * offset))
-            .collect();
         for (col, range) in pattern.col_ptr.windows(2).enumerate() {
             for &row in &pattern.row_idx[range[0]..range[1]] {
                 for (i, (jf, jq)) in samples.iter().enumerate() {
@@ -233,24 +302,48 @@ impl Conversion {
                     check_c[i] = Z::new(jq.get(row, col), 0.);
                 }
                 // Separate transforms preserve the precision of small charges.
-                checked_fft(&mut g, &mut check_g, &rotations)?;
-                checked_fft(&mut c, &mut check_c, &rotations)?;
+                checked_spectrum(&mut g, &mut check_g, &layout.bins, &transform)?;
+                checked_spectrum(&mut c, &mut check_c, &layout.bins, &transform)?;
                 means.push((g[0].re, c[0].re));
-                for (d, terms) in shifts.iter_mut().enumerate() {
-                    let (g, c) = (g[d + 1], c[d + 1]);
+                for (shift, bin) in shifts.iter_mut().zip(&layout.bins[1..]) {
+                    let (g, c) = (g[bin.fine], c[bin.fine]);
                     if g != Z::default() || c != Z::default() {
-                        terms.push(Coupling { row, col, g, c });
+                        shift.terms.push(Coupling { row, col, g, c });
                     }
                 }
             }
         }
-        drop(samples);
-        drop(check);
+        let tail_samples = if check_tail { samples } else { Vec::new() };
+        Ok(Self {
+            pattern,
+            means,
+            terms: Arc::new(ConversionTerms {
+                shifts,
+                tail_samples,
+            }),
+        })
+    }
 
-        let mut bands = Vec::with_capacity(2 * k + 1);
-        let mut waves = Vec::with_capacity(2 * k + 1);
-        for h in -(k as i32)..=k as i32 {
-            let hz = f64::from(h).mul_add(f0, center_hz);
+    pub(super) fn at_center(
+        &self,
+        circuit: &Circuit,
+        f0: f64,
+        k: usize,
+        hz: f64,
+    ) -> Result<Conversion> {
+        let frequencies = (-(k as i32)..=k as i32).map(|h| f64::from(h).mul_add(f0, hz));
+        self.factor(circuit, frequencies)
+    }
+
+    pub(super) fn factor(
+        &self,
+        circuit: &Circuit,
+        frequencies: impl Iterator<Item = f64>,
+    ) -> Result<Conversion> {
+        let pattern = &self.pattern;
+        let mut bands = Vec::with_capacity(frequencies.size_hint().0);
+        let mut waves = Vec::with_capacity(frequencies.size_hint().0);
+        for hz in frequencies {
             let omega = TAU * hz;
             if !omega.is_finite() {
                 return Err(error("HB conversion sideband frequency overflow"));
@@ -259,12 +352,13 @@ impl Conversion {
             bands.push(Sideband {
                 frequency_hz: hz,
                 jw: Z::new(0., omega),
-                lu: ComplexGpLu::analyze(&pattern)?,
+                lu: ComplexGpLu::analyze(pattern)?,
             });
         }
         let workers = circuit.workspace.lock().unwrap().workers;
         parallel(&mut bands, workers, 1, |index, band| {
-            let mut diagonal: Vec<_> = means
+            let mut diagonal: Vec<_> = self
+                .means
                 .iter()
                 .map(|&(g, c)| Z::new(g, band.jw.im * c))
                 .collect();
@@ -277,16 +371,80 @@ impl Conversion {
             }
             band.lu.factor(&diagonal).map_err(|e| {
                 error(format!(
-                    "HB conversion sideband {} preconditioner: {e}",
-                    index as i32 - k as i32
+                    "HB conversion sideband at {} Hz preconditioner: {e}",
+                    band.frequency_hz
                 ))
             })
         })?;
-        Ok(Self {
+        Ok(Conversion {
+            terms: Arc::clone(&self.terms),
             dim: pattern.n,
             bands,
-            shifts,
         })
+    }
+}
+
+impl Conversion {
+    /// Apply the sampled tangent to the complex probe envelope. Outside ±K
+    /// the drive and the frequency-diagonal wave stamps are both zero.
+    pub(super) fn check_tail(&self, x: &[Z], f0: f64) -> Result<()> {
+        let samples = &self.terms.tail_samples;
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let n = samples.len();
+        let k = self.bands.len() / 2;
+        let center = self.bands[k].frequency_hz;
+        let max_omega = TAU * (center.abs() + k as f64 * f0);
+        let mut states = vec![vec![Z::default(); self.dim]; n];
+        let mut bins = vec![Z::default(); n];
+        for col in 0..self.dim {
+            bins.fill(Z::default());
+            for (band, block) in x.chunks_exact(self.dim).enumerate() {
+                bins[(n + band - k) % n] = block[col];
+            }
+            fft(&mut bins, true);
+            for (state, &value) in states.iter_mut().zip(&bins) {
+                state[col] = value;
+            }
+        }
+        let mut flow = bins;
+        let mut charge = vec![Z::default(); n];
+        for row in 0..self.dim {
+            let mut scale = 0_f64;
+            for (i, ((g, c), state)) in samples.iter().zip(&states).enumerate() {
+                let product = |matrix: &crate::linear::Matrix| {
+                    let mut sum = Z::default();
+                    let mut magnitude = 0.;
+                    for &(col, gain) in matrix.row(row) {
+                        let term = state[col] * gain;
+                        sum += term;
+                        magnitude += term.abs();
+                    }
+                    (sum, magnitude)
+                };
+                let (f, f_scale) = product(g);
+                let (q, q_scale) = product(c);
+                flow[i] = f;
+                charge[i] = q;
+                scale = scale.max(f_scale + max_omega * q_scale);
+            }
+            fft(&mut flow, false);
+            fft(&mut charge, false);
+            for bin in k + 1..n - k {
+                let h = if bin <= n / 2 {
+                    bin as i32
+                } else {
+                    bin as i32 - n as i32
+                };
+                let omega = TAU * f64::from(h).mul_add(f0, center);
+                let residual = flow[bin] + Z::new(0., omega) * charge[bin];
+                if !residual.is_finite() || !scale.is_finite() || residual.abs() > 1e-8 * scale {
+                    return Err(error(format!("HB tangent harmonic truncation at K={k}, unresolved harmonic {h} in row {row}")));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn frequencies(&self) -> impl Iterator<Item = f64> + '_ {
@@ -300,7 +458,27 @@ impl Conversion {
         self.solve(c, Operator::Adjoint)
     }
 
-    fn pxf(&self, selector: &[Z], drives: &[XfDrive]) -> Result<Vec<XfPoint>> {
+    pub(super) fn pac(&self, circuit: &Circuit, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
+        let k = self.bands.len() / 2;
+        let x = self.forward_at(k, |drive| {
+            for (i, &v) in rhs.iter().enumerate() {
+                let row = circuit.residual_row(Node(i));
+                if row != GROUND {
+                    drive[row.0] += v;
+                }
+            }
+        })?;
+        Ok(x.chunks_exact(self.dim).map(<[_]>::to_vec).collect())
+    }
+
+    /// Stamp one input band in residual coordinates and solve on this signed grid.
+    pub(super) fn forward_at(&self, band: usize, stamp: impl FnOnce(&mut [Z])) -> Result<Vec<Z>> {
+        let mut drive = vec![Z::default(); self.bands.len() * self.dim];
+        stamp(&mut drive[band * self.dim..(band + 1) * self.dim]);
+        self.solve(drive, Operator::Forward)
+    }
+
+    pub(super) fn pxf(&self, selector: &[Z], drives: &[XfDrive]) -> Result<Vec<XfPoint>> {
         let lambda = self.readout_adjoint(selector)?;
         let mut points = Vec::with_capacity(self.bands.len());
         for (band, weights) in self.bands.iter().zip(lambda.chunks_exact(self.dim)) {
@@ -323,11 +501,9 @@ impl Conversion {
     fn mixing_product(&self, x: &[Z], op: Operator) -> Vec<Z> {
         let n = self.dim;
         let mut y = vec![Z::default(); x.len()];
-        for (index, terms) in self.shifts.iter().enumerate() {
-            let shift = index + 1;
-            for term in terms {
-                for lo in 0..self.bands.len() - shift {
-                    let hi = lo + shift;
+        for shift in &self.terms.shifts {
+            for term in &shift.terms {
+                for &(lo, hi) in &shift.pairs {
                     let up = term.g + self.bands[hi].jw * term.c;
                     let down = term.g.conj() + self.bands[lo].jw * term.c.conj();
                     match op {
@@ -426,3 +602,7 @@ mod tests {
         assert!(!overlapping_grids(f0, 1e-13 * f0, 3));
     }
 }
+
+#[cfg(test)]
+#[path = "qp_conversion_tests.rs"]
+mod qp_conversion_tests;

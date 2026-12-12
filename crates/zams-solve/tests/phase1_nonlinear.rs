@@ -651,3 +651,135 @@ fn nonfinite_device_sample_is_an_error() -> Result<()> {
     assert!(s.accepted_qdot().iter().all(|v| v.is_finite()));
     Ok(())
 }
+
+fn future_load_bridge(corner: bool) -> Result<(AnalogSolverBridge, Node)> {
+    struct FutureLoad([Node; 1]);
+    impl DeviceEval for FutureLoad {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            if p.time >= 8. && p.x[0] < 0.5 {
+                s.f[0] = f64::NAN;
+            }
+            EvalFlags::default()
+        }
+    }
+    let mut b = CircuitBuilder::new();
+    let [dd, pad] = ["vdd", "pad"].map(|name| b.node(name));
+    b.voltage(dd, GROUND, Source::Dc(1.));
+    let mut driver = SsL2e::new(dd, pad, GROUND, 1., Coupling::Pin4);
+    driver.drive(0., Logic::Low, 6, 6);
+    b.l2e(driver);
+    if corner {
+        b.current(GROUND, dd, Source::Pwl(vec![(0., 0.), (7., 0.), (8., 1.)]));
+    }
+    b.device(Box::new(FutureLoad([pad])));
+    let mut config = fixed(1.);
+    config.min_step = 0.125;
+    let sim = Simulator::new(b.build()?, config, vec![], true)?;
+    let mut bridge = AnalogSolverBridge::new(sim, 1., 8)?;
+    bridge.bind_input(0, 0)?;
+    bridge.add_producer(1);
+    Ok((bridge, pad))
+}
+
+#[test]
+fn failed_lookahead_exposes_only_the_successful_prefix() -> Result<()> {
+    let (mut b, _) = future_load_bridge(false)?;
+    b.enable_dense_stream(0)?;
+    let cap = SvTick(12);
+    let Err(AmsError::LookaheadFailed { before, .. }) = b.negotiate(Some(cap), 0) else {
+        panic!("expected failure on the step from 7 to 8");
+    };
+    assert_eq!(before, PhysTime::at(SvTick(7)));
+    assert_eq!(b.pinned_time(), PhysTime(0));
+    assert!(matches!(
+        b.certify(PhysTime(0), before, 0, &[1])?,
+        Certification::Clear(_)
+    ));
+    let prefix = PhysTime(before.0 - 1);
+    let mut cursor = PhysTime(0);
+    b.seal_with_dense(prefix, 0, |s| {
+        assert_eq!(s.start, cursor);
+        assert!(s.end < before);
+        cursor = s.end;
+    })?;
+    assert_eq!(cursor, prefix);
+    assert!(matches!(
+        b.seal_with_dense(PhysTime::at(cap), 0, |_| unreachable!()),
+        Err(AmsError::ProtocolViolation(_))
+    ));
+    assert_eq!(b.pinned_time(), prefix);
+    assert_eq!((b.mesh_evictions(), b.metrics().replayed_steps), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn failed_lookahead_yields_before_an_earlier_digital_drive() -> Result<()> {
+    let (mut bridge, pad) = future_load_bridge(false)?;
+    let cap = SvTick(12);
+    let early = SvTick(2);
+    let Err(AmsError::LookaheadFailed { before, .. }) = bridge.negotiate(Some(cap), 0) else {
+        panic!("expected a recoverable failure at the future load");
+    };
+    assert!(before > PhysTime::at(early) && before <= PhysTime::at(SvTick(8)));
+    assert_eq!(bridge.pinned_time(), PhysTime(0));
+    // Committed requests still report the actual device failure.
+    assert!(matches!(
+        bridge.certify(PhysTime(0), PhysTime::at(cap), 0, &[1]),
+        Err(AmsError::ProtocolViolation(_))
+    ));
+    bridge.open(early)?;
+    let high = BoundaryChange {
+        slot: 0,
+        value: AmsValue::scalar_1(),
+        strength: vec![(6, 6)],
+        forced_bits: vec![],
+    };
+    bridge.settle(PhysTime::at(early), 1, &[high])?;
+    bridge.seal(early, PhysTime::at(early))?;
+    assert!(matches!(
+        bridge.negotiate(Some(cap), 1)?,
+        Certification::Clear(_)
+    ));
+    bridge.open(cap)?;
+    assert!(bridge.simulator().voltage(pad) > 0.9);
+    Ok(())
+}
+
+#[test]
+fn failed_outgoing_step_accepts_a_drive_at_the_exact_source_corner() -> Result<()> {
+    let (mut b, pad) = future_load_bridge(true)?;
+    let corner = SvTick(7);
+    let at = PhysTime::at(corner);
+    let cap = SvTick(12);
+    assert!(matches!(b.negotiate(Some(cap), 0),
+        Err(AmsError::LookaheadFailed { before, .. }) if before == at));
+    b.open(corner)?;
+    assert_eq!(b.simulator().time, 7.);
+    b.settle(
+        at,
+        1,
+        &[BoundaryChange {
+            slot: 0,
+            value: AmsValue::scalar_1(),
+            strength: vec![(6, 6)],
+            forced_bits: vec![],
+        }],
+    )?;
+    b.seal(corner, at)?;
+    assert!(matches!(
+        b.negotiate(Some(cap), 1)?,
+        Certification::Clear(_)
+    ));
+    b.open(cap)?;
+    assert!(b.simulator().voltage(pad) > 0.9);
+    Ok(())
+}

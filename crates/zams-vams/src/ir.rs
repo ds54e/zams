@@ -637,6 +637,13 @@ fn format_expr(
     params: &BTreeMap<String, f64>,
 ) -> Result<String, Diagnostic> {
     Ok(match expr {
+        Expr::Array(values, _) => {
+            let elements: Vec<_> = values
+                .iter()
+                .map(|e| format_expr(e, node, inst, params))
+                .collect::<Result<_, _>>()?;
+            format!("'{{{}}}", elements.join(", "))
+        }
         Expr::Number(n, _) => format!("{n:e}"),
         Expr::StringLit(s, _) => format!("\"{s}\""),
         Expr::Ident(s, _) if !inst.is_empty() && params.contains_key(s) => qualified(inst, s),
@@ -660,7 +667,17 @@ fn format_expr(
             }
             let rendered: Vec<String> = args
                 .iter()
-                .map(|a| format_expr(a, node, inst, params))
+                .enumerate()
+                .map(|(i, a)| {
+                    if i == 1
+                        && matches!(name.as_str(), "laplace_zp" | "laplace_zd")
+                        && matches!(a, Expr::Array(zeros, _) if zeros.is_empty())
+                    {
+                        Ok(String::new()) // LRM null zeros argument.
+                    } else {
+                        format_expr(a, node, inst, params)
+                    }
+                })
                 .collect::<Result<_, _>>()?;
             format!("{name}({})", rendered.join(", "))
         }

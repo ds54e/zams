@@ -6,6 +6,9 @@ use std::{
 };
 use zams_cli::xwf2::Reader;
 
+#[path = "support/xezim.rs"]
+mod xezim;
+
 struct Bench(PathBuf);
 impl Bench {
     fn new() -> Self {
@@ -35,6 +38,9 @@ impl Bench {
         cmd.output().unwrap()
     }
     fn cosim(&self, circuit: &str, extra: &[&str]) -> Output {
+        self.cosim_top(circuit, "sar", extra)
+    }
+    fn cosim_top(&self, circuit: &str, top: &str, extra: &[&str]) -> Output {
         self.run(
             &[
                 &[
@@ -44,7 +50,7 @@ impl Bench {
                     "--sv",
                     "dut.sv",
                     "--top",
-                    "sar",
+                    top,
                     "--connect",
                     "map.json",
                 ][..],
@@ -52,6 +58,12 @@ impl Bench {
             ]
             .concat(),
         )
+    }
+    fn recording(&self, deck: &str, top: &str, id: &str, options: &[&str]) -> String {
+        let wave = format!("{id}.xwf2");
+        let events = format!("{id}.events");
+        let paths = ["--wave", &wave, "--event-log", &events];
+        success(self.cosim_top(deck, top, &[options, &paths].concat()))
     }
     fn bytes(&self, file: &str) -> Vec<u8> {
         fs::read(self.0.join(file)).unwrap()
@@ -102,6 +114,40 @@ fn edges(log: &[u8], port: &str) -> Vec<(f64, u8)> {
                 .then(|| (t, fields[3].parse().unwrap()))
         })
         .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn xezim_lookup_prefers_configuration_then_path_then_workspace_release() {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    let b = Bench::new();
+    let manifest = b.0.join("crates/zams-cli");
+    let release = b.0.join("xezim/target/release/xezim");
+    fs::create_dir_all(&manifest).unwrap();
+    fs::create_dir_all(release.parent().unwrap()).unwrap();
+    fs::write(&release, []).unwrap();
+    let bin = b.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let resolve = |configured| xezim::locate(configured, bin.as_os_str(), &manifest);
+    fs::set_permissions(&release, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(resolve(None), None);
+    fs::set_permissions(&release, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(resolve(None), Some(release.clone()));
+    let worktree = b.0.join("worktrees/wt-test/crates/zams-cli");
+    assert_eq!(
+        xezim::locate(None, bin.as_os_str(), &worktree),
+        Some(release.clone())
+    );
+    assert_eq!(
+        xezim::locate(None, bin.as_os_str(), &worktree.join("deeper")),
+        None
+    );
+    let on_path = bin.join("xezim");
+    fs::copy(&release, &on_path).unwrap();
+    assert_eq!(resolve(None), Some(on_path));
+    assert_eq!(resolve(Some(&release)), Some(release.clone()));
+    assert_eq!(resolve(Some(Path::new("missing"))), None);
 }
 
 #[test]
@@ -223,7 +269,7 @@ module sar(input wire cmp, output reg pin);
 initial begin pin=1'bx; #4 pin=1'bz; #4 pin=1; #4 pin=0; end
 endmodule",
     );
-    success(b.cosim("rails.scs", &[]));
+    success(b.cosim("rails.scs", &["--wave-grid", "uniform"]));
     let mut w = b.wave("cosim.xwf2");
     assert_eq!(column(&mut w, "d(cmp)"), [0., 0., 1., 1., 1., 0., 0.]);
     assert_eq!(column(&mut w, "d(pin)"), [2., 3., 1., 0., 0., 0., 0.]);
@@ -282,7 +328,7 @@ initial begin
 end
 endmodule",
     );
-    success(b.cosim("wide.cir", &[]));
+    success(b.cosim("wide.cir", &["--wave-grid", "uniform"]));
     let mut wave = b.wave("cosim.xwf2");
     assert_eq!(column(&mut wave, "d(q)"), [0., 1., 1., 1., 1.]);
     assert_eq!(column(&mut wave, "d(sense[1])"), [2.; 5]);
@@ -359,7 +405,7 @@ fn closed_reply_pipe_reports_the_unfinished_exchange() {
 fn combinational_drive_uses_this_ticks_senses_including_at_startup() {
     let b = Bench::new();
     inverter(&b);
-    let stdout = success(b.cosim("inverter.cir", &[]));
+    let stdout = success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
     assert!(stdout.lines().any(|s| s == "DUT startup"));
     let mut wave = b.wave("cosim.xwf2");
     assert_eq!(column(&mut wave, "d(cmp)"), [0., 0., 1., 1.]);
@@ -383,7 +429,7 @@ module sar(input cmp,rail,zero, output logic drv = 0);
 endmodule"
         ),
     );
-    success(b.cosim("inverter.cir", &[]));
+    success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
     let mut wave = b.wave("cosim.xwf2");
     assert_eq!(column(&mut wave, "d(cmp)"), [0., 0., 1., 1.]);
     assert_eq!(column(&mut wave, "d(drv)"), [0., 0., 1., 1.]);
@@ -464,7 +510,7 @@ fn included_headers_survive_either_output_path() {
     b.put("dut.sv", "`include \"outer.svh\"");
     b.put("outer.svh", "`include \"inner.svh\"");
     fs::write(b.0.join("inner.svh"), &dut).unwrap();
-    for flag in ["--event-log", "--wave", "--wave-out"] {
+    for flag in ["--event-log", "--wave", "--wave-out", "--vcd-out"] {
         let out = b.cosim("inverter.cir", &[flag, "inner.svh"]);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"));
@@ -503,10 +549,19 @@ if test -f fail-wave; then mkdir cosim.xwf2; fi
     let run = || {
         b.cosim(
             "inverter.cir",
-            &["--sv-backend", "cmd", "--sv-bin", "./backend"],
+            &[
+                "--mode",
+                "sampled",
+                "--sv-backend",
+                "cmd",
+                "--sv-bin",
+                "./backend",
+            ],
         )
     };
-    assert!(success(run()).contains("received EOF"));
+    let stdout = success(run());
+    assert!(stdout.contains("received EOF"));
+    assert!(stdout.lines().any(|line| line == "ipc_exchanges=4"));
     fs::remove_file(b.0.join("cosim.xwf2")).unwrap();
     fs::remove_file(b.0.join("cosim.events")).unwrap();
     b.put("fail-wave", "");
@@ -564,7 +619,7 @@ module sar(input cmp,rail,zero, output pad);
 endmodule",
     );
     b.put("map.json", r#"{"d2a":[{"port":"pad","node":"pad"}]}"#);
-    success(b.cosim("inverter.cir", &[]));
+    success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
     let mut w = b.wave("cosim.xwf2");
     assert_eq!(column(&mut w, "d(pad)"), [0., 1., 1., 0.]);
     let voltages = column(&mut w, "v(pad)");
@@ -665,7 +720,7 @@ fn rejects_negative_behavioral_resistance_between_sv_samples() {
         "map.json",
         r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}]}"#,
     );
-    b.put("corner.sp", "interior corner\nVdd vdd 0 1\nVctrl ctrl 0 PWL(0 1 4.5p -1 8p 1)\nRbad vdd 0 r='1k*v(ctrl)'\n.tran 1p 20p");
+    b.put("corner.sp", "interior corner\nVdd vdd 0 1\nVctrl ctrl 0 PWL(0 1 4.49p 1 4.5p -1 8p 1)\nRbad vdd 0 r='1k*v(ctrl)'\n.tran 1p 20p");
     let out = b.cosim("corner.sp", &[]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -675,3 +730,847 @@ fn rejects_negative_behavioral_resistance_between_sv_samples() {
         "{err}"
     );
 }
+
+#[test]
+fn early_drives_discard_bounded_work_as_stop_increases() {
+    let b = Bench::new();
+    b.put("map.json", r#"{"sample_ps":100,"a2d":[{"port":"ready","node":"vdd"}],"d2a":[{"port":"d","node":"pad"}]}"#);
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input ready, output reg d = 0);
+    initial repeat (8) #10 d <= ~d;
+endmodule",
+    );
+    let mut baseline = None;
+    for stop in [1000, 5000] {
+        b.put(
+            "quiet.sp",
+            &format!("quiet receiver\nVdd vdd 0 1\nRload pad 0 1k\n.tran 1p {stop}p"),
+        );
+        let stdout = success(b.cosim(
+            "quiet.sp",
+            &[
+                "--wave",
+                &format!("{stop}.xwf2"),
+                "--event-log",
+                &format!("{stop}.events"),
+            ],
+        ));
+        let metric = |key| {
+            stdout
+                .lines()
+                .find_map(|s| s.strip_prefix(key))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let rollbacks = metric("rollback_count=");
+        let wasted = metric("wasted_steps=");
+        assert!(
+            (1..=8).contains(&rollbacks) && wasted <= rollbacks * 257,
+            "{stdout}"
+        );
+        assert_eq!(*baseline.get_or_insert(wasted), wasted);
+    }
+}
+
+#[test]
+fn speculative_failure_yields_to_an_earlier_drive() {
+    let b = Bench::new();
+    b.put("future.sp", "future invalid load\nVdd vdd 0 1\nRload pad 0 1k\nBload pad 0 I=if(time>=8p&&v(pad)<0.5,sqrt(-1),0)\n.tran 1p 16p");
+    b.put(
+        "map.json",
+        r#"{"d2a":[{"port":"d","node":"pad"}],"a2d":[{"port":"ready","node":"vdd"}]}"#,
+    );
+    let dut = "`timescale 1ps/1fs
+module sar(input ready, output reg d = 0);
+    initial #4 d <= 1;
+endmodule";
+    b.put("dut.sv", dut);
+    for mode in ["sampled", "event"] {
+        let wave = format!("{mode}.xwf2");
+        let log = format!("{mode}.events");
+        let stdout = success(b.cosim(
+            "future.sp",
+            &[
+                "--mode",
+                mode,
+                "--wave-grid",
+                "uniform",
+                "--wave",
+                &wave,
+                "--event-log",
+                &log,
+            ],
+        ));
+        if mode == "event" {
+            // Startup, the drive at 4 ps that interrupts the safe prefix, and stop.
+            assert!(stdout.lines().any(|s| s == "ipc_exchanges=3"), "{stdout}");
+        }
+    }
+    assert_eq!(b.bytes("sampled.xwf2"), b.bytes("event.xwf2"));
+    assert_eq!(b.bytes("sampled.events"), b.bytes("event.events"));
+
+    // Without the correcting drive, the committed advance must still fail.
+    b.put("dut.sv", &dut.replace("#4 d <= 1", "#4 d <= 0"));
+    let out = b.cosim("future.sp", &[]);
+    assert!(!out.status.success());
+    assert!(!b.0.join("cosim.xwf2").exists());
+}
+
+#[test]
+fn ten_ps_nba_clock_captures_new_sense_at_event_deadline() {
+    let b = Bench::new();
+    // The analog threshold and internal NBA clock coincide at 10 ps.
+    b.put(
+        "ramp.sp",
+        "ramp\nVdd vdd 0 1\nVin in 0 PWL(0 0 10p 0.5 20p 1)\nRload pad 0 1k\n.tran 1p 20p",
+    );
+    b.put("map.json", r#"{"high_ratio":0.5,"a2d":[{"port":"sense","node":"in"}],"d2a":[{"port":"q","node":"pad"}]}"#);
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input sense, output reg q = 0);
+    reg clk = 0;
+    initial #10 clk <= 1;
+    always @(posedge clk) q <= sense;
+endmodule",
+    );
+    let mut baseline = None;
+    for mode in ["sampled", "event"] {
+        let wave = format!("{mode}.xwf2");
+        let log = format!("{mode}.events");
+        success(b.cosim(
+            "ramp.sp",
+            &[
+                "--mode",
+                mode,
+                "--wave-grid",
+                "uniform",
+                "--wave",
+                &wave,
+                "--event-log",
+                &log,
+            ],
+        ));
+        let q = column(&mut b.wave(&wave), "d(q)");
+        assert_eq!(&q[9..=10], &[0., 1.], "{mode}");
+        let trace = (b.bytes(&wave), b.bytes(&log));
+        assert_eq!(baseline.get_or_insert_with(|| trace.clone()), &trace);
+    }
+}
+
+#[test]
+fn interrupted_rc_prediction_matches_analytic_crossings_and_sampled_replay() {
+    let b = Bench::new();
+    b.put(
+        "rc.sp",
+        "RC step response\nVdd vdd 0 1\nR1 pad out 950\nC1 out 0 10f\n.tran 0.05p 50p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"out"}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input sense, output reg drive);
+    initial begin drive <= 1; #4 drive <= 0; #16 drive <= 1; #17 drive <= 0; end
+    always @(sense) $display(\"SENSE %0d %b\", $time, sense);
+endmodule",
+    );
+    // Both rail paths have R = 950 + 50 ohms, so tau = 10 ps. The
+    // interrupted first charge never reaches the rising threshold.
+    let tau = 10_f64;
+    let v20 = (1. - (-4. / tau).exp()) * (-16. / tau).exp();
+    let rise = 20. + tau * (3. * (1. - v20)).ln();
+    let v37 = 1. - (1. - v20) * (-17. / tau).exp();
+    let fall = 37. + tau * (3. * v37).ln();
+    let mut baseline = None;
+    for (mode, threads) in [("sampled", "1"), ("event", "1"), ("event", "20")] {
+        let name = format!("{mode}-{threads}");
+        let wave = format!("{name}.xwf2");
+        let log = format!("{name}.events");
+        let stdout = success(b.cosim(
+            "rc.sp",
+            &[
+                "--mode",
+                mode,
+                "--wave-grid",
+                "uniform",
+                "--threads",
+                threads,
+                "--wave",
+                &wave,
+                "--event-log",
+                &log,
+            ],
+        ));
+        let recorded = b.bytes(&log);
+        let crossings = edges(&recorded, "sense");
+        assert_eq!(crossings.len(), 2);
+        for ((actual, bit), (analytic, expected_bit)) in
+            crossings.into_iter().zip([(rise, 1), (fall, 0)])
+        {
+            assert_eq!(bit, expected_bit);
+            assert!(
+                (actual - analytic).abs() < 0.01,
+                "{actual} vs {analytic} ps"
+            );
+            assert!(stdout
+                .lines()
+                .any(|l| l == format!("SENSE {} {bit}", analytic.ceil())));
+        }
+        let trace = (b.bytes(&wave), recorded);
+        assert_eq!(
+            baseline.get_or_insert_with(|| trace.clone()),
+            &trace,
+            "{name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn event_ack_delivers_jump_then_reserves_stop_and_closes_the_pipe() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Bench::new();
+    b.put(
+        "pad.sp",
+        "direct feedback\nVdd vdd 0 1\nRload pad 0 1k\n.tran 1p 100p\n.end",
+    );
+    b.put("dut.sv", "module sar(output d, input s); endmodule");
+    b.put(
+        "map.json",
+        r#"{"d2a":[{"port":"d","node":"pad"}],"a2d":[{"port":"s","node":"pad"}]}"#,
+    );
+    b.put(
+        "peer",
+        r#"#!/bin/bash
+set -eu
+exchange() {
+    echo "ZAMS_COSIM $1"
+    read -r -t 5 sense
+    test "$sense" = "$2"
+    echo "ZAMS_COSIM $1 $3"
+    read -r -t 5 deadline
+    test "$deadline" = "$4"
+}
+exchange 0 0 1 1
+exchange 1 1 1 100
+exchange 70 1 0 71
+exchange 71 0 0 100
+exchange 100 0 0 100
+rc=0
+read -r -t 5 extra || rc=$?
+test "$rc" = 1
+"#,
+    );
+    fs::set_permissions(b.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
+    let stdout = success(b.cosim(
+        "pad.sp",
+        &[
+            "--wave-grid",
+            "uniform",
+            "--sv-backend",
+            "cmd",
+            "--sv-bin",
+            "./peer",
+        ],
+    ));
+    assert!(stdout.lines().any(|line| line == "ipc_exchanges=5"));
+    let mut w = b.wave("cosim.xwf2");
+    assert_eq!(w.rows(), 101);
+    let dv = column(&mut w, "d(d)");
+    assert!(dv[..70].iter().all(|&v| v == 1.));
+    assert!(dv[70..].iter().all(|&v| v == 0.));
+}
+
+#[path = "cosim/psp103.rs"]
+mod psp103;
+
+fn profile_ms(profile: &str) -> f64 {
+    [
+        "compile_prep_ms",
+        "sv_wait_io_ms",
+        "analog_open_ms",
+        "analog_settle_ms",
+        "analog_reserve_ms",
+        "grid_seal_record_ms",
+    ]
+    .iter()
+    .map(|key| {
+        let prefix = format!("{key}=");
+        let ms: f64 = profile
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(ms > 0., "{key}={ms}");
+        ms
+    })
+    .sum()
+}
+
+#[path = "cosim/pmic.rs"]
+mod pmic;
+
+#[test]
+fn mode_selects_the_recording_grid() {
+    let b = Bench::new();
+    inverter(&b);
+    b.put(
+        "map.json",
+        &String::from_utf8(b.bytes("map.json"))
+            .unwrap()
+            .replacen('{', r#"{"sample_ps":2,"#, 1),
+    );
+    for (mode, expected) in [("event", "adaptive"), ("sampled", "uniform")] {
+        for grid in ["default", expected] {
+            let wave = format!("{mode}-{grid}.xwf2");
+            let log = format!("{mode}-{grid}.events");
+            let mut flags = vec!["--mode", mode, "--wave", &wave, "--event-log", &log];
+            if grid != "default" {
+                flags.extend(["--wave-grid", grid]);
+            }
+            success(b.cosim("inverter.cir", &flags));
+        }
+        for ext in ["events", "xwf2"] {
+            assert_eq!(
+                b.bytes(&format!("{mode}-default.{ext}")),
+                b.bytes(&format!("{mode}-{expected}.{ext}"))
+            );
+        }
+    }
+    assert_eq!(
+        column(&mut b.wave("sampled-default.xwf2"), "time_s"),
+        [0., 2e-12, 3e-12]
+    );
+    assert!(b.wave("event-default.xwf2").rows() > 3);
+}
+
+#[test]
+fn uniform_preflight_counts_the_terminal_partial_period_before_launch() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input sense); endmodule");
+    b.put(
+        "map.json",
+        r#"{"sample_ps":2,"a2d":[{"port":"sense","node":"missing"}]}"#,
+    );
+    for (stop, diagnostic) in [
+        ("19999998p", "unknown analog node"),
+        ("19999999p", "10000001 rows"),
+    ] {
+        b.put(
+            "long.sp",
+            &format!("long run\nVdd vdd 0 1\n.tran 1n {stop}\n.end"),
+        );
+        for mode in ["event", "sampled"] {
+            let out = b.cosim("long.sp", &["--mode", mode, "--wave-grid", "uniform"]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains(diagnostic), "{err}");
+            if stop == "19999999p" {
+                assert!(
+                    err.contains("--wave-grid adaptive") && err.contains("sample_ps to at least 3"),
+                    "{err}"
+                );
+            }
+        }
+    }
+    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+}
+
+#[test]
+fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
+    let b = Bench::new();
+    b.put("dut.sv", include_str!("cosim/sar.sv"));
+    b.put("dut.sp", include_str!("cosim/sar.cir"));
+    let map = include_str!("cosim/map.json");
+    b.put("map.json", map);
+    let normal = success(b.cosim("dut.sp", &["--wave-grid", "uniform"]));
+    assert!(!normal.contains("compile_prep_ms"));
+    let start = std::time::Instant::now();
+    let profile = success(b.cosim(
+        "dut.sp",
+        &[
+            "--wave-grid",
+            "uniform",
+            "--profile",
+            "--wave",
+            "profile.wave",
+            "--event-log",
+            "profile.events",
+            "--vcd-out",
+            "profile.vcd",
+        ],
+    ));
+    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+    let total = profile_ms(&profile);
+    assert!(
+        total <= elapsed,
+        "buckets sum to {total} ms in {elapsed} ms"
+    );
+    assert_eq!(b.bytes("cosim.xwf2"), b.bytes("profile.wave"));
+    assert_eq!(b.bytes("cosim.events"), b.bytes("profile.events"));
+
+    b.put(
+        "map.json",
+        &map.replacen('{', r#"{"probes":["err","in","VDD","ERR"],"#, 1),
+    );
+    success(b.cosim(
+        "dut.sp",
+        &[
+            "--wave-grid",
+            "uniform",
+            "--wave",
+            "probe.wave",
+            "--event-log",
+            "probe.events",
+            "--vcd-out",
+            "probe.vcd",
+        ],
+    ));
+    assert_eq!(b.bytes("cosim.events"), b.bytes("probe.events"));
+    let mut wave = b.wave("probe.wave");
+    assert!(column(&mut wave, "v(in)")
+        .iter()
+        .all(|v| (*v - 0.68).abs() < 1e-10));
+    assert!(column(&mut wave, "v(err)").windows(2).any(|w| w[0] != w[1]));
+    assert_eq!(wave.labels().len(), b.wave("cosim.xwf2").labels().len() + 2);
+    let offline = b.run(&[
+        "wave",
+        "export",
+        "probe.wave",
+        "--format",
+        "vcd",
+        "--events",
+        "probe.events",
+    ]);
+    assert!(offline.status.success(), "{offline:?}");
+    assert_eq!(offline.stdout, b.bytes("probe.vcd"));
+
+    b.put(
+        "map.json",
+        &map.replacen('{', r#"{"probes":["missing"],"#, 1),
+    );
+    let out = b.cosim("dut.sp", &[]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown analog node"));
+}
+
+#[test]
+fn pulse_failure_leaves_all_cosim_destinations_unpublished() {
+    let b = Bench::new();
+    b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg q=0); initial begin #1 q=1; #1 q=0; end endmodule");
+    b.put("map.json", r#"{"d2a":[{"port":"q","node":"pad"}]}"#);
+    b.put(
+        "dut.sp",
+        "pulse\nVdd vdd 0 1\nRpad pad 0 1k\n.tran 1p 4p\n.end",
+    );
+    for trace_args in [
+        vec![],
+        vec!["--vcd-out", "failed.vcd"],
+        vec!["--fst-out", "failed.fst"],
+    ] {
+        let mut args = vec!["--min-pulse-ps", "1.0000000000000000000001"];
+        args.extend(trace_args);
+        let out = b.cosim("dut.sp", &args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("d(q) high pulse"));
+        for file in ["cosim.xwf2", "cosim.events", "failed.vcd", "failed.fst"] {
+            assert!(!b.0.join(file).exists());
+        }
+    }
+    success(b.cosim("dut.sp", &["--min-pulse-ps", "1"]));
+}
+
+#[cfg(unix)]
+#[path = "cosim/split.rs"]
+mod split;
+
+#[path = "cosim/domains.rs"]
+mod domains;
+
+#[path = "cosim/rnm.rs"]
+mod rnm;
+
+#[path = "cosim/udn.rs"]
+mod udn;
+
+#[path = "cosim/floating.rs"]
+mod floating;
+
+#[cfg(unix)]
+#[path = "cosim/sweep.rs"]
+mod sweep;
+
+#[cfg(unix)]
+#[path = "cosim/checkpoint.rs"]
+mod checkpoint;
+
+#[test]
+fn solver_overrides_match_deck_settings_and_preserve_default_tran() {
+    let b = Bench::new();
+    b.put(
+        "map.json",
+        r#"{"sample_ps":1000,"a2d":[{"port":"sense","node":"out"}]}"#,
+    );
+    b.put("dut.sv", "module sar(input sense); endmodule");
+    let run = |name: &str, tran: &str, preset: &str, flags: &[&str]| {
+        b.put("rc.sp", &format!("RC ramp\nVdd vdd 0 1\nVr in 0 PWL(0 0 10n 1 30n 0)\nR1 in out 100\nC1 out 0 100p\n.option method=trbdf2 errpreset={preset}\n.tran {tran}\n.end"));
+        let wave = format!("{name}.xwf2");
+        let events = format!("{name}.events");
+        let mut args = vec!["--wave", &wave, "--event-log", &events];
+        args.extend_from_slice(flags);
+        let stdout = success(b.cosim("rc.sp", &args));
+        stdout
+            .lines()
+            .find(|s| s.starts_with("committed_trajectory_hash="))
+            .unwrap()
+            .to_owned()
+    };
+    let default = run("two", "1n 100n", "moderate", &[]);
+    assert_eq!(default, run("four", "1n 100n 0 1n", "moderate", &[]));
+    let step = run("step", "1n 100n", "moderate", &["--max-step", "5e-9"]);
+    assert_ne!(default, step);
+    assert_eq!(step, run("deck_step", "1n 100n 0 5n", "moderate", &[]));
+    let both = run(
+        "both",
+        "1n 100n",
+        "moderate",
+        &["--max-step", "5ns", "--errpreset", "liberal"],
+    );
+    assert_ne!(step, both);
+    assert_eq!(both, run("deck_both", "1n 100n 0 5n", "liberal", &[]));
+    for (flag, value) in [
+        ("--max-step", "0"),
+        ("--max-step", "-2"),
+        ("--max-step", "NaN"),
+        ("--max-step", "1fortnight"),
+        ("--errpreset", "bad"),
+    ] {
+        let out = b.cosim("rc.sp", &[flag, value]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(flag.trim_start_matches('-')));
+    }
+}
+
+fn long_mixed_timescale(backend: &str, exe: &str) {
+    let b = Bench::new();
+    b.put(
+        "quiet.sp",
+        "Quiet pad\nVdd vdd 0 1\nRpad pad 0 1k\n.tran 1 21000000000004p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"sample_ps":21000000000001,"d2a":[{"port":"drive","node":"pad"}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ns/1ps
+module sar(output drive);
+    reg arm=0;
+    initial begin
+        repeat (42) #500000000;
+        arm=1;
+    end
+    fine pulse(arm,drive);
+endmodule
+`timescale 1fs/1fs
+module fine(input arm, output reg drive=0);
+    always @(posedge arm) begin
+        #1 drive <= 1;
+        if ($time != 64'd21000000000000001) $fatal(1, "lost first fs");
+        // Occurs in the ACK window of the first event-mode exchange after 21 s.
+        #1000 drive <= 0;
+        if ($time != 64'd21000000000001001) $fatal(1, "lost ACK-window edge");
+    end
+    final if ($time != 64'd21000000000004001) $fatal(1, "incorrect final ACK time");
+endmodule"#,
+    );
+    for (mode, fall, count) in [("event", 2, 4), ("sampled", 4, 3)] {
+        let wave = format!("{mode}.xwf2");
+        let log = format!("{mode}.events");
+        let stdout = success(b.cosim(
+            "quiet.sp",
+            &[
+                "--mode",
+                mode,
+                "--sv-backend",
+                backend,
+                "--sv-bin",
+                exe,
+                "--wave-out",
+                &wave,
+                "--event-log",
+                &log,
+            ],
+        ));
+        assert!(
+            stdout.contains(&format!("ipc_exchanges={count}\n")),
+            "{stdout}"
+        );
+        assert_eq!(
+            String::from_utf8(b.bytes(&log)).unwrap(),
+            format!(
+                "0.0000000000000000\td2a\tdrive\t0\n\
+             21000000000001.0000000000000000\td2a\tdrive\t1\n\
+             2100000000000{fall}.0000000000000000\td2a\tdrive\t0\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn long_mixed_timescale_icarus() {
+    long_mixed_timescale("icarus", "iverilog");
+}
+
+#[test]
+fn long_mixed_timescale_xezim() {
+    if let Some(exe) = xezim::binary() {
+        long_mixed_timescale("xezim", exe.to_str().unwrap());
+    }
+}
+
+#[path = "cosim/subps.rs"]
+mod subps;
+
+#[test]
+fn only_unit_dependent_delays_require_a_dut_timebase() {
+    let b = Bench::new();
+    b.put(
+        "pad.sp",
+        "Timing preflight\nVdd vdd 0 1\nRpad pad 0 1k\n.tran 1p 4p\n.end",
+    );
+    b.put("map.json", r#"{"d2a":[{"port":"q","node":"pad"}]}"#);
+    let mut peers = vec![("icarus", "iverilog".into())];
+    peers.extend(xezim::binary().map(|p| ("xezim", p)));
+    for (backend, bin) in peers {
+        for (i, (source, reject)) in [
+            ("module sar(output reg q=0); initial #1.5 q=1; endmodule", true),
+            ("`timescale 1ps/1ps\nmodule child; endmodule\n`resetall\nmodule sar(output reg q=0); initial #(2) q=1; endmodule", true),
+            ("module sar #(parameter N=2)(output q); child #(N) a(q); endmodule\nmodule child #(parameter N=1)(output reg q=0); initial begin #0 q=1; $display(\"#9\"); end endmodule // #7", false),
+            ("module sar(output reg q=0); timeunit 1ps; timeprecision 1fs; initial #2 q=1; endmodule", false),
+            ("`include \"scaled.svh\"\nmodule sar(output reg q=0); initial #`DELAY q=1; endmodule", false),
+            ("`include \"scaled.svh\"\n`resetall\nmodule sar(output reg q=0); initial #`DELAY q=1; endmodule", true),
+        ].into_iter().enumerate() {
+            b.put("scaled.svh", "`timescale 1ps/1fs\n`define DELAY 2\n");
+            b.put("dut.sv",source);
+            let wave = format!("{backend}{i}.xwf2");
+            let out = b.cosim("pad.sp",&["--sv-backend",backend,"--sv-bin",bin.to_str().unwrap(),"--wave",&wave,"--event-log",&format!("{backend}{i}.events")]);
+            if reject {
+                assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("COSIM-UNTIMED-DELAY"), "{backend} {i}: {out:?}");
+                assert!(!b.0.join(wave).exists());
+            } else { success(out); }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[path = "cosim/trannoise.rs"]
+mod trannoise;
+
+#[path = "cosim/islands.rs"]
+mod islands;
+
+#[test]
+fn dense_measurements_and_final_probes_survive_grid_changes_and_restore() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "scalar discontinuities
+Vdd vdd 0 1
+Rpad pad 0 1
+Vtriangle hidden 0 PWL(0 0 3p 0 4p 3 5p 0)
+.tran 1p 8p
+.meas tran area integ v(pad)
+.meas tran peak max v(hidden)
+.meas tran incoming find v(pad) at=8p
+.meas tran final_edge when v(pad)=0.5 rise=last
+.meas tran slope deriv v(pad) at=8p
+.meas tran edge_slope deriv v(pad) when v(pad)=0.5 rise=last
+.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"sample_ps":8,"a2d":[{"port":"rail","node":"vdd"}],
+        "d2a_real":[{"port":"word","node":"pad","r_ohm":1}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input rail, output reg [63:0] word);
+initial begin word=0; #2 word=$realtobits(2.0); #2 word=0; #4 word=$realtobits(2.0); end
+endmodule",
+    );
+    for (tag, mode, grid, checkpoint) in [
+        ("uniform", "event", "uniform", vec!["--save-at", "4", "cut"]),
+        ("restore", "event", "uniform", vec!["--restore", "cut"]),
+        ("adaptive", "event", "adaptive", vec![]),
+        ("sampled", "sampled", "uniform", vec![]),
+    ] {
+        let wave = format!("{tag}.wave");
+        let events = format!("{tag}.events");
+        let mut args = vec![
+            "--mode",
+            mode,
+            "--wave-grid",
+            grid,
+            "--wave",
+            &wave,
+            "--event-log",
+            &events,
+            "--probe",
+            "r(word),v(pad),d(rail),v(hidden)",
+        ];
+        args.extend(checkpoint);
+        let stdout = success(b.cosim("dut.sp", &args));
+        let scalars: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.split_once(" = "))
+            .collect();
+        let labels: Vec<_> = scalars.iter().map(|&(name, _)| name).collect();
+        assert_eq!(
+            labels,
+            [
+                "r(word)",
+                "v(pad)",
+                "d(rail)",
+                "v(hidden)",
+                "area",
+                "peak",
+                "incoming",
+                "final_edge",
+                "slope",
+                "edge_slope"
+            ]
+        );
+        let number = |i: usize| scalars[i].1.parse::<f64>().unwrap();
+        assert_eq!(number(0), 2.);
+        assert!((number(1) - 1.).abs() < 1e-9);
+        assert_eq!((number(2), number(3)), (1., 0.));
+        let expected = if mode == "event" { 2e-12 } else { 0. };
+        assert!((number(4) - expected).abs() < 1e-21, "{tag}: {scalars:?}");
+        assert_eq!((number(5), number(6), number(7)), (3., 0., 8e-12));
+        assert!(scalars[8..].iter().all(|&(_, value)| value == "unresolved"));
+        if grid == "uniform" {
+            assert_eq!(b.wave(&wave).rows(), 2);
+        }
+    }
+}
+
+#[test]
+fn measurements_start_at_settled_drive_and_use_decimal_tick_coordinates() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "drive measurements
+Vdd vdd 0 1
+Rrst rst 0 1k
+Rout pad 0 1k
+Vsin tone 0 SIN(0 1 1g)
+.tran 1n 4n
+.meas tran minimum min v(rst)
+.meas tran initial find v(rst) at=0
+.meas tran phantom when v(rst)=0.5 rise=1
+.meas tran flat deriv v(rst) at=0
+.meas tran ns find v(pad) at=3n
+.meas tran ps find v(pad) at=3000p
+.meas tran dns deriv v(pad) at=3n
+.meas tran dps deriv v(pad) at=3000p
+.param later=3000.000000000001p nan=3n
+.meas tran later find v(pad) at=3000.000000000001p
+.meas tran parameter find v(pad) at={later}
+.meas tran named find v(pad) at={nan}
+.meas tran delayed when v(pad)=0.5 rise=1 td=3n
+.meas tran before min v(pad) from=3n to=3000p
+.meas tran after max v(pad) from=3000p to=3n
+.meas tran tone_rms rms v(tone)
+.end",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ns/1fs
+module sar(output reg rst_n, output reg drive);
+initial rst_n = 1'b1;
+initial begin drive = 0; #3 drive = 1; end
+endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"d2a":[{"port":"rst_n","node":"rst"},{"port":"drive","node":"pad"}]}"#,
+    );
+    let output = success(b.cosim("dut.sp", &[]));
+    let results: std::collections::BTreeMap<_, _> =
+        output.lines().filter_map(|l| l.split_once(" = ")).collect();
+    let number = |name: &str| results[name].parse::<f64>().unwrap();
+    let rst = column(&mut b.wave("cosim.xwf2"), "v(rst)")[0];
+    assert!(rst > 0.9);
+    assert!((number("minimum") - rst).abs() < 1e-12);
+    assert_eq!(number("initial"), rst);
+    assert_eq!(results["phantom"], "unresolved");
+    assert_eq!(number("flat"), 0.);
+    assert_eq!(number("ns"), number("ps"));
+    assert_eq!(number("ns"), number("named"));
+    assert_eq!(number("later"), number("parameter"));
+    assert_eq!(number("delayed"), 3e-9);
+    assert_eq!(number("before"), number("ns"));
+    assert!(number("after") > 0.9);
+    assert!(number("ns") < 0.01 && number("later") > 0.9);
+    assert_eq!(
+        (results["dns"], results["dps"]),
+        ("unresolved", "unresolved")
+    );
+    assert!((number("tone_rms") - 0.5_f64.sqrt()).abs() < 1e-4);
+}
+
+#[test]
+fn resistor_deck_parameter_and_literal_share_the_drive_edge() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "native parameter times
+.param edge_t=3ns edge_ps=3000ps
+Vdd vdd 0 1
+Rpad pad 0 1k
+.tran 1n 4n
+.meas tran literal find v(pad) at=3n
+.meas tran parameter find v(pad) at={edge_t}
+.meas tran picoseconds find v(pad) at={edge_ps}
+.meas tran window min v(pad) from={edge_t} to=3n",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ns/1fs
+module sar(output reg drive); initial begin drive=0; #3 drive=1; end endmodule",
+    );
+    b.put("map.json", r#"{"d2a":[{"port":"drive","node":"pad"}]}"#);
+    let output = success(b.cosim("dut.sp", &[]));
+    let readings: std::collections::BTreeMap<_, _> =
+        output.lines().filter_map(|l| l.split_once(" = ")).collect();
+    assert!(readings["literal"].parse::<f64>().unwrap() < 0.01);
+    assert_eq!(readings["literal"], readings["parameter"]);
+    assert_eq!(readings["literal"], readings["picoseconds"]);
+    assert_eq!(readings["literal"], readings["window"]);
+}
+
+#[path = "cosim/mc.rs"]
+mod mc;
+
+#[path = "cosim/adc.rs"]
+mod adc;
+
+#[path = "cosim/power.rs"]
+mod power;
+
+#[path = "cosim/jitter.rs"]
+mod jitter;
+
+#[path = "cosim/vams.rs"]
+mod vams;
+
+#[cfg(unix)]
+#[path = "cosim/vpi.rs"]
+mod vpi;

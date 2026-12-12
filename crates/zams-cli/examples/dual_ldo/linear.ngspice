@@ -1,0 +1,17 @@
+Cold reference for the dual LDO and passive load
+.include controls.inc
+Vbias bias 0 0.16
+Rreturn bias vss 16
+Rg out 0 2k
+Rl out vss 300
+Cstore out vss 2p
+.options reltol=1e-10 abstol=1e-15 vntol=1e-12 method=trap
+.control
+set wr_singlescale
+set numdgt=17
+tran 1p 320p 0 0.01p
+linearize v(out) v(vss)
+wrdata linear.dat v(out) v(vss)
+quit
+.endc
+.end

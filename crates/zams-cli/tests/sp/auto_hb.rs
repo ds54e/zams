@@ -1,0 +1,425 @@
+use super::{success, Bench};
+use std::{f64::consts::TAU, path::PathBuf, process::Command};
+
+#[test]
+fn crystal_q_100000_cards_spectrum_and_pss() {
+    // Butterworth–Van Dyke quartz resonator, 10 MHz series resonance.
+    let ws = TAU * 10e6;
+    let cm = 20e-15;
+    let c0 = 2e-12;
+    let lm = 1. / (ws * ws * cm);
+    let rm = ws * lm / 1e5;
+    let wp = ws * (1_f64 + cm / c0).sqrt();
+    let x = wp * lm - 1. / (wp * cm);
+    let loss = rm / (rm * rm + x * x);
+    let circuit = format!("Quartz\nCm j 0 {cm:e}\nC0 x 0 {c0:e}\nRm i j {rm:e}\nLm x i {lm:e}\nBnl x 0 I=-{:e}*v(x)+{:e}*v(x)*v(x)*v(x)\n",
+        2. * loss, 4. * loss / 3.);
+    let bench = Bench::new();
+    let deck = format!("{circuit}.param freq=10meg\n.hb auto fund={{freq}} harmonics=7 probe=v(x)");
+    let serial = success(bench.analysis("hb", "xtal.sp", &deck, &["--threads", "1"]));
+    let cli = [
+        "--autonomous",
+        "--probe",
+        "v(x)",
+        "--fund",
+        "10meg",
+        "--harmonics",
+        "7",
+        "--threads",
+        "20",
+    ];
+    assert_eq!(
+        serial,
+        success(bench.analysis("hb", "xtal.sp", &circuit, &cli))
+    );
+    assert_eq!(
+        serial,
+        success(bench.analysis("hb", "xtal.sp", &format!("{circuit}.hb auto"), &cli[1..]))
+    );
+    let rows: Vec<_> = serial
+        .lines()
+        .skip(1)
+        .map(|line| {
+            line.split(',')
+                .skip(1)
+                .map(|v| v.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(rows.len(), 8);
+    let hz = rows[1][0];
+    assert!((TAU * hz / wp - 1.).abs() < 2e-8);
+    assert!((rows[1][3] - 1.).abs() < 1e-5);
+    assert_eq!(rows[1][4], 0.);
+    let wave = success(bench.analysis(
+        "pss",
+        "xtal.sp",
+        &deck,
+        &["--autonomous", "--engine", "hb", "--cross-check"],
+    ));
+    let mut lines = wave.lines();
+    assert_eq!(lines.next(), Some("time_s,v(x)"));
+    let wave: Vec<_> = lines
+        .map(|line| {
+            let (t, x) = line.split_once(',').unwrap();
+            (t.parse::<f64>().unwrap(), x.parse::<f64>().unwrap())
+        })
+        .collect();
+    assert_eq!(wave[0].0, 0.);
+    assert_eq!(wave[0].1, wave.last().unwrap().1);
+    assert!((wave.last().unwrap().0 * hz - 1.).abs() < 2e-15);
+    for (t, x) in wave {
+        let want = rows[1..].iter().fold(rows[0][3], |sum, r| {
+            sum + r[3] * (TAU * r[2] * t + r[4].to_radians()).cos()
+        });
+        assert!((x - want).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn rejects_forced_source_and_conflicting_modes() {
+    let bench = Bench::new();
+    let card = "tank\nL1 x 0 1u\nC1 x 0 1p\nI1 0 x SIN(0 1m 159meg)\n.hb auto 159meg 7 v(x)";
+    for (args, message) in [
+        (&[][..], "DC sources"),
+        (
+            &["--pac", "1k"],
+            "incompatible with autonomous single-tone HB",
+        ),
+        (
+            &["--tones", "1k,2k"],
+            "incompatible with autonomous single-tone HB",
+        ),
+        (&["--probe", "i(l1)"], "expected V("),
+    ] {
+        let out = bench.analysis("hb", "bad.sp", card, args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{:?}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn psp103_ngspice47_shooting_and_floquet() {
+    let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
+    if zams_cli::env_compat::OSDI_DIR.get().is_none() && !bundle.exists() {
+        eprintln!("Skipping PSP103 LC oscillator: OSDI bundle unavailable");
+        return;
+    }
+    let bench = Bench::new();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/sp/auto_hb.py");
+    let output = Command::new("python3")
+        .current_dir(&bench.0)
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(bundle.canonicalize().unwrap())
+        .output()
+        .unwrap();
+    eprint!("{}", success(output));
+}
+
+#[test]
+fn cross_check_rejects_an_unstable_transverse_mode() {
+    // Unit-radius Stuart–Landau orbit in x,y. The decoupled z equation has
+    // multiplier exp(0.1*T), invisible in the probe's Fourier spectrum.
+    let deck = "oscillator
+Cx x 0 1
+Cy y 0 1
+Bx x 0 I=0.2*v(x)*(v(x)*v(x)+v(y)*v(y)-1)+v(y)
+By y 0 I=0.2*v(y)*(v(x)*v(x)+v(y)*v(y)-1)-v(x)
+Cz z 0 1
+Gz z 0 z 0 -0.1
+.hb auto 0.16 3 v(x)";
+    let bench = Bench::new();
+    let output = bench.analysis("hb", "unstable.sp", deck, &["--cross-check"]);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Floquet check failed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn lc_tank(q: f64) -> String {
+    let c = 200e-12;
+    let loss = f64::sqrt(c / 50e-9) / q;
+    // A parallel LC with cubic sustaining current and unit peak voltage.
+    format!(
+        "parallel LC
+L1 tank 0 50n
+C1 tank 0 200p
+Rloss tank 0 {:e}
+Blimit tank 0 I=-{:e}*v(tank)+{:e}*v(tank)*v(tank)*v(tank)
+.hb auto 50meg 15 v(tank)
+.tran 100p 1u",
+        loss.recip(),
+        2. * loss,
+        4. * loss / 3.
+    )
+}
+
+#[test]
+fn hb_leeson_and_jitter_match_analytic_lc_at_both_worker_counts() {
+    let bench = Bench::new();
+    let q = 1e5;
+    let deck = lc_tank(q);
+    let args = [
+        "--pnoise",
+        "10k,100k,1meg",
+        "--autonomous",
+        "--threads",
+        "1",
+    ];
+    let out = success(bench.analysis("hb", "lc.sp", &deck, &args));
+    let mut parallel = args;
+    parallel[4] = "20";
+    assert_eq!(
+        out,
+        success(bench.analysis("hb", "lc.sp", &deck, &parallel))
+    );
+    let alias = [
+        "--autonomous",
+        "--engine",
+        "hb",
+        "--frequency",
+        "10k,100k,1meg",
+    ];
+    assert_eq!(
+        out,
+        success(bench.analysis("pnoise", "lc.sp", &deck, &alias))
+    );
+    let rows = super::csv(&out);
+    assert_eq!(rows.len(), 3);
+    let c = 200e-12;
+    let ktg = 1.380649e-23 * 300.15 * f64::sqrt(c / 50e-9) / q;
+    let mut previous: Option<f64> = None;
+    for (row, df) in rows.iter().zip([1e4, 1e5, 1e6]) {
+        let [offset, db, f0, diffusion, period, lo, hi, integrated] = row[..] else {
+            panic!("wrong HB PNoise columns")
+        };
+        assert_eq!([offset, lo, hi], [df, 1e4, 1e6]);
+        let want = ktg / (TAU * df * c).powi(2);
+        assert!((db - 10. * want.log10()).abs() <= 0.2);
+        if let Some(last) = previous {
+            assert!((last - db - 20.).abs() < 1e-7);
+        }
+        previous = Some(db);
+        assert!((period.powi(2) * f0 / diffusion - 1.).abs() < 1e-13);
+        // Integrate the independent Leeson far-offset asymptote in linear units.
+        let expected = (2. * ktg * (1. / lo - 1. / hi)).sqrt() / (TAU * c * TAU * f0);
+        assert!((integrated / expected - 1.).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn mid_q_hb_phase_noise_matches_shooting() {
+    let bench = Bench::new();
+    let deck = lc_tank(5.);
+    let args = [
+        "--autonomous",
+        "--probe",
+        "v(tank)",
+        "--frequency",
+        "0,10k,100k,1meg",
+        "--top-k",
+        "0",
+    ];
+    let hb = success(bench.analysis(
+        "pnoise",
+        "lc.sp",
+        &deck,
+        &[&args[..], &["--engine", "hb"]].concat(),
+    ));
+    let kicked = format!("{deck}\nIkick 0 tank PWL(0 0 1n 100m 2n 0)");
+    let reference = success(bench.analysis("pnoise", "lc.sp", &kicked, &args));
+    let levels = |s: &str| {
+        s.lines()
+            .skip(1)
+            .map(|r| {
+                let mut fields = r.split(',').map(|v| v.parse::<f64>().unwrap());
+                (fields.next().unwrap(), fields.next().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let hb = levels(&hb);
+    let reference = levels(&reference);
+    assert_eq!((hb.len(), reference.len()), (4, 4));
+    for ((df, value), (ref_df, expected)) in hb.into_iter().zip(reference) {
+        assert_eq!(df, ref_df);
+        assert!(
+            (value - expected).abs() <= 0.2,
+            "{df} Hz: HB {value} vs shooting {expected}"
+        );
+    }
+}
+
+#[test]
+fn hb_tuning_and_pushing_match_central_differences() {
+    let bench = Bench::new();
+    let tuned = |tune: f64, supply: f64| {
+        let spring = format!(
+            "Vtune tune 0 {tune}
+Vdd supply 0 {supply}
+L1 tank fb 50n
+Bspring fb 0 V=-(v(tune)-0.2*v(supply))*v(tank)"
+        );
+        lc_tank(50.).replace("L1 tank 0 50n", &spring)
+    };
+    let deck = tuned(0.04, -0.2);
+    let args = ["--sens", "Vtune,Vdd", "--threads", "1"];
+    let out = success(bench.analysis("hb", "lc.sp", &deck, &args));
+    let mut parallel = args;
+    parallel[3] = "20";
+    assert_eq!(
+        out,
+        success(bench.analysis("hb", "lc.sp", &deck, &parallel))
+    );
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("f0_hz,source,df0_dp,units"));
+    let step = 1e-4;
+    for (source, dx, dy) in [("vtune", step, 0.), ("vdd", 0., step)] {
+        let row: Vec<_> = lines.next().unwrap().split(',').collect();
+        assert_eq!(row[1].trim_matches('"'), source);
+        assert_eq!(row[3], "\"Hz/V\"");
+        let gain = row[2].parse::<f64>().unwrap();
+        let f = |s: f64| {
+            let perturbed = tuned(0.04 + s * dx, -0.2 + s * dy);
+            let csv = success(bench.analysis("hb", "lc.sp", &perturbed, &["--spectrum"]));
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let central = (f(1.) - f(-1.)) / (2. * step);
+        assert!(
+            (gain / central - 1.).abs() < 1e-6,
+            "{source}: {gain} vs {central}"
+        );
+    }
+    assert!(lines.next().is_none());
+}
+
+#[test]
+fn hb_pnoise_rejects_psp103_flicker_declaration_before_startup() {
+    let root = zams_cli::env_compat::osdi_dir(None).unwrap();
+    if zams_cli::env_compat::OSDI_DIR.get().is_none() && !root.try_exists().unwrap() {
+        return;
+    }
+    let root = root.canonicalize().unwrap();
+    let lib = root.join("osdi/psp103.osdi");
+    let deck = include_str!("../analysis/lc_vco.sp.in")
+        .replace(
+            "@MODEL@",
+            root.join("oracle/models/ihp_sg13g2_lv_flat_tt.mod")
+                .to_str()
+                .unwrap(),
+        )
+        .replace("@OSDI@", lib.to_str().unwrap())
+        .replace("@VCTRL@", "1.8")
+        .replace("@CONTROL@", "");
+    let bench = Bench::new();
+    for (cmd, mode) in [
+        ("pnoise", &["--engine", "hb"][..]),
+        ("hb", &["--pnoise"][..]),
+    ] {
+        for workers in ["1", "20"] {
+            let args = [
+                &[
+                    "--autonomous",
+                    "--fund",
+                    "7g",
+                    "--probe",
+                    "v(x)",
+                    "--frequency",
+                    "1meg",
+                    "--threads",
+                    workers,
+                ][..],
+                mode,
+            ]
+            .concat();
+            let out = bench.analysis(cmd, "lc.sp", &deck, &args);
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("declared 1/f"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hb_single_offset_explicit_band_includes_the_lorentzian_core() {
+    let bench = Bench::new();
+    let deck = format!("{}\nIctrl 0 sense 1m\nVsense sense 0 0", lc_tank(5.));
+    let out = bench.analysis(
+        "pnoise",
+        "lc.sp",
+        &deck,
+        &[
+            "--autonomous",
+            "--engine",
+            "hb",
+            "--period",
+            "20n",
+            "--frequency",
+            "10k",
+            "--jitter-band",
+            "0,1e-4",
+            "--sens",
+            "Ictrl,Vsense",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("below the oscillator linewidth"),
+        "{out:?}"
+    );
+    let json = super::json::parse(&success(out));
+    let rows = json["rows"].array();
+    assert_eq!(rows.len(), 2);
+    for (row, (source, unit)) in rows.iter().zip([("ictrl", "Hz/A"), ("vsense", "Hz/V")]) {
+        let (f0, c) = (row.at(2), row.at(3));
+        assert_eq!((row.at(5), row.at(6)), (0., 1e-4));
+        // Independent midpoint quadrature of the linear SSB spectrum.
+        let rate = c * f0.powi(2);
+        let step = 1e-4 / 1024.;
+        let area: f64 = (0..1024)
+            .map(|i| {
+                let df = (f64::from(i) + 0.5) * step;
+                step * rate / ((std::f64::consts::PI * rate).powi(2) + df.powi(2))
+            })
+            .sum();
+        assert!((row.at(7) * TAU * f0 / (2. * area).sqrt() - 1.).abs() < 1e-7);
+        assert_eq!(row.array()[8].string(), source);
+        assert_eq!(row.at(9), 0.);
+        assert_eq!(row.array()[10].string(), unit);
+    }
+    for (args, reason) in [
+        (
+            &["--pnoise", "1k", "--jitter-band", "2k,1k"][..],
+            "--jitter-band",
+        ),
+        (&["--pnoise", "-1"], "nonnegative"),
+        (&["--pnoise", "1k", "--start", "10k"], "only one"),
+        (
+            &["--pnoise", "1k", "--sens", "Vunknown"],
+            "unknown independent DC source",
+        ),
+    ] {
+        let out = bench.analysis("hb", "lc.sp", &deck, args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    }
+}

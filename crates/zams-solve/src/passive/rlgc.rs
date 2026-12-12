@@ -1,6 +1,8 @@
 //! Uniform single and coupled transmission lines. Each end has one differential
 //! terminal pair per conductor. Port order is near conductors, then far conductors.
 mod minors;
+mod modal;
+pub use modal::ModalLine;
 
 use super::{
     segmented::{Segmented, WaveTap, MAX_SECTIONS},
@@ -145,19 +147,25 @@ impl RlgcLine {
         (l / c, td)
     }
 
-    /// General dispersive O cards fit two cycles of flight-time phase.
+    /// Realize a transient line at native modal impedances. Each scalar
+    /// rational fit uses the LTRA automatic band of two cycles of flight phase.
+    pub fn transient_model(&self, ds: Option<&DjordjevicSarkar>) -> Result<RlgcModel> {
+        let m = self.validate_dielectric(ds)?;
+        if m > 1 {
+            return ModalLine::synthesize(self, ds, m, Self::automatic_scalar);
+        }
+        self.automatic_scalar(ds)
+    }
+
     pub(crate) fn ltra_model(&self) -> Result<RlgcModel> {
-        self.validate()?;
+        self.transient_model(None)
+    }
+
+    fn automatic_scalar(&self, ds: Option<&DjordjevicSarkar>) -> Result<RlgcModel> {
         let (z0, td) = self.scalar_impedance_delay();
         let band = 2. / td;
         let hz: Vec<_> = (0..=96).map(|k| band * (f64::from(k) / 96.)).collect();
-        if let Some(model) = self.scalar_model(z0, &hz)? {
-            return Ok(model);
-        }
-        if !band.is_finite() {
-            return Err(error("unrepresentable RLGC transient synthesis band"));
-        }
-        self.fit_transient(1, z0, &hz, 12..=20)
+        self.synthesize_scalar(z0, &hz, 12..=20, ds)
     }
 
     /// Exact distributed response at a common positive real reference impedance.
@@ -166,12 +174,17 @@ impl RlgcLine {
         self.response(m, hz, z0, None)
     }
 
-    fn balanced(&self) -> bool {
-        [&self.r, &self.l, &self.g, &self.c]
-            .into_iter()
-            .chain(&self.rs)
-            .chain(&self.gd)
-            .all(|a| a[0] == a[3])
+    fn validate_dielectric(&self, ds: Option<&DjordjevicSarkar>) -> Result<usize> {
+        let m = self.validate()?;
+        if let Some(d) = ds {
+            d.validate(m)?;
+            if self.gd.iter().flatten().any(|&g| g != 0.) {
+                return Err(error(
+                    "select either Djordjevic-Sarkar or GD dielectric loss",
+                ));
+            }
+        }
+        Ok(m)
     }
 
     fn response(
@@ -498,7 +511,7 @@ pub(crate) enum LegacyLines {
 
 #[derive(Clone, Debug)]
 enum Transient {
-    FrequencyOnly,
+    FrequencyOnly(Option<String>),
     LegacyPureDelay,
     PureDelay { tap: [WaveTap; 1] },
     Segmented(Segmented),
@@ -510,6 +523,7 @@ enum Transient {
 /// A lossless Branin line carries its characteristic impedance.
 #[derive(Clone, Debug)]
 pub enum RlgcModel {
+    Modal(ModalLine),
     Branin { z0: f64, td: f64 },
     Fitted { z0: f64, model: Arc<PassiveModel> },
 }
@@ -523,6 +537,10 @@ impl RlgcModel {
         ports: &[(Node, Node)],
     ) -> Result<Option<[Node; 2]>> {
         match self {
+            Self::Modal(line) => {
+                line.stamp(b, ports)?;
+                Ok(None)
+            }
             Self::Branin { z0, td } => {
                 let &[(p1, n1), (p2, n2)] = ports else {
                     return Err(error("expected two Branin ports"));
@@ -555,15 +573,7 @@ impl PassiveModel {
         z0: f64,
         dielectric: Option<DjordjevicSarkar>,
     ) -> Result<Self> {
-        let m = line.validate()?;
-        if let Some(d) = &dielectric {
-            d.validate(m)?;
-            if line.gd.iter().flatten().any(|&g| g != 0.) {
-                return Err(error(
-                    "select either Djordjevic-Sarkar or GD dielectric loss",
-                ));
-            }
-        }
+        let m = line.validate_dielectric(dielectric.as_ref())?;
         let dc = line.response(m, 0., z0, dielectric.as_ref())?;
         Ok(Self {
             delays: vec![0.; 2 * m],
@@ -574,13 +584,16 @@ impl PassiveModel {
                 line: line.clone(),
                 reference: z0,
                 dielectric,
-                transient: Transient::FrequencyOnly,
+                transient: Transient::FrequencyOnly(None),
             })),
         })
     }
 
     pub(super) fn require_transient(&self) -> Result<()> {
-        if self.frequency_only() {
+        if let Some(Transient::FrequencyOnly(reason)) = self.rlgc.as_deref().map(|p| &p.transient) {
+            if let Some(reason) = reason {
+                return Err(error(format!("MTL transient realization: {reason}")));
+            }
             return Err(error(
                 "frequency-domain RLGC line requires a transient realization for time stepping",
             ));
@@ -588,10 +601,16 @@ impl PassiveModel {
         Ok(())
     }
 
+    pub(crate) fn transient_unavailable(&mut self, reason: String) {
+        if let Some(p) = self.rlgc.as_deref_mut() {
+            p.transient = Transient::FrequencyOnly(Some(reason));
+        }
+    }
+
     pub(super) fn frequency_only(&self) -> bool {
         matches!(
             self.rlgc.as_deref().map(|p| &p.transient),
-            Some(Transient::FrequencyOnly)
+            Some(Transient::FrequencyOnly(_))
         )
     }
 
@@ -627,6 +646,7 @@ impl PassiveModel {
             return Ok(Some(model));
         }
         if version != LegacyLines::HalfDelay
+            && p.dielectric.is_none()
             && p.line.r.len() == 1
             && !self.frequency_only()
             && p.line
@@ -684,9 +704,9 @@ impl PassiveModel {
         match self.rlgc.as_ref()?.transient {
             Transient::Rational { band_hz } => Some(band_hz),
             Transient::Segmented(ref s) => Some(s.band_hz),
-            Transient::PureDelay { .. } | Transient::LegacyPureDelay | Transient::FrequencyOnly => {
-                None
-            }
+            Transient::PureDelay { .. }
+            | Transient::LegacyPureDelay
+            | Transient::FrequencyOnly(_) => None,
         }
     }
 
@@ -694,9 +714,9 @@ impl PassiveModel {
     /// counts real poles and both members of each complex pair. Reject fits
     /// that require gain scaling or exceed 0.002 absolute S error at training
     /// frequencies or quarter-interval holdouts. Constant scalar lines use their
-    /// native Branin impedance and lumped R/G sections when lossy. Zero-G coupled
-    /// transient fits require balanced conductors for the full-band modal
-    /// passivity check. For frequency analyses alone, use
+    /// native Branin impedance and lumped R/G sections when lossy. Coupled lines
+    /// use a power-preserving transformer and independently synthesized scalar
+    /// modes. For frequency analyses alone, use
     /// [`Self::from_rlgc_frequency`] to evaluate the distributed response directly.
     pub fn from_rlgc(line: &RlgcLine, z0: f64, hz: &[f64], order: usize) -> Result<RlgcModel> {
         line.synthesize(z0, hz, order..=order)
@@ -704,11 +724,17 @@ impl PassiveModel {
 }
 
 impl RlgcLine {
-    fn fitted(&self, z0: f64, mut model: PassiveModel, transient: Transient) -> RlgcModel {
+    fn fitted(
+        &self,
+        z0: f64,
+        mut model: PassiveModel,
+        transient: Transient,
+        ds: Option<&DjordjevicSarkar>,
+    ) -> RlgcModel {
         model.rlgc = Some(Box::new(Distributed {
             line: self.clone(),
             reference: z0,
-            dielectric: None,
+            dielectric: ds.cloned(),
             transient,
         }));
         RlgcModel::Fitted {
@@ -744,6 +770,7 @@ impl RlgcLine {
                 Transient::PureDelay {
                     tap: [(td, 0., gain)],
                 },
+                None,
             )));
         }
         let Some(segmented) = Segmented::new(self, z0, td, reference, hz)? else {
@@ -756,6 +783,7 @@ impl RlgcLine {
             reference,
             model,
             Transient::Segmented(segmented),
+            None,
         )))
     }
 
@@ -770,42 +798,43 @@ impl RlgcLine {
         {
             return Err(error("invalid RLGC reference impedance or synthesis grid"));
         }
-        if m == 1 {
-            if let Some(model) = self.scalar_model(z0, hz)? {
-                return Ok(model);
-            }
-        } else if self.g.iter().all(|&v| v == 0.) && (m != 2 || !self.balanced()) {
-            // DC touches unit gain. The four-port modal passivity certificate
-            // at that boundary requires conductor-exchange symmetry.
-            return Err(error(
-                "zero-G coupled RLGC synthesis requires balanced conductors",
-            ));
+        if m > 1 {
+            return ModalLine::synthesize(self, None, m, |mode, _| {
+                let (_, td) = mode.scalar_impedance_delay();
+                if hz.windows(2).any(|p| (p[1] - p[0]) * td >= 0.5) {
+                    return Err(error("frequency grid does not resolve RLGC flight times"));
+                }
+                mode.synthesize_scalar(z0, hz, orders.clone(), None)
+            });
         }
-        self.fit_transient(m, z0, hz, orders)
+        self.synthesize_scalar(z0, hz, orders, None)
     }
 
-    fn fit_transient(
+    fn synthesize_scalar(
         &self,
-        m: usize,
         z0: f64,
         hz: &[f64],
         orders: RangeInclusive<usize>,
+        ds: Option<&DjordjevicSarkar>,
     ) -> Result<RlgcModel> {
-        // A midpoint alone could alias an even number of entire wavelengths.
-        // Bound the longest lossless flight time by the two matrix norms.
-        let norm = |a: &[f64]| {
-            a.chunks(m)
-                .map(|row| row.iter().map(|v| v.abs()).sum())
-                .fold(0., f64::max)
-        };
-        let flight = self.length * norm(&self.l).sqrt() * norm(&self.c).sqrt();
+        if ds.is_none_or(|d| d.delta_c[0] == 0.) {
+            if let Some(model) = self.scalar_model(z0, hz)? {
+                return Ok(model);
+            }
+        }
+        let band = hz[hz.len() - 1];
+        if !band.is_finite() {
+            return Err(error("unrepresentable RLGC transient synthesis band"));
+        }
+        let flight =
+            self.length * self.l[0].sqrt() * (self.c[0] + ds.map_or(0., |d| d.delta_c[0])).sqrt();
         if hz.windows(2).any(|p| (p[1] - p[0]) * flight >= 0.5) {
             return Err(error("frequency grid does not resolve RLGC flight times"));
         }
-        let n = 2 * m;
+        let n = 2;
         let mut data = Vec::with_capacity(hz.len() * n * n);
         for &f in hz {
-            data.extend(self.response(m, f, z0, None)?);
+            data.extend(self.response(1, f, z0, ds)?);
         }
         let delays = vec![0.; n];
 
@@ -832,18 +861,8 @@ impl RlgcLine {
             // alone would allow substantial relative error on a low-ohm line.
             if self.g.iter().all(|&v| v == 0.) && self.r.iter().any(|&v| v != 0.) {
                 let dc = model.scattering(0.);
-                let mut series = 0_f64;
-                let mut residual = 0_f64;
-                for i in 0..m {
-                    for j in 0..m {
-                        let drop: f64 = (0..m)
-                            .map(|k| self.length * self.r[i * m + k] * dc[(m + k) * n + j].re)
-                            .sum();
-                        series = series.max(drop.abs());
-                        residual = residual.max((2. * z0 * dc[i * n + j].re - drop).abs());
-                    }
-                }
-                if residual > 1e-9 * series {
+                let drop = self.length * self.r[0] * dc[2].re;
+                if (2. * z0 * dc[0].re - drop).abs() > 1e-9 * drop.abs() {
                     failure = error("unresolved RLGC DC series resistance");
                     continue;
                 }
@@ -867,20 +886,14 @@ impl RlgcLine {
             'grid: for interval in hz.windows(2) {
                 for fraction in [0.25, 0.5, 0.75] {
                     let f = interval[0] + (interval[1] - interval[0]) * fraction;
-                    if !agrees(f, &self.response(m, f, z0, None)?) {
+                    if !agrees(f, &self.response(1, f, z0, ds)?) {
                         resolved = false;
                         break 'grid;
                     }
                 }
             }
             if resolved {
-                return Ok(self.fitted(
-                    z0,
-                    model,
-                    Transient::Rational {
-                        band_hz: hz[hz.len() - 1],
-                    },
-                ));
+                return Ok(self.fitted(z0, model, Transient::Rational { band_hz: band }, ds));
             }
             failure = error("unresolved RLGC dispersion between samples");
         }

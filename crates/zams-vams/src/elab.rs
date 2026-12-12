@@ -114,6 +114,7 @@ pub(crate) fn elaborate_inner(
         return Err(diagnostics);
     }
 
+    let mut nature_tolerances = BTreeMap::new();
     let mut custom_domains: BTreeMap<String, DomainKind> = BTreeMap::new();
     let mut connect_rules_map: BTreeMap<String, &ConnectRulesDecl> = BTreeMap::new();
     let mut connect_modules: BTreeMap<String, &ConnectModuleDecl> = BTreeMap::new();
@@ -137,7 +138,9 @@ pub(crate) fn elaborate_inner(
                 module_order.push(m.name.clone());
                 modules.insert(m.name.clone(), m);
             }
-            TopItem::Nature(_) => {}
+            TopItem::Nature(n) => {
+                nature_tolerances.insert(n.name.clone(), n.abstol);
+            }
         }
     }
 
@@ -178,6 +181,7 @@ pub(crate) fn elaborate_inner(
         typed,
         modules: &modules,
         custom_domains: &custom_domains,
+        nature_tolerances: &nature_tolerances,
         active_rules,
         connect_modules: &connect_modules,
         opts,
@@ -273,6 +277,7 @@ struct ElabContext<'a> {
     typed: Option<&'a mut TypedAnalogIr>,
     modules: &'a BTreeMap<String, &'a ModuleDecl>,
     custom_domains: &'a BTreeMap<String, DomainKind>,
+    nature_tolerances: &'a BTreeMap<String, Option<f64>>,
     active_rules: Option<&'a ConnectRulesDecl>,
     connect_modules: &'a BTreeMap<String, &'a ConnectModuleDecl>,
     opts: &'a ElaborateOptions,
@@ -350,7 +355,7 @@ impl<'a> ElabContext<'a> {
         // Lower any analog blocks in this module
         for ab in &m.analog_blocks {
             let result = if let Some(ir) = &mut self.typed {
-                ir.lower_stmt(&ab.body, &typed_node, &mod_params)
+                ir.lower_stmt(&ab.body, &typed_node, &mod_params, self.nature_tolerances)
             } else {
                 lower_analog_block(
                     flat_prefix,

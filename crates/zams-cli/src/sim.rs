@@ -1,5 +1,6 @@
 mod checkpoint;
-use crate::deck::{DeckPlan, Probe};
+pub(crate) mod noise;
+use crate::deck::{DeckPlan, LoadedDeck, Probe};
 use crate::{ngspice_binary, number, output_path, Result, Scratch};
 
 use std::fmt::Write as _;
@@ -7,7 +8,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zams_solve::{Simulator, TralConfig, GROUND};
 use zams_vams::typed::Capabilities;
 
@@ -26,6 +27,12 @@ A .meas tran or .four deck can run without --probe. Results also appear in --jso
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
+  --restore FILE       Alias for --restart
+  --noise-fmax HZ      Hold one white current draw per 1/(2*fmax) seconds (up to 1e7 cells)
+  --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
+  --noise-scale K      Nonnegative current amplitude multiplier (default 1)
+  .trannoise fmax=HZ [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
+  Transient noise requires white sources.
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE    Stamp a DSPF or SPEF RC extraction into the circuit
   --vams FILE          Compile and load a module instantiated by the deck
@@ -39,7 +46,7 @@ A .meas tran or .four deck can run without --probe. Results also appear in --jso
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --tral on|off        Enable transient device latency (default on)
   --threads N          Analog solver worker budget, 1..20 (default 1)
-  --profile            Report transient loop time and accepted-state hash on stderr
+  --profile            Report initialization and transient stage times and trajectory hash on stderr
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load an already compiled model alongside deck libraries
   --verify-ngspice     Compare every emitted sample with ngspice
@@ -48,7 +55,7 @@ A .meas tran or .four deck can run without --probe. Results also appear in --jso
 Native model paths in the deck and on the command line must point to trusted libraries.";
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
-    let Some(flags) = crate::parse_flags(
+    let Some(mut flags) = crate::parse_flags(
         args,
         &[
             "--netlist",
@@ -59,6 +66,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--save-state",
             "--save-at",
             "--restart",
+            "--restore",
+            "--noise-fmax",
+            "--noise-seed",
+            "--noise-scale",
             "--parasitics",
             "--param-seed",
             "--vams",
@@ -82,6 +93,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
+    if let Some(path) = flags.remove("--restore") {
+        if flags.insert("--restart".into(), path).is_some() {
+            return Err("specify only one of --restart and --restore".into());
+        }
+    }
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
     let workers = if flags.contains_key("--threads") {
         crate::analysis::threads(&flags)?
@@ -124,11 +140,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let rtol = tolerance("--rtol", 1e-3)?;
     let json = flags.get("--json-out").map(String::as_str);
-    let (cards, parasitics) = crate::deck::load_inputs(path, &flags)?;
+    let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
     let plan = DeckPlan::new(&cards, &flags, parasitics)?;
     let supports = |bit| {
-        plan.typed
-            .as_ref()
+        plan.typed_ir()
             .is_none_or(|ir| ir.capabilities().contains(bit))
     };
     let tral = match flags.get("--tral").map(String::as_str) {
@@ -141,14 +156,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Some(value) => return Err(format!("--tral requires on or off, got {value:?}").into()),
     };
     if plan
-        .typed
-        .as_ref()
+        .typed_ir()
         .is_some_and(|ir| !zams_cli::vams::TypedDevice::supports_checkpoint(ir))
         && (flags.contains_key("--save-state") || flags.contains_key("--restart"))
     {
         return Err("analog disk restart requires typed device checkpoint support".into());
     }
-    if verify && plan.typed.is_some() {
+    if verify && plan.typed_ir().is_some() {
         return Err("--verify-ngspice cannot run the in-process --typed-vams device".into());
     }
     let axes: Vec<_> = plan.template.axes();
@@ -253,47 +267,39 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if !stop.is_finite() || !dt.is_finite() {
             return Err("expected a finite .tran interval and stop time".into());
         }
+        let circuit = deck.circuit()?;
+        let (mut config, mut four) = measurement_config(&deck, &circuit, &flags, stop)?;
+        if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
+            eprintln!(
+                "transient white noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
+                0.5 / fmax,
+                config.noise_scale
+            );
+        }
+        if verify && config.noise_fmax.is_some() {
+            return Err("--verify-ngspice compares deterministic transient samples and requires noise to be off".into());
+        }
         let reference_lines = verify
             .then(|| {
                 plan.template
                     .reference_lines(point, &cards, &mut Default::default())
             })
             .transpose()?;
-        let mut config = deck.transient_config()?;
         if let Some(preset) = flags.get("--errpreset") {
             config.errpreset = preset.parse()?;
         }
         config.tral = tral;
         config.osdi_workers = workers;
-        let circuit = deck.circuit()?;
-        if deck.measures.iter().any(|m| m.analysis == "tran") {
-            // Windowed measurements integrate linear segments between accepted
-            // endpoints. Resolve the waveform to keep sinusoidal RMS bias <1e-4.
-            let measurement_step = (256. * circuit.max_source_frequency()).recip();
-            config.max_step = config.max_step.min(measurement_step.max(config.min_step));
-        }
-        let mut four = deck
-            .four
-            .iter()
-            .map(|r| {
-                crate::four::Reading::start(
-                    r,
-                    crate::four::DEFAULT_HARMONICS,
-                    false,
-                    deck.tran_start,
-                    stop,
-                    &circuit,
-                    &mut config,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
         let resistances = deck.resistances(&circuit)?;
-        let (mut sim, saved) = if let Some(path) = flags.get("--restart") {
-            let (sim, context) = deck.restart(circuit, config, Path::new(path))?;
-            (sim, Some(context))
-        } else {
-            (resistances.start(circuit, config, vec![])?, None)
-        };
+        let profile = flags.contains_key("--profile");
+        let ((mut sim, saved), _) = timed(profile, "initialization", || {
+            if let Some(path) = flags.get("--restart") {
+                let (sim, context) = deck.restart(circuit, config, Path::new(path))?;
+                Ok((sim, Some(context)))
+            } else {
+                Ok((resistances.start(circuit, config, vec![])?, None))
+            }
+        })?;
         let nodes = probes
             .iter()
             .map(|p| deck.resolve(p, &sim.circuit))
@@ -417,53 +423,56 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             index = lo;
         }
-        let start = flags.contains_key("--profile").then(Instant::now);
-        while sim.time < stop {
-            let (step, _) = sim.step(stop)?;
-            resistances.check_endpoint(&sim, &step)?;
-            for r in &mut four {
-                r.observe(&step);
-            }
-            for m in &mut measurements {
-                m.sample(step.end, |n| sim.voltage(n));
-            }
-            pending.save(&sim, &measurements)?;
-            if accepted_grid {
-                endpoint(&mut row, &sim);
-                emit(&row)?;
-                last_sample = Some(step.end);
-                continue;
-            }
-            loop {
-                let sample = deck.tran_start + dt * index as f64;
-                let time = if stop - sample <= 8. * f64::EPSILON * stop {
-                    stop
-                } else {
-                    sample
-                };
-                if time > step.end {
-                    break;
-                }
-                if time <= step.start {
-                    return Err("unrepresentable sample interval".into());
-                }
-                row[coords.len()] = time;
-                let u = (time - step.start) / (step.end - step.start);
-                for (value, &node) in row[coords.len() + 1..].iter_mut().zip(&nodes) {
-                    *value = step.node_at(node, u);
-                }
-                emit(&row)?;
-                last_sample = Some(time);
-                if time == stop {
-                    break;
-                }
-                index += 1;
-            }
-        }
-        if let Some(start) = start {
+        let ((), transient) = timed(profile, "transient", || {
+            advance(
+                &mut sim,
+                stop,
+                &resistances,
+                &mut measurements,
+                |sim, step, measurements| {
+                    for r in &mut four {
+                        r.observe(step);
+                    }
+                    pending.save(sim, measurements)?;
+                    if accepted_grid {
+                        endpoint(&mut row, sim);
+                        emit(&row)?;
+                        last_sample = Some(step.end);
+                        return Ok(());
+                    }
+                    loop {
+                        let sample = deck.tran_start + dt * index as f64;
+                        let time = if stop - sample <= 8. * f64::EPSILON * stop {
+                            stop
+                        } else {
+                            sample
+                        };
+                        if time > step.end {
+                            break;
+                        }
+                        if time <= step.start {
+                            return Err("unrepresentable sample interval".into());
+                        }
+                        row[coords.len()] = time;
+                        let u = (time - step.start) / (step.end - step.start);
+                        for (value, &node) in row[coords.len() + 1..].iter_mut().zip(&nodes) {
+                            *value = step.node_at(node, u);
+                        }
+                        emit(&row)?;
+                        last_sample = Some(time);
+                        if time == stop {
+                            break;
+                        }
+                        index += 1;
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+        if let Some(elapsed) = transient {
             eprintln!(
                 "sim threads={workers} transient_s={:.9} trajectory_hash={:016x}",
-                start.elapsed().as_secs_f64(),
+                elapsed.as_secs_f64(),
                 sim.trajectory_hash
             );
         }
@@ -550,6 +559,102 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn limit_measurement_step(
+    config: &mut zams_solve::Config,
+    circuit: &zams_solve::Circuit,
+) {
+    let step = (256. * circuit.max_source_frequency()).recip();
+    config.max_step = config.max_step.min(step.max(config.min_step));
+}
+
+pub(super) fn measurement_config(
+    deck: &LoadedDeck,
+    circuit: &zams_solve::Circuit,
+    flags: &std::collections::BTreeMap<String, String>,
+    stop: f64,
+) -> Result<(zams_solve::Config, Vec<crate::four::Reading>)> {
+    let mut config = deck.noise_config(circuit, flags, stop)?;
+    config.tral = Some(TralConfig::default());
+    if deck.measures.iter().any(|m| m.analysis == "tran") {
+        limit_measurement_step(&mut config, circuit);
+    }
+    let four = deck
+        .four
+        .iter()
+        .map(|r| {
+            crate::four::Reading::start(
+                r,
+                crate::four::DEFAULT_HARMONICS,
+                false,
+                deck.tran_start,
+                stop,
+                circuit,
+                &mut config,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((config, four))
+}
+
+pub(super) fn advance(
+    sim: &mut Simulator,
+    stop: f64,
+    resistances: &crate::devices::resistance::Resistances,
+    readings: &mut [crate::measure::Reading],
+    mut observe: impl FnMut(
+        &Simulator,
+        &zams_solve::DenseStep,
+        &[crate::measure::Reading],
+    ) -> Result<()>,
+) -> Result<()> {
+    while sim.time < stop {
+        let (step, _) = sim.step(stop)?;
+        resistances.check_endpoint(sim, &step)?;
+        for reading in &mut *readings {
+            reading.sample_step(&step, sim);
+        }
+        observe(sim, &step, readings)?;
+    }
+    Ok(())
+}
+
+fn timed<T>(
+    enabled: bool,
+    phase: &str,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<(T, Option<Duration>)> {
+    use zams_solve::profiling::{Stage, StageTimings};
+    if !enabled {
+        return Ok((run()?, None));
+    }
+    let mut timings = StageTimings::default();
+    let start = Instant::now();
+    let result = timings.measure(run)?;
+    let wall = start.elapsed();
+    let mut accounted = Duration::ZERO;
+    let mut fields = String::new();
+    for stage in [
+        Stage::Eval,
+        Stage::Scatter,
+        Stage::Assembly,
+        Stage::Factor,
+        Stage::Refactor,
+        Stage::Solve,
+        Stage::Lte,
+        Stage::Other,
+    ] {
+        let elapsed = timings.elapsed(stage);
+        accounted += elapsed;
+        write!(fields, " {stage:?}_s={:.9}", elapsed.as_secs_f64()).unwrap();
+    }
+    eprintln!(
+        "profile phase={phase} wall_s={:.9}{fields} closure_error_s={:.9}",
+        wall.as_secs_f64(),
+        wall.abs_diff(accounted).as_secs_f64()
+    );
+    Ok((result, Some(wall)))
+}
+
 fn verify_endpoint(last_sample: Option<f64>, stop: f64) -> Result<f64> {
     match last_sample {
         Some(t) if t == stop => Ok(t),
@@ -596,6 +701,9 @@ fn ng_waveform(
         writeln!(body, "{}", cards.waves.render_reference(line)?)?;
     }
     for (name, v) in &deck.coordinates {
+        if cards.rows.as_ref().and_then(|r| r.name.as_ref()) == Some(name) {
+            continue;
+        }
         if name == "alter"
             && cards.lines.iter().any(|l| {
                 crate::cards::split(&l.text)

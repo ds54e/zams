@@ -106,21 +106,11 @@ impl Line {
                 .chain(d.rs.iter().flatten())
                 .chain(d.gd.iter().flatten())
                 .any(|&v| v != 0.);
-        if m == 1 {
-            if lossy {
-                let td = d.length * d.l[0].sqrt() * d.c[0].sqrt();
-                let grid: Vec<_> = (0..=96).map(|i| (i as f64 / 48.) / td).collect();
-                PassiveModel::from_rlgc(d, d.l[0].sqrt() / d.c[0].sqrt(), &grid, 16)?
-                    .stamp(b, &ports)?;
-            } else {
-                // Z1 selects its exact native Branin realization for scalar LC.
-                PassiveModel::from_rlgc(d, 50., &[0., 1.], 0)?.stamp(b, &ports)?;
-            }
-        } else if lossy {
-            return Err(format!(
-                ".tran does not support lossy or dispersive coupled RLGC lines (N={m})"
-            )
-            .into());
+        if lossy {
+            d.transient_model(None)?.stamp(b, &ports)?;
+        } else if m == 1 {
+            // Z1 selects its exact native Branin realization for scalar LC.
+            PassiveModel::from_rlgc(d, 50., &[0., 1.], 0)?.stamp(b, &ports)?;
         } else {
             d.scattering(0., 50.)?; // Validate symmetry, definiteness and length using Z1.
             modal(b, &ports, d)?;

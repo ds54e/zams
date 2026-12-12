@@ -1,0 +1,361 @@
+use super::{osdi_dir, success, Bench};
+use std::f64::consts::PI;
+
+const PROBE: &[&str] = &["--probe", "v(out)"];
+const RC: &str = "thermal RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 0.1n 8n 0 0.1n";
+const SEED: &str = "18446744073709551615";
+
+#[test]
+fn settings_and_mid_cell_resume_are_bit_exact() {
+    let bench = Bench::new("trannoise-replay");
+    let run = |deck: &str, args: &[&str]| bench.output(deck, "sim", &[PROBE, args].concat());
+    let cli = success(run(RC, &["--noise-fmax", "500meg", "--noise-seed", SEED]));
+    let spice =
+        format!("{RC}\n.param bandwidth=500meg\n.trannoise fmax={{bandwidth}} seed={SEED} scale=1");
+    let spectre = format!("simulator lang=spectre\nparameters bw=500M\nR1 (out 0) resistor r=1k\nC1 (out 0) capacitor c=1p\nt tran step=0.1n stop=8n maxstep=0.1n noisefmax=bw noiseseed={SEED}");
+    assert_eq!(cli, success(run(&spectre, &[])));
+    assert_ne!(cli, success(run(RC, &[])));
+    assert_ne!(
+        cli,
+        success(run(RC, &["--noise-fmax", "500meg", "--noise-seed", "0"]))
+    );
+    assert_eq!(cli, success(run(&spice, &[])));
+    replay(&bench, &spice, PROBE);
+    // Bias varies inside the cell. Re-evaluating the PSD at restore would
+    // produce a different held current, even with the right seed and index.
+    std::fs::write(bench.0.join("bias.va"), "module load(inout electrical out,ctrl); analog I(out) <+ white_noise(1e-16*(1+V(ctrl)*V(ctrl))); endmodule").unwrap();
+    let biased = format!("{spice}\nVctrl ctrl 0 PWL(0 0 8n 8)");
+    for gain in ["1", "2.5"] {
+        replay(
+            &bench,
+            &biased.replace("scale=1", &format!("scale={gain}")),
+            &[PROBE, &["--typed-vams", "bias.va"]].concat(),
+        );
+    }
+}
+
+fn replay(bench: &Bench, deck: &str, flags: &[&str]) {
+    let run = |args: &[&str]| bench.output(deck, "sim", &[flags, args].concat());
+    let mut reference = None;
+    for workers in ["1", "20"] {
+        let cold = run(&[
+            "--threads",
+            workers,
+            "--profile",
+            "--save-at",
+            "2.3e-9",
+            "--save-state",
+            "state",
+        ]);
+        let log = String::from_utf8_lossy(&cold.stderr);
+        let saved: f64 = log
+            .split_once("saved analog checkpoint at ")
+            .unwrap_or_else(|| panic!("{log}"))
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((2.3e-9..2.5e-9).contains(&saved));
+        let hash = log
+            .split_once("trajectory_hash=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        let trace = success(cold);
+        if let Some(prior) = &reference {
+            let (prior_trace, prior_hash): &(String, String) = prior;
+            assert_eq!((&trace, &hash), (prior_trace, prior_hash));
+        }
+        let warm = run(&["--threads", workers, "--profile", "--restore", "state"]);
+        assert!(String::from_utf8_lossy(&warm.stderr).contains(&format!("trajectory_hash={hash}")));
+        let suffix = success(warm);
+        let expected = trace
+            .lines()
+            .skip(1)
+            .filter(|row| row.split_once(',').unwrap().0.parse::<f64>().unwrap() > saved);
+        assert!(suffix.lines().skip(1).eq(expected));
+        reference = Some((trace, hash));
+    }
+}
+
+#[test]
+fn invalid_clock_and_flicker_fail_closed() {
+    let bench = Bench::new("trannoise-errors");
+    for (card, flags, expected) in [
+        ("", vec!["--noise-fmax", "1e15"], "1e7"),
+        ("", vec!["--noise-seed", "1"], "require"),
+        ("", vec!["--noise-fmax", "0"], "positive"),
+        (
+            "",
+            vec!["--noise-fmax", "1", "--noise-scale", "-1"],
+            "nonnegative",
+        ),
+        (".trannoise fmax=1 seed=1.5", vec![], "unsigned integer"),
+        (".trannoise fmax=1 fmax=2", vec![], "duplicate"),
+        (".trannoise fmax=1 fmin=1", vec![], "unsupported"),
+        (
+            ".option trannoise_fmx=1",
+            vec![],
+            "unsupported transient noise option",
+        ),
+        (".trannoise fmax=1", vec!["--noise-fmax", "2"], "conflicts"),
+        (
+            ".model jd D(is=1e-15 kf=1e-24)\nD1 out 0 jd\n.trannoise fmax=1",
+            vec![],
+            "1/f",
+        ),
+    ] {
+        let result = bench.output(&format!("{RC}\n{card}"), "sim", &[PROBE, &flags].concat());
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn gain_scales_current_without_scaling_the_dc_solution() {
+    let bench = Bench::new("trannoise-scale");
+    let deck = "biased resistor\nVdd rail 0 0.5\nR1 rail out 2k\n.tran 0.1n 30n 0 0.1n";
+    let run = |gain: &str, flags: &[&str]| {
+        bench.output(
+            deck,
+            "sim",
+            &[
+                PROBE,
+                &[
+                    "--noise-fmax",
+                    "500meg",
+                    "--noise-seed",
+                    "32",
+                    "--noise-scale",
+                    gain,
+                ],
+                flags,
+            ]
+            .concat(),
+        )
+    };
+    let quiet = success(run("0", &[]));
+    let normal = success(run("1", &[]));
+    let scaled = success(run("3", &["--save-at", "2.3e-9", "--save-state", "state"]));
+    let parse = |s: &str| s.split_once(',').unwrap().1.parse::<f64>().unwrap();
+    for ((zero, unit), gain) in quiet
+        .lines()
+        .zip(normal.lines())
+        .zip(scaled.lines())
+        .skip(1)
+    {
+        assert!((parse(zero) - 0.5).abs() < 1e-10);
+        assert!((parse(gain) - 0.5 - 3. * (parse(unit) - 0.5)).abs() < 1e-10);
+    }
+    let tail = success(run("3", &["--restore", "state"]));
+    assert!(tail.lines().count() > 5);
+    assert!(scaled.ends_with(tail.split_once('\n').unwrap().1));
+    let mismatch = run("2", &["--restore", "state"]);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("mismatch"));
+}
+
+// One-sided transfer of a parallel RC driven by held white current.
+// Integrate in units of the pole, averaging over all phases of the hold.
+fn variance_integral(delta: f64, r: f64, c: f64) -> f64 {
+    let pole = 1. / (2. * PI * r * c);
+    let df = pole / 1024.;
+    let mut power = 0.;
+    for i in 0..(256 * 1024) {
+        let f = (i as f64 + 0.5) * df;
+        let u = PI * f * delta;
+        power += (u.sin() / u).powi(2) / (1. + (f / pole).powi(2));
+    }
+    power * df * 4. * 1.380649e-23 * 300.15 * r
+}
+
+fn variance(samples: &[Vec<f64>]) -> f64 {
+    let n = samples.len() as f64;
+    let mean = samples.iter().map(|row| row[1]).sum::<f64>() / n;
+    samples
+        .iter()
+        .map(|row| (row[1] - mean).powi(2))
+        .sum::<f64>()
+        / n
+}
+
+#[test]
+fn rc_kt_over_c_and_two_held_spectra() {
+    let bench = Bench::new("trannoise-rc");
+    let (r, c) = (1000., 1e-12);
+    let kt_c = 1.380649e-23 * 300.15 / c;
+    // The clocks resolve and straddle the RC pole. Use >=4000 time constants
+    // including burn-in and uniformly spaced intra-cell phases for both estimates.
+    for delta in [0.1e-9, 4e-9] {
+        let dt = (delta / 8_f64).min(0.1e-9);
+        let stop = (8000. * delta).max(4e-6_f64);
+        let deck = format!("thermal RC\nR1 out 0 {r}\nC1 out 0 {c}\n.options method=trbdf2\n.tran {dt:e} {stop:e} 20n\n.trannoise fmax={:e} seed=5461", 0.5 / delta);
+        let rows = bench.cli(&deck, "sim", PROBE);
+        let estimated = variance(&rows);
+        let integral = variance_integral(delta, r, c);
+        eprintln!("delta={delta:e}, measured={estimated:e}, Parseval={integral:e}, kT/C={kt_c:e}");
+        assert!((estimated / integral - 1.).abs() < 0.075);
+        if delta < r * c {
+            assert!((estimated / kt_c - 1.).abs() < 0.09);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires third_party/osdi with ngspice-47 and PSP103"]
+fn white_psp103_drain_current_matches_ngspice47_noise() {
+    let bench = Bench::new("trannoise-psp");
+    let lib = osdi_dir::osdi_dir()
+        .join("osdi/psp103.osdi")
+        .canonicalize()
+        .unwrap();
+    let base = "PSP103 clamped drain\nVg g 0 dc 1 ac 1\nVd d 0 dc 1\nNmn d g 0 0 nch w=1u l=0.13u\n.model nch PSP103VA swign=1";
+    // Eight native devices exercise the parallel OSDI scatter threshold.
+    let base = base.replace(
+        "Nmn d g 0 0 nch w=1u l=0.13u",
+        &(0..8)
+            .map(|i| format!("Nm{i} d g 0 0 nch w=1u l=0.13u"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let white = format!("{base} nfalw=0 nfblw=0 nfclw=0 nfaedgelw=0 nfbedgelw=0 nfcedgelw=0");
+    let oracle = bench.oracle(
+        &format!("{white}\nHout out 0 Vd 1"),
+        &format!("pre_osdi {}", lib.display()),
+        "noise v(out) Vg lin 2 1k 2k\nsetplot noise1",
+        "onoise_spectrum",
+    );
+    let fmax = 5e5;
+    let expected = oracle[0][1].powi(2);
+    let args = [
+        "--probe",
+        "i(vd)",
+        "--osdi",
+        lib.to_str().unwrap(),
+        "--noise-fmax",
+        "500k",
+        "--noise-seed",
+        "83",
+    ];
+    let tran = ".tran 1u 8.192m";
+    let mut reference = None;
+    for workers in ["1", "20"] {
+        let args = [&args[..], &["--threads", workers]].concat();
+        let mut traces = Vec::new();
+        for (gain, scale) in [("1", 1.), ("2", 2.)] {
+            let flags = [&args[..], &["--noise-scale", gain]].concat();
+            let rows = bench.cli(&format!("{white}\n{tran}"), "sim", &flags);
+            let density = variance(&rows) / (fmax * scale * scale);
+            eprintln!(
+                "{workers} workers, scale {gain}, PSP103 PSD={density:e}, ngspice={expected:e}"
+            );
+            assert!((density / expected - 1.).abs() < 0.06);
+            traces.push(rows);
+        }
+        if let Some(prior) = reference.as_ref() {
+            assert_eq!(&traces, prior);
+        } else {
+            reference = Some(traces);
+        }
+        for gain in ["0", "1"] {
+            let active = bench.output(
+                &format!("{base}\n{tran}"),
+                "sim",
+                &[&args[..], &["--noise-scale", gain]].concat(),
+            );
+            assert!(!active.status.success());
+            assert!(
+                String::from_utf8_lossy(&active.stderr).contains("1/f"),
+                "{}",
+                String::from_utf8_lossy(&active.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn gain_doubles_each_mixed_source_sample_exactly() {
+    let bench = Bench::new("mixed-scale");
+    let deck = "mixed sources\nVs v 0 0\nD1 v 0 jd\n.model jd D(is=1e-12)\nR1 v 0 1k\nE1 buf 0 v 0 2\nG1 v 0 buf 0 1m\n.tran 0.25n 8n\n.trannoise fmax=500meg seed=17";
+    let trace = |gain| bench.cli(deck, "sim", &["--probe", "i(vs)", "--noise-scale", gain]);
+    let unit = trace("1");
+    let double = trace("2");
+    assert_eq!(unit.len(), double.len());
+    assert!(unit.iter().any(|row| row[1] != 0.));
+    for (a, b) in unit.iter().zip(double) {
+        assert_eq!([a[0], 2. * a[1]], b[..]);
+    }
+}
+
+#[test]
+fn raw_analyses_reject_transient_noise_before_simulation() {
+    let bench = Bench::new("raw-noise");
+    for (cmd, args) in [
+        ("ledger", &["--probe", "v(out)"][..]),
+        ("upset", &["--vdiff", "out,0", "--strobe", "1e-9"][..]),
+        ("prove", &["--out-witness", "witness.sp"][..]),
+    ] {
+        let out = bench.output(&format!("{RC}\n.options trannoise_fmax=1meg"), cmd, args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!(
+                "{cmd} does not support transient noise (trannoise_fmax)"
+            )),
+            "{out:?}"
+        );
+        assert!(!bench.0.join("witness.sp").exists());
+    }
+}
+
+#[test]
+fn unsupported_transients_reject_even_partial_noise_options() {
+    let bench = Bench::new("unsupported-noise");
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cosim/");
+    let sv = format!("{fixtures}sar.sv");
+    let map = format!("{fixtures}map.json");
+    for (cmd, args) in [
+        ("soa", &["--probe", "v(out)", "--limit", "1"][..]),
+        ("why", &["--live"][..]),
+        (
+            "cosim",
+            &["--sv", &sv, "--top", "sar", "--connect", &map][..],
+        ),
+    ] {
+        let out = bench.output(&format!("{RC}\n.options trannoise_seed=42"), cmd, args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(if cmd == "cosim" {
+                "require a noise fmax"
+            } else {
+                "trannoise_seed"
+            }),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn scaled_restore_rejects_a_cell_inconsistent_with_checkpoint_time() {
+    let bench = Bench::new("scaled-checkpoint-index");
+    let deck = format!("{RC}\n.trannoise fmax=500meg scale=2");
+    let run = |args: &[&str]| bench.output(&deck, "sim", &[PROBE, args].concat());
+    success(run(&["--save-at", "2.3e-9", "--save-state", "state"]));
+    let path = bench.0.join("state");
+    let mut image = std::fs::read(&path).unwrap();
+    let (body, checksum) = image.split_last_chunk_mut::<8>().unwrap();
+    // XAMSCKP2 time follows the magic and four header words. Move it to cell
+    // zero while retaining the original held cell and a valid outer checksum.
+    assert_eq!(&body[..8], b"XAMSCKP2");
+    body[40..48].copy_from_slice(&0.25e-9_f64.to_le_bytes());
+    *checksum = zams_solve::fnv1a(zams_solve::FNV_OFFSET, body).to_le_bytes();
+    std::fs::write(path, image).unwrap();
+    let out = run(&["--restore", "state"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid analog disk checkpoint"));
+}

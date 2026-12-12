@@ -1,0 +1,149 @@
+use super::{mc::mc, success, Bench};
+use std::collections::BTreeMap;
+
+fn values(out: &str) -> BTreeMap<&str, &str> {
+    out.lines()
+        .filter(|s| s.starts_with("jitter_"))
+        .filter_map(|s| s.split_once(" = "))
+        .collect()
+}
+
+fn rows(csv: &str) -> Vec<BTreeMap<&str, &str>> {
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    lines
+        .map(|row| header.split(',').zip(row.split(',')).collect())
+        .collect()
+}
+
+#[test]
+fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule dut(output reg drive=0); always #37 drive=~drive; endmodule",
+    );
+    b.put("dut.sp", "sub-tick clock\nVdd vdd 0 1\nRpad pad 0 1k\nVcm common 0 sin(0 0.4 2.4g)\nVbias bias common 0\nVclk clk bias sin(0 1 9.91g)\nRnoise diff clk 1k\n.tran 1p 4200p 0 2p\n.trannoise fmax=2g seed=54\n.end");
+    b.put("map.json", r#"{"sample_ps":250,"d2a":[{"port":"drive","node":"pad"}],"jitter":{"node":"diff","ref_node":"common","edge":"falling","threshold_v":0.13,"period_ps":100.908173562,"start_ps":60}}"#);
+    let simulate = |gain, opts: &[&str]| {
+        let flags = [&["--noise-scale", gain][..], opts].concat();
+        success(mc(&b, "2", "2", &flags))
+    };
+    let draw = ["--source", "Vbias", "--mean", "0", "--sigma", "0.2"];
+    let noisy = simulate("120", &draw);
+    let quiet = simulate("0", &draw);
+    let paired = rows(&noisy);
+    let floor = "jitter_period_sigma_floor_s";
+    assert_ne!(paired[0][floor], paired[1][floor]);
+    for (a, b) in paired.iter().zip(rows(&quiet)) {
+        assert_eq!(a[floor], b["jitter_period_sigma_s"]);
+    }
+
+    let csv = simulate("120", &[]);
+    assert!(!b.0.join("cosim.xwf2").exists());
+    let [first, second] = &rows(&csv)[..] else {
+        panic!("expected two trials")
+    };
+    assert_eq!(first["status"], "ok");
+    assert_eq!(second["status"], "ok");
+    assert_ne!(
+        first["jitter_period_sigma_s"],
+        second["jitter_period_sigma_s"]
+    );
+    let run = |tag, opts: &[&str]| {
+        let wave = format!("{tag}.xwf2");
+        let events = format!("{tag}.events");
+        let flags = [&["--wave", &wave, "--event-log", &events][..], opts].concat();
+        success(b.cosim_top("dut.sp", "dut", &flags))
+    };
+    let cold = run(
+        "cold",
+        &["--noise-scale", "120", "--save-at", "1800", "cut"],
+    );
+    assert!(
+        cold.lines()
+            .find_map(|s| s.strip_prefix("rollback_count="))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            > 0
+    );
+    let restored = run("restored", &["--noise-scale", "120", "--restore", "cut"]);
+    assert_eq!(values(&cold), values(&restored));
+    let measured = values(&cold);
+    assert_eq!(measured["jitter_floor_edges"].parse::<f64>().unwrap(), 41.);
+    for (name, value) in &measured {
+        assert_eq!(
+            value.parse::<f64>().unwrap(),
+            first[*name].parse::<f64>().unwrap()
+        );
+    }
+    for (n, tick, grid, mode) in [
+        ("a", "1ps", "uniform", "event"),
+        ("b", "100fs", "adaptive", "event"),
+        ("c", "10fs", "uniform", "event"),
+        ("d", "1ps", "uniform", "sampled"),
+    ] {
+        let out = run(
+            n,
+            &[
+                "--tick",
+                tick,
+                "--wave-grid",
+                grid,
+                "--noise-scale",
+                "0",
+                "--mode",
+                mode,
+            ],
+        );
+        let quiet = values(&out);
+        for m in ["period", "c2c", "tie"] {
+            let f = format!("jitter_{m}_sigma_floor_s");
+            let floor = quiet[f.as_str()].parse::<f64>().unwrap();
+            println!("{tick} {m} floor {floor:e} s");
+            assert!(floor < 10e-15, "{tick} {m} {floor:e}");
+            if tick == "1ps" && mode == "event" {
+                assert_eq!(quiet[&*f], measured[&*f]);
+            }
+            assert_eq!(quiet[&*format!("jitter_{m}_sigma_excess_s")], "unresolved");
+            assert_eq!(
+                quiet[&*format!("jitter_{m}_unresolved")]
+                    .parse::<f64>()
+                    .unwrap(),
+                1.
+            );
+        }
+    }
+}
+
+#[test]
+fn jitter_short_aperture_is_unresolved_in_mc() {
+    let b = Bench::new();
+    b.put("dut.sv", "module dut; endmodule");
+    b.put("map.json", r#"{"jitter":{"node":"clk","period_ps":100}}"#);
+    b.put("dut.sp", "quiet input\nVclk clk 0 1\n.tran 1p 10p\n.end");
+    let mc = success(mc(&b, "1", "1", &[]));
+    assert!(mc.lines().nth(1).unwrap().starts_with("0,unresolved,0,0,"));
+}
+
+#[test]
+#[ignore = "requires third_party/osdi with SG13G2 PSP103, ngspice-47 and Xezim"]
+fn jitter_psp103_cp_pll_ngspice47() {
+    let b = Bench::new();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cosim/psp103");
+    let bundle = zams_cli::env_compat::osdi_dir(None)
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let output = std::process::Command::new("python3")
+        .args(["-B", "-E", "-s"])
+        .current_dir(&b.0)
+        .arg(fixtures.join("pll_jitter.py"))
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(bundle)
+        .arg(super::xezim::binary().expect("this comparison requires Xezim"))
+        .output()
+        .unwrap();
+    print!("{}", success(output));
+}

@@ -120,6 +120,51 @@ endmodule"#;
 }
 
 #[test]
+fn checkpoint_restores_the_driven_pad_and_keeps_the_pin_binding() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("dd");
+    let pad = b.node("pad");
+    b.voltage(dd, GROUND, Source::Dc(1.));
+    b.resistor(pad, GROUND, 100.);
+    let pin = LogicPin::insert(
+        &mut b,
+        Default::default(),
+        SsL2e::new(dd, pad, GROUND, 50., Coupling::Pin4),
+        RailDrive::Released,
+    );
+    let circuit = b.build()?;
+    let configured = || -> Result<_> {
+        let sim = Simulator::new(circuit.clone(), Config::default(), vec![], true)?;
+        let mut bridge = ConnectModuleBridge::new(AnalogSolverBridge::new(sim, 1e-9, 8)?);
+        bridge.bind_pin(3, 0, pin)?;
+        bridge.solver_mut().add_producer(11);
+        Ok(bridge)
+    };
+    let change = |value| BoundaryChange {
+        slot: 3,
+        value,
+        strength: vec![],
+        forced_bits: vec![],
+    };
+    let mut original = configured()?;
+    original.open(SvTick(0))?;
+    original.settle(PhysTime(0), 1, &[change(AmsValue::scalar_1())])?;
+    original.seal(SvTick(0), PhysTime(0))?;
+    let high = original.solver().simulator().voltage(pad);
+    assert!((high - 2. / 3.).abs() < 1e-8);
+
+    let mut restored = configured()?;
+    restored.restore_checkpoint(&original.checkpoint()?)?;
+    assert_eq!(
+        restored.solver().simulator().voltage(pad).to_bits(),
+        high.to_bits()
+    );
+    restored.settle(PhysTime(0), 2, &[change(AmsValue::scalar_0())])?;
+    assert!(restored.solver().simulator().voltage(pad).abs() < 1e-8);
+    Ok(())
+}
+
+#[test]
 fn rail_motion_delivers_an_edge_with_a_constant_pad() -> Result<()> {
     // At 0.7 ns the falling VDD moves the high threshold across a fixed 0.85 V.
     let circuit = parse_netlist("Vdd dd 0 PWL(0 2.2 1n 1.2)\nVss ss 0 0.2\nVpad pad 0 0.85")?;

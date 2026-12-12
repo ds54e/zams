@@ -1,4 +1,7 @@
 //! One-tone compression and weakly nonlinear, per-tone third-order intercepts.
+mod hot_s;
+mod load_pull;
+mod qp;
 use super::{required, Backend, Flags, LoadedDeck, Result, Table};
 use crate::{devices::Extra, expr::scalar};
 use std::{f64::consts::TAU, sync::Arc};
@@ -8,6 +11,13 @@ use zams_solve::{
 };
 
 pub(super) const FLAGS: &[&str] = &[
+    "--hot-s",
+    "--phase-deg",
+    "--predict-gamma",
+    "--load-pull",
+    "--gamma",
+    "--harmonic-loads",
+    "--pin-dbm",
     "--nf",
     "--top-k",
     "--sideband",
@@ -21,6 +31,8 @@ pub(super) const FLAGS: &[&str] = &[
     "--scale",
     "--p1db",
     "--ip3",
+    "--blocker",
+    "--wanted-dbm",
     "--f1",
     "--fund",
     "--engine",
@@ -39,6 +51,27 @@ The second port measures differential load voltage. RS and RL replace the two po
 impedances and preserve their open-circuit DC biases. Input dBm is available source
 power per tone (open-circuit peak voltage squared / 8 RS). Output dBm is fundamental
 or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
+  --engine hb --hot-s --pin-dbm P [--phase-deg DEG,...] [--predict-gamma RE,IM]
+                  Linearize both matched ports at the fundamental. Sij and Tij multiply
+                  an incident perturbation and its conjugate, in the deck time coordinates
+                  (port 1 sine pump at -90 degrees). Index i is output and j is input.
+                  hot_s22 is S22 + T22 exp[-2j(arg(pump) + phi)], where phi is the
+                  pump-relative probe phase in degrees (default 0,90). RS/RL default
+                  to port impedances. --predict-gamma compares predicted and full HB
+                  outgoing waves at port 2 (RMS power waves in sqrt(W)) and delivered
+                  powers for a fundamental load reflection. DC and harmonics stay matched.
+  --engine hb --load-pull [LIST] --pin-dbm P
+                  Sweep port 2 at fixed available input power (default 0 dBm).
+                  Supply fundamental Gamma values in order, e.g. '0;0.4;-0.4;0.4j;-0.4j'.
+                  --gamma LIST is equivalent. Values may also be RE,IM. Default is 0.
+  --harmonic-loads '2:-1;3:1'   Set Gamma at higher harmonics (default matched).
+                  The tuner replaces port 2 and is open at DC. Supply its bias path
+                  in the deck. --rs and --rl default to the port reference impedances.
+                  p_out_w and p_in_w are fundamental delivered output and accepted input.
+                  p_avail_w is available source power. p_dc_w is net power supplied
+                  by independent DC sources and port bias generators on the driven orbit.
+                  pae_delivered and pae_available are 100 (Pout - Pin) / Pdc, using
+                  accepted and available input respectively. Empty for nonpositive Pdc.
   --nf [ssb|dsb] --engine hb --ref-sideband H --frequency HZ
                   Compute single- and double-sideband noise figures at the output
                   frequency about the deck pump. Port 1 is the source at 290 K.
@@ -50,6 +83,14 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
   --stop-dbm P    Last input power (default +20 dBm)
   --step-db D     Power increment (default 3 dB). P1dB is refined within the bracket.
   --engine shooting|hb   Orbit solver (default shooting). Both engines support P1dB and IP3.
+  --engine qphb --ip3 F2   Sweep equal per-tone powers, reporting both fundamentals,
+                  IM3 and IM5 products and intercepts on the lower and upper carrier sides.
+                  --harmonics K selects total mixing order (default 5, RF IP3 needs 5..7).
+                  --harmonics K1,K2 selects a box (IP3 needs both limits >= 3).
+                  QPHB defaults to a -50..-20 dBm sweep. Unresolved products are empty.
+  --blocker [F2]  With qphb, sweep F2 power and report the gain loss of a fixed F1
+                  relative to the same wanted tone alone. With --ip3, F2 may be omitted.
+  --wanted-dbm P  Wanted-tone available power for --blocker (default -50 dBm).
   --fund HZ --harmonics K   HB grid (or use the deck HB card). --f1 also sets the fundamental.
   --samples N     Steps per carrier period (default 64). Recheck at 2N steps.
 IP3 requires two successive small-signal points with a 3.0 +/- 0.1 dB/dB IM3 slope
@@ -153,20 +194,34 @@ impl Tone {
 }
 
 impl Sweep<'_> {
-    fn tone(&self, peak: f64) -> Result<Tone> {
-        let mut b = self.deck.builder()?;
+    fn tone(&self, peak: f64, second: Option<(f64, f64)>) -> Result<Tone> {
+        self.tone_with_builder(peak, second, self.deck.builder()?)
+    }
+
+    fn tone_with_builder(
+        &self,
+        peak: f64,
+        second: Option<(f64, f64)>,
+        mut b: zams_solve::CircuitBuilder,
+    ) -> Result<Tone> {
         let ports = self.deck.rf.analyzed_ports();
         let input = ports[0].pins.each_ref().map(|name| b.node(name));
         let output = ports[1].pins.each_ref().map(|name| b.node(name));
-        let period = self.f1.recip();
-        let drive = AnalyticWaveform::parse("sin", &[0., peak / self.rs, self.f1], period, period)?;
-        b.named_current(
-            AC_DRIVE,
-            input[1],
-            input[0],
-            Source::Analytic(drive),
-            Z::default(),
-        )?;
+        for (name, (hz, amplitude)) in [AC_DRIVE, " RF second tone"]
+            .into_iter()
+            .zip(std::iter::once((self.f1, peak)).chain(second))
+        {
+            let period = hz.recip();
+            let drive =
+                AnalyticWaveform::parse("sin", &[0., amplitude / self.rs, hz], period, period)?;
+            b.named_current(
+                name,
+                input[1],
+                input[0],
+                Source::Analytic(drive),
+                Z::default(),
+            )?;
+        }
         let circuit = self.deck.finish_circuit(b)?;
         Ok(Tone {
             resistances: self.deck.resistances(&circuit)?,
@@ -176,20 +231,16 @@ impl Sweep<'_> {
         })
     }
 
-    fn reference_gain(&self) -> Result<f64> {
-        let tone = self.tone(0.)?;
+    fn reference_gain(&self, hz: f64) -> Result<f64> {
+        let tone = self.tone(0., None)?;
         tone.resistances.check_implicit_dc(&tone.circuit)?;
         let [p, n] = tone.output;
-        let z = tone.circuit.map_ac_frequencies(
-            &[self.f1],
-            Some(AC_DRIVE),
-            1,
-            &Backend::Auto,
-            |pt| {
-                let v = |n: Node| if n == GROUND { Z::default() } else { pt.x[n.0] };
-                (v(p) - v(n)).abs()
-            },
-        )?[0];
+        let z =
+            tone.circuit
+                .map_ac_frequencies(&[hz], Some(AC_DRIVE), 1, &Backend::Auto, |pt| {
+                    let v = |n: Node| if n == GROUND { Z::default() } else { pt.x[n.0] };
+                    (v(p) - v(n)).abs()
+                })?[0];
         // z is the output transimpedance for a unit Norton input current.
         let gain = 20. * (2f64.log10() + z.log10()) - 10. * (self.rs.log10() + self.rl.log10());
         if !gain.is_finite() {
@@ -200,7 +251,7 @@ impl Sweep<'_> {
 
     fn measure(&mut self, pin: f64, f2: Option<f64>) -> Result<(f64, Option<f64>)> {
         let peak = (8e-3 * self.rs).sqrt() * 10f64.powf(pin / 20.);
-        let tone = self.tone(peak)?;
+        let tone = self.tone(peak, None)?;
         // Both engines return two-sided coefficients. Vpeak = 2 |C|, P = 2 |C|² / RL.
         let dbm = |v: f64| 20. * v.log10() + 10. * (2000f64.log10() - self.rl.log10());
         let (carrier, im3) = if let Some(k) = self.hb_harmonics {
@@ -244,6 +295,11 @@ impl Sweep<'_> {
     }
 }
 
+fn cubic_slope(step_db: f64, im3_delta: f64) -> bool {
+    let slope_error = im3_delta / step_db - 3.;
+    slope_error.abs() <= 0.1 && (0.5 * slope_error * step_db).abs() <= 0.05
+}
+
 fn check_mesh(name: &str, coarse: Z, fine: Z) -> Result<()> {
     if !coarse.is_finite() || !fine.is_finite() || (coarse - fine).abs() > 0.01 * fine.abs() {
         return Err(format!("{name} disagrees on N and 2N meshes; increase --samples").into());
@@ -269,12 +325,80 @@ fn fundamental(orbit: &ForcedOrbit, period: f64, p: Node, n: Node) -> Z {
     sum
 }
 
+fn validate_fixed_drive(flags: &Flags, mode: &str) -> Result<()> {
+    if flags.get("--engine").map(String::as_str) != Some("hb") {
+        return Err(format!("{mode} requires --engine hb").into());
+    }
+    for key in [
+        "--nf",
+        "--blocker",
+        "--ip3",
+        "--p1db",
+        "--start-dbm",
+        "--stop-dbm",
+        "--step-db",
+    ] {
+        if flags.contains_key(key) {
+            return Err(format!("{key} is incompatible with {mode}").into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn fixed_drive(flags: &Flags, rs: f64) -> Result<(f64, f64, f64)> {
+    let dbm = flags
+        .get("--pin-dbm")
+        .map_or(Ok(0.), |s| crate::number("--pin-dbm", s))?;
+    let available = 1e-3 * 10f64.powf(dbm / 10.);
+    let peak = (8. * available * rs).sqrt();
+    if !peak.is_finite() || peak <= 0. {
+        return Err("--pin-dbm produces an unrepresentable drive".into());
+    }
+    Ok((dbm, available, peak))
+}
+
 pub(super) fn run(
     deck: &mut LoadedDeck,
     flags: &Flags,
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
+    let load_pull = flags.contains_key("--load-pull");
+    let hot_s = flags.contains_key("--hot-s");
+    if hot_s && load_pull {
+        return Err("--hot-s is incompatible with --load-pull".into());
+    }
+    if hot_s || load_pull {
+        validate_fixed_drive(flags, if hot_s { "--hot-s" } else { "--load-pull" })?;
+    }
+    if hot_s {
+        required(flags, "--pin-dbm")?;
+    }
+    if !hot_s
+        && ["--phase-deg", "--predict-gamma"]
+            .iter()
+            .any(|k| flags.contains_key(*k))
+    {
+        return Err("--phase-deg and --predict-gamma require --hot-s".into());
+    }
+    if !load_pull
+        && ["--gamma", "--harmonic-loads"]
+            .iter()
+            .any(|k| flags.contains_key(*k))
+    {
+        return Err("--gamma and --harmonic-loads require --load-pull".into());
+    }
+    if !hot_s && !load_pull && flags.contains_key("--pin-dbm") {
+        return Err("--pin-dbm requires --hot-s or --load-pull".into());
+    }
+    let qphb = flags.get("--engine").is_some_and(|s| s == "qphb");
+    let blocker = flags.get("--blocker");
+    if blocker.is_some() && !qphb {
+        return Err("--blocker requires --engine qphb".into());
+    }
+    if flags.contains_key("--wanted-dbm") && blocker.is_none() {
+        return Err("--wanted-dbm requires --blocker".into());
+    }
     if flags.contains_key("--nf") {
         return super::hb::rf_noise(deck, flags, table, workers);
     }
@@ -305,11 +429,24 @@ pub(super) fn run(
         Ok(v)
     };
     let f2 = flags.get("--ip3").map(|_| positive("--ip3")).transpose()?;
-    if !compression && f2.is_none() {
-        return Err("RF extraction requires --p1db or --ip3 F2".into());
+    if !hot_s && !load_pull && !compression && f2.is_none() && blocker.is_none() {
+        return Err(
+            "RF extraction requires --p1db, --ip3 F2, --blocker F2, --hot-s or --load-pull".into(),
+        );
     }
-    let rs = positive("--rs")?;
-    let rl = positive("--rl")?;
+    let ports = deck.rf.analyzed_ports();
+    if ports.len() != 2 {
+        return Err("RF extraction requires two analyzed RF ports".into());
+    }
+    let impedance = |key, default| {
+        if (hot_s || load_pull) && !flags.contains_key(key) {
+            Ok(default)
+        } else {
+            positive(key)
+        }
+    };
+    let rs = impedance("--rs", ports[0].z0)?;
+    let rl = impedance("--rl", ports[1].z0)?;
     let (f1, hb_harmonics) = match flags
         .get("--engine")
         .map(String::as_str)
@@ -321,6 +458,12 @@ pub(super) fn run(
             }
             (positive("--f1")?, None)
         }
+        "qphb" => {
+            if compression || flags.contains_key("--samples") {
+                return Err("qphb supports --ip3 and --blocker power sweeps".into());
+            }
+            (super::hb::fundamental(deck, flags)?, None)
+        }
         "hb" => {
             if flags.contains_key("--samples") {
                 return Err("--samples requires the shooting engine".into());
@@ -331,23 +474,20 @@ pub(super) fn run(
             }
             (fund, Some(k))
         }
-        _ => return Err("--engine requires shooting or hb".into()),
+        _ => return Err("--engine requires shooting, hb, qphb or envlp".into()),
     };
     if f2.is_some_and(|v| v == f1 || v == 2. * f1) {
         return Err("F2 must be distinct from F1 and 2 F1".into());
     }
     let opt = |k, default| flags.get(k).map_or(Ok(default), |s| crate::number(k, s));
     let start = opt("--start-dbm", -50.)?;
-    let stop = opt("--stop-dbm", 20.)?;
+    let stop = opt("--stop-dbm", if qphb { -20. } else { 20. })?;
     let step = opt("--step-db", 3.)?;
     let samples = flags
         .get("--samples")
         .map_or(Ok(64), |s| s.parse::<usize>())?;
     if stop <= start || step <= 0. || start + step <= start || !(20..=65536).contains(&samples) {
         return Err("require increasing dBm limits, positive step and 20..65536 samples".into());
-    }
-    if deck.rf.analyzed_ports().len() != 2 {
-        return Err("RF extraction requires two analyzed RF ports".into());
     }
     if deck
         .elements()
@@ -359,7 +499,7 @@ pub(super) fn run(
             _ => false,
         })
     {
-        return Err("RF extraction requires DC bias sources and a single swept RF drive".into());
+        return Err("RF extraction requires DC bias sources and RF port drive".into());
     }
     // Stage Newton residuals must resolve the much smaller mixing product.
     // Use tighter RF defaults while honoring explicit deck tolerances.
@@ -368,6 +508,7 @@ pub(super) fn run(
             .entry(key.into())
             .or_insert_with(|| default.into());
     }
+    deck.rf.load_pull = load_pull;
     deck.rf.ports[0].z0 = rs;
     deck.rf.ports[1].z0 = rl;
     let mut sweep = Sweep {
@@ -380,7 +521,16 @@ pub(super) fn run(
         workers,
         strobes: Default::default(),
     };
-    let gain = sweep.reference_gain()?;
+    if hot_s {
+        return hot_s::run(&sweep, flags, table);
+    }
+    if load_pull {
+        return load_pull::run(&sweep, flags, table);
+    }
+    if qphb {
+        return qp::run(&sweep, flags, table, f2, start..=stop, step);
+    }
+    let gain = sweep.reference_gain(f1)?;
     let mut p1db = None;
     let mut iip3 = None;
     let mut previous_im3: Option<(f64, f64)> = None;
@@ -395,10 +545,7 @@ pub(super) fn run(
         if let Some(im3) = im3.filter(|_| (pout - linear).abs() <= 0.05) {
             if let Some((last_pin, last_im3)) = previous_im3 {
                 let step_db = pin - last_pin;
-                let slope_error = (im3 - last_im3) / step_db - 3.;
-                // Adjacent extrapolated intercepts must agree within 0.05 dB.
-                let stable = (0.5 * slope_error * step_db).abs() <= 0.05;
-                if slope_error.abs() <= 0.1 && stable {
+                if cubic_slope(step_db, im3 - last_im3) {
                     iip3 = Some(pin + 0.5 * (linear - im3));
                 }
             }

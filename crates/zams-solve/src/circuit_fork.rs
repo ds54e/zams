@@ -150,6 +150,13 @@ impl Circuit {
             layout.nodes(&[d.vdd, d.pad, d.vss]);
             layout.words(&[d.coupling as u64, d.partition.into(), d.domain.into()]);
             params.numbers(&[d.resistance, d.rz, d.transition, d.supply_tol]);
+            if d.trise.is_some() || d.tfall.is_some() {
+                params.bytes(b"driver edge times");
+                params.words(&[
+                    d.trise.map_or(u64::MAX, f64::to_bits),
+                    d.tfall.map_or(u64::MAX, f64::to_bits),
+                ]);
+            }
         }
         layout.word(self.drivers.len() as u64);
         for t in self.transitions.iter() {
@@ -273,8 +280,29 @@ impl Core {
         }
         layout.word(self.norton_ports.len() as u64);
         for port in &self.norton_ports {
-            layout.nodes(&[port.node]);
+            if port.return_node != GROUND {
+                layout.bytes(b"Norton return");
+                layout.nodes(&[port.return_node]);
+            }
+            if port.ref_node == GROUND {
+                layout.nodes(&[port.node]);
+            } else {
+                layout.nodes(&[port.node, port.ref_node]);
+            }
+            if !port.levels.is_empty() {
+                params.bytes(b"Norton levels");
+                params.numbers(&port.levels);
+                params.word(port.direction as u64);
+            }
+            if let Some(slope) = port.slope {
+                params.bytes(b"Norton slope");
+                params.word(slope.to_bits());
+            }
             params.numbers(&[port.g_pub, port.delta_abs, port.delta_rel]);
+            if port.transition != 0. {
+                params.bytes(b"Norton ramp");
+                params.numbers(&[port.transition]);
+            }
         }
         layout.word(self.sources.len() as u64);
         for (a, b, src) in &self.sources {

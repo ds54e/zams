@@ -107,6 +107,9 @@ fn voltage_driven_diode_branch_shot_noise_matches_bessel_i0() -> Result<()> {
 const B: f64 = 0.6;
 struct Mixer([Node; 3]);
 impl DeviceEval for Mixer {
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
     fn nodes(&self) -> &[Node] {
         &self.0
     }
@@ -119,6 +122,9 @@ impl DeviceEval for Mixer {
     fn has_nonlinear_charge(&self) -> bool {
         false
     }
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        row == 2 && col < 2
+    }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         let gain = 1. + B * p.x[0];
         s.f[2] = -gain * p.x[1];
@@ -126,6 +132,58 @@ impl DeviceEval for Mixer {
         s.jf[7] = -gain;
         EvalFlags::default()
     }
+}
+
+#[test]
+fn driven_hundred_charge_rows_accept_decay_and_reject_one_growing_mode() -> Result<()> {
+    let hz = 0.3 * F0;
+    for unstable in [false, true] {
+        let mut stable_psds = Vec::new();
+        for workers in [1, 20] {
+            // Build afresh so both worker counts must compute the certificate.
+            let mut b = CircuitBuilder::new();
+            let pump = b.node("pump");
+            b.voltage(pump, GROUND, tone(0., 1., 90.)?);
+            let rc: Vec<_> = (0..100)
+                .map(|i| {
+                    let node = b.node(&format!("rc{i}"));
+                    b.resistor(node, GROUND, 1.);
+                    b.capacitor(node, GROUND, T);
+                    node
+                })
+                .collect();
+            // Periodic feedforward leaves the RC exponents at -1 per period.
+            // A negative shunt on the last row changes just its exponent to +1.
+            b.device(Box::new(Mixer([pump, rc[0], rc[99]])));
+            if unstable {
+                b.vccs(rc[99], GROUND, rc[99], GROUND, -2.);
+            }
+            let c = b.build()?;
+            c.set_osdi_workers(workers);
+            let orbit = c.harmonic_balance(F0, 1)?;
+            let result = c.hb_pnoise(&orbit, hz, rc[0], |_, _| {
+                assert!(!unstable, "integrated noise on an unstable orbit");
+                Ok(vec![NoiseSource::between(
+                    rc[0],
+                    GROUND,
+                    NoiseSpectrum::White(1.),
+                )])
+            });
+            if unstable {
+                assert_eq!(result.unwrap_err().to_string(), crate::error(
+                    "HB PNoise requires a stable orbit with all Floquet multipliers inside the unit circle"
+                ).to_string());
+            } else {
+                let pt = result?;
+                close(pt.output_psd, 1. / (1. + (TAU * hz * T).powi(2)), 1e-7);
+                stable_psds.push([pt.output_psd.to_bits(), pt.half_band_psd.to_bits()]);
+            }
+        }
+        if !unstable {
+            assert_eq!(stable_psds[0], stable_psds[1]);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -151,11 +209,11 @@ fn phase_sensitive_correlation_and_inner_band_diagnostic() -> Result<()> {
                 let phase = TAU * F0 * t + angle;
                 assert!((x[pump.0] - phase.cos()).abs() < 1e-14);
                 let (i, n) = if phases < 32 {
-                    (phases, 32)
+                    (phases as f64, 32)
                 } else {
-                    (phases - 32, 33)
+                    ((phases - 32) as f64 + std::f64::consts::FRAC_1_SQRT_2, 33)
                 };
-                assert_eq!(t, i as f64 / n as f64 * T);
+                assert_eq!(t, i / n as f64 * T);
                 phases += 1;
                 Ok(vec![NoiseSource::between(
                     input,
@@ -211,7 +269,12 @@ fn rejects_invalid_and_colored_sources_even_at_zero_gain() -> Result<()> {
         .unwrap_err()
         .to_string()
     };
-    assert!(check(NoiseSpectrum::Flicker, GROUND, 0.).contains("1/f"));
+    assert!(check(
+        NoiseSpectrum::Flicker(PowerLaw { pwr: -1., exp: 1. }),
+        GROUND,
+        0.
+    )
+    .contains("1/f"));
     for psd in [-1., f64::INFINITY, f64::NAN] {
         assert!(check(NoiseSpectrum::White(psd), out, 1.).contains("density"));
     }
@@ -242,6 +305,17 @@ fn sg13g2_psp103_mixer_vs_shooting_time_average(
         .unwrap_err();
     assert!(err.to_string().contains("1/f"), "{err}");
 
+    let native = stock.hb_pnoise_devices(&orbit, hz, [(out, GROUND); 2])?;
+    let shooting = |workers| {
+        shoot_noise(stock.clone(), workers, 512.)?.pnoise_devices(
+            hz,
+            out,
+            NoiseReadout::TimeAverage,
+        )
+    };
+    let psd = shooting(1)?;
+    close(psd, native.output_psd[0][0].re, 1e-3);
+    assert_eq!(psd.to_bits(), shooting(20)?.to_bits());
     // Disable only the number/mobility fluctuation noise on the TT card.
     for (key, v) in &mut deck.models.get_mut("sg13g2_lv_nmos_psp").unwrap().numeric {
         if matches!(
@@ -296,6 +370,7 @@ fn sg13g2_psp103_mixer_vs_shooting_time_average(
     };
     let one = solve(1)?;
     let twenty = solve(20)?;
+    assert!(native.output_psd[0][0].re > one.output_psd);
     assert_eq!(one.output_psd.to_bits(), twenty.output_psd.to_bits());
     assert_eq!(one.half_band_psd.to_bits(), twenty.half_band_psd.to_bits());
     c.set_osdi_workers(1);
@@ -412,6 +487,169 @@ fn rejects_aliased_white_density_on_a_cosine_pump() -> Result<()> {
 }
 
 #[test]
+fn weakly_modulated_conductance_has_stationary_noise() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let pump = b.node("pump");
+    let out = b.node("out");
+    b.voltage(pump, GROUND, tone(0., 1e-5, 90.)?);
+    b.resistor(out, GROUND, 0.5);
+    b.device(Box::new(Mixer([pump, out, out])));
+    b.capacitor(out, GROUND, T);
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(F0, 4)?;
+    let hz = F0 / 4.;
+    let point = c.hb_pnoise(&orbit, hz, out, |_, _| {
+        Ok(vec![NoiseSource::between(
+            out,
+            GROUND,
+            NoiseSpectrum::White(1.),
+        )])
+    })?;
+    // Net conductance is 1 - B * V(pump). The PSD correction to the
+    // unmodulated RC response is second order in the zero-mean pump.
+    close(point.output_psd, 1. / (1. + (TAU * hz * T).powi(2)), 1e-9);
+    Ok(())
+}
+
+#[test]
+fn nonlinear_conductance_pocket_between_floquet_samples() -> Result<()> {
+    conductance_pocket(PocketLoad::None, 0., 1)
+}
+
+#[test]
+fn decoupled_algebraic_variation_cannot_certify_the_pocket() -> Result<()> {
+    conductance_pocket(PocketLoad::Algebraic, 0., 1)
+}
+
+#[test]
+fn unilateral_cascade_cannot_certify_an_upstream_pocket() -> Result<()> {
+    conductance_pocket(PocketLoad::Buffered, 0., 1)
+}
+
+#[test]
+fn tiny_sampled_modulation_cannot_certify_a_negative_pocket() -> Result<()> {
+    for workers in [1, 20] {
+        for modulation in [1e-7, 1e-3] {
+            conductance_pocket(PocketLoad::None, modulation, workers)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_diode_bias_rail_has_stationary_noise_beside_a_pumped_load() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [supply, bias, pump, load] = ["supply", "bias", "pump", "load"].map(|name| b.node(name));
+    b.voltage(supply, GROUND, Source::Dc(0.5));
+    b.resistor(supply, bias, 1000.);
+    b.diode(bias, GROUND, 1e-12, 0.025);
+    b.capacitor(bias, GROUND, 1e-10);
+    b.voltage(pump, GROUND, tone(0., 1., 90.)?);
+    b.device(Box::new(Mixer([pump, load, load])));
+    b.resistor(load, GROUND, 0.25);
+    b.capacitor(load, GROUND, T);
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(F0, 1)?;
+    assert!(orbit.harmonics[1..]
+        .iter()
+        .all(|h| h[bias.0] == Z::default()));
+    let hz = F0 / 4.;
+    let point = c.hb_pnoise(&orbit, hz, bias, |_, _| {
+        Ok(vec![NoiseSource::between(
+            bias,
+            GROUND,
+            NoiseSpectrum::White(1.),
+        )])
+    })?;
+    let g = 1e-3 + 1e-12 / 0.025 * (orbit.harmonics[0][bias.0].re / 0.025).exp();
+    close(
+        point.output_psd,
+        1. / (g * g + (TAU * hz * 1e-10).powi(2)),
+        1e-7,
+    );
+    Ok(())
+}
+
+enum PocketLoad {
+    None,
+    Algebraic,
+    Buffered,
+}
+
+fn conductance_pocket(load: PocketLoad, modulation: f64, workers: usize) -> Result<()> {
+    // Along the exact orbit u=0, the probe obeys T du/dt = -g(p) u,
+    // p = cos(2πt/T). Center the pocket halfway between 130-point samples:
+    // both starting grids and the first refinement see only the positive shunt.
+    struct Pocket([Node; 2], f64);
+    impl DeviceEval for Pocket {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn noise_capability(&self) -> crate::NoiseCapability {
+            crate::NoiseCapability::WhiteOnly
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            let width = 1e-4;
+            let z = (p.x[0] + (PI / 130.).cos()) / width;
+            s.f[1] = self.1 * p.x[0] * p.x[1];
+            s.jf[2] = self.1 * p.x[1];
+            s.jf[3] = self.1 * p.x[0];
+            if z.abs() < 1. {
+                let bump = 1. - z * z;
+                let g = -0.2 * bump.powi(3);
+                s.f[1] += g * p.x[1];
+                s.jf[2] += 1.2 * z * bump.powi(2) * p.x[1] / width;
+                s.jf[3] += g;
+            }
+            EvalFlags::default()
+        }
+    }
+    let mut b = CircuitBuilder::new();
+    let p = b.node("pump");
+    let u = b.node("probe");
+    b.voltage(p, GROUND, tone(0., 1., 90.)?);
+    b.capacitor(u, GROUND, T);
+    // On |z| < 1/2 the negative shunt exceeds 0.08 S in magnitude
+    // for more than 0.001 of a period, outweighing this 1e-5 S shunt.
+    b.resistor(u, GROUND, 1e5);
+    b.device(Box::new(Pocket([p, u], modulation)));
+    if !matches!(load, PocketLoad::None) {
+        // Both loads share the pump. The buffer also senses u, but neither
+        // load feeds back into the probe equation or changes its exponent.
+        let v = b.node("downstream");
+        if matches!(load, PocketLoad::Buffered) {
+            b.vccs(v, GROUND, u, GROUND, 1.);
+            b.capacitor(v, GROUND, T);
+        }
+        b.resistor(v, GROUND, 0.25);
+        b.device(Box::new(Mixer([p, v, v])));
+    }
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(F0, 1)?;
+    c.set_osdi_workers(workers);
+    let err = c
+        .hb_pnoise(&orbit, F0 / 4., u, |_, _| {
+            panic!("certified decay despite a negative period-average conductance")
+        })
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Floquet") && (msg.contains("stable orbit") || msg.contains("undecidable")),
+        "{msg}"
+    );
+    Ok(())
+}
+
+#[test]
 fn unstable_negative_conductance_has_no_stationary_psd() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let out = b.node("out");
@@ -442,7 +680,7 @@ fn unstable_negative_conductance_has_no_stationary_psd() -> Result<()> {
 
 #[test]
 fn flicker_descriptor_with_zero_sampled_power_rejected_before_integration() -> Result<()> {
-    struct NarrowFlicker([Node; 1]);
+    struct NarrowFlicker([Node; 1], crate::NoiseCapability);
     impl DeviceEval for NarrowFlicker {
         fn nodes(&self) -> &[Node] {
             &self.0
@@ -459,23 +697,33 @@ fn flicker_descriptor_with_zero_sampled_power_rejected_before_integration() -> R
         fn evaluate(&self, _: &EvalPoint<'_>, _: &mut LocalStamp) -> EvalFlags {
             EvalFlags::default()
         }
-        fn declares_flicker_noise(&self) -> bool {
-            true
+        fn noise_capability(&self) -> crate::NoiseCapability {
+            self.1
         }
         fn flicker_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, crate::PowerLaw)>> {
             panic!("evaluated power despite a static declaration")
         }
     }
-    let mut b = CircuitBuilder::new();
-    let p = b.node("pump");
-    b.voltage(p, GROUND, tone(0., 1., 90.)?);
-    b.device(Box::new(NarrowFlicker([p])));
-    let c = b.build()?;
-    let orbit = c.harmonic_balance(F0, 1)?;
-    let err = c
-        .hb_pnoise(&orbit, F0 / 3., p, |_, _| panic!("evaluated white noise"))
-        .unwrap_err();
-    assert!(err.to_string().contains("declared 1/f"), "{err}");
+    for (capability, message) in [
+        (crate::NoiseCapability::Colored, "declared 1/f"),
+        (
+            crate::NoiseCapability::Unknown,
+            "unknown device noise capability",
+        ),
+    ] {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("pump");
+        b.voltage(p, GROUND, tone(0., 1., 90.)?);
+        b.device(Box::new(NarrowFlicker([p], capability)));
+        let c = b.build()?;
+        let orbit = c.harmonic_balance(F0, 1)?;
+        let err = c
+            .hb_pnoise(&orbit, F0 / 3., p, |_, _| panic!("evaluated white noise"))
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        let err = c.hb_auto_pnoise(&orbit).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
     Ok(())
 }
 
@@ -567,5 +815,349 @@ fn growing_delayed_reflections_have_no_stationary_noise() -> Result<()> {
         })
         .unwrap_err();
     assert!(err.to_string().contains("wave feedback"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn white_noise_common_grid_multiple_is_unresolved() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(F0, 1)?;
+    let err = c
+        .hb_pnoise(&orbit, F0 / 3., out, |t, _| {
+            Ok(vec![NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::White(1. + 0.9 * (TAU * 1056. * t / T).cos()),
+            )])
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("unresolved HB PNoise"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn lightly_growing_lc_poles_have_no_stationary_psd() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.capacitor(out, GROUND, 1.);
+    b.inductor(out, GROUND, 1. / (3.5_f64.powi(2) + 0.0005_f64.powi(2)));
+    b.vccs(out, GROUND, out, GROUND, -0.001);
+    let drive = AnalyticWaveform::parse("sin", &[0., 1., 1.], 1. / 1024., 1.)?;
+    b.current(GROUND, out, Source::Analytic(drive));
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(1., 8)?;
+    for hz in [0.1, 0.2] {
+        let err = c
+            .hb_pnoise(&orbit, hz, out, |_, _| panic!("integrated unstable noise"))
+            .unwrap_err();
+        assert!(err.to_string().contains("continuous-time poles"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pumped_shunt_with_linear_rc_filter_or_lc_tank_has_stationary_noise() -> Result<()> {
+    for tank in [false, true] {
+        let mut b = CircuitBuilder::new();
+        let pump = b.node("pump");
+        let out = b.node("out");
+        b.voltage(pump, GROUND, tone(0., 1., 90.)?);
+        b.device(Box::new(Mixer([pump, out, out])));
+        b.resistor(out, GROUND, 0.25);
+        // A weakly modulated transfer into the adjacent linear charge/flux
+        // row shrinks quadratically with the Floquet mesh spacing.
+        b.capacitor(out, GROUND, 16. * T);
+        if tank {
+            b.inductor(out, GROUND, 4. * T);
+        } else {
+            let filter = b.node("filter");
+            b.resistor(out, filter, 5e4);
+            b.resistor(filter, GROUND, 1.);
+            b.capacitor(filter, GROUND, T);
+        }
+        let c = b.build()?;
+        let orbit = c.harmonic_balance(F0, 1)?;
+        let point = c.hb_pnoise(&orbit, F0 / 4., out, |_, _| {
+            Ok(vec![NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::White(1.),
+            )])
+        })?;
+        assert!(point.output_psd.is_finite() && point.output_psd > 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn modulated_power_law_mixer_cross_spectrum() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [pump, input, out] = ["pump", "in", "out"].map(|s| b.node(s));
+    b.voltage(pump, GROUND, tone(0., 1., 90.)?);
+    b.resistor(input, GROUND, 1.);
+    b.resistor(out, GROUND, 1.);
+    b.device(Box::new(Mixer([pump, input, out])));
+    let c = b.build()?;
+    let hz = 0.3 * F0;
+    let a = 0.8;
+    let noise = |t: f64, _: &[f64]| {
+        let amplitude = 1. - a * (TAU * F0 * t).sin();
+        Ok(vec![NoiseSource::between(
+            input,
+            GROUND,
+            NoiseSpectrum::PowerLaw(PowerLaw {
+                pwr: amplitude * amplitude,
+                exp: 1.,
+            }),
+        )])
+    };
+    // Input envelope 1-a sin(theta). Output multiplies that by 1+B cos(theta),
+    // so +/-2 also contribute even though the mixer only needs K=1.
+    let density = |r: f64| (hz + r * F0).abs().recip();
+    let sum = density(-1.) + density(1.);
+    let s_in = density(0.) + (a / 2_f64).powi(2) * sum;
+    let s_out = s_in + (B / 2.).powi(2) * sum + (a * B / 4.).powi(2) * (density(-2.) + density(2.));
+    let im = a * B / 4. * (density(1.) - density(-1.));
+    let solve = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 1)?;
+        let point = c.hb_pnoise_cross(&orbit, hz, (out, GROUND), (input, GROUND), noise)?;
+        let s = point.output_psd;
+        close(s[0][0].re, s_out, 1e-12);
+        close(s[1][1].re, s_in, 1e-12);
+        close(s[0][1].re, s_in, 1e-12);
+        close(s[0][1].im, im, 1e-12);
+        assert_eq!(s[1][0], s[0][1].conj());
+        close(point.half_band_psd[0][0].re, s_in, 1e-12);
+        let diff = c.hb_pnoise(&orbit, hz, (out, input), noise)?;
+        close(diff.output_psd, s_out - s_in, 1e-12);
+        Ok([s, point.half_band_psd]
+            .map(|m| m.map(|row| row.map(|z| [z.re.to_bits(), z.im.to_bits()]))))
+    };
+    assert_eq!(solve(1)?, solve(20)?);
+    Ok(())
+}
+
+#[test]
+fn signed_power_law_rejects_equal_power_aliases() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let hz = 0.3 * F0;
+    let solve = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 1)?;
+        assert_eq!(orbit.pnoise_sample_count(), 32);
+        let modulated = |orbit: &HarmonicBalance, h: f64| {
+            c.hb_pnoise(orbit, hz, out, |t, _| {
+                Ok(vec![NoiseSource {
+                    rows: vec![(out, (h * TAU * F0 * t).cos())],
+                    spectrum: NoiseSpectrum::PowerLaw(PowerLaw { pwr: 1., exp: 1. }),
+                }])
+            })
+        };
+        // 65 = 2*32 + 1 = 2*33 - 1. Both grids put 1/4 power in each
+        // of the ±1 bins, just like the resolved fundamental.
+        let err = modulated(&orbit, 65.).unwrap_err();
+        assert!(err.to_string().contains("unresolved HB PNoise"), "{err}");
+
+        // Resolve the same signed modulation on a larger grid. Folding it
+        // at ±1 instead of ±65 would overstate the PSD by about 71.43x.
+        let fine = c.harmonic_balance(F0, 16)?;
+        let mut bits = Vec::new();
+        for (grid, h) in [(&orbit, 1.), (&fine, 65.)] {
+            let pt = modulated(grid, h)?;
+            let expected = 0.25 * ((h * F0 - hz).recip() + (h * F0 + hz).recip());
+            close(pt.output_psd, expected, 1e-12);
+            close(pt.half_band_psd, expected, 1e-12);
+            bits.push([pt.output_psd.to_bits(), pt.half_band_psd.to_bits()]);
+        }
+        Ok(bits)
+    };
+    assert_eq!(solve(1)?, solve(20)?);
+    Ok(())
+}
+
+#[test]
+fn power_law_rejects_dc_inconsistent_and_aliased_modulation() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let hb = c.harmonic_balance(F0, 1)?;
+    let check = |hz, law: &dyn Fn(f64) -> PowerLaw| {
+        c.hb_pnoise(&hb, hz, out, |t, _| {
+            Ok(vec![NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::PowerLaw(law(t)),
+            )])
+        })
+        .unwrap_err()
+        .to_string()
+    };
+    for hz in [0., F0] {
+        assert!(check(hz, &|_| PowerLaw { pwr: 0., exp: 1. }).contains("singular"));
+    }
+    assert!(check(F0 / 3., &|t| PowerLaw {
+        pwr: 1.,
+        exp: 1. + t / T
+    })
+    .contains("inconsistent"));
+    let m = hb.pnoise_sample_count() as f64;
+    assert!(check(F0 / 3., &|t| PowerLaw {
+        pwr: 1. + 0.9 * (TAU * m * t / T).cos(),
+        exp: 1.
+    })
+    .contains("unresolved"));
+    Ok(())
+}
+
+fn shoot_noise(c: Circuit, workers: usize, steps: f64) -> Result<ForcedOrbit> {
+    let sim = Simulator::new(
+        c,
+        Config {
+            osdi_workers: workers,
+            initial_step: T / steps,
+            max_step: T / steps,
+            adaptive: false,
+            ..Config::default()
+        },
+        vec![],
+        true,
+    )?;
+    ForcedOrbit::shoot(
+        &sim,
+        Shooting {
+            period: T,
+            max_newton: 8,
+            atol: 1e-12,
+            rtol: 1e-10,
+        },
+    )
+}
+
+#[test]
+fn shooting_flicker_mixer_matches_hb_on_short_last_step() -> Result<()> {
+    let solve = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [pump, input, out] = ["pump", "in", "out"].map(|s| b.node(s));
+        b.voltage(pump, GROUND, tone(0., 1., 90.)?);
+        b.resistor(input, GROUND, 1.);
+        b.capacitor(input, GROUND, T / 3.);
+        b.resistor(out, GROUND, 1.);
+        b.device(Box::new(Mixer([pump, input, out])));
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance(F0, 4)?;
+        let orbit = shoot_noise(c.clone(), workers, 256.375)?;
+        let noise = |t: f64, x: &[f64]| {
+            let pwr = (1. - 0.8 * (TAU * F0 * t).sin()).powi(2);
+            Ok(vec![
+                NoiseSource {
+                    rows: vec![(input, 1.), (out, -0.25 * x[pump.0])],
+                    spectrum: NoiseSpectrum::Flicker(PowerLaw { pwr, exp: 1.2 }),
+                },
+                NoiseSource::between(out, GROUND, NoiseSpectrum::White(1e-11)),
+            ])
+        };
+        let mut bits = Vec::new();
+        for hz in [0.3 * F0, 1.03 * F0] {
+            let reference = c.hb_pnoise(&hb, hz, out, noise)?.output_psd;
+            let actual = orbit.pnoise(hz, out, NoiseReadout::TimeAverage, noise)?;
+            close(actual, reference, 1e-3);
+            bits.push(actual.to_bits());
+        }
+        Ok(bits)
+    };
+    assert_eq!(solve(1)?, solve(20)?);
+    Ok(())
+}
+
+#[test]
+fn sampled_flicker_matches_signed_rc_alias_sum() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.capacitor(out, GROUND, T / 2.);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let hb = c.harmonic_balance(F0, 2)?;
+    let noise = |_: f64, _: &[f64]| {
+        Ok(vec![NoiseSource::between(
+            out,
+            GROUND,
+            NoiseSpectrum::Flicker(PowerLaw { pwr: 1., exp: 1. }),
+        )])
+    };
+    for hz in [0.25 * F0, 0.5 * F0] {
+        let mut reference = 0.;
+        for k in -20..20 {
+            let f = (hz + f64::from(k) * F0).abs();
+            reference += c.hb_pnoise(&hb, f, out, noise)?.output_psd;
+        }
+        let solve = |workers| {
+            shoot_noise(c.clone(), workers, 256.375)?.pnoise(hz, out, NoiseReadout::Sampled, noise)
+        };
+        let actual = solve(1)?;
+        close(actual, reference, 1e-3);
+        assert_eq!(actual.to_bits(), solve(20)?.to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn shooting_flicker_exact_tr_bdf2_on_unequal_intervals() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    let orbit = shoot_noise(b.build()?, 1, 5.25)?;
+    let mesh: Vec<_> = orbit.samples().map(|(t, _)| t / T).collect();
+    assert_eq!(mesh.len(), 7);
+    let amplitude = |u: f64| 1. + 0.8 * (TAU * u).sin();
+    // Pure algebraic transfer is one. Directly integrate each signed tone
+    // with h times [1/(2√2), 1/(2√2), 1-1/√2], including the short tail.
+    let mut reference = 0.;
+    let w = 0.5 / 2_f64.sqrt();
+    for k in -2..=2 {
+        let mut gain = Z::default();
+        for pair in mesh.windows(2) {
+            let h = pair[1] - pair[0];
+            for (u, weight) in [(0., w), (crate::GAMMA, w), (1., 1. - 2. * w)] {
+                let time = pair[0] + h * u;
+                gain +=
+                    super::super::phase(TAU * f64::from(k) * time) * (h * weight * amplitude(time));
+            }
+        }
+        reference += gain.norm2() / ((0.25 + f64::from(k)) * F0).abs();
+    }
+    let solve = |hz, exp: &dyn Fn(f64) -> f64| {
+        orbit.pnoise(hz, out, NoiseReadout::TimeAverage, |t, _| {
+            Ok(vec![NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::Flicker(PowerLaw {
+                    pwr: amplitude(t / T).powi(2),
+                    exp: exp(t),
+                }),
+            )])
+        })
+    };
+    close(solve(F0 / 4., &|_| 1.)?, reference, 1e-12);
+    for hz in [0., F0] {
+        assert!(solve(hz, &|_| 1.)
+            .unwrap_err()
+            .to_string()
+            .contains("singular"));
+    }
+    assert!(solve(F0 / 4., &|t| t / T).is_err());
+    assert!(solve(F0 / 4., &|_| f64::NAN).is_err());
     Ok(())
 }

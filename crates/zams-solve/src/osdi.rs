@@ -5,6 +5,7 @@ pub use mismatch::{PelgromMismatch, PelgromParameter};
 #[path = "osdi/scatter.rs"]
 mod scatter;
 use super::*;
+use crate::linear::{parallel_chunks, CHUNK_CSC, CHUNK_ROWS};
 use crate::tral::{Anchor, Baseline, Gauge};
 use std::{path::Path, time::Duration};
 use zams_osdi::{
@@ -84,8 +85,25 @@ impl std::fmt::Debug for ArenaRecipe {
     }
 }
 impl ArenaRecipe {
-    fn configure_model(&self) -> Result<zams_osdi::InstanceBuilder> {
+    // Replay all inputs (including aliases) so the last assignment wins in
+    // card units. For an omitted axis the post-setup default is only a
+    // candidate. The stencil checks its explicit center against the original.
+    pub(super) fn model_axis_value(&self, axis: &str, default: f64) -> Result<f64> {
         let mut b = self.library.instance(&self.model).map_err(native_error)?;
+        b.set_real_param(ParamScope::Model, axis, default)
+            .map_err(native_error)?;
+        self.apply_model_inputs(&mut b)?;
+        b.get_real_param(ParamScope::Model, axis)
+            .map_err(native_error)
+    }
+
+    pub(super) fn configure_model(&self) -> Result<zams_osdi::InstanceBuilder> {
+        let mut b = self.library.instance(&self.model).map_err(native_error)?;
+        self.apply_model_inputs(&mut b)?;
+        Ok(b)
+    }
+
+    fn apply_model_inputs(&self, b: &mut zams_osdi::InstanceBuilder) -> Result<()> {
         if let Some(tnom) = self.tnom_c {
             if !self
                 .inputs
@@ -107,7 +125,7 @@ impl ArenaRecipe {
             b.set_string_param(ParamScope::Model, name, val)
                 .map_err(native_error)?;
         }
-        Ok(b)
+        Ok(())
     }
     pub(super) fn build(&self) -> Result<OsdiArena> {
         let b = match &self.configured {
@@ -418,6 +436,79 @@ impl Circuit {
         Ok(power)
     }
 
+    pub(crate) fn require_clocked_declarations(&self) -> Result<()> {
+        if self
+            .core
+            .devices
+            .iter()
+            .any(|d| d.0.noise_capability() == crate::NoiseCapability::Unknown)
+        {
+            return Err(error("unknown device noise capability"));
+        }
+        if let Some(native) = &self.workspace.lock().unwrap().native {
+            for ((recipe, _), arena) in self
+                .core
+                .recipes
+                .iter()
+                .zip(&mut native.pool.lock().unwrap().devices)
+            {
+                if arena.noise_capability() != zams_osdi::NoiseCapability::WhiteOnly
+                    && !Self::supports_psp_flicker(recipe, arena)?
+                {
+                    arena
+                        .require_white_noise_declarations()
+                        .map_err(native_error)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_psp_flicker(recipe: &ArenaRecipe, arena: &mut OsdiArena) -> Result<bool> {
+        Ok(recipe.library.is_pinned_psp103(&recipe.model)
+            && arena
+                .get_int_param(ParamScope::Model, "swgeo")
+                .map_err(native_error)?
+                == 1)
+    }
+
+    pub(crate) fn require_white_declarations(
+        &self,
+        analysis: &str,
+        autonomous: bool,
+    ) -> Result<()> {
+        if self.has_diode_flicker() {
+            return Err(error(format!(
+                "{analysis} does not support diode 1/f flicker noise"
+            )));
+        }
+        self.require_native_white_declarations(autonomous)?;
+        for device in &self.core.devices {
+            let reason = match device.0.noise_capability() {
+                crate::NoiseCapability::WhiteOnly => continue,
+                crate::NoiseCapability::Unknown => "unknown device noise capability",
+                crate::NoiseCapability::Colored => "declared 1/f flicker or colored noise source",
+            };
+            return Err(error(format!("{analysis} requires white noise: {reason}")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_native_white_declarations(&self, autonomous: bool) -> Result<()> {
+        if let Some(native) = &self.workspace.lock().unwrap().native {
+            for arena in &mut native.pool.lock().unwrap().devices {
+                if !autonomous && arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly
+                {
+                    continue;
+                }
+                arena
+                    .require_white_noise_declarations()
+                    .map_err(native_error)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn visit_native_white_noise(
         &self,
         t: f64,
@@ -449,6 +540,103 @@ impl Circuit {
         Ok(())
     }
 
+    pub(crate) fn periodic_device_noise(
+        &self,
+        t: f64,
+        bias: &[f64],
+    ) -> Result<Vec<crate::floquet::NoiseSource>> {
+        use crate::floquet::{NoiseSource, NoiseSpectrum};
+        if self
+            .core
+            .devices
+            .iter()
+            .any(|d| d.0.noise_capability() == crate::NoiseCapability::Unknown)
+        {
+            return Err(error("unknown device noise capability"));
+        }
+        let mut sources = self.hb_local_noise(bias)?;
+        let workspace = self.workspace.lock().unwrap();
+        let Some(native) = &workspace.native else {
+            return Ok(sources);
+        };
+        for ((recipe, _), arena) in self
+            .core
+            .recipes
+            .iter()
+            .zip(&mut native.pool.lock().unwrap().devices)
+        {
+            let local: Vec<_> = arena
+                .scatter()
+                .local_to_external
+                .iter()
+                .map(|&row| bias[row as usize])
+                .collect();
+            let sample = arena.white_noise(&local, t).map_err(native_error)?;
+            for white in sample.sources {
+                sources.push(NoiseSource {
+                    rows: white
+                        .rows
+                        .into_iter()
+                        .map(|(n, w)| (Node(n as usize), w))
+                        .collect(),
+                    spectrum: NoiseSpectrum::White(white.density),
+                });
+            }
+            if arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly {
+                if sample.has_nonzero_colored {
+                    return Err(error("unexpected colored HB OSDI source"));
+                }
+                continue;
+            }
+            if !Self::supports_psp_flicker(recipe, arena)? {
+                return Err(error("unsupported colored HB OSDI noise"));
+            }
+            for (p, n, law) in Self::psp_flicker(arena, &local)? {
+                sources.push(NoiseSource::between(p, n, NoiseSpectrum::PowerLaw(law)));
+            }
+        }
+        Ok(sources)
+    }
+
+    // The pinned PSP103 global card uses EFO/EFEDGEO for the two
+    // DI-SI power laws. Read their 1 Hz powers in descriptor order.
+    fn psp_flicker(arena: &mut OsdiArena, local: &[f64]) -> Result<Vec<(Node, Node, PowerLaw)>> {
+        let tape = arena.noise_tape(local, &[1.]).map_err(native_error)?;
+        let node = |n| {
+            if n == abi::GROUND {
+                GROUND
+            } else {
+                Node(n as usize)
+            }
+        };
+        let mut laws = Vec::with_capacity(2);
+        for ((name, p, n), &pwr) in tape.sources().iter().zip(tape.densities(0).unwrap()) {
+            let key = match name.as_str() {
+                "flicker" => "efo",
+                "flickeredge" => "efedgeo",
+                _ => continue,
+            };
+            let exp = arena
+                .get_real_param(ParamScope::Model, key)
+                .map_err(native_error)?;
+            if !exp.is_finite() {
+                return Err(error("invalid PSP103 flicker exponent"));
+            }
+            laws.push((
+                node(*p),
+                node(*n),
+                PowerLaw {
+                    pwr,
+                    exp: exp.max(0.),
+                },
+            ));
+        }
+        if laws.len() != 2 {
+            return Err(error("missing PSP103 flicker descriptors"));
+        }
+        Ok(laws)
+    }
+
     pub(super) fn native_phase_noise_power(
         &self,
         t: f64,
@@ -469,13 +657,37 @@ impl Circuit {
         Ok(power)
     }
 
-    pub(crate) fn transient_device_noise(&self, bias: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+    pub(crate) fn transient_device_noise(
+        &self,
+        bias: &[f64],
+        mut flicker: Option<&mut Vec<(Node, Node, PowerLaw)>>,
+    ) -> Result<Vec<(Node, Node, f64)>> {
         let mut sources = Vec::new();
+        if let Some(laws) = &mut flicker {
+            for d in &self.core.diodes {
+                if d.kf != 0. {
+                    laws.push((
+                        d.p,
+                        d.n,
+                        PowerLaw {
+                            pwr: d.kf * d.current(bias).abs().powf(d.af),
+                            exp: 1.,
+                        },
+                    ));
+                }
+            }
+        }
         for device in &self.core.devices {
             let local = terminal_bias(device.0.as_ref(), bias);
+            if let Some(laws) = &mut flicker {
+                laws.extend(device.flicker_sources(&local, bias.len())?);
+            } else {
+                device
+                    .require_white(&local, bias.len(), "transient white noise")
+                    .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?;
+            }
             let white = device
-                .require_white(&local, bias.len(), "transient white noise")
-                .and_then(|()| device.white_sources(&local, bias.len()))
+                .white_sources(&local, bias.len())
                 .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?;
             sources.extend(white);
         }
@@ -484,7 +696,7 @@ impl Circuit {
 
     pub(crate) fn add_white_noise(
         &self,
-        seed: u64,
+        config: &crate::Config,
         interval: std::ops::Range<f64>,
         x: &[f64],
         device_sources: &[(Node, Node, f64)],
@@ -492,9 +704,26 @@ impl Circuit {
         history: &mut [f64],
     ) -> Result<f64> {
         use crate::noise::wiener;
+        let Some(seed) = config.noise_seed() else {
+            return Ok(0.);
+        };
         let (t, end) = (interval.start, interval.end);
         let charge =
             |source, density: f64| k * ((0.5 * density).sqrt() * wiener(seed, source, t, end));
+        self.scatter_white_noise(t, x, device_sources, None, history, |i, p| {
+            charge(i, p) * config.noise_scale
+        })
+    }
+
+    pub(crate) fn scatter_white_noise(
+        &self,
+        t: f64,
+        x: &[f64],
+        device_sources: &[(Node, Node, f64)],
+        mut flicker: Option<&mut Vec<(Node, Node, PowerLaw)>>,
+        history: &mut [f64],
+        draw: impl Fn(u64, f64) -> f64,
+    ) -> Result<f64> {
         let mut add = |n, value| inject(history, self.residual_row(n), value);
         // Reserve even streams for primitive resistors. OSDI streams use an
         // instance in netlist order and the original descriptor source index.
@@ -505,7 +734,7 @@ impl Circuit {
             if self.residual_row(p) == self.residual_row(n) {
                 continue;
             }
-            let value = charge(2 * i as u64, 4. * 1.380649e-23 * self.core.temperature / r);
+            let value = draw(2 * i as u64, 4. * 1.380649e-23 * self.core.temperature / r);
             add(p, value);
             add(n, -value);
         }
@@ -515,7 +744,7 @@ impl Circuit {
                 continue;
             }
             let stream = 2 * (self.core.resistors.len() + i) as u64;
-            let value = charge(stream, density);
+            let value = draw(stream, density);
             add(p, value);
             add(n, -value);
         }
@@ -524,7 +753,7 @@ impl Circuit {
         let mut stream = 2 * (self.core.resistors.len() + self.switches.len()) as u64;
         let mut add_source = |p, n, density| {
             if self.residual_row(p) != self.residual_row(n) {
-                let value = charge(stream, density);
+                let value = draw(stream, density);
                 add(p, value);
                 add(n, -value);
             }
@@ -564,8 +793,20 @@ impl Circuit {
                     .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?;
                 Ok(())
             })?;
-            for (i, (_, sample)) in jobs.into_iter().enumerate() {
-                if sample.has_nonzero_colored {
+            for (i, (arena, sample)) in jobs.into_iter().enumerate() {
+                if let Some(laws) = flicker
+                    .as_mut()
+                    .filter(|_| arena.noise_capability() == zams_osdi::NoiseCapability::Colored)
+                {
+                    // Only the pinned global PSP card passed clock qualification.
+                    let local: Vec<_> = arena
+                        .scatter()
+                        .local_to_external
+                        .iter()
+                        .map(|&row| x[row as usize])
+                        .collect();
+                    laws.extend(Self::psp_flicker(arena, &local)?);
+                } else if sample.has_nonzero_colored {
                     return Err(error(format!(
                         "{FATAL_PREFIX} transient white noise requires colored OSDI noise (including 1/f) on instance {i} to be identically zero"
                     )));
@@ -576,7 +817,7 @@ impl Circuit {
                         continue;
                     }
                     let stream = ((i as u64) << 33) | ((src.descriptor_index as u64) << 1) | 1;
-                    let value = charge(stream, src.density);
+                    let value = draw(stream, src.density);
                     for (n, gain) in src.rows {
                         add(Node(n as usize), gain * value);
                     }
@@ -674,29 +915,12 @@ impl Circuit {
             gm_over_id,
         })
     }
-
-    pub(crate) fn param_probe(
-        &self,
-        param: &crate::adjoint::ScopedParam,
-    ) -> Result<zams_osdi::ParamProbe> {
-        let w = self.workspace.lock().unwrap();
-        let native = w
-            .native
-            .as_ref()
-            .ok_or_else(|| error("no OSDI instances"))?;
-        let mut pool = native.pool.lock().unwrap();
-        let arena = pool
-            .devices
-            .get_mut(param.instance)
-            .ok_or_else(|| error("unknown OSDI instance index"))?;
-        zams_osdi::ParamProbe::new_scoped(arena, param.scope, &param.name, param.step)
-            .map_err(native_error)
-    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     node_mapping: Vec<u32>,
     flow_slots: Vec<u32>,
+    absolute_storage: Vec<u32>,
     names: Vec<String>,
     entries: Vec<(u32, u32, bool)>,
 }
@@ -729,10 +953,10 @@ impl Circuit {
                         Anchor::decode(
                             r,
                             step,
-                            d.rows.len(),
+                            d.slots.rows.len(),
                             &d.gauge,
-                            &d.static_slots,
-                            &d.charge_slots,
+                            &d.slots.static_slots,
+                            &d.slots.charge_slots,
                         )
                         .map(Arc::new)
                     })
@@ -759,6 +983,28 @@ impl Circuit {
 impl Layout {
     fn from(arena: &OsdiArena) -> Self {
         let map = arena.scatter();
+        // A lone reactive derivative dQ_i/dx_i on a private state cannot
+        // transfer charge to another terminal. OpenVAF emits such absolute
+        // states for laplace_* operators. Preserve Q_i across a jump.
+        let mut column_entries = vec![0; arena.active_nodes()];
+        for (&(_, col), reactive) in map.jacobian.iter().zip(arena.reactive_entries()) {
+            if reactive && col != abi::GROUND {
+                column_entries[col as usize] += 1;
+            }
+        }
+        let absolute_storage = map
+            .jacobian
+            .iter()
+            .zip(arena.reactive_entries())
+            .filter_map(|(&(row, col), reactive)| {
+                (reactive
+                    && row == col
+                    && col != abi::GROUND
+                    && map.slot_class[col as usize] == zams_osdi::SlotClass::Internal
+                    && column_entries[col as usize] == 1)
+                    .then_some(row)
+            })
+            .collect();
         Self {
             node_mapping: map.node_mapping.clone(),
             flow_slots: map
@@ -767,6 +1013,7 @@ impl Layout {
                 .enumerate()
                 .filter_map(|(i, &flow)| flow.then_some(i as u32))
                 .collect(),
+            absolute_storage,
             names: arena.active_node_names(),
             entries: map
                 .jacobian
@@ -815,6 +1062,10 @@ impl BoundLayout {
             // Recipe edits retain the descriptor. Its names, row classes and
             // Jacobian coordinates are fixed once the compact mapping matches.
             && self.layout.node_mapping == arena.scatter().node_mapping
+    }
+
+    pub(super) fn rows(&self) -> &[usize] {
+        &self.rows
     }
 
     pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = (Node, Node, bool)> + '_ {
@@ -877,6 +1128,9 @@ impl BoundLayout {
             .any(|&slot| self.rows[slot as usize] == idx)
     }
     pub(super) fn pattern(&self, pat: &mut Matrix, caps: &mut Vec<(Node, Node)>) {
+        for &slot in &self.layout.absolute_storage {
+            caps.push((Node(self.rows[slot as usize]), GROUND));
+        }
         for (i, j, react) in self.entries() {
             if react {
                 stamp(pat, i, j, 1.);
@@ -963,10 +1217,19 @@ struct TralTrial {
     step: u64,
     end: f64,
 }
-struct Instance {
-    local: Vec<f64>,
+#[derive(Debug)]
+struct InstanceSlots {
     rows: Arc<[usize]>,
     charge_rows: Vec<Node>,
+    // descriptor slot, global matrix slot
+    static_slots: Vec<(usize, usize)>,
+    charge_slots: Vec<(usize, usize)>,
+    columns: Vec<usize>,
+}
+
+struct Instance {
+    local: Vec<f64>,
+    slots: Arc<InstanceSlots>,
     eligible: bool,
     gauge: Option<Arc<Gauge>>,
     // StepLatent starts with an accepted anchor. Once outside its region
@@ -976,10 +1239,6 @@ struct Instance {
     limit_changed: bool,
     affine: Vec<[f64; 2]>,
     candidate: Option<Arc<Anchor>>,
-    // descriptor slot, global matrix slot
-    static_slots: Vec<(usize, usize)>,
-    charge_slots: Vec<(usize, usize)>,
-    columns: Vec<usize>,
 }
 
 /// Counts include speculative solves and rejected transient trials.
@@ -1057,12 +1316,12 @@ impl DeviceEvaluation<'_> {
             return self.evaluate_trial(i, arena, d);
         }
         // Short terminal vectors live in the worker's reusable stack buffer.
-        let local = if d.rows.len() <= scratch.len() {
-            &mut scratch[..d.rows.len()]
+        let local = if d.slots.rows.len() <= scratch.len() {
+            &mut scratch[..d.slots.rows.len()]
         } else {
             &mut d.local[..]
         };
-        for (v, &i) in local.iter_mut().zip(d.rows.iter()) {
+        for (v, &i) in local.iter_mut().zip(d.slots.rows.iter()) {
             *v = self.x[i];
         }
         self.sample(arena, local, self.need_jacobian).map(Some)
@@ -1102,7 +1361,7 @@ impl DeviceEvaluation<'_> {
                 && self.mode.analysis == Analysis::Tran
                 && !self.mode.limit
         });
-        for (v, &i) in d.local.iter_mut().zip(d.rows.iter()) {
+        for (v, &i) in d.local.iter_mut().zip(d.slots.rows.iter()) {
             *v = self.x[i];
         }
         let out = self.sample(arena, &d.local, self.need_jacobian || capture.is_some())?;
@@ -1112,8 +1371,8 @@ impl DeviceEvaluation<'_> {
                 Arc::new(Anchor::capture(
                     &d.local,
                     d.gauge.as_ref(),
-                    &d.static_slots,
-                    &d.charge_slots,
+                    &d.slots.static_slots,
+                    &d.slots.charge_slots,
                     &out,
                     s.step,
                     self.gmin,
@@ -1129,6 +1388,55 @@ pub(super) enum StampForm {
     Absolute,
     Delta,
     TransientDelta(f64),
+}
+
+// Each row and each CSC slot has exactly one writer. Keep G and C separate:
+// adding their sum to a device Jacobian would change its rounding.
+#[derive(Debug, Default)]
+struct LinearTerms {
+    resist: Vec<(usize, f64)>,
+    charge: Vec<(usize, f64)>,
+}
+
+#[derive(Debug)]
+pub(super) struct LinearDeltaPlan {
+    // CSR indices are columns. CSC indices are local to the destination chunk.
+    rows: LinearTerms,
+    offsets: Vec<[usize; 2]>,
+    csc: Vec<LinearTerms>,
+}
+
+impl LinearDeltaPlan {
+    pub(super) fn new(
+        native: &Native,
+        linear: &[(usize, usize, usize)],
+        base: &[(usize, f64)],
+        q: &Matrix,
+        charge_slots: &[(usize, f64)],
+    ) -> Self {
+        let mut offsets = vec![[0; 2]; q.dim() + 1];
+        let mut rows = LinearTerms::default();
+        let mut csc: Vec<_> = (0..base.len().div_ceil(CHUNK_CSC))
+            .map(|_| LinearTerms::default())
+            .collect();
+        for &(i, j, slot) in linear {
+            let g = base[slot].1;
+            rows.resist.push((j, g));
+            offsets[i + 1][0] += 1;
+            let dst = native.resist_csc[slot];
+            csc[dst / CHUNK_CSC].resist.push((dst % CHUNK_CSC, g));
+        }
+        for i in 0..q.dim() {
+            rows.charge.extend_from_slice(q.row(i));
+            offsets[i + 1][0] += offsets[i][0];
+            offsets[i + 1][1] = rows.charge.len();
+        }
+        for &(slot, c) in charge_slots {
+            let dst = native.resist_csc[slot];
+            csc[dst / CHUNK_CSC].charge.push((dst % CHUNK_CSC, c));
+        }
+        Self { rows, offsets, csc }
+    }
 }
 
 pub(super) struct Native {
@@ -1157,7 +1465,7 @@ pub(super) struct Native {
     x: Vec<f64>,
     time: f64,
     analysis: Analysis,
-    generation: Option<u64>,
+    pub(super) generation: Option<u64>,
     has_jacobian: bool,
     residual_history: Vec<(usize, zams_osdi::OsdiStateSnapshot)>,
     workers: usize,
@@ -1178,6 +1486,71 @@ impl std::fmt::Debug for Native {
             .finish()
     }
 }
+// Workers share the matrix bindings and batch schedule. Each workspace owns
+// its numerical buffers and derives device eligibility from its own arenas.
+#[derive(Debug)]
+pub(super) struct StampPlan {
+    flow_pattern: crate::sparse_lu::CscPattern,
+    devices: Vec<Arc<InstanceSlots>>,
+    colors: Option<scatter::Colors>,
+}
+
+impl StampPlan {
+    fn new(
+        core: &Core,
+        a: &Matrix,
+        jq: &Matrix,
+        flow: &crate::sparse_lu::PatternMap,
+        charge_csc: &[usize],
+    ) -> Self {
+        let devices: Vec<_> = core
+            .layouts
+            .iter()
+            .map(|l| {
+                let mut static_slots = vec![];
+                let mut charge_slots = vec![];
+                for (k, (i, j, react)) in l.entries().enumerate() {
+                    if i == GROUND || j == GROUND {
+                        continue;
+                    }
+                    static_slots.push((k, flow.csr_to_csc[a.slot(i.0, j.0)]));
+                    let row = core.representative(i);
+                    if react && row != GROUND {
+                        charge_slots.push((k, charge_csc[jq.slot(row.0, j.0)]));
+                    }
+                }
+                Arc::new(InstanceSlots {
+                    rows: l.rows.clone(),
+                    charge_rows: l
+                        .rows
+                        .iter()
+                        .map(|&i| core.representative(Node(i)))
+                        .collect(),
+                    columns: {
+                        let mut cols: Vec<_> = l
+                            .entries()
+                            .filter_map(|(i, j, _)| (i != GROUND && j != GROUND).then_some(j.0))
+                            .collect();
+                        cols.sort_unstable();
+                        cols.dedup();
+                        cols
+                    },
+                    static_slots,
+                    charge_slots,
+                })
+            })
+            .collect();
+        let colors = (devices.len() >= 128)
+            .then(|| scatter::Colors::new(&devices, a.dim(), a.nnz(), jq.nnz()))
+            .flatten();
+        Self {
+            flow_pattern: flow.pattern.clone(),
+            devices,
+            colors,
+        }
+    }
+}
+
 impl Native {
     pub(super) fn new(core: &Core, a: &Matrix, p: &Projection, pool: ArenaPool) -> Self {
         let n = a.dim();
@@ -1197,60 +1570,40 @@ impl Native {
                 ));
             }
         }
-        let csc = |m: &Matrix| {
-            crate::sparse_lu::CscPattern::from_matrix(m)
-                .unwrap()
-                .csr_to_csc
+        let flow = crate::sparse_lu::CscPattern::from_matrix(a).unwrap();
+        let charge_csc = crate::sparse_lu::CscPattern::from_matrix(&jq)
+            .unwrap()
+            .csr_to_csc;
+        // Contact endpoints can change between forks. Slot reuse requires the
+        // same flow coordinates. A charge-row merge invalidates the core plan.
+        let build_plan = || Arc::new(StampPlan::new(core, a, &jq, &flow, &charge_csc));
+        let cached = core.native_stamps.get_or_init(build_plan);
+        let plan = if cached.flow_pattern.col_ptr == flow.pattern.col_ptr
+            && cached.flow_pattern.row_idx == flow.pattern.row_idx
+        {
+            cached.clone()
+        } else {
+            build_plan()
         };
-        let resist_csc = csc(a);
-        let charge_csc = csc(&jq);
+        let resist_csc = flow.csr_to_csc;
         let arenas = pool.lock().unwrap();
-        let devices: Vec<_> = core
+        let devices = core
             .layouts
             .iter()
+            .zip(&plan.devices)
             .zip(&arenas.devices)
-            .map(|(l, arena)| {
-                let mut static_slots = vec![];
-                let mut charge_slots = vec![];
-                for (k, (i, j, react)) in l.entries().enumerate() {
-                    if i == GROUND || j == GROUND {
-                        continue;
-                    }
-                    static_slots.push((k, resist_csc[a.slot(i.0, j.0)]));
-                    let row = core.representative(i);
-                    if react && row != GROUND {
-                        charge_slots.push((k, charge_csc[jq.slot(row.0, j.0)]));
-                    }
-                }
-                Instance {
-                    gauge: Gauge::new(&arena.purity_report().gauge_slots, l.local_names()),
-                    eligible: arena.num_states() == 0
-                        && arena.purity_report().time_independent
-                        && arena.purity_report().purity == Purity::Pure,
-                    latency: Latency::Active,
-                    used_anchor: false,
-                    limit_changed: false,
-                    affine: Vec::new(),
-                    candidate: None,
-                    local: vec![0.; l.rows.len()],
-                    rows: l.rows.clone(),
-                    charge_rows: l
-                        .rows
-                        .iter()
-                        .map(|&i| core.representative(Node(i)))
-                        .collect(),
-                    columns: {
-                        let mut cols: Vec<_> = l
-                            .entries()
-                            .filter_map(|(i, j, _)| (i != GROUND && j != GROUND).then_some(j.0))
-                            .collect();
-                        cols.sort_unstable();
-                        cols.dedup();
-                        cols
-                    },
-                    static_slots,
-                    charge_slots,
-                }
+            .map(|((l, slots), arena)| Instance {
+                gauge: Gauge::new(&arena.purity_report().gauge_slots, l.local_names()),
+                eligible: arena.num_states() == 0
+                    && arena.purity_report().time_independent
+                    && arena.purity_report().purity == Purity::Pure,
+                latency: Latency::Active,
+                used_anchor: false,
+                limit_changed: false,
+                affine: Vec::new(),
+                candidate: None,
+                slots: slots.clone(),
+                local: vec![0.; l.rows.len()],
             })
             .collect();
         drop(arenas);
@@ -1274,9 +1627,7 @@ impl Native {
             local_charge: vec![0.; core.layouts.iter().map(|l| l.rows.len()).sum()],
             active_columns: Vec::with_capacity(n),
             marked_columns: vec![false; n],
-            colors: (devices.len() >= 128)
-                .then(|| scatter::Colors::new(&devices, n, a.nnz(), jq.nnz()))
-                .flatten(),
+            colors: plan.colors.clone(),
             devices,
             resist_csc,
             charge_csc,
@@ -1371,7 +1722,7 @@ impl Native {
             .enumerate()
         {
             let start = offset;
-            offset += d.rows.len();
+            offset += d.slots.rows.len();
             let Some(a) = anchor
                 .as_ref()
                 .filter(|a| d.latency == Latency::Active && image.step > a.step)
@@ -1388,10 +1739,15 @@ impl Native {
                     let h = &history[history.len() - lag];
                     (h.time, &h.x)
                 };
-                if d.rows.iter().zip(&a.rows).all(|(&r, row)| v[r] == row[0]) {
+                if d.slots
+                    .rows
+                    .iter()
+                    .zip(&a.rows)
+                    .all(|(&r, row)| v[r] == row[0])
+                {
                     continue;
                 }
-                for (local, &r) in d.local.iter_mut().zip(d.rows.iter()) {
+                for (local, &r) in d.local.iter_mut().zip(d.slots.rows.iter()) {
                     *local = v[r];
                 }
                 let native = pool.devices[i]
@@ -1470,19 +1826,20 @@ impl Native {
         pool.invalidate()?;
         for (d, arena) in self.devices.iter_mut().zip(&mut pool.devices) {
             if !d
+                .slots
                 .charge_rows
                 .iter()
                 .any(|row| support.get(row.0) == Some(&true))
             {
                 continue;
             }
-            for (local, &i) in d.local.iter_mut().zip(d.rows.iter()) {
+            for (local, &i) in d.local.iter_mut().zip(d.slots.rows.iter()) {
                 *local = x[i];
             }
             let out = arena
                 .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, gmin, false)
                 .map_err(native_error)?;
-            for ((row, &flow), &charge) in d.charge_rows.iter().zip(out.f).zip(out.q) {
+            for ((row, &flow), &charge) in d.slots.charge_rows.iter().zip(out.f).zip(out.q) {
                 if support.get(row.0) == Some(&true) {
                     f[row.0] += flow;
                     q[row.0] += charge;
@@ -1523,7 +1880,7 @@ impl Native {
                         && anchor.gmin == gmin
                         && anchor.in_region(
                             x,
-                            &d.rows,
+                            &d.slots.rows,
                             &arena.scatter().local_is_flow,
                             &mut d.local,
                             !affine_stamp,
@@ -1545,7 +1902,7 @@ impl Native {
                 self.marked_columns[j] = false;
             }
             for d in self.devices.iter().filter(|d| d.latency == Latency::Active) {
-                for &j in &d.columns {
+                for &j in &d.slots.columns {
                     if !self.marked_columns[j] {
                         self.marked_columns[j] = true;
                         self.active_columns.push(j);
@@ -1695,8 +2052,13 @@ impl Native {
                         self.bound_step = self.bound_step.min(h);
                     }
                     if !affine_stamp {
-                        for (((&r, &qr), &[f, q]), lq) in
-                            d.rows.iter().zip(&d.charge_rows).zip(&d.affine).zip(local)
+                        for (((&r, &qr), &[f, q]), lq) in d
+                            .slots
+                            .rows
+                            .iter()
+                            .zip(&d.slots.charge_rows)
+                            .zip(&d.affine)
+                            .zip(local)
                         {
                             self.f[r] += f;
                             self.current_scale[r] += f.abs();
@@ -1705,7 +2067,8 @@ impl Native {
                         }
                     }
                     if rebuild {
-                        self.baseline.add(anchor, &d.rows, &d.charge_rows);
+                        self.baseline
+                            .add(anchor, &d.slots.rows, &d.slots.charge_rows);
                     } else if need_jacobian && !incremental {
                         for term in &anchor.terms {
                             self.jr[term.static_slot] += term.jr;
@@ -1725,27 +2088,27 @@ impl Native {
                     self.bound_step = self.bound_step.min(h);
                 }
 
-                for (k, &i) in d.rows.iter().enumerate() {
+                for (k, &i) in d.slots.rows.iter().enumerate() {
                     self.f[i] += out.f[k];
                     self.current_scale[i] += out.f[k].abs();
                     self.lr[i] += out.lim_rhs_resist[k];
-                    let row = d.charge_rows[k];
+                    let row = d.slots.charge_rows[k];
                     inject(&mut self.q, row, out.q[k]);
                     inject(&mut self.lq, row, out.lim_rhs_react[k]);
                 }
                 if !need_jacobian {
                     return;
                 }
-                for &(k, slot) in &d.static_slots {
+                for &(k, slot) in &d.slots.static_slots {
                     self.jr[slot] += out.jr[k];
                 }
-                for &(k, slot) in &d.charge_slots {
+                for &(k, slot) in &d.slots.charge_slots {
                     jq[slot] += out.jq[k];
                 }
             };
             let mut scratch = [0.; 16];
             for (i, (arena, d)) in arenas.devices.iter_mut().zip(&mut self.devices).enumerate() {
-                let (local, rest) = charges.split_at_mut(d.rows.len());
+                let (local, rest) = charges.split_at_mut(d.slots.rows.len());
                 charges = rest;
                 if !colored {
                     let out = request.evaluate(i, arena, d, &mut scratch)?;
@@ -1789,55 +2152,47 @@ impl Native {
     }
     /// Complete the transient Jacobian in the CSC buffer written by device
     /// scatter. This buffer is private to a limited Newton evaluation.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn delta_system(
         &mut self,
         rhs: &mut [f64],
-        linear: &[(usize, usize, usize)],
-        base: &[(usize, f64)],
-        q: &[(usize, usize, usize, f64)],
+        plan: &LinearDeltaPlan,
         x: &[f64],
         k: f64,
         history: &[f64],
     ) -> Result<()> {
-        for &(i, j, s) in linear {
-            let g = base[s].1;
-            rhs[i] -= g * x[j];
-            self.jr[self.resist_csc[s]] += g;
-        }
-        for (i, b) in rhs.iter_mut().enumerate() {
-            *b += self.lr[i] - self.f[i];
-        }
-        for &(i, j, s, c) in q {
-            rhs[i] -= k * c * x[j];
-            self.jr[self.resist_csc[s]] += k * c;
-        }
-        // A zero-coefficient static sample can carry an empty history.
-        if history.len() == rhs.len() {
-            for (((b, &lq), &q), &h) in rhs.iter_mut().zip(&self.lq).zip(&self.q).zip(history) {
-                *b += k * (lq - q);
-                *b += h;
-            }
-        } else {
-            for ((b, &lq), &q) in rhs.iter_mut().zip(&self.lq).zip(&self.q) {
-                *b += k * (lq - q);
-            }
-            for (b, h) in rhs.iter_mut().zip(history) {
-                *b += h;
-            }
-        }
-        if k != 0. && !self.combined_jacobian {
-            let jq = &self.jq_csc;
-            let mapping = &self.charge_at_resist;
-            let mut chunks: Vec<_> = self.jr.chunks_mut(4096).collect();
-            crate::linear::parallel(&mut chunks, self.workers, 2, |chunk, values| {
-                for (v, &slot) in values.iter_mut().zip(&mapping[chunk * 4096..]) {
-                    *v += k * jq[slot];
+        parallel_chunks(rhs, CHUNK_ROWS, self.workers, |start, rows| {
+            for (offset, b) in rows.iter_mut().enumerate() {
+                let row = start + offset;
+                let [g0, q0] = plan.offsets[row];
+                let [g1, q1] = plan.offsets[row + 1];
+                for &(j, g) in &plan.rows.resist[g0..g1] {
+                    *b -= g * x[j];
                 }
-                Ok(())
-            })?;
-        }
-        Ok(())
+                *b += self.lr[row] - self.f[row];
+                for &(j, c) in &plan.rows.charge[q0..q1] {
+                    *b -= k * c * x[j];
+                }
+                *b += k * (self.lq[row] - self.q[row]);
+                // A static sample can supply an empty history.
+                if let Some(h) = history.get(row) {
+                    *b += h;
+                }
+            }
+        })?;
+        parallel_chunks(&mut self.jr, CHUNK_CSC, self.workers, |start, values| {
+            let chunk = &plan.csc[start / CHUNK_CSC];
+            for &(dst, g) in &chunk.resist {
+                values[dst] += g;
+            }
+            for &(dst, c) in &chunk.charge {
+                values[dst] += k * c;
+            }
+            if k != 0. && !self.combined_jacobian {
+                for (v, &slot) in values.iter_mut().zip(&self.charge_at_resist[start..]) {
+                    *v += k * self.jq_csc[slot];
+                }
+            }
+        })
     }
 
     pub(super) fn resist(&self, a: &mut Matrix, rhs: &mut [f64], x: Option<&[f64]>) {
@@ -1934,6 +2289,33 @@ mod tests {
     use crate::{api::*, AnalogSolverBridge, Config, Simulator};
 
     #[test]
+    fn worker_rebinds_native_slots_after_switch_rewiring() -> Result<()> {
+        let build = |terminal: &str| -> Result<Circuit> {
+            let mut deck = crate::parse_spice_str(&format!(
+                "worker slots\nRa a 0 1k\nRd d 0 1k\nRb b 0 1k\nVg g 0 1\n.model dut mos4\nM1 d g 0 0 dut\nS1 g {terminal} g 0 sw\n.model sw SW(ron=1 roff=1meg)"
+            ), None)?;
+            deck.libraries.push(mock_mos().into());
+            unsafe { deck.build_circuit() }
+        };
+        let slots = |c: &Circuit| {
+            c.workspace.lock().unwrap().native.as_ref().unwrap().devices[0]
+                .slots
+                .clone()
+        };
+        let mut c = build("a")?;
+        let original = slots(&c);
+        assert!(Arc::ptr_eq(&original, &slots(&c.worker_clone()?)));
+
+        // Rewiring preserves the number of matrix entries but moves their CSC slots.
+        c.switch_mut(0).n = c.node("b").unwrap();
+        let rebound = slots(&c.worker_clone()?);
+        let reference = slots(&build("b")?);
+        assert_ne!(original.static_slots, reference.static_slots);
+        assert_eq!(rebound.static_slots, reference.static_slots);
+        Ok(())
+    }
+
+    #[test]
     fn shorted_device_source_preserves_history_and_reserves_its_stream() -> Result<()> {
         let mut b = CircuitBuilder::new();
         let p = b.node("p");
@@ -1945,7 +2327,11 @@ mod tests {
         let sources = [(p, p, 1e100), (out, GROUND, 2.)];
         let mut history = c.initial();
         history[p.0] = 1.;
-        c.add_white_noise(7, 0.0..end, &c.initial(), &sources, 1., &mut history)?;
+        let config = crate::Config {
+            white_noise_seed: Some(7),
+            ..Default::default()
+        };
+        c.add_white_noise(&config, 0.0..end, &c.initial(), &sources, 1., &mut history)?;
         // Adding and subtracting the shorted source would round away the 1.
         assert_eq!(history[p.0], 1.);
         assert_eq!(history[out.0], crate::noise::wiener(7, 2, 0., end));
@@ -1962,7 +2348,11 @@ mod tests {
         let mut history = c.charges(&x)?;
         assert_eq!(history[p.0], 1e-100);
         let end = 1e-9;
-        c.add_white_noise(7, 0.0..end, &x, &[], 1., &mut history)?;
+        let config = crate::Config {
+            white_noise_seed: Some(7),
+            ..Default::default()
+        };
+        c.add_white_noise(&config, 0.0..end, &x, &[], 1., &mut history)?;
         assert_eq!(history[p.0], 1e-100);
         let density = c.switch_noise(1, &c.switches[1]).2;
         assert_eq!(
@@ -2320,10 +2710,10 @@ mod tests {
         ] {
             let mut target = zero.clone();
             target[row] = mismatch;
-            let eq = Equation::Jump(&target);
+            let eq = Equation::Jump(&target, &[]);
             w.stamp(&c, 0., &zero, eq);
             assert!(w.projection.differential.contains(&row));
-            assert_eq!(c.native_balanced(0., &zero, eq, &w), balanced);
+            assert_eq!(c.native_balanced(0., &zero, eq, &w, &mut None)?, balanced);
         }
         Ok(())
     }
@@ -2352,6 +2742,101 @@ mod tests {
             target[row.0] = mismatch;
             let jump = c.jump_with_charge(0., &zero, &target, &Backend::Auto);
             assert_eq!(jump.is_ok(), accepted, "{jump:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_delta_chunks_follow_replaced_norton_stamps() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("time_charge"))? };
+        let rail = b.node("rail");
+        b.add_osdi_instance("resistor", &[], &[], &[], &[rail, GROUND], 27.)?;
+        b.norton_port(rail, None, 0.1, 0.)?;
+        // Neither floating terminal has another stamp. All four slots must
+        // come from the port itself, even at released DC.
+        let pad = b.node("pad");
+        let ret = b.node("return");
+        b.norton_port_between(pad, ret, None, 0.1, 0.)?;
+        for i in 0..CHUNK_ROWS + 1 {
+            let p = b.node(&format!("p{i}"));
+            b.resistor(p, rail, 3.);
+            b.capacitor(p, rail, 0.125);
+        }
+        let mut c = b.build()?;
+        c.set_osdi_workers(7);
+        let x: Vec<_> = (0..c.initial().len())
+            .map(|i| (1 + i % 9) as f64 / 7.)
+            .collect();
+        let mut reference = c.worker_clone()?;
+        reference.set_osdi_workers(7);
+        let mut reference_w = reference.workspace.lock().unwrap();
+        let reference_pool = reference_w.native.as_ref().unwrap().pool.clone();
+        let mut reference_arenas = reference_pool.lock().unwrap();
+        let mut w = c.workspace.lock().unwrap();
+        let pool = w.native.as_ref().unwrap().pool.clone();
+        let mut arenas = pool.lock().unwrap();
+        for row in [pad, ret] {
+            for col in [pad, ret] {
+                let slot = w.matrix.slot(row.0, col.0);
+                assert!(w.linear_terms.contains(&(row.0, col.0, slot)));
+            }
+        }
+        w.mode.limit = true;
+        for (g, k, h) in [(0.125, 3., x.len()), (1.5, 0., 0), (2.25, 0.1, CHUNK_ROWS)] {
+            c.norton_drives = vec![NortonRamp::constant((g, 0.25)); 2].into();
+            let eq = Equation::Transient(k, &x[..h]);
+            // Change the fixed devices, stamp the ordinary CSR reference, then
+            // revisit this exact iterate through the reusable CSC path.
+            w.direct_csc = false;
+            w.stamp_newton(&c, 1., &x, eq, Some(&mut arenas), true);
+            for (row, sign) in [(pad, 1.), (ret, -1.)] {
+                assert_eq!(w.matrix.get(row.0, pad.0), sign * g);
+                assert_eq!(w.matrix.get(row.0, ret.0), -sign * g);
+                let history = x[..h].get(row.0).copied().unwrap_or(0.);
+                assert_eq!(
+                    w.rhs[row.0],
+                    sign * (0.25 - g * x[pad.0] + g * x[ret.0]) + history
+                );
+            }
+            let rhs = w.rhs.clone();
+            let values = crate::linear::Csc::from(&w.matrix).values;
+            w.direct_csc = true;
+            w.stamp_newton(&c, 1., &x, eq, Some(&mut arenas), true);
+            assert!(w.native_error.is_none() && w.direct_csc);
+            let bits = |v: &f64| v.to_bits();
+            assert!(rhs.iter().map(bits).eq(w.rhs.iter().map(bits)));
+            assert!(values
+                .iter()
+                .map(bits)
+                .eq(w.native.as_ref().unwrap().jr.iter().map(bits)));
+        }
+        // Compare the proposed CSC fast path at non-monotone stage times to a
+        // fresh constant CSR stamp. A current-only ramp may reuse frozen G.
+        for from in [(0.125, -2.), (2.25, -2.)] {
+            let ramp = NortonRamp::new(0., 8., from, (2.25, 2.))?;
+            c.norton_drives = vec![ramp; 2].into();
+            let eq = Equation::Transient(0.25, &x);
+            for t in [2., 8., 9., 3., 5.] {
+                reference.norton_drives = vec![NortonRamp::constant(ramp.at(t)); 2].into();
+                reference_w.mode = w.mode;
+                reference_w.stamp_newton(&reference, t, &x, eq, Some(&mut reference_arenas), true);
+                let values = crate::linear::Csc::from(&reference_w.matrix).values;
+                w.direct_csc = true;
+                w.stamp_newton(&c, t, &x, eq, Some(&mut arenas), true);
+                assert!(w.native_error.is_none());
+                assert_eq!(reference_w.rhs, w.rhs);
+                if w.direct_csc {
+                    assert_eq!(values, w.native.as_ref().unwrap().jr);
+                } else {
+                    assert_eq!(values, crate::linear::Csc::from(&w.matrix).values);
+                }
+                let fixed = from.0 == ramp.target.0 || t >= ramp.end;
+                assert_eq!(w.constant_devices.is_some(), fixed);
+                if t == 9. || (from.0 == ramp.target.0 && t == 5.) {
+                    assert!(w.direct_csc);
+                }
+            }
         }
         Ok(())
     }
@@ -2532,6 +3017,26 @@ mod tests {
         let bits = a.get_opvar("ids").unwrap().to_bits();
         arenas.restore(&[(1, before)]).unwrap();
         bits
+    }
+
+    #[test]
+    fn endpoint_rechecks_flow_after_a_stateful_intervening_sample() -> Result<()> {
+        let sim = Simulator::new(mixed_modes()?, Config::default(), vec![], true)?;
+        let c = &sim.circuit;
+        let t = 1e-3;
+        let k = 1. / t;
+        let history: Vec<_> = sim.accepted_charge().iter().map(|q| k * q).collect();
+        let (x, report) = c
+            .factored_stage(t, &sim.x, k, &history, &Backend::Sparse, &mut None)
+            .map_err(|e| e.cause)?;
+        let original_flow = report.balance.as_ref().unwrap().flow.clone();
+        c.flow(t / 2., &x)?;
+        let sample = c.sample_endpoint(t, &x, report, true)?;
+        assert_ne!(sample.flow, original_flow);
+        assert_eq!(sample.flow, c.flow(t, &x)?);
+        assert_eq!(sample.charge, c.charges_at(t, &x)?);
+        assert_eq!(sample.truncation.unwrap(), c.truncation_charges(t, &x)?);
+        Ok(())
     }
 
     #[test]

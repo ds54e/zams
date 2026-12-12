@@ -1,58 +1,244 @@
+pub(super) mod cosim;
+mod scalar;
 use super::*;
+use scalar::ScalarRequest;
+
+use std::{fs::File, io::BufWriter, path::PathBuf};
+
+pub(super) struct Spool {
+    directory: crate::Scratch,
+    workers: usize,
+}
+
+struct Writer<'a> {
+    table: &'a Table,
+    rows: BufWriter<File>,
+    diagnostics: BufWriter<File>,
+    first: bool,
+}
+
+impl Writer<'_> {
+    fn row(&mut self, fields: &str) -> std::result::Result<(), String> {
+        let (open, close) = self.table.delimiters(self.first);
+        writeln!(self.rows, "{open}{}{fields}{close}", self.table.prefix)
+            .map_err(|e| e.to_string())?;
+        self.first = false;
+        Ok(())
+    }
+
+    fn scalar_row(
+        &mut self,
+        run: u64,
+        draw: Option<f64>,
+        result: Result<Vec<Option<f64>>>,
+        hashes: Option<[u64; 2]>,
+    ) -> std::result::Result<(), String> {
+        let missing = self.table.missing();
+        let result = result.and_then(|values| {
+            if values.iter().flatten().all(|v| v.is_finite()) {
+                Ok(values)
+            } else {
+                Err("non-finite scalar result".into())
+            }
+        });
+        let (status, values) = match result {
+            Ok(values) if values.contains(&None) => ("unresolved", values),
+            Ok(values) => ("ok", values),
+            Err(e) => {
+                writeln!(self.diagnostics, "MC run {run}: {e}").map_err(|e| e.to_string())?;
+                ("failed", Vec::new())
+            }
+        };
+        let string = |s: &str| {
+            if self.table.json {
+                crate::quoted(s)
+            } else {
+                s.into()
+            }
+        };
+        let number = |v: Option<f64>| v.map_or_else(|| missing.into(), |v| v.to_string());
+        let mut fields = vec![run.to_string()];
+        if let Some(v) = draw {
+            fields.push(number(v.is_finite().then_some(v)));
+        }
+        fields.push(string(status));
+        fields.extend(values.into_iter().map(number));
+        if status == "failed" {
+            fields.resize(self.table.columns.len(), missing.into());
+        } else if let Some(pair) = hashes {
+            fields.extend(pair.map(|h| string(&format!("{h:016x}"))));
+        }
+        self.row(&fields.join(","))
+    }
+}
+
+impl Spool {
+    pub(super) fn new(workers: usize) -> Result<Self> {
+        Ok(Self {
+            directory: crate::Scratch::new()?,
+            workers,
+        })
+    }
+
+    // Stage ordered worker ranges on disk so even a late schema failure
+    // leaves stdout empty. Each worker buffers only the current scalar row.
+    fn batches(
+        &self,
+        point: usize,
+        runs: u64,
+        table: &Table,
+        solve: impl Fn(std::ops::Range<u64>, &mut Writer<'_>) -> std::result::Result<(), String> + Sync,
+    ) -> Result<Vec<PathBuf>> {
+        trial_batches(runs, self.workers, |trials| {
+            let path = self.directory.0.join(format!("{point}-{}", trials.start));
+            let file = |p| {
+                File::create(p)
+                    .map(BufWriter::new)
+                    .map_err(|e| e.to_string())
+            };
+            let mut writer = Writer {
+                table,
+                first: true,
+                rows: file(path.clone())?,
+                diagnostics: file(path.with_extension("err"))?,
+            };
+            solve(trials, &mut writer)?;
+            writer
+                .rows
+                .flush()
+                .and_then(|()| writer.diagnostics.flush())
+                .map_err(|e| e.to_string())?;
+            Ok(path)
+        })
+    }
+}
+
+struct Distribution {
+    source: Option<(String, f64, f64)>,
+    seed: u64,
+}
+
+impl Distribution {
+    fn new(flags: &Flags, optional: bool) -> Result<Self> {
+        let source = if optional
+            && !["--source", "--mean", "--sigma"]
+                .iter()
+                .any(|k| flags.contains_key(*k))
+        {
+            None
+        } else {
+            let name = required(flags, "--source")?.to_owned();
+            let mean = scalar(flags, "--mean")?;
+            let sigma = scalar(flags, "--sigma")?;
+            if sigma < 0. {
+                return Err("--sigma must be nonnegative".into());
+            }
+            Some((name, mean, sigma))
+        };
+        let seed = flags
+            .get("--seed")
+            .map(|s| s.parse::<u64>())
+            .transpose()
+            .map_err(|_| "--seed requires an unsigned 64-bit integer")?
+            .unwrap_or(0);
+        Ok(Self { source, seed })
+    }
+
+    fn draw(&self, run: u64) -> Option<f64> {
+        self.source
+            .as_ref()
+            .map(|(_, mean, sigma)| sigma.mul_add(normal_at(self.seed, run), *mean))
+    }
+}
 
 pub(super) fn run(
     plan: &DeckPlan,
     point: usize,
     mut deck: LoadedDeck,
-    probe: &Probe,
     flags: &Flags,
     table: &mut Table,
-    budget: usize,
-) -> Result<()> {
-    let source = if plan.resample_params
-        && !["--source", "--mean", "--sigma"]
-            .iter()
-            .any(|k| flags.contains_key(*k))
-    {
-        None
-    } else {
-        let name = deck.name(required(flags, "--source")?).to_owned();
-        let mean = scalar(flags, "--mean")?;
-        let sigma = scalar(flags, "--sigma")?;
-        if sigma < 0. {
-            return Err("--sigma must be nonnegative".into());
-        }
-        Some((name, mean, sigma))
-    };
+    spool: &Spool,
+) -> Result<Vec<PathBuf>> {
+    let analysis = flags.get("--analysis").map(String::as_str);
+    let distribution = Distribution::new(flags, plan.resample_params || analysis.is_some())?;
+    let source = distribution
+        .source
+        .as_ref()
+        .map(|(s, _, _)| deck.name(s).to_owned());
     let runs = count(flags, "--runs")?;
-    let seed = flags
-        .get("--seed")
-        .map(|s| s.parse::<u64>())
-        .transpose()
-        .map_err(|_| "--seed requires an unsigned 64-bit integer")?
-        .unwrap_or(0);
-    let fixed = if plan.resample_params {
-        None
-    } else {
-        deck.set_dc_source(&source.as_ref().expect("source-only MC").0, 0.)?;
-        let template = circuit(&deck)?;
-        let node = deck.resolve(probe, &template)?;
-        let resistances = deck.resistances(&template)?;
-        Some((template, node, resistances))
-    };
     let mut columns = vec!["run".into()];
     if source.is_some() {
         columns.push("source_value".into());
     }
+    let sampled = |i| source.as_deref().zip(distribution.draw(i));
+    if let Some(analysis) = analysis {
+        let request = ScalarRequest::new(analysis, &deck, flags)?;
+        columns.push("status".into());
+        let labels = request.labels(&deck);
+        columns.extend_from_slice(&labels);
+        table.columns(columns)?;
+        let set_sample = |die: &mut LoadedDeck, name: &str, value| -> Result<()> {
+            if analysis == "dc"
+                && die
+                    .dc
+                    .as_ref()
+                    .is_some_and(|dc| name.eq_ignore_ascii_case(&dc.source))
+            {
+                return Err(format!("MC --source {name} is also the .dc sweep axis").into());
+            }
+            die.set_dc_source(name, value)
+        };
+        if let Some(name) = &source {
+            set_sample(&mut deck, name, 0.)?;
+        }
+        return spool.batches(point, runs, table, |trials, batch| {
+            let cache = crate::deck::ModelCache::default();
+            for i in trials {
+                let draw = sampled(i);
+                let build = || -> Result<_> {
+                    let mut die = plan.point_for_run(point, i, &cache)?;
+                    if let Some((name, value)) = draw {
+                        set_sample(&mut die, name, value)?;
+                    }
+                    if analysis == "dc" {
+                        if let Some(sweep) = die.dc.clone() {
+                            die.set_dc_source(&sweep.source, sweep.start)?;
+                        }
+                    }
+                    let c = die.circuit()?;
+                    Ok((die, c))
+                };
+                let result = match build() {
+                    Ok((die, c)) => {
+                        if request.labels(&die) != labels {
+                            return Err(format!("MC run {i} changed the measurement columns"));
+                        }
+                        let (nodes, measures) = request
+                            .bind(&die, &c)
+                            .map_err(|e| format!("MC run {i}: {e}"))?;
+                        request.solve(&die, c, nodes, measures)
+                    }
+                    Err(e) => Err(e),
+                };
+                batch.scalar_row(i, draw.map(|(_, v)| v), result, None)?;
+            }
+            Ok(())
+        });
+    }
+    let probe = Probe::parse(required(flags, "--probe")?)?;
+    let fixed = if plan.resample_params {
+        None
+    } else {
+        deck.set_dc_source(source.as_ref().expect("source-only MC"), 0.)?;
+        let template = circuit(&deck)?;
+        let node = deck.resolve(&probe, &template)?;
+        let resistances = deck.resistances(&template)?;
+        Some((template, node, resistances))
+    };
     columns.push(probe.to_string());
     table.columns(columns)?;
 
-    let batches = trial_batches(runs, budget, |trials| {
-        let mut batch = Table {
-            json: table.json,
-            prefix: table.prefix.clone(),
-            ..Default::default()
-        };
+    spool.batches(point, runs, table, |trials, batch| {
         // Linear DC solves can reuse the worker's assembly buffers. Keep the
         // original copy-on-write switch settings for the start of each trial.
         let linear_worker = fixed
@@ -66,9 +252,7 @@ pub(super) fn run(
             .map_err(|e| e.to_string())?;
         let cache = crate::deck::ModelCache::default();
         for i in trials {
-            let sampled = source.as_ref().map(|(name, mean, sigma)| {
-                (name.as_str(), sigma.mul_add(normal_at(seed, i), *mean))
-            });
+            let sampled = sampled(i);
             let sampled_checks;
             let (mut trial, node, checks) = match &fixed {
                 Some((template, node, checks)) => {
@@ -85,7 +269,7 @@ pub(super) fn run(
                             die.set_dc_source(name, 0.)?;
                         }
                         let c = circuit(&die)?;
-                        let node = die.resolve(probe, &c)?;
+                        let node = die.resolve(&probe, &c)?;
                         let checks = die.resistances(&c)?;
                         Ok((c, node, checks))
                     };
@@ -102,23 +286,16 @@ pub(super) fn run(
                 return Err(format!("non-finite analysis result at MC run {i}"));
             }
             if let Some((_, value)) = sampled {
-                batch.row(&format!("{i},{value},{result}"));
+                batch.row(&format!("{i},{value},{result}"))?;
             } else {
-                batch.row(&format!("{i},{result}"));
+                batch.row(&format!("{i},{result}"))?;
             }
         }
-        Ok(batch.rows)
-    })?;
-    for batch in batches {
-        if table.json && !table.rows.is_empty() {
-            table.rows.push(',');
-        }
-        table.rows.push_str(&batch);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
-fn trial_batches<T: Send>(
+pub(super) fn trial_batches<T: Send>(
     runs: u64,
     budget: usize,
     solve: impl Fn(std::ops::Range<u64>) -> std::result::Result<T, String> + Sync,
@@ -265,6 +442,7 @@ mod tests {
                 .join("tests/analysis")
                 .join(file);
             let flags = Flags::from([
+                ("--probe".into(), "v(out)".into()),
                 ("--source".into(), source.into()),
                 ("--mean".into(), mean.to_string()),
                 ("--sigma".into(), sigma.to_string()),
@@ -285,19 +463,23 @@ mod tests {
             }
             for threads in [1, 20] {
                 let mut table = Table::default();
-                let (cards, rc) = crate::deck::load_inputs(&path, &flags)?;
+                let (cards, rc) = crate::deck::load_inputs(&path, &flags, false, None)?;
                 let plan = DeckPlan::new(&cards, &flags, rc)?;
-                run(
+                let spool = Spool::new(threads)?;
+                let batches = run(
                     &plan,
                     0,
                     plan.point(0, &Default::default())?,
-                    &probe,
                     &flags,
                     &mut table,
-                    threads,
+                    &spool,
                 )?;
-                assert_eq!(table.rows.lines().count(), expected.len());
-                for (line, reference) in table.rows.lines().zip(&expected) {
+                let rows = batches
+                    .into_iter()
+                    .map(std::fs::read_to_string)
+                    .collect::<std::io::Result<String>>()?;
+                assert_eq!(rows.lines().count(), expected.len());
+                for (line, reference) in rows.lines().zip(&expected) {
                     let bits: Vec<_> = line
                         .split(',')
                         .map(|v| v.parse::<f64>().unwrap().to_bits())

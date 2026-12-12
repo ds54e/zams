@@ -177,7 +177,7 @@ impl Circuit {
         let ports = &self.core.rf_ports;
         let n = ports.len();
         let roots: Vec<_> = ports.iter().map(|p| p.z0.sqrt()).collect();
-        let inv_roots: Vec<_> = roots.iter().map(|r| r.recip()).collect();
+        let inv_roots: Vec<_> = ports.iter().map(|p| p.inv_root()).collect();
         let mut v = zeros(n);
         let mut adjoints = Vec::with_capacity(n);
         let mut x = vec![Z::default(); work.len()];

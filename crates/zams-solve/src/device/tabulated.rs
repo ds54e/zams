@@ -151,6 +151,13 @@ impl TabulatedPassive {
 }
 
 impl DeviceEval for TabulatedPassive {
+    fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
+        knots.extend_from_slice(&self.voltage);
+        Some(self.nodes)
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut digest = crate::fingerprint::Digest::new();
         digest.bytes(match self.quantity {

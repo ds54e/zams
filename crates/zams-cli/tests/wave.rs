@@ -717,3 +717,165 @@ fn soa_uses_recorded_ground_samples_including_differential_probes() {
 mod cdr;
 #[path = "wave/eye.rs"]
 mod eye;
+#[path = "wave/fst.rs"]
+mod fst;
+
+#[test]
+fn unified_vcd_preserves_sub_fs_event_order_and_checks_q64_edges() {
+    let f = Fixture::new();
+    let mut w = f.writer("trace", &["time_s", "d(pin[1])", "v(mid)"]);
+    // At this magnitude binary64 ps cannot resolve sub-fs edge separations.
+    let ps = 1u64 << 40;
+    for (tick, bit, voltage) in [(0, 2., 0.125), (ps + 1, 3., -0.25), (ps + 2, 1., 0.5)] {
+        w.row(&[tick as f64 * 1e-12, bit, voltage]).unwrap();
+    }
+    w.finish().unwrap();
+    let log = format!(
+        "0.0000000000000000\ta2d\tpin[1]\tx\n\
+         {ps}.2000000000000000\ta2d\tpin[1]\t0\n\
+         {ps}.8000000000000000\ta2d\tpin[1]\t1\n\
+         {ps}.8010000000000000\ta2d\tpin[1]\t0\n\
+         {ps}.8010000000000001\ta2d\tpin[1]\tz\n\
+         {}.0000000000000000\ta2d\tpin[1]\t1\n",
+        ps + 2
+    );
+    let events = f.0.join("edges");
+    fs::write(&events, &log).unwrap();
+    let base = ["export", "trace", "--format", "vcd", "--events", "edges"];
+    let run = |extra: &[&str]| f.run(&[&base[..], extra].concat());
+    // The high pulse is exactly 1/4096 ps. Two transitions and the
+    // interruption by Z all round to the same fs.
+    let out = run(&["--min-pulse-ps", "0.000244140625"]);
+    assert!(out.status.success(), "{out:?}");
+    let vcd = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        vcd,
+        format!(
+            "$timescale 1fs $end\n$scope module cosim $end\n\
+         $var wire 1 s1 \\d(pin[1]) $end\n$var real 64 s2 \\v(mid) $end\n\
+         $upscope $end\n$enddefinitions $end\n#0\nxs1\nr1.25e-1 s2\n\
+         #{}\n0s1\n#{}\n1s1\n0s1\nzs1\n#{}\nr-2.5e-1 s2\n#{}\n1s1\nr5e-1 s2\n",
+            ps * 1000 + 125,
+            ps * 1000 + 500,
+            (ps + 1) * 1000,
+            (ps + 2) * 1000
+        )
+    );
+    // Removing one fixed-point LSB leaves the VCD projection identical.
+    fs::write(
+        &events,
+        log.replace(".8010000000000000", ".800fffffffffffff"),
+    )
+    .unwrap();
+    let out = run(&["--min-pulse-ps", "0.000244140625", "--out", "failed.vcd"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("d(pin[1]) high pulse") && err.contains(&format!("{ps}.800fffffffffffff")),
+        "{err}"
+    );
+    assert!(!f.0.join("failed.vcd").exists());
+    assert_eq!(String::from_utf8(run(&[]).stdout).unwrap(), vcd);
+
+    for invalid in [
+        log.replace("a2d", "bogus"),
+        log.replace("pin[1]", "unknown"),
+        log.replace(".2000000000000000", ".9000000000000000"),
+        log.replace(".8000000000000000", ".8"),
+        log.replace("\tz\n", "\t1\n"),
+        format!("{log}{}.0000000000000000\ta2d\tpin[1]\t0\n", ps + 3),
+    ] {
+        fs::write(&events, invalid).unwrap();
+        fs::write(f.0.join("dest"), b"original").unwrap();
+        assert!(!run(&["--out", "dest"]).status.success());
+        assert_eq!(fs::read(f.0.join("dest")).unwrap(), b"original");
+    }
+    fs::write(&events, &log).unwrap();
+    assert!(!run(&["--out", "edges"]).status.success());
+    assert_eq!(fs::read_to_string(events).unwrap(), log);
+}
+
+#[test]
+fn vcd_clip_seeds_the_selected_pin_and_rounds_half_fs_to_even() {
+    let f = Fixture::new();
+    let mut w = f.writer("trace", &["time_s", "d(q)", "v(q)"]);
+    w.row(&[0., 1., 1.]).unwrap();
+    w.row(&[1e-12, 1., 1.]).unwrap();
+    w.finish().unwrap();
+    fs::write(
+        f.0.join("edges"),
+        "0.0000000000000000\ta2d\tq\t1\n\
+        0.1000000000000000\ta2d\tq\t0\n\
+        0.3000000000000000\ta2d\tq\t1\n",
+    )
+    .unwrap();
+    let args = [
+        "export", "trace", "--format", "vcd", "--events", "edges", "--probe", "d(q)",
+    ];
+    let vcd = f.success(
+        &[
+            &args[..],
+            &[
+                "--start",
+                "1e-15",
+                "--end",
+                "2e-13",
+                "--min-pulse-ps",
+                ".125",
+            ],
+        ]
+        .concat(),
+    );
+    let text = String::from_utf8(vcd).unwrap();
+    assert!(!text.contains("$var real"));
+    assert!(
+        text.ends_with("#1\n1s1\n#62\n0s1\n#188\n1s1\n#200\n"),
+        "{text}"
+    );
+    let bad = f.run(&[&args[..], &["--min-pulse-ps", ".126"]].concat());
+    assert!(
+        !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("d(q) low pulse")
+    );
+}
+
+#[test]
+fn sub_ps_event_header_scales_vcd_and_decimal_pulse_checks() {
+    let f = Fixture::new();
+    let mut wave = f.writer("trace", &["time_s", "d(q)"]);
+    wave.row(&[0., 0.]).unwrap();
+    wave.row(&[5. * 1e-14, 0.]).unwrap();
+    wave.finish().unwrap();
+    let log = "#tick_fs=10\n0.0000000000000000\ta2d\tq\t0\n\
+               1.0000000000000000\ta2d\tq\t1\n\
+               3.8000000000000000\ta2d\tq\t0\n";
+    let path = f.0.join("edges");
+    fs::write(&path, log).unwrap();
+    let cmd = |width| {
+        f.run(&[
+            "export",
+            "trace",
+            "--format",
+            "vcd",
+            "--events",
+            "edges",
+            "--min-pulse-ps",
+            width,
+        ])
+    };
+    let out = cmd("0.025");
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .ends_with("#10\n1s1\n#35\n0s1\n#50\n"));
+    let out = cmd("0.0250000000000000000001");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("high pulse"));
+    fs::write(&path, log.replace("tick_fs=10", "tick_fs=1")).unwrap();
+    let out = cmd("0.0025");
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .ends_with("#1\n1s1\n#4\n0s1\n#50\n"));
+    assert!(String::from_utf8_lossy(&cmd("0.0026").stderr).contains("high pulse"));
+    fs::write(&path, log.replace("tick_fs=10", "tick_fs=2")).unwrap();
+    assert!(String::from_utf8_lossy(&cmd("0.025").stderr).contains("tick_fs header"));
+}

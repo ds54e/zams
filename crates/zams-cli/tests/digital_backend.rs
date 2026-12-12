@@ -3,8 +3,8 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    os::unix::fs::{symlink, PermissionsExt},
+    path::{Path, PathBuf},
     process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -241,10 +241,17 @@ fn analog_floquet_and_icarus_benches_ignore_ambient_backend_selection() {
 #[test]
 fn icarus_override_prefers_sibling_runtime_then_searches_path() {
     let f = Fixture::new();
-    let compiler = f.executable("custom iverilog", "#!/bin/sh\nexec iverilog \"$@\"\n");
-    let runtime = f.executable("vvp", "#!/bin/sh\necho sibling >&2\nexec vvp \"$@\"\n");
-    let run = || {
-        success(
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/forall/icarus_tool.sh");
+    let compiler = f.0.join("custom iverilog");
+    let sibling = f.0.join("vvp");
+    let bin = f.0.join("bin");
+    let fallback = bin.join("vvp");
+    fs::create_dir(&bin).unwrap();
+    for path in [&compiler, &sibling, &fallback] {
+        symlink(&tool, path).unwrap();
+    }
+    let run = |expected: &Path| {
+        let out = success(
             cli("forall")
                 .args([
                     "--bits",
@@ -254,13 +261,21 @@ fn icarus_override_prefers_sibling_runtime_then_searches_path() {
                     "--sv-bin",
                 ])
                 .arg(&compiler)
+                .env("ICARUS_TOOL_PATH", std::env::var_os("PATH").unwrap())
+                .env("PATH", &bin)
                 .output()
                 .unwrap(),
-        )
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .any(|line| Path::new(line) == expected),
+            "{out:?}"
+        );
     };
-    assert!(String::from_utf8_lossy(&run().stderr).contains("sibling"));
-    fs::remove_file(runtime).unwrap();
-    assert!(!String::from_utf8_lossy(&run().stderr).contains("sibling"));
+    run(&sibling);
+    fs::remove_file(&sibling).unwrap();
+    run(&fallback);
 }
 
 #[test]

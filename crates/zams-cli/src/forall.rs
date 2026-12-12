@@ -41,7 +41,7 @@ impl PreparedSv {
         choices: &mut Choices,
         guards: &[(usize, usize)],
     ) -> Result<Observation> {
-        let mut child = self.spawn()?;
+        let (_dir, mut child) = self.spawn(false)?;
         let mut checks = Vec::new();
         let run = (|| -> Result<u64> {
             let mut reply = child.stdin.take().unwrap();

@@ -5,6 +5,14 @@ use crate::{
 };
 use std::{f64::consts::TAU, sync::Arc};
 
+#[path = "pstb.rs"]
+mod pstb;
+#[path = "shooting_noise.rs"]
+mod shooting_noise;
+pub use pstb::PstbReport;
+use pstb::{ConstantPencil, MAX_PSTB_UNKNOWNS};
+use shooting_noise::Projection;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Shooting {
     /// Period in seconds. Fixed for forced shooting and an initial estimate for autonomous shooting.
@@ -18,7 +26,9 @@ pub struct Shooting {
 /// A discrete periodic solution and the factored variational equations on its mesh.
 pub struct ForcedOrbit {
     circuit: crate::Circuit,
+    pnoise_stability: std::sync::OnceLock<Result<()>>,
     pnoise_validation: std::sync::OnceLock<Result<()>>,
+    constant_pencil: Option<ConstantPencil>,
     steps: Vec<Step>,
     start: f64,
     initial: Arc<[f64]>,
@@ -37,6 +47,13 @@ struct Middle {
     stage: Stage,
     time: f64,
     to_end: Matrix,
+}
+
+// Transpose weights for the independent RHS evaluations in Step::forward.
+// TR uses the same weight for the left and intermediate evaluations.
+struct DriveWeights {
+    end: Vec<f64>,
+    tr: Vec<f64>,
 }
 
 struct Step {
@@ -67,11 +84,17 @@ fn transpose_add(matrix: &Matrix, x: &[f64], out: &mut [f64]) {
 }
 
 impl Step {
-    fn factor(sim: &Simulator, s: DenseStep) -> Result<Self> {
+    fn factor(
+        sim: &Simulator,
+        s: DenseStep,
+        mut observe: impl FnMut(&Matrix, &Matrix),
+    ) -> Result<Self> {
         let c = &sim.circuit;
         let h = s.end - s.start;
         let (fl, ql) = c.transient_jacobians(s.start, &s.first)?;
         let (fe, qe) = c.transient_jacobians(s.end, &s.last)?;
+        observe(&fl, &ql);
+        observe(&fe, &qe);
         let n = ql.dim();
         let mut left = Matrix::new(n);
         let (alpha, middle) = if s.method == Method::TrBdf2 {
@@ -79,6 +102,7 @@ impl Step {
             let w = 1. / (GAMMA * (2. - GAMMA));
             let time = s.time_at(GAMMA);
             let (fm, qm) = c.transient_jacobians(time, &s.stage)?;
+            observe(&fm, &qm);
             let mut to_middle = Matrix::new(n);
             add_scaled(&mut to_middle, &ql, k);
             add_scaled(&mut to_middle, &fl, -1.);
@@ -135,19 +159,33 @@ impl Step {
 
     // Transpose of forward. 'current' is the response to a constant RHS
     // over this interval, including both quadrature terms of the TR stage.
-    fn reverse(&self, mut bar: Vec<f64>, work: &mut [f64], current: &mut [f64]) -> Vec<f64> {
+    fn reverse(&self, bar: Vec<f64>, work: &mut [f64], current: &mut [f64]) -> Vec<f64> {
+        let (left, weights) = self.reverse_stages(bar, work, None);
+        current.copy_from_slice(&weights.end);
+        axpy(current, 2., &weights.tr);
+        left
+    }
+
+    fn reverse_stages(
+        &self,
+        mut bar: Vec<f64>,
+        work: &mut [f64],
+        middle_readout: Option<(Node, f64)>,
+    ) -> (Vec<f64>, DriveWeights) {
         self.last.lu.solve_transpose(&mut bar, work);
-        current.copy_from_slice(&bar);
         let mut left = vec![0.; bar.len()];
         transpose_add(&self.last.left, &bar, &mut left);
+        let mut tr = Vec::new();
         if let Some(m) = &self.middle {
-            let mut mid = vec![0.; bar.len()];
-            transpose_add(&m.to_end, &bar, &mut mid);
-            m.stage.lu.solve_transpose(&mut mid, work);
-            transpose_add(&m.stage.left, &mid, &mut left);
-            axpy(current, 2., &mid);
+            tr.resize(bar.len(), 0.);
+            transpose_add(&m.to_end, &bar, &mut tr);
+            if let Some((probe, weight)) = middle_readout {
+                tr[probe.0] += weight;
+            }
+            m.stage.lu.solve_transpose(&mut tr, work);
+            transpose_add(&m.stage.left, &tr, &mut left);
         }
-        left
+        (left, DriveWeights { end: bar, tr })
     }
 }
 
@@ -168,9 +206,18 @@ pub(crate) fn gmres(
     product_roundoff: f64,
     apply: impl Fn(&[f64]) -> Vec<f64>,
 ) -> Result<Vec<f64>> {
+    gmres_with_rtol(b, product_roundoff, 1e-10, apply)
+}
+
+pub(crate) fn gmres_with_rtol(
+    b: &[f64],
+    product_roundoff: f64,
+    rtol: f64,
+    apply: impl Fn(&[f64]) -> Vec<f64>,
+) -> Result<Vec<f64>> {
     let mut x = vec![0.; b.len()];
     let mut residual = b.to_vec();
-    let target = 1e-10 * norm(b);
+    let target = rtol * norm(b);
     let m = b.len().min(32);
     for _ in 0..16 {
         let beta = norm(&residual);
@@ -287,9 +334,18 @@ impl ForcedOrbit {
             trial.config.adaptive = false;
             trial.x = initial.clone();
             let mut steps = Vec::new();
+            let mut pencil = None;
+            let traits = trial.circuit.traits();
+            let mut constant = initial.len() <= MAX_PSTB_UNKNOWNS
+                && !(traits.nl_static || traits.nl_charge || traits.smooth_src || traits.osdi);
             while trial.time < end {
                 let (s, _) = trial.step(end)?;
-                steps.push(Step::factor(&trial, s)?);
+                steps.push(Step::factor(&trial, s, |g, c| {
+                    if constant {
+                        let reference = pencil.get_or_insert_with(|| ConstantPencil::new(g, c));
+                        constant = reference.matches(g, c);
+                    }
+                })?);
             }
             let closure_error = trial
                 .x
@@ -299,6 +355,8 @@ impl ForcedOrbit {
                 .fold(0., f64::max);
             Ok(Self {
                 circuit: sim.circuit.clone(),
+                constant_pencil: if constant { pencil } else { None },
+                pnoise_stability: Default::default(),
                 pnoise_validation: Default::default(),
                 steps,
                 residual_rows: (0..initial.len())
@@ -565,7 +623,7 @@ impl Shot {
             let tm = dense.time_at(GAMMA);
             let qm = sim.circuit.charges_at(tm, &dense.stage)?;
             let qe = sim.circuit.charges_at(dense.end, &dense.last)?;
-            let step = Step::factor(sim, dense)?;
+            let step = Step::factor(sim, dense, |_, _| {})?;
             // k = 2/(gamma*h), so T*dk/dT = -k. Differentiating the
             // two implicit residuals adds k*(qm-q0) and k*(qe-qhist)
             // to the respective tangent RHS, including nonlinear storage.
@@ -964,6 +1022,7 @@ impl AutonomousOrbit {
 
     /// White timing diffusion on the refined shooting mesh. Each independent
     /// one-sided source is sampled at the intermediate stage's time and bias.
+    /// For a spectrum including flicker use [Self::phase_noise_at].
     pub fn phase_diffusion(&self) -> Result<PhaseDiffusion> {
         let shot = &self.fine;
         shot.check_transverse_stability(self.probe)?;
@@ -1043,12 +1102,23 @@ pub struct PacPoint {
 impl ForcedOrbit {
     /// The phasor of the additive MNA RHS is referenced to the initial strobe.
     pub fn pac(&self, hz: f64, rhs: &[Complex64], probe: Node, sideband: i32) -> Result<PacPoint> {
+        Ok(self.pac_readouts(hz, rhs, &[probe], sideband)?.remove(0))
+    }
+
+    // Each readout sees the same driven trajectory and boundary solve.
+    fn pac_readouts(
+        &self,
+        hz: f64,
+        rhs: &[Complex64],
+        probes: &[Node],
+        sideband: i32,
+    ) -> Result<Vec<PacPoint>> {
         let n = self.initial.len();
         let output_hz = hz + f64::from(sideband) / self.period;
         if !hz.is_finite()
             || !(output_hz * self.period).is_finite()
             || rhs.len() != n
-            || probe.0 >= n
+            || probes.iter().any(|p| p.0 >= n)
             || rhs.iter().any(|z| !z.is_finite())
         {
             return Err(error("invalid PAC frequency, probe or drive"));
@@ -1070,10 +1140,24 @@ impl ForcedOrbit {
                 drive[row.0] += v;
             }
         }
-        let sweep = |initial: &[f64], imaginary: bool, visit: &mut dyn FnMut(f64, f64)| {
+        if let Some(pencil) = &self.constant_pencil {
+            pencil.solve(hz, &mut drive)?;
+            return Ok(probes
+                .iter()
+                .map(|p| PacPoint {
+                    strobe: drive[p.0],
+                    sideband: if sideband == 0 {
+                        drive[p.0]
+                    } else {
+                        Complex64::default()
+                    },
+                })
+                .collect());
+        }
+        let sweep = |initial: &[f64], imaginary: bool, visit: &mut dyn FnMut(f64, &[f64])| {
             let mut work = vec![0.; n];
             let mut x = initial.to_vec();
-            visit(self.start, x[probe.0]);
+            visit(self.start, &x);
             for step in &self.steps {
                 x = step.forward(&x, &mut work, |t, b| {
                     let p = phase(hz, t - self.start);
@@ -1082,7 +1166,7 @@ impl ForcedOrbit {
                         *b += if imaginary { v.im } else { v.re };
                     }
                 });
-                visit(step.end, x[probe.0]);
+                visit(step.end, &x);
             }
             x
         };
@@ -1090,28 +1174,36 @@ impl ForcedOrbit {
         let mut forcing = sweep(&zero, false, &mut |_, _| {});
         forcing.extend(sweep(&zero, true, &mut |_, _| {}));
         let x0 = self.boundary(hz, &forcing, false)?;
-        let strobe = Complex64::new(x0[probe.0], x0[n + probe.0]);
-        let mut coefficient = Complex64::default();
+        let mut points: Vec<_> = probes
+            .iter()
+            .map(|p| PacPoint {
+                strobe: Complex64::new(x0[p.0], x0[n + p.0]),
+                sideband: Complex64::default(),
+            })
+            .collect();
         for (k, x) in x0.chunks(n).enumerate() {
-            let mut prev = (self.start, Complex64::default());
-            sweep(x, k == 1, &mut |t, value| {
-                let v = if k == 0 {
-                    Complex64::new(value, 0.)
-                } else {
-                    Complex64::new(0., value)
-                };
-                let sample = phase(-output_hz, t - self.start) * v;
-                coefficient += (sample + prev.1) * (0.5 * (t - prev.0) / self.period);
-                prev = (t, sample);
+            let mut prev = vec![Complex64::default(); probes.len()];
+            let mut prev_time = self.start;
+            sweep(x, k == 1, &mut |t, state| {
+                let phase = phase(-output_hz, t - self.start);
+                let weight = 0.5 * (t - prev_time) / self.period;
+                for ((point, prev), p) in points.iter_mut().zip(&mut prev).zip(probes) {
+                    let v = if k == 0 {
+                        Complex64::new(state[p.0], 0.)
+                    } else {
+                        Complex64::new(0., state[p.0])
+                    };
+                    let sample = phase * v;
+                    point.sideband += (sample + *prev) * weight;
+                    *prev = sample;
+                }
+                prev_time = t;
             });
         }
-        if !coefficient.is_finite() {
+        if points.iter().any(|p| !p.sideband.is_finite()) {
             return Err(error("non-finite PAC sideband"));
         }
-        Ok(PacPoint {
-            strobe,
-            sideband: coefficient,
-        })
+        Ok(points)
     }
 }
 
@@ -1129,30 +1221,47 @@ impl NoiseSource {
         }
     }
 
+    pub(crate) fn power_law(&self, dim: usize) -> Result<Option<crate::PowerLaw>> {
+        let (NoiseSpectrum::PowerLaw(law) | NoiseSpectrum::Flicker(law)) = self.spectrum else {
+            return Ok(None);
+        };
+        self.validate_rows(dim)?;
+        if !law.pwr.is_finite() || law.pwr < 0. || !law.exp.is_finite() {
+            return Err(error("invalid 1/f power-law density or exponent"));
+        }
+        Ok(Some(law))
+    }
+
     pub(crate) fn white_density(&self, dim: usize) -> Result<f64> {
         let NoiseSpectrum::White(psd) = self.spectrum else {
-            return Err(error(
-                "periodic noise supports white sources only; modulated 1/f flicker noise is unsupported",
-            ));
+            return Err(error("expected white noise"));
         };
         if !psd.is_finite() || psd < 0. {
             return Err(error("invalid periodic white noise density"));
         }
+        self.validate_rows(dim)?;
+        Ok(psd)
+    }
+
+    pub(crate) fn validate_rows(&self, dim: usize) -> Result<()> {
         if self
             .rows
             .iter()
             .any(|&(node, weight)| !weight.is_finite() || (node != GROUND && node.0 >= dim))
         {
-            return Err(error("invalid periodic white noise injection"));
+            return Err(error("invalid periodic noise injection"));
         }
-        Ok(psd)
+        Ok(())
     }
 }
 
 pub enum NoiseSpectrum {
     /// One-sided white density in A²/Hz (V²/Hz for a KVL source).
     White(f64),
-    Flicker,
+    /// Stationary power law amplitude modulated by sqrt(pwr).
+    Flicker(crate::PowerLaw),
+    /// Equivalent spelling retained for HB callers.
+    PowerLaw(crate::PowerLaw),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1163,8 +1272,29 @@ pub enum NoiseReadout {
     TimeAverage,
 }
 
+struct MonodromyColumns {
+    columns: Vec<(usize, Vec<f64>)>,
+    one_norm: f64,
+}
+
+impl MonodromyColumns {
+    fn spectrum(&self) -> Result<Vec<Complex64>> {
+        let phi = self
+            .columns
+            .iter()
+            .map(|(i, _)| {
+                self.columns
+                    .iter()
+                    .map(|(_, col)| Complex64::new(col[*i], 0.))
+                    .collect()
+            })
+            .collect();
+        crate::passive::eigen(phi)
+    }
+}
+
 impl ForcedOrbit {
-    fn check_stability(&self) -> Result<()> {
+    fn monodromy_columns(&self) -> Result<MonodromyColumns> {
         // Removing zero columns and the corresponding rows only drops zero
         // eigenvalues (algebraic unknowns can outnumber dynamic ones).
         let n = self.initial.len();
@@ -1177,28 +1307,24 @@ impl ForcedOrbit {
             basis[j] = 0.;
             let sum: f64 = column.iter().map(|v| v.abs()).sum();
             if !sum.is_finite() {
-                return Err(error("non-finite PNoise monodromy"));
+                return Err(error("non-finite shooting monodromy"));
             }
             if sum > 0. {
                 columns.push((j, column));
                 one_norm = one_norm.max(sum);
             }
         }
+        Ok(MonodromyColumns { columns, one_norm })
+    }
+
+    fn check_stability(&self) -> Result<()> {
+        let map = self.monodromy_columns()?;
         // Leave room for accumulated stage-solve roundoff at the unit circle.
         let tol = 8. * f64::EPSILON * self.steps.len() as f64;
-        if one_norm < 1. - tol {
+        if map.one_norm < 1. - tol {
             return Ok(());
         }
-        let phi = columns
-            .iter()
-            .map(|(i, _)| {
-                columns
-                    .iter()
-                    .map(|(_, col)| Complex64::new(col[*i], 0.))
-                    .collect()
-            })
-            .collect();
-        let multipliers = crate::passive::eigen(phi)?;
+        let multipliers = map.spectrum()?;
         if multipliers
             .iter()
             .any(|mu| !mu.is_finite() || mu.abs() > 1. + tol)
@@ -1219,28 +1345,51 @@ impl ForcedOrbit {
         probe: Node,
         readout: NoiseReadout,
         terminal: &[f64],
-        mut visit: impl FnMut(&Step, &[f64], &[f64]) -> Result<()>,
+        mut visit: impl FnMut(&Step, &[f64], &[DriveWeights]) -> Result<()>,
     ) -> Result<Vec<f64>> {
         let n = self.initial.len();
         let (real, imag) = terminal.split_at(n);
         let mut bar = [real.to_vec(), imag.to_vec()];
-        let mut current = [vec![0.; n], vec![0.; n]];
         let mut work = vec![0.; n];
-        for s in self.steps.iter().rev() {
-            let weight = |t| {
+        for (i, s) in self.steps.iter().enumerate().rev() {
+            let weight = |t, w| {
                 if readout == NoiseReadout::Sampled {
                     return Complex64::default();
                 }
-                phase(-hz, t - self.start) * (0.5 * (s.end - s.start) / self.period)
+                phase(-hz, t - self.start) * (w * (s.end - s.start) / self.period)
             };
-            let right = weight(s.end);
-            let left = weight(s.start);
-            for (k, (v, u)) in bar.iter_mut().zip(&mut current).enumerate() {
-                v[probe.0] += [right.re, right.im][k];
-                *v = s.reverse(std::mem::take(v), &mut work, u);
-                v[probe.0] += [left.re, left.im][k];
-            }
-            visit(s, &current[0], &current[1])?;
+            let w = DenseStep::TR_WEIGHT;
+            let (left, middle, right) = if let Some(m) = &s.middle {
+                (
+                    weight(s.start, w),
+                    weight(m.time, w),
+                    weight(s.end, 1. - 2. * w),
+                )
+            } else {
+                (
+                    weight(s.start, 0.5),
+                    Complex64::default(),
+                    weight(s.end, 0.5),
+                )
+            };
+            let weights = std::array::from_fn::<_, 2, _>(|k| {
+                let component = |z: Complex64| [z.re, z.im][k];
+                bar[k][probe.0] += component(right);
+                let (mut v, weights) = s.reverse_stages(
+                    std::mem::take(&mut bar[k]),
+                    &mut work,
+                    Some((probe, component(middle))),
+                );
+                v[probe.0] += component(left);
+                bar[k] = v;
+                weights
+            });
+            let first = if i == 0 {
+                &self.initial
+            } else {
+                &self.steps[i - 1].state
+            };
+            visit(s, first, &weights)?;
         }
         let [mut re, im] = bar;
         re.extend(im);
@@ -1250,12 +1399,35 @@ impl ForcedOrbit {
     /// One-sided output PSD per Hz on a stable orbit. The callback supplies independent source
     /// densities at each interval's intermediate time and orbit bias. A white
     /// interval-average drive has two-sided variance S/(2h). All implicit
-    /// stages see that same drive. Resolve the noise bandwidth on the time mesh.
+    /// stages see that same drive. Flicker sources are also sampled at the
+    /// endpoints. Keep their order, terminals and exponents fixed, including
+    /// at zero power. Signed input bands below the coarsest step's Nyquist
+    /// frequency are folded coherently within each band. Resolve the source
+    /// modulation and noise bandwidth on the mesh. For intrinsic flicker use
+    /// [Self::pnoise_devices].
     pub fn pnoise(
         &self,
         hz: f64,
         probe: Node,
         readout: NoiseReadout,
+        sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+    ) -> Result<f64> {
+        self.project_noise(hz, probe, readout, false, sources)
+    }
+
+    /// Include circuit white and flicker sources using the same hooks as HB.
+    pub fn pnoise_devices(&self, hz: f64, probe: Node, readout: NoiseReadout) -> Result<f64> {
+        self.project_noise(hz, probe, readout, true, |t, x| {
+            self.circuit.periodic_device_noise(t, x)
+        })
+    }
+
+    fn project_noise(
+        &self,
+        hz: f64,
+        probe: Node,
+        readout: NoiseReadout,
+        devices: bool,
         mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<f64> {
         let n = self.initial.len();
@@ -1275,17 +1447,22 @@ impl ForcedOrbit {
             ));
         }
         // The orbit biases are frozen for every frequency and attribution callback.
-        self.pnoise_validation
-            .get_or_init(|| {
-                for step in &self.steps {
-                    self.circuit
-                        .require_white_device_noise(&step.bias, "forced pnoise")?;
-                }
-                self.check_stability()
-            })
+        if !devices {
+            self.pnoise_validation
+                .get_or_init(|| {
+                    for step in &self.steps {
+                        self.circuit
+                            .require_white_device_noise(&step.bias, "forced pnoise")?;
+                    }
+                    Ok(())
+                })
+                .clone()?;
+        }
+        self.pnoise_stability
+            .get_or_init(|| self.check_stability())
             .clone()?;
-        // Seed the period-average functional at both endpoints of each
-        // interval. Sampled readout instead observes the initial state.
+        // Seed the period-average functional at each quadrature point.
+        // Sampled readout instead observes the initial state.
         let mut rhs = vec![0.; 2 * n];
         if readout == NoiseReadout::Sampled {
             rhs[probe.0] = 1.;
@@ -1293,24 +1470,11 @@ impl ForcedOrbit {
             rhs = self.reverse_readout(hz, probe, readout, &rhs, |_, _, _| Ok(()))?;
         }
         let terminal = self.boundary(hz, &rhs, true)?;
-        let mut power = 0.;
-        self.reverse_readout(hz, probe, readout, &terminal, |s, re, im| {
-            let h = s.end - s.start;
-            let t = s.middle.as_ref().map_or(s.start + h * 0.5, |m| m.time);
-            for source in sources(t, &s.bias)? {
-                let psd = source.white_density(n)?;
-                let mut gain = Complex64::default();
-                for (node, weight) in source.rows {
-                    if node != GROUND {
-                        let row = self.residual_rows[node.0];
-                        gain += Complex64::new(crate::voltage(re, row), crate::voltage(im, row))
-                            * weight;
-                    }
-                }
-                power += (self.period / h) * psd * gain.norm2();
-            }
-            Ok(())
+        let mut projection = Projection::new(&self.circuit, self.period, self.start);
+        self.reverse_readout(hz, probe, readout, &terminal, |s, first, weights| {
+            projection.step(s, first, weights, &mut sources)
         })?;
+        let power = projection.white + projection.fold(hz, hz)?;
         if !power.is_finite() {
             return Err(error("non-finite PNoise spectrum"));
         }
@@ -1325,8 +1489,11 @@ mod tests {
 
     // Unit-radius attracting cycle with angular frequency 1 rad/s. Capacitors
     // supply storage; this device stamps the two autonomous current equations.
-    struct Hopf([Node; 2], f64);
+    struct Hopf([Node; 2], f64, fn(&[f64]) -> crate::PowerLaw);
     impl crate::DeviceEval for Hopf {
+        fn noise_capability(&self) -> crate::NoiseCapability {
+            crate::NoiseCapability::Colored
+        }
         fn nodes(&self) -> &[Node] {
             &self.0
         }
@@ -1346,14 +1513,7 @@ mod tests {
             &self,
             bias: &[f64],
         ) -> Result<Vec<(Node, Node, crate::PowerLaw)>> {
-            Ok(vec![(
-                self.0[0],
-                GROUND,
-                crate::PowerLaw {
-                    pwr: bias[0].max(0.),
-                    exp: 1.5,
-                },
-            )])
+            Ok(vec![(self.0[0], GROUND, (self.2)(bias))])
         }
         fn evaluate(
             &self,
@@ -1395,7 +1555,10 @@ mod tests {
         if nonlinear_charge {
             b.nonlinear_capacitor(NonlinearCapacitor::new(x, GROUND, 0.1, 0.3));
         }
-        b.device(Box::new(Hopf([x, y], relaxation)));
+        b.device(Box::new(Hopf([x, y], relaxation, |bias| crate::PowerLaw {
+            pwr: bias[0].max(0.),
+            exp: 1.5,
+        })));
         b.ic(y, y0);
         let sim = Simulator::new(b.build()?, Config::default(), vec![], false)?;
         let cfg = AutonomousShooting {
@@ -1494,6 +1657,74 @@ mod tests {
     }
 
     #[test]
+    fn shooting_flicker_ppv_matches_hb_and_cubic_slope() -> Result<()> {
+        let solve = |workers| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let x = b.node("x");
+            let y = b.node("y");
+            b.capacitor(x, GROUND, 1.);
+            b.capacitor(y, GROUND, 1.);
+            // v1_x = -y on the unit circle. The modulated projection
+            // -y(1-y/2) has DC coefficient 1/4 and bands at ±1 and ±2.
+            b.device(Box::new(Hopf([x, y], 0.2, |v| crate::PowerLaw {
+                pwr: (1. - v[1] / 2.).powi(2),
+                exp: 1.,
+            })));
+            b.ic(y, -1.);
+            let sim = Simulator::new(
+                b.build()?,
+                Config {
+                    osdi_workers: workers,
+                    ..Config::default()
+                },
+                vec![],
+                false,
+            )?;
+            let c = &sim.circuit;
+            let hb = c.harmonic_balance_auto(crate::AutoHb {
+                probe: (x, GROUND),
+                frequency_band_hz: (0.8 / TAU, 1.2 / TAU),
+                harmonics: 5,
+                initial_amplitude: 0.05,
+            })?;
+            let orbit = AutonomousOrbit::shoot(
+                &sim,
+                AutonomousShooting {
+                    shooting: Shooting {
+                        period: TAU,
+                        max_newton: 8,
+                        atol: 1e-10,
+                        rtol: 1e-8,
+                    },
+                    intervals: 128,
+                    probe: x,
+                    v_cross: 0.,
+                    min_swing: 1.,
+                    mesh_rtol: 0.001,
+                },
+            )?;
+            assert!(orbit.phase_noise_at(0.).is_err());
+            let mut bits = Vec::new();
+            for df in [1e-8, 1e-7, 0.04] {
+                let reference = c.hb_auto_pnoise_at(&hb, df)?;
+                let point = orbit.phase_noise_at(df)?;
+                let psd = point.flicker_phase_psd;
+                assert!(
+                    (psd / reference.flicker_phase_psd - 1.).abs() < 1e-3,
+                    "{point:?} vs {reference:?}"
+                );
+                if df < 1e-6 {
+                    assert!((psd * df.powi(3) * (4. * TAU).powi(2) - 1.).abs() < 1e-3);
+                }
+                bits.push([psd, point.phase_psd, point.l_dbc_per_hz].map(f64::to_bits));
+            }
+            Ok(bits)
+        };
+        assert_eq!(solve(1)?, solve(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn phase_diffusion_rejects_repelling_cycle() -> Result<()> {
         let (sim, cfg) = oscillator(-1., false, -0.05)?;
         let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
@@ -1554,6 +1785,9 @@ mod tests {
         // for injected current. The only noisy component is the parallel R.
         struct Restore([Node; 2]);
         impl crate::DeviceEval for Restore {
+            fn noise_capability(&self) -> crate::NoiseCapability {
+                crate::NoiseCapability::WhiteOnly
+            }
             fn nodes(&self) -> &[Node] {
                 &self.0
             }
@@ -1601,7 +1835,16 @@ mod tests {
         // Algebraic voltage probe makes the full MNA charge Jacobian singular.
         b.vcvs(out, GROUND, v, GROUND, 1.);
         b.ic(i, -A * (C / L).sqrt());
-        let sim = Simulator::new(b.build()?, Config::default(), vec![], false)?;
+        let circuit = b.build()?;
+        let nominal_hz = 1. / (TAU * (L * C).sqrt());
+        let hb = circuit.harmonic_balance_auto(crate::AutoHb {
+            probe: (v, GROUND),
+            frequency_band_hz: (0.8 * nominal_hz, 1.2 * nominal_hz),
+            harmonics: 5,
+            initial_amplitude: 0.05,
+        })?;
+        let hb_noise = circuit.hb_auto_pnoise(&hb)?;
+        let sim = Simulator::new(circuit, Config::default(), vec![], false)?;
         let orbit = AutonomousOrbit::shoot(
             &sim,
             AutonomousShooting {
@@ -1619,10 +1862,19 @@ mod tests {
             },
         )?;
         let noise = orbit.phase_diffusion()?;
+        let linear = orbit.phase_noise_at(1e5)?;
+        assert_eq!(linear.flicker_phase_psd, 0.);
+        let white = 2. * noise.c * (noise.f0_hz / 1e5).powi(2);
+        assert!((linear.phase_psd / white - 1.).abs() < 1e-12);
         for df in [1e4, 1e5, 1e6] {
             let expected =
                 10. * (1.380649e-23 * 300.15 / (R * C * C * A * A * (TAU * df).powi(2))).log10();
             let actual = noise.l_dbc_per_hz(df)?;
+            let spectral = hb_noise.l_dbc_per_hz(df)?;
+            assert!(
+                (spectral - actual).abs() <= 0.2,
+                "HB {spectral} vs shooting {actual}"
+            );
             eprintln!("parallel RLC at {df} Hz: {actual:.6} vs {expected:.6} dBc/Hz");
             assert!((actual - expected).abs() <= 0.1, "{actual} vs {expected}");
         }

@@ -1,5 +1,7 @@
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
+#[path = "analysis/mc.rs"]
+mod mc;
 
 use std::f64::consts::TAU;
 use std::process::{Command, Output};
@@ -211,6 +213,12 @@ fn controlled_switch_settles_for_dc_ac_and_mc() {
 fn errors_exit_nonzero_with_clean_stdout() {
     for (analysis, probe, args, diagnostic) in [
         ("dc", "v(no_such_node)", vec![], "unknown probe"),
+        (
+            "mc",
+            "v(no_such_node)",
+            vec!["--analysis", "dc", "--runs", "2"],
+            "unknown probe",
+        ),
         ("dc", "v(out)", vec!["--step", "0.1"], "missing --source"),
         (
             "dc",
@@ -351,4 +359,55 @@ fn parallel_rc_branch_currents_follow_analytic_source_derivatives() {
             5e-5,
         );
     }
+}
+
+#[test]
+fn dcmatch_correlated_and_sg13g2() {
+    let oracle = zams_cli::env_compat::osdi_dir(None).unwrap();
+    let out = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/analysis/dcmatch.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(oracle)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprint!("{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn acmatch_rc_cancellation_and_mc() {
+    let out = Command::new("python3")
+        .args(["-B", "-E", "-s"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/analysis/acmatch.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/acmatch.scs"))
+        .output()
+        .unwrap();
+    eprint!("{}", success(out));
+}
+
+#[test]
+fn tranmatch_stbmatch_and_acmatch_ratios_sg13g2() {
+    let out = Command::new("python3")
+        .args(["-B", "-E", "-s"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/analysis/mismatch.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(zams_cli::env_compat::osdi_dir(None).unwrap())
+        .output()
+        .unwrap();
+    eprint!("{}", success(out));
 }

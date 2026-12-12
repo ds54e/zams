@@ -1,0 +1,401 @@
+//! Resolve map nodes against independent deck namespaces before binding global SV slots.
+use super::{BTreeMap, BTreeSet, LoadedDeck, Map, Path, Result};
+use zams_solve::{CircuitBuilder, Node, SsE2l, Threshold, GROUND};
+
+pub(crate) fn paths(
+    netlist: Option<&String>,
+    map_dir: &Path,
+    map: &Map,
+    flags: &BTreeMap<String, String>,
+) -> Result<Vec<(String, std::path::PathBuf)>> {
+    let mut paths = Vec::new();
+    for (name, file) in &map.islands {
+        let path = map_dir
+            .join(file)
+            .canonicalize()
+            .map_err(|e| format!("island {name:?}, deck {file:?}: {e}"))?;
+        paths.push((name.clone(), path));
+    }
+    if let Some(path) = netlist {
+        let path = Path::new(path).canonicalize()?;
+        if !paths.iter().any(|(_, p)| p == &path) {
+            paths.insert(0, (String::new(), path));
+        }
+    }
+    if paths.is_empty() {
+        return Err("missing --netlist or connect map islands".into());
+    }
+    if paths.len() > 1 && flags.contains_key("--parasitics") {
+        return Err("--parasitics requires a single analog deck; extraction ownership is ambiguous across islands".into());
+    }
+    Ok(paths)
+}
+
+pub(super) fn load(
+    netlist: Option<&String>,
+    map_dir: &Path,
+    map: &Map,
+    flags: &BTreeMap<String, String>,
+) -> Result<Vec<(String, LoadedDeck)>> {
+    paths(netlist, map_dir, map, flags)?
+        .into_iter()
+        .map(|(name, path)| Ok((name, crate::deck::load_cosim_deck(&path, flags)?)))
+        .collect()
+}
+
+/// The map name is the stable noise stream ID, even when replaying one named
+/// deck in isolation. Keep the original stream for the unnamed --netlist.
+pub(super) fn noise_seed(base: u64, name: &str) -> u64 {
+    if name.is_empty() {
+        return base;
+    }
+    let id = zams_solve::fnv1a(zams_solve::FNV_OFFSET, name.as_bytes());
+    // SplitMix64 finalizer over the full-width seed and island ID.
+    crate::analysis::splitmix64(base ^ id)
+}
+
+pub(super) struct Island<'a> {
+    pub name: &'a str,
+    pub builder: CircuitBuilder,
+    pub rails: BTreeSet<Node>,
+    pub guards: Vec<SsE2l>,
+    pub couplings: Vec<[Node; 2]>,
+    voltages: BTreeMap<Node, (String, bool)>,
+}
+
+impl<'a> Island<'a> {
+    pub fn new(name: &'a str, deck: &LoadedDeck, map: &Map, part: u32) -> Result<Self> {
+        let mut builder = deck
+            .builder()
+            .map_err(|e| super::TrialCircuitError(e.to_string()))?;
+        let events = map.bind_drivers(name, &mut builder, part)?;
+        Ok(Self {
+            name,
+            builder,
+            guards: events.guards,
+            couplings: events.couplings,
+            rails: BTreeSet::from([GROUND]),
+            voltages: BTreeMap::new(),
+        })
+    }
+
+    pub fn observe(&mut self, name: &str) -> Result<Node> {
+        self.column(name, true)
+    }
+
+    fn column(&mut self, name: &str, probe: bool) -> Result<Node> {
+        let node = self
+            .builder
+            .probe_node(name)
+            .ok_or_else(|| format!("unknown analog node {name:?} in island {:?}", self.name))?;
+        let (_, observed) = self.voltages.entry(node).or_insert_with(|| {
+            let label = if self.name.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{}.{name}", self.name)
+            };
+            (label, false)
+        });
+        *observed |= probe;
+        Ok(node)
+    }
+
+    pub fn probes(&self) -> impl Iterator<Item = Node> + '_ {
+        self.voltages
+            .iter()
+            .filter_map(|(&row, (_, probe))| probe.then_some(row))
+    }
+
+    pub fn columns(&mut self, group: usize) -> impl Iterator<Item = (String, (usize, Node))> {
+        std::mem::take(&mut self.voltages)
+            .into_iter()
+            .map(move |(node, (name, _))| (name, (group, node)))
+    }
+}
+
+fn qualified<'a, 'g>(
+    mut names: impl Iterator<Item = &'g str>,
+    name: &'a str,
+) -> Option<(usize, &'a str)> {
+    let (prefix, local) = name.split_once('.')?;
+    Some((names.position(|n| n == prefix)?, local))
+}
+
+pub(crate) fn address<'a, 'g>(
+    names: impl ExactSizeIterator<Item = &'g str> + Clone,
+    name: &'a str,
+    context: Option<usize>,
+    exists: impl Fn(usize, &str) -> bool,
+) -> Result<(usize, &'a str)> {
+    let default =
+        context.or_else(|| (names.len() == 1 || names.clone().next() == Some("")).then_some(0));
+    if let Some((i, local)) = qualified(names, name) {
+        if let Some(g) = default.filter(|&g| exists(g, name)) {
+            if exists(i, local) {
+                return Err(format!("ambiguous analog node {name:?}: both an island-qualified and a hierarchical node").into());
+            }
+            return Ok((g, name));
+        }
+        return Ok((i, local));
+    }
+    default
+        .map(|g| (g, name))
+        .ok_or_else(|| format!("expected island.node for analog node {name:?}").into())
+}
+
+fn mapped_address<'a>(
+    groups: &[Island<'_>],
+    name: &'a str,
+    island: Option<&str>,
+) -> Result<(usize, &'a str)> {
+    let mut names = groups.iter().map(|g| g.name);
+    if let Some(owner) = island {
+        let i = names
+            .position(|n| n == owner)
+            .ok_or_else(|| format!("unknown island {owner:?}"))?;
+        return Ok((i, name));
+    }
+    address(names, name, None, |i, n| {
+        groups[i].builder.probe_node(n).is_some()
+    })
+}
+
+/// A measurement can read any circuit row without adding a waveform column.
+pub(super) fn probe(
+    groups: &[Island<'_>],
+    name: &str,
+    context: Option<usize>,
+) -> Result<(usize, Node)> {
+    let (i, local) = address(groups.iter().map(|g| g.name), name, context, |i, n| {
+        groups[i].builder.probe_node(n).is_some()
+    })?;
+    let node = groups[i]
+        .builder
+        .probe_node(local)
+        .ok_or_else(|| format!("unknown cosim probe v({name})"))?;
+    Ok((i, node))
+}
+
+pub(super) fn observe(
+    groups: &mut [Island<'_>],
+    name: &str,
+    island: Option<&str>,
+) -> Result<(usize, Node)> {
+    let (i, local) = mapped_address(groups, name, island)?;
+    Ok((i, groups[i].observe(local)?))
+}
+
+pub(super) fn local_node(groups: &mut [Island<'_>], group: usize, name: &str) -> Result<Node> {
+    let local = local_name(groups, group, name)?;
+    groups[group].observe(local)
+}
+
+fn local_name<'a>(groups: &[Island<'_>], group: usize, name: &'a str) -> Result<&'a str> {
+    let (i, local) = address(groups.iter().map(|g| g.name), name, Some(group), |i, n| {
+        groups[i].builder.probe_node(n).is_some()
+    })?;
+    if i != group {
+        return Err(format!(
+            "cross-island rail or reference {name:?} on island {:?}",
+            groups[group].name
+        )
+        .into());
+    }
+    Ok(local)
+}
+
+fn rails(
+    groups: &mut [Island<'_>],
+    group: usize,
+    pair: [Option<&String>; 2],
+) -> Result<[Option<Node>; 2]> {
+    let mut nodes = [None; 2];
+    for (dest, name) in nodes.iter_mut().zip(pair) {
+        if let Some(name) = name {
+            let local = local_name(groups, group, name)?;
+            let node = groups[group].column(local, false)?;
+            *dest = Some(node);
+            groups[group].rails.insert(node);
+        }
+    }
+    if nodes[0].is_some() && nodes[0] == nodes[1] {
+        return Err("supply rails must be distinct".into());
+    }
+    Ok(nodes)
+}
+
+fn declared_rails(groups: &mut [Island<'_>], map: &Map) -> Result<()> {
+    for pair in &map.declared_rails {
+        let pair = pair.each_ref().map(Option::as_ref);
+        let mut owner = None;
+        for name in pair.iter().flatten() {
+            if qualified(groups.iter().map(|g| g.name), name).is_some() {
+                owner = Some(mapped_address(groups, name, None)?.0);
+                break;
+            }
+        }
+        if let Some(i) = owner {
+            rails(groups, i, pair)?;
+        } else {
+            for i in 0..groups.len() {
+                rails(groups, i, pair)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Register all effective rails first so a pin alias for a supply keeps the
+// original voltage column name, including on legacy single-deck recordings.
+pub(super) fn pins<'a>(groups: &mut [Island<'_>], map: &'a Map) -> Result<Vec<Pin<'a>>> {
+    declared_rails(groups, map)?;
+    let mut pins = Vec::new();
+    for port in map.d2a.iter().chain(&map.a2d) {
+        for (bit, name) in port.nodes.iter().enumerate() {
+            let (group, local) = mapped_address(groups, name, port.island())?;
+            let [Some(dd), Some(ss)] =
+                rails(groups, group, port.electrical.rails.each_ref().map(Some))?
+            else {
+                unreachable!("effective rails have both names");
+            };
+            pins.push(Pin {
+                group,
+                local,
+                port,
+                bit,
+                dd,
+                ss,
+            });
+        }
+    }
+    Ok(pins)
+}
+
+pub(super) struct Pin<'a> {
+    pub group: usize,
+    pub local: &'a str,
+    pub port: &'a super::Port,
+    pub bit: usize,
+    pub dd: Node,
+    pub ss: Node,
+}
+
+// Only rows in solver components get an owner. Ground and cut rail/branch
+// rows therefore cannot connect otherwise independent observations.
+fn join_observers(components: &mut Vec<Vec<Node>>, guards: &[SsE2l], pairs: &[[Node; 2]]) {
+    let mut parent: Vec<_> = (0..components.len()).collect();
+    let owners: BTreeMap<_, _> = components
+        .iter()
+        .enumerate()
+        .flat_map(|(i, rows)| rows.iter().map(move |&row| (row, i)))
+        .collect();
+
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while i != parent[i] {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut join = |rows: &[Node]| {
+        let mut ids = rows.iter().filter_map(|row| owners.get(row));
+        if let Some(&first) = ids.next() {
+            for &other in ids {
+                let a = root(&mut parent, first);
+                let b = root(&mut parent, other);
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    };
+    for guard in guards {
+        match guard.threshold {
+            Threshold::Ratio { vdd, vss, .. } => join(&[guard.pad, vdd, vss]),
+            Threshold::Differential { reference, .. } => join(&[guard.pad, reference]),
+            _ => (),
+        }
+    }
+    for pair in pairs {
+        join(pair);
+    }
+    // Preserve the solver's order by smallest row, including after transitive joins.
+    let mut merged = BTreeMap::<_, Vec<Node>>::new();
+    for (i, rows) in components.drain(..).enumerate() {
+        merged.entry(root(&mut parent, i)).or_default().extend(rows);
+    }
+    components.extend(merged.into_values().map(|mut rows| {
+        rows.sort_unstable();
+        rows
+    }));
+}
+
+pub(super) fn report(
+    name: &str,
+    circuit: &zams_solve::Circuit,
+    deck: &LoadedDeck,
+    mut probes: Vec<Node>,
+    guards: &[SsE2l],
+    pairs: &[[Node; 2]],
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    // VAMS expressions explicitly sample both terminals, even for an empty event body.
+    for guard in guards.iter().filter(|g| !g.is_boundary_guard()) {
+        probes.push(guard.pad);
+        if let Threshold::Differential { reference, .. } = guard.threshold {
+            probes.push(reference);
+        }
+    }
+    probes.extend(pairs.iter().flatten());
+    let mut report = circuit.island_report(&probes)?;
+    join_observers(&mut report.topology.components, guards, pairs);
+    let mut names = BTreeMap::new();
+    for e in deck.base.elements() {
+        for n in &e.nodes {
+            if let Some(row) = circuit.node(n) {
+                names.entry(row).or_insert_with(|| format!("v({n})"));
+            }
+        }
+        if let Some(row) = circuit.branch(&e.name) {
+            names.insert(row, format!("i({})", e.name));
+        }
+    }
+    let label = |row: Node| {
+        if row == GROUND {
+            return "ground".into();
+        }
+        match names.get(&row) {
+            Some(name) => format!("{}:{name}", row.0),
+            None => row.0.to_string(),
+        }
+    };
+    writeln!(
+        out,
+        "islands[{name}] components={} dc_boundaries={} vetoes={}",
+        report.topology.components.len(),
+        report.topology.dc_boundaries.len(),
+        report.vetoes.len()
+    )?;
+    for (i, component) in report.topology.components.iter().enumerate() {
+        let members = component.iter().copied().map(label).collect::<Vec<_>>();
+        writeln!(out, "  component[{i}] {}", members.join(" "))?;
+    }
+    for cut in report.topology.dc_boundaries {
+        writeln!(
+            out,
+            "  dc_boundary rail={} branch={} voltage={}",
+            label(cut.rail),
+            label(cut.branch),
+            cut.voltage
+        )?;
+    }
+    for veto in report.vetoes {
+        writeln!(
+            out,
+            "  veto branch={} positive={} negative={} reasons={:?}",
+            label(veto.branch),
+            label(veto.positive),
+            label(veto.negative),
+            veto.reasons
+        )?;
+    }
+    Ok(())
+}

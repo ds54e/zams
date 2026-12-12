@@ -17,17 +17,44 @@ pub struct HbReadout {
     pub source: Option<String>,
     pub reference: Option<i32>,
     pub limit: Option<usize>,
+    pub limit2: Option<usize>,
+    pub reference2: Option<i32>,
+}
+
+pub struct EnvelopeCard {
+    pub grid: (f64, usize),
+    pub stop: f64,
+    pub step: Option<f64>,
+    pub min_step: Option<f64>,
+    pub max_step: Option<f64>,
+    pub atol: Option<f64>,
+    pub rtol: Option<f64>,
+}
+
+pub fn carrier_grid(fund: f64, harmonics: f64) -> Result<(f64, usize)> {
+    let k = positive_integer(harmonics)?;
+    if !fund.is_finite() || fund <= 0. || k > 31 {
+        return Err("HB requires a finite positive fundamental and 1 through 31 harmonics".into());
+    }
+    Ok((fund, k))
 }
 
 #[derive(Default)]
 pub struct Deck {
     pub ports: Vec<Port>,
     pub lines: Vec<crate::mtline::Line>,
+    /// Replace the second analyzed port with the HB solver's DC-blocked load.
+    pub load_pull: bool,
     pub native_line_meters: bool,
     pub mixed_mode: bool,
     pub nports: Vec<crate::touchstone::Instance>,
     pub sweep: Option<AcSweep>,
     pub hb: Option<(f64, usize)>,
+    pub envlp: Option<EnvelopeCard>,
+    pub hb_autonomous: bool,
+    pub fund2: Option<f64>,
+    pub harmonics2: Option<usize>,
+    pub osc_probe: Option<String>,
     pub hbac: Option<AcSweep>,
     pub hb_outputs: BTreeMap<String, (Option<String>, Option<String>)>,
     pub hb_readouts: BTreeMap<String, HbReadout>,
@@ -48,16 +75,14 @@ impl Deck {
         &self.ports[..n]
     }
 
-    pub fn set_hb(&mut self, fund: f64, harmonics: f64) -> Result<()> {
-        let k = positive_integer(harmonics)?;
-        if !fund.is_finite() || fund <= 0. || k > 31 {
-            return Err(
-                "HB requires a finite positive fundamental and 1 through 31 harmonics".into(),
-            );
-        }
-        if self.hb.replace((fund, k)).is_some() {
+    pub fn set_hb(&mut self, grid: Option<(f64, f64)>, autonomous: bool) -> Result<()> {
+        if self.hb.is_some() || self.hb_autonomous {
             return Err("multiple HB analysis cards".into());
         }
+        if let Some((fund, harmonics)) = grid {
+            self.hb = Some(carrier_grid(fund, harmonics)?);
+        }
+        self.hb_autonomous = autonomous;
         Ok(())
     }
 
@@ -123,6 +148,12 @@ impl Deck {
     pub fn stamp(&self, builder: &mut CircuitBuilder) -> Result<()> {
         for (i, port) in self.ports.iter().enumerate() {
             let [p, n] = port.pins.each_ref().map(|n| builder.node(n));
+            if self.load_pull && i == 1 {
+                if port.dc != 0. {
+                    return Err("load-pull output is DC-blocked; provide bias in the deck".into());
+                }
+                continue;
+            }
             if i < self.analyzed_ports().len() {
                 builder
                     .rf_port(p, n, port.z0, port.dc)
@@ -192,21 +223,61 @@ pub fn voltage_nodes(probe: &str) -> Result<[String; 2]> {
     Ok(pins.map(str::to_owned))
 }
 
-pub fn hb_fields(args: &str) -> Result<(&str, &str)> {
-    let fields = tokens(args)?;
-    match fields.as_slice() {
-        [fund, k] => Ok((fund, k)),
+pub struct HbCard<'a> {
+    pub grid: Option<(&'a str, &'a str)>,
+    pub autonomous: bool,
+    pub pins: Option<[String; 2]>,
+}
+
+pub fn hb_fields(args: &str) -> Result<HbCard<'_>> {
+    let mut fields = tokens(args)?;
+    let autonomous = fields
+        .first()
+        .is_some_and(|v| v.eq_ignore_ascii_case("auto"));
+    let mut pins = None;
+    if autonomous {
+        fields.remove(0);
+        if let Some(i) = fields
+            .iter()
+            .position(|s| s.to_ascii_lowercase().starts_with("v("))
+        {
+            pins = Some(voltage_nodes(fields[i])?);
+            let named =
+                i >= 2 && fields[i - 2].eq_ignore_ascii_case("probe") && fields[i - 1] == "=";
+            fields.drain(if named { i - 2 } else { i }..=i);
+        }
+    }
+    let grid = match fields.as_slice() {
+        [] if autonomous => None,
+        [fund, k] => Some((*fund, *k)),
         [a, "=", x, b, "=", y]
             if a.eq_ignore_ascii_case("fund") && b.eq_ignore_ascii_case("harmonics") =>
         {
-            Ok((x, y))
+            Some((*x, *y))
         }
         [a, "=", x, b, "=", y]
             if b.eq_ignore_ascii_case("fund") && a.eq_ignore_ascii_case("harmonics") =>
         {
-            Ok((y, x))
+            Some((*y, *x))
         }
-        _ => Err("expected .hb FUND HARMONICS or .hb fund=F harmonics=K".into()),
+        _ => {
+            return Err(
+                "expected .hb [auto] FUND HARMONICS or .hb [auto] fund=F harmonics=K".into(),
+            )
+        }
+    };
+    Ok(HbCard {
+        grid,
+        autonomous,
+        pins,
+    })
+}
+
+pub fn voltage_label([p, n]: [String; 2]) -> String {
+    if n == "0" {
+        format!("v({p})")
+    } else {
+        format!("v({p},{n})")
     }
 }
 

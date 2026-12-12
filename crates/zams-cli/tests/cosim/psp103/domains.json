@@ -1,0 +1,21 @@
+{
+  "domains": {
+    "core": {"vdd_node":"vl", "vss_node":"sl"},
+    "io": {"vdd_node":"vh", "vss_node":"sh"}
+  },
+  "rhi": 200, "rlo": 80,
+  "power_rails": [
+    {"name":"core", "node":"vl", "ref_node":"sl", "branch":"Vcore"},
+    {"name":"io", "node":"vh", "ref_node":"sh", "branch":"Vio"}
+  ],
+  "rules": {
+    "core_out": {"domain":"core", "rhi":100, "trise_ps":12, "tfall_ps":5},
+    "level_in": {"domain":"io", "low_ratio":0.3, "high_ratio":0.7}
+  },
+  "d2a": [
+    {"port":"a", "node":"a", "rule":"core_out", "rhi":60, "c_pad_f":1e-14, "pull_down_ohm":4000},
+    {"port":"ab", "node":"ab", "rule":"core_out", "c_pad_f":1e-14, "pull_up_ohm":4000}
+  ],
+  "a2d": [{"port":"translated", "node":"q", "rule":"level_in"}],
+  "probes":["supply"]
+}

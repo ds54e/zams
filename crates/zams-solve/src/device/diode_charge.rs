@@ -129,6 +129,75 @@ impl DiodeCapacitance {
     pub(crate) fn enabled(self) -> bool {
         self.cjo != 0. || self.tt != 0.
     }
+
+    /// Fixed-voltage derivatives of (stored charge, incremental capacitance).
+    /// Omit depletion columns entirely for a conduction- or diffusion-only diode.
+    pub(crate) fn depletion_partials(self, v: f64) -> Option<[(&'static str, f64, f64, f64); 3]> {
+        let Self { cjo, vj, m, fc, .. } = self;
+        if cjo == 0. {
+            return None;
+        }
+        let knee = fc * vj;
+        let super::DepletionCurve {
+            base: (q_base, c_base),
+            at_bias: (q, c),
+            log,
+        } = super::depletion_curve(v, cjo, m, vj, fc);
+        // Below the knee Q = -CJO VJ log * expm1(z)/z. The logarithmic
+        // derivative of expm1(z)/z tends to 1/2 at M=1 (also at v=0).
+        let z = (1. - m) * log;
+        let log_derivative = if z.abs() < 1e-3 {
+            0.5 + z * (1. / 12. - z * z / 720.)
+        } else {
+            -1. / (-z).exp_m1() - 1. / z
+        };
+        let mut dq_dm = -q_base * log * log_derivative;
+        let mut dc_dm = -c * log;
+        if v > knee {
+            // Differentiate Ck * (1 + M*t) and its integral from the knee.
+            let d = v - knee;
+            let t = (d / vj) / (1. - fc);
+            dc_dm += c_base * t;
+            dq_dm += d * (-(0.5 * c + 0.5 * c_base) * log + 0.5 * c_base * t);
+        }
+        // On both branches Q = VJ * F(v/VJ), so the total derivative
+        // includes the movement of FC*VJ without a separate boundary stamp.
+        let dq_dvj = if m == 0. {
+            0.
+        } else if (v / vj).abs() * m.max(1.) < 1e-4 {
+            // Q and v*C round to the same leading term at weak bias.
+            // For x = min(v/VJ, FC), integrate -x*dC/dx from zero.
+            let x = -log.exp_m1(); // log = ln_1p(-x)
+            let series =
+                0.5 + (m + 1.) * x * (1. / 3. + (m + 2.) * x * (1. / 8. + (m + 3.) * x / 30.));
+            let base = -(cjo * x) * (m * x) * series;
+            if v > knee {
+                // Beyond the knee dC/dx is constant.
+                base - (c_base * ((v - knee) / vj)) * (0.5 * m * (v / vj + fc) / (1. - fc))
+            } else {
+                base
+            }
+        } else {
+            (-v).mul_add(c, q) / vj
+        };
+        let dc_dvj = if m == 0. {
+            0.
+        } else {
+            let ratio = if v > knee {
+                (v / vj) / (1. - fc)
+            } else if v < -vj {
+                1. / (vj / v - 1.)
+            } else {
+                (v / vj) / (1. - v / vj)
+            };
+            -c_base * m * ratio / vj
+        };
+        Some([
+            ("cjo", cjo, q / cjo, c / cjo),
+            ("vj", vj, dq_dvj, dc_dvj),
+            ("m", m, dq_dm, dc_dm),
+        ])
+    }
 }
 
 // The built-in conduction diode and its stored diffusion charge must use
@@ -146,6 +215,18 @@ pub(crate) struct DiodeCharge {
 }
 
 impl DeviceEval for DiodeCharge {
+    fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
+        if self.cap.tt != 0. {
+            knots.push(80. * self.vt);
+        }
+        if self.cap.cjo != 0. {
+            knots.push(self.cap.fc * self.cap.vj);
+        }
+        Some(self.nodes)
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
     fn nodes(&self) -> &[Node] {
         &self.nodes
     }
@@ -549,6 +630,13 @@ impl FoundryJunction {
 }
 
 impl DeviceEval for FoundryJunction {
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        if self.kf == 0. {
+            crate::NoiseCapability::WhiteOnly
+        } else {
+            crate::NoiseCapability::Colored
+        }
+    }
     fn check_sensitivity(&self) -> crate::Result<()> {
         Err(crate::error(
             "foundry diode parameter sensitivity is unsupported",
@@ -633,5 +721,59 @@ impl DeviceEval for FoundryJunction {
             super::pnjlim(b, a, self.vt, critical)
         };
         ((limit - a) / (b - a)).clamp(1e-12, 1.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_bias_vj_charge_partial_retains_quadratic_term() {
+        let v = 2f64.powi(-60);
+        for fc in [0., v / 2., 0.5] {
+            for m in [0.5, 1., 2.] {
+                let cap = DiodeCapacitance::new(2f64.powi(-40), 1., m, fc, 0.).unwrap();
+                for bias in [-v, v] {
+                    let (_, _, dq, _) = cap.depletion_partials(bias).unwrap()[1];
+                    assert_eq!(dq, -m * 2f64.powi(-161));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depletion_charge_partials_at_moving_knee_and_log_limit() {
+        for fc in [0., 0.35] {
+            for m in [0.4, 1. - 1e-7, 1., 1. + 1e-7, 1.4] {
+                let cap = DiodeCapacitance::new(2e-12, 0.8, m, fc, 0.).unwrap();
+                let knee = fc * cap.vj;
+                for v in [-0.3, 0., knee - 0.01, knee, knee + 0.01, 0.7] {
+                    for (name, nominal, dq, _) in cap.depletion_partials(v).unwrap() {
+                        let charge = |p| {
+                            let mut c = cap;
+                            match name {
+                                "cjo" => c.cjo = p,
+                                "vj" => c.vj = p,
+                                "m" => c.m = p,
+                                _ => unreachable!(),
+                            }
+                            depletion(v, c.cjo, c.m, c.vj, c.fc).0
+                        };
+                        let step = nominal * 2e-5;
+                        let (hi, lo) = (nominal + step, nominal - step);
+                        let fd = (charge(hi) - charge(lo)) / (hi - lo);
+                        if v == 0. {
+                            assert_eq!((dq, fd), (0., 0.));
+                        } else {
+                            assert!(
+                                (dq - fd).abs() < 1e-6 * fd.abs(),
+                                "{name} at v={v}, m={m}, fc={fc}: dq={dq:e}, fd={fd:e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

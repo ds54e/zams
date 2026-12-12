@@ -6,6 +6,8 @@ use crate::disk_io::{invalid, Decoder, Encoder};
 use std::io::{Read, Write};
 
 const MAGIC: &[u8; 8] = b"XAMSCKP2";
+// Indices are bounded by 1e7. Leave white-only images byte compatible.
+const HAS_BANKS: u64 = 1 << 63;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
 
 impl Encoder {
@@ -46,8 +48,25 @@ impl Simulator {
 
     /// Include caller-owned continuation data (for example, measurement integrals)
     /// in the same checksummed image as the numerical state.
-    pub fn save_analog_with_context(&self, mut out: impl Write, context: &[u8]) -> Result<()> {
-        let cp = self.disk_template()?;
+    pub fn save_analog_with_context(&self, out: impl Write, context: &[u8]) -> Result<()> {
+        self.write_disk(out, context, &self.disk_template()?)
+    }
+
+    pub(crate) fn save_bridge_group(&self) -> Result<Vec<u8>> {
+        let cp = self.capture_checkpoint(&[])?;
+        let mut context = Encoder(Vec::new());
+        cp.encode_boundary(&mut context, self.circuit.norton_ports())?;
+        let mut bytes = Vec::new();
+        self.write_disk(&mut bytes, &context.0, &cp)?;
+        Ok(bytes)
+    }
+
+    fn write_disk(
+        &self,
+        mut out: impl Write,
+        context: &[u8],
+        cp: &PortableCheckpoint,
+    ) -> Result<()> {
         let mut w = Encoder(MAGIC.to_vec());
         for v in [
             cp.layout_hash,
@@ -84,6 +103,21 @@ impl Simulator {
             w.word(v);
         }
         let c = &cp.controller;
+        if self.config.noise_fmax.is_some() {
+            w.flag(c.noise_cell.is_some());
+            if let Some(cell) = &c.noise_cell {
+                let colored = !cell.banks.is_empty();
+                w.word(cell.index | if colored { HAS_BANKS } else { 0 });
+                w.float(cell.max_c2);
+                w.floats(&cell.current);
+                if colored {
+                    w.word(cell.banks.len() as u64);
+                    for bank in cell.banks.iter() {
+                        bank.encode(&mut w);
+                    }
+                }
+            }
+        }
         w.float(c.next_h);
         w.float(c.previous_error);
         w.floats(&c.delta);
@@ -110,7 +144,7 @@ impl Simulator {
                 w.float(v);
             }
         }
-        let s = cp.stats;
+        let s = &cp.stats;
         for v in [s.accepted, s.rejected, s.lte_rejected, s.damping_steps] {
             w.word(v);
         }
@@ -199,11 +233,29 @@ impl Simulator {
     }
 
     fn read_analog(&mut self, mut input: impl Read, prepared: bool) -> Result<Vec<u8>> {
-        let mut cp = self.disk_template()?;
+        let cp = self.disk_template()?;
         let mut bytes = Vec::new();
         input
             .read_to_end(&mut bytes)
             .map_err(|e| error(format!("reading analog checkpoint: {e}")))?;
+        self.read_disk(&bytes, prepared, cp, |_, context| Ok(context.to_vec()))
+    }
+
+    pub(crate) fn restore_bridge_group(&mut self, bytes: &[u8], ramps: &mut Decoder) -> Result<()> {
+        let cp = self.capture_checkpoint(&[])?;
+        let circuit = self.circuit.clone();
+        self.read_disk(bytes, true, cp, |cp, context| {
+            cp.decode_boundary(context, circuit.norton_ports(), ramps)
+        })
+    }
+
+    fn read_disk<T>(
+        &mut self,
+        bytes: &[u8],
+        prepared: bool,
+        mut cp: PortableCheckpoint,
+        context: impl FnOnce(&mut PortableCheckpoint, &[u8]) -> Result<T>,
+    ) -> Result<T> {
         let (body, tail) = bytes.split_last_chunk::<8>().ok_or_else(invalid)?;
         if !body.starts_with(MAGIC) || *tail != fnv1a(FNV_OFFSET, body).to_le_bytes() {
             return Err(invalid());
@@ -244,6 +296,44 @@ impl Simulator {
             wake_events: r.word()?,
         };
         let c = &mut cp.controller;
+        c.noise_cell = None;
+        c.freeze_next_cell = false;
+        if let Some(fmax) = self.config.noise_fmax {
+            self.config.check_noise_horizon(cp.time)?;
+            if !cp.time.is_finite() || cp.time < 0. {
+                return Err(invalid());
+            }
+            if r.flag()? {
+                let tagged = r.word()?;
+                let index = tagged & !HAS_BANKS;
+                let max_c2 = r.nonnegative()?;
+                let current = r.floats(n)?;
+                let width = 0.5 / fmax;
+                let active = NoiseCell::index_at(cp.time, width);
+                // The saved index distinguishes outgoing and already-settled
+                // cells at the same mesh time without changing the disk format.
+                c.freeze_next_cell =
+                    index.checked_add(1) == Some(active) && cp.time == active as f64 * width;
+                if (index != active && !c.freeze_next_cell)
+                    || current.iter().any(|v| !v.is_finite())
+                {
+                    return Err(invalid());
+                }
+                c.noise_cell = Some(NoiseCell {
+                    index,
+                    seed: self.config.noise_seed().ok_or_else(invalid)?,
+                    banks: if tagged & HAS_BANKS != 0 {
+                        crate::noise::Bank::decode(&mut r, fmax)?
+                    } else {
+                        Arc::default()
+                    },
+                    fmax,
+                    scale: self.config.noise_scale,
+                    current,
+                    max_c2,
+                });
+            }
+        }
         c.next_h = r.float()?;
         c.previous_error = r.float()?;
         c.delta = r.floats(n)?;
@@ -321,8 +411,9 @@ impl Simulator {
         {
             return Err(invalid());
         }
+        let result = context(&mut cp, r.0)?;
         self.install_checkpoint(&cp, circuit);
         self.circuit.restore_tral_stats(tral_stats);
-        Ok(r.0.to_vec())
+        Ok(result)
     }
 }

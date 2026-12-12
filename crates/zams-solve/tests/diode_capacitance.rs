@@ -172,6 +172,56 @@ fn diffusion_tracks_temperature_scaled_current_and_its_sensitivities() -> Result
 }
 
 #[test]
+fn depletion_ac_partials_against_central_fd_across_knee() -> Result<()> {
+    let hz = 2.5e6;
+    let (vj, fc) = (0.8, 0.25);
+    let knee = vj * fc;
+    let mut worst = 0.0_f64;
+    for m in [0.45, 1. - 1e-8, 1., 1. + 1e-8] {
+        let nominal = [3e-12, vj, m];
+        for bias in [-0.65, 0., knee - 1e-5, knee, knee + 1e-5, 0.43] {
+            let make = |[cjo, vj, m]: [f64; 3]| {
+                parse_netlist(&format!(
+                    "* biased varactor\nV1 a k DC {bias} AC 0.8 31\nV2 k 0 0.125\n\
+                     D1 a k dm\n.model dm D(IS=1e-15 CJO={cjo} VJ={vj} M={m} FC={fc} TT=3n)"
+                ))
+            };
+            let c = make(nominal)?;
+            let branch = c.branch("v1").unwrap();
+            let table = c.ac_sensitivity(&[hz], (branch, GROUND), &Backend::Auto)?;
+            for (i, name) in ["d1.cjo", "d1.vj", "d1.m"].iter().enumerate() {
+                let column = table.parameters.iter().position(|p| p.0 == *name).unwrap();
+                assert_eq!(table.parameters[column].1, nominal[i]);
+                let adj = table.points[0].derivatives[column];
+                let step = nominal[i] * 4e-7;
+                let mut hi = nominal;
+                let mut lo = nominal;
+                hi[i] += step;
+                lo[i] -= step;
+                let current = |p| -> Result<Complex64> {
+                    Ok(make(p)?
+                        .map_ac_frequencies(&[hz], None, 1, &Backend::Auto, |p| p.x[branch.0])?[0])
+                };
+                let fd = (current(hi)? - current(lo)?) * (1. / (hi[i] - lo[i]));
+                if bias == 0. && i != 0 {
+                    assert_eq!(adj, Complex64::default());
+                    assert_eq!(fd, Complex64::default());
+                } else {
+                    let rel = (adj - fd).abs() / fd.abs();
+                    assert!(
+                        rel < 1e-6,
+                        "{name} bias={bias} m={m} adj={adj:?} fd={fd:?} rel={rel:e}"
+                    );
+                    worst = worst.max(rel);
+                }
+            }
+        }
+    }
+    println!("Maximum relative error of varactor AC partials = {worst:e}");
+    Ok(())
+}
+
+#[test]
 fn diode_model_aliases_and_extreme_depletion_parameters() -> Result<()> {
     for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
         let charge = |model: &str, v: f64| -> Result<f64> {

@@ -1187,6 +1187,17 @@ Cload out 0 20f",
         }
     }
 
+    #[test]
+    fn mc_tran_sky130_frozen_replay() {
+        let Some(b) = Bench::installed() else { return };
+        let draw = "sky130_fd_pr__nfet_01v8__vth0_slope_spectre";
+        let body = format!(
+            "{}\nVin in 0 PWL(0 1.2 100p 1.2 500p 1.6)",
+            tt_nfet_circuit()
+        );
+        mc_tran_replay(&b, &b.bsim4(true), None, &body, draw, "1");
+    }
+
     macro_rules! corners {
         ($($name:ident, $corner:literal, $cell:literal, $count:literal, $sign:expr;)*) => {$(
             #[test]
@@ -1450,6 +1461,101 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
     }
 }
 
+#[test]
+fn mc_tran_sg13g2_psp103_frozen_replay() {
+    let Some(b) = Bench::installed() else { return };
+    let body = "SG13G2 loaded NMOS
+.include bundle/decks/ihp_sg13g2_lv_flat.mod
+Vsupply dd 0 1.2
+Vin in 0 PWL(0 .4 100p .4 500p .8)
+N1 out in 0 0 sg13g2_lv_nmos_psp w=1u l=130n delvto={dvt}
+Rload dd out 2k
+Cload out 0 20f
+.options method=trap temp=27 reltol=1e-5";
+    mc_tran_replay(&b, &library("psp103"), Some("psp103"), body, "dvt", "8m");
+}
+
+// Report the realized model parameter through an ideal voltage source. Freeze
+// that decimal in both standalone decks so neither reference calls an RNG.
+fn mc_tran_replay(
+    b: &Bench,
+    lib: &Path,
+    ng_lib: Option<&str>,
+    body: &str,
+    parameter: &str,
+    sigma: &str,
+) {
+    let realized =
+        |value: &str| format!("{body}\n.param {parameter}={value}\nVdraw draw 0 {{{parameter}}}");
+    let write = |body| {
+        fs::write(
+            b.0.join("dut.sp"),
+            format!("{body}\n.tran 2p 500p 0 1p\n.meas tran sample find v(out) at=400p\n.end"),
+        )
+        .unwrap()
+    };
+    write(realized(&format!("agauss(0,{sigma},1)")));
+    let run = |threads| {
+        success(b.cli_with(
+            "mc",
+            lib,
+            "v(draw)",
+            &[
+                "--analysis",
+                "tran",
+                "--runs",
+                "20",
+                "--seed",
+                "42",
+                "--threads",
+                threads,
+            ],
+        ))
+    };
+    let serial = run("1");
+    let parallel = run("20");
+    let header = "run,status,v(draw),sample\n";
+    assert_eq!(serial, parallel);
+    let records = serial.strip_prefix(header).unwrap();
+    let mut values = Vec::new();
+    let mut worst = 0_f64;
+    for (i, line) in records.lines().enumerate() {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields[0], i.to_string());
+        assert_eq!(fields[1], "ok");
+        let sample: f64 = fields[3].parse().unwrap();
+        values.push(sample);
+        let frozen = realized(fields[2]);
+        write(frozen.clone());
+        success(b.cli_with("sim", lib, "v(draw)", &["--json-out", "sim.json"]));
+        let report = fs::read_to_string(b.0.join("sim.json")).unwrap();
+        let sim = json::parse(&report)["measurements"]["sample"].number();
+        assert_eq!(
+            sample.to_bits(),
+            sim.to_bits(),
+            "run {i}, {parameter}={}",
+            fields[2]
+        );
+        b.reference(
+            &frozen,
+            ng_lib,
+            "tran 2p 500p 0 0.5p\nmeas tran sample find v(out) at=400p\nwrdata dc.dat sample",
+        );
+        let ng = b.data("dc.dat", 2)[0][1];
+        let error = (sample - ng).abs() / ng.abs();
+        assert!(
+            error <= 0.01,
+            "run {i}, {parameter}={}: {sample} vs {ng}",
+            fields[2]
+        );
+        worst = worst.max(error);
+    }
+    assert_eq!(values.len(), 20);
+    assert!(values.windows(2).any(|v| (v[1] - v[0]).abs() > 1e-4));
+    eprintln!("{parameter}: 20 frozen replays, sim 0 ULP, max ngspice relative error {worst:.3e}");
+}
+
 mod spectre_statistics {
     use super::*;
 
@@ -1548,6 +1654,45 @@ Ediff out 0 a b 1
     fn sg13g2_threshold_mismatch() {
         differential_pair(false);
     }
+    #[test]
+    fn acmatch_rebiased_sg13g2_and_sky130() {
+        let Some(bench) = Bench::installed() else {
+            return;
+        };
+        let out = Command::new("python3")
+            .current_dir(&bench.0)
+            .args(["-B", "-E", "-s"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/analysis/acmatch.py"
+            ))
+            .arg(env!("CARGO_BIN_EXE_zams"))
+            .arg(root())
+            .arg(bench.bsim4(true))
+            .output()
+            .unwrap();
+        eprint!("{}", success(out));
+    }
+
+    #[test]
+    fn dcmatch_sky130_scoped_models() {
+        let Some(bench) = Bench::installed() else {
+            return;
+        };
+        let out = Command::new("python3")
+            .current_dir(&bench.0)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/analysis/dcmatch_sky130.py"
+            ))
+            .arg(env!("CARGO_BIN_EXE_zams"))
+            .arg(root())
+            .arg(bench.bsim4(true))
+            .output()
+            .unwrap();
+        eprint!("{}", success(out));
+    }
+
     #[test]
     fn sky130_threshold_mismatch() {
         differential_pair(true);
@@ -1677,4 +1822,422 @@ Wtx a b 0 c d 0 RLGCMODEL=pair n=2 l=0.04
             .unwrap(),
     );
     assert!(op.contains("xtx.nn"));
+}
+
+#[test]
+fn qphb_sg13g2_lna_vs_ngspice47_transient_fft() {
+    let Some(b) = Bench::installed() else { return };
+    let lna = include_str!("sp/sg13g2_lna.sp");
+    fs::write(b.0.join("dut.sp"), lna).unwrap();
+    let rf = |workers, flags: &[&str]| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&b.0)
+                .args([
+                    "rf",
+                    "--netlist",
+                    "dut.sp",
+                    "--engine",
+                    "qphb",
+                    "--osdi",
+                    "bundle/osdi/psp103.osdi",
+                    "--rs",
+                    "50",
+                    "--rl",
+                    "50",
+                    "--f1",
+                    "1g",
+                    "--threads",
+                    workers,
+                ])
+                .args(flags)
+                .output()
+                .unwrap(),
+        )
+    };
+    let reference = |p1: f64, p2: Option<f64>| {
+        let peak = |p: f64| 0.4_f64.sqrt() * 10_f64.powf(p / 20.);
+        let drives = format!(
+            "V1 v1 0 SIN(0.8 {} 1g)\nV2 v2 v1 SIN(0 {} 1.025g)\nR1 v2 in 50",
+            peak(p1),
+            p2.map_or(0., peak)
+        );
+        let body = lna
+            .split_once(".sp lin")
+            .unwrap()
+            .0
+            .replace("P1 in 0 dc 0.8 port=1", &drives)
+            .replace("P2 out 0 port=2", "R2 out 0 50");
+        // Exactly 40 and 41 carrier cycles in a rectangular, unpadded FFT.
+        let dt = 40e-9 / 16384.;
+        let controls = format!("tran {dt} {} 80n {}\nlinearize v(out)\nset specwindow=none\nfft v(out)\nwrdata wave.dat v(out)", 120e-9-dt, dt/2.);
+        b.reference(
+            &(body + ".option reltol=1e-7 abstol=1e-14 vntol=1e-10 method=trap"),
+            Some("psp103"),
+            &controls,
+        );
+        let fft = b.data("wave.dat", 3);
+        assert_eq!(fft.len(), 8193);
+        [40, 41, 39, 42, 38, 43].map(|k| {
+            let row = &fft[k];
+            assert!((row[0] - k as f64 * 25e6).abs() < 1.);
+            10. * ((row[1] * row[1] + row[2] * row[2]) * 1000. / 100.).log10()
+        })
+    };
+    let compare = |name, got: f64, expected: f64| {
+        eprintln!(
+            "{name}: QPHB {got:.5}, ngspice-47 {expected:.5} (delta {:.5} dB)",
+            got - expected
+        );
+        assert!((got - expected).abs() <= 0.2, "{name}: {got} vs {expected}");
+    };
+    let sweep = [
+        "--ip3",
+        "1.025g",
+        "--start-dbm",
+        "-36",
+        "--stop-dbm",
+        "-18",
+        "--step-db",
+        "6",
+    ];
+    let equal = rf("1", &sweep);
+    assert_eq!(equal, rf("20", &sweep));
+    let row = |csv: &str, n: usize| {
+        csv.lines()
+            .nth(n + 1)
+            .unwrap()
+            .split(',')
+            .map(|v| v.parse::<f64>().ok())
+            .collect::<Vec<_>>()
+    };
+    let weak = row(&equal, 1);
+    let strong = row(&equal, 3);
+    let fft = reference(-30., Some(-30.));
+    for (side, i) in [(0, 10), (1, 12)] {
+        let iip3 = -30. + (fft[side] - fft[side + 2]) / 2.;
+        compare("IIP3", weak[i].unwrap(), iip3);
+        compare("OIP3", weak[i + 1].unwrap(), iip3 + fft[side] + 30.);
+    }
+    let fft = reference(-18., Some(-18.));
+    for (i, label) in [
+        "F1",
+        "F2",
+        "IM3 lower",
+        "IM3 upper",
+        "IM5 lower",
+        "IM5 upper",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        compare(label, strong[4 + i].unwrap(), fft[i]);
+    }
+    let blocked = rf(
+        "1",
+        &[
+            // The strong blocker generates harmonics beyond the default fifth order.
+            "--harmonics",
+            "7",
+            "--blocker",
+            "1.025g",
+            "--start-dbm",
+            "-12",
+            "--stop-dbm",
+            "-8",
+            "--step-db",
+            "4",
+            "--wanted-dbm",
+            "-50",
+        ],
+    );
+    let baseline = reference(-50., None)[0];
+    for (n, p) in [-12., -8.].into_iter().enumerate() {
+        let wanted = reference(-50., Some(p))[0];
+        compare("blocker gain", row(&blocked, n)[6].unwrap(), wanted + 50.);
+        compare(
+            "blocker compression",
+            row(&blocked, n)[7].unwrap(),
+            baseline - wanted,
+        );
+    }
+}
+
+#[test]
+fn lossy_mtline_vs_ngspice47_cpl_mixed_mode_and_disk_restart() {
+    let Some(b) = Bench::installed() else { return };
+    let stimulus = "Vin src 0 PWL(0 0 100p 0 300p 1 800p 1 1n 0)\nRa src a 50\nRb b 0 50\nRc c 0 50\nRd d 0 50";
+    let body = format!("Coupled lossy pair\n{stimulus}\n");
+    let cpl = "Pwire a b 0 c d 0 pair\n.model pair CPL R=12 0 12 L=250n 40n 250n C=100p -10p 100p G=0 0 0 length=0.1";
+    b.reference(
+        &(body.clone() + cpl),
+        None,
+        "tran 2p 8n 0 1p\nlinearize v(b) v(d)\nwrdata wave.dat v(b) v(d)",
+    );
+    let reference = b.data("wave.dat", 3);
+    let w = "Wwire a b 0 c d 0 RLGCMODEL=pair N=2 L=0.1\n.model pair W MODELTYPE=RLGC N=2 Ro=12 0 12 Lo=250n 40n 250n Co=100p -10p 100p";
+    let deck = format!("{body}{w}\n.tran 2p 8n 0 1p\n.end\n");
+    fs::write(b.0.join("line.sp"), &deck).unwrap();
+    let run = |cmd, path, flags: &[&str]| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&b.0)
+                .args([cmd, "--netlist", path])
+                .args(flags)
+                .output()
+                .unwrap(),
+        )
+    };
+    let sim = |path, workers, args: &[&str]| {
+        let mut flags = vec![
+            "--probe",
+            "v(src),v(a),v(b),v(c),v(d)",
+            "--threads",
+            workers,
+        ];
+        flags.extend(args);
+        run("sim", path, &flags)
+    };
+    let wave = sim(
+        "line.sp",
+        "1",
+        &["--save-state", "state", "--save-at", "4e-10"],
+    );
+    let restart = sim("line.sp", "1", &["--restart", "state"]);
+    assert!(fs::read(b.0.join("state"))
+        .unwrap()
+        .starts_with(b"XAMSCKP2"));
+    let suffix = restart.split_once('\n').unwrap().1;
+    assert!(suffix.lines().count() > 3000 && wave.ends_with(suffix));
+    let scs = format!("simulator lang=spectre\nwire (a c b d 0 0) mtline len=0.1 r=[12 0 12] l=[250n 40n 250n] c=[100p -10p 100p]\nsimulator lang=spice\n{stimulus}\n.tran 2p 8n 0 1p");
+    fs::write(b.0.join("line.scs"), scs).unwrap();
+    assert_eq!(wave, sim("line.scs", "20", &[]));
+    let rows = wave
+        .lines()
+        .skip(1)
+        .map(|l| numbers(l.split(','), 6))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4000);
+    assert_eq!(reference.len(), 4001);
+    for (col, k, name) in [(3, 1, "NEXT"), (5, 2, "FEXT")] {
+        let mut max_err = 0_f64;
+        let mut peak = 0_f64;
+        for (v, r) in rows.iter().zip(&reference[1..]) {
+            assert!((v[0] - r[0]).abs() < 1e-18);
+            max_err = max_err.max((v[col] - r[k]).abs());
+            peak = peak.max(r[k].abs());
+        }
+        eprintln!("{name} peak {peak:.6} V, max transient error {max_err:.6} V");
+        assert!(peak > 0.005 && max_err < 0.002);
+    }
+    let ports = "P1 a 0 port=1\nP2 b 0 port=2\nP3 c 0 port=3\nP4 d 0 port=4";
+    fs::write(
+        b.0.join("sp.sp"),
+        format!("Mixed-mode comparison\n{w}\n{ports}\n.sp lin 7 125meg 875meg 0"),
+    )
+    .unwrap();
+    let sp = run("sp", "sp.sp", &["--mixed-mode"]);
+    let header: Vec<_> = sp.lines().next().unwrap().split(',').collect();
+    let col = |name: &str| header.iter().position(|s| *s == name).unwrap();
+    assert_eq!(sp.lines().count(), 8);
+    let mut worst = 0_f64;
+    for line in sp.lines().skip(1) {
+        let values = numbers(line.split(','), header.len());
+        let hz = values[0];
+        // With a symmetric pair, excitation of conductor a launches equal common
+        // and differential waves. Unmix the return and transmission at both ends.
+        let mut input = zams_solve::Complex64::default();
+        let mut response = [input; 4];
+        for r in &rows {
+            let (s, c) = (-std::f64::consts::TAU * hz * r[0]).sin_cos();
+            let z = zams_solve::Complex64::new(c, s);
+            let incident = 0.5 * r[1];
+            input += z * incident;
+            for (v, x) in response.iter_mut().zip([
+                r[2] - incident - r[3],
+                r[2] - incident + r[3],
+                r[4] - r[5],
+                r[4] + r[5],
+            ]) {
+                *v += z * x;
+            }
+        }
+        for (v, key) in response
+            .into_iter()
+            .zip(["sdd11", "scc11", "sdd21", "scc21"])
+        {
+            let target = zams_solve::Complex64::new(
+                values[col(&format!("{key}_re"))],
+                values[col(&format!("{key}_im"))],
+            );
+            worst = worst.max((v / input - target).abs());
+        }
+    }
+    eprintln!("max transient vs frequency-domain mixed-mode |dS| {worst:.7}");
+    assert!(worst < 0.002);
+}
+
+#[test]
+fn sg13g2_data_rows_match_independent_ngspice47_bias_points() {
+    let Some(b) = Bench::installed() else { return };
+    let device = "SG13G2 row-wise amplifier bias
+.include bundle/oracle/models/ihp_sg13g2_lv_flat_tt.mod
+.options reltol=1e-9 abstol=1e-15 vntol=1e-11
+Vdd rail 0 {supply}
+Vin gate 0 {bias}
+Rd rail out 3k
+N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
+    let cases = [(1.2, 0.45, -20.), (0.95, 0.6, 80.), (1.1, 0.52, 27.)];
+    let mut deck = format!("{device}\n.dc data=corners\n.data corners supply bias temp\n");
+    for (supply, bias, temp) in cases {
+        writeln!(deck, "{supply} {bias} {temp}").unwrap();
+    }
+    deck.push_str(".enddata\n.end\n");
+    fs::write(b.0.join("dut.sp"), deck).unwrap();
+    let run =
+        |threads| success(b.cli_with("dc", &library("psp103"), "v(out)", &["--threads", threads]));
+    let parallel = run("20");
+    assert_eq!(parallel, run("1"));
+    let (_, body) = device.split_once('\n').unwrap();
+    let mut spectre = format!(
+        "simulator lang=spice\n{body}\nsimulator lang=spectre\nparameters supply=1.2 bias=0.45\ncorners paramset {{\nsupply bias temp\n"
+    );
+    for (supply, bias, temp) in cases {
+        writeln!(spectre, "{supply} {bias} {temp}").unwrap();
+    }
+    spectre.push_str("}\ns sweep paramset=corners {\noperatingPoint dc\n}\n");
+    fs::write(b.0.join("dut.sp"), spectre).unwrap();
+    assert_eq!(parallel, run("20"));
+    let mut rows = parallel.lines();
+    assert_eq!(rows.next(), Some("corners,supply,bias,temp,v(out)"));
+    for (i, (supply, bias, temp)) in cases.into_iter().enumerate() {
+        let point = format!("{device}\n.param supply={supply} bias={bias}\n.temp {temp}");
+        b.reference(&point, Some("psp103"), "op\nwrdata dc.dat v(out)");
+        let expected = b.data("dc.dat", 2)[0][1];
+        let row: Vec<f64> = rows
+            .next()
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(&row[..4], &[i as f64, supply, bias, temp]);
+        assert!(
+            (row[4] - expected).abs() <= 1e-6 + 1e-3 * expected.abs(),
+            "corner {i}: {} vs {expected}",
+            row[4]
+        );
+    }
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn qpac_qpxf_sg13g2_mixer_and_lna_vs_ngspice47() {
+    let Some(b) = Bench::installed() else { return };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sp/qp_conversion.py");
+    eprint!(
+        "{}",
+        success(
+            Command::new("python3")
+                .current_dir(&b.0)
+                .arg(script)
+                .arg(env!("CARGO_BIN_EXE_zams"))
+                .output()
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn sg13g2_spectre_altergroup_corners_match_standalone_and_ngspice47() {
+    let Some(b) = Bench::installed() else { return };
+    let mut sections = String::new();
+    for corner in ["tt", "ff", "ss"] {
+        writeln!(sections, "section mos_{corner}\nsimulator lang=spice\n.include bundle/oracle/models/ihp_sg13g2_lv_flat_{corner}.mod\nendsection").unwrap();
+    }
+    fs::write(b.0.join("corners.scs"), sections).unwrap();
+
+    let circuit = "parameters bias=0.55
+setup options temp=27 tnom=27 reltol=1e-9 iabstol=1e-15
+supply (rail 0) vsource dc=1.2
+vin (gate 0) vsource dc=bias mag=1
+rd (rail out) resistor r=3k
+simulator lang=spice
+N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1 as=0.17p ad=0.17p ps=1.68u pd=1.68u dta=0 ngcon=2 delvto=0 factuo=1
+simulator lang=spectre";
+    let standalone = |corner| {
+        format!("simulator lang=spectre\ninclude \"corners.scs\" section=mos_{corner}\n{circuit}\nbiasPoint dc\ngain ac freq=1M\n")
+    };
+    let corners = ["tt", "ff", "ss", "tt"];
+    let mut grouped = standalone("tt");
+    for (i, corner) in corners[1..].iter().enumerate() {
+        writeln!(grouped, "change{i} altergroup {{\ninclude \"./corners.scs\" section=mos_{corner}\n}}\nop{i} dc\ngain{i} ac freq=1M").unwrap();
+    }
+    let write_deck = |s: &str| fs::write(b.0.join("dut.sp"), s).unwrap();
+    let probes = [
+        ("dc", "v(out)", "v(out)"),
+        ("dc", "i(supply)", "i(supply)"),
+        (
+            "ac",
+            "v(out)",
+            "frequency_hz,real(v(out)),imag(v(out)),magnitude,phase_deg",
+        ),
+    ];
+    let lib = library("psp103");
+    write_deck(&grouped);
+    let rows = probes.map(|(cmd, probe, header)| {
+        let run = |threads| success(b.cli_with(cmd, &lib, probe, &["--threads", threads]));
+        let serial = run("1");
+        assert_eq!(serial, run("20"));
+        let mut lines = serial.lines();
+        assert_eq!(lines.next().unwrap(), format!("alter,{header}"));
+        let rows: Vec<_> = lines.map(str::to_owned).collect();
+        assert_eq!(rows.len(), corners.len());
+        rows
+    });
+    let mut volts = Vec::new();
+    for (i, corner) in corners.into_iter().enumerate() {
+        write_deck(&standalone(corner));
+        for ((cmd, probe, _), rows) in probes.iter().zip(&rows) {
+            let single = success(b.cli(cmd, &lib, probe));
+            assert_eq!(rows[i], format!("{i},{}", single.lines().nth(1).unwrap()));
+        }
+        let point = format!(
+            "SG13G2 common source {corner}\n.lib bundle/{IHP}/cornerMOSlv.lib mos_{corner}
+.options temp=27 tnom=27 reltol=1e-9 abstol=1e-15
+Vsupply rail 0 1.2
+Vin gate 0 DC 0.55 AC 1
+Rd rail out 3k
+X1 out gate 0 0 sg13_lv_nmos w=0.5u l=0.13u ng=1 m=1"
+        );
+        b.reference(
+            &point,
+            Some("psp103"),
+            "op\nwrdata dc.dat v(out) i(vsupply)\nac lin 1 1meg 1meg\nwrdata ac.dat v(out)",
+        );
+        let op = &b.data("dc.dat", 3)[0];
+        let ac = &b.data("ac.dat", 3)[0];
+        let v = numbers(rows[0][i].split(','), 2)[1];
+        let current = numbers(rows[1][i].split(','), 2)[1];
+        let gain = numbers(rows[2][i].split(','), 6);
+        assert!(
+            (v - op[1]).abs() <= VOLTAGE_LIMIT,
+            "{corner}: {v} vs {op:?}"
+        );
+        assert!(
+            (current - op[2]).abs() <= 1e-9 + RELATIVE_LIMIT * op[2].abs(),
+            "{corner}: {current} vs {op:?}"
+        );
+        assert_eq!(gain[1], ac[0]);
+        assert!(
+            (gain[2] - ac[1]).hypot(gain[3] - ac[2]) <= RELATIVE_LIMIT * ac[1].hypot(ac[2]),
+            "{corner}: {gain:?} vs {ac:?}"
+        );
+        eprintln!("mos_{corner} V(out)={v:.9} V, |ΔV|={:.3e} V, |ΔI|={:.3e} A, relative gain error={:.3e}",
+            (v-op[1]).abs(), (current-op[2]).abs(), (gain[2]-ac[1]).hypot(gain[3]-ac[2])/ac[1].hypot(ac[2]));
+        volts.push(v);
+    }
+    assert_eq!(volts[0].to_bits(), volts[3].to_bits());
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        assert!((volts[a] - volts[b]).abs() > 0.01, "{volts:?}");
+    }
 }

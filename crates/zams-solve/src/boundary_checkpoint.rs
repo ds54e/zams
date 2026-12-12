@@ -1,0 +1,155 @@
+//! Boundary devices at the accepted XAMSCKP2 endpoint. Static definitions
+//! come from the fingerprint-checked destination. Only their memory travels.
+use super::*;
+use crate::disk_io::{invalid, Decoder, Encoder};
+
+impl PortableCheckpoint {
+    pub(super) fn encode_boundary(
+        &self,
+        w: &mut Encoder,
+        ports: &[crate::circuit::NortonPort],
+    ) -> Result<()> {
+        for d in self.drivers.iter() {
+            d.encode_ramp(w);
+        }
+        for g in self.guards.iter() {
+            g.encode(w);
+        }
+        for t in self.transitions.iter() {
+            t.encode(w)?;
+        }
+        for (n, drive) in self.norton.iter().zip(self.norton_drives.iter()) {
+            let (g, j) = drive.target;
+            for v in [g, j, n.v_pub, n.i_pub, n.charge] {
+                w.float(v);
+            }
+            w.flag(n.rounds.is_some());
+            if let Some((at, count)) = n.rounds {
+                w.time(at);
+                w.word(count.into());
+            }
+        }
+        w.word(self.reports.len() as u64);
+        for &((part, domain), report) in self.reports.iter() {
+            w.word(part.into());
+            w.word(domain.into());
+            report.encode(w);
+        }
+        let c = self.conservation;
+        w.word(c.intervals);
+        for v in [c.r_v, c.r_i, c.r_q, c.r_e] {
+            w.float(v);
+        }
+        for (port, n) in ports.iter().zip(self.norton.iter()) {
+            if !port.levels.is_empty() {
+                w.word(n.band as u64);
+            }
+            if port.slope.is_some() {
+                w.flag(n.slope_above.is_some());
+                if let Some(above) = n.slope_above {
+                    w.flag(above);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode_boundary(
+        &mut self,
+        bytes: &[u8],
+        ports: &[crate::circuit::NortonPort],
+        ramps: &mut Decoder,
+    ) -> Result<()> {
+        let mut r = Decoder(bytes);
+        for d in Arc::make_mut(&mut self.drivers) {
+            d.decode_ramp(&mut r)?;
+        }
+        for g in Arc::make_mut(&mut self.guards) {
+            *g = GuardMemory::decode(&mut r)?;
+        }
+        for t in Arc::make_mut(&mut self.transitions) {
+            t.decode(&mut r)?;
+        }
+        for ((n, drive), port) in Arc::make_mut(&mut self.norton)
+            .iter_mut()
+            .zip(Arc::make_mut(&mut self.norton_drives))
+            .zip(ports)
+        {
+            let target = crate::circuit::canonical_norton_drive(r.float()?, r.float()?)?;
+            *drive = if port.transition > 0. {
+                let start = ramps.nonnegative()?;
+                let from = crate::circuit::canonical_norton_drive(ramps.float()?, ramps.float()?)?;
+                if start > self.time {
+                    return Err(invalid());
+                }
+                crate::NortonRamp::new(start, port.transition, from, target)?
+            } else {
+                crate::NortonRamp::constant(target)
+            };
+            n.v_pub = r.finite()?;
+            n.i_pub = r.finite()?;
+            n.charge = r.finite()?;
+            n.rounds = if r.flag()? {
+                let at = r.time()?;
+                let rounds = r.word()?;
+                if !(1..=8).contains(&rounds) {
+                    return Err(invalid());
+                }
+                Some((at, rounds as u8))
+            } else {
+                None
+            };
+        }
+        self.reports = (0..r.count(136)?)
+            .map(|_| Ok(((r.id()?, r.id()?), PortReport::decode(&mut r)?)))
+            .collect::<Result<_>>()?;
+        self.conservation = crate::Conservation {
+            intervals: r.word()?,
+            r_v: r.finite()?,
+            r_i: r.finite()?,
+            r_q: r.finite()?,
+            r_e: r.finite()?,
+        };
+        for (port, n) in ports.iter().zip(Arc::make_mut(&mut self.norton)) {
+            if !port.levels.is_empty() {
+                n.band = r.size()?;
+                if n.band > port.levels.len() {
+                    return Err(invalid());
+                }
+            }
+            if port.slope.is_some() {
+                n.slope_above = r.flag()?.then(|| r.flag()).transpose()?;
+            }
+        }
+        if !r.0.is_empty() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ramp_time_and_conductances_must_be_finite_and_nonnegative() {
+        let mut driver = SsL2e::new(
+            Node(0),
+            Node(1),
+            crate::GROUND,
+            10.,
+            crate::api::Coupling::Pin4,
+        );
+        for field in 0..5 {
+            for invalid in [-1., f64::NAN, f64::INFINITY] {
+                let mut bytes = Encoder(Vec::new());
+                bytes.flag(true);
+                for i in 0..5 {
+                    bytes.float(if i == field { invalid } else { 1. });
+                }
+                assert!(driver.decode_ramp(&mut Decoder(&bytes.0)).is_err());
+            }
+        }
+    }
+}

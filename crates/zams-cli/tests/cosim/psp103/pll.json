@@ -1,0 +1,5 @@
+{
+  "sample_ps": 1, "low_ratio": 0.30, "high_ratio": 0.45,
+  "d2a": [{"port": "up", "node": "up"}, {"port": "down", "node": "down"}],
+  "a2d": [{"port": "feedback", "node": "y"}]
+}

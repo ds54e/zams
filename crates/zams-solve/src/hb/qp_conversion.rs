@@ -1,0 +1,185 @@
+//! Complex small-signal envelopes about a real two-phase orbit. For signed
+//! lattice indices h,l the block is G[h-l] + j 2π f_h C[h-l], plus the wave
+//! stamp W(f_h) when h = l. The shared conversion solver factors those
+//! diagonal blocks and applies each retained mixing coefficient to its pairs.
+use super::super::pac::{Conversion, ConversionLayout, FourierBin, PreparedConversion};
+use super::{sample_grid, Circuit, Jacobian, QpHarmonicBalance, QpLattice, Torus, Z};
+use crate::{error, Node, Result, XfTable};
+use std::{collections::BTreeMap, f64::consts::TAU};
+
+impl QpHarmonicBalance {
+    /// Full lattice in lexicographic (k1, k2) order, with (0, 0) in the middle.
+    /// This is the block order for both QPAC and QPXF.
+    pub fn signed_indices(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.indices
+            .iter()
+            .skip(1)
+            .rev()
+            .map(|&(a, b)| (-a, -b))
+            .chain(self.indices.iter().copied())
+    }
+
+    fn conversion_grid(&self, dim: usize) -> Result<Torus> {
+        // Generated boxes end at (+K1,+K2), diamonds at (+K,0).
+        let lattice = match self.indices.last() {
+            Some(&(k, 0)) if k > 0 => QpLattice::Diamond { order: k as usize },
+            Some(&(a, b)) if a > 0 && b > 0 => QpLattice::Box {
+                k1_max: a as usize,
+                k2_max: b as usize,
+            },
+            _ => return Err(error("invalid QP conversion lattice")),
+        };
+        let [f1, f2] = self.frequencies_hz;
+        let size = lattice.grid_size(super::limits::MAX_SAMPLES)?;
+        let grid = Torus::from_size(f1, f2, lattice, size)?;
+        if grid.indices != self.indices
+            || grid.size != self.fft_size
+            || self.harmonics.len() != self.indices.len()
+            || self
+                .harmonics
+                .iter()
+                .any(|block| block.len() != dim || block.iter().any(|z| !z.is_finite()))
+            || self.harmonics[0].iter().any(|z| z.im != 0.)
+        {
+            return Err(error("invalid QP conversion orbit"));
+        }
+        Ok(grid)
+    }
+}
+
+impl Circuit {
+    /// Drive the center block at `f_in` Hz with a complex additive MNA current
+    /// or branch-equation RHS. Block (a,b) has frequency f_in + a*f1 + b*f2.
+    /// Blocks follow [QpHarmonicBalance::signed_indices] and are independent
+    /// complex responses. The probe grid must be disjoint from its conjugate.
+    /// Both conversion analyses check conductance and charge at every retained
+    /// index difference on two independently phased sampling grids.
+    pub fn hb_qpac(&self, orbit: &QpHarmonicBalance, f_in: f64, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
+        if rhs.len() != self.core.init.len() || rhs.iter().any(|z| !z.is_finite()) {
+            return Err(error("invalid HB QPAC drive"));
+        }
+        self.hb_qp_conversion(orbit, f_in, 0)?.pac(self, rhs)
+    }
+
+    /// Transfer to V(output.0) - V(output.1) at the center frequency `f_out`
+    /// in Hz. One Hermitian solve gives the gains from every signed input
+    /// block in [QpHarmonicBalance::signed_indices] order. Source order and
+    /// unit excitations follow [Circuit::xf_sweep].
+    pub fn hb_qpxf(
+        &self,
+        orbit: &QpHarmonicBalance,
+        f_out: f64,
+        output: (Node, Node),
+    ) -> Result<XfTable> {
+        let xf_sources = self.core.named_sources.len() + self.core.rf_ports.len();
+        let system = self.hb_qp_conversion(orbit, f_out, xf_sources)?;
+        let selector = self.output_selector(output)?;
+        let (sources, drives) = self.xf_drives();
+        Ok(XfTable {
+            sources,
+            points: system.pxf(&selector, &drives)?,
+        })
+    }
+
+    pub(in super::super) fn hb_qp_conversion(
+        &self,
+        orbit: &QpHarmonicBalance,
+        center: f64,
+        xf_sources: usize,
+    ) -> Result<Conversion> {
+        if let Some(control) = self.hb_transient_control {
+            return Err(error(format!(
+                "QP HB conversion does not support {control}"
+            )));
+        }
+        if !center.is_finite() {
+            return Err(error("non-finite QP conversion center frequency"));
+        }
+        let coarse = orbit.conversion_grid(self.core.init.len())?;
+        let worker_limit =
+            super::limits::check_conversion(self, coarse.size, coarse.indices.len(), xf_sources)?;
+        let fine = coarse.verification_grid();
+        let keys: Vec<_> = orbit.signed_indices().collect();
+        let [f1, f2] = orbit.frequencies_hz;
+        let offset_hz = |(a, b): (i32, i32)| f64::from(a).mul_add(f1, f64::from(b) * f2);
+        let frequencies: Vec<_> = keys.iter().map(|&key| center + offset_hz(key)).collect();
+        if frequencies.iter().any(|f| !(TAU * f).is_finite()) {
+            return Err(error("QP conversion sideband frequency overflow"));
+        }
+
+        // Equal absolute frequencies also catch a rounded collision with a conjugate.
+        let mut sorted: Vec<_> = frequencies.iter().map(|f| f.abs()).collect();
+        sorted.sort_unstable_by(f64::total_cmp);
+        if sorted[0] == 0. || sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(error(
+                "overlapping QP conversion sideband frequencies after adding the center",
+            ));
+        }
+
+        // Build L-L from actual pairs. A diamond omits differences that
+        // would be inside its bounding rectangle. Lexicographic order picks
+        // one of each +/- difference regardless of physical frequency.
+        let mut differences = BTreeMap::<_, Vec<_>>::new();
+        for (hi, &(a, b)) in keys.iter().enumerate() {
+            for (lo, &(u, v)) in keys[..hi].iter().enumerate() {
+                differences
+                    .entry((a - u, b - v))
+                    .or_default()
+                    .push((lo, hi));
+            }
+        }
+        let mut bins = Vec::with_capacity(differences.len() + 1);
+        for (a, b) in std::iter::once((0, 0)).chain(differences.keys().copied()) {
+            let beat = offset_hz((a, b));
+            let scale = (f64::from(a) * f1)
+                .abs()
+                .max((f64::from(b) * f2).abs())
+                .max(f1)
+                .max(f2);
+            if (2. * center.abs() - beat.abs()).abs() <= 64. * f64::EPSILON * scale {
+                return Err(error(format!(
+                    "overlapping QP conversion probe grids at difference ({a},{b})"
+                )));
+            }
+            bins.push(FourierBin {
+                fine: fine.slot(a, b),
+                coarse: coarse.slot(a, b),
+                derotate: coarse.rotation((a, b)).conj(),
+            });
+        }
+
+        self.hb_drives(orbit.frequencies_hz)?;
+        let mut local = self.worker_clone()?;
+        if !local.osdi_periodic_memoryless() {
+            return Err(error("QP conversion requires memoryless OSDI instances"));
+        }
+        local.hb_instantaneous();
+        let workers = local.into_phase_workers(worker_limit)?;
+        let sample = |grid: &Torus, harmonics: &[Vec<Z>]| -> Result<Vec<Jacobian>> {
+            let states = grid.synthesize(harmonics);
+            let batches = sample_grid(&workers, &states, Vec::new(), |worker, x, batch| {
+                batch.push(worker.transient_jacobians(0., x)?);
+                Ok(())
+            })?;
+            Ok(batches.into_iter().flatten().collect())
+        };
+        let mut shifted = orbit.harmonics.clone();
+        for (&key, block) in coarse.indices.iter().zip(&mut shifted).skip(1) {
+            let rotation = coarse.rotation(key);
+            for z in block {
+                *z = *z * rotation;
+            }
+        }
+        let samples = sample(&fine, &orbit.harmonics)?;
+        let check = sample(&coarse, &shifted)?;
+        let layout = ConversionLayout {
+            bins,
+            pairs: differences.into_values().collect(),
+        };
+        PreparedConversion::from_samples(samples, check, layout, false, |f, c| {
+            fine.transform(f, false);
+            coarse.transform(c, false);
+        })?
+        .factor(self, frequencies.into_iter())
+    }
+}

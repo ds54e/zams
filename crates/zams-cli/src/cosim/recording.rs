@@ -1,0 +1,156 @@
+//! Join dense observations at the union of island mesh endpoints, or a uniform grid.
+use super::*;
+use std::collections::VecDeque;
+use zams_solve::CommittedSegment;
+
+struct Sample {
+    at: PhysTime,
+    time: f64,
+    row_at: PhysTime,
+    voltages: Vec<f64>,
+}
+
+// At worst the first island queues every grid point until the others arrive.
+// Budget the full voltage row, allocation overhead, and spare VecDeque slots.
+// A single very wide row is the minimum unit of work.
+pub(super) fn uniform_window(columns: usize, period: u64) -> u64 {
+    const QUEUE_BYTES: usize = 4 * 1024 * 1024;
+    let row = columns
+        .saturating_mul(size_of::<f64>())
+        .saturating_add(2 * size_of::<Sample>() + 2 * size_of::<usize>());
+    period.saturating_mul((QUEUE_BYTES / row).max(1) as u64)
+}
+
+impl Circuit<'_> {
+    pub(super) fn commit_interval(
+        &mut self,
+        tick: SvTick,
+        events: &[AmsBoundaryEvent],
+        mut row: Vec<f64>,
+        wave: Option<&mut xwf2::Writer<File>>,
+        uniform: Option<u64>,
+    ) -> Result<()> {
+        let quantum = self.quantum;
+        let mut observe = |group: usize, segment: &CommittedSegment<'_>| -> Result<()> {
+            self.resistances[group].check_segment(segment)?;
+            self.scalars.sample_segment(group, segment, quantum);
+            Ok(())
+        };
+        let end = PhysTime::at(tick);
+        let groups = self.resistances.len();
+        let solver = self.bridge.solver_mut();
+        let Some(wave) = wave else {
+            return visit_dense(solver, groups, end, |i, s| observe(i, &s));
+        };
+        let count = self.voltages.len();
+        let mut columns = vec![Vec::new(); groups];
+        for (column, &(_, (group, node))) in self.voltages.iter().enumerate() {
+            columns[group].push((column, node));
+        }
+        let sense_offset = 1 + count + self.drives.len();
+        let mut changes = events.iter().peekable();
+        let mut emit = |time, row_at, values: &[f64]| -> Result<()> {
+            while let Some(event) = changes.next_if(|e| e.at <= row_at) {
+                let index = event.slot as usize - self.drives.len();
+                row[sense_offset + index] = match &event.drive.value {
+                    AmsValue::Norton { j, .. } => *j,
+                    v => logic_number(Logic::from_value(v)?),
+                };
+            }
+            row[0] = time;
+            row[1..1 + count].copy_from_slice(values);
+            Ok(wave.row(&row)?)
+        };
+
+        let start = self.sealed.0;
+        let mut grid =
+            uniform.map(|period| (period, (start - start % period).saturating_add(period)));
+        let mut last_at = PhysTime::at(self.sealed);
+        let mut pending = VecDeque::<Sample>::new();
+        // Absolute row numbers prevent rescanning the backlog of a slower island.
+        let mut first = 0;
+        let mut next_row = vec![0; groups];
+        let mut values = vec![0.; count];
+        let visit = |group: usize, segment: CommittedSegment<'_>| -> Result<()> {
+            observe(group, &segment)?;
+            let fill = |at, values: &mut [f64]| {
+                let settled = segment.right_limit.filter(|_| at == segment.end);
+                let u = segment.fraction(at);
+                for &(col, node) in &columns[group] {
+                    values[col] = match settled {
+                        Some(x) => zams_solve::voltage(x, node),
+                        None => segment.step.node_at(node, u),
+                    };
+                }
+            };
+            // Segments arrive in end-time order. All pending observations fit
+            // in this group's current segment or were already filled by it.
+            for sample in pending.range_mut(next_row[group] - first..) {
+                fill(sample.at, &mut sample.voltages);
+            }
+            let mut add = |at, time, row_at| -> Result<()> {
+                fill(at, &mut values);
+                if groups == 1 {
+                    return emit(time, row_at, &values);
+                }
+                pending.push_back(Sample {
+                    at,
+                    time,
+                    row_at,
+                    voltages: values.clone(),
+                });
+                Ok(())
+            };
+            if let Some((period, next)) = &mut grid {
+                while *next < tick.0 {
+                    let at = PhysTime::at(SvTick(*next));
+                    if at > segment.end {
+                        break;
+                    }
+                    add(at, wave_seconds(*next, self.quantum)?, at)?;
+                    *next = next.saturating_add(*period);
+                }
+            } else if segment.end < end {
+                let time = segment.end.diff_sec(PhysTime(0), self.quantum.seconds());
+                let row_at = crate::wave::vcd::sample_time(time, self.quantum)?;
+                if last_at < row_at && row_at < end {
+                    add(segment.end, time, row_at)?;
+                    last_at = row_at;
+                }
+            }
+            next_row[group] = first + pending.len();
+            let complete = *next_row.iter().min().unwrap();
+            while first < complete {
+                let sample = pending.pop_front().unwrap();
+                emit(sample.time, sample.row_at, &sample.voltages)?;
+                first += 1;
+            }
+            Ok(())
+        };
+        visit_dense(solver, groups, end, visit)?;
+        if !pending.is_empty() {
+            return Err("incomplete island waveform interval".into());
+        }
+        Ok(())
+    }
+}
+
+fn visit_dense(
+    solver: &mut AnalogSolverBridge,
+    groups: usize,
+    end: PhysTime,
+    mut visit: impl FnMut(usize, CommittedSegment<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut result = Ok(());
+    let mut consume = |i, segment: CommittedSegment<'_>| {
+        if result.is_ok() {
+            result = visit(i, segment);
+        }
+    };
+    if groups == 1 {
+        solver.seal_with_dense(end, 0, |s| consume(0, s))?;
+    } else {
+        solver.seal_with_dense_groups(end, consume)?;
+    }
+    result
+}

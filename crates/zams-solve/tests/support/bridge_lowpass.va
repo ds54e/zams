@@ -1,0 +1,7 @@
+`include "disciplines.vams"
+
+module bridge_lowpass(drain, ret, filtered);
+    inout drain, ret, filtered;
+    electrical drain, ret, filtered;
+    analog V(filtered,ret) <+ laplace_nd(V(drain,ret), {1.0}, {1.0,100p});
+endmodule

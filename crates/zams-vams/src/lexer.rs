@@ -51,7 +51,10 @@ pub enum TokenKind {
     StringLit(String),
 
     // Directives (e.g., `timescale 1ns/1ps)
-    Directive { name: String, rest: String },
+    Directive {
+        name: String,
+        rest: String,
+    },
 
     // Operators & punctuation
     Contribute, // <+
@@ -84,6 +87,8 @@ pub enum TokenKind {
     LBrace,     // {
     RBrace,     // }
 
+    /// Array literal opener `'{`.
+    ApostropheLBrace,
     Eof,
 }
 
@@ -485,6 +490,10 @@ impl<'a> Lexer<'a> {
             (b')', _) => TokenKind::RParen,
             (b'[', _) => TokenKind::LBracket,
             (b']', _) => TokenKind::RBracket,
+            (b'\'', Some(b'{')) => {
+                self.bump();
+                TokenKind::ApostropheLBrace
+            }
             (b'{', _) => TokenKind::LBrace,
             (b'}', _) => TokenKind::RBrace,
             _ => {

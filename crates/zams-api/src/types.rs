@@ -4,8 +4,18 @@ use std::{cmp::Ordering, fmt};
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum AmsError {
     InvalidTime(&'static str),
-    Manifest { line: usize, message: String },
+    Manifest {
+        line: usize,
+        message: String,
+    },
     ProtocolViolation(String),
+    /// A speculative analog step failed with the current drives. The host
+    /// may yield to the digital peer before `before` and retry after input.
+    /// The half-open prefix ends no later than the earliest queued event.
+    LookaheadFailed {
+        before: PhysTime,
+        cause: Box<AmsError>,
+    },
 }
 
 impl fmt::Display for AmsError {
@@ -13,11 +23,22 @@ impl fmt::Display for AmsError {
         match self {
             Self::InvalidTime(msg) => write!(f, "invalid AMS time: {msg}"),
             Self::Manifest { line, message } => write!(f, "ams.toml line {line}: {message}"),
+            Self::LookaheadFailed { before, cause } => write!(
+                f,
+                "analog lookahead failed after the prefix ending at {before:?}: {cause}"
+            ),
             Self::ProtocolViolation(msg) => write!(f, "AMS protocol violation: {msg}"),
         }
     }
 }
-impl std::error::Error for AmsError {}
+impl std::error::Error for AmsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::LookaheadFailed { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct AmsSignalId(pub usize);
@@ -44,20 +65,25 @@ pub enum AmsValue {
 }
 
 impl AmsValue {
+    /// Normalize signed zero at a Norton boundary, preserving all other values.
+    pub fn canonical_f64(v: f64) -> f64 {
+        if v == 0.0 {
+            0.0
+        } else {
+            v
+        }
+    }
+
     /// Canonical little-endian bit representation for Norton scalar values,
     /// normalizing `-0.0` to `+0.0` so comparison and hashing agree.
     pub fn canonical_f64_bits(v: f64) -> u64 {
-        if v == 0.0 {
-            0.0_f64.to_bits()
-        } else {
-            v.to_bits()
-        }
+        Self::canonical_f64(v).to_bits()
     }
 
     pub fn norton(g: f64, j: f64) -> Self {
         Self::Norton {
-            g: if g == 0.0 { 0.0 } else { g },
-            j: if j == 0.0 { 0.0 } else { j },
+            g: Self::canonical_f64(g),
+            j: Self::canonical_f64(j),
         }
     }
     fn scalar(val: u64, xz: u64) -> Self {
@@ -199,6 +225,9 @@ pub trait AmsBridge: Send {
         producers: &[u32],
     ) -> Result<Certification, AmsError>;
     fn seal(&mut self, k: SvTick, phi: PhysTime) -> Result<(), AmsError>;
+    /// Preview the next analog event without consuming it. A restored trial
+    /// can return [AmsError::LookaheadFailed] so the host can shorten its
+    /// reservation and accept earlier digital input.
     fn negotiate(
         &mut self,
         digital: Option<SvTick>,

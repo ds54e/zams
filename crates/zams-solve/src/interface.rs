@@ -13,6 +13,13 @@ pub enum Logic {
     Z,
 }
 impl Logic {
+    pub(crate) fn from_tag(tag: u64) -> Result<Self> {
+        [Self::Low, Self::High, Self::X, Self::Z]
+            .get(usize::try_from(tag).map_err(|_| crate::disk_io::invalid())?)
+            .copied()
+            .ok_or_else(crate::disk_io::invalid)
+    }
+
     pub fn from_value(v: &AmsValue) -> Result<Self> {
         if !matches!(v, AmsValue::Logic { width: 1, .. }) {
             return Err(error("expected one digital bit"));
@@ -55,6 +62,9 @@ pub struct SsL2e {
     pub resistance: f64,
     pub rz: f64,
     pub transition: f64,
+    /// Rising and falling pad ramp durations in seconds. Each defaults to `transition`.
+    pub trise: Option<f64>,
+    pub tfall: Option<f64>,
     pub supply_tol: f64,
     pub partition: u32,
     pub domain: u32,
@@ -64,6 +74,26 @@ pub struct SsL2e {
     to: [f64; 2],
 }
 impl SsL2e {
+    pub(crate) fn encode_ramp(&self, w: &mut crate::disk_io::Encoder) {
+        w.flag(self.driven);
+        for value in [
+            self.start,
+            self.from[0],
+            self.from[1],
+            self.to[0],
+            self.to[1],
+        ] {
+            w.float(value);
+        }
+    }
+    pub(crate) fn decode_ramp(&mut self, r: &mut crate::disk_io::Decoder) -> Result<()> {
+        self.driven = r.flag()?;
+        self.start = r.nonnegative()?;
+        self.from = [r.nonnegative()?, r.nonnegative()?];
+        self.to = [r.nonnegative()?, r.nonnegative()?];
+        Ok(())
+    }
+
     pub fn new(vdd: Node, pad: Node, vss: Node, resistance: f64, coupling: Coupling) -> Self {
         Self {
             vdd,
@@ -73,6 +103,8 @@ impl SsL2e {
             resistance,
             rz: 1e12,
             transition: 0.,
+            trise: None,
+            tfall: None,
             supply_tol: 0.01,
             partition: 0,
             domain: 0,
@@ -104,25 +136,41 @@ impl SsL2e {
             Logic::X | Logic::Z => [0., 1. / self.rz],
         }
     }
+    pub(crate) fn ramp_duration(&self) -> f64 {
+        // Strength-only changes and release to high impedance can move just
+        // one leg. A stronger pull-up or weaker pull-down raises the pad.
+        if self.to[0] > self.from[0] {
+            self.trise
+        } else if self.to[0] < self.from[0] || self.to[1] > self.from[1] {
+            self.tfall
+        } else if self.to[1] < self.from[1] {
+            self.trise
+        } else {
+            None
+        }
+        .unwrap_or(self.transition)
+    }
     pub fn conductances(&self, t: f64) -> [f64; 2] {
         if !self.driven {
             return [0., 1. / self.rz];
         }
-        if self.transition <= 0. || t >= self.start + self.transition {
+        let duration = self.ramp_duration();
+        if duration <= 0. || t >= self.start + duration {
             return self.to;
         }
-        let u = ((t - self.start) / self.transition).clamp(0., 1.);
+        let u = ((t - self.start) / duration).clamp(0., 1.);
         std::array::from_fn(|i| self.from[i] + u * (self.to[i] - self.from[i]))
     }
     pub(crate) fn slopes(&self, t: f64) -> [f64; 2] {
-        if t >= self.start && t < self.start + self.transition {
-            std::array::from_fn(|i| (self.to[i] - self.from[i]) / self.transition)
+        let duration = self.ramp_duration();
+        if t >= self.start && t < self.start + duration {
+            std::array::from_fn(|i| (self.to[i] - self.from[i]) / duration)
         } else {
             [0.; 2]
         }
     }
     pub fn breakpoints(&self) -> [f64; 2] {
-        [self.start, self.start + self.transition]
+        [self.start, self.start + self.ramp_duration()]
     }
     pub fn currents(&self, t: f64, x: &[f64]) -> [f64; 3] {
         let [gp, gn] = self.conductances(t);
@@ -191,6 +239,41 @@ pub struct PortReport {
     end_charge: f64,
 }
 impl PortReport {
+    pub(crate) fn encode(&self, w: &mut crate::disk_io::Encoder) {
+        for v in [
+            self.charge,
+            self.return_charge,
+            self.dissipation,
+            self.conductance,
+            self.rail_reference,
+            self.reference_time,
+            self.reference_slope,
+            self.end_charge,
+        ]
+        .into_iter()
+        .chain(self.interval)
+        .chain(self.current)
+        {
+            w.float(v);
+        }
+        w.word(self.reference_updates);
+    }
+    pub(crate) fn decode(r: &mut crate::disk_io::Decoder) -> Result<Self> {
+        Ok(Self {
+            charge: r.finite()?,
+            return_charge: r.finite()?,
+            dissipation: r.finite()?,
+            conductance: r.finite()?,
+            rail_reference: r.finite()?,
+            reference_time: r.finite()?,
+            reference_slope: r.finite()?,
+            end_charge: r.finite()?,
+            interval: [r.finite()?, r.finite()?],
+            current: [r.finite()?, r.finite()?, r.finite()?, r.finite()?],
+            reference_updates: r.word()?,
+        })
+    }
+
     pub(crate) fn begin(&mut self, start: f64, end: f64, _mid: f64) {
         self.interval = [start, end];
         self.current = [0.; 4];
@@ -281,7 +364,10 @@ impl PortReport {
 }
 pub type PortReports = BTreeMap<(u32, u32), PortReport>;
 
-/// Both port currents point into their respective partitions.
+/// Worst residuals across observed port subintervals. Both currents point into
+/// their respective partitions. Voltage and current are sampled maxima. Charge
+/// and energy are maxima of the absolute signed integrals on each subinterval.
+/// Norton ports use the voltage across the physical terminals for power.
 #[derive(Default, Copy, Clone, Debug)]
 pub struct Conservation {
     pub intervals: u64,

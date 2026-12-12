@@ -1,12 +1,32 @@
-//! Forced, single-tone harmonic balance on the fully assembled deck.
+//! Harmonic balance on the fully assembled deck.
+mod autonomous;
+mod conversion;
 mod noise;
+mod phase_noise;
+mod sensitivity;
+mod sp;
 use super::{Flags, LoadedDeck, Result, Table};
 use crate::{expr::scalar, four::Spectrum, measure::Signal};
+pub(crate) use autonomous::{period_estimate, pss};
+use conversion::Orbit;
 use zams_solve::{Circuit, Complex64, HarmonicBalance, Node, GROUND};
 
 pub(super) const FLAGS: &[&str] = &[
+    "--sp",
+    "--offsets",
+    "--sidebands",
+    "--touchstone",
+    "--touchstone-format",
+    "--autonomous",
+    "--sens",
+    "--sens-harmonics",
+    "--jitter-band",
+    "--cross-check",
+    "--initial-amplitude",
     "--probe",
     "--fund",
+    "--tones",
+    "--fund2",
     "--harmonics",
     "--pac",
     "--pxf",
@@ -23,12 +43,48 @@ pub(super) const FLAGS: &[&str] = &[
     "--scale",
 ];
 
-pub(super) const HELP: &str =
-    "Solve single-tone harmonic balance for --probe V(p[,n]) or I(branch).
+pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
+  --sp            Compute the driven single-tone power-wave conversion matrix.
+  --offsets DF,...  Offset frequencies in Hz, 0 < DF < FUND/2 (default FUND/4).
+  --sidebands M,...  Ordered distinct indices in -K..K (default +1,-1).
+                  At signed frequency M*FUND + DF, negative bands use conjugated
+                  waves at the physical (absolute) frequency. Band 0 is the complex IF.
+                  Each row gives one complex outgoing/incident coefficient.
+  --touchstone FILE.sNp  Export N = bands times analyzed ports, with offset in Hz
+                  on the frequency axis. Requires common Z0 and increasing offsets.
+                  --touchstone-format RI|MA|DB selects the representation (default RI).
+  --autonomous    Find a free-running oscillator with a DC supply and a voltage probe.
+                  --fund estimates the frequency (search band 0.9 to 1.1 times FUND).
+                  The probe fundamental has positive cosine phase at time zero.
+                  .hb auto FUND K [V(p[,n])] or Spectre hb fund=F harms=K oscprobe=p
+                  selects autonomous HB. CLI probe and grid options override card values.
+  --autonomous --pnoise [DF[,DF...]]  SSB phase noise at offsets in Hz, with one-period
+                  RMS jitter in seconds. Alternatively use --frequency or an offset sweep.
+                  Only white noise is supported. A declared 1/f process is an error.
+  --jitter-band LO,HI  Integrate twice the linear SSB spectrum over this offset band in Hz,
+                  divide the RMS phase by 2*pi*f0, and report seconds. Defaults to the
+                  offset span. A lower limit below the oscillator linewidth emits a warning.
+                  A single offset without a band leaves integrated jitter empty.
+  --sens SOURCE[,SOURCE...]  Report signed df0/dp for named DC sources (Hz/V or Hz/A).
+                  Use alone with --autonomous or alongside its --pnoise readout.
+  --sens V(n)|V(p,n)|I(vsrc)  For driven single-tone HB, differentiate the normalized
+                  complex Fourier coefficient Y_h with respect to each named parameter.
+                  A positive-h peak phasor is 2*Y_h. Derivatives are per parameter unit.
+  --sens-harmonics H,...  Select retained harmonics in list order (default 1, DC is 0).
+                  Level (dB) and phase (degrees) derivatives are empty at zero magnitude
+                  (null in JSON). For HDn in dBc subtract the fundamental's dB derivative.
+  --initial-amplitude V  Starting peak probe voltage for the HB amplitude search (default 20 mV).
+  --cross-check   Verify autonomous HB frequency and harmonics by TR-BDF2 shooting
+                  with limits of 0.1% in frequency, 1% in fundamental amplitude and 0.5 dB
+                  for resolved higher harmonics. Report the phase multiplier and transverse radius.
   --fund HZ       Override the fundamental frequency in the HB card.
-  --harmonics K   Highest harmonic, 1 through 31 (default 9 without a card).
+  --tones F1,F2   Two-tone spectrum on the |k1|+|k2| <= K lattice (default K=5).
+                  --fund F1 --fund2 F2 is equivalent. An HB card may supply F1 and K (capped at 7 for two tones).
+                  Report signed frequency and cosine-referenced peak phasors.
+  --harmonics K   Highest single-tone harmonic, 1 through 31 (default 9 without a card).
+  --harmonics K1,K2  Two-tone box with |k1| <= K1 and |k2| <= K2.
 SPICE .hb FUND K and Spectre hb fund=F harms=K select the analysis grid.
-Drive the circuit with a SIN source at FUND. DC is signed, amplitudes are peak,
+For forced HB, drive the circuit with a SIN source at FUND. DC is signed, amplitudes are peak,
 phases are cosine-referenced to source time zero, and THD is in percent.
   --pac HZ        Tabulate complex conversion at HZ + h*FUND for h=-K..K.
                   Also accepts --pac --frequency HZ or --pac --start HZ
@@ -47,6 +103,9 @@ phases are cosine-referenced to source time zero, and THD is in percent.
   --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
   --source NAME   Apply a unit probe to this independent voltage or current source.
                   Without it, use Spectre pacmag/pacphase if present, else the AC phasors.
+  --tones F1,F2 --pac FC | --pxf FC  Convert between FC and FC+k1*F1+k2*F2.
+                  Spectre qpac and qpxf cards supply the center frequency grid.
+                  Use --sideband K1,K2 to select a signed lattice point.
   --sideband H    Report a single signed sideband. Spectre maxsideband limits |h|.
 The complex response uses the applied phasor. gain_db is 20 log10 of the
 output/input magnitude ratio for a single source. Multiple active sources
@@ -54,8 +113,7 @@ leave gain_db empty (null in JSON).
 PXF, input references and sideband rankings require non-overlapping positive
 and negative probe grids. Total PNoise also supports DC and half harmonics.";
 
-pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> {
-    let card = deck.rf.hb;
+pub(super) fn fundamental(deck: &LoadedDeck, flags: &Flags) -> Result<f64> {
     if flags.contains_key("--fund") && flags.contains_key("--f1") {
         return Err("supply only one of --fund and --f1".into());
     }
@@ -64,14 +122,26 @@ pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> 
         .or_else(|| flags.get("--f1"))
         .map(|s| scalar(s))
         .transpose()?
-        .or(card.map(|(fund, _)| fund))
+        .or(deck.rf.hb.map(|(fund, _)| fund))
         .ok_or("HB requires --fund or an HB analysis card")?;
+    if fund <= 0. {
+        return Err("HB requires a positive --fund".into());
+    }
+    Ok(fund)
+}
+
+pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> {
+    let fund = fundamental(deck, flags)?;
     let k = flags
         .get("--harmonics")
         .map(|s| s.parse::<usize>())
         .transpose()?
-        .unwrap_or_else(|| card.map_or(crate::four::DEFAULT_HARMONICS, |(_, k)| k));
-    if fund <= 0. || !(1..=31).contains(&k) {
+        .unwrap_or_else(|| {
+            deck.rf
+                .hb
+                .map_or(crate::four::DEFAULT_HARMONICS, |(_, k)| k)
+        });
+    if !(1..=31).contains(&k) {
         return Err("HB requires a positive --fund and 1 through 31 harmonics".into());
     }
     let stop = fund * k as f64;
@@ -79,6 +149,32 @@ pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> 
         return Err("harmonic frequency grid overflow".into());
     }
     Ok((fund, k))
+}
+
+pub(super) fn qp_lattice(deck: &LoadedDeck, flags: &Flags) -> Result<zams_solve::QpLattice> {
+    use zams_solve::QpLattice;
+    let Some(harmonics) = flags.get("--harmonics") else {
+        if let Some(((_, k1_max), k2_max)) = deck.rf.hb.zip(deck.rf.harmonics2) {
+            return Ok(QpLattice::Box { k1_max, k2_max });
+        }
+        // A single-tone card may exceed the 1024-sample two-tone torus.
+        return Ok(QpLattice::Diamond {
+            order: deck.rf.hb.map_or(
+                5,
+                |(_, k)| if deck.rf.fund2.is_some() { k } else { k.min(7) },
+            ),
+        });
+    };
+    if let Some((a, b)) = harmonics.split_once(',') {
+        Ok(QpLattice::Box {
+            k1_max: a.trim().parse()?,
+            k2_max: b.trim().parse()?,
+        })
+    } else {
+        Ok(QpLattice::Diamond {
+            order: harmonics.parse()?,
+        })
+    }
 }
 
 pub(super) fn differential(block: &[Complex64], p: Node, n: Node) -> Complex64 {
@@ -98,17 +194,35 @@ pub(super) fn run(
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
-    let mut modes = ["--spectrum", "--pac", "--pxf", "--pnoise"]
+    let mut modes = ["--spectrum", "--pac", "--pxf", "--pnoise", "--sp"]
         .into_iter()
         .filter(|m| flags.contains_key(*m));
     let mode = modes.next();
     if modes.next().is_some() {
-        return Err("choose either --spectrum or --pac, --pxf, --pnoise exclusively".into());
+        return Err("choose either --spectrum or --pac, --pxf, --pnoise, --sp exclusively".into());
     }
+    let mode = if flags.contains_key("--sens") {
+        match mode {
+            None => Some("--sens"),
+            Some("--pnoise") => mode,
+            _ => return Err("--sens can be used alone or with autonomous --pnoise".into()),
+        }
+    } else {
+        mode
+    };
+    let qp =
+        flags.contains_key("--tones") || flags.contains_key("--fund2") || deck.rf.fund2.is_some();
+    let readouts = &deck.rf.hb_readouts;
+    let pac_card = readouts.get("qpac");
+    let xf_card = readouts.get(if qp { "qpxf" } else { "hbxf" });
+    let noise_card = readouts.get("hbnoise");
     let cards = [
-        ("--pac", deck.rf.hbac.is_some()),
-        ("--pxf", deck.rf.hb_readouts.contains_key("hbxf")),
-        ("--pnoise", deck.rf.hb_readouts.contains_key("hbnoise")),
+        ("--pac", deck.rf.hbac.is_some() || pac_card.is_some()),
+        (
+            "--pxf",
+            readouts.contains_key("hbxf") || readouts.contains_key("qpxf"),
+        ),
+        ("--pnoise", noise_card.is_some()),
     ];
     let mut cards = cards.into_iter().filter(|v| v.1);
     let mode = if let Some(m) = mode {
@@ -121,15 +235,97 @@ pub(super) fn run(
         first.map_or("--spectrum", |v| v.0)
     };
     let card = match mode {
-        "--pxf" => deck.rf.hb_readouts.get("hbxf"),
-        "--pnoise" => deck.rf.hb_readouts.get("hbnoise"),
+        "--pac" if qp => pac_card,
+        "--pxf" => xf_card,
+        "--pnoise" => noise_card,
         _ => None,
     };
+    if !qp
+        && ((mode == "--pac" && pac_card.is_some() && deck.rf.hbac.is_none())
+            || (mode == "--pxf" && readouts.contains_key("qpxf") && xf_card.is_none()))
+    {
+        return Err("QP conversion requires --tones F1,F2 or a two-tone HB card".into());
+    }
+    if qp && card.is_none() && !flags.contains_key(mode) && matches!(mode, "--pac" | "--pxf") {
+        return Err("use a qpac or qpxf readout with two-tone HB".into());
+    }
+    let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    if mode == "--sp" {
+        if auto || qp {
+            return Err("--sp requires driven single-tone HB".into());
+        }
+        return sp::run(deck, flags, table, workers);
+    }
+    if let Some(key) = [
+        "--offsets",
+        "--sidebands",
+        "--touchstone",
+        "--touchstone-format",
+    ]
+    .iter()
+    .find(|key| flags.contains_key(**key))
+    {
+        return Err(format!("{key} requires --sp for HB").into());
+    }
+    if flags.contains_key("--jitter-band") && !(auto && mode == "--pnoise") {
+        return Err("--jitter-band requires autonomous HB PNoise".into());
+    }
+    if flags.contains_key("--sens-harmonics") && (auto || mode != "--sens" || qp) {
+        return Err("--sens-harmonics requires driven single-tone HB --sens".into());
+    }
+    if flags.contains_key("--sens") && !auto {
+        if qp || mode != "--sens" {
+            return Err("driven --sens requires single-tone HB and its own readout".into());
+        }
+        if flags.contains_key("--probe") {
+            return Err("specify the driven output with --sens alone".into());
+        }
+    }
+    if auto && qp {
+        return Err("two-tone HB is incompatible with autonomous single-tone HB".into());
+    }
+    if auto {
+        if matches!(mode, "--pnoise" | "--sens") {
+            return phase_noise::run(deck, flags, table, workers, mode == "--pnoise");
+        }
+        if mode != "--spectrum"
+            || super::lti::sweep_override(flags)
+            || [
+                "--top-k",
+                "--frequency",
+                "--source",
+                "--sideband",
+                "--noise-truncation-tol",
+            ]
+            .iter()
+            .any(|key| flags.contains_key(*key))
+        {
+            return Err("these options are incompatible with autonomous single-tone HB".into());
+        }
+        let (label, hb, (p, n)) = autonomous::solve(
+            deck,
+            &deck.circuit()?,
+            flags,
+            workers,
+            &mut table.diagnostics,
+        )?;
+        return spectrum(label, &hb, p, n, table);
+    }
+    if flags.contains_key("--cross-check") || flags.contains_key("--initial-amplitude") {
+        return Err("--cross-check and --initial-amplitude require autonomous HB".into());
+    }
     let label = flags
-        .get("--probe")
+        .get(if mode == "--sens" {
+            "--sens"
+        } else {
+            "--probe"
+        })
         .or_else(|| card.and_then(|c| c.probe.as_ref()))
         .ok_or("missing --probe")?
         .to_ascii_lowercase();
+    if qp && mode == "--pnoise" {
+        return Err("two-tone HB supports --spectrum, --pac and --pxf".into());
+    }
     if mode == "--pnoise" {
         return noise::run(deck, flags, table, workers, &label, false);
     }
@@ -139,25 +335,64 @@ pub(super) fn run(
     if flags.contains_key("--top-k") {
         return Err("--top-k requires HB PNoise".into());
     }
-    let (fund, k) = prepare(deck, flags)?;
+    if matches!(mode, "--spectrum" | "--sens")
+        && (super::lti::sweep_override(flags)
+            || ["--frequency", "--source", "--sideband"]
+                .iter()
+                .any(|key| flags.contains_key(*key)))
+    {
+        return Err(
+            "HB probe frequency, source and sideband options require PAC or PXF output".into(),
+        );
+    }
     let circuit = deck.circuit()?;
     let (p, n) = parse_signal(deck, &label)?.nodes(&circuit)?;
     circuit.set_osdi_workers(workers);
-    let hb = circuit.harmonic_balance(fund, k)?;
-    deck.resistances(&circuit)?.check_hb(&hb)?;
+    let orbit = if qp {
+        let (first, second) = tones(deck, flags)?;
+        let quasiperiodic = circuit.harmonic_balance_qp(first, second, qp_lattice(deck, flags)?)?;
+        deck.resistances(&circuit)?.check_qp(&quasiperiodic)?;
+        if mode == "--spectrum" {
+            return qp_spectrum(&quasiperiodic, p, n, &label, table);
+        }
+        Orbit::Two(quasiperiodic)
+    } else {
+        let (fund, k) = prepare(deck, flags)?;
+        let harmonics = (mode == "--sens")
+            .then(|| sensitivity::harmonics(flags, k))
+            .transpose()?;
+        let periodic = circuit.harmonic_balance(fund, k).map_err(|e| {
+            let message = e.to_string();
+            if harmonics.is_some() && message.contains("harmonic truncation") {
+                format!("{message}, {}", sensitivity::order_hint(k + 1))
+            } else {
+                message
+            }
+        })?;
+        deck.resistances(&circuit)?.check_hb(&periodic)?;
+        if let Some(harmonics) = harmonics {
+            let result = circuit.hb_sensitivities(&periodic, &harmonics, (p, n))?;
+            return sensitivity::report(deck, &label, &harmonics, result, table);
+        }
+        if mode == "--spectrum" {
+            return spectrum(label, &periodic, p, n, table);
+        }
+        Orbit::One(periodic)
+    };
     if mode == "--pxf" {
-        return pxf_table(deck, flags, &circuit, &hb, (p, n), &label, table);
+        pxf_table(deck, flags, &circuit, orbit, (p, n), &label, table)
+    } else {
+        pac_table(deck, flags, &circuit, orbit, (p, n), table)
     }
-    if mode == "--pac" {
-        return pac_table(deck, flags, &circuit, &hb, (p, n), table);
-    }
-    if super::lti::sweep_override(flags)
-        || ["--frequency", "--source", "--sideband"]
-            .iter()
-            .any(|key| flags.contains_key(*key))
-    {
-        return Err("HB probe frequency, source and sideband options require PAC output".into());
-    }
+}
+
+fn spectrum(
+    label: String,
+    hb: &HarmonicBalance,
+    p: Node,
+    n: Node,
+    table: &mut Table,
+) -> Result<()> {
     let bins: Vec<_> = hb
         .harmonics
         .iter()
@@ -165,57 +400,126 @@ pub(super) fn run(
         .map(|(h, block)| differential(block, p, n) * if h == 0 { 1. } else { 2. })
         .collect();
     let ac_peak = bins[1..].iter().map(|z| z.abs()).fold(0., f64::max);
-    super::spectrum_table(Spectrum::from_bins(label, fund, bins, ac_peak)?, table)
+    super::spectrum_table(
+        Spectrum::from_bins(label, hb.frequency_hz, bins, ac_peak)?,
+        table,
+    )
+}
+
+fn tones(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, f64)> {
+    if let Some(pair) = flags.get("--tones") {
+        if flags.contains_key("--fund") || flags.contains_key("--fund2") {
+            return Err("use --tones F1,F2 or --fund F1 --fund2 F2".into());
+        }
+        let (a, b) = pair.split_once(',').ok_or("--tones requires F1,F2")?;
+        Ok((scalar(a.trim())?, scalar(b.trim())?))
+    } else {
+        let f2 = flags
+            .get("--fund2")
+            .map(|s| scalar(s))
+            .transpose()?
+            .or(deck.rf.fund2)
+            .ok_or("missing second HB fundamental")?;
+        Ok((fundamental(deck, flags)?, f2))
+    }
+}
+
+fn qp_spectrum(
+    orbit: &zams_solve::QpHarmonicBalance,
+    p: Node,
+    n: Node,
+    label: &str,
+    table: &mut Table,
+) -> Result<()> {
+    let [first, second] = orbit.frequencies_hz;
+    table.columns(
+        [
+            "probe",
+            "k1",
+            "k2",
+            "frequency_hz",
+            "real",
+            "imag",
+            "amplitude",
+            "phase_deg",
+        ]
+        .map(String::from),
+    )?;
+    let probe = quoted(label, table.json);
+    for (&(a, b), block) in orbit.indices.iter().zip(&orbit.harmonics) {
+        let dc = (a, b) == (0, 0);
+        let z = differential(block, p, n) * if dc { 1. } else { 2. };
+        let hz = f64::from(a).mul_add(first, f64::from(b) * second);
+        let amp = if dc { z.re } else { z.abs() };
+        if !amp.is_finite() {
+            return Err("non-finite QP HB spectrum".into());
+        }
+        let phase = if dc {
+            0.
+        } else {
+            z.im.atan2(z.re).to_degrees()
+        };
+        table.row(&format!(
+            "{probe},{a},{b},{hz},{},{},{amp},{phase}",
+            z.re, z.im
+        ));
+    }
+    Ok(())
 }
 
 fn pac_table(
     deck: &LoadedDeck,
     flags: &Flags,
     circuit: &Circuit,
-    hb: &HarmonicBalance,
+    orbit: Orbit,
     (p, n): (Node, Node),
     table: &mut Table,
 ) -> Result<()> {
-    let k = hb.harmonics.len() - 1;
-    let fund = hb.frequency_hz;
-    let frequencies = frequencies(deck, flags, "--pac", "hbac")?;
+    let analysis = if orbit.two_tone() { "qpac" } else { "hbac" };
+    let frequencies = frequencies(deck, flags, "--pac", analysis)?;
+    let card = deck.rf.hb_readouts.get(analysis);
     let drive = crate::periodic::drive(
         deck,
         circuit,
-        hb.harmonics[0].len(),
-        flags.get("--source").map(String::as_str),
+        orbit.dimension(),
+        flags
+            .get("--source")
+            .or_else(|| card.and_then(|c| c.source.as_ref()))
+            .map(String::as_str),
     )?;
     if drive.active_sources == 0 {
         return Err("HB PAC requires a nonzero AC drive or --source NAME".into());
     }
-    let bands = if let Some(value) = flags.get("--sideband") {
-        let h = value.parse::<i32>()?;
-        h..=h
-    } else {
-        let max = deck.rf.max_sideband.unwrap_or(k) as i32;
-        -max..=max
-    };
-    if *bands.start() < -(k as i32) || *bands.end() > k as i32 {
-        return Err(format!("HB PAC sideband must be in -{k}..={k}").into());
-    }
-    table.columns(
-        [
-            "input_hz",
-            "sideband",
+    let bands = orbit.bands(
+        flags,
+        card,
+        if orbit.two_tone() {
+            None
+        } else {
+            deck.rf.max_sideband
+        },
+    )?;
+    orbit.columns(
+        table,
+        "input_hz",
+        &[
             "output_hz",
             "real",
             "imag",
             "magnitude",
             "gain_db",
             "phase_deg",
-        ]
-        .map(String::from),
+        ],
     )?;
     for hz in frequencies {
-        let blocks = circuit.hb_pac(hb, hz, &drive.rhs)?;
-        for h in bands.clone() {
-            let output_hz = f64::from(h).mul_add(fund, hz);
-            let v = differential(&blocks[(h + k as i32) as usize], p, n);
+        let blocks = match &orbit {
+            Orbit::One(hb) => circuit.hb_pac(hb, hz, &drive.rhs)?,
+            Orbit::Two(hb) => circuit.hb_qpac(hb, hz, &drive.rhs)?,
+        };
+        for &(index, a, b) in &bands {
+            let h = orbit.fields(a, b);
+            let output_hz = orbit.frequency(hz, a, b);
+            let v = differential(&blocks[index], p, n);
             let magnitude = v.abs();
             if !magnitude.is_finite() {
                 return Err("non-finite HB PAC response".into());
@@ -237,27 +541,31 @@ fn pac_table(
     Ok(())
 }
 
-fn parse_signal(deck: &LoadedDeck, label: &str) -> Result<Signal> {
+pub(super) fn parse_signal(deck: &LoadedDeck, label: &str) -> Result<Signal> {
     Signal::parse(label, "tran", &str::to_owned, &|name| {
         deck.name(name).to_owned()
     })
 }
 
 fn frequencies(deck: &LoadedDeck, flags: &Flags, mode: &str, analysis: &str) -> Result<Vec<f64>> {
-    let hz = flags.get(mode).filter(|s| !s.is_empty());
-    let frequency = flags.get("--frequency");
-    let sweep = super::lti::sweep_override(flags);
-    if (hz.is_some() && frequency.is_some()) || ((hz.is_some() || frequency.is_some()) && sweep) {
-        return Err("supply only one probe frequency or sweep grid".into());
-    }
-    Ok(if let Some(value) = hz.or(frequency) {
+    Ok(if let Some(value) = frequency_argument(flags, mode)? {
         vec![scalar(value)?]
     } else {
         super::lti::prepare_sweep(deck, analysis, flags)?
     })
 }
 
-fn quoted(value: &str, json: bool) -> String {
+fn frequency_argument<'a>(flags: &'a Flags, mode: &str) -> Result<Option<&'a str>> {
+    let hz = flags.get(mode).filter(|s| !s.is_empty());
+    let frequency = flags.get("--frequency");
+    let sweep = super::lti::sweep_override(flags);
+    if (hz.is_some() && frequency.is_some()) || ((hz.is_some() || frequency.is_some()) && sweep) {
+        return Err("supply only one probe frequency or sweep grid".into());
+    }
+    Ok(hz.or(frequency).map(String::as_str))
+}
+
+pub(super) fn quoted(value: &str, json: bool) -> String {
     if json {
         crate::quoted(value)
     } else {
@@ -288,32 +596,21 @@ fn pxf_table(
     deck: &LoadedDeck,
     flags: &Flags,
     circuit: &Circuit,
-    hb: &HarmonicBalance,
+    orbit: Orbit,
     output: (Node, Node),
     probe: &str,
     table: &mut Table,
 ) -> Result<()> {
-    let card = deck.rf.hb_readouts.get("hbxf");
+    let analysis = if orbit.two_tone() { "qpxf" } else { "hbxf" };
+    let card = deck.rf.hb_readouts.get(analysis);
     let source = flags
         .get("--source")
         .or_else(|| card.and_then(|c| c.source.as_ref()));
-    let k = hb.harmonics.len() - 1;
-    let selected = flags
-        .get("--sideband")
-        .map(|s| s.parse())
-        .transpose()?
-        .or(card.and_then(|c| c.reference));
-    let max = card.and_then(|c| c.limit).unwrap_or(k);
-    if max > k {
-        return Err("maxsideband exceeds HB order".into());
-    }
-    if let Some(h) = selected {
-        band(h, k)?;
-    }
-    table.columns(
-        [
-            "output_hz",
-            "sideband",
+    let bands = orbit.bands(flags, card, None)?;
+    orbit.columns(
+        table,
+        "output_hz",
+        &[
             "input_hz",
             "source",
             "units",
@@ -321,11 +618,13 @@ fn pxf_table(
             "imag",
             "magnitude",
             "phase_deg",
-        ]
-        .map(str::to_owned),
+        ],
     )?;
-    for hz in frequencies(deck, flags, "--pxf", "hbxf")? {
-        let xf = circuit.hb_pxf(hb, hz, output)?;
+    for hz in frequencies(deck, flags, "--pxf", analysis)? {
+        let xf = match &orbit {
+            Orbit::One(hb) => circuit.hb_pxf(hb, hz, output)?,
+            Orbit::Two(hb) => circuit.hb_qpxf(hb, hz, output)?,
+        };
         let mut labels: Vec<_> = xf
             .sources
             .iter()
@@ -337,11 +636,9 @@ fn pxf_table(
             return Err("unknown HB PXF source".into());
         }
         labels.sort_by_key(|&(_, (name, _))| name);
-        for (j, pt) in xf.points.iter().enumerate() {
-            let h = j as i32 - k as i32;
-            if selected.map_or(h.unsigned_abs() as usize > max, |s| s != h) {
-                continue;
-            }
+        for &(index, a, b) in &bands {
+            let h = orbit.fields(a, b);
+            let pt = &xf.points[index];
             for &(i, (name, input_unit)) in &labels {
                 let v = pt.gains[i];
                 let out_unit = if probe.starts_with("i(") { "A" } else { "V" };

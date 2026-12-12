@@ -1,34 +1,116 @@
 //! SPICE scalar expressions shared by elaboration and behavioral sources.
-use crate::Result;
+mod bounds;
+pub(crate) mod knots;
+use crate::{front::DrawKey, Result};
+pub(crate) use bounds::Bounds;
 
 pub fn scalar(s: &str) -> Result<f64> {
-    if let Ok(x) = s.parse::<f64>() {
-        return x
-            .is_finite()
-            .then_some(x)
-            .ok_or_else(|| "non-finite scalar".into());
-    }
-    let i = s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
-    let suffix = s[i..].to_ascii_lowercase();
-    let scale = if suffix.starts_with("meg") {
-        1e6
+    let x = if let Ok(x) = s.parse::<f64>() {
+        x
     } else {
-        match suffix.as_bytes().first() {
-            Some(b't') => 1e12,
-            Some(b'g') => 1e9,
-            Some(b'k') => 1e3,
-            Some(b'm') => 1e-3,
-            Some(b'u') => 1e-6,
-            Some(b'n') => 1e-9,
-            Some(b'p') => 1e-12,
-            Some(b'f') => 1e-15,
-            _ => return Err(format!("invalid scalar {s}").into()),
-        }
+        let (number, power) =
+            engineering_literal(s).ok_or_else(|| format!("invalid scalar {s}"))?;
+        scale_decimal(number, power)?
     };
-    let x = s[..i].parse::<f64>()? * scale;
     x.is_finite()
         .then_some(x)
         .ok_or_else(|| "non-finite scalar".into())
+}
+
+/// Apply the unit in decimal before rounding, including in parameter expressions.
+pub(super) fn scale_decimal(
+    number: &str,
+    power: i32,
+) -> std::result::Result<f64, std::num::ParseFloatError> {
+    if power == 0 {
+        return number.parse();
+    }
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    match exponent.parse::<i64>() {
+        Ok(e) => format!("{mantissa}e{}", e.saturating_add(i64::from(power))).parse(),
+        // A valid exponent outside i64 dominates any engineering suffix.
+        Err(_) => number.parse(),
+    }
+}
+
+fn numeric_token_len(s: &str) -> usize {
+    s.bytes()
+        .enumerate()
+        .take_while(|&(i, b)| {
+            b.is_ascii_alphanumeric()
+                || b == b'.'
+                || (i > 0 && matches!(b, b'+' | b'-') && matches!(s.as_bytes()[i - 1], b'e' | b'E'))
+        })
+        .count()
+}
+
+// Normalize only numeric tokens in parameter declarations and sweep axes.
+// Names containing digits and the surrounding expression syntax stay intact.
+pub(super) fn decimal_bindings(mut rest: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(rest.len());
+    while let Some(ch) = rest.chars().next() {
+        if ch.is_ascii_digit() || ch == '.' {
+            let (token, tail) = rest.split_at(numeric_token_len(rest));
+            let value = engineering_literal(token)
+                .and_then(|(number, power)| scale_decimal(number, power).ok());
+            if let Some(value) = value {
+                write!(out, "{value:e}").unwrap();
+            } else {
+                out.push_str(token);
+            }
+            rest = tail;
+        } else {
+            let n = if ch.is_ascii_alphabetic() || ch == '_' {
+                rest.bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count()
+            } else {
+                ch.len_utf8()
+            };
+            out.push_str(&rest[..n]);
+            rest = &rest[n..];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn engineering_literals_scale_before_rounding_and_reject_nonfinite_results() {
+    assert_eq!(
+        decimal_bindings("ref3ns={1.8mV+3000ps}+3ns"),
+        "ref3ns={1.8e-3+3e-9}+3e-9"
+    );
+    for literal in ["3n", "3000p", "30E-1ns"] {
+        assert_eq!(scalar(literal).unwrap(), 3e-9);
+    }
+    assert_eq!(scalar("1e310m").unwrap(), 1e307);
+    assert_eq!(scalar("1e-325T").unwrap(), 1e-313);
+    for literal in ["NaN", "inf", "1e308k", "1e999999999999999999999k"] {
+        assert!(scalar(literal).is_err(), "{literal}");
+    }
+}
+
+fn engineering_literal(s: &str) -> Option<(&str, i32)> {
+    let i = s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+    let suffix = s[i..].to_ascii_lowercase();
+    let power = if suffix.starts_with("meg") {
+        6
+    } else {
+        match suffix.as_bytes().first() {
+            Some(b't') => 12,
+            Some(b'g') => 9,
+            Some(b'k') => 3,
+            Some(b'm') => -3,
+            Some(b'u') => -6,
+            Some(b'n') => -9,
+            Some(b'p') => -12,
+            Some(b'f') => -15,
+            _ => return None,
+        }
+    };
+    Some((&s[..i], power))
 }
 
 #[derive(Clone, Debug)]
@@ -48,7 +130,7 @@ impl Expr {
     pub fn parse(s: &str) -> Result<Self> {
         Self::parse_with_seed(s, None)
     }
-    pub fn parse_with_seed(s: &str, seed: Option<u64>) -> Result<Self> {
+    pub fn parse_with_seed(s: &str, seed: Option<DrawKey>) -> Result<Self> {
         let s = s.trim();
         let s = s
             .strip_prefix('\'')
@@ -217,22 +299,32 @@ impl Expr {
     }
     // Evaluate the value and one column of its exact Jacobian (forward mode).
     pub fn eval(&self, x: &[f64], time: f64, col: usize) -> (f64, f64) {
+        self.eval_path(x, time, 0., &|i| f64::from(i == col))
+    }
+
+    pub fn eval_path(
+        &self,
+        x: &[f64],
+        time: f64,
+        dt: f64,
+        seed: &impl Fn(usize) -> f64,
+    ) -> (f64, f64) {
         match self {
             Self::Number(v) => (*v, 0.),
             Self::Table(table, input) => {
-                let (u, du) = input.eval(x, time, col);
+                let (u, du) = input.eval_path(x, time, dt, seed);
                 let (y, slope) = table.eval(u);
                 (y, slope * du)
             }
-            Self::Time => (time, 0.),
-            Self::Input(i) => (x[*i], f64::from(*i == col)),
+            Self::Time => (time, dt),
+            Self::Input(i) => (x[*i], seed(*i)),
             Self::Neg(a) => {
-                let (v, d) = a.eval(x, time, col);
+                let (v, d) = a.eval_path(x, time, dt, seed);
                 (-v, -d)
             }
             Self::Op(op, a, b) => {
-                let (a, da) = a.eval(x, time, col);
-                let (b, db) = b.eval(x, time, col);
+                let (a, da) = a.eval_path(x, time, dt, seed);
+                let (b, db) = b.eval_path(x, time, dt, seed);
                 match op.as_str() {
                     "+" => (a + b, da + db),
                     "-" => (a - b, da - db),
@@ -261,13 +353,13 @@ impl Expr {
                 }
             }
             Self::Call(name, args) => {
-                let (a, d) = args[0].eval(x, time, col);
+                let (a, d) = args[0].eval_path(x, time, dt, seed);
                 match name.as_str() {
-                    "if" => args[if a != 0. { 1 } else { 2 }].eval(x, time, col),
+                    "if" => args[if a != 0. { 1 } else { 2 }].eval_path(x, time, dt, seed),
                     "gauss" | "agauss" => {
-                        let variation = args[1].eval(x, time, col).0;
-                        let sigma = args[2].eval(x, time, col).0;
-                        let draw = args[3].eval(x, time, col).0;
+                        let variation = args[1].eval_path(x, time, dt, seed).0;
+                        let sigma = args[2].eval_path(x, time, dt, seed).0;
+                        let draw = args[3].eval_path(x, time, dt, seed).0;
                         let scale = if name == "gauss" { a } else { 1. };
                         let v = if sigma <= 0. || variation <= 0. {
                             a
@@ -277,7 +369,7 @@ impl Expr {
                         (v, 0.)
                     }
                     "max" | "min" => {
-                        let b = args[1].eval(x, time, col);
+                        let b = args[1].eval_path(x, time, dt, seed);
                         if (name == "max" && b.0 > a) || (name == "min" && b.0 < a) {
                             b
                         } else {
@@ -306,7 +398,7 @@ impl Expr {
 }
 struct Parser<'a> {
     rest: &'a str,
-    seed: Option<u64>,
+    seed: Option<DrawKey<'a>>,
     draw: u64,
 }
 impl Parser<'_> {
@@ -382,17 +474,7 @@ impl Parser<'_> {
     fn atom(&mut self) -> Result<Expr> {
         let s = self.rest;
         if s.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
-            let n = s
-                .bytes()
-                .enumerate()
-                .take_while(|&(i, b)| {
-                    b.is_ascii_alphanumeric()
-                        || b == b'.'
-                        || (i > 0
-                            && matches!(b, b'+' | b'-')
-                            && matches!(s.as_bytes()[i - 1], b'e' | b'E'))
-                })
-                .count();
+            let n = numeric_token_len(s);
             self.rest = &s[n..];
             return Ok(Expr::Number(scalar(&s[..n])?));
         }
@@ -466,7 +548,7 @@ impl Parser<'_> {
             let seed = self
                 .seed
                 .ok_or("statistical draws require a parameter expression")?;
-            args.push(Expr::Number(crate::analysis::normal_at(seed, self.draw)));
+            args.push(Expr::Number(seed.gaussian(self.draw)));
             self.draw += 1;
         }
         if name == "pow" {

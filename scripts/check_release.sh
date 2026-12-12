@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version=0.2.0-rc1
+version=0.2.0
 bundle=$(cd "${ZAMS_OSDI_DIR:-third_party/osdi}" && pwd)
 # Keep the ordinary workspace run independent of the live model bundle.
 unset ZAMS_OSDI_DIR
@@ -13,7 +13,7 @@ import json, sys
 data = json.load(sys.stdin)
 for package in data["packages"]:
     if package["id"] in data["workspace_members"] and package["version"] != sys.argv[1]:
-        sys.exit("RC1 version mismatch in {}".format(package["name"]))
+        sys.exit("Release version mismatch in {}".format(package["name"]))
 ' "$version"
 
 cargo fmt --all -- --check
@@ -22,7 +22,7 @@ cargo test --offline --locked --workspace
 cargo build --offline --locked --workspace --release
 actual=$(cargo run --offline --locked --quiet --release -p zams-cli -- --version)
 if [[ "$actual" != "zams $version" ]]; then
-  echo "RC1 CLI version mismatch ($actual)" >&2
+  echo "Release CLI version mismatch ($actual)" >&2
   exit 1
 fi
 

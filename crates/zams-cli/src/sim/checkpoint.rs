@@ -25,10 +25,8 @@ impl<'a> Pending<'a> {
         };
         let stage = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)?;
         let tmp = stage.0.join("state");
-        sim.save_analog_with_context(
-            fs::File::create(&tmp)?,
-            &measure::checkpoint::encode(readings),
-        )?;
+        let context = measure::checkpoint::encode(readings)?;
+        sim.save_analog_with_context(fs::File::create(&tmp)?, &context)?;
         fs::rename(tmp, path)?;
         eprintln!("saved analog checkpoint at {:.17e} s", sim.time);
         self.0 = None;

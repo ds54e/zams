@@ -39,6 +39,12 @@ impl TopFive {
         }
     }
 
+    pub(crate) fn merge(&mut self, other: Self) {
+        for (i, score) in other.entries {
+            self.insert(i, score);
+        }
+    }
+
     pub(crate) fn from_scores(scores: impl Iterator<Item = (usize, f64)>) -> Self {
         let mut top = Self::default();
         for (i, s) in scores {
@@ -138,20 +144,15 @@ impl FailureHistory {
             .chain(&ring.slots[..ring.next])
             .flatten()
         {
-            let mut merge = |group: usize, top: TopFive| {
-                for (i, s) in top.entries {
-                    tops[group].insert(i, s);
-                }
-            };
             let label = match kind {
                 Failure::Newton(n) => {
-                    merge(0, n.residual);
-                    merge(1, n.oscillation);
+                    tops[0].merge(n.residual);
+                    tops[1].merge(n.oscillation);
                     "Newton"
                 }
                 Failure::Lte(lte) => {
                     for (index, top) in lte.into_iter().enumerate() {
-                        merge(2 + index, top);
+                        tops[2 + index].merge(top);
                     }
                     "LTE"
                 }

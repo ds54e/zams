@@ -360,6 +360,7 @@ pub enum BinaryOp {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Number(f64, Span),
+    Array(Vec<Expr>, Span),
     StringLit(String, Span),
     Ident(String, Span),
     Branch(BranchAccess),
@@ -390,7 +391,9 @@ pub enum Expr {
 impl Expr {
     pub fn span(&self) -> Span {
         match self {
-            Expr::Number(_, s) | Expr::StringLit(_, s) | Expr::Ident(_, s) => *s,
+            Expr::Number(_, s) | Expr::Array(_, s) | Expr::StringLit(_, s) | Expr::Ident(_, s) => {
+                *s
+            }
             Expr::Branch(b) => b.span,
             Expr::Call { span, .. }
             | Expr::Unary { span, .. }

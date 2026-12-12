@@ -1,0 +1,5 @@
+module leaky(inout electrical vin, dac, integ, cm);
+  parameter real omega_u = 5e8;
+  parameter real A0 = 16;
+  analog V(integ,cm) <+ laplace_nd(V(vin,dac), {omega_u}, {omega_u/A0,1}, Voltage);
+endmodule

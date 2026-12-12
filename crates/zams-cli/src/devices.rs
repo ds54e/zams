@@ -13,6 +13,7 @@ pub(crate) mod poly;
 pub(crate) mod resistance;
 pub(crate) mod table;
 
+#[derive(PartialEq)]
 pub enum Control {
     Voltage {
         p: String,
@@ -588,6 +589,10 @@ pub fn stamp(
 
 struct Mutual([Node; 2], f64);
 impl DeviceEval for Mutual {
+    fn noise_capability(&self) -> zams_solve::NoiseCapability {
+        zams_solve::NoiseCapability::WhiteOnly
+    }
+
     // This deterministic constitutive law adds no independent noise source.
     fn white_noise_sources(&self, _: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
         Ok(Vec::new())
@@ -636,6 +641,10 @@ struct Behavior {
     fingerprint: u64,
 }
 impl DeviceEval for Behavior {
+    fn noise_capability(&self) -> zams_solve::NoiseCapability {
+        zams_solve::NoiseCapability::WhiteOnly
+    }
+
     fn white_noise_sources(&self, bias: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
         let Some(resistor) = &self.resistor else {
             return Ok(Vec::new());
@@ -750,6 +759,23 @@ mod tests {
             assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn behavioral_and_mutual_laws_declare_white_only_noise() {
+        use super::*;
+        use zams_solve::NoiseCapability::WhiteOnly;
+        let pins = [Node(0), Node(1)];
+        assert_eq!(Mutual(pins, 0.5).noise_capability(), WhiteOnly);
+        let device = Behavior {
+            resistor: None,
+            tones: vec![],
+            periodic: true,
+            nodes: pins.to_vec(),
+            expr: Expr::Number(1.),
+            fingerprint: 0,
+        };
+        assert_eq!(device.noise_capability(), WhiteOnly);
     }
 
     #[test]

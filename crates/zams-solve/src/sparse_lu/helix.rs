@@ -44,9 +44,17 @@ pub struct HelixLu {
 impl HelixLu {
     /// Analyze a representative numeric matrix in its original CSC order.
     pub fn analyze(a: &CscPattern, values: &[f64], workers: usize) -> Result<Self> {
+        Self::analyze_pattern(a, Some(values), workers)
+    }
+
+    pub(crate) fn analyze_pattern(
+        a: &CscPattern,
+        values: Option<&[f64]>,
+        workers: usize,
+    ) -> Result<Self> {
         check_offsets(a.n, &a.col_ptr, a.row_idx.len())?;
         let n = a.n;
-        if values.len() != a.row_idx.len() || !values.iter().all(|x| x.is_finite()) {
+        if values.is_some_and(|v| v.len() != a.row_idx.len() || !v.iter().all(|x| x.is_finite())) {
             return Err(error("invalid HELIX-LU input values"));
         }
         let mut seen = vec![NONE; n];
@@ -58,7 +66,7 @@ impl HelixLu {
                 seen[i] = j;
             }
         }
-        let assignment = if let Some(m) = ordering::weighted(a, values) {
+        let assignment = if let Some(m) = values.and_then(|v| ordering::weighted(a, v)) {
             m
         } else {
             let mut sorted = a.clone();
@@ -113,7 +121,7 @@ impl HelixLu {
         let mut successors = vec![Vec::new(); n];
         let mut queue = BinaryHeap::new();
         let mut rows = Vec::new();
-        let zero_slot = values.len();
+        let zero_slot = a.row_idx.len();
         let mut sources = vec![zero_slot; n];
         let mut products = Vec::new();
         let mut panels = 0usize;
@@ -199,7 +207,7 @@ impl HelixLu {
         for (i, p) in levels.iter_mut().flatten().enumerate() {
             p.tree_index = leaf + i;
         }
-        let mut scale = Vec::with_capacity(values.len());
+        let mut scale = Vec::with_capacity(a.row_idx.len());
         for j in 0..n {
             scale.extend(
                 a.row_idx[a.column(j)]
@@ -231,7 +239,7 @@ impl HelixLu {
             solve_plan,
             block_ends,
             off_block,
-            input: vec![0.; values.len() + 1],
+            input: vec![0.; a.row_idx.len() + 1],
             pivoted: None,
             workers: workers.max(1),
             valid: false,
@@ -251,6 +259,7 @@ impl HelixLu {
         partial: bool,
         factor: bool,
         columns: Option<&[usize]>,
+        stage_entry: bool,
     ) -> Result<()> {
         let _factor = factor.then(|| crate::profiling::Stage::Factor.enter());
         let partial = partial && self.valid && !self.fallback;
@@ -423,7 +432,10 @@ impl HelixLu {
             }
             let (lu, src) = self.pivoted.as_mut().unwrap();
             let before = lu.stats;
-            lu.update_stage(if factor { 4 } else { 0 }, |s| value(src[s]))?;
+            // Static panels have immutable pivots. Once they need a numerical
+            // fallback, its first pivots must be independent of earlier stages.
+            let repivot = factor || stage_entry || !self.fallback;
+            lu.update_stage(if repivot { 4 } else { 0 }, |s| value(src[s]))?;
             self.stats.nnz_off_block = 0;
             self.stats.factor_calls += lu.stats.factor_calls - before.factor_calls;
             self.stats.refactor_calls += lu.stats.refactor_calls - before.refactor_calls;
@@ -441,7 +453,7 @@ impl HelixLu {
 
     pub fn factor(&mut self, values: &[f64]) -> Result<()> {
         self.check_len(values)?;
-        self.numeric(|s| values[s], false, true, None)
+        self.numeric(|s| values[s], false, true, None, true)
     }
     fn check_len(&self, values: &[f64]) -> Result<()> {
         if self.pattern.row_idx.len() != values.len() {
@@ -454,7 +466,7 @@ impl HelixLu {
         if !self.valid {
             return Err(error("refactor requires a successful factorization"));
         }
-        self.numeric(|s| values[s], false, false, None)?;
+        self.numeric(|s| values[s], false, false, None, false)?;
         Ok(if self.fallback {
             RefactorStatus::Repivoted
         } else {
@@ -468,7 +480,7 @@ impl HelixLu {
         value: impl Fn(usize) -> f64 + Sync,
     ) -> Result<()> {
         let full = !self.valid || iter == 4;
-        self.numeric(value, !full, full, columns)
+        self.numeric(value, !full, full, columns, iter == 0)
     }
 
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
@@ -622,6 +634,27 @@ mod tests {
             .flatten()
             .flat_map(|c| c.values.iter().map(|v| v.to_bits()))
             .collect()
+    }
+
+    #[test]
+    fn each_stage_starts_numerical_fallback_with_fresh_pivots() {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let mut lu = HelixLu::analyze(&pattern, &[1., 0., 0., 1.], 1).unwrap();
+        let swapped = [0., 2., 3., 0.];
+        lu.factor(&swapped).unwrap();
+        assert!(lu.fallback);
+        let before = lu.stats.factor_calls;
+        lu.update(1, None, |s| swapped[s]).unwrap();
+        assert_eq!(lu.stats.factor_calls, before);
+        lu.update(0, None, |s| swapped[s]).unwrap();
+        assert_eq!(lu.stats.factor_calls, before + 1);
+        let mut rhs = [6., 2.];
+        lu.solve(&mut rhs, &mut [0.; 2]);
+        assert_eq!(rhs, [1., 2.]);
     }
 
     #[test]

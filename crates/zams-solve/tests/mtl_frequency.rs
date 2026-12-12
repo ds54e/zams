@@ -446,7 +446,7 @@ fn mtl_cards_in_both_spice_readers() -> Result<()> {
             .advance(1e-10)
             .unwrap_err()
             .to_string()
-            .contains("transient realization"));
+            .contains("RLGC-NONMODAL"));
     }
     for bad in [
         body.replace("dc22=15p", "dc22=-15p"),
@@ -458,6 +458,158 @@ fn mtl_cards_in_both_spice_readers() -> Result<()> {
     ] {
         assert!(parse_netlist(&bad).is_err());
         assert!(parse(&bad).is_err());
+    }
+    Ok(())
+}
+
+// B = D Q with unequal conductor scales and a dense Householder Q. Build
+// physical series and shunt matrices with inverse congruences. The first
+// modes share flight time and normalized DC series loss; skin loss (or G
+// for the Debye case) must resolve the remaining eigenspace.
+fn congruent_line(perm: &[usize], debye: bool) -> (RlgcLine, Option<DjordjevicSarkar>) {
+    let m = perm.len();
+    let q = |i: usize, k: usize| {
+        let norm_squared = (1..=m).map(|v| v * v).sum::<usize>();
+        f64::from(i == k) - (2 * (1 + i) * (1 + k)) as f64 / norm_squared as f64
+    };
+    let matrix = |series: bool, diag: &dyn Fn(usize) -> f64| {
+        let mut a = vec![0.; m * m];
+        for i in 0..m {
+            for j in 0..=i {
+                let (p, r) = (perm[i], perm[j]);
+                let scale = (1. + 0.25 * p as f64) * (1. + 0.25 * r as f64);
+                let value = (0..m).map(|k| q(p, k) * q(r, k) * diag(k)).sum::<f64>();
+                a[i * m + j] = if series { value / scale } else { value * scale };
+                a[j * m + i] = a[i * m + j];
+            }
+        }
+        a
+    };
+    let c = |k: usize| 80e-12 * (1. + 0.15 * k as f64);
+    let l = |k: usize| match k {
+        3 => 36e-18,
+        2 => 25e-18 * (1. + 32. * f64::EPSILON),
+        _ => 25e-18,
+    } / c(k);
+    let line = RlgcLine {
+        length: 0.35,
+        l: matrix(true, &l),
+        c: matrix(false, &c),
+        r: matrix(true, &|k| 60e6 * l(k)),
+        g: matrix(false, &|k| 0.007 + k as f64 * 0.002),
+        rs: (!debye).then(|| matrix(true, &|k| 1e-5 * (1 + k) as f64)),
+        gd: (!debye).then(|| matrix(false, &|k| 1e-14 * (2 + k) as f64)),
+    };
+    (
+        line,
+        debye.then(|| DjordjevicSarkar {
+            delta_c: matrix(false, &|k| (3 + k) as f64 * 1e-12),
+            f_low: 1e6,
+            f_high: 2e9,
+        }),
+    )
+}
+
+#[test]
+fn modal_scalar_network_vs_redheffer_and_conductor_permutations() -> Result<()> {
+    let mut worst = 0_f64;
+    for m in 2..=4 {
+        let identity: Vec<_> = (0..m).collect();
+        let hz: Vec<_> = (1..=24).map(|i| 2.1e6 * (i * i) as f64).collect();
+        for debye in [false, true] {
+            let (line, ds) = congruent_line(&identity, debye);
+            let exact = PassiveModel::from_rlgc_frequency(&line, 50., ds)?;
+            let mut permutations = vec![Vec::new()];
+            for k in 0..m {
+                permutations = permutations
+                    .into_iter()
+                    .flat_map(|p| {
+                        (0..=k).map(move |i| {
+                            let mut perm = p.clone();
+                            perm.insert(i, k);
+                            perm
+                        })
+                    })
+                    .collect();
+            }
+            for perm in permutations {
+                let (line, ds) = congruent_line(&perm, debye);
+                let model = if debye {
+                    line.transient_model(ds.as_ref())?
+                } else {
+                    let grid: Vec<_> = (0..=100).map(|i| i as f64 * 2e6).collect();
+                    PassiveModel::from_rlgc(&line, 50., &grid, 10)?
+                };
+                let mut b = CircuitBuilder::new();
+                let mut ports = Vec::new();
+                for end in 0..2 {
+                    let ret = b.node(&format!("return{end}"));
+                    b.resistor(ret, GROUND, 31.);
+                    for k in 0..m {
+                        let p = b.node(&format!("p{end}_{k}"));
+                        b.rf_port(p, ret, 50., if k == 0 && end == 0 { 2. } else { 0. })?;
+                        ports.push((p, ret));
+                    }
+                }
+                model.stamp(&mut b, &ports)?;
+                let c = b.build()?;
+                let port = |i: usize| (i / m) * m + perm[i % m];
+                let dc = c.dc(0., &Backend::Auto)?;
+                let oracle = exact.frequency_scattering(0.)?;
+                for (i, &(p, n)) in ports.iter().enumerate() {
+                    let reflected = dc[p.0] - dc[n.0] - f64::from(i == 0);
+                    let err = (reflected - oracle[port(i) * 2 * m + port(0)].re).abs();
+                    assert!(err <= 1e-11, "M={m} perm={perm:?} DC dS={err:e}");
+                    worst = worst.max(err);
+                }
+                let sweep = |workers| c.port_sweep_with_workers(&hz, workers, &Backend::Auto);
+                for (one, twenty) in sweep(1)?.iter().zip(sweep(20)?) {
+                    let oracle = exact.frequency_scattering(one.frequency_hz)?;
+                    for i in 0..2 * m {
+                        for j in 0..2 * m {
+                            let a = one.s[i][j];
+                            let b = twenty.s[i][j];
+                            assert_eq!(bits(a), bits(b));
+                            let ds = (a - oracle[port(i) * 2 * m + port(j)]).abs();
+                            worst = worst.max(ds);
+                            assert!(
+                                ds <= 1e-11,
+                                "M={m} perm={perm:?} f={} dS={ds:e}",
+                                one.frequency_hz
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("Maximum modal |dS| vs Redheffer across conductor permutations: {worst:e}");
+    Ok(())
+}
+
+#[test]
+fn modal_off_diagonal_threshold_is_relative_to_each_coefficient() -> Result<()> {
+    let mut line = RlgcLine {
+        length: 0.25,
+        r: vec![1., 0., 0., 1.],
+        l: vec![250e-9, 0., 0., 350e-9],
+        c: vec![100e-12, 0., 0., 100e-12],
+        g: vec![0.; 4],
+        rs: None,
+        gd: None,
+    };
+    // R has a wider spectral gap than LC. The nondegenerate LC axes must
+    // still determine where the series coupling is measured.
+    line.r[3] = 0.25;
+    for (eps, allowed) in [(64., true), (65., false)] {
+        line.r[1] = eps * f64::EPSILON;
+        line.r[2] = line.r[1];
+        let result = line.transient_model(None);
+        if allowed {
+            result?;
+        } else {
+            assert!(result.unwrap_err().to_string().contains("RLGC-NONMODAL"));
+        }
     }
     Ok(())
 }

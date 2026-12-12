@@ -11,7 +11,7 @@ enum NonReal {
     String(Option<CString>),
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Default, PartialEq, Eq, Hash)]
 struct Class {
     library_hash: u64,
     descriptor: usize,
@@ -53,16 +53,28 @@ struct WitnessScratch {
 }
 
 thread_local! {
+    static LOOKUP_CLASS: std::cell::Cell<Class> = Default::default();
     static WITNESS: std::cell::Cell<WitnessScratch> = Default::default();
 }
 
 impl QualificationCache {
     pub(super) fn certify(&self, arena: &mut OsdiArena) -> Result<PurityReport> {
-        let class = arena.qualification_class()?;
+        // Keep the lookup buffers on a hit. Only a newly published certificate
+        // takes ownership of them, and each arena still supplies its own values.
+        LOOKUP_CLASS.with(|slot| {
+            let mut class = slot.take();
+            let result = self.certify_arena(arena, &mut class);
+            slot.set(class);
+            result
+        })
+    }
+
+    fn certify_arena(&self, arena: &mut OsdiArena, class: &mut Class) -> Result<PurityReport> {
+        let cacheable = arena.qualification_class(class)?;
         // Apply the same transient stamp and replay checks on first use and reuse.
         let max = arena.qualification_witness()?;
-        if let Some(key) = &class {
-            let hit = self.entries.lock().unwrap().reports.get(key).cloned();
+        if cacheable {
+            let hit = self.entries.lock().unwrap().reports.get(&*class).cloned();
             if let Some(mut report) = hit {
                 report.max_col_sum = report.max_col_sum.max(max);
                 return Ok(report);
@@ -77,14 +89,14 @@ impl QualificationCache {
         if !report.snapshot_replays {
             return Err(invalid("OSDI instance cannot replay a snapshot"));
         }
-        if let Some(key) = class {
+        if cacheable {
             let mut entries = self.entries.lock().unwrap();
-            if !entries.reports.contains_key(&key) {
+            if !entries.reports.contains_key(&*class) {
                 if entries.order.len() == MAX_CERTIFICATES {
                     let oldest = entries.order.pop_front().unwrap();
                     entries.reports.remove(&oldest);
                 }
-                let key = Arc::new(key);
+                let key = Arc::new(std::mem::take(class));
                 entries.order.push_back(key.clone());
                 entries.reports.insert(key, report.clone());
             }
@@ -103,21 +115,21 @@ impl OsdiArena {
         })
     }
 
-    fn qualification_class(&mut self) -> Result<Option<Class>> {
+    fn qualification_class(&mut self, class: &mut Class) -> Result<bool> {
         // No possible nonzero bias, or a non-scalar/unknown discrete input
         // we cannot represent exactly: qualify the individual instance.
         let Some(library_hash) = self.lib.file_hash() else {
-            return Ok(None);
+            return Ok(false);
         };
         if self.active_nodes() == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         let lib = self.lib.clone();
         let m = &lib.models[self.id];
-        let mut discrete = Vec::with_capacity(m.non_real_instance_params.len());
+        class.non_real_instance_params.clear();
         for &p in &m.non_real_instance_params {
             if p.len != 0 {
-                return Ok(None);
+                return Ok(false);
             }
             let slot = self.access(p, ParamScope::Instance, false)?;
             let value = match p.flags & PARA_TY_MASK {
@@ -128,7 +140,7 @@ impl OsdiArena {
                         (!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr) }.to_owned()),
                     )
                 }
-                _ => return Ok(None),
+                _ => return Ok(false),
             };
             let given = self
                 .settings
@@ -136,7 +148,7 @@ impl OsdiArena {
                 .rev()
                 .find(|s| s.param.id == p.id)
                 .map(|s| s.value.clone());
-            discrete.push((p.id, given, value));
+            class.non_real_instance_params.push((p.id, given, value));
         }
         let model_param_hash = *self.configured_model.param_hash.get_or_init(|| {
             // Descriptor IDs resolve aliases. The last assignment wins and the
@@ -161,33 +173,30 @@ impl OsdiArena {
             .is_pinned_psp103(&m.name)
             .then(|| m.params.get("delvto").map(|p| p.id))
             .flatten();
-        Ok(Some(Class {
-            library_hash,
-            descriptor: self.id,
-            model_param_hash,
-            non_real_instance_params: discrete,
-            real_instance_settings: self
-                .settings
-                .iter()
-                .filter_map(|s| match s.value {
-                    Value::Real(bits)
-                        if Some(s.param.id) == threshold_shift
-                            && f64::from_bits(bits).abs() <= 0.05 =>
-                    {
-                        Some((s.param.id, 0))
-                    }
-                    Value::Real(bits) => Some((s.param.id, bits)),
-                    _ => None,
-                })
-                .collect(),
-            num_connected_terminals: self.scatter.terminals.len(),
-            node_mapping: self.scatter.node_mapping.clone(),
-            collapse_bits: self.scatter.collapse_bits.clone(),
-            num_states: self.num_states(),
-            temperature: self.temperature.to_bits(),
-            tnom: self.tnom.to_bits(),
-            gmin: self.gmin.to_bits(),
-        }))
+        class.real_instance_settings.clear();
+        class
+            .real_instance_settings
+            .extend(self.settings.iter().filter_map(|s| match s.value {
+                Value::Real(bits)
+                    if Some(s.param.id) == threshold_shift
+                        && f64::from_bits(bits).abs() <= 0.05 =>
+                {
+                    Some((s.param.id, 0))
+                }
+                Value::Real(bits) => Some((s.param.id, bits)),
+                _ => None,
+            }));
+        class.library_hash = library_hash;
+        class.descriptor = self.id;
+        class.model_param_hash = model_param_hash;
+        class.num_connected_terminals = self.scatter.terminals.len();
+        class.node_mapping.clone_from(&self.scatter.node_mapping);
+        class.collapse_bits.clone_from(&self.scatter.collapse_bits);
+        class.num_states = self.num_states();
+        class.temperature = self.temperature.to_bits();
+        class.tnom = self.tnom.to_bits();
+        class.gmin = self.gmin.to_bits();
+        Ok(true)
     }
 
     fn witness(&mut self, scratch: &mut WitnessScratch) -> Result<f64> {

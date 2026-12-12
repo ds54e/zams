@@ -26,15 +26,12 @@ impl Default for LintConfig {
     }
 }
 
+pub(crate) const STANDARD_NATURES: [&str; 4] = ["Voltage", "Current", "Flux", "Charge"];
+
 /// Runs all static lints and semantic checks on a parsed [`SourceFile`].
 pub fn lint_source(file: &SourceFile, cfg: LintConfig) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    let mut known_natures = BTreeSet::from([
-        "Voltage".to_string(),
-        "Current".to_string(),
-        "Flux".to_string(),
-        "Charge".to_string(),
-    ]);
+    let mut known_natures = BTreeSet::from(STANDARD_NATURES.map(str::to_owned));
     let mut known_disciplines = BTreeSet::from([
         "electrical".to_string(),
         "logic".to_string(),
@@ -415,9 +412,14 @@ fn expr_depends_on_continuous(expr: &Expr, param_names: &BTreeSet<String>) -> bo
     match expr {
         Expr::Number(_, _) | Expr::StringLit(_, _) => false,
         Expr::Ident(name, _) => !param_names.contains(name),
+        Expr::Array(values, _) => values
+            .iter()
+            .any(|e| expr_depends_on_continuous(e, param_names)),
         Expr::Branch(_) => true,
         Expr::Call { name, args, .. } => {
-            if matches!(name.as_str(), "V" | "I" | "ddt" | "idt" | "transition") {
+            if crate::typed::is_laplace(name)
+                || matches!(name.as_str(), "V" | "I" | "ddt" | "idt" | "transition")
+            {
                 return true;
             }
             args.iter()

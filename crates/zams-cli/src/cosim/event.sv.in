@@ -1,0 +1,122 @@
+// Two frames per arrival. The drive frame is sampled after the last NBA.
+`timescale 1fs/1fs
+module zams_cosim_harness;
+    localparam time quantum_fs = 64'd@QUANTUM_FS@;
+    time stop_tick;
+    wire [@DRIVE_MSB@:0] drives;
+    reg [@WATCH_MSB@:0] strobed_drives;
+    @REAL_DECL@
+    @PRE_DECL@
+    reg [@SENSE_MSB@:0] senses, reply;
+    time tick, target_tick, offset_fs;
+    integer stdin_fd, changes;
+    reg signed [63:0] grant;
+    reg waiting, drive_woke;
+
+    task read_grant;
+        if ($fscanf(stdin_fd, "%d", grant) != 1 || ^grant === 1'bx)
+            $fatal(1, "cosim acknowledgement pipe closed");
+        target_tick = grant < 0 ? -grant : grant;
+    endtask
+
+    @TOP@ dut(@CONNECTIONS@);
+
+    `ifdef ZAMS_VPI
+    reg vpi_kick = 0;
+    always @(@WATCH@) $zams_watch_dirty;
+    `else
+    // Track the same final value that $strobe prints, including cascaded NBAs.
+    // Changes during the ACK delay belong to the next whole-tick exchange.
+    always @(@WATCH@) begin
+        if ($time == tick * quantum_fs) begin
+            strobed_drives = @WATCH@;
+            changes = changes + 1;
+            if (changes == 64) begin
+                $display("\nZAMS_COSIM %0d UNSETTLED", tick);
+                $fflush();
+                $fatal(1, "cosim drives did not settle");
+            end
+        end
+    end
+
+    `endif
+    initial begin
+        if ($value$plusargs("ZAMS_STOP_FS=%d", stop_tick))
+            stop_tick = stop_tick / quantum_fs;
+        else
+            stop_tick = 64'd@STOP@;
+        @CHECK_WIDTHS@
+        `ifdef ZAMS_VPI
+        forever begin
+            tick = $time / quantum_fs;
+            #0;
+            @PRE_CAPTURE@
+            $zams_vpi_open;
+            @POST_CAPTURE@
+            if (tick == stop_tick) begin
+                #1; // Let the read-only callback complete the final ACK.
+                $finish(0);
+            end
+            @(vpi_kick);
+            offset_fs = $time % quantum_fs;
+            if (offset_fs != 0) #(quantum_fs - offset_fs);
+        end
+        `else
+        `ifdef AMS_STDIN_FOPEN
+        stdin_fd = $fopen("/dev/stdin", "r");
+        `else
+        stdin_fd = 32'h80000000;
+        `endif
+        $display("\nZAMS_COSIM_RENEW_V1");
+        forever begin
+            tick = $time / quantum_fs;
+            changes = 0;
+            #0;
+            $display("\nZAMS_COSIM %0d", tick);
+            $fflush();
+            if ($fscanf(stdin_fd, "%b@READ_FORMAT@", reply@READ_ARGS@) != @READ_COUNT@)
+                $fatal(1, "cosim sense pipe closed");
+            strobed_drives = @WATCH@;
+            @PRE_CAPTURE@
+            senses = reply;
+            @REAL_DELIVER@
+            @POST_CAPTURE@
+            $strobe("\nZAMS_COSIM %0d %b@CAPTURE_FORMAT@@REAL_FORMAT@@ADC_FORMAT@", tick, @DRIVES@@CAPTURE_ARGS@@REAL_ARGS@@ADC_ARGS@);
+            #1;
+            $fflush();
+            read_grant;
+            if (tick == stop_tick) begin
+                if (grant !== stop_tick) $fatal(1, "invalid stop acknowledgement");
+                $finish(0);
+            end else begin
+                waiting = 1;
+                while (waiting) begin
+                    if (target_tick <= $time / quantum_fs || target_tick > stop_tick ||
+                        (grant < 0 && target_tick == stop_tick))
+                        $fatal(1, "invalid cosim deadline");
+                    drive_woke = 0;
+                    fork : await_arrival
+                        #(target_tick * quantum_fs - $time);
+                        begin
+                            wait (@WATCH@ !== strobed_drives);
+                            drive_woke = 1;
+                        end
+                    join_any
+                    disable await_arrival;
+                    waiting = grant < 0 && !drive_woke && @WATCH@ === strobed_drives;
+                    if (waiting) begin
+                        $display("\nZAMS_COSIM %0d RENEW", target_tick);
+                        $fflush();
+                        // No delay or delta here. Re-arm wait in this time slot
+                        // so a concurrent Active or NBA drive still preempts.
+                        read_grant;
+                    end
+                end
+                // Coalesce a fractional-tick drive at the next tick.
+                offset_fs = $time % quantum_fs;
+                if (offset_fs != 0) #(quantum_fs - offset_fs);
+            end
+        end
+        `endif
+    end
+endmodule

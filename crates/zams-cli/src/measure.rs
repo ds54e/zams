@@ -1,7 +1,7 @@
 //! Streaming measurements over transient endpoints and DC/AC sweep points.
 pub(super) mod checkpoint;
 use crate::{deck::Probe, Result};
-use zams_solve::{Circuit, Node, GROUND};
+use zams_solve::{Circuit, DenseStep, Node, Quadratic, GROUND};
 
 #[derive(Debug)]
 pub(super) struct Signal {
@@ -119,8 +119,52 @@ enum Kind {
     Deriv(Signal, f64),
     DerivWhen(Signal, Edge),
     Window(String, Signal, f64, f64),
+    Supply(Supply),
     Delay(Trigger, Trigger),
     When(Edge),
+}
+#[derive(Debug)]
+struct Supply {
+    aperture_rail: bool,
+    voltage: Option<Signal>, // None integrates delivered charge.
+    current: Signal,
+    average: bool,
+    from: f64,
+    to: f64,
+}
+
+impl Supply {
+    fn clip(&self, t0: f64, t1: f64) -> Option<(f64, [f64; 2])> {
+        let (left, right) = (t0.max(self.from), t1.min(self.to));
+        if right < left {
+            return None;
+        }
+        let dt = right - left;
+        if dt == 0. {
+            return Some((0., [0., 0.]));
+        }
+        Some((dt, [left, right].map(|t| (t - t0) / (t1 - t0))))
+    }
+
+    fn integral(&self, dt: f64, [a, b]: [f64; 2], signals: impl Fn(f64) -> [f64; 2]) -> f64 {
+        if dt == 0. {
+            return 0.;
+        }
+        // Work in local coordinates so quadrature points need not be
+        // representable as absolute timestamps. Vpn and I are both quadratic.
+        let mid = (a + b) * 0.5;
+        let offset = (b - a) * 0.5 * (3_f64 / 5.).sqrt();
+        let delivered = |s| {
+            let [v, i] = signals(s);
+            if self.voltage.is_some() {
+                -v * i
+            } else {
+                -i
+            }
+        };
+        dt * (5. * delivered(mid - offset) + 8. * delivered(mid) + 5. * delivered(mid + offset))
+            / 18.
+    }
 }
 #[derive(Debug)]
 enum Trigger {
@@ -134,10 +178,10 @@ impl Trigger {
             Self::Crossing(e) => Some(&e.probe),
         }
     }
-    fn hit(&self, t0: f64, t: f64, x: f64, y: f64, count: &mut u64) -> Option<f64> {
+    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<f64> {
         match self {
-            Self::At(at) => (t0.min(t) <= *at && *at <= t0.max(t)).then_some(*at),
-            Self::Crossing(e) => e.hit(t0, t, x, y, count),
+            Self::At(at) => arc.contains(*at).then_some(*at),
+            Self::Crossing(e) => e.hit(arc, count),
         }
     }
 }
@@ -186,13 +230,14 @@ impl Edge {
         }
         Ok(e)
     }
-    fn hit(&self, t0: f64, t: f64, x: f64, y: f64, count: &mut u64) -> Option<f64> {
+    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<f64> {
+        let SignalArc { x, y, .. } = arc;
         let rise = x < self.level && y >= self.level && self.direction != "fall";
         let fall = x > self.level && y <= self.level && self.direction != "rise";
         if !rise && !fall {
             return None;
         }
-        let hit = crossing_coordinate(t0, t, x, y, self.level);
+        let hit = arc.crossing(self.level);
         if hit < self.delay {
             return None;
         }
@@ -236,7 +281,24 @@ impl Measure {
                 if from > to {
                     return Err("invalid measurement interval".into());
                 }
-                Kind::Window(op.into(), probe(p)?, from, to)
+                if let Some(args) = p.strip_prefix("p(").and_then(|s| s.strip_suffix(')')) {
+                    if *analysis != "tran" || !matches!(op, "integ" | "avg") {
+                        return Err("p(...) requires .meas tran integ or avg".into());
+                    }
+                    let (volts, amps) = args
+                        .rsplit_once(',')
+                        .ok_or("expected p(node[,ref],branch)")?;
+                    Kind::Supply(Supply {
+                        aperture_rail: false,
+                        voltage: Some(probe(&format!("v({volts})"))?),
+                        current: probe(&format!("i({amps})"))?,
+                        average: op == "avg",
+                        from,
+                        to,
+                    })
+                } else {
+                    Kind::Window(op.into(), probe(p)?, from, to)
+                }
             }
             ("trig", parts) => {
                 let i = parts
@@ -270,8 +332,37 @@ impl Measure {
             Kind::Find(p, _) | Kind::Deriv(p, _) | Kind::Window(_, p, _, _) => (Some(p), None),
             Kind::Delay(a, b) => (a.probe(), b.probe()),
             Kind::When(a) => (Some(&a.probe), None),
+            Kind::Supply(s) => (s.voltage.as_ref(), Some(&s.current)),
         };
         [p, q]
+    }
+
+    pub(crate) fn rail(name: &str, node: &str, reference: &str, branch: &str) -> [Self; 3] {
+        [
+            ("charge_c", false, false),
+            ("energy_j", true, false),
+            ("avg_power_w", true, true),
+        ]
+        .map(|(label, energy, average)| Self {
+            name: format!("rail_{name}_{label}"),
+            analysis: "tran".into(),
+            kind: Kind::Supply(Supply {
+                aperture_rail: energy && !average,
+                voltage: energy.then(|| Signal {
+                    probe: Probe::Voltage(node.into()),
+                    negative: Some(reference.into()),
+                    component: Component::Real,
+                }),
+                current: Signal {
+                    probe: Probe::Current(branch.into()),
+                    negative: None,
+                    component: Component::Real,
+                },
+                average,
+                from: f64::NEG_INFINITY,
+                to: f64::INFINITY,
+            }),
+        })
     }
 
     pub fn start(&self, c: &Circuit) -> Result<Reading<'_>> {
@@ -309,6 +400,190 @@ pub(crate) struct Accumulator<'a> {
     duration: f64,
 }
 impl Reading<'_> {
+    pub(crate) fn probe_pairs(&self) -> impl Iterator<Item = [Node; 2]> + '_ {
+        self.nodes.iter().map(|&(p, n, _)| [p, n])
+    }
+
+    /// The bridge may commit only an interior portion of a speculative step.
+    pub(crate) fn sample_committed(
+        &mut self,
+        segment: &zams_solve::CommittedSegment,
+        tick: crate::cosim::Tick,
+    ) {
+        if let Kind::Supply(s) = &self.accumulator.spec.kind {
+            // Clip and subtract on the bridge's 64.64 clock before rounding to
+            // seconds. Adjacent fractional seals can share an f64 timestamp.
+            use zams_api::PhysTime;
+            let boundary = |t: f64| {
+                PhysTime::from_sec(t.max(0.), tick.seconds()).unwrap_or(PhysTime(u128::MAX))
+            };
+            let a = segment.start.max(boundary(s.from));
+            let b = segment.end.min(boundary(s.to));
+            if a <= b && s.to >= 0. {
+                self.dense_supply(
+                    s,
+                    segment.step,
+                    b.diff_sec(a, tick.seconds()),
+                    [a, b].map(|t| segment.fraction(t)),
+                );
+            }
+            return;
+        }
+        let times = [segment.start, segment.end];
+        self.sample_dense(
+            segment.step,
+            times.map(|at| segment.fraction(at)),
+            times.map(|at| tick.measure_seconds(at)),
+        );
+        if let Some(right) = segment.right_limit {
+            self.sample(tick.measure_seconds(segment.end), |n| {
+                zams_solve::voltage(right, n)
+            });
+        }
+    }
+
+    fn curves(&self, step: &DenseStep) -> [Quadratic; 2] {
+        self.nodes.map(|(p, n, _)| {
+            let [first, stage, last] =
+                [0., step.middle, 1.].map(|u| step.node_at(p, u) - step.node_at(n, u));
+            Quadratic::through(first, stage, last, step.middle)
+        })
+    }
+
+    pub(crate) fn aperture_energy(
+        &self,
+        segment: &zams_solve::CommittedSegment,
+        tick: crate::cosim::Tick,
+        window: [zams_api::PhysTime; 2],
+    ) -> Option<f64> {
+        let Kind::Supply(s) = &self.accumulator.spec.kind else {
+            return None;
+        };
+        let (a, b) = (segment.start.max(window[0]), segment.end.min(window[1]));
+        if !s.aperture_rail || a >= b {
+            return None;
+        }
+        let curves = self.curves(segment.step);
+        Some(s.integral(
+            b.diff_sec(a, tick.seconds()),
+            [a, b].map(|t| segment.fraction(t)),
+            |u| curves.map(|q| q.at(u)),
+        ))
+    }
+
+    fn dense_supply(&mut self, s: &Supply, step: &DenseStep, dt: f64, bounds: [f64; 2]) {
+        let curves = self.curves(step);
+        self.accumulator
+            .add_supply(s.integral(dt, bounds, |u| curves.map(|q| q.at(u))), dt);
+    }
+
+    fn sample_dense(&mut self, step: &DenseStep, [u0, u1]: [f64; 2], [t0, t1]: [f64; 2]) {
+        let nodes = self.nodes;
+        let signals = |u| nodes.map(|(p, n, _)| step.node_at(p, u) - step.node_at(n, u));
+        if let Kind::Supply(s) = &self.accumulator.spec.kind {
+            if let Some((dt, bounds)) = s.clip(t0, t1) {
+                self.dense_supply(s, step, dt, bounds.map(|f| interpolate(u0, u1, f)));
+            }
+            self.accumulator.prev = Some((t1, signals(u1)));
+            return;
+        }
+        let start = signals(u0);
+        let curves = self.curves(step);
+        let acc = &mut self.accumulator;
+        if u0 > 0.
+            && acc.prev.is_some_and(|(t, _)| t == t0)
+            && matches!(
+                acc.spec.kind,
+                Kind::Deriv(..) | Kind::Find(..) | Kind::Window(..)
+            )
+        {
+            // Hand off the interpolant. Only crossing measurements count the
+            // instantaneous change between the old and new values at the seal.
+            acc.prev = Some((t0, start));
+        } else if acc.prev != Some((t0, start)) {
+            acc.record(t0, start);
+        }
+        if u0 == u1 {
+            acc.record(t1, start);
+            return;
+        }
+        // Split on extrema of either differential probe (TRIG and TARG
+        // can refer to different signals). Each resulting arc is monotone.
+        let mut cuts = curves.map(|q| {
+            let v = -0.5 * q.b / q.a;
+            if u0 < v && v < u1 {
+                v
+            } else {
+                u1
+            }
+        });
+        cuts.sort_by(f64::total_cmp);
+        let (mut u, mut t, mut x) = (u0, t0, start);
+        for end in [cuts[0], cuts[1], u1] {
+            if end <= u {
+                continue;
+            }
+            let time = interpolate(t0, t1, (end - u0) / (u1 - u0));
+            let y = if end == u1 {
+                signals(end)
+            } else {
+                curves.map(|q| q.at(end))
+            };
+            let arcs = std::array::from_fn(|i| SignalArc {
+                t0: t,
+                t: time,
+                x: x[i],
+                y: y[i],
+                curvature: curves[i].a * (end - u).powi(2),
+            });
+            acc.record_arcs(arcs);
+            acc.prev = Some((time, y));
+            (u, t, x) = (end, time, y);
+        }
+    }
+
+    pub(crate) fn sample_seal(
+        &mut self,
+        bridge: &zams_solve::AnalogSolverBridge,
+        group: usize,
+        at: zams_api::PhysTime,
+        time: f64,
+    ) -> Result<()> {
+        let mut values = [0.; 2];
+        // Transient measurements use real-valued node and branch differences.
+        for (value, (p, n, _)) in values.iter_mut().zip(self.nodes) {
+            *value =
+                bridge.group_voltage_at(group, at, p)? - bridge.group_voltage_at(group, at, n)?;
+        }
+        if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
+            // Sealed endpoint samples carry no area, including post-event jumps.
+            self.accumulator.prev = Some((time, values));
+        } else {
+            self.record(time, values);
+        }
+        Ok(())
+    }
+
+    pub fn sample_step(&mut self, step: &zams_solve::DenseStep, sim: &zams_solve::Simulator) {
+        if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
+            self.sample_dense(step, [0., 1.], [step.start, step.end]);
+            return;
+        }
+        let start = self.values(|n| (step.node_at(n, 0.), 0.));
+        // A projection between adjacent segments can cross a threshold at one instant.
+        if self.accumulator.prev != Some((step.start, start)) {
+            self.record(step.start, start);
+        }
+        self.sample(step.end, |n| step.node_at(n, 1.));
+        // A switch or line arrival can settle at the endpoint, including tstop.
+        // Keep the incoming sample first so FIND retains its endpoint convention.
+        if !std::sync::Arc::ptr_eq(&step.last, &sim.x) {
+            let settled = self.values(|n| (sim.voltage(n), 0.));
+            if self.accumulator.prev != Some((step.end, settled)) {
+                self.record(step.end, settled);
+            }
+        }
+    }
     pub fn sample(&mut self, t: f64, read: impl Fn(Node) -> f64) {
         let y = self.values(|n| (read(n), 0.));
         self.record(t, y);
@@ -326,6 +601,12 @@ impl Reading<'_> {
                 Component::Phase => im.atan2(re).to_degrees(),
             }
         })
+    }
+    pub(crate) fn name(&self) -> &str {
+        &self.accumulator.spec.name
+    }
+    pub fn value(&self) -> Option<f64> {
+        self.accumulator.value()
     }
     pub fn finish(&self) -> Result<(&str, f64)> {
         self.accumulator.finish()
@@ -353,7 +634,7 @@ fn difference(a: f64, b: f64) -> (f64, f64) {
 }
 
 pub(crate) fn crossing_coordinate(t0: f64, t: f64, x: f64, y: f64, level: f64) -> f64 {
-    if y == level {
+    if t0 == t || y == level {
         return t;
     }
     let straddles_zero = |a: f64, b: f64| (a < 0. && b > 0.) || (b < 0. && a > 0.);
@@ -492,6 +773,101 @@ fn weighted_interpolation(x: f64, y: f64, left: f64, right: f64) -> f64 {
     }
 }
 
+/// A monotone sub-arc. In local coordinates s in [0,1], the quadratic
+/// differs from its endpoint chord by curvature * s * (s - 1).
+#[derive(Clone, Copy)]
+struct SignalArc {
+    t0: f64,
+    t: f64,
+    x: f64,
+    y: f64,
+    curvature: f64,
+}
+
+impl SignalArc {
+    fn contains(self, time: f64) -> bool {
+        self.t0.min(self.t) <= time && time <= self.t0.max(self.t)
+    }
+
+    fn at(self, time: f64) -> f64 {
+        let Self {
+            t0,
+            t,
+            x,
+            y,
+            curvature,
+        } = self;
+        if time == t {
+            return y;
+        }
+        if time == t0 {
+            return x;
+        }
+        let s = fraction(t0, t, time);
+        let chord = weighted_interpolation(x, y, fraction(t, t0, time), s);
+        chord + curvature * s * (s - 1.)
+    }
+
+    fn slope(self, time: f64) -> f64 {
+        let mut delta = self.y - self.x;
+        if self.curvature != 0. {
+            delta += self.curvature * (2. * fraction(self.t0, self.t, time) - 1.);
+        }
+        delta / (self.t - self.t0)
+    }
+
+    fn crossing(self, level: f64) -> f64 {
+        let Self {
+            t0,
+            t,
+            x,
+            y,
+            curvature,
+        } = self;
+        if curvature == 0. || t0 == t || y == level {
+            return crossing_coordinate(t0, t, x, y, level);
+        }
+        // Start at the flatter endpoint. With this orientation the quadratic
+        // formula adds two nonnegative terms and needs no subtractive root.
+        let (start, end, d) = if curvature.is_sign_positive() == (y > x) {
+            (t0, t, (level - x).abs())
+        } else {
+            (t, t0, (level - y).abs())
+        };
+        let a = curvature.abs();
+        let b = ((y - x).abs() - a).max(0.);
+        let scale = a.max(b).max(d);
+        let (a, b, d) = (a / scale, b / scale, d / scale);
+        interpolate(start, end, 2. * d / (b + b.mul_add(b, 4. * a * d).sqrt()))
+    }
+
+    fn integral(self, a: f64, b: f64, u: f64, v: f64, squared: bool) -> f64 {
+        let dt = if self.t >= self.t0 { b - a } else { a - b };
+        if self.curvature == 0. {
+            return if squared {
+                dt * (u * u + u * v + v * v) / 3.
+            } else {
+                dt * (u + v) * 0.5
+            };
+        }
+        // Evaluate in the clipped arc's local coordinates to avoid rounding
+        // quadrature abscissas to an endpoint at large absolute times.
+        let k = self.curvature * ((b - a) / (self.t - self.t0)).powi(2);
+        let mid = 0.5 * (u + v) - 0.25 * k;
+        if squared {
+            // Three-point Gauss-Legendre is exact through degree five.
+            let offset = (3_f64 / 5.).sqrt() * 0.5 * (v - u);
+            let center = 0.5 * (u + v) - 0.1 * k;
+            dt * (5. * (center - offset).powi(2)
+                + 8. * mid.powi(2)
+                + 5. * (center + offset).powi(2))
+                / 18.
+        } else {
+            dt * (u + 4. * mid + v) / 6.
+        }
+    }
+}
+
 impl Accumulator<'_> {
     /// Index 0 is time; indices 1 and 2 are signal extrema including the
     /// incoming endpoint. Every contributing segment must pass this test.
@@ -505,6 +881,7 @@ impl Accumulator<'_> {
                     .is_some_and(|(lo, hi)| lo <= b && a <= hi && (index == 0 || lo < hi)))
             };
         match &self.spec.kind {
+            Kind::Supply(s) => overlaps(0, s.from, s.to),
             Kind::Find(_, t) | Kind::Deriv(_, t) => overlaps(0, *t, *t),
             Kind::When(e) => overlaps(1, e.level, e.level),
             Kind::DerivWhen(_, e) => overlaps(2, e.level, e.level),
@@ -539,29 +916,52 @@ impl Accumulator<'_> {
     }
 
     pub fn record(&mut self, t: f64, y: [f64; 2]) {
-        let (t0, x) = self.prev.replace((t, y)).unwrap_or((t, y));
+        let (t0, x) = self.prev.unwrap_or((t, y));
         self.record_segment(t0, x, t, y);
+        self.prev = Some((t, y));
     }
 
     pub(crate) fn record_segment(&mut self, t0: f64, x: [f64; 2], t: f64, y: [f64; 2]) {
-        let at = |u: f64| {
-            if u == t {
-                y[0]
-            } else if u == t0 {
-                x[0]
-            } else {
-                weighted_interpolation(x[0], y[0], fraction(t, t0, u), fraction(t0, t, u))
-            }
-        };
+        self.record_arcs(std::array::from_fn(|i| SignalArc {
+            t0,
+            t,
+            x: x[i],
+            y: y[i],
+            curvature: 0.,
+        }));
+    }
+
+    fn record_arcs(&mut self, arcs: [SignalArc; 2]) {
+        let arc = arcs[0];
+        let SignalArc { t0, t, x, y, .. } = arc;
         match &self.spec.kind {
+            Kind::Supply(s) => {
+                if let Some((dt, bounds)) = s.clip(t0, t) {
+                    self.add_supply(
+                        s.integral(dt, bounds, |f| arcs.map(|arc| interpolate(arc.x, arc.y, f))),
+                        dt,
+                    );
+                }
+            }
             Kind::Deriv(_, time) => {
-                if self.result.is_none() && t != t0 && t0.min(t) <= *time && *time <= t0.max(t) {
-                    self.result = Some((y[0] - x[0]) / (t - t0));
+                let time = *time;
+                if t == t0 && t == time && x != y {
+                    // Remember the jump so the outgoing chord cannot supply a slope.
+                    self.edges[0] = Some(t);
+                    self.result = None;
+                } else if self.edges[0].is_none()
+                    && self.result.is_none()
+                    && t != t0
+                    && arc.contains(time)
+                {
+                    self.result = Some(arc.slope(time));
                 }
             }
             Kind::Find(_, time) => {
-                if t0.min(t) <= *time && *time <= t0.max(t) {
-                    self.result = Some(at(*time));
+                let time = *time;
+                // At a shared endpoint the emitted waveform uses the incoming segment.
+                if self.result.is_none() && arc.contains(time) {
+                    self.result = Some(arc.at(time));
                 }
             }
             Kind::Window(op, _, from, to) => {
@@ -569,50 +969,63 @@ impl Accumulator<'_> {
                 if a > b {
                     return;
                 }
-                let (u, v) = (at(a), at(b));
+                let (u, v) = (arc.at(a), arc.at(b));
                 let dt = if t >= t0 { b - a } else { a - b };
                 let last = self.result.unwrap_or(0.);
                 self.result = Some(match op.as_str() {
                     "min" => self.result.unwrap_or(u).min(u).min(v),
                     "max" => self.result.unwrap_or(u).max(u).max(v),
-                    "rms" => last + dt * (u * u + u * v + v * v) / 3.,
-                    _ => last + dt * (u + v) * 0.5,
+                    _ if dt == 0. => last,
+                    _ => last + arc.integral(a, b, u, v, op == "rms"),
                 });
                 self.duration += dt;
             }
             Kind::Delay(a, b) => {
                 for (i, edge) in [a, b].into_iter().enumerate() {
-                    if let Some(hit) = edge.hit(t0, t, x[i], y[i], &mut self.counts[i]) {
+                    if let Some(hit) = edge.hit(arcs[i], &mut self.counts[i]) {
                         self.edges[i] = Some(hit);
                     }
                 }
                 self.result = self.edges[0].zip(self.edges[1]).map(|(a, b)| b - a);
             }
             Kind::When(e) => {
-                if let Some(hit) = e.hit(t0, t, x[0], y[0], &mut self.counts[0]) {
+                if let Some(hit) = e.hit(arc, &mut self.counts[0]) {
                     self.result = Some(hit);
                 }
             }
             Kind::DerivWhen(_, e) => {
-                if e.hit(t0, t, x[1], y[1], &mut self.counts[1]).is_some() {
-                    self.result = Some((y[0] - x[0]) / (t - t0));
+                if let Some(hit) = e.hit(arcs[1], &mut self.counts[1]) {
+                    self.edges[0] = Some(hit);
+                    self.result = (t0 != t).then(|| arc.slope(hit));
+                } else if t == t0 && self.edges[0] == Some(t) && x != y {
+                    self.result = None;
                 }
             }
         }
     }
-    pub fn finish(&self) -> Result<(&str, f64)> {
-        let mut v = self.result.unwrap_or(f64::NAN);
+    fn add_supply(&mut self, area: f64, dt: f64) {
+        self.result = Some(self.result.unwrap_or(0.) + area);
+        self.duration += dt;
+    }
+
+    fn value(&self) -> Option<f64> {
+        let mut v = self.result?;
         if let Kind::Window(op, ..) = &self.spec.kind {
             if op == "rms" {
                 v = (v / self.duration).sqrt();
             } else if op == "avg" {
                 v /= self.duration;
             }
+        } else if matches!(&self.spec.kind, Kind::Supply(s) if s.average) {
+            v /= self.duration;
         }
-        if !v.is_finite() {
-            return Err(format!("measurement {} did not resolve", self.spec.name).into());
-        }
-        Ok((&self.spec.name, v))
+        Some(v)
+    }
+    pub fn finish(&self) -> Result<(&str, f64)> {
+        self.value()
+            .filter(|v| v.is_finite())
+            .map(|v| (self.spec.name.as_str(), v))
+            .ok_or_else(|| format!("measurement {} did not resolve", self.spec.name).into())
     }
 }
 
@@ -634,6 +1047,153 @@ pub fn report(readings: &[Reading], mut out: impl std::io::Write) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parabola() -> DenseStep {
+        // Both nodes rise monotonically, but v(p,n) = 4u(1-u).
+        DenseStep {
+            start: 0.,
+            end: 1.,
+            middle: 0.5,
+            first: [2., 2.].into(),
+            stage: vec![7., 6.],
+            last: [10., 10.].into(),
+            method: zams_solve::Method::TrBdf2,
+        }
+    }
+
+    #[test]
+    fn clipped_quartic_supply_work_survives_a_checkpoint() -> Result<()> {
+        let mut builder = zams_solve::CircuitBuilder::new();
+        let p = builder.node("p");
+        let n = builder.node("n");
+        builder.dependent_voltage("vs", p, n)?;
+        let circuit = builder.build()?;
+        // Moving common mode 2+4u, differential voltage 1+u², current -u².
+        let step = DenseStep {
+            first: [3., 2., 0.].into(),
+            stage: vec![5.25, 4., -0.25],
+            last: [8., 6., -1.].into(),
+            ..parabola()
+        };
+        let primitive = |u: f64| u.powi(3) / 3. + u.powi(5) / 5.;
+        let expected = primitive(0.75) - primitive(0.125);
+        for op in ["integ", "avg"] {
+            let spec = Measure::parse(
+                &format!("tran e {op} p(p, n, vs) from=0.125 to=0.75"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            let mut cold = [spec.start(&circuit)?];
+            cold[0].sample_dense(&step, [0., 0.3], [0., 0.3]);
+            let image = checkpoint::encode(&cold)?;
+            let mut restored = [spec.start(&circuit)?];
+            checkpoint::restore(&mut restored, &image)?;
+            for rows in [&mut cold, &mut restored] {
+                rows[0].sample_dense(&step, [0.3, 0.9], [0.3, 0.9]);
+                let value = rows[0].finish()?.1;
+                assert!((value - expected / if op == "avg" { 0.625 } else { 1. }).abs() < 2e-15);
+            }
+            assert_eq!(checkpoint::encode(&cold)?, checkpoint::encode(&restored)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn committed_differential_quadratic_is_invariant_under_extra_seals() -> Result<()> {
+        let mut builder = zams_solve::CircuitBuilder::new();
+        builder.node("p");
+        builder.node("n");
+        let circuit = builder.build()?;
+        let step = parabola();
+        for (op, expected) in [
+            ("max v(p,n)", 1.),
+            ("min v(n,p)", -1.),
+            ("when v(p,n)=0.75 rise=1", 0.25),
+            ("when v(p,n)=0.75 cross=2", 0.75),
+            ("trig v(p,n) val=0.75 rise=1 targ v(n) val=8 rise=1", 0.5),
+            ("deriv v(p,n) when v(p,n)=0.75 fall=1", -2.),
+            ("find v(p,n) at=0.375", 0.9375),
+            ("deriv v(p,n) at=0.375", 1.),
+            ("integ v(p,n) from=0.25 to=0.75", 11. / 24.),
+            ("avg v(p,n) from=0.25 to=0.75", 11. / 12.),
+            ("rms v(p,n) from=0.25 to=0.75", (203_f64 / 240.).sqrt()),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran m {op}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            for cuts in [&[0.125, 0.875][..], &[0.125, 0.3, 0.5, 0.8, 0.875]] {
+                let mut reading = spec.start(&circuit)?;
+                for pair in cuts.windows(2) {
+                    let bounds = [pair[0], pair[1]];
+                    reading.sample_dense(&step, bounds, bounds);
+                }
+                let actual = reading.finish()?.1;
+                assert!((actual - expected).abs() < 1e-12, "{op} {cuts:?}: {actual}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reintegrated_interior_hands_off_but_cell_start_records_a_jump() -> Result<()> {
+        let mut builder = zams_solve::CircuitBuilder::new();
+        builder.node("p");
+        builder.node("n");
+        let circuit = builder.build()?;
+        for (op, seam, cell) in [
+            ("deriv v(n) at=0.25", Some(8.), None),
+            ("find v(n) at=0.25", Some(0.), Some(0.)),
+            ("integ v(n) from=0.25 to=0.75", Some(3.), Some(2.)),
+            ("when v(n)=1 rise=1", Some(0.25), Some(0.25)),
+            ("trig v(n) val=1 rise=1 targ at=0.75", Some(0.5), Some(0.5)),
+            // Count the rise at the seam so the fall at the outgoing endpoint
+            // supplies the derivative at the second crossing.
+            ("deriv v(n) when v(p,n)=0.75 cross=2", Some(8.), None),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran m {op}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            for (u, expected) in [(0.25, seam), (0., cell)] {
+                let mut reading = spec.start(&circuit)?;
+                reading.record(0.25, [0., 0.]);
+                reading.sample_dense(&parabola(), [u, u + 0.5], [0.25, 0.75]);
+                assert_eq!(reading.value(), expected, "{op}, start {u}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deriv_at_jump_is_unresolved_even_after_an_outgoing_chord() -> Result<()> {
+        for time in [0., 1.] {
+            let measure = Measure::parse(
+                &format!("tran slope deriv v(a) at={time}"),
+                str::to_owned,
+                str::to_owned,
+                |s| Ok(s.parse()?),
+            )?;
+            let mut acc = measure.accumulator();
+            if time > 0. {
+                acc.record(0., [0., 0.]);
+            }
+            acc.record(time, [2., 0.]);
+            if time > 0. {
+                assert_eq!(acc.value(), Some(2.));
+            }
+            acc.record(time, [3., 0.]);
+            assert_eq!(acc.value(), None);
+            acc.record(time + 1., [7., 0.]);
+            assert_eq!(acc.value(), None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn when_preserves_crossings_near_the_small_endpoint() -> Result<()> {

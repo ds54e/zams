@@ -1,0 +1,425 @@
+//! Resolve named tables after include/section selection and before card lowering.
+use super::{fields, front::Params, input::Line, located, split};
+use crate::{rows::RowAxis, Result};
+use std::collections::BTreeMap;
+use zams_solve::{DcSweep, SourceLine};
+
+#[derive(Default)]
+pub(super) struct ScopeDepth {
+    subckts: usize,
+    braces: usize,
+}
+
+impl ScopeDepth {
+    pub(super) fn is_top(&self) -> bool {
+        self.subckts == 0 && self.braces == 0
+    }
+
+    // True for a card beginning in the top-level scope.
+    pub(super) fn top_level(&mut self, line: &Line) -> bool {
+        let top = self.is_top();
+        if self.braces == 0 {
+            match split(&line.text).0.to_ascii_lowercase().as_str() {
+                "subckt" | ".subckt" => self.subckts += 1,
+                "ends" | ".ends" => self.subckts = self.subckts.saturating_sub(1),
+                _ => (),
+            }
+        }
+        if !line.spice {
+            if line.text.starts_with('}') {
+                self.braces = self.braces.saturating_sub(1);
+            }
+            if line.text.ends_with('{') {
+                self.braces += 1;
+            }
+        }
+        top
+    }
+}
+
+fn design_parameter(key: &str, defs: &BTreeMap<String, String>) -> Result<()> {
+    if key != "temp" && !defs.contains_key(key) {
+        return Err(format!("unknown top-level sweep parameter {key}").into());
+    }
+    Ok(())
+}
+
+fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
+    let mut defs = BTreeMap::new();
+    let mut scope = ScopeDepth::default();
+    for line in lines {
+        if !scope.top_level(line) {
+            continue;
+        }
+        let (cmd, args) = split(&line.text);
+        match cmd.to_ascii_lowercase().as_str() {
+            _ if !line.spice && super::is_parameters(&line.text) => {
+                let words = fields(&line.text)?;
+                let params = Params::read(&words[1..])?.render(false)?;
+                defs.extend(crate::front::param_defs(&params)?);
+            }
+            ".param" if line.spice => defs.extend(crate::front::param_defs(args)?),
+            _ => (),
+        }
+    }
+    Ok(defs)
+}
+
+fn analysis(text: &str) -> Result<Option<&str>> {
+    let words = fields(text)?;
+    if let Some(i) = super::dcmatch::keyword(&words) {
+        return Ok(Some(words[i]));
+    }
+    Ok(match words.as_slice() {
+        [_, k @ ("dc" | "tran" | "ac" | "stb" | "noise" | "sp"), ..] => Some(*k),
+        [_, _, "noise", ..] | [_, _, _, "noise", ..] => Some("noise"),
+        _ => None,
+    })
+}
+
+fn scalar_axis(
+    p: &mut Params,
+    key: &str,
+    defs: &BTreeMap<String, String>,
+    at: &SourceLine,
+) -> Result<RowAxis> {
+    let value = |s: &str| crate::front::sweep_value(&super::front::expression(s)?, defs);
+    let mut axis = RowAxis::new(None, &[key], at)?;
+    if p.contains("values") {
+        let raw = p.raw("values")?;
+        let list = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or("expected values=[...]")?;
+        for field in fields(list)? {
+            axis.push(&[field], value, at)?;
+        }
+    } else {
+        let (start, stop) = p.limits()?;
+        let start = crate::front::sweep_value(&start, defs)?;
+        let stop = crate::front::sweep_value(&stop, defs)?;
+        let values = if let Some(scale) = ["dec", "oct", "log"].into_iter().find(|k| p.contains(k))
+        {
+            let n = value(&p.raw(scale)?)?;
+            let (lo, hi) = (start.min(stop), start.max(stop));
+            if lo <= 0. {
+                return Err("logarithmic sweep requires positive endpoints".into());
+            }
+            let mut values = if scale == "log" {
+                let steps = crate::rf::positive_integer(n)?;
+                let count = if lo == hi { 1 } else { steps as u64 + 1 };
+                crate::analysis::fixed_grid(lo, hi, count, true)?
+            } else {
+                crate::rf::sweep(scale, n, lo, hi)?.frequencies()?
+            };
+            if start > stop {
+                values.reverse();
+            }
+            values
+        } else {
+            let step = if p.contains("step") {
+                value(&p.raw("step")?)?
+            } else {
+                let steps = if p.contains("lin") {
+                    crate::rf::positive_integer(value(&p.raw("lin")?)?)?
+                } else {
+                    50
+                };
+                if start == stop {
+                    1.
+                } else {
+                    (stop - start) / steps as f64
+                }
+            };
+            DcSweep {
+                source: String::new(),
+                start,
+                stop,
+                step,
+            }
+            .values()?
+        };
+        for v in values {
+            if key.eq_ignore_ascii_case("temp") && v <= -273.15 {
+                return Err("invalid temperature sweep value".into());
+            }
+            axis.rows.push(vec![v]);
+        }
+    }
+    if axis.rows.is_empty() {
+        return Err("empty sweep".into());
+    }
+    Ok(axis)
+}
+
+fn take_tables(
+    lines: &mut Vec<Line>,
+    defs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, RowAxis>> {
+    let mut tables = BTreeMap::new();
+    let mut ordinary = Vec::new();
+    let mut scope = ScopeDepth::default();
+    let mut iter = std::mem::take(lines).into_iter();
+    while let Some(line) = iter.next() {
+        let (name, tail) = split(&line.text);
+        if line.spice || tail.trim_end_matches('{').trim() != "paramset" || !tail.ends_with('{') {
+            scope.top_level(&line);
+            ordinary.push(line);
+            continue;
+        }
+        if scope.subckts != 0 {
+            // A local declaration cannot be referenced by a top-level sweep.
+            if !iter
+                .by_ref()
+                .take_while(|row| {
+                    let cmd = split(&row.text).0.to_ascii_lowercase();
+                    !matches!(cmd.as_str(), "ends" | ".ends" | ".endif")
+                        && (row.spice || !row.text.ends_with('{'))
+                })
+                .any(|row| !row.spice && row.text == "}")
+            {
+                return Err(format!("{}: unclosed paramset {name}", line.origin).into());
+            }
+            continue;
+        }
+        if scope.braces != 0 {
+            return Err(format!(
+                "{}: paramset {name} requires the top level of the deck",
+                line.origin
+            )
+            .into());
+        }
+        let header = iter
+            .next()
+            .ok_or_else(|| format!("{}: missing paramset header", line.origin))?;
+        let columns = fields(&header.text).map_err(|e| located(Some(&header.origin), e))?;
+        let mut axis = RowAxis::new(Some(name), &columns, &header.origin)?;
+        for key in &axis.columns {
+            design_parameter(key, defs).map_err(|e| located(Some(&header.origin), e))?;
+        }
+        loop {
+            let row = iter
+                .next()
+                .ok_or_else(|| format!("{}: unclosed paramset {name}", line.origin))?;
+            if !row.spice && row.text == "}" {
+                break;
+            }
+            let values = fields(&row.text).map_err(|e| located(Some(&row.origin), e))?;
+            axis.push(
+                &values,
+                |s| crate::front::sweep_value(&super::front::expression(s)?, defs),
+                &row.origin,
+            )?;
+        }
+        if axis.rows.is_empty() || tables.insert(name.to_owned(), axis).is_some() {
+            return Err(format!("{}: empty or duplicate paramset {name}", line.origin).into());
+        }
+    }
+
+    *lines = ordinary;
+    Ok(tables)
+}
+
+pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Option<RowAxis>, bool)> {
+    let has_blocks = lines.iter().any(|l| {
+        !l.spice
+            && l.text.ends_with('{')
+            && matches!(
+                split(split(&l.text).1).0.trim_end_matches('{'),
+                "sweep" | "paramset"
+            )
+    });
+    if !has_blocks {
+        return Ok((None, false));
+    }
+    let defs = top_defaults(lines)?;
+    let original_len = lines.len();
+    let mut tables = take_tables(lines, &defs)?;
+    let mut changed = original_len != lines.len();
+    let mut selected = None;
+    let mut device = None;
+    let mut scope = ScopeDepth::default();
+    let mut iter = std::mem::take(lines).into_iter();
+    while let Some(line) = iter.next() {
+        let (_, tail) = split(&line.text);
+        let (kind, args) = split(tail);
+        let Some(header) = args
+            .strip_suffix('{')
+            .filter(|_| !line.spice && kind == "sweep")
+        else {
+            scope.top_level(&line);
+            lines.push(line);
+            continue;
+        };
+        let at = &line.origin;
+        changed = true;
+        let mut p = fields(header)
+            .and_then(|w| Params::read(&w))
+            .map_err(|e| located(Some(at), e))?;
+        let legacy_dc = p.contains("dev")
+            && ["values", "dec", "oct", "log"]
+                .iter()
+                .all(|k| !p.contains(k))
+            && !p.contains("paramset")
+            && p.0.get("param").is_none_or(|v| v == "dc");
+        let mut saw_card = false;
+        let mut active = false;
+        loop {
+            let mut child = iter
+                .next()
+                .ok_or_else(|| format!("{at}: missing closing brace for sweep"))?;
+            if !child.spice && child.text == "}" {
+                break;
+            }
+            let name = analysis(&child.text)
+                .map_err(|e| located(Some(&child.origin), e))?
+                .filter(|_| !child.spice)
+                .ok_or_else(|| {
+                    format!(
+                        "{}: expected dc, dcmatch, acmatch, tran, ac, stb, noise or sp in sweep",
+                        child.origin
+                    )
+                })?;
+            saw_card = true;
+            if wanted.is_some_and(|k| k != name) {
+                continue;
+            }
+            if name == "dc" && legacy_dc {
+                child.outer = Some(Box::new((header.trim().into(), at.clone())));
+            } else {
+                active = true;
+            }
+            lines.push(child);
+        }
+        if !saw_card {
+            return Err(format!("{at}: empty Spectre sweep block").into());
+        }
+        if !active {
+            continue;
+        }
+        if scope.subckts != 0 || scope.braces != 0 {
+            return Err(format!("{at}: a corner row axis requires a top-level sweep").into());
+        }
+        if selected.is_some() {
+            return Err(format!("{at}: multiple sweep axes for the selected analysis").into());
+        }
+        let bind = || -> Result<RowAxis> {
+            p.annotate()?;
+            let axis = if p.contains("paramset") {
+                let name = p.raw("paramset")?;
+                tables
+                    .remove(&name)
+                    .ok_or_else(|| format!("unknown paramset {name}"))?
+            } else {
+                let key = if p.contains("dev") {
+                    let name = p.raw("dev")?;
+                    let param = if p.contains("param") {
+                        p.raw("param")?
+                    } else {
+                        "dc".into()
+                    };
+                    let key = format!("{name}_{param}").to_ascii_lowercase();
+                    if defs.contains_key(&key) {
+                        return Err(format!("duplicate sweep parameter {key}").into());
+                    }
+                    device = Some((name, param, key.clone(), at.clone()));
+                    key
+                } else {
+                    let key = p.raw("param")?.to_ascii_lowercase();
+                    design_parameter(&key, &defs)?;
+                    key
+                };
+                scalar_axis(&mut p, &key, &defs, at)?
+            };
+            p.finish()?;
+            Ok(axis)
+        };
+        selected = Some(bind().map_err(|e| located(Some(at), e))?);
+    }
+
+    if let Some(rows) = &selected {
+        // Mixed-language decks can also carry an inner SPICE grid.
+        let mut scope = ScopeDepth::default();
+        let spice = lines
+            .iter()
+            .filter(|l| scope.top_level(l) && l.spice)
+            .map(|l| (l.text.as_str(), Some(&l.origin)));
+        crate::front::GridPlan::read(&defs, spice, Default::default())?.validate_rows(rows)?;
+    }
+    if let Some((name, param, key, at)) = device {
+        bind_device(lines, &name, &param, &key, &at)?;
+    }
+    Ok((selected, changed))
+}
+
+fn bind_device(
+    lines: &mut [Line],
+    name: &str,
+    param: &str,
+    key: &str,
+    at: &SourceLine,
+) -> Result<()> {
+    let mut depth = 0usize;
+    let mut found = false;
+    for line in lines {
+        let (cmd, _) = split(&line.text);
+        match cmd.to_ascii_lowercase().as_str() {
+            "subckt" | ".subckt" => depth += 1,
+            "ends" | ".ends" => depth = depth.saturating_sub(1),
+            _ if !line.spice && depth == 0 && line.text.starts_with(name) => {
+                let words = fields(&line.text)?;
+                let [instance, pins, master, args @ ..] = words.as_slice() else {
+                    continue;
+                };
+                if *instance != name || !pins.starts_with('(') {
+                    continue;
+                }
+                let mut params = Params::read(args)?;
+                params.0.insert(param.to_ascii_lowercase(), key.into());
+                let args = params
+                    .0
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                line.text = format!("{name} {pins} {master} {args}");
+                found = true;
+            }
+            _ => (),
+        }
+    }
+    if !found {
+        return Err(format!("{at}: unknown sweep device {name}").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sweep_after_an_else_block_uses_top_level_parameters() -> Result<()> {
+        let deck = "simulator lang=spectre
+if (1) {
+} else {
+}
+parameters bias=2
+s sweep param=bias values=[bias 3] {
+op1 dc
+}";
+        let mut lines = super::super::input::read(
+            deck,
+            Path::new("cond.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?
+        .lines;
+        let (axis, _) = take(&mut lines, Some("dc"))?;
+        let axis = axis.unwrap();
+        assert_eq!(axis.columns, ["bias"]);
+        assert_eq!(axis.rows, [[2.], [3.]]);
+        Ok(())
+    }
+}

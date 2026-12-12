@@ -52,7 +52,7 @@ impl TypedAnalogIr {
         boundary_values[0] = Some(BoundaryValue::Exact(0.));
         for (i, &(op, span)) in self.ops.iter().enumerate() {
             let signal = match op {
-                Op::State(_) | Op::Delayed(_) => Signal {
+                Op::State(_) | Op::Delayed(_) | Op::Laplace(_) => Signal {
                     varying: true,
                     jump: None,
                 },
@@ -94,6 +94,12 @@ impl TypedAnalogIr {
                 }
             };
             signals[i] = signal;
+        }
+        for site in &self.laplace_sites {
+            if let Some(span) = signals[site.input].jump {
+                return Err(Diagnostic::error("VAMS-TYPE004", span,
+                    "voltage-dependent Laplace input requires continuous branches at the switching threshold"));
+            }
         }
         for site in &self.delay_taps {
             if let Some(span) = signals[site.launch].jump {

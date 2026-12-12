@@ -7,14 +7,25 @@ use std::path::Path;
 use zams_solve::linear::Backend;
 use zams_solve::{voltage, Circuit, DcSweep};
 
-mod hb;
+mod acmatch;
+mod dcmatch;
+mod envelope;
+mod grid;
+pub(super) mod hb;
 mod large_signal;
 mod lti;
+pub(crate) use lti::fixed_grid;
 mod mc;
+mod network_file;
 mod op;
 mod sens;
 mod sp;
 mod sweep;
+mod tranmatch;
+
+fn mismatch(command: &str) -> bool {
+    matches!(command, "acmatch" | "dcmatch" | "stbmatch" | "tranmatch")
+}
 
 type Flags = BTreeMap<String, String>;
 
@@ -53,19 +64,46 @@ const NOISE_HELP: &str =
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.";
 const STB_HELP: &str =
     "Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count start stop.
+  Single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
+  --periodic --period T  Shoot the forced orbit on the deck's .tran mesh (T in seconds).
+                       Report bidirectional Tian sideband-0 margins and discrete closed-loop Floquet multipliers.
+                       In the LTI limit Tian gain is (Y12+Y21)/(Y11+Y22), so reverse
+                       transmission can give different margins from directed stb.
+                       A scalar phase margin alone cannot establish LPTV stability.
+                       Rows labeled tian_sideband_0 give the frequency sweep. Rows labeled
+                       floquet_multiplier give complex multipliers in descending magnitude.
+                       Shooting requires --method trbdf2 (default) and at most 64 MNA unknowns.
+                       --max-newton N sets the shooting iteration limit.
+  --diff-probes Vp,Vn  Measure bidirectional Tian DM and CM gains (opposite mode closed).
+                       Both zero-volt probes point from return to drive. For each mode,
+                       T=(Y12+Y21)/(Y11+Y22) of its effective two-port. Conversion is the
+                       opposite-mode drive voltage per unit series voltage injection
+                       in orthonormal DM/CM coordinates. Warn above 0.1 V/V.
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
 Insert Vprobe with its positive terminal on the return side and negative terminal on the drive side.
 Positive DC gain denotes negative feedback. Each crossing is reported on the first row at or above
 its frequency, with phase margin in degrees or gain margin in dB. Empty margins indicate no crossing.";
-const MC_HELP: &str =
-    "Solve an independent DC operating point for each realization of the deck parameters.
-Optionally sample a source using --source, --mean and --sigma.
+const MC_HELP: &str = "Sample independent realizations of the deck parameters.
+  --analysis dc|tran|ac|stb|cosim  Emit one status row per trial. Default (flag omitted): legacy DC-OP.
+DC (OP or one .dc axis) and tran report final probes and/or all matching .meas cards. AC reports the
+final probe magnitude and/or .meas ac. STB uses the deck injection probe and reports the first
+phase_margin_deg by default. --probe can select unity_gain_hz, phase_crossing_hz, gain_margin_db,
+phase_margin_deg, or a final magnitude, phase_deg, real(T) or imag(T).
+An absent measurement or crossing gives unresolved; solver errors give failed. Missing scalars
+are empty in CSV and null in JSON.
+Cosim requires --sv FILE --top MODULE --connect MAP. Select v(node), d(port), r(port) with
+--probe. Each row includes .meas tran values, optional connect-map adc_spectrum and jitter metrics,
+and the committed trajectory and event log hashes.
+Use --sv-backend, --sv-bin, --mode, --tick, --max-step and --errpreset as in cosim.
+Transient and cosim MC accept --noise-fmax, --noise-seed and --noise-scale as in sim.
+Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
   --source NAME         Independent voltage or current source to vary
-  --probe EXPR          Required v(node) or i(branch)
+  --probe EXPR          v(node) or i(branch), comma-separated in explicit dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
   --runs N              Number of trials, numbered from zero
-  --variation MODE      Spectre statistics to sample: all (default), process, or mismatch
+  --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
+                       For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
   --seed N              Seed for MC trials (default 0). --param-seed overrides the deck seed.
   --threads N           Independent trial workers, 1 through 20 (default 20)";
 
@@ -73,13 +111,39 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
     let command = if command == "sp"
         && args
             .iter()
-            .any(|a| matches!(a.as_str(), "--p1db" | "--ip3"))
+            .any(|a| matches!(a.as_str(), "--p1db" | "--ip3" | "--blocker"))
     {
         "rf"
     } else {
         command
     };
+    let envelope = match command {
+        "rf" => args.windows(2).any(|a| a == ["--engine", "envlp"]),
+        "hb" => args.iter().any(|a| a == "--envelope"),
+        _ => false,
+    };
     let (help, specific): (_, &[&str]) = match command {
+        "acmatch" => (
+            acmatch::HELP,
+            &[
+                "--probe",
+                "--h",
+                "--start",
+                "--stop",
+                "--points",
+                "--scale",
+                "--cmrr",
+                "--psrr",
+                "--num-source",
+                "--den-source",
+            ],
+        ),
+        "tranmatch" => (tranmatch::HELP, tranmatch::FLAGS),
+        "stbmatch" => (
+            acmatch::STB_HELP,
+            &["--probe", "--h", "--start", "--stop", "--points", "--scale"],
+        ),
+        "dcmatch" => (dcmatch::HELP, &["--probe", "--h"]),
         "sens" => (
             "Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
@@ -107,7 +171,14 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         ),
         "four" | "fft" => (
             crate::four::HELP,
-            &["--fundamental", "--probe", "--harmonics"],
+            &[
+                "--fundamental",
+                "--probe",
+                "--harmonics",
+                "--noise-fmax",
+                "--noise-seed",
+                "--noise-scale",
+            ],
         ),
         "noise" => (
             NOISE_HELP,
@@ -115,6 +186,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--probe", "--source", "--start", "--stop", "--points", "--scale", "--top-k",
             ],
         ),
+        "hb" | "rf" if envelope => (envelope::HELP, envelope::FLAGS),
         "hb" => (hb::HELP, hb::FLAGS),
         "rf" => (large_signal::HELP, large_signal::FLAGS),
         "sp" => (
@@ -131,7 +203,18 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         ),
         "stb" => (
             STB_HELP,
-            &["--probe", "--start", "--stop", "--points", "--scale"],
+            &[
+                "--probe",
+                "--diff-probes",
+                "--periodic",
+                "--period",
+                "--method",
+                "--max-newton",
+                "--start",
+                "--stop",
+                "--points",
+                "--scale",
+            ],
         ),
         "ac" => (
             AC_HELP,
@@ -147,6 +230,10 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--mean",
                 "--sigma",
                 "--runs",
+                "--noise-fmax",
+                "--noise-seed",
+                "--noise-scale",
+                "--analysis",
                 "--variation",
                 "--seed",
                 "--threads",
@@ -154,19 +241,21 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         ),
         _ => unreachable!(),
     };
-    let sweep_analysis = matches!(
-        command,
-        "op" | "dc" | "ac" | "xf" | "noise" | "stb" | "sp" | "tf" | "hb" | "rf"
-    );
+    let sweep_analysis = mismatch(command)
+        || matches!(
+            command,
+            "op" | "dc" | "ac" | "xf" | "noise" | "stb" | "sp" | "tf" | "hb" | "rf"
+        );
     let typed_analysis = matches!(
         command,
-        "dc" | "ac" | "xf" | "tf" | "noise" | "sp" | "hb" | "rf"
+        "dc" | "ac" | "xf" | "tf" | "noise" | "stb" | "sp" | "hb" | "rf"
     );
     let typed_flags: &[&str] = if typed_analysis {
         &["--typed-vams", "--top"]
     } else {
         &[]
     };
+    let mc_cosim = command == "mc" && args.windows(2).any(|w| w == ["--analysis", "cosim"]);
     let allowed = [
         &[
             "--netlist",
@@ -180,49 +269,144 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
+        if envelope && command == "rf" {
+            &["--engine"][..]
+        } else if envelope {
+            &["--envelope"][..]
+        } else {
+            &[]
+        },
+        if mc_cosim {
+            &[
+                "--sv",
+                "--top",
+                "--connect",
+                "--mode",
+                "--sync",
+                "--tick",
+                "--max-step",
+                "--errpreset",
+                "--wave-grid",
+            ][..]
+        } else {
+            &[]
+        },
+        if mc_cosim {
+            crate::digital::SV_FLAGS
+        } else {
+            &[]
+        },
         specific,
         typed_flags,
     ]
     .concat();
-    let Some(mut flags) = parse_flags(args, &allowed)? else {
+    let Some(flags) = parse_flags(args, &allowed)? else {
         println!("Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}");
-        if sweep_analysis {
+        if !envelope && matches!(command, "hb" | "rf") {
+            println!("{}", envelope::HELP);
+        }
+        if mismatch(command) {
+            println!("  --threads N           Workers, 1 through 20. Parallelize sweep points first, then draw sites.");
+        } else if sweep_analysis {
             println!("  --threads N           Sweep workers, 1 through 20 (default 20). Parallelize deck points first, then frequencies for a single point.");
         }
         if typed_analysis {
             println!(
-                "  --typed-vams FILE     Bind a typed VAMS current law to same-named deck nodes
+                "  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source"
             );
         }
         return Ok(());
     };
+    if command == "stb" {
+        if flags.contains_key("--periodic") {
+            required(&flags, "--period")?;
+            if flags.contains_key("--diff-probes") {
+                return Err("--periodic requires a single series probe".into());
+            }
+        } else if ["--period", "--method", "--max-newton"]
+            .iter()
+            .any(|k| flags.contains_key(*k))
+        {
+            return Err("STB shooting options require --periodic".into());
+        }
+    }
+    run_flags(
+        if envelope { "envlp" } else { command },
+        flags,
+        sweep_analysis,
+    )
+}
+
+pub(super) fn hb_pnoise(mut flags: Flags) -> Result<()> {
+    flags.insert("--pnoise".into(), String::new());
+    run_flags("hb", flags, true)
+}
+
+pub(super) fn cosim_sweep(flags: &Flags) -> Result<()> {
+    mc::cosim::scalar_sweep(flags, json_format(flags)?)
+}
+
+fn json_format(flags: &Flags) -> Result<bool> {
+    match flags.get("--format").map(String::as_str).unwrap_or("csv") {
+        "csv" => Ok(false),
+        "json" => Ok(true),
+        _ => Err("--format requires csv or json".into()),
+    }
+}
+
+fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
     if command == "mc" {
         if let Some(seed) = flags.get("--seed").cloned() {
             flags.entry("--param-seed".into()).or_insert(seed);
         }
     }
-    let json = match flags.get("--format").map(String::as_str).unwrap_or("csv") {
-        "csv" => false,
-        "json" => true,
-        _ => return Err("--format requires csv or json".into()),
-    };
+    let json = json_format(&flags)?;
     let possible_hb_noise = command == "hb"
-        && !["--spectrum", "--pac", "--pxf"]
+        && (!flags.contains_key("--sens") || flags.contains_key("--pnoise"))
+        && !["--spectrum", "--pac", "--pxf", "--sp"]
             .iter()
             .any(|k| flags.contains_key(*k));
-    let (cards, parasitics) = crate::deck::load_inputs_with_line_meters(
+    let mc_analysis = flags.get("--analysis").map(String::as_str);
+    if mc_analysis == Some("cosim") {
+        return mc::cosim::run(&flags, json);
+    }
+    if mc_analysis.is_some_and(|a| !matches!(a, "dc" | "tran" | "ac" | "stb")) {
+        return Err("--analysis requires dc, tran, ac, stb or cosim".into());
+    }
+    if command == "mc"
+        && mc_analysis != Some("tran")
+        && flags.keys().any(|k| k.starts_with("--noise-"))
+    {
+        return Err("MC transient noise flags require --analysis tran".into());
+    }
+    let (cards, parasitics) = crate::deck::load_inputs(
         Path::new(required(&flags, "--netlist")?),
         &flags,
         possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k")),
+        match command {
+            "mc" => mc_analysis,
+            "op" | "gm-id" => Some("dc"),
+            "acmatch" | "dcmatch" => Some(command),
+            "tranmatch" | "four" | "fft" => Some("tran"),
+            "stbmatch" => Some("stb"),
+            "envlp" => Some("envlp"),
+            "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "hb" => Some(command),
+            _ => None,
+        },
     )?;
-    let mut plan = DeckPlan::new(&cards, &flags, parasitics)?;
+    let grid = mismatch(command).then(crate::front::DrawLedger::default);
+    let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref())?;
     plan.noise_analysis =
         command == "noise" || flags.contains_key("--pnoise") || flags.contains_key("--nf");
     plan.sp_analysis = command == "sp";
     plan.hb_analysis = possible_hb_noise;
-    let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s != "hb");
-    if !matches!(command, "four" | "fft") && !shooting {
+    let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s == "shooting");
+    if !matches!(command, "four" | "fft" | "tranmatch")
+        && !shooting
+        && !flags.contains_key("--periodic")
+        && mc_analysis != Some("tran")
+    {
         plan.line_domain = crate::mtline::Domain::Frequency;
     }
     if flags.contains_key("--touchstone") && plan.template.point_count() != 1 {
@@ -230,9 +414,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     }
     // Preserve the default serial shooting sweep. HB can use the thread
     // budget for independent deck points or for harmonic factorizations.
-    let serial_rf = command == "rf"
-        && !flags.contains_key("--threads")
-        && flags.get("--engine").is_none_or(|engine| engine != "hb");
+    let serial_rf = shooting && !flags.contains_key("--threads");
     let budget = if (sweep_analysis && !serial_rf) || command == "mc" {
         threads(&flags)?
     } else {
@@ -320,9 +502,9 @@ fn run_point(
 }
 
 fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> Result<()> {
-    let mut config = deck.transient_config()?;
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let circuit = circuit(&deck)?;
+    let mut config = deck.noise_config(&circuit, flags, stop)?;
     let harmonics = flags
         .get("--harmonics")
         .map(|v| v.parse::<usize>())
@@ -436,6 +618,7 @@ struct Table {
     prefix: String,
     columns: Vec<String>,
     rows: String,
+    mc_files: Vec<std::path::PathBuf>,
 }
 impl Table {
     fn columns(&mut self, columns: impl IntoIterator<Item = String>) -> Result<()> {
@@ -447,18 +630,26 @@ impl Table {
         self.columns = columns;
         Ok(())
     }
-    fn row(&mut self, fields: &str) {
+    fn missing(&self) -> &'static str {
         if self.json {
-            if !self.rows.is_empty() {
-                self.rows.push(',');
-            }
-            self.rows.push('[');
+            "null"
+        } else {
+            ""
         }
+    }
+    fn delimiters(&self, first: bool) -> (&'static str, &'static str) {
+        match (self.json, first) {
+            (false, _) => ("", ""),
+            (true, true) => ("[", "]"),
+            (true, false) => (",[", "]"),
+        }
+    }
+    fn row(&mut self, fields: &str) {
+        let (open, close) = self.delimiters(self.rows.is_empty());
+        self.rows.push_str(open);
         self.rows.push_str(&self.prefix);
         self.rows.push_str(fields);
-        if self.json {
-            self.rows.push(']');
-        }
+        self.rows.push_str(close);
         self.rows.push('\n');
     }
     fn numeric<const N: usize>(&mut self, columns: [String; N], rows: &[[f64; N]]) -> Result<()> {
@@ -609,14 +800,18 @@ fn dc(mut deck: LoadedDeck, probe: &Probe, flags: &Flags, table: &mut Table) -> 
 
 const SPLITMIX_GAMMA: u64 = 0x9e3779b97f4a7c15;
 
-// SplitMix64. Midpoints on a 52-bit grid stay strictly inside (0, 1),
-// including after conversion to f64, so Box-Muller never takes log(0).
-pub(crate) fn uniform(state: &mut u64) -> f64 {
-    *state = state.wrapping_add(SPLITMIX_GAMMA);
-    let mut z = *state;
+// SplitMix64 finalizer.
+pub(crate) fn splitmix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    (((z ^ (z >> 31)) >> 12) as f64 + 0.5) / (1u64 << 52) as f64
+    z ^ (z >> 31)
+}
+
+// Midpoints on a 52-bit grid stay strictly inside (0, 1), even after
+// conversion to f64, so Box-Muller never takes log(0).
+pub(crate) fn uniform(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(SPLITMIX_GAMMA);
+    ((splitmix64(*state) >> 12) as f64 + 0.5) / (1u64 << 52) as f64
 }
 
 pub(super) fn standard_normal(seed: &mut u64) -> f64 {

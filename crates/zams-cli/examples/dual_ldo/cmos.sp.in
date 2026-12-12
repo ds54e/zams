@@ -1,0 +1,15 @@
+Dual LDO driving an SG13G2 low-voltage inverter
+.include "@MODELS@"
+.option temp=27 tnom=27 reltol=1e-7 vntol=1e-9 abstol=1e-14 method=trap
+Iss 0 vss 10m
+Rss vss 0 16
+Rleak out 0 2k
+Rload out vss 300
+C_decap out vss 2p
+Rin gate vss 1
+Iin vss gate PWL(0 0 50p 0 130p 1.05 175p 1.05 265p 0)
+Np y gate out out sg13g2_lv_pmos_psp w=1u l=0.13u nf=1 mult=1 as=0.34p ad=0.34p ps=2.68u pd=2.68u
+Nn y gate vss vss sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1 as=0.17p ad=0.17p ps=1.68u pd=1.68u
+Cy y vss 3f
+.tran 1p 320p 0 0.025p
+.end

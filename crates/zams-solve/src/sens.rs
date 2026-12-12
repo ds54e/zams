@@ -1,12 +1,43 @@
 //! Operating-point and phasor sensitivities of flattened element parameters.
+use super::lti::SWEEP_CHUNKS;
+use super::osdi::ArenaRecipe;
 use super::{voltage, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source, GROUND};
+use crate::device::DiodeCapacitance;
 use crate::linear::Backend;
 use crate::sparse_lu::{GpLu, SparseLuBackend};
 use crate::{adjoint::factor, error, Complex64 as Z, Result};
 use std::f64::consts::TAU;
-use zams_osdi::{abi, OsdiError, ParamScope};
+use zams_osdi::{abi, OsdiArena, OsdiError, ParamScope};
+
+#[path = "sens/ac_mismatch.rs"]
+mod ac_mismatch;
+pub use ac_mismatch::*;
+#[path = "sens/ac_ratio.rs"]
+mod ac_ratio;
+pub use ac_ratio::*;
+#[path = "sens/dc_mismatch.rs"]
+mod dc_mismatch;
+pub use dc_mismatch::*;
+
+#[path = "sens/stb_mismatch.rs"]
+mod stb_mismatch;
+pub use stb_mismatch::*;
+
+#[path = "sens/transient.rs"]
+mod transient;
 
 type Pair = (Node, Node);
+
+struct AcExperiment {
+    output: Pair,
+    selector: Vec<Z>,
+    rhs: Vec<Z>,
+}
+
+struct AcResults<T> {
+    parameters: Vec<(String, f64)>,
+    points: Vec<T>,
+}
 
 #[derive(Debug)]
 pub struct SensitivityTable {
@@ -26,12 +57,13 @@ pub struct SensitivityPoint {
 #[derive(Clone, Debug)]
 pub(super) enum Device {
     Resistor(usize),
+    DiodeSeries(usize),
     Capacitor(usize),
     Inductor(usize),
     Source(usize, Option<(f64, f64)>),
     Diode {
         index: usize,
-        tt: f64,
+        cap: DiodeCapacitance,
     },
     Switch(usize),
     Osdi(usize),
@@ -67,16 +99,16 @@ impl CircuitBuilder {
         self.sens_devices.push((name.into(), device));
     }
 
-    pub(crate) fn record_sens_diode(&mut self, name: &str, tt: f64) {
+    pub(crate) fn record_sens_diode(&mut self, name: &str, cap: DiodeCapacitance) {
         if let Some(i) = self.diodes.last().and_then(|d| d.series_resistor) {
             self.sens_devices
-                .push((format!("{name}.rs"), Device::Resistor(i)));
+                .push((format!("{name}.rs"), Device::DiodeSeries(i)));
         }
         self.sens_devices.push((
             name.into(),
             Device::Diode {
                 index: self.diodes.len() - 1,
-                tt,
+                cap,
             },
         ));
     }
@@ -132,20 +164,37 @@ impl CircuitBuilder {
 // One local derivative stamp. The DC RHS already includes -∂F/∂p at the
 // operating point. The AC RHS is ∂b/∂p - (∂G/∂p + jω ∂C/∂p) x_ac.
 #[derive(Default)]
-struct Partials {
-    labels: Vec<(String, f64)>,
-    stamps: Vec<Stamp>,
+pub(super) struct Partials {
+    pub(super) labels: Vec<(String, f64)>,
+    pub(super) stamps: Vec<Stamp>,
 }
-struct Stamp {
-    param: usize,
-    rows: Pair,
-    control: Pair,
-    dc: f64,
+pub(super) struct Stamp {
+    pub(super) param: usize,
+    pub(super) rows: Pair,
+    pub(super) control: Pair,
+    pub(super) dc: f64,
     drive: Z,
-    g: f64,
-    c: f64,
+    pub(super) g: f64,
+    pub(super) c: f64,
 }
 impl Partials {
+    fn route_rows(&mut self, circuit: &Circuit) {
+        for stamp in &mut self.stamps {
+            stamp.rows = (
+                circuit.residual_row(stamp.rows.0),
+                circuit.residual_row(stamp.rows.1),
+            );
+        }
+    }
+
+    fn dc_derivatives(&self, lambda: &[f64]) -> Vec<f64> {
+        let mut derivatives = vec![0.; self.labels.len()];
+        for s in &self.stamps {
+            derivatives[s.param] += (voltage(lambda, s.rows.0) - voltage(lambda, s.rows.1)) * s.dc;
+        }
+        derivatives
+    }
+
     fn label(&mut self, name: &str, value: f64) -> usize {
         self.labels.push((name.into(), value));
         self.labels.len() - 1
@@ -170,75 +219,281 @@ fn value(x: &[Z], node: Node) -> Z {
         x[node.0]
     }
 }
-fn difference(x: &[Z], (p, n): Pair) -> Z {
+pub(super) fn difference(x: &[Z], (p, n): Pair) -> Z {
     value(x, p) - value(x, n)
 }
 
+pub(super) struct ParameterPair {
+    pub(super) plus: OsdiArena,
+    pub(super) minus: OsdiArena,
+    pub(super) span: f64,
+}
+
+pub(crate) struct ParameterStencil<const EXTRAPOLATE: bool = true> {
+    gmin: f64,
+    center: OsdiArena,
+    reference: OsdiArena,
+    pub(super) fine: ParameterPair,
+    pub(super) coarse: Option<ParameterPair>,
+    pub(super) label: String,
+    pub(super) value: f64,
+}
+
+pub(super) struct DiodePartial {
+    pub(super) rhs: f64,
+    pub(super) q: f64,
+    g: f64,
+    c: f64,
+}
+
+pub(super) fn diode_partials(
+    d: &super::Diode,
+    dv: f64,
+    cap: DiodeCapacitance,
+) -> impl Iterator<Item = (&'static str, f64, DiodePartial)> {
+    let tt = cap.tt;
+    let (v0, i0, g) = crate::device::diode_tangent(dv, d.isat, d.vt);
+    let current = i0 + g * (dv - v0);
+    let z = if dv / d.vt < 80. { dv / d.vt } else { 0. };
+    let dg_dis = g / d.nominal_is;
+    // VT(T) scales with nominal VT. The exponent in IS(T)
+    // also varies inversely with that same nominal parameter.
+    let dg_dvt = -g * (1. + z + d.log_is_scale) / d.nominal_vt;
+    let mut rhs_is = -current / d.nominal_is;
+    let mut rhs_vt = (g * dv + current * d.log_is_scale) / d.nominal_vt;
+    let stored = |v| if tt == 0. { 0. } else { tt * v };
+    let q_is = stored(-rhs_is);
+    let q_vt = stored(-rhs_vt);
+    let (mut conductance_is, mut conductance_vt) = (dg_dis, dg_dvt);
+    if let Some(b) = d.breakdown {
+        // Differentiate the calibrated amplitude as well as the
+        // avalanche exponential. Only forward diffusion stores charge.
+        let (shape, slope) = b.shape(dv, d.vt);
+        let u = -b.bv / d.vt;
+        let z = -(b.bv + dv) / d.vt;
+        let amplitude_is = -d.isat / d.nominal_is;
+        let amplitude_log_vt =
+            d.isat * d.log_is_scale - b.ibv / b.normalization * (u * b.zero_exp / b.normalization);
+        let shape_log_vt = -u * b.zero_exp + z * (slope * d.vt);
+        let slope_log_vt = -slope * (1. + if z < 80. { z } else { 0. });
+        rhs_is -= shape * amplitude_is;
+        conductance_is += slope * amplitude_is;
+        rhs_vt -= (amplitude_log_vt * shape + b.amplitude * shape_log_vt) / d.nominal_vt;
+        conductance_vt += (amplitude_log_vt * slope + b.amplitude * slope_log_vt) / d.nominal_vt;
+    }
+    [
+        (
+            "is",
+            d.nominal_is,
+            DiodePartial {
+                rhs: rhs_is,
+                q: q_is,
+                g: conductance_is,
+                c: stored(dg_dis),
+            },
+        ),
+        (
+            "vt",
+            d.nominal_vt,
+            DiodePartial {
+                rhs: rhs_vt,
+                q: q_vt,
+                g: conductance_vt,
+                c: stored(dg_dvt),
+            },
+        ),
+    ]
+    .into_iter()
+    .chain(
+        cap.depletion_partials(dv)
+            .into_iter()
+            .flatten()
+            .map(|(name, value, q, c)| {
+                (
+                    name,
+                    value,
+                    DiodePartial {
+                        rhs: 0.,
+                        g: 0.,
+                        q,
+                        c,
+                    },
+                )
+            }),
+    )
+}
+
+impl<const EXTRAPOLATE: bool> ParameterStencil<EXTRAPOLATE> {
+    fn new(
+        recipe: &ArenaRecipe,
+        nominal: &OsdiArena,
+        scope: ParamScope,
+        axis: &str,
+        label: String,
+        step: Option<f64>,
+        gmin: f64,
+    ) -> Result<Self> {
+        let mut base = recipe.clone();
+        base.common_mode = None;
+        let mut reference = base.build()?;
+        let value = match scope {
+            ParamScope::Instance => {
+                let id = nominal
+                    .real_instance_param_id(axis)
+                    .map_err(super::native_error)?;
+                match recipe
+                    .instance
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| nominal.real_instance_param_id(key).ok() == Some(id))
+                {
+                    Some((_, v)) => *v,
+                    None => reference
+                        .get_real_param(scope, axis)
+                        .map_err(super::native_error)?,
+                }
+            }
+            ParamScope::Model => {
+                let default = reference
+                    .get_real_param(scope, axis)
+                    .map_err(super::native_error)?;
+                recipe.model_axis_value(axis, default)?
+            }
+        };
+        let shadow = |v| {
+            let arena = match scope {
+                ParamScope::Instance => {
+                    let mut side = base.clone();
+                    side.instance.push((axis.into(), v));
+                    side.build()?
+                }
+                ParamScope::Model => {
+                    let mut b = base.configure_model()?;
+                    b.set_real_param(scope, axis, v)
+                        .map_err(super::native_error)?;
+                    base.setup(b)?
+                }
+            };
+            if arena.collapsed_pairs() != nominal.collapsed_pairs()
+                || arena.scatter().node_mapping != nominal.scatter().node_mapping
+                || arena.scatter().local_to_external != nominal.scatter().local_to_external
+            {
+                return Err(error(format!(
+                    "parameter sensitivity changes node collapse for {label}"
+                )));
+            }
+            Ok(arena)
+        };
+        let centered = |step: f64| -> Result<_> {
+            let (hi, lo) = (value + step, value - step);
+            let span = hi - lo;
+            if !(lo < value && value < hi && span.is_finite()) {
+                return Err(error(format!(
+                    "invalid parameter sensitivity step for {label}"
+                )));
+            }
+            Ok(ParameterPair {
+                plus: shadow(hi)?,
+                minus: shadow(lo)?,
+                span,
+            })
+        };
+        // Legacy W/L columns use a relative step with a micron reference at zero.
+        let step = step.unwrap_or_else(|| {
+            let scale = if value == 0. { 1e-6 } else { value.abs() };
+            scale * f64::EPSILON.powf(0.2)
+        });
+        Ok(Self {
+            gmin,
+            center: shadow(value)?,
+            reference,
+            fine: centered(step)?,
+            coarse: EXTRAPOLATE.then(|| centered(2. * step)).transpose()?,
+            label,
+            value,
+        })
+    }
+
+    // Writing even the nominal value can change $param_given or apply setup's
+    // unit conversion twice. Compare native stamps at the actual local bias.
+    pub(super) fn check_center(&mut self, local: &[f64], time: f64, flags: u32) -> Result<()> {
+        let center = self
+            .center
+            .eval_dae_with_gmin(local, time, flags, self.gmin, true)
+            .map_err(super::native_error)?;
+        let nominal = self
+            .reference
+            .eval_dae_with_gmin(local, time, flags, self.gmin, true)
+            .map_err(super::native_error)?;
+        let matches = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.is_finite() && x == y)
+        };
+        if !matches(center.f, nominal.f)
+            || !matches(center.jr, nominal.jr)
+            || (flags & (abi::ANALYSIS_AC | abi::ANALYSIS_TRAN) != 0
+                && !matches(center.jq, nominal.jq))
+            || (flags & abi::ANALYSIS_TRAN != 0 && !matches(center.q, nominal.q))
+        {
+            return Err(error(format!(
+                "parameter sensitivity axis {} changes nominal device behavior when explicitly set. Specify an explicit value on the card",
+                self.label
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Circuit {
-    fn osdi_geometry_partials(
+    pub(super) fn geometry_stencils(
         &self,
         index: usize,
         name: &str,
+    ) -> Result<Vec<ParameterStencil>> {
+        let (recipe, _) = &self.core.recipes[index];
+        let workspace = self.workspace.lock().unwrap();
+        let pool = workspace.native.as_ref().unwrap().pool.lock().unwrap();
+        let nominal = &pool.devices[index];
+        let mut stencils = Vec::new();
+        for axis in ["w", "l"] {
+            match nominal.real_instance_param_id(axis) {
+                Ok(_) => stencils.push(ParameterStencil::new(
+                    recipe,
+                    nominal,
+                    ParamScope::Instance,
+                    axis,
+                    format!("{name}.{axis}"),
+                    None,
+                    self.core.gmin,
+                )?),
+                Err(OsdiError::UnknownParam(_) | OsdiError::UnsupportedFeature(_)) => continue,
+                Err(e) => return Err(super::native_error(e)),
+            }
+        }
+        Ok(stencils)
+    }
+
+    fn osdi_partials(
+        &self,
+        index: usize,
+        stencils: impl IntoIterator<Item = ParameterStencil>,
         bias: &[f64],
         ac: bool,
         parts: &mut Partials,
     ) -> Result<()> {
-        let (recipe, _) = &self.core.recipes[index];
-        let workspace = self.workspace.lock().unwrap();
-        let mut pool = workspace.native.as_ref().unwrap().pool.lock().unwrap();
-        let nominal = &mut pool.devices[index];
-        let local: Vec<_> = nominal
-            .scatter()
-            .local_to_external
-            .iter()
-            .map(|&r| bias[r as usize])
-            .collect();
-        for axis in ["w", "l"] {
-            let id = match nominal.real_instance_param_id(axis) {
-                Ok(id) => id,
-                Err(OsdiError::UnknownParam(_) | OsdiError::UnsupportedFeature(_)) => continue,
-                Err(e) => return Err(super::native_error(e)),
-            };
-            // Perturb the last card assignment to this descriptor, including aliases.
-            let value = match recipe
-                .instance
-                .iter()
-                .rev()
-                .find(|(name, _)| nominal.real_instance_param_id(name).ok() == Some(id))
-            {
-                Some((_, value)) => *value,
-                None => nominal
-                    .get_real_param(ParamScope::Instance, axis)
-                    .map_err(super::native_error)?,
-            };
-            let label = format!("{name}.{axis}");
-            let shadow = |v| {
-                let mut side = recipe.clone();
-                // Apply the override last, including when the card used a default.
-                // Each side runs native setup and binds its own Jacobian pointers.
-                side.instance.push((axis.into(), v));
-                side.common_mode = None;
-                let arena = side.build()?;
-                if arena.collapsed_pairs() != nominal.collapsed_pairs()
-                    || arena.scatter().node_mapping != nominal.scatter().node_mapping
-                    || arena.scatter().local_to_external != nominal.scatter().local_to_external
-                {
-                    return Err(error(format!(
-                        "geometry sensitivity changes node collapse for {label}"
-                    )));
-                }
-                Ok(arena)
-            };
-            let centered = |step: f64| -> Result<_> {
-                let (hi, lo) = (value + step, value - step);
-                let span = hi - lo;
-                if !(lo < value && value < hi && span.is_finite()) {
-                    return Err(error(format!(
-                        "invalid geometry sensitivity step for {label}"
-                    )));
-                }
-                let (mut plus, mut minus) = (shadow(hi)?, shadow(lo)?);
-                let dc = abi::ANALYSIS_DC | abi::ANALYSIS_STATIC;
+        for mut stencil in stencils {
+            let rows = stencil.fine.plus.scatter().local_to_external.clone();
+            let local: Vec<_> = rows.iter().map(|&r| bias[r as usize]).collect();
+            let dc = abi::ANALYSIS_DC | abi::ANALYSIS_STATIC;
+            stencil.check_center(&local, 0., dc)?;
+            if ac {
+                stencil.check_center(&local, 0., abi::ANALYSIS_AC)?;
+            }
+            let centered = |ParameterPair {
+                                mut plus,
+                                mut minus,
+                                span,
+                            }|
+             -> Result<_> {
                 let p = plus
                     .eval_dae_with_gmin(&local, 0., dc, self.core.gmin, false)
                     .map_err(super::native_error)?;
@@ -265,17 +520,11 @@ impl Circuit {
                 }
                 Ok((rhs, jac))
             };
-            // A fourth-order centered stencil allows a larger geometry change
-            // to resolve small off-state currents without losing curvature.
-            // For a model that accepts zero geometry, use a micron as the
-            // reference length for the otherwise relative perturbation.
-            let length_scale = if value == 0. { 1e-6 } else { value.abs() };
-            let step = length_scale * f64::EPSILON.powf(0.2);
-            let (rhs, jac) = centered(step)?;
-            let (coarse_rhs, coarse_jac) = centered(2. * step)?;
+            let (rhs, jac) = centered(stencil.fine)?;
+            let (coarse_rhs, coarse_jac) = centered(stencil.coarse.expect("two-scale stencil"))?;
             let extrapolate = |fine, coarse| fine + (fine - coarse) / 3.;
-            let param = parts.label(&label, value);
-            for (i, &row) in nominal.scatter().local_to_external.iter().enumerate() {
+            let param = parts.label(&stencil.label, stencil.value);
+            for (i, &row) in rows.iter().enumerate() {
                 let b = extrapolate(rhs[i], coarse_rhs[i]);
                 if b != 0. {
                     parts.stamp(
@@ -303,15 +552,38 @@ impl Circuit {
     }
 
     fn sens_partials(&self, bias: &[f64], ac: bool) -> Result<Partials> {
+        let parts = self.collect_partials(bias, ac, self.core.sens_devices.iter())?;
+        if parts.labels.is_empty() {
+            return Err(error("no supported named sensitivity parameters"));
+        }
+        Ok(parts)
+    }
+
+    pub(super) fn hb_linear_partials<'a>(
+        &self,
+        devices: impl Iterator<Item = &'a (String, Device)>,
+    ) -> Result<Partials> {
+        let devices = devices.filter(|(_, d)| !matches!(d, Device::Diode { .. } | Device::Osdi(_)));
+        self.collect_partials(&vec![0.; self.core.init.len()], false, devices)
+    }
+
+    fn collect_partials<'a>(
+        &self,
+        bias: &[f64],
+        ac: bool,
+        devices: impl Iterator<Item = &'a (String, Device)>,
+    ) -> Result<Partials> {
         let mut parts = Partials::default();
         let ground = (GROUND, GROUND);
         let mut inductors = std::collections::BTreeMap::new();
         let mut couplings = Vec::new();
         let v = |p, n| voltage(bias, p) - voltage(bias, n);
-        for (name, device) in &self.core.sens_devices {
+        for (name, device) in devices {
             match *device {
-                Device::Osdi(i) => self.osdi_geometry_partials(i, name, bias, ac, &mut parts)?,
-                Device::Resistor(i) => {
+                Device::Osdi(i) => {
+                    self.osdi_partials(i, self.geometry_stencils(i, name)?, bias, ac, &mut parts)?
+                }
+                Device::Resistor(i) | Device::DiodeSeries(i) => {
                     let (p, n, r) = self.core.resistors[i];
                     let j = parts.label(name, r);
                     parts.stamp(j, (p, n), (p, n), v(p, n) / r / r, -1. / r / r, 0.);
@@ -362,56 +634,16 @@ impl Circuit {
                     let dg = if voltage { -1. } else { 1. };
                     parts.stamp(j, rows, control, -dg * v(control.0, control.1), dg, 0.);
                 }
-                Device::Diode { index, tt } => {
+                Device::Diode { index, cap } => {
                     let d = &self.core.diodes[index];
                     let dv = v(d.p, d.n);
-                    let (v0, i0, g) = crate::device::diode_tangent(dv, d.isat, d.vt);
-                    let current = i0 + g * (dv - v0);
-                    let z = if dv / d.vt < 80. { dv / d.vt } else { 0. };
-                    let dg_dis = g / d.nominal_is;
-                    // VT(T) scales with nominal VT. The exponent in IS(T)
-                    // also varies inversely with that same nominal parameter.
-                    let dg_dvt = -g * (1. + z + d.log_is_scale) / d.nominal_vt;
-                    let mut rhs_is = -current / d.nominal_is;
-                    let mut rhs_vt = (g * dv + current * d.log_is_scale) / d.nominal_vt;
-                    let (mut conductance_is, mut conductance_vt) = (dg_dis, dg_dvt);
-                    if let Some(b) = d.breakdown {
-                        // Differentiate the calibrated amplitude as well as the
-                        // avalanche exponential. Only forward diffusion stores charge.
-                        let (shape, slope) = b.shape(dv, d.vt);
-                        let u = -b.bv / d.vt;
-                        let z = -(b.bv + dv) / d.vt;
-                        let amplitude_is = -d.isat / d.nominal_is;
-                        let amplitude_log_vt = d.isat * d.log_is_scale
-                            - b.ibv / b.normalization * (u * b.zero_exp / b.normalization);
-                        let shape_log_vt = -u * b.zero_exp + z * (slope * d.vt);
-                        let slope_log_vt = -slope * (1. + if z < 80. { z } else { 0. });
-                        rhs_is -= shape * amplitude_is;
-                        conductance_is += slope * amplitude_is;
-                        rhs_vt -=
-                            (amplitude_log_vt * shape + b.amplitude * shape_log_vt) / d.nominal_vt;
-                        conductance_vt +=
-                            (amplitude_log_vt * slope + b.amplitude * slope_log_vt) / d.nominal_vt;
-                    }
                     let rows = (d.p, d.n);
-                    let is = parts.label(&format!("{name}.is"), d.nominal_is);
-                    parts.stamp(
-                        is,
-                        rows,
-                        rows,
-                        rhs_is,
-                        conductance_is,
-                        if tt == 0. { 0. } else { tt * dg_dis },
-                    );
-                    let vt = parts.label(&format!("{name}.vt"), d.nominal_vt);
-                    parts.stamp(
-                        vt,
-                        rows,
-                        rows,
-                        rhs_vt,
-                        conductance_vt,
-                        if tt == 0. { 0. } else { tt * dg_dvt },
-                    );
+                    // DC has no charge stamps or depletion parameter columns.
+                    let cap = if ac { cap } else { DiodeCapacitance::default() };
+                    for (suffix, value, part) in diode_partials(d, dv, cap) {
+                        let param = parts.label(&format!("{name}.{suffix}"), value);
+                        parts.stamp(param, rows, rows, part.rhs, part.g, part.c);
+                    }
                 }
                 Device::Switch(i) => {
                     let s = &self.switches[i];
@@ -476,16 +708,11 @@ impl Circuit {
                 }
             }
         }
-        for s in &mut parts.stamps {
-            s.rows = (self.residual_row(s.rows.0), self.residual_row(s.rows.1));
-        }
-        if parts.labels.is_empty() {
-            return Err(error("no supported named sensitivity parameters"));
-        }
+        parts.route_rows(self);
         Ok(parts)
     }
 
-    fn sens_selector(&self, (p, n): Pair) -> Result<Vec<f64>> {
+    fn sens_selector(&self, output: Pair) -> Result<Vec<f64>> {
         if !self.core.tlines.is_empty() {
             return Err(error("Tline parameter sensitivity is unsupported"));
         }
@@ -494,6 +721,10 @@ impl Circuit {
                 "transport delay (TD) parameter sensitivity is unsupported",
             ));
         }
+        self.sens_output(output)
+    }
+
+    pub(super) fn sens_output(&self, (p, n): Pair) -> Result<Vec<f64>> {
         for device in &self.core.devices {
             device.0.check_sensitivity()?;
         }
@@ -507,34 +738,51 @@ impl Circuit {
         Ok(h)
     }
 
+    // Factor the unlimited, full-strength DC stamp at the settled switch state.
+    // A linear circuit uses these same factors for its forward solve.
+    fn dc_adjoint(&mut self, output: Pair, backend: &Backend) -> Result<(Vec<f64>, Vec<f64>)> {
+        let mut lambda = self.sens_selector(output)?;
+        let bias = if self.traits().nonlinear() || !self.switches.is_empty() {
+            Some(self.operating_point(None, None, backend)?)
+        } else {
+            None
+        };
+        let mut w = self.workspace.lock().unwrap();
+        w.mode = EvalMode {
+            analysis: super::Analysis::Dc,
+            ..EvalMode::SAMPLE
+        };
+        w.stamp(
+            self,
+            0.,
+            bias.as_deref().unwrap_or(&self.core.init),
+            Equation::Dc(DcTerms::CLEAN),
+        );
+        if let Some(e) = w.native_error.take() {
+            return Err(e);
+        }
+        let lu = factor(&w.matrix)?;
+        let mut work = vec![0.; lambda.len()];
+        let x = bias.unwrap_or_else(|| {
+            let mut x = w.rhs.clone();
+            lu.solve(&mut x, &mut work);
+            x
+        });
+        lu.solve_transpose(&mut lambda, &mut work);
+        Ok((x, lambda))
+    }
+
     /// Derivatives of named SPICE element values at the settled DC operating
     /// point for a voltage pair or a branch-current row paired with ground. Linear circuits share one LU for primal and adjoint.
     pub fn dc_sensitivity(&self, output: Pair, backend: &Backend) -> Result<SensitivityTable> {
-        let mut h = self.sens_selector(output)?;
         self.with_sweep_state(|c| {
-            let mut work = vec![0.; h.len()];
-            let (x, lu) = if !c.traits().nonlinear() && c.switches.is_empty() {
-                let mut w = c.workspace.lock().unwrap();
-                w.mode = EvalMode {
-                    analysis: super::Analysis::Dc,
-                    ..EvalMode::SAMPLE
-                };
-                w.stamp(c, 0., &c.core.init, Equation::Dc(DcTerms::CLEAN));
-                let lu = factor(&w.matrix)?;
-                let mut x = w.rhs.clone();
-                lu.solve(&mut x, &mut work);
-                (x, lu)
-            } else {
-                let x = c.operating_point(None, None, backend)?;
-                let lu = factor(&c.jacobians(0., &x)?.0)?;
-                (x, lu)
-            };
-            lu.solve_transpose(&mut h, &mut work);
+            let (x, h) = c.dc_adjoint(output, backend)?;
             let parts = c.sens_partials(&x, false)?;
-            let mut derivatives = vec![Z::default(); parts.labels.len()];
-            for s in parts.stamps {
-                derivatives[s.param].re += (voltage(&h, s.rows.0) - voltage(&h, s.rows.1)) * s.dc;
-            }
+            let derivatives = parts
+                .dc_derivatives(&h)
+                .into_iter()
+                .map(|d| Z::new(d, 0.))
+                .collect();
             let y = Z::new(voltage(&x, output.0) - voltage(&x, output.1), 0.);
             Ok(SensitivityTable {
                 parameters: parts.labels,
@@ -545,51 +793,126 @@ impl Circuit {
 
     /// Derivatives of the complex phasor per named SPICE element unit at each
     /// frequency. Primal and plain-transpose adjoint use the same complex LU.
+    /// Built-in diodes with nonzero CJO expose cjo, vj and m columns.
+    /// Stateless frequency sweeps use up to 20 workers from
+    /// [`Circuit::set_osdi_workers`].
     pub fn ac_sensitivity(
         &self,
         frequencies: &[f64],
         output: Pair,
         backend: &Backend,
     ) -> Result<SensitivityTable> {
-        if frequencies.is_empty() {
-            return Err(error("empty sensitivity frequency grid"));
-        }
-        let selector: Vec<_> = self
+        self.ac_sensitivity_with(frequencies, output, backend, |c, bias| {
+            c.sens_partials(bias, true)
+        })
+    }
+
+    fn sens_workers(&self, count: usize) -> (usize, impl Fn() -> Result<Self> + Sync + '_) {
+        // Stateful snapshots belong to the arena that settled the bias.
+        let workers = if self.stateful() {
+            1
+        } else {
+            self.workspace
+                .lock()
+                .unwrap()
+                .workers
+                .clamp(1, SWEEP_CHUNKS)
+        };
+        let init = move || {
+            if self.traits().osdi && workers > 1 && count > 1 {
+                let worker = self.worker_clone()?;
+                worker.set_osdi_workers(1);
+                Ok(worker)
+            } else {
+                Ok(self.clone())
+            }
+        };
+        (workers, init)
+    }
+
+    fn ac_sensitivity_with(
+        &self,
+        frequencies: &[f64],
+        output: Pair,
+        backend: &Backend,
+        partials: impl FnOnce(&Self, &[f64]) -> Result<Partials>,
+    ) -> Result<SensitivityTable> {
+        let path = self.ac_experiment(output, self.ac_rhs(None)?)?;
+        let result =
+            self.ac_experiments(frequencies, backend, partials, |_, solve| solve(&path))?;
+        Ok(SensitivityTable {
+            parameters: result.parameters,
+            points: result.points,
+        })
+    }
+
+    fn ac_experiment(&self, output: Pair, rhs: Vec<Z>) -> Result<AcExperiment> {
+        let selector = self
             .sens_selector(output)?
             .into_iter()
             .map(|v| Z::new(v, 0.))
             .collect();
-        let rhs = self.ac_rhs(None)?;
+        Ok(AcExperiment {
+            output,
+            selector,
+            rhs,
+        })
+    }
+
+    // Share the bias, local stamps, frequency LU and (for equal outputs) adjoint.
+    fn ac_experiments<T: Send>(
+        &self,
+        frequencies: &[f64],
+        backend: &Backend,
+        partials: impl FnOnce(&Self, &[f64]) -> Result<Partials>,
+        sample: impl Fn(f64, &mut dyn FnMut(&AcExperiment) -> Result<SensitivityPoint>) -> Result<T>
+            + Sync,
+    ) -> Result<AcResults<T>> {
+        if frequencies.is_empty() {
+            return Err(error("empty sensitivity frequency grid"));
+        }
         self.with_lti(backend, |c, bias, matrix| {
-            let parts = c.sens_partials(bias, true)?;
+            let parts = partials(c, bias)?;
             let dc = if c.traits().nonlinear() {
                 Some(factor(&c.jacobians(0., bias)?.0)?)
             } else {
                 None
             };
-            // Bias perturbations of native arenas use a single transaction.
-            let workers = if c.traits().osdi { 1 } else { 20 };
-            let points = matrix.parallel_sweep(frequencies, workers, |hz, lu, work| {
-                let mut x = rhs.clone();
-                lu.solve(&mut x, work);
-                let mut h = selector.clone();
-                lu.solve_transpose(&mut h, work);
-                let omega = TAU * hz;
-                let bias_dual = dc
-                    .as_ref()
-                    .map(|dc| c.sens_bias_dual(bias, dc, &x, &h, omega))
-                    .transpose()?;
-                let mut derivatives = vec![Z::default(); parts.labels.len()];
-                for s in &parts.stamps {
-                    let direct = s.drive - Z::new(s.g, omega * s.c) * difference(&x, s.control);
-                    derivatives[s.param] += difference(&h, s.rows) * direct;
-                    if let Some(dual) = &bias_dual {
-                        derivatives[s.param] += difference(dual, s.rows) * s.dc;
-                    }
-                }
-                point(Some(hz), difference(&x, output), derivatives)
-            })?;
-            Ok(SensitivityTable {
+            let (workers, init) = c.sens_workers(frequencies.len());
+            let points = matrix.sweep_with_workers(
+                frequencies,
+                workers,
+                init,
+                |worker, _, hz, lu, work, _| {
+                    let mut last_output = None;
+                    let mut h = Vec::new();
+                    sample(hz, &mut |path| {
+                        let mut x = path.rhs.clone();
+                        lu.solve(&mut x, work);
+                        if last_output != Some(path.output) {
+                            h.clone_from(&path.selector);
+                            lu.solve_transpose(&mut h, work);
+                            last_output = Some(path.output);
+                        }
+                        let omega = TAU * hz;
+                        let bias_dual = dc
+                            .as_ref()
+                            .map(|dc| worker.sens_bias_dual(bias, dc, &x, &h, omega))
+                            .transpose()?;
+                        let mut derivatives = vec![Z::default(); parts.labels.len()];
+                        for s in &parts.stamps {
+                            let direct =
+                                s.drive - Z::new(s.g, omega * s.c) * difference(&x, s.control);
+                            derivatives[s.param] += difference(&h, s.rows) * direct;
+                            if let Some(dual) = &bias_dual {
+                                derivatives[s.param] += difference(dual, s.rows) * s.dc;
+                            }
+                        }
+                        point(Some(hz), difference(&x, path.output), derivatives)
+                    })
+                },
+            )?;
+            Ok(AcResults {
                 parameters: parts.labels,
                 points,
             })
@@ -608,34 +931,49 @@ impl Circuit {
         omega: f64,
     ) -> Result<Vec<Z>> {
         let mut gradient = vec![Z::default(); bias.len()];
-        if self.core.devices.is_empty() && !self.traits().osdi {
-            for d in &self.core.diodes {
-                let v = voltage(bias, d.p) - voltage(bias, d.n);
-                let mut curvature = if v / d.vt < 80. {
-                    crate::device::diode_tangent(v, d.isat, d.vt).2 / d.vt
-                } else {
-                    0.
-                };
-                if let Some(b) = d.breakdown {
-                    if -(b.bv + v) / d.vt < 80. {
-                        curvature -= b.amplitude * b.shape(v, d.vt).1 / d.vt;
-                    }
-                }
-                if curvature == 0. {
-                    continue;
-                }
-                let weighted = difference(h, (self.residual_row(d.p), self.residual_row(d.n)))
-                    * difference(x, (d.p, d.n))
-                    * curvature;
-                if d.p != GROUND {
-                    gradient[d.p.0] -= weighted;
-                }
-                if d.n != GROUND {
-                    gradient[d.n.0] += weighted;
+        for d in &self.core.diodes {
+            let v = voltage(bias, d.p) - voltage(bias, d.n);
+            let mut curvature = if v / d.vt < 80. {
+                crate::device::diode_tangent(v, d.isat, d.vt).2 / d.vt
+            } else {
+                0.
+            };
+            if let Some(b) = d.breakdown {
+                if -(b.bv + v) / d.vt < 80. {
+                    curvature -= b.amplitude * b.shape(v, d.vt).1 / d.vt;
                 }
             }
-        } else {
-            let history = self.native_snapshot();
+            if curvature == 0. {
+                continue;
+            }
+            let weighted = difference(h, (self.residual_row(d.p), self.residual_row(d.n)))
+                * difference(x, (d.p, d.n))
+                * curvature;
+            if d.p != GROUND {
+                gradient[d.p.0] -= weighted;
+            }
+            if d.n != GROUND {
+                gradient[d.n.0] += weighted;
+            }
+        }
+
+        // Normalize and difference each device before scattering. An unrelated
+        // large AC signal can otherwise round both samples to the same bias.
+        type Jacobians = (Vec<f64>, Vec<f64>);
+        let mut accumulate = |nodes: &[Node],
+                              entries: &[(usize, usize)],
+                              relative_step: f64,
+                              eval: &mut dyn FnMut(&[f64]) -> Result<Jacobians>|
+         -> Result<()> {
+            let dual: Vec<_> = nodes
+                .iter()
+                .map(|&n| value(h, self.residual_row(n)))
+                .collect();
+            if dual.iter().all(|&z| z == Z::default()) {
+                return Ok(());
+            }
+            let bias: Vec<_> = nodes.iter().map(|&n| voltage(bias, n)).collect();
+            let x: Vec<_> = nodes.iter().map(|&n| value(x, n)).collect();
             for imag in [false, true] {
                 let component = |v: Z| if imag { v.im } else { v.re };
                 let norm = x.iter().map(|&v| component(v).abs()).fold(0., f64::max);
@@ -646,53 +984,34 @@ impl Circuit {
                 // centered derivatives to resolve curvature below that scale.
                 let mut step = bias
                     .iter()
-                    .zip(x)
+                    .zip(&x)
                     .filter(|(_, u)| component(**u) != 0.)
                     .map(|(v, u)| v.abs().max(1.) / (component(*u).abs() / norm))
                     .fold(f64::INFINITY, f64::min)
-                    * if self.traits().osdi {
-                        f64::EPSILON.powf(0.2)
-                    } else {
-                        f64::EPSILON.cbrt()
-                    };
-                let sample = |sign: f64, step: f64| {
-                    self.native_restore(&history)?;
+                    * relative_step;
+                let mut sample = |step: f64| {
                     let at = bias
                         .iter()
-                        .zip(x)
-                        .map(|(v, &u)| v + sign * step * (component(u) / norm))
+                        .zip(&x)
+                        .map(|(v, &u)| v + step * (component(u) / norm))
                         .collect::<Vec<_>>();
-                    self.ac_jacobians(0., &at)
+                    eval(&at)
                 };
                 let mut previous: Option<Vec<Z>> = None;
                 let mut previous_extrapolated: Option<Vec<Z>> = None;
                 for refinement in 0..24 {
-                    let (gp, cp) = sample(1., step)?;
-                    let (gm, cm) = sample(-1., step)?;
-                    let mut estimate = vec![Z::default(); bias.len()];
-                    for (plus, minus, weight) in
-                        [(&gp, &gm, Z::new(1., 0.)), (&cp, &cm, Z::new(0., omega))]
-                    {
-                        let scale = if imag {
-                            Z::new(0., 1.) * weight
-                        } else {
-                            weight
-                        };
-                        for (r, &dual) in h.iter().enumerate() {
-                            let weight = dual * scale;
-                            // Charge may omit numeric zero slots in just one sample.
-                            let mut a = plus.row(r).iter().peekable();
-                            let mut b = minus.row(r).iter().peekable();
-                            while a.peek().is_some() || b.peek().is_some() {
-                                let col = a
-                                    .peek()
-                                    .map_or(usize::MAX, |e| e.0)
-                                    .min(b.peek().map_or(usize::MAX, |e| e.0));
-                                let hi = a.next_if(|e| e.0 == col).map_or(0., |e| e.1);
-                                let lo = b.next_if(|e| e.0 == col).map_or(0., |e| e.1);
-                                estimate[col] -= weight * (((hi - lo) / (2. * step)) * norm);
-                            }
+                    let (gp, cp) = sample(step)?;
+                    let (gm, cm) = sample(-step)?;
+                    let mut estimate = vec![Z::default(); nodes.len()];
+                    for (k, &(row, col)) in entries.iter().enumerate() {
+                        // Native ground indices are outside the local vector.
+                        if row >= nodes.len() || col >= nodes.len() || nodes[col] == GROUND {
+                            continue;
                         }
+                        let dg = (gp[k] - gm[k]) / (2. * step);
+                        let dc = (cp[k] - cm[k]) / (2. * step);
+                        let dy = Z::new(dg, omega * dc);
+                        estimate[col] -= dual[row] * if imag { Z::new(-dy.im, dy.re) } else { dy };
                     }
                     if let Some(coarse) = &previous {
                         // Cancel the leading O(step^2) curvature error before
@@ -712,8 +1031,12 @@ impl Circuit {
                                 .as_ref()
                                 .is_some_and(|old| close(&extrapolated, old))
                         {
-                            for (sum, value) in gradient.iter_mut().zip(extrapolated) {
-                                *sum += value;
+                            // Test convergence in the normalized direction so a
+                            // weak drive cannot satisfy the absolute tolerance early.
+                            for (&node, value) in nodes.iter().zip(extrapolated) {
+                                if node != GROUND {
+                                    gradient[node.0] += value * norm;
+                                }
                             }
                             break;
                         }
@@ -728,7 +1051,62 @@ impl Circuit {
                     step *= 0.5;
                 }
             }
-            self.native_restore(&history)?;
+            Ok(())
+        };
+
+        for device in &self.core.devices {
+            let dev = &device.0;
+            if !dev.has_nonlinear_resist() && !dev.has_nonlinear_charge() {
+                continue;
+            }
+            let nodes = dev.nodes();
+            let n = nodes.len();
+            let entries: Vec<_> = (0..n).flat_map(|r| (0..n).map(move |c| (r, c))).collect();
+            accumulate(nodes, &entries, f64::EPSILON.cbrt(), &mut |at| {
+                let mut stamp = crate::LocalStamp::default();
+                stamp.clear(n);
+                dev.evaluate(
+                    &crate::EvalPoint {
+                        x: at,
+                        time: 0.,
+                        init_lim: false,
+                        enable_lim: false,
+                        tran: false,
+                    },
+                    &mut stamp,
+                );
+                if !dev.has_nonlinear_charge() {
+                    stamp.jq.fill(0.);
+                }
+                Ok((stamp.jf, stamp.jq))
+            })?;
+        }
+        if self.traits().osdi {
+            let workspace = self.workspace.lock().unwrap();
+            let mut pool = workspace.native.as_ref().unwrap().pool.lock().unwrap();
+            for (layout, arena) in self.core.layouts.iter().zip(&mut pool.devices) {
+                let nodes: Vec<_> = layout.rows().iter().copied().map(Node).collect();
+                let entries: Vec<_> = arena
+                    .scatter()
+                    .jacobian
+                    .iter()
+                    .map(|&(r, c)| (r as usize, c as usize))
+                    .collect();
+                let history = super::osdi::needs_snapshot(arena).then(|| arena.snapshot());
+                let result = accumulate(&nodes, &entries, f64::EPSILON.powf(0.2), &mut |at| {
+                    if let Some(image) = &history {
+                        arena.restore(image).map_err(super::native_error)?;
+                    }
+                    let stamp = arena
+                        .eval_dae_with_gmin(at, 0., abi::ANALYSIS_AC, self.core.gmin, true)
+                        .map_err(super::native_error)?;
+                    Ok((stamp.jr.to_vec(), stamp.jq.to_vec()))
+                });
+                if let Some(image) = &history {
+                    arena.restore(image).map_err(super::native_error)?;
+                }
+                result?;
+            }
         }
         let mut re = gradient.iter().map(|z| z.re).collect::<Vec<_>>();
         let mut im = gradient.iter().map(|z| z.im).collect::<Vec<_>>();
@@ -739,7 +1117,11 @@ impl Circuit {
     }
 }
 
-fn point(frequency_hz: Option<f64>, output: Z, derivatives: Vec<Z>) -> Result<SensitivityPoint> {
+pub(super) fn point(
+    frequency_hz: Option<f64>,
+    output: Z,
+    derivatives: Vec<Z>,
+) -> Result<SensitivityPoint> {
     if !output.is_finite() || derivatives.iter().any(|z| !z.is_finite()) {
         return Err(error("non-finite sensitivity result"));
     }
@@ -748,4 +1130,91 @@ fn point(frequency_hz: Option<f64>, output: Z, derivatives: Vec<Z>) -> Result<Se
         output,
         derivatives,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, ThreadId};
+
+    struct Shunt {
+        node: Node,
+        threads: Arc<Mutex<HashSet<ThreadId>>>,
+    }
+
+    impl DeviceEval for Shunt {
+        fn nodes(&self) -> &[Node] {
+            std::slice::from_ref(&self.node)
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.clear(1);
+            let v = p.x[0];
+            if v != 0. {
+                self.threads.lock().unwrap().insert(thread::current().id());
+            }
+            let (sin, cos) = (1e6 * v).sin_cos();
+            s.f[0] = v + (1. - cos) / 1e6;
+            s.jf[0] = 1. + sin;
+            EvalFlags::default()
+        }
+    }
+
+    #[test]
+    fn weak_ac_bias_derivatives_respect_worker_count_and_match_bitwise() -> Result<()> {
+        weak_shunt_response(false)
+    }
+
+    #[test]
+    fn unrelated_ac_drive_preserves_weak_shunt_derivative() -> Result<()> {
+        weak_shunt_response(true)
+    }
+
+    fn weak_shunt_response(strong_neighbor: bool) -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let node = b.node("out");
+        let threads = Arc::new(Mutex::new(HashSet::new()));
+        b.device(Box::new(Shunt {
+            node,
+            threads: threads.clone(),
+        }));
+        let drive = Z::new(1e-30, -2e-30);
+        b.named_current("i1", GROUND, node, Source::Dc(0.), drive)?;
+        b.record_sens_primitive("i1", 'i', None);
+        if strong_neighbor {
+            let other = b.node("other");
+            b.device(Box::new(Shunt {
+                node: other,
+                threads: threads.clone(),
+            }));
+            b.named_current("i2", GROUND, other, Source::Dc(0.), Z::new(1., 2.))?;
+        }
+        let c = b.build()?;
+        let run = |workers| -> Result<Vec<_>> {
+            threads.lock().unwrap().clear();
+            c.set_osdi_workers(workers);
+            let grid = (1..=41).map(f64::from).collect::<Vec<_>>();
+            let table = c.ac_sensitivity(&grid, (node, GROUND), &Backend::Sparse)?;
+            assert_eq!(threads.lock().unwrap().len(), workers);
+            // At zero bias G = 1 and G' = 1e6, so d(Iac/G)/dIdc = -1e6 Iac.
+            let expected = drive * -1e6;
+            let mut bits = Vec::new();
+            for point in table.points {
+                let d = point.derivatives[0];
+                assert!((d - expected).abs() < 1e-6 * expected.abs(), "{d:?}");
+                bits.push([point.output.re, point.output.im, d.re, d.im].map(f64::to_bits));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
 }

@@ -1,0 +1,9 @@
+{
+  "low_ratio": 0.3, "high_ratio": 0.7, "rz": 200000,
+  "io": [
+    {"node":"sda","out":"ad","oe":"ad_en","in":"a_sda","drive":"open_drain"},
+    {"node":"scl","out":"ac","oe":"ac_en","in":"a_scl","drive":"open_drain"},
+    {"node":"sda","out":"bd","oe":"bd_en_n","in":"b_sda","drive":"open_drain","oe_polarity":"low"},
+    {"node":"scl","out":"bc","oe":"bc_en","in":"b_scl","drive":"open_drain"}
+  ]
+}

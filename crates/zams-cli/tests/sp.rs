@@ -1,3 +1,6 @@
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+
 use std::{
     fs,
     path::PathBuf,
@@ -590,6 +593,78 @@ tone hb fundfreqs=[carrier] maxharms=[count]";
 }
 
 #[test]
+fn named_spectre_envlp_binds_parameters_and_matches_cli() {
+    let bench = Bench::new();
+    let stage = "simulator lang=spectre
+parameters carrier=1M span=40u
+stim (in 0) vsource type=sine ampl=1 freq=carrier
+load (in 0) resistor r=50
+stationary hb fund=carrier harms=3";
+    let card = "burst envlp fundfreqs=[carrier] maxharms=[2] stop=span step=2u minstep=100n maxstep=8u abstol=1f reltol=1m";
+    let deck = format!("{stage}\n{card}");
+    let common = [
+        "--engine",
+        "envlp",
+        "--pwl",
+        "4.25u,-0.5;12u,1;23.5u,0",
+        "--probe",
+        "v(in)",
+    ];
+    let run = |src: &str, args: &[&str]| {
+        bench.analysis("rf", "burst.scs", src, &[&common[..], args].concat())
+    };
+    for (stop, max_step, overrides) in [
+        ("40u", "8u", &[][..]),
+        ("21u", "4u", &["--stop", "21u", "--max-step", "4u"][..]),
+    ] {
+        let controls = [
+            "--adaptive",
+            "--stop",
+            stop,
+            "--harmonics",
+            "2",
+            "--dtau",
+            "2u",
+            "--min-step",
+            "100n",
+            "--max-step",
+            max_step,
+            "--atol",
+            "1f",
+            "--rtol",
+            "1m",
+        ];
+        assert_eq!(
+            success(run(&deck, overrides)),
+            success(run(stage, &controls))
+        );
+    }
+
+    for (bad, msg) in [
+        (
+            format!("{card} unknown=5"),
+            "unsupported Spectre parameter unknown",
+        ),
+        (card.replace("stop=span ", ""), "missing parameter stop"),
+        (
+            card.replace("[carrier]", "[carrier carrier]"),
+            "one driven carrier",
+        ),
+        (
+            format!("{card}\nsecond {}", card.split_once(' ').unwrap().1),
+            "multiple envlp",
+        ),
+    ] {
+        let out = run(&format!("{stage}\n{bad}"), &[]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(msg),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
 fn spectre_hbac_converts_a_phased_probe_on_the_signed_frequency_grid() {
     let bench = Bench::new();
     let deck = r#"simulator lang=spectre
@@ -1133,6 +1208,32 @@ sweep sp start=1M stop=1G lin=4 mode=mm";
 }
 
 #[test]
+fn scalar_lossy_mtline_transient_matches_automatic_ltra_fit() {
+    let b = Bench::new();
+    // Skin loss requires a rational fit. LTRA uses the solver's automatic
+    // order selection for these same per-unit-length parameters.
+    let drive = "Vin src 0 SIN(0 1 100meg)\nRs src a 50\nRl b 0 50\n.tran 20p 3n";
+    let w = format!("scalar mtline\nW1 N=1 a 0 b 0 RLGCMODEL=cable L=0.1\n.model cable W MODELTYPE=RLGC N=1 Lo=250n Co=100p Ro=20 Go=4m Rs=1m\n{drive}");
+    let o = format!("scalar ltra\nO1 a 0 b 0 cable\n.model cable LTRA(len=0.1 l=250n c=100p r=20 g=4m rs=1m)\n{drive}");
+    let run = |deck| {
+        csv(&success(b.analysis(
+            "sim",
+            "scalar.sp",
+            deck,
+            &["--probe", "v(b)"],
+        )))
+    };
+    let expected = run(&o);
+    let actual = run(&w);
+    assert_eq!(actual.len(), expected.len());
+    assert!(expected.last().unwrap()[1] > 0.1);
+    for (w, o) in actual.iter().zip(expected) {
+        assert_eq!(w[0], o[0]);
+        close(w[1], o[1]);
+    }
+}
+
+#[test]
 fn mtline_loss_and_w_switch_disambiguation() {
     let b = Bench::new();
     let passive = "R1 a 0 50\nR2 b 0 50\nR3 c 0 50\nR4 d 0 50";
@@ -1146,7 +1247,7 @@ Rsrc src sense 50
 Vprobe sense a 0
 .stb Vprobe lin 1 1meg 1meg
 .op
-.tran 1n 1u
+.tran 10p 2n
 .ac lin 1 1meg 1meg
 .hb 1meg 3
 .xf V(c) lin 1 1meg 1meg
@@ -1162,11 +1263,26 @@ Vprobe sense a 0
         ] {
             success(b.analysis(analysis, "loss.sp", &deck, flags));
         }
-        let run = b.analysis("sim", "loss.sp", &deck, &["--probe", "v(c)"]);
-        assert!(!run.status.success());
-        assert!(String::from_utf8_lossy(&run.stderr)
-            .contains(".tran does not support lossy or dispersive coupled RLGC"));
+        // Include DC loss for the dispersive cases so the rational fit has a
+        // passivity margin. The frequency-domain checks above also cover pure Rs/Gd.
+        let transient = if loss.starts_with("Rs") || loss.starts_with("Gd") {
+            deck.replace(loss, &format!("Ro=20 0 20 Go=4m 0 4m {loss}"))
+        } else {
+            deck
+        };
+        let rows = csv(&success(b.analysis(
+            "sim",
+            "loss.sp",
+            &transient,
+            &["--probe", "v(c)"],
+        )));
+        assert!(rows.last().unwrap()[1] > 0.);
     }
+    let nonmodal = format!("Nonmodal loss\n{PAIR} Ro=1 0 2\n{passive}\n.tran 10p 2n");
+    let err = b.analysis("sim", "nonmodal.sp", &nonmodal, &["--probe", "v(c)"]);
+    assert!(
+        !err.status.success() && String::from_utf8_lossy(&err.stderr).contains("RLGC-NONMODAL")
+    );
     let deck = format!(
         "W switch and transmission line
 {PAIR}
@@ -1571,3 +1687,236 @@ Wgate load 0 Vctrl gate
         close(csv(&result)[0][0], expected);
     }
 }
+
+#[test]
+fn qphb_tone_aliases_and_signed_mixing_spectrum() {
+    let bench = Bench::new();
+    let deck = "Two phases\nVa a 0 SIN(0 2 1meg 0 0 90)\nVb b 0 SIN(0 3 1.025meg)\nBmix out ref V=-1+v(a)*v(b)\nVref ref 0 2\n.hb 1meg 3";
+    let run = |args: &[&str]| {
+        bench.analysis(
+            "hb",
+            "mix.sp",
+            deck,
+            &[&["--probe", "v(out,ref)", "--format", "json"][..], args].concat(),
+        )
+    };
+    let spectrum = success(run(&["--tones", "1meg,1.025meg", "--threads", "1"]));
+    assert_eq!(
+        spectrum,
+        success(run(&["--fund2", "1.025meg", "--threads", "20"]))
+    );
+    assert_eq!(
+        spectrum,
+        success(run(&["--fund", "1meg", "--fund2", "1.025meg"]))
+    );
+    let boxed = success(run(&["--tones", "1meg,1.025meg", "--harmonics", "2,1"]));
+    assert_eq!(
+        boxed,
+        success(run(&["--fund2", "1.025meg", "--harmonics", "2,1"]))
+    );
+    let boxed = json::parse(&boxed);
+    let indices: Vec<_> = boxed["rows"]
+        .array()
+        .iter()
+        .map(|r| (r.at(1) as i32, r.at(2) as i32))
+        .collect();
+    assert_eq!(
+        indices,
+        [
+            (0, 0),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+            (2, -1),
+            (2, 0),
+            (2, 1)
+        ]
+    );
+
+    let capped = success(bench.analysis(
+        "hb",
+        "card.sp",
+        &deck.replace(".hb 1meg 3", ".hb 1meg 9"),
+        &[
+            "--fund2",
+            "1.025meg",
+            "--probe",
+            "v(out,ref)",
+            "--format",
+            "json",
+        ],
+    ));
+    assert_eq!(
+        capped,
+        success(run(&["--fund2", "1.025meg", "--harmonics", "7"]))
+    );
+    let data = json::parse(&spectrum);
+    assert_eq!(data["columns"].array()[6].string(), "amplitude");
+    let rows = data["rows"].array();
+    assert_eq!(rows.len(), 13);
+    let bin = |a, b| rows.iter().find(|r| r.at(1) == a && r.at(2) == b).unwrap();
+    close(bin(0., 0.).at(6), -1.);
+    for (b, hz, im) in [(-1., -25000., 3.), (1., 2025000., -3.)] {
+        let r = bin(1., b);
+        assert!((r.at(3) - hz).abs() < 1e-8);
+        close(r.at(4), 0.);
+        close(r.at(5), im);
+        close(r.at(6), 3.);
+        close(r.at(7), im.signum() * 90.);
+    }
+    for (args, err) in [
+        (&["--tones", "1meg"][..], "F1,F2"),
+        (
+            &["--tones", "1meg,1.025meg", "--fund2", "1meg"],
+            "or --fund",
+        ),
+        (&["--tones", "1meg,2meg"], "overlap"),
+        (
+            &["--tones", "1meg,1.025meg", "--pac", "1k"],
+            "requires a nonzero AC drive",
+        ),
+        (
+            &["--tones", "1meg,1.025meg", "--harmonics", "8"],
+            "1024 samples",
+        ),
+    ] {
+        let out = run(args);
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains(err),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn qphb_checks_resistance_on_collocation_and_shifted_verification_grids() {
+    let bench = Bench::new();
+    // Order 1 uses 8 x 8 collocation points. Each source peaks at exactly
+    // one selected grid's phase. Both tones must peak together to make R < 0.
+    let shifted =
+        [std::f64::consts::FRAC_1_SQRT_2, 1. / 3_f64.sqrt()].map(|offset| 360. * offset / 17.);
+    for phases in [[45., 90.], shifted] {
+        let [a, b] = phases.map(|theta| 90. - theta);
+        let deck = format!(
+            "narrow negative resistance
+Va a 0 SIN(0 1 1meg 0 0 {a})
+Vb b 0 SIN(0 1 1.025meg 0 0 {b})
+Rbad pad 0 r='1.99999-v(a)-v(b)'
+Rshunt pad 0 2
+.hb 1meg 1"
+        );
+        let out = bench.analysis(
+            "hb",
+            "bad.sp",
+            &deck,
+            &["--fund2", "1.025meg", "--probe", "v(pad)"],
+        );
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr)
+                    .contains("rbad: behavioral resistance must be finite and positive"),
+            "{out:?}"
+        );
+    }
+}
+
+#[path = "sp/auto_hb.rs"]
+mod auto_hb;
+#[path = "sp/hb_sensitivity.rs"]
+mod hb_sensitivity;
+
+#[test]
+fn qpac_qpxf_spectre_cards_and_cli_share_the_signed_lattice() {
+    let b = Bench::new();
+    let circuit = "simulator lang=spectre
+parameters fa=1M fb=1025k fc=1234
+lo1 (a 0) vsource type=sine ampl=2 freq=fa
+lo2 (b 0) vsource type=sine ampl=3 freq=fb
+signal (src 0) vsource dc=0 pacmag=2 pacphase=90
+rload (out 0) resistor r=50
+rs (src out) resistor r=50";
+    let hb = "tone hb fundfreqs=[fa fb] maxharms=[2 1]";
+    let run = |cards: &str, args: &[&str]| {
+        b.analysis("hb", "qp.scs", &format!("{circuit}\n{cards}"), args)
+    };
+    let grid = [
+        "--tones",
+        "1meg,1025k",
+        "--harmonics",
+        "2,1",
+        "--probe",
+        "v(out)",
+    ];
+    let cli =
+        |mode, extra: &[&str]| success(run("", &[&grid[..], &[mode, "1234"], extra].concat()));
+    let pac = cli("--pac", &[]);
+    assert_eq!(
+        pac,
+        success(run(&format!("{hb}\nx (out 0) qpac freq=fc"), &[]))
+    );
+    assert_eq!(
+        pac.lines().next().unwrap(),
+        "input_hz,k1,k2,output_hz,real,imag,magnitude,gain_db,phase_deg"
+    );
+    let rows = csv(&pac);
+    assert_eq!(rows.len(), 15);
+    for (i, row) in rows.iter().enumerate() {
+        let (a, b) = (i as i32 / 3 - 2, i as i32 % 3 - 1);
+        assert_eq!(
+            &row[..4],
+            &[
+                1234.,
+                a.into(),
+                b.into(),
+                (1234 + a * 1_000_000 + b * 1_025_000).into()
+            ]
+        );
+        close(row[4], 0.);
+        close(row[5], if (a, b) == (0, 0) { 1. } else { 0. });
+    }
+    let xf = cli("--pxf", &["--source", "signal", "--sideband", "-1,1"]);
+    let cards = format!("{hb}\nx (out 0) qpxf freq=fc iprobe=signal refsideband=[-1 1]");
+    assert_eq!(xf, success(run(&cards, &[])));
+    assert!(xf.contains("1234,-1,1,26234,\"signal\",\"V/V\""));
+    close(cell(&xf, 0, "real"), 0.);
+    close(
+        cell(&success(run(&cards, &["--sideband", "0,0"])), 0, "real"),
+        0.5,
+    );
+    let ranged = format!("{hb}\nx (out 0) qpxf values=[fc 1567] maxsideband=[1 0] iprobe=signal");
+    let data = success(run(&ranged, &["--format", "json"]));
+    let data = json::parse(&data);
+    let rows = data["rows"].array();
+    assert_eq!(rows.len(), 6);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            (row.at(0), row.at(1), row.at(2)),
+            ([1234., 1567.][i / 3], (i % 3) as f64 - 1., 0.)
+        );
+    }
+    for (args, error) in [
+        (&["--pac", "1234", "--sideband", "1"][..], "K1,K2"),
+        (
+            &["--pxf", "1234", "--sideband", "2,2"],
+            "outside HB lattice",
+        ),
+        (
+            &[
+                "--pac", "--start", "1234", "--stop", "12500", "--points", "2",
+            ],
+            "overlapping",
+        ),
+    ] {
+        let result = run("", &[&grid[..], args].concat());
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(error),
+            "{result:?}"
+        );
+    }
+}
+#[path = "sp/hbsp.rs"]
+mod hbsp;

@@ -436,3 +436,6 @@ fn detects_narrow_conduction_between_staggered_samples() -> Result<()> {
     assert!(error.to_string().contains("harmonic truncation"), "{error}");
     Ok(())
 }
+
+#[path = "support/auto_hb.rs"]
+mod auto_hb;

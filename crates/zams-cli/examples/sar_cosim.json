@@ -1,0 +1,7 @@
+{
+  "vdd": "vdd",
+  "low_ratio": 0.48,
+  "high_ratio": 0.52,
+  "d2a": [{"port": "trial", "nodes": ["b0", "b1", "b2"]}],
+  "a2d": [{"port": "cmp", "node": "cmp"}]
+}

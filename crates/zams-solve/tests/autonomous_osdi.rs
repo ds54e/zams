@@ -38,6 +38,14 @@ fn oscillator(root: &Path, lc: bool) -> String {
 }
 
 fn seeded(spice: &zams_solve::SpiceDeck, lc: bool) -> Result<(Simulator, AutonomousShooting)> {
+    seeded_after(spice, lc, 3e-9)
+}
+
+fn seeded_after(
+    spice: &zams_solve::SpiceDeck,
+    lc: bool,
+    settle: f64,
+) -> Result<(Simulator, AutonomousShooting)> {
     let circuit = unsafe { spice.build_circuit()? };
     let probe = circuit.node("x").unwrap();
     let mut sim = Simulator::new(
@@ -55,9 +63,12 @@ fn seeded(spice: &zams_solve::SpiceDeck, lc: bool) -> Result<(Simulator, Autonom
     let mut hits = Vec::new();
 
     while hits.len() < 6 {
-        assert!(sim.time < 8e-9, "oscillator startup failed: {hits:?}");
-        let (s, _) = sim.step(8e-9)?;
-        if (!lc || s.start > 3e-9) && s.first[probe.0] < cross && s.last[probe.0] >= cross {
+        assert!(
+            sim.time < settle + 5e-9,
+            "oscillator startup failed: {hits:?}"
+        );
+        let (s, _) = sim.step(settle + 5e-9)?;
+        if (!lc || s.start > settle) && s.first[probe.0] < cross && s.last[probe.0] >= cross {
             hits.push(s.end);
         }
     }
@@ -181,5 +192,148 @@ fn psp103_white_phase_diffusion_mesh_convergence() -> Result<()> {
     let fine = level(2 * cfg.intervals)?;
     eprintln!("PSP103 LC phase noise at 1 MHz, N {coarse:.6} dBc/Hz, 2N {fine:.6} dBc/Hz");
     assert!((coarse - fine).abs() <= 0.2, "{coarse} vs {fine}");
+    Ok(())
+}
+
+#[test]
+fn psp103_auto_hb_lc_against_shooting() -> Result<()> {
+    let root = osdi_dir::osdi_dir();
+    if osdi_dir::configured_dir().is_none() && !root.try_exists()? {
+        eprintln!("OSDI oscillator gate skipped because the model bundle is unavailable");
+        return Ok(());
+    }
+    // Loading the tank keeps transistor conduction smooth enough for K=31.
+    // The shooting reference uses the identical load and a separate startup kick.
+    let deck = oscillator(&root.canonicalize()?, true).replace("R1 x y 12k", "R1 x y 1500");
+    let dc_deck = deck
+        .lines()
+        .filter(|line| !line.starts_with("Ik "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dc_spice = parse_spice_str(&format!("{dc_deck}\n.endc\n.end\n"), None)?;
+    let circuit = unsafe { dc_spice.build_circuit()? };
+    let cfg = zams_solve::AutoHb {
+        probe: (circuit.node("x").unwrap(), circuit.node("y").unwrap()),
+        frequency_band_hz: (2e9, 12e9),
+        initial_amplitude: 0.02,
+        harmonics: 31,
+    };
+    circuit.set_osdi_workers(1);
+    let hb = circuit.harmonic_balance_auto(cfg)?;
+    let rejection = circuit.hb_auto_pnoise(&hb).unwrap_err();
+    assert!(
+        rejection.to_string().contains("declared 1/f"),
+        "{rejection}"
+    );
+    // Flicker blocks a noise spectrum, while the deterministic PPV and tuning
+    // derivatives remain meaningful for this differential, nonlinear tank.
+    let ppv = circuit.hb_auto_adjoint(&hb)?;
+    assert!(ppv.mu.abs() <= 1e-9 && ppv.normalization_error <= 1e-6);
+    let step = 1e-4;
+    for (name, net, bias) in [("vtune", "Vtune tune", 1.8), ("vdd", "Vdd rail", 1.2)] {
+        let frequency = |v: f64| -> Result<f64> {
+            let deck = dc_deck.replace(&format!("{net} 0 {bias}"), &format!("{net} 0 {v}"));
+            let spice = parse_spice_str(&format!("{deck}\n.endc\n.end\n"), None)?;
+            let perturbed = unsafe { spice.build_circuit()? };
+            Ok(perturbed.harmonic_balance_auto(cfg)?.frequency_hz)
+        };
+        let reference = (frequency(bias + step)? - frequency(bias - step)?) / (2. * step);
+        let gain = ppv.source_sensitivities[name];
+        assert!(
+            (gain / reference - 1.).abs() <= 1e-6,
+            "{name}: {gain} vs {reference} Hz/V"
+        );
+    }
+    circuit.set_osdi_workers(20);
+    let parallel = circuit.harmonic_balance_auto(cfg)?;
+    let replay = circuit.hb_auto_adjoint(&parallel)?;
+    assert_eq!(replay.mu.to_bits(), ppv.mu.to_bits());
+    for (a, b) in ppv
+        .harmonics
+        .iter()
+        .flatten()
+        .zip(replay.harmonics.iter().flatten())
+    {
+        assert_eq!(
+            [a.re.to_bits(), a.im.to_bits()],
+            [b.re.to_bits(), b.im.to_bits()]
+        );
+    }
+    for name in ["vtune", "vdd"] {
+        assert_eq!(
+            ppv.source_sensitivities[name].to_bits(),
+            replay.source_sensitivities[name].to_bits()
+        );
+    }
+    assert_eq!(hb.frequency_hz.to_bits(), parallel.frequency_hz.to_bits());
+    for (a, b) in hb
+        .harmonics
+        .iter()
+        .flatten()
+        .zip(parallel.harmonics.iter().flatten())
+    {
+        assert_eq!(
+            [a.re.to_bits(), a.im.to_bits()],
+            [b.re.to_bits(), b.im.to_bits()]
+        );
+    }
+    let spice = parse_spice_str(&format!("{deck}.endc\n.end\n"), None)?;
+    let (sim, mut shooting) = seeded_after(&spice, true, 18e-9)?;
+    shooting.min_swing = 0.05;
+    let orbit = AutonomousOrbit::shoot(&sim, shooting)?;
+    let err = (hb.frequency_hz * orbit.period - 1.).abs();
+    eprintln!(
+        "PSP103 autonomous HB {} Hz, shooting {} Hz, relative error {err:e}",
+        hb.frequency_hz,
+        1. / orbit.period
+    );
+    assert!(err <= 1e-3);
+    Ok(())
+}
+
+#[test]
+fn psp103_ring_hb_flicker() -> Result<()> {
+    let root = osdi_dir::osdi_dir();
+    if osdi_dir::configured_dir().is_none() && !root.try_exists()? {
+        return Ok(());
+    }
+    // Resistive loading between stages limits the swing for K=31.
+    let deck = oscillator(&root.canonicalize()?, false)
+        .lines()
+        .filter(|line| !line.starts_with("Ik "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(" 10f", " 100f")
+        .replace(
+            ".control",
+            "R1 x y 33.5k\nR2 y z 33.5k\nR3 z x 33.5k\n.control",
+        );
+    let spice = parse_spice_str(&format!("{deck}\n.endc\n.end\n"), None)?;
+    let c = unsafe { spice.build_circuit()? };
+    let cfg = zams_solve::AutoHb {
+        probe: (c.node("x").unwrap(), zams_solve::GROUND),
+        frequency_band_hz: (1e8, 8e8),
+        initial_amplitude: 0.005,
+        harmonics: 31,
+    };
+    let solve = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance_auto(cfg)?;
+        // Test the close-in asymptote where white timing diffusion is negligible.
+        let a = c.hb_auto_pnoise_at(&hb, 0.1)?;
+        let b = c.hb_auto_pnoise_at(&hb, 1.)?;
+        let total = b.l_dbc_per_hz - a.l_dbc_per_hz;
+        let flicker = 10. * (b.flicker_phase_psd / a.flicker_phase_psd).log10();
+        eprintln!("PSP103 ring {workers}T: total {total:.10}, flicker {flicker:.10} dB/dec");
+        assert!((total + 30.).abs() < 1e-6 && (flicker + 30.).abs() < 1e-6);
+        Ok([a, b].map(|p| {
+            [
+                p.phase_psd.to_bits(),
+                p.flicker_phase_psd.to_bits(),
+                p.l_dbc_per_hz.to_bits(),
+            ]
+        }))
+    };
+    assert_eq!(solve(1)?, solve(20)?);
     Ok(())
 }

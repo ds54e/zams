@@ -562,6 +562,9 @@ fn crowding(ratio: f64) -> (f64, f64) {
 }
 
 impl DeviceEval for Bjt {
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         let m = self.model;

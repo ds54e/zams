@@ -45,7 +45,30 @@ pub(crate) struct NoiseEntry {
     transfer: NoiseTransfer,
 }
 
+/// Spectral support declared by an OSDI descriptor, independent of bias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoiseCapability {
+    Unknown,
+    WhiteOnly,
+    Colored,
+}
+
 impl Model {
+    pub(crate) fn noise_capability(&self) -> NoiseCapability {
+        if !self.noise_sources.is_empty() && !self.typed_noise {
+            NoiseCapability::Unknown
+        } else if self.noise.iter().any(|entry| {
+            matches!(
+                entry.transfer,
+                NoiseTransfer::Flicker | NoiseTransfer::Colored
+            )
+        }) {
+            NoiseCapability::Colored
+        } else {
+            NoiseCapability::WhiteOnly
+        }
+    }
+
     pub(crate) unsafe fn read_noise(&mut self, d: &OsdiDescriptor04) -> Result<()> {
         self.load_noise04 = d.base.load_noise;
         self.typed_noise = !d.noise_source_type.is_null();

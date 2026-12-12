@@ -100,6 +100,7 @@ fn fixtures() -> &'static Fixtures {
                 "flat_flow",
                 vec!["-DVERSION_04", "-DCOLORED_FLOW", "-DFLAT_FLOW_FD"],
             ),
+            ("zero_flicker", vec!["-DVERSION_04", "-DZERO_COLORED_PSD"]),
             ("band_colored", vec!["-DVERSION_04", "-DBAND_COLORED_PSD"]),
             ("colored_flow", vec!["-DVERSION_04", "-DCOLORED_FLOW"]),
             (
@@ -1159,6 +1160,48 @@ fn psp_param_probe_leaves_live_instance_intact() {
     }
     assert_eq!(device.snapshot().epoch(), epoch);
     assert_eq!(device.eval(&v, 0., ANALYSIS_TRAN).unwrap().f, before);
+}
+
+#[test]
+fn descriptor_rejection_includes_provably_zero_flicker_power() {
+    let mut arena = open("zero_flicker")
+        .unwrap()
+        .instance("resistor")
+        .unwrap()
+        .setup(300., &[0, GROUND], 1)
+        .unwrap();
+    assert!(!arena.white_noise(&[2.], 0.).unwrap().has_nonzero_colored);
+    assert_eq!(
+        arena.noise_capability(),
+        zams_osdi::NoiseCapability::Colored
+    );
+    let err = arena.require_white_noise_declarations().unwrap_err();
+    assert!(err.to_string().contains("declared 1/f"), "{err}");
+}
+
+#[test]
+fn noise_capability_distinguishes_empty_and_untyped_descriptors() {
+    let mut silent = open("resistor")
+        .unwrap()
+        .instance("resistor")
+        .unwrap()
+        .setup(300., &[0, GROUND], 1)
+        .unwrap();
+    assert_eq!(
+        silent.noise_capability(),
+        zams_osdi::NoiseCapability::WhiteOnly
+    );
+    let mut untyped = open("domains")
+        .unwrap()
+        .instance("domains")
+        .unwrap()
+        .setup(300., &[0, 1, 2], 3)
+        .unwrap();
+    assert_eq!(
+        untyped.noise_capability(),
+        zams_osdi::NoiseCapability::Unknown
+    );
+    assert!(untyped.require_white_noise_declarations().is_err());
 }
 
 #[test]

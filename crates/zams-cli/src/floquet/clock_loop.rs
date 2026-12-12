@@ -39,9 +39,10 @@ impl Bench {
 
     fn trace(&self, current: f64, phase: f64, voltage: f64, cycles: usize) -> Result<Vec<State>> {
         let pll = u8::from(matches!(self.kind, Kind::Pll));
+        let dir = Scratch::new()?;
         let run = self
             .prepared
-            .command()
+            .command(&dir, false)?
             .args([
                 format!("+PLL={pll}"),
                 format!("+CURRENT={current:.17e}"),

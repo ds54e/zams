@@ -1,0 +1,142 @@
+//! Resolve deck and command-line settings before circuit initialization.
+use crate::{deck::LoadedDeck, expr::scalar, Result};
+use std::collections::BTreeMap;
+use zams_solve::Config;
+
+type Map = BTreeMap<String, String>;
+
+pub(crate) fn spice_options(
+    args: &str,
+    bind: impl Fn(&str, &str) -> Result<String>,
+) -> Result<String> {
+    let fields = crate::front::tokens(args)?;
+    let mut options = Map::new();
+    crate::front::visit_assignments(&fields, |key, words| {
+        let key = key.to_ascii_lowercase();
+        let key = key.strip_prefix("noise").unwrap_or(&key);
+        if !matches!(key, "fmax" | "seed" | "scale") {
+            return Err(format!("unsupported .trannoise parameter {key}").into());
+        }
+        let raw = words.join(" ");
+        let val = if key == "seed" && raw.bytes().all(|b| b.is_ascii_digit()) {
+            raw.parse::<u64>()?.to_string()
+        } else {
+            bind(key, &raw)?
+        };
+        if options.insert(key.into(), val).is_some() {
+            return Err(format!("duplicate .trannoise {key}").into());
+        }
+        Ok(())
+    })?;
+    if options.is_empty() {
+        return Err("empty .trannoise card".into());
+    }
+    Ok(format!(
+        ".options {}",
+        options
+            .into_iter()
+            .map(|(k, v)| format!("trannoise_{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ))
+}
+
+pub(crate) fn integer_seed(x: f64) -> Result<u64> {
+    if !(0. ..=(1_u64 << 53) as f64).contains(&x) || x.fract() != 0. {
+        return Err(
+            "noise seed expression requires an exactly representable unsigned integer".into(),
+        );
+    }
+    Ok(x as u64)
+}
+
+fn setting<T: PartialEq>(
+    flags: &Map,
+    options: &Map,
+    name: &str,
+    parse: impl Fn(&str) -> Result<T>,
+) -> Result<Option<T>> {
+    let flag = format!("--noise-{name}");
+    let read = |v: &String| parse(v).map_err(|e| format!("{flag}: {e}"));
+    let cli = flags.get(&flag).map(read).transpose()?;
+    let card = options
+        .get(&format!("trannoise_{name}"))
+        .map(read)
+        .transpose()?;
+    if cli.is_some() && card.is_some() && cli != card {
+        return Err(format!("{flag} conflicts with the transient noise card").into());
+    }
+    Ok(cli.or(card))
+}
+
+pub(crate) fn reject_unsupported(deck: &zams_solve::SpiceDeck, command: &str) -> Result<()> {
+    if let Some(key) = deck.options.keys().find(|k| k.starts_with("trannoise_")) {
+        return Err(format!("{command} does not support transient noise ({key})").into());
+    }
+    Ok(())
+}
+
+impl LoadedDeck {
+    pub(crate) fn transient_config(&self) -> Result<Config> {
+        reject_unsupported(self, "this analysis")?;
+        Ok(self.base.transient_config()?)
+    }
+
+    pub(crate) fn noise_config(
+        &self,
+        circuit: &zams_solve::Circuit,
+        flags: &Map,
+        stop: f64,
+    ) -> Result<Config> {
+        let config = self.transient_noise_settings(flags, stop)?;
+        self.validate_noise_config(circuit, &config)?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate_noise_config(
+        &self,
+        circuit: &zams_solve::Circuit,
+        config: &Config,
+    ) -> Result<()> {
+        if config.noise_fmax.is_some() {
+            crate::periodic::noise::validate_native(self, circuit, true)?;
+            self.check_transient_noise()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transient_noise_settings(&self, flags: &Map, stop: f64) -> Result<Config> {
+        // This path consumes the noise settings before returning the configuration.
+        let mut config = self.base.transient_config()?;
+        let options = &self.options;
+        if let Some(key) = options.keys().find(|key| {
+            key.strip_prefix("trannoise_")
+                .is_some_and(|name| !matches!(name, "fmax" | "seed" | "scale"))
+        }) {
+            return Err(format!("unsupported transient noise option {key}").into());
+        }
+        let fmax = setting(flags, options, "fmax", scalar)?;
+        let seed = setting(flags, options, "seed", |v| Ok(v.parse::<u64>()?))?;
+        let scale = setting(flags, options, "scale", scalar)?;
+        let Some(fmax) = fmax else {
+            if seed.is_some() || scale.is_some() {
+                return Err("transient noise seed and scale require a noise fmax".into());
+            }
+            return Ok(config);
+        };
+        let scale = scale.unwrap_or(1.);
+        if fmax <= 0. || !(0.5 / fmax).is_finite() {
+            return Err("noise fmax must define a finite positive cell width".into());
+        }
+        if fmax * stop > 5_000_000. {
+            return Err("transient noise exceeds the limit of 1e7 cells (2*fmax*tstop)".into());
+        }
+        if scale < 0. {
+            return Err("noise scale must be nonnegative".into());
+        }
+        config.white_noise_seed = Some(seed.unwrap_or(0));
+        config.noise_fmax = Some(fmax);
+        config.noise_scale = scale;
+        Ok(config)
+    }
+}

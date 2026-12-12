@@ -7,10 +7,37 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransitionId(pub(crate) usize);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Target {
+    Constant(f64),
+    Voltage(Node, Node),
+}
+
+impl Target {
+    pub(crate) fn sample(self, x: &[f64]) -> Result<f64> {
+        match self {
+            Self::Constant(v) => Ok(v),
+            Self::Voltage(p, n) => {
+                if [p, n]
+                    .iter()
+                    .any(|&pin| pin != crate::GROUND && pin.0 >= x.len())
+                {
+                    return Err(error("unknown VAMS sample node"));
+                }
+                let v = crate::voltage(x, p) - crate::voltage(x, n);
+                if !v.is_finite() {
+                    return Err(error("non-finite VAMS voltage sample"));
+                }
+                Ok(v)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Assignment {
     pub id: TransitionId,
-    pub target: f64,
+    pub target: Target,
     pub source: Option<SourceLine>,
 }
 
@@ -28,6 +55,64 @@ pub(crate) struct Transition {
 }
 
 impl Transition {
+    pub(crate) fn encode(&self, w: &mut crate::disk_io::Encoder) -> Result<()> {
+        w.float(self.target);
+        w.word(self.points.len() as u64);
+        for &(time, value) in &self.points {
+            w.float(time);
+            w.float(value);
+        }
+        w.word(self.writers.len() as u64);
+        for (time, writer) in &self.writers {
+            w.float(*time);
+            w.flag(writer.is_some());
+            if let Some(source) = writer {
+                w.blob(
+                    source
+                        .file
+                        .to_str()
+                        .ok_or_else(|| error("non-UTF-8 transition source path"))?
+                        .as_bytes(),
+                );
+                w.word(source.line as u64);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn decode(&mut self, r: &mut crate::disk_io::Decoder) -> Result<()> {
+        use crate::disk_io::invalid;
+        self.target = r.finite()?;
+        self.points = (0..r.count(16)?)
+            .map(|_| Ok((r.float()?, r.float()?)))
+            .collect::<Result<_>>()?;
+        if self.points.is_empty()
+            || !self
+                .points
+                .iter()
+                .all(|(t, v)| t.is_finite() && v.is_finite())
+            || self.points.windows(2).any(|p| p[0].0 >= p[1].0)
+        {
+            return Err(invalid());
+        }
+        self.writers = (0..r.count(9)?)
+            .map(|_| {
+                let time = r.nonnegative()?;
+                let writer = r
+                    .flag()?
+                    .then(|| {
+                        let path = std::str::from_utf8(r.blob()?).map_err(|_| invalid())?;
+                        Ok(SourceLine {
+                            file: std::path::Path::new(path).into(),
+                            line: r.size()?,
+                        })
+                    })
+                    .transpose()?;
+                Ok((time, writer))
+            })
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
     pub(crate) fn bandwidth(&self) -> f64 {
         0.35 / self.rise.min(self.fall)
     }
@@ -268,8 +353,11 @@ mod tests {
             Source::Pwl(vec![(0., -1.), (1., 0.), (2., -1.), (3., 0.), (5., 0.5)]),
         );
         let id = b.transition_voltage(out, GROUND, 0., 0., 0.25, 0.5)?;
+        let held = b.node("held");
+        let sampled = b.transition_voltage(held, GROUND, -1., 0., 0.25, 0.5)?;
         let mut g = guard(vin, 0., EventKind::Rising);
         g.drive_transition(id, 1.)?;
+        g.drive_transition_sampled_at(sampled, vin, GROUND, None)?;
         let mut sim = Simulator::new(
             b.build()?,
             Config {
@@ -288,6 +376,7 @@ mod tests {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].time, 3.);
             assert_eq!(sim.voltage(out), 0.5);
+            assert_eq!(sim.voltage(held), -0.5);
             sim.restore(&mark)?;
         }
         Ok(())
@@ -311,6 +400,51 @@ mod tests {
         assert_eq!(sim.voltage(out), 2.);
         assert_eq!(sim.initial_events().count(), 1);
         assert!(sim.advance(1e-10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_transition_uses_dc_and_right_limit_jump_voltages() -> Result<()> {
+        let build = |reverse| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [p, n, out] = ["p", "n", "out"].map(|name| b.node(name));
+            b.voltage(n, GROUND, Source::Dc(0.25));
+            b.resistor(p, n, 1.);
+            let port = b.norton_port_between(p, n, None, 1., 0.)?;
+            let id = b.transition_voltage(out, GROUND, -1., 0.5, 0.25, 0.25)?;
+            let mut above = guard(n, 0., EventKind::Above);
+            above.drive_transition_sampled_at(id, GROUND, n, None)?;
+            let mut edge = guard(p, 0.5, EventKind::Rising);
+            let (p, n) = if reverse { (n, p) } else { (p, n) };
+            edge.drive_transition_sampled_at(id, p, n, None)?;
+            let sim = Simulator::new(
+                b.build()?,
+                Config {
+                    adaptive: false,
+                    initial_step: 0.25,
+                    max_step: 0.25,
+                    ..Default::default()
+                },
+                vec![above, edge],
+                true,
+            )?;
+            Ok((sim, port, out))
+        };
+        let (mut sim, port, out) = build(false)?;
+        assert_eq!(sim.voltage(out), -0.25);
+        sim.advance(0.25)?;
+        assert_eq!(sim.set_norton_drive(port, 0., 1.)?.len(), 1);
+        sim.advance(0.5)?;
+        // The input moves again during the delay, without another rising edge.
+        assert!(sim.set_norton_drive(port, 0., 2.)?.is_empty());
+        sim.advance(1.)?;
+        assert_eq!(sim.voltage(out), 1.);
+
+        let original = crate::AnalogSolverBridge::new(build(false)?.0, 1., 2)?;
+        let mut reversed = crate::AnalogSolverBridge::new(build(true)?.0, 1., 2)?;
+        assert!(reversed
+            .restore_checkpoint(&original.checkpoint()?)
+            .is_err());
         Ok(())
     }
 }

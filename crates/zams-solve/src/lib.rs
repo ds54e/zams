@@ -24,6 +24,8 @@ pub mod linear;
 mod lumped;
 mod netlist;
 mod noise;
+mod norton_ramp;
+use norton_ramp::NortonRamp;
 pub mod passive;
 mod postmortem;
 pub use postmortem::{FailureHistory, FAILURE_CAPACITY};

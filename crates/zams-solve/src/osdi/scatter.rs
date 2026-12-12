@@ -10,7 +10,7 @@ const PRIVATE: u32 = 1 << 31;
 const REACTIVE: u32 = 1 << 31; // source descriptor, independent of destination flags
 const FIRST: u32 = 1 << 30;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
     Flow,
     Charge,
@@ -19,21 +19,26 @@ enum Field {
 }
 use Field::*;
 
-#[derive(Default)]
-struct Batch {
+#[derive(Debug, Default)]
+struct BatchPlan {
     color: usize,
     ops: [Vec<(u32, u32)>; 4],
     device_offsets: Vec<[usize; 4]>,
     charge_len: usize,
     shared: Vec<(Field, usize)>,
+}
+#[derive(Clone, Debug)]
+struct Batch {
+    plan: Arc<BatchPlan>,
     sums: Vec<[f64; 3]>,
     limited: bool,
     bound: f64,
 }
+#[derive(Clone, Debug)]
 pub(super) struct Colors {
     batches: Vec<Batch>,
     count: usize,
-    clear: [Vec<usize>; 4],
+    clear: Arc<[Vec<usize>; 4]>,
 }
 
 // Keep the lifetime of each exclusive slice in its handle. Only Colors::run
@@ -109,7 +114,12 @@ impl Targets<'_> {
 }
 
 impl Colors {
-    pub(super) fn new(devices: &[Instance], n: usize, nr: usize, nq: usize) -> Option<Self> {
+    pub(super) fn new(
+        devices: &[Arc<InstanceSlots>],
+        n: usize,
+        nr: usize,
+        nq: usize,
+    ) -> Option<Self> {
         if [n, nr, nq].iter().any(|&len| len >= FIRST as usize)
             || devices.iter().any(|d| {
                 d.static_slots
@@ -120,7 +130,7 @@ impl Colors {
             return None;
         }
         let base = [0, n, 2 * n, 2 * n + nr];
-        let visits = |dev: &Instance, op: &mut dyn FnMut(Field, usize, usize)| {
+        let visits = |dev: &InstanceSlots, op: &mut dyn FnMut(Field, usize, usize)| {
             for (k, (&i, &q)) in dev.rows.iter().zip(&dev.charge_rows).enumerate() {
                 op(Flow, k, i);
                 if q != GROUND {
@@ -159,7 +169,7 @@ impl Colors {
         let mut private_index = vec![0; last.len()];
         last.fill(usize::MAX);
         for (id, group) in devices.chunks(BATCH).enumerate() {
-            let mut batch = Batch {
+            let mut batch = BatchPlan {
                 charge_len: group.iter().map(|d| d.rows.len()).sum(),
                 ..Default::default()
             };
@@ -200,7 +210,6 @@ impl Colors {
             for k in public {
                 *used[k].iter_mut().find(|c| **c == usize::MAX).unwrap() = batch.color;
             }
-            batch.sums.resize(batch.shared.len(), [0.; 3]);
             batches.push(batch);
         }
         // Identify the first writer in dispatch order. All-active passes
@@ -226,8 +235,16 @@ impl Colors {
                 .collect()
         });
         Some(Self {
-            clear,
-            batches,
+            clear: Arc::new(clear),
+            batches: batches
+                .into_iter()
+                .map(|plan| Batch {
+                    sums: vec![[0.; 3]; plan.shared.len()],
+                    plan: Arc::new(plan),
+                    bound: f64::INFINITY,
+                    limited: false,
+                })
+                .collect(),
             count: num_colors,
         })
     }
@@ -292,9 +309,9 @@ impl Colors {
             .zip(arenas.chunks_mut(BATCH))
             .enumerate()
         {
-            let (local, tail) = rest.split_at_mut(batch.charge_len);
+            let (local, tail) = rest.split_at_mut(batch.plan.charge_len);
             rest = tail;
-            colors[batch.color].push((id, batch, devs, arenas, local));
+            colors[batch.plan.color].push((id, batch, devs, arenas, local));
         }
         for jobs in &mut colors {
             crate::linear::parallel_batches(jobs, workers, |(id, batch, devs, arenas, local)| {
@@ -323,14 +340,14 @@ impl Colors {
                 };
                 for (j, (dev, arena)) in devs.iter_mut().zip(arenas.iter_mut()).enumerate() {
                     let Some(out) = evaluate(*id * BATCH + j, arena, dev, &mut scratch)? else {
-                        offset += dev.rows.len();
+                        offset += dev.slots.rows.len();
                         continue;
                     };
                     let _scatter = crate::profiling::Stage::Scatter.enter();
                     let terms = |f: Field| {
                         let field = f as usize;
-                        &batch.ops[field]
-                            [batch.device_offsets[j][field]..batch.device_offsets[j + 1][field]]
+                        &batch.plan.ops[field][batch.plan.device_offsets[j][field]
+                            ..batch.plan.device_offsets[j + 1][field]]
                     };
                     batch.limited |= out.limited;
                     if let Some(h) = out.bound_step {
@@ -374,7 +391,7 @@ impl Colors {
         let mut limited = false;
         let mut bound = f64::INFINITY;
         for batch in &self.batches {
-            for (&(f, s), &v) in batch.shared.iter().zip(&batch.sums) {
+            for (&(f, s), &v) in batch.plan.shared.iter().zip(&batch.sums) {
                 if matches!(f, Flow | Charge) || jac && (f != ChargeJac || combined.is_none()) {
                     // SAFETY: all color barriers have completed.
                     unsafe { dst.write(f, s, v, false) }

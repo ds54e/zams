@@ -25,7 +25,7 @@ pub(crate) use passivity::sigma;
 mod rlgc;
 mod segmented;
 pub(crate) use rlgc::LegacyLines;
-pub use rlgc::{DjordjevicSarkar, RlgcLine, RlgcModel};
+pub use rlgc::{DjordjevicSarkar, ModalLine, RlgcLine, RlgcModel};
 mod transient;
 pub(crate) use transient::Channel;
 pub use transient::WaveState;

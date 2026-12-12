@@ -266,10 +266,10 @@ fn logic_width_and_real_equality_preserve_representation() {
         AmsValue::Norton { g: -0.0, j: 0.0 },
         AmsValue::Norton { g: 0.0, j: -0.0 }
     );
-    assert_eq!(
-        AmsValue::norton(-0.0, -0.0),
-        AmsValue::Norton { g: 0.0, j: 0.0 }
-    );
+    let AmsValue::Norton { g, j } = AmsValue::norton(-0.0, -0.0) else {
+        unreachable!()
+    };
+    assert_eq!((g.to_bits(), j.to_bits()), (0, 0));
     assert_eq!(
         AmsValue::canonical_f64_bits(-0.0),
         AmsValue::canonical_f64_bits(0.0)

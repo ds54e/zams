@@ -8,14 +8,16 @@ use crate::{
     expr::scalar,
     parse_flags, Result,
 };
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 use zams_solve::{
     floquet::{ForcedOrbit, NoiseReadout, Shooting},
-    Circuit, Complex64, Method, Node, GROUND,
+    Circuit, Complex64, Config, Method, Node, Simulator, GROUND,
 };
 
 const HELP: &str = "zams pss --netlist FILE --period T --probe 'v(out)'
 zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
+zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
+HB returns one period starting at the positive cosine phase of the probe fundamental.
 zams pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
 zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ [--readout average|sampled]
 
@@ -27,6 +29,13 @@ is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
 Use --top-k 0 for totals alone. Nonzero diode KF or evaluated colored OSDI
 noise is an error. Startup options are the same as for autonomous PSS.
+
+For autonomous HB PNoise, add --engine hb and supply --fund HZ (or --period T)
+and --harmonics K, or use an autonomous HB card. --frequency accepts a list
+of offsets. --start/--stop select an offset sweep in this mode. --jitter-band
+LO,HI sets the RMS timing jitter integration limits in Hz (default offset span).
+--sens Vtune,Vdd adds signed df0/dp in Hz/V for tuning and supply voltages.
+HB returns totals and rejects models declaring colored noise, even at zero power.
 
 Use --osdi FILE to load a native model library, --parasitics FILE for extracted RC,
 and --typed-vams FILE [--top MODULE] for a typed current law.
@@ -146,7 +155,15 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         "--max-newton",
     ];
     if matches!(cmd, "pss" | "pnoise") {
-        allowed.push("--autonomous");
+        allowed.extend([
+            "--autonomous",
+            "--engine",
+            "--fund",
+            "--harmonics",
+            "--cross-check",
+            "--initial-amplitude",
+            "--threads",
+        ]);
     }
     if cmd != "pss" {
         allowed.push("--frequency");
@@ -155,13 +172,63 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         allowed.extend(["--source", "--sideband"]);
     }
     if cmd == "pnoise" {
-        allowed.extend(["--readout", "--top-k"]);
+        allowed.extend([
+            "--readout",
+            "--top-k",
+            "--jitter-band",
+            "--sens",
+            "--format",
+            "--stop",
+            "--points",
+            "--scale",
+        ]);
     }
-    let Some(flags) = parse_flags(args, &allowed)? else {
+    let Some(mut flags) = parse_flags(args, &allowed)? else {
         println!("{HELP}");
         return Ok(());
     };
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
+    match flags.get("--engine").map(String::as_str) {
+        Some("hb") if flags.contains_key("--autonomous") => {
+            if flags.contains_key("--readout") {
+                return Err("--readout is only supported for forced PNoise".into());
+            }
+            if ["--method", "--max-newton"]
+                .iter()
+                .any(|k| flags.contains_key(*k))
+                || (cmd == "pss" && flags.contains_key("--start"))
+            {
+                return Err("autonomous HB does not take shooting startup options".into());
+            }
+            if cmd == "pnoise" {
+                crate::analysis::hb::period_estimate(&mut flags)?;
+                return crate::analysis::hb_pnoise(flags);
+            }
+            let deck = load_analysis_deck(Path::new(get("--netlist")?), &flags, false)?;
+            return crate::analysis::hb::pss(&deck, flags);
+        }
+        Some("hb") => return Err("--engine hb requires --autonomous".into()),
+        None | Some("shooting") => (),
+        _ => return Err("--engine requires hb or shooting".into()),
+    }
+    if [
+        "--jitter-band",
+        "--sens",
+        "--format",
+        "--stop",
+        "--points",
+        "--scale",
+        "--cross-check",
+        "--initial-amplitude",
+        "--fund",
+        "--harmonics",
+        "--threads",
+    ]
+    .iter()
+    .any(|k| flags.contains_key(*k))
+    {
+        return Err("harmonic balance options require --autonomous --engine hb".into());
+    }
     if flags.contains_key("--autonomous") {
         let options = autonomous::Options::parse(&flags)?;
         if cmd == "pnoise" {
@@ -180,10 +247,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         }
         return Ok(());
     }
-    let period = scalar(get("--period")?)?;
-    if !period.is_finite() || period <= 0. {
-        return Err("period must be positive and finite".into());
-    }
+    let period = forced_period(get("--period")?)?;
     let start = autonomous::start(&flags)?;
     let mut deck = load_analysis_deck(Path::new(get("--netlist")?), &flags, cmd == "pnoise")?;
     if cmd == "pnoise" && deck.elements().iter().any(|e| matches!(e.kind, 'o' | 't')) {
@@ -205,16 +269,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     if flags.contains_key("--top-k") {
         return Err("--top-k requires autonomous or native-line PNoise".into());
     }
-    let mut config = deck.transient_config()?;
-    let method = flags.get("--method").or_else(|| deck.options.get("method"));
-    config.method = match method.map(|m| m.to_ascii_lowercase()).as_deref() {
-        None | Some("trbdf2") => Method::TrBdf2,
-        Some("be") => Method::BackwardEuler,
-        _ => return Err("forced shooting supports --method be or trbdf2".into()),
-    };
-    config.adaptive = false;
-    config.max_step = config.max_step.min(period / 32.);
-    config.initial_step = config.max_step;
+    let config = forced_config(&deck, period, &flags)?;
     let (circuit, typed_noise) = if cmd == "pnoise" {
         deck.noise_circuit()?
     } else {
@@ -228,16 +283,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     if output == GROUND {
         return Err("periodic analysis requires a non-ground probe".into());
     }
-    let orbit = ForcedOrbit::shoot(
-        &sim,
-        Shooting {
-            period,
-            max_newton: flags.get("--max-newton").map_or(Ok(10), |s| s.parse())?,
-            atol: 1e-9,
-            rtol: 1e-7,
-        },
-    )?;
-    resistances.check_orbit(orbit.samples())?;
+    let orbit = shoot(&sim, period, &flags, &resistances)?;
     eprintln!(
         "newton_iterations={} scaled_closure={:.8e}",
         orbit.newton_iterations(),
@@ -286,4 +332,49 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn forced_period(value: &str) -> Result<f64> {
+    let period = scalar(value)?;
+    if !period.is_finite() || period <= 0. {
+        return Err("period must be positive and finite".into());
+    }
+    Ok(period)
+}
+
+pub(super) fn forced_config(
+    deck: &LoadedDeck,
+    period: f64,
+    flags: &BTreeMap<String, String>,
+) -> Result<Config> {
+    let mut config = deck.transient_config()?;
+    let method = flags.get("--method").or_else(|| deck.options.get("method"));
+    config.method = match method.map(|m| m.to_ascii_lowercase()).as_deref() {
+        None | Some("trbdf2") => Method::TrBdf2,
+        Some("be") => Method::BackwardEuler,
+        _ => return Err("forced shooting supports --method be or trbdf2".into()),
+    };
+    config.adaptive = false;
+    config.max_step = config.max_step.min(period / 32.);
+    config.initial_step = config.max_step;
+    Ok(config)
+}
+
+pub(super) fn shoot(
+    sim: &Simulator,
+    period: f64,
+    flags: &BTreeMap<String, String>,
+    resistances: &crate::devices::resistance::Resistances,
+) -> Result<ForcedOrbit> {
+    let orbit = ForcedOrbit::shoot(
+        sim,
+        Shooting {
+            period,
+            max_newton: flags.get("--max-newton").map_or(Ok(10), |s| s.parse())?,
+            atol: 1e-9,
+            rtol: 1e-7,
+        },
+    )?;
+    resistances.check_orbit(orbit.samples())?;
+    Ok(orbit)
 }

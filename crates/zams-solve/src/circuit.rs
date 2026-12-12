@@ -1,20 +1,38 @@
 use crate::postmortem::{NewtonEvidence, StageFailure, TopFive};
+use crate::NortonRamp;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::atomic::AtomicBool;
 use zams_osdi::SlotClass;
 #[path = "hb.rs"]
 mod hb;
-pub use hb::{HarmonicBalance, HbNoisePoint};
+#[cfg(test)]
+pub(crate) use hb::fft;
+pub use hb::{
+    AutoHb, EnvelopeOptions, EnvelopeTrace, EnvelopeWork, HarmonicBalance, HbAdjoint,
+    HbCrossNoisePoint, HbMismatch, HbMismatchParameter, HbMismatchPoint, HbNoisePoint,
+    HbPhaseNoisePoint, HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, LoadPullPoint,
+    QpHarmonicBalance, QpLattice, QpOptions,
+};
 #[path = "lti.rs"]
 mod lti;
-pub use lti::{NoisePoint, PortPoint, StabilityPoint, XfPoint, XfSource, XfTable};
+pub use lti::{NoisePoint, PoleZero, PortPoint, StabilityPoint, XfPoint, XfSource, XfTable};
 #[path = "sens.rs"]
 mod sens;
-pub use sens::{SensitivityPoint, SensitivityTable};
+pub use sens::{
+    AcMismatch, AcMismatchParameter, AcMismatchPoint, AcMismatchPolar, AcRatioMismatch,
+    AcRatioMismatchPoint, DcMismatch, DcMismatchAxis, DcMismatchContribution, DcMismatchDerivative,
+    DcMismatchFactor, DcMismatchParameter, DcMismatchProjection, IqImbalance, SensitivityPoint,
+    SensitivityTable, StbMetric, StbMismatch, StbMismatchPoint, XfPath,
+};
 #[path = "sweep.rs"]
 mod sweep;
 pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunction};
 
+#[path = "circuit_components.rs"]
+mod circuit_components;
+pub use circuit_components::{
+    BoundaryVeto, BoundaryVetoReason, CircuitComponents, DcBoundary, IslandReport,
+};
 #[path = "circuit_fork.rs"]
 mod circuit_fork;
 #[path = "tline.rs"]
@@ -33,14 +51,14 @@ mod osdi;
 pub(crate) use crate::tral::TralImage;
 pub use crate::tral::{TralConfig, TralStats};
 use crate::{
-    api::Coupling,
+    api::{AmsValue, Coupling},
     device::{
         Bjt, Breakdown, DeviceEval, DiodeCapacitance, DiodeCharge, DiodeModel, EvalPoint,
         LocalStamp, Mos1, NonlinearCapacitor, NonlinearDiode, PowerLaw,
     },
     driver_breaks::Drivers,
     error,
-    linear::{Backend, Factorization, Matrix, Metrics},
+    linear::{all_rows, Backend, Factorization, Matrix, Metrics},
     PortReports, Result, SsL2e,
 };
 pub(crate) use osdi::{is_fatal_osdi_error, native_error};
@@ -312,7 +330,7 @@ impl Device {
     }
 
     fn require_white(&self, local: &[f64], dim: usize, analysis: &str) -> Result<()> {
-        if self.0.declares_flicker_noise() {
+        if self.0.noise_capability() == crate::NoiseCapability::Colored {
             return Err(error(format!(
                 "{analysis} does not support a declared 1/f flicker noise source"
             )));
@@ -354,24 +372,70 @@ impl std::fmt::Debug for SmoothCurrent {
             .finish()
     }
 }
-/// Index of a ground-referenced DE/MS Norton boundary.
+/// Index of a DE/MS Norton boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NortonPortId(pub(crate) usize);
 pub const DEFAULT_NORTON_G_PUB: f64 = 1e-3;
 
-#[derive(Clone, Copy, Debug)]
+/// Which voltage-level crossings publish. The band follows both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NortonDirection {
+    #[default]
+    Both,
+    Rise,
+    Fall,
+}
+
+impl NortonDirection {
+    pub(crate) fn accepts(self, rising: bool) -> bool {
+        self == Self::Both || (self == Self::Rise) == rising
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct NortonPort {
     pub node: Node,
+    pub return_node: Node,
+    pub ref_node: Node,
+    pub levels: Arc<[f64]>,
+    pub direction: NortonDirection,
+    pub slope: Option<f64>,
     pub g_pub: f64,
     pub delta_abs: f64,
     pub delta_rel: f64,
+    pub transition: f64,
 }
 
-pub(crate) fn validate_norton_drive(g: f64, j: f64) -> Result<()> {
+impl NortonPort {
+    fn stencil(&self) -> Stencil {
+        stencil(self.node, self.return_node, self.return_node)
+    }
+
+    pub(crate) fn terminal_voltage(&self, x: &[f64]) -> f64 {
+        x[self.node.0] - voltage(x, self.return_node)
+    }
+
+    pub(crate) fn dense_voltage(&self, step: &crate::DenseStep, u: f64) -> f64 {
+        step.sample_at(u).map_or_else(
+            || step.sample_polynomial(|x| self.terminal_voltage(x)).at(u),
+            |x| self.terminal_voltage(x),
+        )
+    }
+
+    pub(crate) fn has_triggers(&self) -> bool {
+        !self.levels.is_empty() || self.slope.is_some()
+    }
+
+    pub(crate) fn sense(&self, x: &[f64]) -> f64 {
+        x[self.node.0] - voltage(x, self.ref_node)
+    }
+}
+
+pub(crate) fn canonical_norton_drive(g: f64, j: f64) -> Result<(f64, f64)> {
     if !g.is_finite() || g < 0. || !j.is_finite() {
         return Err(error("Norton drive requires finite g >= 0 and finite j"));
     }
-    Ok(())
+    Ok((AmsValue::canonical_f64(g), AmsValue::canonical_f64(j)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -385,6 +449,12 @@ struct RfPort {
     p: Node,
     n: Node,
     z0: f64,
+}
+
+impl RfPort {
+    fn inv_root(self) -> f64 {
+        self.z0.sqrt().recip()
+    }
 }
 
 #[derive(Default)]
@@ -555,6 +625,10 @@ impl CircuitBuilder {
         self.resistors.push((p, n, r));
         self.stamp_vccs(p, n, p, n, if r > 0. { 1. / r } else { f64::NAN });
     }
+    pub(crate) fn valid_port_pair(&self, p: Node, n: Node) -> bool {
+        p != n && [p, n].iter().all(|&v| v == GROUND || v.0 < self.init.len())
+    }
+
     /// Register a differential power-wave port and return its zero-based sweep index.
     /// The open-circuit DC voltage is V(p) - V(n), and `z0` is real and in ohms.
     /// Its Norton equivalent loads every analysis. Only DUT elements generate noise.
@@ -782,10 +856,7 @@ impl CircuitBuilder {
     ) -> Result<crate::passive::ChannelId> {
         if ports.len() != model.ports()
             || ports.iter().any(|&(p, n, z0)| {
-                p == n
-                    || [p, n]
-                        .iter()
-                        .any(|&v| v != GROUND && v.0 >= self.init.len())
+                !self.valid_port_pair(p, n)
                     || !z0.is_finite()
                     || z0 <= 0.
                     || !z0.recip().is_finite()
@@ -950,9 +1021,61 @@ impl CircuitBuilder {
         delta_abs: f64,
         delta_rel: f64,
     ) -> Result<NortonPortId> {
+        self.norton_port_with_ramp(node, g_pub, delta_abs, delta_rel, 0.)
+    }
+
+    /// Ramp each new external stamp over `transition` seconds. The DC bias is immediate.
+    pub fn norton_port_with_ramp(
+        &mut self,
+        node: Node,
+        g_pub: impl Into<Option<f64>>,
+        delta_abs: f64,
+        delta_rel: f64,
+        transition: f64,
+    ) -> Result<NortonPortId> {
+        self.norton_port_between_with_ramp(node, GROUND, g_pub, delta_abs, delta_rel, transition)
+    }
+
+    /// Register a Norton equivalent across two terminals. Positive j injects into
+    /// `node` and withdraws from `return_node`. Observers default to V(node) - V(return).
+    pub fn norton_port_between(
+        &mut self,
+        node: Node,
+        return_node: Node,
+        g_pub: impl Into<Option<f64>>,
+        delta_abs: f64,
+        delta_rel: f64,
+    ) -> Result<NortonPortId> {
+        self.norton_port_between_with_ramp(node, return_node, g_pub, delta_abs, delta_rel, 0.)
+    }
+
+    /// Linearly ramp both g and j from their instantaneous values on each update.
+    pub fn norton_port_between_with_ramp(
+        &mut self,
+        node: Node,
+        return_node: Node,
+        g_pub: impl Into<Option<f64>>,
+        delta_abs: f64,
+        delta_rel: f64,
+        transition: f64,
+    ) -> Result<NortonPortId> {
+        if !transition.is_finite() || transition < 0. {
+            return Err(error(
+                "Norton transition time must be finite and nonnegative",
+            ));
+        }
         let g_pub = g_pub.into().unwrap_or(DEFAULT_NORTON_G_PUB);
         if node == GROUND || !self.names.values().any(|n| *n == node) {
             return Err(error("Norton port requires a non-ground voltage node"));
+        }
+        if node == return_node {
+            return Err(error("Norton terminals must be distinct"));
+        }
+        if return_node != GROUND
+            && !self.names.values().any(|&n| n == return_node)
+            && !self.private_nodes.contains(&return_node)
+        {
+            return Err(error("Norton return must be a voltage node"));
         }
         if !(g_pub.is_finite() && g_pub > 0.)
             || [delta_abs, delta_rel]
@@ -971,12 +1094,55 @@ impl CircuitBuilder {
         let id = NortonPortId(self.norton_ports.len());
         self.norton_ports.push(NortonPort {
             node,
+            return_node,
+            ref_node: return_node,
+            levels: Arc::default(),
+            direction: NortonDirection::Both,
+            slope: None,
             g_pub,
             delta_abs,
             delta_rel,
+            transition,
         });
         Ok(id)
     }
+    /// Observe pad minus reference independently of the electrical return. Levels must be finite and strictly increasing (V).
+    /// A signed slope threshold (V/s) observes crossings in either direction.
+    /// Explicit crossings publish independently of the voltage deadband. Use
+    /// `delta_abs = f64::MAX` for a port observing only explicit crossings.
+    pub fn set_norton_observer(
+        &mut self,
+        port: NortonPortId,
+        ref_node: Node,
+        levels: Vec<f64>,
+        direction: NortonDirection,
+        slope: Option<f64>,
+    ) -> Result<()> {
+        if ref_node != GROUND
+            && !self.names.values().any(|&n| n == ref_node)
+            && !self.private_nodes.contains(&ref_node)
+        {
+            return Err(error("Norton reference must be a voltage node"));
+        }
+        if levels.iter().any(|v| !v.is_finite()) || levels.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(error(
+                "Norton levels must be finite and strictly increasing",
+            ));
+        }
+        if slope.is_some_and(|s| !s.is_finite()) {
+            return Err(error("Norton slope threshold must be finite"));
+        }
+        let port = self
+            .norton_ports
+            .get_mut(port.0)
+            .ok_or_else(|| error("unknown Norton port"))?;
+        port.ref_node = ref_node;
+        port.levels = levels.into();
+        port.direction = direction;
+        port.slope = slope;
+        Ok(())
+    }
+
     pub fn l2e(&mut self, d: SsL2e) -> usize {
         self.drivers.push(d);
         self.drivers.len() - 1
@@ -1072,6 +1238,10 @@ impl CircuitBuilder {
             })
             || self.drivers.iter().any(|d| {
                 ![d.vdd, d.pad, d.vss].into_iter().all(valid)
+                    || [d.trise, d.tfall]
+                        .into_iter()
+                        .flatten()
+                        .any(|t| !t.is_finite() || t < 0.)
                     || !(d.resistance > 0. && d.transition >= 0. && d.rz > 0. && d.supply_tol >= 0.)
             })
         {
@@ -1230,7 +1400,7 @@ impl CircuitBuilder {
             .filter(|&i| thermal[i])
             .collect();
         dc_voltage_rows.retain(|&i| !thermal[i]);
-        let norton_drives = vec![(0., 0.); self.norton_ports.len()].into();
+        let norton_drives = vec![NortonRamp::default(); self.norton_ports.len()].into();
         let line_history =
             vec![LineHistory::default(); self.tlines.len() + self.delay_taps.len()].into();
         let core = Arc::new(Core {
@@ -1265,6 +1435,7 @@ impl CircuitBuilder {
             dc_voltage_rows,
             gmin_nodes,
             dc_blocks: Default::default(),
+            native_stamps: Default::default(),
             current_rows: {
                 let mut rows = vec![false; dim];
                 for line in &self.tlines {
@@ -1328,7 +1499,7 @@ impl CircuitBuilder {
             &self.drivers,
             native.then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(self.arenas)))),
         );
-        Ok(Circuit {
+        let circuit = Circuit {
             line_history,
             channels: self.channels.into(),
             topology: Arc::new(()),
@@ -1342,7 +1513,9 @@ impl CircuitBuilder {
             workspace: Arc::new(std::sync::Mutex::new(workspace)),
             drivers: Drivers::new(self.drivers.into()),
             switches: self.switches.into(),
-        })
+        };
+        circuit.check_norton_shorts(None)?;
+        Ok(circuit)
     }
 }
 fn floating_caps(dim: usize, caps: &[(Node, Node)]) -> Vec<Vec<usize>> {
@@ -1402,6 +1575,7 @@ struct Core {
     dc_voltage_rows: Vec<usize>,
     gmin_nodes: Vec<Node>,
     dc_blocks: std::sync::OnceLock<Result<Arc<dc::Blocks>>>,
+    native_stamps: std::sync::OnceLock<Arc<osdi::StampPlan>>,
     ic_nodes: Vec<Node>,
     stateful: bool,
     recipes: Arc<[(osdi::ArenaRecipe, zams_osdi::PurityReport)]>,
@@ -1504,7 +1678,7 @@ pub struct Circuit {
     // Analysis controls carried by a circuit taken from a simulator.
     pub(crate) hb_transient_control: Option<&'static str>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
-    pub(crate) norton_drives: Arc<[(f64, f64)]>,
+    pub(crate) norton_drives: Arc<[NortonRamp]>,
     workspace: Arc<std::sync::Mutex<Workspace>>,
     core: Arc<Core>,
     pub(crate) drivers: Drivers,
@@ -1516,10 +1690,35 @@ fn stencil(p: Node, n: Node, return_row: Node) -> Stencil {
     [(p, p), (p, n), (return_row, n), (return_row, p)]
 }
 #[derive(Debug)]
+struct NortonStamp {
+    rhs_row: Node,
+    return_row: Node,
+    slots: [Option<usize>; 4],
+}
+
+impl NortonStamp {
+    fn stamp_rhs(&self, j: f64, mut add: impl FnMut(Node, f64)) {
+        add(self.rhs_row, j);
+        if self.return_row != GROUND {
+            add(self.return_row, -j);
+        }
+    }
+
+    fn stamp_shunt(&self, g: f64, mut add: impl FnMut(usize, f64)) {
+        for (slot, value) in self.slots.iter().zip([g, -g, g, -g]) {
+            if let Some(slot) = slot {
+                add(*slot, value);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Slots {
     index: [Option<usize>; 4],
     sign: f64,
 }
+
 impl Slots {
     // During source stepping the rail targets are scaled, retaining the
     // output conductance at alpha=0 and equal/opposite contact currents.
@@ -1733,10 +1932,31 @@ impl PreparedDevice {
         }
     }
 }
+fn requires_numeric_dispatch(plan: &Backend, a: &Matrix) -> bool {
+    matches!(plan, Backend::Schur { .. }) || a.nnz() == 3 * a.dim() - 2
+}
+
 struct CachedNewtonLu {
     factorization: Factorization,
     backend: Backend,
 }
+impl CachedNewtonLu {
+    fn prepare(
+        cache: &mut Option<Self>,
+        matrix: &Matrix,
+        plan: &Backend,
+        workers: usize,
+    ) -> Result<()> {
+        if cache.as_ref().is_none_or(|c| &c.backend != plan) {
+            *cache = Some(Self {
+                factorization: Factorization::symbolic_sparse(matrix, workers)?,
+                backend: plan.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
 impl std::fmt::Debug for CachedNewtonLu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedNewtonLu")
@@ -1766,17 +1986,40 @@ pub struct DcStats {
 type DeviceIdentities = (
     std::sync::Weak<[SsL2e]>,
     std::sync::Weak<[Switch]>,
-    std::sync::Weak<[(f64, f64)]>,
+    std::sync::Weak<[NortonRamp]>,
 );
+
+// Owned by the Newton solution. A retry, midpoint solve or shared workspace
+// cannot accidentally associate these values with a different state vector.
+struct VerifiedBalance {
+    time: f64,
+    builtin_charge: Vec<f64>,
+    flow: Vec<f64>,
+    bound_step: f64,
+    generation: Option<u64>,
+}
+
+pub(crate) struct StageReport {
+    pub(crate) metrics: Metrics,
+    balance: Option<VerifiedBalance>,
+}
+
+pub(crate) struct EndpointSample {
+    pub(crate) charge: Vec<f64>,
+    pub(crate) flow: Vec<f64>,
+    pub(crate) bound_step: f64,
+    pub(crate) truncation: Option<Arc<[f64]>>,
+}
 
 #[derive(Debug)]
 struct Workspace {
+    hb_stability: Option<hb::Certificate>,
     tap_upstream: Vec<Vec<usize>>,
     native: Option<Native>,
     workers: usize,
     other_nonlinear: bool,
     direct_csc: bool,
-    linear_charge_terms: Vec<(usize, usize, usize, f64)>,
+    delta_plan: Option<osdi::LinearDeltaPlan>,
     timing: NewtonTiming,
     native_error: Option<crate::api::AmsError>,
     projection: Projection,
@@ -1799,7 +2042,7 @@ struct Workspace {
     line_dc: Vec<(usize, f64)>,
     line_local: Vec<(usize, f64)>,
     wave_slots: Vec<Vec<usize>>,
-    norton_slots: Vec<usize>,
+    norton_stamps: Vec<NortonStamp>,
     switches: Vec<SwitchStamp<Option<usize>>>,
     drivers: Vec<[Slots; 2]>,
     diodes: Vec<Slots>,
@@ -1904,7 +2147,9 @@ impl ContactStencils {
             }
         }
         for p in &core.norton_ports {
-            stamp(&mut pattern, p.node, p.node, 1.);
+            for (row, col) in p.stencil() {
+                stamp(&mut pattern, row, col, 1.);
+            }
         }
         pattern
     }
@@ -2034,7 +2279,6 @@ impl Workspace {
             .collect();
         let diodes = pn.iter().map(|s| slots(s, 1.)).collect();
         let mut charge = vec![];
-        let mut linear_charge_terms = Vec::new();
         let mut base = vec![0.; pattern.nnz()];
         for i in 0..g.dim() {
             for &(j, v) in g.row(i) {
@@ -2043,7 +2287,6 @@ impl Workspace {
             for &(j, v) in q.row(i) {
                 let slot = pattern.slot(i, j);
                 charge.push((slot, v));
-                linear_charge_terms.push((i, j, slot, v));
             }
         }
         let mut voltage_slots = vec![0; g.dim()];
@@ -2062,9 +2305,23 @@ impl Workspace {
         {
             linear_mask[slot] = true;
         }
-        for p in &core.norton_ports {
-            linear_mask[pattern.slot(p.node.0, p.node.0)] = true;
-        }
+        // A released port has no numeric DC stamp. Its entire incidence stencil
+        // still participates in delta-form Newton, including the direct CSC plan.
+        let norton_stamps = core
+            .norton_ports
+            .iter()
+            .map(|p| {
+                let slots = p.stencil().map(slot);
+                for &k in slots.iter().flatten() {
+                    linear_mask[k] = true;
+                }
+                NortonStamp {
+                    rhs_row: p.node,
+                    return_row: p.return_node,
+                    slots,
+                }
+            })
+            .collect();
         let mut line_slots = |terms: fn(&Line) -> [(Node, Node, f64); 6]| {
             core.tlines
                 .iter()
@@ -2110,12 +2367,13 @@ impl Workspace {
         let pattern_nnz = pattern.nnz();
         let native = arenas.map(|pool| Native::new(core, &pattern, &projection, pool));
         Self {
+            hb_stability: None,
             tap_upstream: core.tap_upstream(&pattern),
             shorts,
             projection,
             native,
             direct_csc: false,
-            linear_charge_terms,
+            delta_plan: None,
             workers: 1,
             other_nonlinear: !core.devices.is_empty()
                 || !core.diodes.is_empty()
@@ -2125,11 +2383,7 @@ impl Workspace {
             wave_slots,
             line_local,
             line_dc,
-            norton_slots: core
-                .norton_ports
-                .iter()
-                .map(|p| pattern.slot(p.node.0, p.node.0))
-                .collect(),
+            norton_stamps,
             matrix: pattern,
             base,
             charge_base: vec![0.; charge.len()],
@@ -2196,58 +2450,30 @@ impl Workspace {
             inject(&mut self.rhs, *p, -v);
             inject(&mut self.rhs, *n, v);
         }
-        for (port, &(_, j)) in circuit
-            .norton_ports()
-            .iter()
-            .zip(circuit.norton_drives.iter())
-        {
-            self.rhs[port.node.0] += j * perturb.alpha;
+        for (stamp, &drive) in self.norton_stamps.iter().zip(circuit.norton_drives.iter()) {
+            stamp.stamp_rhs(drive.at(t).1 * perturb.alpha, |row, j| self.rhs[row.0] += j);
         }
         // With fixed linear devices only the Q slots change between stages.
         // Weak identities survive address reuse and distinguish rollback states.
-        let reusable = self
-            .constant_devices
-            .as_ref()
-            .is_some_and(|(drivers, switches, norton)| {
-                std::ptr::eq(norton.as_ptr(), Arc::as_ptr(&circuit.norton_drives))
-                    && std::ptr::eq(drivers.as_ptr(), Arc::as_ptr(circuit.drivers.storage()))
-                    && std::ptr::eq(switches.as_ptr(), Arc::as_ptr(&circuit.switches))
-            });
+        // The same drive identity can be queried at earlier times during replay.
+        let fixed_norton_g = circuit
+            .norton_drives
+            .iter()
+            .all(|r| r.from.0 == r.target.0 || t >= r.end);
+        let reusable = fixed_norton_g
+            && self
+                .constant_devices
+                .as_ref()
+                .is_some_and(|(drivers, switches, norton)| {
+                    std::ptr::eq(norton.as_ptr(), Arc::as_ptr(&circuit.norton_drives))
+                        && std::ptr::eq(drivers.as_ptr(), Arc::as_ptr(circuit.drivers.storage()))
+                        && std::ptr::eq(switches.as_ptr(), Arc::as_ptr(&circuit.switches))
+                });
 
-        if delta && reusable && self.direct_csc {
-            if let (Equation::Transient(k, history), Some(native), Some(pool)) =
-                (eq, &mut self.native, arenas)
-            {
-                let result = native
-                    .eval_stamp(
-                        t,
-                        x,
-                        self.mode,
-                        circuit.core.gmin,
-                        true,
-                        pool,
-                        osdi::StampForm::TransientDelta(k),
-                    )
-                    .and_then(|()| {
-                        native.delta_system(
-                            &mut self.rhs,
-                            &self.linear_terms,
-                            &self.frozen_linear,
-                            &self.linear_charge_terms,
-                            x,
-                            k,
-                            history,
-                        )
-                    });
-                self.native_error = result.err();
-                self.limited = native.limited;
-                return;
-            }
-            unreachable!("direct CSC requires a native transient Newton stage");
-        }
-        self.direct_csc = false;
         if reusable && perturb.clean() && !self.frozen_linear.is_empty() {
-            entries.copy_from_slice(&self.frozen_linear);
+            if !self.direct_csc {
+                entries.copy_from_slice(&self.frozen_linear);
+            }
         } else if reusable && perturb.clean() {
             for (&(k, _), &base) in self.charge.iter().zip(&self.charge_base) {
                 entries[k].1 = base;
@@ -2258,8 +2484,8 @@ impl Workspace {
             for (v, &base) in entries.iter_mut().zip(&self.base) {
                 v.1 = base;
             }
-            for (&slot, &(g, _)) in self.norton_slots.iter().zip(circuit.norton_drives.iter()) {
-                entries[slot].1 += g;
+            for (stamp, &drive) in self.norton_stamps.iter().zip(circuit.norton_drives.iter()) {
+                stamp.stamp_shunt(drive.at(t).0, |slot, gain| entries[slot].1 += gain);
             }
             let line_terms = if self.mode.analysis == Analysis::Dc {
                 &self.line_dc
@@ -2317,13 +2543,15 @@ impl Workspace {
                     slot.drive(entries, g, perturb.alpha);
                 }
             }
-            let linear_frozen = !circuit.has_delay_history()
+            let linear_frozen = fixed_norton_g
+                && !circuit.has_delay_history()
                 && self.shorts.is_empty()
                 && perturb.clean()
-                && circuit.drivers.iter().all(|d| d.transition == 0.);
+                && circuit.drivers.iter().all(|d| d.ramp_duration() == 0.);
             if linear_frozen {
                 if !self.frozen_linear.is_empty() {
                     self.frozen_linear.copy_from_slice(entries);
+                    self.delta_plan = None;
                 }
                 self.constant_devices = Some((
                     Arc::downgrade(circuit.drivers.storage()),
@@ -2335,6 +2563,39 @@ impl Workspace {
                 }
             }
         }
+        if self.direct_csc && self.constant_devices.is_some() {
+            if let (Equation::Transient(k, history), Some(native), Some(pool)) =
+                (eq, &mut self.native, arenas)
+            {
+                let result = native
+                    .eval_stamp(
+                        t,
+                        x,
+                        self.mode,
+                        circuit.core.gmin,
+                        true,
+                        pool,
+                        osdi::StampForm::TransientDelta(k),
+                    )
+                    .and_then(|()| {
+                        let plan = self.delta_plan.get_or_insert_with(|| {
+                            osdi::LinearDeltaPlan::new(
+                                native,
+                                &self.linear_terms,
+                                &self.frozen_linear,
+                                &circuit.core.q.lin,
+                                &self.charge,
+                            )
+                        });
+                        native.delta_system(&mut self.rhs, plan, x, k, history)
+                    });
+                self.native_error = result.err();
+                self.limited = native.limited;
+                return;
+            }
+            unreachable!("direct CSC requires a native transient Newton stage");
+        }
+        self.direct_csc = false;
         if delta {
             for &(i, j, slot) in &self.linear_terms {
                 self.rhs[i] -= entries[slot].1 * x[j];
@@ -2438,7 +2699,10 @@ impl Workspace {
                     }
                 }
             }
-            Equation::Jump(q) => {
+            Equation::Jump(q, current) => {
+                for (rhs, i) in self.rhs.iter_mut().zip(current) {
+                    *rhs += i;
+                }
                 self.projection
                     .stamp(entries, &mut self.rhs, &circuit.core, q);
                 if delta {
@@ -2595,7 +2859,7 @@ impl Workspace {
         lu_mode: crate::SparseLuMode,
         factors: &mut Option<Factorization>,
     ) -> Result<(Vec<f64>, Metrics)> {
-        let jump = matches!(eq, Equation::Jump(_));
+        let jump = matches!(eq, Equation::Jump(..));
         let a = if jump {
             &self.projection.matrix
         } else {
@@ -2606,9 +2870,11 @@ impl Workspace {
         // On the first iteration re-run dispatch for patterns where the star
         // or Schur decision depends on numerical values. A speculative solve
         // may previously have selected a sparse fallback for the same pattern.
-        let dispatch_again = sparse
-            && iter == 0
-            && (matches!(plan, Backend::Schur { .. }) || a.nnz() == 3 * a.dim() - 2);
+        let dispatch_again = sparse && iter == 0 && requires_numeric_dispatch(plan, a);
+        if jump && sparse && !requires_numeric_dispatch(plan, a) {
+            // Keep singular projection failures on the ordinary jump-repair path.
+            CachedNewtonLu::prepare(cache, a, plan, self.workers)?;
+        }
         if sparse && !dispatch_again {
             if let Some(cached) = cache.as_mut().filter(|c| &c.backend == plan) {
                 let factor = cached.factorization.sparse_numeric().unwrap();
@@ -2706,7 +2972,7 @@ impl Workspace {
         (
             match eq {
                 Equation::Transient(..) | Equation::Dc(_) => &self.matrix,
-                Equation::Jump(_) => &self.projection.matrix,
+                Equation::Jump(..) => &self.projection.matrix,
             },
             &self.rhs,
         )
@@ -3005,7 +3271,7 @@ impl Circuit {
     pub(crate) fn jump_linearization(&self, t: f64, x: &[f64]) -> Result<(Matrix, Vec<usize>)> {
         let mut w = self.workspace.lock().unwrap();
         w.mode = EvalMode::SAMPLE;
-        w.stamp(self, t, x, Equation::Jump(&vec![0.; x.len()]));
+        w.stamp(self, t, x, Equation::Jump(&vec![0.; x.len()], &[]));
         if let Some(e) = w.native_error.take() {
             return Err(e);
         }
@@ -3138,8 +3404,8 @@ impl Circuit {
                 .sum::<usize>()
     }
     pub(crate) fn truncation_charges(&self, t: f64, x: &[f64]) -> Result<Arc<[f64]>> {
-        let mut q = self.builtin_charge(t, x);
         let mut w = self.workspace.lock().unwrap();
+        let mut q = self.builtin_charge(t, x, w.workers)?;
         if let Some(n) = &mut w.native {
             n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, false)?;
             q.extend_from_slice(&n.local_charge);
@@ -3243,6 +3509,7 @@ impl Circuit {
         if keep == tie {
             return self.jump_with_charge(t, old, &seed.q_minus, backend);
         }
+        self.check_norton_shorts(Some((keep, tie)))?;
         let mut charge = seed.q_minus.to_vec();
         let old_tie = charge[tie.0];
         inject(&mut charge, keep, old_tie);
@@ -3252,6 +3519,7 @@ impl Circuit {
         let core = Arc::make_mut(&mut next.core);
         core.checkpoint_key.take();
         core.dc_blocks.take();
+        core.native_stamps.take();
         core.shorts.push((keep, tie));
         let tied_atol = core.q.atol[tie.0];
         inject(&mut core.q.atol, keep, tied_atol);
@@ -3329,10 +3597,9 @@ impl Circuit {
         self.core.traits
     }
     pub fn charges_at(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
-        let mut q = self.builtin_charge(t, x);
-        if self.traits().osdi {
-            let mut w = self.workspace.lock().unwrap();
-            let n = w.native.as_mut().unwrap();
+        let mut w = self.workspace.lock().unwrap();
+        let mut q = self.builtin_charge(t, x, w.workers)?;
+        if let Some(n) = &mut w.native {
             n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, false)?;
             for (a, b) in q.iter_mut().zip(&n.q) {
                 *a += b;
@@ -3340,8 +3607,50 @@ impl Circuit {
         }
         finite_sample(q)
     }
-    fn builtin_charge(&self, t: f64, x: &[f64]) -> Vec<f64> {
-        let mut q = self.core.q.lin.product(x);
+    pub(crate) fn sample_endpoint(
+        &self,
+        t: f64,
+        x: &[f64],
+        report: StageReport,
+        storage: bool,
+    ) -> Result<EndpointSample> {
+        let mut w = self.workspace.lock().unwrap();
+        let (mut charge, checked_flow) = match report.balance.filter(|b| b.time == t) {
+            Some(b) => (b.builtin_charge, Some((b.generation, b.flow, b.bound_step))),
+            None => (self.builtin_charge(t, x, w.workers)?, None),
+        };
+        let (flow, bound_step, truncation) = if let Some(n) = &mut w.native {
+            n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, false)?;
+            let truncation =
+                storage.then(|| charge.iter().chain(&n.local_charge).copied().collect());
+            for (a, b) in charge.iter_mut().zip(&n.q) {
+                *a += b;
+            }
+            // A later stage or a restore can replace the native residual.
+            let (flow, bound) = match checked_flow {
+                Some((generation, flow, bound)) if generation == n.generation => (flow, bound),
+                _ => {
+                    let (flow, _, bound) =
+                        self.physical_flow(t, x, DcTerms::CLEAN, true, Some(n), None);
+                    (flow, bound)
+                }
+            };
+            (finite_sample(flow)?, bound, truncation)
+        } else {
+            drop(w);
+            let (flow, bound) = self.flow_with_bound(t, x)?;
+            (flow, bound, storage.then(|| Arc::from(&charge[..])))
+        };
+        Ok(EndpointSample {
+            charge: finite_sample(charge)?,
+            flow,
+            bound_step,
+            truncation,
+        })
+    }
+    fn builtin_charge(&self, t: f64, x: &[f64], workers: usize) -> Result<Vec<f64>> {
+        let mut q = vec![0.; self.core.q.lin.dim()];
+        self.core.q.lin.product_into(x, &mut q, workers)?;
         if self.core.traits.nl_charge {
             let mut stamp = LocalStamp::default();
             let mut local = Vec::new();
@@ -3355,7 +3664,7 @@ impl Circuit {
                 }
             }
         }
-        q
+        Ok(q)
     }
     pub(crate) fn absolute_charge_tolerance(&self, i: usize) -> f64 {
         self.core.q.atol[i] + self.thermal_charge_atol(i)
@@ -3457,6 +3766,10 @@ impl Circuit {
             .is_ok()
             || self.next_pulse_break(t.next_down()) == Some(t)
             || self.drivers.is_corner(t)
+            || self
+                .norton_drives
+                .iter()
+                .any(|r| r.next_break(t.next_down()) == Some(t))
     }
     fn analytic_sources(&self) -> impl Iterator<Item = &crate::AnalyticWaveform> {
         self.core
@@ -3625,6 +3938,7 @@ impl Circuit {
             .copied()
             .into_iter()
             .chain(self.drivers.next_break(t))
+            .chain(self.norton_drives.iter().filter_map(|r| r.next_break(t)))
             .chain(self.next_pulse_break(t))
             .chain(self.transitions.iter().filter_map(|tr| tr.next_break(t)))
             .min_by(f64::total_cmp)
@@ -3657,7 +3971,8 @@ impl Circuit {
         let mut w = self.workspace.lock().unwrap();
         w.mode = EvalMode::SAMPLE;
         w.stamp(self, t, x, Equation::Transient(0., &[]));
-        let mut flow = w.matrix.product(x);
+        let mut flow = vec![0.; w.matrix.dim()];
+        w.matrix.product_into(x, &mut flow, w.workers)?;
         for (v, b) in flow.iter_mut().zip(&w.rhs) {
             *v -= b;
         }
@@ -3671,7 +3986,7 @@ impl Circuit {
         t: f64,
         x: &[f64],
         guards: &[crate::SsE2l],
-        norton_clear: impl Fn(&[f64]) -> bool,
+        norton_clear: impl Fn(&[f64], bool) -> bool,
     ) -> bool {
         if !self.traits().can_prove_clear() {
             return false;
@@ -3682,7 +3997,7 @@ impl Circuit {
         if (0..x.len())
             .all(|i| w.matrix.row(i).iter().map(|&(j, g)| g * x[j]).sum::<f64>() == w.rhs[i])
         {
-            return norton_clear(x);
+            return norton_clear(x, true);
         }
         if x.len() != 1 || self.traits().nl_static || !self.switches.is_empty() {
             return false;
@@ -3694,8 +4009,8 @@ impl Circuit {
         }
         let dc = w.rhs[0] / conductance;
         dc.is_finite()
-            && norton_clear(x)
-            && norton_clear(&[dc])
+            && norton_clear(x, false)
+            && norton_clear(&[dc], false)
             && guards.iter().all(|guard| guard.clear_on_segment(x, &[dc]))
     }
     pub fn dc(&self, t: f64, backend: &Backend) -> Result<Vec<f64>> {
@@ -3883,8 +4198,11 @@ impl Circuit {
             add(*p, v);
             add(*n, -v);
         }
-        for (port, &(g, j)) in self.norton_ports().iter().zip(self.norton_drives.iter()) {
-            add(port.node, g * voltage(x, port.node) - terms.alpha * j);
+        for (port, drive) in self.norton_ports().iter().zip(self.norton_drives.iter()) {
+            let (g, j) = drive.at(t);
+            let current = g * port.terminal_voltage(x) - terms.alpha * j;
+            add(port.node, current);
+            add(port.return_node, -current);
         }
         for (tap, hist) in self.tap_histories() {
             add(
@@ -4064,6 +4382,30 @@ impl Circuit {
         charge: &[f64],
         backend: &Backend,
     ) -> Result<Vec<f64>> {
+        self.jump_with_current(t, guess, charge, &[], backend)
+    }
+
+    // A continuous stamp can change algebraic currents through differentiated
+    // charge constraints. Purely resistive circuits have no such constraints.
+    pub(crate) fn needs_slope_projection(&self) -> bool {
+        self.core.q.pat.nnz() != 0 && self.has_algebraic_constraints()
+    }
+
+    // A structurally reactive device can have a zero capacitance row at this bias.
+    pub(crate) fn has_algebraic_constraints(&self) -> bool {
+        self.traits().nl_charge
+            || !self.core.groups.is_empty()
+            || (0..self.core.init.len()).any(|i| !self.differential(i))
+    }
+
+    pub(crate) fn jump_with_current(
+        &self,
+        t: f64,
+        guess: &[f64],
+        charge: &[f64],
+        current: &[f64],
+        backend: &Backend,
+    ) -> Result<Vec<f64>> {
         if charge.len() != self.core.q.lin.dim() {
             return Err(error("charge dimension mismatch"));
         }
@@ -4077,7 +4419,7 @@ impl Circuit {
         self.newton(
             t,
             guess,
-            Equation::Jump(charge),
+            Equation::Jump(charge, current),
             backend,
             &mut None,
             &AtomicBool::new(false),
@@ -4095,11 +4437,16 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<(Vec<f64>, Metrics)> {
         self.factored_stage(t, guess, c, history, backend, &mut None)
+            .map(|(x, report)| (x, report.metrics))
             .map_err(|e| self.diagnose_transient_failure(t, e.cause))
     }
     pub(crate) fn factor_reusable(&self, a: f64, b: f64) -> bool {
         !self.traits().nonlinear()
             && self.channels.is_empty()
+            && self
+                .norton_drives
+                .iter()
+                .all(|r| r.from.0 == r.target.0 || r.at(a).0 == r.at(b).0)
             && self
                 .drivers
                 .iter()
@@ -4122,7 +4469,7 @@ impl Circuit {
         history: &[f64],
         backend: &Backend,
         factors: &mut Option<Factorization>,
-    ) -> std::result::Result<(Vec<f64>, Metrics), StageFailure> {
+    ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
         self.newton(
             t,
             guess,
@@ -4140,7 +4487,7 @@ impl Circuit {
         backend: &Backend,
         factors: &mut Option<Factorization>,
         stop: &AtomicBool,
-    ) -> std::result::Result<(Vec<f64>, Metrics), StageFailure> {
+    ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
         if guess.len() != self.core.q.lin.dim() {
             return Err(error("state dimension mismatch").into());
         }
@@ -4149,6 +4496,18 @@ impl Circuit {
             _ => backend,
         };
         let mut w = self.workspace.lock().unwrap();
+        let nonlinear = self.traits().nonlinear();
+        let fixed_sparse =
+            nonlinear && w.matrix.dim() > 32 && !requires_numeric_dispatch(plan, &w.matrix);
+        if fixed_sparse && !matches!(eq, Equation::Jump(..)) {
+            let Workspace {
+                matrix,
+                sparse,
+                workers,
+                ..
+            } = &mut *w;
+            CachedNewtonLu::prepare(&mut sparse[0], matrix, plan, *workers)?;
+        }
         let pool = w.native.as_ref().map(|n| n.pool.clone());
         let mut arenas = pool.as_ref().map(|p| p.lock().unwrap());
         let private_history = arenas
@@ -4157,6 +4516,7 @@ impl Circuit {
             .unwrap_or_default();
         let mut trust_radius = 1.;
         let mut count = 0;
+        let mut balance = None;
         let result = (|| {
             type Iteration =
                 std::result::Result<ControlFlow<(Vec<f64>, Metrics), Vec<f64>>, StageFailure>;
@@ -4180,16 +4540,11 @@ impl Circuit {
                 } else {
                     Vec::new()
                 };
-                let delta = self.traits().nonlinear();
-                w.direct_csc = delta
+                let delta = nonlinear;
+                w.direct_csc = fixed_sparse
                     && matches!(eq, Equation::Transient(..))
                     && w.native.is_some()
-                    && !w.other_nonlinear
-                    && w.sparse[0]
-                        .as_ref()
-                        .is_some_and(|cache| &cache.backend == plan)
-                    && !matches!(plan, Backend::Schur { .. })
-                    && w.matrix.nnz() != 3 * w.matrix.dim() - 2;
+                    && !w.other_nonlinear;
                 w.stamp_newton(self, t, x, eq, arenas.as_deref_mut(), delta);
                 if let Some(e) = w.native_error.take() {
                     return Err(e.into());
@@ -4249,7 +4604,7 @@ impl Circuit {
                         }
                         (y, m)
                     }
-                    (Err(_), Equation::Jump(q)) => {
+                    (Err(_), Equation::Jump(q, current)) => {
                         // The chord repair and differentiated constraints use
                         // absolute coordinates for the singular projection.
                         if delta {
@@ -4261,12 +4616,12 @@ impl Circuit {
                         if let Some(solution) = self.flat_charge_projection(t, x, &mut w, plan) {
                             solution
                         } else {
-                            differentiated = Some(q);
+                            differentiated = Some((q, current));
                             w.stamp_locked(
                                 self,
                                 t,
                                 x,
-                                Equation::Transient(0., &[]),
+                                Equation::Transient(0., current),
                                 arenas.as_deref_mut(),
                             );
                             if let Some(e) = w.native_error.take() {
@@ -4338,14 +4693,14 @@ impl Circuit {
                             false,
                             pool,
                         )?;
-                        if self.native_balanced(t, &y, eq, &w) {
-                            if let Some(q) = differentiated {
+                        if self.native_balanced(t, &y, eq, &w, &mut balance)? {
+                            if let Some((q, current)) = differentiated {
                                 w.mode = EvalMode::SAMPLE;
                                 w.stamp_locked(
                                     self,
                                     t,
                                     &y,
-                                    Equation::Transient(0., &[]),
+                                    Equation::Transient(0., current),
                                     arenas.as_deref_mut(),
                                 );
                                 if let Some(e) = w.native_error.take() {
@@ -4392,7 +4747,7 @@ impl Circuit {
                                 sum += v;
                                 scale += v.abs();
                             }
-                            let floor = if matches!(eq, Equation::Jump(_))
+                            let floor = if matches!(eq, Equation::Jump(..))
                                 && w.projection.differential.binary_search(&i).is_ok()
                             {
                                 self.thermal_charge_atol(i).max(1e-26)
@@ -4403,12 +4758,12 @@ impl Circuit {
                         }),
                     };
                     if !w.limited && balanced {
-                        if let Some(q) = differentiated {
+                        if let Some((q, current)) = differentiated {
                             w.stamp_locked(
                                 self,
                                 t,
                                 &y,
-                                Equation::Transient(0., &[]),
+                                Equation::Transient(0., current),
                                 arenas.as_deref_mut(),
                             );
                             if let Some(e) = w.native_error.take() {
@@ -4513,15 +4868,22 @@ impl Circuit {
         if self.traits().osdi {
             w.timing.stage(count);
         }
-        result
+        result.map(|(x, metrics)| (x, StageReport { metrics, balance }))
     }
     /// Test the unlimited terminal laws at the candidate. Static bias charge
     /// cancels against the history before it contributes to the current scale.
-    fn native_balanced(&self, t: f64, y: &[f64], eq: Equation, workspace: &Workspace) -> bool {
+    fn native_balanced(
+        &self,
+        t: f64,
+        y: &[f64],
+        eq: Equation,
+        workspace: &Workspace,
+        checked: &mut Option<VerifiedBalance>,
+    ) -> Result<bool> {
         let native = workspace.native.as_ref().unwrap();
         let differential = &workspace.projection.differential;
         let [reltol, abstol, _] = self.core.tolerances;
-        let (mut residual, mut scale, _) = self.physical_flow(
+        let (mut residual, mut scale, bound_step) = self.physical_flow(
             t,
             y,
             eq.perturb(),
@@ -4530,45 +4892,53 @@ impl Circuit {
             None,
         );
         if matches!(eq, Equation::Dc(_)) {
-            return self.balanced(&residual, &scale);
+            return Ok(self.balanced(&residual, &scale));
         }
         if let Equation::Transient(k, hist) = eq {
             // Compare the dynamic balance in place. Native charge and the
             // built-in charge use the same accepted node representatives.
-            let q = self.builtin_charge(t, y);
-            return residual
-                .iter()
-                .zip(&scale)
-                .zip(q)
-                .zip(&native.q)
-                .enumerate()
-                .all(|(i, (((&r, &s), q), &nq))| {
-                    let stored = k * (q + nq);
-                    let history = hist.get(i).copied().unwrap_or(0.);
-                    let dynamic = stored - history;
-                    // The subtraction can lose low bits when a scaled internal
-                    // charge is large even at a stationary bias (e.g. idt).
-                    let roundoff = 8. * f64::EPSILON * stored.abs().max(history.abs());
-                    let r = r + dynamic;
-                    let s = s + dynamic.abs();
-                    if !r.is_finite() || !s.is_finite() {
-                        return false;
-                    }
-                    let tolerance = self.residual_atol(i, abstol) + reltol * s + roundoff;
-                    if r.abs() <= tolerance {
-                        return true;
-                    }
-                    self.differential(i)
-                        && workspace
-                            .transient_roundoff(i, y, &self.core)
-                            .is_some_and(|floor| r.abs() <= tolerance + floor)
+            let q = self.builtin_charge(t, y, workspace.workers)?;
+            let balanced = all_rows(y.len(), workspace.workers, |i| {
+                let stored = k * (q[i] + native.q[i]);
+                let history = hist.get(i).copied().unwrap_or(0.);
+                let dynamic = stored - history;
+                // The subtraction can lose low bits when a scaled internal
+                // charge is large even at a stationary bias (e.g. idt).
+                let roundoff = 8. * f64::EPSILON * stored.abs().max(history.abs());
+                let r = residual[i] + dynamic;
+                let s = scale[i] + dynamic.abs();
+                if !r.is_finite() || !s.is_finite() {
+                    return false;
+                }
+                let tolerance = self.residual_atol(i, abstol) + reltol * s + roundoff;
+                if r.abs() <= tolerance {
+                    return true;
+                }
+                self.differential(i)
+                    && workspace
+                        .transient_roundoff(i, y, &self.core)
+                        .is_some_and(|floor| r.abs() <= tolerance + floor)
+            })?;
+            if balanced {
+                *checked = Some(VerifiedBalance {
+                    time: t,
+                    builtin_charge: q,
+                    flow: residual,
+                    bound_step,
+                    generation: native.generation,
                 });
+            }
+            return Ok(balanced);
         }
         let mut floor: Vec<_> = (0..y.len())
             .map(|i| self.residual_atol(i, abstol))
             .collect();
-        if let Equation::Jump(target) = eq {
-            let mut q = self.builtin_charge(t, y);
+        if let Equation::Jump(target, current) = eq {
+            for ((r, s), i) in residual.iter_mut().zip(&mut scale).zip(current) {
+                *r -= i;
+                *s += i.abs();
+            }
+            let mut q = self.builtin_charge(t, y, workspace.workers)?;
             for (a, b) in q.iter_mut().zip(&native.q) {
                 *a += b;
             }
@@ -4582,11 +4952,11 @@ impl Circuit {
                 floor[i] = self.thermal_charge_atol(i).max(1e-26);
             }
         }
-        residual
+        Ok(residual
             .iter()
             .zip(scale)
             .zip(floor)
-            .all(|((&r, s), a)| r.is_finite() && s.is_finite() && r.abs() <= a + reltol * s)
+            .all(|((&r, s), a)| r.is_finite() && s.is_finite() && r.abs() <= a + reltol * s))
     }
     fn small_update(&self, x: &[f64], y: &[f64]) -> bool {
         x.iter()
@@ -4634,9 +5004,9 @@ impl Circuit {
             for &(j, _) in self.core.q.pat.row(i) {
                 let h = f64::EPSILON.cbrt() * x[j].abs().max(1.);
                 v[j] = x[j] + h;
-                let hi = self.builtin_charge(t, &v)[i];
+                let hi = self.builtin_charge(t, &v, w.workers).ok()?[i];
                 v[j] = x[j] - h;
-                let lo = self.builtin_charge(t, &v)[i];
+                let lo = self.builtin_charge(t, &v, w.workers).ok()?[i];
                 v[j] = x[j];
                 let chord = (hi - lo) / (2. * h);
                 if chord != 0. {
@@ -4669,7 +5039,7 @@ impl Circuit {
     ) -> Result<Vec<f64>> {
         let n = x.len();
         let q = self.total_capacitance(t, x, native, EvalMode::SAMPLE);
-        let mut qx = self.builtin_charge(t, x);
+        let mut qx = self.builtin_charge(t, x, 1)?;
         if let Some(d) = native {
             for (v, b) in qx.iter_mut().zip(&d.q) {
                 *v += b;
@@ -4698,6 +5068,12 @@ impl Circuit {
             let slope = law(t).1;
             inject(&mut db, *p, -slope);
             inject(&mut db, *n, slope);
+        }
+        for (port, drive) in self.norton_ports().iter().zip(self.norton_drives.iter()) {
+            let (g_dot, j_dot) = drive.slopes(t);
+            contact(&mut dg, port.node, port.return_node, g_dot, true);
+            inject(&mut db, port.node, j_dot);
+            inject(&mut db, port.return_node, -j_dot);
         }
         for d in self.drivers.iter() {
             let [gp, gn] = d.slopes(t);
@@ -4758,10 +5134,11 @@ impl Circuit {
         &mut self,
         t: f64,
         seed: &JumpSeed,
+        current: &[f64],
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         for _ in 0..32 {
-            let x = self.jump_with_charge(t, &seed.x_minus, &seed.q_minus, backend)?;
+            let x = self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, backend)?;
             if !self.update_switches(&x) {
                 return Ok(x);
             }
@@ -4793,6 +5170,62 @@ impl Circuit {
         let workspace = self.workspace.lock().unwrap();
         let mid = step.time_at(step.middle);
         let intervals = [(step.start, mid), (mid, step.end)];
+        // A ramp interpolates g and j between breakpoints. With quadratic dense
+        // voltage its current is cubic and its power is at most degree five.
+        // Compare the physical law against each actual stamped KCL row in
+        // isolation, including the return even when its observation reference differs.
+        for ((port, &drive), stamp) in self
+            .norton_ports()
+            .iter()
+            .zip(self.norton_drives.iter())
+            .zip(&workspace.norton_stamps)
+            .filter(|((p, _), _)| p.transition > 0. || p.return_node != GROUND)
+        {
+            let terminal = step.sample_polynomial(|x| port.terminal_voltage(x));
+            for (row, sign, diagonal, cross) in [
+                (port.node, 1., stamp.slots[0], stamp.slots[1]),
+                (port.return_node, -1., stamp.slots[2], stamp.slots[3]),
+            ] {
+                if row == GROUND {
+                    continue;
+                }
+                let row_slots = workspace.matrix.row_slots(row.0);
+                let column = |slot: Option<usize>| {
+                    slot.map_or(GROUND, |k| Node(workspace.matrix.column_at(k)))
+                };
+                let stamped = step.sample_polynomial(|x| {
+                    voltage(x, column(diagonal)) - voltage(x, column(cross))
+                });
+                // Accumulate each actual stencil row at unit conductance before
+                // fitting, so its common mode also cancels at the dense knots.
+                let shunt = step.sample_polynomial(|x| {
+                    let mut sum = 0.;
+                    stamp.stamp_shunt(1., |slot, gain| {
+                        if row_slots.contains(&slot) {
+                            sum += gain * x[workspace.matrix.column_at(slot)];
+                        }
+                    });
+                    sum
+                });
+                for (a, b) in intervals {
+                    stats.observe(a, b, |t| {
+                        let u = (t - step.start) / h;
+                        let v = terminal.at(u);
+                        let (g, j) = drive.at(t);
+                        let mut rhs = 0.;
+                        stamp.stamp_rhs(j, |r, value| {
+                            if r == row {
+                                rhs += value;
+                            }
+                        });
+                        [
+                            (sign * v, sign * drive.terminal_current(t, v)),
+                            (stamped.at(u), rhs - g * shunt.at(u)),
+                        ]
+                    });
+                }
+            }
+        }
         for port in &self.core.ports {
             for (side, rail) in [port.dd, port.ss].into_iter().enumerate() {
                 if rail == GROUND {
@@ -4986,7 +5419,7 @@ impl<'a> Equation<'a> {
 enum Equation<'a> {
     Dc(DcTerms),
     Transient(f64, &'a [f64]),
-    Jump(&'a [f64]),
+    Jump(&'a [f64], &'a [f64]),
 }
 pub fn pnjlim(new: f64, old: f64, vt: f64, critical: f64) -> f64 {
     if new > critical && (new - old).abs() > 2. * vt {
@@ -5121,6 +5554,48 @@ mod workspace_tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+
+    #[test]
+    fn endpoint_uses_builtin_charge_at_the_requested_time() -> Result<()> {
+        struct ClockCharge([Node; 2]);
+        impl DeviceEval for ClockCharge {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+                s.q.copy_from_slice(&[p.time, -p.time]);
+                crate::EvalFlags::default()
+            }
+        }
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.resistor(p, GROUND, 1.);
+        b.device(Box::new(ClockCharge([p, GROUND])));
+        let c = b.build()?;
+        let x = [0.];
+        let time = 1_f64;
+        let report = StageReport {
+            metrics: Metrics::default(),
+            balance: Some(VerifiedBalance {
+                time,
+                builtin_charge: c.charges_at(time, &x)?,
+                flow: vec![0.],
+                bound_step: f64::INFINITY,
+                generation: None,
+            }),
+        };
+        let end = time.next_up();
+        let sample = c.sample_endpoint(end, &x, report, true)?;
+        assert_eq!(sample.charge, [end]);
+        assert_eq!(sample.truncation.as_deref(), Some([end].as_slice()));
+        Ok(())
+    }
 
     #[test]
     fn rf_termination_damps_transient_lc_mode() -> Result<()> {
@@ -5267,8 +5742,84 @@ mod workspace_tests {
         ALLOCATIONS.set(Some(0));
         for k in 0..32 {
             workspace.stamp(&c, k as f64, &x, Equation::Transient(4., &x));
-            workspace.stamp(&c, k as f64, &x, Equation::Jump(&x));
+            workspace.stamp(&c, k as f64, &x, Equation::Jump(&x, &[]));
         }
         assert_eq!(ALLOCATIONS.replace(None), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod norton_conservation_tests {
+    use crate::{CircuitBuilder, Config, Method, Result, Simulator, GROUND};
+
+    #[test]
+    fn conservation_detects_a_missing_floating_return_injection() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("pad");
+        let n = b.node("return");
+        b.voltage(p, n, crate::Source::Dc(2.));
+        let ground_current = b.voltage(n, GROUND, crate::Source::Dc(3.));
+        let port = b.norton_port_between_with_ramp(p, n, None, 1., 0., 1.)?;
+        let mut sim = Simulator::new(
+            b.build()?,
+            Config {
+                method: Method::Trapezoidal,
+                initial_step: 1.,
+                max_step: 1.,
+                adaptive: false,
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )?;
+        sim.set_norton_drive(port, 0., 1.)?;
+        // Leave the pad row correct. Only the return-side ledger can see the fault.
+        sim.circuit.workspace.lock().unwrap().norton_stamps[port.0].return_row = GROUND;
+        sim.step(1.)?;
+        assert_eq!(sim.voltage(ground_current), 1.);
+        let stats = sim.conservation_stats;
+        assert_eq!(stats.r_v, 0.);
+        assert!((stats.r_i - (0.75 + 0.25 * (3_f64 / 5.).sqrt())).abs() < 1e-15);
+        assert!((stats.r_q - 0.375).abs() < 1e-15);
+        assert!((stats.r_e - 0.75).abs() < 1e-15);
+        Ok(())
+    }
+
+    #[test]
+    fn misdirected_norton_rhs_is_visible_in_charge_and_energy_residuals() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let pad = b.node("pad");
+        let other = b.node("other");
+        b.resistor(pad, GROUND, 1.);
+        b.resistor(other, GROUND, 1.);
+        let bias = b.norton_port(pad, None, 1., 0.)?;
+        let ramp = b.norton_port_with_ramp(pad, None, 1., 0., 1.)?;
+        let mut sim = Simulator::new(
+            b.build()?,
+            Config {
+                method: Method::Trapezoidal,
+                initial_step: 1.,
+                max_step: 1.,
+                adaptive: false,
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )?;
+        sim.set_norton_drive(bias, 0., 2.)?;
+        sim.set_norton_drive(ramp, 0., 1.)?;
+        sim.circuit.workspace.lock().unwrap().norton_stamps[ramp.0].rhs_row = other;
+        sim.step(1.)?;
+        assert_eq!((sim.voltage(pad), sim.voltage(other)), (2., 1.));
+
+        // The missing injection at the pad is t A. Its integral on the
+        // second half-step is 3/8 C, delivered at a constant 2 V.
+        let stats = sim.conservation_stats;
+        assert_eq!(stats.intervals, 2);
+        assert_eq!(stats.r_v, 0.);
+        assert!((stats.r_i - (0.75 + 0.25 * (3_f64 / 5.).sqrt())).abs() < 1e-15);
+        assert!((stats.r_q - 0.375).abs() < 1e-15);
+        assert!((stats.r_e - 0.75).abs() < 1e-15);
+        Ok(())
     }
 }

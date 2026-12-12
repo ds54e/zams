@@ -1,0 +1,15 @@
+SG13G2 PSP103 two-phase switched-capacitor feedback loop
+.include "@MODEL@"
+.option temp=27 reltol=1e-7 vntol=1e-9 abstol=1e-15
+Vcm cm 0 0.3
+* Sample the inverted error on Cfly, then share its charge with Chold.
+Efb drive cm sense cm -2
+Vsample s 0 PULSE(0 1.2 50p 50p 50p 300p 1n)
+Vtransfer t 0 PULSE(0 1.2 550p 50p 50p 300p 1n)
+Ns fly s drive 0 sg13g2_lv_nmos_psp w=2u l=0.13u
+Nt hold t fly 0 sg13g2_lv_nmos_psp w=2u l=0.13u
+Cfly fly 0 100f
+Chold hold 0 1p
+Rleak hold cm 1meg
+Vprobe hold sense 0
+.tran 4p 1n 0 4p

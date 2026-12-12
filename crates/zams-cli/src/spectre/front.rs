@@ -7,6 +7,18 @@ use std::{
     path::PathBuf,
 };
 
+// Position of the analysis keyword after the name and optional output terminals.
+pub(super) fn frequency_analysis(words: &[&str]) -> Option<usize> {
+    (1..words.len().min(4)).rev().find(|&i| {
+        let keyword = match words[i] {
+            "ac" | "stb" | "sp" | "hbac" => i == 1,
+            "noise" | "xf" | "hbxf" | "hbnoise" | "qpac" | "qpxf" => true,
+            _ => false,
+        };
+        keyword && !words[1..i].contains(&"=") && Params::read(&words[i + 1..]).is_ok()
+    })
+}
+
 fn pin_names(pins: &str) -> impl Iterator<Item = &str> {
     pins.split(|c: char| c.is_whitespace() || c == ',')
         .filter(|pin| !pin.is_empty())
@@ -52,20 +64,11 @@ pub(super) fn expression(s: &str) -> Result<String> {
     Ok(out)
 }
 
-pub(super) struct Params(BTreeMap<String, String>);
+pub(super) struct Params(pub(super) BTreeMap<String, String>);
 impl Params {
     pub(super) fn read(fields: &[&str]) -> Result<Self> {
-        let inner;
-        let mut fields = if let [group] = fields {
-            if let Some(s) = group.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-                inner = tokens(s)?;
-                &inner
-            } else {
-                fields
-            }
-        } else {
-            fields
-        };
+        let words = super::parameter_fields(fields)?;
+        let mut fields = words.as_ref();
         let mut p = BTreeMap::new();
         while let [key, "=", tail @ ..] = fields {
             let n = tail
@@ -95,6 +98,24 @@ impl Params {
     }
     fn expr(&mut self, key: &str) -> Result<String> {
         Ok(format!("{{{}}}", expression(&self.raw(key)?)?))
+    }
+    // Preserve each vector component as a separate scoped model expression.
+    fn hb_operand(&mut self, keys: &[&str]) -> Result<(String, Option<String>)> {
+        let key = keys
+            .iter()
+            .find(|&&key| self.contains(key))
+            .ok_or_else(|| format!("missing parameter {}", keys[0]))?;
+        let raw = self.raw(key)?;
+        let expr = |s: &str| -> Result<String> { Ok(format!("{{{}}}", expression(s)?)) };
+        if let Some(list) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            match tokens(list)?.as_slice() {
+                [a, b] if !a.ends_with(['+', '-', '*', '/']) => Ok((expr(a)?, Some(expr(b)?))),
+                // Scalar expressions such as [fund * 2] can contain whitespace.
+                _ => Ok((expr(list.trim())?, None)),
+            }
+        } else {
+            Ok((expr(&raw)?, None))
+        }
     }
     pub(super) fn optional(&mut self, key: &str, default: &str) -> Result<String> {
         if self.0.contains_key(key) {
@@ -129,7 +150,7 @@ impl Params {
             .collect::<Result<Vec<_>>>()
             .map(|v| v.join(" "))
     }
-    fn annotate(&mut self) -> Result<()> {
+    pub(super) fn annotate(&mut self) -> Result<()> {
         if let Some(value) = self.0.remove("annotate") {
             if !matches!(
                 value.as_str(),
@@ -141,7 +162,7 @@ impl Params {
         Ok(())
     }
 
-    fn voltage_output(&mut self, pins: Option<&str>) -> Result<[String; 2]> {
+    pub(super) fn voltage_output(&mut self, pins: Option<&str>) -> Result<[String; 2]> {
         let raw = match pins {
             Some(group) => group.to_owned(),
             None => self.raw("output")?,
@@ -194,7 +215,7 @@ impl Params {
         Ok(format!(".tf {output} {input}"))
     }
 
-    fn limits(&mut self) -> Result<(String, String)> {
+    pub(super) fn limits(&mut self) -> Result<(String, String)> {
         if self.0.contains_key("center") {
             let center = self.expr("center")?;
             let span = self.optional("span", "0")?;
@@ -207,7 +228,7 @@ impl Params {
         }
     }
 
-    fn sweep(&mut self) -> Result<(String, super::FrequencyGrid<String>)> {
+    pub(super) fn sweep(&mut self) -> Result<(String, super::FrequencyGrid<String>)> {
         use super::Spacing;
         let explicit = self
             .0
@@ -295,7 +316,8 @@ pub(super) struct Declarations {
     taken: BTreeSet<String>,
     pub(super) osdi: Option<(String, zams_solve::SourceLine)>,
     pub(super) grids: Vec<(String, super::FrequencyGrid<String>, String)>,
-    pub(super) hb_tags: Vec<String>,
+    pub(super) envlp_tags: Vec<String>,
+    pub(super) hb_tags: Vec<(String, bool)>,
     pub(super) pac_sources: BTreeMap<String, String>,
     pub(super) dc_grids: Vec<super::DcGrid>,
     pub(super) grid_card: Option<String>,
@@ -454,6 +476,7 @@ impl Declarations {
             osdi: None,
             grids: Default::default(),
             dc_grids: Vec::new(),
+            envlp_tags: Vec::new(),
             hb_tags: Vec::new(),
             pac_sources: BTreeMap::new(),
             grid_card: None,
@@ -462,6 +485,10 @@ impl Declarations {
             alias: None,
         })
     }
+    pub(super) fn declared(&self, index: usize, name: &str) -> bool {
+        self.master(self.scope_at[index], name).is_some()
+    }
+
     pub(super) fn cell(&self, index: usize, master: &str) -> bool {
         matches!(
             self.master(self.scope_at[index], master),
@@ -564,10 +591,24 @@ impl Declarations {
         Ok(format!("{} {pins} {tag}", self.name(name, 'n')))
     }
 
-    pub(super) fn hb(&mut self, fund: &str, harmonics: &str) -> String {
+    pub(super) fn hb(&mut self, card: crate::rf::HbCard) -> String {
         let tag = self.grid_name("hb");
-        self.hb_tags.push(tag.clone());
-        format!(".model {tag} grid fund={fund} harmonics={harmonics}")
+        self.hb_tags.push((tag.clone(), card.autonomous));
+        let mut model = format!(".model {tag} grid");
+        if let Some((fund, k)) = card.grid {
+            model.push_str(&format!(" fund={fund} harmonics={k}"));
+        }
+        if let Some(pins) = card.pins {
+            self.grid_card = Some(model);
+            self.device = Some(super::Device::OscProbe);
+            format!(
+                "{} {} {tag}",
+                self.unique_name(format!("n{tag}")),
+                pins.join(" ")
+            )
+        } else {
+            model
+        }
     }
 
     pub fn lower(
@@ -629,39 +670,122 @@ impl Declarations {
                     p.render(true)?
                 ))
             }
-            ["parameters" | "subckt" | "ends" | "global", ..] => Ok(None),
+            ["parameters", args @ ..] => {
+                // Keep the declaration and its case-sensitive names in Spectre scope.
+                // Normalize its literals before the native elaborator binds them.
+                let fields = super::parameter_fields(args)?;
+                let mut card = String::from("parameters");
+                for (i, field) in fields.iter().enumerate() {
+                    card.push(' ');
+                    if *field == "=" || fields.get(i + 1) == Some(&"=") {
+                        card.push_str(field);
+                    } else {
+                        card.push_str(&expression(field)?);
+                    }
+                }
+                Ok(Some((false, card)))
+            }
+            ["subckt" | "ends" | "global", ..] => Ok(None),
+            [name, "tran", args @ ..] if !self.cell(index, "tran") => {
+                let mut p = Params::read(args)?;
+                let mut noise = Vec::new();
+                for (key, option) in [
+                    ("noisefmax", "fmax"),
+                    ("noiseseed", "seed"),
+                    ("noisescale", "scale"),
+                ] {
+                    if let Some(raw) = p.0.remove(key) {
+                        let value = if key == "noiseseed" && raw.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            raw
+                        } else {
+                            format!("{{{}}}", expression(&raw)?)
+                        };
+                        noise.push(format!("trannoise_{option}={value}"));
+                    }
+                }
+                if noise.is_empty() {
+                    return Ok(None);
+                }
+                self.grid_card = Some(format!(".options {}", noise.join(" ")));
+                // Leave time expressions and defaults to the native tran translator.
+                let args =
+                    p.0.into_iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>();
+                Ok(Some((false, format!("{name} tran {}", args.join(" ")))))
+            }
             [_, "dc", rest @ ..] if !rest.is_empty() || line.outer.is_some() => {
                 spice(self.dc(rest, line)?)
             }
-            [_, "hb", rest @ ..] => {
+            [_, "envlp", rest @ ..] if !self.cell(index, "envlp") => {
                 let mut p = Params::read(rest)?;
-                let mut operand = |keys: &[&str]| -> Result<String> {
-                    let raw = keys
-                        .iter()
-                        .find_map(|k| p.0.remove(*k))
-                        .ok_or_else(|| format!("hb requires {}", keys[0]))?;
-                    let scalar = raw
-                        .strip_prefix('[')
-                        .and_then(|s| s.strip_suffix(']'))
-                        .unwrap_or(&raw)
-                        .trim();
-                    Ok(format!("{{{}}}", expression(scalar)?))
-                };
-                let fund = operand(&["fund", "fundfreqs"])?;
-                let k = operand(&["harmonics", "harms", "maxharms"])?;
+                let (fund, second) = p.hb_operand(&["fund", "fundfreq", "fundfreqs"])?;
+                let (k, k2) = p.hb_operand(&["harms", "harmonics", "maxharms"])?;
+                if second.is_some() || k2.is_some() {
+                    return Err("envlp requires one driven carrier".into());
+                }
+                let stop = p.expr("stop")?;
+                let tag = self.grid_name("envlp");
+                let mut model = format!(".model {tag} grid fund={fund} harmonics={k} stop={stop}");
+                self.envlp_tags.push(tag);
+                for key in ["step", "minstep", "maxstep", "abstol", "reltol"] {
+                    if p.contains(key) {
+                        model.push_str(&format!(" {key}={}", p.expr(key)?));
+                    }
+                }
                 p.annotate()?;
                 p.finish()?;
-                spice(self.hb(&fund, &k))
+                spice(model)
             }
-            [_, "tf", rest @ ..] => spice(Params::read(rest)?.transfer(None)?),
-            [_, group, "tf", rest @ ..] if group.starts_with('(') => {
+            [_, "hb", rest @ ..] => {
+                let mut p = Params::read(rest)?;
+                let (fund, fund2) = p.hb_operand(&["fund", "fundfreqs"])?;
+                let (k, k2) = p.hb_operand(&["harmonics", "harms", "maxharms"])?;
+                if fund2.is_none() && k2.is_some() {
+                    return Err("two harmonic orders require two HB tones".into());
+                }
+                let pins = if let Some(probe) = p.0.remove("oscprobe") {
+                    let probe = probe.trim_matches('"');
+                    let nodes = probe
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(probe);
+                    Some(p.voltage_output(Some(nodes))?)
+                } else {
+                    None
+                };
+                p.annotate()?;
+                p.finish()?;
+                if fund2.is_some() && pins.is_some() {
+                    return Err("autonomous HB requires one fundamental".into());
+                }
+                let mut model = self.hb(crate::rf::HbCard {
+                    grid: Some((&fund, &k)),
+                    autonomous: pins.is_some(),
+                    pins,
+                });
+                if let Some(second) = fund2 {
+                    model.push_str(&format!(" fund2={second}"));
+                    if let Some(k) = k2 {
+                        model.push_str(&format!(" harmonics2={k}"));
+                    }
+                }
+                spice(model)
+            }
+            [_, "tf", rest @ ..] if !self.cell(index, "tf") && Params::read(rest).is_ok() => {
+                spice(Params::read(rest)?.transfer(None)?)
+            }
+            [_, group, "tf", rest @ ..] if group.starts_with('(') && !self.cell(index, "tf") => {
                 spice(Params::read(rest)?.transfer(Some(group))?)
             }
-            [_, _, _, analysis @ ("noise" | "xf" | "hbxf" | "hbnoise"), rest @ ..]
-            | [_, _, analysis @ ("noise" | "xf" | "hbxf" | "hbnoise"), rest @ ..]
-            | [_, analysis @ ("ac" | "noise" | "stb" | "sp" | "xf" | "hbac" | "hbxf" | "hbnoise"), rest @ ..] =>
+            words
+                if let Some(i) = frequency_analysis(words)
+                    && !self.cell(index, words[i]) =>
             {
-                let terminals = &w[1..w.len() - rest.len() - 1];
+                let analysis = &words[i];
+                let rest = &words[i + 1..];
+                let terminals = &words[1..i];
                 let pins = (!terminals.is_empty()).then(|| terminals.join(" "));
                 let mut p = Params::read(rest)?;
                 let (sweep, grid) = p.sweep()?;
@@ -677,7 +801,10 @@ impl Declarations {
                 if let super::Spacing::Step(v) = &grid.spacing {
                     operands.push(format!("step={{{v}}}"))
                 }
-                if matches!(*analysis, "sp" | "hbac" | "hbxf" | "hbnoise") {
+                if matches!(
+                    *analysis,
+                    "sp" | "hbac" | "hbxf" | "hbnoise" | "qpac" | "qpxf"
+                ) {
                     let parts = crate::front::tokens(&sweep)?;
                     let [scale, count, start, stop] = parts[..] else {
                         return Err(format!("invalid {analysis} sweep").into());
@@ -685,15 +812,26 @@ impl Declarations {
                     operands.extend([format!("start={start}"), format!("stop={stop}")]);
                     if *analysis != "sp" {
                         operands.push(format!("{scale}={count}"));
-                        if p.0.contains_key("maxsideband") {
-                            operands.push(format!("maxsideband={}", p.expr("maxsideband")?));
+                        let qp = matches!(*analysis, "qpac" | "qpxf");
+                        for key in ["maxsideband", "refsideband"] {
+                            if !p.contains(key) || (*analysis == "hbac" && key == "refsideband") {
+                                continue;
+                            }
+                            if qp {
+                                let (a, b) = p.hb_operand(&[key])?;
+                                operands.push(format!("{key}={a}"));
+                                if let Some(b) = b {
+                                    operands.push(format!("{key}2={b}"));
+                                } else if key == "refsideband" {
+                                    return Err("QP refsideband requires [k1 k2]".into());
+                                }
+                            } else {
+                                operands.push(format!("{key}={}", p.expr(key)?));
+                            }
                         }
                         let tag = self.grid_name(analysis);
                         let mut instance = None;
                         if *analysis != "hbac" {
-                            if p.contains("refsideband") {
-                                operands.push(format!("refsideband={}", p.expr("refsideband")?));
-                            }
                             let voltage = pins.is_some() || p.contains("output");
                             let current = p.0.remove("oprobe");
                             if voltage && current.is_some() {
@@ -975,7 +1113,90 @@ impl Declarations {
                 p.finish()?;
                 spice(format!("{internal} {pins} {wave}{ac}"))
             }
+            // The native parser expects grouped pins. Resolve the positional master
+            // before grouping so a terminal may itself be an analysis keyword.
+            [name, ..]
+                if !matches!(*name, "subckt" | "ends" | "parameters" | "global" | "model") =>
+            {
+                let end = w.windows(2).position(|p| p[1] == "=").unwrap_or(w.len());
+                let [_, pins @ .., master] = &w[..end] else {
+                    return Ok(None);
+                };
+                if pins.is_empty()
+                    || pins[0].starts_with('(')
+                    || !(matches!(
+                        *master,
+                        "resistor"
+                            | "capacitor"
+                            | "inductor"
+                            | "vsource"
+                            | "isource"
+                            | "diode"
+                            | "port"
+                            | "iprobe"
+                            | "tline"
+                            | "mtline"
+                            | "nport"
+                            | "svcvs"
+                            | "svccs"
+                    ) || self.master(self.scope, master).is_some())
+                {
+                    return Ok(None);
+                }
+                let mut grouped = line.clone();
+                grouped.text = format!(
+                    "{name} ({}) {master} {}",
+                    pins.join(" "),
+                    w[end..].join(" ")
+                );
+                Ok(self
+                    .lower(&grouped, index, inputs, files)?
+                    .or(Some((false, grouped.text))))
+            }
             _ => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_masters_lower_with_and_without_grouped_pins() -> Result<()> {
+        let lower = |text| {
+            let line = Line {
+                text,
+                spice: false,
+                outer: None,
+                origin: zams_solve::SourceLine {
+                    file: std::path::Path::new("test.scs").into(),
+                    line: 1,
+                },
+            };
+            Declarations::new(std::slice::from_ref(&line))?.lower(
+                &line,
+                0,
+                &mut BTreeSet::new(),
+                &mut pwl::Files::default(),
+            )
+        };
+        for (pins, tail) in [
+            ("sp 0", "port r=50 num=1"),
+            ("a b", "iprobe"),
+            ("a 0 b 0", "tline z0=50 td=10p"),
+            ("a b 0 0", "mtline len=0.1 l=[250n] c=[100p]"),
+            ("a 0", r#"nport file="load.s1p""#),
+            ("a 0 b 0", "svcvs numer=[1] denom=[1 1]"),
+            ("a 0 b 0", "svccs numer=[1] denom=[1 1]"),
+        ] {
+            let expected = lower(format!("dev ({pins}) {tail}"))?.unwrap();
+            assert_eq!(
+                lower(format!("dev {pins} {tail}"))?,
+                Some(expected),
+                "{tail}"
+            );
+        }
+        Ok(())
     }
 }

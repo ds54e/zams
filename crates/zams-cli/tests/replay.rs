@@ -278,6 +278,7 @@ fn rerun_rejects_a_fractional_picosecond_edit_before_replay() {
     )
     .unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .env_remove("XEZIM_BIN")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "rerun",

@@ -1,5 +1,5 @@
 //! Verilog-AMS subset frontend, auto-connectmodule elaborator, `AmsManifest` / `ams.toml`
-//! generator, and lowered analog IR for Xezim-AMS.
+//! generator, and lowered analog IR for zams.
 
 pub mod ast;
 pub mod connect;
@@ -23,7 +23,7 @@ pub use ir::{AnalogElement, AnalogIr};
 pub use lexer::{tokenize, Token, TokenKind};
 pub use lint::{lint_source, LintConfig};
 pub use parser::parse_vams;
-pub use typed::TypedAnalogIr;
+pub use typed::{LaplaceSite, LaplaceTolerance, TypedAnalogIr};
 
 /// Compiles the analog contributions of the selected hierarchy for native evaluation.
 /// Branch endpoints must resolve to a declared net, a connected port, or ground.
@@ -70,7 +70,7 @@ fn compile_typed(
     let mut typed = TypedAnalogIr::default();
     elab::elaborate_inner(&ast, opts, Some(&mut typed))?;
     typed
-        .validate_idt_feedback(external_feedback)
+        .validate_dc_feedback(external_feedback)
         .map_err(|d| vec![d])?;
     if opts.lint.strict_discontinuity {
         typed.validate_current_continuity().map_err(|d| vec![d])?;

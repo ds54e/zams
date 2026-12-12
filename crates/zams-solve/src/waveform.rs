@@ -10,6 +10,13 @@ pub struct AnalyticWaveform {
     delays: [f64; 2],
 }
 
+pub(crate) struct HbSin {
+    pub offset: f64,
+    pub amplitude: f64,
+    pub phase_degrees: f64,
+    pub unit_tone: Option<crate::Complex64>,
+}
+
 #[derive(Clone, Debug)]
 enum Shape {
     Sin {
@@ -166,8 +173,32 @@ impl AnalyticWaveform {
         })
     }
 
-    /// DC and normalized positive-frequency Fourier coefficient for one steady sine.
-    pub(crate) fn hb_tone(&self, hz: f64) -> Result<(f64, crate::Complex64)> {
+    /// Differentiate the normalized fundamental per unit amplitude. A zero
+    /// amplitude SIN can supply DC even if its tone is outside the HB grid.
+    pub(crate) fn hb_sin_parameters(&self, hz: f64) -> Option<HbSin> {
+        let mut unit = self.clone();
+        let Shape::Sin {
+            offset,
+            amplitude,
+            tone,
+            ..
+        } = &mut unit.shape
+        else {
+            return None;
+        };
+        let offset = *offset;
+        let phase_degrees = tone.phase.to_degrees();
+        let amplitude = std::mem::replace(amplitude, 1.);
+        Some(HbSin {
+            offset,
+            amplitude,
+            phase_degrees,
+            unit_tone: unit.hb_tone(&[hz]).ok().map(|(_, _, z)| z),
+        })
+    }
+
+    /// Index of the matching requested tone, DC offset, and normalized Fourier coefficient.
+    pub(crate) fn hb_tone(&self, frequencies: &[f64]) -> Result<(usize, f64, crate::Complex64)> {
         if let Shape::Sin {
             offset,
             amplitude,
@@ -176,15 +207,28 @@ impl AnalyticWaveform {
         } = self.shape
         {
             if amplitude == 0. {
-                return Ok((offset, crate::Complex64::default()));
+                return Ok((0, offset, crate::Complex64::default()));
             }
-            if damping == 0. && self.delays[0] == 0. && (tone.hz - hz).abs() <= 1e-12 * hz {
-                let (s, c) = tone.phase.sin_cos();
-                return Ok((offset, crate::Complex64::new(s, -c) * (0.5 * amplitude)));
+            // Allow reciprocal or parsing roundoff. The two QP axes are
+            // separated by at least 64 eps, so their one-ulp windows are disjoint.
+            let matching = frequencies.iter().position(|&hz| {
+                if frequencies.len() == 1 {
+                    (tone.hz - hz).abs() <= 1e-12 * hz
+                } else {
+                    tone.hz == hz || tone.hz == hz.next_up() || tone.hz == hz.next_down()
+                }
+            });
+            if let Some(i) = matching {
+                if damping == 0. && self.delays[0] == 0. {
+                    let (s, c) = tone.phase.sin_cos();
+                    return Ok((i, offset, crate::Complex64::new(s, -c) * (0.5 * amplitude)));
+                }
+            } else if frequencies.len() > 1 {
+                return Err(error(format!("SIN frequency {} Hz differs from requested harmonic balance frequencies {frequencies:?}", tone.hz)));
             }
         }
         Err(error(
-            "harmonic balance requires undamped single-tone SIN forcing at f0",
+            "harmonic balance requires undamped single-tone SIN forcing at a requested frequency",
         ))
     }
 
@@ -452,8 +496,8 @@ mod tests {
         let f0 = 1e9_f64;
         assert_eq!(period.recip(), f0.next_down());
         let sin = AnalyticWaveform::parse("sin", &[0., 1., period.recip()], period, period)?;
-        assert_eq!(sin.hb_tone(f0)?.1, crate::Complex64::new(0., -0.5));
-        assert!(sin.hb_tone(f0 * (1. + 1e-9)).is_err());
+        assert_eq!(sin.hb_tone(&[f0])?.2, crate::Complex64::new(0., -0.5));
+        assert!(sin.hb_tone(&[f0 * (1. + 1e-9)]).is_err());
         Ok(())
     }
 

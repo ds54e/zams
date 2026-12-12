@@ -16,6 +16,28 @@ impl Complex64 {
         self.re.hypot(self.im)
     }
 
+    /// True when the exact squared magnitude of these binary64 coordinates is at most one.
+    pub fn on_closed_unit_disk(self) -> bool {
+        if !self.is_finite() {
+            return false;
+        }
+        let x = self.re.abs().max(self.im.abs());
+        let y = self.re.abs().min(self.im.abs());
+        if x >= 1. {
+            return x == 1. && y == 0.;
+        }
+        // Below one the gap 1 - x² exceeds 2^-53 even for its nearest neighbor.
+        if x < 0.5 || y <= 2_f64.powi(-27) {
+            return true;
+        }
+        // x = X / 2^53, y = Y / 2^(53+d). Each integer square fits in 106 bits.
+        // Compare ceil(Y² / 2^(2d)) with the integer gap 2^106 - X².
+        let significand = |v: f64| u128::from((v.to_bits() & ((1 << 52) - 1)) | (1 << 52));
+        let d = (x.to_bits() >> 52) - (y.to_bits() >> 52);
+        let gap = (1_u128 << 106) - significand(x).pow(2);
+        significand(y).pow(2).div_ceil(1_u128 << (2 * d)) <= gap
+    }
+
     pub fn is_finite(self) -> bool {
         self.re.is_finite() && self.im.is_finite()
     }
@@ -101,6 +123,17 @@ impl Div for Complex64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_disk_resolves_the_low_bit_of_the_squared_norm() {
+        // (1 - 2^-53)^2 + (2^-26)^2 = 1 + 2^-106.
+        let x = 1_f64.next_down();
+        let y = 2_f64.powi(-26);
+        for sign in [-1., 1.] {
+            assert!(!Complex64::new(sign * x, y).on_closed_unit_disk());
+            assert!(Complex64::new(y.next_down(), sign * x).on_closed_unit_disk());
+        }
+    }
 
     #[test]
     fn division_handles_extreme_scales() {

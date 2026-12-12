@@ -1236,6 +1236,36 @@ impl Parser {
         self.parse_primary()
     }
 
+    fn parse_call_arg(&mut self, name: &str, index: usize) -> Option<Expr> {
+        if matches!(index, 1 | 2) && crate::typed::is_laplace(name) {
+            if index == 1
+                && matches!(name, "laplace_zp" | "laplace_zd")
+                && *self.peek_kind() == TokenKind::Comma
+            {
+                // LRM null zeros argument denotes the empty product.
+                return Some(Expr::Array(Vec::new(), self.peek().span));
+            }
+            if matches!(
+                self.peek_kind(),
+                TokenKind::ApostropheLBrace | TokenKind::LBrace
+            ) {
+                let mut span = self.bump().span;
+                let mut elements = Vec::new();
+                if *self.peek_kind() != TokenKind::RBrace {
+                    loop {
+                        elements.push(self.parse_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                span.end = self.expect(&TokenKind::RBrace, "'}'")?.span.end;
+                return Some(Expr::Array(elements, span));
+            }
+        }
+        self.parse_expr()
+    }
+
     fn parse_primary(&mut self) -> Option<Expr> {
         match self.peek_kind().clone() {
             TokenKind::Number(n) => {
@@ -1263,7 +1293,7 @@ impl Parser {
                     let mut args = Vec::new();
                     if *self.peek_kind() != TokenKind::RParen {
                         loop {
-                            args.push(self.parse_expr()?);
+                            args.push(self.parse_call_arg(&name, args.len())?);
                             if !self.eat(&TokenKind::Comma) {
                                 break;
                             }

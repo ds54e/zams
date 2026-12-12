@@ -1,0 +1,704 @@
+//! Autonomous lumped HB with a differential, fundamental-only current probe.
+use super::*;
+use crate::Node;
+
+/// Search one resonator mode in the indicated frequency band. The probe
+/// fundamental is phase referenced to a positive cosine of its differential
+/// voltage. Use GROUND as the negative terminal for a single-ended probe.
+#[derive(Clone, Copy, Debug)]
+pub struct AutoHb {
+    pub probe: (Node, Node),
+    /// Band containing both the small-signal resonance and the final frequency.
+    pub frequency_band_hz: (f64, f64),
+    /// Highest positive harmonic, in 1..=31.
+    pub harmonics: usize,
+    /// Starting peak differential voltage on the amplitude ladder (volts).
+    /// Choose a small swing in the oscillator's negative-conductance region.
+    pub initial_amplitude: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Probe {
+    p: usize,
+    n: Node,
+}
+
+impl Probe {
+    fn merged(self, i: usize) -> usize {
+        if i == self.p {
+            self.n.0
+        } else {
+            i
+        }
+    }
+
+    // Union of the physical MNA pattern and the clamped differential minor.
+    pub(super) fn pattern(self, g: &Matrix) -> Result<CscPattern> {
+        let mut m = Matrix::new(g.dim());
+        for i in 0..g.dim() {
+            for &(j, _) in g.row(i) {
+                m.add(i, j, 1.);
+                let (r, c) = (self.merged(i), self.merged(j));
+                if r < g.dim() && c < g.dim() {
+                    m.add(r, c, 1.);
+                }
+            }
+        }
+        m.add(self.p, self.p, 1.);
+        Ok(CscPattern::from_matrix(&m)?.pattern)
+    }
+
+    // At fixed differential voltage the two node perturbations coincide.
+    // Sum their KCLs, merge their columns, and pivot on the freed probe slot.
+    pub(super) fn clamp(self, pat: &CscPattern, a: &[Z]) -> Vec<Z> {
+        let mut minor = vec![Z::default(); a.len()];
+        let slot = |i, j: usize| {
+            let start = pat.col_ptr[j];
+            start
+                + pat.row_idx[start..pat.col_ptr[j + 1]]
+                    .binary_search(&i)
+                    .unwrap()
+        };
+        for j in 0..pat.n {
+            let c = self.merged(j);
+            if c >= pat.n {
+                continue;
+            }
+            for k in pat.col_ptr[j]..pat.col_ptr[j + 1] {
+                let r = self.merged(pat.row_idx[k]);
+                if r < pat.n {
+                    minor[slot(r, c)] += a[k];
+                }
+            }
+        }
+        minor[slot(self.p, self.p)] = Z::new(1., 0.);
+        minor
+    }
+
+    fn lift(self, fundamental: &mut [Z], half: f64) {
+        fundamental[self.p] =
+            fundamental.get(self.n.0).copied().unwrap_or_default() + Z::new(half, 0.);
+    }
+
+    fn combine(self, fundamental: &mut [Z]) {
+        if self.n != GROUND {
+            let pos = fundamental[self.p];
+            fundamental[self.n.0] += pos;
+        }
+    }
+
+    // Clamp Vp - Vn = 1 and recover the test current from the physical p row.
+    // This solve remains regular at an open-circuit (zero-admittance) resonance.
+    fn admittance(
+        self,
+        jac: &Jacobian,
+        pat: &CscPattern,
+        lu: &mut ComplexGpLu,
+        omega: f64,
+    ) -> Result<(Z, Vec<Z>)> {
+        let mut a = Vec::with_capacity(pat.row_idx.len());
+        let mut x = vec![Z::default(); pat.n];
+        for j in 0..pat.n {
+            for &i in &pat.row_idx[pat.col_ptr[j]..pat.col_ptr[j + 1]] {
+                let value = Z::new(jac.0.get(i, j), omega * jac.1.get(i, j));
+                a.push(value);
+                if j == self.p {
+                    x[i] -= value;
+                }
+            }
+        }
+        self.combine(&mut x);
+        x[self.p] = Z::default();
+        lu.factor(&self.clamp(pat, &a))?;
+        lu.solve(&mut x, &mut vec![Z::default(); pat.n]);
+        self.lift(&mut x, 1.);
+        let mut y = Z::default();
+        for (j, &v) in x.iter().enumerate() {
+            y += Z::new(jac.0.get(self.p, j), omega * jac.1.get(self.p, j)) * v;
+        }
+        if !y.is_finite() || x.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite DC probe admittance"));
+        }
+        Ok((y, x))
+    }
+
+    // Differentiate the clamped DC pencil in log frequency. The unit probe
+    // voltage is constant, so its differential sensitivity is zero.
+    fn susceptance_slope(self, jac: &Jacobian, lu: &ComplexGpLu, omega: f64, x: &[Z]) -> f64 {
+        let mut rhs: Vec<_> = (0..x.len())
+            .map(|i| {
+                let mut current = Z::default();
+                for &(j, c) in jac.1.row(i) {
+                    current += Z::new(0., omega * c) * x[j];
+                }
+                Z::default() - current
+            })
+            .collect();
+        let direct = -rhs[self.p].im;
+        self.combine(&mut rhs);
+        rhs[self.p] = Z::default();
+        lu.solve(&mut rhs, &mut vec![Z::default(); x.len()]);
+        self.lift(&mut rhs, 0.);
+        let mut slope = direct;
+        for (j, v) in rhs.iter().enumerate() {
+            slope += jac.0.get(self.p, j) * v.im + omega * jac.1.get(self.p, j) * v.re;
+        }
+        slope
+    }
+
+    fn seed(self, jac: &Jacobian, band: (f64, f64)) -> Result<Seed> {
+        let pattern = self.pattern(&jac.0)?;
+        let mut lu = ComplexGpLu::analyze(&pattern)?;
+        let sample = |lu: &mut ComplexGpLu, omega| self.admittance(jac, &pattern, lu, omega);
+        let mut lo = band.0;
+        let mut left = sample(&mut lu, lo)?.0;
+        // Scan in log frequency, then bisect the susceptance, not the narrow
+        // peak of |Z| (whose width shrinks as 1/Q).
+        for i in 1..=80 {
+            let hi = if i == 80 {
+                band.1
+            } else {
+                (band.0.ln() + (band.1.ln() - band.0.ln()) * i as f64 / 80.).exp()
+            };
+            let right = sample(&mut lu, hi)?.0;
+            if left.im <= 0. && right.im >= 0. {
+                let (mut a, mut b) = (lo, hi);
+                for _ in 0..55 {
+                    let m = a + (b - a) * 0.5;
+                    if m == a || m == b {
+                        break;
+                    }
+                    if sample(&mut lu, m)?.0.im < 0. {
+                        a = m
+                    } else {
+                        b = m
+                    }
+                }
+                let omega = a + (b - a) * 0.5;
+                let (y, shape) = sample(&mut lu, omega)?;
+                let slope = self.susceptance_slope(jac, &lu, omega, &shape);
+                if y.re < 0. && slope.is_finite() && slope > 0. && y.im.abs() <= 1e-9 * slope {
+                    return Ok(Seed {
+                        omega,
+                        g: y.re,
+                        slope,
+                        shape,
+                    });
+                }
+            }
+            lo = hi;
+            left = right;
+        }
+        Err(error(
+            "no negative-conductance DC probe susceptance zero in the frequency band",
+        ))
+    }
+}
+
+struct Seed {
+    omega: f64,
+    g: f64,
+    slope: f64,
+    shape: Vec<Z>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Ladder { half: f64 },
+    Free { lo: f64, hi: f64, dg_dhalf: f64 },
+}
+
+struct Oscillator {
+    system: System,
+    seed: Seed,
+    probe: Probe,
+    band: (f64, f64),
+}
+
+impl Oscillator {
+    fn half(&self, x: &[Vec<Z>], stage: Stage) -> f64 {
+        match stage {
+            Stage::Ladder { half } => half,
+            Stage::Free { .. } => x[1][self.probe.p].re,
+        }
+    }
+
+    fn physical(&self, x: &[Vec<Z>], stage: Stage) -> Spectrum {
+        let mut physical = x.to_vec();
+        self.probe.lift(&mut physical[1], self.half(x, stage));
+        physical
+    }
+
+    // The summed row has no probe current. Equilibrate the remaining complex
+    // current equation in conductance (or voltage) and log-frequency units.
+    fn transform(&self, fundamental: &mut [Z], stage: Stage, current: f64) {
+        self.probe.combine(fundamental);
+        let z = &mut fundamental[self.probe.p];
+        let (a, real_scale) = match stage {
+            Stage::Ladder { half } => (half, -half),
+            Stage::Free { lo, dg_dhalf, .. } => (lo, lo * dg_dhalf),
+        };
+        z.re = (z.re - current) / real_scale;
+        z.im /= a * self.seed.slope;
+    }
+
+    fn sample(
+        &mut self,
+        x: &[Vec<Z>],
+        stage: Stage,
+        mode: SampleMode,
+        column: Option<&mut Spectrum>,
+    ) -> Result<(Evaluation, bool)> {
+        let slot = x[1][self.probe.p];
+        self.system.omega = self.seed.omega * slot.im.exp();
+        if !(self.band.0..=self.band.1).contains(&self.system.omega) {
+            return Err(error("oscillation frequency left the search band"));
+        }
+        let half = self.half(x, stage);
+        if let Stage::Free { lo, hi, .. } = stage {
+            if !(lo..=hi).contains(&half) {
+                return Err(error("oscillation amplitude left the conductance bracket"));
+            }
+        }
+        let mut e = self.system.evaluate_grid(
+            &self.physical(x, stage),
+            0.,
+            mode,
+            self.system.n,
+            x.len() - 1,
+            column,
+        )?;
+        let current = match stage {
+            Stage::Ladder { .. } => half * slot.re,
+            Stage::Free { .. } => 0.,
+        };
+        if !current.is_finite() {
+            return Err(error("non-finite probe current"));
+        }
+        // Test both physical KCLs before mixing/scaling the residual rows.
+        e.residual[1][self.probe.p].re -= current;
+        if self.probe.n != GROUND {
+            e.residual[1][self.probe.n.0].re += current;
+        }
+        let converged = mode == SampleMode::Newton
+            && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 2e-13) <= 1.;
+        self.transform(&mut e.residual[1], stage, 0.);
+        Ok((e, converged))
+    }
+
+    fn tangent(
+        &self,
+        mut v: Spectrum,
+        stage: Stage,
+        jac: &[Jacobian],
+        column: &[Vec<Z>],
+    ) -> Spectrum {
+        let slot = v[1][self.probe.p];
+        let (dv, di) = match stage {
+            Stage::Ladder { half } => (0., half * slot.re),
+            Stage::Free { .. } => (slot.re, 0.),
+        };
+        self.probe.lift(&mut v[1], dv);
+        let mut r = self.system.product(&v, jac);
+        for (r, q) in r.iter_mut().flatten().zip(column.iter().flatten()) {
+            *r += *q * slot.im;
+        }
+        self.transform(&mut r[1], stage, di);
+        r
+    }
+
+    fn newton(&mut self, mut x: Spectrum, stage: Stage, blocks: &mut Blocks) -> Result<Spectrum> {
+        let dim = x[0].len();
+        let mut column = vec![vec![Z::default(); dim]; x.len()];
+        let norm = |v: &[f64]| v.iter().fold(0_f64, |r, &a| r.hypot(a));
+        for _ in 0..32 {
+            let (e, done) = self.sample(&x, stage, SampleMode::Newton, Some(&mut column))?;
+            if done {
+                return Ok(x);
+            }
+            let half = self.half(&x, stage);
+            self.system.factor(blocks, &e.jacobians)?;
+            let rhs = blocks.solve(e.residual);
+            let before = norm(&rhs);
+            let dx = self.solve_step(blocks, &rhs, stage, &e.jacobians, &column)?;
+            let mut damping = 1.;
+            x = loop {
+                let trial: Spectrum = x
+                    .iter()
+                    .zip(&dx)
+                    .map(|(a, d)| a.iter().zip(d).map(|(&a, &d)| a - d * damping).collect())
+                    .collect();
+                match self.sample(&trial, stage, SampleMode::LineSearch, None) {
+                    Ok((next, _)) => {
+                        if norm(&blocks.solve(next.residual)) < before {
+                            break trial;
+                        }
+                    }
+                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                    _ => (),
+                }
+                damping *= 0.5;
+                if damping < 1. / 4096. {
+                    return Err(error(format!(
+                        "autonomous HB Newton line search failed at peak voltage {} V",
+                        2. * half
+                    )));
+                }
+            };
+        }
+        Err(error("autonomous HB Newton iteration limit"))
+    }
+
+    // Differentiate the fixed-amplitude equations at the unforced solution.
+    // J (dg/da, dη/da, ...) = -∂R/∂a, a = A/2. This follows frequency
+    // pulling along the tuned branch and tests the local, not secant, slope.
+    fn check_kurokawa(&mut self, orbit: &[Vec<Z>], blocks: &mut Blocks) -> Result<()> {
+        let p = self.probe.p;
+        let half = orbit[1][p].re;
+        let stage = Stage::Ladder { half };
+        let mut x = orbit.to_vec();
+        x[1][p].re = 0.;
+        let mut direction = vec![vec![Z::default(); x[0].len()]; x.len()];
+        let mut column = direction.clone();
+        let (e, _) = self.sample(&x, stage, SampleMode::Newton, Some(&mut column))?;
+        self.system.factor(blocks, &e.jacobians)?;
+        direction[1][p].re = -1.;
+        let mut rhs = self.system.product(&direction, &e.jacobians);
+        self.transform(&mut rhs[1], stage, 0.);
+        let derivative =
+            self.solve_step(blocks, &blocks.solve(rhs), stage, &e.jacobians, &column)?;
+        let slope = derivative[1][p].re;
+        if !slope.is_finite() || slope <= 0. {
+            return Err(error("unresolved or unstable Kurokawa conductance slope"));
+        }
+        // At fixed probe voltage, inject a quadrature current A/2 * B.
+        // In the scaled ladder equations a unit imaginary RHS corresponds
+        // to B = seed.slope. All other harmonic voltages respond freely.
+        direction[1][p] = Z::new(0., 1.);
+        let response = self.solve_step(
+            blocks,
+            &blocks.solve(direction),
+            stage,
+            &e.jacobians,
+            &column,
+        )?;
+        let db_deta = self.seed.slope / response[1][p].im;
+        if !db_deta.is_finite() || db_deta <= 0. {
+            return Err(error("unresolved or unstable Kurokawa susceptance slope"));
+        }
+        Ok(())
+    }
+
+    fn solve_step(
+        &self,
+        blocks: &Blocks,
+        rhs: &[f64],
+        stage: Stage,
+        jacobians: &[Jacobian],
+        column: &[Vec<Z>],
+    ) -> Result<Spectrum> {
+        let dim = column[0].len();
+        // A high-Q motional branch loses significant digits in G + jωC.
+        // Use inexact Newton corrections and test the full nonlinear residual.
+        let dx = crate::floquet::gmres_with_rtol(rhs, 1e-14, 1e-6, |v| {
+            blocks.solve(self.tangent(unpack(v, dim), stage, jacobians, column))
+        })?;
+        Ok(unpack(&dx, dim))
+    }
+
+    fn orbit(
+        &mut self,
+        dc: Vec<f64>,
+        k: usize,
+        mut half: f64,
+        blocks: &mut Blocks,
+    ) -> Result<HarmonicBalance> {
+        let p = self.probe.p;
+        let mut x = vec![vec![Z::default(); dc.len()]; k + 1];
+        for (v, value) in x[0].iter_mut().zip(dc) {
+            v.re = value
+        }
+        for (v, &shape) in x[1].iter_mut().zip(&self.seed.shape) {
+            *v = shape * half
+        }
+        x[1][p] = Z::new(self.seed.g, 0.);
+        x = self.newton(x, Stage::Ladder { half }, blocks)?;
+        if x[1][p].re >= 0. {
+            return Err(error(
+                "initial probe amplitude exceeds the negative-conductance region",
+            ));
+        }
+        let mut ratio = 2.;
+        for _ in 0..100 {
+            let next = half * ratio;
+            let mut trial = x.clone();
+            for (j, v) in trial[1].iter_mut().enumerate() {
+                if j != p {
+                    *v = *v * ratio
+                }
+            }
+            let upper = match self.newton(trial, Stage::Ladder { half: next }, blocks) {
+                Ok(sol) => sol,
+                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                Err(e) => {
+                    ratio = 1. + (ratio - 1.) * 0.5;
+                    if ratio < 1.001 {
+                        return Err(error(format!(
+                            "amplitude ladder failed near {} V: {e}",
+                            2. * half
+                        )));
+                    }
+                    continue;
+                }
+            };
+            if upper[1][p].re >= 0. {
+                return self.finish((half, x), (next, upper), blocks);
+            }
+            x = upper;
+            half = next;
+            ratio = (1. + (ratio - 1.) * 1.5).min(2.);
+        }
+        Err(error("no zero of probe conductance on amplitude ladder"))
+    }
+
+    fn finish(
+        &mut self,
+        mut low: (f64, Spectrum),
+        mut high: (f64, Spectrum),
+        blocks: &mut Blocks,
+    ) -> Result<HarmonicBalance> {
+        let p = self.probe.p;
+        // Keep the two fixed-amplitude solutions until the free Newton step
+        // succeeds. A curved tuning branch can send its first predictor
+        // outside the bracket. Bisect on g and retry from the narrower pair.
+        for _ in 0..24 {
+            let g0 = low.1[1][p].re;
+            let dg = high.1[1][p].re - g0;
+            let stage = Stage::Free {
+                lo: low.0,
+                hi: high.0,
+                dg_dhalf: dg / (high.0 - low.0),
+            };
+            let interpolate = |fraction: f64| -> Spectrum {
+                low.1
+                    .iter()
+                    .zip(&high.1)
+                    .map(|(a, b)| {
+                        a.iter()
+                            .zip(b)
+                            .map(|(&a, &b)| a + (b - a) * fraction)
+                            .collect()
+                    })
+                    .collect()
+            };
+            let fraction = -g0 / dg;
+            let mut trial = interpolate(fraction);
+            trial[1][p].re = low.0 + (high.0 - low.0) * fraction;
+            match self.newton(trial, stage, blocks) {
+                Ok(x) => {
+                    self.check_kurokawa(&x, blocks)?;
+                    return self.verify_orbit(&x, stage);
+                }
+                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                Err(_) => {
+                    let half = low.0 + (high.0 - low.0) * 0.5;
+                    if half == low.0 || half == high.0 {
+                        return Err(error("unresolved probe conductance bracket"));
+                    }
+                    let x = self.newton(interpolate(0.5), Stage::Ladder { half }, blocks)?;
+                    if x[1][p].re < 0. {
+                        low = (half, x)
+                    } else {
+                        high = (half, x)
+                    }
+                }
+            }
+        }
+        Err(error(
+            "free autonomous HB Newton failed within the conductance bracket",
+        ))
+    }
+
+    fn verify_orbit(&self, x: &[Vec<Z>], stage: Stage) -> Result<HarmonicBalance> {
+        let physical = self.physical(x, stage);
+        let fundamental = &physical[1];
+        let measured = fundamental[self.probe.p]
+            - fundamental.get(self.probe.n.0).copied().unwrap_or_default();
+        let half = self.half(x, stage);
+        if (measured.re - half).abs() > 1e-8 * half || measured.re <= 0. {
+            return Err(error("unresolved fundamental probe voltage"));
+        }
+        let n = 2 * self.system.n + 1;
+        let e = self
+            .system
+            .evaluate_grid(&physical, 0., SampleMode::Verify, n, n / 2, None)?;
+        let defect = scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-6);
+        if defect > 1. {
+            return Err(error(format!(
+                "autonomous harmonic truncation at K={} (scaled defect {defect:e})",
+                x.len() - 1
+            )));
+        }
+        Ok(HarmonicBalance {
+            frequency_hz: self.system.omega / TAU,
+            harmonics: physical,
+            fft_size: self.system.n,
+        })
+    }
+}
+
+impl Circuit {
+    pub(super) fn autonomous_bias(&self) -> Result<Vec<f64>> {
+        if let Some(control) = self.hb_transient_control {
+            return Err(error(format!("autonomous HB does not support {control}")));
+        }
+        self.hb_validate_devices()?;
+        if !self.core.tlines.is_empty()
+            || !self.core.delay_taps.is_empty()
+            || !self.channels.is_empty()
+        {
+            return Err(error(
+                "autonomous HB requires a lumped circuit without wave or delay terms",
+            ));
+        }
+        self.core
+            .sources
+            .iter()
+            .map(|(_, _, s)| match s {
+                Source::Dc(v) if v.is_finite() => Ok(*v),
+                _ => Err(error("autonomous HB requires finite DC sources")),
+            })
+            .collect()
+    }
+
+    /// Find an unforced periodic solution of a smooth lumped oscillator from
+    /// its DC operating point. All independent sources must be DC. The returned
+    /// series has zero probe current and a real positive probe fundamental.
+    /// Acceptance requires positive tuned conductance and clamped susceptance slopes and physical
+    /// residuals through Nyquist on a coprime 2N+1 grid (relative tolerance 1e-6).
+    pub fn harmonic_balance_auto(&self, options: AutoHb) -> Result<HarmonicBalance> {
+        let k = options.harmonics;
+        let (lo, hi) = options.frequency_band_hz;
+        let band = (lo * TAU, hi * TAU);
+        if !(1..=MAX_HARMONICS).contains(&k)
+            || !(lo > 0.
+                && band.0 < band.1
+                && (band.1 * collocation_size(k) as f64).is_finite()
+                && options.initial_amplitude.is_finite()
+                && options.initial_amplitude * 0.5 > 0.)
+        {
+            return Err(error(
+                "invalid autonomous HB frequency band, harmonic order, or initial amplitude",
+            ));
+        }
+        let bias = self.autonomous_bias()?;
+        let (p, n) = options.probe;
+        let (p, n) = (self.residual_row(p), self.residual_row(n));
+        let voltage = |v: Node| self.core.current_rows.get(v.0) == Some(&false);
+        if !voltage(p) || !(n == GROUND || voltage(n)) || p == n {
+            return Err(error("invalid differential voltage probe"));
+        }
+        let probe = Probe { p: p.0, n };
+        let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
+        let jac = circuit.transient_jacobians(0., &dc)?;
+        let seed = probe.seed(&jac, band)?;
+        let mut blocks = Blocks::with_probe(&jac.0, k + 1, Some(probe))?;
+        let n = collocation_size(k);
+        let system = System {
+            load: None,
+            workers: circuit.into_phase_workers(n)?,
+            n,
+            omega: seed.omega,
+            dc_drive,
+            drive: vec![Z::default(); dc.len()],
+            waves: vec![vec![]; k + 1],
+        };
+        Oscillator {
+            system,
+            seed,
+            probe,
+            band,
+        }
+        .orbit(dc, k, 0.5 * options.initial_amplitude, &mut blocks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+
+    #[test]
+    fn clamped_current_detects_negative_large_signal_susceptance_slope() -> Result<()> {
+        // x=cos(theta), y=-sin(theta) is an exact orbit. The radial
+        // conductance increases with amplitude but the reactive slope of
+        // the clamped branch is negative (both storage terms are negative).
+        struct Tank([Node; 2]);
+        impl DeviceEval for Tank {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn is_time_invariant(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                true
+            }
+            fn charge_conserving_terminals(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                let (x, y) = (p.x[0], p.x[1]);
+                let g = 0.1 * (x * x + y * y - 1.);
+                s.q.copy_from_slice(&[-x, -y]);
+                s.jq.copy_from_slice(&[-1., 0., 0., -1.]);
+                s.f.copy_from_slice(&[g * x + y, g * y - x]);
+                s.jf.copy_from_slice(&[
+                    g + 0.2 * x * x,
+                    1. + 0.2 * x * y,
+                    -1. + 0.2 * x * y,
+                    g + 0.2 * y * y,
+                ]);
+                EvalFlags::default()
+            }
+        }
+        let mut b = CircuitBuilder::new();
+        let nodes = ["x", "y"].map(|name| b.node(name));
+        b.device(Box::new(Tank(nodes)));
+        let c = b.build()?;
+        let probe = Probe {
+            p: nodes[0].0,
+            n: GROUND,
+        };
+        let mut blocks =
+            Blocks::with_probe(&c.transient_jacobians(0., &[0., 0.])?.0, 4, Some(probe))?;
+        let mut orbit = vec![vec![Z::default(); 2]; 4];
+        orbit[1] = vec![Z::new(0.5, 0.), Z::new(0., 0.5)];
+        let n = collocation_size(3);
+        let mut oscillator = Oscillator {
+            system: System {
+                load: None,
+                workers: vec![c],
+                omega: 1.,
+                n,
+                dc_drive: vec![0.; 2],
+                drive: vec![Z::default(); 2],
+                waves: vec![vec![]; 4],
+            },
+            seed: Seed {
+                omega: 1.,
+                g: -0.1,
+                slope: 1.,
+                shape: vec![],
+            },
+            probe,
+            band: (0.9, 1.1),
+        };
+        let err = oscillator.check_kurokawa(&orbit, &mut blocks).unwrap_err();
+        assert!(err.to_string().contains("susceptance slope"), "{err}");
+        Ok(())
+    }
+}

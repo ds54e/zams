@@ -1,0 +1,257 @@
+//! Implicit differentiation of threshold times on the recorded dense trajectory.
+use super::{AdjointTape, DcMismatchDerivative, TransientMismatch, TransientParameter};
+use crate::{error, voltage, Method, Node, Quadratic, Result, GAMMA, GROUND};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossingDirection {
+    Rising,
+    Falling,
+    Either,
+}
+
+/// A fixed affine guard g = sum(weight * voltage) - threshold.
+/// Include a moving reference or rail in `terms` to differentiate it too.
+#[derive(Clone, Debug)]
+pub struct CrossingSpec {
+    pub terms: Vec<(Node, f64)>,
+    pub threshold: f64,
+    pub direction: CrossingDirection,
+    /// One-based index among matching crossings from the start of the tape.
+    pub occurrence: usize,
+}
+
+impl CrossingSpec {
+    /// First matching crossing of a single node.
+    pub fn new(node: Node, threshold: f64, direction: CrossingDirection) -> Self {
+        Self {
+            terms: vec![(node, 1.)],
+            threshold,
+            direction,
+            occurrence: 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct TimingSensitivity {
+    /// Nominal crossing time or signed propagation delay, in seconds.
+    pub time: f64,
+    /// Signed derivatives in seconds per native parameter unit, in request order.
+    pub parameters: Vec<DcMismatchDerivative>,
+}
+
+impl TimingSensitivity {
+    /// Project onto draw columns as in [AdjointTape::mismatch_projected].
+    /// The nominal output is the measured time, independent of its linearization.
+    pub fn project(
+        self,
+        draws: &[impl AsRef<[(usize, f64)]>],
+        correlation: Option<&[Vec<f64>]>,
+    ) -> Result<TransientMismatch> {
+        TransientMismatch::project(self.parameters.len(), draws, correlation, || {
+            Ok((self.time, self.parameters))
+        })
+    }
+}
+
+// The dense basis uses the method's exact stage fraction even when rounding
+// the absolute stage timestamp loses bits of the step.
+fn lagrange(u: f64) -> [f64; 3] {
+    [
+        (u - GAMMA) * (u - 1.) / GAMMA,
+        u * (u - 1.) / (GAMMA * (GAMMA - 1.)),
+        u * (u - GAMMA) / (1. - GAMMA),
+    ]
+}
+
+// Keep exact sample zeros at their recorded fractions. In particular,
+// roundoff in the quadratic formula could otherwise push u = 1 off the step.
+// For a known root r > 0 the other root is c / (a*r) by Vieta's formula.
+fn step_roots(p: Quadratic, middle: f64, right: f64) -> Result<Vec<f64>> {
+    if ![p.a, p.b, p.c].iter().all(|v| v.is_finite()) {
+        return Err(error("non-finite crossing polynomial"));
+    }
+    if middle == 0. && right == 0. {
+        if p.c == 0. {
+            return Err(error("grazing crossing on a flat interval"));
+        }
+        return Ok(vec![GAMMA, 1.]);
+    }
+    let r = if right == 0. {
+        1.
+    } else if middle == 0. {
+        GAMMA
+    } else {
+        let mut roots = p.roots();
+        // Count the roots certified by the samples. Comparing u to GAMMA
+        // instead can double-count a root rounded just below the stage.
+        let earlier = usize::from(p.c == 0. || p.c.signum() != middle.signum());
+        if middle.signum() != right.signum() && roots.len() == earlier {
+            // The final sign change rounded past 1 and was filtered by roots().
+            roots.push(1.);
+        }
+        return Ok(roots);
+    };
+    let mut roots = vec![r];
+    if p.a != 0. && p.c != 0. {
+        let mut other = p.c / (p.a * r);
+        if r == GAMMA {
+            if p.c.signum() != right.signum() {
+                return Ok(roots);
+            }
+            // Equal endpoint signs require both roots on the step.
+            other = other.clamp(0., 1.);
+        }
+        if (0. ..=1.).contains(&other) && other != r {
+            roots.push(other);
+            roots.sort_by(f64::total_cmp);
+        }
+    }
+    Ok(roots)
+}
+
+#[test]
+fn sign_change_survives_root_rounding_above_one() {
+    let p = Quadratic::through(-1., -0.71, 1e-18, GAMMA);
+    assert_eq!(step_roots(p, -0.71, 1e-18).unwrap(), [1.]);
+}
+
+#[test]
+fn sign_change_rounding_across_stage_counts_once() {
+    let p = Quadratic::through(-1., -1e-18, 0.01, GAMMA);
+    let roots = step_roots(p, -1e-18, 0.01).unwrap();
+    assert_eq!(roots.len(), 1);
+    assert!((roots[0] - GAMMA).abs() < 1e-15);
+}
+
+impl AdjointTape {
+    /// Differentiate a simple crossing on a fixed TR-BDF2 mesh. Each step
+    /// owns (start, end], so an endpoint uses the incoming slope exactly once.
+    /// A grazing crossing (|dg/dt| * h <= 16 * recorded atol) is ill-conditioned.
+    pub fn crossing_gradient(
+        &self,
+        crossing: &CrossingSpec,
+        params: &[TransientParameter],
+        workers: usize,
+    ) -> Result<TimingSensitivity> {
+        self.timing_gradient(None, crossing, params, workers)
+    }
+
+    /// Target time minus trigger time. Both occurrences are counted independently
+    /// from the tape start. Their signed weights share a single reverse sweep.
+    pub fn delay_gradient(
+        &self,
+        trigger: &CrossingSpec,
+        target: &CrossingSpec,
+        params: &[TransientParameter],
+        workers: usize,
+    ) -> Result<TimingSensitivity> {
+        self.timing_gradient(Some(trigger), target, params, workers)
+    }
+
+    fn timing_gradient(
+        &self,
+        trigger: Option<&CrossingSpec>,
+        target: &CrossingSpec,
+        params: &[TransientParameter],
+        workers: usize,
+    ) -> Result<TimingSensitivity> {
+        let mut rhs = vec![vec![0.; self.injectable.len()]; self.biases.len()];
+        let mut time = self.seed_crossing(target, 1., &mut rhs)?;
+        if let Some(trigger) = trigger {
+            time -= self.seed_crossing(trigger, -1., &mut rhs)?;
+        }
+        Ok(TimingSensitivity {
+            time,
+            parameters: self.derivatives(rhs, params, workers)?,
+        })
+    }
+
+    fn seed_crossing(&self, spec: &CrossingSpec, sign: f64, rhs: &mut [Vec<f64>]) -> Result<f64> {
+        if spec.occurrence == 0
+            || !spec.threshold.is_finite()
+            || spec.terms.is_empty()
+            || spec
+                .terms
+                .iter()
+                .any(|&(n, w)| !w.is_finite() || (n != GROUND && n.0 >= self.injectable.len()))
+        {
+            return Err(error("invalid crossing specification"));
+        }
+        let guard = |i: usize| {
+            spec.terms
+                .iter()
+                .map(|&(n, w)| w * voltage(&self.biases[i].x, n))
+                .sum::<f64>()
+                - spec.threshold
+        };
+        let mut remaining = spec.occurrence;
+        let mut left = guard(0);
+        for (index, step) in self.steps.iter().enumerate() {
+            if step.method != Method::TrBdf2 {
+                return Err(error("crossing sensitivity requires TR-BDF2"));
+            }
+            let end = step.endpoint;
+            let middle = guard(end - 1);
+            let right = guard(end);
+            let p = Quadratic::through(left, middle, right, GAMMA);
+            left = right;
+            for u in step_roots(p, middle, right)? {
+                if u == 0. && p.c == 0. {
+                    continue;
+                }
+                // dg/du = h * dg/dt. Test in guard units before dividing.
+                let slope = 2. * p.a * u + p.b;
+                if (spec.direction == CrossingDirection::Rising && slope < 0.)
+                    || (spec.direction == CrossingDirection::Falling && slope > 0.)
+                {
+                    continue;
+                }
+                if !slope.is_finite() || slope.abs() <= 16. * self.atol {
+                    return Err(error("grazing crossing in transient sensitivity"));
+                }
+                if u == 1. && right == 0. {
+                    if let Some(next) = self.steps.get(index + 1) {
+                        if next.method != Method::TrBdf2 {
+                            return Err(error("crossing sensitivity requires TR-BDF2"));
+                        }
+                        // The outgoing polynomial starts at zero. Its first
+                        // nonzero coefficient gives the sign just after the join.
+                        let j = next.endpoint;
+                        let q = Quadratic::through(0., guard(j - 1), guard(j), GAMMA);
+                        let outgoing = if q.b != 0. { q.b } else { q.a };
+                        if !outgoing.is_finite() || outgoing == 0. {
+                            return Err(error("grazing crossing at transient boundary"));
+                        }
+                        if outgoing.signum() != slope.signum() {
+                            continue;
+                        }
+                    }
+                }
+                remaining -= 1;
+                if remaining > 0 {
+                    continue;
+                }
+                // dt/dx_j = -L_j(u) * dg/dx / (dg/dt). Accumulate even
+                // when both crossings use the same step or share an endpoint.
+                let scale = -sign * step.h / slope;
+                for (row, basis) in rhs[end - 2..=end].iter_mut().zip(lagrange(u)) {
+                    for &(node, weight) in &spec.terms {
+                        if node != GROUND {
+                            row[node.0] += scale * basis * weight;
+                            if !row[node.0].is_finite() {
+                                return Err(error("non-finite crossing weight"));
+                            }
+                        }
+                    }
+                }
+                return Ok(if u == 1. {
+                    self.biases[end].t
+                } else {
+                    self.biases[end - 2].t + u * step.h
+                });
+            }
+        }
+        Err(error("requested transient crossing not found"))
+    }
+}

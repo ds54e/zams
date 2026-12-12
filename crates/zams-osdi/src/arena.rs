@@ -254,14 +254,14 @@ impl InstanceTemplate {
         templates: impl Iterator<Item = &'a Self>,
     ) -> Result<impl Iterator<Item = InstanceBuilder> + 'a> {
         let mut bytes = 0;
-        let layouts = templates
-            .map(|t| {
-                Ok((
-                    t,
-                    Layout::plan(&t.library.models[t.descriptor], &mut bytes)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut layouts = Vec::new();
+        layouts
+            .try_reserve_exact(templates.size_hint().0)
+            .map_err(|e| OsdiError::LayoutMismatch(e.to_string()))?;
+        for t in templates {
+            let layout = Layout::plan(&t.library.models[t.descriptor], &mut bytes)?;
+            layouts.push((t, layout));
+        }
         let memory = Allocation::new(bytes)?;
         Ok(layouts
             .into_iter()
@@ -1047,9 +1047,8 @@ impl OsdiArena {
     }
 
     fn rebind(&mut self) {
-        for (off, p) in self.jacobian_pointers() {
-            unsafe { self.storage.ptr::<*mut f64>(off).write(p) }
-        }
+        self.jacobian_pointers()
+            .for_each(|(off, p)| unsafe { self.storage.ptr::<*mut f64>(off).write(p) });
         for &(off, p) in &self.string_fixups {
             unsafe { self.storage.ptr::<*mut c_char>(off).write(p) }
         }
@@ -1216,6 +1215,44 @@ impl OsdiArena {
             .zip(tape.densities(0).unwrap())
             .map(|((_, p, n), &psd)| (*p, *n, psd))
             .collect())
+    }
+
+    /// Verify from the descriptor that every noise law is white at every bias.
+    pub fn require_white_noise_declarations(&self) -> Result<()> {
+        match self.model().noise_capability() {
+            crate::NoiseCapability::WhiteOnly => Ok(()),
+            crate::NoiseCapability::Unknown => Err(OsdiError::UnsupportedFeature(
+                "untyped OSDI noise descriptor".into(),
+            )),
+            crate::NoiseCapability::Colored => Err(OsdiError::UnsupportedFeature(
+                "declared 1/f or colored OSDI noise source".into(),
+            )),
+        }
+    }
+
+    /// Spectral support of the configured instance. For the pinned PSP103
+    /// global geometry model, both flicker powers are homogeneous in the
+    /// three channel and three edge fluctuation coefficients at every bias.
+    pub fn noise_capability(&mut self) -> crate::NoiseCapability {
+        let declared = self.model().noise_capability();
+        if declared == crate::NoiseCapability::Colored
+            && self.lib.is_pinned_psp103(&self.model().name)
+            && matches!(self.get_int_param(ParamScope::Model, "swgeo"), Ok(1))
+            && [
+                "nfalw",
+                "nfblw",
+                "nfclw",
+                "nfaedgelw",
+                "nfbedgelw",
+                "nfcedgelw",
+            ]
+            .iter()
+            .all(|key| matches!(self.get_real_param(ParamScope::Model, key), Ok(v) if v == 0.))
+        {
+            crate::NoiseCapability::WhiteOnly
+        } else {
+            declared
+        }
     }
 
     /// Load one-sided white spectra at a frozen bias. Restore native history

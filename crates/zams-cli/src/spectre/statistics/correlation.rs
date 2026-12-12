@@ -265,6 +265,7 @@ struct Groups {
 
 struct Vector {
     members: Vec<Member>,
+    correlations: Vec<Vec<(Member, f64)>>,
     lower: Vec<Vec<f64>>,
     limits: Vec<f64>,
     origin: SourceLine,
@@ -303,8 +304,18 @@ impl Groups {
                 let cutoff = law(param).truncate.parse::<f64>().unwrap_or(f64::INFINITY);
                 limits.push(if cutoff <= 0. { f64::INFINITY } else { cutoff });
             }
+            let correlations = members
+                .iter()
+                .map(|m| {
+                    graph[m]
+                        .iter()
+                        .map(|(other, &(cc, _))| (other.clone(), cc))
+                        .collect()
+                })
+                .collect();
             result.vectors.push(Vector {
                 members,
+                correlations,
                 lower,
                 limits,
                 origin: origin.clone(),
@@ -427,7 +438,7 @@ pub(crate) struct Trial<'a> {
     pub(crate) stats: &'a Statistics,
     pub(crate) variation: Variation,
     bound: OnceCell<Plans>,
-    draws: RefCell<BTreeMap<DrawKey, Draw>>,
+    draws: RefCell<BTreeMap<u64, Draw>>,
     rejected: Cell<bool>,
 }
 
@@ -494,10 +505,23 @@ impl<'a> Trial<'a> {
         };
         let scalar = path.map_or(base, |p| base.named(p)).named(name);
         let path_name = path.unwrap_or("");
-        let Some((vector, row)) = groups
+        let coordinate = groups
             .coordinate(path_name, name)
-            .or_else(|| groups.coordinate("", name))
-        else {
+            .or_else(|| groups.coordinate("", name));
+        if let Some(z) = scalar.frozen_value() {
+            if let Some((vector, row)) = coordinate {
+                for ((p, n), cc) in &vector.correlations[row] {
+                    let peer = path
+                        .map_or(base, |_| {
+                            base.named(if p.is_empty() { path_name } else { p })
+                        })
+                        .named(n);
+                    scalar.correlate(peer, *cc);
+                }
+            }
+            return law.draw(nominal, scalar, eval, |_| Ok(z));
+        }
+        let Some((vector, row)) = coordinate else {
             return law.draw(nominal, scalar, eval, |limit| {
                 Ok(normal::truncated(scalar.uniform(), limit))
             });
@@ -513,7 +537,7 @@ impl<'a> Trial<'a> {
         };
         law.draw(nominal, scalar, eval, |limit| {
             let mut draws = self.draws.borrow_mut();
-            let draw = draws.entry(key(&vector.members[0])).or_default();
+            let draw = draws.entry(key(&vector.members[0]).0).or_default();
             if draw.values.is_empty() {
                 let keys = vector.members.iter().map(key).collect::<Vec<_>>();
                 vector.redraw(draw, &keys)?;

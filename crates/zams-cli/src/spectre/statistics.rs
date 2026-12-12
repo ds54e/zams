@@ -341,7 +341,12 @@ impl Vary {
         };
 
         let x = match self.dist {
-            Dist::Unif => width.mul_add(2. * key.uniform() - 1., nominal),
+            Dist::Unif => {
+                let u = key
+                    .frozen_value()
+                    .map_or_else(|| 2. * key.uniform() - 1., |z| z / 3_f64.sqrt());
+                width.mul_add(u, nominal)
+            }
             Dist::Gauss | Dist::Lnorm => {
                 let limit = eval(&self.truncate)?;
                 if limit == 0. {

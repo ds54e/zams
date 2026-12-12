@@ -21,18 +21,43 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
-      - run: sudo apt-get update && sudo apt-get install -y gcc iverilog
+      - run: sudo apt-get update && sudo apt-get install -y gcc iverilog verilator zlib1g-dev
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
       - run: cargo test --offline --locked --workspace
-      - name: Build the Icarus VPI solver bridge
-        run: cargo build --release --offline --locked --manifest-path tests_icarus_vpi/solver_bridge/Cargo.toml
-      - name: Run the Quick Start RC ring
+      - name: Build the solver bridge and run the KT-5b Icarus VPI oracle
+        run: ./tests_icarus_vpi/run_kt5b.sh
+      - name: Check the release CLI version
         run: |
-          cargo build --release --locked
+          cargo build --release --offline --locked -p zams-cli
+          test "$(./target/release/zams --version)" = "zams 0.2.0"
+      - name: Check the Floquet RC ring
+        run: |
           ./target/release/zams floquet --netlist crates/zams-cli/examples/floquet_rc.sp --period 1n --seam x3,x0 --cells 4 > "$RUNNER_TEMP/floquet.csv"
-          test "$(wc -l < "$RUNNER_TEMP/floquet.csv")" -eq 17
+          awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
+                   NF != 6 || $6 + 0 >= 0 { exit 1 }
+                   END { if (NR != 17) exit 1 }' "$RUNNER_TEMP/floquet.csv"
+      - name: Check the three-bit SAR
+        run: |
+          ex=crates/zams-cli/tests/cosim
+          ./target/release/zams cosim --netlist "$ex/sar.cir" --sv "$ex/sar.sv" \
+            --top sar --connect "$ex/map.json" --wave-out "$RUNNER_TEMP/sar.xwf2" \
+            --event-log "$RUNNER_TEMP/sar.events" > "$RUNNER_TEMP/sar.log"
+          grep -Fx 'SAR code 101' "$RUNNER_TEMP/sar.log"
+      - name: Check 1fs VPI timing and FST export
+        run: |
+          ex=crates/zams-cli/tests/cosim
+          ./target/release/zams cosim --netlist "$ex/cdr_tdc.sp" --sv "$ex/cdr_tdc.sv" \
+            --top cdr_tdc --connect "$ex/cdr_tdc.json" --tick 1fs --sync vpi \
+            --wave-out "$RUNNER_TEMP/cdr.xwf2" --event-log "$RUNNER_TEMP/cdr.events" \
+            --fst-out "$RUNNER_TEMP/cdr.fst" > "$RUNNER_TEMP/cdr.log"
+          test "$(head -n 1 "$RUNNER_TEMP/cdr.events")" = '#tick_fs=1'
+          test "$(grep -c '^TDC ' "$RUNNER_TEMP/cdr.log")" -eq 3
+          test -s "$RUNNER_TEMP/cdr.fst"
+          ./target/release/zams wave export "$RUNNER_TEMP/cdr.xwf2" --format fst \
+            --events "$RUNNER_TEMP/cdr.events" --out "$RUNNER_TEMP/replay.fst"
+          cmp "$RUNNER_TEMP/cdr.fst" "$RUNNER_TEMP/replay.fst"
 
   stable:
     if: github.repository == 'ds54e/zams'

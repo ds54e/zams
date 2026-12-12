@@ -1,5 +1,6 @@
 //! Terminal-local device laws. Currents and charges are positive into each terminal.
 use crate::{pnjlim, Node};
+pub use zams_api::noise::NoiseCapability;
 mod bjt;
 pub use bjt::{Bjt, BjtModel, BjtType};
 mod diode_charge;
@@ -164,16 +165,35 @@ pub trait DeviceEval: Send + Sync {
     /// device implements the white hook with an empty source list. A positive
     /// power at a sampled bias is unsupported in white-only noise analyses.
     fn flicker_noise_sources(&self, _bias: &[f64]) -> crate::Result<Vec<(Node, Node, PowerLaw)>> {
+        // This implementation has no power-law sources at any bias.
+        zams_api::noise::report_declaration(NoiseCapability::WhiteOnly);
         Ok(Vec::new())
     }
-    /// Whether the device law explicitly declares a flicker source. An
-    /// IR-backed device can answer from its declarations without a bias.
-    fn declares_flicker_noise(&self) -> bool {
-        false
+    /// Bias-independent spectral support for white-only analyses.
+    fn noise_capability(&self) -> NoiseCapability {
+        // These legacy CLI adapters predate this method. Behavior and Mutual
+        // inherit the empty power-law implementation above. TypedDevice reads
+        // the IR's static flicker rows before accessing its bias. Only these
+        // adapters have that query contract. A type name or an empty result
+        // alone never certifies a spectrum.
+        match std::any::type_name::<Self>() {
+            "zams::devices::Behavior"
+            | "zams::devices::Mutual"
+            | "zams_cli::vams::device::TypedDevice" => {
+                zams_api::noise::query_declaration(|| self.flicker_noise_sources(&[]))
+            }
+            _ => NoiseCapability::Unknown,
+        }
     }
     fn nodes(&self) -> &[Node];
     fn has_nonlinear_resist(&self) -> bool;
     fn has_nonlinear_charge(&self) -> bool;
+    /// For an HB tangent controlled by a branch voltage, append the voltage
+    /// knots separating its smooth regions and return the controlling terminals.
+    /// An empty knot list declares a smooth law over the full voltage range.
+    fn hb_voltage_regions(&self, _knots: &mut Vec<f64>) -> Option<[Node; 2]> {
+        None
+    }
     /// Structural support of the DC current Jacobian over all biases.
     fn resist_entry(&self, _row: usize, _col: usize) -> bool {
         true
@@ -208,6 +228,12 @@ impl NonlinearCapacitor {
     }
 }
 impl DeviceEval for NonlinearCapacitor {
+    fn hb_voltage_regions(&self, _: &mut Vec<f64>) -> Option<[Node; 2]> {
+        Some(self.terminals)
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"NonlinearCapacitor");
@@ -248,6 +274,18 @@ fn depletion(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> (f64, f64) {
     if c0 == 0. || m == 0. || v == 0. {
         return (c0 * v, c0);
     }
+    depletion_curve(v, c0, m, pb, fc).at_bias
+}
+
+struct DepletionCurve {
+    // (Q, C) at min(v, knee) and at v. Parameter derivatives of the forward
+    // tangent need its starting values as well as its endpoint.
+    base: (f64, f64),
+    at_bias: (f64, f64),
+    log: f64,
+}
+
+fn depletion_curve(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> DepletionCurve {
     let knee = fc * pb;
     let u = v.min(knee);
     let ratio = -u / pb;
@@ -258,6 +296,13 @@ fn depletion(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> (f64, f64) {
     } else {
         ratio.ln_1p()
     };
+    if m == 0. || v == 0. {
+        return DepletionCurve {
+            base: (c0 * u, c0),
+            at_bias: (c0 * v, c0),
+            log,
+        };
+    }
     let exponent = -m * log;
     let mut c = c0 * exponent.exp();
     if !c.is_normal() {
@@ -282,15 +327,21 @@ fn depletion(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> (f64, f64) {
             (c0.ln() + pb.ln() + log_integral).exp().copysign(u)
         };
     }
-    if v <= knee {
-        return (q, c);
+    let at_bias = if v <= knee {
+        (q, c)
+    } else {
+        let d = v - knee;
+        let mut delta = c * (m * (d / pb) / (1. - fc));
+        if !delta.is_normal() {
+            delta = (c0.ln() + exponent + m.ln() + d.ln() - pb.ln() - (-fc).ln_1p()).exp();
+        }
+        (q + d * (c + 0.5 * delta), c + delta)
+    };
+    DepletionCurve {
+        base: (q, c),
+        at_bias,
+        log,
     }
-    let d = v - knee;
-    let mut delta = c * (m * (d / pb) / (1. - fc));
-    if !delta.is_normal() {
-        delta = (c0.ln() + exponent + m.ln() + d.ln() - pb.ln() - (-fc).ln_1p()).exp();
-    }
-    (q + d * (c + 0.5 * delta), c + delta)
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +375,13 @@ impl NonlinearDiode {
     }
 }
 impl DeviceEval for NonlinearDiode {
+    fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
+        knots.extend([40. * self.vt, 0.5 * self.pb]);
+        Some(self.terminals)
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"NonlinearDiode");
@@ -421,6 +479,9 @@ fn inversion(v: f64) -> (f64, f64) {
     )
 }
 impl DeviceEval for Mos1 {
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::Unknown
+    }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"Mos1");

@@ -282,6 +282,99 @@ fn libraries_select_relative_sections_and_preserve_per_instance_conditions() {
 }
 
 #[test]
+fn unsupported_transients_reject_deck_noise() {
+    let d = Deck::new("noisy decision\nVdd rail 0 1\nR1 pin out 1k\nR2 out 0 1k\n.tran 1p 20p\n.trannoise fmax=1g");
+    for (cmd, args) in [
+        (
+            "margin",
+            &[
+                "--vdiff",
+                "out,0",
+                "--strobe",
+                "1e-11",
+                "--out-witness",
+                "witness.sp",
+            ][..],
+        ),
+        (
+            "rerun",
+            &[
+                "--rail",
+                "rail",
+                "--inputs",
+                "pin",
+                "--output",
+                "out",
+                "--threshold",
+                "0.5",
+                "base.sv",
+                "edit.sv",
+            ],
+        ),
+        (
+            "multiverse",
+            &[
+                "--load-node",
+                "pin",
+                "--vdiff",
+                "out,0",
+                "--fork",
+                "0",
+                "--phase-step",
+                "1e-12",
+                "--phases",
+                "1",
+                "--rise",
+                "1e-12",
+                "--max-load",
+                "0.01",
+                "--strobe",
+                "1e-11",
+            ],
+        ),
+        ("floquet", &["--period", "1e-11", "--seam", "pin,out"]),
+    ] {
+        let run = d.run(cmd, args);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success()
+                && err.contains("does not support transient noise (trannoise_fmax)"),
+            "{cmd}: {err}"
+        );
+    }
+    assert!(!d.0.join("witness.sp").exists());
+}
+
+#[test]
+fn measurements_include_the_settled_switch_at_tstop() {
+    let d = Deck::new(
+        "terminal switch\nV1 rail 0 1\nV2 gate 0 pwl(0 0 2 2)\n\
+        S1 rail out gate 0 sw1\n.model sw1 sw(ron=1k roff=1meg vt=0.75 vh=0.25)\n\
+        R1 out 0 1k\n.tran 0.125 1\n.meas tran incoming find v(out) at=1\n\
+        .meas tran peak max v(out)\n.meas tran hit when v(out)=0.25 rise=1\n\
+        .meas tran area integ v(out)",
+    );
+    for args in [["--save-state", "state"], ["--restart", "state"]] {
+        let run = d.run("sim", &args);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{log}");
+        for (key, expected) in [
+            ("incoming", 1. / 1001.),
+            ("peak", 0.5),
+            ("hit", 1.),
+            ("area", 1. / 1001.),
+        ] {
+            let prefix = format!("{key} = ");
+            let value = log
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap();
+            close(value.parse().unwrap(), expected, 1e-9);
+        }
+    }
+}
+
+#[test]
 fn interpolated_crossings_and_clipped_measurement_windows() {
     let d=Deck::new("ramp\nV1 a 0 PWL(0 0 10n 10)\nV2 b 0 1\n.tran 4n 10n\n.meas tran at5 find v(a,b) at=5n\n.meas tran average avg v(a) from=2n to=7n\n.meas tran delay trig v(a) val=1 rise=1 targ v(a) val=6 rise=1\n.meas tran hit when v(a)=3 rise=1\n.end\n");
     let run = d.run("sim", &["--json-out", "-"]);
@@ -2006,6 +2099,25 @@ Vprobe p n 0
                 !noise.status.success()
                     && String::from_utf8_lossy(&noise.stderr).contains("lintnoi")
             );
+            deck.write("map.json", r#"{"a2d":[{"port":"sense","node":"d"}]}"#);
+            for (card, flags) in [
+                ("", vec!["--noise-fmax", "1meg"]),
+                (".trannoise fmax=1meg", vec![]),
+            ] {
+                deck.write(
+                    "test.sp",
+                    &format!(
+                        "{}\n{card}",
+                        circuit.replace("binunit=1", "binunit=1 lintnoi=-1e-7")
+                    ),
+                );
+                let out = deck.run("cosim", &[&["--connect", "map.json"][..], &flags].concat());
+                assert!(
+                    !out.status.success()
+                        && String::from_utf8_lossy(&out.stderr).contains("lintnoi"),
+                    "{out:?}"
+                );
+            }
         }
         deck.write("test.sp", &source.replace("vbe_max", "typo_max"));
         let failure = dc();

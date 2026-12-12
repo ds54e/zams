@@ -1,0 +1,406 @@
+//! Project AC gradients onto the same standardized draws used by DC mismatch.
+use super::{
+    dcmatch::{Axis, Changes, Projection},
+    *,
+};
+use std::collections::BTreeSet;
+use zams_solve::{
+    AcMismatchParameter as Parameter, AcMismatchPoint, AcMismatchPolar, Complex64,
+    DcMismatchParameter, IqImbalance, Node, StbMetric, XfPath, XfSource,
+};
+
+pub(super) const HELP: &str = "Estimate first-order AC mismatch at zero statistical draw.
+  --probe EXPR          v(p), v(p,n), or i(branch). Overrides the Spectre card output.
+  --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
+  --h VALUE             Elaboration half-step in standard deviations (default 0.001).
+Uses deck AC excitations and the .ac grid or a named Spectre acmatch sweep.
+Each frequency and draw reports the nominal phasor, signed complex sensitivity,
+Cartesian covariance, complex RMS and magnitude, dB and phase (degrees) sigmas.
+Polar sigmas are empty in CSV and null in JSON at an exact nominal output null.
+Select one paired transfer ratio to replace deck AC excitations at the same output.
+  --cmrr VP,VN                 Common mode / differential mode
+  --psrr VDD,VP,VN             Supply / differential mode (or VDD,VIN for single-ended)
+  --num-source A --den-source B   Unit drive A / unit drive B
+Paired rows add linear rejection_floor, iq_gain_db and iq_phase_error_deg (+90° ideal).";
+
+pub(super) const STB_HELP: &str = "Project bidirectional Tian loop stability mismatch.
+  --probe Vprobe        Override the zero-volt loop probe from .stb
+  --start HZ [--stop HZ --points N --scale lin|log]  Override the .stb sweep.
+  --h VALUE             Elaboration half-step in standard deviations (default 0.001)
+Use increasing frequencies resolving each crossing with less than half a turn per step.
+Reports nominal and sigma for unity gain frequency (Hz), phase margin (degrees) and gain
+margin (dB), with each draw's signed sensitivity and contribution to variance.
+Missing crossings give empty CSV fields or JSON null.";
+
+// The flat element exposes a rectangular phasor. The solver retains the
+// original signed magnitude and the card phase even at zero magnitude.
+pub(super) fn drive_coordinates(
+    c: &Circuit,
+    hz: f64,
+    names: impl IntoIterator<Item = String>,
+) -> Result<BTreeMap<String, f64>> {
+    let parameters: Vec<_> = names.into_iter().map(Parameter::Primitive).collect();
+    let ground = (zams_solve::GROUND, zams_solve::GROUND);
+    let basis = c.ac_mismatch(&[hz], ground, &parameters, &[&[][..]], None, &Backend::Auto)?;
+    Ok(basis.parameters.into_iter().collect())
+}
+
+pub(super) fn resolve_drives(c: &Circuit, hz: f64, sides: &mut [(Changes, Changes)]) -> Result<()> {
+    let names: BTreeSet<_> = sides
+        .iter()
+        .flat_map(|(a, b)| a.drives.keys().chain(b.drives.keys()).cloned())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let nominal = drive_coordinates(c, hz, names)?;
+    for side in sides.iter_mut().flat_map(|(a, b)| [a, b]) {
+        for (axis, value) in std::mem::take(&mut side.drives) {
+            let center = nominal[&axis];
+            if center != value {
+                side.axes.insert(Axis::Primitive(axis), (center, value));
+            }
+        }
+    }
+    Ok(())
+}
+
+type Drive = (XfSource, Complex64);
+pub(super) type Ratio = [Vec<Drive>; 2];
+
+pub(super) fn ratio(deck: &LoadedDeck, flags: &Flags) -> Result<Option<Ratio>> {
+    let drive = |name: &str, weight| -> Result<Drive> {
+        let name = deck.name(name.trim());
+        let e = deck
+            .elements()
+            .iter()
+            .find(|e| matches!(e.kind, 'i' | 'v') && e.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("unknown independent source {name}"))?;
+        let source = if e.kind == 'i' {
+            XfSource::Current(e.name.clone())
+        } else {
+            XfSource::Voltage(e.name.clone())
+        };
+        Ok((source, Complex64::new(weight, 0.)))
+    };
+    let inputs = |p, n| -> Result<_> {
+        let pair = vec![drive(p, 0.5)?, drive(n, -0.5)?];
+        if pair[0].0 == pair[1].0 {
+            return Err("differential drive requires distinct sources".into());
+        }
+        Ok(pair)
+    };
+    Ok(Some(
+        match (
+            flags.get("--cmrr"),
+            flags.get("--psrr"),
+            flags.get("--num-source"),
+            flags.get("--den-source"),
+        ) {
+            (None, None, None, None) => return Ok(None),
+            (Some(cm), None, None, None) => {
+                let (p, n) = cm.split_once(',').ok_or("--cmrr requires VP,VN")?;
+                [vec![drive(p, 1.)?, drive(n, 1.)?], inputs(p, n)?]
+            }
+            (None, Some(ps), None, None) => {
+                let (supply, input) = ps
+                    .split_once(',')
+                    .ok_or("--psrr requires VDD,VP,VN or VDD,VIN")?;
+                let den = match input.split_once(',') {
+                    Some((p, n)) => inputs(p, n)?,
+                    None => vec![drive(input, 1.)?],
+                };
+                [vec![drive(supply, 1.)?], den]
+            }
+            (None, None, Some(a), Some(b)) => [vec![drive(a, 1.)?], vec![drive(b, 1.)?]],
+            _ => return Err("select --cmrr, --psrr, or both --num-source and --den-source".into()),
+        },
+    ))
+}
+
+fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Parameter> {
+    parameters
+        .into_iter()
+        .map(|p| match p {
+            DcMismatchParameter::Primitive(n) => Parameter::Primitive(n),
+            DcMismatchParameter::Osdi(s) => s.into(),
+        })
+        .collect()
+}
+
+pub(super) fn stability(
+    c: &Circuit,
+    probe: &str,
+    grid: &[f64],
+    draws: Projection,
+    workers: usize,
+    table: &mut Table,
+) -> Result<()> {
+    let parameters = ac_parameters(draws.parameters);
+    let correlation = draws.correlation.as_deref();
+    let metrics = if parameters.is_empty() {
+        let mut trace = lti::StabilityTrace::default();
+        let mut first = [None; 3];
+        for p in c.stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)? {
+            let [_, _, _, _, unity, phase, _, gain] =
+                trace.sample(p.frequency_hz, p.return_ratio)?;
+            for (slot, value) in first.iter_mut().zip([unity, phase, gain]) {
+                *slot = slot.or(value);
+            }
+        }
+        first.map(|v| {
+            v.map(|value| StbMetric {
+                value,
+                sigma: 0.,
+                derivatives: Vec::new(),
+                sensitivities: vec![0.; draws.labels.len()],
+            })
+        })
+    } else {
+        let r = c.stb_mismatch(
+            grid,
+            probe,
+            &parameters,
+            &draws.columns,
+            correlation,
+            &Backend::Auto,
+        )?;
+        [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
+    };
+    table.columns(
+        [
+            "metric",
+            "nominal",
+            "sigma",
+            "draw",
+            "variance",
+            "sensitivity",
+            "contribution",
+        ]
+        .map(str::to_owned),
+    )?;
+    let names = ["unity_gain_hz", "phase_margin_deg", "gain_margin_db"];
+    for (name, metric) in names.into_iter().zip(metrics) {
+        for (i, label) in draws.labels.iter().enumerate() {
+            let missing = table.missing();
+            let fields = if let Some(m) = &metric {
+                let s = m.sensitivities[i];
+                let share = contribution(&m.sensitivities, correlation, i);
+                let variance = m.sigma * m.sigma;
+                if !share.is_finite() || !variance.is_finite() {
+                    return Err("non-finite STB variance contribution".into());
+                }
+                format!("{},{},{label},{variance},{s},{share}", m.value, m.sigma)
+            } else {
+                format!("{missing},{missing},{label},{missing},{missing},{missing}")
+            };
+            table.row(&format!("\"{name}\",{fields}"));
+        }
+    }
+    Ok(())
+}
+
+fn contribution(s: &[f64], correlation: Option<&[Vec<f64>]>, i: usize) -> f64 {
+    s[i] * correlation.map_or(s[i], |r| r[i].iter().zip(s).map(|(rho, v)| rho * v).sum())
+}
+
+pub(super) fn report(
+    c: &Circuit,
+    pair: (Node, Node),
+    grid: &[f64],
+    draws: Projection,
+    ratio: Option<Ratio>,
+    workers: usize,
+    table: &mut Table,
+) -> Result<()> {
+    let extra: &[&str] = if ratio.is_some() {
+        &["rejection_floor", "iq_gain_db", "iq_phase_error_deg"]
+    } else {
+        &[]
+    };
+    table.columns(
+        [
+            "frequency_hz",
+            "draw",
+            "nominal_real",
+            "nominal_imag",
+            "sensitivity_real",
+            "sensitivity_imag",
+            "cov_rr",
+            "cov_ri",
+            "cov_ir",
+            "cov_ii",
+            "rms",
+            "sigma_mag",
+            "sigma_db",
+            "sigma_phase_deg",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(str::to_owned),
+    )?;
+    let parameters = ac_parameters(draws.parameters);
+    if let Some([num, den]) = ratio {
+        if parameters.is_empty() {
+            let xf = c.xf_sweep_with_workers(grid, pair, workers, &Backend::Auto)?;
+            return nominal_ratios(table, &draws.labels, xf, [num, den]);
+        }
+        let paths = [&num, &den].map(|excitation| XfPath {
+            excitation,
+            output: pair,
+        });
+        let result = c.ac_ratio_mismatch(
+            grid,
+            paths,
+            &parameters,
+            &draws.columns,
+            draws.correlation.as_deref(),
+            &Backend::Auto,
+        )?;
+        for p in result.points {
+            ratio_rows(table, &draws.labels, p.ratio, p.rejection_floor, p.iq);
+        }
+        return Ok(());
+    }
+    // Limit intermediate derivative storage on large primitive sweeps.
+    let batch = if c.traits().osdi || parameters.is_empty() {
+        grid.len()
+    } else {
+        workers
+    };
+    for frequencies in grid.chunks(batch) {
+        let points = if parameters.is_empty() {
+            // Declared but unused (or shadowed) draws still have output rows.
+            c.map_ac_frequencies(frequencies, None, workers, &Backend::Auto, |p| {
+                let output = lti::ac_value(&p, pair.0) - lti::ac_value(&p, pair.1);
+                nominal(p.frequency_hz, output, draws.labels.len())
+            })?
+        } else {
+            c.ac_mismatch(
+                frequencies,
+                pair,
+                &parameters,
+                &draws.columns,
+                draws.correlation.as_deref(),
+                &Backend::Auto,
+            )?
+            .points
+        };
+        for p in points {
+            rows(table, &draws.labels, p, "");
+        }
+    }
+    Ok(())
+}
+
+fn nominal(frequency_hz: f64, output: Complex64, count: usize) -> AcMismatchPoint {
+    AcMismatchPoint {
+        frequency_hz,
+        output,
+        derivatives: Vec::new(),
+        sensitivities: vec![Complex64::default(); count],
+        covariance: [[0.; 2]; 2],
+        rms: 0.,
+        polar: (output != Complex64::default()).then_some(AcMismatchPolar {
+            magnitude: 0.,
+            db: 0.,
+            phase_deg: 0.,
+        }),
+    }
+}
+
+fn nominal_ratios(
+    table: &mut Table,
+    labels: &[String],
+    xf: zams_solve::XfTable,
+    [num, den]: Ratio,
+) -> Result<()> {
+    let weights = |path: &[Drive]| -> Result<Vec<_>> {
+        path.iter()
+            .map(|(source, weight)| {
+                let i = xf
+                    .sources
+                    .iter()
+                    .position(|s| s == source)
+                    .ok_or_else(|| format!("unknown XF source {source:?}"))?;
+                Ok((i, *weight))
+            })
+            .collect()
+    };
+    let paths = [weights(&num)?, weights(&den)?];
+    for point in xf.points {
+        let [a, b] = paths.each_ref().map(|path| {
+            path.iter().fold(Complex64::default(), |sum, &(i, w)| {
+                sum + point.gains[i] * w
+            })
+        });
+        let hz = point.frequency_hz;
+        if b == Complex64::default() {
+            return Err(format!("zero transfer denominator at {hz} Hz").into());
+        }
+        let q = if a == b {
+            Complex64::new(1., 0.)
+        } else {
+            a / b
+        };
+        if !q.is_finite() {
+            return Err("non-finite AC transfer ratio".into());
+        }
+        let floor = (a.abs() > 0.)
+            .then(|| b.abs() / a.abs())
+            .filter(|v| v.is_finite());
+        let scale = q.re.abs().max(q.im.abs());
+        let iq = (scale > 0.).then(|| IqImbalance {
+            gain_db: 20. * (scale.log10() + (q.re / scale).hypot(q.im / scale).log10()),
+            phase_error_deg: (q.im.atan2(q.re).to_degrees() + 90.).rem_euclid(360.) - 180.,
+        });
+        let ratio = nominal(hz, q, labels.len());
+        ratio_rows(table, labels, ratio, floor, iq);
+    }
+    Ok(())
+}
+
+fn ratio_rows(
+    table: &mut Table,
+    labels: &[String],
+    ratio: AcMismatchPoint,
+    floor: Option<f64>,
+    iq: Option<IqImbalance>,
+) {
+    let floor = floor.map_or_else(|| table.missing().to_owned(), |x| x.to_string());
+    let iq = iq.map_or_else(
+        || [table.missing(); 2].join(","),
+        |v| format!("{},{}", v.gain_db, v.phase_error_deg),
+    );
+    rows(table, labels, ratio, &format!(",{floor},{iq}"));
+}
+
+fn rows(table: &mut Table, labels: &[String], p: AcMismatchPoint, extra: &str) {
+    let polar = p.polar.map_or_else(
+        || [table.missing(); 3].join(","),
+        |v| format!("{},{},{}", v.magnitude, v.db, v.phase_deg),
+    );
+    let [[rr, ri], [ir, ii]] = p.covariance;
+    for (label, s) in labels.iter().zip(p.sensitivities) {
+        table.row(&format!(
+            "{},{label},{},{},{},{},{rr},{ri},{ir},{ii},{},{polar}{extra}",
+            p.frequency_hz, p.output.re, p.output.im, s.re, s.im, p.rms
+        ));
+    }
+}
+
+#[test]
+fn stb_correlated_contributions_can_be_negative() {
+    let r = [vec![1., 0.75], vec![0.75, 1.]];
+    let s = [1., -2.];
+    assert_eq!(contribution(&s, Some(&r), 0), -0.5);
+    assert_eq!(contribution(&s, Some(&r), 1), 2.5);
+}
+
+#[test]
+fn nominal_null_preserves_draws_without_polar_sigmas() {
+    let p = nominal(1., Complex64::default(), 2);
+    assert_eq!(p.sensitivities, [Complex64::default(); 2]);
+    assert_eq!(p.rms, 0.);
+    assert!(p.polar.is_none());
+}

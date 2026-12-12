@@ -88,10 +88,11 @@ impl StrongArmSar {
                 &[(self.inputs[0], pos), (self.inputs[1], neg)].map(|(id, target)| {
                     crate::vams::Assignment {
                         id,
-                        target,
+                        target: crate::vams::Target::Constant(target),
                         source: None,
                     }
                 }),
+                &sim.x,
                 sim.time,
                 sim.config.min_step,
                 false,

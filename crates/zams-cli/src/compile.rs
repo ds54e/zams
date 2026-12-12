@@ -1,4 +1,6 @@
+mod sha256;
 use crate::{env_compat, osdi_dir, Result, Scratch};
+pub(crate) use sha256::digest;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -146,24 +148,9 @@ fn osdi_sha256(path: &Path) -> Result<String> {
     if !meta.is_file() || meta.len() == 0 {
         return Err(format!("invalid OSDI artifact {}", path.display()).into());
     }
-    // Hash stdin so filenames (including newlines) cannot affect the digest format.
-    let run = Command::new("/usr/bin/sha256sum")
-        .stdin(fs::File::open(path)?)
-        .output()?;
-    if !run.status.success() {
-        return Err(format!(
-            "sha256sum failed for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&run.stderr)
-        )
-        .into());
-    }
-    let output = std::str::from_utf8(&run.stdout)?;
-    Ok(output
-        .split_whitespace()
-        .next()
-        .ok_or("missing SHA-256 digest")?
-        .to_owned())
+    Ok(sha256::digest(std::io::BufReader::new(fs::File::open(
+        path,
+    )?))?)
 }
 
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {

@@ -1,0 +1,8 @@
+{
+  "sample_ps": 1,
+  "d2a": [
+    {"port":"trial","nodes":["b0","b1","b2"]},
+    {"port":"trim","nodes":["t0","t1","t2","t3"]}
+  ],
+  "a2d": [{"port":"cmp","node":"mirror","ref_node":"out","vdiff_low":-0.002,"vdiff_high":0.002}]
+}

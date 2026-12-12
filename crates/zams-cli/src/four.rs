@@ -9,6 +9,7 @@ pub(super) const HELP: &str = "Analyze the final fundamental period of a .tran d
   .four FREQ V(node[,ref]) [I(branch) ...] selects frequencies and probes.
   --fundamental HZ --probe EXPR   Supply a frequency and probe in place of deck cards.
   --harmonics N                   Highest harmonic, 1 through 1024 (default 9).
+  --noise-fmax, --noise-seed and --noise-scale configure transient noise as in sim.
 four integrates each dense step with Hermite quadrature. fft samples dense output on a
 uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is signed,
 and phases use a cosine reference at the beginning of the window. THD is a percentage.";
@@ -83,7 +84,14 @@ impl Reading {
         // Exclude the duplicate right endpoint. Oversampling resolves waveform
         // shape between solver endpoints and keeps reported bins below Nyquist.
         let projection = if fft {
-            let count = grid_length(circuit, harmonics, request.hz, period, stop)?;
+            let count = grid_length(
+                circuit,
+                harmonics,
+                request.hz,
+                period,
+                stop,
+                config.noise_fmax,
+            )?;
             let mut samples = Vec::new();
             samples
                 .try_reserve_exact(count)
@@ -197,8 +205,20 @@ impl Reading {
         // At high dynamic range, interpolation error from even one restart step
         // can exceed the fundamental. Confirm it with a projection at solved,
         // uniformly spaced phases on an independent replay of this run.
-        if self.excursion > 0. && bins[1].abs() <= 1e-6 * self.excursion {
-            let count = grid_length(&sim.circuit, self.harmonics, self.hz, self.period, sim.time)?;
+        // A new sampling mesh can change the bias at which stochastic
+        // sources were frozen. Use the observed trajectory for noisy runs.
+        if sim.config.noise_fmax.is_none()
+            && self.excursion > 0.
+            && bins[1].abs() <= 1e-6 * self.excursion
+        {
+            let count = grid_length(
+                &sim.circuit,
+                self.harmonics,
+                self.hz,
+                self.period,
+                sim.time,
+                None,
+            )?;
             let end = sim.snapshot()?;
             sim.restore(initial)?;
             let result = sampled_fundamental(sim, self.start, self.period, self.nodes, count);
@@ -215,6 +235,7 @@ fn grid_length(
     hz: f64,
     period: f64,
     stop: f64,
+    noise_fmax: Option<f64>,
 ) -> Result<usize> {
     // A 2^24-point complex buffer occupies 256 MiB. Check the size before
     // allocation even on systems that overcommit virtual memory.
@@ -231,7 +252,11 @@ fn grid_length(
     let nyquist = count_for(2. * (source_hz / hz))?;
     // Resolve narrow PWL segments and pulse edges even when both
     // adjacent points on the original sampling grid would miss them.
-    let edges = count_for(8. * (period / circuit.min_source_interval()))?;
+    let mut interval = circuit.min_source_interval();
+    if let Some(fmax) = noise_fmax {
+        interval = interval.min(0.5 / fmax);
+    }
+    let edges = count_for(8. * (period / interval))?;
     let count = (256 * harmonics)
         .max(edges)
         .max(nyquist.checked_add(1).ok_or("FFT grid is too large")?)
@@ -327,15 +352,22 @@ pub(crate) fn fft(x: &mut [Z]) {
     }
     let mut width = 2;
     while width <= n {
-        let root = unit(-TAU / width as f64);
+        let angle = -TAU / width as f64;
         for block in x.chunks_exact_mut(width) {
             let (left, right) = block.split_at_mut(width / 2);
-            let mut w = Z::new(1., 0.);
-            for (a, b) in left.iter_mut().zip(right) {
+            for (k, (a, b)) in left.iter_mut().zip(right).enumerate() {
+                // Reduce around the nearest quarter turn before converting
+                // to radians. Axis twiddles are exact even at the largest N.
+                let quadrant = (k + width / 8) / (width / 4).max(1);
+                let w = unit(angle * (k as f64 - (quadrant * (width / 4)) as f64));
+                let w = match quadrant {
+                    0 => w,
+                    1 => Z::new(w.im, -w.re),
+                    _ => Z::new(-w.re, -w.im),
+                };
                 let t = w * *b;
                 *b = *a - t;
                 *a += t;
-                w = w * root;
             }
         }
         width *= 2;

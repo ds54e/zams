@@ -9,11 +9,14 @@ use zams_solve::{SourceLine, SpiceLine};
 
 #[derive(Default)]
 pub struct Cards {
+    pub rows: Option<crate::rows::RowAxis>,
+    pub analysis: Option<String>,
+    pub mismatch: crate::spectre::MatchCard,
     pub meter_native_lines: bool,
     pub waves: crate::spectre::pwl::Files,
     pub title: String,
     pub statistics: Option<crate::spectre::statistics::Statistics>,
-    pub spectre: Option<crate::spectre::Template>,
+    pub spectre: Vec<crate::spectre::Template>,
     pub lines: Vec<SpiceLine>,
     pub inputs: BTreeSet<PathBuf>,
 }
@@ -115,27 +118,67 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
     };
     Ok((file, section))
 }
+// Native SPICE source cards accept engineering scales such as 0m. Keep the
+// scale and remove an explicit volt unit from a literal DC voltage.
+pub(super) fn normalize_dc_voltage_unit(card: &mut String) -> bool {
+    let text = card.trim_end();
+    if !text.starts_with(['V', 'v']) || !text.ends_with(['V', 'v']) {
+        return false;
+    }
+    let mut fields = text.split_whitespace().skip(3);
+    let bias = fields.next().and_then(|v| {
+        if v.eq_ignore_ascii_case("dc") {
+            fields.next()
+        } else {
+            Some(v)
+        }
+    });
+    let value = bias.and_then(|v| v.strip_suffix(['V', 'v']));
+    if fields.next().is_none() && value.is_some_and(|v| crate::expr::scalar(v).is_ok()) {
+        card.truncate(text.len() - 1);
+        return true;
+    }
+    false
+}
+
 impl Cards {
+    pub fn row_analysis(analysis: Option<&str>) -> Option<&str> {
+        analysis.filter(|k| {
+            matches!(
+                *k,
+                "acmatch" | "dc" | "dcmatch" | "tran" | "ac" | "stb" | "sp" | "noise"
+            )
+        })
+    }
+
     /// Read a selected include in the directory of the physical card.
     pub fn included(line: &SpiceLine) -> Result<Self> {
         let origin = line.source.as_ref().ok_or("missing include origin")?;
         let mut cards = Self::default();
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(&line.text, origin, &mut stack)?;
+        for line in &mut cards.lines {
+            normalize_dc_voltage_unit(&mut line.text);
+        }
         Ok(cards)
     }
 
     pub fn spice_lines(&self) -> Result<&[SpiceLine]> {
-        if self.spectre.is_some() {
+        if !self.spectre.is_empty() {
             return Err("this operation requires SPICE source cards".into());
         }
         Ok(&self.lines)
     }
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_with_line_meters(path, false)
+        Self::load_with_line_meters(path, false, None)
     }
-    pub fn load_with_line_meters(path: &Path, meter_native_lines: bool) -> Result<Self> {
+    pub fn load_with_line_meters(
+        path: &Path,
+        meter_native_lines: bool,
+        analysis: Option<&str>,
+    ) -> Result<Self> {
         let mut cards = Self {
+            analysis: analysis.map(str::to_owned),
             meter_native_lines,
             ..Self::default()
         };
@@ -143,6 +186,17 @@ impl Cards {
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
         cards.read(&path, None, &mut vec![])?;
+        for line in &mut cards.lines {
+            normalize_dc_voltage_unit(&mut line.text);
+        }
+        if cards.spectre.is_empty() && cards.rows.is_none() {
+            let spice_analysis = analysis.map(|k| match k {
+                "dcmatch" => "dc",
+                "acmatch" => "ac",
+                _ => k,
+            });
+            cards.rows = crate::rows::hspice(&mut cards.lines, Self::row_analysis(spice_analysis))?;
+        }
         // A conditional can disable the instance that owns a source, even if
         // the file card itself is outside the lexical .if block.
         if !cards.has_deferred_cards() {
@@ -211,6 +265,7 @@ impl Cards {
         let mut subckt_depth = 0usize;
         let mut control = false;
         let mut previous = None;
+        let mut data = false;
         for (i, raw) in lines {
             let card = |text| SpiceLine {
                 text,
@@ -221,6 +276,14 @@ impl Cards {
             };
             let raw = raw.split(';').next().unwrap().trim();
             if raw.is_empty() || raw.starts_with('*') {
+                continue;
+            }
+            let raw = if data || split(raw).0.eq_ignore_ascii_case(".data") {
+                raw.split('$').next().unwrap().trim_end()
+            } else {
+                raw
+            };
+            if raw.is_empty() {
                 continue;
             }
             let (command, args) = split(raw);
@@ -257,6 +320,12 @@ impl Cards {
             } {
                 continue;
             }
+            if data && cmd != ".enddata" {
+                self.lines
+                    .push(card(raw.strip_prefix('+').unwrap_or(raw).trim().into()));
+                continue;
+            }
+            data = !control && cmd == ".data";
             if let Some(rest) = raw.strip_prefix('+') {
                 let index: usize = previous.ok_or("unexpected continuation")?;
                 self.lines[index].text.push(' ');

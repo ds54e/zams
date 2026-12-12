@@ -70,10 +70,21 @@ fn coupled_dispersive_scattering_on_unused_frequencies() -> Result<()> {
     let hz: Vec<_> = (0..=100)
         .map(|i| (f64::from(i) / 100.).powi(2) * 300e6)
         .collect();
-    let RlgcModel::Fitted { model, .. } = PassiveModel::from_rlgc(&line, 50., &hz, 10)? else {
+    let RlgcModel::Modal(modal_line) = PassiveModel::from_rlgc(&line, 50., &hz, 10)? else {
         panic!()
     };
-    assert_eq!(model.passivity_scale(), 1.);
+    let modes: Vec<_> = modal_line
+        .modes()
+        .iter()
+        .map(|(turns, mode)| {
+            let RlgcModel::Fitted { model, z0 } = mode else {
+                panic!("expected dispersive scalar fit")
+            };
+            assert_eq!(model.passivity_scale(), 1.);
+            assert_eq!(*z0, 50.);
+            (turns, model)
+        })
+        .collect();
     let mut worst = 0_f64;
     for i in 0..151 {
         let f = 300e6 * (f64::from(i) + 0.313) / 151.;
@@ -92,14 +103,21 @@ fn coupled_dispersive_scattering_on_unused_frequencies() -> Result<()> {
         };
         let (rp, tp) = modal(1.);
         let (rm, tm) = modal(-1.);
-        let fit = model.scattering(f);
+        // This balanced pair has orthogonal, normalized even/odd turns.
+        let fit: Vec<_> = modes
+            .iter()
+            .map(|(turns, model)| (turns, model.scattering(f)))
+            .collect();
         let distributed = line.scattering(f, 50.)?;
         for i in 0..4 {
             for j in 0..4 {
                 let (p, m) = if i / 2 == j / 2 { (rp, rm) } else { (tp, tm) };
                 let expected = (p + m * if i % 2 == j % 2 { 1. } else { -1. }) * 0.5;
                 assert!((distributed[4 * i + j] - expected).abs() < 3e-12);
-                worst = worst.max((fit[4 * i + j] - expected).abs());
+                let actual = fit.iter().fold(C::default(), |s, (b, h)| {
+                    s + h[(i / 2) * 2 + j / 2] * (b[i % 2] * b[j % 2])
+                });
+                worst = worst.max((actual - expected).abs());
             }
         }
     }
@@ -410,11 +428,14 @@ fn unbalanced_zero_shunt_pair_has_an_explicit_synthesis_limit() -> Result<()> {
     };
     let exact = line.scattering(0., 50.)?;
     assert!(exact[0] != exact[5]);
-    let err = PassiveModel::from_rlgc(&line, 50., &[0., 1e6], 0).unwrap_err();
-    assert!(
-        err.to_string().contains("requires balanced conductors"),
-        "{err}"
-    );
+    assert!(matches!(
+        PassiveModel::from_rlgc(&line, 50., &[0., 1e6], 0)?,
+        RlgcModel::Modal(_)
+    ));
+    let mut asymmetric = line;
+    asymmetric.r[3] += 1.;
+    let err = PassiveModel::from_rlgc(&asymmetric, 50., &[0., 1e6], 0).unwrap_err();
+    assert!(err.to_string().contains("RLGC-NONMODAL"), "{err}");
     Ok(())
 }
 
@@ -1272,6 +1293,76 @@ fn rank_one_dc_preserves_unbalanced_null_mode() -> Result<()> {
         for (row, expected) in s.as_chunks::<4>().0.iter().zip([0., 0., 3., -1.]) {
             assert!((3. * row[0].re - row[1].re - expected).abs() < 2e-14);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn modal_mtl_transient_worker_and_disk_replay() -> Result<()> {
+    let body = "coupled cable
+Vsrc s 0 SIN(0 1 35meg)
+Rsrc s a 40
+Rquiet b 0 50
+Rload x 0 75
+Rvictim y 0 60
+Oline a 0 b 0 x 0 y 0 wire
+.model wire MTL(len=0.4 l11=250n l12=50n l22=300n c11=100p c22=100p
++ r11=10 r12=2 r22=12 rs11=10u rs12=2u rs22=12u g11=0.006 g22=0.006)";
+    let mut one = simulator(body, 1)?;
+    let mut twenty = simulator(body, 20)?;
+    let mut replay = simulator(body, 1)?;
+    one.advance(6e-9)?;
+    twenty.advance(6e-9)?;
+    let mut disk = Vec::new();
+    one.save_analog(&mut disk)?;
+    replay.restart_analog(disk.as_slice())?;
+    let y = one.circuit.node("y").unwrap();
+    let mut peak = 0_f64;
+    for k in 1..=20 {
+        let time = 6e-9 + f64::from(k) * 0.5e-9;
+        for s in [&mut one, &mut twenty, &mut replay] {
+            s.advance(time)?;
+        }
+        peak = peak.max(one.voltage(y).abs());
+        for s in [&twenty, &replay] {
+            assert_eq!(one.trajectory_hash, s.trajectory_hash);
+            assert!(one
+                .x
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(s.x.iter().map(|x| x.to_bits())));
+        }
+    }
+    assert!(peak > 1e-3, "victim response {peak}");
+    Ok(())
+}
+
+#[test]
+fn rank_one_modal_line_transmits_the_physical_nullspace() -> Result<()> {
+    use zams_solve::{CircuitBuilder, Source, GROUND};
+    let loss = [1., 3., 3., 9.].map(|v| v * 2_f64.powi(60)).to_vec();
+    let line = RlgcLine {
+        length: 1.,
+        r: loss.clone(),
+        g: loss,
+        l: vec![1., 0., 0., 1.],
+        c: vec![1., 0., 0., 1.],
+        rs: None,
+        gd: None,
+    };
+    let mut b = CircuitBuilder::new();
+    let ports = ["a", "b", "c", "d"].map(|name| b.node(name));
+    for node in ports {
+        b.resistor(node, GROUND, 1.);
+    }
+    for (port, amplitude) in ports[..2].iter().zip([3., -1.]) {
+        b.current(GROUND, *port, Source::Dc(2. * amplitude));
+    }
+    line.transient_model(None)?
+        .stamp(&mut b, &ports.map(|p| (p, GROUND)))?;
+    let sim = Simulator::new(b.build()?, Config::default(), vec![], true)?;
+    for (port, expected) in ports.into_iter().zip([3., -1., 3., -1.]) {
+        assert!((sim.voltage(port) - expected).abs() < 1e-13);
     }
     Ok(())
 }

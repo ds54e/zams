@@ -25,6 +25,7 @@ pub(super) struct Experiment<'a> {
 impl<'a> Experiment<'a> {
     pub fn load(path: &Path, s: &'a Settings, witness: &Path, json: Option<&Path>) -> Result<Self> {
         let deck = parse_spice_file(path)?;
+        crate::sim::noise::reject_unsupported(&deck, "prove")?;
         let step = deck.tran.ok_or("prove requires a transient deck")?.0;
         let max_step = deck.transient_config()?.max_step;
         let mut cards = String::new();

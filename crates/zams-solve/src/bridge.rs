@@ -1,11 +1,22 @@
 use crate::{api::*, error, fnv1a, Crossing, Logic, Result, Simulator, FNV_OFFSET};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod checkpoint;
+#[cfg(test)]
+mod dense_tests;
+#[cfg(test)]
+mod slice_tests;
+pub use checkpoint::BridgeCheckpoint;
 mod norton;
 mod prefix;
-use crate::NortonPortId;
+use crate::{
+    integrate::{CrossingReport, DriveChange},
+    NortonPortId,
+};
 use norton::Binding;
+pub use norton::{DcDrive, NortonPublicationMode};
 pub use prefix::*;
 
 #[derive(Clone)]
@@ -15,6 +26,7 @@ struct Publication {
     slot: u32,
     driver: AmsDriverHandle,
     value: AmsValue,
+    norton_sample: Option<(f64, f64)>,
 }
 impl From<Crossing> for Publication {
     fn from(e: Crossing) -> Self {
@@ -24,6 +36,7 @@ impl From<Crossing> for Publication {
             slot: e.slot,
             driver: e.driver,
             value: e.value.value(),
+            norton_sample: None,
         }
     }
 }
@@ -34,10 +47,21 @@ struct NortonEdit {
     g: f64,
     j: f64,
 }
-impl NortonEdit {
-    fn apply(self, sim: &mut Simulator) {
-        Arc::make_mut(&mut sim.circuit.norton_drives)[self.binding.port.0] = (self.g, self.j);
+fn apply_inputs(
+    sim: &mut Simulator,
+    seed: &crate::JumpSeed,
+    drives: &[InputDrive],
+    norton_edits: &[NortonEdit],
+) -> Result<Vec<Crossing>> {
+    let mut change = DriveChange::None;
+    for drive in drives {
+        drive.apply(sim);
+        change = DriveChange::Jump;
     }
+    for edit in norton_edits {
+        change = change.max(sim.apply_norton_target(edit.binding.port, (edit.g, edit.j))?);
+    }
+    sim.settle_drive_change(seed, change, CrossingReport::Boundary)
 }
 
 /// Each checkpoint includes the integrator controller, device transitions,
@@ -49,11 +73,92 @@ struct Mark {
     state: Arc<crate::integrate::SimSnapshot>,
     dense: Option<Arc<crate::DenseStep>>,
 }
+
+impl Mark {
+    fn observed_x(&self) -> &Arc<[f64]> {
+        self.state.noise_right_limit.get().unwrap_or(&self.state.x)
+    }
+}
+
+/// Part of an accepted DAE step covered by this seal. Both bounds are host
+/// times. The underlying polynomial can extend beyond either bound.
+pub struct CommittedSegment<'a> {
+    pub start: PhysTime,
+    pub end: PhysTime,
+    pub step: &'a crate::DenseStep,
+    /// Settled state at an accepted endpoint, including coincident jumps.
+    /// An interior end has only the polynomial value.
+    pub right_limit: Option<&'a [f64]>,
+    mesh_start: PhysTime,
+    mesh_end: PhysTime,
+    tick_sec: f64,
+}
+
+impl CommittedSegment<'_> {
+    /// Parameter for DenseStep::node_at, clipped to the committed interval.
+    pub fn fraction(&self, time: PhysTime) -> f64 {
+        let time = time.clamp(self.start, self.end);
+        if time == self.mesh_end {
+            1.
+        } else {
+            (time.diff_sec(self.mesh_start, self.tick_sec) / (self.step.end - self.step.start))
+                .clamp(0., 1.)
+        }
+    }
+}
+
+// Keep only the polynomial and settled voltages while preparing callbacks.
+// Full simulator snapshots can leave the rollback ring during a long seal.
+struct DenseSpan {
+    mesh_start: PhysTime,
+    mesh_end: PhysTime,
+    step: Arc<crate::DenseStep>,
+    right_limit: Option<Arc<[f64]>>,
+}
+
+impl DenseSpan {
+    // Charge even shared endpoints in full. Allow for the staging Vec's spare
+    // capacity and the reference counts on the four retained Arc allocations.
+    fn retained_bytes(&self) -> Option<usize> {
+        let samples = self
+            .step
+            .first
+            .len()
+            .checked_add(self.step.stage.capacity())?
+            .checked_add(self.step.last.len())?
+            .checked_add(self.right_limit.as_ref().map_or(0, |x| x.len()))?;
+        samples.checked_mul(size_of::<f64>())?.checked_add(
+            size_of::<crate::DenseStep>()
+                + 4 * size_of::<[usize; 2]>()
+                + 4 * size_of::<(usize, DenseSpan)>(),
+        )
+    }
+
+    fn segment(&self, group: &Timeline, phi: PhysTime) -> CommittedSegment<'_> {
+        CommittedSegment {
+            start: self.mesh_start.max(group.committed),
+            end: self.mesh_end.min(phi),
+            step: &self.step,
+            right_limit: self.right_limit.as_deref(),
+            mesh_start: self.mesh_start,
+            mesh_end: self.mesh_end,
+            tick_sec: group.tick_sec,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Queued {
     at: PhysTime,
     event: Publication,
     recorded: PhysTime,
+}
+
+struct Delivery {
+    at: PhysTime,
+    recorded: PhysTime,
+    time: f64,
+    norton_sample: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,15 +189,14 @@ impl InputDrive {
     }
 }
 struct InputRecord {
-    // An outgoing VAMS edge may have already changed a delayed contribution
-    // at precisely the external input time. Replay from that right limit.
-    corner: Option<Arc<crate::SimSnapshot>>,
+    // Only the mesh after this endpoint was re-integrated to land on the input.
+    from: PhysTime,
+    end: f64,
     at: PhysTime,
     drives: Vec<InputDrive>,
     guards: Vec<crate::guard::GuardMemory>,
     norton_edits: Vec<NortonEdit>,
     norton: crate::SnapshotData<Vec<crate::integrate::NortonObservation>>,
-    jumped: bool,
 }
 
 struct Timeline {
@@ -102,31 +206,43 @@ struct Timeline {
     capacity: usize,
     anchor: Mark,
     history: VecDeque<Mark>,
+    dense_stream: bool,
+    dense_retry_through: Option<PhysTime>,
+    mesh_evictions: u64,
     restart: Option<Mark>,
     input_log: Vec<InputRecord>,
     committed: PhysTime,
+    // The polynomial containing the seal remains readable across invalidation.
     committed_dense: Option<Arc<crate::DenseStep>>,
+    // One pinned successor outside the rollback ring, even if the ring evicts it.
+    committed_next: Option<Mark>,
     through: PhysTime,
     queue: VecDeque<Queued>,
-    delivered: BTreeMap<(u32, u32), (PhysTime, PhysTime, f64)>,
+    delivered: BTreeMap<(u32, u32), Delivery>,
     inputs: BTreeMap<u32, Vec<(u32, usize)>>,
     drive_scratch: Vec<Option<InputDrive>>,
     bindings: BTreeMap<u32, Binding>,
     norton_edits: BTreeMap<u32, NortonEdit>,
     changed_drivers: Vec<usize>,
     stop: Option<PhysTime>,
+    // Mesh ending at or before each frontier was taken under the paired stop.
+    // Only needed when a host edits the stop with unsealed noisy steps.
+    replay_stops: Vec<(PhysTime, PhysTime)>,
     wasted: u64,
+    replayed_steps: AtomicU64,
     rollbacks: u64,
 }
 impl Timeline {
     fn new(sim: Simulator, tick_sec: f64, capacity: usize, origin: PhysTime) -> Result<Self> {
+        sim.config.check_norton_slope(&sim.circuit)?;
         if !(tick_sec.is_finite() && tick_sec > 0.) || capacity < 2 || sim.time != 0. {
             return Err(error(
                 "invalid bridge timebase, initial time or ring capacity",
             ));
         }
         let queue = sim
-            .initial_events()
+            .boundary_guards()
+            .filter_map(crate::SsE2l::initial_event)
             .map(|event| Queued {
                 at: origin,
                 recorded: origin,
@@ -138,9 +254,23 @@ impl Timeline {
             state: sim.snapshot()?,
             dense: None,
         };
-        Ok(Self {
+        Ok(Self::from_mark(
+            sim, tick_sec, capacity, origin, anchor, queue,
+        ))
+    }
+
+    fn from_mark(
+        sim: Simulator,
+        tick_sec: f64,
+        capacity: usize,
+        origin: PhysTime,
+        anchor: Mark,
+        queue: VecDeque<Queued>,
+    ) -> Self {
+        Self {
+            committed_next: None,
             committed_dense: None,
-            committed: origin,
+            committed: anchor.at,
             restart: None,
             input_log: vec![],
             drive_scratch: vec![None; sim.circuit.drivers.len()],
@@ -149,18 +279,23 @@ impl Timeline {
             tick_sec,
             origin,
             capacity,
+            through: anchor.at,
             anchor,
             history: VecDeque::new(),
-            through: origin,
+            dense_stream: false,
+            dense_retry_through: None,
+            mesh_evictions: 0,
             queue,
             delivered: BTreeMap::new(),
             inputs: BTreeMap::new(),
             bindings: BTreeMap::new(),
             norton_edits: BTreeMap::new(),
             stop: None,
+            replay_stops: Vec::new(),
             wasted: 0,
+            replayed_steps: AtomicU64::new(0),
             rollbacks: 0,
-        })
+        }
     }
     fn history_len(&self) -> usize {
         1 + usize::from(self.restart.is_some()) + self.history.len()
@@ -168,7 +303,66 @@ impl Timeline {
     fn seconds(&self, t: PhysTime) -> f64 {
         t.diff_sec(self.origin, self.tick_sec)
     }
+    // Poll and seal times must never clip a natural step. Only the clocked
+    // noise grid needs the finite experiment horizon for its cell budget.
+    fn natural_step_limit(&self, from: PhysTime) -> f64 {
+        let index = self
+            .replay_stops
+            .partition_point(|&(through, _)| through <= from);
+        self.replay_stops
+            .get(index)
+            .map(|&(_, stop)| stop)
+            .or_else(|| self.noise_stop())
+            .map_or(f64::MAX, |stop| self.seconds(stop))
+    }
+
+    fn set_stop(&mut self, stop: PhysTime) {
+        if self.stop == Some(stop) {
+            return;
+        }
+        self.truncate_replay_stops(self.through);
+        if let Some(old) = self.noise_stop() {
+            let last = self.replay_stops.last().map_or(self.anchor.at, |r| r.0);
+            if last < self.through {
+                self.replay_stops.push((self.through, old));
+            }
+        }
+        self.stop = Some(stop);
+    }
+
+    fn truncate_replay_stops(&mut self, at: PhysTime) {
+        if at <= self.anchor.at {
+            self.replay_stops.clear();
+            return;
+        }
+        let index = self
+            .replay_stops
+            .partition_point(|&(through, _)| through < at);
+        if let Some(record) = self.replay_stops.get_mut(index) {
+            record.0 = at;
+            self.replay_stops.truncate(index + 1);
+        }
+    }
+
+    fn noise_stop(&self) -> Option<PhysTime> {
+        self.stop
+            .filter(|_| self.sim.config.noise_scale != 0. && self.sim.config.noise_fmax.is_some())
+    }
+
     fn physical(&self, t: f64) -> Result<PhysTime> {
+        // Preserve the exact host endpoint when the finite noise limit rounds
+        // to solver seconds and back to a neighbouring fixed-point stamp.
+        let index = self
+            .replay_stops
+            .partition_point(|&(through, _)| self.seconds(through) < t);
+        let stop = self
+            .replay_stops
+            .get(index)
+            .map(|r| r.1)
+            .or_else(|| self.noise_stop());
+        if let Some(stop) = stop.filter(|&s| t == self.seconds(s)) {
+            return Ok(stop);
+        }
         self.origin
             .0
             .checked_add(PhysTime::from_sec(t, self.tick_sec)?.0)
@@ -177,27 +371,25 @@ impl Timeline {
     }
     fn floor(&self, t: PhysTime) -> &Mark {
         std::iter::once(&self.anchor)
+            .chain(self.valid_committed_next().filter(|m| m.at <= t))
             .chain(self.history.iter().rev().find(|m| m.at <= t))
             .chain(self.restart.iter().filter(|m| m.at <= t))
             .max_by_key(|m| m.at)
             .unwrap()
     }
 
+    fn valid_committed_next(&self) -> Option<&Mark> {
+        // An input can preempt the step after its dense prefix was sealed.
+        self.committed_next
+            .as_ref()
+            .filter(|m| self.input_log.first().is_none_or(|r| r.at > m.at))
+    }
+
     fn replay_drives(&self, sim: &mut Simulator, at: PhysTime) -> Result<()> {
-        for record in self.input_log.iter().filter(|r| r.at == at) {
-            if let Some(mark) = &record.corner {
-                sim.restore(mark)?;
-            }
+        let first = self.input_log.partition_point(|r| r.at < at);
+        for record in self.input_log[first..].iter().take_while(|r| r.at == at) {
             let seed = sim.jump_seed()?;
-            for drive in &record.drives {
-                drive.apply(sim);
-            }
-            for edit in &record.norton_edits {
-                edit.apply(sim);
-            }
-            if record.jumped {
-                sim.jump_from(&seed)?;
-            }
+            apply_inputs(sim, &seed, &record.drives, &record.norton_edits)?;
             sim.norton.clone_from(&record.norton);
             for (guard, memory) in sim.guards.iter_mut().zip(&record.guards) {
                 guard.restore(*memory);
@@ -212,71 +404,65 @@ impl Timeline {
         if t < self.committed || t > self.through {
             return Err(error("time outside committed checkpoint window"));
         }
-        let mut left = self.floor(t).clone();
+        if let Some(next) = self.valid_committed_next() {
+            if t < next.at {
+                return Ok((self.anchor.clone(), Some(next.clone())));
+            }
+            if t == next.at {
+                return Ok((next.clone(), None));
+            }
+        }
+        self.walk(self.floor(t).clone(), t, |_| Ok(()))
+    }
+
+    // Visit every completed endpoint from the supplied mesh mark through t.
+    // At an input, emit only the state after all coincident drives.
+    fn walk(
+        &self,
+        mut left: Mark,
+        t: PhysTime,
+        mut visit: impl FnMut(&Mark) -> Result<()>,
+    ) -> Result<(Mark, Option<Mark>)> {
         if Arc::ptr_eq(&left.state, &self.anchor.state)
             && self.input_log.first().is_some_and(|r| r.at == left.at)
         {
-            let mut sim = self.sim.replay(&left.state)?;
-            self.replay_drives(&mut sim, left.at)?;
-            left.state = sim.snapshot()?;
+            left = self.settled_mark(left.at, &left)?;
+            visit(&left)?;
         }
         while left.at < t {
-            let next =
-                if let Some(mark) = self.history.iter().find(|m| {
-                    m.at >= t && m.dense.as_ref().is_some_and(|d| d.start == left.state.time)
-                }) {
-                    mark.clone()
-                } else {
-                    let mut sim = self.sim.replay(&left.state)?;
-                    let (dense, _) = Self::observed_step(&self.bindings, &mut sim, f64::MAX)?;
-                    Mark {
-                        at: self.physical(sim.time)?,
-                        state: sim.snapshot()?,
-                        dense: Some(Arc::new(dense)),
-                    }
-                };
-            if let Some(input) = self
+            let input = self
                 .input_log
-                .iter()
-                .find(|i| i.at > left.at && i.at <= next.at)
-            {
-                let mut sim = self.sim.replay(&left.state)?;
-                let end = sim.time + input.at.diff_sec(left.at, self.tick_sec);
-                if end <= sim.time && t < input.at {
-                    return Ok((left, Some(next)));
-                }
-                while end > sim.time {
-                    let (dense, _) = Self::observed_step(&self.bindings, &mut sim, end)?;
-                    let at = if end == sim.time {
-                        input.at
-                    } else {
-                        self.physical(sim.time)?
-                    };
-                    let substep = Mark {
-                        at,
-                        state: sim.snapshot()?,
-                        dense: Some(Arc::new(dense)),
-                    };
-                    if at > t {
-                        return Ok((left, Some(substep)));
-                    }
-                    if at == t && at != input.at {
-                        return Ok((substep, None));
-                    }
-                    left = substep;
-                }
-                self.replay_drives(&mut sim, input.at)?;
-                left = Mark {
-                    at: input.at,
-                    state: sim.snapshot()?,
-                    dense: None,
-                };
+                .get(self.input_log.partition_point(|r| r.at <= left.at));
+            let clipped = input.filter(|r| r.from <= left.at);
+            // Distinct fixed-point input times can map to the same solver time.
+            if let Some(r) = clipped.filter(|r| r.end <= left.state.time && r.at <= t) {
+                left = self.settled_mark(r.at, &left)?;
+                visit(&left)?;
                 continue;
             }
+
+            let cached = self
+                .cached_successor(&left)
+                .filter(|m| input.is_none_or(|r| m.at <= r.at));
+            let replay = cached.is_none();
+            let next = if let Some(next) = cached {
+                next
+            } else if let Some(r) = clipped.filter(|r| r.end > left.state.time) {
+                self.replay_mark(&left, r.end, Some(r.at))?
+            } else {
+                self.replay_mark(&left, self.natural_step_limit(left.at), None)?
+            };
             if next.at > t {
                 return Ok((left, Some(next)));
             }
-            left = next;
+            left = if replay && input.is_some_and(|r| r.at == next.at) {
+                let mut settled = self.settled_mark(next.at, &next)?;
+                settled.dense = next.dense;
+                settled
+            } else {
+                next
+            };
+            visit(&left)?;
         }
         Ok((left, None))
     }
@@ -285,17 +471,196 @@ impl Timeline {
         (t.diff_sec(left.at, self.tick_sec) / (dense.end - dense.start)).clamp(0., 1.)
     }
 
+    fn settled_mark(&self, at: PhysTime, incoming: &Mark) -> Result<Mark> {
+        if let Some(restart) = self.restart.as_ref().filter(|m| m.at == at) {
+            return Ok(restart.clone());
+        }
+        let mut sim = self.sim.replay(&incoming.state)?;
+        self.replay_drives(&mut sim, at)?;
+        Ok(Mark {
+            at,
+            state: sim.snapshot()?,
+            dense: None,
+        })
+    }
+
+    fn cached_successor(&self, left: &Mark) -> Option<Mark> {
+        if Arc::ptr_eq(&left.state, &self.anchor.state) {
+            if let Some(next) = self.valid_committed_next() {
+                return Some(next.clone());
+            }
+        }
+        let index = self.history.partition_point(|m| m.at <= left.at);
+        self.history
+            .get(index)
+            .into_iter()
+            .chain(&self.restart)
+            .find(|m| {
+                m.at > left.at && m.dense.as_ref().is_some_and(|d| d.start == left.state.time)
+            })
+            .cloned()
+    }
+
+    fn replay_mark(&self, left: &Mark, limit: f64, input_at: Option<PhysTime>) -> Result<Mark> {
+        let mut sim = self.sim.replay(&left.state)?;
+        let (dense, _) = Self::observed_step(&self.bindings, &mut sim, limit)?;
+        self.replayed_steps.fetch_add(1, Ordering::Relaxed);
+        let at = match input_at {
+            Some(at) if sim.time == limit => at,
+            _ => self.physical(sim.time)?,
+        };
+        if at <= left.at {
+            return Err(error("step smaller than fixed-point resolution"));
+        }
+        Ok(Mark {
+            at,
+            state: sim.snapshot()?,
+            dense: Some(Arc::new(dense)),
+        })
+    }
+
+    fn endpoint_x<'a>(&self, mark: &'a Mark) -> Result<&'a Arc<[f64]>> {
+        if !mark.state.ends_noise_cell()
+            || mark.at >= self.through
+            || mark.state.noise_right_limit.get().is_some()
+        {
+            return Ok(mark.observed_x());
+        }
+        // An evicted outgoing step may have been clipped to a host drive.
+        // Recover its original polynomial under the same replay limits.
+        let (left, right) = self.walk(mark.clone(), PhysTime(mark.at.0 + 1), |_| Ok(()))?;
+        let next = right.unwrap_or(left);
+        Ok(match next.dense.filter(|d| d.start == mark.state.time) {
+            Some(d) => mark.state.noise_right_limit.get_or_init(|| d.first.clone()),
+            None => &mark.state.x,
+        })
+    }
+
+    fn committed_voltage(&self, node: crate::Node) -> f64 {
+        if let Some(dense) = &self.committed_dense {
+            dense.node_at(node, self.fraction(self.committed, &self.anchor, dense))
+        } else {
+            crate::voltage(self.anchor.observed_x(), node)
+        }
+    }
+
+    fn seal_bracket(&self, t: PhysTime) -> Result<(Mark, Option<Mark>)> {
+        let (left, right) = self.bracket(t)?;
+        if right.is_none() {
+            self.endpoint_x(&left)?;
+        }
+        Ok((left, right))
+    }
+
     fn commit(&mut self, t: PhysTime) -> Result<()> {
         if t == self.committed && self.restart.is_none() && self.input_log.is_empty() {
             return Ok(());
         }
-        let (left, right) = self.bracket(t)?;
-        self.committed_dense = right.and_then(|m| m.dense);
-        self.history.retain(|m| m.at > left.at);
+        if t >= self.committed
+            && t <= self.through
+            && self.valid_committed_next().is_some_and(|m| t < m.at)
+        {
+            self.committed = t;
+            return Ok(());
+        }
+        let (left, right) = self.seal_bracket(t)?;
+        self.pin(t, left, right);
+        Ok(())
+    }
+
+    fn pin(&mut self, t: PhysTime, left: Mark, right: Option<Mark>) {
+        self.committed_dense = right.as_ref().and_then(|m| m.dense.clone());
+        self.committed_next = right;
+        while self.history.front().is_some_and(|m| m.at <= left.at) {
+            self.history.pop_front();
+        }
         self.restart = None;
         self.input_log.retain(|r| r.at > left.at);
+        let obsolete = self
+            .replay_stops
+            .partition_point(|&(through, _)| through <= left.at);
+        self.replay_stops.drain(..obsolete);
         self.anchor = left;
         self.committed = t;
+    }
+
+    fn check_dense_stream(&self) -> Result<()> {
+        if self.dense_stream
+            || (self.dense_retry_through == Some(self.through) && self.input_log.is_empty())
+        {
+            return Ok(());
+        }
+        // A restored or interpolated seal can pin one successor outside the ring.
+        let next = self.valid_committed_next();
+        let mut prev = next.unwrap_or(&self.anchor);
+        let tail = self.history.partition_point(|m| m.at <= prev.at);
+        let complete = self.history.range(tail..).all(|m| {
+            let contiguous = m.dense.as_ref().is_some_and(|d| d.start == prev.state.time);
+            prev = m;
+            contiguous
+        });
+        if !complete || prev.at != self.through || !self.input_log.is_empty() {
+            return Err(error(
+                "enable dense streaming before lookahead or input settlement",
+            ));
+        }
+        Ok(())
+    }
+
+    fn visit_dense(
+        &self,
+        phi: PhysTime,
+        (left, right): &(Mark, Option<Mark>),
+        mut visit: impl FnMut(DenseSpan) -> Result<()>,
+    ) -> Result<()> {
+        let mut mesh_start = self.anchor.at;
+        let mut emit = |mark: &Mark| {
+            let start = mesh_start.max(self.committed);
+            let end = mark.at.min(phi);
+            if let Some(step) = mark.dense.as_ref().filter(|_| start < end) {
+                visit(DenseSpan {
+                    mesh_start,
+                    mesh_end: mark.at,
+                    step: step.clone(),
+                    right_limit: (end == mark.at)
+                        .then(|| self.endpoint_x(mark).cloned())
+                        .transpose()?,
+                })?;
+            }
+            mesh_start = mark.at;
+            Ok(())
+        };
+        self.walk(self.anchor.clone(), left.at, &mut emit)?;
+        if let Some(mark) = right {
+            emit(mark)?;
+        }
+        Ok(())
+    }
+
+    fn commit_with_mesh(
+        &mut self,
+        t: PhysTime,
+        nodes: &[crate::Node],
+        mut visit: impl FnMut(PhysTime, &[f64]),
+    ) -> Result<()> {
+        let mut row = Vec::with_capacity(nodes.len());
+        let endpoint = |mark: &Mark| {
+            if self.committed <= mark.at && mark.at < t {
+                row.clear();
+                let x = self.endpoint_x(mark)?;
+                row.extend(nodes.iter().map(|&n| crate::voltage(x, n)));
+                visit(mark.at, &row);
+            }
+            Ok(())
+        };
+        let (left, right) = self.walk(self.anchor.clone(), t, endpoint)?;
+        if right.is_none() {
+            self.endpoint_x(&left)?;
+        }
+        self.pin(t, left, right);
+        row.clear();
+        row.extend(nodes.iter().map(|&n| self.committed_voltage(n)));
+        visit(t, &row);
         Ok(())
     }
 
@@ -327,6 +692,7 @@ impl Timeline {
         // evictable mesh. At minimum capacity they may occupy the entire ring.
         let mesh_slots = self.capacity - 1 - usize::from(self.restart.is_some());
         if mesh_slots == 0 {
+            self.mesh_evictions += 1;
             return Ok(());
         }
         self.history.push_back(Mark {
@@ -334,13 +700,18 @@ impl Timeline {
             state: self.sim.snapshot()?,
             dense: Some(Arc::new(dense)),
         });
-        if self.history.len() > mesh_slots {
+        self.trim_history(mesh_slots);
+        Ok(())
+    }
+
+    fn trim_history(&mut self, mesh_slots: usize) {
+        while self.history.len() > mesh_slots {
             // Drop the checkpoint with the closest neighbours. Keep the most
             // recent step so a short rollback usually needs no replay.
             let index = (0..self.history.len().saturating_sub(1))
                 .min_by_key(|&i| {
                     let prev = if i == 0 {
-                        self.restart.as_ref().unwrap_or(&self.anchor).at
+                        self.anchor.at
                     } else {
                         self.history[i - 1].at
                     };
@@ -348,8 +719,8 @@ impl Timeline {
                 })
                 .unwrap_or(0);
             self.history.remove(index);
+            self.mesh_evictions += 1;
         }
-        Ok(())
     }
 
     fn queue_events(
@@ -365,7 +736,7 @@ impl Timeline {
                 || self
                     .delivered
                     .get(&(event.part, event.slot))
-                    .is_some_and(|&(last, _, _)| at <= last)
+                    .is_some_and(|last| at <= last.at)
             {
                 continue;
             }
@@ -386,27 +757,46 @@ impl Timeline {
         sim: &mut Simulator,
         limit: f64,
     ) -> Result<(crate::DenseStep, Vec<Publication>)> {
-        let (step, crossings) = sim.step(limit)?;
+        let before = sim.x.clone();
+        let (step, crossings) = sim.step_reporting(limit, CrossingReport::Boundary)?;
         let mut events: Vec<_> = crossings.into_iter().map(Publication::from).collect();
+        let limit = events.len().saturating_add(norton::MAX_DENSE_PUBLICATIONS);
         for binding in bindings.values() {
-            binding.observe(sim, &step, |_| Ok(true), &mut events)?;
-            binding.endpoint(sim, false, &mut events)?;
+            binding.observe(sim, &step, &before, |_| Ok(true), &mut events, limit)?;
+            binding.endpoint(sim, &step.last, false, &mut events, limit)?;
         }
         Ok((step, events))
     }
     fn step(&mut self) -> Result<()> {
+        self.try_step(None)
+    }
+
+    fn try_step(&mut self, preview_bound: Option<PhysTime>) -> Result<()> {
         // The newest retained mesh mark already holds the recovery state.
-        let trial = Self::observed_step(&self.bindings, &mut self.sim, f64::MAX).and_then(
-            |(dense, events)| {
+        let limit = self.natural_step_limit(self.through);
+        let freezing = self.sim.time > 0. && self.sim.will_freeze_noise();
+        let trial = Self::observed_step(&self.bindings, &mut self.sim, limit)
+            .map_err(|cause| match preview_bound {
+                Some(before)
+                    if matches!(cause, AmsError::ProtocolViolation(_))
+                        && !crate::circuit::is_fatal_osdi_error(&cause) =>
+                {
+                    AmsError::LookaheadFailed {
+                        before: before.min(self.through),
+                        cause: Box::new(cause),
+                    }
+                }
+                _ => cause,
+            })
+            .and_then(|(dense, events)| {
                 let at = self.physical(self.sim.time)?;
                 if at <= self.through {
                     return Err(error("step smaller than fixed-point resolution"));
                 }
                 let events = self.queue_events(events, self.through, at)?;
                 Ok((dense, events, at))
-            },
-        );
-        let (dense, events, at) = match trial {
+            });
+        let (dense, mut events, at) = match trial {
             Ok(step) => step,
             Err(err) => {
                 let (mark, _) = self.bracket(self.through)?;
@@ -414,11 +804,52 @@ impl Timeline {
                 return Err(err);
             }
         };
+        // Restore may retain already observed publications at this corner,
+        // including ones established by the open interval we just regenerated.
+        if self.queue.back().is_some_and(|q| q.recorded > self.through) {
+            events.retain(|q| q.at > self.through);
+        }
+        // Publish the projected state of a successful outgoing cell without
+        // replacing the incoming checkpoint needed for a drive at this edge.
+        if freezing {
+            let left = self.floor(self.through);
+            if left.at == self.through && left.state.ends_noise_cell() {
+                left.state
+                    .noise_right_limit
+                    .get_or_init(|| dense.first.clone());
+            }
+        }
         self.queue.extend(events);
         self.through = at;
         self.save(dense)?;
         Ok(())
     }
+    fn needs_outgoing_step(&self, at: PhysTime, searching: bool) -> bool {
+        // An initial open/drain serves the initialized circuit before host drives.
+        // Search may also need to complete a queued batch at an epoch source corner.
+        self.through == at
+            && self.stop.is_none_or(|stop| at < stop)
+            && (self.sim.will_freeze_noise()
+                || ((searching || self.sim.time > 0.)
+                    && (self.sim.circuit.is_corner(self.sim.time)
+                        || self
+                            .bindings
+                            .values()
+                            .any(|b| b.needs_outgoing_step(&self.sim)))))
+    }
+
+    fn advance_boundary(&mut self, at: PhysTime) -> Result<()> {
+        self.advance(at)?;
+        if self.needs_outgoing_step(at, false) {
+            // The outgoing dynamics may require the host drive arriving at this corner.
+            match self.try_step(Some(at)) {
+                Ok(()) | Err(AmsError::LookaheadFailed { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, target: PhysTime) -> Result<()> {
         let limit = target.min(self.stop.unwrap_or(target));
         while self.through < limit {
@@ -427,10 +858,20 @@ impl Timeline {
         Ok(())
     }
 
-    fn input_checkpoint(&self, t: PhysTime) -> Result<(Simulator, Mark, Vec<Queued>)> {
-        let (mut left, right) = self.bracket(t)?;
+    fn input_checkpoint(
+        &self,
+        t: PhysTime,
+        incoming: &mut Option<Arc<crate::DenseStep>>,
+    ) -> Result<(Simulator, Mark, Vec<Queued>)> {
+        let (left, right) = self.bracket(t)?;
         let mut sim = self.sim.replay(&left.state)?;
-        let end = sim.time + t.diff_sec(left.at, self.tick_sec);
+        // A host corner need not coincide with its rounded solver clock.
+        // Repeated sub-ulp increments from such marks would accumulate drift.
+        let end = if t != left.at && self.physical(sim.time)? != left.at {
+            self.seconds(t).max(sim.time)
+        } else {
+            sim.time + t.diff_sec(left.at, self.tick_sec)
+        };
         // Publications already consumed by the digital side fix the guard
         // history through their emission. Replay that canonical dense prefix,
         // including arming and dwell deadlines, before switching to the
@@ -442,24 +883,33 @@ impl Timeline {
                 || self
                     .delivered
                     .values()
-                    .any(|&(at, recorded, _)| at == t && recorded > t))
+                    .any(|last| last.at == t && last.recorded > t))
         {
             // A crossing at a PWL corner can be established by the open
             // interval on its right. Its incoming mesh mark predates that
             // observation even though both have the same physical timestamp.
-            let (dense, _) = sim.step(f64::MAX)?;
-            sim.restore(&left.state)?;
+            let dense = if let Some(dense) = self.cached_successor(&left).and_then(|m| m.dense) {
+                dense
+            } else {
+                let (dense, _) = sim.step(self.natural_step_limit(left.at))?;
+                self.replayed_steps.fetch_add(1, Ordering::Relaxed);
+                sim.restore(&left.state)?;
+                Arc::new(dense)
+            };
             for binding in self.bindings.values() {
                 binding.observe(
                     &mut sim,
                     &dense,
+                    &left.state.x,
                     |time| Ok(self.physical(time)? <= t),
                     &mut norton_events,
+                    norton::MAX_DENSE_PUBLICATIONS,
                 )?;
             }
-            sim.observe_corner(&dense, &mut events)?;
-            if !sim.circuit.transitions.is_empty() {
-                left.state = sim.snapshot()?;
+            // Only boundary observations survive this rollback. Internal guards
+            // see the host jump and then the new outgoing interval.
+            for guard in sim.guards.iter_mut().filter(|g| g.is_boundary_guard()) {
+                events.extend(guard.observe_range(&dense, dense.start, dense.start, false)?);
             }
         }
         let mut protected = Vec::new();
@@ -471,22 +921,29 @@ impl Timeline {
                 binding.observe(
                     &mut sim,
                     &dense,
+                    &left.state.x,
                     |time| Ok(self.physical(time)? <= t),
                     &mut norton_events,
+                    norton::MAX_DENSE_PUBLICATIONS,
                 )?;
             }
-            for (index, g) in sim.guards.iter().enumerate() {
-                if let Some(&(last, recorded, time)) = self.delivered.get(&(g.part, g.slot)) {
-                    if recorded > left.at && last >= left.at && last <= t {
+            for (index, g) in sim
+                .guards
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.is_boundary_guard())
+            {
+                if let Some(last) = self.delivered.get(&(g.part, g.slot)) {
+                    if last.recorded > left.at && last.at >= left.at && last.at <= t {
                         let mut guard = g.clone();
-                        guard.observe_range(&dense, dense.start, time, true)?;
-                        protected.push((index, time, guard));
+                        guard.observe_range(&dense, dense.start, last.time, true)?;
+                        protected.push((index, last.time, guard));
                     }
                 }
             }
         }
         while sim.time < end {
-            let (dense, mut fresh) = sim.step(end)?;
+            let (dense, mut fresh) = sim.step_reporting(end, CrossingReport::Boundary)?;
             for (index, time, guard) in &mut protected {
                 fresh.retain(|e| (e.part, e.slot) != (guard.part, guard.slot));
                 if dense.end > *time {
@@ -497,12 +954,15 @@ impl Timeline {
                         !sim.circuit.is_corner(dense.end),
                     )?);
                     if !Arc::ptr_eq(&dense.last, &sim.x) {
-                        guard.jump(dense.end, &sim.x, &mut fresh);
+                        fresh.extend(guard.jump(dense.end, &sim.x));
                     }
                 }
                 sim.guards[*index] = guard.clone();
             }
             events.extend(fresh);
+            if self.dense_stream && sim.time == end {
+                *incoming = Some(Arc::new(dense));
+            }
         }
         for (index, _, guard) in protected {
             sim.guards[index] = guard;
@@ -512,14 +972,31 @@ impl Timeline {
         Ok((sim, left, queue))
     }
 
-    fn rewind(&mut self, t: PhysTime) -> Result<()> {
-        let (left, _) = self.bracket(t)?;
+    fn invalidate(&mut self, t: PhysTime) -> Result<()> {
+        self.advance(t)?;
+        // Locate the last retained endpoint on the old mesh before retiring
+        // its cached successor. Only the left endpoint can seed the replay.
+        let rewind_to = if self.through > t {
+            Some(self.bracket(t)?.0)
+        } else {
+            None
+        };
+        self.committed_next = None;
+        let Some(left) = rewind_to else {
+            return Ok(());
+        };
         self.discard_after(left.state.stats.accepted);
         self.history.retain(|m| m.at <= left.at);
         self.queue.retain(|q| q.recorded <= left.at);
         self.sim.restore(&left.state)?;
         self.through = left.at;
-        self.advance(t)
+        let replay = self.advance(t);
+        self.truncate_replay_stops(self.through);
+        self.replayed_steps.fetch_add(
+            self.sim.stats.accepted - left.state.stats.accepted,
+            Ordering::Relaxed,
+        );
+        replay
     }
     fn discard_after(&mut self, accepted: u64) {
         let discarded = self.sim.stats.accepted - accepted;
@@ -530,20 +1007,33 @@ impl Timeline {
     }
     fn perpetually_clear(&self) -> bool {
         let sim = &self.sim;
-        sim.config.white_noise_seed.is_none()
+        sim.config.noise_seed().is_none()
             && sim.circuit.traits().can_prove_clear()
             && sim.circuit.next_break(sim.time).is_none()
             && sim
                 .guards
                 .iter()
                 .all(|g| !g.waiting() && !matches!(g.threshold, crate::Threshold::Periodic { .. }))
-            && sim
-                .circuit
-                .clear_at_constant_input(sim.time, &sim.x, &sim.guards, |x| {
-                    self.bindings
-                        .values()
-                        .all(|b| b.in_band(sim, x[sim.circuit.norton_ports()[b.port.0].node.0]))
-                })
+            && sim.circuit.clear_at_constant_input(
+                sim.time,
+                &sim.x,
+                &sim.guards,
+                |x, stationary| {
+                    self.bindings.values().all(|b| {
+                        let p = &sim.circuit.norton_ports()[b.port.0];
+                        let state = sim.norton[b.port.0];
+                        let v = p.sense(x);
+                        b.in_band(sim, v)
+                            && state.band.checked_sub(1).is_none_or(|i| v >= p.levels[i])
+                            && p.levels.get(state.band).is_none_or(|&l| v <= l)
+                            && p.slope.is_none_or(|s| {
+                                stationary
+                                    && (s == 0.
+                                        || state.slope_above.is_none_or(|above| above == (0. > s)))
+                            })
+                    })
+                },
+            )
     }
 }
 /// Hash every field of a publication in a specified little-endian encoding.
@@ -590,6 +1080,8 @@ pub struct BridgeMetrics {
     pub committed_steps: u64,
     /// Accepted speculative steps subsequently discarded, including a replaced straddling step.
     pub wasted_steps: u64,
+    /// Accepted DAE steps re-executed to recover mesh or corner observations.
+    pub replayed_steps: u64,
     /// Group restores that discarded at least one accepted step.
     pub rollback_count: u64,
     /// Sum of consumed A→D publications and successfully settled D→A changes.
@@ -598,20 +1090,40 @@ pub struct BridgeMetrics {
     pub d2a_changes: u64,
 }
 
-enum SearchResult {
+/// Live trajectory and rollback accounting for one electrical group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupMetrics {
+    /// Accepted steps on the current trajectory, including speculative steps.
+    pub accepted_steps: u64,
+    /// Complete accepted steps at or before the seal.
+    pub committed_steps: u64,
+    /// Accepted steps discarded on input settlement or invalidation.
+    pub wasted_steps: u64,
+    /// Steps re-executed to recover mesh or corner observations.
+    pub replayed_steps: u64,
+    /// Restores that discarded at least one accepted step.
+    pub rollback_count: u64,
+}
+
+/// Result of a non-publishing search over a half-open physical-time interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixSearch {
+    /// No selected producer has a publication in the interval.
     Clear,
+    /// The first queued publication time among the selected producers.
     Earliest(PhysTime),
-    Pending,
+    /// The interval strictly before this frontier is clear. Poll again to continue.
+    Pending(PhysTime),
 }
 
 struct Prepared {
     group: usize,
     sim: Simulator,
     left: Mark,
+    incoming: Option<Arc<crate::DenseStep>>,
     replay: Vec<Queued>,
     events: Vec<Publication>,
     norton_edits: Vec<NortonEdit>,
-    jumped: bool,
     drives: Vec<InputDrive>,
 }
 
@@ -638,6 +1150,7 @@ pub struct AnalogSolverBridge {
     seq: BTreeMap<u32, Sequence>,
     event_hash: u64,
     depth: usize,
+    post_crossing_prefetch: bool,
     a2d: u64,
     d2a: u64,
 }
@@ -652,7 +1165,7 @@ impl AnalogSolverBridge {
         capacity: usize,
         origin: PhysTime,
     ) -> Result<Self> {
-        let mut producers: Vec<_> = sim.guards.iter().map(|g| g.part).collect();
+        let mut producers: Vec<_> = sim.boundary_guards().map(|g| g.part).collect();
         producers.sort_unstable();
         producers.dedup();
         let depth = if sim.circuit.stateful() {
@@ -674,6 +1187,7 @@ impl AnalogSolverBridge {
             seq: BTreeMap::new(),
             event_hash: FNV_OFFSET,
             depth,
+            post_crossing_prefetch: true,
             a2d: 0,
             d2a: 0,
         })
@@ -726,6 +1240,23 @@ impl AnalogSolverBridge {
     pub fn speculation_depth(&self) -> usize {
         self.depth
     }
+    /// By default a bounded preview may use spare steps after locating a crossing.
+    /// Set to false to yield as soon as the earliest crossing is established.
+    pub fn set_post_crossing_prefetch(&mut self, enabled: bool) {
+        self.post_crossing_prefetch = enabled;
+    }
+
+    /// Inspect the mesh counters for a registered group.
+    pub fn group_metrics(&self, group: usize) -> Option<GroupMetrics> {
+        self.groups.get(group).map(|g| GroupMetrics {
+            accepted_steps: g.sim.stats.accepted,
+            committed_steps: g.anchor.state.stats.accepted,
+            wasted_steps: g.wasted,
+            replayed_steps: g.replayed_steps.load(Ordering::Relaxed),
+            rollback_count: g.rollbacks,
+        })
+    }
+
     pub fn metrics(&self) -> BridgeMetrics {
         BridgeMetrics {
             committed_steps: self
@@ -734,6 +1265,11 @@ impl AnalogSolverBridge {
                 .map(|g| g.anchor.state.stats.accepted)
                 .sum(),
             wasted_steps: self.groups.iter().map(|g| g.wasted).sum(),
+            replayed_steps: self
+                .groups
+                .iter()
+                .map(|g| g.replayed_steps.load(Ordering::Relaxed))
+                .sum(),
             rollback_count: self.groups.iter().map(|g| g.rollbacks).sum(),
             a2d_events: self.a2d,
             d2a_changes: self.d2a,
@@ -741,8 +1277,8 @@ impl AnalogSolverBridge {
         }
     }
     pub(crate) fn sealed_observations(&self) -> (&[f64], &[crate::CurrentProbe]) {
-        let state = &self.groups[0].anchor.state;
-        (&state.x, &state.probes)
+        let mark = &self.groups[0].anchor;
+        (mark.observed_x(), &mark.state.probes)
     }
     pub(crate) fn tick_sec(&self) -> f64 {
         self.groups[0].tick_sec
@@ -758,18 +1294,31 @@ impl AnalogSolverBridge {
             return Err(error("nonmonotone boundary advance"));
         }
         for g in &mut self.groups {
-            g.advance(at)?;
-            if g.through == at
-                && g.sim.time > 0.
-                && g.sim.circuit.is_corner(g.sim.time)
-                && g.stop.is_none_or(|stop| at < stop)
-            {
-                g.step()?;
-            }
+            g.advance_boundary(at)?;
         }
         self.phi = at;
         self.take(at, |q| producers.contains(&q.event.part), true)
     }
+    /// Search from the current host time up to (excluding) `upper` without
+    /// delivering events, issuing sequences, or advancing the seal. Each call takes
+    /// at most `max_steps` new mesh steps across the producers and their upstream groups,
+    /// also respecting the configured poll depth. Zero inspects cached work only.
+    /// A subsequent poll can reuse every queued crossing and accepted step.
+    pub fn search_prefix_slice(
+        &mut self,
+        upper: PhysTime,
+        producers: &[u32],
+        max_steps: usize,
+    ) -> Result<PrefixSearch> {
+        if upper < self.phi {
+            return Err(error("nonmonotone prefix search"));
+        }
+        if upper == self.phi {
+            return Ok(PrefixSearch::Clear);
+        }
+        self.search_time(self.phi, upper, producers, true, max_steps)
+    }
+
     pub(crate) fn peek_through(
         &mut self,
         at: PhysTime,
@@ -779,10 +1328,14 @@ impl AnalogSolverBridge {
             return Err(error("nonmonotone event lookup"));
         }
         loop {
-            match self.search_time(self.phi, PhysTime(at.0.saturating_add(1)), producers, true)? {
-                SearchResult::Clear => return Ok(None),
-                SearchResult::Earliest(at) => return Ok(Some(at)),
-                SearchResult::Pending => {}
+            match self.search_prefix_slice(
+                PhysTime(at.0.saturating_add(1)),
+                producers,
+                self.depth,
+            )? {
+                PrefixSearch::Clear => return Ok(None),
+                PrefixSearch::Earliest(at) => return Ok(Some(at)),
+                PrefixSearch::Pending(_) => {}
             }
         }
     }
@@ -794,8 +1347,16 @@ impl AnalogSolverBridge {
         {
             return Err(error("group registration after start"));
         }
-        let producers: Vec<_> = sim.guards.iter().map(|g| g.part).collect();
-        let group = Timeline::new(sim, root.tick_sec, root.capacity, root.origin)?;
+        if sim.boundary_guards().any(|guard| {
+            self.groups
+                .iter()
+                .any(|g| g.bindings.contains_key(&guard.slot))
+        }) {
+            return Err(error("logic guard slot already bound to Norton port"));
+        }
+        let producers: Vec<_> = sim.boundary_guards().map(|g| g.part).collect();
+        let mut group = Timeline::new(sim, root.tick_sec, root.capacity, root.origin)?;
+        group.stop = root.stop;
         if group.sim.circuit.stateful() {
             self.depth = 1;
         }
@@ -827,6 +1388,186 @@ impl AnalogSolverBridge {
     pub fn pinned_time(&self) -> PhysTime {
         self.groups[0].committed
     }
+
+    /// Count accepted checkpoints dropped for lack of rollback ring space
+    /// across all groups since construction or checkpoint restore.
+    pub fn mesh_evictions(&self) -> u64 {
+        self.groups.iter().map(|g| g.mesh_evictions).sum()
+    }
+
+    /// Enable dense observation before lookahead or input settlement. The bounded
+    /// rollback ring caches accepted steps. Seals replay any evicted segments.
+    pub fn enable_dense_stream(&mut self, group: usize) -> Result<()> {
+        let g = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| error("unknown mesh group"))?;
+        g.check_dense_stream()?;
+        g.dense_stream = true;
+        Ok(())
+    }
+
+    /// Seal all groups and visit the observed group's nonempty committed
+    /// segments in increasing time. Enable the stream before speculating
+    /// beyond the ring. A direct first seal enables it automatically.
+    /// Repeated seals at the same time emit nothing. Use voltage_at for a
+    /// primary-group point observation after a zero-time settlement.
+    pub fn seal_with_dense(
+        &mut self,
+        phi: PhysTime,
+        group: usize,
+        mut visit: impl FnMut(CommittedSegment<'_>),
+    ) -> Result<()> {
+        self.check_seal_time(phi)?;
+        self.enable_dense_stream(group)?;
+        let brackets = self.seal_brackets(phi)?;
+        let g = &self.groups[group];
+        g.visit_dense(phi, &brackets[group], |span| {
+            visit(span.segment(g, phi));
+            Ok(())
+        })?;
+        self.pin_groups(phi, brackets);
+        Ok(())
+    }
+
+    /// Seal every group at `phi` and visit its nonempty segments in ascending
+    /// `(segment.end, group_id)` order. Each polynomial uses its own group's
+    /// natural mesh. A seal inside a step clips the observation to `phi`.
+    ///
+    /// A direct first seal enables every stream. For speculative hosts, call
+    /// `enable_dense_stream` on each group before lookahead or input settlement.
+    /// On error no callback runs and every group's previous seal remains valid.
+    /// Staging is limited to 64 MiB. Retry a smaller interval if it exceeds
+    /// the budget. Speculative advances and replay work can be reused.
+    pub fn seal_with_dense_groups(
+        &mut self,
+        phi: PhysTime,
+        visit: impl FnMut(usize, CommittedSegment<'_>),
+    ) -> Result<()> {
+        self.seal_dense_groups_budgeted(phi, 64 * 1024 * 1024, visit)
+    }
+
+    fn seal_dense_groups_budgeted(
+        &mut self,
+        phi: PhysTime,
+        mut remaining: usize,
+        mut visit: impl FnMut(usize, CommittedSegment<'_>),
+    ) -> Result<()> {
+        self.check_seal_time(phi)?;
+        for g in &self.groups {
+            g.check_dense_stream()?;
+        }
+        let brackets = self.seal_brackets(phi);
+        // These advances started from replayable streams. If staging fails
+        // after ring eviction, a smaller retry can still replay to this frontier.
+        for g in &mut self.groups {
+            g.dense_retry_through = Some(g.through);
+        }
+        let brackets = brackets?;
+        let mut spans = Vec::new();
+        for (i, g) in self.groups.iter().enumerate() {
+            g.visit_dense(phi, &brackets[i], |span| {
+                let exhausted =
+                    || error("dense seal exceeds staging byte budget. Retry a smaller interval");
+                remaining = remaining
+                    .checked_sub(span.retained_bytes().ok_or_else(exhausted)?)
+                    .ok_or_else(exhausted)?;
+                spans.try_reserve(1).map_err(|_| exhausted())?;
+                spans.push((i, span));
+                Ok(())
+            })?;
+        }
+        for g in &mut self.groups {
+            g.dense_stream = true;
+            g.dense_retry_through = None;
+        }
+        spans.sort_unstable_by_key(|(i, span)| (span.mesh_end.min(phi), *i));
+        for (i, span) in spans {
+            visit(i, span.segment(&self.groups[i], phi));
+        }
+        self.pin_groups(phi, brackets);
+        Ok(())
+    }
+
+    fn seal_brackets(&mut self, phi: PhysTime) -> Result<Vec<(Mark, Option<Mark>)>> {
+        self.advance_to_seal(phi)?;
+        self.groups.iter().map(|g| g.seal_bracket(phi)).collect()
+    }
+
+    fn pin_groups(&mut self, phi: PhysTime, brackets: Vec<(Mark, Option<Mark>)>) {
+        for (g, (left, right)) in self.groups.iter_mut().zip(brackets) {
+            g.pin(phi, left, right);
+        }
+        self.phi = phi;
+    }
+
+    /// Seal all groups and stream the selected group's committed mesh ticks in
+    /// increasing 64.64 time. Each row contains voltages in `nodes` order.
+    /// Pass an empty slice to enumerate timestamps alone.
+    ///
+    /// Emits accepted endpoints since the preceding seal, settled input right
+    /// limits, and the final value at `phi` (dense if inside a step). Coincident
+    /// times yield one right-limit row within a call. Seal at the epoch to emit
+    /// the initial bias. The callback shares one reusable row.
+    pub fn seal_with_mesh(
+        &mut self,
+        phi: PhysTime,
+        group: usize,
+        nodes: &[crate::Node],
+        visit: impl FnMut(PhysTime, &[f64]),
+    ) -> Result<()> {
+        let observed = self
+            .groups
+            .get(group)
+            .ok_or_else(|| error("unknown mesh group"))?;
+        if nodes
+            .iter()
+            .any(|&n| n != crate::GROUND && n.0 >= observed.sim.x.len())
+        {
+            return Err(error("unknown mesh node"));
+        }
+        self.advance_to_seal(phi)?;
+        for (i, g) in self.groups.iter_mut().enumerate() {
+            if i != group {
+                g.commit(phi)?;
+            }
+        }
+        self.groups[group].commit_with_mesh(phi, nodes, visit)?;
+        self.phi = phi;
+        Ok(())
+    }
+
+    fn check_seal_time(&self, phi: PhysTime) -> Result<()> {
+        if phi < self.phi {
+            return Err(error("nonmonotone seal"));
+        }
+        if self
+            .groups
+            .iter()
+            .any(|g| g.stop.is_some_and(|stop| phi > stop))
+        {
+            return Err(error("seal exceeds configured stop"));
+        }
+        Ok(())
+    }
+
+    fn advance_to_seal(&mut self, phi: PhysTime) -> Result<()> {
+        self.check_seal_time(phi)?;
+        for g in &mut self.groups {
+            g.advance(phi)?;
+            if phi > g.origin
+                && g.through == phi
+                && g.sim.will_freeze_noise()
+                && g.stop.is_none_or(|stop| phi < stop)
+            {
+                g.advance_boundary(phi)?;
+            }
+            if phi > g.through {
+                return Err(error("time outside committed checkpoint window"));
+            }
+        }
+        Ok(())
+    }
     pub fn committed_trajectory_hash(&self) -> u64 {
         let digest = Timeline::committed_hash;
         if self.groups.len() == 1 {
@@ -838,25 +1579,54 @@ impl AnalogSolverBridge {
     }
     /// Interpolate a voltage at a fixed-point time in the retained window.
     pub fn voltage_at(&self, t: PhysTime, node: crate::Node) -> Result<f64> {
-        let g = &self.groups[0];
+        self.group_voltage_at(0, t, node)
+    }
+
+    /// Sample a group-local node at the seal or in its speculative window.
+    pub fn group_voltage_at(&self, group: usize, t: PhysTime, node: crate::Node) -> Result<f64> {
+        let g = self
+            .groups
+            .get(group)
+            .ok_or_else(|| error("unknown voltage group"))?;
+        if node != crate::GROUND && node.0 >= g.sim.x.len() {
+            return Err(error("unknown voltage node"));
+        }
         if t == g.committed {
-            return Ok(if let Some(dense) = &g.committed_dense {
-                dense.node_at(node, g.fraction(t, &g.anchor, dense))
-            } else {
-                crate::voltage(&g.anchor.state.x, node)
-            });
+            return Ok(g.committed_voltage(node));
         }
         let (left, right) = g.bracket(t)?;
-        Ok(if let Some(right) = right {
-            let dense = right.dense.unwrap();
+        Ok(if let Some(dense) = right.and_then(|m| m.dense) {
             dense.node_at(node, g.fraction(t, &left, &dense))
         } else {
-            crate::voltage(&left.state.x, node)
+            crate::voltage(g.endpoint_x(&left)?, node)
         })
     }
     pub fn history_len(&self) -> usize {
         self.groups[0].history_len()
     }
+    /// Current rollback ring occupancy for a registered group.
+    pub fn group_history_len(&self, group: usize) -> Option<usize> {
+        self.groups.get(group).map(Timeline::history_len)
+    }
+
+    /// Largest current rollback ring occupancy across all groups.
+    pub fn max_history_len(&self) -> usize {
+        self.groups.iter().map(Timeline::history_len).max().unwrap()
+    }
+
+    /// In group ID order, return each speculative mesh horizon and the number
+    /// of accepted steps beyond that group's sealed anchor. A step straddling
+    /// the seal counts until its endpoint is committed. Queued events may lie
+    /// before a mesh horizon; use prefix search to certify an event-free interval.
+    pub fn lookahead_frontier(&self) -> impl ExactSizeIterator<Item = (PhysTime, u64)> + '_ {
+        self.groups.iter().map(|g| {
+            (
+                g.through,
+                g.sim.stats.accepted - g.anchor.state.stats.accepted,
+            )
+        })
+    }
+
     pub fn event_hash(&self) -> u64 {
         self.event_hash
     }
@@ -868,7 +1638,33 @@ impl AnalogSolverBridge {
         port: NortonPortId,
         driver: AmsDriverHandle,
     ) -> Result<()> {
+        self.bind_norton_port_with_mode(
+            part,
+            slot,
+            port,
+            driver,
+            NortonPublicationMode::Bidirectional,
+        )
+    }
+
+    /// Select how this port publishes before advancing the partition.
+    pub fn bind_norton_port_with_mode(
+        &mut self,
+        part: usize,
+        slot: u32,
+        port: NortonPortId,
+        driver: AmsDriverHandle,
+        mode: NortonPublicationMode,
+    ) -> Result<()> {
         self.check_setup_edit()?;
+        if self.groups.iter().any(|g| {
+            g.inputs.contains_key(&slot) || g.sim.boundary_guards().any(|guard| guard.slot == slot)
+        }) {
+            return Err(error("Norton slot already bound to logic"));
+        }
+        if self.groups.iter().any(|g| g.bindings.contains_key(&slot)) {
+            return Err(error("duplicate Norton port or slot binding"));
+        }
         let group = self
             .groups
             .get_mut(part)
@@ -883,35 +1679,53 @@ impl AnalogSolverBridge {
             .norton_ports()
             .get(port.0)
             .ok_or_else(|| error("unknown Norton port"))?;
-        if group.inputs.contains_key(&slot)
-            || group.bindings.contains_key(&slot)
-            || group.bindings.values().any(|b| b.port == port)
-            || group
-                .sim
-                .guards
-                .iter()
-                .any(|g| (g.part, g.slot) == (part, slot))
-        {
+        if group.bindings.values().any(|b| b.port == port) {
             return Err(error("duplicate Norton port or slot binding"));
         }
-        let v = group.sim.voltage(config.node);
+        let terminal = config.terminal_voltage(&group.sim.x);
+        let v = config.sense(&group.sim.x);
+        let band = config.levels.partition_point(|&level| level < v);
         let binding = Binding {
             part,
             slot,
             port,
             driver,
+            mode,
         };
-        let event = binding.publish(&mut group.sim, 0., v)?;
-        group.queue.push_back(Queued {
-            at: group.origin,
-            recorded: group.origin,
-            event,
-        });
+        if mode == NortonPublicationMode::Bidirectional {
+            let event = binding.publish(&mut group.sim, 0., v, terminal)?;
+            group.queue.push_back(Queued {
+                at: group.origin,
+                recorded: group.origin,
+                event,
+            });
+        } else {
+            group.sim.norton[port.0].v_pub = AmsValue::canonical_f64(v);
+        }
+        group.sim.norton[port.0].band = band;
+        group.sim.norton[port.0].slope_above = None;
         group.bindings.insert(slot, binding);
         group.anchor.state = group.sim.snapshot()?;
         self.add_producer(part);
         Ok(())
     }
+    /// Observed voltage (pad minus reference) and signed terminal current of the
+    /// last delivery for this slot.
+    /// Returns `None` until the first publication is consumed. Previewing has no effect.
+    pub fn norton_port_readback(&self, part: u32, slot: u32) -> Result<Option<(f64, f64)>> {
+        let group = self
+            .groups
+            .get(part as usize)
+            .ok_or_else(|| error("unknown Norton partition"))?;
+        if !group.bindings.contains_key(&slot) {
+            return Err(error("unknown Norton slot"));
+        }
+        Ok(group
+            .delivered
+            .get(&(part, slot))
+            .and_then(|d| d.norton_sample))
+    }
+
     /// Signed charge through the most recently sealed physical time. Inside a
     /// mesh step, interpolate the cumulative ledger through its accepted stages.
     pub fn norton_port_charge(&self, part: usize, port: NortonPortId) -> Result<f64> {
@@ -929,27 +1743,35 @@ impl AnalogSolverBridge {
         let Some(step) = &group.committed_dense else {
             return Ok(initial);
         };
-        let node = group.sim.circuit.norton_ports()[port.0].node;
-        let (g, j) = left.state.norton_drives[port.0];
-        let current = |u| g * step.node_at(node, u) - j;
+        let drive = left.state.norton_drives[port.0];
+        let port = &group.sim.circuit.norton_ports()[port.0];
+        let current = |u| drive.current(step, port, u);
         let h = step.end - step.start;
-        let total: f64 = step
-            .weights()
-            .iter()
-            .map(|&(u, w)| h * w * current(u))
-            .sum();
-        let mid = match step.method {
-            crate::Method::TrBdf2 | crate::Method::Trapezoidal => {
-                h * step.middle * 0.5 * (current(0.) + current(step.middle))
+        let u = group.fraction(group.committed, left, step);
+        let charge = match step.method {
+            crate::Method::Trapezoidal | crate::Method::SpiceTrap | crate::Method::Gear2 => {
+                // The ledger uses the chord between endpoint currents. Its
+                // mean over [0, u] is the value of that chord at u / 2.
+                h * u * ((1. - 0.5 * u) * current(0.) + 0.5 * u * current(1.))
             }
-            _ => step.middle * total,
+            crate::Method::BackwardEuler => h * u * current(1.),
+            crate::Method::TrBdf2 => {
+                let m = step.middle;
+                let (i0, im) = (current(0.), current(m));
+                if u <= m {
+                    let w = 0.5 * u / m;
+                    h * u * ((1. - w) * i0 + w * im)
+                } else {
+                    // The trapezoidal stage mean is centered at m/2. Integrate
+                    // its chord to the endpoint current over [m, u]. At u=1
+                    // the cumulative weights are exactly the TR-BDF2 rule.
+                    let mean = 0.5 * i0 + 0.5 * im;
+                    let w = u / (2. - m);
+                    h * m * mean + h * (u - m) * ((1. - w) * mean + w * current(1.))
+                }
+            }
         };
-        Ok(initial
-            + crate::Quadratic::through(0., mid, total, step.middle).at(group.fraction(
-                group.committed,
-                left,
-                step,
-            )))
+        Ok(initial + charge)
     }
     pub fn bind_input(&mut self, slot: u32, driver: usize) -> Result<()> {
         self.bind_group_bus_input(0, slot, 0, driver)
@@ -969,13 +1791,13 @@ impl AnalogSolverBridge {
         driver: usize,
     ) -> Result<()> {
         self.check_setup_edit()?;
+        if self.groups.iter().any(|g| g.bindings.contains_key(&slot)) {
+            return Err(error("slot already bound to Norton port"));
+        }
         let g = self
             .groups
             .get_mut(group)
             .ok_or_else(|| error("unknown group"))?;
-        if g.bindings.contains_key(&slot) {
-            return Err(error("slot already bound to Norton port"));
-        }
         if driver >= g.sim.circuit.drivers.len() {
             return Err(error("unknown L2E index"));
         }
@@ -989,7 +1811,7 @@ impl AnalogSolverBridge {
             return Err(error("stop before simulated horizon"));
         }
         for g in &mut self.groups {
-            g.stop = Some(t)
+            g.set_stop(t);
         }
         Ok(())
     }
@@ -1001,6 +1823,12 @@ impl AnalogSolverBridge {
             self.proofs = proofs;
         }
     }
+    /// Sorted, unique producer IDs from every group's boundary guards, Norton bindings
+    /// and explicit producer registrations.
+    pub fn producers(&self) -> &[u32] {
+        &self.producers
+    }
+
     pub fn add_producer(&mut self, p: u32) {
         if let Err(i) = self.producers.binary_search(&p) {
             self.producers.insert(i, p);
@@ -1075,6 +1903,32 @@ impl AnalogSolverBridge {
             let q = &self.groups[i].queue[j];
             (q.at, q.event.part, q.event.slot, i, j)
         });
+        // A level, slope or deadband can identify the same sample, even
+        // from opposite sides of a mesh boundary. Keep the last recording
+        // so replay knows when the outgoing side established the crossing.
+        selected.dedup_by(|next, prev| {
+            if next.0 != prev.0 {
+                return false;
+            }
+            let group = &self.groups[next.0];
+            let a = &group.queue[prev.1];
+            let b = &group.queue[next.1];
+            if a.at == b.at
+                && a.event.time == b.event.time
+                && a.event.slot == b.event.slot
+                && a.event.norton_sample.is_some()
+                && a.event.norton_sample == b.event.norton_sample
+                && group
+                    .bindings
+                    .get(&a.event.slot)
+                    .is_some_and(|b| group.sim.circuit.norton_ports()[b.port.0].has_triggers())
+            {
+                *prev = *next;
+                true
+            } else {
+                false
+            }
+        });
         let mut out = Vec::with_capacity(selected.len());
         for &(i, j) in selected.iter() {
             let q = &self.groups[i].queue[j];
@@ -1107,7 +1961,12 @@ impl AnalogSolverBridge {
                 seq.published = seq.preview;
                 group.delivered.insert(
                     (q.event.part, q.event.slot),
-                    (q.at, q.recorded, q.event.time),
+                    Delivery {
+                        at: q.at,
+                        recorded: q.recorded,
+                        time: q.event.time,
+                        norton_sample: q.event.norton_sample,
+                    },
                 );
             }
             for g in &mut self.groups {
@@ -1137,7 +1996,8 @@ impl AnalogSolverBridge {
         upper: PhysTime,
         producers: &[u32],
         peek: bool,
-    ) -> Result<SearchResult> {
+        max_steps: usize,
+    ) -> Result<PrefixSearch> {
         let eligible =
             |q: &Queued| q.at >= lower && q.at < upper && producers.contains(&q.event.part);
         // Walk the least-advanced horizon first. This avoids stalling on
@@ -1158,8 +2018,7 @@ impl AnalogSolverBridge {
         for (active, group) in scope.iter_mut().zip(&self.groups) {
             *active = group
                 .sim
-                .guards
-                .iter()
+                .boundary_guards()
                 .any(|guard| producers.contains(&guard.part))
                 || group.bindings.values().any(|b| producers.contains(&b.part));
         }
@@ -1168,7 +2027,7 @@ impl AnalogSolverBridge {
         } else {
             if producers.iter().any(|p| {
                 !self.groups.iter().any(|g| {
-                    g.sim.guards.iter().any(|guard| guard.part == *p)
+                    g.sim.boundary_guards().any(|guard| guard.part == *p)
                         || g.bindings.values().any(|b| b.part == *p)
                 })
             }) {
@@ -1202,6 +2061,7 @@ impl AnalogSolverBridge {
         } else {
             self.depth
         };
+        budget = budget.min(max_steps);
         loop {
             let goal = earliest.unwrap_or(upper);
             let next = self
@@ -1211,20 +2071,20 @@ impl AnalogSolverBridge {
                 .filter(|(i, g)| {
                     scope[*i]
                         && (g.through < goal.min(g.stop.unwrap_or(goal))
-                            || (earliest == Some(g.through)
-                                && g.stop.is_none_or(|s| g.through < s)
-                                && g.sim.circuit.is_corner(g.sim.time)))
+                            || earliest.is_some_and(|at| g.needs_outgoing_step(at, true)))
                 })
                 .min_by_key(|(_, g)| g.through)
                 .map(|(i, _)| i);
             let Some(i) = next else { break };
             if budget == 0 {
-                return Ok(SearchResult::Pending);
+                return Ok(PrefixSearch::Pending(self.groups[i].through.max(lower)));
             }
             budget -= 1;
             let group = &mut self.groups[i];
             let old = group.queue.len();
-            group.step()?;
+            // The selected group has the least active, unfinished horizon.
+            // A queued crossing also bounds the prefix we may return to SV.
+            group.try_step(peek.then_some(goal))?;
             if upper == PhysTime(u128::MAX) && group.perpetually_clear() {
                 scope[i] = false;
             }
@@ -1235,7 +2095,7 @@ impl AnalogSolverBridge {
             }
         }
         if let Some(at) = earliest {
-            if peek && self.depth != usize::MAX {
+            if peek && self.post_crossing_prefetch && self.depth != usize::MAX {
                 // A previously queued edge can satisfy many consecutive polls. Bound the
                 // outstanding mesh against the sealed anchor, even on repeated peeks.
                 for (g, active) in self.groups.iter_mut().zip(scope.iter()) {
@@ -1245,14 +2105,19 @@ impl AnalogSolverBridge {
                         && g.through < upper.min(g.stop.unwrap_or(upper))
                         && g.sim.stats.accepted - g.anchor.state.stats.accepted < self.depth as u64
                     {
-                        g.step()?;
+                        match g.try_step(Some(at)) {
+                            Ok(()) => {}
+                            // The crossing at `at` was already established.
+                            Err(AmsError::LookaheadFailed { .. }) => break,
+                            Err(err) => return Err(err),
+                        }
                         budget -= 1;
                     }
                 }
             }
-            return Ok(SearchResult::Earliest(at));
+            return Ok(PrefixSearch::Earliest(at));
         }
-        Ok(SearchResult::Clear)
+        Ok(PrefixSearch::Clear)
     }
     fn search(
         &mut self,
@@ -1261,9 +2126,9 @@ impl AnalogSolverBridge {
         producers: &[u32],
         peek: bool,
     ) -> Result<Certification> {
-        match self.search_time(lower, upper, producers, peek)? {
-            SearchResult::Pending => return Ok(Certification::Pending),
-            SearchResult::Earliest(at) => {
+        match self.search_time(lower, upper, producers, peek, self.depth)? {
+            PrefixSearch::Pending(_) => return Ok(Certification::Pending),
+            PrefixSearch::Earliest(at) => {
                 if !peek {
                     self.phi = at;
                 }
@@ -1273,7 +2138,7 @@ impl AnalogSolverBridge {
                     !peek,
                 )?));
             }
-            SearchResult::Clear => {}
+            PrefixSearch::Clear => {}
         }
         let mut proofs = std::mem::take(&mut self.proofs);
         proofs.extend(producers.iter().map(|&p| Proof {
@@ -1293,14 +2158,7 @@ impl AmsBridge for AnalogSolverBridge {
             return Err(error("nonmonotone open"));
         }
         for g in &mut self.groups {
-            g.advance(at)?;
-            if g.through == at
-                && g.sim.time > 0.
-                && g.sim.circuit.is_corner(g.sim.time)
-                && g.stop.is_none_or(|s| at < s)
-            {
-                g.step()?;
-            }
+            g.advance_boundary(at)?;
             if g.queue.front().is_some_and(|q| q.at < lower) {
                 return Err(error("open skipped an undelivered analog event"));
             }
@@ -1336,10 +2194,14 @@ impl AmsBridge for AnalogSolverBridge {
                     let AmsValue::Norton { g, j } = change.value else {
                         return Err(error("expected Norton boundary value"));
                     };
-                    crate::circuit::validate_norton_drive(g, j)?;
-                    group
+                    let (g, j) = crate::circuit::canonical_norton_drive(g, j)?;
+                    if group
                         .norton_edits
-                        .insert(change.slot, NortonEdit { binding, g, j });
+                        .insert(change.slot, NortonEdit { binding, g, j })
+                        .is_some()
+                    {
+                        return Err(error("duplicate Norton port slot in settle batch"));
+                    }
                 }
                 if let Some(bindings) = group.inputs.get(&change.slot) {
                     bound = true;
@@ -1376,13 +2238,10 @@ impl AmsBridge for AnalogSolverBridge {
                 continue;
             }
             group.advance(phi)?;
-            let (mut sim, left, replay) = group.input_checkpoint(phi)?;
+            let mut incoming = None;
+            let (mut sim, left, replay) = group.input_checkpoint(phi, &mut incoming)?;
             let seed = sim.jump_seed()?;
-            for d in &drives {
-                d.apply(&mut sim);
-            }
             let norton_edits: Vec<_> = group.norton_edits.values().copied().collect();
-            let mut jumped = !drives.is_empty();
             for edit in &norton_edits {
                 let id = edit.binding.port.0;
                 let state = &mut sim.norton[id];
@@ -1396,32 +2255,27 @@ impl AmsBridge for AnalogSolverBridge {
                     ));
                 }
                 state.rounds = Some((phi, rounds));
-                if sim.circuit.norton_drives[id] != (edit.g, edit.j) {
-                    jumped = true;
-                    edit.apply(&mut sim);
-                }
             }
-            let mut events: Vec<Publication> = if jumped {
-                sim.jump_from(&seed)?
-                    .into_iter()
-                    .map(Publication::from)
-                    .collect()
-            } else {
-                vec![]
-            };
+            let mut events: Vec<_> = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?
+                .into_iter()
+                .map(Publication::from)
+                .collect();
             for binding in group.bindings.values() {
                 binding.endpoint(
                     &mut sim,
-                    group.norton_edits.contains_key(&binding.slot),
+                    &seed.x_minus,
+                    binding.mode == NortonPublicationMode::Bidirectional
+                        && group.norton_edits.contains_key(&binding.slot),
                     &mut events,
+                    usize::MAX,
                 )?;
             }
             self.prepared.push(Prepared {
                 group: i,
                 norton_edits,
-                jumped,
                 sim,
                 left,
+                incoming,
                 replay,
                 events,
                 drives,
@@ -1448,9 +2302,9 @@ impl AmsBridge for AnalogSolverBridge {
         for Prepared {
             group: i,
             norton_edits,
-            jumped,
             sim,
             left,
+            incoming,
             replay,
             events,
             drives,
@@ -1460,23 +2314,36 @@ impl AmsBridge for AnalogSolverBridge {
             group.discard_after(left.state.stats.accepted);
             group.queue.retain(|q| q.recorded <= left.at);
             group.queue.extend(replay);
-            group.history.clear();
+            // This restart now owns the observations recovered at the corner.
+            // A later delta cycle at phi must not replay the discarded step.
+            for last in group.delivered.values_mut() {
+                if last.at == phi && last.recorded > phi {
+                    last.recorded = phi;
+                }
+            }
+            let restart = Mark {
+                at: phi,
+                state: sim.snapshot()?,
+                dense: incoming.or_else(|| (left.at == phi).then(|| left.dense.clone()).flatten()),
+            };
+            if group.dense_stream {
+                group.history.retain(|m| m.at <= left.at && m.at < phi);
+                group.trim_history(group.capacity - 2);
+            } else {
+                group.history.clear();
+            }
             group.input_log.push(InputRecord {
-                corner: (left.at == phi && !sim.circuit.transitions.is_empty())
-                    .then(|| left.state.clone()),
+                from: left.at,
+                end: sim.time,
                 at: phi,
                 drives,
                 norton_edits,
-                jumped,
                 norton: sim.norton.clone(),
                 guards: sim.guards.iter().map(|g| g.memory()).collect(),
             });
+            group.truncate_replay_stops(left.at);
             group.through = phi;
-            group.restart = Some(Mark {
-                at: phi,
-                state: sim.snapshot()?,
-                dense: None,
-            });
+            group.restart = Some(restart);
             group.sim = sim;
             group.queue.extend(events.into_iter().map(|event| Queued {
                 at: phi,
@@ -1500,10 +2367,7 @@ impl AmsBridge for AnalogSolverBridge {
             if !active {
                 continue;
             }
-            group.advance(self.phi)?;
-            if group.through > self.phi {
-                group.rewind(self.phi)?;
-            }
+            group.invalidate(self.phi)?;
         }
         self.generation(g)?;
         Ok(())
@@ -1525,12 +2389,7 @@ impl AmsBridge for AnalogSolverBridge {
         self.search(phi, upper, producers, false)
     }
     fn seal(&mut self, _k: SvTick, phi: PhysTime) -> Result<()> {
-        if phi < self.phi {
-            return Err(error("nonmonotone seal"));
-        }
-        for g in &mut self.groups {
-            g.advance(phi)?;
-        }
+        self.advance_to_seal(phi)?;
         for group in &mut self.groups {
             group.commit(phi)?;
         }
@@ -1546,6 +2405,82 @@ impl AmsBridge for AnalogSolverBridge {
         let result = self.search(self.phi, horizon, &producers, true);
         self.producers = producers;
         result
+    }
+}
+
+#[cfg(test)]
+mod invalidation_tests {
+    use super::*;
+    use crate::{parse_netlist, Config, Node};
+
+    #[test]
+    fn interior_seal_survives_successor_invalidation() -> Result<()> {
+        fn bridge() -> Result<AnalogSolverBridge> {
+            let circuit = parse_netlist("V1 in 0 PWL(0 0 4 1)\nR1 in out 1\nC1 out 0 1")?;
+            let config = Config {
+                adaptive: false,
+                initial_step: 0.25,
+                max_step: 0.25,
+                ..Config::default()
+            };
+            AnalogSolverBridge::new(Simulator::new(circuit, config, vec![], false)?, 1., 2)
+        }
+        let tick = SvTick(0);
+        let at = |t| PhysTime::from_sec(t, 1.).unwrap();
+        let sealed = at(0.125);
+        let observe = |b: &AnalogSolverBridge, t| -> Result<_> {
+            Ok((
+                b.voltage_at(t, Node(1))?.to_bits(),
+                b.committed_trajectory_hash(),
+            ))
+        };
+        for rewind in [true, false] {
+            let mut cached = bridge()?;
+            let mut reference = bridge()?;
+            if rewind {
+                // Evict the straddling step from the rollback ring.
+                cached.certify(at(0.), at(1.), 0, &[0])?;
+                assert!(cached.groups[0].through >= at(1.));
+            }
+            for b in [&mut cached, &mut reference] {
+                b.seal(tick, sealed)?;
+                assert_eq!(b.groups[0].committed_next.as_ref().unwrap().at, at(0.25));
+            }
+            // Remove the successor as soon as it is pinned on the reference run.
+            reference.groups[0].committed_next = None;
+            let before = observe(&reference, sealed)?;
+            if !rewind {
+                for b in [&mut cached, &mut reference] {
+                    b.settle(at(0.25), 0, &[])?;
+                }
+            }
+            // The reference stays on its uninterrupted mesh.
+            let replays = cached.metrics().replayed_steps;
+            cached.invalidate(1, &[99])?;
+            assert!(cached.groups[0].committed_next.is_none());
+            assert_eq!(cached.metrics().replayed_steps - replays, u64::from(rewind));
+            assert_eq!(observe(&cached, sealed)?, before);
+            if rewind {
+                let mut restored = bridge()?;
+                restored.restore_checkpoint(&cached.checkpoint()?)?;
+                assert_eq!(observe(&restored, sealed)?, before);
+            }
+            for time in [0.1875, 0.25] {
+                assert_eq!(observe(&cached, at(time))?, observe(&reference, at(time))?);
+            }
+            for time in [0.25, 1.125, 2.375] {
+                let t = at(time);
+                let mesh = |b: &mut AnalogSolverBridge| -> Result<_> {
+                    let mut rows = Vec::new();
+                    b.seal_with_mesh(t, 0, &[Node(1)], |at, v| rows.push((at, v[0].to_bits())))?;
+                    Ok(rows)
+                };
+                assert_eq!(mesh(&mut cached)?, mesh(&mut reference)?);
+                reference.groups[0].committed_next = None;
+                assert_eq!(observe(&cached, t)?, observe(&reference, t)?);
+            }
+        }
+        Ok(())
     }
 }
 

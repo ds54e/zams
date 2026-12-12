@@ -1,0 +1,3 @@
+module lowpass(inout electrical pad, out);
+  analog V(out) <+ laplace_nd(V(pad), {0.8}, {1, 40p});
+endmodule

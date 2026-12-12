@@ -1,11 +1,6 @@
+use super::network_file::NetworkFile;
 use super::{circuit, lti::prepare_sweep, Backend, Flags, LoadedDeck, Result, Table};
 use crate::scaled::{scale, Scaled};
-use crate::touchstone::Encoding;
-use std::{
-    fs::File,
-    io::{BufWriter, Write},
-    path::Path,
-};
 use zams_solve::{Complex64 as Z, Node, PortPoint, Source, GROUND};
 
 pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's DC bias.
@@ -43,7 +38,7 @@ fn product_minus_norm(a: f64, b: f64, z: Z) -> f64 {
     leading + ((a.mul_add(b, -ab) - x.mul_add(x, -xx)) - y.mul_add(y, -yy))
 }
 
-fn complement(z: Z) -> f64 {
+pub(super) fn complement(z: Z) -> f64 {
     product_minus_norm(1., 1., z)
 }
 
@@ -206,37 +201,6 @@ fn covariance_determinant(p: &PortPoint) -> Scaled {
     )
 }
 
-fn write_touchstone(
-    mut out: impl Write,
-    points: &[PortPoint],
-    encoding: Encoding,
-    z0: f64,
-) -> Result<()> {
-    writeln!(out, "# HZ S {} R {z0}", encoding.name())?;
-    for p in points {
-        write!(out, "{:e}", p.frequency_hz)?;
-        if p.s.len() == 2 {
-            // The legacy two-port exception is S11 S21 S12 S22.
-            for z in [p.s[0][0], p.s[1][0], p.s[0][1], p.s[1][1]] {
-                let (a, b) = encoding.pair(z);
-                write!(out, " {a:e} {b:e}")?;
-            }
-            writeln!(out)?;
-        } else {
-            for row in &p.s {
-                for chunk in row.chunks(4) {
-                    for &z in chunk {
-                        let (a, b) = encoding.pair(z);
-                        write!(out, " {a:e} {b:e}")?;
-                    }
-                    writeln!(out)?;
-                }
-            }
-        }
-    }
-    Ok(out.flush()?)
-}
-
 // A unit Norton test current drives each input in turn. The named AC drive
 // suppresses all deck AC phasors and needs no noise models or noise adjoints.
 fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<PortPoint>> {
@@ -307,32 +271,8 @@ pub(super) fn run(
     let grid = prepare_sweep(deck, "sp", flags)?;
     let ports = deck.rf.analyzed_ports();
     let first = ports.first().ok_or("SP requires at least one RF port")?;
-    let path = flags.get("--touchstone").map(Path::new);
-    let encoding = Encoding::parse(
-        flags
-            .get("--touchstone-format")
-            .map(String::as_str)
-            .unwrap_or("RI"),
-    )?;
-    if flags.contains_key("--touchstone-format") && path.is_none() {
-        return Err("--touchstone-format requires --touchstone FILE.sNp".into());
-    }
     let n = ports.len();
-    if let Some(path) = path {
-        let ext = format!("s{n}p");
-        if !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case(&ext))
-        {
-            return Err(format!("expected .{ext} output for {n} ports").into());
-        }
-        if ports.iter().any(|p| p.z0 != first.z0) {
-            return Err("Touchstone v1 requires a common reference impedance".into());
-        }
-        if path.canonicalize().is_ok_and(|p| deck.inputs.contains(&p)) {
-            return Err("Touchstone output is also a deck input".into());
-        }
-    }
+    let file = NetworkFile::from_flags(deck, flags, n)?;
     let mixed = deck.rf.mixed_mode || flags.contains_key("--mixed-mode");
     let (pairs, unpaired) = ports.as_chunks::<2>();
     if mixed && (!unpaired.is_empty() || pairs.iter().any(|[a, b]| a.z0 != b.z0)) {
@@ -422,16 +362,11 @@ pub(super) fn run(
                 .join(","),
         );
     }
-    if let Some(path) = path {
-        let stage = crate::Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
-        let tmp = stage.0.join("network");
-        write_touchstone(
-            BufWriter::new(File::create(&tmp)?),
-            &points,
-            encoding,
-            first.z0,
+    if let Some(file) = file {
+        file.write(
+            |_| Ok(()),
+            points.iter().map(|p| (p.frequency_hz, p.s.as_slice())),
         )?;
-        std::fs::rename(tmp, path)?;
     }
     Ok(())
 }

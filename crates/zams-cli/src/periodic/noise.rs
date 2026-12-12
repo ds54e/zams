@@ -22,6 +22,70 @@ struct Native {
     noise_rows: BTreeMap<u32, Node>,
 }
 
+fn native_arena(
+    deck: &LoadedDeck,
+    e: &SpiceElement,
+    c: &Circuit,
+    libs: &[Arc<OsdiLibrary>],
+) -> Result<OsdiArena> {
+    // Preserve the terminal ties/grounds of the elaborated instance.
+    // The private internal IDs need only be disjoint from its terminal IDs.
+    let pins = e
+        .nodes
+        .iter()
+        .map(|s| {
+            let n = node(c, s)?;
+            Ok(if n == GROUND {
+                abi::GROUND
+            } else {
+                u32::try_from(n.0)?
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::native::configured_arena(deck, e, libs, &pins)
+}
+
+// Check the instantiated descriptors before the orbit search. A transient
+// startup source or a failed Newton solve must not mask declared flicker.
+pub(crate) fn validate_hb(deck: &LoadedDeck, circuit: &Circuit) -> Result<()> {
+    validate_native(deck, circuit, false)
+}
+
+pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: bool) -> Result<()> {
+    validate(deck)?;
+    let mut native = deck
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'm' | 'n'))
+        .peekable();
+    if native.peek().is_none() {
+        return Ok(());
+    }
+    let libs = deck
+        .libraries
+        .iter()
+        .map(|p| unsafe { OsdiLibrary::load(p) })
+        .collect::<zams_osdi::Result<Vec<_>>>()?;
+    let mut checked = std::collections::BTreeSet::new();
+    for e in native {
+        if transient || checked.insert(e.args.first()) {
+            let mut arena = native_arena(deck, e, circuit, &libs)?;
+            if transient && arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly {
+                continue;
+            }
+            arena.require_white_noise_declarations().map_err(|err| {
+                let analysis = if transient {
+                    "transient noise"
+                } else {
+                    "autonomous HB PNoise"
+                };
+                format!("{}: {analysis} requires white noise: {err}", e.name)
+            })?;
+        }
+    }
+    Ok(())
+}
+
 impl Native {
     fn new(
         deck: &LoadedDeck,
@@ -30,21 +94,7 @@ impl Native {
         instance: usize,
         libs: &[Arc<OsdiLibrary>],
     ) -> Result<Self> {
-        // Preserve the terminal ties/grounds of the elaborated instance.
-        // The private internal IDs need only be disjoint from its terminal IDs.
-        let pins = e
-            .nodes
-            .iter()
-            .map(|s| {
-                let n = node(c, s)?;
-                Ok(if n == GROUND {
-                    abi::GROUND
-                } else {
-                    u32::try_from(n.0)?
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let arena = crate::native::configured_arena(deck, e, libs, &pins)?;
+        let arena = native_arena(deck, e, c, libs)?;
         let bias_rows = arena
             .active_node_names()
             .iter()
@@ -219,19 +269,9 @@ pub(crate) fn load(
                 // Periodic shooting admits fixed switch states. Match the
                 // residual units of the solver's contact stamp in that state.
                 let branch = c.branch(&e.name);
-                let sw = c.switch_mut(switch_index);
+                let index = switch_index;
                 switch_index += 1;
-                let thermal = 4. * 1.380649e-23 * kelvin;
-                if let Some(row) = branch {
-                    let density = if sw.on {
-                        thermal * sw.ron.max(1e-12)
-                    } else {
-                        thermal / sw.roff
-                    };
-                    Law::Resistor(row, GROUND, density)
-                } else {
-                    Law::Resistor(p, n, thermal / if sw.on { sw.ron } else { sw.roff })
-                }
+                switch_law(index, branch, 4. * 1.380649e-23 * kelvin, c)
             }
             ('d', _) => {
                 let law = Law::Diode(diode_index);
@@ -244,7 +284,7 @@ pub(crate) fn load(
                 law
             }
             // Distributed-line noise is included by the HB solver's channel fold.
-            ('c' | 'l' | 'v' | 'i' | 't' | 'o', _) => continue,
+            ('c' | 'l' | 'v' | 'i' | 't' | 'o' | 'e' | 'g', _) => continue,
             _ => return Err(format!("missing periodic white noise model for {}", e.name).into()),
         };
         devices.push(Device {
@@ -266,6 +306,24 @@ pub(crate) fn at(
         device.sample(circuit, t, x, &mut sources)?;
     }
     Ok(sources)
+}
+
+fn switch_law(index: usize, branch: Option<Node>, thermal: f64, c: &mut Circuit) -> Law {
+    let sw = c.switch_mut(index);
+    let source = if let Some(row) = branch {
+        (
+            row,
+            GROUND,
+            if sw.on {
+                thermal * sw.ron.max(1e-12)
+            } else {
+                thermal / sw.roff
+            },
+        )
+    } else {
+        (sw.p, sw.n, thermal / if sw.on { sw.ron } else { sw.roff })
+    };
+    Law::Resistor(source.0, source.1, source.2)
 }
 
 impl Device {
@@ -329,7 +387,7 @@ mod tests {
     fn behavioral_resistor_white_density_tracks_time_and_branch_bias() -> Result<()> {
         let scratch = crate::Scratch::new()?;
         let path = scratch.0.join("resistor.sp");
-        std::fs::write(&path, "noise\nRheat p n r='1k*(2-1k*i(Vctrl)+time)'\nVctrl ctrl 0 0\nIload ctrl 0 2m\nVp p 0 2\nVn n 0 1\n.temp 47")?;
+        std::fs::write(&path, "noise\nRheat p n r='1k*(2-1k*i(Vctrl)+time)'\nEbuf buf 0 p n 1\nGcopy p n buf 0 1m\nVctrl ctrl 0 0\nIload ctrl 0 2m\nVp p 0 2\nVn n 0 1\n.temp 47")?;
         let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
         let mut circuit = deck.circuit()?;
         let mut models = load(&deck, &mut circuit, None)?;

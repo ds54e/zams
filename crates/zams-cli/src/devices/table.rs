@@ -176,6 +176,45 @@ pub struct Table {
 }
 
 impl Table {
+    fn corner_radius(&self, i: usize, fraction: f64) -> f64 {
+        let center = self.points[i].0;
+        let left = i
+            .checked_sub(1)
+            .map_or(f64::INFINITY, |j| center - self.points[j].0);
+        let right = self
+            .points
+            .get(i + 1)
+            .map_or(f64::INFINITY, |p| p.0 - center);
+        fraction * left.min(right)
+    }
+
+    pub(crate) fn knots(&self) -> impl Iterator<Item = f64> + '_ {
+        self.points.iter().enumerate().flat_map(|(i, &(x, _))| {
+            let radius = match self.shape {
+                Shape::Linear { fraction } => self.corner_radius(i, fraction),
+                Shape::Pchip(_) => 0.,
+            };
+            let edges = (radius > 0. && radius.is_finite()).then_some([x - radius, x + radius]);
+            std::iter::once(x).chain(edges.into_iter().flatten().filter(|v| v.is_finite()))
+        })
+    }
+
+    // Both shapes stay within the neighboring ordinates. The linear shape
+    // rounds each corner using the adjoining secants, including at the clamps.
+    pub(crate) fn bounds(&self, lo: f64, hi: f64) -> (f64, f64) {
+        if lo == hi {
+            let y = self.eval(lo).0;
+            return (y, y);
+        }
+        let start = self.points.partition_point(|p| p.0 < lo).saturating_sub(2);
+        let end = (self.points.partition_point(|p| p.0 <= hi) + 2).min(self.points.len());
+        self.points[start..end]
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                (a.min(p.1), b.max(p.1))
+            })
+    }
+
     pub(crate) fn reference(&self, name: &str, args: &str) -> Result<String> {
         if matches!(self.shape, Shape::Pchip(_)) {
             return Err("ngspice TABLE verification requires linear interpolation".into());
@@ -253,10 +292,7 @@ impl Table {
                 let (center, y) = self.points[i];
                 let left = i.checked_sub(1);
                 let right = (i < last).then_some(i);
-                let h = left
-                    .map_or(f64::INFINITY, |j| center - self.points[j].0)
-                    .min(right.map_or(f64::INFINITY, |j| self.points[j + 1].0 - center));
-                let radius = fraction * h;
+                let radius = self.corner_radius(i, *fraction);
                 let dx = x - center;
                 let a = left.map_or(0., |j| self.secants[j].value());
                 let b = right.map_or(0., |j| self.secants[j].value());

@@ -1,0 +1,13 @@
+{
+  "islands": {"adc": "dut.sp"},
+  "vams": [{"island":"adc", "typed":"filter.va", "top":"leaky"}],
+  "sample_ps": 4, "low_ratio": 0.4, "high_ratio": 0.55,
+  "d2a_real": [{"port":"dac_word","node":"adc.dac","return":"cm","r_ohm":64,
+                "dc_g":0.015625,"dc_j":0.001953125,"tr_ps":4}],
+  "a2d": [{"port":"cmp","node":"adc.cmp"},{"port":"capture","node":"adc.sample"}],
+  "probes": ["adc.integ","adc.cm","adc.cmpb"],
+  "adc_spectrum": {"strobe":"ready","code":"code","samples":32,"bin":3,
+                   "harmonics":2,"osr":2,"window":"hann"},
+  "power_rails": [{"name":"latch","island":"adc","node":"vdd","branch":"Vdd"}],
+  "timing_checks": [{"name":"decision","data":"cmp","clock":"capture","setup_ps":20,"hold_ps":20}]
+}

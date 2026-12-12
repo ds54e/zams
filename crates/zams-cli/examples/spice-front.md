@@ -43,9 +43,11 @@ Elow low 0 LAPLACE in ref 1 / 1,{tau}
 Ghigh out 0 LAPLACE in ref 0,{tau} / 1,{tau}
 ```
 
+With `--typed-vams`, the equivalent voltage low-pass is `V(low) <+ laplace_nd(V(in,ref), {1}, {1,tau});`. The `laplace_np`, `laplace_zd`, and `laplace_zp` forms also accept roots as real and imaginary pairs. A pole at the origin requires feedback that yields a regular DC operating point in the assembled circuit. Smooth filters support `--save-state` and `--restart` with the same coefficients, tolerance, and solver configuration.
+
 Spectre `svcvs` and `svccs` list the output terminals before the control terminals and specify coefficients in ascending powers of s. For example, `amplifier (low 0 in ref) svcvs numer=[2] denom=[4 4u] gain=3` has DC gain 3. Replacing `gain=3` with `gainfactor=3` multiplies the coefficient ratio directly, giving DC gain 1.5. Specify at most one. The default is `gain=1`. For a numerator with a zero at the origin, Spectre uses `gain` as a multiplier.
 
-The numerator degree can range from zero to the denominator degree, with a maximum denominator degree of eight. Each denominator must pass a strict Routh-Hurwitz stability check, including after frequency normalization. A pole on the imaginary axis or an inconclusive pivot produces a card diagnostic. The filter states add no independent noise sources.
+The numerator degree can range from zero to the denominator degree, with a maximum denominator degree of eight. The denominator may have one pole at the origin if the numerator has a nonzero constant term. For this case, specify `gainfactor` in Spectre because the filter has no finite DC gain. After removing the origin factor, the remaining denominator must pass a strict Routh-Hurwitz stability check both before and after frequency normalization. An inconclusive pivot produces a card diagnostic. The filter states add no independent noise sources.
 
 Use `TD=duration` on a linear, VALUE, POLY or TABLE E/G card to delay its output. For example, `Ebuf out 0 in ref 2 TD=37p` produces twice the differential input from 37 ps earlier. The duration can be a nonnegative constant expression using instance parameters. Zero delay uses the ordinary source stamp. A VALUE law such as `E1 out 0 VALUE = {2*v(in)} TD=37p` can read node voltages and branch currents. TABLE options can follow the delay. The ngspice-47 verification path rejects E/G cards with an explicit `TD`.
 
@@ -104,6 +106,39 @@ subcircuits. Instances can precede declarations. The shared IR folds names
 to lowercase, so use consistent spelling for identifiers. The scale factor in `1M` means one
 million, while `1m` means one thousandth. Lengths can carry units such as `1um` or `130nm`. Use `simulator lang=spice` and `simulator lang=spectre` to switch syntax within a file. Case-colliding parameter declarations, repeated analyses of the same kind, and the Spectre XOR operator `^` produce errors.
 
+### Correlated corner rows
+
+A named Spectre paramset supplies one combination of parameter values per row.
+Use a top-level sweep around a `dc`, `tran`, `ac`, `stb`, `noise` or `sp` analysis to select it.
+
+```spectre
+parameters supply=1.2 load=2k
+corners paramset {
+    supply load
+    1.2    2k
+    0.95   3k
+}
+sw sweep paramset=corners {
+    bias dc
+}
+```
+
+The equivalent HSPICE deck can use the same two rows.
+
+```spice
+.data corners supply load
+1.2  2k
+0.95 3k
+.enddata
+.dc data=corners
+```
+
+For a transient, use `.tran 1n 10n sweep data=corners`. Output starts with
+the zero-based `corners` index, followed by `supply` and `load`. Each row
+runs its entire inner sweep, including duplicate rows. Inner `.step` values must be independent
+of the row columns. To sweep a single
+declared top-level Spectre design parameter, use a header such as `sw sweep param=load values=[2k 3k] {`.
+
 ### Spectre Monte Carlo
 
 ```spectre
@@ -149,6 +184,68 @@ value. For lognormal laws, the coefficient applies in natural-log space.
 Finite truncation redraws the whole correlated vector whenever a member
 exceeds its limit, so tight cutoffs can change the observed correlation.
 If a vector exhausts one million candidates, the CLI reports a truncation error.
+
+### DC mismatch
+
+Add `offset (out 0) dcmatch` to the divider above and run
+`zams dcmatch --netlist divider.scs`. For a branch current, use
+`supply dcmatch oprobe=bias porti=1`. The CLI accepts a single named
+readout at each sweep point. `--probe 'v(out,ref)'` or `--probe 'i(bias)'`
+overrides it.
+
+Each row gives the signed output change per standardized mismatch draw.
+A draw that affects a scoped compact model and a load contributes through
+both devices. With sensitivity vector `s` and declared correlation matrix
+`R`, the variance is `sᵀ R s`. The signed row contributions sum to that
+variance. Gaussian widths are measured before truncation. To compare with
+`zams mc --analysis dc --variation mismatch`, use small widths and
+`truncate tr=-1` for untruncated trials.
+
+### AC mismatch
+
+Run `zams acmatch --netlist crates/zams-cli/examples/acmatch.scs --format json`
+to project correlated resistor and source-phase variation through an RC pole.
+The card `spread (out 0) acmatch values=[100 pole 10k]` selects the output and
+frequencies. A SPICE deck can supply a `.ac` grid and select its output with
+`--probe 'v(out,ref)'` or `--probe 'i(Vsense)'`.
+
+Each row gives one draw’s signed real and imaginary sensitivity. At each
+frequency the rows repeat the nominal phasor, its 2×2 covariance in squared
+output units, and the RMS complex error (the square root of the trace).
+`sigma_mag`, `sigma_db`, and `sigma_phase_deg` are first-order standard
+deviations. An exact nominal null leaves these three fields empty in CSV
+and `null` in JSON. The Cartesian covariance and RMS still apply.
+
+### Paired AC mismatch
+
+For a differential amplifier, run
+`zams acmatch --netlist ota.sp --probe 'v(out)' --cmrr Vp,Vn`.
+The output phasor is the common-mode transfer divided by the differential
+transfer. The input weights are (1, 1) and (0.5, −0.5). Use
+`--psrr Vdd,Vp,Vn` for supply leakage, or `--psrr Vdd,Vin` for a single
+signal source. Use `--num-source Vq --den-source Vi` for two unit drives.
+All modes replace deck AC excitations and share the same bias and draws.
+
+`rejection_floor` is linear, |denominator| divided by the root mean square
+numerator including its nominal value. Perfect rejection leaves it empty.
+A zero denominator fails the sweep. For a nonzero ratio, `iq_gain_db` and
+`iq_phase_error_deg` measure imbalance relative to a unit ratio leading by
+90°. Their spreads are `sigma_db` and `sigma_phase_deg`.
+
+### Transient and stability mismatch
+
+Run `zams tranmatch --netlist chain.sp --probe 'v(out)' --threshold .6 --direction rising`
+for the first rising crossing. Append `--trigger 'v(mid)' --trigger-direction falling`
+for the signed propagation delay. Both crossings use the same fixed TR-BDF2
+trajectory from zero through the `.tran` stop time, with the maximum step
+from the deck. Each occurrence count starts at one. The DC mismatch table
+layout applies with time in seconds and variance in squared seconds.
+
+Run `zams stbmatch --netlist loop.sp` with a card such as
+`.stb Vloop dec 10 10k 3g` and a zero-volt series probe. The bidirectional
+Tian sweep reports nominal and sigma for unity gain frequency, phase margin
+and gain margin. Missing crossings leave both fields empty in CSV or null
+in JSON. Choose a grid dense enough to resolve the first crossings.
 
 ### Small-signal transfer functions
 
@@ -244,8 +341,10 @@ model pair mtline n=2 l=[250n 40n 250n] c=[100p -10p 100p]
 
 OP, AC, XF, SP, STB, noise and HB evaluate the distributed RLGC response.
 Lossless transient analysis connects one ideal delay line per mode for one
-through four signal conductors. Coupled transient lines require zero loss
-and dispersion. Analog checkpoints include waves in flight.
+through four signal conductors. Lossy coupled lines use a passive scalar line
+for each mode when the per-unit-length matrices share a modal basis. Incompatible
+loss matrices report `RLGC-NONMODAL`. Skin and dielectric loss require a passive
+fit. Analog checkpoints preserve the modal histories and waves in flight.
 
 Use `zams sp --netlist pair.sp --mixed-mode` or add `mode=mm` to the SP sweep.
 The table includes complex Sdd, Sdc, Scd and Scc for adjacent pairs of
@@ -287,6 +386,108 @@ at positive F2 and measure the mixing product at F2 − 2 F1. The HB grid
 requires at least two harmonics. Two successive small-signal points must
 show an IM3 power slope within 0.1 dB/dB of 3 and intercepts within 0.05 dB of each other. Overlapping HB probe grids
 (`2*F2 = m*F1` for integer `|m| <= 2K`) produce an aliasing error.
+
+### Modulated carrier envelopes
+
+For a lumped PA with two RF ports, apply a burst at port 1 and read the
+differential voltage at port 2. This example uses a 100 MHz carrier, 20 ns
+slow-time spacing, and a 100 ns rise and fall.
+
+```sh
+zams rf --engine envlp --netlist pa.sp --fund 100meg --harmonics 13 \
+  --pin-dbm -15 --dtau 20n --pulse 20n,100n,100n,200n,1u --points 51
+```
+
+For a deck with a SIN source and an `.hb` card, the equivalent HB mode also
+accepts sampled IQ. Each row of `drive.csv` contains an in-phase gain and a
+quadrature gain, separated by a comma, with no header.
+
+```sh
+zams hb --envelope --netlist resonator.sp --probe 'v(tank)' --dtau 2u --iq @drive.csv
+```
+
+A unit sine becomes `I*sin(2πft) + Q*cos(2πft)`. DC offsets and relative
+source phases are preserved. For sinusoidal AM, use `--am DEPTH,FM[,DEG]`
+and `--points N`. The first sample initializes a stationary HB orbit.
+Use a zero first gain for a burst that starts from DC bias. Subsequent samples
+advance stored charge on a uniform grid of at least two carrier periods.
+The output includes signed DC and the real and imaginary parts of each
+cosine-referenced peak harmonic at every slow-time sample.
+
+For a long idle interval, give the adaptive solver a stop time and a continuous
+real gain. PWL times are in seconds, strictly increasing, and may use SPICE
+suffixes. The gain interpolates linearly and holds the first and last values
+outside the knot interval. A headerless two-column file works as `--pwl @burst.csv`.
+
+```sh
+zams rf --engine envlp --adaptive --netlist pa.sp --fund 100meg --harmonics 13 \
+  --pin-dbm -15 --dtau 20n --max-step 100n --stop 10u \
+  --pwl '1.11u,0;3.11u,1;3.61u,1;5.61u,0'
+```
+
+Adaptive output uses the accepted slow times, including pulse or PWL corners
+and the exact stop. `--dtau` sets the initial step. `--min-step` sets the
+retry floor and `--max-step` limits growth across smooth intervals.
+`--atol` and `--rtol` control error in the phase-sampled charge (flux for
+inductor rows). The work summary on stderr counts accepted steps, rejected
+attempts and total HB linear solves, including initialization and retries.
+
+A named Spectre card can supply the adaptive grid and controls. For example,
+use this card with `zams rf --engine envlp` and the same `--pwl` drive.
+
+```spectre
+burst envlp fund=100M harms=13 stop=10u step=20n maxstep=100n
+```
+
+The single-carrier subset accepts `fund`, `fundfreq` or `fundfreqs`, and
+`harms`, `harmonics` or `maxharms`. Scoped parameters may set numeric fields.
+`stop` is required. Optional controls include `step`, `minstep`, `maxstep`,
+`abstol` and `reltol`. Explicit CLI values take precedence.
+
+### Two-tone harmonic balance and blocker compression
+
+Use `zams hb --netlist mixer.sp --tones 1g,1.025g --probe 'v(out)'` with two
+SIN sources. Equivalently, pass `--fund 1g --fund2 1.025g`. Each spectrum row
+contains the integer indices, signed frequency `k1*F1+k2*F2`, and a
+cosine-referenced peak phasor. DC is signed. The conjugate of each non-DC row
+gives the opposite indices. The total order `|k1|+|k2|` defaults to 5 without
+an HB card. Set it with `--harmonics` (1 through 7). Frequencies that coincide
+inside the retained lattice report an error.
+
+Add `--pac FC` to drive a small signal at FC and measure its complex response
+at `FC+k1*F1+k2*F2`. Use `--pxf FC` to measure transfer from sources at those
+signed frequencies to the output at FC. Both readouts report the full signed
+lattice in (k1,k2) order. Use `--sideband 1,-1` for a single mixing product.
+The shifted probe grid must be disjoint from its complex conjugate.
+
+Spectre can supply both pumps, a rectangular harmonic grid, and the readout.
+For example, these cards measure the transfer from the named source to
+`out` at 123 MHz for input sideband (1,−1).
+
+```spectre
+pump hb fundfreqs=[1G 1.025G] maxharms=[3 2]
+xf1 (out 0) qpxf freq=123M iprobe=vin refsideband=[1 -1]
+```
+
+For a forward sweep, use `ac1 (out 0) qpac values=[123M 127M]` with
+`pacmag` and optional `pacphase` on the input source. On either readout,
+`maxsideband=N` limits total order and `maxsideband=[A B]` limits the two
+indices independently. CLI probe, source, sideband and sweep options
+override their card values.
+
+On a DC-biased two-port deck, use
+`zams rf --engine qphb --netlist lna.sp --f1 1g --ip3 1.025g --rs 50 --rl 50`.
+Both finite tones deliver the same available input power. Each row reports
+fundamental and intermodulation powers into the load. The lower and upper IM3
+products have indices (2,−1) and (−1,2) when F1 < F2. IM5 uses (3,−2) and
+(−2,3). Intercepts first appear at the second qualifying small-signal point
+on each side. The unsuffixed intercept columns refer to the lower carrier.
+
+Add `--blocker --wanted-dbm -50` to measure gain loss at F1 with the wanted
+power held fixed while F2 power varies. For a blocker-only sweep use
+`--blocker 1.025g`. Positive compression is the wanted output power loss
+in dB relative to the same wanted tone alone. Use `--start-dbm`, `--stop-dbm`
+and `--step-db` to set the per-tone or blocker input power grid.
 
 The `rf` tests in `pdk_certification` run the SG13G2 and Sky130 LNA decks at
 1, 2 and 3 GHz. They check forward gain against ngspice-47 and the noise
@@ -343,6 +544,36 @@ original circuit. A matching element, model or subcircuit replaces the base
 definition. A new name adds a definition. Each case runs its own sweeps with
 fresh solver state. The numeric `alter` output column identifies the base as
 zero and the alternates in deck order.
+
+Spectre `alter` and `altergroup` build on the preceding case. Selecting a new
+section of the same library replaces its entire expansion in place, including
+declarations from nested includes. A section switch accepts parameters, models
+and simulator options. An instance override must preserve its name, master and
+ordered terminals.
+
+```spectre
+simulator lang=spectre
+include "corners.scs" section=mos_tt
+parameters bias=0.55
+drive (gate 0) vsource dc=bias
+supply (rail 0) vsource dc=1.2
+load (rail out) resistor r=3k
+mos (out gate 0 0) sg13g2_lv_nmos_psp w=0.5u l=0.13u
+ttPoint dc
+fast altergroup {
+  include "./corners.scs" section=mos_ff
+  parameters bias=0.60
+}
+ffPoint dc
+cold alter param=temp value=-20
+coldFfPoint dc
+```
+
+Here the last operating point uses the FF models, a bias of 0.60 V and a
+temperature of −20 °C. A scalar `alter` also accepts `dev=name` or `mod=name`
+with `param` and `value`. Analyses interleaved with changes run in their lexical
+epoch. When the deck specifies analyses only in the base case, the CLI repeats
+them for each change. The `alter` column retains the epoch's zero-based ordinal.
 
 For `op`, `dc`, `ac`, `noise`, `stb` and `tf`, `--threads N` sets a budget of
 1 through 20 deck or frequency workers (default 20). Each worker elaborates
@@ -476,9 +707,12 @@ zams wave diff reference.xwf2 run.xwf2 --probe 'v(out)' --atol 1e-6 --rtol 1e-4
 zams wave find run.xwf2 --probe 'v(out)' --cross 0.9
 zams wave export run.xwf2 --format raw --out run.raw
 zams wave export run.xwf2 --format csv --run 1 --out second.csv
+zams wave export run.xwf2 --format fst --run 1 --out second.fst
 ```
 
-Time windows include both endpoints and all samples at a repeated timestamp. Slice and find default to run 0. Diff and export process every run in recording order unless you select `--run N`. Diff requires equal run counts. Omitting `--out` writes to stdout. A probe selection on slice or export includes time as the first column. A full CSV retains the recording's column order. Binary RAW stores time first and writes one transient plot per run using little-endian binary64 values.
+Time windows include both endpoints and all samples at a repeated timestamp. Slice and find default to run 0. Diff and CSV/RAW export process every run in recording order unless you select `--run N`. Diff requires equal run counts. CSV and RAW default to stdout. A probe selection on slice or CSV/RAW export includes time as the first column. A full CSV retains the recording's column order. Binary RAW stores time first and writes one transient plot per run using little-endian binary64 values.
+
+FST export requires a file destination and a `time_s` column. Select `--run N` for a multi-run file. Timestamps round to the nearest femtosecond with ties to even. GTKWave shows sampled `d(...)` columns as four-state wires and other probes as reals under `zams`. The exporter keeps the last sample of a flat segment before a slope so linear interpolation preserves the plateau.
 
 Diff compares each pair of samples on the same time grid. Its CSV gives the sample count, count outside tolerance, maximum absolute error, RMS error, and the first time of maximum error (blank for identical values). The tolerance is `atol + rtol * max(abs(a), abs(b))`. Both tolerances default to zero. Signed zeros compare equal. Nonfinite values match when their bits agree. A grid mismatch or any sample outside tolerance gives a failing exit status.
 

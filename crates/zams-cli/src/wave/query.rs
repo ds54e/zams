@@ -1,3 +1,4 @@
+use super::vcd;
 use crate::{number, output_path, parse_flags, Result, Scratch};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -24,9 +25,14 @@ const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
   soa    FILE --probe LABEL --limit X               Report the sampled absolute peak as JSON
   export FILE --format csv|raw [--probe A,B] [--out FILE]
                                                    Stream CSV or ngspice binary RAW
+  export FILE --format fst --out FILE.fst [--run N]
+                                                   Export one time_s run at 1 fs
+  export FILE --format vcd|fst --events FILE.events [--min-pulse-ps WIDTH] [--out FILE]
+                                                   Merge cosim voltages and four-state transitions at 1 fs
 
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
-Slice and find default to run 0. Diff and export default to all runs (one RAW plot per run).
+Slice and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
+FST requires --run for multi-run recordings and a file destination.
 Meas, four and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
 Eye defaults to a fixed clock (ideal edge at --phase, default 0). Each run starts a fresh clock.
 PLL defaults: bandwidth 0.01/UI Hz, damping 1/sqrt(2), acquisition 128 UIs.
@@ -100,7 +106,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         "soa" => allowed.extend(["--limit", "--no-prune"]),
         "diff" => allowed.extend(["--other", "--atol", "--rtol"]),
         "slice" => allowed.push("--out"),
-        "export" => allowed.extend(["--format", "--out"]),
+        "export" => allowed.extend(["--format", "--out", "--events", "--min-pulse-ps"]),
         "find" => allowed.push("--cross"),
         "-h" | "--help" => {
             println!("{HELP}");
@@ -176,15 +182,25 @@ fn export(
     command: &str,
     path: &Path,
 ) -> Result<()> {
+    let events = flags.get("--events").map(Path::new);
+    let is_vcd = flags.get("--format").is_some_and(|f| f == "vcd");
+    let is_fst = flags.get("--format").is_some_and(|f| f == "fst");
+    let limit = flags.get("--min-pulse-ps").map(String::as_str);
+    if events.is_some() && !is_vcd && !is_fst {
+        return Err("--events requires --format vcd or fst".into());
+    }
+    if events.is_none() && (is_vcd || limit.is_some()) {
+        return Err("VCD export and --min-pulse-ps require --events".into());
+    }
     let raw = command == "export"
         && match flags.get("--format").ok_or("missing --format")?.as_str() {
-            "csv" => false,
+            "csv" | "vcd" | "fst" => false,
             "raw" => true,
-            _ => return Err("--format requires csv or raw".into()),
+            _ => return Err("--format requires csv, raw, fst or vcd".into()),
         };
     let mut cols = columns(r, flags.get("--probe"))?;
-    // RAW uses its first variable as the independent axis.
-    if raw || flags.contains_key("--probe") {
+    // RAW and FST consume time as the first column.
+    if raw || is_fst || flags.contains_key("--probe") {
         let time = r.time_column()?;
         cols.retain(|&c| c != time);
         cols.insert(0, time);
@@ -194,7 +210,27 @@ fn export(
     } else {
         run..run + 1
     };
+    let dest = flags.get("--out").filter(|s| s.as_str() != "-");
+    if is_fst && dest.is_none() {
+        return Err("FST requires --out FILE.fst (stdout is unsupported)".into());
+    }
+    if is_fst && runs.end - runs.start != 1 {
+        return Err("FST requires --run N for multi-run recordings".into());
+    }
     let mut write = |w: &mut dyn Write| -> Result<()> {
+        if let Some(events) = events {
+            return vcd::export(
+                vcd::Outputs {
+                    vcd: Some(w),
+                    fst: None,
+                },
+                r,
+                &cols,
+                events,
+                limit,
+                (window.start, window.end),
+            );
+        }
         if !raw {
             for (i, &col) in cols.iter().enumerate() {
                 if i > 0 {
@@ -214,19 +250,91 @@ fn export(
         w.flush()?;
         Ok(())
     };
-    if let Some(dest) = flags.get("--out").filter(|s| s.as_str() != "-") {
+    if let Some(dest) = dest {
         let dest = output_path(Path::new(dest))?;
         if dest == path.canonicalize()? {
             return Err("output would overwrite input waveform".into());
         }
+        if events.map(Path::canonicalize).transpose()?.as_ref() == Some(&dest) {
+            return Err("output would overwrite input event log".into());
+        }
         let stage = Scratch::in_dir(dest.parent().ok_or("missing output directory")?)?;
         let temp = stage.0.join("export");
-        write(&mut BufWriter::new(File::create(&temp)?))?;
-        fs::rename(temp, dest)?;
+        let mut file = BufWriter::new(File::create(&temp)?);
+        if is_fst {
+            if let Some(events) = events {
+                vcd::export(
+                    vcd::Outputs {
+                        vcd: None,
+                        fst: Some(file),
+                    },
+                    r,
+                    &cols,
+                    events,
+                    limit,
+                    (window.start, window.end),
+                )?;
+            } else {
+                let rows = window.rows(r, run)?;
+                write_fst(file, r, &cols, rows)?;
+            }
+        } else {
+            write(&mut file)?;
+        }
+        if is_fst && events.is_some() {
+            fs::hard_link(temp, dest)?;
+        } else {
+            fs::rename(temp, dest)?;
+        }
     } else {
         write(out)?;
     }
     Ok(())
+}
+
+fn write_fst(
+    out: BufWriter<File>,
+    r: &mut Recording,
+    cols: &[usize],
+    rows: Range<u64>,
+) -> Result<()> {
+    use zams_cli::fst::{Kind, Writer};
+    let vars = cols[1..]
+        .iter()
+        .map(|&c| {
+            let label = r.labels()[c].as_str();
+            let kind = if label.starts_with("d(") && label.ends_with(')') {
+                Kind::Wire
+            } else {
+                Kind::Real
+            };
+            (label, kind)
+        })
+        .collect::<Vec<_>>();
+    let mut writer = Writer::new(out, &vars)?;
+    let mut values = Vec::with_capacity(vars.len());
+    let mut row = rows.start;
+    let batch = ((1 << 20) / cols.len()).max(1) as u64;
+    while row < rows.end {
+        let end = r
+            .block_end(row)
+            .min(rows.end)
+            .min(row.saturating_add(batch));
+        let samples = cols
+            .iter()
+            .map(|&c| r.samples(c, row..end))
+            .collect::<io::Result<Vec<_>>>()?;
+        for (i, &seconds) in samples[0].iter().enumerate() {
+            let fs = crate::cosim::Tick::Fs1
+                .nearest_tick(seconds)
+                .ok_or("time_s outside FST femtosecond range")?;
+            values.clear();
+            values.extend(samples[1..].iter().map(|s| s[i]));
+            writer.row(fs, &values)?;
+        }
+        row = end;
+    }
+    Ok(writer.finish()?)
 }
 
 fn csv_field(w: &mut dyn Write, label: &str) -> io::Result<()> {

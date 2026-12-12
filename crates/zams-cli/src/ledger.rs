@@ -76,6 +76,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     let deck = parse_spice_file(flags.get("--netlist").ok_or("missing --netlist")?)?;
+    crate::sim::noise::reject_unsupported(&deck, "ledger")?;
     let (_, stop) = deck.tran.ok_or("ledger requires a .tran deck")?;
     let strobe = flags.get("--strobe").map_or(Ok(stop), |v| scalar(v))?;
     if !(stop.is_finite() && 0. < strobe && strobe <= stop) {

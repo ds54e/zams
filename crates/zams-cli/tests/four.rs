@@ -269,6 +269,63 @@ fn tiny_fundamental_remains_measurable_beside_a_large_harmonic() {
 }
 
 #[test]
+fn noisy_fft_dc_variance_and_low_bin_match_dense_fourier() {
+    // With one harmonic and no deterministic tones, the old 256-point FFT
+    // sampled only one in sixteen of these 4096 independent current draws.
+    let deck = Deck::new(
+        "held-cells",
+        "clamped resistor\nVs out 0 0\nR1 out 0 1k\n.step param seed 1 32 1\n\
+         .trannoise fmax=2097152 seed={seed}\n.tran 1u 0.0009765625\n.four 1024 i(vs)",
+    );
+    let bins = |cmd| {
+        let table = json::parse(
+            &deck
+                .run(cmd, &["--harmonics", "1", "--format", "json"])
+                .unwrap(),
+        );
+        let (pairs, remainder) = table["rows"].array().as_chunks::<2>();
+        assert!(remainder.is_empty());
+        pairs
+            .iter()
+            .map(|[dc, fundamental]| [dc.at(5), fundamental.at(5)])
+            .collect::<Vec<_>>()
+    };
+    let fft = bins("fft");
+    let dense = bins("four");
+    assert_eq!(fft.len(), 32);
+    assert_eq!(dense.len(), fft.len());
+    let mean = fft.iter().map(|bins| bins[0]).sum::<f64>() / 32.;
+    let variance = fft.iter().map(|bins| (bins[0] - mean).powi(2)).sum::<f64>() / 31.;
+    let expected = 4. * 1.380649e-23 * 300.15 / 1000. * 2097152. / 4096.;
+    assert!(
+        (0.35..2.5).contains(&(variance / expected)),
+        "{variance:e} vs {expected:e}"
+    );
+    for k in [0, 1] {
+        let error = fft
+            .iter()
+            .zip(&dense)
+            .map(|(a, b)| (a[k] - b[k]).powi(2))
+            .sum::<f64>();
+        let power = dense.iter().map(|b| b[k].powi(2)).sum::<f64>();
+        assert!(
+            error < 1e-4 * power,
+            "bin {k}, relative squared error {}",
+            error / power
+        );
+    }
+}
+
+#[test]
+fn noisy_fft_refuses_a_grid_over_the_allocation_limit() {
+    let deck = Deck::new("noise-cap", "clamped resistor\nVs out 0 0\nR1 out 0 1k\n.tran 1u 1m\n.four 1k i(vs)\n.trannoise fmax=2g");
+    assert!(deck
+        .run("fft", &[])
+        .unwrap_err()
+        .contains("FFT grid is too large"));
+}
+
+#[test]
 fn fft_refuses_unrepresentable_and_impractical_grids() {
     for edge in ["1e-10", "1e-30"] {
         let deck = Deck::new(

@@ -1,0 +1,536 @@
+//! Real periodic small-signal operator about a driven HB orbit.
+use super::{pac::conversion_grid, *};
+
+pub(super) fn resolution_hint(needed: usize) -> String {
+    if needed <= MAX_HARMONICS {
+        format!("retry HB with --harmonics {needed} or higher")
+    } else {
+        format!("required order {needed} exceeds the --harmonics limit {MAX_HARMONICS}")
+    }
+}
+
+pub(super) struct Tangent {
+    system: System,
+    samples: Vec<Jacobian>,
+    blocks: Blocks,
+    check: Vec<Jacobian>,
+    shift: f64,
+}
+
+pub(super) fn verification_count(n: usize) -> usize {
+    (2 * n).max(64) + 1
+}
+
+impl Tangent {
+    pub(super) fn new(circuit: &Circuit, orbit: &HarmonicBalance) -> Result<Self> {
+        let dim = circuit.core.init.len();
+        let k = orbit.harmonics.len().saturating_sub(1);
+        if let Some(control) = circuit.hb_transient_control {
+            return Err(error(format!("HB tangent does not support {control}")));
+        }
+        circuit.hb_forcing(orbit.frequency_hz, k)?;
+        if orbit
+            .harmonics
+            .iter()
+            .any(|block| block.len() != dim || block.iter().any(|v| !v.is_finite()))
+            || orbit.harmonics[0].iter().any(|v| v.im != 0.)
+        {
+            return Err(error("invalid real HB tangent orbit"));
+        }
+
+        let n = conversion_grid(k);
+        let mut local = circuit.worker_clone()?;
+        if !local.osdi_periodic_memoryless() {
+            return Err(error("HB tangent requires memoryless OSDI instances"));
+        }
+        local.hb_instantaneous();
+        let system = System {
+            load: None,
+            workers: local.into_phase_workers(n)?,
+            n,
+            omega: TAU * orbit.frequency_hz,
+            dc_drive: vec![0.; dim],
+            drive: vec![Z::default(); dim],
+            waves: (0..=k)
+                .map(|h| circuit.hb_wave_terms(h as f64 * orbit.frequency_hz))
+                .collect::<Result<_>>()?,
+        };
+        let sample = |harmonics: &[Vec<Z>], count| -> Result<Vec<Jacobian>> {
+            let batches = sample_grid(
+                &system.workers,
+                &synthesize(harmonics, count),
+                Vec::new(),
+                |worker, x, batch| {
+                    batch.push(worker.transient_jacobians(0., x)?);
+                    Ok(())
+                },
+            )?;
+            Ok(batches.into_iter().flatten().collect())
+        };
+        let samples = sample(&orbit.harmonics, n)?;
+        // A coprime grid and an irrational time shift expose harmonics that
+        // would fold to the same coefficient on two aligned radix-two grids.
+        let shift = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
+        let shifted = shifted_harmonics(&orbit.harmonics, shift);
+        let check = sample(&shifted, verification_count(n))?;
+        check_jacobians(&samples, &check, k, shift)?;
+        verify_regions(circuit, &shifted, check.len())?;
+        let mut blocks = Blocks::new(&samples[0].0, k + 1)?;
+        system.factor(&mut blocks, &samples)?;
+        Ok(Self {
+            system,
+            samples,
+            blocks,
+            check,
+            shift,
+        })
+    }
+
+    pub(super) fn verification_grid(&self) -> (usize, f64) {
+        (self.check.len(), self.shift)
+    }
+
+    pub(super) fn solve(&self, rhs: Spectrum) -> Result<Spectrum> {
+        let dim = self.blocks.pattern.n;
+        let rhs = self.blocks.solve(rhs);
+        let x = gmres(&rhs, 1e-14, |v| {
+            self.blocks
+                .solve(self.system.product(&unpack(v, dim), &self.samples))
+        })?;
+        let x = unpack(&x, dim);
+        self.check_tail(&x)?;
+        Ok(x)
+    }
+
+    /// Adjoint for the real waveform inner product (DC weight 1, AC weight 2).
+    /// The readout is already expressed in this metric.
+    pub(super) fn solve_adjoint(&self, rhs: Spectrum) -> Result<Spectrum> {
+        let dim = self.blocks.pattern.n;
+        let precondition = |mut columns: Spectrum| {
+            let mut work = vec![Z::default(); dim];
+            for (lu, column) in self.blocks.factors.iter().zip(&mut columns) {
+                // The sparse factors expose a plain transpose. Conjugating both
+                // sides gives the Hermitian transpose of each complex block.
+                for z in column.iter_mut() {
+                    *z = z.conj();
+                }
+                lu.solve_transpose(column, &mut work);
+                for z in column {
+                    *z = z.conj();
+                }
+            }
+            pack(&columns)
+        };
+        let x = gmres(&precondition(rhs), 1e-14, |v| {
+            precondition(self.adjoint_product(&unpack(v, dim)))
+        })?;
+        let x = unpack(&x, dim);
+        self.check_adjoint_tail(&x)?;
+        Ok(x)
+    }
+
+    fn adjoint_product(&self, x: &Spectrum) -> Spectrum {
+        let mut result = self.adjoint_spectrum(x, &self.samples, x.len(), None);
+        for ((block, weights), terms) in result.iter_mut().zip(x).zip(&self.system.waves) {
+            for &(i, j, gain) in terms {
+                block[j] += gain.conj() * weights[i];
+            }
+        }
+        result
+    }
+
+    // J* lambda = G^T lambda - C^T lambda_dot. Differentiate before
+    // multiplying by the time-varying charge Jacobian.
+    fn adjoint_spectrum(
+        &self,
+        x: &Spectrum,
+        jacobians: &[Jacobian],
+        bands: usize,
+        mut scale: Option<&mut [f64]>,
+    ) -> Spectrum {
+        let n = jacobians.len();
+        let dim = self.blocks.pattern.n;
+        let lambda = synthesize(x, n);
+        let rate = synthesize(&time_derivative(x, self.system.omega), n);
+        let mut samples = vec![vec![0.; dim]; n];
+        let max_rate = self.system.omega * (x.len() - 1) as f64;
+        let mut magnitudes = scale.as_ref().map(|_| vec![[0.; 3]; dim]);
+        for (i, (g, c)) in jacobians.iter().enumerate() {
+            if let Some(m) = &mut magnitudes {
+                m.fill([0.; 3]);
+            }
+            for row in 0..dim {
+                for &(col, gain) in g.row(row) {
+                    let term = gain * lambda[i][row];
+                    samples[i][col] += term;
+                    if let Some(m) = &mut magnitudes {
+                        m[col][0] += term.abs();
+                    }
+                }
+                for &(col, gain) in c.row(row) {
+                    let term = gain * rate[i][row];
+                    samples[i][col] -= term;
+                    if let Some(m) = &mut magnitudes {
+                        m[col][1] += term.abs();
+                        m[col][2] += (gain * lambda[i][row]).abs();
+                    }
+                }
+            }
+            if let (Some(peak), Some(m)) = (scale.as_deref_mut(), &magnitudes) {
+                for (s, &[flow, displacement, charge]) in peak.iter_mut().zip(m) {
+                    *s = s.max(flow + displacement.max(max_rate * charge));
+                }
+            }
+        }
+        let mut result = vec![vec![Z::default(); dim]; bands];
+        for col in 0..dim {
+            let mut bins: Vec<_> = samples.iter().map(|s| Z::new(s[col], 0.)).collect();
+            fft(&mut bins, false);
+            for (block, z) in result.iter_mut().zip(bins) {
+                block[col] = z;
+            }
+        }
+        result
+    }
+
+    fn check_adjoint_tail(&self, x: &Spectrum) -> Result<()> {
+        let k = x.len() - 1;
+        let shifted = shifted_harmonics(x, self.shift);
+        let mut scale = vec![0.; self.blocks.pattern.n];
+        let r = self.adjoint_spectrum(
+            &shifted,
+            &self.check,
+            self.check.len() / 2 + 1,
+            Some(&mut scale),
+        );
+        for (h, band) in r.iter().enumerate().skip(k + 1) {
+            for (col, (&v, &s)) in band.iter().zip(&scale).enumerate() {
+                if !v.is_finite() || !s.is_finite() || v.abs() > 1e-8 * s {
+                    return Err(error(format!("HB tangent adjoint harmonic truncation at K={k}, unresolved harmonic {h} in column {col}, {}", resolution_hint(h))));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_tail(&self, x: &Spectrum) -> Result<()> {
+        let k = x.len() - 1;
+        let states = synthesize(&shifted_harmonics(x, self.shift), self.check.len());
+        let omega = self.system.omega;
+        let r = tangent_product(&states, &self.check, states.len() / 2, omega);
+        // Outside K there is no applied drive or linear wave stamp. Use the
+        // row's flow and displacement currents to scale its unforced residual.
+        for row in 0..x[0].len() {
+            let mut scale = 0_f64;
+            for (v, (g, c)) in states.iter().zip(&self.check) {
+                let magnitude = |m: &Matrix| {
+                    m.row(row)
+                        .iter()
+                        .map(|&(j, gain)| (gain * v[j]).abs())
+                        .sum::<f64>()
+                };
+                scale = scale.max(magnitude(g) + omega * k as f64 * magnitude(c));
+            }
+            for (h, block) in r.iter().enumerate().skip(k + 1) {
+                if !block[row].is_finite() || !scale.is_finite() || block[row].abs() > 1e-8 * scale
+                {
+                    return Err(error(format!("HB tangent harmonic truncation at K={k}, unresolved harmonic {h} in row {row}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Product between signed harmonics -K..K sees differences through 2K.
+// Check G and C separately, since their entries have different units.
+fn check_jacobians(base: &[Jacobian], shifted: &[Jacobian], k: usize, shift: f64) -> Result<()> {
+    let rotations: Vec<_> = (0..=2 * k).map(|h| phase(-(h as f64) * shift)).collect();
+    let pattern = &base[0].0;
+    let mut a = vec![Z::default(); base.len()];
+    let mut b = vec![Z::default(); shifted.len()];
+    for row in 0..pattern.dim() {
+        for &(col, _) in pattern.row(row) {
+            for charge in [false, true] {
+                for (bins, samples) in [(&mut a, base), (&mut b, shifted)] {
+                    for (v, (g, c)) in bins.iter_mut().zip(samples) {
+                        let matrix = if charge { c } else { g };
+                        *v = Z::new(matrix.get(row, col), 0.);
+                    }
+                }
+                if a[0].is_finite() && a.iter().chain(&b).all(|v| *v == a[0]) {
+                    continue;
+                }
+                let peak = a.iter().chain(&b).map(|v| v.re.abs()).fold(0., f64::max);
+                fft(&mut a, false);
+                fft(&mut b, false);
+                for (h, &rotation) in rotations.iter().enumerate() {
+                    let check = b[h] * rotation;
+                    if !a[h].is_finite()
+                        || !check.is_finite()
+                        || (a[h] - check).abs() > 32. * f64::EPSILON * peak + 1e-8 * check.abs()
+                    {
+                        let kind = if charge { "charge" } else { "flow" };
+                        return Err(error(format!(
+                            "unresolved HB tangent {kind} Jacobian harmonic {h} at ({row}, {col}) for K={k}, {}",
+                            resolution_hint(k + 1)
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn value(coeff: &[Z], theta: f64) -> f64 {
+    coeff[0].re
+        + 2. * coeff
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(h, &z)| (z * phase(h as f64 * theta)).re)
+            .sum::<f64>()
+}
+
+fn bisect(lo: f64, hi: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let (mut a, mut b) = (lo, hi);
+    let fa = f(a);
+    if fa == 0. {
+        return a;
+    }
+    if f(b) == 0. {
+        return b;
+    }
+    for _ in 0..56 {
+        let mid = (a + b) * 0.5;
+        if f(mid).is_sign_positive() == fa.is_sign_positive() {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    (a + b) * 0.5
+}
+
+// Isolate extrema of the reconstructed control. A bound on the next
+// derivative proves either that a cell has no root or that it is monotone.
+fn region_phases(coeff: &[Z], knots: &[f64], phases: &mut Vec<f64>) -> Result<()> {
+    if coeff[1..].iter().all(|&z| z == Z::default()) {
+        return Ok(());
+    }
+    let derivative = |v: &[Z]| {
+        v.iter()
+            .enumerate()
+            .map(|(h, z)| *z * Z::new(0., h as f64))
+            .collect::<Vec<_>>()
+    };
+    let slope = derivative(coeff);
+    let curvature = derivative(&slope);
+    let bound = |c: &[Z]| 2. * c.iter().map(|z| z.abs()).sum::<f64>();
+    let third = derivative(&curvature);
+    let fourth_bound = bound(&derivative(&third));
+    let roundoff = 64. * f64::EPSILON * bound(coeff);
+
+    let mut cells = vec![(0., TAU)];
+    let mut extrema = vec![0., TAU];
+    let mut work = 0;
+    while let Some((a, b)) = cells.pop() {
+        work += 1;
+        let mid = (a + b) * 0.5;
+        let radius = (b - a) * 0.5;
+        if work > 16384 || mid == a || mid == b {
+            return Err(error("unresolved HB tangent control extrema"));
+        }
+        let s = value(&slope, mid);
+        let c = value(&curvature, mid);
+        let d3 = value(&third, mid).abs() + fourth_bound * radius;
+        let d2 = c.abs() + d3 * radius;
+        if s.abs() > d2 * radius {
+            continue;
+        }
+        if c.abs() > d3 * radius {
+            let (lo, hi) = (value(&slope, a), value(&slope, b));
+            if lo == 0. || hi == 0. || lo.is_sign_positive() != hi.is_sign_positive() {
+                extrema.push(bisect(a, b, |t| value(&slope, t)));
+            }
+        } else if (s.abs() + d2 * radius) * radius <= roundoff {
+            // A multiple stationary root can be flat to evaluation precision
+            // across this cell. Keep a representative unless a law can switch.
+            let v = value(coeff, mid);
+            if knots.iter().any(|k| (k - v).abs() <= 2. * roundoff) {
+                return Err(error("unresolved HB tangent knot at a flat extremum"));
+            }
+            extrema.push(mid);
+        } else {
+            cells.extend([(a, mid), (mid, b)]);
+        }
+    }
+    extrema.sort_by(f64::total_cmp);
+    extrema.dedup();
+    if extrema.len().saturating_mul(knots.len()) > 1 << 25 {
+        return Err(error("unresolved HB tangent crossing work limit"));
+    }
+    let mut boundaries = extrema.clone();
+    for ends in extrema.windows(2) {
+        let (a, b) = (value(coeff, ends[0]), value(coeff, ends[1]));
+        for &knot in knots {
+            if a.min(b) < knot && knot < a.max(b) {
+                if boundaries.len() >= 16384 {
+                    return Err(error("unresolved HB tangent crossing work limit"));
+                }
+                boundaries.push(bisect(ends[0], ends[1], |t| value(coeff, t) - knot));
+            }
+        }
+    }
+    boundaries.sort_by(f64::total_cmp);
+    boundaries.dedup();
+    // The value at a knot may select either one-sided derivative. Test the
+    // interior of each region too, including pockets between adjacent knots.
+    phases.extend(boundaries.windows(2).map(|w| (w[0] + w[1]) * 0.5));
+    phases.extend(boundaries);
+    Ok(())
+}
+
+pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -> Result<()> {
+    let coefficient = |band: &[Z], node: crate::Node| band.get(node.0).copied().unwrap_or_default();
+    for dev in &circuit.core.devices {
+        let dev = &*dev.0;
+        if !(dev.has_nonlinear_resist() || dev.has_nonlinear_charge()) {
+            continue;
+        }
+        let nodes = dev.nodes();
+        let mut knots = Vec::new();
+        let control = dev.hb_voltage_regions(&mut knots);
+        if knots.iter().any(|v| !v.is_finite())
+            || control.is_some_and(|pair| {
+                pair.iter()
+                    .any(|&n| n != GROUND && n.0 >= spectrum[0].len())
+            })
+        {
+            return Err(error("invalid HB tangent voltage regions"));
+        }
+        let mut phases = Vec::new();
+        let mut probe = |[p, q]: [crate::Node; 2]| {
+            let coeff: Vec<_> = spectrum
+                .iter()
+                .map(|h| coefficient(h, p) - coefficient(h, q))
+                .collect();
+            region_phases(&coeff, &knots, &mut phases)
+        };
+        if let Some(pair) = control {
+            probe(pair)?;
+        } else {
+            for &p in nodes {
+                probe([p, GROUND])?;
+            }
+        }
+        if phases.is_empty() {
+            continue;
+        }
+        phases.sort_by(f64::total_cmp);
+        phases.dedup();
+        if 2 * nodes.len() as u128 * nodes.len() as u128 * n as u128 * phases.len() as u128
+            > 1 << 25
+        {
+            return Err(error(
+                "unresolved HB tangent device verification work limit",
+            ));
+        }
+        let harmonics: Spectrum = spectrum
+            .iter()
+            .map(|h| nodes.iter().map(|&node| coefficient(h, node)).collect())
+            .collect();
+        // A registered mutual is implemented as a device with a charge
+        // callback. Its constant off-diagonal Jacobian is expected. Verify
+        // the declared branch pair, M and constitutive law on every sample.
+        let mut mutual = nodes.len() == 2 && !dev.has_nonlinear_resist();
+        let mut stamp = crate::LocalStamp::default();
+        let mut tangent = |x: &[f64]| -> Result<Vec<f64>> {
+            stamp.clear(nodes.len());
+            dev.evaluate(
+                &crate::EvalPoint {
+                    x,
+                    time: 0.,
+                    init_lim: false,
+                    enable_lim: false,
+                    tran: true,
+                },
+                &mut stamp,
+            );
+            stamp.validate(nodes.len(), dev.charge_conserving_terminals())?;
+            if mutual {
+                let m = -stamp.jq[1];
+                mutual = stamp.jq == [0., -m, -m, 0.]
+                    && stamp.q == [-m * x[1], -m * x[0]]
+                    && stamp.jf == [0.; 4]
+                    && stamp.f == [0.; 2];
+            }
+            Ok(stamp.jf.iter().chain(&stamp.jq).copied().collect())
+        };
+        let grid: Vec<_> = synthesize(&harmonics, n)
+            .iter()
+            .map(|x| tangent(x))
+            .collect::<Result<_>>()?;
+        for theta in phases {
+            let mut x: Vec<_> = harmonics[0].iter().map(|z| z.re).collect();
+            for (h, band) in harmonics.iter().enumerate().skip(1) {
+                let rotation = phase(h as f64 * theta);
+                for (v, z) in x.iter_mut().zip(band) {
+                    *v += 2. * (rotation * *z).re;
+                }
+            }
+            // Cardinal trigonometric interpolation on the odd verification mesh.
+            let weights: Vec<_> = (0..n)
+                .map(|i| {
+                    let half = 0.5 * (theta - TAU * i as f64 / n as f64);
+                    if half.sin().abs() < 8. * f64::EPSILON {
+                        1.
+                    } else {
+                        (n as f64 * half).sin() / (n as f64 * half.sin())
+                    }
+                })
+                .collect();
+            for (j, actual) in tangent(&x)?.into_iter().enumerate() {
+                let base = grid[0][j];
+                let mut estimate = base;
+                let mut peak = actual.abs();
+                for (row, &w) in grid.iter().zip(&weights) {
+                    estimate += w * (row[j] - base);
+                    peak = peak.max(row[j].abs());
+                }
+                if !actual.is_finite()
+                    || !estimate.is_finite()
+                    || (estimate - actual).abs() > 1e-8 * peak
+                {
+                    return Err(error(
+                        "unresolved HB tangent at a device crossing or extremum",
+                    ));
+                }
+            }
+        }
+        if control.is_none() && grid.iter().all(|g| g == &grid[0]) {
+            if mutual
+                && circuit.core.sens_devices.iter().any(|(_, d)| {
+                    let crate::circuit::sens::Device::Mutual {
+                        branches: (a, b),
+                        inductances: (la, lb),
+                        k,
+                    } = *d
+                    else {
+                        return false;
+                    };
+                    let m = k * la.sqrt() * lb.sqrt();
+                    (nodes == [a, b] || nodes == [b, a])
+                        && (stamp.jq[1] + m).abs() <= 4. * f64::EPSILON * m.abs()
+                })
+            {
+                continue;
+            }
+            return Err(error(
+                "unresolved HB tangent for coincident samples of an opaque nonlinear device",
+            ));
+        }
+    }
+    Ok(())
+}

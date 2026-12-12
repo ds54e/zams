@@ -1,0 +1,203 @@
+//! Finite-amplitude, equal-tone intercepts and fixed-wanted blocker sweeps.
+use super::{cubic_slope, Flags, Result, Sweep, Table};
+use std::ops::RangeInclusive;
+use zams_solve::{QpLattice, GROUND};
+
+const PRODUCTS: [(i32, i32); 6] = [(1, 0), (0, 1), (2, -1), (-1, 2), (3, -2), (-2, 3)];
+
+impl Sweep<'_> {
+    fn qp_output(
+        &self,
+        f2: f64,
+        pin: f64,
+        second: Option<f64>,
+        lattice: QpLattice,
+    ) -> Result<[Option<f64>; 6]> {
+        let peak = |dbm: f64| (8e-3 * self.rs).sqrt() * 10_f64.powf(dbm / 20.);
+        let tone = self.tone(peak(pin), second.map(|p| (f2, peak(p))))?;
+        tone.circuit.set_osdi_workers(self.workers);
+        let hb = tone.circuit.harmonic_balance_qp(self.f1, f2, lattice)?;
+        tone.resistances.check_qp(&hb)?;
+        let [p, n] = tone.output;
+        let amplitudes = PRODUCTS.map(|(a, b)| {
+            let at = |node| {
+                if node == GROUND {
+                    Some(super::Z::default())
+                } else {
+                    hb.coefficient(a, b, node)
+                }
+            };
+            Some((at(p)? - at(n)?).abs())
+        });
+        let carrier = amplitudes[0]
+            .unwrap_or_default()
+            .max(amplitudes[1].unwrap_or_default());
+        let power_scale = 10. * (2000_f64.log10() - self.rl.log10());
+        let mut powers = [None; 6];
+        for (out, amp) in powers.iter_mut().zip(amplitudes) {
+            if let Some(mag) = amp {
+                if !mag.is_finite() {
+                    return Err("non-finite QPHB output".into());
+                }
+                if mag > carrier * 1e-12 {
+                    *out = Some(20. * mag.log10() + power_scale);
+                }
+            }
+        }
+        Ok(powers)
+    }
+}
+
+struct EqualPoint {
+    pin: f64,
+    powers: [Option<f64>; 6],
+}
+
+impl EqualPoint {
+    fn intercept(&self, last: &Self, side: usize, gain: f64) -> Option<(f64, f64)> {
+        let step = self.pin - last.pin;
+        let fund = self.powers[side]?;
+        let fund_delta = fund - last.powers[side]?;
+        let im3 = self.powers[side + 2]?;
+        let im3_delta = im3 - last.powers[side + 2]?;
+        let intercept = self.pin + (fund - im3) / 2.;
+        let previous = last.pin + (last.powers[side]? - last.powers[side + 2]?) / 2.;
+        ((fund - self.pin - gain).abs() <= 0.05
+            && (last.powers[side]? - last.pin - gain).abs() <= 0.05
+            && cubic_slope(step, im3_delta)
+            && (fund_delta / step - 1.).abs() <= 0.1
+            && (intercept - previous).abs() <= 0.05)
+            .then_some((intercept, intercept + fund - self.pin))
+    }
+}
+
+pub(super) fn run(
+    sweep: &Sweep<'_>,
+    flags: &Flags,
+    table: &mut Table,
+    ip3: Option<f64>,
+    range: RangeInclusive<f64>,
+    step: f64,
+) -> Result<()> {
+    let blocker = flags.get("--blocker");
+    let blocker_hz = blocker
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::expr::scalar(s))
+        .transpose()?;
+    if ip3
+        .zip(blocker_hz)
+        .is_some_and(|(a, b)| (a - b).abs() > 4. * f64::EPSILON * a)
+    {
+        return Err("--ip3 and --blocker must use the same F2".into());
+    }
+    let f2 = ip3
+        .or(blocker_hz)
+        .ok_or("--blocker requires F2 or --ip3 F2")?;
+    let wanted = blocker
+        .map(|_| {
+            flags
+                .get("--wanted-dbm")
+                .map_or(Ok(-50.), |s| crate::number("--wanted-dbm", s))
+        })
+        .transpose()?;
+    let equal = ip3.is_some();
+    let lattice = super::super::hb::qp_lattice(sweep.deck, flags)?;
+    if equal
+        && match lattice {
+            QpLattice::Diamond { order } => order < 5,
+            QpLattice::Box { k1_max, k2_max } => k1_max.min(k2_max) < 3,
+        }
+    {
+        return Err("QPHB IM5 requires total order >= 5 or both box limits >= 3".into());
+    }
+    let gain = sweep.reference_gain(sweep.f1)?;
+    let gains = [
+        gain,
+        if equal {
+            sweep.reference_gain(f2)?
+        } else {
+            gain
+        },
+    ];
+    let sides = if sweep.f1 < f2 { [0, 1] } else { [1, 0] };
+    let baseline = wanted
+        .map(|p| -> Result<f64> {
+            sweep.qp_output(f2, p, None, lattice)?[0].ok_or_else(|| "unresolved wanted tone".into())
+        })
+        .transpose()?;
+    let mut columns = vec!["f1_hz", "f2_hz", "input_dbm", "gain_db"];
+    if equal {
+        columns.extend([
+            "fund1_dbm",
+            "fund2_dbm",
+            "im3_lower_dbm",
+            "im3_upper_dbm",
+            "im5_lower_dbm",
+            "im5_upper_dbm",
+            "iip3_dbm",
+            "oip3_dbm",
+            "iip3_upper_dbm",
+            "oip3_upper_dbm",
+        ]);
+    }
+    if wanted.is_some() {
+        columns.extend([
+            "wanted_dbm",
+            "wanted_output_dbm",
+            "blocker_gain_db",
+            "blocker_compression_db",
+        ]);
+    }
+    table.columns(columns.into_iter().map(str::to_owned))?;
+    let mut previous: Option<EqualPoint> = None;
+    let mut intercepts = [None; 2];
+    let mut pin = *range.start();
+    loop {
+        let mut fields = vec![Some(sweep.f1), Some(f2), Some(pin), Some(gain)];
+        if equal {
+            let powers = sweep.qp_output(f2, pin, Some(pin), lattice)?;
+            let current = EqualPoint { pin, powers };
+            fields.extend([powers[0], powers[1]]);
+            for order in [2, 4] {
+                fields.extend(sides.map(|side| powers[order + side]));
+            }
+            for side in sides {
+                let result = &mut intercepts[side];
+                if result.is_none() {
+                    *result = previous
+                        .as_ref()
+                        .and_then(|p| current.intercept(p, side, gains[side]));
+                }
+                fields.extend([result.map(|r| r.0), result.map(|r| r.1)]);
+            }
+            previous = Some(current);
+        }
+        if let (Some(wanted), Some(baseline)) = (wanted, baseline) {
+            let output = sweep.qp_output(f2, wanted, Some(pin), lattice)?[0]
+                .ok_or("unresolved wanted tone under blocker")?;
+            fields.extend([wanted, output, output - wanted, baseline - output].map(Some));
+        }
+        let absent = if table.json { "null" } else { "" };
+        table.row(
+            &fields
+                .into_iter()
+                .map(|v| v.map_or_else(|| absent.to_owned(), |v| v.to_string()))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        if pin == *range.end() {
+            break;
+        }
+        let next = (pin + step).min(*range.end());
+        if next <= pin {
+            return Err("power sweep step too small to advance".into());
+        }
+        pin = next;
+    }
+    if equal && intercepts.contains(&None) {
+        return Err(
+            "no resolved small-signal cubic IM3 region on both sides in QPHB power sweep".into(),
+        );
+    }
+    Ok(())
+}

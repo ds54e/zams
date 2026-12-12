@@ -1,3 +1,6 @@
+#[path = "typed/laplace.rs"]
+mod laplace;
+
 use zams_vams::{compile_typed_vams, typed::Capabilities, AccessKind, TypedAnalogIr};
 
 fn compile(statements: &str) -> TypedAnalogIr {
@@ -926,7 +929,20 @@ fn typed_fingerprint_tracks_delay_and_law_across_source_edits() {
 #[test]
 fn flicker_declaration_survives_intersample_power_underflow() {
     let ir = compile("I(a) <+ flicker_noise(exp(-1e6*(V(b)-0.1)*(V(b)-0.1)),1);");
-    assert!(ir.declares_flicker_noise());
+    // A legacy binding enumerates the rows before asking for any bias.
+    // A declaration query completes there and preserves ordinary enumeration.
+    let query = |ir: &TypedAnalogIr| {
+        zams_api::noise::query_declaration(|| {
+            assert!(ir.flicker_rows().is_empty());
+            Ok::<_, ()>(())
+        })
+    };
+    assert_eq!(query(&ir), zams_api::noise::NoiseCapability::Colored);
+    assert_eq!(ir.flicker_rows().len(), 1);
+    assert_eq!(
+        ir.noise_capability(),
+        zams_api::noise::NoiseCapability::Colored
+    );
     let b = ir.nodes().iter().position(|v| v == "b").unwrap();
     let mut x = vec![0.; ir.nodes().len()];
     for i in 0..32 {
@@ -942,7 +958,10 @@ fn flicker_declaration_survives_intersample_power_underflow() {
     assert_eq!(err.span, ir.flicker_rows()[0].span);
     x[b] = 0.1;
     assert_eq!(ir.flicker_powers(&x, 300.).unwrap()[0].0, 1.);
-    assert!(!compile("I(a) <+ white_noise(1);").declares_flicker_noise());
+    assert_eq!(
+        query(&compile("I(a) <+ white_noise(1);")),
+        zams_api::noise::NoiseCapability::WhiteOnly
+    );
 }
 
 #[test]

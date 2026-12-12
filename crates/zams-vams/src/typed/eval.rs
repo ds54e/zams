@@ -248,6 +248,7 @@ impl Vm<'_> {
                 }
                 Op::Voltage(p, n) => input(p).binary(Binary::Sub, input(n)),
                 Op::State(site) => input(Some(self.voltages + site)),
+                Op::Laplace(_) => return Err(super::error(span, "unbound Laplace output")),
                 Op::Delayed(site) => input(Some(self.delay_offset + site)),
                 Op::Unary(op, arg) => registers[arg].unary(op),
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
@@ -301,6 +302,7 @@ impl TypedAnalogIr {
     }
 
     fn vm<'a>(&self, inputs: &'a [f64], kelvin: f64) -> Result<Vm<'a>, Diagnostic> {
+        self.require_bound_laplace()?;
         let invalid = |msg| Diagnostic::error("VAMS-EVAL001", Span::default(), msg);
         if !kelvin.is_finite() || kelvin <= 0. {
             return Err(invalid("expected a finite positive temperature in kelvin"));

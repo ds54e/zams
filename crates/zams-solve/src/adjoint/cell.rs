@@ -473,7 +473,7 @@ impl CellTape {
         let first = &self.segments[0];
         let mut probes = vec![];
         for p in params {
-            let probe = first.circuit.param_probe(p)?;
+            let probe = first.circuit.transient_stencil(p)?;
             let rows = probe.rows().to_vec();
             let dest: Vec<_> = rows
                 .iter()
@@ -490,13 +490,13 @@ impl CellTape {
                     for (v, &row) in local.iter_mut().zip(rows.iter()) {
                         *v = point.x[row as usize];
                     }
-                    let partial = if dc {
-                        probe.dc_partial(local, point.t)
+                    let flags = if dc {
+                        zams_osdi::abi::ANALYSIS_DC | zams_osdi::abi::ANALYSIS_STATIC
                     } else {
-                        probe.partial(local, point.t)
-                    }
-                    .map_err(crate::native_error)?;
-                    for (&row, &(df, dq)) in dest.iter().zip(partial) {
+                        zams_osdi::abi::ANALYSIS_TRAN
+                    };
+                    let partial = probe.checked_partial(local, point.t, flags)?;
+                    for (&row, (df, dq)) in dest.iter().zip(partial) {
                         if row != GROUND {
                             *grad += wf[row.0] * df + wq[row.0] * dq;
                         }
@@ -607,7 +607,17 @@ fn landing(
             .find(|g| g.part == edge.part && g.slot == edge.slot && g.driver == edge.driver)
             .ok_or(CellError::PathChanged(index))?;
         if g.invasive {
+            // At UVLO recovery a low/high publication can land on the supply
+            // surface instead of either pad threshold. The pad normal below
+            // only applies to an isolated pad crossing.
+            let recovery = g.supply_surface(s).is_some_and(|(p, last)| {
+                (last == 0. && edge.time == s.end && 2. * p.a + p.b > 0.)
+                    || p.roots()
+                        .into_iter()
+                        .any(|u| 2. * p.a * u + p.b > 0. && s.time_at(u) == edge.time)
+            });
             if guard.is_some()
+                || recovery
                 || (edge.time - s.end).abs() > 1e-12 * (s.end - s.start)
                 || g.tx != 0.
                 || !matches!(edge.value, Logic::High | Logic::Low)

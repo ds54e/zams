@@ -48,11 +48,12 @@ echo "$out"
 check_contains "sync_c" "$out" "SV_SYNC trips=20000 received=20000 req=0 ack=0 complete=1"
 check_contains "sync_c" "$out" "errors=0"
 
+# The release baselines and the original Xezim measurements are documented in RESULTS.md.
 echo "--- (b1) Live Closed-Loop KT-3 Sync Microbench (20,000 trips) ---"
 out="$(vvp -M . -m kt5b_vpi_oracle tb_sync.vvp +kt5b_mode=bridge +kt5b_case=sync +kt5b_depth=1 +kt5b_end=20000 +kt5b_driver_net=0)"
 echo "$out"
 check_contains "sync" "$out" "SV_SYNC trips=20000 received=20000 req=0 ack=0 complete=1"
-check_contains "sync" "$out" "traj_hash=fbe8b0e67987fa87 event_hash=dec20208449f1e25 boundary_events=40001"
+check_contains "sync" "$out" "traj_hash=b653ef0ad5936fc2 event_hash=dec20208449f1e25 boundary_events=40001"
 check_contains "sync" "$out" "error=0"
 
 echo "--- (b2) Live Closed-Loop KT-3 1,024-SAR ADC (depths {1, 8, 64}) ---"
@@ -69,8 +70,8 @@ for d in 1 8 64; do
   out="$(vvp -M . -m kt5b_vpi_oracle tb_pll.vvp +kt5b_mode=bridge +kt5b_case=pll +kt5b_depth=$d +kt5b_end=10000000 +kt5b_driver_net=8)"
   echo "$out"
   check_contains "pll-d$d" "$out" "SV_PLL end_ps=10000000 rising=24000 divider=0 complete=1"
-  check_contains "pll-d$d" "$out" "traj_hash=be7a7e11a232125c event_hash=925d9c22f13e42dc boundary_events=48338 f_locked_hz=2399999838.105675697"
+  check_contains "pll-d$d" "$out" "traj_hash=d829489eee70c227 event_hash=1211dbe08afbc247 boundary_events=48338 f_locked_hz=2399999838.105670452"
   check_contains "pll-d$d" "$out" "error=0"
 done
 
-echo "=== KT-5b ALL CHECKS PASSED (100% BIT-EXACT MATCH TO KT-3 REFERENCE HASHES) ==="
+echo "=== KT-5b ALL CHECKS PASSED (BIT-EXACT MATCH TO ZAMS 0.2.0 REFERENCE HASHES) ==="

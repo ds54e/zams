@@ -41,6 +41,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
     let mut deck = load_deck(path, &flags)?;
+    crate::sim::noise::reject_unsupported(&deck, "why")?;
     let live = flags.contains_key("--live");
     let time = flags
         .get("--time")

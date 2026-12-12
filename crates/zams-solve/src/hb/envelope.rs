@@ -1,0 +1,469 @@
+//! Slow-time BDF2 on the raw charges of the fast HB collocation grid.
+use super::*;
+
+#[path = "envelope_adaptive.rs"]
+mod adaptive;
+pub use adaptive::{EnvelopeOptions, EnvelopeTrace};
+
+/// Work across the stationary initialization and all outer step attempts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnvelopeWork {
+    /// Accepted slow-time steps, excluding the initial stationary point.
+    pub outer_steps: usize,
+    /// Outer attempts discarded by the controller.
+    pub rejected_steps: usize,
+    /// HB Newton linear systems (one GMRES call each) plus direct linear HB solves.
+    pub hb_linear_solves: usize,
+}
+
+type Samples = Vec<Vec<f64>>;
+
+struct ChargeHistory {
+    previous: Samples,
+    // q[n-1] - q[n-2], at the very same carrier phases.
+    difference: Samples,
+}
+
+impl ChargeHistory {
+    fn stationary(system: &System, x: &Spectrum, n: usize) -> Result<Self> {
+        let previous = charge_samples(system, x, n)?;
+        let difference = vec![vec![0.; x[0].len()]; n];
+        Ok(Self {
+            previous,
+            difference,
+        })
+    }
+
+    fn advance(&mut self, next: Samples) {
+        for ((d, &q), &p) in self
+            .difference
+            .iter_mut()
+            .flatten()
+            .zip(next.iter().flatten())
+            .zip(self.previous.iter().flatten())
+        {
+            *d = q - p;
+        }
+        self.previous = next;
+    }
+
+    // Difference before Fourier analysis so even a very large stationary
+    // charge drops out exactly. Keep the two terms separate for scaling.
+    fn nonlinear_bdf(&self, charge: &Samples, row: usize) -> (Vec<Z>, Vec<Z>) {
+        let mut delta: Vec<_> = charge
+            .iter()
+            .zip(&self.previous)
+            .map(|(q, p)| Z::new(q[row] - p[row], 0.))
+            .collect();
+        let mut old: Vec<_> = self.difference.iter().map(|d| Z::new(d[row], 0.)).collect();
+        fft(&mut delta, false);
+        fft(&mut old, false);
+        (delta, old)
+    }
+}
+
+fn add_bdf_jacobian((g, c): &mut Jacobian, alpha: f64) -> Result<()> {
+    for i in 0..c.dim() {
+        for &(j, value) in c.row(i) {
+            if value != 0. {
+                *g.checked_entry_mut(i, j)
+                    .ok_or_else(|| error("HB envelope charge slot outside flow pattern"))? +=
+                    alpha * value;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn charge_samples(system: &System, x: &Spectrum, n: usize) -> Result<Samples> {
+    let batches = sample_grid(
+        &system.workers,
+        &synthesize(x, n),
+        Vec::new(),
+        |worker, s, batch| {
+            batch.push(worker.charges(s)?);
+            Ok(())
+        },
+    )?;
+    Ok(batches.into_iter().flatten().collect())
+}
+
+struct Step<'a> {
+    driven: &'a DrivenSystem,
+    previous: &'a [Vec<Z>],
+    older: &'a [Vec<Z>],
+    last_drive_gain: f64,
+    history: &'a ChargeHistory,
+    // Slow derivative = alpha * (q[n] - q[n-1]) - beta * (q[n-1] - q[n-2]).
+    alpha: f64,
+    beta: f64,
+}
+
+impl Step<'_> {
+    fn evaluate(&self, x: &[Vec<Z>], gain: f64, mode: SampleMode) -> Result<(Evaluation, Samples)> {
+        let n = self.history.previous.len();
+        let highest = if mode == SampleMode::Verify {
+            n / 2
+        } else {
+            x.len() - 1
+        };
+        let system = &self.driven.system;
+        let mut samples = system.phase_samples(x, gain, mode, n)?;
+        for jacobian in &mut samples.jacobians {
+            add_bdf_jacobian(jacobian, self.alpha)?;
+        }
+        let (mut e, charge) = system.balance_samples(x, gain, highest, None, samples)?;
+        let dc: Vec<_> = x[0].iter().map(|v| v.re).collect();
+        // An affine flow law may have a constant offset. Evaluate its DC
+        // term at X0 alone so no projection of the carrier enters that bin.
+        let (flow, _, _) = system.workers[0].terminal_balance(0., &dc, DcTerms::CLEAN, true)?;
+        for (row, &linear) in self.driven.devices.linear_rows.iter().enumerate() {
+            if linear {
+                self.linear_balance(&mut e, row, x, gain, flow[row]);
+            } else {
+                let (delta, old) = self.history.nonlinear_bdf(&charge, row);
+                for (h, r) in e.residual.iter_mut().enumerate() {
+                    let a = delta[h] * self.alpha;
+                    let b = old[h] * self.beta;
+                    r[row] += a - b;
+                    if h < x.len() {
+                        e.scale[h][row] += a.abs() + b.abs();
+                    }
+                }
+                e.roundoff[row].0 += self.alpha * e.roundoff[row].1;
+            }
+            let peak = e.scale[1..x.len()]
+                .iter()
+                .map(|s| s[row])
+                .fold(0., f64::max);
+            e.scale[x.len()][row] = peak;
+            if linear {
+                // A switched-off algebraic source may retain roundoff from
+                // the last active carrier. A storage row still has a BDF
+                // equation to resolve throughout the subsequent decay.
+                let switched_off = gain == 0.
+                    && self
+                        .driven
+                        .jacobian
+                        .1
+                        .row(row)
+                        .iter()
+                        .all(|&(_, c)| c == 0.);
+                let carrier_scale = if switched_off {
+                    peak.max((system.drive[row] * self.last_drive_gain).abs())
+                } else {
+                    peak
+                };
+                e.roundoff[row] = (32. * f64::EPSILON * carrier_scale, 0.);
+            }
+        }
+        if e.residual.iter().flatten().any(|r| !r.is_finite())
+            || e.scale.iter().flatten().any(|s| !s.is_finite())
+            || e.roundoff.iter().any(|(f, _)| !f.is_finite())
+        {
+            return Err(error("non-finite envelope balance"));
+        }
+        Ok((e, charge))
+    }
+
+    fn verified_charge(&self, x: &[Vec<Z>], gain: f64, n: usize) -> Result<Samples> {
+        let (e, charge) = self.evaluate(x, gain, SampleMode::Verify)?;
+        let defect = scaled_peak(
+            &e.residual,
+            &e.scale,
+            &e.roundoff,
+            self.driven.system.omega,
+            VERIFY_RTOL,
+        );
+        if defect > 1. {
+            let k = x.len() - 1;
+            return Err(error(format!(
+                "HB envelope harmonic truncation at step {n}, K={k} (scaled defect {defect:e})"
+            )));
+        }
+        Ok(charge)
+    }
+
+    fn linear_balance(&self, e: &mut Evaluation, row: usize, x: &[Vec<Z>], gain: f64, dc: f64) {
+        let system = &self.driven.system;
+        for (h, r) in e.residual.iter_mut().enumerate() {
+            let Some(state) = x.get(h) else {
+                r[row] = Z::default();
+                continue;
+            };
+            let (mut value, mut scale) = if h == 0 {
+                (Z::new(dc - system.dc_drive[row], 0.), e.scale[0][row])
+            } else {
+                let rhs = if h == 1 {
+                    system.drive[row] * gain
+                } else {
+                    Z::default()
+                };
+                linear_harmonic_balance(
+                    &self.driven.jacobian,
+                    row,
+                    h as f64 * system.omega,
+                    state,
+                    (rhs, rhs.abs()),
+                )
+            };
+            for &(j, cap) in self.driven.jacobian.1.row(row) {
+                let previous = self.previous[h][j];
+                let a = ((state[j] - previous) * cap) * self.alpha;
+                let b = ((previous - self.older[h][j]) * cap) * self.beta;
+                value += a - b;
+                scale += a.abs() + b.abs();
+            }
+            r[row] = value;
+            e.scale[h][row] = e.scale[h][row].max(scale);
+        }
+    }
+}
+
+impl HbNewton for Step<'_> {
+    type Gain = f64;
+
+    fn newton_sample(&self, x: &[Vec<Z>], gain: f64, mode: SampleMode) -> Result<NewtonSample> {
+        let (e, _) = self.evaluate(x, gain, mode)?;
+        let converged = mode == SampleMode::Newton
+            && scaled_peak(
+                &e.residual,
+                &e.scale,
+                &e.roundoff,
+                self.driven.system.omega,
+                1e-11,
+            ) <= 1.;
+        Ok(NewtonSample {
+            residual: e.residual,
+            jacobians: e.jacobians,
+            converged,
+        })
+    }
+
+    fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum {
+        self.driven.system.product(x, jacobians)
+    }
+
+    fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {
+        self.driven.system.factor(blocks, jacobians)
+    }
+}
+
+impl Circuit {
+    /// RF circuit envelope on a uniform slow-time grid. Each entry of `gains`
+    /// multiplies the SIN sources' carrier amplitudes, preserving their phases
+    /// and DC offsets. Result `n` contains the normalized Fourier coefficients
+    /// at slow time `n * dtau` (seconds), with a common carrier phase origin.
+    ///
+    /// The first point and prehistory are stationary at `gains[0]`. Subsequent
+    /// points use implicit BDF2 on charge at each RF phase. Requires a lumped
+    /// driven circuit and slow-grid Nyquist frequency at most `f0 / 4`.
+    pub fn hb_envelope(
+        &self,
+        f0: f64,
+        k: usize,
+        dtau: f64,
+        gains: &[f64],
+    ) -> Result<Vec<HarmonicBalance>> {
+        Ok(self.hb_envelope_with_work(f0, k, dtau, gains)?.0)
+    }
+
+    /// Uniform envelope with the same work accounting as the adaptive solver.
+    pub fn hb_envelope_with_work(
+        &self,
+        f0: f64,
+        k: usize,
+        dtau: f64,
+        gains: &[f64],
+    ) -> Result<(Vec<HarmonicBalance>, EnvelopeWork)> {
+        self.solve_envelope(f0, k, dtau, gains, self.hb_transient_control)
+    }
+
+    fn validate_lumped_envelope(&self) -> Result<()> {
+        if !self.core.tlines.is_empty()
+            || !self.core.delay_taps.is_empty()
+            || !self.channels.is_empty()
+        {
+            return Err(error(
+                "HB envelope does not support distributed or delay elements",
+            ));
+        }
+        Ok(())
+    }
+
+    fn initial_envelope(
+        &self,
+        f0: f64,
+        k: usize,
+        gain: f64,
+        unsupported: Option<&str>,
+    ) -> Result<(DrivenSystem, Spectrum, usize)> {
+        let (mut driven, seed) = self.driven_hb(f0, k, unsupported)?;
+        let carrier = driven.system.drive.clone();
+        for z in &mut driven.system.drive {
+            *z = *z * gain;
+        }
+        let (initial, solves) = driven.stationary_counted(seed)?;
+        driven.system.drive = carrier;
+        Ok((driven, initial, solves))
+    }
+
+    fn solve_envelope(
+        &self,
+        f0: f64,
+        k: usize,
+        dtau: f64,
+        gains: &[f64],
+        unsupported: Option<&str>,
+    ) -> Result<(Vec<HarmonicBalance>, EnvelopeWork)> {
+        self.validate_lumped_envelope()?;
+        let inv_two_dt = 0.5 / dtau;
+        if !(dtau.is_finite() && dtau > 0. && inv_two_dt <= f0 / 4.) {
+            return Err(error(
+                "HB envelope requires finite dtau > 0 and 1/(2*dtau) <= f0/4",
+            ));
+        }
+        if gains.is_empty() || gains.iter().any(|g| !g.is_finite()) {
+            return Err(error(
+                "HB envelope requires a nonempty sequence of finite drive gains",
+            ));
+        }
+        let (driven, initial, solves) = self.initial_envelope(f0, k, gains[0], unsupported)?;
+        let system = &driven.system;
+        let point = |harmonics| HarmonicBalance {
+            frequency_hz: f0,
+            harmonics,
+            fft_size: system.n,
+        };
+        let mut history = ChargeHistory::stationary(system, &initial, system.n)?;
+        // Linear laws cannot generate omitted harmonics. For nonlinear laws
+        // maintain separate history sampled on the independent verification grid.
+        let mut check = if system.workers[0].traits().nonlinear() {
+            Some(ChargeHistory::stationary(
+                system,
+                &initial,
+                verification_size(system.n),
+            )?)
+        } else {
+            None
+        };
+        let mut blocks = Blocks::new(&driven.jacobian.0, k + 1)?;
+        let mut points = Vec::with_capacity(gains.len());
+        points.push(point(initial));
+        let mut last_drive_gain = gains[0];
+        for (n, &gain) in gains.iter().enumerate().skip(1) {
+            if gain != 0. {
+                last_drive_gain = gain;
+            }
+            let step = Step {
+                driven: &driven,
+                previous: &points[n - 1].harmonics,
+                last_drive_gain,
+                older: &points[n.saturating_sub(2)].harmonics,
+                history: &history,
+                alpha: 3. * inv_two_dt,
+                beta: inv_two_dt,
+            };
+            let x = step.newton(points[n - 1].harmonics.clone(), gain, &mut blocks)?;
+            if let Some(history) = &mut check {
+                let verify = Step { history, ..step };
+                history.advance(verify.verified_charge(&x, gain, n)?);
+            }
+            history.advance(charge_samples(system, &x, system.n)?);
+            points.push(point(x));
+        }
+        let work = EnvelopeWork {
+            outer_steps: points.len() - 1,
+            hb_linear_solves: solves + blocks.linear_solves,
+            rejected_steps: 0,
+        };
+        Ok((points, work))
+    }
+}
+
+impl Simulator {
+    /// Run [`Circuit::hb_envelope`] under this simulator's analysis controls.
+    pub fn hb_envelope(
+        &self,
+        f0: f64,
+        k: usize,
+        dtau: f64,
+        gains: &[f64],
+    ) -> Result<Vec<HarmonicBalance>> {
+        if !self.guards.is_empty() {
+            return Err(error("HB envelope does not support guards"));
+        }
+        Ok(self
+            .circuit
+            .solve_envelope(f0, k, dtau, gains, self.config.hb_unsupported_control())?
+            .0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AnalyticWaveform, CircuitBuilder, NonlinearCapacitor};
+
+    #[test]
+    fn missing_envelope_charge_slot_is_an_error() {
+        let mut g = Matrix::new(2);
+        g.add(1, 1, 1.);
+        g.freeze();
+        let mut c = Matrix::new(2);
+        c.add(1, 0, 1.);
+        let err = add_bdf_jacobian(&mut (g, c), 1.).unwrap_err();
+        assert!(err.to_string().contains("outside flow pattern"));
+    }
+
+    #[test]
+    fn envelope_jacobian_matches_residual_directional_derivative() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        let z = b.node("z");
+        b.resistor(a, GROUND, 2.);
+        b.resistor(z, GROUND, 5.);
+        b.nonlinear_capacitor(NonlinearCapacitor::new(a, z, 0.8, 0.25));
+        let source = AnalyticWaveform::parse("sin", &[0., 1., 1.], 0.01, 1.)?;
+        b.current(GROUND, a, Source::Analytic(source));
+        let (driven, mut x) = b.build()?.driven_hb(1., 2, None)?;
+        let system = &driven.system;
+        let history = ChargeHistory::stationary(system, &x, system.n)?;
+        let initial = x.clone();
+        let step = Step {
+            driven: &driven,
+            previous: &initial,
+            last_drive_gain: 0.,
+            older: &initial,
+            history: &history,
+            alpha: 0.75,
+            beta: 0.25,
+        };
+        x[0][a.0] = Z::new(0.75, 0.);
+        x[1][z.0] = Z::new(0.5, 0.2);
+        let direction = unpack(&[0.3, 0.1, -0.5, 0.8, 0.2, 0.4, 0.1, -0.2, 0.6, 0.7], 2);
+        let (at_x, _) = step.evaluate(&x, 1., SampleMode::Newton)?;
+        let product = pack(&step.product(&direction, &at_x.jacobians));
+        let residual = |eps: f64| -> Result<Vec<f64>> {
+            let mut trial = x.clone();
+            for (v, &d) in trial.iter_mut().flatten().zip(direction.iter().flatten()) {
+                *v += d * eps;
+            }
+            Ok(pack(
+                &step
+                    .evaluate(&trial, 1., SampleMode::LineSearch)?
+                    .0
+                    .residual,
+            ))
+        };
+        let eps = 1e-5;
+        for ((plus, minus), exact) in residual(eps)?.iter().zip(residual(-eps)?).zip(product) {
+            let finite_difference = (plus - minus) / (2. * eps);
+            assert!(
+                (exact - finite_difference).abs() < 1e-8,
+                "{exact} vs {finite_difference}"
+            );
+        }
+        Ok(())
+    }
+}

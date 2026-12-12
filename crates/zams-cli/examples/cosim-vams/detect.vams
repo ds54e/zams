@@ -1,0 +1,7 @@
+module threshold(input electrical trig, output electrical flag);
+  integer seen;
+  analog begin
+    @(cross(V(trig) - 0.5, +1)) seen = 1;
+    V(flag) <+ transition(seen, 12p, 18p);
+  end
+endmodule

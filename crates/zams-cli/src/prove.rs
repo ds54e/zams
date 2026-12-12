@@ -208,11 +208,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .get("--json-out")
         .map(|p| output_path(Path::new(p)))
         .transpose()?;
+    let ex = Experiment::load(&netlist, &s, &witness, json.as_deref())?;
     let binary = ngspice47(bundle)?;
     if witness == binary || json.as_deref() == Some(&binary) {
         return Err("output would overwrite the ngspice oracle".into());
     }
-    let ex = Experiment::load(&netlist, &s, &witness, json.as_deref())?;
     let (boundary, shifts) = ex.boundaries()?;
     let cycle = boundary.cycle;
     let beta = boundary.pass + (boundary.fail - boundary.pass) * 0.5;

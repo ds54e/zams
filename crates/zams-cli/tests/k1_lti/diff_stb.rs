@@ -1,0 +1,293 @@
+use super::*;
+
+// Form the modal two-port with the opposite pair shorted. In that mode the
+// return and drive voltages coincide, and their two currents sum to zero.
+fn schur_gain(y: [[Z; 4]; 4], mode: usize) -> Z {
+    let sign = [-1., 1.][mode];
+    let block = |i: usize, j: usize, left: f64, right: f64| {
+        let (r, c) = (2 * i, 2 * j);
+        (y[r][c] + y[r][c + 1] * right + y[r + 1][c] * left + y[r + 1][c + 1] * (left * right))
+            * 0.5
+    };
+    let mut shorted = real(0.);
+    for i in 0..2 {
+        for j in 0..2 {
+            shorted += block(i, j, -sign, -sign);
+        }
+    }
+    let reduced = |i, j| {
+        let through = block(i, 0, sign, -sign) + block(i, 1, sign, -sign);
+        let back = block(0, j, -sign, sign) + block(1, j, -sign, sign);
+        block(i, j, sign, sign) - through * back / shorted
+    };
+    (reduced(0, 1) + reduced(1, 0)) / (reduced(0, 0) + reduced(1, 1))
+}
+
+const PROBES: &str = "Vp rp dp dc 0\nVn rn dn 0";
+#[test]
+fn asymmetric_four_port_with_closed_complementary_mode() {
+    let bench = Bench::new("diff-schur");
+    let body = format!(
+        "Asymmetric four port
+Rp rp 0 1k
+Rn rn 0 500
+Rdp dp 0 250
+Rdn dn 0 2k
+Gp rp 0 dp 0 53m
+Gn rn 0 dn 0 3m
+Gr dn 0 rp 0 2m
+Cp rp 0 100n
+Cn rn 0 3n
+Iexternal rp 0 dc 0 ac 37
+{PROBES}
+.stb Vp dec 8 1 1meg"
+    );
+    let args = ["--diff-probes", "VP,vn"];
+    let rows = bench.cli(&body, "stb", &args);
+    assert_eq!(rows.len(), 49);
+    let serial = bench.cli(
+        &body,
+        "stb",
+        &[args.as_slice(), &["--threads", "1"]].concat(),
+    );
+    let mut worst: f64 = 0.;
+    for (row, serial) in rows.iter().zip(serial) {
+        assert!(row
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(serial.iter().map(|x| x.to_bits())));
+        let w = row[0] * TAU;
+        let mut y = [[Z::default(); 4]; 4];
+        y[0][0] = Z::new(1e-3, w * 100e-9);
+        y[1][1] = Z::new(2e-3, w * 3e-9);
+        y[2][2] = real(4e-3);
+        y[3][3] = real(0.5e-3);
+        y[0][2] = real(53e-3);
+        y[1][3] = real(3e-3);
+        y[3][0] = real(2e-3);
+        for mode in 0..2 {
+            let expected = schur_gain(y, mode);
+            let actual = phasor(&row[8 * mode..]);
+            worst = worst.max((actual - expected).abs());
+        }
+    }
+    assert!(worst < 1e-9, "worst absolute gain error {worst:e}");
+    let out = bench.output(&body, "stb", &args);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: mode conversion"));
+    let balanced = format!(
+        "Balanced two ports
+Rp rp 0 1k
+Rn rn 0 1k
+Rdp dp 0 2k
+Rdn dn 0 2k
+Gp rp 0 dp 0 6m
+Gn rn 0 dn 0 6m
+{PROBES}
+.stb Vp lin 1 1 1"
+    );
+    let with_units = balanced.replace(PROBES, "Vp rp dp dc 0V\nVn rn dn 0mV");
+    assert_eq!(
+        bench.output(&with_units, "stb", &args).stdout,
+        bench.output(&balanced, "stb", &args).stdout
+    );
+    let out = bench.output(&balanced, "stb", &args);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning: mode conversion"));
+    let row = &bench.cli(&balanced, "stb", &args)[0];
+    assert!((row[1] - 4.).abs() < 1e-12 && (row[9] - 4.).abs() < 1e-12);
+    assert!(row[17] < 1e-12 && row[18] < 1e-12);
+}
+
+#[test]
+fn both_modes_report_gain_and_phase_margins_for_three_poles() {
+    // Each matched half has T = 4/(1+s*1ms)^3. Its unwrapped phase
+    // passes -180 degrees at sqrt(3)/(2*pi*1ms), where |T| = 1/2.
+    let bench = Bench::new("diff-three-poles");
+    let circuit = format!(
+        "Three buffered poles per leg
+.subckt loop r d
+Rin d 0 1k
+Rout r 0 1k
+Ea a 0 d 0 1
+Ra a b 1k
+Ca b 0 1u
+Eb c 0 b 0 1
+Rb c e 1k
+Cb e 0 1u
+Ec f 0 e 0 1
+Rc f g 1k
+Cc g 0 1u
+Gout r 0 g 0 8m
+.ends
+Xp rp dp loop
+Xn rn dn loop
+{PROBES}"
+    );
+    let rows = bench.cli(
+        &circuit,
+        "stb",
+        &[
+            "--diff-probes",
+            "Vp,Vn",
+            "--start",
+            "1",
+            "--stop",
+            "1e5",
+            "--points",
+            "501",
+        ],
+    );
+    let omega = (4_f64.powf(2. / 3.) - 1.).sqrt();
+    for offset in [0, 8] {
+        let pm: Vec<_> = rows.iter().filter(|r| r[offset + 6].is_finite()).collect();
+        let gm: Vec<_> = rows.iter().filter(|r| r[offset + 8].is_finite()).collect();
+        assert_eq!((pm.len(), gm.len()), (1, 1));
+        assert!((pm[0][offset + 5] - omega * 1e3 / TAU).abs() < 0.03);
+        assert!((pm[0][offset + 6] - (180. - 3. * omega.atan().to_degrees())).abs() < 0.02);
+        assert!((gm[0][offset + 7] - 3_f64.sqrt() * 1e3 / TAU).abs() < 0.03);
+        assert!((gm[0][offset + 8] - 20. * 2_f64.log10()).abs() < 0.01);
+    }
+}
+
+#[test]
+fn diff_stb_rejects_invalid_probe_pairs() {
+    let bench = Bench::new("diff-validation");
+    for (probe, pair) in [
+        ("Vp rp dp 0", "Vp"),
+        ("Vp rp dp 0", "vp,VP"),
+        ("Vp rp dp 0", "vp,missing"),
+        ("Vp rp dp 0.1", "vp,vn"),
+        ("Vp rp dp DC 1mV", "vp,vn"),
+        ("Vp 0 dp 0", "vp,vn"),
+        ("Ip rp dp 0", "ip,vn"),
+    ] {
+        let body = format!("probe validation\n{probe}\nVn rn dn 0\n.stb Vn lin 1 1 1");
+        let out = bench.output(&body, "stb", &["--diff-probes", pair]);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{probe}, {pair}"
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("probe"));
+    }
+}
+
+#[test]
+#[ignore = "requires third_party/osdi SG13G2 PSP103 model library and ngspice-47"]
+fn ngspice47_sg13g2_ota_cmfb_four_excitations() {
+    let bench = Bench::new("diff-sg13g2");
+    let bundle = osdi_dir::osdi_dir();
+    let corner = bundle.join("pdk_models/ihp-sg13g2-models/models/cornerMOSlv.lib");
+    let library = bundle.join("osdi/psp103.osdi");
+    let setup = format!("pre_osdi {}", library.display());
+    // Both differential pairs use the foundry device. The error amplifier
+    // compares the sensed common-mode voltage to Vref and drives both loads.
+    let ota = format!(
+        "Fully differential OTA with a common-mode error amplifier
+.lib {} mos_tt
+.options temp=27 reltol=1e-8 vntol=1e-10 abstol=1e-14
+Vdd dd 0 1.2
+Vref ref 0 0.7
+Itail tail 0 50u
+Xip rp dp tail 0 sg13_lv_nmos w=8u l=0.34u
+Xin rn dn tail 0 sg13_lv_nmos w=8u l=0.34u
+Xlp rp fb dd dd sg13_lv_pmos w=8u l=0.34u
+Xln rn fb dd dd sg13_lv_pmos w=8u l=0.34u
+Rsp dp sense 200k
+Rsn dn sense 200k
+Icm cmtail 0 50u
+Xcm dd sense cmtail 0 sg13_lv_nmos w=8u l=0.34u
+Xref fb ref cmtail 0 sg13_lv_nmos w=8u l=0.34u
+Rf dd fb 16k
+Cf fb 0 1p
+Cp rp 0 6p
+Cn rn 0 2p",
+        corner.display()
+    );
+    let closed = format!("{ota}\n{PROBES}");
+    let grid = "dec 60 1k 10G";
+    let rows = bench.cli(
+        &format!("{closed}\n.stb Vp {grid}"),
+        "stb",
+        &[
+            "--diff-probes",
+            "Vp,Vn",
+            "--osdi",
+            library.to_str().unwrap(),
+        ],
+    );
+    let ports = ["rp", "rn", "dp", "dn"];
+    // Bias every clamped port to ngspice's own closed-loop OP. Opening the
+    // probes at DC would move the PSP103 devices to a different linearization.
+    let bias = &bench.oracle(&closed, &setup, "op", "v(rp) v(rn) v(dp) v(dn)")[0][1..];
+    assert_eq!(bias.len(), 4);
+    let columns: Vec<_> = (0..4)
+        .map(|j| {
+            let mut deck = ota.clone();
+            for (i, port) in ports.iter().enumerate() {
+                deck.push_str(&format!(
+                    "\nV{i} {port} 0 DC {:.17e} AC {}",
+                    bias[i],
+                    usize::from(i == j)
+                ));
+            }
+            bench.oracle(
+                &deck,
+                &setup,
+                &format!("ac {grid}"),
+                "i(v0) i(v1) i(v2) i(v3)",
+            )
+        })
+        .collect();
+    assert!(rows.len() > 400);
+    assert!(columns.iter().all(|c| c.len() == rows.len()));
+    let mut reference = [Vec::new(), Vec::new()];
+    for (k, row) in rows.iter().enumerate() {
+        let y = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let c = &columns[j][k];
+                assert!((c[0] / row[0] - 1.).abs() < 1e-10);
+                Z::new(-c[1 + 2 * i], -c[2 + 2 * i])
+            })
+        });
+        for (m, trace) in reference.iter_mut().enumerate() {
+            let expected = schur_gain(y, m);
+            let actual = phasor(&row[8 * m..]);
+            assert!(
+                (actual - expected).abs() < 1e-3 * expected.abs().max(1e-6),
+                "mode {m} at {} Hz: {actual:?} vs ngspice {expected:?}",
+                row[0]
+            );
+            trace.push(expected);
+        }
+    }
+    for (mode, trace) in reference.iter().enumerate() {
+        let mut expected = Vec::new();
+        let mut phase = trace[0].im.atan2(trace[0].re).to_degrees();
+        for z in trace.windows(2) {
+            let step = z[1] / z[0];
+            let delta = step.im.atan2(step.re).to_degrees();
+            if (z[0].abs() > 1.) != (z[1].abs() > 1.) {
+                let weight = -z[0].abs().ln() / (z[1].abs() / z[0].abs()).ln();
+                expected.push(180. + phase + weight * delta);
+            }
+            phase += delta;
+        }
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|r| r[6 + 8 * mode])
+            .filter(|p| p.is_finite())
+            .collect();
+        assert!(
+            !expected.is_empty(),
+            "mode {mode} needs a measured crossing"
+        );
+        assert_eq!(actual.len(), expected.len());
+        for (zams, ngspice) in actual.into_iter().zip(expected) {
+            let error = (zams - ngspice).abs();
+            println!(
+                "{} PM: zams {zams:.6} deg, ngspice-47 {ngspice:.6} deg, error {error:.3e} deg",
+                ["DM", "CM"][mode]
+            );
+            assert!(error <= 0.05);
+        }
+    }
+}

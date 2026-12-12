@@ -158,7 +158,7 @@ impl PeriodicOrbit {
         }
         if !matches!(sim.config.method, Method::BackwardEuler | Method::TrBdf2)
             || sim.circuit.has_delay_history()
-            || sim.guards.iter().any(|g| g.tx != 0.)
+            || sim.guards.iter().any(|g| g.tx != 0. || g.tx_x != 0.)
         {
             return Err(error(
                 "Floquet requires a one-step BE or TR-BDF2 state without delayed history",
@@ -231,8 +231,8 @@ mod arnoldi;
 // Smooth forced analyses share the same implicit stage factors in both directions.
 #[path = "monodromy.rs"]
 mod shooting;
-pub(crate) use shooting::gmres;
+pub(crate) use shooting::{gmres, gmres_with_rtol};
 pub use shooting::{
     AutonomousOrbit, AutonomousShooting, ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum,
-    PacPoint, PhaseDiffusion, Shooting,
+    PacPoint, PhaseDiffusion, PstbReport, Shooting,
 };
