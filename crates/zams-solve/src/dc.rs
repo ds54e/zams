@@ -6,6 +6,102 @@ use std::sync::atomic::Ordering;
 
 pub(super) type Blocks = Vec<Vec<(usize, usize)>>;
 
+// Sum a linear leaf's KCL into its neighbour before adding device
+// tangents. This removes the series conductance from the neighbour's
+// diagonal, so even a junction conductance below one ulp survives.
+// The leaf equation itself still determines the actual voltage drop.
+#[derive(Debug)]
+pub(super) struct Leaf {
+    row: usize,
+    parent: usize,
+    diagonal: usize,
+    coupling: usize,
+    reduced_diagonal: f64,
+}
+
+impl Leaf {
+    pub(super) fn find(core: &Core, pattern: &Matrix) -> Vec<Self> {
+        if core.traits.osdi || core.devices.is_empty() || !core.shorts.is_empty() {
+            return Vec::new();
+        }
+        let mut nonlinear = vec![false; pattern.dim()];
+        for node in core
+            .devices
+            .iter()
+            .flat_map(|d| d.0.nodes())
+            .copied()
+            .chain(core.diodes.iter().flat_map(|d| [d.p, d.n]))
+        {
+            if node != GROUND {
+                nonlinear[node.0] = true;
+            }
+        }
+        // Count physical connections before rounding the matrix. Even a
+        // shunt invisible in the assembled diagonal disqualifies a leaf.
+        let mut connections = vec![0usize; pattern.dim()];
+        for &(p, n, c, d, _) in &core.linear_branches {
+            for node in [p, n, c, d] {
+                if node != GROUND {
+                    connections[node.0] += 1;
+                }
+            }
+        }
+        let mut leaves = Vec::new();
+        for &(p, n, r) in &core.resistors {
+            if p == GROUND || n == GROUND || nonlinear[p.0] == nonlinear[n.0] {
+                continue;
+            }
+            let (row, parent) = if nonlinear[p.0] {
+                (n.0, p.0)
+            } else {
+                (p.0, n.0)
+            };
+            let g = 1. / r;
+            if connections[row] == 2
+                && pattern.row(row).len() == 2
+                && core.g.get(row, row) == g
+                && core.g.get(row, parent) == -g
+                && core.g.get(parent, row) == -g
+                && core.g.get(parent, parent) != 0.
+            {
+                connections[row] = 0;
+                leaves.push(Self {
+                    row,
+                    parent,
+                    diagonal: pattern.slot(parent, parent),
+                    coupling: pattern.slot(parent, row),
+                    reduced_diagonal: 0.,
+                });
+            }
+        }
+        if !leaves.is_empty() {
+            // Reassemble without the eliminated branches. Subtracting g
+            // from the rounded diagonal loses sub-ulp drain leakage.
+            let mut diagonal = vec![0.; pattern.dim()];
+            for &(p, n, c, d, g) in &core.linear_branches {
+                if [p, n].iter().any(|i| *i != GROUND && connections[i.0] == 0) {
+                    continue;
+                }
+                for (i, j, gain) in [(p, c, g), (p, d, -g), (n, c, -g), (n, d, g)] {
+                    if i != GROUND && i == j {
+                        diagonal[i.0] += gain;
+                    }
+                }
+            }
+            for leaf in &mut leaves {
+                leaf.reduced_diagonal = diagonal[leaf.parent];
+            }
+        }
+        leaves
+    }
+
+    pub(super) fn reduce(&self, entries: &mut [(usize, f64)], rhs: &mut [f64]) {
+        rhs[self.parent] += rhs[self.row];
+        entries[self.diagonal].1 = self.reduced_diagonal;
+        entries[self.coupling].1 = 0.;
+    }
+}
+
 pub(super) const LANES: usize = 20;
 const DC_MODE: EvalMode = EvalMode {
     analysis: Analysis::Dc,
@@ -140,7 +236,7 @@ impl Circuit {
             .map_err(Clone::clone)
     }
 
-    fn dc_newton(
+    pub(super) fn dc_newton(
         &self,
         t: f64,
         x: &[f64],
@@ -205,10 +301,24 @@ impl Circuit {
         if !self.traits().nonlinear() || direct.as_ref().is_err_and(is_fatal_osdi_error) {
             return direct.map_err(|e| self.diagnose_dc_failure(t, terms, e));
         }
+        let cold_sweep = terms.cold_init && terms.swept.is_some() && self.traits().osdi;
         let terms = DcTerms {
             cold_init: false,
             ..terms
         };
+        // The first native sweep point has no preceding bias. Try a short
+        // shunt ladder in the caller's arenas before cloning models.
+        if cold_sweep {
+            let warm = search.warm_start(guess, terms);
+            if let Ok(root) = warm {
+                self.workspace.lock().unwrap().dc_stats.stage = 1;
+                return Ok(root);
+            }
+            self.native_restore(history)?;
+            if warm.as_ref().is_err_and(is_fatal_osdi_error) {
+                return warm;
+            }
+        }
         // Each clone owns native arenas and LU storage. On large decks spend the
         // whole budget inside one fresh clone, in portfolio order even at 1T.
         let workers = search.workers;
@@ -415,6 +525,27 @@ impl<'a> DcSearch<'a> {
         }
         w.dc_stats.iterations += 1;
         Ok(w.matrix.clone())
+    }
+
+    fn warm_start(&self, seed: &[f64], terms: DcTerms) -> Result<Vec<f64>> {
+        let mut x = seed.to_vec();
+        for g in [1e-3, 1e-4, 1e-5, 1e-6] {
+            x = self.newton(
+                &x,
+                DcTerms {
+                    g,
+                    watchdog: false,
+                    ..terms
+                },
+            )?;
+        }
+        let root = self.newton(&x, terms)?;
+        // Check the unshunted equations from the original limiter history.
+        self.resume()?;
+        if !self.circuit.dc_balanced(self.t, &root, terms)? {
+            return Err(error("DC residual exceeds tolerance after Gmin warm start"));
+        }
+        Ok(root)
     }
 
     fn gmin(&self, seed: &[f64], g: f64) -> Result<Vec<f64>> {

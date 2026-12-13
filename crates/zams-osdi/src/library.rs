@@ -79,6 +79,7 @@ pub(crate) struct Model {
 
 pub struct OsdiLibrary {
     pub(crate) explicit_residuals: bool,
+    pub(crate) stateless_instance: bool,
     version: AbiVersion,
     file_hash: Option<u64>,
     pub(crate) models: Vec<Model>,
@@ -142,8 +143,11 @@ impl OsdiLibrary {
     /// and movable between threads. After `setup_model`, instance setup, reads and
     /// evaluation must support concurrent access to the same immutable model.
     /// Instance setters must only change instance data. Instance padding may be
-    /// uninitialized. The instance may contain only value data except for declared Jacobian slots and
-    /// immutable scalar string parameter slots exposed by access. OSDI does not
+    /// uninitialized. The instance may contain only value data except for declared Jacobian slots,
+    /// immutable scalar string slots and self-relative scratch in an opted-in
+    /// stateless instance. A nonzero ZAMS_OSDI_STATELESS_INSTANCE guarantees
+    /// that only OSDI states carry history and private pointers are rebound
+    /// after relocation. OSDI does not
     /// describe private pointers, external mutable state, or an instance destructor.
     /// Native code may not retain temporary arguments or change registered callbacks.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Arc<Self>> {
@@ -215,6 +219,9 @@ impl OsdiLibrary {
                 version,
                 // Opt-in for DSOs whose F and Q are independent of Jacobian flags.
                 explicit_residuals: lib.get::<Data>(b"ZAMS_OSDI_EXPLICIT_RESIDUALS").is_ok(),
+                stateless_instance: lib
+                    .get::<*const u32>(b"ZAMS_OSDI_STATELESS_INSTANCE")
+                    .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p != 0),
                 file_hash: path
                     .as_ref()
                     .parent()

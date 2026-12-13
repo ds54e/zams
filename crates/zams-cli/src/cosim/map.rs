@@ -531,10 +531,12 @@ impl Map {
             }
             .ok_or_else(|| format!("unknown or ambiguous island for power rail {:?}", rail.name))?;
             let deck = &mut decks[owner].1;
+            // Spectre instance aliases apply only to the branch, even when
+            // a rail or reference node shares the source's name.
             for m in crate::measure::Measure::rail(
                 &rail.name,
-                deck.name(&rail.node),
-                deck.name(&rail.reference),
+                &rail.node,
+                &rail.reference,
                 deck.name(&rail.branch),
             ) {
                 if deck

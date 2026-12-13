@@ -84,6 +84,24 @@ impl BlochCell {
             },
         )?;
         resistances.check(sim.time, &sim.x)?;
+        // Bloch phases multiply these exact Jacobian entries. A path via
+        // another node (or a branch unknown) does not couple the sectors.
+        // A switched link may be open at the period boundary.
+        let end = sim.time + period;
+        loop {
+            let (flow, charge) = sim.circuit.transient_jacobians(sim.time, &sim.x)?;
+            if seam.iter().all(|e| {
+                flow.get(e.row.0, e.column.0) != 0. || charge.get(e.row.0, e.column.0) != 0.
+            }) {
+                break;
+            }
+            if sim.time >= end {
+                return Err(
+                    "--seam requires a direct reciprocal coupling between its endpoints".into(),
+                );
+            }
+            sim.step(end)?;
+        }
         Ok(Self { orbit, seam })
     }
 

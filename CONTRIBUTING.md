@@ -1,4 +1,4 @@
-# Contributing to zams
+# Contributing to Zams
 
 For a simulation bug, share the smallest redistributable deck that shows the
 problem. Include the command, `zams --version`, host, model versions, expected
@@ -34,6 +34,8 @@ which live checks you ran and which inputs you used. See
 
 ## Open a pull request
 
+- Use Zams for the project name in prose and headings, lowercase `zams` for
+  the CLI, crates, URLs and JSON keys, and `ZAMS_*` for environment variables.
 - Describe the behavior change and include a regression test. For numerical
   changes, explain the reference, error measure and tolerance. Include the
   seed and thread count for statistical or parallel results.

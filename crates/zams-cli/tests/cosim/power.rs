@@ -22,6 +22,38 @@ fn power_only_map_reports_differential_supply_power() {
 }
 
 #[test]
+fn spectre_supply_aliases_only_rename_rail_branches() {
+    for decoy in ["", "other (v__supply 0) vsource dc=5"] {
+        let b = Bench::new();
+        b.put("dut.sv", "module sar; endmodule");
+        b.put(
+            "dut.scs",
+            &format!(
+                "simulator lang=spectre
+reference (reference 0) vsource dc=1 mag=1
+supply (supply reference) vsource dc=1 mag=1
+load (supply reference) resistor r=1k
+{decoy}
+zero (v__reference 0) vsource dc=0
+run tran step=1p stop=8p"
+            ),
+        );
+        b.put(
+            "map.json",
+            r#"{"power_rails":[{"name":"load","node":"supply","ref_node":"reference","branch":"supply"}]}"#,
+        );
+        let report = success(b.cosim("dut.scs", &[]));
+        let energy: f64 = report
+            .lines()
+            .find_map(|s| s.strip_prefix("rail_load_energy_j = "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((energy / 8e-15 - 1.).abs() < 1e-10, "{report}");
+    }
+}
+
+#[test]
 fn committed_supply_energy_charge_and_power() {
     for reference in ["0", "PWL(0 2 32p 3 64p 2)"] {
         let b = Bench::new();

@@ -415,3 +415,57 @@ fn streamed_json_rows_remain_ordered_across_worker_buffers() {
         assert_eq!(row.at(2), 2.);
     }
 }
+
+#[test]
+fn invalid_initial_parameter_draw_keeps_later_trials_and_indices() {
+    let d = Deck::new();
+    let deck = "sampled source
+.param offset=agauss(0.5,0.2,1)
+Vdie die 0 {offset}
+.end";
+    let args = ["--param-seed", "2", "--probe", "v(die)"];
+    d.write(deck);
+    let draws = d.mc("dc", &args);
+    // With the lower limit the mean is invalid as well. Run 2 is
+    // the first usable deck and must still appear in its original slot.
+    for limit in [0.6, 0.45] {
+        d.write(&deck.replace("{offset}", &format!("{{sqrt({limit}-offset)}}")));
+        let result = d.mc("dc", &args);
+        assert_eq!(result.lines().count(), 9);
+        assert_eq!(result.lines().nth(1), Some("0,failed,"));
+        assert!(result.lines().nth(3).unwrap().starts_with("2,ok,"));
+        for (i, (raw, row)) in draws.lines().zip(result.lines()).skip(1).enumerate() {
+            let offset: f64 = raw.rsplit(',').next().unwrap().parse().unwrap();
+            if offset > limit {
+                assert_eq!(row, format!("{i},failed,"));
+            } else {
+                assert_eq!(row, format!("{i},ok,{}", (limit - offset).sqrt()));
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_dc_uses_the_same_last_point_as_dc() {
+    let d = Deck::new();
+    for (start, stop, step, expected) in [
+        ("1.1", "1.2", "0.05", "1.2"),
+        ("1.2", "1.1", "-0.05", "1.1"),
+        (
+            "1000000000000.1",
+            "1000000000000.2",
+            "0.05",
+            "1000000000000.2",
+        ),
+        ("1.1", "1.19", "0.05", "1.1500000000000001"),
+    ] {
+        d.write(&format!("sweep\nVin in 0 0\n.dc Vin {start} {stop} {step}"));
+        let dc = d.run("dc", &["--probe", "v(in)"]);
+        assert_eq!(dc.lines().last().unwrap(), format!("{expected},{expected}"));
+        let mc = d.mc("dc", &["--probe", "v(in)"]);
+        assert_eq!(mc.lines().count(), 9);
+        for (i, row) in mc.lines().skip(1).enumerate() {
+            assert_eq!(row, format!("{i},ok,{expected}"));
+        }
+    }
+}

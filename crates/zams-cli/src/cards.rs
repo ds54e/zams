@@ -32,10 +32,31 @@ fn file_arg(s: &str) -> Result<(&str, &str)> {
     }
 }
 pub fn split(s: &str) -> (&str, &str) {
-    s.trim()
-        .split_once(char::is_whitespace)
-        .map(|(a, b)| (a, b.trim()))
-        .unwrap_or((s.trim(), ""))
+    let s = s.trim();
+    s.split_once(char::is_whitespace)
+        .map(|(a, b)| (a, b.trim_start()))
+        .unwrap_or((s, ""))
+}
+
+// Strip comments on each physical .global line before folding continuations.
+// A dollar within a node identifier is literal.
+pub(crate) fn global_line<'a>(text: &'a str, previous: Option<&str>) -> &'a str {
+    let card = if text.starts_with('+') {
+        previous.unwrap_or("")
+    } else {
+        text
+    };
+    if !card
+        .split_whitespace()
+        .next()
+        .is_some_and(|cmd| cmd.eq_ignore_ascii_case(".global"))
+    {
+        return text;
+    }
+    let end = text
+        .char_indices()
+        .find(|&(i, c)| c == ';' || c == '$' && text[..i].ends_with(char::is_whitespace));
+    end.map_or(text, |(i, _)| text[..i].trim_end())
 }
 
 /// Translate analyses to ordinary cards. Output and vector commands belong
@@ -179,7 +200,16 @@ impl Cards {
         analysis.filter(|k| {
             matches!(
                 *k,
-                "hbmatch" | "acmatch" | "dc" | "dcmatch" | "tran" | "ac" | "stb" | "sp" | "noise"
+                "hbmatch"
+                    | "acmatch"
+                    | "dc"
+                    | "dcmatch"
+                    | "tran"
+                    | "ac"
+                    | "stb"
+                    | "sp"
+                    | "noise"
+                    | "xf"
             )
         })
     }
@@ -241,10 +271,32 @@ impl Cards {
         Ok(cards)
     }
     pub fn has_deferred_cards(&self) -> bool {
-        self.lines.iter().any(|line| {
-            let cmd = split(&line.text).0;
-            cmd.eq_ignore_ascii_case(".if") || is_include(cmd)
-        })
+        // The native parser collects globals from every definition and
+        // replaces earlier definitions. Select the hierarchy first whenever
+        // either would change the deck, including for reference runs.
+        let mut scopes = vec![BTreeSet::new()];
+        for line in &self.lines {
+            let (cmd, args) = split(&line.text);
+            if cmd.eq_ignore_ascii_case(".if")
+                || is_include(cmd)
+                || (scopes.len() > 1 && cmd.eq_ignore_ascii_case(".global"))
+            {
+                return true;
+            }
+            if cmd.eq_ignore_ascii_case(".subckt") {
+                if !scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(split(args).0.to_ascii_lowercase())
+                {
+                    return true;
+                }
+                scopes.push(BTreeSet::new());
+            } else if cmd.eq_ignore_ascii_case(".ends") && scopes.len() > 1 {
+                scopes.pop();
+            }
+        }
+        false
     }
 
     fn read_include(
@@ -300,7 +352,7 @@ impl Cards {
         let mut conditional_depth = 0usize;
         let mut subckt_depth = 0usize;
         let mut control = None;
-        let mut previous = None;
+        let mut previous = None::<usize>;
         let mut data = false;
         for (i, raw) in lines {
             let card = |text| SpiceLine {
@@ -314,6 +366,17 @@ impl Cards {
             if raw.is_empty() || raw.starts_with('*') {
                 continue;
             }
+            // The preceding card already belongs to the selected section.
+            // Fold its continuations before allocating another command name.
+            if !data && control.is_none() && raw.starts_with('+') {
+                if let Some(index) = previous {
+                    let line = &mut self.lines[index].text;
+                    let rest = global_line(raw, Some(line))[1..].trim();
+                    line.push(' ');
+                    line.push_str(rest);
+                    continue;
+                }
+            }
             let raw = if data || split(raw).0.eq_ignore_ascii_case(".data") {
                 raw.split('$').next().unwrap().trim_end()
             } else {
@@ -322,6 +385,7 @@ impl Cards {
             if raw.is_empty() {
                 continue;
             }
+            let raw = global_line(raw, previous.map(|i| self.lines[i].text.as_str()));
             let (command, args) = split(raw);
             let cmd = command.to_ascii_lowercase();
             if control.is_some() {

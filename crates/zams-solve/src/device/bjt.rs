@@ -38,6 +38,7 @@ pub struct BjtModel {
     irb: f64,
     rc: f64,
     re: f64,
+    trb: [f64; 2],
     trm: [f64; 2],
     trc: [f64; 2],
     tre: [f64; 2],
@@ -80,6 +81,7 @@ impl Default for BjtModel {
             irb: 0.,
             rc: 0.,
             re: 0.,
+            trb: [0.; 2],
             trm: [0.; 2],
             trc: [0.; 2],
             tre: [0.; 2],
@@ -139,7 +141,7 @@ impl BjtModel {
         }
         let signed = matches!(
             name.as_str(),
-            "xti" | "xtb" | "trm1" | "trm2" | "trc1" | "trc2" | "tre1" | "tre2"
+            "xti" | "xtb" | "trb1" | "trb2" | "trm1" | "trm2" | "trc1" | "trc2" | "tre1" | "tre2"
         );
         let slot = match name.as_str() {
             "is" => &mut self.isat,
@@ -157,6 +159,8 @@ impl BjtModel {
             }
             "irb" => &mut self.irb,
             "re" => &mut self.re,
+            "trb1" => &mut self.trb[0],
+            "trb2" => &mut self.trb[1],
             "trm1" => &mut self.trm[0],
             "trm2" => &mut self.trm[1],
             "trc1" => &mut self.trc[0],
@@ -321,8 +325,12 @@ impl Bjt {
                 ))
             }
         };
-        model.rbm = Some(resistance(model.rbm.unwrap_or(model.rb), model.trm)?);
-        model.rb = resistance(model.rb, [0.; 2])?;
+        model.rb = resistance(model.rb, model.trb)?;
+        // An omitted RBM denotes a constant (bias-independent) base resistance.
+        model.rbm = Some(match model.rbm {
+            Some(rbm) => resistance(rbm, model.trm)?,
+            None => model.rb,
+        });
         model.check_base_resistance()?;
         model.rc = resistance(model.rc, model.trc)?;
         model.re = resistance(model.re, model.tre)?;

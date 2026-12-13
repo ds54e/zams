@@ -580,6 +580,7 @@ impl PassiveModel {
             direct: dc.into_iter().map(|v| v.re).collect(),
             modes: Vec::new(),
             scale: 1.,
+            delay_tap: None,
             through: None,
             rlgc: Some(Box::new(Distributed {
                 line: line.clone(),
@@ -695,7 +696,15 @@ impl PassiveModel {
         Err(error(format!("out-of-band RLGC transient: cannot verify segmented line through source bandwidth {band:e} Hz within the section budget")))
     }
     pub(super) fn transport_taps(&self) -> Option<(f64, &[WaveTap])> {
-        match &self.rlgc.as_ref()?.transient {
+        // Explicit distributed realizations (including legacy checkpoints)
+        // always retain their own history layout.
+        let Some(physical) = &self.rlgc else {
+            return self
+                .delay_tap
+                .as_ref()
+                .map(|tap| (tap.0, std::slice::from_ref(tap)));
+        };
+        match &physical.transient {
             Transient::PureDelay { tap } => Some((tap[0].0, tap)),
             Transient::Segmented(line) => Some((line.td, &line.taps)),
             _ => None,

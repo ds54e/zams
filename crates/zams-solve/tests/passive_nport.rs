@@ -195,3 +195,88 @@ fn matched_load_transient_energy_is_in_joules() -> Result<()> {
     assert!((sim.passive_channel_energy(id) - joules).abs() < joules * 1e-12);
     Ok(())
 }
+
+#[test]
+fn switched_matched_through_preserves_the_flight_front() -> Result<()> {
+    const TD: f64 = 2e-9;
+    let run = |model: Option<&PassiveModel>, h: f64, adaptive: bool| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [rail, gate, tx, rx] = ["rail", "gate", "tx", "rx"].map(|s| b.node(s));
+        b.voltage(rail, GROUND, Source::Dc(1.));
+        b.voltage(gate, GROUND, Source::Pwl(vec![(0., 0.), (1.8e-9, 1.)]));
+        b.switch(Switch {
+            p: rail,
+            n: tx,
+            control: Some((gate, GROUND)),
+            ron: 50.,
+            roff: 1e15,
+            threshold: 0.5,
+            hysteresis: 0.,
+            on: false,
+        });
+        b.resistor(rx, GROUND, 50.);
+        let channel = if let Some(m) = model {
+            Some(b.passive_nport(&[(tx, GROUND, 50.), (rx, GROUND, 50.)], Arc::new(m.clone()))?)
+        } else {
+            b.tline(Tline {
+                p1: tx,
+                n1: GROUND,
+                p2: rx,
+                n2: GROUND,
+                z0: 50.,
+                td: TD,
+            })?;
+            None
+        };
+        let cfg = Config {
+            initial_step: h,
+            max_step: h,
+            adaptive,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        sim.advance(2.8e-9)?;
+        let mut disk = vec![];
+        sim.save_analog(&mut disk)?;
+        let mut arrival = None;
+        while sim.time < 3.1e-9 {
+            let (s, _) = sim.step(3.1e-9)?;
+            if sim.voltage(rx) > 0.25 && arrival.is_none() {
+                arrival = Some(sim.time);
+                assert!(s.last[rx.0].abs() < 1e-12);
+            }
+            if let Some(id) = channel {
+                let e = sim.passive_channel_energy(id);
+                assert!((-1e-24..=1.01e-11).contains(&e), "{e}");
+            }
+        }
+        let hash = sim.trajectory_hash;
+        sim.restart_analog(disk.as_slice())?;
+        let peak = sim.peak_soa(rx, GROUND, 3.1e-9)?;
+        assert!(peak.time_resolved && peak.value.abs() < 0.52);
+        assert_eq!(sim.trajectory_hash, hash);
+        Ok((arrival.unwrap(), peak.value))
+    };
+    let through = PassiveModel::from_modes(vec![0.7e-9, 1.3e-9], vec![0., 1., 1., 0.], vec![])?;
+    let mut models = vec![through];
+    for count in [10, 200] {
+        let hz: Vec<_> = (0..=count).map(|i| i as f64 * 1e9 / count as f64).collect();
+        let data: Vec<_> = hz.iter().flat_map(|&f| models[0].scattering(f)).collect();
+        let fit = PassiveModel::fit(2, &hz, &data, 0, None)?;
+        assert_eq!(fit.pole_count(), 0);
+        assert!((fit.delays().iter().sum::<f64>() - TD).abs() < 1e-21);
+        assert_eq!(fit.scattering(0.), models[0].scattering(0.));
+        models.push(fit);
+    }
+    for (h, adaptive) in [(10e-12, false), (0.5e-12, false), (37e-12, true)] {
+        let reference = run(None, h, adaptive)?;
+        assert!((reference.0 - 2.9e-9).abs() < 1e-21);
+        assert!((reference.1 - 0.5).abs() < 1e-12);
+        for m in &models {
+            let (arrival, peak) = run(Some(m), h, adaptive)?;
+            assert!((arrival - reference.0).abs() < 1e-21);
+            assert!((peak - reference.1).abs() < 1e-12);
+        }
+    }
+    Ok(())
+}

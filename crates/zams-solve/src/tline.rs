@@ -435,23 +435,33 @@ impl Circuit {
             .any(|(td, h)| h.jump_arrives(t, td))
             || self.channels.iter().any(|channel| channel.jump_arrives(t))
     }
-    pub(crate) fn accept_wave_step(&mut self, step: &crate::DenseStep) -> Result<()> {
+    pub(crate) fn accept_wave_step(
+        &mut self,
+        step: &crate::DenseStep,
+        merged_corner: bool,
+    ) -> Result<()> {
         if !self.channels.is_empty() {
             let previous_source = self.source_corner(step.start);
-            let source_corner = self.source_corner(step.end);
+            let source_corner = merged_corner || self.source_corner(step.end);
             for channel in Arc::make_mut(&mut self.channels) {
                 channel.accept(step, source_corner, previous_source, self.core.tolerances)?;
             }
         }
-        self.accept_lines(step.end, &step.last, Some(step));
+        self.accept_lines(step.end, &step.last, Some(step), merged_corner);
         Ok(())
     }
-    pub(crate) fn accept_lines(&mut self, t: f64, x: &[f64], step: Option<&crate::DenseStep>) {
+    pub(crate) fn accept_lines(
+        &mut self,
+        t: f64,
+        x: &[f64],
+        step: Option<&crate::DenseStep>,
+        merged_corner: bool,
+    ) {
         if self.line_history.is_empty() {
             return;
         }
-        let source_corner = self.source_corner(t);
-        let corner = self.is_corner(t);
+        let source_corner = merged_corner || self.source_corner(t);
+        let corner = merged_corner || self.is_corner(t);
         let previous_arrival = !self.core.delay_taps.is_empty()
             && self.line_history[0]
                 .last

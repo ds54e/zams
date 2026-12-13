@@ -408,7 +408,13 @@ fn logical_guards_short_circuit_out_of_domain_operands() {
 
 #[test]
 fn conditional_voltage_contributions_still_require_a_voltage_unknown() {
-    let ir = compile("if (0) V(a,b) <+ 1; else I(a,b) <+ 1;");
+    let off = compile("if (0) V(a,b) <+ 1; else I(a,b) <+ 1;");
+    off.validate_current_law().unwrap();
+    assert_eq!(off.contributions().len(), 1);
+    assert_eq!(off.evaluate(&[0., 0.]).unwrap().branches[0].f, 1.);
+
+    let ir = compile("if (1) V(a,b) <+ 1; else I(a,b) <+ 1;");
+    assert_eq!(ir.contributions().len(), 1);
     assert!(ir
         .validate_current_law()
         .unwrap_err()
@@ -875,6 +881,7 @@ fn zero_absdelay_evaluates_the_original_expression_bit_for_bit() {
 fn absdelay_diagnostics_locate_the_bad_duration_or_guarded_call() {
     for (stmt, location, reason) in [
         ("I(a) <+ absdelay(V(a), -2n);", "-", "nonnegative"),
+        ("I(a) <+ absdelay(V(a), 1/0);", "/", "time-independent"),
         ("I(a) <+ absdelay(V(a), V(b));", "V", "time-independent"),
         (
             "I(a) <+ absdelay(V(a), $abstime);",
@@ -975,4 +982,121 @@ fn legacy_pretty_debug_fingerprint_binds_the_law() {
     assert_eq!(moved.legacy_fingerprint(), legacy);
     assert_ne!(ir.fingerprint(), legacy);
     assert_ne!(changed.legacy_fingerprint(), legacy);
+}
+
+#[test]
+fn division_uses_operand_kinds_and_truncates_toward_zero() {
+    for (expr, expected) in [
+        ("count/2", 2.),
+        ("-count/6", 0.),
+        ("-count/+2", -2.),
+        ("(+count)/(-2)", -2.),
+        ("-count/(-2)", 2.),
+        ("((count+2)*3-2)/4", 4.),
+        ("(count/2+1)/2", 1.),
+        ("count/2.0", 2.5),
+        ("count/2e0", 2.5),
+        ("count/2E+0", 2.5),
+        ("count/2_000m", 2.5),
+        ("5.0/2", 2.5),
+        ("gain/2", 2.5),
+        ("(count+0.0)/2", 2.5),
+        ("(1 ? count : 0.0)/2", 2.5),
+        ("(1 ? count : 1/0)/2", 2.),
+        ("(count > 0)/2", 0.),
+        ("sqrt(25)/2", 2.5),
+    ] {
+        let src = format!(
+            "module sink(inout electrical out);
+            parameter integer count=5;
+            parameter real gain=5;
+            analog I(out) <+ ({expr})*1e-4;
+            endmodule"
+        );
+        let ir = compile_typed_vams(&src, &Default::default()).unwrap();
+        let row = &ir.evaluate(&[1.]).unwrap().branches[0];
+        assert_eq!(row.f.to_bits(), (expected * 1e-4_f64).to_bits(), "{expr}");
+        assert_eq!(row.df_dv, [0.], "{expr}");
+    }
+}
+
+#[test]
+fn division_preserves_voltage_and_charge_jacobians() {
+    let ir = compile(
+        "I(a) <+ (5/2)*V(a) + ddt((5/2.0)*V(a));
+        I(a) <+ 5/V(a) + V(a)/2;
+        I(a) <+ ddx(V(a)**(5/2), V(a));",
+    );
+    let rows = ir.evaluate(&[2.]).unwrap().branches;
+    assert_eq!((rows[0].f, rows[0].q), (4., 5.));
+    assert_eq!(
+        (&rows[0].df_dv[..], &rows[0].dq_dv[..]),
+        (&[2.][..], &[2.5][..])
+    );
+    assert_eq!((rows[1].f, rows[1].df_dv[0]), (3.5, -0.75));
+    assert_eq!((rows[2].f, rows[2].df_dv[0]), (4., 2.));
+    check_fd(&ir, &[2.]);
+}
+
+#[test]
+fn parameter_kinds_follow_defaults_declarations_and_instance_overrides() {
+    let src = "module leaf #(parameter n=5, parameter real r=5, parameter integer k=5)(inout electrical p);
+        localparam half=n/2;
+        localparam integer whole=k/2;
+        analog begin
+            I(p) <+ half;
+            I(p) <+ r/2;
+            I(p) <+ whole;
+            I(p) <+ absdelay(V(p), (3+n/2)*1n);
+        end
+        endmodule
+        module top(inout electrical p);
+        parameter integer count=11;
+        localparam real gain=count/2;
+        leaf a(p);
+        leaf #(.n(gain), .r(count/2), .k(-5.0)) b(p);
+        leaf #(.n(-count/2), .r(count/2.0), .k(count/2)) c(p);
+        endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    // Flattening keeps the public parameter map numeric, with the same
+    // quotients as the typed expressions on each instance.
+    let flat = zams_vams::compile_vams(src, &Default::default())
+        .unwrap()
+        .analog_ir;
+    for (instance, half, whole) in [("a", 2., 2.), ("b", 2.5, -2.), ("c", -2., 2.)] {
+        assert_eq!(flat.params[&format!("top_{instance}_half")], half);
+        assert_eq!(flat.params[&format!("top_{instance}_whole")], whole);
+    }
+    assert_eq!(
+        ir.delay_taps().iter().map(|s| s.td).collect::<Vec<_>>(),
+        [5e-9, 5.5 * 1e-9, 1e-9]
+    );
+    let rows = ir.evaluate(&[0.; 4]).unwrap().branches;
+    assert_eq!(
+        rows.iter().map(|r| r.f).collect::<Vec<_>>(),
+        [2., 2.5, 2., 0., 2.5, 2.5, -2., 0., -2., 2.75, 2., 0.]
+    );
+}
+
+#[test]
+fn integer_division_checks_only_active_domains() {
+    let src = "module dev(inout electrical a);
+        parameter integer k=1 ? 5/2 : 1/0;
+        analog I(a) <+ V(a) > 0 ? k : 1/0;
+        endmodule";
+    let mut opts = zams_vams::ElaborateOptions::default();
+    opts.lint.strict_discontinuity = false;
+    let ir = compile_typed_vams(src, &opts).unwrap();
+    assert_eq!(ir.evaluate(&[1.]).unwrap().branches[0].f, 2.);
+    let err = ir.evaluate(&[-1.]).unwrap_err();
+    assert_eq!(err.code, "VAMS-EVAL002");
+    assert_eq!(err.span.start, src.rfind('/').unwrap());
+    for invalid in ["1/0", "0/0", "2147483648", "-2147483649", "5/2.0"] {
+        let src = src.replace("1 ? 5/2 : 1/0", invalid);
+        let err = &compile_typed_vams(&src, &opts).unwrap_err()[0];
+        assert_eq!(err.code, "VAMS-ELAB007", "{invalid}");
+        assert!(err.message.contains("exact 32-bit integer"), "{err}");
+    }
+    let ir = compile("I(a) <+ (0 && 1/0) + (1 || 1/0); if (0) I(a) <+ 1/0;");
+    assert_eq!(ir.evaluate(&[0.]).unwrap().branches[0].f, 1.);
 }

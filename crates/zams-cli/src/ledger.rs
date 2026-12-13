@@ -1,11 +1,11 @@
 //! A strobe error ledger and its device/window breakdown.
 mod device;
-use crate::deck::Probe;
-use crate::{expr::scalar, parse_flags, simulator, Result};
-use std::io::Write;
+use crate::deck::{load_deck, Probe};
+use crate::{expr::scalar, parse_flags, Result};
+use std::{io::Write, path::Path};
 use zams_solve::{
     adjoint::{DefectEvaluator, ErrorLedger, LedgerWindow},
-    parse_spice_file, Circuit, Node, GROUND,
+    Circuit, Node, GROUND,
 };
 
 const HELP: &str = "Usage: zams ledger --netlist FILE (--probe EXPR | --vdiff P,N) [OPTIONS]
@@ -75,7 +75,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
-    let deck = parse_spice_file(flags.get("--netlist").ok_or("missing --netlist")?)?;
+    let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
+    let deck = load_deck(path, &flags)?;
     crate::sim::noise::reject_unsupported(&deck, "ledger")?;
     let (_, stop) = deck.tran.ok_or("ledger requires a .tran deck")?;
     let strobe = flags.get("--strobe").map_or(Ok(stop), |v| scalar(v))?;
@@ -91,10 +92,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     refined.rtol *= 0.25;
     refined.atol *= 0.25;
     refined.trtol = config.trtol.map(|v| 0.25 * v);
-    for lib in &deck.libraries {
-        crate::compile::verify_osdi_digest(lib, false)?;
-    }
-    let mut nominal = simulator(&deck, config, None)?;
+    let start = |config| {
+        let circuit = deck.circuit()?;
+        deck.resistances(&circuit)?.start(circuit, config, vec![])
+    };
+    let mut nominal = start(config)?;
     device::validate(&nominal.circuit)?;
     let (label, unit, target) = match (flags.get("--probe"), flags.get("--vdiff")) {
         (Some(s), None) => {
@@ -107,7 +109,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             (
                 probe.to_string(),
                 unit,
-                Terminals(probe.resolve(&nominal.circuit)?, GROUND),
+                Terminals(deck.resolve(&probe, &nominal.circuit)?, GROUND),
             )
         }
         (None, Some(s)) => {
@@ -120,7 +122,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         _ => return Err("supply exactly one of --probe and --vdiff".into()),
     };
-    let mut replay = simulator(&deck, refined, None)?;
+    let mut replay = start(refined)?;
     let nominal_start = nominal.snapshot()?;
     let replay_start = replay.snapshot()?;
     let objective = target.objective(nominal.x.len());

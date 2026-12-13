@@ -16,33 +16,74 @@
 //! follow the same convention. C denotes C_inf. For wideband dielectric
 //! loss specify FLO, FHI (Hz) and DCij = Cij(0) - Cij(infinity).
 //! Q accepts C B E [S] model [area | area=value] for a level-1 NPN or PNP.
+//! L accepts an optional IC=current, positive from the first pin to the second.
 use crate::{
     error, AcScale, AcSweep, Bjt, BjtModel, BjtType, Circuit, CircuitBuilder, Complex64,
     DiodeModel, Result, Source, SourceLine, Switch, GROUND,
 };
 use std::collections::BTreeMap;
 
+/// Apply a power-of-ten unit to a decimal literal before rounding to f64.
+/// As with `str::parse`, callers must check finiteness for their domain.
+pub fn scale_decimal(
+    number: &str,
+    power: i32,
+) -> std::result::Result<f64, std::num::ParseFloatError> {
+    if power == 0 {
+        return number.parse();
+    }
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    match exponent.parse::<i64>() {
+        Ok(e) => format!("{mantissa}e{}", e.saturating_add(i64::from(power))).parse(),
+        // An exponent outside i64 dominates any engineering suffix. Parsing
+        // the original also rejects malformed exponents.
+        Err(_) => number.parse(),
+    }
+}
+
 fn number(s: &str) -> Result<f64> {
-    let s = s.to_ascii_lowercase();
+    parse_number(s, scale_decimal)
+}
+
+// Raw linear stamps and PWL knots are part of the bit-exact checkpoint and
+// replay contract. Preserve their historical coefficient rounding. Parameter
+// expressions and analysis coordinates use decimal scaling throughout.
+fn stamp_number(s: &str) -> Result<f64> {
+    parse_number(s, |n, power| {
+        let value = n.parse::<f64>()? * 10_f64.powi(power);
+        if value.is_normal() {
+            Ok(value)
+        } else {
+            scale_decimal(n, power)
+        }
+    })
+}
+
+fn parse_number(
+    s: &str,
+    scale: impl Fn(&str, i32) -> std::result::Result<f64, std::num::ParseFloatError>,
+) -> Result<f64> {
     if let Ok(v) = s.parse::<f64>() {
         return Ok(v);
     }
-    for (suffix, k) in [
-        ("meg", 1e6),
-        ("mil", 25.4e-6),
-        ("t", 1e12),
-        ("g", 1e9),
-        ("k", 1e3),
-        ("m", 1e-3),
-        ("u", 1e-6),
-        ("n", 1e-9),
-        ("p", 1e-12),
-        ("f", 1e-15),
+    let s = s.to_ascii_lowercase();
+    let invalid = |_| error(format!("invalid scalar {s}"));
+    if let Some(n) = s.strip_suffix("mil") {
+        return scale_decimal(n, -5).map(|v| v * 2.54).map_err(invalid);
+    }
+    for (suffix, power) in [
+        ("meg", 6),
+        ("t", 12),
+        ("g", 9),
+        ("k", 3),
+        ("m", -3),
+        ("u", -6),
+        ("n", -9),
+        ("p", -12),
+        ("f", -15),
     ] {
         if let Some(n) = s.strip_suffix(suffix) {
-            if let Ok(v) = n.parse::<f64>() {
-                return Ok(v * k);
-            }
+            return scale(n, power).map_err(invalid);
         }
     }
     Err(error(format!("invalid scalar {s}")))
@@ -64,7 +105,7 @@ fn source(w: &[&str], (step, stop): (f64, f64)) -> Result<Source> {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|p| Ok((number(p[0])?, number(p[1])?)))
+                .map(|p| Ok((stamp_number(p[0])?, stamp_number(p[1])?)))
                 .collect::<Result<_>>()?,
         )),
         _ => Err(error("invalid independent source")),
@@ -301,6 +342,28 @@ fn semiconductor_cap(
     Ok(c)
 }
 
+fn stamp_inductor(
+    builder: &mut CircuitBuilder,
+    (p, n): (crate::Node, crate::Node),
+    name: &str,
+    args: &[&str],
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<()> {
+    let (l, ic) = hierarchy::inductor_args(args);
+    // Keep the historical rounding of raw stamps for literal inductances.
+    let inductance = stamp_number(&l).or_else(|_| eval(&l))?;
+    let ic = ic.as_deref().map(eval).transpose()?;
+    let branch = builder.inductor(p, n, inductance);
+    builder.branches.insert(name.to_owned(), branch);
+    if let Some(current) = ic {
+        if !current.is_finite() {
+            return Err(error(format!("non-finite initial current on {name}")));
+        }
+        builder.ic(branch, current);
+    }
+    Ok(())
+}
+
 fn stamp_diode<'a>(
     builder: &mut CircuitBuilder,
     (p, n): (crate::Node, crate::Node),
@@ -465,6 +528,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut b = CircuitBuilder::new();
     let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
     let mut ic = vec![];
+    let grouped_cards = ['q', 't', 'o', 'd', 'c', 'l'];
     let lines: Vec<_> = input
         .lines()
         .map(|s| {
@@ -475,7 +539,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 .to_ascii_lowercase()
         })
         .map(|s| {
-            if s.starts_with(['q', 't', 'o', 'd', 'c'])
+            if s.starts_with(grouped_cards)
                 || matches!(s.split_whitespace().next(), Some(".param" | ".model"))
             {
                 s
@@ -542,22 +606,25 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         let [_, model, kind, rest @ ..] = fields.as_slice() else {
             return Err(error("malformed .model"));
         };
+        if models.contains_key(model) {
+            continue;
+        }
         let mut card = ModelCard {
             model_type: (*kind).into(),
             numeric: Vec::new(),
             strings: Vec::new(),
         };
-        for (key, value) in hierarchy::model_params(rest)? {
+        for (key, value) in model_assignments(kind, hierarchy::model_params(rest)?) {
             let name = card.numeric_parameter(&key)?;
-            let val = if matches!(card.model_type.as_str(), "ltra" | "mtl" | "c" | "d") {
+            let val = if matches!(
+                card.model_type.as_str(),
+                "ltra" | "mtl" | "c" | "d" | "npn" | "pnp"
+            ) {
                 expr::definition_value(&value, &params)?
             } else {
                 number(&value)?
             };
-            // Other compact-reader model types historically use the last assignment.
-            if let Some((_, old)) = card.numeric.iter_mut().find(|(k, _)| k == name) {
-                *old = val;
-            } else {
+            if card.value(name).is_none() {
                 card.numeric.push((name.into(), val));
             }
         }
@@ -578,7 +645,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     b.set_netlist_gmin(gmin)?;
     for (line, s) in lines.iter().enumerate() {
         let mut grouped = None;
-        let w: Vec<_> = if s.starts_with(['q', 't', 'o', 'd', 'c']) {
+        let w: Vec<_> = if s.starts_with(grouped_cards) {
             let fields = hierarchy::fields(s)?;
             let (pins, count) = hierarchy::ungroup_pins(&fields[1..])?;
             grouped = count;
@@ -638,7 +705,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         .map(|(k, v)| Ok((k.as_str(), expr::definition_value(v, &params)?)));
                     add_tline(&mut b, [p, n, q, m], params, w[0], Some(&location))?;
                 }
-                (b'r', [r]) => b.resistor(p, n, number(r)?),
+                (b'r', [r]) => b.resistor(p, n, stamp_number(r)?),
                 (b'c' | b'd', [model, rest @ ..]) if models.contains_key(model) => {
                     let kind = w[0].as_bytes()[0];
                     let mut values = vec![(*model).to_owned()];
@@ -669,14 +736,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         );
                     }
                 }
-                (b'c', [c]) => b.capacitor(p, n, number(c)?),
-                (b'l', [l]) | (b'l', [l, "ic", _]) => {
-                    let k = b.inductor(p, n, number(l)?);
-                    b.branches.insert(w[0].to_owned(), k);
-                    if args.len() == 3 {
-                        b.ic(k, number(args[2])?)
-                    }
-                }
+                (b'c', [c]) => b.capacitor(p, n, stamp_number(c)?),
+                (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, |s| {
+                    expr::definition_value(s, &params)
+                })?,
                 (kind @ (b'v' | b'i'), args) => {
                     let (bias, ac) = split_ac(args);
                     polar = ac
@@ -832,6 +895,21 @@ pub struct ModelCard {
     pub numeric: Vec<(String, f64)>,
     pub strings: Vec<(String, String)>,
 }
+
+// Keep the first spelling of a repeated diode parameter. Distinct
+// aliases still reach numeric_parameter for conflict checking, as do
+// repeated fields on strict cards such as BJT and LTRA.
+fn model_assignments(
+    kind: &str,
+    params: Vec<(String, String)>,
+) -> impl Iterator<Item = (String, String)> {
+    let diode = kind.eq_ignore_ascii_case("d");
+    let mut seen = std::collections::BTreeSet::new();
+    params
+        .into_iter()
+        .filter(move |(key, _)| !diode || seen.insert(key.clone()))
+}
+
 impl ModelCard {
     fn numeric_parameter<'a>(&self, key: &'a str) -> Result<&'a str> {
         let (kind, key) = match self.model_type.as_str() {
@@ -993,6 +1071,9 @@ pub struct SpiceDeck {
     /// Earliest requested transient output time, in seconds.
     pub tran_start: f64,
     tran_max_step: Option<f64>,
+    // Original print interval and the initial integration step bound into
+    // legacy checkpoints. A caller may replace the public tran interval.
+    tran_seed: Option<(f64, f64)>,
     pub dc: Option<DcSweep>,
     /// Outer axis of a nested .dc. The first axis (`dc`) varies fastest.
     pub dc2: Option<DcSweep>,
@@ -1232,6 +1313,11 @@ impl SpiceDeck {
         unsafe { local.build_circuit() }
     }
 
+    /// Declared AC magnitude and phase in degrees by index in `elements()`.
+    pub fn ac_polar(&self, ordinal: usize) -> Option<(f64, f64)> {
+        self.ac_sources.get(&ordinal).copied()
+    }
+
     /// Materialize and cache the ordered flat view on first access.
     pub fn elements(&self) -> &[SpiceElement] {
         if self.expansion.is_empty() {
@@ -1328,7 +1414,10 @@ impl SpiceDeck {
                 .unwrap_or_default(),
             trtol: self.options.get("trtol").map(|v| number(v)).transpose()?,
             max_step: self.tran_max_step.unwrap_or(step),
-            initial_step: step * 0.01,
+            initial_step: self
+                .tran_seed
+                .filter(|&(h, _)| h == step)
+                .map_or(step * 0.01, |(_, seed)| seed),
             rtol: self.option("reltol", 1e-4)?,
             atol: self.option("vntol", 1e-6)?,
             ..Default::default()
@@ -1382,7 +1471,7 @@ impl SpiceDeck {
         let mut ordinal = 0;
         self.expansion
             .visit(&self.elements, |element: hierarchy::ElementView| {
-                let polar = self.ac_sources.get(&ordinal).copied();
+                let polar = self.ac_polar(ordinal);
                 ordinal += 1;
                 let name = element.name;
                 let loc = element.location;
@@ -1424,7 +1513,7 @@ impl SpiceDeck {
                         add_tline(&mut b, [p, n, q, m], params, name, loc)
                             .map_err(|e| located(loc, e))?;
                     }
-                    ('r', [r]) => b.resistor(p, n, number(r)?),
+                    ('r', [r]) => b.resistor(p, n, stamp_number(r)?),
                     ('c', [name, args @ ..]) if self.models.contains_key(*name) => {
                         let c = semiconductor_cap(
                             &self.models[*name],
@@ -1436,11 +1525,9 @@ impl SpiceDeck {
                         .map_err(|e| located(loc, e))?;
                         b.semiconductor_capacitor(p, n, c);
                     }
-                    ('c', [c]) => b.capacitor(p, n, number(c)?),
-                    ('l', [l]) => {
-                        let id = b.inductor(p, n, number(l)?);
-                        b.branches.insert(name.to_string(), id);
-                    }
+                    ('c', [c]) => b.capacitor(p, n, stamp_number(c)?),
+                    ('l', args) => stamp_inductor(&mut b, (p, n), name, args, number)
+                        .map_err(|e| located(loc, e))?,
                     (kind @ ('v' | 'i'), args) => {
                         let s = source(args, self.tran.unwrap_or((1e-12, 1.)))
                             .map_err(|e| located(loc, e))?;

@@ -321,7 +321,7 @@ fn osdi_and_primitive_share_a_draw() -> Result<()> {
 #[test]
 fn unsupported_ambiguous_and_invalid_projection_inputs_fail_closed() -> Result<()> {
     let deck = parse_spice_str(
-        "invalid axes\nV1 a 0 PWL(0 1 1 2)\nR1 a 0 10\nC1 a 0 1p\n.model dm d(rs=5)\nD1 a 0 dm",
+        "invalid axes\nV1 a 0 PWL(0 1 1 2)\nR1 a 0 10\nC1 a 0 1p\n.model dm d(rs=0)\nD1 a 0 dm",
         None,
     )?;
     let c = unsafe { deck.build_circuit()? };

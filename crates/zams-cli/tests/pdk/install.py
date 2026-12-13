@@ -83,6 +83,23 @@ with tempfile.TemporaryDirectory() as tmp:
     run("pdk", "install", *args, error=b"SHA-256")
     manifest.unlink()
     sidecar.write_text(digest + "\n")
+    sources = src.with_suffix(".osdi.sources.sha256")
+    cached_sources = path.with_suffix(".osdi.sources.sha256")
+    adapter = cached_sources.read_text()
+    assert len(bytes.fromhex(adapter)) == 32
+    # Stale content must be detected even with the original timestamps.
+    for record in (sources, cached_sources):
+        record.write_text("0" * 64)
+        run("pdk", "install", *args, error=b"ngspice-47.tar.gz")
+        record.unlink()
+    assert install(*args) == path and cached_sources.read_text() == adapter
+    fresh = src.stat()
+    os.utime(src, ns=(fresh.st_atime_ns, 1))
+    run("pdk", "install", *args, error=b"ngspice-47.tar.gz")
+    sources.write_text(adapter + "\n")
+    assert install(*args) == path
+    sources.unlink()
+    os.utime(src, ns=(fresh.st_atime_ns, fresh.st_mtime_ns))
     stamp = path.stat().st_mtime_ns
     assert install(*args) == path and path.stat().st_mtime_ns == stamp
     assert doctor()["bsim4-ecl"]["path"] == str(path)
@@ -121,6 +138,15 @@ with tempfile.TemporaryDirectory() as tmp:
             (private / "PSP103_module.include").write_text("changed")
             run("pdk", "install", *sg, ZAMS_OPENVAF_BIN=compiler, error=b"SHA-256")
         psp = install("sg13g2")
+        # A valid but stale prebuilt must give way to the pinned offline build.
+        if (bundle / "tarballs/ngspice-47.tar.gz").is_file() and (bundle / "osdi.h").is_file():
+            for name in ("osdi.h", "tarballs"):
+                (work / name).symlink_to(bundle.resolve() / name)
+            sources.write_text("0" * 64)
+            rebuilt = install(*args)
+            assert rebuilt.parent.name != digest
+            assert rebuilt.with_suffix(".osdi.sources.sha256").read_text() == adapter
+            assert install(*args, CC="unavailable") == rebuilt
         bsim = install("sky130", "--from", bundle)
         assert install("bsim4-ecl", CC="unavailable") == bsim
         assert install("sky130", "--from", bundle / "pdk_models/sky130-models") == bsim

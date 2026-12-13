@@ -21,7 +21,7 @@ Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mod
 
 ## 3. Live closed-loop KT-3 benchmarks
 
-### zams 0.2.0 release baselines
+### Zams 0.2.0 release baselines
 
 The release script checks these Icarus 12.0 results at every listed queue depth. The pre-freeze build and the 0.2.0 build produced identical results with Rust 1.100.0 on Linux x86_64.
 

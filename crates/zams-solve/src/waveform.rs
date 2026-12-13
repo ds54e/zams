@@ -252,24 +252,27 @@ impl AnalyticWaveform {
             } => amplitude == 0. || active && damping == 0. && repeats(tone),
             Shape::Exp { .. } => self.exp_edges().is_none(),
             Shape::Sffm {
+                offset,
                 amplitude,
                 carrier,
                 modulation,
                 index,
-                ..
             } => {
-                amplitude == 0.
-                    || active && repeats(carrier) && (index == 0. || repeats(modulation))
+                if amplitude == 0. {
+                    active || offset == 0.
+                } else {
+                    active && repeats(carrier) && (index == 0. || repeats(modulation))
+                }
             }
             Shape::Am {
+                offset,
                 envelope,
                 amplitude,
                 carrier,
                 modulation,
-                ..
             } => {
                 let sidebands = [carrier.hz + modulation.hz, carrier.hz - modulation.hz];
-                envelope == 0. && amplitude == 0.
+                offset == 0. && envelope == 0. && amplitude == 0.
                     || active
                         && (envelope == 0. || repeats(carrier))
                         && (amplitude == 0.
@@ -400,17 +403,14 @@ impl AnalyticWaveform {
                 index,
                 modulation,
             } => {
-                let active = t >= 0.;
-                let t = t.max(0.);
+                if t < 0. {
+                    return (0., 0.);
+                }
                 let (m, dm) = modulation.angle(t).sin_cos();
                 let (s, c) = (carrier.angle(t) + index * m).sin_cos();
                 (
                     offset + amplitude * s,
-                    if active {
-                        amplitude * c * TAU * (carrier.hz + index * modulation.hz * dm)
-                    } else {
-                        0.
-                    },
+                    amplitude * c * TAU * (carrier.hz + index * modulation.hz * dm),
                 )
             }
             Shape::Am {
@@ -420,18 +420,15 @@ impl AnalyticWaveform {
                 modulation,
                 carrier,
             } => {
-                let active = t >= 0.;
-                let t = t.max(0.);
+                if t < 0. {
+                    return (0., 0.);
+                }
                 let (m, dm) = modulation.angle(t).sin_cos();
                 let (s, c) = carrier.angle(t).sin_cos();
                 let env = envelope + amplitude * m;
                 (
                     offset + env * s,
-                    if active {
-                        TAU * (env * carrier.hz * c + amplitude * modulation.hz * dm * s)
-                    } else {
-                        0.
-                    },
+                    TAU * (env * carrier.hz * c + amplitude * modulation.hz * dm * s),
                 )
             }
         }
@@ -493,6 +490,11 @@ impl AnalyticWaveform {
                     carrier.phase,
                 ]);
             }
+        }
+        // Older checkpoints held the phase-shifted source value before TD.
+        // Only delayed modulated sources changed their pre-delay law.
+        if self.delays[0] > 0. && matches!(self.shape, Shape::Am { .. } | Shape::Sffm { .. }) {
+            digest.bytes(b"zero-before-TD");
         }
         digest.numbers(&self.delays);
     }
@@ -592,11 +594,42 @@ mod tests {
             ("am", [2., 3., 0.5, 2., 7., 0.25, 90., 30.], 3.75),
         ] {
             let w = AnalyticWaveform::parse(name, &args, 1., 1.)?;
-            assert!((w.sample(0.).0 - expected).abs() < 1e-14);
-            assert_eq!(w.sample(0.).1, 0.);
-            assert_eq!(w.sample(0.).0, w.sample(0.25).0);
+            for t in [0., 0.125, 0.25_f64.next_down()] {
+                assert_eq!(w.sample(t), (0., 0.));
+            }
+            assert!((w.sample(0.25).0 - expected).abs() < 1e-14);
+            assert_ne!(w.sample(0.25).1, 0.);
             assert!((w.sample(0.25_f64.next_up()).0 - expected).abs() < 1e-13);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_voltage_and_current_carriers_are_quiet_until_td() -> Result<()> {
+        let deck = parse_spice_str(
+            "burst\nVfm fm 0 SFFM(0 1 5 0.5 1 0.25 0 90)\nIam 0 am AM(0 1 0.5 1 5 0.25 0 90)\nRfm fm 0 1\nRam am 0 1\n.tran .01 .3",
+            None,
+        )?;
+        let run = |workers| -> Result<_> {
+            let c = unsafe { deck.build_circuit()? };
+            let nodes = ["fm", "am"].map(|name| c.node(name).unwrap());
+            let mut cfg = deck.transient_config()?;
+            cfg.osdi_workers = workers;
+            let mut sim = Simulator::new(c, cfg, vec![], true)?;
+            let mut trace = vec![];
+            loop {
+                let values = nodes.map(|node| sim.voltage(node));
+                trace.push((sim.time.to_bits(), values.map(f64::to_bits)));
+                if sim.time == 0.25 {
+                    assert_eq!(values, [1.; 2]);
+                    break;
+                }
+                assert_eq!(values, [0.; 2]);
+                sim.step(0.25)?;
+            }
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 

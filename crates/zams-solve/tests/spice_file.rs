@@ -155,6 +155,82 @@ fn native_gmin_bound_step_and_fatal_endpoint() -> zams_solve::Result<()> {
 }
 
 #[test]
+fn local_tnom_binds_at_model_declaration_without_leaking() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "nominal temperatures
+        .option tnom=27
+        .subckt cell p ref=57
+        .model dm d(is=1.64e-14)
+        .subckt leaf a
+        .option tnom=12
+        D1 a 0 dm
+        .ends
+        Xleaf p leaf
+        .options TNOM={ref} reltol=1e-8
+        .ends
+        Xhot a cell
+        Xroom b cell ref=27
+        Va a 0 .55
+        Vb b 0 .55
+        .options gmin=1e-30",
+        None,
+    )?;
+    assert_eq!(deck.options["tnom"], "27");
+    assert_eq!(deck.options["reltol"], "1e-8");
+    let c = unsafe { deck.build_circuit()? };
+    let x = c.dc(0., &Backend::Auto)?;
+    // ngspice-47 with the two nominal temperatures explicit on the models.
+    for (name, current) in [("va", 4.286691855554776e-7), ("vb", 2.817233436642303e-5)] {
+        assert!((x[c.branch(name).unwrap().0] / current + 1.).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn inductor_ic_initializes_the_branch_before_operating_point_solve() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "initial currents
+        .subckt coil p seed=1m
+        L1 p 0 1u IC = {-2 * seed}
+        R1 p 0 1k
+        .ends
+        X1 a coil seed=3m
+        X2 b coil m=2
+        L2 c 0 1m ic=4m
+        R2 c 0 1k",
+        None,
+    )?;
+    let c = unsafe { deck.build_circuit()? };
+    let initial = c.initial();
+    let dc = c.dc(0., &Backend::Auto)?;
+    for (name, current) in [("x1.l1", -0.006), ("x2.l1", -0.004), ("l2", 0.004)] {
+        let row = c.branch(name).unwrap().0;
+        assert_eq!(initial[row], current);
+        assert_eq!(dc[row], 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn inductor_ic_accepts_expressions_in_both_readers() -> zams_solve::Result<()> {
+    let source = "* initial branch currents
+        .param seed=2m
+        L1 a 0 1u IC = {-(seed + 1m) * 2}
+        L2 b 0 2 * 1u ic={seed}
+        R1 a 0 1k
+        R2 b 0 1k";
+    let deck = parse_spice_str(source, None)?;
+    for c in [zams_solve::parse_netlist(source)?, unsafe {
+        deck.build_circuit()?
+    }] {
+        let initial = c.initial();
+        assert_eq!(initial[c.branch("l1").unwrap().0], -0.006);
+        assert_eq!(initial[c.branch("l2").unwrap().0], 0.002);
+    }
+    Ok(())
+}
+
+#[test]
 fn hierarchical_instances_resolve_scoped_values_before_stamping() -> zams_solve::Result<()> {
     use zams_solve::GROUND;
     let mut deck = parse_spice_str(
@@ -863,5 +939,96 @@ fn inherited_m_builds_psp103_instances() -> zams_solve::Result<()> {
         (doubled / reference - 2.).abs() < 1e-5,
         "{doubled} vs {reference}"
     );
+    Ok(())
+}
+
+#[test]
+fn decimal_units_round_once_for_literals_and_parameters() -> zams_solve::Result<()> {
+    for (token, decimal) in [
+        ("10u", "1e-5"),
+        ("3N", "3e-9"),
+        ("3000p", "3e-9"),
+        ("30E-1n", "3e-9"),
+        ("1e+1U", "1e-5"),
+        ("1e310m", "1e307"),
+        ("1e-325T", "1e-313"),
+        ("1e-999999999999999999999k", "0"),
+        ("1e+2Meg", "1e8"),
+        ("1mil", "25.4e-6"),
+    ] {
+        let deck = parse_spice_str(&format!("units\n.param x={token}"), None)?;
+        assert_eq!(
+            deck.parameters["x"].to_bits(),
+            decimal.parse::<f64>().unwrap().to_bits(),
+            "{token}"
+        );
+    }
+    for stop in ["10u", "1e-5", "{tend}", "{10u}"] {
+        let deck = parse_spice_str(
+            &format!("endpoint\n.param tend=10u\nV1 out 0 1\n.tran 1u {stop}"),
+            None,
+        )?;
+        assert_eq!(deck.tran.unwrap().1.to_bits(), 1e-5_f64.to_bits());
+    }
+    for token in ["1e308k", "1e999999999999999999999k", "1e+u", "1us", "inf"] {
+        assert!(
+            parse_spice_str(&format!("bad\n.tran 1u {token}"), None).is_err(),
+            "{token}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_temperature_tracks_the_last_assignment_at_each_point() -> zams_solve::Result<()> {
+    let solve = |directives: &str| -> zams_solve::Result<Vec<_>> {
+        let text = format!(
+            "{directives}\nV1 monitor 0 {{temp}}\nI1 0 out 1m\nD1 out 0 dx\n.model dx d(is=1e-14)"
+        );
+        let template = zams_solve::SpiceTemplate::from_lines(
+            text.lines()
+                .map(|line| zams_solve::SpiceLine {
+                    text: line.into(),
+                    source: None,
+                })
+                .collect(),
+        )?;
+        (0..template.grid().point_count())
+            .map(|i| {
+                let deck = template.point(i)?;
+                let c = unsafe { deck.build_circuit()? };
+                let x = c.dc(0., &Backend::Auto)?;
+                Ok((x[c.node("monitor").unwrap().0], x[c.node("out").unwrap().0]))
+            })
+            .collect()
+    };
+    let cold = solve(".temp 40")?[0];
+    let hot = solve(".temp 60")?[0];
+    assert_eq!((cold.0, hot.0), (40., 60.));
+    assert!(cold.1 > hot.1);
+    assert_eq!(solve(".temp 40\n.options temp=60")?, [hot]);
+    assert_eq!(solve(".options temp=60\n.temp 40")?, [cold]);
+    assert_eq!(
+        solve(".temp 10\n.option temp=20\n.temp 30\n.options temp=40 tnom=27 TEMP = 50 + 10")?,
+        [hot]
+    );
+    assert_eq!(
+        solve(".step param x list 3 5\n.temp 20\n.option temp={10*x+10}")?,
+        [cold, hot]
+    );
+    assert_eq!(
+        solve(".temp 30\n.temp 60 40\n.option temp=20")?,
+        [hot, cold]
+    );
+    assert_eq!(
+        solve(".param temp=7\n.temp 40\n.option temp=60")?,
+        [(7., hot.1)]
+    );
+    assert!(solve(".option temp=60").is_err());
+    for expr in ["{missing}", "{temp+1}", "{1/0}", ""] {
+        let err =
+            parse_spice_str(&format!("bad\n.temp 20\n.option temp={expr}"), None).unwrap_err();
+        assert!(err.to_string().contains("<input>:3"), "{err}");
+    }
     Ok(())
 }

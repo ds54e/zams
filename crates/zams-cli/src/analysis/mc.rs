@@ -12,6 +12,7 @@ pub(super) struct Spool {
 
 struct Writer<'a> {
     table: &'a Table,
+    trial_prefix: Option<String>,
     rows: BufWriter<File>,
     diagnostics: BufWriter<File>,
     first: bool,
@@ -20,8 +21,9 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn row(&mut self, fields: &str) -> std::result::Result<(), String> {
         let (open, close) = self.table.delimiters(self.first);
-        writeln!(self.rows, "{open}{}{fields}{close}", self.table.prefix)
-            .map_err(|e| e.to_string())?;
+        let prefix = self.trial_prefix.take();
+        let prefix = prefix.as_ref().unwrap_or(&self.table.prefix);
+        writeln!(self.rows, "{open}{prefix}{fields}{close}").map_err(|e| e.to_string())?;
         self.first = false;
         Ok(())
     }
@@ -98,6 +100,7 @@ impl Spool {
             };
             let mut writer = Writer {
                 table,
+                trial_prefix: None,
                 first: true,
                 rows: file(path.clone())?,
                 diagnostics: file(path.with_extension("err"))?,
@@ -151,6 +154,21 @@ impl Distribution {
     }
 }
 
+// A statistical law can be invalid even at its mean. In that case use
+// the first loadable trial for metadata only. Workers still own every row.
+pub(super) fn schema_deck(
+    plan: &DeckPlan,
+    point: usize,
+    flags: &Flags,
+    cache: &crate::deck::ModelCache,
+) -> Result<LoadedDeck> {
+    plan.nominal_point(point, cache).or_else(|nominal_error| {
+        (0..count(flags, "--runs")?)
+            .find_map(|run| plan.point_for_run(point, run, cache).ok())
+            .ok_or(nominal_error)
+    })
+}
+
 pub(super) fn run(
     plan: &DeckPlan,
     point: usize,
@@ -177,6 +195,7 @@ pub(super) fn run(
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
     }
+    let axes = plan.template.axes();
     let runs = count(flags, "--runs")?;
     let mut columns = vec!["run".into()];
     if source.is_some() {
@@ -208,8 +227,9 @@ pub(super) fn run(
             let cache = crate::deck::ModelCache::default();
             for i in trials {
                 let draw = sampled(i);
-                let build = || -> Result<_> {
+                let mut build = || -> Result<_> {
                     let mut die = plan.point_for_run(point, i, &cache)?;
+                    batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die));
                     if let Some((name, value)) = draw {
                         set_sample(&mut die, name, value)?;
                     }
@@ -276,8 +296,9 @@ pub(super) fn run(
                     (c, *node, checks)
                 }
                 None => {
-                    let build = || -> Result<_> {
+                    let mut build = || -> Result<_> {
                         let mut die = plan.point_for_run(point, i, &cache)?;
+                        batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die));
                         if let Some((name, _)) = sampled {
                             die.set_dc_source(name, 0.)?;
                         }

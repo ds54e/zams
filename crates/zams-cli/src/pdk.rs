@@ -211,6 +211,7 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
         .args(["-I", "-c", include_str!("../pdk/stage.py")])
         .args([&root, &base, stage])
         .args([kit, name])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../zams-osdi/pdk"))
         .output()
         .map_err(|e| format!("running python3: {e}"))?;
     if !output.status.success() {
@@ -238,6 +239,14 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
                 stage,
                 &installed_path.with_added_extension("sha256"),
                 &digest,
+            )?;
+        }
+        let sources = path.with_added_extension("sources.sha256");
+        if sources.is_file() {
+            publish(
+                stage,
+                &installed_path.with_added_extension("sources.sha256"),
+                &fs::read_to_string(sources)?,
             )?;
         }
     }

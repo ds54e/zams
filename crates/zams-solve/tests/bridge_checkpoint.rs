@@ -629,3 +629,53 @@ fn passive_receiver_at_exact_corner_preserves_feedback_preemption() -> Result<()
 
 #[path = "bridge_checkpoint/sampled.rs"]
 mod sampled;
+
+#[test]
+fn settled_initial_driver_restores_before_first_ramped_edge() -> Result<()> {
+    let build = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let dd = b.node("dd");
+        let pad = b.node("pad");
+        b.voltage(dd, GROUND, Source::Dc(1.));
+        b.resistor(pad, GROUND, 50.);
+        let mut d = SsL2e::new(dd, pad, GROUND, 50., Coupling::Pin4);
+        d.trise = Some(2e-12);
+        d.tfall = Some(1e-12);
+        d.drive(-2e-12, Logic::Low, 6, 6);
+        let id = b.l2e(d);
+        let config = Config {
+            osdi_workers: workers,
+            ..Config::default()
+        };
+        let sim = Simulator::new(b.build()?, config, vec![], false)?;
+        let mut bridge = AnalogSolverBridge::new(sim, 1e-12, 3)?;
+        bridge.bind_input(7, id)?;
+        Ok((bridge, pad))
+    };
+    let trace = |workers, restart| -> Result<_> {
+        let (mut b, pad) = build(workers)?;
+        b.open(SvTick(0))?;
+        b.seal(SvTick(1), PhysTime::at(SvTick(1)))?;
+        if restart {
+            let image = b.checkpoint()?;
+            b = build(workers)?.0;
+            b.restore_checkpoint(&BridgeCheckpoint::read_from(image.as_bytes())?)?;
+        }
+        let change = change(7, AmsValue::scalar_1());
+        b.invalidate(1, &[7])?;
+        b.settle(PhysTime::at(SvTick(2)), 1, &[change])?;
+        let mut samples = Vec::new();
+        for tick in [2, 3, 4] {
+            let at = PhysTime::at(SvTick(tick));
+            b.seal(SvTick(tick), at)?;
+            samples.push(b.voltage_at(at, pad)?.to_bits());
+        }
+        assert!(samples[0] < samples[1] && samples[1] < samples[2]);
+        Ok((samples, b.committed_trajectory_hash()))
+    };
+    let original = trace(1, false)?;
+    for workers in [1, 20] {
+        assert_eq!(original, trace(workers, true)?);
+    }
+    Ok(())
+}

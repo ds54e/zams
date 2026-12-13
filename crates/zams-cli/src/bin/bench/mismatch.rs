@@ -100,61 +100,38 @@ impl Trial {
             &self.runs.to_string(),
         ]);
         mc.args(common).args(self.mc);
-        let mut fast = [0; 3];
-        let mut slow = [0; 3];
-        let mut previous = None;
-        for i in 0..3 {
-            let ((p, t), (m, u)) = if i == 1 {
-                let m = run(&mut mc)?;
-                (run(&mut projection)?, m)
-            } else {
-                (run(&mut projection)?, run(&mut mc)?)
-            };
-            fast[i] = t;
-            slow[i] = u;
-            let field = if matches!(self.analysis, "hb" | "ac") {
-                "sigma_mag"
-            } else {
-                "sigma"
-            };
-            let prediction = stdout(p)?;
-            let mut lines = prediction.lines();
-            let col = lines
-                .next()
-                .and_then(|s| s.split(',').position(|c| c == field))
-                .ok_or("missing sigma column")?;
-            let first = lines.next().ok_or("missing projection")?;
-            if self.analysis == "stb" && !first.starts_with("\"unity_gain_hz\",") {
-                return Err("wrong STB metric".into());
-            }
-            let sigma = finite(first.split(',').nth(col).ok_or("missing sigma")?)?;
-            let sampled = mc_sigma(&stdout(m)?, self.scalar, self.runs)?;
-            if previous
-                .replace((sigma, sampled))
-                .is_some_and(|pair| pair != (sigma, sampled))
-            {
-                return Err("non-repeatable mismatch estimate".into());
-            }
+        let (p, fast) = run(&mut projection)?;
+        let (m, slow) = run(&mut mc)?;
+        let field = if matches!(self.analysis, "hb" | "ac") {
+            "sigma_mag"
+        } else {
+            "sigma"
+        };
+        let prediction = stdout(p)?;
+        let mut lines = prediction.lines();
+        let col = lines
+            .next()
+            .and_then(|s| s.split(',').position(|c| c == field))
+            .ok_or("missing sigma column")?;
+        let first = lines.next().ok_or("missing projection")?;
+        if self.analysis == "stb" && !first.starts_with("\"unity_gain_hz\",") {
+            return Err("wrong STB metric".into());
         }
-        fast.sort_unstable();
-        slow.sort_unstable();
-        let (sigma, sampled) = previous.unwrap();
+        let sigma = finite(first.split(',').nth(col).ok_or("missing sigma")?)?;
+        let sampled = mc_sigma(&stdout(m)?, self.scalar, self.runs)?;
         row.metrics.extend([
             ("runs", self.runs as f64),
             ("sigma", sigma),
             ("mc_sigma", sampled),
         ]);
-        report.time(&row.name, "naive MC", fast[1], slow[1]);
-        if !passes(sigma, sampled, fast[1], slow[1]) {
-            return Err("sigma error >5% or speedup <100x".into());
-        }
+        report.time(&row.name, "naive MC", fast, slow);
         Ok(())
     }
 }
 
-pub fn passes(predicted: f64, observed: f64, fast: u128, slow: u128) -> bool {
-    fast > 0
-        && slow / fast >= 100
+pub fn passes(predicted: f64, observed: f64, speedup: f64) -> bool {
+    speedup.is_finite()
+        && speedup >= 100.
         && predicted > 0.
         && observed > 0.
         && (observed / predicted - 1.).abs() <= 0.05

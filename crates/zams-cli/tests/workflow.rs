@@ -480,6 +480,39 @@ fn live_compiled_conductance_controls_solver_current() {
     }
     assert_ne!(hashes[0], hashes[1]);
     assert!((currents[1] / currents[0] - 2.).abs() < 1e-9);
+
+    // A model override must reach the reversed, single-ended child branch
+    // through the parent's localparam without recompiling the model.
+    fs::write(
+        f.0.join("load.vams"),
+        "module leg(inout electrical p,n);
+        parameter real g=0.0;
+        analog I(p,n) <+ g*V(p,n);
+    endmodule
+    module load(inout electrical a,b);
+        ground gnd;
+        parameter real r_load=1000.0;
+        localparam real conductance=1.0/r_load;
+        leg #(.g(conductance)) u(gnd,a);
+    endmodule",
+    )
+    .unwrap();
+    let path = f.success(&compile);
+    for r in [1000., 2000.] {
+        let deck = DECK.replace("load_analog", &format!("load_analog r_load={r}"));
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let trace = f.success(&[SIM, &["--osdi", path.trim()]].concat());
+        let current: f64 = trace
+            .lines()
+            .last()
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap();
+        assert!((current + 0.75 / r).abs() < 1e-12, "{trace}");
+    }
 }
 
 #[test]
@@ -558,6 +591,46 @@ fn sim_samples_delayed_print_window_and_final_partial_interval() {
         let (t, v) = line.split_once(',').unwrap();
         assert!((t.parse::<f64>().unwrap() - ns * 1e-9).abs() < 1e-23);
         assert!((v.parse::<f64>().unwrap() - ns / 10.).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn ngspice_verifies_mixed_hierarchical_and_escaped_probes() {
+    if !osdi_dir::osdi_dir().join("local/bin/ngspice").is_file()
+        && Command::new("ngspice").arg("--version").output().is_err()
+    {
+        eprintln!("ngspice unavailable");
+        return;
+    }
+    let f = Fixture::new();
+    let deck = "sense and divider
+.subckt sense p
+Vsense p n 0
+Rtop n m 1k
+Rload m 0 1k
+.ends
+.subckt chain p
+X2 p sense
+.ends
+X1 in sense
+Xouter in chain
+X1.X2 in sense
+X%2e in sense
+Vin in 0 2
+.tran 1n 3n
+.end";
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let probes =
+        "i(x1.vsense),v(x1%2ex2.m),i(xouter.x2.vsense),v(0),i(x%252e.vsense),v(x%252e.m),i(vin)";
+    let args = ["sim", "--netlist", "bench.sp", "--probe", probes];
+    let verified = f.success(&[&args[..], &["--verify-ngspice"]].concat());
+    assert_eq!(verified, f.success(&args));
+    let mut rows = verified.lines();
+    assert_eq!(rows.next().unwrap(), format!("time_s,{probes}"));
+    assert_eq!(rows.clone().count(), 3);
+    for row in rows {
+        let values: Vec<f64> = row.split(',').skip(1).map(|v| v.parse().unwrap()).collect();
+        assert_eq!(values, [0.001, 1., 0.001, 0., 0.001, 1., -0.004]);
     }
 }
 
@@ -1573,6 +1646,47 @@ esac
 }
 
 #[test]
+fn typed_noise_ranks_combined_source_power_before_cutoff() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("load.vams"),
+        r#"module load(inout electrical b);
+           analog I(b) <+ V(b) + white_noise(6e-18, "thermal")
+                         + white_noise(8e-18, "shot") + white_noise(5e-18, "thermal");
+           endmodule"#,
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("bench.sp"),
+        "noise\nVin a 0 ac 1\nGm b 0 a 0 1\n.noise V(b) Vin lin 1 1k 1k",
+    )
+    .unwrap();
+    for k in ["1", "3"] {
+        let csv = f.success(&[
+            "noise",
+            "--netlist",
+            "bench.sp",
+            "--typed-vams",
+            "load.vams",
+            "--top-k",
+            k,
+        ]);
+        let rows: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(rows.len(), if k == "1" { 1 } else { 2 }, "{csv}");
+        assert_eq!(&rows[0][3..5], ["1", "\"thermal\""]);
+        assert!((rows[0][5].parse::<f64>().unwrap() / 11e-18 - 1.).abs() < 1e-10);
+        assert!((rows[0][1].parse::<f64>().unwrap() / 19e-18 - 1.).abs() < 1e-10);
+        if k == "3" {
+            assert_eq!(&rows[1][3..5], ["2", "\"shot\""]);
+        }
+    }
+}
+
+#[test]
 fn typed_resistor_matches_native_noise_spectra_and_two_port_noise_figure() {
     let f = Fixture::new();
     fs::write(
@@ -2196,4 +2310,83 @@ fn pvt_sim_forwards_profile_and_keeps_json_stdout_parseable() {
     for corner in ["slow", "fast"] {
         assert_eq!(report[corner]["t_last"].number(), 4e-9);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_keeps_symbolic_model_parameters_and_implicit_ground() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let compiler = f.0.join("compiler");
+    fs::write(&compiler, "#!/bin/sh\nprintf abc > model.osdi\n").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "module monitor(input logic d); endmodule
+        module load(inout electrical a,b);
+            electrical gnd;
+            monitor u(gnd);
+            parameter real r_base = 500.0;
+            parameter real r_load = 2.0*r_base;
+            analog begin
+                I(0,a) <+ V(0,a)/r_load;
+                I(b,gnd) <+ V(gnd,a)/r_base;
+            end
+        endmodule",
+    )
+    .unwrap();
+    let path = f.success(&["compile", "load.vams", "--openvaf-bin", "compiler"]);
+    let va = fs::read_to_string(PathBuf::from(path.trim()).with_file_name("model.va")).unwrap();
+    for expected in [
+        "module load_analog(a, b);",
+        "parameter real r_base = 5e2;",
+        "parameter real r_load = (2e0 * r_base);",
+        "I(a) <+ -(((-V(a)) / r_load));",
+        "I(b) <+ ((-V(a)) / r_base);",
+    ] {
+        assert!(va.contains(expected), "missing {expected} in {va}");
+    }
+    for bad in ["gnd", "I(0", "V(0", "load_r"] {
+        assert!(!va.contains(bad), "{va}");
+    }
+}
+
+#[test]
+fn compile_reports_an_unresolved_parameter_before_invoking_openvaf() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("load.vams"),
+        "module load(inout electrical a);
+            parameter real r_load = missing;
+            analog I(a) <+ V(a)/r_load;
+        endmodule",
+    )
+    .unwrap();
+    let run = f.run(&["compile", "load.vams", "--openvaf-bin", "missing"]);
+    assert!(!run.status.success());
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        err.contains("cannot resolve default for parameter 'r_load'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn typed_vams_power_chain_drives_the_left_associative_current() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "power chain\nVbias rail 0 1\n.tran 1n 2n\n.end",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "module load(inout electrical rail);
+            analog I(rail) <+ 2.0 ** 3.0 ** 2.0;
+        endmodule",
+    )
+    .unwrap();
+    let trace = f.success(&[SIM, &["--typed-vams", "load.vams"]].concat());
+    let (_, current) = trace.lines().nth(1).unwrap().split_once(',').unwrap();
+    assert_eq!(current.parse::<f64>().unwrap(), -64.);
 }

@@ -62,6 +62,36 @@ impl Probe {
         }
         .ok_or_else(|| format!("unknown probe {self}").into())
     }
+
+    /// Render a wrdata expression without changing the public probe label.
+    pub(super) fn ngspice_expression(&self, deck: &LoadedDeck, node: Node) -> String {
+        if node == zams_solve::GROUND {
+            return "0*time".into();
+        }
+        let (kind, mut vector) = match self {
+            Self::Voltage(name) => ('v', crate::spice_spelling(name)),
+            Self::Current(name) => {
+                let name = deck.name(name);
+                // Only unescaped dots separate instances. ngspice prefixes a
+                // subcircuit branch with the leaf's device letter, e.g. v.x1.vs.
+                let designator = name
+                    .rsplit_once('.')
+                    .and_then(|(_, leaf)| leaf.chars().next());
+                let mut branch = crate::spice_spelling(name);
+                if let Some(letter) = designator {
+                    branch = format!("{letter}.{branch}");
+                }
+                ('i', branch)
+            }
+        };
+        if !vector
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._".contains(c))
+        {
+            vector = format!(r#""{vector}""#);
+        }
+        format!("{kind}({vector})")
+    }
 }
 
 impl fmt::Display for Probe {
@@ -86,6 +116,34 @@ pub(super) struct TypedNoise {
 impl TypedNoise {
     pub fn label<'a>(&'a self, source: &'a str) -> &'a str {
         self.labels.get(source).map_or(source, String::as_str)
+    }
+
+    pub fn has_repeated_labels(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        self.labels.values().any(|label| !seen.insert(label))
+    }
+
+    // Calls can drive different branches. Sum their transferred powers, keeping
+    // native and anonymous sources distinct even if a user copies their names.
+    pub fn combine(&self, contributors: &mut Vec<(Arc<str>, f64)>, k: usize) {
+        let mut totals = BTreeMap::new();
+        for (id, power) in contributors.iter() {
+            if let Some(label) = self.labels.get(id.as_ref()) {
+                *totals.entry(label).or_insert(0.) += power;
+            }
+        }
+        contributors.retain_mut(|(id, power)| {
+            let Some(label) = self.labels.get(id.as_ref()) else {
+                return true;
+            };
+            let Some(total) = totals.remove(label) else {
+                return false;
+            };
+            *power = total;
+            true
+        });
+        contributors.sort_by(|a, b| b.1.total_cmp(&a.1));
+        contributors.truncate(k);
     }
 }
 
@@ -223,7 +281,9 @@ impl LoadedDeck {
     }
 
     pub fn builder_from(&self, base: &SpiceDeck) -> Result<zams_solve::CircuitBuilder> {
-        Ok(self.assemble_with_fingerprint(base, false, None, false)?.0)
+        let mut builder = self.base_builder(base, None)?;
+        self.stamp_typed(&mut builder, false, false)?;
+        Ok(builder)
     }
 
     pub fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
@@ -236,7 +296,9 @@ impl LoadedDeck {
         capture_noise: bool,
         channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
     ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
-        self.assemble_with_fingerprint(&self.base, capture_noise, channels, false)
+        let mut builder = self.base_builder(&self.base, channels)?;
+        let noise = self.stamp_typed(&mut builder, capture_noise, false)?;
+        Ok((builder, noise))
     }
 
     pub fn restart(
@@ -253,7 +315,8 @@ impl LoadedDeck {
                     && msg == "analog checkpoint circuit or configuration mismatch" =>
             {
                 std::io::Seek::rewind(&mut image)?;
-                let (builder, _) = self.assemble_with_fingerprint(&self.base, false, None, true)?;
+                let mut builder = self.base_builder(&self.base, None)?;
+                self.stamp_typed(&mut builder, false, true)?;
                 Ok(Simulator::from_analog_checkpoint(
                     self.finish_circuit(builder)?,
                     config,
@@ -278,13 +341,13 @@ impl LoadedDeck {
         Ok(())
     }
 
-    fn assemble_with_fingerprint(
+    // Drivers can introduce shared electrical nodes. Bind them after the deck
+    // devices and before resolving the typed laws' external ports.
+    pub(super) fn base_builder(
         &self,
         base: &SpiceDeck,
-        capture_noise: bool,
         mut channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
-        legacy_fingerprint: bool,
-    ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
+    ) -> Result<zams_solve::CircuitBuilder> {
         // DeckPlan validates native library paths before handing out a point.
         let mut b = unsafe { base.circuit_builder_cached(&mut self.cache.lock().unwrap())? };
         self.rf.stamp(&mut b)?;
@@ -312,6 +375,15 @@ impl LoadedDeck {
         if let Some(rc) = &self.parasitics {
             rc.stamp(&mut b);
         }
+        Ok(b)
+    }
+
+    pub(super) fn stamp_typed(
+        &self,
+        b: &mut zams_solve::CircuitBuilder,
+        capture_noise: bool,
+        legacy_fingerprint: bool,
+    ) -> Result<Option<TypedNoise>> {
         let mut noise = None;
         for (law, path) in &self.typed {
             let ir = &law.ir;
@@ -331,13 +403,13 @@ impl LoadedDeck {
                 .iter()
                 .map(|name| ports.get(name).copied().unwrap_or_else(|| b.private_node()))
                 .collect();
-            law.stamp_filters(&mut b, &mut nodes);
+            law.stamp_filters(b, &mut nodes);
             let temp_c = self
                 .options
                 .get("temp")
                 .map_or(Ok(27.), |value| crate::expr::scalar(value))?;
             let mut device =
-                zams_cli::vams::TypedDevice::bind(&mut b, ir.clone(), nodes, temp_c + 273.15)
+                zams_cli::vams::TypedDevice::bind(b, ir.clone(), nodes, temp_c + 273.15)
                     .map_err(|d| vams_diagnostic(path, d))?;
             if legacy_fingerprint {
                 device.use_legacy_checkpoint_fingerprint();
@@ -359,7 +431,7 @@ impl LoadedDeck {
                 });
             }
         }
-        Ok((b, noise))
+        Ok(noise)
     }
 }
 
@@ -536,6 +608,17 @@ impl<'a> DeckPlan<'a> {
     pub fn point(&self, index: usize, cache: &ModelCache) -> Result<LoadedDeck> {
         self.build_point(index, None, self.template.draw_key(0), cache)
     }
+    /// Bind SPICE draws at their means without enabling Spectre variation.
+    pub fn nominal_point(&self, index: usize, cache: &ModelCache) -> Result<LoadedDeck> {
+        let ledger = crate::front::DrawLedger::default();
+        self.build_point(
+            index,
+            None,
+            self.template.draw_key(0).frozen(&ledger),
+            cache,
+        )
+    }
+
     pub fn point_for_run(&self, index: usize, run: u64, cache: &ModelCache) -> Result<LoadedDeck> {
         self.build_point(
             index,
@@ -577,7 +660,6 @@ impl<'a> DeckPlan<'a> {
         key: crate::front::DrawKey,
         cache: &ModelCache,
     ) -> Result<LoadedDeck> {
-        let coordinates = self.template.coordinates(index)?;
         let spectre = self.template.spectre_at(index)?;
         let stats = variation
             .zip(spectre.map_or(self.statistics, |t| t.statistics.as_deref()))
@@ -604,11 +686,14 @@ impl<'a> DeckPlan<'a> {
             )?;
             Ok((sampled, deck, inputs))
         };
-        let (sampled, (mut deck, extra, measures, mut four, soa, router, mut rf), mut inputs) =
-            match &stats {
-                Some(trial) => trial.replay(elaborate)?,
-                None => elaborate()?,
-            };
+        let (
+            sampled,
+            ((mut deck, extra, measures, mut four, soa, router, mut rf), coordinates),
+            mut inputs,
+        ) = match &stats {
+            Some(trial) => trial.replay(elaborate)?,
+            None => elaborate()?,
+        };
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
         let spectre = sampled.as_ref().or(spectre);
         if let Some(lib) = self.flags.get("--osdi") {
@@ -732,6 +817,34 @@ impl<'a> DeckPlan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ngspice_expressions_decode_components_after_resolving_current_aliases() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("test.sp");
+        std::fs::write(&file, "test\nV1 in 0 1\nR1 in 0 1k\n.end\n")?;
+        let mut deck = load_deck(&file, &BTreeMap::new())?;
+        deck.aliases.insert("monitor".into(), "x1.x2.vsense".into());
+        for (label, expected) in [
+            ("i(v1)", "i(v1)"),
+            ("i(monitor)", "i(v.x1.x2.vsense)"),
+            ("i(x1.lcoil)", "i(l.x1.lcoil)"),
+            ("i(v%2esense)", "i(v.sense)"),
+            ("i(x%2e1.vs%2e1)", "i(v.x.1.vs.1)"),
+            ("i(x1.v%252e)", r#"i("v.x1.v%2e")"#),
+            ("v(x1%2ex2.m)", "v(x1.x2.m)"),
+            ("v(x%252e.m)", r#"v("x%2e.m")"#),
+        ] {
+            let probe = Probe::parse(label)?;
+            assert_eq!(probe.ngspice_expression(&deck, Node(0)), expected);
+            assert_eq!(probe.to_string(), label);
+        }
+        assert_eq!(
+            Probe::parse("v(0)")?.ngspice_expression(&deck, zams_solve::GROUND),
+            "0*time"
+        );
+        Ok(())
+    }
 
     #[test]
     fn plans_and_loaded_points_can_cross_worker_boundaries() {

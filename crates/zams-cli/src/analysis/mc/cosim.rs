@@ -69,14 +69,9 @@ impl Batch<'_> {
             ..Default::default()
         };
         for ((_, deck), (_, plan)) in decks.iter().zip(self.plans) {
-            for axis in plan.template.axes() {
-                if let Some(v) = deck.coordinates.get(&axis) {
-                    table.prefix.push_str(&v.to_string());
-                } else if json {
-                    table.prefix.push_str("null");
-                }
-                table.prefix.push(',');
-            }
+            table
+                .prefix
+                .push_str(&table.coordinate_prefix(&plan.template.axes(), deck));
         }
         table
     }
@@ -126,6 +121,7 @@ impl Batch<'_> {
                 };
                 let result = match build() {
                     Ok((decks, session)) => {
+                        writer.trial_prefix = Some(self.corner(&decks, table.json).prefix);
                         if session.scalar_labels(&decks, self.flags) != scalars {
                             return Err(format!("MC run {run} changed the measurement columns"));
                         }

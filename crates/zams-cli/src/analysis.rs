@@ -409,8 +409,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         &flags,
         possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k")),
         match command {
-            "mc" => mc_analysis,
-            "op" | "gm-id" => Some("dc"),
+            "mc" => mc_analysis.or(Some("dc")),
+            "op" | "gm-id" | "sens" => Some("dc"),
             "acmatch" | "dcmatch" | "hbmatch" => Some(command),
             "tranmatch" | "four" | "fft" => Some("tran"),
             "stbmatch" => Some("stb"),
@@ -525,6 +525,7 @@ fn run_point(
         return op::table(
             &deck,
             flags.get("--instance").map(String::as_str),
+            if command == "dc" { &deck.measures } else { &[] },
             sweep,
             table,
         );
@@ -551,7 +552,7 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
             scalar(flags, "--fundamental")?,
             required(flags, "--probe")?,
             str::to_owned,
-            str::to_owned,
+            |b| deck.name(b).to_owned(),
         )?;
         std::slice::from_ref(&override_request)
     } else {
@@ -577,13 +578,14 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
     let resistances = deck.resistances(&circuit)?;
     let mut sim = resistances.start(circuit, config, vec![])?;
     let initial = sim.snapshot()?;
-    while sim.time < stop {
-        let (step, _) = sim.step(stop)?;
-        resistances.check_endpoint(&sim, &step)?;
+    // Integrate up to the incoming limit at a delayed carrier edge, then
+    // start the next interval from the settled value, just as sim does.
+    crate::sim::advance(&mut sim, &deck, &resistances, &mut [], |_, step, _, _| {
         for r in &mut readings {
-            r.observe(&step);
+            r.observe(step);
         }
-    }
+        Ok(())
+    })?;
     for r in readings {
         spectrum_table(r.finish(&mut sim, &initial)?, table)?;
     }
@@ -802,6 +804,113 @@ fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
     }))
 }
 
+fn dc_prediction_damping(circuit: &Circuit) -> f64 {
+    // Honor device opt-outs even for two-terminal laws. A non-monotone
+    // I-V curve can admit several roots at the same sweep value.
+    if !circuit.can_predict_dc() {
+        return 0.;
+    }
+    // Back off from OSDI junction limiter boundaries.
+    if circuit.traits().osdi {
+        0.99
+    } else {
+        1.
+    }
+}
+
+// Only accepted solutions enter the secant. Reuse the older vector for the
+// speculative guess, leaving the last solution intact for a warm-start retry.
+#[derive(Default)]
+struct DcHistory {
+    last: Option<(f64, Vec<f64>)>,
+    older: Option<(f64, Vec<f64>)>,
+}
+
+impl DcHistory {
+    fn step(
+        &mut self,
+        value: f64,
+        damping: f64,
+        mut solve: impl FnMut(Option<&[f64]>, bool) -> Result<Option<Vec<f64>>>,
+    ) -> Result<&[f64]> {
+        let guess = self.last.as_ref().map(|(_, x)| x.as_slice());
+        let predicted = match (&self.last, &mut self.older) {
+            (Some((v1, x1)), Some((v2, x2))) => {
+                let alpha = damping * ((value - *v1) / (*v1 - *v2));
+                // A regular grid has alpha near one in either direction.
+                if alpha > 0. && alpha <= 2. && x1.len() == x2.len() {
+                    for (a, &b) in x2.iter_mut().zip(x1) {
+                        *a = alpha.mul_add(b - *a, b);
+                    }
+                    x2.iter().all(|a| a.is_finite()).then_some(x2.as_slice())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        // Only a rejected Newton prediction returns None. Evaluation and
+        // validation errors are terminal, even on the speculative path.
+        let trial = match predicted {
+            Some(seed) => solve(Some(seed), true)?,
+            None => None,
+        };
+        let x = match trial {
+            Some(x) => x,
+            None => solve(guess, false)?.ok_or("missing DC solution")?,
+        };
+        let previous = self.last.replace((value, x));
+        self.older = if damping > 0. { previous } else { None };
+        Ok(&self.last.as_ref().unwrap().1)
+    }
+}
+
+// A .dc data= row without an inner source sweep is a single operating
+// point. Use the same zero coordinate as scalar DC in Monte Carlo.
+fn measure_dc_bias(
+    specs: &[crate::measure::Measure],
+    c: &Circuit,
+    x: &[f64],
+    table: &mut Table,
+) -> Result<()> {
+    let mut readings = crate::measure::start(specs, "dc", c)?;
+    for m in &mut readings {
+        m.sample(0., |n| voltage(x, n));
+    }
+    crate::measure::report(&readings, &mut table.diagnostics)
+}
+
+// Each outer bias starts a new measurement interval in both output modes.
+fn nested_dc(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    specs: &[crate::measure::Measure],
+    inner: &DcSweep,
+    outer: &DcSweep,
+    table: &mut Table,
+    mut emit: impl FnMut(&mut Table, &zams_solve::NestedDcPoint) -> Result<()>,
+) -> Result<()> {
+    let resistances = deck.resistances(c)?;
+    let result = c.dc_sweep_nested(inner, outer, &Backend::Auto);
+    let points = resistances.sweep_result(result, c)?;
+    for row in points.chunk_by(|a, b| a.outer == b.outer) {
+        let mut measures = crate::measure::start(specs, "dc", c)?;
+        for point in row {
+            resistances.check(0., &point.x)?;
+            deck.check_swept_bias(c, &point.x)?;
+            emit(table, point)?;
+            for m in &mut measures {
+                m.sample(point.inner, |n| voltage(&point.x, n));
+            }
+        }
+        if !measures.is_empty() {
+            writeln!(table.diagnostics, "{}={}", outer.source, row[0].outer)?;
+            crate::measure::report(&measures, &mut table.diagnostics)?;
+        }
+    }
+    Ok(())
+}
+
 fn dc(
     mut deck: LoadedDeck,
     probe: &Probe,
@@ -819,64 +928,68 @@ fn dc(
         let x = deck
             .resistances(&c)?
             .operating_point(&mut c, 0., None, None)?;
-        return table.numeric(
-            [probe.to_string()],
-            &[[voltage(&x, deck.resolve(probe, &c)?)]],
-        );
+        let node = deck.resolve(probe, &c)?;
+        measure_dc_bias(&deck.measures, &c, &x, table)?;
+        return table.numeric([probe.to_string()], &[[voltage(&x, node)]]);
     };
     sweep.set_start(&mut deck)?;
     if let Some(outer) = sweep.outer {
         let c = circuit(&deck)?;
         let node = deck.resolve(probe, &c)?;
-        let resistances = deck.resistances(&c)?;
-        let sweep_result = c.dc_sweep_nested(&sweep.inner, &outer, &Backend::Auto);
-        let points = resistances.sweep_result(sweep_result, &c)?;
         table.columns(
             NESTED_COLUMNS
                 .map(String::from)
                 .into_iter()
                 .chain([probe.to_string()]),
         )?;
-        for row in points.chunk_by(|a, b| a.outer == b.outer) {
-            let mut measures = crate::measure::start(&deck.measures, "dc", &c)?;
-            for point in row {
-                resistances.check(0., &point.x)?;
-                deck.check_swept_bias(&c, &point.x)?;
+        return nested_dc(
+            &deck,
+            &c,
+            &deck.measures,
+            &sweep.inner,
+            &outer,
+            table,
+            |table, point| {
                 let value = voltage(&point.x, node);
                 if !value.is_finite() {
                     return Err("non-finite analysis result".into());
                 }
                 table.row(&format!("{},{},{value}", point.outer, point.inner));
-                for m in &mut measures {
-                    m.sample(point.inner, |n| voltage(&point.x, n));
-                }
-            }
-            if !measures.is_empty() {
-                writeln!(table.diagnostics, "{}={}", outer.source, row[0].outer)?;
-                crate::measure::report(&measures, &mut table.diagnostics)?;
-            }
-        }
-        return Ok(());
+                Ok(())
+            },
+        );
     }
     let sweep = sweep.inner;
     let values = sweep.values()?;
     let source = sweep.source;
     let mut rows: Vec<[f64; 2]> = Vec::new();
-    let mut previous: Option<Vec<f64>> = None;
+    let mut history = DcHistory::default();
     let mut c = circuit(&deck)?;
+    let damping = dc_prediction_damping(&c);
     let node = deck.resolve(probe, &c)?;
     let mut measurements = crate::measure::start(&deck.measures, "dc", &c)?;
     let resistances = deck.resistances(&c)?;
     for value in values {
-        let x = resistances
-            .operating_point(&mut c, 0., previous.as_deref(), Some((&source, value)))
+        let x = history
+            .step(value, damping, |guess, speculative| {
+                if speculative {
+                    let trial =
+                        c.try_dc_prediction(guess.unwrap(), (&source, value), &Backend::Auto)?;
+                    if let Some(x) = &trial {
+                        resistances.check(0., x)?;
+                    }
+                    return Ok(trial);
+                }
+                resistances
+                    .operating_point(&mut c, 0., guess, Some((&source, value)))
+                    .map(Some)
+            })
             .map_err(|e| format!("DC solve at {source}={value}: {e}"))?;
-        deck.check_swept_bias(&c, &x)?;
-        rows.push([value, voltage(&x, node)]);
+        deck.check_swept_bias(&c, x)?;
+        rows.push([value, voltage(x, node)]);
         for m in &mut measurements {
-            m.sample(value, |n| voltage(&x, n));
+            m.sample(value, |n| voltage(x, n));
         }
-        previous = Some(x);
     }
     crate::measure::report(&measurements, &mut table.diagnostics)?;
     table.numeric(["source_value".into(), probe.to_string()], &rows)
@@ -915,4 +1028,157 @@ pub(super) fn threads(flags: &Flags) -> Result<usize> {
             .filter(|n| (1..=20).contains(n))
             .ok_or("--threads requires an integer from 1 through 20")
     })?)
+}
+
+#[cfg(test)]
+mod dc_tests {
+    use super::*;
+
+    #[test]
+    fn secant_uses_actual_spacing_and_retries_last_solution() -> Result<()> {
+        for sign in [1., -1.] {
+            let mut history = DcHistory::default();
+            history.step(0., 1., |guess, _| {
+                assert!(guess.is_none());
+                Ok(Some(vec![1., 2.]))
+            })?;
+            history.step(2. * sign, 1., |guess, _| {
+                assert_eq!(guess.unwrap(), [1., 2.]);
+                Ok(Some(vec![3., -2.]))
+            })?;
+            let mut calls = 0;
+            history.step(3. * sign, 1., |guess, _| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(guess.unwrap(), [4., -4.]);
+                    return Ok(None);
+                }
+                assert_eq!(guess.unwrap(), [3., -2.]);
+                Ok(Some(vec![4., 0.]))
+            })?;
+            assert_eq!(calls, 2);
+            history.step(4. * sign, 1., |guess, _| {
+                assert_eq!(guess.unwrap(), [5., 2.]);
+                Ok(Some(vec![5., 2.]))
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_secants_revert_to_the_complete_previous_vector() -> Result<()> {
+        for (v2, v, x2) in [
+            (1., 2., vec![0., 1.]),
+            (0., 0., vec![0., 1.]),
+            (0., 4., vec![0., 1.]),
+            (0., 2., vec![0., -f64::MAX]),
+            (0., 2., vec![0.]),
+        ] {
+            let mut history = DcHistory {
+                older: Some((v2, x2)),
+                last: Some((1., vec![1., 1e308])),
+            };
+            history.step(v, 1., |guess, _| {
+                assert_eq!(guess.unwrap(), [1., 1e308]);
+                Ok(Some(vec![1., 1.]))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn sweep_cards(text: &str) -> crate::cards::Cards {
+        crate::cards::Cards {
+            lines: text
+                .lines()
+                .map(|text| zams_solve::SpiceLine {
+                    text: text.into(),
+                    source: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn diode_sweep() -> crate::cards::Cards {
+        sweep_cards("Vin in 0 0\nR1 in out 1k\nD1 out 0 is=1e-14 vt=0.026\n.dc Vin 0 1 0.025")
+    }
+
+    #[test]
+    fn two_terminal_negative_differential_resistance_disables_secants() -> Result<()> {
+        // From 0 and 1 V the secant would start at 2 V, beyond the
+        // turning point at 1.8 V and on the wrong solution branch.
+        let cards = sweep_cards(
+            "I1 0 out 0\nR1 out 0 2\nB1 out 0 I=max(v(out)-0.5,0)-3*max(0,v(out)-1.8)\n.dc I1 0 2 1",
+        );
+        let flags = Flags::new();
+        let deck = DeckPlan::new(&cards, &flags, None)?.point(0, &Default::default())?;
+        assert_eq!(dc_prediction_damping(&deck.circuit()?), 0.);
+        let mut table = Table::default();
+        dc(deck, &Probe::parse("v(out)")?, &flags, &mut table, 1)?;
+        let last = table
+            .rows
+            .lines()
+            .last()
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1;
+        assert!((last.parse::<f64>()? - 5. / 3.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn secant_reduces_newton_work_on_a_diode_sweep() -> Result<()> {
+        let cards = diode_sweep();
+        let flags = Flags::new();
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let iterations = |damping| -> Result<usize> {
+            let deck = plan.point(0, &Default::default())?;
+            let sweep = deck.dc.as_ref().unwrap();
+            let mut circuit = deck.circuit()?;
+            let mut history = DcHistory::default();
+            let mut count = 0;
+            for value in sweep.values()? {
+                history.step(value, damping, |guess, _| {
+                    let x = circuit.operating_point(
+                        guess,
+                        Some((&sweep.source, value)),
+                        &Backend::Auto,
+                    )?;
+                    count += circuit.dc_stats().iterations;
+                    Ok(Some(x))
+                })?;
+            }
+            Ok(count)
+        };
+        let baseline = iterations(0.)?;
+        let predicted = iterations(1.)?;
+        assert!(predicted < baseline, "{predicted} vs {baseline}");
+        Ok(())
+    }
+
+    #[test]
+    fn nonlinear_dc_sweep_agrees_bit_for_bit_across_worker_counts() -> Result<()> {
+        let cards = diode_sweep();
+        let flags = Flags::new();
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let run = |workers| -> Result<_> {
+            let deck = plan.point(0, &Default::default())?;
+            let mut table = Table::default();
+            dc(deck, &Probe::parse("v(out)")?, &flags, &mut table, workers)?;
+            Ok(table.rows)
+        };
+        let rows = run(1)?;
+        assert_eq!(rows, run(20)?);
+        assert_eq!(rows.lines().count(), 41);
+        for (i, row) in rows.lines().enumerate() {
+            let (vin, out) = row.split_once(',').unwrap();
+            let v = out.parse::<f64>()?;
+            let vin = vin.parse::<f64>()?;
+            assert_eq!(vin, i as f64 * 0.025);
+            let residual = (vin - v) / 1000. - 1e-14 * ((v / 0.026).exp() - 1.);
+            assert!(residual.abs() < 1e-9, "{row} residual {residual}");
+        }
+        Ok(())
+    }
 }

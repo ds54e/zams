@@ -222,3 +222,63 @@ fn validates_load_and_preserves_near_boundary_coefficients() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn capacitor_blocked_bias_supplies_no_dc_power() -> Result<()> {
+    // The open 1.8 V, 75 ohm Norton port loses one ulp in the DC solve,
+    // which would give 5.33e-18 W and an unbounded apparent efficiency.
+    let bias = 1.8;
+    let z = 75.;
+    for leak in [None, Some(1e12)] {
+        let mut b = CircuitBuilder::new();
+        let [input, mid, out] = ["in", "mid", "out"].map(|s| b.node(s));
+        b.rf_port(input, GROUND, z, bias)?;
+        b.current(
+            GROUND,
+            input,
+            Source::Analytic(AnalyticWaveform::parse("sin", &[0., 0.02, F0], 1e-9, 1e-6)?),
+        );
+        b.capacitor(input, mid, 1e-6);
+        if let Some(r) = leak {
+            b.resistor(input, GROUND, r);
+        }
+        b.resistor(mid, GROUND, 50.);
+        b.device(Box::new(PolynomialPa([mid, out])));
+        b.resistor(out, GROUND, 80.);
+        let c = b.build()?;
+        let solve = |workers| {
+            c.set_osdi_workers(workers);
+            c.harmonic_balance_load_pull(F0, (out, GROUND), Z0, &[Z::default(); 3])
+        };
+        let point = solve(1)?;
+        same_bits(&point, &solve(20)?);
+        let v = point.orbit.harmonics[0][input.0].re;
+        let dc = bias * ((bias - v) / z);
+        if let Some(r) = leak {
+            assert!((dc / (bias * bias / (z + r)) - 1.).abs() < 1e-5);
+        } else {
+            assert_eq!(dc, 0.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn capacitor_blocked_voltage_source_has_zero_mean_branch_current() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [source, input, out] = ["src", "in", "out"].map(|s| b.node(s));
+    let branch = b.voltage(source, GROUND, cosine(1.2)?);
+    b.resistor(source, input, 50.);
+    b.capacitor(input, out, 1e-6);
+    b.resistor(out, GROUND, 50.);
+    let c = b.build()?;
+    let solve = |workers| {
+        c.set_osdi_workers(workers);
+        c.harmonic_balance_load_pull(F0, (out, GROUND), Z0, &[Z::default()])
+    };
+    let point = solve(1)?;
+    same_bits(&point, &solve(20)?);
+    assert_eq!(point.orbit.harmonics[0][branch.0], Z::default());
+    assert!(point.load_current[1].abs() > 0.);
+    Ok(())
+}

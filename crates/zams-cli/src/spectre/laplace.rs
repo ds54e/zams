@@ -27,7 +27,7 @@ impl Filter {
                 .and_then(|s| s.strip_suffix(']'))
                 .ok_or_else(|| format!("expected {key}=[coefficients]"))?;
             let mut values = Vec::new();
-            for entry in list.split(',') {
+            for entry in crate::front::comma_list(list)? {
                 // Spaces can separate coefficients or surround an operator.
                 // A signed literal like -2 starts a new coefficient.
                 let words = crate::front::tokens(entry)?;

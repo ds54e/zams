@@ -1393,3 +1393,67 @@ fn rank_one_modal_line_transmits_the_physical_nullspace() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn resonant_ltra_reflections_preserve_sinusoidal_amplitude() -> Result<()> {
+    // Quarter-wave resonance. Each round trip adds a positive, attenuated
+    // copy of the drive at the far end (short source and high-Z load).
+    let c = parse_netlist("V1 a 0 SIN(0 1 50meg)\nO1 a 0 out 0 wire\nRl out 0 5k\n.model wire LTRA(len=1 r=0.1 l=250n g=40u c=100p)")?;
+    let out = c.node("out").unwrap();
+    let rho = (5000. - 50.) / (5000. + 50.);
+    let gain = (-0.1_f64 / 50.).exp();
+    let expected =
+        -(1. + rho) * gain * (1. - (rho * gain * gain).powi(40)) / (1. - rho * gain * gain);
+    let run = |h, osdi_workers| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                adaptive: false,
+                initial_step: h,
+                max_step: h,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        sim.advance(400e-9)?;
+        let v = sim.voltage(out);
+        assert!((v / expected - 1.).abs() < 0.0005, "{h}: {v} vs {expected}");
+        Ok(sim.trajectory_hash)
+    };
+    for h in [0.37e-9, 0.19e-9] {
+        assert_eq!(run(h, 1)?, run(h, 20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn segmented_resonance_refinement() -> Result<()> {
+    let c = parse_netlist("V1 a 0 SIN(0 1 150meg)\nO1 a 0 out 0 wire\nRl out 0 5k\n.model wire LTRA(len=1 r=0.1 l=250n c=100p)")?;
+    let out = c.node("out").unwrap();
+    let run = |h| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                adaptive: false,
+                initial_step: h,
+                max_step: h,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        sim.advance(200e-9)?;
+        Ok(sim.voltage(out))
+    };
+    // Unlike the distortionless case, R without G also produces local echoes.
+    let reference = run(0.03e-9)?;
+    assert!(reference > 30.);
+    let coarse = run(0.19e-9)?;
+    assert!(
+        (coarse / reference - 1.).abs() < 0.001,
+        "{coarse} vs {reference}"
+    );
+    Ok(())
+}

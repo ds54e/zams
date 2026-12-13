@@ -1,4 +1,6 @@
 //! Post-processing uses only the selected run's recorded binary64 samples.
+//! Even accepted-grid power replay has linear terminals, since the recording
+//! omits the internal stages used for online quadratic interpolation.
 use super::{column, Flags, Recording, Window};
 use crate::{
     expr::scalar,
@@ -19,7 +21,7 @@ struct Probe {
 }
 // SPICE access functions are case-insensitive. Keep arbitrary XWF2 column
 // names such as sweep axes in their original case.
-fn canonical_label(label: String) -> String {
+pub(super) fn canonical_label(label: String) -> String {
     let lower = label.to_ascii_lowercase();
     if lower.starts_with("v(") || lower.starts_with("i(") {
         if let Ok(signal) =

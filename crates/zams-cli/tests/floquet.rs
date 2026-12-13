@@ -60,6 +60,7 @@ fn all_sixteen_rc_modes_match_the_expanded_ring() {
 fn rejects_invalid_cells_seams_and_sweeps() {
     for (seam, cells) in [
         ("x5,x0", "4"),
+        ("x2,x0", "4"), // connected only through the other two nodes
         ("x0,0", "4"),
         ("x0,X0", "4"),
         ("x3,x0", "0"),

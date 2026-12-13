@@ -36,6 +36,24 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn implicit_dc_uses_the_bias_of_a_combined_source() {
+    let f = Fixture::new("combined");
+    let deck = "conflict\nV1 in 0 DC 2 AC 3 SIN(0 1 1k)\nV2 in 0 0\n";
+    f.write("test.sp", deck);
+    let dc = f.run(&["why", "--analysis", "dc"], true);
+    assert!(dc.contains("ideal constraint conflict (0 = -2)"), "{dc}");
+    assert_eq!(f.run(&["why"], true), dc);
+    f.write("test.sp", &format!("{deck}.if 0\n.tran 1u 1m\n.endif\n"));
+    assert_eq!(f.run(&["why"], true), dc);
+
+    f.write("test.sp", &format!("{deck}.tran 1u 1m\n"));
+    let initial = f.run(&["why"], true);
+    assert_eq!(initial, f.run(&["why", "--analysis", "initial-dc"], true));
+    assert!(!initial.contains("ideal constraint conflict"), "{initial}");
+    assert_eq!(f.run(&["why", "--analysis", "dc"], true), dc);
+}
+
+#[test]
 fn eight_ideal_clamps_and_eight_finite_resistance_controls() {
     let f = Fixture::new("bits");
     // The selected card is continued, conditionally enabled and instantiated
@@ -312,5 +330,67 @@ fn psp103_sar_reports_both_driver_lines_on_eight_bits() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn typed_law_can_read_a_node_created_by_the_driver() {
+    let f = Fixture::new("shared-port");
+    f.write(
+        "test.sp",
+        "shared node\nVin in 0 1\nRout out 0 1k\n.tran 10p 100p\n.end\n",
+    );
+    f.write(
+        "driver.va",
+        "module drv(inout electrical in, ctrl);
+  real s;
+  analog begin
+    @(above(V(in) - 0.5)) s = 1.0;
+    V(ctrl) <+ transition(s * 1.8, 0.0, 10p, 10p);
+  end
+endmodule",
+    );
+    f.write(
+        "law.va",
+        "module law(inout electrical ctrl, out);
+  analog I(out) <+ 1e-3 * V(ctrl);
+endmodule",
+    );
+    let args = [
+        "why",
+        "--live",
+        "--typed-vams",
+        "law.va",
+        "--driver-vams",
+        "driver.va",
+        "--module",
+        "drv",
+    ];
+    assert!(f
+        .run(&args, true)
+        .contains("Live Transient solve completed"));
+    assert!(f
+        .run(&args[..4], false)
+        .contains("undefined SPICE node for VAMS port ctrl"));
+}
+
+#[test]
+fn spectre_combined_source_follows_the_active_analysis() {
+    let f = Fixture::new("spectre-combined");
+    for source in [
+        "simulator lang=spice\nV1 in 0 DC 2 AC 3 SIN(0 1 1k)\nsimulator lang=spectre",
+        "V1 (in 0) vsource dc=2 type=sine ampl=1 freq=1k",
+        "V1 (in 0) vsource dc=pow(2,1) mag=3 type=sine ampl=1 freq=1k",
+    ] {
+        let deck = format!("simulator lang=spectre\nVref (in 0) vsource dc=0\n{source}\n");
+        f.write("test.sp", &deck);
+        let dc = f.run(&["why", "--analysis", "dc"], true);
+        assert!(dc.contains("ideal constraint conflict"), "{dc}");
+        assert_eq!(f.run(&["why"], true), dc);
+
+        f.write("test.sp", &format!("{deck}run tran stop=1m step=1u\n"));
+        let initial = f.run(&["why"], true);
+        assert_eq!(initial, f.run(&["why", "--analysis", "initial-dc"], true));
+        assert!(!initial.contains("ideal constraint conflict"), "{initial}");
     }
 }

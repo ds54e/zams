@@ -133,12 +133,6 @@ impl LoadedDeck {
         // This path consumes the noise settings before returning the configuration.
         let mut config = self.base.transient_config()?;
         let options = &self.options;
-        if let Some(key) = options.keys().find(|key| {
-            key.strip_prefix("trannoise_")
-                .is_some_and(|name| !matches!(name, "fmax" | "seed" | "scale" | "flicker"))
-        }) {
-            return Err(format!("unsupported transient noise option {key}").into());
-        }
         let fmax = setting(flags, options, "fmax", scalar)?;
         let seed = setting(flags, options, "seed", |v| Ok(v.parse::<u64>()?))?;
         let scale = setting(flags, options, "scale", scalar)?;

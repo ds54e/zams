@@ -101,6 +101,25 @@ pub(crate) struct Term {
 }
 
 impl Anchor {
+    pub(crate) fn matches_stamp(
+        &self,
+        static_slots: &[(usize, usize)],
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+    ) -> bool {
+        !out.limited
+            && self.bound == out.bound_step
+            && self.rows.iter().zip(out.f).zip(out.q)
+                .all(|((row, &f), &q)| row[1] == f && row[2] == q)
+            // Capture omits zero terms. Compare in descriptor order so a
+            // previously zero coefficient becoming nonzero also wakes us.
+            && self.terms.iter().map(|t| (t.static_slot, t.jr, t.jq)).eq(
+                static_slots.iter().filter_map(|&(k, slot)| {
+                    let (g, c) = (out.jr[k], out.jq[k]);
+                    (g != 0. || c != 0.).then_some((slot, g, c))
+                })
+            )
+    }
+
     pub(crate) fn in_region(
         &self,
         x: &[f64],
@@ -241,26 +260,6 @@ impl Baseline {
 pub(crate) struct TralImage {
     pub(crate) step: u64,
     pub(crate) anchors: Arc<[Option<Arc<Anchor>>]>,
-}
-
-impl TralImage {
-    pub(crate) fn heap_bytes(&self) -> usize {
-        let header = 2 * size_of::<usize>();
-        header
-            + size_of_val(&*self.anchors)
-            + self
-                .anchors
-                .iter()
-                .flatten()
-                .map(|a| {
-                    header
-                        + size_of::<Anchor>()
-                        + a.rows.capacity() * size_of::<[f64; 3]>()
-                        + a.terms.capacity() * size_of::<Term>()
-                        + a.intercept.capacity() * size_of::<[f64; 2]>()
-                })
-                .sum::<usize>()
-    }
 }
 
 #[cfg(test)]

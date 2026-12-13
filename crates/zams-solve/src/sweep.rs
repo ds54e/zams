@@ -3,6 +3,7 @@ use super::{inject, voltage, Analysis, Circuit, DcTerms, Equation, EvalMode};
 use crate::linear::Backend;
 use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Complex64, DcSweep, Result, SensOutput};
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug)]
 pub struct DcPoint {
@@ -202,6 +203,25 @@ impl AcSweep {
     }
 }
 
+// Speculation may land on a singular tangent or overflow a stamp. Keep
+// configuration errors and fatal device evaluations visible to the caller.
+fn retryable_prediction_error(msg: &str) -> bool {
+    matches!(
+        msg,
+        "Newton iteration limit"
+            | "DC residual exceeds tolerance"
+            | "DC line search exhausted"
+            | "ill-conditioned dense matrix"
+            | "invalid HELIX-LU input values"
+            | "non-finite CSC residual"
+            | "fresh LU failed backward error check"
+    ) || msg.starts_with("singular ")
+        || msg.starts_with("structurally singular matrix at column ")
+        || msg.starts_with("non-finite sparse factor entry")
+        || msg.starts_with("linear solve failed backward error check")
+        || msg.starts_with("CSC solve failed backward error check")
+}
+
 impl Circuit {
     fn source_index(&self, name: &str) -> Result<usize> {
         self.core
@@ -232,13 +252,95 @@ impl Circuit {
         result
     }
 
+    /// Stay on the previous solution for hysteretic devices and circuits
+    /// with active controls that can admit disconnected equilibria.
+    pub fn can_predict_dc(&self) -> bool {
+        self.core.dc_prediction
+    }
+
+    /// Try only direct Newton from a speculative sweep seed. On nonconvergence
+    /// restore the accepted native history before the caller retries from last.
+    pub fn try_dc_prediction(
+        &mut self,
+        seed: &[f64],
+        (source, value): (&str, f64),
+        backend: &Backend,
+    ) -> Result<Option<Vec<f64>>> {
+        if !value.is_finite()
+            || seed.len() != self.core.init.len()
+            || !seed.iter().all(|x| x.is_finite())
+        {
+            return Err(error("invalid DC prediction"));
+        }
+        let terms = DcTerms {
+            swept: Some((self.source_index(source)?, value)),
+            ..DcTerms::CLEAN
+        };
+        if !self.can_predict_dc() {
+            return Ok(None);
+        }
+        self.predicted_bias(seed, backend, terms)
+    }
+
+    fn predicted_bias(
+        &self,
+        seed: &[f64],
+        backend: &Backend,
+        terms: DcTerms,
+    ) -> Result<Option<Vec<f64>>> {
+        // A purity probe may never have visited the extrapolated bias.
+        // Save every instance, including private data written only on overshoot.
+        let image = {
+            let mut workspace = self.workspace.lock().unwrap();
+            workspace.dc_stats = Default::default();
+            workspace.native.as_ref().map(|native| {
+                native
+                    .pool
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, device)| (i, device.snapshot()))
+                    .collect()
+            })
+        };
+        match self.dc_newton(0., seed, backend, terms, &AtomicBool::new(false)) {
+            Ok(x) => Ok(Some(x)),
+            Err(e) => {
+                self.native_restore(&image)?;
+                match &e {
+                    crate::api::AmsError::ProtocolViolation(msg)
+                        if retryable_prediction_error(msg) =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err(e),
+                }
+            }
+        }
+    }
+
     fn sweep_bias(
         &mut self,
         guess: &[f64],
+        secant: Option<(&[f64], f64)>,
         backend: &Backend,
         mut terms: DcTerms,
     ) -> Result<Vec<f64>> {
-        let mut x = self.dc_op_with_terms(0., guess, backend, terms)?;
+        // Try one direct solve before continuation. An overshoot must not
+        // change the limiter history used by the last accepted bias.
+        let mut predicted = None;
+        if let Some((prior, ratio)) = secant.filter(|_| self.can_predict_dc()) {
+            let seed = self.extrapolate(guess, prior, ratio);
+            if seed.iter().all(|x| x.is_finite()) {
+                predicted = self.predicted_bias(&seed, backend, terms)?;
+            }
+        }
+        let mut x = match predicted {
+            Some(x) => x,
+            None => self.dc_op_with_terms(0., guess, backend, terms)?,
+        };
         if self.switches.is_empty() {
             return Ok(x);
         }
@@ -253,7 +355,7 @@ impl Circuit {
     }
 
     /// Sweep a named independent source at time zero on the assembled circuit.
-    /// Seed each full-strength homotopy solve with the previous accepted point.
+    /// Predict from the last two accepted biases, falling back to the last point.
     pub fn dc_sweep(&self, sweep: &DcSweep, backend: &Backend) -> Result<Vec<DcPoint>> {
         let source = self.source_index(&sweep.source)?;
         let values = sweep.values()?;
@@ -262,13 +364,17 @@ impl Circuit {
             let initial = self.initial();
             for value in values {
                 let guess = points.last().map_or(initial.as_slice(), |p| p.x.as_slice());
+                let secant = match points.as_slice() {
+                    [.., a, b] => Some((a.x.as_slice(), (value - b.value) / (b.value - a.value))),
+                    _ => None,
+                };
                 let terms = DcTerms {
                     swept: Some((source, value)),
                     cold_init: points.is_empty(),
                     ..DcTerms::CLEAN
                 };
                 let x = circuit
-                    .sweep_bias(guess, backend, terms)
+                    .sweep_bias(guess, secant, backend, terms)
                     .map_err(|e| error(format!("DC sweep {}={value}: {e}", sweep.source)))?;
                 points.push(DcPoint { value, x });
             }
@@ -316,7 +422,13 @@ impl Circuit {
                         cold_init: previous.is_none(),
                         ..DcTerms::CLEAN
                     };
-                    let solution = c.sweep_bias(guess, backend, terms).map_err(|e| {
+                    // Never extrapolate across the reset of the inner axis.
+                    let secant = (column >= 2).then(|| {
+                        let i = points.len() - 1;
+                        let (a, b) = (&points[i - 1], &points[i]);
+                        (a.x.as_slice(), (x - b.inner) / (b.inner - a.inner))
+                    });
+                    let solution = c.sweep_bias(guess, secant, backend, terms).map_err(|e| {
                         error(format!(
                             "DC sweep {}={x}, {}={y}: {e}",
                             inner.source, outer.source
@@ -433,6 +545,97 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_linear_failures_are_retryable() {
+        for msg in [
+            "singular dense matrix pivot",
+            "singular sparse pivot at ordered column 0",
+            "singular matrix: excessive row-scaled CSC residual",
+            "non-finite CSC residual",
+            "non-finite sparse factor entry at ordered column 17",
+            "linear solve failed backward error check",
+            "linear solve failed backward error check (eta=1e-3, estimated kappa_1=inf)",
+            "CSC solve failed backward error check (eta=1e-1, estimated kappa_1=1e18)",
+        ] {
+            assert!(retryable_prediction_error(msg), "{msg}");
+        }
+        assert!(!retryable_prediction_error("invalid Schur border"));
+        assert!(!retryable_prediction_error("OSDI: EvalFailed"));
+    }
+
+    #[test]
+    fn tabulated_negative_differential_resistance_disables_secants() -> Result<()> {
+        use crate::{CircuitBuilder, TabulatedPassive, GROUND};
+        for (resistances, allowed) in [([1., 1.5], true), ([1., 3.], false)] {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("p");
+            b.device(Box::new(TabulatedPassive::resistor(
+                [p, GROUND],
+                300.,
+                &[1., 2.],
+                &[300.],
+                &resistances,
+            )?));
+            assert_eq!(b.build()?.can_predict_dc(), allowed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn secant_in_saturation_retries_from_last_bias() -> Result<()> {
+        use crate::{
+            CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node, Source, GROUND,
+        };
+        use std::sync::{atomic::Ordering, Arc};
+        struct Load([Node; 2], Arc<AtomicBool>);
+        impl DeviceEval for Load {
+            // This fixture is monotone over the positive sweep range.
+            fn allows_dc_prediction(&self) -> bool {
+                true
+            }
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                let v = p.x[0] - p.x[1];
+                let (i, g) = if v >= 2. {
+                    self.1.store(true, Ordering::Relaxed);
+                    (3., 0.)
+                } else {
+                    (0.5 * v * (v + 1.), v + 0.5)
+                };
+                s.f.copy_from_slice(&[i, -i]);
+                s.jf.copy_from_slice(&[g, -g, -g, g]);
+                EvalFlags::default()
+            }
+        }
+        // The first two solutions are 0 and 1 V. Their secant predicts
+        // 2 V, where the Jacobian is singular. Starting at 1 V converges.
+        let hit = Arc::new(AtomicBool::new(false));
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.device(Box::new(Load([p, GROUND], hit.clone())));
+        b.named_current("i", GROUND, p, Source::Dc(0.), Complex64::default())?;
+        let sweep = DcSweep {
+            source: "i".into(),
+            start: 0.,
+            stop: 2.,
+            step: 1.,
+        };
+        let c = b.build()?;
+        let points = c.dc_sweep(&sweep, &Backend::Auto)?;
+        assert!(hit.load(Ordering::Relaxed));
+        assert_eq!(c.dc_stats().stage, 0);
+        assert!((points[2].x[p.0] - (17_f64.sqrt() - 1.) / 2.).abs() < 1e-12);
+        Ok(())
+    }
 
     #[test]
     fn dc_grid_supports_signed_steps_and_exact_decimal_endpoints() {

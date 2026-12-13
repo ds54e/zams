@@ -81,6 +81,30 @@ pub(super) enum Device {
 }
 
 impl CircuitBuilder {
+    /// Register a named source supplied by a front end. Preserve the declared
+    /// phase in degrees even when the magnitude is zero.
+    pub fn record_sens_source(&mut self, name: &str, polar: Option<(f64, f64)>) -> Result<()> {
+        let source = self
+            .named_sources
+            .get(&name.to_ascii_lowercase())
+            .ok_or_else(|| error("unknown sensitivity source"))?;
+        if polar.is_some_and(|(mag, phase)| !mag.is_finite() || !phase.is_finite()) {
+            return Err(error("invalid AC source sensitivity"));
+        }
+        self.sens_devices
+            .push((name.into(), Device::Source(source.index, polar)));
+        Ok(())
+    }
+
+    /// Register the on and off resistances of a switch in either formulation.
+    pub fn record_sens_switch(&mut self, name: &str, index: usize) -> Result<()> {
+        if index >= self.switches.len() {
+            return Err(error("unknown sensitivity switch"));
+        }
+        self.sens_devices.push((name.into(), Device::Switch(index)));
+        Ok(())
+    }
+
     pub(crate) fn record_sens_primitive(
         &mut self,
         name: &str,
@@ -254,7 +278,8 @@ pub(super) fn diode_partials(
     let tt = cap.tt;
     let (v0, i0, g) = crate::device::diode_tangent(dv, d.isat, d.vt);
     let current = i0 + g * (dv - v0);
-    let z = if dv / d.vt < 80. { dv / d.vt } else { 0. };
+    let limit = crate::device::diode_limit(d.isat);
+    let z = if dv / d.vt < limit { dv / d.vt } else { 0. };
     let dg_dis = g / d.nominal_is;
     // VT(T) scales with nominal VT. The exponent in IS(T)
     // also varies inversely with that same nominal parameter.
@@ -931,7 +956,7 @@ impl Circuit {
         let mut gradient = vec![Z::default(); bias.len()];
         for d in &self.core.diodes {
             let v = voltage(bias, d.p) - voltage(bias, d.n);
-            let mut curvature = if v / d.vt < 80. {
+            let mut curvature = if v / d.vt < crate::device::diode_limit(d.isat) {
                 crate::device::diode_tangent(v, d.isat, d.vt).2 / d.vt
             } else {
                 0.
@@ -985,14 +1010,22 @@ impl Circuit {
                 // A one-volt reference is useful near zero voltage, but a
                 // one-amp reference can saturate a current-controlled law
                 // on both sides of several successive centered differences.
+                let mut verification_step = f64::INFINITY;
                 let mut step = bias
                     .iter()
                     .zip(&x)
                     .zip(nodes)
                     .filter(|((_, u), _)| component(**u) != 0.)
                     .map(|((&v, &u), &node)| {
-                        let reference = if self.source_branch(node.0) { 1e-6 } else { 1. };
-                        v.abs().max(reference) / (component(u).abs() / norm)
+                        let current = self.source_branch(node.0);
+                        let reference = if current { 1e-6 } else { 1. };
+                        let scale = v.abs().max(reference) / (component(u).abs() / norm);
+                        if current && v.abs() < reference {
+                            // A symmetric saturated pair can even have the correct
+                            // mean. Probe below the centered-difference scale.
+                            verification_step = verification_step.min(scale * f64::EPSILON.sqrt());
+                        }
+                        scale
                     })
                     .fold(f64::INFINITY, f64::min)
                     * relative_step;
@@ -1006,8 +1039,14 @@ impl Circuit {
                 };
                 let mut previous: Option<Vec<Z>> = None;
                 let mut previous_extrapolated: Option<Vec<Z>> = None;
+                let mut verifying = false;
                 let mut offsets = vec![[0.; 2]; entries.len()];
-                for refinement in 0..24 {
+                for refinement in 0.. {
+                    if refinement == 32 {
+                        return Err(error(
+                            "nonlinear bias sensitivity difference did not converge",
+                        ));
+                    }
                     let (gp, cp) = sample(step)?;
                     let (gm, cm) = sample(-step)?;
                     let mut estimate = vec![Z::default(); nodes.len()];
@@ -1034,39 +1073,43 @@ impl Circuit {
                         let dy = Z::new(dg, omega * dc);
                         estimate[col] -= dual[row] * if imag { Z::new(-dy.im, dy.re) } else { dy };
                     }
-                    if let Some(coarse) = previous.as_ref().filter(|_| !stalled) {
-                        // Cancel the leading O(step^2) curvature error before
-                        // further refinement magnifies noise in compact models.
+                    let close = |a: &[Z], b: &[Z]| {
+                        a.iter()
+                            .zip(b)
+                            .all(|(a, b)| (*a - *b).abs() <= 1e-6 * a.abs().max(b.abs()) + 1e-14)
+                    };
+                    if stalled {
+                        verifying = false;
+                        previous_extrapolated = None;
+                    } else if let Some(coarse) = &previous {
+                        // Cancel the leading O(step²) error. Confirm apparent
+                        // convergence with a finer independent stencil before
+                        // scaling by the (possibly very weak) drive.
                         let extrapolated: Vec<_> = estimate
                             .iter()
                             .zip(coarse)
                             .map(|(&fine, &old)| fine + (fine - old) * (1. / 3.))
                             .collect();
-                        let close = |a: &[Z], b: &[Z]| {
-                            a.iter().zip(b).all(|(a, b)| {
-                                (*a - *b).abs() <= 1e-6 * a.abs().max(b.abs()) + 1e-14
-                            })
-                        };
-                        if close(&estimate, coarse)
-                            || previous_extrapolated
-                                .as_ref()
-                                .is_some_and(|old| close(&extrapolated, old))
-                        {
-                            // Test convergence in the normalized direction so a
-                            // weak drive cannot satisfy the absolute tolerance early.
-                            for (&node, value) in nodes.iter().zip(extrapolated) {
+                        let consistent = previous_extrapolated
+                            .as_ref()
+                            .filter(|old| close(&extrapolated, old));
+                        if let Some(verified) = consistent.filter(|_| verifying) {
+                            for (&node, &value) in nodes.iter().zip(verified) {
                                 if node != GROUND {
                                     gradient[node.0] += value * norm;
                                 }
                             }
                             break;
                         }
+                        verifying = close(&estimate, coarse) || consistent.is_some();
                         previous_extrapolated = Some(extrapolated);
-                    }
-                    if refinement == 23 {
-                        return Err(error(
-                            "nonlinear bias sensitivity difference did not converge",
-                        ));
+                        if verifying && verification_step < step * 0.5 {
+                            // Restart Richardson's 2:1 stencil after a larger
+                            // reduction so the two scales never mix.
+                            step = verification_step;
+                            previous = None;
+                            continue;
+                        }
                     }
                     previous = Some(estimate);
                     step *= 0.5;
@@ -1241,6 +1284,50 @@ mod tests {
             };
             assert_eq!(run(1)?, run(20)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_symmetric_samples_cannot_certify_ac_curvature() -> Result<()> {
+        const SCALE: f64 = 1e-14;
+        struct ShapedCurrent([Node; 2]);
+        impl DeviceEval for ShapedCurrent {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                s.clear(2);
+                let x = p.x[1] / SCALE;
+                let y = x.tanh();
+                // The mean Jacobian equals its center even on the outer plateau.
+                s.f[0] = SCALE * (0.5 * y * y - 0.1 * x * x);
+                s.jf[1] = y * (1. - y * y) - 0.2 * x;
+                EvalFlags::default()
+            }
+        }
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        let sense = b.node("sense");
+        let control = b.voltage(sense, GROUND, Source::Dc(0.));
+        b.resistor(out, GROUND, 1.);
+        b.device(Box::new(ShapedCurrent([out, control])));
+        b.named_current("i1", GROUND, sense, Source::Dc(0.), Z::new(SCALE, 0.))?;
+        b.record_sens_primitive("i1", 'i', None);
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let table = c.ac_sensitivity(&[1.], (out, GROUND), &Backend::Sparse)?;
+            let d = table.points[0].derivatives[0].re;
+            assert!((d + 0.8).abs() < 1e-6, "{d}");
+            Ok(d.to_bits())
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 

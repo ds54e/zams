@@ -1,6 +1,6 @@
 //! Driven single-tone sensitivities use the solver's normalized Fourier coefficients.
 use super::{quoted, LoadedDeck, Result, Table};
-use zams_solve::{Complex64, SensitivityTable};
+use zams_solve::SensitivityTable;
 
 pub(super) fn order_hint(needed: usize) -> String {
     if needed <= 31 {
@@ -31,6 +31,7 @@ pub(super) fn report(
     probe: &str,
     harmonics: &[usize],
     result: SensitivityTable,
+    floor: f64,
     table: &mut Table,
 ) -> Result<()> {
     table.columns(
@@ -61,8 +62,9 @@ pub(super) fn report(
     for (h, point) in harmonics.iter().zip(result.points) {
         let hz = point.frequency_hz.expect("HB point has a frequency");
         let y = point.output;
+        let unresolved = y.abs() <= floor;
         for ((name, value), dy) in parameters.iter().zip(point.derivatives) {
-            let polar = if y == Complex64::default() {
+            let polar = if unresolved {
                 if table.json { "null,null" } else { "," }.to_owned()
             } else {
                 // d(log Y)/dp = Y'/Y. Scaled complex division also works when |Y|² underflows.

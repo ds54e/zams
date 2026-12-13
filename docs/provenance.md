@@ -1,4 +1,4 @@
-# Source and result provenance
+# Zams source and result provenance
 
 Record the source revision, `zams --version`, `rustc --version`, host,
 command line and thread count with each run. The [workspace lockfile](../Cargo.lock)
@@ -92,6 +92,6 @@ host-dependent measurements. [status.sha256](status.sha256) covers both
 files and the [report](status.md). This checks file integrity only.
 
 To repeat the simulations with the two-kit bundle, use
-`./scripts/zams-bench.sh --out target/bench --format json`, then
+`./scripts/zams-bench.sh --warmup 1 --repeats 3 --out target/bench --format json`, then
 `./scripts/zams-bench.sh --out target/bench --verify`. Compare input hashes
 and [measurement limits](limits.md) before comparing numbers.

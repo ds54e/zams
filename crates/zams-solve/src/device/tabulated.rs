@@ -151,6 +151,16 @@ impl TabulatedPassive {
 }
 
 impl DeviceEval for TabulatedPassive {
+    fn allows_dc_prediction(&self) -> bool {
+        // Within each linear R segment, d(V/R)/dV = (R - V R') / R².
+        // Its numerator is constant. The extrapolated R is constant too.
+        self.quantity == Quantity::Charge
+            || self
+                .slopes
+                .iter()
+                .enumerate()
+                .all(|(i, slope)| (-slope).mul_add(self.voltage[i], self.values[i]) >= 0.)
+    }
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         knots.extend_from_slice(&self.voltage);
         Some(self.nodes)

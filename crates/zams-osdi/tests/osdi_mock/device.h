@@ -77,7 +77,7 @@ static void setup_instance(void *h,void *inst,void *m,double temp,uint32_t nt,
 static uint32_t eval(void *h,void *inst,void *m,OsdiSimInfo *info) {
     (void)h;
     Instance *i=inst;
-    if (info->abstime<0) return EVAL_RET_FLAG_FATAL;
+    if (info->abstime<0) {i->op=-1; return EVAL_RET_FLAG_FATAL;}
     memset(i->f,0,sizeof(i->f)); memset(i->q,0,sizeof(i->q));
     memset(i->g,0,sizeof(i->g)); memset(i->c,0,sizeof(i->c));
     memset(i->lr,0,sizeof(i->lr)); memset(i->lq,0,sizeof(i->lq));

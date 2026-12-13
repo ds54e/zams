@@ -330,6 +330,8 @@ fn compare_ring(regenerative: bool) {
         builder.vccs(last, first, first, last, 0.5e-3);
     }
     let mut sim = Simulator::new(builder.build().unwrap(), fixed(T / 32.), vec![], true).unwrap();
+    // The last phase starts after the first low plateau.
+    sim.advance(T).unwrap();
     let orbit = PeriodicOrbit::settle(&mut sim, warm(T, 400)).unwrap();
     let seam = [
         BlochEntry {
@@ -392,4 +394,174 @@ fn compare_ring(regenerative: bool) {
         }
         assert!(relative <= 0.10);
     }
+}
+
+#[test]
+fn periodic_forcing_is_checked_before_the_first_clock_or_step() {
+    // The resistor voltage closes at each zero crossing of the sine, even
+    // when the slope changes sign. The ring common mode has RC = 1 us.
+    let build = |source: &str| {
+        let c = parse_netlist(&format!(
+            "I1 0 x {source}\nRx x 0 1k\n\
+             Ra a 0 1k\nRb b 0 1k\nRc c 0 1k\n\
+             Ca a 0 1n\nCb b 0 1n\nCc c 0 1n\n\
+             Rab a b 2k\nRbc b c 2k\nRca c a 2k"
+        ))
+        .unwrap();
+        Simulator::new(c, fixed(5e-9), vec![], true).unwrap()
+    };
+    let mut sim = build("sin(0 1m 1meg)");
+    let before = (
+        sim.time,
+        sim.x.clone(),
+        sim.trajectory_hash,
+        sim.stats.accepted,
+    );
+    let err = PeriodicOrbit::settle_clocked(&mut sim, warm(0.5e-6, 1), &[0.25e-6], |_, _| {
+        panic!("drive called for nonperiodic forcing")
+    })
+    .err()
+    .unwrap();
+    let pss = ForcedOrbit::shoot(
+        &sim,
+        Shooting {
+            period: 0.5e-6,
+            atol: 1e-10,
+            rtol: 1e-8,
+            max_newton: 2,
+        },
+    )
+    .err()
+    .unwrap();
+    for message in [err.to_string(), pss.to_string()] {
+        assert!(
+            message.contains("prescribed forcing does not repeat at the requested period"),
+            "{message}"
+        );
+    }
+    assert_eq!(
+        (
+            sim.time,
+            sim.x.clone(),
+            sim.trajectory_hash,
+            sim.stats.accepted
+        ),
+        before
+    );
+    for (mut sim, cycles) in [(sim, 1.), (build("sin(0 1m 1meg)"), 2.), (build("1m"), 0.5)] {
+        let orbit = PeriodicOrbit::settle(&mut sim, warm(cycles * 1e-6, 2)).unwrap();
+        let mu = orbit
+            .monodromy(Boundary::Periodic)
+            .unwrap()
+            .top_multipliers(4)
+            .unwrap()[0];
+        assert!(
+            (mu.re - (-cycles).exp()).abs() < 1e-6 && mu.im.abs() < 1e-10,
+            "{mu:?}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_first_pulse_cycle_is_only_used_for_warmup() {
+    let c = parse_netlist("V1 x 0 pulse(0 1 0.75 0.125 0.125 0.25 1)\nRx x 0 1").unwrap();
+    let mut sim = Simulator::new(c, fixed(1. / 32.), vec![], true).unwrap();
+    assert!(PeriodicOrbit::settle(&mut sim, warm(0.5, 4)).is_err());
+    assert_eq!(sim.time, 0.);
+    let orbit = PeriodicOrbit::settle(&mut sim, warm(1., 2)).unwrap();
+    assert_eq!((orbit.periods, sim.time), (2, 2.));
+}
+
+#[test]
+fn clocked_floating_seam_matches_unrolled_ring() {
+    let build = |cells: usize, workers| {
+        let mut b = CircuitBuilder::new();
+        let nodes: Vec<_> = (0..cells)
+            .map(|i| ["s", "a", "b"].map(|name| b.node(&format!("{name}{i}"))))
+            .collect();
+        for (i, &[s, a, first]) in nodes.iter().enumerate() {
+            b.capacitor(s, GROUND, 1.);
+            b.resistor(s, GROUND, 10.);
+            b.resistor(a, GROUND, 2.);
+            b.resistor(first, GROUND, 2.);
+            b.capacitor(a, nodes[(i + 1) % cells][2], 1.);
+            for (p, n) in [(first, s), (s, a)] {
+                b.switch(Switch {
+                    p,
+                    n,
+                    ron: 0.5,
+                    roff: 1e6,
+                    threshold: 0.,
+                    hysteresis: 0.,
+                    control: None,
+                    on: p == first,
+                });
+            }
+        }
+        let cfg = Config {
+            osdi_workers: workers,
+            method: Method::BackwardEuler,
+            ..fixed(0.05)
+        };
+        let mut sim = Simulator::new(b.build().unwrap(), cfg, vec![], false).unwrap();
+        let orbit = PeriodicOrbit::settle_clocked(
+            &mut sim,
+            warm(1., 40),
+            &[0.4, 0.5, 0.9, 1.],
+            |phase, _| {
+                (0..cells)
+                    .flat_map(|i| [(2 * i, phase == 3), (2 * i + 1, phase == 1)])
+                    .collect()
+            },
+        )
+        .unwrap();
+        (orbit, nodes[0])
+    };
+    let run = |workers| {
+        let (unit, [_, a, b]) = build(1, workers);
+        let (ring, _) = build(4, workers);
+        let full = ring.monodromy(Boundary::Periodic).unwrap();
+        let seam = [
+            BlochEntry {
+                row: a,
+                column: b,
+                offset: 1,
+            },
+            BlochEntry {
+                row: b,
+                column: a,
+                offset: -1,
+            },
+        ];
+        let mut bits = vec![];
+        for k in [0., TAU / 4., TAU / 2.] {
+            let map = unit
+                .monodromy(Boundary::Bloch { k, entries: &seam })
+                .unwrap();
+            // Compare every column of the complex period map with the
+            // corresponding real and imaginary spatial modes of the ring.
+            for j in 0..3 {
+                let mut v = [0.; 6];
+                v[j] = 1.;
+                let y = map.apply(&v).unwrap();
+                for base in [0, 3] {
+                    let mut mode = [0.; 12];
+                    for cell in 0..4 {
+                        let phase = k * cell as f64;
+                        mode[3 * cell + j] = if base == 0 { phase.cos() } else { phase.sin() };
+                    }
+                    let reference = full.apply(&mode).unwrap();
+                    for i in 0..3 {
+                        assert!(
+                            (y[base + i] - reference[i]).abs() < 1e-12,
+                            "k={k} column {j}: {y:?} vs {reference:?}"
+                        );
+                        bits.push(y[base + i].to_bits());
+                    }
+                }
+            }
+        }
+        bits
+    };
+    assert_eq!(run(1), run(20));
 }

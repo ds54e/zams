@@ -285,3 +285,55 @@ fn pvt_upset_writes_per_corner_reports() {
         assert!((report["clean_vdiff"].number() - expected).abs() < 1e-7);
     }
 }
+
+#[test]
+fn shortened_upset_preserves_sine_frequency_in_clean_and_witness_decks() {
+    let f = Fixture::new();
+    for args in ["0 1", "0,1,0,0,0,0", "0 1 {freq}", "0 1 2.5G"] {
+        fs::write(
+            f.0.join("src.sp"),
+            format!(
+                "quarter cycle\n.param freq=0\nVrail rail 0 SIN({args})\n\
+            R1 rail p 1k\nC1 p 0 10f\n.tran 1p 400p\n.end"
+            ),
+        )
+        .unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args([
+                "upset",
+                "--netlist",
+                "src.sp",
+                "--strobe",
+                "100e-12",
+                "--vdiff",
+                "p,0",
+                "--threshold",
+                "0.5",
+                "--out-witness",
+                "w.sp",
+                "--json-out",
+                "r.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+        assert!(
+            (report["clean_vdiff"].number() - 0.976).abs() < 0.002,
+            "{args}"
+        );
+        let witness = fs::read_to_string(f.0.join("w.sp")).unwrap();
+        let deck = parse_spice_str(&witness, None).unwrap();
+        let mut sim = Simulator::new(
+            unsafe { deck.build_circuit() }.unwrap(),
+            deck.transient_config().unwrap(),
+            vec![],
+            true,
+        )
+        .unwrap();
+        sim.advance(100e-12).unwrap();
+        assert!((sim.voltage(sim.circuit.node("rail").unwrap()) - 1.).abs() < 1e-12);
+        assert!(sim.voltage(sim.circuit.node("p").unwrap()) < 0.5);
+    }
+}

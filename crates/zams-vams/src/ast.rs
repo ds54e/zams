@@ -199,6 +199,8 @@ pub struct ParamDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetDecl {
     pub discipline: String,
+    /// A ground declaration binds these names to the reference node.
+    pub ground: bool,
     pub bit_range: Option<BitRange>,
     pub names: Vec<String>,
     pub span: Span,
@@ -356,10 +358,23 @@ pub enum BinaryOp {
     Or,
 }
 
+/// Literal syntax determines the arithmetic kind even when a real value is integral.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NumericKind {
+    Integer,
+    Real,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NumberLiteral {
+    pub kind: NumericKind,
+    pub span: Span,
+}
+
 /// Expression inside Verilog-AMS parameters, behavioral blocks, and events.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    Number(f64, Span),
+    Number(f64, NumberLiteral),
     Array(Vec<Expr>, Span),
     StringLit(String, Span),
     Ident(String, Span),
@@ -391,9 +406,8 @@ pub enum Expr {
 impl Expr {
     pub fn span(&self) -> Span {
         match self {
-            Expr::Number(_, s) | Expr::Array(_, s) | Expr::StringLit(_, s) | Expr::Ident(_, s) => {
-                *s
-            }
+            Expr::Number(_, literal) => literal.span,
+            Expr::Array(_, s) | Expr::StringLit(_, s) | Expr::Ident(_, s) => *s,
             Expr::Branch(b) => b.span,
             Expr::Call { span, .. }
             | Expr::Unary { span, .. }

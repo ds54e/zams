@@ -6,6 +6,7 @@
 #include <string.h>
 
 extern OsdiDescriptor OSDI_DESCRIPTORS[];
+extern OsdiLimFunction OSDI_LIM_TABLE[];
 static const OsdiDescriptor *const d = OSDI_DESCRIPTORS;
 
 static void *param(void *model, const char *name, uint32_t type) {
@@ -17,6 +18,51 @@ static void *param(void *model, const char *name, uint32_t type) {
         }
     }
     abort();
+}
+
+// Exercise a host that copies a configured instance and only installs the
+// resistive pointers for transient loading. Free the old storage so Memcheck
+// also catches a stale Berkeley matrix, size or instance pointer.
+static void relocate(unsigned char *old, void *model, OsdiSimInfo sim) {
+    unsigned char *inst = malloc(d->instance_size);
+    assert(inst);
+    memcpy(inst, old, d->instance_size);
+    free(old);
+    uint32_t n = d->num_jacobian_entries;
+    double g[n], c[n], next[12], prev[12] = {0};
+    double **jr = (double **)(inst + d->jacobian_ptr_resist_offset);
+    uint32_t *state = (uint32_t *)(inst + d->state_idx_off);
+    assert(d->num_states == 12);
+    for (uint32_t i = 0; i < 12; ++i) state[i] = i;
+    sim.prev_state = prev;
+    sim.next_state = next;
+    sim.flags = ANALYSIS_TRAN | ENABLE_LIM | INIT_LIM | CALC_RESIST_JACOBIAN |
+                CALC_REACT_JACOBIAN | CALC_REACT_LIM_RHS;
+    assert(d->eval(NULL, inst, model, &sim) == EVAL_RET_FLAG_LIM);
+    memcpy(prev, next, sizeof prev);
+    sim.flags &= ~INIT_LIM;
+    sim.prev_solve[1] = 12;
+    assert(d->eval(NULL, inst, model, &sim) == EVAL_RET_FLAG_LIM);
+    for (uint32_t i = 0; i < n; ++i) {
+        g[i] = c[i] = 0;
+        jr[i] = &g[i];
+        *(double **)(inst + d->jacobian_entries[i].react_ptr_off) = &c[i];
+    }
+    d->load_jacobian_resist(inst, model);
+    d->load_jacobian_react(inst, model, 1);
+    double combined[n];
+    bool reactive = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        reactive |= c[i] != 0;
+        combined[i] = 0.125;
+        jr[i] = &combined[i];
+        *(double **)(inst + d->jacobian_entries[i].react_ptr_off) = NULL;
+    }
+    assert(reactive);
+    d->load_jacobian_tran(inst, model, 1e12);
+    for (uint32_t i = 0; i < n; ++i)
+        assert(combined[i] == 0.125 + (g[i] + 1e12 * c[i]));
+    free(inst);
 }
 
 static void check(int thermal, int gate, int body) {
@@ -31,12 +77,14 @@ static void check(int thermal, int gate, int body) {
         *(int *)param(model, "mobmod", PARA_TY_INT) = 99;
         *(double *)param(model, "k1", PARA_TY_REAL) = 0.53;
     }
-    OsdiInitInfo init = {0};
+    OsdiInitInfo init;
+    memset(&init, 0xff, sizeof init);
     OsdiSimInfo sim = {.flags = ANALYSIS_NOISE | CALC_NOISE | CALC_OP};
     d->setup_model(NULL, model, &sim.paras, &init);
-    assert(!init.flags && !init.num_errors);
+    assert(!init.flags && !init.num_errors && !init.errors);
+    memset(&init, 0xff, sizeof init);
     d->setup_instance(NULL, inst, model, 300.15, 4, &sim.paras, &init);
-    assert(!init.flags && !init.num_errors);
+    assert(!init.flags && !init.num_errors && !init.errors);
 
     // Ensure the selectors actually reached setup, including the midgate.
     const bool *collapsed = (const bool *)(inst + d->collapsed_offset);
@@ -70,12 +118,17 @@ static void check(int thermal, int gate, int body) {
             }
         }
     }
-    free(inst);
+    relocate(inst, model, sim);
     free(model);
 }
 
 int main(void) {
     assert(!strcmp(d->name, "bsim4_ecl"));
+    for (int i = 0; i < 3; ++i) assert(!OSDI_LIM_TABLE[i].func_ptr);
+    for (uint32_t i = 1; i < d->num_jacobian_entries; ++i) {
+        OsdiNodePair a = d->jacobian_entries[i-1].nodes, b = d->jacobian_entries[i].nodes;
+        assert(a.node_1 < b.node_1 || (a.node_1 == b.node_1 && a.node_2 < b.node_2));
+    }
     for (int t = 0; t <= 2; ++t)
         for (int g = 0; g <= 3; ++g)
             for (int b = 0; b <= 2; ++b)

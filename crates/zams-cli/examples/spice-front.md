@@ -32,6 +32,12 @@ Transient noise defaults to white noise. A diode with nonzero model `KF` require
 
 With `.option switch=branch`, the on-state equation uses a minimum resistance of 1e-12 Ω so the branch current remains determined during capacitor charge jumps.
 
+An unknown `.option` or `.options` name stops the run. To model winding resistance, place a resistor in series with each inductor. Zams does not support ngspice’s `rseries` option.
+
+Element names are case-insensitive and must be unique within each selected scope. This includes coupling cards such as `K12`. Separate subcircuit instances can each contain their own `R1`.
+
+Delayed AM and SFFM sources are zero before `TD`. A CSV print sample at `TD` reports the initial carrier value. For affected probes, `--wave-out` records both sides of a jump at the same timestamp on either grid, even when `TD` falls between print times.
+
 Behavioral sources take `Bname p n V=expr` or `I=expr`. Expressions can read time, parameters, node voltages and branch currents.
 
 From highest to lowest precedence, expressions use powers (`^`, `**`), unary signs, multiplication and division, addition and subtraction, comparisons, `&&`, `||`, then the conditional operator (`?:`). Powers associate right to left. All six comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) share one level and associate left to right. With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` evaluates as `(v(cmd)==v(sense))>0.5` and returns 0. Write `v(cmd)==(v(sense)>0.5)` to compare against the threshold result and get 1.
@@ -67,7 +73,11 @@ Use `TD=duration` on a linear, VALUE, POLY or TABLE E/G card to delay its output
 
 With `--typed-vams`, each positive-duration `absdelay(u, td)` call has its own solver history. Both forms preserve in-flight samples in analog disk checkpoints. Smooth typed current and charge laws also support restart when the duration is zero. Restart requires the same law and tap durations.
 
-Measurements support `FIND ... AT`, `MIN`, `MAX`, `AVG`, `RMS`, `INTEG`, `WHEN` and `TRIG ... TARG`. Windows accept `FROM` and `TO`. Crossings accept `RISE`, `FALL`, `CROSS` and `TD`. The transient implementation interpolates between accepted solver endpoints. DC and AC use sweep points. Results appear on stderr and transient JSON includes a `measurements` object.
+Measurements support `FIND ... AT`, `MIN`, `MAX`, `AVG`, `RMS`, `INTEG`, `WHEN` and `TRIG ... TARG`. Windows accept `FROM` and `TO`. For transient measurements, omitting `FROM` starts the window at the `.tran` output start time. Use `FROM=0` to include startup. Crossings accept `RISE`, `FALL`, `CROSS` and `TD`. The transient implementation interpolates between accepted solver endpoints. DC and AC use sweep points. Results appear on stderr and transient JSON includes a `measurements` object.
+
+`zams dc` evaluates `.meas dc` in both probe and device-table output. Each outer bias or data row starts a fresh set of measurements. With no inner source sweep, the row supplies a single sample at `AT=0`. A crossing that never occurs makes the command fail.
+
+For AC `vdb` and `idb` crossings and `FIND` values, an interval with a zero-magnitude endpoint uses linear magnitude interpolation. Intervals with two finite dB values use linear interpolation in dB.
 
 ## Fourier analysis
 
@@ -191,7 +201,7 @@ With `--variation process`, the legs share a draw each trial and the midpoint
 stays at 0.5 V. With `mismatch`, each leg draws independently around its nominal
 resistance. The default `all` applies mismatch around the process sample.
 
-A parameter alias such as `unit=r` carries the process draw through a call such as `upper (top out) leg r=unit`. Each leg still draws its own mismatch. A literal or arithmetic argument such as `r=2k` or `r=unit+0` supplies a fresh nominal value for the leg's process variation.
+A parameter alias such as `unit=r` carries the process draw through a call such as `upper (top out) leg r=unit`. Each leg still draws its own mismatch. A literal or arithmetic argument such as `r=2k` or `r=unit+0` supplies a fresh nominal value for the leg's process variation. When a child parameter has no variation law, an expression such as `ohms=2*r` uses the caller's sampled `r`, including mismatch.
 
 Use `std` for Gaussian or lognormal variation and `N` for the half-width of a
 uniform distribution. For `dist=lnorm`, the Gaussian draw is in natural-log
@@ -284,6 +294,8 @@ Run `zams xf --netlist filter.sp` with a card such as
 `gain (out ref) xf start=1kHz stop=100MHz dec=10`. A single output node
 uses ground as its reference. Use `--probe 'v(out,ref)'` to override the
 output and `--start`, `--stop`, `--points` and `--scale` to select a grid.
+
+As with `tf`, `gain (stage.mid 0) xf freq=1k` reads node `mid` inside instance `stage`. Use `stage%2emid` to select a local node whose name contains a literal dot.
 
 Each frequency has one row per source. Voltage sources and RF ports use a
 unit voltage drive (V/V), with the port voltage defined open circuit. Current
@@ -746,6 +758,8 @@ zams wave export run.xwf2 --format fst --run 1 --out second.fst
 
 Time windows include both endpoints and all samples at a repeated timestamp. Slice and find default to run 0. Diff and CSV/RAW export process every run in recording order unless you select `--run N`. Diff requires equal run counts. CSV and RAW default to stdout. A probe selection on slice or CSV/RAW export includes time as the first column. A full CSV retains the recording's column order. Binary RAW stores time first and writes one transient plot per run using little-endian binary64 values.
 
+RAW names the time scale `time`. Sweep coordinates preceding the last `time_s` column in XWF2 become `sweep_<label>` vectors of type `notype`. For example, a `vdd` sweep exports as `sweep_vdd` so ngspice can still read the measured voltage as `v(vdd)`. If a generated name conflicts with a selected probe, its voltage alias or an earlier coordinate, the exporter adds `_2`, `_3` and so on, ignoring case. CSV keeps the original labels.
+
 FST export requires a file destination and a `time_s` column. Select `--run N` for a multi-run file. Timestamps round to the nearest femtosecond with ties to even. GTKWave shows sampled `d(...)` columns as four-state wires and other probes as reals under `zams`. The exporter keeps the last sample of a flat segment before a slope so linear interpolation preserves the plateau.
 
 Diff compares each pair of samples on the same time grid. Its CSV gives the sample count, count outside tolerance, maximum absolute error, RMS error, and the first time of maximum error (blank for identical values). The tolerance is `atol + rtol * max(abs(a), abs(b))`. Both tolerances default to zero. Signed zeros compare equal. Nonfinite values match when their bits agree. A grid mismatch or any sample outside tolerance gives a failing exit status.
@@ -763,7 +777,11 @@ zams wave soa run.xwf2 --probe 'v(out,in)' --limit 1.8
 
 Each query prints JSON from one run. Multi-run recordings require `--run N` to choose a sweep. Use `--start SEC --end SEC` to select an inclusive window of stored rows. Differential probes can use two recorded voltages. The reader decodes selected columns one block at a time. Use `--no-prune` to compare a full sequential scan of the window with the indexed result.
 
-`wave meas` accepts transient measurement operations, SPICE numeric suffixes, and constant expressions. Supply numeric values for deck parameters. Its `measurements` object contains the named result. It uses the online accumulator and interpolates window boundaries and threshold crossings between adjacent recorded endpoints. For bit-exact agreement with an online measurement, record its probe terminals with `sim --wave-grid accepted`. This includes the initial bias and every accepted endpoint, including those before the print start time. An accepted-grid restart emits only endpoints after the checkpoint. Existing print-grid recordings measure the piecewise-linear trajectory on their own grid.
+`wave meas` accepts transient measurement operations, SPICE numeric suffixes, and constant expressions. Supply numeric values for deck parameters. Its `measurements` object contains the named result. Replay uses the online accumulator and interpolates window boundaries and threshold crossings between adjacent recorded endpoints.
+
+Bit-exact agreement requires the same endpoint trajectory and the same interpolation. Record the probe terminals with `sim --wave-grid accepted` to capture the initial bias and every accepted endpoint, including those before the print start time. An accepted-grid restart emits only endpoints after the checkpoint. Print-grid recordings measure the piecewise-linear trajectory on their own grid.
+
+For power `INTEG` and `AVG`, online measurements use quadratic dense output for voltage and current. XWF2 omits internal solver stages even on the accepted grid. Replay linearly interpolates each terminal and integrates their product, so the results can differ. For example, with a 0 to 1 V ramp over 1 µs, a load drawing `1m*v(in)^2`, and `.tran 50n 1u 0 500n`, online `integ p(in,v1)` gives the analytic 250 pJ while accepted-grid replay gives about 265.8 pJ. Exact dense replay would require a separately versioned extension to store stage data.
 
 `wave four` integrates the linear segments over the final fundamental period ending at the last selected sample. Its JSON contains signed DC, peak harmonic amplitudes, cosine-reference phases in degrees, and THD in percent. A complete period and a numerically resolved fundamental are required. Each contributing sample interval must be shorter than half a period of the highest requested harmonic.
 

@@ -934,3 +934,52 @@ fn stb_warmup_reports_unresolved_turn_at_refinement_limit() {
     assert!(!result.status.success() && result.stdout.is_empty());
     assert!(error.contains("unresolved STB phase"), "{error}");
 }
+
+#[test]
+fn q100_all_pass_turn_survives_sparse_stb_sampling() {
+    let bench = Bench::new("q100-all-pass");
+    // Subtract twice the series resistor drop from the input. Magnitude
+    // stays constant even as the phase turns through -360 degrees.
+    let deck = "all-pass loop
+Rp p 0 1k
+Rn n 0 1k
+E1 a 0 n 0 1
+R1 a a1 1
+L1 a1 b 10m
+C1 b 0 1u
+E2 d a a a1 -2
+Gforward p 0 d 0 8m
+Vprobe p n 0";
+    for (sweep, count) in [
+        ("lin 2 1000 4000", 2),
+        ("lin 2 1750 2000", 2),
+        ("lin 2 0 10000", 2),
+        ("dec 16 1 100k", 81),
+    ] {
+        let src = format!("{deck}\n.stb Vprobe {sweep}");
+        let rows = bench.cli(&src, "stb", &["--threads", "1"]);
+        let parallel = bench.cli(&src, "stb", &["--threads", "20"]);
+        assert!(rows
+            .iter()
+            .flatten()
+            .map(|x| x.to_bits())
+            .eq(parallel.iter().flatten().map(|x| x.to_bits())));
+        assert_eq!(rows.len(), count);
+        for row in &rows {
+            let w = TAU * row[0];
+            let expected = -2. * (w * 1e-6).atan2(1. - w * w * 1e-8).to_degrees();
+            assert!((row[4] - expected).abs() < 1e-7, "{row:?} vs {expected}");
+        }
+        let mc = success(bench.output(
+            &src,
+            "mc",
+            &["--analysis", "stb", "--probe", "phase_deg", "--runs", "2"],
+        ));
+        for row in mc.lines().skip(1) {
+            assert_eq!(
+                row.split(',').nth(2).unwrap().parse::<f64>().unwrap(),
+                rows.last().unwrap()[4]
+            );
+        }
+    }
+}

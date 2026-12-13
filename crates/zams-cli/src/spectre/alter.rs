@@ -3,7 +3,7 @@
 //! empty sections. Replacing that slot preserves the order of unrelated cards.
 use super::{
     fields,
-    front::Params,
+    front::{device_header, top_masters, DeviceHeader, Params},
     input::{Flat, Line, Section},
     located, split,
     sweep::ScopeDepth,
@@ -96,22 +96,16 @@ fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
         split(&line.text).0.strip_prefix('.')?
     } else {
         let words = fields(&line.text).ok()?;
+        if device_header(&words, cells).is_some() {
+            return None;
+        }
         match words.as_slice() {
             ["parameters" | "model" | "subckt" | "ends" | "global", ..] => return None,
-            [_, pins, "tf", ..] if pins.starts_with('(') && !cells.contains("tf") => "tf",
-            [_, "tf", rest @ ..] if !cells.contains("tf") && Params::read(rest).is_ok() => "tf",
-            words if let Some(i) = super::front::frequency_analysis(words) => {
-                if cells.contains(&words[i].to_ascii_lowercase()) {
-                    return None;
-                }
-                words[i]
-            }
-            w if let Some(i) = super::dcmatch::keyword(w)
-                && !cells.contains(w[i]) =>
-            {
-                w[i]
-            }
-            [_, "envlp", ..] if !cells.contains("envlp") => return Some("envlp"),
+            [_, pins, "tf", ..] if pins.starts_with('(') => "tf",
+            [_, "tf", rest @ ..] if Params::read(rest).is_ok() => "tf",
+            words if let Some(i) = super::front::frequency_analysis(words) => words[i],
+            w if let Some(i) = super::dcmatch::keyword(w) => w[i],
+            [_, "envlp", ..] => return Some("envlp"),
             [_, kind @ ("dc" | "op" | "tran" | "hb" | "pac" | "sens"), ..] => kind,
             _ => return None,
         }
@@ -163,26 +157,24 @@ pub(super) fn epochs(
     let mut state = Vec::new();
     let mut steps = vec![Step::default()];
     let mut group = None::<SourceLine>;
-    let mut scope = EpochScope::default();
-    let mut depth = ScopeDepth::default();
-    for line in &flat.lines {
-        if depth.top_level(line) {
-            let (cmd, tail) = split(&line.text);
+    let mut scope = EpochScope {
+        cells: top_masters(&flat.lines)?,
+        ..Default::default()
+    };
+    if structural {
+        let mut depth = ScopeDepth::default();
+        for line in &flat.lines {
             // SPICE grid coordinates are bound after structural selection.
             // Only native sweep rows are available when replaying an epoch.
-            if structural && line.spice && cmd.eq_ignore_ascii_case(".step") {
+            if depth.top_level(line)
+                && line.spice
+                && split(&line.text).0.eq_ignore_ascii_case(".step")
+            {
                 return Err(format!(
                     "{}: .step with structural if and alter is unsupported, use Spectre sweep",
                     line.origin
                 )
                 .into());
-            }
-            if matches!(cmd, "subckt" | "model")
-                || (line.spice && matches!(cmd.to_ascii_lowercase().as_str(), ".subckt" | ".model"))
-            {
-                if let Some(name) = fields(tail)?.first() {
-                    scope.cells.insert(name.to_ascii_lowercase());
-                }
             }
         }
     }
@@ -432,68 +424,91 @@ fn top_lines(state: &mut [Chunk]) -> impl Iterator<Item = &mut Line> {
         .filter(move |l| depth.top_level(l))
 }
 
-fn assignments(p: Params) -> String {
-    p.0.into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 enum Target<'a> {
-    Model(&'a str),
-    Device(&'a str),
+    Model(&'a str, Option<&'a [&'a str]>),
+    Device(&'a str, Option<DeviceHeader<'a, 'a>>),
 }
 
 fn update(
     state: &mut [Chunk],
     target: Target<'_>,
-    header: Option<&[&str]>,
-    patch: Params,
+    cells: &BTreeSet<String>,
+    mut patch: Params,
     at: &Line,
 ) -> Result<()> {
     let name = match target {
-        Target::Model(n) | Target::Device(n) => n,
+        Target::Model(n, _) | Target::Device(n, _) => n,
     };
+    // Resolve named line models too. Other devices and subcircuits can
+    // legitimately have independent parameters named rs and rskin.
+    let mut line_models = BTreeSet::new();
+    if matches!(target, Target::Device(..))
+        && ["rs", "gd", "rskin", "gdloss"]
+            .iter()
+            .any(|k| patch.contains(k))
+    {
+        for line in top_lines(state) {
+            let (cmd, args) = split(&line.text);
+            if !line.spice && cmd == "model" {
+                if let [model, "mtline", ..] = fields(args)?.as_slice() {
+                    line_models.insert(model.to_ascii_lowercase());
+                }
+            }
+        }
+    }
     for line in top_lines(state) {
         let (first, rest) = split(&line.text);
         let candidate = match target {
-            Target::Model(_) => {
+            Target::Model(..) => {
                 (first == "model" || (line.spice && first.eq_ignore_ascii_case(".model")))
                     && split(rest).0 == name
             }
-            Target::Device(_) => !line.spice && first.split('(').next() == Some(name),
+            Target::Device(..) => !line.spice && first.split('(').next() == Some(name),
         };
         if !candidate {
             continue;
         }
         let words = fields(&line.text)?;
-        let [a, b, c, args @ ..] = words.as_slice() else {
-            continue;
+        let (prefix, args, osdi, mtline) = match &target {
+            Target::Model(_, replacement) => {
+                let [a, b, c, args @ ..] = words.as_slice() else {
+                    continue;
+                };
+                if let Some(header) = replacement {
+                    if model_type(c, args)? != model_type(header[2], &header[3..])? {
+                        return Err(format!("alter changes model type of {name}").into());
+                    }
+                    *line = at.clone();
+                    return Ok(());
+                }
+                (
+                    format!("{a} {b} {c}"),
+                    args,
+                    *c == "osdi",
+                    !line.spice && *c == "mtline",
+                )
+            }
+            Target::Device(_, replacement) => {
+                let Some(header) = device_header(&words, cells) else {
+                    continue;
+                };
+                if replacement
+                    .as_ref()
+                    .is_some_and(|new| new.master != header.master || new.pins != header.pins)
+                {
+                    return Err(format!("alter changes topology or model type of {name}").into());
+                }
+                let mtline = header.master == "mtline"
+                    || line_models.contains(&header.master.to_ascii_lowercase());
+                (header.grouped(name), header.args, false, mtline)
+            }
         };
-        if matches!(target, Target::Device(_)) && !b.starts_with('(') {
-            continue;
-        }
-        if let (Some(header), Target::Model(_)) = (header, &target) {
-            if model_type(c, args)? != model_type(header[2], &header[3..])? {
-                return Err(format!("alter changes model type of {name}").into());
-            }
-            *line = at.clone();
-            return Ok(());
-        }
-        if let Some(header) = header {
-            let pins = |s: &str| {
-                s.trim_matches(['(', ')'])
-                    .split(|c: char| c.is_whitespace() || c == ',')
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            };
-            if *c != header[2] || pins(b) != pins(header[1]) {
-                return Err(format!("alter changes topology or model type of {name}").into());
-            }
-        }
         let mut params = Params::read(args)?;
-        if matches!(target, Target::Model(_)) && *c == "osdi" {
+        if mtline {
+            super::mtline::normalize_losses(&mut params.0)?;
+            super::mtline::normalize_losses(&mut patch.0)?;
+        }
+        if osdi {
             for key in ["model", "module"] {
                 if patch
                     .0
@@ -516,7 +531,7 @@ fn update(
             };
             params.0.insert(key, value);
         }
-        line.text = format!("{a} {b} {c} {}", assignments(params));
+        line.text = format!("{prefix} {}", params.assignments());
         if !inherited_file {
             line.origin = at.origin.clone();
         }
@@ -600,14 +615,14 @@ fn apply(
         p.finish()?;
         if let Some((model, name)) = target {
             let target = if model {
-                Target::Model(&name)
+                Target::Model(&name, None)
             } else {
-                Target::Device(&name)
+                Target::Device(&name, None)
             };
             return update(
                 state,
                 target,
-                None,
+                cells,
                 Params(BTreeMap::from([(key.to_ascii_lowercase(), value)])),
                 line,
             );
@@ -639,20 +654,19 @@ fn apply(
             ["model", name, _, args @ ..] => {
                 return update(
                     state,
-                    Target::Model(name),
-                    Some(&words),
+                    Target::Model(name, Some(&words)),
+                    cells,
                     Params::read(args)?,
                     line,
                 );
             }
-            [name, pins, _, args @ ..]
-                if pins.starts_with('(') && analysis(line, cells).is_none() =>
-            {
+            [name, ..] if let Some(header) = device_header(&words, cells) => {
+                let patch = Params::read(header.args)?;
                 return update(
                     state,
-                    Target::Device(name),
-                    Some(&words),
-                    Params::read(args)?,
+                    Target::Device(name, Some(header)),
+                    cells,
+                    patch,
                     line,
                 );
             }

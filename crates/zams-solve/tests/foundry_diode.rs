@@ -252,13 +252,77 @@ fn breakdown_uses_both_calibrated_junctions_with_explicit_rsw() -> Result<()> {
 
 #[test]
 fn omitted_sidewall_emission_is_unity_in_voltage_and_temperature_laws() -> Result<()> {
-    // ngspice-47 @d1[id] with explicit NS=1, V(a)=0.15 and GMIN=1e-30.
+    // ngspice-47 @d1[id] with default N=1 and NS omitted, V(a)=0.15 and GMIN=1e-30.
     for (temp, expected) in [(37., 1.6367634334130076e-12), (67., 1.385290945465382e-11)] {
-        let c = spice(&format!("* sidewall\n.options gmin=1e-30\n.temp {temp}\nD1 a 0 dm pj=2\n.model dm D(is=0 jsw=3e-15 n=2 tnom=37 eg=.7 xti=3.5)"))?;
+        let c = spice(&format!("* sidewall\n.options gmin=1e-30\n.temp {temp}\nD1 a 0 dm pj=2\n.model dm D(is=0 jsw=3e-15 tnom=37 eg=.7 xti=3.5)"))?;
         let a = c.node("a").unwrap().0;
         let mut bias = c.initial();
         bias[a] = 0.15;
         relative(c.dc_residual(0., &bias)?[a], expected, 5e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn ngspice47_sidewall_emission_inherits_nonunity_n_unless_explicit() -> Result<()> {
+    // @d1[id] at V(a)=0.15. Away from TNOM, explicit NS=2 changes JSW(T).
+    for (temp, ns, expected) in [
+        (37., "", 9.328031325735401e-14),
+        (67., "", 9.95258137723896e-13),
+        (67., "ns=2", 2.6678523024192804e-13),
+        (67., "ns=1", 1.385290945465382e-11),
+    ] {
+        let c = spice(&format!("* sidewall\n.options gmin=1e-30\n.temp {temp}\nD1 a 0 dm pj=2\n.model dm D(is=0 jsw=3e-15 n=2 {ns} tnom=37 eg=.7 xti=3.5)"))?;
+        let a = c.node("a").unwrap().0;
+        let mut bias = c.initial();
+        bias[a] = 0.15;
+        relative(c.dc_residual(0., &bias)?[a], expected, 5e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn sidewall_defaults_use_the_model_scope_in_dc_and_ac() -> Result<()> {
+    let c = spice(
+        "* local TNOM with and without a model override
+        .options gmin=1e-30
+        .subckt cell p q r
+        .options tnom=57
+        .model bottom D(is=1.64e-14)
+        .model edge D(is=0 jsw=3.19e-14 n=1.6 cjp=1p)
+        .model fixed D(is=0 jsw=3.19e-14 n=1.6 cjp=1p tnom=27)
+        D1 p 0 bottom
+        D2 q 0 edge pj=2
+        D3 r 0 fixed pj=2
+        .ends
+        X1 a b c cell
+        Va a 0 .55 AC 1
+        Vb b 0 .552 AC 1
+        Vc c 0 .552 AC 1",
+    )?;
+    let rows = ["va", "vb", "vc"].map(|name| c.branch(name).unwrap().0);
+    // ngspice-47 OP with TNOM explicit on each card, NS left unset.
+    let dc = c.dc(0., &Backend::Sparse)?;
+    let currents = [
+        4.286691855554776e-7,
+        6.025177778563409e-10,
+        3.959774313492428e-8,
+    ];
+    for (row, expected) in rows.into_iter().zip(currents) {
+        relative(-dc[row], expected, 1e-5);
+    }
+    let frequencies: Vec<_> = (1..=40).map(|i| f64::from(i) * 1e3).collect();
+    let sweep = |workers| {
+        c.map_ac_frequencies(&frequencies, None, workers, &Backend::Sparse, |p| {
+            rows.map(|row| (p.x[row].re.to_bits(), p.x[row].im.to_bits()))
+        })
+    };
+    let serial = sweep(1)?;
+    assert_eq!(serial, sweep(20)?);
+    // At either nominal temperature the sidewall slope uses N at TEMP.
+    let vt = 1.6 * 300.15 * (1.380649e-23 / 1.602176634e-19);
+    for i in [1, 2] {
+        relative(-f64::from_bits(serial[0][i].0), currents[i] / vt, 1e-5);
     }
     Ok(())
 }
@@ -369,6 +433,57 @@ fn shared_junction_flicker_uses_total_unit_current() -> Result<()> {
     let reference = noise("is=1e-14 rs=10", "D1 a 0 dm\nD2 a 0 dm", 2, 1e-12)?;
     for (a, b) in series.into_iter().zip(reference) {
         relative(a, b, 1e-10);
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_area_opens_shared_series_path_but_keeps_independent_sidewall() -> Result<()> {
+    for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+        let sample = |area, params| -> Result<_> {
+            let c = build(&format!("* sidewall\n.options gmin=0\nV1 a 0 0.2 AC 1\nD1 a 0 dm area={area} pj=1\n.model dm D(is=1f jsw=1n cjp=2p {params})"))?;
+            let row = c.branch("v1").unwrap().0;
+            let i = -c.dc(0., &Backend::Auto)?[row];
+            let y = c.map_ac_frequencies(&[1e6], None, 1, &Backend::Auto, |p| p.x[row])?[0];
+            Ok((i, y.abs()))
+        };
+        let near = sample(1e-9, "rs=10")?;
+        assert!(near.0 > 0. && near.0 <= 2.1e-11);
+        assert_eq!(sample(0., "rs=10")?, (0., 0.));
+        let direct = sample(0., "rs=0")?;
+        assert!(direct.0 > 1e-6 && direct.1 > 1e-5);
+        assert_eq!(sample(0., "rs=10 rsw=0")?, direct);
+        let separate = sample(0., "rs=10 rsw=1000")?;
+        assert!(separate.0 > 0. && separate.0 < direct.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn breakdown_only_diode_clamps_without_saturation_current() -> Result<()> {
+    for level in [1, 3] {
+        let c = spice(&format!(
+            "* breakdown only
+.temp 27
+.options tnom=27 gmin=1e-30
+V1 in 0 6.1 AC 1
+R1 in out 1k
+D1 0 out dz
+.model dz D(level={level} is=0 bv=5.1 ibv=1m)"
+        ))?;
+        let out = c.node("out").unwrap().0;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let dc = c.dc(0., &Backend::Sparse)?[out];
+            relative(dc, 5.1, 1e-9);
+            let ac =
+                c.map_ac_frequencies(&[1e3], None, workers, &Backend::Sparse, |p| p.x[out])?[0];
+            // At BV the differential resistance is VT / IBV.
+            let vt = 8.617333262e-5 * 300.15;
+            relative(ac.re, vt / (1. + vt), 1e-5);
+            Ok((dc.to_bits(), ac.re.to_bits(), ac.im.to_bits()))
+        };
+        assert_eq!(run(1)?, run(20)?);
     }
     Ok(())
 }

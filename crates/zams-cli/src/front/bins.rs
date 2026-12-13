@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::HashMap;
 
-pub(super) fn base(name: &str) -> Option<&str> {
+pub(crate) fn base(name: &str) -> Option<&str> {
     let (family, number) = name.rsplit_once('.')?;
     (!family.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
         .then_some(family)
@@ -11,6 +11,40 @@ pub(super) fn base(name: &str) -> Option<&str> {
 struct Card {
     text: Arc<str>,
     bounds: [String; 4],
+}
+
+// Foundry bins often contain hundreds of whitespace-separated name = value
+// triples. Read just the four bounds without allocating a token vector for
+// every unselected model. Fall back to the full grammar on any ambiguity.
+fn simple_bounds(params: &str) -> Option<[Option<String>; 4]> {
+    let mut fields = params.split_ascii_whitespace();
+    let mut bounds = [None, None, None, None];
+    while let Some(key) = fields.next() {
+        if !key.as_bytes()[0].is_ascii_alphabetic()
+            || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || fields.next()? != "="
+        {
+            return None;
+        }
+        let value = fields.next()?;
+        if value.starts_with('{') && value.ends_with('}') {
+            if grouped_fields(value, true).ok()?.len() != 1 {
+                return None;
+            }
+        } else if !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-'))
+            || value.ends_with(['+', '-'])
+        {
+            return None;
+        }
+        if let Some(i) = BIN_BOUNDS.iter().position(|k| key.eq_ignore_ascii_case(k)) {
+            if bounds[i].replace(value.to_owned()).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(bounds)
 }
 
 impl Card {
@@ -24,15 +58,20 @@ impl Card {
         {
             return Ok(None);
         }
-        let mut bounds = [None, None, None, None];
-        visit_model_params(params, |key, expr| {
-            if let Some(i) = BIN_BOUNDS.iter().position(|k| key.eq_ignore_ascii_case(k)) {
-                if bounds[i].replace(expr.join(" ")).is_some() {
-                    return Err(format!("duplicate {key} on model {name}").into());
+        let bounds = if let Some(bounds) = simple_bounds(params) {
+            bounds
+        } else {
+            let mut bounds = [None, None, None, None];
+            visit_model_params(params, |key, expr| {
+                if let Some(i) = BIN_BOUNDS.iter().position(|k| key.eq_ignore_ascii_case(k)) {
+                    if bounds[i].replace(expr.join(" ")).is_some() {
+                        return Err(format!("duplicate {key} on model {name}").into());
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+            bounds
+        };
         if bounds.iter().all(Option::is_none) {
             return Ok(None);
         }
@@ -273,7 +312,7 @@ impl Bins {
                             return router.model(name, &model, &frame.scope, key, &line);
                         }
                     }
-                    native_model(&line, &frame.scope.env, key)
+                    native_model(&line, &frame.scope.env, key, None)
                 };
                 out.push(SpiceLine {
                     text: body().map_err(|e| located(&line, e))?,
@@ -292,6 +331,27 @@ impl Bins {
                 emit(&id, lines)?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_bin_bounds_agree_with_grouped_parameters() -> Result<()> {
+        let simple = "level = 54 LMIN = 1e-7 lmax = 1u wmin = {2*width} wmax = 10u";
+        assert!(simple_bounds(simple).is_some());
+        let grouped = simple.replace(" = ", "=");
+        assert!(simple_bounds(&grouped).is_none());
+        let parse = |s: &str| Card::parse(&format!(".model dut.1 nmos {s}"));
+        assert_eq!(
+            parse(simple)?.unwrap().bounds,
+            parse(&grouped)?.unwrap().bounds
+        );
+        assert!(parse(&format!("{simple} lmin = 0")).is_err());
+        assert!(parse(&format!("{simple} vth0 = {{(1}}")).is_err());
         Ok(())
     }
 }

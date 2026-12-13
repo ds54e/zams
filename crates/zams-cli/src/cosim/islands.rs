@@ -66,9 +66,11 @@ pub(super) struct Island<'a> {
 impl<'a> Island<'a> {
     pub fn new(name: &'a str, deck: &LoadedDeck, map: &Map, part: u32) -> Result<Self> {
         let mut builder = deck
-            .builder()
+            .base_builder(&deck.base, None)
             .map_err(|e| super::TrialCircuitError(e.to_string()))?;
         let events = map.bind_drivers(name, &mut builder, part)?;
+        deck.stamp_typed(&mut builder, false, false)
+            .map_err(|e| super::TrialCircuitError(e.to_string()))?;
         Ok(Self {
             name,
             builder,

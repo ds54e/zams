@@ -86,7 +86,10 @@ pub(super) fn number(s: &str) -> Result<f64> {
 
 enum Device {
     Laplace(laplace::Filter),
-    Xf(String),
+    Xf {
+        scale: String,
+        paths: [Option<String>; 2],
+    },
     Pz(Option<String>),
     OscProbe,
     HbOutput {
@@ -317,6 +320,37 @@ impl Template {
             }
             return Ok(());
         }
+        let sources = crate::front::Sources::new(
+            lines
+                .iter()
+                .filter(|line| line.spice)
+                .map(|line| line.text.as_str()),
+            wanted,
+        );
+        let mut scope = sweep::ScopeDepth::default();
+        let mut scoped_global = false;
+        for line in &mut lines {
+            let top = scope.top_level(line);
+            // The solver collects globals before expanding the hierarchy.
+            // Select instantiated cells first, including embedded SPICE.
+            if !top {
+                let cmd = split(&line.text).0;
+                scoped_global |= if line.spice {
+                    cmd.eq_ignore_ascii_case(".global")
+                } else {
+                    cmd == "global"
+                };
+            }
+            let replacement = if line.spice {
+                sources.lower(&line.text, top)
+            } else {
+                front::normalize_pins(&line.text)
+            };
+            if let Some(text) = replacement.map_err(|e| located(Some(&line.origin), e))? {
+                line.text = text;
+                changed = true;
+            }
+        }
         let mut line_meters = BTreeSet::new();
         if cards.meter_native_lines {
             line_meters = crate::rf::insert_line_meters(
@@ -326,9 +360,12 @@ impl Template {
             );
             changed |= !line_meters.is_empty();
         }
-        let conditional = lines.iter().any(|l| l.spice && split(&l.text).0 == ".if");
+        let conditional = scoped_global
+            || lines
+                .iter()
+                .any(|l| (l.spice && split(&l.text).0 == ".if") || sampling::needs_binding(l));
         let sampling = (conditional || cards.statistics.is_some())
-            .then(|| sampling::Layout::new(&lines, dir, conditional))
+            .then(|| sampling::Layout::new(&lines, dir, conditional, sources.use_waveform))
             .transpose()?;
         if conditional {
             lines = sampling
@@ -345,6 +382,7 @@ impl Template {
             dir,
             original.filter(|_| !changed && sampling.is_none()),
             rows.is_some(),
+            sources.use_waveform,
         )?;
         template.line_meters = line_meters;
         template.statistics = cards.statistics.clone();
@@ -364,9 +402,11 @@ impl Template {
         dir: &Path,
         original: Option<(&str, &Path)>,
         rows: bool,
+        use_waveform: bool,
     ) -> Result<Self> {
         let mut changed = false;
         let mut declarations = front::Declarations::new(lines)?;
+        declarations.use_waveform = use_waveform;
         let mut text = String::from("simulator lang=spectre\n");
         let mut origins = vec![None];
         let mut spice = false;
@@ -397,6 +437,22 @@ impl Template {
                         crate::rf::hb_fields(args).map_err(|e| located(Some(&line.origin), e))?;
                     card.text = declarations.hb(hb);
                     changed = true;
+                } else if name.eq_ignore_ascii_case(".sp") {
+                    card.text = declarations
+                        .spice_sp(args)
+                        .map_err(|e| located(Some(&line.origin), e))?;
+                    changed = true;
+                } else if name.starts_with(['p', 'P']) && !name.eq_ignore_ascii_case("pre_osdi") {
+                    let port = crate::rf::spice_port_fields(name, args)
+                        .map_err(|e| located(Some(&line.origin), e))?;
+                    card.text = declarations.port_instance(
+                        name,
+                        &port.pins.join(" "),
+                        port.number,
+                        port.z0,
+                        port.dc,
+                    );
+                    changed = true;
                 } else if name.eq_ignore_ascii_case(".xf") {
                     let (probe, sweep) = args
                         .split_once(')')
@@ -404,7 +460,7 @@ impl Template {
                     let pins = crate::rf::voltage_nodes(&format!("{probe})"))?;
                     let tag = declarations.grid_name("xf");
                     declarations.grid_card = Some(format!(".model {tag} grid"));
-                    card.text = declarations.xf_instance(&pins, sweep, &tag)?;
+                    card.text = declarations.xf_instance(index, &pins, sweep, &tag)?;
                     changed = true;
                 } else if name.starts_with(['e', 'E', 'g', 'G']) {
                     if let Some(text) = declarations
@@ -570,7 +626,8 @@ impl Template {
                 devices,
                 self.row_text.as_ref().and_then(|t| t.devices.as_deref()),
             )?;
-            for element in metadata.elements() {
+            let scale = mos::scale(&metadata)?;
+            for (ordinal, element) in metadata.elements().iter().enumerate() {
                 let Some(line) = element.location.as_ref().map(|loc| loc.line) else {
                     continue;
                 };
@@ -666,7 +723,7 @@ impl Template {
                         }
                         continue;
                     }
-                    Device::Xf(scale) => {
+                    Device::Xf { scale, paths } => {
                         let params = &element.args[1..];
                         let get = |key: &str| {
                             let pair = params
@@ -677,12 +734,20 @@ impl Template {
                                 .ok_or_else(|| format!("missing XF {key}"))?;
                             crate::expr::scalar(&pair[1])
                         };
+                        let mut pins: [String; 2] = element
+                            .nodes
+                            .clone()
+                            .try_into()
+                            .map_err(|_| "expected two XF terminals")?;
+                        let prefix = element.name.rsplit_once('.').map(|(path, _)| path);
+                        for (pin, path) in pins.iter_mut().zip(paths) {
+                            if let Some(path) = path {
+                                *pin =
+                                    prefix.map_or_else(|| path.clone(), |p| format!("{p}.{path}"));
+                            }
+                        }
                         rf.set_xf(
-                            element
-                                .nodes
-                                .clone()
-                                .try_into()
-                                .map_err(|_| "expected two XF terminals")?,
+                            pins,
                             crate::rf::sweep(scale, get("count")?, get("start")?, get("stop")?)?,
                         )?;
                         continue;
@@ -713,8 +778,13 @@ impl Template {
                         rf.ports.push(port);
                         continue;
                     }
-                    Device::Mos1 => mos::device(element, &metadata.models[&element.args[0]])
-                        .map_err(|e| located(origin.as_ref(), e))?,
+                    Device::Mos1 => mos::device(
+                        element,
+                        &metadata.models[&element.args[0]],
+                        metadata.options.get("gmin").map(String::as_str),
+                        scale,
+                    )
+                    .map_err(|e| located(origin.as_ref(), e))?,
                     Device::File(points) => crate::devices::Extra::FileSource {
                         name: self
                             .original(line, &element.name)
@@ -732,6 +802,7 @@ impl Template {
                             )?,
                         )?,
                         ac: element.ac.unwrap_or_default(),
+                        polar: metadata.ac_polar(ordinal),
                         dc: None,
                     },
                 };
@@ -742,6 +813,12 @@ impl Template {
             &self.inner,
             self.row_text.as_ref().map(|t| t.inner.as_str()),
         )?;
+        if mos::scale(&deck)? != 1. && deck.elements().iter().any(|e| e.kind == 'm') {
+            return Err(
+                "mixed-language .options scale is unsupported for native or OSDI MOS instances"
+                    .into(),
+            );
+        }
         // The generated local names are unique across the input. A subcircuit
         // can contribute several instances of the same meter to the solver.
         if !self.line_meters.is_empty() {
@@ -926,7 +1003,12 @@ impl Template {
                     number("stop")?,
                 )?)?;
                 rf.selection.clone_from(&sp.ports);
-                rf.noise = sp.noise;
+                rf.noise = values
+                    .get("noise")
+                    .copied()
+                    .map(crate::rf::noise_selector)
+                    .transpose()?
+                    .or(sp.noise);
                 rf.mixed_mode = sp.mixed_mode;
             }
             let spacing = match &spec.spacing {

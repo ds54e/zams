@@ -176,7 +176,7 @@ impl Expr {
         Ok(e)
     }
     pub fn constant_value(&self) -> Result<f64> {
-        if !self.is_constant() {
+        if !self.independent(false) {
             return Err("mixed-language .if requires a constant condition".into());
         }
         let value = self.eval(&[], 0., usize::MAX).0;
@@ -186,12 +186,13 @@ impl Expr {
             .ok_or_else(|| "non-finite constant condition".into())
     }
 
-    fn is_constant(&self) -> bool {
+    pub fn independent(&self, allow_time: bool) -> bool {
         match self {
             Self::Number(_) => true,
-            Self::Neg(x) | Self::Table(_, x) => x.is_constant(),
-            Self::Op(_, x, y) => x.is_constant() && y.is_constant(),
-            Self::Call(_, args) => args.iter().all(Self::is_constant),
+            Self::Time => allow_time,
+            Self::Neg(x) | Self::Table(_, x) => x.independent(allow_time),
+            Self::Op(_, x, y) => x.independent(allow_time) && y.independent(allow_time),
+            Self::Call(_, args) => args.iter().all(|x| x.independent(allow_time)),
             _ => false,
         }
     }
@@ -207,7 +208,7 @@ impl Expr {
     /// Only linear combinations of known sinusoids have a mesh bound from
     /// their tones. Nonlinear operations can produce arbitrarily sharp peaks.
     pub fn soa_time_resolved(&self) -> bool {
-        if self.is_constant() {
+        if self.independent(false) {
             return true;
         }
         match self {

@@ -1,0 +1,17 @@
+Berkeley BSIM4 quasi-static inverter
+
+ground 0
+load "./bsim4_ecl.osdi"
+model supply vsource
+model n bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
+model p bsim4_ecl type=-1 vth0=-0.55 k1=0.53 k2=-0.0186
+vdd (dd 0) supply dc=1.8
+vin (in 0) supply dc=0 type="pulse" val0=0 val1=1.8 rise=100p delay=1n
+mn (out in 0 0) n w=2u l=0.5u
+mp (out in dd dd) p w=4u l=0.5u
+control
+  abort always
+  options rawfile="ascii" reltol=1e-6 vntol=1e-9 abstol=1e-14 tran_method="trap"
+  analysis dc1 op
+  analysis tran1 tran stop=3n step=10p icmode="op"
+endc

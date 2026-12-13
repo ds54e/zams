@@ -88,9 +88,18 @@ impl SsL2e {
     }
     pub(crate) fn decode_ramp(&mut self, r: &mut crate::disk_io::Decoder) -> Result<()> {
         self.driven = r.flag()?;
-        self.start = r.nonnegative()?;
+        self.start = r.finite()?;
         self.from = [r.nonnegative()?, r.nonnegative()?];
         self.to = [r.nonnegative()?, r.nonnegative()?];
+        // A logic pin can be pre-driven from its undriven state so both
+        // legs have settled at t=0. Keep its original breakpoints on replay.
+        if self.start < 0.
+            && !(self.driven
+                && self.from == [0., 1. / self.rz]
+                && self.start + self.ramp_duration() <= 0.)
+        {
+            return Err(crate::disk_io::invalid());
+        }
         Ok(())
     }
 

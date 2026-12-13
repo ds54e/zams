@@ -294,10 +294,26 @@ pub fn voltage_label([p, n]: [String; 2]) -> String {
     }
 }
 
-pub fn spice_sweep(
-    args: &str,
-    eval: impl Fn(&str) -> Result<f64>,
-) -> Result<(AcSweep, Option<bool>, bool)> {
+// Keep SPICE operands unevaluated until their lexical scope is known.
+// Mixed-language decks pass these same fields through the metadata template.
+pub struct SpiceSweep<'a> {
+    pub scale: &'a str,
+    pub count: &'a str,
+    pub start: &'a str,
+    pub stop: &'a str,
+    pub noise: Option<&'a str>,
+    pub mixed: bool,
+}
+
+pub fn noise_selector(value: f64) -> Result<bool> {
+    match value {
+        0. => Ok(false),
+        1. => Ok(true),
+        _ => Err("SP noise selector must be 0 or 1".into()),
+    }
+}
+
+pub fn spice_sweep_fields(args: &str) -> Result<SpiceSweep<'_>> {
     let fields = tokens(args)?;
     let [scale, count, start, stop, rest @ ..] = fields.as_slice() else {
         return Err("expected .sp LIN|DEC|OCT count start stop".into());
@@ -315,26 +331,45 @@ pub fn spice_sweep(
     };
     let noise = match rest {
         [] => None,
-        [flag] => match eval(flag)? {
-            0. => Some(false),
-            1. => Some(true),
-            _ => return Err("SP noise selector must be 0 or 1".into()),
-        },
+        [flag] => Some(*flag),
         _ => return Err("expected .sp scale count start stop [0|1]".into()),
     };
-    Ok((
-        sweep(scale, eval(count)?, eval(start)?, eval(stop)?)?,
+    Ok(SpiceSweep {
+        scale,
+        count,
+        start,
+        stop,
         noise,
         mixed,
+    })
+}
+
+pub fn spice_sweep(
+    args: &str,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<(AcSweep, Option<bool>, bool)> {
+    let fields = spice_sweep_fields(args)?;
+    Ok((
+        sweep(
+            fields.scale,
+            eval(fields.count)?,
+            eval(fields.start)?,
+            eval(fields.stop)?,
+        )?,
+        fields.noise.map(|s| noise_selector(eval(s)?)).transpose()?,
+        fields.mixed,
     ))
 }
 
-pub fn spice_port(
-    name: &str,
-    args: &str,
-    eval: impl Fn(&str, &str) -> Result<f64>,
-) -> Result<Port> {
-    let t = tokens(args)?;
+pub struct SpicePort<'a> {
+    pub pins: [&'a str; 2],
+    pub number: Option<&'a str>,
+    pub z0: &'a str,
+    pub dc: &'a str,
+}
+
+pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'a>> {
+    let t = crate::front::comma_fields(args)?;
     let [p, n, fields @ ..] = &t[..] else {
         return Err(format!("{name} requires two port terminals").into());
     };
@@ -355,13 +390,13 @@ pub fn spice_port(
                 .windows(2)
                 .any(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("dc")) =>
         {
-            dc = Some(eval("dc", bias)?)
+            dc = Some(*bias)
         }
-        [r] => z0 = Some(eval("z0", r)?),
+        [r] => z0 = Some(*r),
         [num, r] | [num, r, _] => {
-            number = Some(eval("num", num)?);
-            z0 = Some(eval("z0", r)?);
-            dc = pos.get(2).map(|s| eval("dc", s)).transpose()?;
+            number = Some(*num);
+            z0 = Some(*r);
+            dc = pos.get(2).copied();
         }
         _ => {
             return Err(
@@ -380,27 +415,43 @@ pub fn spice_port(
         let (&expr, tail) = tail
             .split_first()
             .ok_or("missing RF port parameter value")?;
-        let (field, slot) = match key.to_ascii_lowercase().as_str() {
-            "port" | "num" | "portnum" => ("num", &mut number),
-            "z0" | "r" => ("z0", &mut z0),
-            "dc" => ("dc", &mut dc),
+        let slot = match key.to_ascii_lowercase().as_str() {
+            "port" | "num" | "portnum" => &mut number,
+            "z0" | "r" => &mut z0,
+            "dc" => &mut dc,
             _ => return Err(format!("{name}: unsupported port parameter {key}").into()),
         };
-        if slot.replace(eval(field, expr)?).is_some() {
+        if slot.replace(expr).is_some() {
             return Err(format!("{name}: duplicate port parameter {key}").into());
         }
         rest = tail;
     }
-    let number = match number {
-        Some(v) => Some(positive_integer(v)?),
-        None => name.strip_prefix('p').and_then(|s| s.parse().ok()),
-    };
+    Ok(SpicePort {
+        pins: [p, n],
+        number: number.or_else(|| {
+            name.strip_prefix(['p', 'P'])
+                .filter(|s| s.parse::<usize>().is_ok())
+        }),
+        z0: z0.unwrap_or("50"),
+        dc: dc.unwrap_or("0"),
+    })
+}
+
+pub fn spice_port(
+    name: &str,
+    args: &str,
+    eval: impl Fn(&str, &str) -> Result<f64>,
+) -> Result<Port> {
+    let fields = spice_port_fields(name, args)?;
     Ok(Port {
         name: name.into(),
-        pins: [p.to_string(), n.to_string()],
-        number,
-        z0: z0.unwrap_or(50.),
-        dc: dc.unwrap_or(0.),
+        pins: fields.pins.map(str::to_owned),
+        number: fields
+            .number
+            .map(|s| positive_integer(eval("num", s)?))
+            .transpose()?,
+        z0: eval("z0", fields.z0)?,
+        dc: eval("dc", fields.dc)?,
     })
 }
 

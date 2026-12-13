@@ -163,7 +163,13 @@ impl Reader<'_> {
         let mut pending = None::<Line>;
         for (i, raw) in src.trim_start_matches('\u{feff}').lines().enumerate() {
             let text = if spice {
-                raw.split(';').next().unwrap().trim()
+                let text = raw.split(';').next().unwrap().trim();
+                let clean = crate::cards::global_line(
+                    text,
+                    previous.map(|i| self.flat.lines[i].text.as_str()),
+                );
+                self.flat.translated |= clean.len() != text.len();
+                clean
             } else {
                 uncomment(raw)
             };

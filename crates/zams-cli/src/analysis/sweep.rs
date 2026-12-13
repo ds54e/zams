@@ -22,6 +22,23 @@ struct Output {
 }
 
 impl Table {
+    pub(super) fn coordinate_prefix(
+        &self,
+        axes: &[String],
+        deck: &crate::deck::LoadedDeck,
+    ) -> String {
+        let mut prefix = String::new();
+        for axis in axes {
+            if let Some(value) = deck.coordinates.get(axis) {
+                write!(prefix, "{value}").unwrap();
+            } else if self.json {
+                prefix.push_str("null");
+            }
+            prefix.push(',');
+        }
+        prefix
+    }
+
     pub(crate) fn write(self, writer: impl io::Write) -> Result<()> {
         let json = self.json;
         let mut output = Output::default();
@@ -193,18 +210,13 @@ pub(super) fn run(
         let ledger = crate::front::DrawLedger::default();
         let deck = if mismatch {
             plan.frozen_point(i, &ledger, cache)
+        } else if command == "mc" && flags.contains_key("--analysis") && plan.resample_params {
+            super::mc::schema_deck(plan, i, flags, cache)
         } else {
             plan.point(i, cache)
         };
         let result = deck.and_then(|mut deck| {
-            for axis in &axes {
-                if let Some(value) = deck.coordinates.get(axis) {
-                    write!(table.prefix, "{value}")?;
-                } else if json {
-                    table.prefix.push_str("null");
-                }
-                table.prefix.push(',');
-            }
+            table.prefix = table.coordinate_prefix(&axes, &deck);
             if !axes.is_empty() {
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }

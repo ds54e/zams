@@ -8,7 +8,8 @@ use crate::{adjoint::ScopedParam, error, linear::two_sum, Result};
 #[derive(Clone, Debug)]
 pub enum DcMismatchParameter {
     Osdi(ScopedParam),
-    /// Case-insensitive flattened name: R1, D1.is, D1.vt, V1.dc or I1.dc.
+    /// Case-insensitive flattened resistor or controlled gain name, diode
+    /// .rs, .is or .vt, switch .ron or .roff, or source .dc.
     /// An independent DC source also accepts its bare element name.
     Primitive(String),
 }
@@ -295,21 +296,26 @@ impl Circuit {
 
         // Use the same stamps (including temperature scaling and residual-row
         // routing) as dc_sensitivity. Only selected built-in devices participate.
-        let devices = self
-            .core
-            .sens_devices
-            .iter()
-            .filter(|(name, dev)| match dev {
-                Device::Resistor(_) => names.contains(name),
+        let devices = self.core.sens_devices.iter().filter(|(name, dev)| {
+            let name = name.to_ascii_lowercase();
+            match dev {
+                Device::Resistor(_) | Device::DiodeSeries(_) | Device::Gain { .. } => {
+                    names.contains(&name)
+                }
+                Device::Switch(_) => {
+                    names.contains(&format!("{name}.ron"))
+                        || names.contains(&format!("{name}.roff"))
+                }
                 Device::Diode { .. } => {
                     names.contains(&format!("{name}.is")) || names.contains(&format!("{name}.vt"))
                 }
                 _ => false,
-            });
+            }
+        });
         let parts = self.collect_partials(bias, false, devices)?;
         for ((name, nominal), derivative) in parts.labels.iter().zip(parts.dc_derivatives(lambda)) {
             record(
-                name.clone(),
+                name.to_ascii_lowercase(),
                 DcMismatchDerivative {
                     nominal: *nominal,
                     derivative,

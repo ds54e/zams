@@ -5,7 +5,47 @@ use crate::{
 };
 use std::sync::Arc;
 
+// In-process checkpoints keep the same lossless values as disk restart.
+// Most bytes of slot indices and of zero Jacobian entries are zero. Store
+// one occupancy mask per eight bytes, then just the occupied bytes.
 impl TralImage {
+    pub(crate) fn pack(&self) -> Arc<[u8]> {
+        let mut raw = Encoder(Vec::new());
+        self.encode(&mut raw);
+        let mut packed = Vec::new();
+        for block in raw.0.chunks(8) {
+            let mask = packed.len();
+            packed.push(0);
+            for (bit, &byte) in block.iter().enumerate() {
+                if byte != 0 {
+                    packed[mask] |= 1 << bit;
+                    packed.push(byte);
+                }
+            }
+        }
+        packed.into()
+    }
+
+    pub(crate) fn unpack(circuit: &crate::Circuit, mut packed: &[u8]) -> Result<Self> {
+        let mut raw = Vec::new();
+        while let Some(mask) = packed.split_off_first() {
+            for bit in 0..8 {
+                raw.push(if mask & (1 << bit) == 0 {
+                    0
+                } else {
+                    *packed.split_off_first().ok_or_else(invalid)?
+                });
+            }
+        }
+        // The model layout and term counts delimit the final partial block.
+        let mut r = Decoder(&raw);
+        let image = circuit.decode_tral(&mut r)?;
+        if r.0.len() >= 8 || r.0.iter().any(|&v| v != 0) {
+            return Err(invalid());
+        }
+        Ok(image)
+    }
+
     pub(crate) fn encode(&self, w: &mut Encoder) {
         w.word(self.step);
         w.word(self.anchors.len() as u64);

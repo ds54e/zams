@@ -150,7 +150,7 @@ fn zero_capacitance_preserves_legacy_diode_and_sensitivity_bits() -> Result<()> 
 fn diffusion_tracks_temperature_scaled_current_and_its_sensitivities() -> Result<()> {
     let tt = 2e-7;
     let hz = 3e6;
-    // Both below and above the conduction law's linear continuation at 80 VT.
+    // Exercise operating points on both sides of 80 VT with a tiny IS.
     for bias in [0.48, 2.6] {
         let c = spice(&format!(
             "* diffusion\n.options gmin=0\n.temp 65\nV1 a 0 DC {bias} AC 1\nD1 a 0 dm\n.model dm D(IS=1e-38 TT={tt})"
@@ -417,5 +417,29 @@ fn implicit_and_formal_m_match_a_single_multiplied_diode() -> Result<()> {
     assert_eq!(sample("X1 a plain m=4")?, expected);
     assert_eq!(sample("X1 a wrapper m=4")?, expected);
     assert_ne!(sample("X1 a plain")?, expected);
+    Ok(())
+}
+
+#[test]
+fn cryogenic_ac_bias_sensitivity_includes_forward_curvature() -> Result<()> {
+    let vt = 77. * (1.380649e-23 / 1.602176634e-19);
+    let c = spice("* cold diode\n.options gmin=0\n.temp -196.15\nV1 a 0 DC 1.0 AC 1\nD1 a 0 dm\n.model dm D(IS=1f TT=1n)")?;
+    let branch = c.branch("v1").unwrap();
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let table = c.ac_sensitivity(&[1e6], (branch, GROUND), &Backend::Auto)?;
+        let i = table
+            .parameters
+            .iter()
+            .position(|p| p.0 == "v1.dc")
+            .unwrap();
+        let p = &table.points[0];
+        let d = p.derivatives[i];
+        assert!(p.output.re < 0.);
+        close(d.re, p.output.re / vt, 1e-10);
+        close(d.im, p.output.im / vt, 1e-10);
+        Ok([d.re.to_bits(), d.im.to_bits()])
+    };
+    assert_eq!(run(1)?, run(20)?);
     Ok(())
 }

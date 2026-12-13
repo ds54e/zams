@@ -227,7 +227,7 @@ impl Jump {
             // Apply phase to the original KCL stamps before forming summed
             // floating-group rows in the post-event projection.
             let (f, q) = c.transient_jacobians(right.t, &right.x)?;
-            let f = phases.lift(f);
+            let f = phases.lift_jump_flow(f, c)?;
             let q = phases.lift(q);
             projection = Matrix::new(dim);
             for base in [0, n] {

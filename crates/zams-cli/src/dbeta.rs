@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, fs, ops::Range, path::Path, thread};
 use zams_solve::{
     api::AmsError,
     dbeta::{ascend, Evaluation, MosSizing, Surface},
-    parse_spice_file, SpiceDeck,
+    SpiceDeck,
 };
 
 const HELP: &str = "Usage: zams dbeta | synthesize [OPTIONS]
@@ -72,7 +72,7 @@ struct Bench {
 
 impl Bench {
     fn load(path: &Path, workers: usize) -> Result<Self> {
-        let deck = parse_spice_file(path)?;
+        let deck = crate::front::parse_spice_file(path)?;
         let mut devices = Vec::new();
         for e in deck
             .elements()

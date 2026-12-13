@@ -442,10 +442,6 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
             .iter()
             .map(|h| nodes.iter().map(|&node| coefficient(h, node)).collect())
             .collect();
-        // A registered mutual is implemented as a device with a charge
-        // callback. Its constant off-diagonal Jacobian is expected. Verify
-        // the declared branch pair, M and constitutive law on every sample.
-        let mut mutual = nodes.len() == 2 && !dev.has_nonlinear_resist();
         let mut stamp = crate::LocalStamp::default();
         let mut tangent = |x: &[f64]| -> Result<Vec<f64>> {
             stamp.clear(nodes.len());
@@ -460,13 +456,6 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                 &mut stamp,
             );
             stamp.validate(nodes.len(), dev.charge_conserving_terminals())?;
-            if mutual {
-                let m = -stamp.jq[1];
-                mutual = stamp.jq == [0., -m, -m, 0.]
-                    && stamp.q == [-m * x[1], -m * x[0]]
-                    && stamp.jf == [0.; 4]
-                    && stamp.f == [0.; 2];
-            }
             Ok(stamp.jf.iter().chain(&stamp.jq).copied().collect())
         };
         let grid: Vec<_> = synthesize(&harmonics, n)
@@ -510,27 +499,45 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                 }
             }
         }
-        if control.is_none() && grid.iter().all(|g| g == &grid[0]) {
-            if mutual
-                && circuit.core.sens_devices.iter().any(|(_, d)| {
-                    let crate::circuit::sens::Device::Mutual {
-                        branches: (a, b),
-                        inductances: (la, lb),
-                        k,
-                    } = *d
-                    else {
-                        return false;
-                    };
-                    let m = k * la.sqrt() * lb.sqrt();
-                    (nodes == [a, b] || nodes == [b, a])
-                        && (stamp.jq[1] + m).abs() <= 4. * f64::EPSILON * m.abs()
-                })
-            {
-                continue;
+        if control.is_none() {
+            // Without declared knots we can only bound the phase gap. Keep
+            // it below 0.4 mrad even at K=1, independent of the orbit phase.
+            // A smooth contribution can mask a missed switch in the same
+            // Jacobian entry, so also verify nonconstant interpolants.
+            let count = (4 * n).next_power_of_two().max(16384);
+            if 2 * nodes.len() as u128 * nodes.len() as u128 * count as u128 > 1 << 25 {
+                return Err(error(
+                    "unresolved HB tangent device verification work limit",
+                ));
             }
-            return Err(error(
-                "unresolved HB tangent for coincident samples of an opaque nonlinear device",
-            ));
+            let mut expected = Vec::with_capacity(grid[0].len());
+            for (j, &base) in grid[0].iter().enumerate() {
+                if grid.iter().all(|row| row[j] == base) {
+                    expected.push((base.abs(), Vec::new()));
+                    continue;
+                }
+                // Zero-pad between positive and negative frequencies of the
+                // odd grid to evaluate its trigonometric interpolant by FFT.
+                let peak = grid.iter().map(|row| row[j].abs()).fold(0., f64::max);
+                let mut bins: Vec<_> = grid.iter().map(|row| Z::new(row[j], 0.)).collect();
+                fft(&mut bins, false);
+                let split = n.div_ceil(2);
+                bins.resize(count, Z::default());
+                bins[split..].rotate_right(count - n);
+                fft(&mut bins, true);
+                expected.push((peak, bins.into_iter().map(|z| z.re).collect()));
+            }
+            for (i, x) in synthesize(&harmonics, count).iter().enumerate() {
+                for (j, actual) in tangent(x)?.into_iter().enumerate() {
+                    let (peak, values) = &expected[j];
+                    let estimate = values.get(i).copied().unwrap_or(grid[0][j]);
+                    if !estimate.is_finite()
+                        || (actual - estimate).abs() > 1e-8 * peak.max(actual.abs())
+                    {
+                        return Err(error("unresolved HB tangent between verification samples"));
+                    }
+                }
+            }
         }
     }
     Ok(())

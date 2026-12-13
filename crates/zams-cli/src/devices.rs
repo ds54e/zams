@@ -37,6 +37,7 @@ pub enum Extra {
         pins: [String; 2],
         points: crate::spectre::pwl::Points,
         ac: zams_solve::Complex64,
+        polar: Option<(f64, f64)>,
         dc: Option<f64>,
     },
     CurrentSwitch {
@@ -414,6 +415,7 @@ pub fn stamp(
             pins,
             points,
             ac,
+            polar,
             dc,
         } = e
         {
@@ -427,6 +429,7 @@ pub fn stamp(
             } else {
                 b.named_current(name, p, n, wave, *ac)?;
             }
+            b.record_sens_source(name, *polar)?;
         }
         if let Extra::Linear {
             name,
@@ -479,12 +482,13 @@ pub fn stamp(
                 let mut s = switch.clone();
                 [s.p, s.n] = pins.each_ref().map(|n| b.node_at(n, loc));
                 s.control = Some((b.lookup_branch(control)?, GROUND));
-                if let Some(&contact) = contact_nodes.get(name) {
+                let index = if let Some(&contact) = contact_nodes.get(name) {
                     s.p = contact;
-                    b.branch_switch(s);
+                    b.branch_switch(s).0
                 } else {
-                    b.switch(s);
-                }
+                    b.switch(s)
+                };
+                b.record_sens_switch(name, index)?;
             }
             Extra::Laplace {
                 name,
@@ -685,6 +689,10 @@ struct Behavior {
     fingerprint: u64,
 }
 impl DeviceEval for Behavior {
+    fn allows_dc_prediction(&self) -> bool {
+        false
+    }
+
     fn noise_capability(&self) -> zams_solve::NoiseCapability {
         zams_solve::NoiseCapability::WhiteOnly
     }

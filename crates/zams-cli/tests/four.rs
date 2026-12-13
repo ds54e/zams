@@ -135,6 +135,25 @@ R1 a 0 1k
 }
 
 #[test]
+fn delayed_carrier_step_has_no_area_before_the_edge() {
+    // A unit step halfway through a one-second window. The FFT grid
+    // includes the edge itself and must sample its right limit.
+    let deck = Deck::new(
+        "carrier",
+        "step\nV1 a 0 SFFM(1 0 1 0 1 .5)\nR1 a 0 1\n.tran .07 1\n.four 1 v(a)",
+    );
+    for method in ["four", "fft"] {
+        let output = deck
+            .run(method, &["--harmonics", "1", "--format", "json"])
+            .unwrap();
+        let report = json::parse(&output);
+        let rows = report["rows"].array();
+        assert!((rows[0].at(4) - 0.5).abs() < 1e-12, "{output}");
+        close(rows[1].at(4), std::f64::consts::FRAC_2_PI);
+    }
+}
+
+#[test]
 fn shifted_transient_window_covers_one_rounded_period() {
     // The stored endpoints differ by slightly less than 1/40 second.
     let deck = Deck::new(
@@ -236,6 +255,37 @@ simulator lang=spice
     let rows = report["rows"].array();
     close(rows[1].at(4), 1.);
     close(rows[3].at(4), 1e-3);
+}
+
+#[test]
+fn cli_spectra_resolve_spectre_branch_aliases() {
+    let deck = Deck::new(
+        "aliases",
+        "simulator lang=spectre
+supply (out 0) vsource type=sine ampl=1 freq=1k mag=1
+load (out 0) resistor r=1k
+run tran step=10u stop=2m",
+    );
+    for cmd in ["four", "fft"] {
+        let run = |probe: &str| deck.run(cmd, &["--fundamental", "1000", "--probe", probe]);
+        let amplitude = |csv: &str| {
+            csv.lines()
+                .nth(2)
+                .unwrap()
+                .split(',')
+                .nth(4)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let reference = run("i(v__supply)").unwrap();
+        close(amplitude(&reference), 0.001);
+        for probe in ["i(supply)", "I(SuPpLy)"] {
+            assert_eq!(run(probe).unwrap(), reference);
+        }
+        close(amplitude(&run("v(out)").unwrap()), 1.);
+        assert!(run("i(missing)").unwrap_err().contains("unknown"));
+    }
 }
 
 #[test]

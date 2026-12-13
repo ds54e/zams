@@ -165,6 +165,10 @@ impl TypedDevice {
 }
 
 impl DeviceEval for TypedDevice {
+    fn allows_dc_prediction(&self) -> bool {
+        false
+    }
+
     fn noise_capability(&self) -> zams_solve::NoiseCapability {
         self.ir.noise_capability()
     }

@@ -17,25 +17,6 @@ struct Geometry {
     ic: Option<f64>,
 }
 
-pub(super) fn check_names(lines: &[SpiceLine]) -> Result<()> {
-    let mut scopes = vec![BTreeSet::new()];
-    for line in lines {
-        let (cmd, _) = split(&line.text);
-        if cmd.eq_ignore_ascii_case(".subckt") {
-            scopes.push(BTreeSet::new());
-        } else if cmd.eq_ignore_ascii_case(".ends") {
-            scopes.pop();
-        } else if cmd.starts_with(['C', 'c'])
-            && scopes
-                .last_mut()
-                .is_some_and(|names| !names.insert(cmd.to_ascii_lowercase()))
-        {
-            return Err(located(line, format!("duplicate capacitor {cmd}")).into());
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn initial_voltage(
     text: &mut String,
     ic: Option<f64>,
@@ -161,7 +142,6 @@ impl Capacitors {
     }
 
     pub fn finish(&self, lines: &mut [SpiceLine], scale: f64, reference: bool) -> Result<()> {
-        check_names(lines)?;
         if self.0.is_empty() {
             return Ok(());
         }

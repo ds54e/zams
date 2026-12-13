@@ -8,7 +8,6 @@
 //! - Warn on `split` connectrules for bidirectional boundaries (`VAMS-L005`, RFC §1).
 
 use crate::ast::*;
-use crate::parser::eval_const_expr;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Configuration for the static linter.
@@ -149,21 +148,55 @@ fn lint_connectmodule(
     cfg: LintConfig,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut param_map = BTreeMap::new();
-    for p in &cm.params {
-        if let Some(v) = eval_const_expr(&p.default) {
-            param_map.insert(p.name.as_str(), v);
+    match crate::connect::parameters(&cm.params, &[]) {
+        Ok(values) => lint_connectmodule_parameters(cm, &values, diags),
+        Err(error) => diags.push(error),
+    }
+
+    for port in &cm.ports {
+        if let Some(d) = &port.discipline {
+            if !known_disciplines.contains(d) {
+                diags.push(Diagnostic::error(
+                    "VAMS-L002",
+                    port.span,
+                    format!(
+                        "connectmodule '{}' port '{}' uses unknown discipline '{d}'",
+                        cm.name, port.name
+                    ),
+                ));
+            }
         }
     }
 
-    // Check supply parameters (vsup or vdd required on L2E/E2L/Bidir connectmodules).
+    let param_names: BTreeSet<String> = cm.params.iter().map(|p| p.name.clone()).collect();
+    for ab in &cm.analog_blocks {
+        lint_analog_stmt(&ab.body, false, &param_names, cfg, diags);
+    }
+}
+
+fn lint_connectmodule_parameters(
+    cm: &ConnectModuleDecl,
+    param_map: &BTreeMap<String, f64>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    // Passive Norton and real-valued bridges need no logic supply.
+    let has_logic = cm.ports.iter().any(|p| {
+        p.discipline
+            .as_deref()
+            .map(crate::connect::canonical_discipline)
+            == Some("logic")
+    });
+    let has_electrical = cm
+        .ports
+        .iter()
+        .any(|p| p.discipline.as_deref() == Some("electrical"));
     let vsup = param_map
         .get("vsup")
         .or_else(|| param_map.get("vdd"))
         .copied();
     let vss = param_map.get("vss").copied().unwrap_or(0.0);
     match vsup {
-        None => {
+        None if has_logic && has_electrical => {
             diags.push(Diagnostic::error(
                 "VAMS-L004",
                 cm.span,
@@ -213,26 +246,6 @@ fn lint_connectmodule(
             }
         }
     }
-
-    for port in &cm.ports {
-        if let Some(d) = &port.discipline {
-            if !known_disciplines.contains(d) {
-                diags.push(Diagnostic::error(
-                    "VAMS-L002",
-                    port.span,
-                    format!(
-                        "connectmodule '{}' port '{}' uses unknown discipline '{d}'",
-                        cm.name, port.name
-                    ),
-                ));
-            }
-        }
-    }
-
-    let param_names: BTreeSet<String> = cm.params.iter().map(|p| p.name.clone()).collect();
-    for ab in &cm.analog_blocks {
-        lint_analog_stmt(&ab.body, false, &param_names, cfg, diags);
-    }
 }
 
 fn lint_connectrules(
@@ -251,16 +264,24 @@ fn lint_connectrules(
                 span,
                 params,
             } => {
-                if let Some(cm) = connect_modules.get(module_name) {
-                    for (name, expr) in params {
-                        if cm.params.iter().any(|p| p.local && p.name == *name) {
-                            diags.push(Diagnostic::error(
-                                "VAMS-ELAB007",
-                                expr.span(),
-                                format!("cannot override localparam {name} on {module_name}"),
-                            ));
+                let mut seen = BTreeSet::new();
+                for (name, expr) in params {
+                    let reason = if !seen.insert(name) {
+                        "duplicate parameter override"
+                    } else if let Some(cm) = connect_modules.get(module_name) {
+                        match cm.params.iter().find(|p| p.name == *name) {
+                            Some(p) if p.local => "cannot override localparam",
+                            Some(_) => continue,
+                            None => "unknown parameter override",
                         }
-                    }
+                    } else {
+                        continue;
+                    };
+                    diags.push(Diagnostic::error(
+                        "VAMS-ELAB007",
+                        expr.span(),
+                        format!("{reason} {name} on {module_name}"),
+                    ));
                 }
                 if !known_disciplines.contains(from_discipline) {
                     diags.push(Diagnostic::error(
@@ -283,10 +304,10 @@ fn lint_connectrules(
                     ));
                 }
                 if *mode == ConnectMode::Split {
-                    let is_bidir = module_name.to_ascii_lowercase().contains("bidir")
-                        || connect_modules.get(module_name).is_some_and(|cm| {
-                            cm.ports.iter().all(|p| p.dir == Some(PortDir::Inout))
-                        });
+                    let is_bidir = connect_modules.get(module_name).map_or_else(
+                        || module_name.to_ascii_lowercase().contains("bidir"),
+                        |cm| cm.bidirectional(from_discipline, to_discipline),
+                    );
                     if is_bidir {
                         diags.push(Diagnostic::warning(
                             "VAMS-L005",

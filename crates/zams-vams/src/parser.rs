@@ -4,6 +4,11 @@ use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
 
 /// Parses a Verilog-AMS source string into a [`SourceFile`] AST.
+/// Preprocess macros, conditional compilation and user includes externally.
+/// Only `` `timescale `` and `` `include "disciplines.vams" `` are supported.
+/// For cosimulation, point the connect map at the preprocessed file containing
+/// the selected module definition. Validation precedes module selection.
+/// Parameter constraints are rejected until their bounds can be enforced.
 pub fn parse_vams(src: &str) -> Result<SourceFile, Vec<Diagnostic>> {
     parse_source(src, false)
 }
@@ -26,11 +31,7 @@ fn parse_source(src: &str, typed: bool) -> Result<SourceFile, Vec<Diagnostic>> {
                     .trim_end()
                     .to_owned()
             }
-            // The emission parser skips these constraints. A typed model cannot
-            // claim to enforce them after the parser has discarded their bounds.
-            TokenKind::From | TokenKind::Exclude if typed => {
-                "unsupported parameter range constraint".into()
-            }
+            TokenKind::From | TokenKind::Exclude => "unsupported parameter range constraint".into(),
             _ => continue,
         };
         let code = if typed { "VAMS-TYPE001" } else { "VAMS-PAR016" };
@@ -402,6 +403,7 @@ impl Parser {
     fn parse_connectmodule(&mut self) -> Option<ConnectModuleDecl> {
         let start = self.bump().span;
         let (name, _) = self.expect_ident("connectmodule name")?;
+        let mut params = self.parse_parameter_ports()?;
         let mut ports = if self.eat(&TokenKind::LParen) {
             self.parse_port_list()
         } else {
@@ -409,7 +411,6 @@ impl Parser {
         };
         self.expect(&TokenKind::Semi, "';'");
 
-        let mut params = Vec::new();
         let mut nets = Vec::new();
         let mut analog_blocks = Vec::new();
 
@@ -419,9 +420,8 @@ impl Parser {
         ) {
             match self.peek_kind().clone() {
                 TokenKind::Parameter | TokenKind::Localparam => {
-                    if let Some(p) = self.parse_param_decl() {
-                        params.push(p);
-                    }
+                    self.parse_param_group(&mut params);
+                    self.expect(&TokenKind::Semi, "';'");
                 }
                 TokenKind::Input | TokenKind::Output | TokenKind::Inout => {
                     self.parse_body_port_decl(&mut ports);
@@ -431,7 +431,7 @@ impl Parser {
                         analog_blocks.push(ab);
                     }
                 }
-                TokenKind::Ident(_) | TokenKind::Real | TokenKind::Integer => {
+                TokenKind::Ident(_) | TokenKind::Real | TokenKind::Integer | TokenKind::Ground => {
                     if let Some(nd) = self.parse_net_decl_and_update_ports(&mut ports) {
                         nets.push(nd);
                     }
@@ -457,28 +457,40 @@ impl Parser {
         })
     }
 
+    fn parse_parameter_ports(&mut self) -> Option<Vec<ParamDecl>> {
+        let mut params = Vec::new();
+        if !self.eat(&TokenKind::Hash) {
+            return Some(params);
+        }
+        self.expect(&TokenKind::LParen, "'('")?;
+        if self.eat(&TokenKind::RParen) {
+            return Some(params);
+        }
+        loop {
+            if !matches!(
+                self.peek_kind(),
+                TokenKind::Parameter | TokenKind::Localparam
+            ) {
+                self.errors.push(Diagnostic::error(
+                    "VAMS-PAR001",
+                    self.peek().span,
+                    "expected parameter or localparam declaration",
+                ));
+                return None;
+            }
+            self.parse_param_group(&mut params)?;
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        Some(params)
+    }
+
     fn parse_module(&mut self) -> Option<ModuleDecl> {
         let start = self.bump().span;
         let (name, _) = self.expect_ident("module name")?;
-        let mut params = Vec::new();
-        if self.eat(&TokenKind::Hash) && self.eat(&TokenKind::LParen) {
-            while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-                if matches!(
-                    self.peek_kind(),
-                    TokenKind::Parameter | TokenKind::Localparam
-                ) {
-                    if let Some(p) = self.parse_param_decl_in_header() {
-                        params.push(p);
-                    }
-                } else {
-                    self.bump();
-                }
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen, "')'");
-        }
+        let mut params = self.parse_parameter_ports()?;
         let mut ports = if self.eat(&TokenKind::LParen) {
             self.parse_port_list()
         } else {
@@ -493,9 +505,8 @@ impl Parser {
         while !matches!(self.peek_kind(), TokenKind::EndModule | TokenKind::Eof) {
             match self.peek_kind().clone() {
                 TokenKind::Parameter | TokenKind::Localparam => {
-                    if let Some(p) = self.parse_param_decl() {
-                        params.push(p);
-                    }
+                    self.parse_param_group(&mut params);
+                    self.expect(&TokenKind::Semi, "';'");
                 }
                 TokenKind::Input | TokenKind::Output | TokenKind::Inout => {
                     self.parse_body_port_decl(&mut ports);
@@ -514,7 +525,7 @@ impl Parser {
                         nets.push(nd);
                     }
                 }
-                TokenKind::Real | TokenKind::Integer => {
+                TokenKind::Real | TokenKind::Integer | TokenKind::Ground => {
                     if let Some(nd) = self.parse_net_decl_and_update_ports(&mut ports) {
                         nets.push(nd);
                     }
@@ -600,6 +611,22 @@ impl Parser {
         })
     }
 
+    fn parse_port_discipline(&mut self) -> Option<String> {
+        let discipline = match self.peek_kind() {
+            TokenKind::Ident(name)
+                if self.peek_n(1).is_some_and(|t| {
+                    matches!(t.kind, TokenKind::Ident(_) | TokenKind::LBracket)
+                }) =>
+            {
+                name.clone()
+            }
+            TokenKind::Real => "wreal".into(),
+            _ => return None,
+        };
+        self.bump();
+        Some(discipline)
+    }
+
     fn parse_port_list(&mut self) -> Vec<PortDecl> {
         let mut ports = Vec::new();
         let mut names = std::collections::BTreeSet::new();
@@ -620,20 +647,7 @@ impl Parser {
             }
             // A lone identifier continues the current declaration. A type or
             // direction starts a new group with its own discipline and range.
-            let new_discipline = match self.peek_kind() {
-                TokenKind::Ident(name)
-                    if self.peek_n(1).is_some_and(|t| {
-                        matches!(t.kind, TokenKind::Ident(_) | TokenKind::LBracket)
-                    }) =>
-                {
-                    Some(name.clone())
-                }
-                TokenKind::Real => Some("wreal".into()),
-                _ => None,
-            };
-            if new_discipline.is_some() {
-                self.bump();
-            }
+            let new_discipline = self.parse_port_discipline();
             if new_dir.is_some() || new_discipline.is_some() {
                 discipline = new_discipline;
                 bit_range = if *self.peek_kind() == TokenKind::LBracket {
@@ -674,16 +688,7 @@ impl Parser {
             TokenKind::Output => PortDir::Output,
             _ => PortDir::Inout,
         };
-        let mut discipline = None;
-        if let TokenKind::Ident(s) = self.peek_kind().clone() {
-            if self
-                .peek_n(1)
-                .is_some_and(|t| matches!(t.kind, TokenKind::Ident(_) | TokenKind::LBracket))
-            {
-                self.bump();
-                discipline = Some(s);
-            }
-        }
+        let discipline = self.parse_port_discipline();
         let bit_range = if *self.peek_kind() == TokenKind::LBracket {
             self.parse_bit_range()
         } else {
@@ -716,10 +721,11 @@ impl Parser {
 
     fn parse_net_decl_and_update_ports(&mut self, ports: &mut [PortDecl]) -> Option<NetDecl> {
         let start = self.peek().span;
-        let discipline = match self.bump().kind {
-            TokenKind::Ident(s) => s,
-            TokenKind::Real => "real".into(),
-            TokenKind::Integer => "integer".into(),
+        let (discipline, ground) = match self.bump().kind {
+            TokenKind::Ident(s) => (s, false),
+            TokenKind::Real => ("real".into(), false),
+            TokenKind::Integer => ("integer".into(), false),
+            TokenKind::Ground => ("electrical".into(), true),
             _ => return None,
         };
         let bit_range = if *self.peek_kind() == TokenKind::LBracket {
@@ -745,6 +751,7 @@ impl Parser {
         self.expect(&TokenKind::Semi, "';'");
         Some(NetDecl {
             discipline,
+            ground,
             bit_range,
             names,
             span: start,
@@ -761,7 +768,7 @@ impl Parser {
     }
 
     fn parse_uint(&mut self) -> Option<u32> {
-        if let TokenKind::Number(n) = *self.peek_kind() {
+        if let TokenKind::Number(n, _) = *self.peek_kind() {
             let tok = self.bump();
             if n >= 0.0 && n.fract() == 0.0 && n <= u32::MAX as f64 {
                 return Some(n as u32);
@@ -782,15 +789,9 @@ impl Parser {
         None
     }
 
-    fn parse_param_decl(&mut self) -> Option<ParamDecl> {
-        let p = self.parse_param_decl_in_header()?;
-        self.expect(&TokenKind::Semi, "';'");
-        Some(p)
-    }
-
-    fn parse_param_decl_in_header(&mut self) -> Option<ParamDecl> {
+    fn parse_param_group(&mut self, params: &mut Vec<ParamDecl>) -> Option<()> {
         let local = *self.peek_kind() == TokenKind::Localparam;
-        let start = self.bump().span;
+        let mut start = self.bump().span;
         let ty = match self.peek_kind() {
             TokenKind::Real => {
                 self.bump();
@@ -802,36 +803,27 @@ impl Parser {
             }
             _ => None,
         };
-        let (name, _) = self.expect_ident("parameter name")?;
-        self.expect(&TokenKind::Eq, "'='")?;
-        let default = self.parse_expr()?;
-        // Optional `from [a:b]` or `exclude ...` range constraint
-        while matches!(self.peek_kind(), TokenKind::From | TokenKind::Exclude) {
-            self.bump();
-            self.skip_range_constraint();
-        }
-        Some(ParamDecl {
-            local,
-            name,
-            ty,
-            default,
-            span: start,
-        })
-    }
-
-    fn skip_range_constraint(&mut self) {
-        if matches!(self.peek_kind(), TokenKind::LBracket | TokenKind::LParen) {
-            self.bump();
-            let mut depth = 1usize;
-            while depth > 0 && *self.peek_kind() != TokenKind::Eof {
-                match self.bump().kind {
-                    TokenKind::LBracket | TokenKind::LParen => depth += 1,
-                    TokenKind::RBracket | TokenKind::RParen => depth -= 1,
-                    _ => {}
-                }
+        loop {
+            let (name, _) = self.expect_ident("parameter name")?;
+            self.expect(&TokenKind::Eq, "'='")?;
+            let default = self.parse_expr()?;
+            params.push(ParamDecl {
+                local,
+                name,
+                ty: ty.clone(),
+                default,
+                span: start,
+            });
+            // In a module header a comma can also introduce a new declaration.
+            if *self.peek_kind() != TokenKind::Comma
+                || !self
+                    .peek_n(1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)))
+            {
+                return Some(());
             }
-        } else {
-            let _ = self.parse_expr();
+            self.bump();
+            start = self.peek().span;
         }
     }
 
@@ -1040,7 +1032,7 @@ impl Parser {
     }
 
     fn terminal(&mut self, label: &str) -> Option<(String, Span)> {
-        if *self.peek_kind() == TokenKind::Number(0.) {
+        if matches!(self.peek_kind(), TokenKind::Number(0., _)) {
             return Some(("0".into(), self.bump().span));
         }
         self.expect_ident(label)
@@ -1207,19 +1199,18 @@ impl Parser {
     }
 
     fn parse_pow(&mut self) -> Option<Expr> {
-        let lhs = self.parse_unary()?;
-        if *self.peek_kind() == TokenKind::Pow {
+        let mut lhs = self.parse_unary()?;
+        while *self.peek_kind() == TokenKind::Pow {
             let span = self.bump().span;
-            let rhs = self.parse_pow()?;
-            Some(Expr::Binary {
+            let rhs = self.parse_unary()?;
+            lhs = Expr::Binary {
                 op: BinaryOp::Pow,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span,
-            })
-        } else {
-            Some(lhs)
+            };
         }
+        Some(lhs)
     }
 
     fn parse_unary(&mut self) -> Option<Expr> {
@@ -1273,9 +1264,9 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Option<Expr> {
         match self.peek_kind().clone() {
-            TokenKind::Number(n) => {
+            TokenKind::Number(n, kind) => {
                 let span = self.bump().span;
-                Some(Expr::Number(n, span))
+                Some(Expr::Number(n, NumberLiteral { kind, span }))
             }
             TokenKind::StringLit(s) => {
                 let span = self.bump().span;
@@ -1325,7 +1316,7 @@ impl Parser {
 
 /// Evaluates a constant numeric expression if possible.
 pub fn eval_const_expr(expr: &Expr) -> Option<f64> {
-    crate::ir::eval_with_params(expr, &Default::default())
+    crate::ir::eval_with_params::<f64>(expr, &Default::default())
 }
 
 fn parse_timescale(rest: &str, span: Span) -> Option<Timescale> {
@@ -1360,6 +1351,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parameter_port_lists_require_declarations() {
+        for kind in ["module", "connectmodule"] {
+            for header in ["#", "#(12)", "#(parameter real a=1,)"] {
+                let src = format!("{kind} z {header}; end{kind}");
+                let errors = parse_vams(&src).unwrap_err();
+                assert_eq!(errors[0].code, "VAMS-PAR001", "{src}");
+            }
+        }
+    }
+
+    #[test]
     fn directives_require_preprocessing_except_timescale_and_builtin_disciplines() {
         let ast = parse_vams(
             "`include \"disciplines.vams\" // built in\n`timescale 1ns/1ps /* ok */\nmodule m; endmodule",
@@ -1382,6 +1384,89 @@ mod tests {
             assert_eq!(err.code, "VAMS-PAR016");
             assert_eq!((err.span.line, err.span.col), (2, 3));
             assert!(err.message.contains(directive), "{err}");
+        }
+    }
+
+    #[test]
+    fn parameter_constraints_are_rejected_at_the_keyword_in_both_modes() {
+        for template in [
+            "module m #(parameter real level=1.5 BOUNDS)(input electrical a); endmodule",
+            "module m; parameter real level=1.5 BOUNDS; endmodule",
+            "module m; localparam integer level=1 BOUNDS; endmodule",
+        ] {
+            for bounds in ["from [0:1]", "from (0:2]", "exclude 0", "exclude [1:2)"] {
+                let src = template.replace("BOUNDS", bounds);
+                let keyword = bounds.split_whitespace().next().unwrap();
+                for (typed, code) in [(false, "VAMS-PAR016"), (true, "VAMS-TYPE001")] {
+                    let err = &parse_source(&src, typed).unwrap_err()[0];
+                    assert_eq!(err.code, code);
+                    assert_eq!(&src[err.span.start..err.span.end], keyword);
+                    assert!(err.message.contains("parameter range constraint"));
+                }
+            }
+            let control = template.replace("BOUNDS", "");
+            parse_vams(&control).unwrap();
+            parse_typed_source(&control).unwrap();
+        }
+    }
+
+    #[test]
+    fn conditional_threshold_modules_require_external_preprocessing() {
+        let module = "module threshold(input electrical trig, output electrical flag);
+            integer seen;
+            analog begin
+              @(cross(V(trig) - 0.5, +1)) seen = 1;
+              V(flag) <+ transition(seen, 12p, 18p);
+            end endmodule";
+        let early = module.replace("0.5", "0.25");
+        let src = format!("`ifdef EARLY_TRIP\n{early}\n`else\n{module}\n`endif");
+        let err = &parse_vams(&src).unwrap_err()[0];
+        assert_eq!(err.code, "VAMS-PAR016");
+        assert_eq!((err.span.line, err.span.col), (1, 1));
+        assert!(err.message.contains("EARLY_TRIP"));
+        let ast = parse_vams(module).unwrap();
+        let [TopItem::Module(detector)] = ast.items.as_slice() else {
+            panic!("expected one preprocessed detector")
+        };
+        let AnalogStmt::Block { stmts, .. } = &detector.analog_blocks[0].body else {
+            panic!("expected detector body")
+        };
+        let AnalogStmt::Event {
+            event:
+                AnalogEvent::Cross {
+                    expr: Expr::Binary { rhs, .. },
+                    ..
+                },
+            ..
+        } = &stmts[0]
+        else {
+            panic!("expected voltage crossing")
+        };
+        assert_eq!(eval_const_expr(rhs), Some(0.5));
+    }
+
+    #[test]
+    fn detector_bounds_fail_before_driver_or_emission_lowering() {
+        let src = "module threshold(input electrical trig, output electrical flag);
+  parameter real level=1.5 from [0:1];
+  integer seen;
+  analog begin
+    @(cross(V(trig) - 0.5, +1)) seen = 1;
+    V(flag) <+ transition(seen * level, 12p, 18p);
+  end
+endmodule";
+        let driver = parse_vams(src).unwrap_err();
+        let emission = crate::compile_vams(src, &Default::default()).unwrap_err();
+        let typed = crate::compile_typed_vams(src, &Default::default()).unwrap_err();
+        for (errors, code) in [
+            (driver, "VAMS-PAR016"),
+            (emission, "VAMS-PAR016"),
+            (typed, "VAMS-TYPE001"),
+        ] {
+            let err = &errors[0];
+            assert_eq!(err.code, code);
+            assert_eq!((err.span.line, err.span.col), (2, 28));
+            assert_eq!(&src[err.span.start..err.span.end], "from");
         }
     }
 

@@ -251,6 +251,9 @@ impl Vm<'_> {
                 Op::Laplace(_) => return Err(super::error(span, "unbound Laplace output")),
                 Op::Delayed(site) => input(Some(self.delay_offset + site)),
                 Op::Unary(op, arg) => registers[arg].unary(op),
+                Op::IntegerDiv(a, b) => {
+                    super::integer_div(registers[a].value, registers[b].value).into()
+                }
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
                 Op::PowSlope(partial, a, b) => partial.eval(registers[a], registers[b]),
                 Op::LimExp { arg, site } => limexp(site, registers[arg]),

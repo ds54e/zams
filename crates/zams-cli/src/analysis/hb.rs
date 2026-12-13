@@ -74,8 +74,10 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
                   complex Fourier coefficient Y_h with respect to each named parameter.
                   A positive-h peak phasor is 2*Y_h. Derivatives are per parameter unit.
   --sens-harmonics H,...  Select retained harmonics in list order (default 1, DC is 0).
-                  Level (dB) and phase (degrees) derivatives are empty at zero magnitude
-                  (null in JSON). For HDn in dBc subtract the fundamental's dB derivative.
+                  Level (dB) and phase (degrees) derivatives are empty (null in JSON)
+                  when |Y_h| <= 64 * f64::EPSILON * max(|Y|) for this probe across
+                  all harmonics including DC. For HDn in dBc subtract the fundamental's
+                  dB derivative.
   --initial-amplitude V  Starting peak probe voltage for the HB amplitude search (default 20 mV).
   --cross-check   Verify autonomous HB frequency and harmonics by TR-BDF2 shooting
                   with limits of 0.1% in frequency, 1% in fundamental amplitude and 0.5 dB
@@ -98,7 +100,8 @@ phases are cosine-referenced to source time zero, and THD is in percent.
   --pnoise [HZ]   Time-averaged single-sided output PSD (Spectre hbnoise).
                   --source NAME refers noise to a unit input at --sideband H (default 0).
                   --top-k K ranks device and input sideband pairs, with omitted PSD.
-                  An unreferenced --sideband filters the ranking. Thermal
+                  An unreferenced --sideband filters the ranking, including FFT bins
+                  beyond -K..K. Source and noise figure references require -K..K. Thermal
                   densities use the deck temperature. half_band_psd retains |h| <= floor(K/2)
                   before maxsideband filtering.
   --flicker       Include cyclostationary 1/f device noise in PNoise totals (no ranking
@@ -383,8 +386,15 @@ pub(super) fn run(
         })?;
         deck.resistances(&circuit)?.check_hb(&periodic)?;
         if let Some(harmonics) = harmonics {
+            // Use normalized coefficients even for positive harmonics, as in Y_h.
+            let reference = periodic
+                .harmonics
+                .iter()
+                .map(|block| differential(block, p, n).abs())
+                .fold(0., f64::max);
             let result = circuit.hb_sensitivities(&periodic, &harmonics, (p, n))?;
-            return sensitivity::report(deck, &label, &harmonics, result, table);
+            let floor = 64. * f64::EPSILON * reference;
+            return sensitivity::report(deck, &label, &harmonics, result, floor, table);
         }
         if mode == "--spectrum" {
             return spectrum(label, &periodic, p, n, table);

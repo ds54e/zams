@@ -64,12 +64,71 @@ static int CKTmkVolt(CKTcircuit *c, CKTnode **node, char *name, char *key) {
 
 uint32_t OSDI_LIM_TABLE_LEN=3;
 OsdiLimFunction OSDI_LIM_TABLE[]={{"fetlim",1,NULL},{"limvds",0,NULL},{"pnjlim",2,NULL}};
-#define DEVfetlim(v,o,t) (ckt->limit ? ((double(*)(bool,bool*,double,double,double)) \
-    OSDI_LIM_TABLE[0].func_ptr)(ckt->init,&ckt->limited,v,o,t) : (v))
-#define DEVlimvds(v,o) (ckt->limit ? ((double(*)(bool,bool*,double,double)) \
-    OSDI_LIM_TABLE[1].func_ptr)(ckt->init,&ckt->limited,v,o) : (v))
-#define DEVpnjlim(v,o,t,k,p) (*(p)=0, ckt->limit ? ((double(*)(bool,bool*,double,double,double,double)) \
-    OSDI_LIM_TABLE[2].func_ptr)(ckt->init,&ckt->limited,v,o,t,k) : (v))
+// Some OSDI hosts leave individual limiter slots unset. Keep the fallbacks
+// in sync with src/limiter.rs, including its sticky "limited" flag.
+static inline double fetlim(bool init,bool *check,double v,double old,double threshold) {
+    if (OSDI_LIM_TABLE[0].func_ptr)
+        return ((double(*)(bool,bool*,double,double,double))OSDI_LIM_TABLE[0].func_ptr)(
+            init,check,v,old,threshold);
+    double over=fabs(old-threshold), high=2*over+2, low=over+1;
+    double on=threshold+3.5, delta=v-old, result=v;
+    if (init) result=threshold+0.1;
+    else if (old>=threshold && old>=on) {
+        if (delta<=0 && v<on) result=fmax(v,threshold+2);
+        else if (-delta>low) result=old-low;
+        else if (delta>=high) result=old+high;
+    } else if (old>=threshold) {
+        result=delta<=0 ? fmax(v,threshold-0.5) : fmin(v,threshold+4);
+    } else if (delta<=0) {
+        if (-delta>high) result=old-high;
+    } else if (v<=threshold+0.5) {
+        if (delta>low) result=old+low;
+    } else result=threshold+0.5;
+    if (init || result!=v || !isfinite(result)) *check=true;
+    return result;
+}
+
+static inline double limvds(bool init,bool *check,double v,double old) {
+    if (OSDI_LIM_TABLE[1].func_ptr)
+        return ((double(*)(bool,bool*,double,double))OSDI_LIM_TABLE[1].func_ptr)(
+            init,check,v,old);
+    double result=v;
+    if (init) result=0.1;
+    else if (old>=3.5) {
+        if (v>old) result=fmin(v,3*old+2);
+        else if (v<3.5) result=fmax(v,2);
+    } else result=v>old ? fmin(v,4) : fmax(v,-0.5);
+    if (init || result!=v) *check=true;
+    return result;
+}
+
+static inline double pnjlim(bool init,bool *check,double v,double old,double vt,double crit) {
+    if (OSDI_LIM_TABLE[2].func_ptr)
+        return ((double(*)(bool,bool*,double,double,double,double))OSDI_LIM_TABLE[2].func_ptr)(
+            init,check,v,old,vt,crit);
+    double fallback=isfinite(old) ? old : 0;
+    if (init || !isfinite(v) || !isfinite(old) || !isfinite(vt) || vt<=0 || !isfinite(crit)) {
+        *check=true;
+        return init && isfinite(crit) ? crit : fallback;
+    }
+    if (v>crit && fabs(v-old)>vt+vt && (old>0 || v>0)) {
+        double delta=(v-old)/vt, result;
+        if (old<=0) result=v/vt>0 ? vt*log(v/vt) : old;
+        else if (delta>0) result=old+vt*(2+log(delta-2));
+        else result=old-vt*(2+log(2-delta));
+        *check=true;
+        return isfinite(result) ? result : fallback;
+    }
+    if (v<0) {
+        double floor=old>0 ? -old-1 : 2*old-1;
+        if (v<floor) *check=true;
+        return fmax(v,floor);
+    }
+    return v;
+}
+#define DEVfetlim(v,o,t) (ckt->limit ? fetlim(ckt->init,&ckt->limited,v,o,t) : (v))
+#define DEVlimvds(v,o) (ckt->limit ? limvds(ckt->init,&ckt->limited,v,o) : (v))
+#define DEVpnjlim(v,o,t,k,p) (*(p)=0, ckt->limit ? pnjlim(ckt->init,&ckt->limited,v,o,t,k) : (v))
 
 #define NSTATVARS 3
 #define N_MINLOG 1e-38

@@ -1,6 +1,6 @@
 //! Lexer for the Verilog-AMS subset (disciplines, connectrules, connectmodules, modules, analog).
 
-use crate::ast::{Diagnostic, Span};
+use crate::ast::{Diagnostic, NumericKind, Span};
 
 /// Token kind produced by [`Lexer`].
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +35,7 @@ pub enum TokenKind {
     Inout,
     Parameter,
     Localparam,
+    Ground,
     Real,
     Integer,
     Analog,
@@ -47,7 +48,7 @@ pub enum TokenKind {
 
     // Literals & identifiers
     Ident(String),
-    Number(f64),
+    Number(f64, NumericKind),
     StringLit(String),
 
     // Directives (e.g., `timescale 1ns/1ps)
@@ -164,30 +165,64 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if self.peek() == Some(b'/') && self.peek2() == Some(b'*') {
-                let start_line = self.line;
-                let start_col = self.col;
-                let start_pos = self.pos;
-                self.bump();
-                self.bump();
-                let mut closed = false;
-                while let Some(b) = self.bump() {
-                    if b == b'*' && self.peek() == Some(b'/') {
-                        self.bump();
-                        closed = true;
-                        break;
-                    }
-                }
-                if !closed {
-                    self.errors.push(Diagnostic::error(
-                        "VAMS-LEX001",
-                        Span::new(start_line, start_col, start_pos, self.pos),
-                        "unterminated block comment",
-                    ));
-                }
+                self.skip_block_comment();
                 continue;
             }
             break;
         }
+    }
+
+    fn skip_block_comment(&mut self) {
+        let start_line = self.line;
+        let start_col = self.col;
+        let start_pos = self.pos;
+        self.bump();
+        self.bump();
+        let mut closed = false;
+        while let Some(b) = self.bump() {
+            if b == b'*' && self.peek() == Some(b'/') {
+                self.bump();
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            self.errors.push(Diagnostic::error(
+                "VAMS-LEX001",
+                Span::new(start_line, start_col, start_pos, self.pos),
+                "unterminated block comment",
+            ));
+        }
+    }
+
+    fn directive_args(&mut self) -> String {
+        let mut rest = String::new();
+        let mut start = self.pos;
+        let line = self.line;
+        let mut quoted = false;
+        while let Some(c) = self.peek() {
+            match (quoted, c, self.peek2()) {
+                (_, b'\n', _) | (false, b'/', Some(b'/')) => break,
+                (false, b'/', Some(b'*')) => {
+                    rest.push_str(&self.src[start..self.pos]);
+                    rest.push(' ');
+                    self.skip_block_comment();
+                    start = self.pos;
+                    if self.line != line {
+                        break;
+                    }
+                    continue;
+                }
+                (true, b'\\', Some(next)) if next != b'\n' => {
+                    self.bump();
+                }
+                (_, b'"', _) => quoted = !quoted,
+                _ => {}
+            }
+            self.bump();
+        }
+        rest.push_str(&self.src[start..self.pos]);
+        rest.trim().to_owned()
     }
 
     fn run(&mut self) -> Result<Vec<Token>, Vec<Diagnostic>> {
@@ -217,22 +252,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     let name = self.src[name_start..self.pos].to_string();
-                    let rest_start = self.pos;
-                    // Leave trailing comments to skip_ws_and_comments, including
-                    // block comments that extend beyond this line.
-                    let mut quoted = false;
-                    while let Some(c) = self.peek() {
-                        if c == b'\n'
-                            || (!quoted && c == b'/' && matches!(self.peek2(), Some(b'/' | b'*')))
-                        {
-                            break;
-                        }
-                        if c == b'"' {
-                            quoted = !quoted;
-                        }
-                        self.bump();
-                    }
-                    let rest = self.src[rest_start..self.pos].trim().to_string();
+                    let rest = self.directive_args();
                     tokens.push(Token {
                         kind: TokenKind::Directive { name, rest },
                         span: Span::new(start_line, start_col, start_pos, self.pos),
@@ -320,6 +340,7 @@ impl<'a> Lexer<'a> {
                         "inout" => TokenKind::Inout,
                         "parameter" => TokenKind::Parameter,
                         "localparam" => TokenKind::Localparam,
+                        "ground" => TokenKind::Ground,
                         "real" => TokenKind::Real,
                         "integer" => TokenKind::Integer,
                         "analog" => TokenKind::Analog,
@@ -368,6 +389,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        let integer_end = self.pos;
         if self.peek() == Some(b'.') && self.peek2().is_some_and(|c| c.is_ascii_digit()) {
             self.bump();
             while let Some(c) = self.peek() {
@@ -422,16 +444,25 @@ impl<'a> Lexer<'a> {
         };
 
         let raw = self.src[start_pos..num_end].replace('_', "");
-        match raw.parse::<f64>() {
+        // A decimal part, exponent or consumed scale suffix makes a real.
+        let kind = if self.pos == integer_end {
+            NumericKind::Integer
+        } else {
+            NumericKind::Real
+        };
+        match raw.parse::<f64>().map(|v| v * scale_mult) {
             Ok(v) if v.is_finite() => Some(Token {
-                kind: TokenKind::Number(v * scale_mult),
+                kind: TokenKind::Number(v, kind),
                 span: Span::new(start_line, start_col, start_pos, self.pos),
             }),
             _ => {
                 self.errors.push(Diagnostic::error(
                     "VAMS-LEX003",
                     Span::new(start_line, start_col, start_pos, self.pos),
-                    format!("invalid numeric literal '{raw}'"),
+                    format!(
+                        "invalid numeric literal '{}'",
+                        &self.src[start_pos..self.pos]
+                    ),
                 ));
                 None
             }
@@ -514,5 +545,22 @@ impl<'a> Lexer<'a> {
             }
         };
         Some(kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_suffix_cannot_overflow_a_finite_literal() {
+        let errors = tokenize("1e300T").unwrap_err();
+        assert_eq!(errors[0].code, "VAMS-LEX003");
+        assert_eq!(errors[0].span.end, 6);
+        assert!(errors[0].message.contains("1e300T"));
+        assert!(matches!(
+            tokenize("1e296T").unwrap()[0].kind,
+            TokenKind::Number(v, NumericKind::Real) if v.is_finite() && v > 1e307
+        ));
     }
 }

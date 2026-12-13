@@ -4,16 +4,28 @@
 // Quasi-static D/G/S/B wrapper. Configured cards are shared read-only.
 typedef struct { IFvalue value[NP]; bool given[NP]; } Card;
 enum { NS=12, NN=14 };
+typedef struct { uint8_t row,col,slot; } Entry;
 typedef struct {
     IFvalue value[NI], op[NO];
     bool given[NI], collapse[7];
     uint32_t map[N], state[NS];
-    double *jr[N*N], *jq[N*N], g[N*N], c[N*N];
+    double *jr[NJ], *jq[NJ], g[NJ], c[NJ];
     double f[N], q[N], lr[N], lq[N], temp, power[NN];
     BSIM4model model;
     BSIM4instance device;
     struct bsim4SizeDependParam size;
+    void *bound_self;
+    SMPmatrix mat;
+    BSIM4instance work;
+    Entry active[NJ];
+    int count;
 } Instance;
+
+#define OFF(field) offsetof(Instance,field)
+#define ENTRY(i,r,c) {{r,c},OFF(jq[i]),JACOBIAN_ENTRY_RESIST|JACOBIAN_ENTRY_REACT}
+#include "jac.h"
+
+static void rebind(Instance *x);
 
 static void *access_param(void *inst,void *card,uint32_t id,uint32_t flags) {
     Instance *x=inst;
@@ -29,6 +41,7 @@ static void *access_param(void *inst,void *card,uint32_t id,uint32_t flags) {
 }
 
 static void setup_model(void *handle,void *card,OsdiSimParas *p,OsdiInitInfo *result) {
+    *result=(OsdiInitInfo){0};
     Card *m=card;
     if (!m->given[P_type]) m->value[P_type].iValue=1;
     if (!m->given[P_binunit]) m->value[P_binunit].iValue=1;
@@ -46,6 +59,7 @@ static double sim_param(OsdiSimParas *p,char *key,double fallback) {
 
 static void setup(void *handle,void *inst,void *card,double temp,uint32_t terminals,
                   OsdiSimParas *p,OsdiInitInfo *result) {
+    *result=(OsdiInitInfo){0};
     Card *a=card;
     Instance *x=inst;
     BSIM4instance *h=&x->device;
@@ -79,9 +93,23 @@ static void setup(void *handle,void *inst,void *card,double temp,uint32_t termin
     h->pParam=NULL;
     if (error) return;
     x->temp=c.CKTtemp;
-    int nodes[]={h->BSIM4dNodePrime,h->BSIM4sNodePrime,h->BSIM4gNodePrime,
+    int nodes[]={0,1,2,3,h->BSIM4dNodePrime,h->BSIM4sNodePrime,h->BSIM4gNodePrime,
         h->BSIM4gNodeMid,h->BSIM4bNodePrime,h->BSIM4sbNode,h->BSIM4dbNode};
-    for (int j=0;j<7;j++) x->collapse[j]=nodes[j]<4;
+    for (int j=0;j<7;j++) x->collapse[j]=nodes[j+4]<4;
+
+    // Berkeley accumulates aliased entries in the same matrix cell. Emit
+    // that cell once, in native row-major order even after node collapse.
+    uint8_t slots[N][N]={0};
+    int count=h->BSIM4rbodyMod ? NJ : sizeof core / sizeof *core;
+    for (int i=0;i<count;i++) {
+        int j=h->BSIM4rbodyMod ? i : core[i];
+        OsdiNodePair pair=jac[j].nodes;
+        slots[nodes[pair.node_1]][nodes[pair.node_2]]=j+1;
+    }
+    x->count=0;
+    for (int r=0;r<N;r++) for (int col=0;col<N;col++)
+        if (slots[r][col]) x->active[x->count++]=(Entry){r,col,slots[r][col]-1};
+    rebind(x);
     result->flags=0;
 }
 
@@ -90,14 +118,28 @@ static int bind_matrix(BSIM4instance *here,BSIM4model *model,SMPmatrix *matrix) 
     return OK;
 }
 
+// A relocated copy must rebuild all interior pointers from the immutable
+// setup device before reading any of the old scratch.
+static void rebind(Instance *x) {
+    x->work=x->device;
+    x->work.pParam=&x->size;
+    x->model.gen.GENinstances=&x->work;
+    bind_matrix(&x->work,&x->model,&x->mat);
+    x->bound_self=x;
+}
+
 static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
     Instance *x=inst;
-    BSIM4model model=x->model;
-    BSIM4instance h=x->device;
-    model.gen.GENinstances=&h;
-    h.pParam=&x->size;
-    SMPmatrix mat={0};
-    bind_matrix(&h,&model,&mat);
+    if (x->bound_self != x) rebind(x);
+    BSIM4model *model=&x->model;
+    BSIM4instance *h=&x->work;
+    double saved_von=h->BSIM4von;
+    int saved_mode=h->BSIM4mode;
+    for (int i=0;i<x->count;i++) {
+        Entry e=x->active[i];
+        double *cell=x->mat.v[e.row][e.col];
+        cell[0]=cell[1]=0;
+    }
     double v[N], rhs[N]={0}, s[BSIM4numStates]={0}, delta[N]={0};
     for (int j=0;j<N;j++) v[j]=info->prev_solve[x->map[j]];
     uint32_t flags=info->flags;
@@ -106,70 +148,80 @@ static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
         .CKTrhsOld=v,.CKTrhs=rhs,.limit=flags&ENABLE_LIM,.init=flags&INIT_LIM};
     if (c.limit && !c.init) {
         for (int j=0;j<11;j++) s[j]=info->prev_state[x->state[j]];
-        h.BSIM4von=info->prev_state[x->state[11]];
+        h->BSIM4von=info->prev_state[x->state[11]];
     }
     // DC sweep mode evaluates terminal charges but does no time integration.
-    if (BSIM4load(&model.gen,&c)) return EVAL_RET_FLAG_FATAL;
-    int d=h.BSIM4dNodePrime, g=h.BSIM4gNodePrime, b=h.BSIM4bNodePrime, u=h.BSIM4sNodePrime;
-    double sign=model.BSIM4type;
+    int error=BSIM4load(&model->gen,&c);
+    if (error) goto done;
+    int d=h->BSIM4dNodePrime, g=h->BSIM4gNodePrime, b=h->BSIM4bNodePrime, u=h->BSIM4sNodePrime;
+    double sign=model->BSIM4type;
     if (info->next_state) {
         for (int j=0;j<11;j++) info->next_state[x->state[j]]=s[j];
-        info->next_state[x->state[11]]=h.BSIM4von;
+        info->next_state[x->state[11]]=h->BSIM4von;
     }
     if (c.limited) {
         // State voltages are polarity-normalized and referenced to intrinsic S.
-        int nodes[]={0,b,g,d,h.BSIM4dbNode,0,h.BSIM4sbNode,1,h.BSIM4gNodeMid,2,0};
+        int nodes[]={0,b,g,d,h->BSIM4dbNode,0,h->BSIM4sbNode,1,h->BSIM4gNodeMid,2,0};
         for (int j=10;j>0;j--) if (j!=5)
             delta[nodes[j]]=v[u]+sign*s[j]-v[nodes[j]];
     }
     memset(x->q,0,sizeof x->q);
-    double scale=sign*h.BSIM4mult_q*h.BSIM4m;
-    x->q[g]=scale*s[h.BSIM4qg];
-    x->q[d]=scale*s[h.BSIM4qd];
-    x->q[u]=scale*s[h.BSIM4qs];
-    x->q[b]=scale*s[h.BSIM4qb];
-    if (h.BSIM4rgateMod==3) x->q[7]=scale*s[h.BSIM4qgmid];
-    if (h.BSIM4rbodyMod) {
-        x->q[9]=scale*s[h.BSIM4qbs];
-        x->q[10]=scale*s[h.BSIM4qbd];
+    double scale=sign*h->BSIM4mult_q*h->BSIM4m;
+    x->q[g]=scale*s[h->BSIM4qg];
+    x->q[d]=scale*s[h->BSIM4qd];
+    x->q[u]=scale*s[h->BSIM4qs];
+    x->q[b]=scale*s[h->BSIM4qb];
+    if (h->BSIM4rgateMod==3) x->q[7]=scale*s[h->BSIM4qgmid];
+    if (h->BSIM4rbodyMod) {
+        x->q[9]=scale*s[h->BSIM4qbs];
+        x->q[10]=scale*s[h->BSIM4qbd];
     }
     // Native RHS = G*Vlimited - F. OSDI expects F and J*(Vlimited-V)
     // separately. Imaginary admittance at omega=1 gives the charge tangent.
     for (int r=0;r<N;r++) {
         x->f[r]=-rhs[r];
         x->lr[r]=x->lq[r]=0;
-        for (int j=0;j<N;j++) {
-            double y=mat.v[r][j][0];
-            if (flags&CALC_RESIST_JACOBIAN) x->g[N*r+j]=y;
-            x->f[r]+=y*((v[j]-v[r])+(delta[j]-delta[r]));
-            x->lr[r]+=y*delta[j];
-        }
     }
-    if (flags&(CALC_REACT_JACOBIAN|CALC_OP) || c.limited) {
-        BSIM4acLoad(&model.gen,&c);
-        for (int r=0;r<N;r++) for (int j=0;j<N;j++) {
-            x->c[N*r+j]=mat.v[r][j][1];
-            x->lq[r]+=mat.v[r][j][1]*delta[j];
+    for (int i=0;i<x->count;i++) {
+        Entry e=x->active[i];
+        int r=e.row, j=e.col;
+        double y=x->mat.v[r][j][0];
+        if (flags&CALC_RESIST_JACOBIAN) x->g[e.slot]=y;
+        x->f[r]+=y*((v[j]-v[r])+(delta[j]-delta[r]));
+        x->lr[r]+=y*delta[j];
+    }
+    if ((flags&(CALC_REACT_JACOBIAN|CALC_OP)) ||
+        (c.limited && (flags&(CALC_REACT_RESIDUAL|CALC_REACT_LIM_RHS)))) {
+        BSIM4acLoad(&model->gen,&c);
+        for (int i=0;i<x->count;i++) {
+            Entry e=x->active[i];
+            double y=x->mat.v[e.row][e.col][1];
+            x->c[e.slot]=y;
+            x->lq[e.row]+=y*delta[e.col];
         }
     }
     if (flags&CALC_OP) {
-        for (int j=0;j<NO;j++) if (oid[j]) BSIM4ask(&c,&h.gen,oid[j],&x->op[j],NULL);
+        for (int j=0;j<NO;j++) if (oid[j]) BSIM4ask(&c,&h->gen,oid[j],&x->op[j],NULL);
         x->op[P_id-NP].rValue=x->f[0];
         x->op[P_vgs-NP].rValue=v[1]-v[2];
         x->op[P_vds-NP].rValue=v[0]-v[2];
         x->op[P_vbs-NP].rValue=v[3]-v[2];
-        x->op[P_cgg-NP].rValue=x->c[g*N+g];
+        x->op[P_cgg-NP].rValue=x->mat.v[g][g][1];
     }
     if (flags&(CALC_NOISE|CALC_OP)) {
         Ndata data={.freq=1,.legacy=((Card*)card)->value[P_version].rValue==4.5};
-        BSIM4noise(N_DENS,0,&model.gen,&c,&data,x->power);
+        BSIM4noise(N_DENS,0,&model->gen,&c,&data,x->power);
         x->op[P_corl_d-NP].rValue=data.drain;
         x->op[P_corl_g-NP].rValue=data.gate;
         x->op[P_corl_tau-NP].rValue=data.tau;
-        x->op[P_corl_mode-NP].rValue=h.BSIM4mode;
-        x->power[13]=h.BSIM4rgateMod==3 ? x->power[2] : 0;
-        if (h.BSIM4rgateMod==3) x->power[2]=0;
+        x->op[P_corl_mode-NP].rValue=h->BSIM4mode;
+        x->power[13]=h->BSIM4rgateMod==3 ? x->power[2] : 0;
+        if (h->BSIM4rgateMod==3) x->power[2]=0;
     }
+done:
+    h->BSIM4von=saved_von;
+    h->BSIM4mode=saved_mode;
+    if (error) return EVAL_RET_FLAG_FATAL;
     return c.limited ? EVAL_RET_FLAG_LIM : 0;
 }
 
@@ -193,39 +245,44 @@ LOAD(lr)
 LOAD(lq)
 static void resist(void *inst,void *model) {
     Instance *x=inst;
-    for (int j=0;j<N*N;j++) *x->jr[j]+=x->g[j];
+    for (int i=0;i<x->count;i++) {
+        int j=x->active[i].slot;
+        *x->jr[j]+=x->g[j];
+    }
 }
 static void react(void *inst,void *model,double alpha) {
     Instance *x=inst;
-    for (int j=0;j<N*N;j++) *x->jq[j]+=alpha*x->c[j];
+    for (int i=0;i<x->count;i++) {
+        int j=x->active[i].slot;
+        *x->jq[j]+=alpha*x->c[j];
+    }
 }
 static void tran(void *inst,void *model,double alpha) {
-    resist(inst,model);
-    react(inst,model,alpha);
+    Instance *x=inst;
+    for (int i=0;i<x->count;i++) {
+        int j=x->active[i].slot;
+        *x->jr[j]+=x->g[j]+alpha*x->c[j];
+    }
 }
 
-#define OFF(field) offsetof(Instance,field)
 #define NODE(i,name) {name,"V","A",OFF(f[i]),OFF(q[i]),OFF(lr[i]),OFF(lq[i]),false}
 static OsdiNode nodes[]={NODE(0,"d"),NODE(1,"g"),NODE(2,"s"),NODE(3,"b"),
     NODE(4,"di"),NODE(5,"si"),NODE(6,"gi"),NODE(7,"gm"),NODE(8,"bi"),
     NODE(9,"sbulk"),NODE(10,"dbulk")};
 static OsdiNodePair pairs[]={{4,0},{5,2},{6,1},{7,1},{8,3},{9,3},{10,3}};
-#define ENTRY(r,c) {{r,c},OFF(jq[N*r+c]),JACOBIAN_ENTRY_RESIST|JACOBIAN_ENTRY_REACT}
-#define ROW(r) ENTRY(r,0),ENTRY(r,1),ENTRY(r,2),ENTRY(r,3),ENTRY(r,4),ENTRY(r,5), \
-    ENTRY(r,6),ENTRY(r,7),ENTRY(r,8),ENTRY(r,9),ENTRY(r,10)
-static OsdiJacobianEntry jac[]={ROW(0),ROW(1),ROW(2),ROW(3),ROW(4),ROW(5),
-    ROW(6),ROW(7),ROW(8),ROW(9),ROW(10)};
 static OsdiNoiseSource sources[NN]={
     {"rd",{4,0}},{"rs",{5,2}},{"rg",{6,1}},{"rbps",{8,9}},{"rbpd",{8,10}},
     {"rbpb",{8,3}},{"rbsb",{3,9}},{"rbdb",{3,10}},{"thermal",{4,5}},
     {"flicker",{4,5}},{"igs",{6,5}},{"igd",{6,4}},{"igb",{6,8}},{"rgmid",{7,1}}};
 static uint32_t types[NN]={[BSIM4FLNOIZ]=NOISE_TYPE_FLICKER};
 const uint32_t ZAMS_OSDI_EXPLICIT_RESIDUALS=1;
+// setup rejects both transient and AC NQS. All history is in OSDI states.
+const uint32_t ZAMS_OSDI_STATELESS_INSTANCE=1;
 uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=4, OSDI_NUM_DESCRIPTORS=1;
 uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor);
 OsdiDescriptor OSDI_DESCRIPTORS[]={{
     .name="bsim4_ecl",.num_nodes=N,.num_terminals=4,.nodes=nodes,
-    .num_jacobian_entries=N*N,.jacobian_entries=jac,.num_collapsible=7,
+    .num_jacobian_entries=NJ,.jacobian_entries=jac,.num_collapsible=7,
     .collapsible=pairs,.collapsed_offset=OFF(collapse),.node_mapping_offset=OFF(map),
     .num_params=NP,.num_instance_params=NI,.num_opvars=NO,.param_opvar=params,
     .num_states=NS,.state_idx_off=OFF(state),.bound_step_offset=UINT32_MAX,

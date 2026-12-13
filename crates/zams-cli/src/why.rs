@@ -1,4 +1,7 @@
-use crate::{deck::load_deck, number, parse_flags, Result};
+use crate::{
+    deck::{load_inputs, DeckPlan, ModelCache},
+    number, parse_flags, Result,
+};
 use std::path::Path;
 use zams_solve::{linear::Backend, Config, ConstraintAnalysis};
 
@@ -40,14 +43,46 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
-    let mut deck = load_deck(path, &flags)?;
+    let requested = flags.get("--analysis").map(String::as_str);
+    let mode = requested.filter(|&s| s == "dc");
+    let (mut cards, parasitics) = load_inputs(path, &flags, false, mode)?;
+    let cache = ModelCache::default();
+    let elaborate = |cards: &crate::cards::Cards| {
+        let plan = DeckPlan::new(cards, &flags, parasitics.clone())?;
+        if plan.template.point_count() != 1 {
+            return Err("this command requires a single deck point".into());
+        }
+        plan.point(0, &cache)
+    };
+    // Spectre templates and deferred SPICE cards need elaboration to
+    // determine whether a transient analysis is active.
+    let auto = requested.is_none();
+    if auto
+        && cards.spectre.is_empty()
+        && !cards.lines.iter().any(|line| {
+            let cmd = crate::cards::split(&line.text).0;
+            cmd.eq_ignore_ascii_case(".tran") || crate::cards::is_include(cmd)
+        })
+    {
+        cards.analysis = Some("dc".into());
+    }
+    let mut deck = elaborate(&cards)?;
+    if auto && cards.analysis.is_none() && deck.tran.is_none() {
+        if cards.spectre.is_empty() {
+            cards.analysis = Some("dc".into());
+        } else {
+            // Embedded SPICE sources were lowered when the templates were read.
+            cards = crate::cards::Cards::load_with_line_meters(path, false, Some("dc"))?;
+        }
+        deck = elaborate(&cards)?;
+    }
     crate::sim::noise::reject_unsupported(&deck, "why")?;
     let live = flags.contains_key("--live");
     let time = flags
         .get("--time")
         .map(|s| number("--time", s))
         .transpose()?;
-    let analysis = match flags.get("--analysis").map(String::as_str) {
+    let analysis = match requested {
         None if deck.tran.is_some() && (live || time.is_some_and(|t| t > 0.)) => {
             ConstraintAnalysis::Transient
         }
@@ -78,8 +113,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             deck.set_dc_source(&outer.source, outer.start)?;
         }
     }
-    let builder = deck.builder()?;
-    let (builder, guards) = match (flags.get("--driver-vams"), flags.get("--module")) {
+    let builder = deck.base_builder(&deck.base, None)?;
+    let (mut builder, guards) = match (flags.get("--driver-vams"), flags.get("--module")) {
         (None, None) => (builder, vec![]),
         (Some(file), Some(module)) => {
             let path = Path::new(file);
@@ -93,6 +128,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         _ => return Err("--driver-vams and --module must be supplied together".into()),
     };
+    deck.stamp_typed(&mut builder, false, false)?;
     let mut c = if live && analysis == ConstraintAnalysis::Dc {
         deck.finish_circuit_at(builder, t)?
     } else {

@@ -44,6 +44,61 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["time_s", "v(out)", "i(Vsrc)", "v(a,b)", "Bias"]);
+    w.start_run();
+    w.row(&[0., 0., 2., 3., 4.]).unwrap();
+    w.row(&[1., 1., 0., 2., 4.]).unwrap();
+    w.finish().unwrap();
+    let zoom = |probe| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args([
+                "zoom",
+                "--wave-in",
+                "a",
+                "--start",
+                "0",
+                "--end",
+                "1",
+                "--probe",
+                probe,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    assert_eq!(zoom("V(OUT)"), zoom("v(out)"));
+    assert_eq!(
+        f.success(&["find", "a", "--probe", "V(OUT)", "--cross", "0.5"]),
+        f.success(&["find", "a", "--probe", "v(out)", "--cross", "0.5"])
+    );
+    let expected = b"time_s,v(out),i(Vsrc)\n0,0,2\n1,1,0\n";
+    assert_eq!(
+        f.success(&["slice", "a", "--probe", "V(OUT),I(VSRC)"]),
+        expected
+    );
+    assert_eq!(
+        f.success(&[
+            "export",
+            "a",
+            "--format",
+            "csv",
+            "--probe",
+            "V(Out),I(vsrc)"
+        ]),
+        expected
+    );
+    assert_eq!(
+        f.success(&["slice", "a", "--probe", "V(A,B)"]),
+        b"time_s,\"v(a,b)\"\n0,3\n1,2\n"
+    );
+    assert!(!f.run(&["slice", "a", "--probe", "bias"]).status.success());
+}
+
+#[test]
 fn slice_and_export_preserve_window_endpoints_and_runs() {
     let f = Fixture::new();
     let mut w = f.writer("a", &["step", "time_s", "v(out)", "x,y"]);
@@ -129,7 +184,7 @@ fn raw_round_trip_reads_each_plot_as_binary64() {
             assert!(raw.read_line(&mut header).unwrap() > 0);
         }
         assert!(header.contains(&format!("Title: XWF2 run {run}\n")));
-        assert!(header.contains("Flags: real\nNo. Variables: 4\nNo. Points: 8\nVariables:\n\t0\ttime\ttime\n\t1\tstep\tnotype\n\t2\tv(sig)\tvoltage\n\t3\ti(src)\tcurrent\n"));
+        assert!(header.contains("Flags: real\nNo. Variables: 4\nNo. Points: 8\nVariables:\n\t0\ttime\ttime\n\t1\tsweep_step\tnotype\n\t2\tv(sig)\tvoltage\n\t3\ti(src)\tcurrent\n"));
         for (i, &v) in bits.iter().enumerate() {
             for word in [(i as f64).to_bits(), ((run + 1) as f64).to_bits(), v, !v] {
                 let mut bytes = [0; 8];
@@ -249,6 +304,38 @@ fn diff_extreme_opposite_values_can_have_finite_rms() {
 mod json;
 
 impl Fixture {
+    fn record_accepted(&self, deck: &str, probes: &str) -> json::Json {
+        self.record_grid(deck, probes, "accepted")
+    }
+
+    fn record_grid(&self, deck: &str, probes: &str, grid: &str) -> json::Json {
+        fs::write(self.0.join("a.sp"), deck).unwrap();
+        let sim = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args([
+                "sim",
+                "--netlist",
+                "a.sp",
+                "--probe",
+                probes,
+                "--wave-out",
+                "a.xwf2",
+                "--wave-grid",
+                grid,
+                "--json-out",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sim.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sim.stderr)
+        );
+        fs::remove_file(self.0.join("a.sp")).unwrap();
+        json::parse(std::str::from_utf8(&sim.stdout).unwrap())
+    }
+
     /// Compare the complete round-trippable report, including signed zeros.
     fn post(&self, args: &[&str]) -> json::Json {
         let pruned = self.success(args);
@@ -282,31 +369,7 @@ fn offline_matches_online_measurements_on_accepted_endpoints() {
         deck.push_str(&format!(".meas {card}\n"));
     }
     deck.push_str(".end\n");
-    fs::write(f.0.join("a.sp"), deck).unwrap();
-    let sim = Command::new(env!("CARGO_BIN_EXE_zams"))
-        .current_dir(&f.0)
-        .args([
-            "sim",
-            "--netlist",
-            "a.sp",
-            "--probe",
-            "v(out),v(ref),i(vin)",
-            "--wave-out",
-            "a.xwf2",
-            "--wave-grid",
-            "accepted",
-            "--json-out",
-            "-",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        sim.status.success(),
-        "{}",
-        String::from_utf8_lossy(&sim.stderr)
-    );
-    let online = json::parse(std::str::from_utf8(&sim.stdout).unwrap());
-    fs::remove_file(f.0.join("a.sp")).unwrap();
+    let online = f.record_accepted(&deck, "v(out),v(ref),i(vin)");
     for card in cards {
         let name = card.split_whitespace().nth(1).unwrap();
         let post = f.post(&["meas", "a.xwf2", "--meas", &format!(".meas {card}")]);
@@ -315,6 +378,45 @@ fn offline_matches_online_measurements_on_accepted_endpoints() {
             online["measurements"][name].number().to_bits(),
             "{card}"
         );
+    }
+}
+
+#[test]
+fn nonlinear_power_replays_products_of_linear_terminals() {
+    let f = Fixture::new();
+    let deck = "ramp with quadratic load
+V1 in 0 PWL(0 0 1u 1)
+Bload in 0 I=1m*v(in)^2
+.tran 50n 1u 0 500n
+.meas tran energy integ p(in,v1)
+.meas tran power avg p(in,v1)
+.end";
+    let online = f.record_accepted(deck, "v(in),i(v1)");
+    let csv = String::from_utf8(f.success(&["slice", "a.xwf2"])).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some("time_s,v(in),i(v1)"));
+    let rows: Vec<[f64; 3]> = lines
+        .map(|line| {
+            let mut fields = line.split(',');
+            std::array::from_fn(|_| fields.next().unwrap().parse().unwrap())
+        })
+        .collect();
+    // Integrate -V*I in closed form with independent linear V and I on each segment.
+    let replay_energy: f64 = rows
+        .windows(2)
+        .map(|w| {
+            let [t0, v0, i0] = w[0];
+            let [t1, v1, i1] = w[1];
+            -(t1 - t0) * (v0 * (2. * i0 + i1) + v1 * (i0 + 2. * i1)) / 6.
+        })
+        .sum();
+    let analytic = 1e-3 * 1e-6 / 4.; // P(t) = 1 mW * (t / 1 us)^3
+    assert!(replay_energy > analytic * 1.05);
+    for (name, op, divisor) in [("energy", "integ", 1.), ("power", "avg", 1e-6)] {
+        let card = format!("tran {name} {op} p(in,v1)");
+        let post = f.post(&["meas", "a.xwf2", "--meas", &card]);
+        assert!((online["measurements"][name].number() * divisor / analytic - 1.).abs() < 1e-12);
+        assert!((post["measurements"][name].number() * divisor / replay_energy - 1.).abs() < 1e-14);
     }
 }
 
@@ -911,6 +1013,40 @@ fn sub_ps_event_header_scales_vcd_and_decimal_pulse_checks() {
 }
 
 #[test]
+fn delayed_carriers_record_both_limits_on_and_between_print_points() {
+    let f = Fixture::new();
+    for td in [0.25, 0.27, 0.5] {
+        let deck = format!(
+            "burst\nVfm fm 0 SFFM(0 1 5 0 1 {td} 0 90)\n\
+             Iam 0 am AM(0 2 0 1 5 {td} 0 90)\nRfm fm 0 1\nRam am 0 1\n.tran .125 .5"
+        );
+        for grid in ["print", "accepted"] {
+            f.record_grid(&deck, "v(fm),v(am)", grid);
+            let csv = String::from_utf8(f.success(&["slice", "a.xwf2"])).unwrap();
+            let rows: Vec<Vec<f64>> = csv
+                .lines()
+                .skip(1)
+                .map(|s| s.split(',').map(|v| v.parse().unwrap()).collect())
+                .collect();
+            let edge: Vec<_> = rows
+                .iter()
+                .filter(|r| r[0] == td)
+                .map(|r| [r[1], r[2]])
+                .collect();
+            assert_eq!(edge, [[0., 0.], [1., 2.]], "{grid}: {csv}");
+            if grid == "print" {
+                let times: Vec<_> = rows.iter().map(|r| r[0]).filter(|&t| t != td).collect();
+                let expected: Vec<_> = [0.125, 0.25, 0.375, 0.5]
+                    .into_iter()
+                    .filter(|&t| t != td)
+                    .collect();
+                assert_eq!(times, expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn accepted_switch_records_incoming_and_settled_values_at_the_same_time() {
     let f = Fixture::new();
     let cards = [
@@ -999,4 +1135,95 @@ fn voltage_only_vcd_preserves_clipped_samples_and_validates_events() {
         !bad.status.success()
             && String::from_utf8_lossy(&bad.stderr).contains("unknown boundary pin")
     );
+}
+
+#[test]
+fn raw_sweep_names_reserve_time_and_ngspice_voltage_aliases() {
+    let f = Fixture::new();
+    let labels = [
+        "vdd",
+        "time",
+        "time_s",
+        "time_s",
+        "v(vdd)",
+        "v(SWEEP_VDD)",
+        "sweep_time",
+        "i(src)",
+    ];
+    let mut w = f.writer("step", &labels);
+    let rows = [
+        [1., 7., 9., 0., 0.9, 0.2, 4., -0.001],
+        [2., 8., 10., 0., 1.8, 0.4, 5., -0.002],
+    ];
+    for row in rows {
+        w.start_run();
+        w.row(&row).unwrap();
+    }
+    w.finish().unwrap();
+    let csv = f.success(&["export", "step", "--format", "csv", "--run", "0"]);
+    assert_eq!(
+        csv,
+        format!("{}\n1,7,9,0,0.9,0.2,4,-0.001\n", labels.join(",")).as_bytes()
+    );
+    let check = |filter: &[&str], expected: &[(&str, &str, usize)]| {
+        let mut args = vec!["export", "step", "--format", "raw"];
+        args.extend_from_slice(filter);
+        let mut raw = Cursor::new(f.success(&args));
+        for (run, row) in rows.iter().enumerate() {
+            let mut header = String::new();
+            while !header.ends_with("Binary:\n") {
+                assert!(raw.read_line(&mut header).unwrap() > 0);
+            }
+            assert!(header.contains(&format!("Title: XWF2 run {run}\n")));
+            assert!(header.contains(&format!(
+                "No. Variables: {}\nNo. Points: 1\n",
+                expected.len()
+            )));
+            for (index, &(name, kind, col)) in expected.iter().enumerate() {
+                assert!(
+                    header.contains(&format!("\t{index}\t{name}\t{kind}\n")),
+                    "{header}"
+                );
+                let mut bytes = [0; 8];
+                raw.read_exact(&mut bytes).unwrap();
+                assert_eq!(bytes, row[col].to_le_bytes());
+            }
+        }
+        assert_eq!(raw.position(), raw.get_ref().len() as u64);
+    };
+    let time = ("time", "time", 3);
+    let voltage = ("v(vdd)", "voltage", 4);
+    check(
+        &[],
+        &[
+            time,
+            ("sweep_vdd_2", "notype", 0),
+            ("sweep_time_2", "notype", 1),
+            ("sweep_time_s", "notype", 2),
+            voltage,
+            ("v(SWEEP_VDD)", "voltage", 5),
+            ("sweep_time", "notype", 6),
+            ("i(src)", "current", 7),
+        ],
+    );
+    check(&["--probe", "v(vdd)"], &[time, voltage]);
+    check(
+        &["--probe", "v(vdd),time,vdd"],
+        &[
+            time,
+            voltage,
+            ("sweep_time", "notype", 1),
+            ("sweep_vdd", "notype", 0),
+        ],
+    );
+    let err = f.run(&[
+        "export",
+        "step",
+        "--format",
+        "raw",
+        "--probe",
+        "v(vdd),v(vdd)",
+    ]);
+    assert!(!err.status.success() && err.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("ambiguous RAW"));
 }

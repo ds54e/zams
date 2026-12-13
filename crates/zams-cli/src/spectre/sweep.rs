@@ -59,6 +59,17 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
                 defs.extend(crate::front::param_defs(&params)?);
             }
             ".param" if line.spice => defs.extend(crate::front::param_defs(args)?),
+            _ if line.spice => {
+                if let Some(temp) = crate::front::operating_temperature(cmd, args)? {
+                    defs.insert("temper".into(), temp);
+                }
+            }
+            _ if split(args).0 == "options" => {
+                let mut options = Params::read(&fields(split(args).1)?)?;
+                if let Some(temp) = options.0.remove("temp") {
+                    defs.insert("temper".into(), super::front::expression(&temp)?);
+                }
+            }
             _ => (),
         }
     }
@@ -67,8 +78,10 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
 
 fn analysis(text: &str) -> Result<Option<&str>> {
     let words = fields(text)?;
-    if super::front::frequency_analysis(&words).is_some_and(|i| words[i] == "pz") {
-        return Ok(Some("pz"));
+    if let Some(i) = super::front::frequency_analysis(&words) {
+        if matches!(words[i], "pz" | "xf") {
+            return Ok(Some(words[i]));
+        }
     }
     if let Some(i) = super::dcmatch::keyword(&words) {
         return Ok(Some(words[i]));
@@ -78,6 +91,37 @@ fn analysis(text: &str) -> Result<Option<&str>> {
         [_, _, "noise", ..] | [_, _, _, "noise", ..] => Some("noise"),
         _ => None,
     })
+}
+
+fn density_grid(scale: &str, density: f64, start: f64, stop: f64) -> Result<Vec<f64>> {
+    // AcSweep uses the absolute log span for the interval count and snaps
+    // aligned stops. Reuse its ascending grid for sizing and validation.
+    let sweep = crate::rf::sweep(scale, density, start.min(stop), start.max(stop))?;
+    let mut values = sweep.frequencies()?;
+    if start <= stop {
+        return Ok(values);
+    }
+    // Reversing a partial decade/octave would anchor it to the wrong end.
+    let last = values.len() - 1;
+    let aligned = values[last] == start;
+    let base: f64 = if scale == "dec" { 10. } else { 2. };
+    values[0] = start;
+    for i in 1..=last {
+        let exponent = -(i as f64 / density);
+        let ratio = base.powf(exponent);
+        values[i] = if i == last && aligned {
+            stop
+        } else if ratio.is_normal() {
+            start * ratio
+        } else {
+            // The ratio alone may underflow even when the product is normal.
+            (start.ln() + base.ln() * exponent).exp()
+        };
+        if values[i] <= 0. || values[i] >= values[i - 1] {
+            return Err("unrepresentable sweep increment".into());
+        }
+    }
+    Ok(values)
 }
 
 fn scalar_axis(
@@ -108,17 +152,17 @@ fn scalar_axis(
             if lo <= 0. {
                 return Err("logarithmic sweep requires positive endpoints".into());
             }
-            let mut values = if scale == "log" {
+            if scale == "log" {
                 let steps = crate::rf::positive_integer(n)?;
                 let count = if lo == hi { 1 } else { steps as u64 + 1 };
-                crate::analysis::fixed_grid(lo, hi, count, true)?
+                let mut values = crate::analysis::fixed_grid(lo, hi, count, true)?;
+                if start > stop {
+                    values.reverse();
+                }
+                values
             } else {
-                crate::rf::sweep(scale, n, lo, hi)?.frequencies()?
-            };
-            if start > stop {
-                values.reverse();
+                density_grid(scale, n, start, stop)?
             }
-            values
         } else {
             let step = if p.contains("step") {
                 value(&p.raw("step")?)?
@@ -279,7 +323,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
                 .filter(|_| !child.spice)
                 .ok_or_else(|| {
                     format!(
-                        "{}: expected dc, dcmatch, acmatch, hbmatch, tran, ac, stb, noise, pz or sp in sweep",
+                        "{}: expected dc, dcmatch, acmatch, hbmatch, tran, ac, stb, noise, xf, pz or sp in sweep",
                         child.origin
                     )
                 })?;
@@ -341,6 +385,18 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
     }
 
     if let Some(rows) = &selected {
+        // The native elaborator resolves every parameter again, including
+        // aliases used only in the sweep. Give it the same temper binding.
+        if defs.values().any(|expr| {
+            expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|name| name.eq_ignore_ascii_case("temper"))
+        }) {
+            let temp = defs.get("temper").map_or("27", String::as_str);
+            lines.push(Line::directive(
+                format!(".param temper={temp}"),
+                rows.origin.clone(),
+            ));
+        }
         // Mixed-language decks can also carry an inner SPICE grid.
         let mut scope = ScopeDepth::default();
         let spice = lines
@@ -365,34 +421,24 @@ fn bind_device(
     key: &str,
     at: &SourceLine,
 ) -> Result<()> {
-    let mut depth = 0usize;
+    let cells = super::front::top_masters(lines)?;
+    let mut scope = ScopeDepth::default();
     let mut found = false;
     for line in lines {
-        let (cmd, _) = split(&line.text);
-        match cmd.to_ascii_lowercase().as_str() {
-            "subckt" | ".subckt" => depth += 1,
-            "ends" | ".ends" => depth = depth.saturating_sub(1),
-            _ if !line.spice && depth == 0 && line.text.starts_with(name) => {
-                let words = fields(&line.text)?;
-                let [instance, pins, master, args @ ..] = words.as_slice() else {
-                    continue;
-                };
-                if *instance != name || !pins.starts_with('(') {
-                    continue;
-                }
-                let mut params = Params::read(args)?;
-                params.0.insert(param.to_ascii_lowercase(), key.into());
-                let args = params
-                    .0
-                    .into_iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                line.text = format!("{name} {pins} {master} {args}");
-                found = true;
-            }
-            _ => (),
+        if !scope.top_level(line) || line.spice || !line.text.starts_with(name) {
+            continue;
         }
+        let words = fields(&line.text).map_err(|e| located(Some(&line.origin), e))?;
+        if words.first() != Some(&name) {
+            continue;
+        }
+        let Some(header) = super::front::device_header(&words, &cells) else {
+            continue;
+        };
+        let mut params = Params::read(header.args).map_err(|e| located(Some(&line.origin), e))?;
+        params.0.insert(param.to_ascii_lowercase(), key.into());
+        line.text = format!("{} {}", header.grouped(name), params.assignments());
+        found = true;
     }
     if !found {
         return Err(format!("{at}: unknown sweep device {name}").into());
@@ -404,6 +450,16 @@ fn bind_device(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn descending_density_preserves_endpoints_across_extreme_ratios() -> Result<()> {
+        let grid = density_grid("dec", 1., 1e300, 1e-300)?;
+        assert_eq!(grid.len(), 601);
+        assert_eq!(grid[0], 1e300);
+        assert!((grid[400] / 1e-100 - 1.).abs() < 1e-12);
+        assert_eq!(grid[600], 1e-300);
+        Ok(())
+    }
 
     #[test]
     fn sweep_after_an_else_block_uses_top_level_parameters() -> Result<()> {

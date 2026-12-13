@@ -431,3 +431,70 @@ fn touchstone_mixer_vs_transient() -> Result<()> {
 fn rlgc_mixer_vs_transient() -> Result<()> {
     dispersive_im3(Link::Rlgc)
 }
+
+#[test]
+fn opaque_conduction_window_between_phase_samples_rejects_pac_and_pxf() -> Result<()> {
+    struct Window {
+        nodes: [Node; 2],
+        charge: bool,
+        slope: f64,
+    }
+    impl DeviceEval for Window {
+        fn nodes(&self) -> &[Node] {
+            &self.nodes
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            !self.charge
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            self.charge
+        }
+        fn charge_conserving_terminals(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            // The probe is zero along the entire orbit. Only the small-signal
+            // response sees the window between adjacent 1024-point samples.
+            let (pump, probe) = (p.x[0], p.x[1]);
+            let window = if pump > 0.001 && pump < 0.002 { 1. } else { 0. };
+            let (value, jac, scale) = if self.charge {
+                (&mut s.q, &mut s.jq, 1e-12)
+            } else {
+                (&mut s.f, &mut s.jf, 1.)
+            };
+            jac[3] = scale * (self.slope * pump + window);
+            jac[2] = scale * self.slope * probe;
+            value[1] = jac[3] * probe;
+            EvalFlags::default()
+        }
+    }
+    for (charge, slope) in [(false, 0.), (true, 0.), (false, 0.25)] {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("pump");
+        let u = b.node("probe");
+        b.named_voltage("pump", p, GROUND, tone(0., 1., F0, 90.)?, Z::default())?;
+        b.resistor(u, GROUND, 1.);
+        b.device(Box::new(Window {
+            nodes: [p, u],
+            charge,
+            slope,
+        }));
+        let c = b.build()?;
+        let mut rhs = vec![Z::default(); c.initial().len()];
+        rhs[u.0].re = 1.;
+        for workers in [1, 20] {
+            c.set_osdi_workers(workers);
+            let orbit = c.harmonic_balance(F0, 1)?;
+            for err in [
+                c.hb_pac(&orbit, F2, &rhs).unwrap_err(),
+                c.hb_pxf(&orbit, F2, (u, GROUND)).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("unresolved HB tangent"), "{err}");
+            }
+        }
+    }
+    Ok(())
+}

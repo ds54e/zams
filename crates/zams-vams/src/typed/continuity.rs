@@ -84,7 +84,7 @@ impl TypedAnalogIr {
                     varying: true,
                     jump: Some(span),
                 },
-                Op::PowSlope(_, a, b) => Signal {
+                Op::IntegerDiv(a, b) | Op::PowSlope(_, a, b) => Signal {
                     varying: signals[a].varying || signals[b].varying,
                     jump: signals[a].jump.or(signals[b].jump),
                 },
@@ -175,6 +175,9 @@ impl TypedAnalogIr {
                 Op::PowSlope(partial, a, b) => exact(a)
                     .zip(exact(b))
                     .map(|(a, b)| BoundaryValue::Exact(partial.value(a, b))),
+                Op::IntegerDiv(a, b) => exact(a)
+                    .zip(exact(b))
+                    .map(|(a, b)| BoundaryValue::Exact(super::integer_div(a, b))),
                 Op::Binary(op, a, b) => exact(a)
                     .zip(exact(b))
                     .map(|(a, b)| BoundaryValue::Exact(op.value(a, b))),

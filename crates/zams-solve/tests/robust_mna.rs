@@ -218,6 +218,15 @@ S1 cap 0 ctl 0 {ron} 1meg 0.5 0
 
 #[test]
 fn current_switch_restart_checks_initial_state_even_after_transition() -> zams_solve::Result<()> {
+    switch_restart(true)
+}
+
+#[test]
+fn voltage_switch_restart_checks_initial_state_even_after_transition() -> zams_solve::Result<()> {
+    switch_restart(false)
+}
+
+fn switch_restart(current: bool) -> zams_solve::Result<()> {
     use zams_solve::{CircuitBuilder, Simulator, Source, Switch};
     let build = |on, branch, transition| {
         let mut b = CircuitBuilder::new();
@@ -225,13 +234,19 @@ fn current_switch_restart_checks_initial_state_even_after_transition() -> zams_s
         let sense = b.node("sense");
         let out = b.node("out");
         b.voltage(rail, GROUND, Source::Dc(1.));
-        let control = b.voltage(sense, GROUND, Source::Dc(0.));
         let drive = if transition {
             Source::Pwl(vec![(0., 1e-4), (0.5e-9, 3e-4), (1e-9, 1e-4)])
         } else {
             Source::Dc(1e-4)
         };
-        b.current(GROUND, sense, drive);
+        let control = if current {
+            let branch = b.voltage(sense, GROUND, Source::Dc(0.));
+            b.current(GROUND, sense, drive);
+            branch
+        } else {
+            b.voltage(sense, GROUND, drive);
+            sense
+        };
         b.resistor(out, GROUND, 1e3);
         let sw = Switch {
             p: rail,

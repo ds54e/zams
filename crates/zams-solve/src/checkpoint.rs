@@ -22,7 +22,7 @@ pub struct PortableCheckpoint {
     initial_dc: bool,
     bound_step: f64,
     truncation: Option<Arc<[f64]>>,
-    tral: Option<crate::TralImage>,
+    tral: Option<Arc<[u8]>>,
     controller: Controller,
     transitions: Arc<[Transition]>,
     drivers: Arc<[SsL2e]>,
@@ -70,7 +70,7 @@ impl PortableCheckpoint {
             + slice(&self.q)
             + slice(&self.qdot)
             + self.truncation.as_deref().map_or(0, slice)
-            + self.tral.as_ref().map_or(0, |image| image.heap_bytes())
+            + self.tral.as_deref().map_or(0, slice)
             + c.noise_cell
                 .as_ref()
                 .map_or(0, |cell| slice(&cell.current) + slice(&cell.banks))
@@ -104,7 +104,7 @@ impl PortableCheckpoint {
         circuit: &Circuit,
         config: &Config,
         guards: &[SsE2l],
-    ) -> Result<()> {
+    ) -> Result<Option<crate::TralImage>> {
         portable_history(circuit)?;
         let (layout, params) = key(circuit, config, guards, true)?;
         if layout != self.layout_hash {
@@ -113,7 +113,10 @@ impl PortableCheckpoint {
         if params != self.static_params_hash {
             return Err(error("portable checkpoint static parameter mismatch"));
         }
-        Ok(())
+        self.tral
+            .as_deref()
+            .map(|bytes| crate::TralImage::unpack(circuit, bytes))
+            .transpose()
     }
 
     fn attach(
@@ -122,6 +125,7 @@ impl PortableCheckpoint {
         config: Config,
         mut guards: SnapshotData<Vec<SsE2l>>,
         lineage: Arc<()>,
+        tral: Option<crate::TralImage>,
     ) -> Simulator {
         circuit.transitions = self.transitions.clone();
         // The portable image stores driver values. Rebuild their derived index on attach.
@@ -132,7 +136,7 @@ impl PortableCheckpoint {
             initial_dc: self.initial_dc,
             bound_step: self.bound_step,
             native: None,
-            tral: self.tral.clone(),
+            tral,
             truncation: self.truncation.clone(),
             time: self.time,
             x: self.x.clone(),
@@ -246,7 +250,8 @@ impl Simulator {
         if path_word.len() >= 100 * 1024 {
             return Err(error("path word exceeds portable checkpoint limit"));
         }
-        let cp = self.capture_checkpoint(path_word)?;
+        let (mut cp, tral) = self.capture_checkpoint(path_word)?;
+        cp.tral = tral.as_ref().map(crate::TralImage::pack);
         if cp.size_bytes() >= 100 * 1024 {
             return Err(error(
                 "portable checkpoint exceeds the sub-100 KiB size limit",
@@ -255,11 +260,16 @@ impl Simulator {
         Ok(cp)
     }
 
-    fn capture_checkpoint(&self, path_word: &[u8]) -> Result<PortableCheckpoint> {
+    // Disk restart consumes the live image directly, without the portable
+    // size budget or an intermediate pack/unpack cycle.
+    fn capture_checkpoint(
+        &self,
+        path_word: &[u8],
+    ) -> Result<(PortableCheckpoint, Option<crate::TralImage>)> {
         let (layout_hash, static_params_hash) =
             key(&self.circuit, &self.config, &self.guards, true)?;
         let a = self.current_sample()?;
-        Ok(PortableCheckpoint {
+        let cp = PortableCheckpoint {
             layout_hash,
             static_params_hash,
             time: self.time,
@@ -271,7 +281,7 @@ impl Simulator {
             q: a.q.clone(),
             qdot: a.qdot.clone(),
             truncation: a.truncation.clone(),
-            tral: a.tral.clone(),
+            tral: None,
             controller: self.saved_controller(),
             transitions: self.circuit.transitions.clone(),
             drivers: self.circuit.drivers.storage().clone(),
@@ -283,41 +293,53 @@ impl Simulator {
             probes: self.current_probes.as_slice().into(),
             stats: self.stats.clone(),
             conservation: self.conservation_stats,
-        })
+        };
+        Ok((cp, a.tral.clone()))
     }
 
     /// Restore validated values into the destination's own solver and native arenas.
     /// A compatibility error leaves the destination unchanged.
     pub fn resume(&mut self, cp: &PortableCheckpoint) -> Result<()> {
-        cp.validate(&self.circuit, &self.config, &self.guards)?;
-        self.install_checkpoint(cp, self.circuit.clone());
+        let tral = cp.validate(&self.circuit, &self.config, &self.guards)?;
+        self.install_checkpoint(cp, self.circuit.clone(), tral);
         Ok(())
     }
 
-    fn install_checkpoint(&mut self, cp: &PortableCheckpoint, circuit: Circuit) {
+    fn install_checkpoint(
+        &mut self,
+        cp: &PortableCheckpoint,
+        circuit: Circuit,
+        tral: Option<crate::TralImage>,
+    ) {
         circuit.prepare_branch(self.config.osdi_workers);
         *self = cp.attach(
             circuit,
             self.config.clone(),
             self.guards.clone(),
             self.lineage.clone(),
+            tral,
         );
     }
 
     /// The pool validates the root once per worker before dispatch.
-    pub(crate) fn start_branch(&self, cp: &PortableCheckpoint) -> Self {
+    pub(crate) fn start_branch(
+        &self,
+        cp: &PortableCheckpoint,
+        tral: Option<crate::TralImage>,
+    ) -> Self {
         self.circuit.prepare_branch(self.config.osdi_workers);
         cp.attach(
             self.circuit.clone(),
             self.config.clone(),
             self.guards.clone(),
             Arc::new(()),
+            tral,
         )
     }
 
     /// Start an independent worker directly at a branch point without replaying DC.
     pub fn worker_clone(&self, cp: &PortableCheckpoint) -> Result<Self> {
-        cp.validate(&self.circuit, &self.config, &self.guards)?;
+        let tral = cp.validate(&self.circuit, &self.config, &self.guards)?;
         let circuit = self.circuit.worker_clone()?;
         circuit.set_osdi_workers(self.config.osdi_workers);
         Ok(cp.attach(
@@ -325,6 +347,7 @@ impl Simulator {
             self.config.clone(),
             self.guards.clone(),
             Arc::new(()),
+            tral,
         ))
     }
 }

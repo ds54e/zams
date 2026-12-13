@@ -9,8 +9,9 @@ use crate::{adjoint::ScopedParam, error, Result};
 pub enum AcMismatchParameter {
     /// Model or instance card parameter of one flattened OSDI instance.
     Osdi(ScopedParam),
-    /// Case-insensitive flattened R, C, L or controlled gain name, source .dc, .acmag or
-    /// .acphase (degrees), or diode .is, .vt, .cjo, .vj or .m. A bare
+    /// Case-insensitive flattened R, C, L, K or controlled gain name, switch
+    /// .ron or .roff, source .dc, .acmag or .acphase (degrees), or diode
+    /// .rs, .is, .vt, .cjo, .vj or .m. A bare
     /// source name selects its DC value. Depletion axes require nonzero CJO.
     Primitive(String),
 }
@@ -143,17 +144,22 @@ impl Circuit {
             .core
             .sens_devices
             .iter()
-            .filter(|(name, device)| match device {
-                Device::Source(i, _) => {
-                    recorded.insert(*i);
-                    source_requested(name)
+            .filter(|(name, device)| {
+                let name = name.to_ascii_lowercase();
+                match device {
+                    Device::Source(i, _) => {
+                        recorded.insert(*i);
+                        source_requested(&name)
+                    }
+                    Device::Resistor(_)
+                    | Device::DiodeSeries(_)
+                    | Device::Mutual { .. }
+                    | Device::Capacitor(_)
+                    | Device::Inductor(_)
+                    | Device::Gain { .. } => names.contains(&name),
+                    Device::Diode { .. } | Device::Switch(_) => owners.contains(name.as_str()),
+                    Device::Osdi(_) => false,
                 }
-                Device::Resistor(_)
-                | Device::Capacitor(_)
-                | Device::Inductor(_)
-                | Device::Gain { .. } => names.contains(name),
-                Device::Diode { .. } => owners.contains(name.as_str()),
-                _ => false,
             })
             .collect::<Vec<_>>();
         // Builder-created sources have a rectangular excitation and no SPICE polar card.
@@ -168,17 +174,16 @@ impl Circuit {
                 (name.clone(), Device::Source(source.index, polar))
             })
             .collect();
-        // Mutual inductance depends on both winding values. Include the K
-        // stamps and their other windings when collecting an L derivative.
+        // Each K stamp needs both windings, and each winding derivative
+        // includes its K stamps. Never stamp a requested L or K twice.
         let mut dependencies = Vec::new();
         if primitives
             .iter()
-            .any(|(_, d)| matches!(d, Device::Inductor(_)))
+            .any(|(_, d)| matches!(d, Device::Inductor(_) | Device::Mutual { .. }))
         {
-            dependencies.extend(self.core.sens_devices.iter().filter(|(name, d)| match d {
-                Device::Mutual { .. } => true,
-                Device::Inductor(_) => !names.contains(name),
-                _ => false,
+            dependencies.extend(self.core.sens_devices.iter().filter(|(name, d)| {
+                matches!(d, Device::Inductor(_) | Device::Mutual { .. })
+                    && !names.contains(&name.to_ascii_lowercase())
             }));
         }
         let devices = primitives
@@ -196,12 +201,13 @@ impl Circuit {
                 .or_insert(Some(i));
         };
         for (i, (name, _)) in labels.iter().enumerate() {
-            register(name.as_str(), i);
+            let name = name.to_ascii_lowercase();
             if let Some(bare) = name.strip_suffix(".dc") {
                 if self.core.named_sources.contains_key(bare) {
-                    register(bare, i);
+                    register(bare.to_owned(), i);
                 }
             }
+            register(name, i);
         }
         let mut parts = Partials::default();
         let mut selected = vec![Vec::new(); primitives.labels.len()];

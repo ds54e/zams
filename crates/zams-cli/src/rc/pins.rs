@@ -51,6 +51,30 @@ impl Network {
         }
     }
 
+    pub(super) fn map_pin_names(&mut self) -> Result<()> {
+        if self.pins.is_empty() {
+            return Ok(());
+        }
+        let mut bound = vec![false; self.names.len()];
+        for pin in &self.pins {
+            bound[pin.node as usize] = true;
+        }
+        // Escaping is injective among bound pins. A collision can only
+        // involve an unrelated, already qualified extraction identifier.
+        for (raw, &id) in &self.names {
+            if !bound[id as usize] {
+                continue;
+            }
+            if let std::borrow::Cow::Owned(name) = zams_solve::escape_spice_name(raw) {
+                if self.names.get(&name).is_some_and(|&i| !bound[i as usize]) {
+                    return Err(format!("ambiguous extraction nodes {raw} and {name}").into());
+                }
+                self.escaped_pins.insert(id, name);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_pins(&self) -> bool {
         !self.pins.is_empty()
     }
@@ -138,6 +162,9 @@ impl PinBindings<'_> {
                 count
             }
             b'e' | b'g' | b's' | b't' => 4,
+            // A positional W has two pins followed by a controlling source
+            // and a CSW model. W lines with RLGCMODEL= use a different grammar.
+            b'w' if !args.contains('=') => 2,
             b'r' | b'c' | b'l' | b'd' | b'v' | b'i' | b'b' | b'h' | b'f' | b'p' => 2,
             _ => return Err(format!("unsupported extraction instance {instance}").into()),
         };
@@ -228,6 +255,26 @@ impl PinBindings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamp_and_noise_share_pin_identity_and_preserve_qualified_nodes() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("pins.dspf");
+        std::fs::write(&path, "*|GROUND_NET VSS\n*|NET in 0\n*|I (Rload.1 Rload 1 I 0 0 0)\nR1 x1.mid Rload.1 1k\nR2 Rload.1 VSS 2k")?;
+        let net = Network::load(&path)?;
+        let mut builder = zams_solve::CircuitBuilder::new();
+        let terminal = builder.node("rload%2e1");
+        net.stamp(&mut builder);
+        let c = builder.build()?;
+        assert_eq!(c.probe_node("rload.1"), Some(terminal));
+        assert_eq!(c.node("rload.1"), None);
+        assert!(c.node("x1.mid").is_some());
+        assert_eq!(
+            net.resistances().collect::<Vec<_>>(),
+            [("x1.mid", "rload%2e1", 1000.), ("rload%2e1", "0", 2000.)]
+        );
+        Ok(())
+    }
 
     #[test]
     fn coupled_line_binds_every_numbered_terminal_and_leaves_the_model() {

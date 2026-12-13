@@ -4,7 +4,7 @@ The baseline ran on Linux with an i7-12700 with 20 logical CPUs, Rust 1.100.0, C
 
 ## MOS+RC transient
 
-The input decks use [the RC mismatch fixture](../../zams-cli/tests/rc_mismatch_scaling.rs) with `Fixture::new` at 50,000, 100,000 and 200,000 MOS. Each inverter has two PSP103 instances with seeded threshold shifts, two gate resistors and four capacitors. Each fresh process ran to 160 ps and emitted 80 transient samples. From each fixture directory, the AA4 profiling command was
+The input decks use [the RC mismatch fixture](../../zams-cli/tests/rc_mismatch_scaling.rs) with `Fixture::new` at 50,000, 100,000 and 200,000 MOS. Each inverter has two PSP103 instances with seeded threshold shifts, two gate resistors and four capacitors. Each fresh process ran to 160 ps and emitted 80 transient samples. From each fixture directory, the profiling command was
 
 ```sh
 zams sim --netlist clock.sp --parasitics clock.dspf \

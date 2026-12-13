@@ -145,20 +145,15 @@ fn branch_sweep(
     workers: usize,
     emit: impl FnMut(usize, Reading) -> zams_solve::Result<()>,
 ) -> Result<()> {
-    if !deck
-        .elements()
-        .iter()
-        .any(|e| e.nodes.contains(&sweep.load))
-    {
-        return Err(format!("unknown load node {}", sweep.load).into());
-    }
     let cfg = deck.transient_config()?;
     if sweep.strobe > deck.tran.ok_or("missing .tran")?.1 {
         return Err("--strobe exceeds the deck's transient stop time".into());
     }
     // As for sim, load_deck resolves the user-supplied native model libraries.
     let mut builder = deck.builder()?;
-    let rail = builder.node(&sweep.load);
+    let rail = builder
+        .probe_node(&sweep.load)
+        .ok_or_else(|| format!("unknown load node {}", sweep.load))?;
     let mut shunt = SsL2e::new(GROUND, rail, GROUND, 1., Coupling::Pin4);
     shunt.rz = OPEN_G.recip();
     shunt.transition = sweep.rise;

@@ -408,3 +408,152 @@ fn singular_idt_with_closed_origin_pole_reports_idt_span() {
     assert!(err.message.contains("DC-singular idt"), "{err}");
     assert_eq!(err.span.start, src.find("idt").unwrap());
 }
+
+#[test]
+fn constant_guards_allocate_only_selected_voltage_branches() {
+    for (en, statement, enabled) in [
+        (0, "if (en) V(out) <+ 1; else I(out) <+ 0;", false),
+        (1, "if (en) V(out) <+ 1; else I(out) <+ 0;", true),
+        (0, "if (en) V(out) <+ 1;", false),
+        (1, "if (en) V(out) <+ 1;", true),
+        (1, "if (en) begin if (en/2) V(out) <+ 1; end", false),
+        (1, "if (en/2.0) V(out) <+ 1;", true),
+        (0, "if (en && 1/0) V(out) <+ 1;", false),
+        (0, "if (en) begin if (V(inp)) V(out) <+ 1; end", false),
+        (0, "if (!en && sqrt(4)==2) V(out) <+ 1;", true),
+        (0, "if (en) V(unused) <+ limexp(V(unused));", false),
+    ] {
+        let src = format!(
+            "module m(inout electrical out,inp,unused);
+            parameter integer en={en};
+            analog begin
+                I(out) <+ laplace_nd(V(inp), {{500u}}, {{1,1}});
+                {statement}
+            end endmodule"
+        );
+        let ir = compile_typed_vams(&src, &Default::default()).unwrap();
+        assert_eq!(ir.nodes(), ["out", "inp"]);
+        assert_eq!(
+            ir.capabilities().bits(),
+            Capabilities::LAPLACE | Capabilities::CHECKPOINT
+        );
+        let (ir, nodes) = ir.bind_laplace_sites(vec![(); 2], |_| Ok(())).unwrap();
+        ir.validate_current_law().unwrap();
+        assert_eq!(nodes.len(), 4 + usize::from(enabled), "{statement}");
+        // At DC, 1 V in gives a 500 uA sink. The 1 kOhm pull-up
+        // balances that current at 0.5 V unless the buffer drives 1 V.
+        let x = [0.5, 1., 1., 500e-6, 0.25];
+        let values = ir.evaluate(&x[..nodes.len()]).unwrap();
+        let mut residual = vec![0.; nodes.len()];
+        for (row, value) in ir.contributions().iter().zip(values.branches) {
+            if let Some(i) = row.positive {
+                residual[i] += value.f;
+            }
+            if let Some(i) = row.negative {
+                residual[i] -= value.f;
+            }
+        }
+        residual[0] += (x[0] - x[1]) / 1000.;
+        residual[2] += x[2]; // Solver's launch diagonal.
+        if enabled {
+            assert_eq!(residual, [0.25, 0., 0., 0., -0.5]);
+        } else {
+            assert_eq!(residual, [0.; 4]);
+        }
+    }
+}
+
+#[test]
+fn runtime_voltage_joins_preserve_orientation_sums_and_kvl_jacobians() {
+    let ir = bind(compile(
+        "I(a,b) <+ laplace_nd(V(c), {1}, {1});
+        if (V(c)>0) begin
+            V(a,b) <+ 1 + V(c);
+            V(b,a) <+ -V(c);
+        end else V(b,a) <+ -1 + 3*V(c);",
+    ));
+    ir.validate_current_law().unwrap();
+    assert_eq!(ir.nodes().len(), 6);
+    // Canonical KVL is b-a + (1+2*c) for c>0 and b-a + (1-3*c) otherwise.
+    for (c, expected, slope) in [(2., 1., 2.), (-2., 3., -3.)] {
+        let values = ir.evaluate(&[11., 7., c, 0., 0., 3.]).unwrap();
+        let mut kvl = 0.;
+        let mut jac = [0.; 6];
+        for (row, value) in ir.contributions().iter().zip(values.branches) {
+            let sign = f64::from(row.positive == Some(5)) - f64::from(row.negative == Some(5));
+            kvl += sign * value.f;
+            for (slope, d) in jac.iter_mut().zip(value.df_dv) {
+                *slope += sign * d;
+            }
+        }
+        assert_eq!(kvl, expected);
+        assert_eq!(jac, [-1., 1., slope, 0., 0., 0.]);
+    }
+
+    // A separate unconditional term keeps this branch present even with no else.
+    let ir = bind(compile(
+        "I(a) <+ laplace_nd(V(c), {1}, {1});
+        if (V(c)>0) V(a,b) <+ V(c);
+        V(b,a) <+ 0;",
+    ));
+    ir.validate_current_law().unwrap();
+    assert_eq!(ir.nodes().len(), 6);
+}
+
+#[test]
+fn path_dependent_voltage_activation_is_rejected_before_binding() {
+    for stmt in [
+        "if (V(a)) V(b) <+ 0;",
+        "if (V(a)) I(b) <+ 0; else V(b) <+ 1;",
+        "if (V(a)) V(b) <+ 1; else V(b,c) <+ 1;",
+        "if (V(a)) begin if (V(c)) V(b) <+ 1; end else V(b) <+ 2;",
+        "if ($temperature>310) V(b) <+ 1;",
+    ] {
+        let src = format!(
+            "module m(inout electrical a,b,c); analog begin
+            I(b) <+ laplace_nd(V(a), {{1}}, {{1,1}});
+            {stmt}
+            end endmodule"
+        );
+        let err = &compile_typed_vams_for_circuit(&src, &Default::default()).unwrap_err()[0];
+        assert_eq!(err.code, "VAMS-TYPE001");
+        assert!(err.message.contains("voltage source"), "{err}");
+        assert_eq!(err.span.start, src.find("V(b").unwrap());
+    }
+}
+
+#[test]
+fn laplace_coefficients_and_tolerance_use_parameter_kinds() {
+    let src = "module m(inout electrical p);
+        parameter integer count=5;
+        localparam k=count/2;
+        parameter real gain=count;
+        analog I(p) <+ laplace_nd(V(p), {k, -count/2, (count+2)/2},
+            {gain/2, count/2e0, 0 ? 1/0 : count/2000m}, (count/2)*1n);
+        endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    let site = &ir.laplace_sites()[0];
+    assert_eq!(site.numerator, [2., -2., 3.]);
+    assert_eq!(site.denominator, [2.5; 3]);
+    assert_eq!(site.tolerance, Some(LaplaceTolerance::Absolute(2e-9)));
+}
+
+#[test]
+fn inactive_constant_arms_still_check_names_and_stateful_operators() {
+    for (expr, expected) in [
+        ("V(unknown)", "undeclared"),
+        ("missing", "unresolved parameter"),
+        ("laplace_nd(V(a), {1}, {1})", "conditional"),
+        ("ddt(V(a))", "conditional"),
+    ] {
+        let src = format!(
+            "module m(inout electrical a);
+            analog if (1) I(a) <+ 1; else V(a) <+ {expr};
+            endmodule"
+        );
+        let err = &compile_typed_vams(&src, &Default::default()).unwrap_err()[0];
+        assert_eq!(err.code, "VAMS-TYPE001");
+        assert!(err.message.contains(expected), "{err}");
+        assert_eq!(err.span.start, src.find(expr).unwrap());
+    }
+}

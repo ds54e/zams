@@ -407,6 +407,7 @@ mod tests {
                 residue: vec![C::new(2., 0.), C::default(), C::default(), C::default()],
             }],
             scale: 1.,
+            delay_tap: None,
             through: None,
             rlgc: None,
         };

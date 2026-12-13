@@ -1,4 +1,4 @@
-//! One portable image: configuration identity, sealed CLI and AD7 state,
+//! One portable image: configuration identity, sealed CLI and bridge state,
 //! complete recording prefixes, and the SV wire journal through the pending ACK.
 use super::{digit, new_output, transcript::Wire, Circuit, EventLog, LoadedDeck, Mode, Tick};
 use crate::{compile::digest, Result, Scratch};

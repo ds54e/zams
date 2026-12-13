@@ -246,28 +246,26 @@ fn expression(s: &str) -> Result<String> {
                 .filter(|&&unit| unit != "m" || suffix_text.len() > 1)
                 .find_map(|unit| suffix_text.strip_suffix(unit))
                 .unwrap_or(suffix_text);
-            let scale = match scale_text {
-                "" => 1.,
-                "T" => 1e12,
-                "G" => 1e9,
-                "M" => 1e6,
-                "K" | "k" => 1e3,
-                "m" => 1e-3,
-                "u" => 1e-6,
-                "n" => 1e-9,
-                "p" => 1e-12,
-                "f" => 1e-15,
-                "a" => 1e-18,
+            let power = match scale_text {
+                "" => 0,
+                "T" => 12,
+                "G" => 9,
+                "M" => 6,
+                "K" | "k" => 3,
+                "m" => -3,
+                "u" => -6,
+                "n" => -9,
+                "p" => -12,
+                "f" => -15,
+                "a" => -18,
                 _ => {
                     return Err(error(format!(
                         "unsupported Spectre scale factor {suffix_text}"
                     )))
                 }
             };
-            let value = literal
-                .parse::<f64>()
-                .map_err(|_| error(format!("invalid number {literal}")))?
-                * scale;
+            let value = super::scale_decimal(literal, power)
+                .map_err(|_| error(format!("invalid number {literal}")))?;
             if !value.is_finite() {
                 return Err(error(format!("non-finite number {literal}{suffix_text}")));
             }
@@ -331,7 +329,8 @@ impl Params {
 fn source(p: &mut Params) -> Result<String> {
     let ty = p.0.remove("type").unwrap_or_else(|| "dc".into());
     Ok(match ty.as_str() {
-        "dc" => p.optional("dc", "0")?,
+        // Keep even a single identifier opaque to SPICE waveform and AC parsing.
+        "dc" => format!("{{{}}}", p.optional("dc", "0")?),
         "pwl" => {
             let wave =
                 p.0.remove("wave")
@@ -457,10 +456,16 @@ fn lower(
         [_, "tran", rest @ ..] => {
             let mut p = Params::read(rest)?;
             let stop = p.take("stop")?;
+            // Retain a bare print-step literal when the two dialects agree
+            // on its unit, so both recover the same historical startup mesh.
+            let raw_step = p.0.get("step").or_else(|| p.0.get("maxstep")).cloned();
             let max = p.0.remove("maxstep").map(|s| expression(&s)).transpose()?;
             let step = p.optional("step", max.as_deref().unwrap_or(&format!("({stop})/1000")))?;
+            let step = raw_step
+                .filter(|s| super::number(s).is_ok_and(|v| step.parse::<f64>() == Ok(v)))
+                .unwrap_or_else(|| format!("{{{step}}}"));
             let start = p.optional("start", "0")?;
-            let mut args = format!("{{{step}}} {{{stop}}} {{{start}}}");
+            let mut args = format!("{step} {{{stop}}} {{{start}}}");
             if let Some(max) = max {
                 args.push_str(&format!(" {{{max}}}"));
             }

@@ -43,6 +43,16 @@ static void configure(Model *m,OsdiInitInfo *out) {
 static void initialize(Instance *i,Model *m) {if (!i->label) i->label=m->label;}
 static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
     double g=m->scale/m->r;
+#ifdef DC_PREDICTION_PROBE
+    // The damped 0, 1 V secant visits 1.99 V. Either fail immediately or
+    // poison private state and force a singular tangent before the retry.
+    if (i->hidden != 0.) return EVAL_RET_FLAG_FATAL;
+    if (fabs(s->prev_solve[i->mapping[0]] - 1.99) < 1e-8) {
+        if (m->r != 1.) return EVAL_RET_FLAG_FATAL;
+        i->hidden = 1.;
+        g = 0.;
+    }
+#endif
     i->op=g*(s->prev_solve[i->mapping[0]]-s->prev_solve[i->mapping[1]]);
 #ifdef WRONG_RESIDUAL
     if (!(s->flags & CALC_RESIST_JACOBIAN)) i->op *= 2;

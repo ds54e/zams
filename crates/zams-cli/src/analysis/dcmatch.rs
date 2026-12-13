@@ -92,7 +92,7 @@ enum FixedDevice<'a> {
     Linear(&'a str, &'a str, &'a str, bool, &'a crate::devices::Control),
     Nodeset(&'a str, f64),
     Mutual(&'a str, &'a str, &'a str),
-    Mos1(&'a [String; 4], zams_solve::MosType, [f64; 13]),
+    Mos1(&'a [String; 4], &'a zams_solve::Mos1),
 }
 
 fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
@@ -108,14 +108,7 @@ fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
         } => FixedDevice::Linear(name, p, n, *voltage, control),
         Extra::Nodeset(node, v) => FixedDevice::Nodeset(node, *v),
         Extra::Mutual(name, a, b, _) => FixedDevice::Mutual(name, a, b),
-        Extra::Mos1(pins, m) => FixedDevice::Mos1(
-            pins,
-            m.kind,
-            [
-                m.vth, m.kp, m.w, m.l, m.lambda, m.cox, m.cgso, m.cgdo, m.cgbo, m.cj, m.mj, m.pb,
-                m.gmin,
-            ],
-        ),
+        Extra::Mos1(pins, m) => FixedDevice::Mos1(pins, m),
         _ => return None,
     })
 }

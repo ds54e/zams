@@ -552,57 +552,26 @@ impl HelixLu {
             .windows(2)
             .map(|p| values[p[0]..p[1]].iter().map(|v| v.abs()).sum::<f64>())
             .fold(0., f64::max);
-        let mut probe = vec![1. / n as f64; n];
         let mut work = vec![0.; n];
-        let mut estimate = 0.;
-        let mut previous = None;
-        for _ in 0..5 {
-            self.solve(&mut probe, &mut work);
-            let candidate = probe.iter().map(|v| v.abs()).sum::<f64>();
-            if !candidate.is_finite() {
-                return f64::INFINITY;
+        norm * super::inverse_norm_1(&mut vec![0.; n], |probe, transpose| {
+            if transpose {
+                self.solve_transpose(probe, &mut work);
+            } else {
+                self.solve(probe, &mut work);
             }
-            if candidate <= estimate {
-                break;
-            }
-            estimate = candidate;
-            for v in &mut probe {
-                *v = if *v < 0. { -1. } else { 1. };
-            }
-            self.solve_transpose(&mut probe, &mut work);
-            if probe.iter().any(|v| !v.is_finite()) {
-                return f64::INFINITY;
-            }
-            let mut j = 0;
-            for k in 1..n {
-                if probe[k].abs() > probe[j].abs() {
-                    j = k;
-                }
-            }
-            // dot(A⁻ᵀ sign(A⁻¹x), x) = ‖A⁻¹x‖₁.
-            if previous == Some(j) || probe[j].abs() <= estimate {
-                break;
-            }
-            probe.fill(0.);
-            probe[j] = 1.;
-            previous = Some(j);
+        })
+    }
+    pub(crate) fn rank_warning(&self) -> bool {
+        if self.fallback {
+            return self.pivoted.as_ref().unwrap().0.rank_warning();
         }
-        if n > 1 {
-            // Higham's final alternating probe guards against cancellation in
-            // the uniform start. Its 1-norm is 3n/2.
-            for (k, v) in probe.iter_mut().enumerate() {
-                let magnitude = 1. + k as f64 / (n - 1) as f64;
-                let normalized = magnitude * ((2. / 3.) / n as f64);
-                *v = if k % 2 == 0 { normalized } else { -normalized };
-            }
-            self.solve(&mut probe, &mut work);
-            let alternate = probe.iter().map(|v| v.abs()).sum::<f64>();
-            if !alternate.is_finite() {
-                return f64::INFINITY;
-            }
-            estimate = estimate.max(alternate);
-        }
-        norm * estimate
+        (0..self.perm.len()).any(|k| {
+            let c = self.column(k);
+            let p = c.values[c.diagonal].abs();
+            c.values[..c.diagonal]
+                .iter()
+                .any(|u| p <= crate::linear::rank_threshold(self.perm.len()) * u.abs())
+        })
     }
     pub(super) fn column(&self, k: usize) -> Column<'_> {
         let (l, p) = self.position[k];

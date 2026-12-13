@@ -255,6 +255,102 @@ pub(crate) fn dc_blocks(matrix: &Matrix) -> Result<Vec<Vec<(usize, usize)>>> {
         .collect())
 }
 
+// Use the live nonzeros, not a union of all possible Newton stamps. In
+// particular a zero coupling must not merge two unrelated RHS norms.
+#[cold]
+pub(crate) fn verify_blocks(a: &Matrix, b: &[f64], x: &[f64], residual: &[f64]) -> Result<()> {
+    let mut local = vec![NONE; a.dim()];
+    for pairs in dc_blocks(a)? {
+        let n = pairs.len();
+        if n == 1 {
+            // A matched scalar has equilibrated condition number one.
+            continue;
+        }
+        for (k, &(_, j)) in pairs.iter().enumerate() {
+            local[j] = k;
+        }
+        let mut block = Matrix::new(n);
+        let mut rhs = Vec::with_capacity(n);
+        for (k, &(i, _)) in pairs.iter().enumerate() {
+            // Subtract already solved BTF couplings, retaining cancellation
+            // bits just as for the full residual.
+            let mut sum = b[i];
+            let mut tail = 0.;
+            for &(j, v) in a.row(i) {
+                if local[j] != NONE {
+                    block.add(k, local[j], v);
+                } else {
+                    let t = -v * x[j];
+                    let (next, low) = crate::linear::two_sum(sum, t);
+                    tail += low + (-v).mul_add(x[j], -t);
+                    sum = next;
+                }
+            }
+            rhs.push(sum + tail);
+        }
+        for &(_, j) in &pairs {
+            local[j] = NONE;
+        }
+        let csc = crate::linear::Csc::from(&block);
+        let pattern = CscPattern {
+            n,
+            col_ptr: csc.offsets,
+            row_idx: csc.row_indices,
+        };
+        let mut v = csc.values;
+        let scales =
+            ordering::weighted(&pattern, &v).ok_or_else(|| error("singular numeric block"))?;
+        let mut rmax = 0_f64;
+        let mut bmax = 0_f64;
+        for (k, &(i, _)) in pairs.iter().enumerate() {
+            let d = scales.row_scale[k];
+            rmax = rmax.max(residual[i].abs() * d);
+            bmax = bmax.max(rhs[k].abs() * d);
+        }
+        // An exact solution is a consistency certificate even at numerical
+        // rank loss. A scaled residual that rounded to zero is not.
+        if rmax == 0. && pairs.iter().all(|&(i, _)| residual[i] == 0.) {
+            continue;
+        }
+        let relative = rmax / bmax;
+        // For B=RAC the unknown is C^-1 x. Form R(b-Ax) from the
+        // compensated original residual, never from rounded B times C^-1 x.
+        let mut norm = 0_f64;
+        for j in 0..n {
+            let mut sum = 0.;
+            for s in pattern.column(j) {
+                v[s] *= scales.row_scale[pattern.row_idx[s]];
+                v[s] *= scales.col_scale[j];
+                sum += v[s].abs();
+            }
+            norm = norm.max(sum);
+        }
+        let mut lu = GpLu::analyze(&pattern)?;
+        let rcond = if lu.factor(&v).is_err() {
+            0.
+        } else {
+            let mut work = vec![0.; n];
+            let inv = inverse_norm_1(&mut vec![0.; n], |z, transpose| {
+                if transpose {
+                    lu.solve_transpose(z, &mut work)
+                } else {
+                    lu.solve(z, &mut work)
+                }
+            });
+            (norm * inv).recip()
+        };
+        // At numerical rank loss even a small incompatibility can drive a
+        // huge null-space component. Away from rank loss a small backward
+        // error is sufficient unless both conditioning and RHS residual fail.
+        if rcond <= crate::linear::rank_threshold(n)
+            || (rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT)
+        {
+            return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
+        }
+    }
+    Ok(())
+}
+
 fn inverse(order: &[usize]) -> Vec<usize> {
     let mut inv = vec![0; order.len()];
     for (k, &j) in order.iter().enumerate() {
@@ -406,6 +502,65 @@ pub struct GilbertPeierls<T> {
     diagnostic: String,
     valid: bool,
     stats: LuStats,
+}
+
+/// Hager–Higham estimate of the inverse 1-norm. The callback applies the
+/// inverse or its transpose in place, in the same coordinates as the norm.
+pub(crate) fn inverse_norm_1(probe: &mut [f64], mut solve: impl FnMut(&mut [f64], bool)) -> f64 {
+    let n = probe.len();
+    if n == 0 {
+        return 0.;
+    }
+    probe.fill(1. / n as f64);
+    let mut estimate = 0.;
+    let mut previous = None;
+    for _ in 0..5 {
+        solve(probe, false);
+        let candidate = probe.iter().map(|v| v.abs()).sum::<f64>();
+        if !candidate.is_finite() {
+            return f64::INFINITY;
+        }
+        if candidate <= estimate {
+            break;
+        }
+        estimate = candidate;
+        for v in probe.iter_mut() {
+            *v = if *v < 0. { -1. } else { 1. };
+        }
+        solve(probe, true);
+        if probe.iter().any(|v| !v.is_finite()) {
+            return f64::INFINITY;
+        }
+        let mut j = 0;
+        for k in 1..n {
+            if probe[k].abs() > probe[j].abs() {
+                j = k;
+            }
+        }
+        // dot(A⁻ᵀ sign(A⁻¹x), x) = ‖A⁻¹x‖₁.
+        if previous == Some(j) || probe[j].abs() <= estimate {
+            break;
+        }
+        probe.fill(0.);
+        probe[j] = 1.;
+        previous = Some(j);
+    }
+    if n > 1 {
+        // Higham's final alternating probe guards against cancellation in
+        // the uniform start. Its 1-norm is 3n/2.
+        for (k, v) in probe.iter_mut().enumerate() {
+            let magnitude = 1. + k as f64 / (n - 1) as f64;
+            let normalized = magnitude * ((2. / 3.) / n as f64);
+            *v = if k % 2 == 0 { normalized } else { -normalized };
+        }
+        solve(probe, false);
+        let alternate = probe.iter().map(|v| v.abs()).sum::<f64>();
+        if !alternate.is_finite() {
+            return f64::INFINITY;
+        }
+        estimate = estimate.max(alternate);
+    }
+    estimate
 }
 
 impl GpLu {
@@ -670,8 +825,20 @@ impl<T: Scalar> GilbertPeierls<T> {
 }
 
 impl GpLu {
+    // A pivot may be healthy relative to the *remaining* column even
+    // when elimination cancelled every significant bit of that column.
+    fn rank_warning(&self) -> bool {
+        self.u_diag.iter().enumerate().any(|(k, p)| {
+            self.u.column(k).iter().any(|&(_, u)| {
+                p.abs() <= crate::linear::rank_threshold(self.u_diag.len()) * u.abs()
+            })
+        })
+    }
+
     /// Solve in original coordinates and return componentwise backward error
-    /// max_i |b-Ax|_i / (|b|+|A||x|)_i. All RHS and work vectors have length n.
+    /// max_i |b-Ax|_i / (|b|+|A||x|)_i. Return infinity for an inconsistent
+    /// numerically singular block after refinement. All RHS and
+    /// work vectors have length n.
     pub fn solve_with_refinement(
         &self,
         orig_pattern: &CscPattern,
@@ -687,21 +854,44 @@ impl GpLu {
         x.copy_from_slice(rhs);
         self.solve(x, work);
         for step in 0..=2 {
-            residual.fill(0.);
-            for (w, &b) in work.iter_mut().zip(rhs) {
-                *w = b.abs();
-            }
+            // Reuse the scratch vector for compensation, row maxima and
+            // backward-error scales in turn. Keep repeated solves allocation-free.
+            residual.copy_from_slice(rhs);
+            work.fill(0.);
             for (j, &value) in x.iter().enumerate() {
                 for slot in orig_pattern.column(j) {
                     let i = orig_pattern.row_idx[slot];
-                    let term = orig_values[slot] * value;
-                    residual[i] += term;
-                    work[i] += term.abs();
+                    let a = -orig_values[slot];
+                    let term = a * value;
+                    let (sum, tail) = crate::linear::two_sum(residual[i], term);
+                    work[i] += tail + a.mul_add(value, -term);
+                    residual[i] = sum;
+                }
+            }
+            for (r, &tail) in residual.iter_mut().zip(work.iter()) {
+                *r += tail;
+            }
+            work.fill(0.);
+            for (&i, &a) in orig_pattern.row_idx.iter().zip(orig_values) {
+                work[i] = work[i].max(a.abs());
+            }
+            let mut scaled_rhs = 0_f64;
+            let mut scaled_residual = 0_f64;
+            for ((max, &r), &b) in work.iter_mut().zip(residual.iter()).zip(rhs) {
+                let d = crate::linear::row_divisor(*max);
+                scaled_rhs = scaled_rhs.max(b.abs() / d);
+                scaled_residual = scaled_residual.max(r.abs() / d);
+                *max = b.abs();
+            }
+            let excessive =
+                scaled_rhs > 0. && scaled_residual > crate::linear::RELATIVE_LIMIT * scaled_rhs;
+            for (j, &value) in x.iter().enumerate() {
+                for slot in orig_pattern.column(j) {
+                    work[orig_pattern.row_idx[slot]] += (orig_values[slot] * value).abs();
                 }
             }
             let mut eta = 0_f64;
-            for ((r, &b), &scale) in residual.iter_mut().zip(rhs).zip(work.iter()) {
-                *r = b - *r;
+            for (&r, &scale) in residual.iter().zip(work.iter()) {
                 if !r.is_finite() || !scale.is_finite() {
                     return f64::INFINITY;
                 }
@@ -709,7 +899,18 @@ impl GpLu {
                     eta = eta.max(r.abs() / scale);
                 }
             }
-            if step == 2 || eta <= 1e-13 {
+            if step == 2 || (eta <= 1e-13 && !excessive) {
+                if excessive || self.rank_warning() {
+                    let mut live = Matrix::new(orig_pattern.n);
+                    for j in 0..orig_pattern.n {
+                        for s in orig_pattern.column(j) {
+                            live.add(orig_pattern.row_idx[s], j, orig_values[s]);
+                        }
+                    }
+                    if verify_blocks(&live, rhs, x, residual).is_err() {
+                        return f64::INFINITY;
+                    }
+                }
                 return eta;
             }
             self.solve(residual, work);

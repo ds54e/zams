@@ -326,11 +326,8 @@ impl ForcedOrbit {
                 "forced shooting requires smooth deterministic memoryless BE or TR-BDF2 stages without Norton drives",
             ));
         }
-        if !sim.circuit.forcing_repeats(sim.time, config.period) {
-            return Err(error(
-                "prescribed forcing does not repeat at the requested period",
-            ));
-        }
+        sim.circuit
+            .check_periodic_forcing(sim.time, config.period)?;
         with_native_entry(sim, || {
             let direct = Self::shoot_period(sim, config, end, sim.x.clone());
             if direct.is_ok()

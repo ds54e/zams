@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const CHUNK_ROWS: usize = 2048;
 pub(crate) const CHUNK_CSC: usize = 4096;
+pub(crate) const DENSE_MAX: usize = 32;
 
 // Error-free sum of two binary64 values (in the absence of overflow).
 pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -124,60 +125,113 @@ impl Matrix {
         }
     }
     pub fn backward_error(&self, x: &[f64], b: &[f64]) -> f64 {
-        self.rows()
-            .zip(b)
-            .map(|(row, &rhs)| {
-                let mut ax = 0.;
-                let mut scale = rhs.abs();
-                for &(j, v) in row {
-                    ax += v * x[j];
-                    scale += (v * x[j]).abs();
-                }
-                if !ax.is_finite() || !scale.is_finite() {
-                    f64::INFINITY
-                } else if scale == 0. {
-                    0.
-                } else {
-                    (ax - rhs).abs() / scale
-                }
-            })
-            .fold(0., f64::max)
+        self.residual_check(x, b, None, |_, v| v).eta
     }
 
-    // Accumulate b-Ax with error-free product and sum residuals. The value
-    // callback also permits checking a direct CSC update against its new values.
-    fn compensated_residual(
+    // With a residual buffer, accumulate b-Ax with error-free product and sum
+    // residuals. The callback allows checking CSC updates against live values.
+    fn residual_check(
         &self,
         x: &[f64],
         b: &[f64],
-        residual: &mut [f64],
+        mut residual: Option<&mut [f64]>,
         value: impl Fn(usize, f64) -> f64,
-    ) -> f64 {
-        let mut eta = 0_f64;
+    ) -> ResidualCheck {
+        let mut check = ResidualCheck::default();
         let mut slot = 0;
         for (i, row) in self.rows().enumerate() {
-            let mut sum = b[i];
-            let mut tail = 0.;
             let mut scale = b[i].abs();
-            for &(j, stored) in row {
-                let a = value(slot, stored);
-                slot += 1;
-                let term = -a * x[j];
-                let next = sum + term;
-                let hi = next - sum;
-                tail += ((sum - (next - hi)) + (term - hi)) + (-a).mul_add(x[j], -term);
-                sum = next;
-                scale += term.abs();
-            }
-            residual[i] = sum + tail;
-            if !residual[i].is_finite() || !scale.is_finite() {
-                return f64::INFINITY;
-            }
-            if scale > 0. {
-                eta = eta.max(residual[i].abs() / scale);
+            let mut max = 0_f64;
+            if let Some(r) = residual.as_deref_mut() {
+                let mut sum = b[i];
+                let mut tail = 0.;
+                for &(j, stored) in row {
+                    let a = value(slot, stored);
+                    slot += 1;
+                    max = max.max(a.abs());
+                    let term = -a * x[j];
+                    let (next, low) = two_sum(sum, term);
+                    tail += low + (-a).mul_add(x[j], -term);
+                    sum = next;
+                    scale += term.abs();
+                }
+                r[i] = sum + tail;
+                check.row(b[i], r[i], scale, max, 0);
+            } else {
+                let mut ax = 0.;
+                for &(j, stored) in row {
+                    let a = value(slot, stored);
+                    slot += 1;
+                    max = max.max(a.abs());
+                    let term = a * x[j];
+                    ax += term;
+                    scale += term.abs();
+                }
+                check.row(b[i], b[i] - ax, scale, max, row.len() + 1);
             }
         }
-        eta
+        check
+    }
+}
+
+// Row-scaled growth is an inexpensive refinement trigger only. The
+// acceptance decision uses the live, two-sided equilibrated BTF blocks.
+#[derive(Clone, Copy, Default)]
+struct ResidualCheck {
+    eta: f64,
+    scaled_residual: f64,
+    scaled_rhs: f64,
+}
+
+// A rank-loss screen independent of the size of any RHS. Allow a
+// guard band around the n*eps numerical rank threshold for elimination
+// growth. Large residuals always trigger verification independently.
+pub(crate) fn rank_threshold(n: usize) -> f64 {
+    64. * n as f64 * f64::EPSILON
+}
+
+pub(crate) const RELATIVE_LIMIT: f64 = 1e-2;
+pub(crate) const BACKWARD_LIMIT: f64 = 1e-10;
+
+impl ResidualCheck {
+    fn row(&mut self, b: f64, r: f64, scale: f64, max: f64, rounded_ops: usize) {
+        if !r.is_finite() || !scale.is_finite() {
+            self.eta = f64::INFINITY;
+            return;
+        }
+        if scale > 0. {
+            self.eta = self.eta.max(r.abs() / scale);
+        }
+        let d = row_divisor(max);
+        // An ordinary dot product may round the entire residual away. If
+        // its error bound matters, repeat with compensation before deciding.
+        let bound = rounded_ops as f64 * f64::EPSILON * scale;
+        self.scaled_residual = self.scaled_residual.max((r.abs() + bound) / d);
+        self.scaled_rhs = self.scaled_rhs.max(b.abs() / d);
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            eta: self.eta.max(other.eta),
+            scaled_residual: self.scaled_residual.max(other.scaled_residual),
+            scaled_rhs: self.scaled_rhs.max(other.scaled_rhs),
+        }
+    }
+
+    fn relative(&self) -> f64 {
+        if self.scaled_rhs == 0. {
+            0.
+        } else {
+            self.scaled_residual / self.scaled_rhs
+        }
+    }
+
+    fn refine(&self) -> bool {
+        self.eta > REFINEMENT_GATE || self.relative() > RELATIVE_LIMIT
+    }
+
+    fn score(&self) -> f64 {
+        (self.eta / BACKWARD_LIMIT).max(self.relative() / RELATIVE_LIMIT)
     }
 }
 
@@ -185,7 +239,7 @@ impl Matrix {
 // couple homogeneous source constraints to driven blocks during pivoting.
 // HELIX computes fresh matching and row/column scales from the live values.
 // Keep this factor private: its slots cannot serve subsequent CSC updates.
-fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Result<Vec<f64>> {
+fn live_matrix(a: &Matrix, value: impl Fn(usize, f64) -> f64) -> Matrix {
     let mut live = Matrix::new(a.dim());
     let mut slot = 0;
     for (i, row) in a.rows().enumerate() {
@@ -194,6 +248,45 @@ fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Resu
             slot += 1;
         }
     }
+    live
+}
+
+#[cold]
+fn verify_live(live: &Matrix, b: &[f64], x: &[f64]) -> Result<()> {
+    let mut r = vec![0.; x.len()];
+    let check = live.residual_check(x, b, Some(&mut r), |_, v| v);
+    if !check.eta.is_finite() || x.iter().any(|v| !v.is_finite()) {
+        return Err(error("non-finite linear solution"));
+    }
+    if check.eta > BACKWARD_LIMIT {
+        // A correctly rounded subnormal correction can have fewer than
+        // 33 significant bits. Allow only unavoidable quantization error,
+        // still bounded relative to the original (unlifted) RHS.
+        for (i, row) in live.rows().enumerate() {
+            let mut scale = b[i].abs();
+            let mut quantum = 0.;
+            for &(j, v) in row {
+                scale += (v * x[j]).abs();
+                if x[j].is_subnormal() {
+                    quantum += v.abs() * f64::from_bits(1);
+                }
+            }
+            if r[i].abs() > BACKWARD_LIMIT * scale
+                && (!b[i].is_subnormal()
+                    || r[i].abs() / b[i].abs() > RELATIVE_LIMIT
+                    || 2. * r[i].abs() > quantum)
+            {
+                return Err(error(
+                    "singular or inaccurate linear solve failed backward error check",
+                ));
+            }
+        }
+    }
+    crate::sparse_lu::verify_blocks(live, b, x, &r)
+}
+
+fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Result<Vec<f64>> {
+    let live = live_matrix(a, &value);
     let lu = Lu::sparse(&live, 1)?;
     // Some compact-model currents decay into the subnormal range. Lift
     // the whole RHS by an exact binary factor so that even a correction
@@ -216,33 +309,35 @@ fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Resu
         Ok(y)
     };
     let mut x = solve(&rhs)?;
-    let eta = refine_solution(
+    refine_solution::<true>(
         &mut x,
-        |x, r| a.compensated_residual(x, &rhs, r, &value),
+        |x, r| a.residual_check(x, &rhs, Some(r), &value),
         solve,
     )?;
-    if eta > 1e-10 || x.iter().any(|v| !v.is_finite()) {
-        return Err(error("fresh LU failed backward error check"));
-    }
     for v in &mut x {
         *v /= lift;
     }
+    // Undoing the lift can lose significant bits. Validate the actual
+    // correction that the caller will add, including subnormal rounding.
+    verify_live(&live, b, &x)?;
     Ok(x)
 }
 
 const REFINEMENT_GATE: f64 = 1e-13;
 
-// Called only when the inexpensive original-coordinate backward error fails
-// its gate. Keep the best iterate, including the original if correction stalls.
-fn refine_solution(
+// A fresh solve after a rank warning may already have a tiny backward
+// error. Give it one correction to recover an exact solution. Ordinary
+// solves retain their original compensated-residual gate.
+fn refine_solution<const FRESH: bool>(
     x: &mut Vec<f64>,
-    measure: impl Fn(&[f64], &mut [f64]) -> f64,
+    measure: impl Fn(&[f64], &mut [f64]) -> ResidualCheck,
     mut solve: impl FnMut(&[f64]) -> Result<Vec<f64>>,
-) -> Result<f64> {
+) -> Result<ResidualCheck> {
     let mut residual = vec![0.; x.len()];
-    let mut eta = measure(x, &mut residual);
-    for _ in 0..2 {
-        if eta <= REFINEMENT_GATE || !eta.is_finite() {
+    let mut best = measure(x, &mut residual);
+    for step in 0..2 {
+        let retry = FRESH && step == 0 && best.eta > 0.;
+        if !best.eta.is_finite() || !(retry || best.refine()) {
             break;
         }
         let mut candidate = solve(&residual)?;
@@ -250,13 +345,13 @@ fn refine_solution(
             *v += old;
         }
         let next = measure(&candidate, &mut residual);
-        if next >= eta || !next.is_finite() {
+        if next.score() >= best.score() || !next.eta.is_finite() {
             break;
         }
         *x = candidate;
-        eta = next;
+        best = next;
     }
-    Ok(eta)
+    Ok(best)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -299,27 +394,100 @@ pub struct Metrics {
     pub worker_wait: Duration,
 }
 
+// 2^ilogb(max) shifts only the exponent and is representable even when
+// its reciprocal would overflow. Empty rows are checked without scaling.
+pub(crate) fn row_divisor(max: f64) -> f64 {
+    if max == 0. {
+        return 1.;
+    }
+    let bits = max.to_bits();
+    f64::from_bits(if max.is_subnormal() {
+        1 << bits.ilog2()
+    } else {
+        bits & (0x7ff << 52)
+    })
+}
+
+enum DenseOrder {
+    Scaled,
+    Guarded,
+    BridgeReplay,
+}
+
 struct Dense {
+    rank_warning: bool,
+    repivoted: bool,
     n: usize,
     lu: Vec<f64>,
     piv: Vec<usize>,
+    row_divisors: Vec<f64>,
 }
 impl Dense {
-    fn factor(a: &Matrix) -> Result<Self> {
+    fn factor(a: &Matrix, scaled_pivots: bool) -> Result<Self> {
+        Self::factor_ordered(
+            a,
+            if scaled_pivots {
+                DenseOrder::Scaled
+            } else {
+                DenseOrder::Guarded
+            },
+        )
+    }
+
+    fn factor_ordered(a: &Matrix, order: DenseOrder) -> Result<Self> {
         let n = a.dim();
+        let mut repivoted = false;
         let mut lu = vec![0.; n * n];
-        let mut piv = Vec::with_capacity(n);
+        let mut piv: Vec<_> = (0..n).collect();
+        let mut row_divisors = Vec::with_capacity(n);
+        let mut column_max = [0_f64; DENSE_MAX];
+        let mut column_sum = [0_f64; DENSE_MAX];
         for (i, r) in a.rows().enumerate() {
+            let max = r.iter().fold(0_f64, |m, &(_, v)| m.max(v.abs()));
+            pivot(max)?;
+            let divisor = row_divisor(max);
+            row_divisors.push(divisor);
             for &(j, v) in r {
-                lu[i * n + j] = v
+                let scaled = v / divisor;
+                lu[i * n + j] = scaled;
+                column_max[j] = column_max[j].max(scaled.abs());
+                column_sum[j] += scaled.abs();
             }
         }
         for k in 0..n {
-            let p = (k..n)
-                .max_by(|&i, &j| lu[i * n + k].abs().total_cmp(&lu[j * n + k].abs()))
+            // Non-native Newton trajectories have a byte-stable pivot order.
+            // Compare in original units there, still eliminating scaled rows.
+            let magnitude = |i: usize| {
+                let v = lu[i * n + k].abs();
+                if matches!(order, DenseOrder::Scaled) {
+                    v
+                } else {
+                    v * row_divisors[piv[i]]
+                }
+            };
+            let mut p = (k..n)
+                .max_by(|&i, &j| magnitude(i).total_cmp(&magnitude(j)))
                 .unwrap();
-            pivot(lu[p * n + k])?;
-            piv.push(p);
+            if matches!(order, DenseOrder::Guarded) {
+                // Bound multiplier growth even when the original units
+                // favor an almost vanishing entry in the scaled column.
+                let best = (k..n)
+                    .max_by(|&i, &j| lu[i * n + k].abs().total_cmp(&lu[j * n + k].abs()))
+                    .unwrap();
+                if lu[p * n + k].abs() < 1e-3 * lu[best * n + k].abs() {
+                    p = best;
+                    repivoted = true;
+                }
+            }
+            let diagonal = lu[p * n + k];
+            pivot(diagonal)?;
+            // Test numerical rank in the scaled matrix. Use each original
+            // column's max norm so a small drain conductance is not judged
+            // against an unrelated voltage constraint or transconductance.
+            if diagonal.abs() <= n as f64 * f64::EPSILON * column_max[k] {
+                return Err(error("singular dense matrix pivot"));
+            }
+            piv.swap(k, p);
             for j in 0..n {
                 lu.swap(k * n + j, p * n + j)
             }
@@ -331,14 +499,66 @@ impl Dense {
                 }
             }
         }
-        Ok(Self { n, lu, piv })
+        let mut factors = Self {
+            rank_warning: false,
+            repivoted,
+            n,
+            lu,
+            piv,
+            row_divisors,
+        };
+        // A roundoff pivot can clear the local column test. Estimate the
+        // condition of B = D⁻¹ A in a bounded number of triangular solves.
+        let norm = column_sum[..n].iter().copied().fold(0., f64::max);
+        let inverse =
+            crate::sparse_lu::inverse_norm_1(&mut [0.; DENSE_MAX][..n], |probe, transpose| {
+                factors.solve_scaled(probe, transpose)
+            });
+        if n != 0 && (norm * inverse).recip() <= n as f64 * f64::EPSILON {
+            return Err(error("ill-conditioned dense matrix"));
+        }
+        factors.rank_warning = (norm * inverse).recip() <= rank_threshold(n);
+        Ok(factors)
     }
     fn solve(&self, b: &[f64]) -> Vec<f64> {
-        let mut x = b.to_vec();
+        let mut x: Vec<_> = self
+            .piv
+            .iter()
+            .map(|&i| b[i] / self.row_divisors[i])
+            .collect();
+        self.triangular_solve(&mut x);
+        x
+    }
+
+    // PB = LU. Apply B⁻¹ or B⁻ᵀ without scaling an already scaled probe.
+    fn solve_scaled(&self, x: &mut [f64], transpose: bool) {
         let n = self.n;
-        for (i, &p) in self.piv.iter().enumerate() {
-            x.swap(i, p)
+        let mut work = [0.; DENSE_MAX];
+        if transpose {
+            for i in 0..n {
+                let mut v = x[i];
+                for (j, &w) in work[..i].iter().enumerate() {
+                    v -= self.lu[j * n + i] * w;
+                }
+                work[i] = v / self.lu[i * n + i];
+            }
+            for i in (0..n).rev() {
+                for j in i + 1..n {
+                    work[i] -= self.lu[j * n + i] * work[j];
+                }
+                x[self.piv[i]] = work[i];
+            }
+        } else {
+            work[..n].copy_from_slice(x);
+            for (v, &i) in x.iter_mut().zip(&self.piv) {
+                *v = work[i];
+            }
+            self.triangular_solve(x);
         }
+    }
+
+    fn triangular_solve(&self, x: &mut [f64]) {
+        let n = self.n;
         for i in 0..n {
             for j in 0..i {
                 x[i] -= self.lu[i * n + j] * x[j]
@@ -350,7 +570,6 @@ impl Dense {
             }
             x[i] /= self.lu[i * n + i]
         }
-        x
     }
 }
 fn pivot(v: f64) -> Result<()> {
@@ -404,11 +623,11 @@ pub struct SparseFactor {
     backend: HelixLu,
     reach: crate::sparse_lu::Reach,
     work: Vec<f64>,
-    chunk_errors: Vec<f64>,
+    chunk_errors: Vec<ResidualCheck>,
     slots: crate::sparse_lu::PatternMap,
     csc_to_csr: Vec<usize>,
     long_rows: Vec<(usize, std::ops::Range<usize>)>,
-    residual_segments: Vec<(std::ops::Range<usize>, [f64; 2])>,
+    residual_segments: Vec<(std::ops::Range<usize>, [f64; 3])>,
     values: Vec<f64>,
 }
 
@@ -439,7 +658,7 @@ impl SparseFactor {
             if row.len() >= 2048 {
                 let first = residual_segments.len();
                 for k in (offset..end).step_by(256) {
-                    residual_segments.push((k..end.min(k + 256), [0.; 2]));
+                    residual_segments.push((k..end.min(k + 256), [0.; 3]));
                 }
                 long_rows.push((i, first..residual_segments.len()));
             }
@@ -448,7 +667,7 @@ impl SparseFactor {
         Ok(Self {
             reach: crate::sparse_lu::Reach::new(a.dim()),
             work: vec![0.; a.dim()],
-            chunk_errors: vec![0.; a.dim().div_ceil(512)],
+            chunk_errors: vec![ResidualCheck::default(); a.dim().div_ceil(512)],
             csc_to_csr,
             long_rows,
             residual_segments,
@@ -460,6 +679,14 @@ impl SparseFactor {
 
     pub(crate) fn csr_to_csc(&self) -> &[usize] {
         &self.slots.csr_to_csc
+    }
+
+    // Only for a numeric factor of this workspace's frozen pattern.
+    pub(crate) fn same_values(&self, a: &Matrix) -> bool {
+        a.rows()
+            .flatten()
+            .zip(&self.slots.csr_to_csc)
+            .all(|((_, v), &s)| v.to_bits() == self.values[s].to_bits())
     }
 
     fn load(&mut self, a: &Matrix) -> Result<()> {
@@ -526,61 +753,72 @@ impl SparseFactor {
         let flat = a.flat.as_ref().unwrap();
         let sum = |slots: std::ops::Range<usize>, mut scale: f64| {
             let mut ax = 0.;
+            let mut max = 0_f64;
             for s in slots {
-                let term = csc[self.slots.csr_to_csc[s]] * x[flat.entries[s].0];
+                let a = csc[self.slots.csr_to_csc[s]];
+                max = max.max(a.abs());
+                let term = a * x[flat.entries[s].0];
                 ax += term;
                 scale += term.abs();
             }
-            [ax, scale]
+            [ax, scale, max]
         };
         parallel(&mut self.residual_segments, workers, 2, |_, (range, v)| {
             *v = sum(range.clone(), 0.);
             Ok(())
         })?;
         parallel(&mut self.chunk_errors, workers, 2, |chunk, err| {
-            *err = 0.;
+            *err = ResidualCheck::default();
             let start = chunk * 512;
             for (offset, &rhs) in b[start..b.len().min(start + 512)].iter().enumerate() {
                 let i = start + offset;
                 let row = flat.offsets[i]..flat.offsets[i + 1];
-                let [ax, scale] = if row.len() < 2048 {
+                let len = row.len();
+                let [ax, scale, max] = if len < 2048 {
                     sum(row, rhs.abs())
                 } else {
                     let k = self.long_rows.binary_search_by_key(&i, |r| r.0).unwrap();
                     let parts = &self.residual_segments[self.long_rows[k].1.clone()];
-                    parts.iter().fold([0., rhs.abs()], |[ax, scale], (_, v)| {
-                        [ax + v[0], scale + v[1]]
-                    })
+                    parts
+                        .iter()
+                        .fold([0., rhs.abs(), 0_f64], |[ax, scale, max], (_, v)| {
+                            [ax + v[0], scale + v[1], max.max(v[2])]
+                        })
                 };
                 let residual = rhs - ax;
                 if !residual.is_finite() || !scale.is_finite() {
                     return Err(error("non-finite CSC residual"));
                 }
-                if scale > 0. {
-                    *err = f64::max(*err, residual.abs() / scale);
-                }
+                err.row(rhs, residual, scale, max, len + 1);
             }
             Ok(())
         })?;
-        let eta = self.chunk_errors.iter().copied().fold(0., f64::max);
-        if eta > REFINEMENT_GATE {
+        let check = self
+            .chunk_errors
+            .iter()
+            .copied()
+            .fold(ResidualCheck::default(), ResidualCheck::merge);
+        let warning = self.backend.rank_warning();
+        if check.refine() || warning {
             let map = &self.slots.csr_to_csc;
-            let eta = refine_solution(
-                &mut x,
-                |x, r| a.compensated_residual(x, b, r, |s, _| csc[map[s]]),
-                |r| {
-                    let mut d = r.to_vec();
-                    self.backend
-                        .solve_activity(&mut d, &mut self.work, &mut self.reach);
-                    Ok(d)
-                },
-            )?;
-            if eta > 1e-10 {
-                if let Ok(y) = fresh_solve(a, b, |s, _| csc[map[s]]) {
-                    return Ok(y);
+            let value = |s: usize, _| csc[map[s]];
+            if check.refine() {
+                let refined = refine_solution::<false>(
+                    &mut x,
+                    |x, r| a.residual_check(x, b, Some(r), value),
+                    |r| {
+                        let mut d = r.to_vec();
+                        self.backend
+                            .solve_activity(&mut d, &mut self.work, &mut self.reach);
+                        Ok(d)
+                    },
+                )?;
+                if !warning && refined.score() <= 1. {
+                    return Ok(x);
                 }
-                let kappa = self.backend.estimate_kappa_1(csc);
-                return Err(error(format!("CSC solve failed backward error check (eta={eta:e}, estimated kappa_1={kappa:e})")));
+            }
+            if let Err(e) = verify_live(&live_matrix(a, value), b, &x) {
+                return fresh_solve(a, b, value).map_err(|_| e);
             }
         }
         Ok(x)
@@ -610,6 +848,7 @@ impl SparseFactor {
 struct DirectStar {
     rail: usize,
     pivot: f64,
+    max_rail: f64,
     leaves: Vec<(f64, f64, f64)>, // diagonal, L[rail,i], U[i,rail]
 }
 
@@ -621,6 +860,7 @@ impl DirectStar {
         }
         let rail = a.rows().position(|row| row.len() == n)?;
         let mut pivot = a.get(rail, rail);
+        let mut max_rail = pivot.abs();
         let mut leaves = Vec::with_capacity(n);
         for (i, row) in a.rows().enumerate() {
             if i == rail {
@@ -643,12 +883,15 @@ impl DirectStar {
                 return None;
             }
             let multiplier = lower / diag;
-            pivot -= multiplier * upper;
+            let term = multiplier * upper;
+            max_rail = max_rail.max(term.abs());
+            pivot -= term;
             leaves.push((diag, multiplier, upper));
         }
         (pivot != 0. && pivot.is_finite()).then_some(Self {
             rail,
             pivot,
+            max_rail,
             leaves,
         })
     }
@@ -678,12 +921,24 @@ enum Lu {
     Star(DirectStar),
 }
 impl Lu {
-    fn new(a: &Matrix, sparse: bool) -> Result<Self> {
-        Self::with_workers(a, sparse, 1)
+    fn rank_warning(&self) -> bool {
+        match self {
+            Self::Dense(f) => f.rank_warning,
+            Self::Sparse(f) => f.backend.rank_warning(),
+            Self::Star(f) => f.pivot.abs() <= rank_threshold(f.leaves.len()) * f.max_rail,
+        }
     }
-    fn with_workers(a: &Matrix, sparse: bool, workers: usize) -> Result<Self> {
-        if a.dim() <= 32 && !sparse {
-            Ok(Self::Dense(Dense::factor(a)?))
+
+    fn new(a: &Matrix, sparse: bool) -> Result<Self> {
+        Self::with_workers(a, sparse, 1, true)
+    }
+    fn with_workers(a: &Matrix, sparse: bool, workers: usize, scaled_pivots: bool) -> Result<Self> {
+        if a.dim() <= DENSE_MAX && !sparse {
+            // Poor row-scaled conditioning alone does not imply rank loss.
+            // Retry with independent row/column matching and BTF ordering.
+            Dense::factor(a, scaled_pivots)
+                .map(Self::Dense)
+                .or_else(|_| Self::sparse(a, workers))
         } else if let Some(star) = DirectStar::factor(a) {
             Ok(Self::Star(star))
         } else {
@@ -933,6 +1188,7 @@ struct Star {
     local: Vec<(f64, f64)>, // diagonal and local response to border voltage
     coupling: Vec<(usize, f64)>,
     pivot: f64,
+    max_rail: f64,
 }
 struct Block {
     ids: Vec<usize>,
@@ -944,6 +1200,7 @@ struct Bordered {
     border: Vec<usize>,
     blocks: Vec<Block>,
     interface: Lu,
+    rank_warning: bool,
 }
 enum Factors {
     Direct(Lu),
@@ -959,7 +1216,15 @@ impl Factorization {
     pub(crate) fn new(a: &Matrix, backend: &Backend) -> Result<Self> {
         Self::with_workers(a, backend, 1)
     }
-    pub(crate) fn with_workers(a: &Matrix, backend: &Backend, mut workers: usize) -> Result<Self> {
+    pub(crate) fn with_workers(a: &Matrix, backend: &Backend, workers: usize) -> Result<Self> {
+        Self::with_pivoting(a, backend, workers, true)
+    }
+    pub(crate) fn with_pivoting(
+        a: &Matrix,
+        backend: &Backend,
+        mut workers: usize,
+        scaled_pivots: bool,
+    ) -> Result<Self> {
         let mut m = Metrics {
             structural_nnz: a.nnz(),
             ..Default::default()
@@ -1010,7 +1275,15 @@ impl Factorization {
                 }
             }
             _ => {
-                let lu = Lu::with_workers(a, matches!(backend, Backend::Sparse), workers)?;
+                let lu = Lu::with_workers(
+                    a,
+                    matches!(backend, Backend::Sparse),
+                    workers,
+                    scaled_pivots,
+                )?;
+                m.sparse_fallback = matches!(backend, Backend::Auto)
+                    && a.dim() <= DENSE_MAX
+                    && matches!(lu, Lu::Sparse(_));
                 m.factor_nnz = lu.nnz();
                 Factors::Direct(lu)
             }
@@ -1036,6 +1309,10 @@ impl Factorization {
             },
             workers,
         })
+    }
+
+    pub(crate) fn is_dense(&self) -> bool {
+        matches!(self.factors, Factors::Direct(Lu::Dense(_)))
     }
 
     pub(crate) fn sparse_numeric(&mut self) -> Option<&mut SparseFactor> {
@@ -1107,8 +1384,11 @@ impl Factorization {
                     .filter(|&(i, v)| i != rail && v != 0.)
                     .collect();
                 let mut d = a.get(rail, rail);
+                let mut max_rail = d.abs();
                 for &(i, c) in &coupling {
-                    d -= c * local[i].1;
+                    let term = c * local[i].1;
+                    max_rail = max_rail.max(term.abs());
+                    d -= term;
                 }
                 pivot(d)?;
                 m.factor_nnz =
@@ -1128,6 +1408,7 @@ impl Factorization {
                     local,
                     coupling,
                     pivot: d,
+                    max_rail,
                     sparse_lower_bound: a.dim() + connected,
                 }));
             }
@@ -1225,9 +1506,11 @@ impl Factorization {
         })?;
         let mut blocks: Vec<_> = blocks.into_iter().flatten().collect();
         let mut interface = Matrix::new(border.len());
+        let mut max_interface = vec![0_f64; border.len()];
         for (k, &i) in border.iter().enumerate() {
             for &(j, c) in a.row(i) {
                 if let Some(l) = boundary[j] {
+                    max_interface[k] = max_interface[k].max(c.abs());
                     interface.add(k, l, c);
                 } else {
                     let (p, l) = loc[j].unwrap();
@@ -1235,7 +1518,11 @@ impl Factorization {
                 }
             }
         }
+        // Check cancellation while forming the Schur complement. A scalar
+        // interface LU alone has condition number one even after rank loss.
+        let mut rank_warning = false;
         for block in &blocks {
+            rank_warning |= block.lu.rank_warning();
             m.factor_nnz += block.lu.nnz()
                 + block.coupling.len()
                 + block
@@ -1246,16 +1533,24 @@ impl Factorization {
                     .count();
             for &(k, l, c) in &block.coupling {
                 for (&j, w) in &block.response {
-                    interface.add(k, j, -c * w[l]);
+                    let term = c * w[l];
+                    max_interface[k] = max_interface[k].max(term.abs());
+                    interface.add(k, j, -term);
                 }
             }
         }
+        rank_warning |= interface.rows().zip(max_interface).any(|(row, maximum)| {
+            row.iter()
+                .all(|&(_, v)| v.abs() <= rank_threshold(a.dim()) * maximum)
+        });
         let interface = Lu::new(&interface, false)?;
+        rank_warning |= interface.rank_warning();
         m.factor_nnz += interface.nnz();
         Ok(Factors::Bordered(Bordered {
             border: border.to_vec(),
             blocks,
             interface,
+            rank_warning,
         }))
     }
     fn apply(&mut self, a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
@@ -1350,29 +1645,57 @@ impl Factorization {
             result => result,
         }
     }
-    fn solve_checked(&mut self, a: &Matrix, b: &[f64]) -> Result<(Vec<f64>, Metrics)> {
+    // Digital bridges replay a bit-exact analog trajectory. When guarding a
+    // pivot changed the elimination order, retain the original rounding only
+    // if that order independently passes the rank and both residual checks.
+    // The guarded factor remains available if the replay candidate fails.
+    pub(crate) fn bridge_replay(&self, a: &Matrix) -> Option<Self> {
+        if !matches!(&self.factors, Factors::Direct(Lu::Dense(f)) if f.repivoted) {
+            return None;
+        }
+        let lu = Lu::Dense(Dense::factor_ordered(a, DenseOrder::BridgeReplay).ok()?);
+        Some(Self {
+            metrics: Metrics {
+                factor_nnz: lu.nnz(),
+                ..self.metrics
+            },
+            factors: Factors::Direct(lu),
+            workers: self.workers,
+        })
+    }
+
+    pub(crate) fn solve_checked(&mut self, a: &Matrix, b: &[f64]) -> Result<(Vec<f64>, Metrics)> {
         let start = Instant::now();
         let mut x = self.apply(a, b)?;
-        let mut residual = a.backward_error(&x, b);
-        if residual > REFINEMENT_GATE {
-            residual = refine_solution(
+        // Check dense solutions against the original stamp and RHS. A rounded
+        // dot product can hide the entire residual of a cancelling KCL row.
+        let mut scratch = [0.; DENSE_MAX];
+        let mut residual =
+            a.residual_check(&x, b, self.is_dense().then_some(&mut scratch), |_, v| v);
+        if residual.refine() {
+            residual = refine_solution::<false>(
                 &mut x,
-                |x, r| a.compensated_residual(x, b, r, |_, v| v),
+                |x, r| a.residual_check(x, b, Some(r), |_, v| v),
                 |r| self.apply(a, r),
             )?;
         }
-        if x.iter().any(|v| !v.is_finite()) || residual > 1e-10 {
-            if let Some(f) = self.sparse_numeric() {
-                if let Ok(y) = fresh_solve(a, b, |_, v| v) {
-                    let mut metrics = self.metrics;
-                    metrics.sparse_fallback = true;
-                    metrics.rail_solve = start.elapsed();
-                    return Ok((y, metrics));
+        let warning = match &self.factors {
+            Factors::Direct(f) => f.rank_warning(),
+            Factors::Star(f) => f.pivot.abs() <= rank_threshold(a.dim()) * f.max_rail,
+            Factors::Bordered(f) => f.rank_warning,
+        };
+        if residual.score() > 1. || warning || x.iter().any(|v| !v.is_finite()) {
+            if let Err(e) = verify_live(&live_matrix(a, |_, v| v), b, &x) {
+                if self.sparse_numeric().is_some() {
+                    if let Ok(y) = fresh_solve(a, b, |_, v| v) {
+                        let mut metrics = self.metrics;
+                        metrics.sparse_fallback = true;
+                        metrics.rail_solve = start.elapsed();
+                        return Ok((y, metrics));
+                    }
                 }
-                let kappa = f.backend.estimate_kappa_1(&Csc::from(a).values);
-                return Err(error(format!("linear solve failed backward error check (eta={residual:e}, estimated kappa_1={kappa:e})")));
+                return Err(e);
             }
-            return Err(error("linear solve failed backward error check"));
         }
         let mut m = self.metrics;
         m.rail_solve = start.elapsed();
@@ -1461,6 +1784,402 @@ pub(crate) fn constrained_state(
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    fn assert_inconsistent<const N: usize>(rows: [[f64; N]; N], b: [f64; N]) {
+        let mut a = Matrix::new(N);
+        for (i, row) in rows.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                a.add(i, j, v);
+            }
+        }
+        a.freeze();
+        let csc = Csc::from(&a);
+        use crate::sparse_lu::{GpLu, SparseLuBackend};
+        let pattern = CscPattern::from_matrix(&a).unwrap().pattern;
+        let mut lu = GpLu::analyze(&pattern).unwrap();
+        if lu.factor(&csc.values).is_ok() {
+            let eta = lu.solve_with_refinement(
+                &pattern,
+                &csc.values,
+                &b,
+                &mut [0.; N],
+                &mut [0.; N],
+                &mut [0.; N],
+            );
+            assert!(eta.is_infinite());
+        }
+        for workers in [1, 20] {
+            for (backend, scaled) in [
+                (Backend::Auto, false),
+                (Backend::Auto, true),
+                (Backend::Sparse, true),
+            ] {
+                let err = Factorization::with_pivoting(&a, &backend, workers, scaled)
+                    .and_then(|mut f| f.solve(&a, &b))
+                    .unwrap_err();
+                assert!(err.to_string().contains("singular"), "{backend:?}: {err}");
+            }
+            let mut f = SparseFactor::analyze(&a).unwrap();
+            let err = f
+                .factor_csc(&csc.values)
+                .and_then(|()| f.solve_csc(&a, &csc.values, &b, workers))
+                .unwrap_err();
+            assert!(err.to_string().contains("singular"), "{err}");
+        }
+    }
+
+    #[test]
+    fn inconsistent_sum_of_rows_is_singular() {
+        assert_inconsistent(
+            [[1., 1., 16.], [17., 16., 16.], [18., 17., 32.]],
+            [1., 0., 0.],
+        );
+    }
+
+    #[test]
+    fn large_rhs_does_not_mask_dependent_rows() {
+        let a = [[1., 1., 16.], [17., 16., 16.], [18., 17., 32.]];
+        assert_inconsistent(a, [1000., 0., 1001.]);
+        assert_inconsistent(a, [16000001., 16000000., 32000000.]);
+    }
+
+    #[test]
+    fn nearly_consistent_rhs_does_not_mask_rank_loss() {
+        let a = [[1., 1., 16.], [17., 16., 16.], [18., 17., 32.]];
+        assert_inconsistent(a, [10000000001., 10000000000., 20000000000.]);
+        assert_inconsistent(a, [1.00000000005, 1., 2.]);
+    }
+
+    #[test]
+    fn direct_star_rejects_cancelled_rail_in_spice_op() -> Result<()> {
+        let mut deck = String::from("* cancelled rail\nRpos rail 0 0.1\n");
+        for i in 1..=32 {
+            deck.push_str(&format!("R{i} rail n{i} 5\n"));
+        }
+        deck.push_str("Gneg rail 0 rail 0 -10\nI0 0 rail 1m\nI1 0 n1 100m\n.end");
+        let c = crate::parse_netlist(&deck)?;
+        let (a, _) = c.jacobians(0., &c.initial())?;
+        assert!(matches!(
+            Factorization::new(&a, &Backend::Auto)?.factors,
+            Factors::Direct(Lu::Star(_))
+        ));
+        for workers in [1, 20] {
+            c.set_osdi_workers(workers);
+            let err = c.dc(0., &Backend::Auto).unwrap_err();
+            assert!(err.to_string().contains("singular"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn schur_star_rejects_cancelled_rail() -> Result<()> {
+        let mut a = Matrix::new(4);
+        a.add(0, 0, 10. + 0.1 + 0.2 + 0.7 - 10.);
+        for (i, g) in [(1, 0.1), (2, 0.2), (3, 0.7)] {
+            a.add(i, i, g);
+            a.add(0, i, -g);
+            a.add(i, 0, -g);
+        }
+        for num_workers in [1, 20] {
+            let mut f = Factorization::new(
+                &a,
+                &Backend::Schur {
+                    border: vec![0],
+                    num_workers,
+                },
+            )?;
+            assert!(matches!(f.factors, Factors::Star(_)));
+            let err = f.solve(&a, &[1e-3, 0.5, -0.5, 0.]).unwrap_err();
+            assert!(err.to_string().contains("singular"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bordered_rejects_rank_loss_in_local_block() -> Result<()> {
+        let mut a = Matrix::new(4);
+        for (i, row) in [[1., 1., 16.], [17., 16., 16.], [18., 17., 32.]]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, v) in row.into_iter().enumerate() {
+                a.add(i, j, v);
+            }
+        }
+        a.add(3, 3, 1.);
+        for num_workers in [1, 20] {
+            for border in [vec![3], vec![0, 3]] {
+                let mut f = Factorization::new(
+                    &a,
+                    &Backend::Schur {
+                        border,
+                        num_workers,
+                    },
+                )?;
+                assert!(matches!(f.factors, Factors::Bordered(_)));
+                let err = f
+                    .solve(&a, &[16000001., 16000000., 32000000., 1e10])
+                    .unwrap_err();
+                assert!(err.to_string().contains("singular"), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_load_does_not_mask_singular_block() {
+        assert_inconsistent(
+            [
+                [1., 1., 16., 0.],
+                [17., 16., 16., 0.],
+                [18., 17., 32., 0.],
+                [0., 0., 0., 1.],
+            ],
+            [1., 0., 0., 1024.],
+        );
+    }
+
+    #[test]
+    fn subnormal_lift_checks_returned_solution() {
+        let mut a = Matrix::new(1);
+        a.add(0, 0, 10000.);
+        let b = [3e-320];
+        assert!(fresh_solve(&a, &b, |_, v| v).is_err());
+        for backend in [Backend::Auto, Backend::Sparse] {
+            assert!(solve(&a, &b, &backend).is_err());
+        }
+    }
+
+    #[test]
+    fn feedback_with_small_series_resistance_is_well_scaled() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let p = b.node("n1");
+        let i = b.node("in");
+        let o = b.node("out");
+        let buf = b.node("buf");
+        b.current(GROUND, p, Source::Dc(1.1e-6));
+        b.resistor(p, i, 1e-10);
+        b.resistor(i, o, 1e6);
+        b.vcvs(o, GROUND, GROUND, i, 1e6);
+        b.vcvs(buf, GROUND, o, GROUND, 1.3);
+        b.resistor(buf, GROUND, 1000.);
+        let c = b.build()?;
+        for backend in [Backend::Auto, Backend::Sparse] {
+            let x = c.dc_op(0., &c.initial(), &backend)?;
+            // The assembled input diagonal rounds the 1 uS feedback to one ulp.
+            let expected = -1.1 / (1. + ((1e10_f64 + 1e-6) - 1e10));
+            assert!((x[o.0] - expected).abs() < 1e-10, "{x:?}");
+            assert!((x[buf.0] - 1.3 * x[o.0]).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_five_by_five_is_singular() {
+        assert_inconsistent(
+            [
+                [-26., 30., 29., -22., 11.],
+                [33., 37., -43., -27., 0.],
+                [48., -23., 24., -30., 19.],
+                [40., 22., -42., -12., 8.],
+                [22., 4., 9., -20., 15.],
+            ],
+            [0., 0., 0., 0., 1.],
+        );
+    }
+
+    #[test]
+    fn inconsistent_proportional_columns_are_singular() {
+        assert_inconsistent(
+            [[36., 896., 672.], [0., 1152., 864.], [28., 36., 27.]],
+            [0., 0., 1.],
+        );
+    }
+
+    #[test]
+    fn large_transconductance_preserves_voltage_constraints() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let p = b.node("1");
+        let q = b.node("2");
+        let branch = b.voltage(p, GROUND, Source::Dc(1.));
+        b.resistor(p, GROUND, 0.5);
+        b.vccs(p, GROUND, q, GROUND, 1e16);
+        b.resistor(q, GROUND, 1.);
+        let c = b.build()?;
+        for workers in [1, 20] {
+            c.set_osdi_workers(workers);
+            let x = c.dc_op(0., &c.initial(), &Backend::Auto)?;
+            assert_eq!([x[p.0], x[q.0], x[branch.0]], [1., 0., -2.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mos_drain_with_one_ulp_shunt_has_full_rank() -> Result<()> {
+        off_state_leakage(2_f64.powi(-39), None, 1e-12)
+    }
+
+    #[test]
+    fn off_state_mos_preserves_fractional_ulp_leakage() -> Result<()> {
+        off_state_leakage(1.25e-12, None, 1e-6)
+    }
+
+    #[test]
+    fn off_state_mos_keeps_sub_ulp_leak_resistor() -> Result<()> {
+        off_state_leakage(1.25e-12, Some(2e12), 1e-12)
+    }
+
+    #[test]
+    fn off_state_mos_converges_with_one_teraohm_leak() -> Result<()> {
+        off_state_leakage(1.25e-12, Some(1e12), 1e-12)
+    }
+
+    fn off_state_leakage(gmin: f64, leak: Option<f64>, tol: f64) -> Result<()> {
+        use crate::{CircuitBuilder, Mos1, MosType, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let d = b.node("d");
+        let p = b.node("p");
+        let mut mos = Mos1::new(MosType::Nmos, d, GROUND, GROUND, GROUND);
+        // Off channel, leakage comparable to an ulp of resistor conductance.
+        mos.isat = 0.;
+        mos.gmin = gmin;
+        b.current(GROUND, p, Source::Dc(mos.gmin));
+        b.resistor(p, d, 0.0001220703125);
+        if let Some(r) = leak {
+            b.resistor(d, GROUND, r);
+        }
+        let expected = gmin / (gmin + leak.map_or(0., f64::recip));
+        b.mos1(mos);
+        let c = b.build()?;
+        let solve = |workers| -> Result<_> {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let x = c.dc_op(0., &c.initial(), &Backend::Auto)?;
+            assert_eq!(c.dc_stats().portfolio_index, None);
+            assert!(
+                (x[d.0] - expected).abs() < tol && (x[p.0] - expected).abs() < tol,
+                "{x:?}"
+            );
+            Ok([x[d.0].to_bits(), x[p.0].to_bits()])
+        };
+        assert_eq!(solve(1)?, solve(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn original_units_cannot_select_a_vanishing_scaled_pivot() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 2.);
+        a.add(0, 1, 8192.);
+        a.add(1, 0, 1.);
+        let lu = Dense::factor(&a, false)?;
+        assert_eq!(lu.piv, [1, 0]);
+        assert_eq!(lu.solve(&[8194., 1.]), [1., 1.]);
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_replay_requires_an_accurate_original_order_solution() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.7);
+        a.add(0, 1, 0.3 * 32768.);
+        a.add(1, 0, 1.);
+        let mut f = Factorization::with_pivoting(&a, &Backend::Auto, 1, false)?;
+        let mut replay = f.bridge_replay(&a).unwrap();
+        assert_eq!(replay.solve_checked(&a, &[1.7, 1.])?.0, [1., 0.]);
+        // Original-order back substitution loses the prescribed voltage
+        // to cancellation. The guarded factor keeps the constraint intact.
+        let b = [1., 0.];
+        assert!(replay.solve_checked(&a, &b).is_err());
+        let (x, metrics) = replay.solve(&a, &b)?;
+        assert!(metrics.sparse_fallback);
+        assert_eq!(x[0], 0.);
+        assert_eq!(f.solve(&a, &b)?.0[0], 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn condition_warning_retries_a_full_rank_matrix_above_the_pivot_cutoff() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.);
+        a.add(0, 1, 1.);
+        a.add(1, 0, 1.);
+        a.add(1, 1, 1. + 3. * f64::EPSILON);
+        assert!(
+            matches!(Dense::factor(&a, true), Err(e) if e.to_string().contains("ill-conditioned"))
+        );
+        let run = |workers| -> Result<_> {
+            let mut f = Factorization::with_workers(&a, &Backend::Auto, workers)?;
+            let (x, metrics) = f.solve(&a, &[0., 3. * f64::EPSILON])?;
+            assert!(metrics.sparse_fallback);
+            assert_eq!(x[0], -x[1]);
+            assert!((x[1] - 1.).abs() <= 4. * f64::EPSILON);
+            Ok(x[1].to_bits())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_rejects_roundoff_pivot_on_dependent_rows() {
+        let mut a = Matrix::new(2);
+        for (i, [u, v]) in [[28., 21.], [36., 27.]].into_iter().enumerate() {
+            a.add(i, 0, u);
+            a.add(i, 1, v);
+        }
+        let err = solve(&a, &[0., 1.], &Backend::Auto).unwrap_err();
+        assert!(err.to_string().contains("singular"), "{err}");
+        assert!(Dense::factor(&a, false).is_err());
+    }
+
+    #[test]
+    fn dense_keeps_weak_mos_drain_conductance() -> Result<()> {
+        use crate::{CircuitBuilder, Mos1, MosType, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let d = b.node("d");
+        let g = b.node("g");
+        let mut m = Mos1::new(MosType::Nmos, d, g, GROUND, GROUND);
+        m.lambda = 0.;
+        m.gmin = 1e-15;
+        b.mos1(m);
+        b.voltage(g, GROUND, Source::Dc(1.));
+        let c = b.build()?;
+        let (a, _) = c.jacobians(0., &[1., 1., 0.])?;
+        assert_eq!(a.get(d.0, d.0), 1e-15);
+        assert!(a.get(d.0, g.0) > 1e-4);
+        let expected = [0.75, 0., 1e-9];
+        let rhs = a.product(&expected);
+        for workers in [1, 20] {
+            let mut f = Factorization::with_workers(&a, &Backend::Auto, workers)?;
+            assert!(f.is_dense());
+            let (x, _) = f.solve_checked(&a, &rhs)?;
+            assert_eq!(x, expected);
+            assert!(a.backward_error(&x, &rhs) <= f64::EPSILON);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_radix_two_rows_scale_each_rhs_before_pivoting() -> Result<()> {
+        let tiny = f64::from_bits(1);
+        let mut a = Matrix::new(3);
+        a.add(0, 0, 1.25);
+        a.add(0, 1, -1.);
+        a.add(1, 0, 1.75 * 2_f64.powi(900));
+        a.add(2, 2, 3. * tiny);
+        let f = Dense::factor(&a, true)?;
+        assert_eq!(f.row_divisors, [1., 2_f64.powi(900), 2. * tiny]);
+        assert_eq!(f.piv[0], 1);
+        assert_eq!(f.lu[0], 1.75);
+        assert_eq!(f.lu[8], 1.5);
+        for x in [[1., 2., 1.], [-2., 0.5, -1.]] {
+            assert_eq!(f.solve(&a.product(&x)), x);
+        }
+        Ok(())
+    }
+
     #[test]
     fn subnormal_newton_rhs_uses_current_csc_values() -> Result<()> {
         let mut a = Matrix::new(2);
@@ -1487,10 +2206,10 @@ mod worker_tests {
         a.add(1, 1, 1e16);
         a.add(1, 2, -1e16);
         let mut residual = [0.; 3];
-        a.compensated_residual(
+        a.residual_check(
             &[1. - delta, 1., 1.],
             &[1., 1., 0.],
-            &mut residual,
+            Some(&mut residual),
             |_, v| v,
         );
         assert_eq!(residual, [delta * delta, delta, 0.]);

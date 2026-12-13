@@ -178,7 +178,9 @@ impl Reading {
                 while samples.len() < *length {
                     let fraction = samples.len() as f64 / *length as f64;
                     let t = self.period.mul_add(fraction, self.start);
-                    if t > step.end {
+                    // The next interval owns its left endpoint. At a jump
+                    // this selects the right limit for a coincident FFT bin.
+                    if t >= step.end {
                         break;
                     }
                     samples.push(Z::new(signal((t - step.start) / h) - offset, 0.));

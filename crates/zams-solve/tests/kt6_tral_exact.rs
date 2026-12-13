@@ -232,7 +232,7 @@ fn gate1_chain() {
     );
 }
 
-fn quadratic_capacitor(case: &str) -> std::path::PathBuf {
+fn compile_capacitor(case: &str, source: &[u8]) -> std::path::PathBuf {
     use std::io::Write;
     use std::process::Stdio;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -247,11 +247,13 @@ fn quadratic_capacitor(case: &str) -> std::path::PathBuf {
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    cc.stdin
-        .take()
-        .unwrap()
-        .write_all(
-            br#"
+    cc.stdin.take().unwrap().write_all(source).unwrap();
+    assert!(cc.wait().unwrap().success());
+    so
+}
+
+fn capacitor(case: &str, law: &str) -> std::path::PathBuf {
+    let source = r#"
 #define MODEL_NAME "capacitor"
 #define N 2
 #define T 2
@@ -268,16 +270,118 @@ static void *access_param(void *i,void *m,uint32_t id,uint32_t flags){return &((
 static void configure(Model *m,OsdiInitInfo *out){}
 static void initialize(Instance *i,Model *m){}
 static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s){
-    double v=fmax(0.,s->prev_solve[i->mapping[0]]-s->prev_solve[i->mapping[1]]);
-    branch(i->q,i->c,0,1,0x1p-12*v*v,0x1p-11*v);
+    CHARGE_LAW
     return 0;
 }
 #include "descriptor.h"
+"#;
+    compile_capacitor(case, source.replace("CHARGE_LAW", law).as_bytes())
+}
+
+fn quadratic_capacitor(case: &str) -> std::path::PathBuf {
+    capacitor(
+        case,
+        r#"
+    double v=fmax(0.,s->prev_solve[i->mapping[0]]-s->prev_solve[i->mapping[1]]);
+    branch(i->q,i->c,0,1,0x1p-12*v*v,0x1p-11*v);
 "#,
-        )
-        .unwrap();
-    assert!(cc.wait().unwrap().success());
-    so
+    )
+}
+
+#[test]
+fn delayed_charge_with_a_voltage_derivative_wakes_tral() -> Result<()> {
+    let so = capacitor(
+        "delayed",
+        r#"
+    double v=s->prev_solve[i->mapping[0]]-s->prev_solve[i->mapping[1]];
+    double t=fmax(s->abstime-2.,0.);
+    branch(i->q,i->c,0,1,1e-9*v+1e-6*t*t*t,1e-9);
+"#,
+    );
+    let mut b = CircuitBuilder::new();
+    unsafe { b.load_osdi_library(&so)? };
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1e3);
+    b.add_osdi_instance("capacitor", &[], &[], &[], &[out, GROUND], 27.)?;
+    let circuit = b.build()?;
+    let run = |osdi_workers, tral| -> Result<_> {
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            initial_step: 0.01,
+            max_step: 0.01,
+            osdi_workers,
+            tral,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, cfg, vec![], true)?;
+        while sim.time < 4. {
+            sim.step(4.)?;
+            // The 1 us RC time constant barely shifts -R dQ/dt. Check
+            // intermediate steps too, before the forced final sync.
+            let expected = -3e-3 * (sim.time - 2.).max(0.).powi(2);
+            let v = sim.voltage(out);
+            assert!(
+                (v - expected).abs() < 1e-6,
+                "t={} {v} vs {expected}",
+                sim.time
+            );
+        }
+        let v = sim.voltage(out);
+        Ok((v.to_bits(), sim.trajectory_hash))
+    };
+    let reference = run(1, None)?;
+    for workers in [1, 20] {
+        assert_eq!(run(workers, Some(TralConfig::default()))?, reference);
+    }
+    std::fs::remove_file(so).unwrap();
+    Ok(())
+}
+
+#[test]
+fn delayed_capacitance_changes_the_slope_at_zero_bias() -> Result<()> {
+    let so = capacitor(
+        "switched",
+        r#"
+    double v=s->prev_solve[i->mapping[0]]-s->prev_solve[i->mapping[1]];
+    double cap=s->abstime>2. ? 0x1p-12 : 0.;
+    branch(i->q,i->c,0,1,cap*v,cap);
+"#,
+    );
+    let h = 0.125;
+    let dv = 2f64.powi(-12);
+    let mut b = CircuitBuilder::new();
+    unsafe { b.load_osdi_library(&so)? };
+    let p = b.node("p");
+    b.voltage(
+        p,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (2., 0.), (2. + 2. * h, 2. * dv)]),
+    );
+    b.add_osdi_instance("capacitor", &[], &[], &[], &[p, GROUND], 27.)?;
+    let circuit = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let cfg = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: h,
+            max_step: h,
+            osdi_workers,
+            tral: Some(TralConfig::default()),
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, cfg, vec![], true)?;
+        // At the anchor Q(0,t) stays zero. The first ramp step stays
+        // inside the voltage radius and precedes the final sync.
+        while sim.time <= 2. {
+            sim.step(3.)?;
+        }
+        assert_eq!(sim.time, 2. + h);
+        assert_eq!(sim.accepted_charge()[p.0], 2f64.powi(-12) * dv);
+        Ok(sim.trajectory_hash)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    std::fs::remove_file(so).unwrap();
+    Ok(())
 }
 
 #[test]
@@ -962,4 +1066,113 @@ fn disk_restart_with_latent_native_anchors() {
         assert_eq!(sim.trajectory_hash, restored.trajectory_hash);
         assert_eq!(sim.tral_stats(), restored.tral_stats());
     }
+}
+
+#[test]
+fn portable_checkpoint_preserves_a_hundred_four_terminal_anchors() -> Result<()> {
+    let so = compile_capacitor(
+        "dense",
+        br#"
+#define MODEL_NAME "cap4"
+#define N 4
+#define T 4
+#define HAS_CHARGE 1
+#define COLLAPSES 0
+#define PARAMS 0
+#define INST_PARAMS 0
+#define STATES 0
+#define BOUND X
+#include "device.h"
+static char *node_names[]={"a","b","c","d"};
+static OsdiParamOpvar params[]={PARAM("q",PARA_KIND_OPVAR,PARA_TY_REAL)};
+static void *access_param(void *i,void *m,uint32_t id,uint32_t flags){return &((Instance*)i)->op;}
+static void configure(Model *m,OsdiInitInfo *out){}
+static void initialize(Instance *i,Model *m){}
+static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s){
+    for(int p=0;p<N;p++) for(int q=p+1;q<N;q++){
+        double v=s->prev_solve[i->mapping[p]]-s->prev_solve[i->mapping[q]];
+        branch(i->q,i->c,p,q,1e-15*v+1e-16*v*v,1e-15+2e-16*v);
+    }
+    return 0;
+}
+#include "descriptor.h"
+"#,
+    );
+    let run = |workers, tral| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(&so)? };
+        let vin = b.node("vin");
+        b.voltage(vin, GROUND, Source::Pwl(vec![(0., 0.), (10e-9, 1.)]));
+        for k in 0..100 {
+            let nodes = [0, 1, 2].map(|j| b.node(&format!("n{k}_{j}")));
+            for &x in &nodes {
+                b.resistor(x, GROUND, 1e3);
+            }
+            b.resistor(vin, nodes[0], 1e3);
+            b.add_osdi_instance(
+                "cap4",
+                &[],
+                &[],
+                &[],
+                &[nodes[0], nodes[1], nodes[2], GROUND],
+                27.,
+            )?;
+        }
+        let cfg = Config {
+            osdi_workers: workers,
+            method: Method::SpiceTrap,
+            adaptive: false,
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            tral: Some(tral),
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        sim.step(1e-9)?;
+        assert_eq!(sim.time, 1e-9);
+        let cp = sim.checkpoint(&[])?;
+        eprintln!(
+            "{workers}T with 100 four-terminal devices: {} bytes",
+            cp.size_bytes()
+        );
+        assert!(cp.size_bytes() < 70 * 1024);
+        let mut replay = sim.worker_clone(&cp)?;
+        let mut disk = Vec::new();
+        sim.save_analog(&mut disk)?;
+        let mut restart = sim.worker_clone(&cp)?;
+        restart.restart_analog(disk.as_slice())?;
+        let mut trace = vec![];
+        while sim.time < 8e-9 {
+            sim.step(8e-9)?;
+            replay.step(8e-9)?;
+            restart.step(8e-9)?;
+            let bits = |s: &Simulator| {
+                s.x.iter()
+                    .chain(s.accepted_charge().iter())
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&sim), bits(&replay));
+            assert_eq!(bits(&sim), bits(&restart));
+            assert_eq!(sim.trajectory_hash, replay.trajectory_hash);
+            trace.push((sim.time.to_bits(), bits(&sim)));
+        }
+        if tral.rho_v > 0.05 {
+            assert!(replay.tral_stats().latent_hits > 0 && replay.tral_stats().wake_events > 0);
+        }
+        Ok(trace)
+    };
+    // Also allow several latent steps, so losing the anchors on restore
+    // would change the very next charge and the subsequent wake schedule.
+    for tral in [
+        TralConfig::default(),
+        TralConfig {
+            rho_v: 0.12,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(run(1, tral)?, run(20, tral)?);
+    }
+    std::fs::remove_file(so).unwrap();
+    Ok(())
 }

@@ -122,8 +122,30 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
+        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Probe)
+    }
+
+    /// Signed source gains for attribution of time-averaged HB noise. Unlike
+    /// [Self::hb_pxf], these act on a single covariance grid, so conjugate
+    /// overlap at DC and multiples of half the pump frequency is valid.
+    pub fn hb_noise_transfers(
+        &self,
+        orbit: &HarmonicBalance,
+        f_out: f64,
+        output: (Node, Node),
+    ) -> Result<XfTable> {
+        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Noise)
+    }
+
+    fn hb_transfers(
+        &self,
+        orbit: &HarmonicBalance,
+        f_out: f64,
+        output: (Node, Node),
+        analysis: SidebandAnalysis,
+    ) -> Result<XfTable> {
         let selector = self.output_selector(output)?;
-        let system = self.hb_conversion(orbit, f_out)?;
+        let system = self.hb_sideband_system(orbit, f_out, analysis)?;
         let (sources, drives) = self.xf_drives();
         let points = system.pxf(&selector, &drives)?;
         Ok(XfTable { sources, points })

@@ -1,11 +1,12 @@
-use super::{circuit, Backend, Circuit, LoadedDeck, Result, SourceSweep, NESTED_COLUMNS};
+use super::{circuit, Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
 use std::fmt::Write;
 
 pub(super) fn table(
     deck: &LoadedDeck,
     selected: Option<&str>,
+    specs: &[crate::measure::Measure],
     sweep: Option<SourceSweep>,
-    table: &mut super::Table,
+    table: &mut Table,
 ) -> Result<()> {
     let instances: Vec<_> = deck
         .elements()
@@ -39,9 +40,7 @@ pub(super) fn table(
     ];
     table.columns(axes.iter().copied().chain(columns).map(str::to_owned))?;
     let mut c = circuit(deck)?;
-    let resistances = deck.resistances(&c)?;
-    let mut emit = |c: &Circuit, x: &[f64], coordinates: &str| -> Result<()> {
-        deck.check_swept_bias(c, x)?;
+    let emit = |table: &mut Table, c: &Circuit, x: &[f64], coordinates: &str| -> Result<()> {
         for &(index, element) in &instances {
             let op = c
                 .mos_operating_point(index, x)
@@ -82,13 +81,13 @@ pub(super) fn table(
             inner,
             outer: Some(outer),
         }) => {
-            let result = c.dc_sweep_nested(&inner, &outer, &Backend::Auto);
-            for p in resistances.sweep_result(result, &c)? {
-                resistances.check(0., &p.x)?;
-                emit(&c, &p.x, &format!("{},{},", p.outer, p.inner))?;
-            }
+            super::nested_dc(deck, &c, specs, &inner, &outer, table, |table, p| {
+                emit(table, &c, &p.x, &format!("{},{},", p.outer, p.inner))
+            })?;
         }
         Some(SourceSweep { inner, outer: None }) => {
+            let resistances = deck.resistances(&c)?;
+            let mut measures = crate::measure::start(specs, "dc", &c)?;
             let mut previous = None;
             for value in inner.values()? {
                 let x = resistances.operating_point(
@@ -97,13 +96,22 @@ pub(super) fn table(
                     previous.as_deref(),
                     Some((&inner.source, value)),
                 )?;
-                emit(&c, &x, &format!("{value},"))?;
+                deck.check_swept_bias(&c, &x)?;
+                emit(table, &c, &x, &format!("{value},"))?;
+                for m in &mut measures {
+                    m.sample(value, |n| zams_solve::voltage(&x, n));
+                }
                 previous = Some(x);
             }
+            crate::measure::report(&measures, &mut table.diagnostics)?;
         }
         None => {
-            let x = resistances.operating_point(&mut c, 0., None, None)?;
-            emit(&c, &x, "")?;
+            let x = deck
+                .resistances(&c)?
+                .operating_point(&mut c, 0., None, None)?;
+            deck.check_swept_bias(&c, &x)?;
+            emit(table, &c, &x, "")?;
+            super::measure_dc_bias(specs, &c, &x, table)?;
         }
     }
     Ok(())

@@ -13,6 +13,7 @@ pub enum State {
     Nonconverged,
 }
 
+#[derive(PartialEq)]
 pub struct Row {
     pub group: String,
     pub name: String,
@@ -34,6 +35,13 @@ impl Row {
 
     pub fn input(&mut self, deck: &str) {
         self.input = hash(deck);
+    }
+
+    fn metric(&self, key: &str) -> Option<f64> {
+        self.metrics
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
     }
 
     fn json(&self) -> String {
@@ -59,7 +67,36 @@ impl Row {
 #[derive(Default)]
 pub struct Report {
     rows: Vec<Row>,
-    timings: Vec<String>,
+    comparisons: Vec<Row>,
+    timings: Vec<Timing>,
+    warmup: usize,
+    repeats: usize,
+    pub vacask_absent: bool,
+}
+
+#[derive(Default)]
+struct Timing {
+    name: String,
+    reference: String,
+    runs: Vec<[u128; 2]>,
+    zams_ns: f64,
+    reference_ns: f64,
+    speedup: f64,
+}
+
+impl Timing {
+    fn json(&self) -> String {
+        let runs = self
+            .runs
+            .iter()
+            .map(|[a, b]| format!("[{a},{b}]"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"case":{:?},"reference":{:?},"zams_ns":{},"reference_ns":{},"speedup":{},"runs_ns":[{runs}]}}"#,
+            self.name, self.reference, self.zams_ns, self.reference_ns, self.speedup
+        )
+    }
 }
 
 const GROUPS: [&str; 4] = ["DC divider", "*match", "SG13G2", "SKY130"];
@@ -69,7 +106,7 @@ pub fn self_check() -> usize {
     let grid = [0., 1.];
     let clean = [vec![0., 0.], vec![1., 0.5]];
     let ok = |rows: &[Vec<f64>]| corpus::compare(rows, &clean, &grid).is_ok();
-    if !ok(&clean) || !mismatch::passes(1., 1., 10, 1000) {
+    if !ok(&clean) || !mismatch::passes(1., 1., 100.) {
         return 0;
     }
     let reject = |x, y| !ok(&[clean[0].clone(), vec![x, y]]);
@@ -78,12 +115,20 @@ pub fn self_check() -> usize {
         reject(1., f64::NAN),
         reject(0.9, 0.5),
         !ok(&clean[..1]),
-        !mismatch::passes(1., 1., 10, 999),
-        !mismatch::passes(1., 1.1, 10, 1000),
+        !mismatch::passes(1., 1., 99.9),
+        !mismatch::passes(1., 1.1, 100.),
     ]
     .into_iter()
     .filter(|b| *b)
     .count()
+}
+
+fn gate(ok: bool) -> &'static str {
+    if ok {
+        "Pass"
+    } else {
+        "Fail"
+    }
 }
 
 impl Report {
@@ -94,13 +139,104 @@ impl Report {
         }
         self.rows.push(row);
     }
-    pub fn time(&mut self, name: &str, reference: &str, ns: u128, other: u128) {
-        let ratio = other as f64 / ns as f64;
-        self.timings.push(format!(r#"{{"case":{name:?},"reference":{reference:?},"zams_ns":{ns},"reference_ns":{other},"speedup":{ratio}}}"#));
+    pub fn three_way(&mut self, mut row: Row, result: Result<()>) {
+        if let Err(e) = result {
+            row.state = State::Fail;
+            eprintln!("VACASK {}: {e}", row.name);
+        }
+        if row.name == "DC divider" {
+            let mut divider = Row::new("DC divider", "VACASK");
+            divider.input.clone_from(&row.input);
+            divider.state = row.state;
+            if let Some(err) = row.metric("vacask_max_error_v") {
+                divider.metrics.push(("max_error_v", err));
+            }
+            self.rows.push(divider);
+        }
+        self.comparisons.push(row);
     }
+    pub fn measure(
+        warmup: usize,
+        repeats: usize,
+        mut run: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        let rounds = warmup.checked_add(repeats).ok_or("too many runs")?;
+        let mut previous = Self::default();
+        for i in 0..rounds {
+            let mut round = Self {
+                warmup,
+                repeats,
+                timings: std::mem::take(&mut previous.timings),
+                ..Self::default()
+            };
+            run(&mut round)?;
+            if i > 0 && (round.rows != previous.rows || round.comparisons != previous.comparisons) {
+                return Err(format!("non-repeatable benchmark results in round {}", i + 1).into());
+            }
+            if i < warmup {
+                round.timings.clear();
+            }
+            previous = round;
+        }
+        if previous.timings.iter().any(|t| t.runs.len() != repeats) {
+            return Err("incomplete timing series".into());
+        }
+        // The speed gate applies once to the two medians. A warm-up or a
+        // single slow repeat must never decide the outcome.
+        for row in &mut previous.rows {
+            if row.group == "*match" && row.state == State::Pass {
+                let timing = previous
+                    .timings
+                    .iter()
+                    .find(|t| t.name == row.name && t.reference == "naive MC")
+                    .ok_or("missing mismatch timing")?;
+                if !mismatch::passes(
+                    row.metric("sigma").ok_or("missing sigma")?,
+                    row.metric("mc_sigma").ok_or("missing MC sigma")?,
+                    timing.speedup,
+                ) {
+                    row.state = State::Fail;
+                    eprintln!("{} sigma error above 5% or speedup below 100x", row.name);
+                }
+            }
+        }
+        Ok(previous)
+    }
+
+    pub fn time(&mut self, name: &str, reference: &str, ns: u128, other: u128) {
+        let timing = match self
+            .timings
+            .iter_mut()
+            .find(|t| t.name == name && t.reference == reference)
+        {
+            Some(t) => t,
+            None => {
+                self.timings.push(Timing {
+                    name: name.into(),
+                    reference: reference.into(),
+                    ..Timing::default()
+                });
+                self.timings.last_mut().unwrap()
+            }
+        };
+        timing.runs.push([ns, other]);
+        let median = |column: usize| {
+            let mut values: Vec<_> = timing.runs.iter().map(|pair| pair[column]).collect();
+            values.sort_unstable();
+            let n = values.len();
+            (values[(n - 1) / 2] as f64 + values[n / 2] as f64) / 2.
+        };
+        timing.zams_ns = median(0);
+        timing.reference_ns = median(1);
+        timing.speedup = timing.reference_ns / timing.zams_ns;
+    }
+
     fn counts(&self, group: &str) -> [usize; 3] {
+        Self::tally(self.rows.iter().filter(|r| r.group == group))
+    }
+    fn tally<'a>(rows: impl IntoIterator<Item = &'a Row>) -> [usize; 3] {
         let mut n = [0; 3];
-        for row in self.rows.iter().filter(|r| r.group == group) {
+        for row in rows {
             n[match row.state {
                 State::Pass => 0,
                 State::Fail | State::Nonconverged => 1,
@@ -112,8 +248,11 @@ impl Report {
     pub fn passed(&self, faults: usize) -> bool {
         let foundry = self.counts("SG13G2")[0] + self.counts("SKY130")[0];
         faults == FAULTS
+            && self.comparisons.iter().all(|row| {
+                row.state == State::Pass || (self.vacask_absent && row.state == State::Skip)
+            })
             && self.rows.iter().all(|r| match r.state {
-                State::Skip => r.name == "VACASK",
+                State::Skip => self.vacask_absent && r.name == "VACASK" && r.group == "DC divider",
                 State::Fail => false,
                 State::Nonconverged => matches!(r.group.as_str(), "SG13G2" | "SKY130"),
                 State::Pass => true,
@@ -122,6 +261,73 @@ impl Report {
             && self.counts("*match")[0] == 5
             && self.counts("DC divider")[0] >= 2
     }
+    fn foundry_gates(&self) -> (bool, String, String) {
+        let mut summary = String::new();
+        let mut below = String::new();
+        let mut all = true;
+        for (kit, target, requirement) in [("SG13G2", 1., "above"), ("SKY130", 1.2, "at least")] {
+            let cases: Vec<_> = self
+                .timings
+                .iter()
+                .filter(|t| t.reference == corpus::NG)
+                .filter_map(|t| {
+                    t.name
+                        .split_once('/')
+                        .filter(|(k, _)| *k == kit)
+                        .map(|(_, name)| (name, t))
+                })
+                .collect();
+            let meets = |speed: f64| {
+                if kit == "SG13G2" {
+                    speed > target
+                } else {
+                    speed >= target
+                }
+            };
+            let hits = cases.iter().filter(|(_, t)| meets(t.speedup)).count();
+            let minimum = cases
+                .iter()
+                .min_by(|a, b| a.1.speedup.total_cmp(&b.1.speedup))
+                .map_or_else(String::new, |(name, t)| {
+                    format!(", minimum {:.6}× on `{name}`", t.speedup)
+                });
+            let ok = hits == 20 && cases.len() == 20;
+            all &= ok;
+            writeln!(
+                summary,
+                "| {kit} vs {} | 20/20 {requirement} {target:.2}× | {hits}/20{minimum} | {} |",
+                corpus::NG,
+                gate(ok)
+            )
+            .unwrap();
+            if hits == cases.len() {
+                continue;
+            }
+            writeln!(below, "\n### {kit} cases below {target:.2}×\n").unwrap();
+            write!(below, "| Circuit |").unwrap();
+            for i in 1..=self.repeats {
+                write!(below, " Run {i} |").unwrap();
+            }
+            writeln!(below, " Median Zams | Median ngspice | Speedup |").unwrap();
+            writeln!(below, "| --- |{}", " ---: |".repeat(self.repeats + 3)).unwrap();
+            for (name, t) in cases.into_iter().filter(|(_, t)| !meets(t.speedup)) {
+                write!(below, "| `{name}` |").unwrap();
+                for &[a, b] in &t.runs {
+                    write!(below, " {:.6}× |", b as f64 / a as f64).unwrap();
+                }
+                writeln!(
+                    below,
+                    " {:.6} ms | {:.6} ms | {:.6}× |",
+                    t.zams_ns / 1e6,
+                    t.reference_ns / 1e6,
+                    t.speedup
+                )
+                .unwrap();
+            }
+        }
+        (all, summary, below)
+    }
+
     fn render(&self, faults: usize) -> (String, String) {
         let mut counts = Vec::new();
         let mut kits = String::new();
@@ -144,6 +350,7 @@ impl Report {
         let mut points = 0;
         let mut compared = 0;
         let mut worst = 0f64;
+        let mut worst_case = "—".to_owned();
         for row in &self.rows {
             let name = &row.name;
             let state = match row.state {
@@ -155,34 +362,73 @@ impl Report {
             if matches!(row.state, State::Fail | State::Nonconverged) {
                 writeln!(failures, "\n`{} / {name}` — {state}", row.group).unwrap();
             }
-            let metric = |key| row.metrics.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+            let metric = |key| row.metric(key);
             match row.group.as_str() {
                 "DC divider" => writeln!(engines, "| {name} | {state} |").unwrap(),
                 "*match" => {
+                    let speed = self
+                        .timings
+                        .iter()
+                        .find(|t| t.reference == "naive MC" && t.name == *name)
+                        .map_or_else(|| "—".into(), |t| format!("{:.6}×", t.speedup));
                     if let (Some(n), Some(a), Some(b)) =
                         (metric("runs"), metric("sigma"), metric("mc_sigma"))
                     {
                         writeln!(
                             projections,
-                            "| `{name}` | {n} | {a:.6e} | {b:.6e} | {state} |"
+                            "| `{name}` | {n} | {a:.6e} | {b:.6e} | {speed} | {state} |"
                         )
                         .unwrap();
                     } else {
-                        writeln!(projections, "| `{name}` | — | — | — | {state} |").unwrap();
+                        writeln!(projections, "| `{name}` | — | — | — | {speed} | {state} |")
+                            .unwrap();
                     }
                 }
                 "SG13G2" | "SKY130" => {
                     if let (Some(n), Some(err)) = (metric("points"), metric("max_error_v")) {
                         points += n as usize;
                         compared += 1;
-                        worst = worst.max(err);
+                        if compared == 1 || err > worst {
+                            worst = err;
+                            worst_case = format!("{} mV on `{}/{name}`", 1e3 * err, row.group);
+                        }
                     }
                 }
                 _ => unreachable!(),
             }
         }
+        let [vac_pass, vac_fail, vac_skip] = Self::tally(&self.comparisons);
+        let mut three_way = String::new();
+        for row in &self.comparisons {
+            let peak = |key| {
+                row.metric(key)
+                    .map_or_else(|| "—".into(), |x| format!("{x:.6e}"))
+            };
+            let state = match row.state {
+                State::Pass => "pass",
+                State::Skip => "skipped",
+                _ => "fail",
+            };
+            writeln!(
+                three_way,
+                "| `{}` | {} | {} | {} | {} | {state} |",
+                row.name,
+                row.group,
+                row.metric("points").unwrap_or_default(),
+                peak("ngspice_max_error_v"),
+                peak("vacask_max_error_v")
+            )
+            .unwrap();
+        }
+        let comparisons = self
+            .comparisons
+            .iter()
+            .map(Row::json)
+            .collect::<Vec<_>>()
+            .join(",\n      ");
         let ok = self.passed(faults);
         let seed = mismatch::SEED;
+        let repeats = self.repeats;
         let cases = self
             .rows
             .iter()
@@ -196,8 +442,16 @@ impl Report {
   "passed":{ok},
   "totals":{{"pass":{total_pass},"fail":{total_fail},"skip":{total_skip}}},
   "detected_deliberate_faults":{faults},
-  "mismatch":{{"seed":{seed},"min_speedup":100,"sigma_rtol":0.05,"repeats":3}},
+  "mismatch":{{"seed":{seed},"min_speedup":100,"sigma_rtol":0.05,"repeats":{repeats}}},
   "tier_a":{{"passed":{passed},"total":60,"min_converged":57,"threads":[1,20],"voltage_passed":{compared},"samples":{points},"atol_v":0.002}},
+  "three_way":{{
+    "engines":["zams","ngspice-47 KLU","VACASK 0.3.4"],
+    "threads":1,"atol_v":0.002,
+    "counts":{{"pass":{vac_pass},"fail":{vac_fail},"skip":{vac_skip}}},
+    "cases":[
+      {comparisons}
+    ]
+  }},
   "counts":{{
     {counts}
   }},
@@ -212,8 +466,42 @@ impl Report {
         } else {
             String::new()
         };
+        let (speed_ok, speed_gates, below) = self.foundry_gates();
+        let match_pass = self.counts("*match")[0];
+        let match_min = self
+            .timings
+            .iter()
+            .filter(|t| t.reference == "naive MC")
+            .map(|t| t.speedup)
+            .reduce(f64::min)
+            .map_or_else(String::new, |x| format!(", minimum {x:.6}×"));
+        let vac_peak = self
+            .comparisons
+            .iter()
+            .filter_map(|row| Some((row.metric("vacask_max_error_v")?, &row.name)))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or_else(String::new, |(v, name)| {
+                format!(" Peak error vs VACASK was {} mV on `{name}`.", v * 1e3)
+            });
+        let vac_ok = [vac_pass, vac_fail, vac_skip] == [41, 0, 0];
+        let accurate = compared == 40 && worst <= 0.002;
+        let promote = ok && passed == 60 && speed_ok && vac_ok && accurate;
         let mut md = format!(
             include_str!("status.md.in"),
+            promotion = if promote { "passed" } else { "blocked" },
+            complete = gate(passed == 60),
+            speed_gates = speed_gates,
+            below = below,
+            worst_case = worst_case,
+            accurate = gate(accurate),
+            match_pass = match_pass,
+            match_min = match_min,
+            match_gate = gate(match_pass == 5),
+            vac_gate = gate(vac_ok),
+            vac_peak = vac_peak,
+            fault_gate = gate(faults == FAULTS),
+            warmup = self.warmup,
+            repeats = repeats,
             verdict = if ok { "PASS" } else { "FAIL" },
             total_pass = total_pass,
             total_fail = total_fail,
@@ -221,6 +509,10 @@ impl Report {
             faults = faults,
             FAULTS = FAULTS,
             engines = engines,
+            three_way = three_way,
+            vac_pass = vac_pass,
+            vac_fail = vac_fail,
+            vac_skip = vac_skip,
             seed = seed,
             projections = projections,
             kits = kits,
@@ -238,7 +530,14 @@ impl Report {
 
     pub fn publish(&self, out: &Path, faults: usize) -> Result<(String, String)> {
         let (json, md) = self.render(faults);
-        let times = format!("[\n  {}\n]\n", self.timings.join(",\n  "));
+        let times = format!(
+            "[\n  {}\n]\n",
+            self.timings
+                .iter()
+                .map(Timing::json)
+                .collect::<Vec<_>>()
+                .join(",\n  ")
+        );
         fs::create_dir_all(out)?;
         fs::write(out.join("status.json"), &json)?;
         fs::write(out.join("timings.json"), times)?;
@@ -280,7 +579,11 @@ mod tests {
     use super::*;
 
     fn fixture() -> Report {
-        let mut report = Report::default();
+        let mut report = Report {
+            vacask_absent: true,
+            repeats: 1,
+            ..Report::default()
+        };
         for name in ["zams", "ngspice-47 KLU", "VACASK"] {
             let mut row = Row::new("DC divider", name);
             if name == "VACASK" {
@@ -313,15 +616,20 @@ mod tests {
         assert_eq!(parsed["cases"].array()[3]["name"].string(), "dcmatch");
         assert!(md.contains("67 passed · 0 failed · 1 skipped"));
         assert!(md.contains("| SG13G2 | 30 | 0 | 0 |"));
-        assert!(md.contains("| `dcmatch` | 1024 | 1.000000e-2 | 1.020000e-2 | pass |"));
-        assert!(md.contains("detected deliberate faults: 6"));
+        assert!(md.contains("| `dcmatch` | 1024 | 1.000000e-2 | 1.020000e-2 | — | pass |"));
+        assert!(md.contains("| Deliberate faults | 6/6 detected | 6/6 detected | Pass |"));
         assert!(md.contains(&hash(&data)));
         let (body, seal) = md.split_once("<!-- sha256: ").unwrap();
         assert_eq!(seal, format!("{} -->\n", hash(body)));
         assert!(!md.contains("Tier-B") && !data.contains("Tier-B"));
         report.time("dcmatch", "naive MC", 2, 214);
-        assert_eq!(json::parse(&report.timings[0])["speedup"].number(), 107.);
-        assert_eq!(report.render(6), (data, md));
+        assert_eq!(
+            json::parse(&report.timings[0].json())["speedup"].number(),
+            107.
+        );
+        let (same_data, timed) = report.render(6);
+        assert_eq!(same_data, data);
+        assert!(timed.contains("107.000000× | pass |"));
     }
 
     #[test]
@@ -340,6 +648,101 @@ mod tests {
         report.rows[8].state = State::Fail;
         assert!(!report.passed(6));
         assert!(report.render(6).1.contains("**FAIL**"));
+    }
+
+    #[test]
+    fn optional_comparisons_have_separate_counts_and_gate_real_failures() {
+        let mut report = fixture();
+        let mut row = Row::new("psp103.osdi", "SG13G2/transfer");
+        row.input("load psp103.osdi");
+        row.metrics.extend([
+            ("points", 9.),
+            ("ngspice_max_error_v", 1e-6),
+            ("vacask_max_error_v", 2e-6),
+        ]);
+        report.three_way(row, Ok(()));
+        let mut skip = Row::new("bsim4_ecl.osdi", "SKY130/bandgap");
+        skip.state = State::Skip;
+        report.three_way(skip, Ok(()));
+        let (json, md) = report.render(6);
+        let data = json::parse(&json);
+        assert!(report.passed(6));
+        report.vacask_absent = false;
+        report.rows[2].state = State::Pass;
+        assert!(!report.passed(6), "a present VACASK must never skip ECL");
+        report.comparisons[1].state = State::Pass;
+        assert!(report.passed(6));
+        assert_eq!(data["three_way"]["counts"]["pass"].number(), 1.);
+        assert_eq!(data["three_way"]["counts"]["skip"].number(), 1.);
+        assert_eq!(data["tier_a"]["total"].number(), 60.);
+        assert_eq!(data["tier_a"]["passed"].number(), 60.);
+        assert_eq!(data["tier_a"]["samples"].number(), 0.);
+        assert!(md.contains("VACASK 0.3.4") && md.contains("SKY130/bandgap"));
+        assert!(md.contains(&hash(&json)));
+        report.three_way(
+            Row::new("psp103.osdi", "SG13G2/buffer"),
+            Err("/host/dir/dut.sim aborted".into()),
+        );
+        assert!(!report.passed(6));
+        let (json, md) = report.render(6);
+        assert!(!json.contains("/host/") && !md.contains("/host/"));
+        assert_eq!(
+            json::parse(&json)["three_way"]["counts"]["fail"].number(),
+            1.
+        );
+    }
+
+    #[test]
+    fn warmup_excluded_and_medians_use_independent_columns() -> Result<()> {
+        let mut pairs = [[999, 1], [5, 900], [7, 100], [1, 600]].into_iter();
+        let report = Report::measure(1, 3, |r| {
+            let [a, b] = pairs.next().unwrap();
+            let mut row = Row::new("*match", "dcmatch");
+            row.metrics
+                .extend([("runs", 100.), ("sigma", 1.), ("mc_sigma", 1.)]);
+            r.record(row, Ok(()));
+            r.time("dcmatch", "naive MC", a, b);
+            r.time("SKY130/test", corpus::NG, a, a);
+            Ok(())
+        })?;
+        let t = json::parse(&report.timings[0].json());
+        assert_eq!(t["runs_ns"].array().len(), 3);
+        assert_eq!(t["runs_ns"].array()[0].at(0), 5.);
+        assert_eq!(t["runs_ns"].array()[1].at(1), 100.);
+        assert_eq!(t["zams_ns"].number(), 5.);
+        assert_eq!(t["reference_ns"].number(), 600.);
+        assert_eq!(t["speedup"].number(), 120.);
+        let (data, md) = report.render(6);
+        assert_eq!(json::parse(&data)["mismatch"]["repeats"].number(), 3.);
+        for text in [
+            "## Promotion gates",
+            "### SKY130 cases below 1.20×",
+            "| Run 1 | Run 2 | Run 3 | Median Zams",
+            "120.000000× | pass |",
+            "--warmup 1 --repeats 3",
+            "reltol=1e-6",
+            "abstol=1e-12",
+            "reltol=5e-5",
+        ] {
+            assert!(md.contains(text), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn even_medians_and_repeat_failures() -> Result<()> {
+        let mut r = Report::default();
+        r.time("test", corpus::NG, 1, 4);
+        r.time("test", corpus::NG, 2, 5);
+        assert_eq!(r.timings[0].speedup, 3.);
+        let mut index = 0;
+        assert!(Report::measure(1, 1, |r| {
+            index += 1;
+            r.record(Row::new("SKY130", &index.to_string()), Ok(()));
+            Ok(())
+        })
+        .is_err());
+        Ok(())
     }
 
     #[test]

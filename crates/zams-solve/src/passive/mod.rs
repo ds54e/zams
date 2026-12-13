@@ -51,6 +51,8 @@ pub struct PassiveModel {
     direct: Vec<f64>,
     modes: Vec<Mode>,
     scale: f64,
+    // A matched, reciprocal static core transports each launch in one flight.
+    delay_tap: Option<segmented::WaveTap>,
     // Dispersive lines have a local reflection and a delayed transmission.
     through: Option<Through>,
     // Physical frequency response for channels synthesized from a distributed line.
@@ -102,6 +104,7 @@ impl PassiveModel {
             direct,
             modes,
             scale: 1.,
+            delay_tap: None,
             through,
             rlgc: None,
         };
@@ -109,6 +112,14 @@ impl PassiveModel {
             model.check_delayed_passivity(line.td)?;
         } else {
             model.enforce()?;
+            // Collapse the two reference planes only when neither can
+            // reflect. Use the enforced gain, including any passivity scaling.
+            if let [0., forward, reverse, 0.] = model.direct[..] {
+                let td = model.delays[0] + model.delays[1];
+                if model.modes.is_empty() && forward == reverse && td.is_finite() && td > 0. {
+                    model.delay_tap = Some((td, 0., forward));
+                }
+            }
         }
         Ok(model)
     }

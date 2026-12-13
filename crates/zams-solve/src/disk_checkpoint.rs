@@ -28,7 +28,7 @@ impl Decoder<'_> {
 }
 
 impl Simulator {
-    fn disk_template(&self) -> Result<PortableCheckpoint> {
+    fn disk_template(&self) -> Result<(PortableCheckpoint, Option<crate::TralImage>)> {
         if !self.guards.is_empty()
             || !self.circuit.drivers.is_empty()
             || !self.circuit.transitions.is_empty()
@@ -49,15 +49,16 @@ impl Simulator {
     /// Include caller-owned continuation data (for example, measurement integrals)
     /// in the same checksummed image as the numerical state.
     pub fn save_analog_with_context(&self, out: impl Write, context: &[u8]) -> Result<()> {
-        self.write_disk(out, context, &self.disk_template()?)
+        let (cp, tral) = self.disk_template()?;
+        self.write_disk(out, context, &cp, tral.as_ref())
     }
 
     pub(crate) fn save_bridge_group(&self) -> Result<Vec<u8>> {
-        let cp = self.capture_checkpoint(&[])?;
+        let (cp, tral) = self.capture_checkpoint(&[])?;
         let mut context = Encoder(Vec::new());
         cp.encode_boundary(&mut context, self.circuit.norton_ports())?;
         let mut bytes = Vec::new();
-        self.write_disk(&mut bytes, &context.0, &cp)?;
+        self.write_disk(&mut bytes, &context.0, &cp, tral.as_ref())?;
         Ok(bytes)
     }
 
@@ -66,6 +67,7 @@ impl Simulator {
         mut out: impl Write,
         context: &[u8],
         cp: &PortableCheckpoint,
+        tral: Option<&crate::TralImage>,
     ) -> Result<()> {
         let mut w = Encoder(MAGIC.to_vec());
         for v in [
@@ -89,8 +91,8 @@ impl Simulator {
         for channel in self.circuit.channels.iter() {
             channel.encode(&mut w);
         }
-        w.flag(cp.tral.is_some());
-        if let Some(image) = &cp.tral {
+        w.flag(tral.is_some());
+        if let Some(image) = tral {
             image.encode(&mut w);
         }
         let ts = self.tral_stats();
@@ -233,7 +235,7 @@ impl Simulator {
     }
 
     fn read_analog(&mut self, mut input: impl Read, prepared: bool) -> Result<Vec<u8>> {
-        let cp = self.disk_template()?;
+        let (cp, _) = self.disk_template()?;
         let mut bytes = Vec::new();
         input
             .read_to_end(&mut bytes)
@@ -242,7 +244,7 @@ impl Simulator {
     }
 
     pub(crate) fn restore_bridge_group(&mut self, bytes: &[u8], ramps: &mut Decoder) -> Result<()> {
-        let cp = self.capture_checkpoint(&[])?;
+        let (cp, _) = self.capture_checkpoint(&[])?;
         let circuit = self.circuit.clone();
         self.read_disk(bytes, true, cp, |cp, context| {
             cp.decode_boundary(context, circuit.norton_ports(), ramps)
@@ -285,7 +287,7 @@ impl Simulator {
         for channel in Arc::make_mut(&mut circuit.channels) {
             channel.decode(&mut r, cp.time, launch_events)?;
         }
-        cp.tral = r
+        let tral = r
             .flag()?
             .then(|| self.circuit.decode_tral(&mut r))
             .transpose()?;
@@ -412,8 +414,40 @@ impl Simulator {
             return Err(invalid());
         }
         let result = context(&mut cp, r.0)?;
-        self.install_checkpoint(&cp, circuit);
+        self.install_checkpoint(&cp, circuit, tral);
         self.circuit.restore_tral_stats(tral_stats);
         Ok(result)
     }
+}
+
+#[test]
+fn delayed_modulation_rejects_legacy_pre_delay_checkpoint() -> Result<()> {
+    // Parameter hashes from the same decks before the zero-before-TD tag.
+    for (name, legacy) in [
+        ("AM", 0x9daf_d742_04de_47be),
+        ("SFFM", 0x5e91_2139_ec5f_08af),
+    ] {
+        let deck = crate::parse_spice_str(
+            &format!("burst\nV1 out 0 {name}(2 1 3 1 2 .25)\nR1 out 0 1\n.tran .01 .5"),
+            None,
+        )?;
+        let mut sim = Simulator::new(
+            unsafe { deck.build_circuit()? },
+            deck.transient_config()?,
+            vec![],
+            true,
+        )?;
+        let (mut cp, tral) = sim.disk_template()?;
+        let mut bytes = Vec::new();
+        sim.write_disk(&mut bytes, &[], &cp, tral.as_ref())?;
+        sim.restart_analog(bytes.as_slice())?;
+        cp.static_params_hash = legacy;
+        bytes.clear();
+        sim.write_disk(&mut bytes, &[], &cp, tral.as_ref())?;
+        let err = sim.restart_analog(bytes.as_slice()).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("circuit or configuration mismatch"));
+    }
+    Ok(())
 }

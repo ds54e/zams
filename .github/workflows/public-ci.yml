@@ -43,7 +43,7 @@ jobs:
       - name: Check the release CLI version
         run: |
           cargo build --release --offline --locked -p zams-cli
-          test "$(./target/release/zams --version)" = "zams 0.3.0"
+          test "$(./target/release/zams --version)" = "zams 0.2.0"
       - name: Verify the published benchmark report
         run: ./target/release/zams-bench --verify
       - name: Check the Floquet RC ring

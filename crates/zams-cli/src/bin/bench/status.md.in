@@ -1,24 +1,54 @@
-# zams public benchmark
+# Zams public benchmark
 
-**{verdict}** · {total_pass} passed · {total_fail} failed · {total_skip} skipped
+Benchmark **{verdict}** · {total_pass} passed · {total_fail} failed · {total_skip} skipped
 
-detected deliberate faults: {faults} of {FAULTS}
+**Promotion {promotion}.** The benchmark verdict excludes foundry speed. Promotion also requires complete coverage and no VACASK skips.
 
 Run `./scripts/zams-bench.sh --verify` from the repository root to check the SHA-256 hashes of this report, the [case results and input hashes](status.json) and the [host-dependent timings](timings.json). Verification requires no model downloads. To repeat the simulations, follow the [reproduction steps](provenance.md#published-evidence).
 
-## Simulator comparison
+## Promotion gates
+
+| Check | Required | Measured | Result |
+| --- | --- | --- | --- |
+| Tier-A convergence | 60/60 | {passed}/60 | {complete} |
+{speed_gates}| Peak error vs ngspice-47 KLU | ≤ 2.0 mV | {worst_case} | {accurate} |
+| 1 vs 20 threads | 0 ULP | {passed}/60 byte-identical successful outputs | {complete} |
+| VACASK 0.3.4 | No skips | {vac_pass}/41 passed, {vac_skip} skipped | {vac_gate} |
+| `*match` vs naive Monte Carlo | 5/5 at least 100× | {match_pass}/5{match_min} | {match_gate} |
+| Deliberate faults | {FAULTS}/{FAULTS} detected | {faults}/{FAULTS} detected | {fault_gate} |
+{below}
+## Measurement procedure
+
+Run `./scripts/zams-bench.sh --warmup {warmup} --repeats {repeats}` with the two-kit bundle. Each run covers the full corpus and uses the same mismatch seed. The runner checks that case results and input hashes agree across runs. It excludes warm-up timings from the medians.
+
+Each `runs_ns` entry in [timings.json](timings.json) pairs the one-thread Zams and reference process times in run order, including startup and output. Speedup divides the median reference time by the median Zams time. Gates use unrounded values.
+
+## DC divider
 
 The DC sweep checks 1,001 divider voltages at a gain of 0.5.
 
 | Engine | Result |
 | --- | --- |
 {engines}
+## 3-way comparison of Zams, ngspice-47 KLU and VACASK 0.3.4
+
+VACASK comparisons · {vac_pass} passed · {vac_fail} failed · {vac_skip} skipped
+
+The table shows peak absolute voltage differences from Zams on the same grid (2 mV limit). The [one-thread timings](timings.json) include process startup and output. VACASK reads a native deck generated before timing and uses the same OSDI file as Zams. ngspice uses native BSIM4 for SKY130.
+
+On the foundry decks, Zams and ngspice use `reltol=1e-6`, `abstol=1e-14` and `vntol=1e-9`. VACASK uses the same settings for SG13G2. For SKY130, VACASK uses `abstol=1e-12` to accommodate roundoff in the access resistances, DC `reltol=1e-6` and transient `reltol=5e-5` to prevent time step collapse. The voltage tolerance and transient step limits are unchanged.
+
+Only an absent VACASK executable skips comparisons. A failed probe or simulation fails the benchmark. These comparisons leave the Tier-A count unchanged.{vac_peak}
+
+| Circuit | Model | Points | ngspice (V) | VACASK (V) | VACASK result |
+| --- | --- | ---: | ---: | ---: | --- |
+{three_way}
 ## Mismatch speed and accuracy
 
-Each `*match` command must reach at least 100× speedup over naive Monte Carlo (seed {seed}, one thread, median of three). The sample standard deviation must fall within 5% of the projected σ.
+Each `*match` command must reach at least 100× speedup over naive Monte Carlo (seed {seed}, one thread). The sample standard deviation must fall within 5% of the projected σ.
 
-| Command | Trials | Projected σ | MC σ | Gate |
-| --- | ---: | ---: | ---: | --- |
+| Command | Trials | Projected σ | MC σ | Speedup | Gate |
+| --- | ---: | ---: | ---: | ---: | --- |
 {projections}
 ## Tier-A foundry results
 

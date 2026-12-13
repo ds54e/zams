@@ -338,6 +338,9 @@ pub(super) fn run(
     }
     let (fund, k) = prepare(deck, flags)?;
     let card = deck.rf.hb_readouts.get("hbnoise");
+    let source = flags
+        .get("--source")
+        .or_else(|| card.and_then(|c| c.source.as_ref()));
     let top = flags
         .get("--top-k")
         .map(|v| v.parse::<usize>())
@@ -356,15 +359,15 @@ pub(super) fn run(
     if rf && h.is_none() {
         return Err("--nf requires an explicit reference sideband (--ref-sideband H)".into());
     }
-    let reference = band(h.unwrap_or(0), k)?;
-    let source = flags
-        .get("--source")
-        .or_else(|| card.and_then(|c| c.source.as_ref()));
+    // Only references index the transfer table. Attribution uses the finer FFT grid.
+    let reference = (source.is_some() || rf)
+        .then(|| band(h.unwrap_or(0), k))
+        .transpose()?;
     let limit = card.filter(|_| !rf).and_then(|c| c.limit);
     if limit.is_some_and(|m| m > k) {
         return Err("maxsideband exceeds HB order".into());
     }
-    let filter = h.filter(|_| source.is_none() && !rf);
+    let filter = h.filter(|_| reference.is_none());
     let ranked = top.is_some_and(|v| v > 0) || filter.is_some() || limit.is_some();
     if flicker && (ranked || rf) {
         return Err("flicker PNoise does not support sideband filtering or noise figure".into());
@@ -449,7 +452,7 @@ pub(super) fn run(
     };
     for hz in frequencies(deck, flags, "--pnoise", grid)? {
         let xf = (ranked || source.is_some() || rf)
-            .then(|| circuit.hb_pxf(&hb, hz, (output, GROUND)))
+            .then(|| circuit.hb_noise_transfers(&hb, hz, (output, GROUND)))
             .transpose()?;
         let mut attribution = xf
             .as_ref()
@@ -515,7 +518,7 @@ pub(super) fn run(
             )?
         } else {
             let mut row = format!("{hz},{total},\"{units}\",{}", point.half_band_psd);
-            if let Some(source) = source {
+            if let (Some(source), Some(reference)) = (source, reference) {
                 let xf = xf.as_ref().unwrap();
                 let (i, (_, unit)) = xf
                     .sources

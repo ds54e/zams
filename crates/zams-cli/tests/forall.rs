@@ -81,3 +81,12 @@ fn fractional_picosecond_samples_cannot_share_an_analog_world() {
     );
     assert!(!message.contains("independent="));
 }
+
+#[test]
+fn partial_line_before_check_preserves_failures() {
+    let out = run_sv("tests/forall/partial.sv", &[]);
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("failing_executions=2"), "{log}");
+    assert!(log.contains(" independent=false"), "{log}");
+}

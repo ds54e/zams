@@ -3,6 +3,14 @@ use super::{checkpoint, islands, AnalogSolverBridge, Node, PhysTime, Result, SvT
 use std::io::Read;
 use zams_solve::{voltage, CommittedSegment, Quadratic, GROUND};
 
+// Independent binary64 interpolations can place the same physical root
+// a few ULPs apart in 64.64 time. Compare in fixed point so large epochs
+// never round distinct ticks together. Keep the original times for jitter.
+pub(super) fn coincident(a: PhysTime, b: PhysTime) -> bool {
+    let tolerance = a.0.max(b.0) >> (f64::MANTISSA_DIGITS - 3);
+    a.0.abs_diff(b.0) <= tolerance.min(zams_api::ONE_TICK / 1024)
+}
+
 pub(super) struct Request {
     pub node: String,
     pub reference: Option<String>,
@@ -114,7 +122,7 @@ pub(super) struct Meter {
     pub(super) nodes: [Node; 2],
     threshold: f64,
     rising: bool,
-    window: std::ops::RangeInclusive<PhysTime>,
+    window: [PhysTime; 2],
     quantum: Tick,
     // The last strictly nonzero side survives exact zeros, shared endpoints and seals.
     crossings: Crossings,
@@ -157,7 +165,7 @@ impl Meter {
             nodes: [node, reference],
             threshold: request.threshold,
             rising: request.rising,
-            window: start..=end,
+            window: [start, end],
             quantum,
             crossings: Default::default(),
             stats: Statistics {
@@ -173,7 +181,7 @@ impl Meter {
             - solver.group_voltage_at(self.group, at, n)?;
         self.crossings
             .sample(at, v - self.threshold, &mut |at, high| {
-                if high == self.rising && self.window.contains(&at) {
+                if high == self.rising && in_window(at, self.window) {
                     self.stats.edge(at, self.quantum);
                 }
             });
@@ -186,12 +194,16 @@ impl Meter {
             s,
             |x| voltage(x, p) - voltage(x, n) - self.threshold,
             &mut |at, high| {
-                if high == self.rising && self.window.contains(&at) {
+                if high == self.rising && in_window(at, self.window) {
                     self.stats.edge(at, self.quantum);
                 }
             },
         );
     }
+}
+
+fn in_window(at: PhysTime, [start, end]: [PhysTime; 2]) -> bool {
+    (at >= start || coincident(at, start)) && (at <= end || coincident(at, end))
 }
 
 /// The last nonzero side carries through an exact root at a shared endpoint.
@@ -342,6 +354,21 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_roundoff_does_not_merge_resolvable_edges() {
+        let start = PhysTime::at(SvTick(16));
+        let end = PhysTime::at(SvTick(136));
+        let just_before = PhysTime::from_sec(16. - 1e-6, 1.).unwrap();
+        let just_after = PhysTime::from_sec(136. + 1e-6, 1.).unwrap();
+        assert!(!in_window(just_before, [start, end]));
+        assert!(!in_window(just_after, [start, end]));
+        assert!(!coincident(just_before, start));
+        assert!(!coincident(
+            PhysTime::at(SvTick(u64::MAX - 1)),
+            PhysTime::at(SvTick(u64::MAX))
+        ));
+    }
 
     #[test]
     fn clipped_roots_tangencies_and_seal_jumps() {

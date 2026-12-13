@@ -1,4 +1,4 @@
-# Five circuits to try with zams
+# Five circuits to try with Zams
 
 Run these commands from this directory with `zams` on your path. All five use built-in analog devices. The SAR also uses Icarus Verilog (`iverilog` and `vvp`). Choose fresh recording paths when repeating the waveform and co-simulation examples.
 

@@ -957,7 +957,7 @@ and a successful simulator exit before publishing the files. Both outputs requir
 the wave is published, the command reports the conflict and leaves the wave in place. Set `--threads`
 to an analog solver worker budget from 1 through 20.
 
-### AH2 active RTL profile
+### Active RTL profile
 
 The `benches/active_controller.sv` DUT clocks 257 live 32-bit lanes and
 reduces their taps onto a loaded analog pad. The table records one event-mode
@@ -1175,9 +1175,7 @@ profile buckets other than `sv_wait_io_ms`.
 The adaptive mesh produced 6,734 SAR rows and 7,773 CP-PLL rows. All event
 bytes matched between grids and worker budgets. The SAR hash was
 `fd0a60fcabf404a8` and the CP-PLL hash was `721f6cbb47ba7d29`. Every column
-matched bit for bit at the 35 and 71 shared timestamps, respectively. The
-uniform wave and log also matched the pre-change executable in sampled and
-event modes at both budgets.
+matched bit for bit at the 35 and 71 shared timestamps, respectively.
 
 ```sh
 python3 crates/zams-cli/benches/cosim_grids.py "$CARGO_TARGET_DIR/debug/zams" "$ZAMS_OSDI_DIR"

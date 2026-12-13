@@ -59,7 +59,7 @@ use crate::{
     },
     driver_breaks::Drivers,
     error,
-    linear::{all_rows, Backend, Factorization, Matrix, Metrics},
+    linear::{all_rows, Backend, Factorization, Matrix, Metrics, DENSE_MAX},
     PortReports, Result, SsL2e,
 };
 pub(crate) use osdi::{is_fatal_osdi_error, native_error};
@@ -150,6 +150,11 @@ impl PulseWaveform {
         } else {
             end
         }
+    }
+
+    fn periodic_start(&self) -> f64 {
+        // A delay inside the preceding low plateau is just a phase shift.
+        self.delay - (self.period - self.active_duration())
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -462,6 +467,8 @@ struct RfPort {
     p: Node,
     n: Node,
     z0: f64,
+    dc: f64,
+    conductance_index: usize,
 }
 
 impl RfPort {
@@ -657,9 +664,15 @@ impl CircuitBuilder {
             return Err(error("invalid RF reference impedance or DC voltage"));
         }
         let index = self.rf_ports.len();
+        self.rf_ports.push(RfPort {
+            p,
+            n,
+            z0,
+            dc,
+            conductance_index: self.linear_branches.len(),
+        });
         self.stamp_vccs(p, n, p, n, z0.recip());
         self.current(n, p, Source::Dc(dc / z0));
-        self.rf_ports.push(RfPort { p, n, z0 });
         Ok(index)
     }
     pub fn capacitor(&mut self, p: Node, n: Node, c: f64) {
@@ -1195,7 +1208,11 @@ impl CircuitBuilder {
         self.bjts.push(bjt);
         self.bjts.len() - 1
     }
-    pub fn mos1(&mut self, m: Mos1) -> usize {
+    pub fn mos1(&mut self, mut m: Mos1) -> usize {
+        if let Some(temp) = self.temp_c {
+            m.tnom = m.tnom.or(self.tnom);
+            m = m.at_temperature(temp);
+        }
         self.device(Box::new(m))
     }
     pub fn nonlinear_diode(&mut self, d: NonlinearDiode) -> usize {
@@ -1455,6 +1472,16 @@ impl CircuitBuilder {
                 .chain(self.channels.iter().filter_map(|c| c.flight_time()))
                 .fold(f64::INFINITY, f64::min),
             wave_rows: self.channels.iter().map(|c| c.waves.clone()).collect(),
+            dc_prediction: traits.nonlinear()
+                && !self.controlled_sources
+                && self.switches.is_empty()
+                && self.bjts.is_empty()
+                && self.devices.iter().all(|d| d.0.allows_dc_prediction())
+                && self
+                    .libraries
+                    .recipes
+                    .iter()
+                    .all(|(r, _)| r.terminals.len() <= 2),
             passive_rlc: self.tlines.is_empty()
                 && self.delay_taps.is_empty()
                 && self.channels.is_empty()
@@ -1469,6 +1496,14 @@ impl CircuitBuilder {
             tolerances: self.tolerances.unwrap_or([1e-4, 1e-12, 1e-6]),
             layouts: layouts.into(),
             stateful,
+            limiter_only: stateful
+                && self.devices.is_empty()
+                && self.diodes.is_empty()
+                && self.arenas.iter().all(|a| {
+                    a.stateless_instance()
+                        && a.purity_report().periodic_memoryless()
+                        && a.purity_report().time_independent
+                }),
             recipes: self.libraries.recipes.into(),
             checkpoint_key: Default::default(),
             ic_nodes: self.ic_nodes,
@@ -1602,6 +1637,7 @@ struct Core {
     line_bound: f64,
     wave_rows: Vec<Arc<[Node]>>,
     passive_rlc: bool,
+    dc_prediction: bool,
     temperature: f64,
     norton_ports: Vec<NortonPort>,
     rf_ports: Vec<RfPort>,
@@ -1624,6 +1660,7 @@ struct Core {
     native_stamps: std::sync::OnceLock<Arc<osdi::StampPlan>>,
     ic_nodes: Vec<Node>,
     stateful: bool,
+    limiter_only: bool,
     recipes: Arc<[(osdi::ArenaRecipe, zams_osdi::PurityReport)]>,
     checkpoint_key: std::sync::OnceLock<Result<(u64, u64)>>,
     physical_unknowns: usize,
@@ -1980,7 +2017,11 @@ impl PreparedDevice {
     }
 }
 fn requires_numeric_dispatch(plan: &Backend, a: &Matrix) -> bool {
-    matches!(plan, Backend::Schur { .. }) || a.nnz() == 3 * a.dim() - 2
+    matches!(plan, Backend::Schur { .. })
+        || ((a.dim() > DENSE_MAX || matches!(plan, Backend::Sparse))
+            && a.dim() >= 3
+            && a.nnz() == 3 * a.dim() - 2
+            && (0..a.dim()).any(|i| a.row(i).len() == a.dim()))
 }
 
 struct CachedNewtonLu {
@@ -2052,6 +2093,7 @@ pub(crate) struct StageReport {
 }
 
 pub(crate) struct EndpointSample {
+    pub(crate) native: Option<crate::integrate::NativeImage>,
     pub(crate) charge: Vec<f64>,
     pub(crate) flow: Vec<f64>,
     pub(crate) bound_step: f64,
@@ -2084,8 +2126,12 @@ struct Workspace {
     limited: bool,
     dc_stats: DcStats,
     sparse: [Option<CachedNewtonLu>; 2],
+    // Promotion survives numeric cache invalidation, separately for jump
+    // projection and ordinary Newton matrices.
+    dense_promoted: [bool; 2],
     lu_calls: (u64, u64),
     linear_terms: Vec<(usize, usize, usize)>,
+    dc_leaves: Vec<dc::Leaf>,
     voltage_slots: Vec<usize>,
     line_dc: Vec<(usize, f64)>,
     line_local: Vec<(usize, f64)>,
@@ -2433,6 +2479,7 @@ impl Workspace {
             line_local,
             line_dc,
             norton_stamps,
+            dc_leaves: dc::Leaf::find(core, &pattern),
             matrix: pattern,
             base,
             charge_base: vec![0.; charge.len()],
@@ -2448,6 +2495,7 @@ impl Workspace {
             limited: false,
             dc_stats: Default::default(),
             sparse: [None, None],
+            dense_promoted: [false; 2],
             lu_calls: (0, 0),
             constant_devices: None,
             cached_schur: None,
@@ -2680,6 +2728,18 @@ impl Workspace {
         }
         self.direct_csc = false;
         if delta {
+            if matches!(eq, Equation::Dc(_))
+                && perturb.clean()
+                && circuit.switches.is_empty()
+                && circuit.drivers.is_empty()
+                && circuit.core.norton_ports.is_empty()
+                && !circuit.has_delay_history()
+                && circuit.channels.is_empty()
+            {
+                for leaf in &self.dc_leaves {
+                    leaf.reduce(entries, &mut self.rhs);
+                }
+            }
             for &(i, j, slot) in &self.linear_terms {
                 self.rhs[i] -= entries[slot].1 * x[j];
             }
@@ -2933,6 +2993,53 @@ impl Workspace {
         }))
     }
 
+    // Both direct CSC assembly and the solve must agree on the backend.
+    // A dense backward-error retry promotes this pattern for future stages.
+    fn use_cached_sparse(&self, a: &Matrix, plan: &Backend, nonlinear: bool, jump: bool) -> bool {
+        nonlinear
+            && (a.dim() > DENSE_MAX
+                || matches!(plan, Backend::Sparse)
+                || (self.native.is_some() && a.dim() >= 8)
+                || (matches!(plan, Backend::Auto) && self.dense_promoted[usize::from(jump)]))
+    }
+
+    // The unlimited, residual-only callback leaves the direct CSC
+    // Jacobian intact. Estimate the remaining correction with its factors.
+    // Keep the verified state and device history, never apply this estimate.
+    fn chord_converged(
+        &mut self,
+        eq: Equation,
+        sample: &VerifiedBalance,
+        y: &[f64],
+        small: impl Fn(usize, f64, f64) -> bool,
+    ) -> bool {
+        let Equation::Transient(k, history) = eq else {
+            return false;
+        };
+        let Some(lu) = self.sparse[0]
+            .as_mut()
+            .and_then(|f| f.factorization.sparse_numeric())
+        else {
+            return false;
+        };
+        let native = self.native.as_ref().unwrap();
+        let _stage = crate::profiling::Stage::Solve.enter();
+        let start = Instant::now();
+        for (i, rhs) in self.rhs.iter_mut().enumerate() {
+            let stored = k * (sample.builtin_charge[i] + native.q[i]);
+            *rhs = history.get(i).copied().unwrap_or(0.) - stored - sample.flow[i];
+        }
+        self.timing.chord_solves += 1;
+        let delta = lu.solve_csc(&self.matrix, &native.jr, &self.rhs, self.workers);
+        self.timing.lu_solve_time += start.elapsed();
+        delta.is_ok_and(|d| {
+            d.iter()
+                .zip(y)
+                .enumerate()
+                .all(|(i, (&change, &value))| small(i, change, value))
+        })
+    }
+
     fn solve_iteration(
         &mut self,
         eq: Equation,
@@ -2954,8 +3061,8 @@ impl Workspace {
                 |native| native.jr.as_slice(),
             )
         });
+        let sparse = self.use_cached_sparse(a, plan, nonlinear, jump);
         let cache = &mut self.sparse[usize::from(jump)];
-        let sparse = nonlinear && a.dim() > 32;
         // On the first iteration re-run dispatch for patterns where the star
         // or Schur decision depends on numerical values. A speculative solve
         // may previously have selected a sparse fallback for the same pattern.
@@ -3030,16 +3137,75 @@ impl Workspace {
         if factors.is_none() {
             let start = Instant::now();
             let _stage = crate::profiling::Stage::Factor.enter();
-            *factors = Some(Factorization::with_workers(a, plan, self.workers)?);
+            *factors = Some(Factorization::with_pivoting(
+                a,
+                plan,
+                self.workers,
+                self.native.is_some(),
+            )?);
             self.timing.lu_factor_time += start.elapsed();
         }
         let start = Instant::now();
         let _stage = crate::profiling::Stage::Solve.enter();
-        let solution = factors.as_mut().unwrap().solve(a, &self.rhs)?;
+        let fact = factors.as_mut().unwrap();
+        let dense = fact.is_dense();
+        // For non-native digital bridges the drive/rollback schedule must
+        // not change the arithmetic of a later dense solve. Reuse the exact
+        // numeric retry only when the same driven stamp fails its check.
+        let driven = self.native.is_none() && !self.drivers.is_empty();
+        let mut replay = if driven { fact.bridge_replay(a) } else { None };
+        if driven && dense {
+            if let Some(previous) = cache.as_mut().filter(|c| &c.backend == plan) {
+                let retry = &mut previous.factorization;
+                if retry.sparse_numeric().unwrap().same_values(a) {
+                    let candidate = replay.as_mut().unwrap_or(fact);
+                    let result = candidate.solve_checked(a, &self.rhs).or_else(|_| {
+                        self.timing.dense_fallbacks += 1;
+                        retry.solve(a, &self.rhs)
+                    });
+                    // A cached retry must leave the same guarded alternative
+                    // available as a freshly factored one.
+                    let result = if replay.is_some() {
+                        result.or_else(|e| fact.solve_checked(a, &self.rhs).map_err(|_| e))
+                    } else {
+                        result
+                    };
+                    self.timing.lu_solve_time += start.elapsed();
+                    return result;
+                }
+            }
+        }
+        // Preserve the bridge's sparse retry order as well as its dense one.
+        // Cache the factor that actually produced the accepted correction.
+        let solution = if let Some(mut candidate) = replay {
+            match candidate.solve(a, &self.rhs) {
+                Ok(solution) => {
+                    *fact = candidate;
+                    solution
+                }
+                Err(e) => fact.solve_checked(a, &self.rhs).map_err(|_| e)?,
+            }
+        } else {
+            fact.solve(a, &self.rhs)?
+        };
         self.timing.lu_solve_time += start.elapsed();
         drop(_stage);
-        if sparse {
+        // A rank warning can select sparse LU during factorization, before
+        // the first solve. Promote it just like a failed dense residual check.
+        let dense_retry = !sparse
+            && matches!(plan, Backend::Auto)
+            && a.dim() <= DENSE_MAX
+            && solution.1.sparse_fallback;
+        if dense_retry {
+            self.timing.dense_fallbacks += 1;
+            self.dense_promoted[usize::from(jump)] = nonlinear && !driven;
+        }
+        if sparse || (nonlinear && dense_retry) {
             let mut fact = factors.take().unwrap();
+            // The fallback belongs to this solve, not to future refactors.
+            if dense_retry && !driven {
+                fact.metrics.sparse_fallback = false;
+            }
             *cache = if let Some(num) = fact.sparse_numeric() {
                 self.lu_calls.0 += num.stats().factor_calls;
                 Some(CachedNewtonLu {
@@ -3300,6 +3466,15 @@ impl Circuit {
             electrical
         }
     }
+    // Storage Jacobian columns may differentiate flux with respect to a
+    // branch current (including mutual inductance), not a node voltage.
+    pub(crate) fn storage_state_atol(&self, column: usize, vntol: f64) -> f64 {
+        if self.source_branch(column) {
+            self.current_tolerance()
+        } else {
+            self.state_atol(column, vntol)
+        }
+    }
     fn residual_atol(&self, row: usize, electrical: f64) -> f64 {
         if self.core.thermal[row] {
             THERMAL_F_ATOL
@@ -3357,6 +3532,10 @@ impl Circuit {
 
     pub(crate) fn floating_charge_groups(&self) -> &[Vec<usize>] {
         &self.core.groups
+    }
+
+    pub(crate) fn charge_connections(&self) -> &[(Node, Node)] {
+        &self.core.caps
     }
 
     fn bias_jacobians(&self, t: f64, x: &[f64], analysis: Analysis) -> Result<(Matrix, Matrix)> {
@@ -3497,8 +3676,10 @@ impl Circuit {
                 .native
                 .as_ref()
                 .unwrap()
-                .snapshots()
-                .into()
+                .pool
+                .lock()
+                .unwrap()
+                .native_snapshot()
         })
     }
     pub(crate) fn native_restore(
@@ -3515,6 +3696,11 @@ impl Circuit {
                 .restore(image)?;
         }
         Ok(())
+    }
+    // These devices have limiter state, but their unlimited transient
+    // laws are independent of both time and the Newton trajectory.
+    pub(crate) fn limiter_only(&self) -> bool {
+        self.core.limiter_only
     }
     pub(crate) fn stateful(&self) -> bool {
         self.core.stateful
@@ -3693,8 +3879,10 @@ impl Circuit {
             Some(b) => (b.builtin_charge, Some((b.generation, b.flow, b.bound_step))),
             None => (self.builtin_charge(t, x, w.workers)?, None),
         };
-        let (flow, bound_step, truncation) = if let Some(n) = &mut w.native {
-            n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, false)?;
+        let (flow, bound_step, truncation, native) = if let Some(n) = &mut w.native {
+            let verified = checked_flow.as_ref().and_then(|b| b.0);
+            let (current, image) =
+                n.sample_endpoint(t, x, self.core.gmin, verified, self.stateful())?;
             let truncation =
                 storage.then(|| charge.iter().chain(&n.local_charge).copied().collect());
             for (a, b) in charge.iter_mut().zip(&n.q) {
@@ -3702,20 +3890,21 @@ impl Circuit {
             }
             // A later stage or a restore can replace the native residual.
             let (flow, bound) = match checked_flow {
-                Some((generation, flow, bound)) if generation == n.generation => (flow, bound),
+                Some((_, flow, bound)) if current => (flow, bound),
                 _ => {
                     let (flow, _, bound) =
                         self.physical_flow(t, x, DcTerms::CLEAN, true, Some(n), None);
                     (flow, bound)
                 }
             };
-            (finite_sample(flow)?, bound, truncation)
+            (finite_sample(flow)?, bound, truncation, image)
         } else {
             drop(w);
             let (flow, bound) = self.flow_with_bound(t, x)?;
-            (flow, bound, storage.then(|| Arc::from(&charge[..])))
+            (flow, bound, storage.then(|| Arc::from(&charge[..])), None)
         };
         Ok(EndpointSample {
+            native,
             charge: finite_sample(charge)?,
             flow,
             bound_step,
@@ -3885,14 +4074,35 @@ impl Circuit {
             })
     }
 
-    pub(crate) fn forcing_repeats(&self, start: f64, period: f64) -> bool {
+    // A bank of phase-shifted pulses can begin inside the active part of
+    // the preceding cycle, which SPICE omits prior to the first rising edge.
+    pub(crate) fn needs_pulse_startup(&self) -> bool {
+        self.core.has_pulse
+            && self.core.sources.iter().all(|(_, _, s)| match s {
+                Source::Dc(_) => true,
+                Source::Pulse(p) => p.delay < p.period,
+                _ => false,
+            })
+            && self.core.sources.iter().any(|(_, _, s)| {
+                matches!(s, Source::Pulse(p) if p.lo != p.hi && p.periodic_start() > 0.)
+            })
+    }
+
+    pub(crate) fn check_periodic_forcing(&self, start: f64, period: f64) -> Result<()> {
+        if !self.forcing_repeats(start, period) {
+            return Err(error(
+                "prescribed forcing does not repeat at the requested period",
+            ));
+        }
+        Ok(())
+    }
+
+    fn forcing_repeats(&self, start: f64, period: f64) -> bool {
         let independent = self.core.sources.iter().all(|(_, _, s)| match s {
             Source::Dc(_) => true,
             Source::Analytic(w) => w.repeats(start, period),
             Source::Pulse(p) => {
-                // A delay inside the preceding low plateau is just a phase shift.
-                let idle = p.period - p.active_duration();
-                p.lo == p.hi || start >= p.delay - idle && whole_cycles(period / p.period)
+                p.lo == p.hi || start >= p.periodic_start() && whole_cycles(period / p.period)
             }
             Source::Pwl(points) => {
                 let value = s.value(start);
@@ -3951,6 +4161,31 @@ impl Circuit {
             .map(crate::AnalyticWaveform::max_frequency)
             .fold(self.device_tone_frequency(), f64::max)
     }
+    // A slope change across stored charge can change the ideal source's
+    // branch current instantaneously, even though its voltage is continuous.
+    pub(crate) fn capacitive_source_corner(&self, t: f64) -> bool {
+        (t == 0. || self.fixed_source_corner(t))
+            && self.core.kvl.iter().any(|kvl| {
+                let Some(index) = kvl.source else {
+                    return false;
+                };
+                let (_, _, p, n, _) = self.core.linear_branches[kvl.voltage_term];
+                if ![p, n]
+                    .iter()
+                    .any(|&node| node != GROUND && self.differential(node.0))
+                {
+                    return false;
+                }
+                let source = &self.core.sources[index].2;
+                let incoming = if t == 0. {
+                    0.
+                } else {
+                    source.slope(t.next_down())
+                };
+                source.slope(t) != incoming
+            })
+    }
+
     // Only the outgoing segment matters for the first BE step. A distant
     // short edge or an unrelated device breakpoint must not set this scale.
     pub(crate) fn source_ramp_duration(&self, t: f64) -> Option<f64> {
@@ -4068,10 +4303,7 @@ impl Circuit {
             .get(self.core.breaks.partition_point(|&v| v <= t))
             .copied()
             .into_iter()
-            .chain(self.drivers.next_break(t))
-            .chain(self.norton_drives.iter().filter_map(|r| r.next_break(t)))
             .chain(self.next_pulse_break(t))
-            .chain(self.transitions.iter().filter_map(|tr| tr.next_break(t)))
             .min_by(f64::total_cmp)
     }
 
@@ -4084,9 +4316,28 @@ impl Circuit {
             .min_by(f64::total_cmp)
     }
 
+    // Only an isolated independent-source corner may move to the requested
+    // endpoint. Driver events and waves in flight have exact arrival times.
+    pub(crate) fn isolated_source_break(&self, corner: f64, limit: f64) -> bool {
+        self.next_source_break(corner).is_none_or(|t| t > limit)
+            && self
+                .next_event_break(corner.next_down())
+                .is_none_or(|t| t > limit)
+    }
+
     pub fn next_break(&self, t: f64) -> Option<f64> {
         self.next_source_break(t)
             .into_iter()
+            .chain(self.next_event_break(t))
+            .min_by(f64::total_cmp)
+    }
+
+    fn next_event_break(&self, t: f64) -> Option<f64> {
+        self.drivers
+            .next_break(t)
+            .into_iter()
+            .chain(self.norton_drives.iter().filter_map(|r| r.next_break(t)))
+            .chain(self.transitions.iter().filter_map(|tr| tr.next_break(t)))
             .chain(self.next_segmented_break(t))
             .chain(self.line_history.iter().filter_map(|h| h.next_break(t)))
             .min_by(f64::total_cmp)
@@ -4628,8 +4879,8 @@ impl Circuit {
         };
         let mut w = self.workspace.lock().unwrap();
         let nonlinear = self.traits().nonlinear();
-        let fixed_sparse =
-            nonlinear && w.matrix.dim() > 32 && !requires_numeric_dispatch(plan, &w.matrix);
+        let fixed_sparse = w.use_cached_sparse(&w.matrix, plan, nonlinear, false)
+            && !requires_numeric_dispatch(plan, &w.matrix);
         if fixed_sparse && !matches!(eq, Equation::Jump(..)) {
             let Workspace {
                 matrix,
@@ -4801,15 +5052,31 @@ impl Circuit {
                     } else {
                         (1e-10, 1e-12)
                     };
-                    let converged = x.iter().zip(&y).enumerate().all(|(i, (a, b))| {
-                        (a - b).abs()
-                            <= (if self.source_branch(i) {
-                                abstol.min(atol)
-                            } else {
-                                self.state_atol(i, atol)
-                            }) + rtol * b.abs()
-                    });
-                    if converged {
+                    let small = |i, change: f64, value: f64| {
+                        let floor = if self.source_branch(i) {
+                            abstol.min(atol)
+                        } else {
+                            self.state_atol(i, atol)
+                        };
+                        change.abs() <= floor + rtol * value.abs()
+                    };
+                    let converged = x
+                        .iter()
+                        .zip(&y)
+                        .enumerate()
+                        .all(|(i, (a, b))| small(i, a - b, *b));
+                    // Try one modified Newton iteration near the predictor.
+                    // The radius only controls whether to try the chord. Both
+                    // physical residual and update tests still have to pass.
+                    let chord = !converged
+                        && iter == 0
+                        && w.direct_csc
+                        && self.limiter_only()
+                        && w.native
+                            .as_ref()
+                            .is_some_and(|n| n.changed_columns().is_none())
+                        && x.iter().zip(&y).all(|(x, y)| (x - y).abs() <= 1e-4);
+                    if converged || chord {
                         let native = w.native.as_mut().unwrap();
                         let tran = !matches!(eq, Equation::Dc(_));
                         let pool = arenas.as_deref_mut().unwrap();
@@ -4826,6 +5093,11 @@ impl Circuit {
                             pool,
                         )?;
                         if self.native_balanced(t, &y, eq, &w, &mut balance)? {
+                            if chord && !w.chord_converged(eq, balance.as_ref().unwrap(), &y, small)
+                            {
+                                balance = None;
+                                return Ok(Continue(y));
+                            }
                             if let Some((q, current)) = differentiated {
                                 w.mode = EvalMode::SAMPLE;
                                 w.stamp_locked(
@@ -5057,7 +5329,9 @@ impl Circuit {
                     builtin_charge: q,
                     flow: residual,
                     bound_step,
-                    generation: native.generation,
+                    generation: native
+                        .generation
+                        .filter(|_| !workspace.limited && !native.limited),
                 });
             }
             return Ok(balanced);
@@ -5676,7 +5950,9 @@ impl Circuit {
             .lin
             .row(i)
             .iter()
-            .map(|&(j, c)| c.abs() * (self.state_atol(j, a) + r * x[j].abs().max(y[j].abs())))
+            .map(|&(j, c)| {
+                c.abs() * (self.storage_state_atol(j, a) + r * x[j].abs().max(y[j].abs()))
+            })
             .sum()
     }
 }
@@ -5686,6 +5962,38 @@ mod workspace_tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+
+    #[test]
+    fn dense_retry_promotes_the_newton_pattern_only_once() -> Result<()> {
+        // The driven row pivots ahead of x=0. Dense elimination leaves a
+        // tiny nonzero x, which has unit componentwise backward error.
+        let mut builder = CircuitBuilder::new();
+        let x = builder.node("x");
+        let y = builder.node("y");
+        builder.resistor(x, GROUND, 1.);
+        builder.vccs(y, GROUND, x, GROUND, 1.7);
+        builder.vccs(y, GROUND, y, GROUND, 0.3);
+        let c = builder.build()?;
+        let mut w = c.workspace.lock().unwrap();
+        let eq = Equation::Dc(DcTerms::CLEAN);
+        w.stamp(&c, 0., &[0., 0.], eq);
+        w.rhs[y.0] = 1.;
+        for (call, iter) in [0, 1, 0, 1].into_iter().enumerate() {
+            let (values, metrics) = w.solve_iteration(
+                eq,
+                &Backend::Auto,
+                iter,
+                true,
+                Default::default(),
+                &mut None,
+            )?;
+            assert_eq!(values[x.0], 0.);
+            assert_eq!(metrics.sparse_fallback, call == 0);
+        }
+        assert_eq!(w.timing.dense_fallbacks, 1);
+        assert_eq!(w.lu_calls, (2, 2));
+        Ok(())
+    }
 
     #[test]
     fn endpoint_uses_builtin_charge_at_the_requested_time() -> Result<()> {
@@ -5764,6 +6072,33 @@ mod workspace_tests {
             // SAFETY: every allocation above came from System with this layout.
             unsafe { System.dealloc(p, layout) }
         }
+    }
+
+    #[test]
+    fn native_step_images_reuse_storage_without_overwriting_saved_history() -> Result<()> {
+        let mut deck = crate::parse_spice_str(
+            "snapshot\n.model dut mos4\nM1 d g 0 0 dut\nVd d 0 0.1\nVg g 0 0.2",
+            None,
+        )?;
+        deck.libraries.push(crate::mock_fixture::mock_mos().into());
+        let c = unsafe { deck.build_circuit()? };
+        let saved = c.native_snapshot();
+        let epoch = saved.as_ref().unwrap()[0].1.epoch();
+        c.charges_at(1., &c.initial())?;
+        // Warm both slots while retaining an older checkpoint.
+        let mut accepted = c.native_snapshot();
+        c.native_restore(&accepted)?;
+        accepted = c.native_snapshot();
+        assert_ne!(accepted.as_ref().unwrap()[0].1.epoch(), epoch);
+        ALLOCATIONS.with(|count| count.set(Some(0)));
+        for _ in 0..32 {
+            c.native_restore(&accepted)?;
+            accepted = c.native_snapshot();
+        }
+        assert_eq!(ALLOCATIONS.with(|count| count.take()), Some(0));
+        c.native_restore(&saved)?;
+        assert_eq!(c.native_snapshot().unwrap()[0].1.epoch(), epoch);
+        Ok(())
     }
 
     #[test]

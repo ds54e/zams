@@ -70,12 +70,13 @@ impl History {
     fn edge(&mut self, at: PhysTime, pin: usize) {
         self.last[pin] = Some(at);
         if let Some(other) = self.last[1 - pin] {
+            if super::jitter::coincident(at, other) {
+                self.gap = [Some(PhysTime(0)); 2];
+                return;
+            }
             let gap = PhysTime(at.0 - other.0);
             let min = &mut self.gap[1 - pin];
             *min = Some(min.unwrap_or(gap).min(gap));
-            if gap.0 == 0 {
-                self.gap = [Some(gap); 2];
-            }
         }
     }
 }

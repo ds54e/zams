@@ -13,8 +13,9 @@ pub mod typed;
 pub use ast::{
     AccessKind, AnalogBlock, AnalogEvent, AnalogStmt, BinaryOp, BitRange, BranchAccess,
     ConnectMode, ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic, DisciplineDecl,
-    DomainKind, Expr, InstanceDecl, ModuleDecl, NatureDecl, NetDecl, ParamDecl, PortConnection,
-    PortDecl, PortDir, Severity, SourceFile, Span, Timescale, TopItem, UnaryOp,
+    DomainKind, Expr, InstanceDecl, ModuleDecl, NatureDecl, NetDecl, NumberLiteral, NumericKind,
+    ParamDecl, PortConnection, PortDecl, PortDir, Severity, SourceFile, Span, Timescale, TopItem,
+    UnaryOp,
 };
 pub use elab::{
     elaborate, emit_ams_toml, ElaborateOptions, ElaborationOutput, InsertedConnectModule,
@@ -69,6 +70,7 @@ fn compile_typed(
     let ast = parser::parse_typed_source(src)?;
     let mut typed = TypedAnalogIr::default();
     elab::elaborate_inner(&ast, opts, Some(&mut typed))?;
+    typed.validate_voltage_branches().map_err(|d| vec![d])?;
     typed
         .validate_dc_feedback(external_feedback)
         .map_err(|d| vec![d])?;

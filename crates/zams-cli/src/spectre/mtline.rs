@@ -4,17 +4,25 @@ use super::{front::expression, Result};
 use std::{collections::BTreeMap, fmt::Write};
 use zams_solve::{ModelCard, SourceLine, SpiceElement};
 
-pub(super) fn operands(params: BTreeMap<String, String>) -> Result<String> {
+// Merge whole matrices by their physical name before numbering components.
+pub(super) fn normalize_losses(params: &mut BTreeMap<String, String>) -> Result<()> {
+    for (alias, key) in [("rskin", "rs"), ("gdloss", "gd")] {
+        if let Some(value) = params.remove(alias) {
+            if params.insert(key.into(), value).is_some() {
+                return Err(format!("duplicate mtline parameter {key} ({alias})").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn operands(mut params: BTreeMap<String, String>) -> Result<String> {
+    normalize_losses(&mut params)?;
     let mut text = String::new();
     for (key, raw) in params {
         match key.as_str() {
             "len" | "n" => write!(text, " {key}={{{}}}", expression(&raw)?)?,
-            "r" | "l" | "g" | "c" | "rs" | "gd" | "rskin" | "gdloss" => {
-                let key = match key.as_str() {
-                    "rskin" => "rs",
-                    "gdloss" => "gd",
-                    k => k,
-                };
+            "r" | "l" | "g" | "c" | "rs" | "gd" => {
                 let values = crate::mtline::matrix_values(&raw)?;
                 if values.is_empty() || values.len() > 16 {
                     return Err("invalid mtline matrix size".into());

@@ -275,3 +275,25 @@ pair!(
     "R1 in out 4700\nR2 out 0 2500",
     "parameters r4k7=4.7kOhm\nr1 (in out) resistor r=r4k7\nr2 (out 0) resistor r=1e0k+1.5k"
 );
+
+#[test]
+fn dc_keyword_parameters_remain_expressions_without_ac_excitation() {
+    for name in ["ac", "dc", "pulse", "pwl", "sin", "exp", "sffm", "am"] {
+        let text = format!(
+            "simulator lang=spectre
+parameters {name}=0.25
+bias (v 0) vsource dc={name}
+feed (0 i) isource type=dc dc={name} + 0.5
+load (i 0) resistor r=2"
+        );
+        let c = zams_solve::parse_netlist(&text).unwrap();
+        let v = c.node("v").unwrap().0;
+        let i = c.node("i").unwrap().0;
+        let x = c.dc(0., &Backend::Auto).unwrap();
+        assert_eq!((x[v], x[i]), (0.25, 1.5), "{name}");
+        let ac = c
+            .map_ac_frequencies(&[1e3], None, 1, &Backend::Auto, |p| (p.x[v], p.x[i]))
+            .unwrap();
+        assert_eq!(ac[0], Default::default(), "{name}");
+    }
+}

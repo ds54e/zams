@@ -74,6 +74,64 @@ fn zero_bin_keeps_complex_derivative_and_repeated_rows_in_order() {
 }
 
 #[test]
+fn cubic_second_harmonic_uses_the_full_probe_orbit_for_polar_resolution() {
+    let b = Bench::new();
+    // With x = Vin - bias, the cubic is odd. Its offset derivative contains
+    // -0.3 sin²(wt), whose normalized second harmonic is +0.075.
+    let run = |bias, scale, quadratic, harmonics, format| {
+        let deck = format!(
+            "cubic amplifier
+Vin in 0 SIN({bias} 1 1meg)
+Bamp out 0 V={scale}*({bias}+2*(v(in)-{bias})-0.1*(v(in)-{bias})^3+{quadratic}*(v(in)-{bias})^2)
+.hb 1meg 5"
+        );
+        success(b.analysis(
+            "hb",
+            "cubic.sp",
+            &deck,
+            &[
+                "--sens",
+                "v(out)",
+                "--sens-harmonics",
+                harmonics,
+                "--format",
+                format,
+            ],
+        ))
+    };
+    for scale in [1., 1e-8] {
+        for bias in [0, 1] {
+            let csv = run(bias, scale, 0., "2", "csv");
+            let row = csv.lines().find(|s| s.contains("\"vin.offset\"")).unwrap();
+            let fields: Vec<_> = row.split(',').collect();
+            close(fields[7].parse::<f64>().unwrap() / scale, 0.075);
+            close(fields[8].parse::<f64>().unwrap() / scale, 0.);
+            assert_eq!(&fields[9..], &["", ""]);
+            let repeated = run(bias, scale, 0., "2,1,2", "csv");
+            assert_eq!(repeated.lines().filter(|s| *s == row).count(), 2);
+            let json = run(bias, scale, 0., "2", "json");
+            assert!(
+                json.contains(&format!("[{},null,null]", fields[..9].join(","))),
+                "{json}"
+            );
+        }
+        // This bin remains resolved even when its absolute amplitude falls below epsilon.
+        let weak = run(1, scale, 1e-8, "2", "json");
+        let table = json::parse(&weak);
+        let offset = table["rows"]
+            .array()
+            .iter()
+            .find(|r| r.array()[3].string() == "vin.offset")
+            .unwrap();
+        close(offset.at(5) / scale, -2.5e-9);
+        close(offset.at(7) / scale, 0.075);
+        let expected_db = -0.075 / 2.5e-9 * 20. / std::f64::consts::LN_10;
+        assert!((offset.at(9) / expected_db - 1.).abs() < 1e-6);
+        assert!(offset.at(10).is_finite());
+    }
+}
+
+#[test]
 fn invalid_readouts_and_orders_fail_before_output() {
     let b = Bench::new();
     for (args, diagnostic) in [

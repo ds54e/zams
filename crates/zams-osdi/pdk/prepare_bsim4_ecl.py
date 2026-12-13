@@ -76,19 +76,46 @@ def parameters(table):
     yield "enum {" + ",".join(f"P_{n}={j}" for j, n in enumerate(names)) + "};"
 
 
-def build(root, output, tmp):
+def jacobian(bind):
+    # CKTmkVolt assigns these node numbers before any OSDI collapses.
+    nodes = "dNode gNodeExt sNode bNode dNodePrime sNodePrime gNodePrime gNodeMid bNodePrime sbNode dbNode".split()
+    pairs = sorted({(nodes.index(r), nodes.index(c))
+                    for r, c in re.findall(r"TSTALLOC\(\w+,\s*BSIM4(\w+),\s*BSIM4(\w+)\)", bind)
+                    if "qNode" not in (r, c)})
+    # The 49 core slots include the junction cross terms. RBODYMOD
+    # additionally stamps a 13-entry body network (including SB/SB, DB/DB
+    # capacitances). The ABI descriptor must cover their union.
+    bulk = {3, 8, 9, 10}
+    body = [(r in bulk and c in bulk and (r, c) != (8, 8)) for r, c in pairs]
+    if body.count(False) != 49 or body.count(True) != 13:
+        raise ValueError("unexpected quasi-static BSIM4 sparsity")
+    return pairs, [j for j, extra in enumerate(body) if not extra]
+
+
+def jacobian_table(pairs, core):
+    yield "static OsdiJacobianEntry jac[NJ] = {"
+    for j, (r, c) in enumerate(pairs):
+        yield f"    ENTRY({j},{r},{c}),"
+    yield "};"
+    yield "static const uint8_t core[] = {" + ",".join(map(str, core)) + "};"
+
+
+def build(root, output, tmp, optimize=("-O3", "-fno-math-errno")):
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
-    (tmp / "params.h").write_text("\n".join(parameters(src["b4.c"])))
     # Keep setup and all physical equations. Replace simulator job lookup,
     # global check cache, diagnostic file IO and integrated noise bookkeeping.
     src["bsim4def.h"] = src["bsim4def.h"].replace("const int BSIM4", "int BSIM4")
     setup = src["b4set.c"]
     setup = setup[:setup.index("JOB   *job")] + "noiseAnalGiven = 1;\n" + setup[setup.index("/*  loop through all"):]
-    # Rebind temporary matrix pointers on each evaluation, never snapshot them.
+    # Bind once per instance address and derive the descriptor from the same stamps.
     a = setup.index("/* set Sparse Matrix Pointers")
     b = setup.index("\n        }\n    }\n\n#ifdef USE_OMP", a)
     (tmp / "bind.h").write_text(setup[a:b])
+    pairs, core = jacobian(setup[a:b])
+    params = [*parameters(src["b4.c"]), f"enum {{ NJ={len(pairs)} }};"]
+    (tmp / "params.h").write_text("\n".join(params))
+    (tmp / "jac.h").write_text("\n".join(jacobian_table(pairs, core)))
     src["b4set.c"] = setup[:a] + setup[b:]
     check = src["b4check.c"]
     src["b4check.c"] = (check[:check.index("FILE *fplog")] + "pParam = here->pParam;\n" +
@@ -109,8 +136,8 @@ def build(root, output, tmp):
                              src["b4temp.c"])
     for name, text in src.items():
         (tmp / name).write_text(text)
-    (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; local: *; };")
-    subprocess.run([os.getenv("CC", "cc"), "-std=c99", "-O2", "-ffp-contract=off",
+    (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; local: *; };")
+    subprocess.run([os.getenv("CC", "cc"), "-std=c99", *optimize, "-ffp-contract=off",
                     "-shared", "-fPIC", "-Wl,-z,defs,--version-script=exports", "-I", tmp, HERE / "bsim4_ecl_osdi.c",
                     "-lm", "-o", tmp / "model.osdi"], cwd=tmp, check=True)
     (tmp / "model.osdi").replace(output)

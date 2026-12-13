@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct Binding {
     pub value: f64,
-    // Only pure name aliases carry a draw across parameter and call boundaries.
+    // Only pure name aliases carry a variation source across call boundaries.
     pub process: Option<String>,
 }
 
@@ -33,11 +33,29 @@ impl Binding {
 pub(super) type ProcessValues = BTreeMap<String, std::result::Result<Binding, String>>;
 
 impl Scope {
-    pub(super) fn call_argument(&self, rhs: &str, key: DrawKey) -> Result<Binding> {
-        Binding::expression(rhs, key, |k| match self.process_values.get(k) {
-            Some(value) => Ok(value.clone()?),
-            None => lookup(&self.env, k).map(Binding::nominal),
-        })
+    pub(super) fn call_argument(&self, rhs: &str, key: DrawKey, varied: bool) -> Result<Binding> {
+        // A varied formal supplies its own mismatch. A pure alias forwards
+        // the process binding even through a renamed intermediate formal.
+        if varied {
+            return Binding::expression(rhs, key, |k| match self.process_values.get(k) {
+                Some(value) => Ok(value.clone()?),
+                None => lookup(&self.env, k).map(Binding::nominal),
+            });
+        }
+        let expr = Expr::parse_with_seed(rhs, Some(key))?;
+        if let Expr::Name(name) = &expr {
+            if let Some(Ok(
+                binding @ Binding {
+                    process: Some(_), ..
+                },
+            )) = self.process_values.get(name)
+            {
+                return Ok(binding.clone());
+            }
+        }
+        // An ordinary expression is a value computed at the call site,
+        // including mismatch in the caller and in its derived parameters.
+        eval_constant(expr, rhs, &mut |k| lookup(&self.env, k)).map(Binding::nominal)
     }
 }
 
@@ -96,6 +114,9 @@ impl Bindings<'_> {
             let mut width = |rhs: &str| constant(rhs, None, &mut |k| Ok(self.get(k)?.value));
             if let Some(law) = laws.process.as_ref().filter(|_| draw_process) {
                 binding.value = trial.draw(name, None, law, binding.value, key, &mut width)?;
+            }
+            // Retain alias identity even in mismatch-only trials.
+            if laws.process.is_some() || binding.process.is_none() {
                 binding.process = Some(name.to_owned());
             }
             if let Some(law) = laws.mismatch.as_ref().filter(|_| draw_mismatch) {
@@ -139,6 +160,7 @@ impl Expansion<'_> {
         scope: &mut Scope,
         defs: &Defs,
         trial: &Trial,
+        parent: Option<&str>,
     ) -> Result<()> {
         if scope.path.is_empty() {
             trial.bind_coefficients(|expr| {
@@ -155,14 +177,46 @@ impl Expansion<'_> {
                 })
             })?;
         }
+        // A sweep coordinate and an unvaried constant definition stay fixed
+        // across rejection retries. A call argument can depend on a draw.
+        let defines = |name: &str| defs.contains_key(name) || scope.overrides.contains_key(name);
+        trial.bind_cutoffs(&scope.path, parent, defines, |expr, inherited| {
+            if scope.path.is_empty() {
+                // Follow aliases and arithmetic, stopping at any varied
+                // dependency so its cutoff is evaluated on each candidate.
+                let mut env = scope.overrides.clone();
+                return constant(expr, None, &mut |name| {
+                    resolve_with(
+                        name,
+                        defs,
+                        &mut env,
+                        &mut BTreeSet::new(),
+                        self.seed.named(""),
+                        &mut |key| {
+                            if trial.stats.laws(key).is_some() {
+                                return Err("candidate-dependent cutoff".into());
+                            }
+                            Ok(None)
+                        },
+                    )
+                })
+                .ok();
+            }
+            let name = expr.to_ascii_lowercase();
+            if trial.stats.laws(&name).is_some() || scope.overrides.contains_key(&name) {
+                return None;
+            }
+            match defs.get(&name) {
+                Some(rhs) => Expr::parse(rhs).ok()?.constant_value().ok(),
+                // A local definition may shadow any operand of an expression.
+                None if matches!(Expr::parse(expr), Ok(Expr::Name(_))) => inherited,
+                None => None,
+            }
+        });
         let targets = trial
             .stats
             .names()
-            .filter(|k| {
-                defs.contains_key(*k)
-                    || scope.overrides.contains_key(*k)
-                    || scope.process_values.contains_key(*k)
-            })
+            .filter(|k| defines(k) || scope.process_values.contains_key(*k))
             .collect::<Vec<_>>();
         if trial.required().contains_key(&scope.path) {
             self.bound_devices
@@ -193,9 +247,8 @@ impl Expansion<'_> {
                 active: Default::default(),
             }
         };
-        // The caller needs two lexical environments. Device values include
-        // mismatch. Call operands, including transitive aliases, use only the
-        // shared process draw and the same keyed nominal expressions.
+        // Devices and ordinary expressions see mismatch. Keep a separate
+        // process-only environment for forwarded aliases and varied formals.
         let mut devices = binder(
             scope
                 .env

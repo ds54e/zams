@@ -10,9 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use zams_cli::connect::LogicPin;
-use zams_solve::{
-    api::Coupling, parse_spice_file, Node, Simulator, Source, SpiceDeck, SsL2e, GROUND,
-};
+use zams_solve::{api::Coupling, Node, Simulator, Source, SpiceDeck, SsL2e, GROUND};
 use zams_vams::connect::{LogicConnectModule, RailDrive};
 
 pub(super) struct Plant {
@@ -24,7 +22,7 @@ pub(super) struct Plant {
 
 impl Plant {
     pub fn load(path: &Path, s: &Settings) -> Result<Self> {
-        let deck = parse_spice_file(path)?;
+        let deck = crate::front::parse_spice_file(path)?;
         let cfg = deck.transient_config()?;
         if s.rise() < cfg.min_step {
             return Err("DAC slew (1% of a tick) is below the simulator minimum step".into());

@@ -148,7 +148,7 @@ endmodule
 
     let va = out.analog_ir.emit_openvaf_va();
     assert!(va.contains("`include \"disciplines.vams\""));
-    assert!(va.contains("I(vin, vout) <+ V(vin, vout) /"));
+    assert!(va.contains("I(vin, vout) <+ (V(vin, vout) / R);"));
     assert!(va.contains("ddt(V(vout, gnd))"));
 }
 
@@ -886,7 +886,7 @@ endmodule"
         .analog_ir;
     assert_eq!(ir.nodes, ["ctrl", "out"]);
     let va = ir.emit_openvaf_va();
-    assert!(va.contains("    if ((V(ctrl) > gated_threshold)) begin\n      if ((V(ctrl) > 1e0)) begin\n        I(out) <+ 2e0;\n      end else begin\n        I(out) <+ 1e0;\n      end\n    end else begin\n      I(out) <+ -1e0;\n    end"),"{va}");
+    assert!(va.contains("    if ((V(ctrl) > threshold)) begin\n      if ((V(ctrl) > 1e0)) begin\n        I(out) <+ 2e0;\n      end else begin\n        I(out) <+ 1e0;\n      end\n    end else begin\n      I(out) <+ (-1e0);\n    end"),"{va}");
 }
 
 #[test]
@@ -908,7 +908,15 @@ fn event_constants_follow_instance_parameters_and_survive_emission() {
     };
     let out = compile_vams(source, &opts).unwrap();
     let va = out.analog_ir.emit_openvaf_va();
-    assert!(va.contains("@(cross(V(p), -1, 2e-12, 2.5e-1))"), "{va}");
+    assert!(matches!(
+        out.analog_ir.elements[0],
+        AnalogElement::CrossEvent { dir: -1, .. }
+    ));
+    assert!(va.contains("localparam real top_u_DIR = (-SIGN);"), "{va}");
+    assert!(
+        va.contains("@(cross(V(p), top_u_DIR, 2e-12, 2.5e-1))"),
+        "{va}"
+    );
     assert!(va.contains("@(above(V(p), 3e-12, 5e-1))"), "{va}");
     for dir in ["2", "0.5", "V(p)", "1 / 0"] {
         let errors = compile_vams(&source.replace("-SIGN", dir), &opts).unwrap_err();
@@ -937,4 +945,306 @@ fn ir_rejects_nonempty_guards_and_dynamic_timing_arguments() {
         let err = compile_vams(&src, &Default::default()).unwrap_err();
         assert_eq!(err[0].code, code, "{stmt}: {err:?}");
     }
+}
+
+#[test]
+fn standalone_ground_declaration_needs_no_discipline_declaration() {
+    let src = "module load(inout electrical p);
+        ground gnd;
+        analog I(p,gnd) <+ V(p,gnd) / 1000.0;
+    endmodule";
+    let ast = parse_vams(src).unwrap();
+    let [zams_vams::TopItem::Module(module)] = ast.items.as_slice() else {
+        panic!("expected a single module");
+    };
+    assert!(module.nets[0].ground);
+    assert_eq!(module.nets[0].discipline, "electrical");
+    assert!(lint_source(&ast, LintConfig::default()).is_empty());
+    let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+    assert!(ir.internal_nodes.is_empty());
+    let ir = zams_vams::compile_typed_vams(src, &Default::default()).unwrap();
+    assert_eq!(ir.nodes(), ["p"]);
+    assert_eq!(ir.evaluate(&[2.]).unwrap().branches[0].f, 0.002);
+}
+
+#[test]
+fn declared_ground_is_a_reference_in_both_lowerings() {
+    for name in ["gnd", "vss"] {
+        let src = format!(
+            "module res(p);
+            inout p;
+            electrical p, {name};
+            ground {name};
+            analog I(p,{name}) <+ V(p,{name}) / 1000.0;
+        endmodule"
+        );
+        let ir = zams_vams::compile_typed_vams(&src, &Default::default()).unwrap();
+        assert_eq!(ir.nodes(), ["p"]);
+        assert_eq!(ir.contributions()[0].negative, None);
+        assert_eq!(ir.evaluate(&[1.]).unwrap().branches[0].f, 0.001);
+        let ir = compile_vams(&src, &Default::default()).unwrap().analog_ir;
+        assert!(ir.internal_nodes.is_empty());
+        let va = ir.emit_openvaf_va();
+        assert!(va.contains("I(p) <+") && va.contains("V(p)"), "{va}");
+        assert!(!va.contains(name), "{va}");
+    }
+}
+
+#[test]
+fn emitted_ground_access_preserves_orientation_through_hierarchy() {
+    let src = "module child(inout electrical p, n);
+        analog begin
+          I(p,n) <+ 1e-3 * V(p,n);
+          I(n,p) <+ 2.0 * ddt(V(p,n));
+          V(p,n) <+ 0.5;
+        end
+    endmodule
+    module top(inout electrical a);
+        child u1 (.p(0), .n(a));
+        analog I(a, gnd) <+ V(a, GND) / 1000.0;
+    endmodule";
+    let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+    assert!(ir.internal_nodes.is_empty(), "{ir:?}");
+    let va = ir.emit_openvaf_va();
+    for bad in ["I(0", "V(0", ", 0)", "top_gnd", "top_GND"] {
+        assert!(!va.contains(bad), "{va}");
+    }
+    assert!(va.contains("I(a) <+ -((1e-3 * (-V(a))))"), "{va}");
+    assert!(va.contains("ddt((-V(a)))"), "{va}");
+    assert!(va.contains("V(a) <+ -(5e-1)"), "{va}");
+}
+
+#[test]
+fn emitted_parameters_retain_overrides_and_local_dependencies() {
+    let src = "module child(inout electrical p);
+      parameter real x=1.0;
+      analog I(p) <+ x;
+    endmodule
+    module top(inout electrical a);
+      parameter real r_load=1000.0;
+      parameter real c=1p;
+      localparam real g=1.0/r_load;
+      child #(.x(2.0*g)) u(a);
+      analog begin
+        I(a) <+ V(a)/r_load;
+        I(a) <+ c*ddt(V(a));
+        I(a) <+ g;
+      end
+    endmodule";
+    let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+    let va = ir.emit_openvaf_va();
+    for expected in [
+        "parameter real r_load = 1e3;",
+        "localparam real g = (1e0 / r_load);",
+        "localparam real top_u_x = (2e0 * g);",
+        "V(a) / r_load",
+        "c * ddt(V(a))",
+        "I(a) <+ g;",
+        "I(a) <+ top_u_x;",
+    ] {
+        assert!(va.contains(expected), "missing {expected} in {va}");
+    }
+    assert!(
+        !va.contains("parameter real g ") && !va.contains("top_r$uload"),
+        "{va}"
+    );
+}
+
+#[test]
+fn directives_accept_comments_between_tokens_and_at_line_end() {
+    let src = r#"`include /* builtin */ "disciplines.vams"/* ok */ // file
+`timescale 1ns /* unit */ / 1ps // precision
+module top; endmodule"#;
+    let file = zams_vams::parse_vams(src).unwrap();
+    assert_eq!(file.timescale.unwrap().precision_sec, 1e-12);
+    assert_eq!(file.items.len(), 1);
+    for bad in [
+        "`include \"disciplines.vams\" /* ok */ extra",
+        "`include \"disciplines.vams//bad\"",
+        "`timescale 1ns/1ps /* unterminated",
+    ] {
+        assert!(zams_vams::parse_vams(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn identical_voltage_terminals_require_zero_after_elaboration() {
+    for src in [
+        "module top; electrical vss; ground vss; analog V(vss) <+ 1.0; endmodule",
+        "module top(inout electrical a); analog V(a,a) <+ -1; endmodule",
+        "module leaf(inout electrical p,n); parameter real x=0; analog V(p,n) <+ x; endmodule
+         module top; electrical vss; ground vss; leaf #(.x(2)) u(vss,0); endmodule",
+    ] {
+        let opts = Default::default();
+        for errors in [
+            compile_vams(src, &opts).unwrap_err(),
+            zams_vams::compile_typed_vams(src, &opts).unwrap_err(),
+        ] {
+            assert_eq!(errors[0].code, "VAMS-ELAB008", "{errors:?}");
+        }
+    }
+    let valid = "module top; electrical vss; ground vss;
+                 analog begin V(vss) <+ 1-1; I(vss) <+ 1; end endmodule";
+    compile_vams(valid, &Default::default()).unwrap();
+    zams_vams::compile_typed_vams(valid, &Default::default()).unwrap();
+}
+
+#[test]
+fn bidirectional_rules_require_inout_ports_in_either_discipline_order() {
+    let src = "connectmodule drive(input logic d, output electrical a);
+        parameter real vsup = 1.2;
+    endconnectmodule
+    connectmodule sense(input electrical a, output logic d);
+        parameter real vsup = 1.5;
+    endconnectmodule
+    connectmodule pad(inout logic d, inout electrical a, input logic en);
+        parameter real rail = 2;
+        parameter real vsup = rail;
+        parameter real vthi = vsup * 0.75;
+        parameter real vtlo = vsup * 0.25;
+    endconnectmodule
+    connectrules cr;
+        connect drive (logic, electrical);
+        connect sense (electrical, logic);
+        connect pad #(.rail(3)) (electrical, logic);
+    endconnectrules
+    module dig(inout logic d, output logic y, input logic x); endmodule
+    module top;
+        electrical io, tx, rx;
+        dig u(io, tx, rx);
+    endmodule";
+    for order in ["electrical, logic", "logic, electrical"] {
+        let rule = format!("connect pad #(.rail(3)) ({order});");
+        let src = src.replace("connect pad #(.rail(3)) (electrical, logic);", &rule);
+        let out = compile_vams(&src, &Default::default()).unwrap();
+        let cms = &out.inserted_connectmodules;
+        assert_eq!(cms[0].direction, Direction::Bidir);
+        assert_eq!(cms[0].connectmodule, "pad");
+        assert_eq!(cms[0].params["vsup"], 3.);
+        assert_eq!(cms[0].params["vthi"], 2.25);
+        assert_eq!(cms[0].params["vtlo"], 0.75);
+        assert_eq!(cms[1].connectmodule, "sense");
+        assert_eq!(cms[2].connectmodule, "drive");
+        let fallback = compile_vams(&src.replace(&rule, ""), &Default::default()).unwrap();
+        assert_eq!(
+            fallback.inserted_connectmodules[0].connectmodule,
+            "Bidir_default"
+        );
+    }
+}
+
+#[test]
+fn connectmodule_lint_checks_dependent_defaults_and_only_requires_logic_supplies() {
+    let src = "connectmodule passive(inout norton d, inout electrical a);
+        parameter real rout=10;
+    endconnectmodule
+    connectmodule bridge(d,a);
+        input real d;
+        output electrical a;
+    endconnectmodule";
+    assert!(lint_source(&parse_vams(src).unwrap(), Default::default()).is_empty());
+    for params in [
+        "",
+        "parameter real vss=1; parameter real vdd=vss;",
+        "parameter real vsup=1.8; parameter real rout=-vsup;",
+        "parameter real vsup=2; parameter real vtlo=vsup/2; parameter real vthi=vtlo;",
+    ] {
+        let src = format!(
+            "connectmodule drv(input logic d, output electrical a); {params} endconnectmodule"
+        );
+        let ds = lint_source(&parse_vams(&src).unwrap(), Default::default());
+        assert!(ds.iter().any(|d| d.code == "VAMS-L004"), "{src}");
+    }
+}
+
+#[test]
+fn body_real_ports_infer_the_same_boundaries_as_ansi_real_ports() {
+    let top = "module top; electrical a, b; monitor u(a,b); endmodule";
+    let compile =
+        |decl: &str| compile_vams(&format!("{decl} endmodule {top}"), &Default::default()).unwrap();
+    let ansi = compile("module monitor(input real x, y);");
+    let body = compile("module monitor(x,y); input real x, y;");
+    assert_eq!(body.inserted_connectmodules, ansi.inserted_connectmodules);
+    assert_eq!(body.inserted_connectmodules.len(), 2);
+    assert!(body
+        .inserted_connectmodules
+        .iter()
+        .all(|cm| cm.direction == Direction::RealSense));
+}
+
+#[test]
+fn power_chains_group_left_unless_parenthesized() {
+    let src = "module m(inout electrical a);
+        parameter real k = 2.0 ** 3.0 ** 2.0;
+        analog begin
+            I(a) <+ k;
+            I(a) <+ V(a) ** 3.0 ** 2.0;
+            I(a) <+ 2.0 ** (3.0 ** 2.0);
+        end
+    endmodule";
+    let ir = zams_vams::compile_typed_vams(src, &Default::default()).unwrap();
+    let rows = ir.evaluate(&[2.]).unwrap().branches;
+    assert_eq!([rows[0].f, rows[1].f, rows[2].f], [64., 64., 512.]);
+    assert_eq!(rows[1].df_dv, [192.]);
+    let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+    assert_eq!(ir.params["k"], 64.);
+    assert!(ir.emit_openvaf_va().contains("((V(a) ** 3e0) ** 2e0)"));
+}
+
+#[test]
+fn grouped_parameters_preserve_types_and_symbolic_grounded_branches() {
+    let src = "module load #(parameter real r_base=5, r_load=r_base/2,
+                             parameter integer count=2)(inout electrical a);
+        electrical gnd;
+        localparam real scale=2.0 ** 3.0 ** 2.0, gain=scale/count;
+        analog I(gnd,a) <+ gain*V(0,a)/r_load;
+    endmodule";
+    let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+    assert_eq!(ir.params["r_load"], 2.5);
+    assert_eq!(ir.params["gain"], 32.);
+    assert!(ir.internal_nodes.is_empty());
+    let va = ir.emit_openvaf_va();
+    for expected in [
+        "parameter real r_base = 5;",
+        "parameter real r_load = (r_base / 2);",
+        "localparam real gain = (scale / count);",
+        "I(a) <+ -(((gain * (-V(a))) / r_load));",
+    ] {
+        assert!(va.contains(expected), "{va}");
+    }
+    let typed = zams_vams::compile_typed_vams(src, &Default::default()).unwrap();
+    assert_eq!(typed.evaluate(&[2.5]).unwrap().branches[0].f, -32.);
+}
+
+#[test]
+fn connectrules_match_port_aliases_in_both_directions() {
+    let src = "connectmodule pad(inout wire d, inout electrical a);
+        parameter real rail=2.0;
+        parameter real vsup=rail;
+    endconnectmodule
+    connectmodule driver(input logic d, output electrical a);
+        parameter real vsup=1.2;
+    endconnectmodule
+    connectmodule monitor(d,a);
+        input real d;
+        output electrical a;
+    endconnectmodule
+    connectrules cr;
+        connect pad #(.rail(3.0)) (logic,electrical);
+        connect driver (logic,electrical);
+        connect monitor (real,electrical);
+    endconnectrules
+    module digital(inout logic io, output logic tx, input real x); endmodule
+    module top;
+        electrical io, tx, x;
+        digital u(io,tx,x);
+    endmodule";
+    let cms = compile_vams(src, &Default::default())
+        .unwrap()
+        .inserted_connectmodules;
+    assert_eq!(cms[0].direction, Direction::Bidir);
+    assert_eq!(cms[0].connectmodule, "pad");
+    assert_eq!(cms[0].params["vsup"], 3.);
+    assert_eq!(cms[1].connectmodule, "driver");
+    assert_eq!(cms[2].connectmodule, "monitor");
 }

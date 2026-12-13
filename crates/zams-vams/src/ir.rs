@@ -1,6 +1,7 @@
 //! Lowered Analog IR ready for `zams-solve` or OpenVAF `.va` emission.
 
 use crate::ast::*;
+use crate::typed::constant::{fold_constant, Number, Parameters};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -11,11 +12,16 @@ pub struct AnalogIr {
     /// External electrical terminals in positional connection order.
     pub nodes: Vec<String>,
     pub internal_nodes: Vec<String>,
+    /// Nominal values of all parameters, including flattened localparams.
     pub params: BTreeMap<String, f64>,
+    /// Symbolic parameter and localparam declarations in dependency order.
+    pub parameter_declarations: Vec<String>,
     pub elements: Vec<AnalogElement>,
 }
 
 /// Individual lowered analog primitive or behavioral contribution.
+/// Numeric primitive fields describe the default operating point. The symbolic
+/// RHS retains parameter dependencies for compilation with model overrides.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalogElement {
     Conditional {
@@ -27,30 +33,35 @@ pub enum AnalogElement {
         instance: String,
         p: String,
         n: String,
+        rhs: String,
         resistance: f64,
     },
     Capacitor {
         instance: String,
         p: String,
         n: String,
+        rhs: String,
         capacitance: f64,
     },
     VoltageSource {
         instance: String,
         p: String,
         n: String,
+        rhs: String,
         voltage: f64,
     },
     CurrentSource {
         instance: String,
         p: String,
         n: String,
+        rhs: String,
         current: f64,
     },
     Ddt {
         instance: String,
         p: String,
         n: String,
+        rhs: String,
         gain: f64,
         arg_p: String,
         arg_n: String,
@@ -58,6 +69,7 @@ pub enum AnalogElement {
     CrossEvent {
         instance: String,
         expr: String,
+        arguments: Vec<String>,
         dir: i32,
         time_tol: Option<f64>,
         expr_tol: Option<f64>,
@@ -65,6 +77,7 @@ pub enum AnalogElement {
     AboveEvent {
         instance: String,
         expr: String,
+        arguments: Vec<String>,
         time_tol: Option<f64>,
         expr_tol: Option<f64>,
     },
@@ -73,6 +86,7 @@ pub enum AnalogElement {
         p: String,
         n: String,
         target: String,
+        rhs: String,
         delay: f64,
         tr: f64,
         tf: f64,
@@ -105,8 +119,8 @@ impl AnalogIr {
         if !self.internal_nodes.is_empty() {
             let _ = writeln!(out, "  electrical {};", self.internal_nodes.join(", "));
         }
-        for (k, v) in &self.params {
-            let _ = writeln!(out, "  parameter real {k} = {v:e};");
+        for declaration in &self.parameter_declarations {
+            let _ = writeln!(out, "  {declaration}");
         }
         let _ = writeln!(out, "  analog begin");
         emit_elements(&mut out, &self.elements, 2);
@@ -116,13 +130,42 @@ impl AnalogIr {
     }
 }
 
-fn branch_terminals(p: &str, n: &str) -> String {
-    if n == "0" {
-        p.to_owned()
-    } else {
-        format!("{p}, {n}")
+// Verilog-A uses an omitted negative terminal for the reference. Reversing
+// a branch negates both reads and contributions, including voltage sources.
+fn branch_terminals(p: &str, n: &str) -> Option<(String, bool)> {
+    match (p, n) {
+        ("0", "0") => None,
+        ("0", _) => Some((n.to_owned(), true)),
+        (_, "0") => Some((p.to_owned(), false)),
+        _ => Some((format!("{p}, {n}"), false)),
     }
 }
+
+fn access(kind: AccessKind) -> &'static str {
+    match kind {
+        AccessKind::Voltage => "V",
+        AccessKind::Current => "I",
+    }
+}
+
+fn emit_contribution(
+    out: &mut String,
+    indent: &str,
+    kind: AccessKind,
+    p: &str,
+    n: &str,
+    rhs: &str,
+) {
+    if let Some((terminals, reversed)) = branch_terminals(p, n) {
+        let acc = access(kind);
+        if reversed {
+            let _ = writeln!(out, "{indent}{acc}({terminals}) <+ -({rhs});");
+        } else {
+            let _ = writeln!(out, "{indent}{acc}({terminals}) <+ {rhs};");
+        }
+    }
+}
+
 fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
     let indent = "  ".repeat(depth);
     for elem in elements {
@@ -140,98 +183,39 @@ fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
                 }
                 let _ = writeln!(out, "{indent}end");
             }
-            AnalogElement::Resistor {
-                p, n, resistance, ..
-            } => {
-                let terminals = branch_terminals(p, n);
-                let _ = writeln!(
-                    out,
-                    "{indent}I({terminals}) <+ V({terminals}) / ({resistance:e});"
-                );
+            AnalogElement::Resistor { p, n, rhs, .. }
+            | AnalogElement::Capacitor { p, n, rhs, .. }
+            | AnalogElement::CurrentSource { p, n, rhs, .. }
+            | AnalogElement::Ddt { p, n, rhs, .. } => {
+                emit_contribution(out, &indent, AccessKind::Current, p, n, rhs);
             }
-            AnalogElement::Capacitor {
-                p, n, capacitance, ..
-            } => {
-                let terminals = branch_terminals(p, n);
-                let _ = writeln!(
-                    out,
-                    "{indent}I({terminals}) <+ ({capacitance:e}) * ddt(V({terminals}));"
-                );
-            }
-            AnalogElement::VoltageSource { p, n, voltage, .. } => {
-                let terminals = branch_terminals(p, n);
-                let _ = writeln!(out, "{indent}V({terminals}) <+ {voltage:e};");
-            }
-            AnalogElement::CurrentSource { p, n, current, .. } => {
-                let terminals = branch_terminals(p, n);
-                let _ = writeln!(out, "{indent}I({terminals}) <+ {current:e};");
-            }
-            AnalogElement::Ddt {
-                p,
-                n,
-                gain,
-                arg_p,
-                arg_n,
-                ..
-            } => {
-                let terminals = branch_terminals(p, n);
-                let input = branch_terminals(arg_p, arg_n);
-                let _ = writeln!(
-                    out,
-                    "{indent}I({terminals}) <+ ({gain:e}) * ddt(V({input}));"
-                );
-            }
-            AnalogElement::CrossEvent {
-                expr,
-                dir,
-                time_tol,
-                expr_tol,
-                ..
-            } => {
-                let _ = write!(out, "{indent}@(cross({expr}, {dir}");
-                emit_tolerances(out, *time_tol, *expr_tol);
-            }
-            AnalogElement::AboveEvent {
-                expr,
-                time_tol,
-                expr_tol,
-                ..
-            } => {
-                let _ = write!(out, "{indent}@(above({expr}");
-                emit_tolerances(out, *time_tol, *expr_tol);
-            }
-            AnalogElement::Transition {
-                p,
-                n,
-                target,
-                delay,
-                tr,
-                tf,
-                ..
-            } => {
-                let terminals = branch_terminals(p, n);
-                let _ = writeln!(
-                    out,
-                    "{indent}V({terminals}) <+ transition({target}, {delay:e}, {tr:e}, {tf:e});"
-                );
+            AnalogElement::VoltageSource { p, n, rhs, .. }
+            | AnalogElement::Transition { p, n, rhs, .. } => {
+                emit_contribution(out, &indent, AccessKind::Voltage, p, n, rhs);
             }
             AnalogElement::BehavioralContrib {
                 kind, p, n, rhs, ..
             } => {
-                let terminals = branch_terminals(p, n);
-                let acc = match kind {
-                    AccessKind::Voltage => "V",
-                    AccessKind::Current => "I",
-                };
-                let _ = writeln!(out, "{indent}{acc}({terminals}) <+ {rhs};");
+                emit_contribution(out, &indent, *kind, p, n, rhs);
+            }
+            AnalogElement::CrossEvent {
+                expr, arguments, ..
+            } => {
+                emit_event(out, &indent, "cross", expr, arguments);
+            }
+            AnalogElement::AboveEvent {
+                expr, arguments, ..
+            } => {
+                emit_event(out, &indent, "above", expr, arguments);
             }
         }
     }
 }
 
-fn emit_tolerances(out: &mut String, time_tol: Option<f64>, expr_tol: Option<f64>) {
-    for tol in [time_tol, expr_tol].into_iter().flatten() {
-        let _ = write!(out, ", {tol:e}");
+fn emit_event(out: &mut String, indent: &str, name: &str, expr: &str, arguments: &[String]) {
+    let _ = write!(out, "{indent}@({name}({expr}");
+    for arg in arguments {
+        let _ = write!(out, ", {arg}");
     }
     out.push_str(")) ;\n");
 }
@@ -241,7 +225,7 @@ pub(crate) fn lower_analog_block(
     inst_prefix: &str,
     block: &AnalogBlock,
     port_map: &BTreeMap<String, String>,
-    params: &BTreeMap<String, f64>,
+    params: &Parameters,
     nodes: &mut BTreeSet<String>,
     elements: &mut Vec<AnalogElement>,
 ) -> Result<(), Diagnostic> {
@@ -265,7 +249,9 @@ pub(crate) fn map_node(
 ) -> String {
     if let Some(mapped) = port_map.get(name) {
         mapped.clone()
-    } else if inst_prefix.is_empty() || name == "0" {
+    } else if name == "0" || name.eq_ignore_ascii_case("gnd") {
+        "0".into()
+    } else if inst_prefix.is_empty() {
         name.to_string()
     } else {
         qualified(inst_prefix, name)
@@ -276,7 +262,7 @@ fn lower_stmt(
     inst_prefix: &str,
     stmt: &AnalogStmt,
     port_map: &BTreeMap<String, String>,
-    params: &BTreeMap<String, f64>,
+    params: &Parameters,
     nodes: &mut BTreeSet<String>,
     elements: &mut Vec<AnalogElement>,
 ) -> Result<(), Diagnostic> {
@@ -294,6 +280,12 @@ fn lower_stmt(
             }
         }
         AnalogStmt::Event { event, body, .. } => {
+            let arguments = |args: &[Option<&Expr>]| {
+                args.iter()
+                    .flatten()
+                    .map(|e| format_expr(e, &mut str::to_owned, inst_prefix, params))
+                    .collect::<Result<Vec<_>, _>>()
+            };
             let element = match event {
                 AnalogEvent::Cross {
                     expr,
@@ -306,7 +298,12 @@ fn lower_stmt(
                     AnalogElement::CrossEvent {
                         instance: inst_prefix.to_string(),
                         expr: format_expr(expr, &mut node, inst_prefix, params)?,
-                        dir: cross_direction(dir.as_deref(), params)?,
+                        dir: resolve_direction(dir.as_deref(), params)?,
+                        arguments: arguments(&[
+                            dir.as_deref(),
+                            time_tol.as_ref(),
+                            expr_tol.as_ref(),
+                        ])?,
                         time_tol: constant_arg(time_tol.as_ref(), params, "time_tol")?,
                         expr_tol: constant_arg(expr_tol.as_ref(), params, "expr_tol")?,
                     }
@@ -319,6 +316,7 @@ fn lower_stmt(
                 } => {
                     check_event_body(body, *span)?;
                     AnalogElement::AboveEvent {
+                        arguments: arguments(&[time_tol.as_ref(), expr_tol.as_ref()])?,
                         instance: inst_prefix.to_string(),
                         expr: format_expr(expr, &mut node, inst_prefix, params)?,
                         time_tol: constant_arg(time_tol.as_ref(), params, "time_tol")?,
@@ -360,6 +358,10 @@ fn lower_stmt(
                 .map(&mut node)
                 .unwrap_or_else(|| "0".into());
 
+            if p == n {
+                crate::elab::check_shorted_branch(lhs, rhs, params)?;
+            }
+            let rendered = format_expr(rhs, &mut node, inst_prefix, params)?;
             if let Expr::Call { name, args, span } = rhs {
                 if name == "transition" && lhs.kind == AccessKind::Voltage {
                     let (delay, tr, tf) = transition_timing(args, *span, params)?;
@@ -367,6 +369,7 @@ fn lower_stmt(
                         instance: inst_prefix.to_string(),
                         p,
                         n,
+                        rhs: rendered,
                         target: format_expr(&args[0], &mut node, inst_prefix, params)?,
                         delay,
                         tr,
@@ -376,9 +379,15 @@ fn lower_stmt(
                 }
             }
 
-            if let Some(elem) =
-                try_lower_primitive(inst_prefix, lhs.kind, &p, &n, rhs, &mut node, params)
-            {
+            if let Some(elem) = try_lower_primitive(
+                inst_prefix,
+                lhs.kind,
+                (&p, &n),
+                rhs,
+                &rendered,
+                &mut node,
+                params,
+            ) {
                 elements.push(elem);
             } else {
                 elements.push(AnalogElement::BehavioralContrib {
@@ -386,7 +395,7 @@ fn lower_stmt(
                     kind: lhs.kind,
                     p,
                     n,
-                    rhs: format_expr(rhs, &mut node, inst_prefix, params)?,
+                    rhs: rendered,
                 });
             }
         }
@@ -416,7 +425,7 @@ fn check_event_body(body: &AnalogStmt, span: Span) -> Result<(), Diagnostic> {
 
 fn constant_arg(
     expr: Option<&Expr>,
-    params: &BTreeMap<String, f64>,
+    params: &Parameters,
     name: &str,
 ) -> Result<Option<f64>, Diagnostic> {
     expr.map(|e| {
@@ -436,7 +445,7 @@ fn constant_arg(
 fn transition_timing(
     args: &[Expr],
     span: Span,
-    params: &BTreeMap<String, f64>,
+    params: &Parameters,
 ) -> Result<(f64, f64, f64), Diagnostic> {
     if !(1..=4).contains(&args.len()) {
         return Err(Diagnostic::error(
@@ -455,6 +464,13 @@ fn transition_timing(
 pub fn cross_direction(
     expr: Option<&Expr>,
     params: &BTreeMap<String, f64>,
+) -> Result<i32, Diagnostic> {
+    resolve_direction(expr, params)
+}
+
+fn resolve_direction<T: Copy + Into<Number>>(
+    expr: Option<&Expr>,
+    params: &BTreeMap<String, T>,
 ) -> Result<i32, Diagnostic> {
     let Some(e) = expr else { return Ok(0) };
     match eval_with_params(e, params) {
@@ -480,23 +496,25 @@ fn unsupported_event(name: &str, span: Span) -> Diagnostic {
 fn try_lower_primitive(
     inst: &str,
     kind: AccessKind,
-    p: &str,
-    n: &str,
+    (p, n): (&str, &str),
     rhs: &Expr,
+    rendered: &str,
     node: &mut impl FnMut(&str) -> String,
-    params: &BTreeMap<String, f64>,
+    params: &Parameters,
 ) -> Option<AnalogElement> {
     // Constant voltage / current source
     if let Some(val) = eval_with_params(rhs, params) {
         return Some(match kind {
             AccessKind::Voltage => AnalogElement::VoltageSource {
                 instance: inst.to_string(),
+                rhs: rendered.to_owned(),
                 p: p.to_string(),
                 n: n.to_string(),
                 voltage: val,
             },
             AccessKind::Current => AnalogElement::CurrentSource {
                 instance: inst.to_string(),
+                rhs: rendered.to_owned(),
                 p: p.to_string(),
                 n: n.to_string(),
                 current: val,
@@ -523,6 +541,7 @@ fn try_lower_primitive(
                     if bp == p && bn == n {
                         return Some(AnalogElement::Resistor {
                             instance: inst.to_string(),
+                            rhs: rendered.to_owned(),
                             p: p.to_string(),
                             n: n.to_string(),
                             resistance: r,
@@ -559,6 +578,7 @@ fn try_lower_primitive(
                             if bp == p && bn == n {
                                 return Some(AnalogElement::Capacitor {
                                     instance: inst.to_string(),
+                                    rhs: rendered.to_owned(),
                                     p: p.to_string(),
                                     n: n.to_string(),
                                     capacitance: c,
@@ -566,6 +586,7 @@ fn try_lower_primitive(
                             }
                             return Some(AnalogElement::Ddt {
                                 instance: inst.to_string(),
+                                rhs: rendered.to_owned(),
                                 p: p.to_string(),
                                 n: n.to_string(),
                                 gain: c,
@@ -582,59 +603,18 @@ fn try_lower_primitive(
     None
 }
 
-pub(crate) fn eval_with_params(expr: &Expr, params: &BTreeMap<String, f64>) -> Option<f64> {
-    match expr {
-        Expr::Number(n, _) => Some(*n),
-        Expr::Ident(name, _) => params.get(name).copied(),
-        Expr::Unary { op, expr, .. } => {
-            let v = eval_with_params(expr, params)?;
-            Some(match op {
-                UnaryOp::Neg => -v,
-                UnaryOp::Pos => v,
-                UnaryOp::Not => f64::from(v == 0.),
-            })
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            let a = eval_with_params(lhs, params)?;
-            let b = eval_with_params(rhs, params)?;
-            Some(match op {
-                BinaryOp::Add => a + b,
-                BinaryOp::Sub => a - b,
-                BinaryOp::Mul => a * b,
-                BinaryOp::Div => a / b,
-                BinaryOp::Pow => a.powf(b),
-                BinaryOp::Lt => f64::from(u8::from(a < b)),
-                BinaryOp::Le => f64::from(u8::from(a <= b)),
-                BinaryOp::Gt => f64::from(u8::from(a > b)),
-                BinaryOp::Ge => f64::from(u8::from(a >= b)),
-                BinaryOp::Eq => f64::from(u8::from(a == b)),
-                BinaryOp::Ne => f64::from(u8::from(a != b)),
-                BinaryOp::And => f64::from(u8::from(a != 0.0 && b != 0.0)),
-                BinaryOp::Or => f64::from(u8::from(a != 0.0 || b != 0.0)),
-            })
-        }
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            let branch = if eval_with_params(cond, params)? != 0. {
-                then_expr
-            } else {
-                else_expr
-            };
-            eval_with_params(branch, params)
-        }
-        _ => None,
-    }
+pub(crate) fn eval_with_params<T: Copy + Into<Number>>(
+    expr: &Expr,
+    params: &BTreeMap<String, T>,
+) -> Option<f64> {
+    fold_constant(expr, params).ok().map(|n| n.value)
 }
 
-fn format_expr(
+pub(crate) fn format_expr(
     expr: &Expr,
     node: &mut impl FnMut(&str) -> String,
     inst: &str,
-    params: &BTreeMap<String, f64>,
+    params: &Parameters,
 ) -> Result<String, Diagnostic> {
     Ok(match expr {
         Expr::Array(values, _) => {
@@ -644,21 +624,19 @@ fn format_expr(
                 .collect::<Result<_, _>>()?;
             format!("'{{{}}}", elements.join(", "))
         }
+        Expr::Number(n, literal) if literal.kind == NumericKind::Integer => format!("{n}"),
         Expr::Number(n, _) => format!("{n:e}"),
         Expr::StringLit(s, _) => format!("\"{s}\""),
         Expr::Ident(s, _) if !inst.is_empty() && params.contains_key(s) => qualified(inst, s),
         Expr::Ident(s, _) => s.clone(),
         Expr::Branch(b) => {
-            let acc = match b.kind {
-                AccessKind::Voltage => "V",
-                AccessKind::Current => "I",
-            };
+            let acc = access(b.kind);
             let p = node(&b.p);
-            if let Some(n) = &b.n {
-                let n = node(n);
-                format!("{acc}({p}, {n})")
-            } else {
-                format!("{acc}({p})")
+            let n = b.n.as_deref().map(&mut *node).unwrap_or_else(|| "0".into());
+            match branch_terminals(&p, &n) {
+                Some((terminals, true)) => format!("(-{acc}({terminals}))"),
+                Some((terminals, false)) => format!("{acc}({terminals})"),
+                None => "0.0".into(),
             }
         }
         Expr::Call { name, args, span } => {

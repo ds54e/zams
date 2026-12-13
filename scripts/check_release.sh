@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version=0.3.0
+version=0.4.0
 bundle=${ZAMS_OSDI_DIR:-third_party/osdi}
 if [[ ! -d "$bundle" ]]; then
   echo "Missing release bundle directory: $bundle. Set ZAMS_OSDI_DIR to a complete release bundle." >&2

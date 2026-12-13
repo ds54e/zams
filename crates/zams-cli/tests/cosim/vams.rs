@@ -261,3 +261,28 @@ fn local_guard_zero_on_a_later_island_preserves_sv_sense_zero() {
     assert_eq!(flag[0], 0.);
     assert_eq!(*flag.last().unwrap(), 1.);
 }
+
+#[test]
+fn island_typed_law_can_read_driver_port_missing_from_spice() {
+    let b = bench();
+    b.put(
+        "models/map.json",
+        &MAP.replace(
+            r#"{"island": "detector", "driver""#,
+            r#"{"island": "detector", "typed": "read.va", "top": "read_flag"},
+           {"island": "detector", "driver""#,
+        ),
+    );
+    b.put(
+        "models/read.va",
+        "module read_flag(inout electrical ctrl, out);
+  analog I(out) <+ -1e-3 * V(ctrl);
+endmodule",
+    );
+    let driver = String::from_utf8(b.bytes("models/detect.vams")).unwrap();
+    b.put("models/detect.vams", &driver.replace("flag", "ctrl"));
+    success(b.run(&[&["cosim"], FLAGS, &["--wave", "shared.xwf2"]].concat()));
+    let mut wave = b.wave("shared.xwf2");
+    let out = column(&mut wave, "v(detector.out)");
+    assert!(out[0].abs() < 1e-9 && (out.last().unwrap() - 1.).abs() < 1e-8);
+}

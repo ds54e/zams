@@ -116,6 +116,7 @@ pub struct Measure {
 #[derive(Debug)]
 enum Kind {
     Find(Signal, f64),
+    FindWhen(Signal, Edge),
     Deriv(Signal, f64),
     DerivWhen(Signal, Edge),
     Window(String, Signal, f64, f64),
@@ -151,7 +152,8 @@ impl Supply {
             return 0.;
         }
         // Work in local coordinates so quadrature points need not be
-        // representable as absolute timestamps. Vpn and I are both quadratic.
+        // representable as absolute timestamps. Vpn and I are quadratic in
+        // dense output and linear between recorded endpoints during replay.
         let mid = (a + b) * 0.5;
         let offset = (b - a) * 0.5 * (3_f64 / 5.).sqrt();
         let delivered = |s| {
@@ -237,7 +239,13 @@ impl Edge {
         if !rise && !fall {
             return None;
         }
-        let hit = arc.crossing(self.level);
+        let hit = if let Some((zero, other, db)) = arc.zero_magnitude(self.probe.component) {
+            // A zero magnitude is -inf dB. Interpolate the magnitude relative
+            // to the finite endpoint instead of taking a difference of infinities.
+            interpolate(zero, other, 10_f64.powf((self.level - db) / 20.))
+        } else {
+            arc.crossing(self.level)
+        };
         if hit < self.delay {
             return None;
         }
@@ -246,6 +254,17 @@ impl Edge {
     }
 }
 impl Measure {
+    pub(super) fn default_tran_start(&mut self, start: f64) {
+        match &mut self.kind {
+            Kind::Window(_, _, from, _) | Kind::Supply(Supply { from, .. })
+                if self.analysis == "tran" && *from == f64::NEG_INFINITY =>
+            {
+                *from = start;
+            }
+            _ => {}
+        }
+    }
+
     pub fn parse(
         s: &str,
         node: impl Fn(&str) -> String,
@@ -263,10 +282,15 @@ impl Measure {
         let probe = |s: &str| Signal::parse(s, analysis, &node, &branch);
         let kind = match (*op, tail) {
             ("deriv", [p, "at", t]) => Kind::Deriv(probe(p)?, value(t)?),
-            ("deriv", [p, "when", q, level, opts @ ..]) => {
+            (op @ ("deriv" | "find"), [p, "when", q, level, opts @ ..]) => {
                 let mut fields = vec![*q, "val", *level];
                 fields.extend_from_slice(opts);
-                Kind::DerivWhen(probe(p)?, Edge::parse(&fields, &probe, &value)?)
+                let edge = Edge::parse(&fields, &probe, &value)?;
+                if op == "find" {
+                    Kind::FindWhen(probe(p)?, edge)
+                } else {
+                    Kind::DerivWhen(probe(p)?, edge)
+                }
             }
             ("find", [p, "at", t]) => Kind::Find(probe(p)?, value(t)?),
             (op @ ("min" | "max" | "avg" | "rms" | "integ"), [p, opts @ ..]) => {
@@ -328,7 +352,7 @@ impl Measure {
     }
     pub(crate) fn signals(&self) -> [Option<&Signal>; 2] {
         let (p, q) = match &self.kind {
-            Kind::DerivWhen(p, e) => (Some(p), Some(&e.probe)),
+            Kind::DerivWhen(p, e) | Kind::FindWhen(p, e) => (Some(p), Some(&e.probe)),
             Kind::Find(p, _) | Kind::Deriv(p, _) | Kind::Window(_, p, _, _) => (Some(p), None),
             Kind::Delay(a, b) => (a.probe(), b.probe()),
             Kind::When(a) => (Some(&a.probe), None),
@@ -402,6 +426,85 @@ pub(super) fn accepted_samples<'a>(
     [(step.start, &*step.first), (step.end, &*step.last)]
         .into_iter()
         .chain((!std::sync::Arc::ptr_eq(&step.last, &sim.x)).then_some((step.end, &*sim.x)))
+}
+
+// Modulated sources are zero before TD, but the solver evaluates the
+// carrier at TD itself. Only a nonzero starting value introduces a jump.
+pub(super) fn modulation_jumps(deck: &zams_solve::SpiceDeck) -> Result<Vec<f64>> {
+    let (step, stop) = deck.tran.ok_or("missing .tran")?;
+    let mut jumps = Vec::new();
+    for e in deck.elements() {
+        if !matches!(e.kind, 'v' | 'i')
+            || e.args.len() < 7
+            || !matches!(e.args[0].as_str(), "sffm" | "am")
+        {
+            continue;
+        }
+        let args = e.args[1..]
+            .iter()
+            .map(|v| crate::expr::scalar(v))
+            .collect::<Result<Vec<_>>>()?;
+        let td = args[5];
+        if td > 0. && td <= stop {
+            let wave = zams_solve::AnalyticWaveform::parse(&e.args[0], &args, step, stop)?;
+            if zams_solve::Source::Analytic(wave).value(td) != 0. {
+                jumps.push(td);
+            }
+        }
+    }
+    jumps.sort_by(f64::total_cmp);
+    jumps.dedup();
+    Ok(jumps)
+}
+
+// Recover the incoming circuit state just before the source edge, including
+// dependent probes and branch currents. Restore the accepted right limit so
+// measuring a jump cannot perturb the trajectory or checkpoint.
+pub(super) fn transient_step(
+    sim: &mut zams_solve::Simulator,
+    stop: f64,
+    jumps: &[f64],
+    readings: &mut [Reading],
+    mut observe_part: impl FnMut(&zams_solve::Simulator, &DenseStep, &[Reading]) -> Result<()>,
+) -> Result<(DenseStep, bool)> {
+    // Save only near the next edge, allowing for the solver's endpoint snap.
+    let before = jumps
+        .get(jumps.partition_point(|&td| td <= sim.time))
+        .filter(|&&td| td <= sim.time + 2. * sim.config.max_step)
+        .map(|&td| sim.snapshot().map(|snapshot| (td, snapshot)))
+        .transpose()?;
+    let (mut step, _) = sim.step(stop)?;
+    let landing = before.filter(|(td, _)| *td <= step.end);
+    let jump = landing.is_some();
+    if let Some((td, before)) = landing {
+        let left = td.next_down();
+        if step.start == left {
+            // Another breakpoint already landed at the last representable
+            // instant before TD. Hold that state over the one-ulp interval.
+            step.stage.copy_from_slice(&step.first);
+            step.last = step.first.clone();
+        } else {
+            let after = sim.snapshot()?;
+            sim.restore(&before)?;
+            loop {
+                let (mut part, _) = sim.step(left)?;
+                if part.end == left {
+                    part.end = step.end;
+                    step = part;
+                    break;
+                }
+                for reading in &mut *readings {
+                    reading.sample_step(&part, sim);
+                }
+                observe_part(sim, &part, readings)?;
+            }
+            sim.restore(&after)?;
+        }
+    }
+    for reading in readings {
+        reading.sample_step(&step, sim);
+    }
+    Ok((step, jump))
 }
 
 pub(crate) struct Accumulator<'a> {
@@ -790,6 +893,27 @@ struct SignalArc {
 }
 
 impl SignalArc {
+    /// Coordinates of the zero and nonzero endpoints, and the latter's dB value.
+    fn zero_magnitude(self, component: Component) -> Option<(f64, f64, f64)> {
+        if !matches!(component, Component::Decibels) {
+            return None;
+        }
+        if self.x == f64::NEG_INFINITY && self.y.is_finite() {
+            Some((self.t0, self.t, self.y))
+        } else if self.y == f64::NEG_INFINITY && self.x.is_finite() {
+            Some((self.t, self.t0, self.x))
+        } else {
+            None
+        }
+    }
+
+    fn find(self, time: f64, component: Component) -> f64 {
+        if let Some((zero, other, db)) = self.zero_magnitude(component) {
+            return db + 20. * fraction(zero, other, time).log10();
+        }
+        self.at(time)
+    }
+
     fn contains(self, time: f64) -> bool {
         self.t0.min(self.t) <= time && time <= self.t0.max(self.t)
     }
@@ -889,7 +1013,7 @@ impl Accumulator<'_> {
             Kind::Supply(s) => overlaps(0, s.from, s.to),
             Kind::Find(_, t) | Kind::Deriv(_, t) => overlaps(0, *t, *t),
             Kind::When(e) => overlaps(1, e.level, e.level),
-            Kind::DerivWhen(_, e) => overlaps(2, e.level, e.level),
+            Kind::DerivWhen(_, e) | Kind::FindWhen(_, e) => overlaps(2, e.level, e.level),
             Kind::Delay(a, b) => {
                 let mut hit = |index, t: &Trigger| match t {
                     Trigger::At(t) => overlaps(0, *t, *t),
@@ -963,11 +1087,11 @@ impl Accumulator<'_> {
                     self.result = Some(arc.slope(time));
                 }
             }
-            Kind::Find(_, time) => {
+            Kind::Find(signal, time) => {
                 let time = *time;
                 // At a shared endpoint the emitted waveform uses the incoming segment.
                 if self.result.is_none() && arc.contains(time) {
-                    self.result = Some(arc.at(time));
+                    self.result = Some(arc.find(time, signal.component));
                 }
             }
             Kind::Window(op, _, from, to) => {
@@ -997,6 +1121,11 @@ impl Accumulator<'_> {
             Kind::When(e) => {
                 if let Some(hit) = e.hit(arc, &mut self.counts[0]) {
                     self.result = Some(hit);
+                }
+            }
+            Kind::FindWhen(signal, e) => {
+                if let Some(hit) = e.hit(arcs[1], &mut self.counts[1]) {
+                    self.result = Some(arc.find(hit, signal.component));
                 }
             }
             Kind::DerivWhen(_, e) => {
@@ -1197,6 +1326,23 @@ mod tests {
             assert_eq!(acc.value(), None);
             acc.record(time + 1., [7., 0.]);
             assert_eq!(acc.value(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn falling_db_crossing_uses_magnitude_only_at_zero() -> Result<()> {
+        let when = Measure::parse(
+            "ac hit when vdb(out)=-20 fall=1",
+            str::to_owned,
+            str::to_owned,
+            |s| Ok(s.parse()?),
+        )?;
+        for (end, expected) in [(f64::NEG_INFINITY, 19.), (-40., 15.)] {
+            let mut acc = when.accumulator();
+            acc.record(10., [0., 0.]);
+            acc.record(20., [end, 0.]);
+            assert_eq!(acc.finish()?.1, expected);
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-## Sources distributed with zams
+## Sources distributed with Zams
 
 - `crates/zams-cli/tests/pdk/sky130.lib.spice` is an abbreviated SkyWater SKY130 model-library fixture. Copyright 2020 The SkyWater PDK Authors, Apache-2.0.
 - `crates/zams-solve/tests/support/pnpmpa.lib` contains parameters from the IHP SG13G2 typical HBT corner. Copyright 2023 IHP PDK Authors, Apache-2.0.
@@ -36,7 +36,7 @@
 
 ### UC Berkeley BSIM Research Group, Berkeley BSIM4 4.8.3
 
-The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins the upstream files from `ngspice-47/src/spicelib/devices/bsim4/`. The [builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) adapts simulator integration, parameter checks and noise handling for OSDI. The locally generated `osdi/bsim4_ecl.osdi` contains Berkeley code. The source archive and compiled library are external to the zams source and Linux binary distributions.
+The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins the upstream files from `ngspice-47/src/spicelib/devices/bsim4/`. The [builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) adapts simulator integration, parameter checks and noise handling for OSDI. The locally generated `osdi/bsim4_ecl.osdi` contains Berkeley code. The source archive and compiled library are external to the Zams source and Linux binary distributions.
 
 The complete [Educational Community License, Version 2.0 (ECL-2.0)](LICENSES/ECL-2.0.txt) accompanies this distribution. The upstream model notice follows.
 

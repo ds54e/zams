@@ -273,6 +273,72 @@ fn eval_modes_request_their_native_calculations() {
 }
 
 #[test]
+fn numeric_integer_parameters_accept_roundoff_but_reject_fractional_values() {
+    let mut b = builder("resistor");
+    let ratio = 300e-6 / 100e-6;
+    assert!(ratio < 3.);
+    for (value, expected) in [
+        (ratio, 3),
+        (-ratio, -3),
+        (3.0_f64.next_up(), 3),
+        (f64::from(i32::MIN), i32::MIN),
+        (f64::from(i32::MAX), i32::MAX),
+    ] {
+        b.set_param_numeric(Model, "scale", value).unwrap();
+        assert_eq!(b.get_int_param(Model, "scale").unwrap(), expected);
+    }
+    for value in [
+        2.9,
+        -2.9,
+        1e-12,
+        3.0000001,
+        f64::from(i32::MIN) - 1.,
+        f64::from(i32::MAX) + 1.,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        assert!(b.set_param_numeric(Model, "scale", value).is_err());
+    }
+    b.set_param_numeric(Model, "scale", ratio).unwrap();
+    let mut a = b.setup(300., &[0, 1], 2).unwrap();
+    let out = a.eval(&[0.1, 0.], 0., ANALYSIS_DC).unwrap();
+    assert!((out.f[0] - 300e-6).abs() < 1e-18);
+}
+
+#[test]
+fn instance_integer_roundoff_does_not_change_real_parameters_or_truncate_fractions() {
+    let mut b = builder("mos4");
+    let ratio = 300e-6 / 100e-6;
+    b.set_param_numeric(Instance, "rd", ratio).unwrap();
+    b.set_param_numeric(Instance, "stateful_mode", ratio)
+        .unwrap();
+    assert!(b.set_param_numeric(Instance, "stateful_mode", 2.9).is_err());
+    assert_eq!(b.get_int_param(Instance, "stateful_mode").unwrap(), 3);
+    assert_eq!(
+        b.get_real_param(Instance, "rd").unwrap().to_bits(),
+        ratio.to_bits()
+    );
+}
+
+#[test]
+fn transient_probes_require_identical_pure_instance_settings() {
+    let a = builder("resistor").setup(300., &[0, 1], 2).unwrap();
+    let template = a.instance_template();
+    let copy = |temperature, terminals: &[u32], label| {
+        let mut b = template.instance().unwrap();
+        if let Some(label) = label {
+            b.set_string_param(Instance, "label", label).unwrap();
+        }
+        b.setup(temperature, terminals, 2).unwrap()
+    };
+    assert!(a.same_pure_setup(&copy(300., &[0, 1], None)));
+    assert!(!a.same_pure_setup(&copy(301., &[0, 1], None)));
+    assert!(!a.same_pure_setup(&copy(300., &[0, GROUND], None)));
+    assert!(!a.same_pure_setup(&copy(300., &[0, 1], Some("other"))));
+}
+
+#[test]
 fn resistor_parameters_setup_opvar_and_lifetime() {
     let lib = open("resistor").unwrap();
     assert_eq!(lib.version(), AbiVersion::V0_3);
@@ -348,12 +414,18 @@ fn errors_are_owned_and_foreign_snapshots_rejected() {
         a.eval(&[0.], 0., 0),
         Err(OsdiError::LayoutMismatch(_))
     ));
+    assert!(!a.stateless_instance());
+    a.eval(&[0.1, 0.], 0., ANALYSIS_DC).unwrap();
+    let before = a.snapshot();
+    let id = a.get_opvar("id").unwrap();
     assert!(matches!(
         a.eval(&[0., 0.], -1., 0),
         Err(OsdiError::EvalFailed {
             flags: EVAL_RET_FLAG_FATAL
         })
     ));
+    a.restore(&before).unwrap();
+    assert_eq!(a.get_opvar("id").unwrap(), id);
 }
 
 // Check every entry of both dense assembled Jacobians, including structural zeros.

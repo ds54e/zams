@@ -2452,6 +2452,22 @@ X1 out gate 0 0 sg13_lv_nmos w=0.5u l=0.13u ng=1 m=1"
 }
 
 #[test]
+fn missing_explicit_vacask_fails_the_benchmark() {
+    let bench = Bench::scratch();
+    let run = Command::new(env!("CARGO_BIN_EXE_zams-bench"))
+        .current_dir(&bench.0)
+        .env("VACASK", "./missing-vacask")
+        .env("ZAMS_OSDI_DIR", &bench.0)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success() && err.contains("VACASK") && err.contains("missing-vacask"),
+        "{err}"
+    );
+}
+
+#[test]
 fn offline_pdk_install_and_doctor() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk");
     success(

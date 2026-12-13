@@ -56,8 +56,8 @@ pub use integrate::*;
 pub use interface::*;
 pub use netlist::{
     escape_spice_name, parse_netlist, parse_spice_file, parse_spice_lines, parse_spice_str,
-    DcSweep, ModelCard, NoiseSweep, SensAnalysis, SensOutput, SpiceConditions, SpiceDeck,
-    SpiceElement, SpiceLine, SpiceTemplate, StbSweep, SweepGrid, TfAnalysis,
+    scale_decimal, DcSweep, ModelCard, NoiseSweep, SensAnalysis, SensOutput, SpiceConditions,
+    SpiceDeck, SpiceElement, SpiceLine, SpiceTemplate, StbSweep, SweepGrid, TfAnalysis,
 };
 pub use sparse_lu::SparseLuMode;
 pub use zams_api as api;

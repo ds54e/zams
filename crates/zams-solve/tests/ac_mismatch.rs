@@ -733,3 +733,124 @@ fn current_and_rf_port_preserve_a_tiny_complex_drive() -> Result<()> {
     close(p.rejection_floor.unwrap(), 0.5_f64.sqrt());
     Ok(())
 }
+
+#[test]
+fn mismatch_resistance_axes_match_full_sensitivity_at_settled_bias() -> Result<()> {
+    use zams_solve::DcMismatchParameter;
+    for (device, axes) in [
+        (
+            "D1 in out dm\n.model dm D(IS=1e-14 RS=50 CJO=1p)",
+            &["D1.RS"][..],
+        ),
+        (
+            "Vctrl c 0 1\nS1 in out c 0 sw\n.model sw SW(VT=.5 RON=10 ROFF=1meg)",
+            &["S1.RON", "s1.roff"],
+        ),
+        (
+            "Vctrl c 0 0\nS1 in out c 0 sw\n.model sw SW(VT=.5 RON=10 ROFF=1meg)",
+            &["s1.roff", "S1.RON"],
+        ),
+    ] {
+        let c = parse_netlist(&format!("Vin in 0 DC 0.8 AC 1\nRload out 0 100\n{device}"))?;
+        let out = (c.node("out").unwrap(), GROUND);
+        let backend = &Backend::Sparse;
+        let hz = [1e6, 2e6];
+        let dc = c.dc_sensitivity(out, backend)?;
+        let ac = c.ac_sensitivity(&hz, out, backend)?;
+        let dc_axes: Vec<_> = axes
+            .iter()
+            .map(|&s| DcMismatchParameter::Primitive(s.into()))
+            .collect();
+        let ac_axes: Vec<_> = axes.iter().map(|&s| primitive(s)).collect();
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let d = c.dc_mismatch_projected(out, &dc_axes, &[[(0, 1.)]], None, backend)?;
+            let a = c.ac_mismatch(&hz, out, &ac_axes, &[[(0, 1.)]], None, backend)?;
+            for (j, axis) in axes.iter().enumerate() {
+                let index = |params: &[(String, f64)]| {
+                    params
+                        .iter()
+                        .position(|(s, _)| s.eq_ignore_ascii_case(axis))
+                        .unwrap()
+                };
+                let i = index(&dc.parameters);
+                assert_eq!(d.parameters[j].nominal, dc.parameters[i].1);
+                assert_eq!(
+                    d.parameters[j].derivative.to_bits(),
+                    dc.points[0].derivatives[i].re.to_bits()
+                );
+                assert_eq!(d.parameters[j].derivative != 0., j == 0);
+                let i = index(&ac.parameters);
+                assert_eq!(a.parameters[j], ac.parameters[i]);
+                for (p, reference) in a.points.iter().zip(&ac.points) {
+                    assert_eq!(p.derivatives[j], reference.derivatives[i]);
+                    assert_eq!(p.derivatives[j].abs() != 0., j == 0);
+                }
+            }
+            Ok(a.points.iter().map(bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn mismatch_matches_uppercase_builder_gain_case_insensitively() -> Result<()> {
+    use zams_solve::{CircuitBuilder, Source};
+    let mut b = CircuitBuilder::new();
+    let (input, out) = (b.node("in"), b.node("out"));
+    b.named_voltage("v1", input, GROUND, Source::Dc(1.), Z::new(1., 0.))?;
+    b.resistor(out, GROUND, 50.);
+    b.vccs(GROUND, out, input, GROUND, 2.);
+    b.record_sens_gain("G_UP", (GROUND, out), (input, GROUND), 2., false)?;
+    let c = b.build()?;
+    let a = c.ac_mismatch(
+        &[1e6],
+        (out, GROUND),
+        &["G_UP", "g_up"].map(primitive),
+        &[[(0, 1.), (1, -1.)]],
+        None,
+        &Backend::Sparse,
+    )?;
+    let d = c.dc_mismatch_projected(
+        (out, GROUND),
+        &[zams_solve::DcMismatchParameter::Primitive("g_up".into())],
+        &[[(0, 1.)]],
+        None,
+        &Backend::Sparse,
+    )?;
+    assert_eq!(d.parameters[0].derivative, 50.);
+    assert_eq!(a.points[0].derivatives, [Z::new(50., 0.); 2]);
+    assert_eq!(a.points[0].rms, 0.);
+    Ok(())
+}
+
+#[test]
+fn mutual_axis_collects_both_windings_once() -> Result<()> {
+    // At k=0 there is no mutual flux at nominal bias. With omega=1,
+    // dVsecondary/dk = j sqrt(L1 L2) Iprimary = j / (1+j).
+    let deck = parse_spice_str(
+        "transformer\nV1 a 0 AC 1\nR1 a p 1\nL1 p 0 1\nL2 b 0 1",
+        None,
+    )?;
+    let mut b = unsafe { deck.circuit_builder()? };
+    let branches = (b.lookup_branch("l1")?, b.lookup_branch("l2")?);
+    b.record_sens_mutual("K1", branches, (1., 1.), 0.);
+    let c = b.build()?;
+    let out = (c.node("b").unwrap(), GROUND);
+    for axes in [
+        vec![primitive("k1")],
+        vec![primitive("K1"), primitive("L1")],
+    ] {
+        let a = c.ac_mismatch(
+            &[1. / TAU],
+            out,
+            &axes,
+            &[[(0, 1.)]],
+            None,
+            &Backend::Sparse,
+        )?;
+        assert_eq!(a.points[0].derivatives[0], Z::new(0.5, 0.5));
+    }
+    Ok(())
+}

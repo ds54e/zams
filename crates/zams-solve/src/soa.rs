@@ -98,10 +98,9 @@ impl Simulator {
             self.with_isolated_replay(&mark, &mut None, |refined| {
                 refined.peaks_on_mesh(&mut monitors, stop, cap)
             })?;
-            self.advance(stop)?;
-        } else {
-            self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY)?;
         }
+        // A capped replay can miss samples on the original adaptive mesh.
+        self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY)?;
         Ok(monitors.into_iter().map(|m| m.peak).collect())
     }
 
@@ -112,6 +111,23 @@ impl Simulator {
             let limit = self.circuit.exp_step_limit(self.time).min(periodic_limit);
             let floor = self.config.min_step.max(self.time.next_up() - self.time);
             let left = self.snapshot()?;
+            // A continuous voltage ramp can cause an instantaneous C dV/dt
+            // jump. Project the outgoing slope at fixed charge, keeping the
+            // accepted trajectory and the incoming branch current intact.
+            if self.circuit.capacitive_source_corner(self.time) {
+                self.with_isolated_replay(&left, &mut scratch, |sim| {
+                    use crate::integrate::{CrossingReport, DriveChange};
+                    sim.settle_drive_change(
+                        &sim.jump_seed()?,
+                        DriveChange::Slope,
+                        CrossingReport::All,
+                    )?;
+                    for m in monitors.iter_mut() {
+                        m.peak.observe(sim.time, m.stress.value(&sim.x))?;
+                    }
+                    Ok(())
+                })?;
+            }
             let (step, _) = self.step(stop.min(self.time + cap))?;
             for m in monitors.iter_mut() {
                 m.peak.time_resolved &= limit >= floor;

@@ -58,6 +58,30 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn comma_separated_port_terminals_connect_to_matched_pad() {
+    let bench = Bench::new();
+    let deck = "matched 2:1 pi pad
+P1 a, 0 port=1 z0=50
+P2 b 0 port=2 z0=50
+Ra a 0 150
+Rb b 0 150
+Rs a b 37.5
+.sp lin 1 1k 1k";
+    let rows = csv(&success(bench.run("pad.sp", deck, &[])));
+    assert_eq!(rows.len(), 1);
+    close(rows[0][1], 0.);
+    close(rows[0][5], 0.5);
+    assert_eq!(
+        csv(&success(bench.run(
+            "pad.sp",
+            &deck.replace("b 0 port", "b,0 port"),
+            &[]
+        ))),
+        rows
+    );
+}
+
+#[test]
 fn matched_lattice_filter_noise_and_touchstone_round_trip() {
     let bench = Bench::new();
     let deck = include_str!("sp/lattice.sp");
@@ -1384,6 +1408,47 @@ fn hb_readouts_match_rc_xf_noise_and_integrated_kt_over_c() {
 }
 
 #[test]
+fn hb_noise_ranking_filters_signed_fft_bins_beyond_the_transfer_order() {
+    let b = Bench::new();
+    let deck = "modulated resistor
+Vlo lo 0 SIN(0 1 1meg)
+R1 out 0 r='1k*(1+0.1*v(lo)^2)'
+C1 out 0 100n
+.hb 1meg 1";
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--pnoise", "100k", "--probe", "v(out)", "--top-k", "3"];
+        args.extend(extra);
+        b.analysis("hb", "mod.sp", deck, &args)
+    };
+    let all = success(run(&[]));
+    let total = cell(&all, 0, "output_psd");
+    assert_eq!(all.lines().count(), 4);
+    for h in ["2", "-2"] {
+        let signed: f64 = h.parse().unwrap();
+        let i = (0..3)
+            .find(|&i| cell(&all, i, "sideband") == signed)
+            .unwrap();
+        let power = cell(&all, i, "contributor_psd");
+        assert!(power > 0.);
+        let selected = success(run(&["--sideband", h]));
+        assert_eq!(selected.lines().count(), 2);
+        assert!(selected.contains(&format!(",1,\"r1\",{h},")));
+        assert_eq!(cell(&selected, 0, "contributor_psd"), power);
+        assert_eq!(cell(&selected, 0, "output_psd"), total);
+        close(cell(&selected, 0, "others_psd") / (total - power), 1.);
+
+        let invalid = run(&["--source", "vlo", "--sideband", h]);
+        assert!(!invalid.status.success());
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("reference sideband must be in"));
+    }
+    let empty = success(run(&["--sideband", "32"]));
+    assert_eq!(empty.lines().count(), 2);
+    assert!(empty.contains(",,,,,"));
+    assert_eq!(cell(&empty, 0, "output_psd"), total);
+    close(cell(&empty, 0, "others_psd") / total, 1.);
+}
+
+#[test]
 fn hb_readouts_spectre_and_ideal_mixer_reference_sidebands() {
     let bench = Bench::new();
     let scs="simulator lang=spectre\nsource (in 0) vsource type=sine ampl=0.2 freq=1M\nr (in out) resistor r=1k\nc (out 0) capacitor c=1n\ntone hb fund=1M harms=2";
@@ -1396,6 +1461,14 @@ fn hb_readouts_spectre_and_ideal_mixer_reference_sidebands() {
         &[],
     );
     assert!(x.contains("\"source\",\"V/V\""));
+    let invalid = bench.analysis(
+        "hb",
+        "invalid.scs",
+        &format!("{scs}\nn1 (out 0) hbnoise freq=37123 iprobe=source"),
+        &["--sideband", "-3"],
+    );
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("reference sideband must be in"));
     close(
         cell(&n, 0, "output_psd") / cell(&n, 0, "input_psd"),
         cell(&x, 0, "magnitude").powi(2),
@@ -1411,6 +1484,9 @@ fn hb_readouts_spectre_and_ideal_mixer_reference_sidebands() {
         !invalid.status.success()
             && String::from_utf8_lossy(&invalid.stderr).contains("reference sideband")
     );
+    let invalid = rf(&["--sideband", "3"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("reference sideband must be in"));
     let one = success(rf(&["--sideband", "-1", "--threads", "1"]));
     assert_eq!(one, success(rf(&["--sideband", "-1", "--threads", "20"])));
     assert!(one.contains("\"ssb\",290") && one.contains("\"dsb\",290"));
@@ -1488,6 +1564,37 @@ Rsig in out 50k
         ],
     ));
     assert!(cell(&diagnostic, 0, "half_band_psd") < 0.8 * cell(&diagnostic, 0, "output_psd"));
+}
+
+#[test]
+fn hb_noise_maxsideband_at_dc_and_half_the_pump_matches_thermal_rc() {
+    let bench = Bench::new();
+    let run = |limit, workers| {
+        let deck = format!(
+            "simulator lang=spectre
+drive (in 0) vsource type=sine ampl=0.2 freq=1M
+res (in out) resistor r=1k
+cap (out 0) capacitor c=10p
+tone hb fund=1M harms=3
+n1 (out 0) hbnoise values=[0 500k] {limit}"
+        );
+        success(bench.analysis("hb", "rc.scs", &deck, &["--threads", workers]))
+    };
+    let reference = run("", "1");
+    for limit in ["maxsideband=0", "maxsideband=1"] {
+        let csv = run(limit, "1");
+        assert_eq!(csv, run(limit, "20"));
+        for (row, hz) in [0., 5e5].into_iter().enumerate() {
+            let psd = cell(&csv, row, "output_psd");
+            assert_eq!(cell(&csv, row, "frequency_hz"), hz);
+            close(psd / cell(&reference, row, "output_psd"), 1.);
+            let rc = std::f64::consts::TAU * hz * 1e3 * 10e-12;
+            close(
+                psd * (1. + rc * rc) / (4. * 1.380649e-23 * 300.15 * 1e3),
+                1.,
+            );
+        }
+    }
 }
 
 #[test]
@@ -2060,5 +2167,53 @@ simulator lang=spice
             close(cell(&result, 0, "real"), real);
             close(cell(&result, 0, "imag"), imag);
         }
+    }
+}
+
+#[test]
+fn mixed_language_spice_rf_cards_match_native_spice() {
+    let bench = Bench::new();
+    let rf = "P2 b 0 50 DC 0
+Pin a 0 PORT=1 Z0={ref} DC=0
+.SP LIN 3 1meg {last} {enable} mode=ss";
+    let pure = format!("pad\n.param ref=50 last=3meg enable=0\nR1 a b 100\n{rf}");
+    let mixed = format!(
+        "simulator lang=spectre
+parameters ref=50 last=3M enable=0
+R1 (a b) resistor r=100
+simulator lang=spice
+{rf}"
+    );
+    let expected = success(bench.run("pad.sp", &pure, &[]));
+    for threads in ["1", "20"] {
+        assert_eq!(
+            success(bench.run("pad.scs", &mixed, &["--threads", threads])),
+            expected
+        );
+    }
+}
+
+#[test]
+fn logarithmic_grid_merges_explicit_samples_for_touchstone_import() {
+    let bench = Bench::new();
+    for scale in ["log=4", "dec=1"] {
+        let deck = format!(
+            "simulator lang=spectre
+input (a 0) port num=1
+load (a 0) resistor r=100
+scan sp start=1k stop=10M {scale} values=[10k 100k 1M 1000001]"
+        );
+        let result = csv(&success(bench.run(
+            "load.scs",
+            &deck,
+            &["--touchstone", "load.s1p"],
+        )));
+        assert_eq!(
+            result.iter().map(|r| r[0]).collect::<Vec<_>>(),
+            [1e3, 1e4, 1e5, 1e6, 1000001., 1e7]
+        );
+        let readback = "readback\nP1 a 0\nYload a 0 nport file=\"load.s1p\"\n.sp lin 1 100k 100k";
+        let imported = csv(&success(bench.run("readback.sp", readback, &[])));
+        close(imported[0][1], result[2][1]);
     }
 }

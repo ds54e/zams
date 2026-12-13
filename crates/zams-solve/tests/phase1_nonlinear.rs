@@ -18,6 +18,8 @@ fn finite_difference(d: &dyn DeviceEval, x: &[f64], max: &mut [f64; 2]) {
     let stamp = sample(d, x);
     assert!(stamp.q.iter().sum::<f64>().abs() <= 1e-15);
     assert_eq!(stamp.f.iter().sum::<f64>(), 0.);
+    let current_scale = stamp.f.iter().map(|v| v.abs()).sum::<f64>();
+    let charge_scale = stamp.q.iter().map(|v| v.abs()).sum::<f64>();
     for j in 0..x.len() {
         let h = 1e-6;
         let mut v = x.to_vec();
@@ -25,19 +27,43 @@ fn finite_difference(d: &dyn DeviceEval, x: &[f64], max: &mut [f64; 2]) {
         let hi = sample(d, &v);
         v[j] = x[j] - h;
         let lo = sample(d, &v);
+        // Hard cutoff and the saturation boundary are C1. Cancel the
+        // first-order centered-difference error at a jump in curvature.
+        v[j] = x[j] + 0.5 * h;
+        let half_hi = sample(d, &v);
+        v[j] = x[j] - 0.5 * h;
+        let half_lo = sample(d, &v);
         let mut sum = 0.;
         for i in 0..x.len() {
             let k = i * x.len() + j;
             sum += stamp.jq[k];
-            let df = (hi.f[i] - lo.f[i]) / (2. * h);
-            let dq = (hi.q[i] - lo.q[i]) / (2. * h);
-            for (idx, fd, analytic, floor) in
-                [(0, df, stamp.jf[k], 1e-9_f64), (1, dq, stamp.jq[k], 1e-15)]
-            {
+            for (idx, wide, narrow, analytic, floor, scale) in [
+                (
+                    0,
+                    hi.f[i] - lo.f[i],
+                    half_hi.f[i] - half_lo.f[i],
+                    stamp.jf[k],
+                    1e-9_f64,
+                    current_scale,
+                ),
+                (
+                    1,
+                    hi.q[i] - lo.q[i],
+                    half_hi.q[i] - half_lo.q[i],
+                    stamp.jq[k],
+                    1e-15,
+                    charge_scale,
+                ),
+            ] {
+                let fd = (2. * narrow - 0.5 * wide) / h;
                 let error = (fd - analytic).abs();
                 max[idx] = max[idx].max(error);
+                // A forward-biased junction may be many orders of magnitude
+                // larger than the channel current being differentiated.
+                let roundoff = 8. * f64::EPSILON * scale / h;
                 assert!(
-                    error <= 1e-6 && error <= 1e-6 * floor.max(fd.abs()).max(analytic.abs()),
+                    error <= 1e-6
+                        && error <= roundoff + 1e-6 * floor.max(fd.abs()).max(analytic.abs()),
                     "x={x:?} ({i},{j}) fd {fd:e} analytic {analytic:e}"
                 );
             }
@@ -283,18 +309,19 @@ fn chain_rollback(depth: usize, sparse_lu_mode: SparseLuMode) -> Result<((u64, u
         forced_bits: vec![],
     };
     adapter.put_digital(PhysTime(0), &[change(AmsValue::scalar_1())])?;
-    let middle = PhysTime::at(SvTick(153));
+    // Allow the first stage to cross low under the full MOS gate load.
+    let middle = PhysTime::at(SvTick(320));
     adapter.step_to(middle)?;
-    adapter.seal_at(SvTick(153), middle)?;
+    adapter.seal_at(SvTick(320), middle)?;
     // Advance the shared workspace on the rising-input trajectory before
     // rewinding to the interior checkpoint and reversing the input.
-    let end = PhysTime::at(SvTick(600));
+    let end = PhysTime::at(SvTick(1000));
     adapter.bridge_mut().certify(middle, end, 0, &[99])?;
-    assert!(adapter.bridge().simulator().time > 153e-12);
+    assert!(adapter.bridge().simulator().time > 320e-12);
     adapter.bridge_mut().invalidate(1, &[0])?;
     adapter.put_digital(middle, &[change(AmsValue::scalar_0())])?;
     adapter.step_to(end)?;
-    adapter.seal_at(SvTick(600), end)?;
+    adapter.seal_at(SvTick(1000), end)?;
     let b = adapter.bridge();
     let (factor, refactor) = c.sparse_calls();
     let (trajectory, events) = (b.committed_trajectory_hash(), b.event_hash());

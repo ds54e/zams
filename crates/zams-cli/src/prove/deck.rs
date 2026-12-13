@@ -4,7 +4,7 @@ use super::{Boundary, Settings};
 use crate::{bracket, difference, inline_cards, simulator, Result};
 use std::{collections::BTreeSet, fmt::Write as _, path::Path};
 use zams_solve::{
-    parse_spice_file, parse_spice_str,
+    parse_spice_str,
     prove::{ProveConfig, ProveReport, StrongArmSar},
     sar_zoom::SarZoomController,
     Config, Method, Simulator, SpiceDeck, DEFAULT_NORTON_G_PUB, GROUND,
@@ -24,7 +24,7 @@ pub(super) struct Experiment<'a> {
 
 impl<'a> Experiment<'a> {
     pub fn load(path: &Path, s: &'a Settings, witness: &Path, json: Option<&Path>) -> Result<Self> {
-        let deck = parse_spice_file(path)?;
+        let deck = crate::front::parse_spice_file(path)?;
         crate::sim::noise::reject_unsupported(&deck, "prove")?;
         let step = deck.tran.ok_or("prove requires a transient deck")?.0;
         let max_step = deck.transient_config()?.max_step;

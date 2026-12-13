@@ -22,16 +22,67 @@ pub(super) fn parameters(fields: &[&str]) -> Result<String> {
     Ok(format!(".param {}", Params::read(fields)?.render(false)?))
 }
 
+// Only inspect assignment values. Parentheses in the instance header
+// contain pins, and quoted parameter strings are opaque.
+fn binary_calls(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut quote = None;
+    let mut start = None;
+    let mut depth = 0;
+    let offset = text.find('=').unwrap_or(text.len());
+    text[offset..].char_indices().filter_map(move |(pos, ch)| {
+        let i = pos + offset;
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if ch == '(' {
+            if start.is_none() {
+                let prefix = text[..i].trim_end();
+                let name = prefix
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()?;
+                if ["pow", "min", "max"]
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(name))
+                {
+                    start = Some(prefix.len() - name.len());
+                }
+            }
+            if start.is_some() {
+                depth += 1;
+            }
+        } else if ch == ')' && start.is_some() {
+            depth -= 1;
+            if depth == 0 {
+                return Some(start.take()?..i + 1);
+            }
+        }
+        None
+    })
+}
+
+pub(super) fn needs_binding(line: &Line) -> bool {
+    !line.spice && binary_calls(&line.text).next().is_some()
+}
+
 pub(crate) struct Layout {
     pub(crate) conditional: bool,
     pub(crate) hierarchy: Vec<SpiceLine>,
     cards: Vec<Line>,
     directory: PathBuf,
+    use_waveform: bool,
     call_pins: BTreeMap<(std::sync::Arc<Path>, usize), String>,
 }
 
 impl Layout {
-    pub(super) fn new(lines: &[Line], dir: &Path, conditional: bool) -> Result<Self> {
+    pub(super) fn new(
+        lines: &[Line],
+        dir: &Path,
+        conditional: bool,
+        use_waveform: bool,
+    ) -> Result<Self> {
         let declarations = Declarations::collect(lines, true)?;
         let mut hierarchy = Vec::new();
         let mut call_pins = BTreeMap::new();
@@ -107,8 +158,33 @@ impl Layout {
             hierarchy,
             cards: lines.to_vec(),
             directory: dir.into(),
+            use_waveform,
             call_pins,
         })
+    }
+
+    // The native instance reader accepts arithmetic only. Evaluate a whole
+    // function call with the CLI evaluator after lexical and sweep binding.
+    pub(crate) fn bind_card(&self, index: usize, env: &BTreeMap<String, f64>) -> Result<String> {
+        let line = &self.cards[index];
+        let mut marker = format!(".spectre_card {index}");
+        if !line.spice {
+            let mut last = 0;
+            for range in binary_calls(&line.text) {
+                if last == 0 {
+                    marker.push(' ');
+                }
+                marker.push_str(&line.text[last..range.start]);
+                last = range.end;
+                let expr = super::front::expression(&line.text[range])?;
+                let value = front::bound_value(&expr, env)?;
+                marker.push_str(&format!("({value:e})"));
+            }
+            if last != 0 {
+                marker.push_str(&line.text[last..]);
+            }
+        }
+        Ok(marker)
     }
 
     pub(crate) fn native_call(&self, origin: &zams_solve::SourceLine) -> bool {
@@ -124,7 +200,14 @@ impl Layout {
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Template> {
         let lines = self.expand(coordinates, key, trial)?;
-        Template::compile_lines(&lines, inputs, &self.directory, None, false)
+        Template::compile_lines(
+            &lines,
+            inputs,
+            &self.directory,
+            None,
+            false,
+            self.use_waveform,
+        )
     }
 
     pub(super) fn expand(
@@ -161,7 +244,11 @@ impl Layout {
                 continue;
             }
             if cmd == ".spectre_card" {
-                let line = &self.cards[args.parse::<usize>()?];
+                let (index, bound_text) = split(args);
+                let mut line = self.cards[index.parse::<usize>()?].clone();
+                if !bound_text.is_empty() {
+                    line.text = bound_text.into();
+                }
                 if line.spice {
                     let command = split(&line.text).0;
                     if (bound && command.eq_ignore_ascii_case(".step"))
@@ -187,7 +274,7 @@ impl Layout {
                         continue;
                     }
                 }
-                lines.push(line.clone());
+                lines.push(line);
                 continue;
             }
             let origin = card.source.unwrap_or_else(|| self.cards[0].origin.clone());

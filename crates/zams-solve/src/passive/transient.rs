@@ -46,6 +46,45 @@ impl History {
         let last = self.cells.len().checked_sub(1)?;
         Some(self.cells.partition_point(|c| c.end <= t).min(last))
     }
+    // Interpolate a smooth launch on its actual, generally nonuniform mesh.
+    // The two neighboring second divided differences give the cubic correction
+    // to the chord. Avoid spanning jumps or rounding off a piecewise-linear
+    // corner where only one of the neighboring slopes changes.
+    fn launch(&self, k: usize, j: usize, u: f64) -> f64 {
+        let cell = &self.cells[k];
+        let left = cell.values[j + 2];
+        let right = cell.values[j];
+        let chord = left + u * (right - left);
+        if k == 0 || k + 1 == self.cells.len() || left == right {
+            return chord;
+        }
+        let prev = &self.cells[k - 1];
+        let next = &self.cells[k + 1];
+        if prev.values[j] != left
+            || next.values[j + 2] != right
+            || prev.values[j + 2] == left
+            || next.values[j] == right
+        {
+            return chord;
+        }
+        let h = cell.end - prev.end;
+        let before = prev.end - k.checked_sub(2).map_or(0., |i| self.cells[i].end);
+        let after = next.end - cell.end;
+        // A very short neighbor can magnify endpoint roundoff on a
+        // nonuniform mesh. Keep the chord on poorly conditioned stencils.
+        if before.min(after) < h / 8. {
+            return chord;
+        }
+        let slope = (right - left) / h;
+        let a = (slope - (left - prev.values[j + 2]) / before) / (before + h);
+        let b = ((next.values[j] - right) / after - slope) / (h + after);
+        if a.abs().max(b.abs()) > 8. * a.abs().min(b.abs()) {
+            return chord;
+        }
+        let w = (before + u * h) / (before + h + after);
+        chord - u * (1. - u) * h * h * ((1. - w) * a + w * b)
+    }
+
     fn average_part(&self, lo: f64, hi: f64, port: usize, initial: f64, h: f64) -> f64 {
         if hi <= lo {
             return 0.;
@@ -243,6 +282,8 @@ impl WaveState {
                     for (j, b) in bias.iter_mut().enumerate() {
                         *b = if cell.end + delay == end {
                             cell.values[j]
+                        } else if self.model.rlgc.is_some() {
+                            self.input.launch(k, j, u)
                         } else {
                             cell.values[j + 2] + u * (cell.values[j] - cell.values[j + 2])
                         };
@@ -488,10 +529,10 @@ impl WaveState {
             let mut launches = u.to_vec();
             launches.extend_from_slice(&self.last_input);
             self.input.push(self.time, trial.end, launches);
-            // Keep the interval bracketing the oldest tap and the preceding
-            // secant needed to estimate curvature at the next accept.
+            // Retain the start time of the preceding secant as well as
+            // the interval bracketing the oldest tap.
             let cells = Arc::make_mut(&mut self.input.cells);
-            while cells.len() > 3 && cells[1].end + delay < trial.end {
+            while cells.len() > 3 && cells[2].end + delay < trial.end {
                 cells.pop_front();
             }
         } else {
@@ -770,6 +811,38 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_static_matched_pair_uses_the_enforced_through_gain() -> Result<()> {
+        let pair =
+            |delays, direct: [f64; 4]| PassiveModel::from_modes(delays, direct.to_vec(), vec![]);
+        let through = [0., -2., -2., 0.];
+        let model = pair(vec![0., 2.], through)?;
+        assert!(model.passivity_scale() < 1.);
+        let gain = -2. * model.passivity_scale();
+        assert_eq!(model.transport_taps(), Some((2., &[(2., 0., gain)][..])));
+        let mut waves = WaveState::new(Arc::new(model));
+        // The launch fills only one third of the first received interval.
+        let mean = waves.advance(3., &[1., 0.])?;
+        assert_eq!(mean, [0., gain / 3.]);
+        for m in [
+            pair(vec![0.; 2], through)?,
+            pair(vec![f64::MAX; 2], through)?,
+            pair(vec![1.; 2], [0., 0.5, 0.5, 1e-15])?,
+            pair(vec![1.; 2], [0., 0.5, 0.4, 0.])?,
+            PassiveModel::from_modes(
+                vec![1.; 2],
+                vec![0., 0.5, 0.5, 0.],
+                vec![crate::passive::Mode {
+                    pole: C::new(-1., 0.),
+                    residue: vec![C::new(0.1, 0.); 4],
+                }],
+            )?,
+        ] {
+            assert!(m.transport_taps().is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn channel_corners_merge_on_the_arrival_clock() -> Result<()> {

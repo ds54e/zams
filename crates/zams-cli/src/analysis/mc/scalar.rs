@@ -127,20 +127,16 @@ impl<'a> ScalarRequest<'a> {
                 for m in &mut measures {
                     m.sample(sim.time, |n| sim.voltage(n));
                 }
-                crate::sim::advance(
-                    &mut sim,
-                    stop,
-                    &resistances,
-                    &mut measures,
-                    |_, _, _| Ok(()),
-                )?;
+                crate::sim::advance(&mut sim, deck, &resistances, &mut measures, |_, _, _, _| {
+                    Ok(())
+                })?;
                 for (v, &n) in probes.iter_mut().zip(&nodes) {
                     *v = Some(sim.voltage(n));
                 }
             }
             "dc" => {
                 let mut previous = None;
-                let mut observe = |value, source| {
+                let mut observe = |value, source| -> Result<()> {
                     let x = resistances.operating_point(&mut c, 0., previous.as_deref(), source)?;
                     deck.check_swept_bias(&c, &x)?;
                     for m in &mut measures {
@@ -153,7 +149,9 @@ impl<'a> ScalarRequest<'a> {
                     Ok(())
                 };
                 if let Some(sweep) = &deck.dc {
-                    grid::dc(sweep, |v| observe(v, Some((&sweep.source, v))))?;
+                    for v in sweep.values()? {
+                        observe(v, Some((&sweep.source, v)))?;
+                    }
                 } else {
                     observe(0., None)?;
                 }

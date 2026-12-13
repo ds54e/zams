@@ -24,6 +24,7 @@ pub struct Network {
     aliases: HashMap<u32, u32>,
     name_bytes: usize,
     pins: Vec<pins::Pin>,
+    escaped_pins: HashMap<u32, String>,
     resistors: Vec<(u32, u32, f64)>,
     capacitors: Vec<(u32, u32, f64)>,
 }
@@ -75,8 +76,17 @@ impl Network {
         }
         names
     }
+    // Only bound terminals are literal SPICE components. Other extraction
+    // nodes may already be qualified paths into the host circuit.
+    fn circuit_names(&self) -> Vec<&str> {
+        let mut names = self.ordered_names();
+        for (&id, name) in &self.escaped_pins {
+            names[id as usize] = name;
+        }
+        names
+    }
     pub(crate) fn resistances(&self) -> impl Iterator<Item = (&str, &str, f64)> {
-        let names = self.ordered_names();
+        let names = self.circuit_names();
         self.resistors
             .iter()
             .map(move |&(p, n, r)| (names[p as usize], names[n as usize], r))
@@ -90,7 +100,7 @@ impl Network {
             used[n as usize] = true;
         }
         let nodes: Vec<_> = self
-            .ordered_names()
+            .circuit_names()
             .into_iter()
             .zip(used)
             .map(|(name, used)| {
@@ -142,7 +152,9 @@ impl Network {
         Ok(())
     }
     pub fn load(path: &Path) -> Result<Self> {
-        Self::read(path, false)
+        let mut net = Self::read(path, false)?;
+        net.map_pin_names()?;
+        Ok(net)
     }
     fn load_for_reduction(path: &Path) -> Result<Self> {
         Self::read(path, true)
@@ -317,15 +329,33 @@ fn dspf(
         );
         return Ok(());
     }
-    if cmd.eq_ignore_ascii_case("*|I") || cmd.eq_ignore_ascii_case("*|P") {
-        let mut fields = s[cmd.len()..]
-            .trim()
-            .trim_matches(['(', ')'])
-            .split_whitespace();
+    let tag = cmd.split('(').next().unwrap_or(cmd);
+    if tag.eq_ignore_ascii_case("*|I") || tag.eq_ignore_ascii_case("*|P") {
+        let body = s[tag.len()..].trim_start();
+        let body = match body.strip_prefix('(') {
+            Some(rest) => {
+                // A bus name can itself contain parentheses. Stop at the
+                // record's closing delimiter, before any trailing comment.
+                let mut depth = 1usize;
+                let end = rest
+                    .find(|c| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => (),
+                        }
+                        depth == 0
+                    })
+                    .ok_or("unclosed DSPF pin")?;
+                &rest[..end]
+            }
+            None => body,
+        };
+        let mut fields = body.split_whitespace();
         let name = fields.next().ok_or("missing DSPF pin")?;
         let id = net.dspf_node(name, ground, reduction)?;
         net.ports.insert(id);
-        if cmd.eq_ignore_ascii_case("*|I") {
+        if tag.eq_ignore_ascii_case("*|I") {
             net.add_pin(pins::Pin {
                 node: id,
                 instance: fields
@@ -557,6 +587,27 @@ pub fn run(args: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::{BufWriter, Write};
+
+    #[test]
+    fn compact_pin_records_end_before_trailing_comments() -> Result<()> {
+        let mut net = Network::default();
+        let mut ground = String::from("0");
+        let mut owner = None;
+        for record in [
+            "*|NET n 0",
+            "*|P(n(2)) // external",
+            "*|i(tap R1 P) // device (output)",
+        ] {
+            dspf(record, &mut ground, &mut owner, &mut net, false)?;
+        }
+        assert_eq!(
+            net.ports,
+            BTreeSet::from([net.names["n(2)"], net.names["tap"]])
+        );
+        assert_eq!(net.pins[0].terminal, "p");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "million-element release load benchmark"]
     fn million_rc_records() {

@@ -112,12 +112,7 @@ pub(super) fn zoom(args: Vec<String>) -> crate::Result<()> {
     };
     let get = |name| flags.get(name).ok_or_else(|| format!("missing {name}"));
     let mut reader = zams_cli::xwf2::Reader::open(std::fs::File::open(get("--wave-in")?)?)?;
-    let label = get("--probe")?;
-    let column = reader
-        .labels()
-        .iter()
-        .position(|v| v == label)
-        .ok_or_else(|| format!("unknown waveform column {label}"))?;
+    let column = query::column(&reader, get("--probe")?)?;
     let run = flags
         .get("--run")
         .map(|v| v.parse())

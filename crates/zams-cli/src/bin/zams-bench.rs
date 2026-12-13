@@ -12,6 +12,8 @@ mod predictive;
 mod report;
 #[path = "../compile/sha256.rs"]
 mod sha256;
+#[path = "bench/vacask.rs"]
+mod vacask;
 
 use report::{Report, Row, State};
 use std::{
@@ -24,6 +26,8 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const HELP: &str = "zams-bench [--out DIR] [--format json|markdown] [--tier-b] [--verify]
+  --warmup N    Discard N initial runs (default 0, release seal 1)
+  --repeats M   Measure M runs (default 1, release seal 3)
   Run alongside the zams executable. Write status.md, status.json, timings.json
   and status.sha256 in DIR (default docs). --verify checks an existing seal.
   ZAMS_OSDI_DIR selects the trusted open-PDK bundle. NGSPICE and VACASK
@@ -120,6 +124,8 @@ fn csv(data: &str, header: &str) -> Result<Vec<Vec<f64>>> {
 fn main() -> Result<()> {
     let mut out = PathBuf::from("docs");
     let mut format = String::from("markdown");
+    let mut warmup = 0usize;
+    let mut repeats = 1usize;
     let mut tier_b = false;
     let mut verify = false;
     let mut args = env::args().skip(1);
@@ -131,6 +137,13 @@ fn main() -> Result<()> {
             }
             "--out" => out = args.next().ok_or("expected directory")?.into(),
             "--format" => format = args.next().ok_or("expected format")?,
+            "--warmup" => warmup = args.next().ok_or("expected warmup count")?.parse()?,
+            "--repeats" => {
+                repeats = args.next().ok_or("expected repeat count")?.parse()?;
+                if repeats == 0 {
+                    return Err("--repeats must be positive".into());
+                }
+            }
             "--tier-b" => tier_b = true,
             "--verify" => verify = true,
             _ => return Err(format!("unknown argument {arg}\n{HELP}").into()),
@@ -146,9 +159,11 @@ fn main() -> Result<()> {
     }
 
     let work = Work::new()?;
-    let mut report = Report::default();
-    corpus::benchmark(&work, &mut report)?;
-    mismatch::benchmark(&work, &mut report);
+    let report = Report::measure(warmup, repeats, |report| {
+        corpus::benchmark(&work, report)?;
+        mismatch::benchmark(&work, report);
+        Ok(())
+    })?;
     drop(work);
     let faults = report::self_check();
     let (json, md) = report.publish(&out, faults)?;

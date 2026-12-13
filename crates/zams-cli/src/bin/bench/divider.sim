@@ -1,12 +1,15 @@
-DC divider
-load "resistor.osdi"
-model res resistor
+zams benchmark
 model vs vsource
-v1 (in 0) vs dc=1
-r1 (in out) res r=1k
-r2 (out 0) res r=1k
+model cs isource
+load "resistor.osdi"
+model r resistor
+x0 (in 0) vs dc=1e0
+x1 (in out) r r=1e3
+x2 (out 0) r r=1e3
 control
+  abort always
+  options rawfile="binary" reltol=1e-6 vntol=1e-9 abstol=1e-14 tran_method="trap" temp=27 tnom=27
   save v(out)
-  sweep vin instance="v1" parameter="dc" from=0 to=1 mode="lin" points=1001
-    analysis dc1 op
+  sweep bias instance="x0" parameter="dc" from=0e0 to=1e0 mode="lin" points=1000
+    analysis trace op
 endc

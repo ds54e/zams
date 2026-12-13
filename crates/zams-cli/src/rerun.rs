@@ -91,7 +91,7 @@ impl<'a> CoSim<'a> {
 }
 
 pub(super) struct Experiment {
-    pub(super) deck: crate::deck::LoadedDeck,
+    deck: crate::deck::LoadedDeck,
     pub(super) inputs: Vec<String>,
     initial: Vec<Logic>,
     rail: String,
@@ -105,17 +105,10 @@ impl Experiment {
         let backend = DigitalBackend::from_flags(flags, None)?;
         let required = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
         let deck = load_deck(Path::new(required("--netlist")?), flags)?;
-        let node = |s: &str| -> Result<String> {
-            let n = s.to_ascii_lowercase();
-            if n == "0" || !deck.elements().iter().any(|e| e.nodes.contains(&n)) {
-                return Err(format!("unknown or ground boundary node {s}").into());
-            }
-            Ok(n)
-        };
         let inputs = required("--inputs")?
             .split(',')
-            .map(node)
-            .collect::<Result<Vec<_>>>()?;
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let initial = if let Some(bits) = flags.get("--initial") {
             if bits.len() != inputs.len() {
                 return Err("--initial must contain one binary digit per input".into());
@@ -131,17 +124,8 @@ impl Experiment {
         } else {
             vec![Logic::Low; inputs.len()]
         };
-        let output = node(required("--output")?)?;
-        let rail = node(required("--rail")?)?;
-        if inputs
-            .iter()
-            .chain([&output, &rail])
-            .collect::<BTreeSet<_>>()
-            .len()
-            != inputs.len() + 2
-        {
-            return Err("duplicate boundary or rail node".into());
-        }
+        let output = required("--output")?.clone();
+        let rail = required("--rail")?.clone();
         let end = deck
             .tran
             .ok_or("boundary replay requires a .tran stop time")?
@@ -168,10 +152,24 @@ impl Experiment {
 
     pub(super) fn bridge_with(&self, thresholds: &[(&str, f64)]) -> Result<ReplayBridge> {
         let mut b = self.deck.builder()?;
-        let rail = b.node(&self.rail);
+        // Resolve against all stamped devices, including Spectre primitives.
+        // Use node identity so alternate spellings cannot bypass uniqueness.
+        let mut used = BTreeSet::new();
+        let mut boundary = |builder: &zams_solve::CircuitBuilder, name: &str| -> Result<_> {
+            let node = builder
+                .probe_node(name)
+                .filter(|&node| node != GROUND)
+                .ok_or_else(|| format!("unknown or ground boundary node {name}"))?;
+            if !used.insert(node) {
+                return Err("duplicate boundary or rail node".into());
+            }
+            Ok(node)
+        };
+        let rail = boundary(&b, &self.rail)?;
+        let output = boundary(&b, &self.output)?;
         let mut drivers = Vec::new();
         for (name, &initial) in self.inputs.iter().zip(&self.initial) {
-            let pad = b.node(name);
+            let pad = boundary(&b, name)?;
             let mut d = SsL2e::new(rail, pad, GROUND, 1., Coupling::Sense);
             d.transition = 50. * PS;
             d.drive(-1., initial, 6, 6);
@@ -180,8 +178,15 @@ impl Experiment {
         let mut guards = Vec::new();
         for &(name, threshold) in thresholds {
             let slot = self.inputs.len() + guards.len();
+            let pad = if name == self.output {
+                output
+            } else {
+                b.probe_node(name)
+                    .filter(|&node| node != GROUND)
+                    .ok_or("unknown POR node")?
+            };
             guards.push(above(
-                b.node(name),
+                pad,
                 Threshold::Absolute {
                     low: threshold,
                     high: threshold,

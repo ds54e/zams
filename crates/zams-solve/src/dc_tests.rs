@@ -188,6 +188,43 @@ fn rosenbrock_step_uses_off_diagonal_osdi_charge() -> Result<()> {
 }
 
 #[test]
+fn cold_native_sweep_recovers_in_place_and_removes_the_shunt() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let root = b.node("root");
+    // The cold tangent is singular. The swept current gives a clean 1 V
+    // root, distinct from both the nominal and the shunted solutions.
+    b.device(Box::new(Polynomial {
+        node: [root],
+        law: |x| (1e-3 * x * x, 2e-3 * x),
+    }));
+    b.named_current("bias", GROUND, root, Source::Dc(0.), Default::default())?;
+    let p = b.node("probe");
+    unsafe { b.load_osdi_library(control_probe::library(false))? };
+    b.add_osdi_instance(
+        "control_probe",
+        &[],
+        &[],
+        &[("size".into(), 1.)],
+        &[p, GROUND],
+        27.,
+    )?;
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        let mut worker = c.worker_clone()?;
+        worker.set_osdi_workers(workers);
+        let x = worker.operating_point(None, Some(("bias", 1e-3)), &Backend::Auto)?;
+        let stats = worker.dc_stats();
+        assert_eq!(stats.stage, 1);
+        assert!(stats.portfolio_index.is_none());
+        assert!(stats.candidates.iter().all(|s| s.attempts == 0));
+        assert!((x[root.0] - 1.).abs() < 1e-12);
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn portfolio_commits_lowest_passing_lane_and_rejects_shunt_only_balance() -> Result<()> {
     let c = one_port(|x| (x * x - 1., 2. * x))?;
     for _ in 0..4 {

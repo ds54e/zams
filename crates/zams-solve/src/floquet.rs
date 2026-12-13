@@ -79,17 +79,61 @@ impl Phases {
         Ok(Self(phases))
     }
 
+    fn phase(&self, row: usize, col: usize) -> Complex64 {
+        self.0
+            .get(&(row, col))
+            .copied()
+            .unwrap_or(Complex64::new(1., 0.))
+    }
+
+    // The KCL sum replacing one dependent charge equation must combine
+    // terminals in the same physical floating group. Follow capacitor links
+    // from the representative, accumulating translations across the seam.
+    pub(crate) fn lift_jump_flow(&self, a: Matrix, c: &crate::Circuit) -> Result<Matrix> {
+        if c.floating_charge_groups().is_empty() {
+            return Ok(self.lift(a));
+        }
+        let mut edges = vec![vec![]; a.dim()];
+        for &(p, q) in c.charge_connections() {
+            if p != crate::GROUND && q != crate::GROUND && p != q {
+                edges[p.0].push(q.0);
+                edges[q.0].push(p.0);
+            }
+        }
+        let mut weights = vec![None; a.dim()];
+        for group in c.floating_charge_groups() {
+            weights[group[0]] = Some(Complex64::new(1., 0.));
+            let mut pending = vec![group[0]];
+            while let Some(i) = pending.pop() {
+                for &j in &edges[i] {
+                    let w = weights[i].unwrap() * self.phase(i, j);
+                    if let Some(old) = weights[j] {
+                        if (old - w).abs() > 64. * f64::EPSILON * group.len() as f64 {
+                            return Err(error(
+                                "inconsistent Bloch phases in floating charge group",
+                            )
+                            .into());
+                        }
+                    } else {
+                        weights[j] = Some(w);
+                        pending.push(j);
+                    }
+                }
+            }
+        }
+        Ok(self.lift_rows(a, |i, z| weights[i].map_or(z, |w| w * z)))
+    }
+
     pub(crate) fn lift(&self, a: Matrix) -> Matrix {
+        self.lift_rows(a, |_, z| z)
+    }
+
+    fn lift_rows(&self, a: Matrix, rotate: impl Fn(usize, Complex64) -> Complex64) -> Matrix {
         let n = a.dim();
         let mut block = Matrix::new(2 * n);
         for i in 0..n {
             for &(j, v) in a.row(i) {
-                let z = self
-                    .0
-                    .get(&(i, j))
-                    .copied()
-                    .unwrap_or(Complex64::new(1., 0.))
-                    * v;
+                let z = rotate(i, self.phase(i, j) * v);
                 block.add(i, j, z.re);
                 block.add(i + n, j + n, z.re);
                 block.add(i, j + n, -z.im);
@@ -120,8 +164,9 @@ pub struct PeriodicOrbit {
 }
 
 impl PeriodicOrbit {
-    /// Start at a phase where external sources already repeat. Advance an
-    /// additional startup transient first if the forcing has a delayed onset.
+    /// Start at a phase where external sources repeat. For DC and phase-shifted
+    /// PULSE sources alone, an incomplete initial cycle counts as one warm-up
+    /// period. Advance any other delayed startup before calling this method.
     pub fn settle(sim: &mut Simulator, config: WarmStart) -> Result<Self> {
         Self::settle_clocked(sim, config, &[], |_, _| vec![])
     }
@@ -166,8 +211,17 @@ impl PeriodicOrbit {
             .into());
         }
         let origin = sim.time;
+        let startup = clocks.is_empty()
+            && origin == 0.
+            && max_periods > 1
+            && sim.circuit.needs_pulse_startup();
+        let start = if startup { period } else { origin };
+        sim.circuit.check_periodic_forcing(start, period)?;
+        if startup {
+            sim.advance(start)?;
+        }
         let mut closure_error = f64::INFINITY;
-        for periods in 1..=max_periods {
+        for periods in 1 + usize::from(startup)..=max_periods {
             let start = sim.time;
             let end = origin + periods as f64 * period;
             let ticks: Vec<_> = clocks

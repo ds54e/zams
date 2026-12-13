@@ -52,13 +52,15 @@ impl BranchPool {
     {
         // Keep each worker's compatible root intact. Branches may change topology,
         // integrator configuration or guards before producing their result.
-        for sim in &self.workers {
-            root.validate(&sim.circuit, &sim.config, &sim.guards)?;
-        }
+        let images = self
+            .workers
+            .iter()
+            .map(|sim| root.validate(&sim.circuit, &sim.config, &sim.guards))
+            .collect::<Result<Vec<_>>>()?;
         let jobs = Mutex::new(jobs.into_iter().enumerate());
         let (tx, rx) = mpsc::sync_channel(self.workers.len());
         std::thread::scope(|scope| {
-            for sim in &self.workers {
+            for (sim, tral) in self.workers.iter().zip(images) {
                 let tx = tx.clone();
                 let jobs = &jobs;
                 let branch = &branch;
@@ -66,7 +68,7 @@ impl BranchPool {
                     .spawn_scoped(scope, move || loop {
                         let job = jobs.lock().unwrap().next();
                         let Some((index, job)) = job else { break };
-                        let result = branch(&mut sim.start_branch(root), job);
+                        let result = branch(&mut sim.start_branch(root, tral.clone()), job);
                         let failed = result.is_err();
                         if tx.send((index, result)).is_err() || failed {
                             break;

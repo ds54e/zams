@@ -140,3 +140,67 @@ fn thousand_parameter_cost() {
         assert!(ratio <= 3.);
     }
 }
+
+#[test]
+fn file_source_phasor_and_current_switch_derivatives() -> zams_solve::Result<()> {
+    use zams_solve::{CircuitBuilder, Source, Switch};
+
+    // Exercise the registration used by the file source and W front ends.
+    let run = |workers, on, branch| -> zams_solve::Result<_> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let output = b.node("out");
+        let sense = b.node("sense");
+        let wave = Source::Pwl(vec![(0., 2.), (1., 3.)]);
+        b.named_voltage("v1", input, GROUND, wave, Z::new(0., 2.))?;
+        b.record_sens_source("v1", Some((2., 450.)))?;
+        b.resistor(input, output, 4.);
+        let control = b.voltage(sense, GROUND, Source::Dc(0.));
+        b.current(GROUND, sense, Source::Dc(if on { 1. } else { 0. }));
+        let switch = Switch {
+            p: output,
+            n: GROUND,
+            control: Some((control, GROUND)),
+            ron: 4.,
+            roff: 12.,
+            threshold: 0.5,
+            hysteresis: 0.,
+            on: false,
+        };
+        let index = if branch {
+            b.branch_switch(switch).0
+        } else {
+            b.switch(switch)
+        };
+        b.record_sens_switch("w1", index)?;
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let ac = c.ac_sensitivity(&[1e3], (output, GROUND), &Backend::Auto)?;
+        let r: f64 = if on { 4. } else { 12. };
+        let gain = r / (4. + r);
+        let dr = 8. / (4. + r).powi(2);
+        let mut bits = Vec::new();
+        for (label, expected) in [
+            ("v1.acmag", Z::new(0., gain)),
+            ("v1.acphase", Z::new(-2_f64.to_radians() * gain, 0.)),
+            ("w1.ron", Z::new(0., if on { dr } else { 0. })),
+            ("w1.roff", Z::new(0., if on { 0. } else { dr })),
+        ] {
+            let j = ac
+                .parameters
+                .iter()
+                .position(|(name, _)| name == label)
+                .unwrap();
+            let d = ac.points[0].derivatives[j];
+            assert!((d - expected).abs() < 1e-14, "{label}: {d:?}");
+            bits.push((d.re.to_bits(), d.im.to_bits()));
+        }
+        Ok(bits)
+    };
+    for on in [false, true] {
+        for branch in [false, true] {
+            assert_eq!(run(1, on, branch)?, run(20, on, branch)?);
+        }
+    }
+    Ok(())
+}

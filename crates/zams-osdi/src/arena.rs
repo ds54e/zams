@@ -38,12 +38,13 @@ struct StateImage {
     prev_solve: Vec<f64>,
 }
 impl OsdiStateSnapshot {
-    /// Unique successful evaluation in this arena. Restoring a branch also
+    /// Unique native evaluation in this arena. Restoring a branch also
     /// restores its epoch, while future evaluations receive fresh epochs.
     pub fn epoch(&self) -> u64 {
         self.image.epoch
     }
-    /// Opaque native image. Padding may be uninitialized. Declared pointer slots are zeroed.
+    /// Empty for stateless instances. Otherwise padding may be uninitialized
+    /// and declared pointer slots are zeroed.
     pub fn inst_bytes(&self) -> &[MaybeUninit<u8>] {
         &self.image.inst_bytes
     }
@@ -482,6 +483,28 @@ impl InstanceBuilder {
     }
     pub fn set_param_numeric(&mut self, scope: ParamScope, name: &str, value: f64) -> Result<()> {
         let param = self.0.scalar_parameter(scope, name)?;
+        let value = if param.flags & PARA_TY_MASK != PARA_TY_INT {
+            value
+        } else if scope == ParamScope::Model
+            && name.eq_ignore_ascii_case("level")
+            && value == 103.6
+            && matches!(
+                self.0.model().name.as_str(),
+                "PSP103VA" | "PSP103TVA" | "PSPNQS103VA"
+            )
+        {
+            // SG13G2 cards use the PSP release number. The descriptor's
+            // integer LEVEL denotes the model family, as in the SPICE router.
+            103.
+        } else {
+            // Decimal scale factors can leave an integer a few ulps off.
+            // Normalize before applying model-specific integer checks.
+            let nearest = value.round();
+            if !value.is_finite() || (value - nearest).abs() > 4. * f64::EPSILON * nearest.abs() {
+                return Err(invalid(format!("expected integer for {name}, got {value}")));
+            }
+            nearest
+        };
         let value = if self.0.is_berkeley_bsim4() {
             bsim4::numeric(name, value, param, false)?
         } else if self.0.model().name.eq_ignore_ascii_case("bsim4va") {
@@ -491,7 +514,7 @@ impl InstanceBuilder {
         };
         let value = match param.flags & PARA_TY_MASK {
             PARA_TY_REAL if value.is_finite() => Value::Real(value.to_bits()),
-            PARA_TY_INT if value.trunc() == f64::from(value as i32) => Value::Int(value as i32),
+            PARA_TY_INT if value == f64::from(value as i32) => Value::Int(value as i32),
             _ => return Err(invalid(format!("invalid numeric value for {name}"))),
         };
         self.apply(Setting {
@@ -744,7 +767,7 @@ impl InstanceBuilder {
                 slot.cast::<*mut c_char>().read()
             }));
         }
-        if a.numeric_ranges.is_empty() {
+        if !a.stateless_instance() && a.numeric_ranges.is_empty() {
             a.numeric_ranges = a.snapshot_ranges()?;
         }
         a.rebind();
@@ -835,6 +858,32 @@ impl OsdiArena {
             .iter()
             .map(|&off| off != u32::MAX)
     }
+    /// A reactive Jacobian describes bias dependence, not independence
+    /// from absolute time. Only the pinned PSP103 equations establish the
+    /// latter for a device with charge. Finite purity probes cannot.
+    pub fn charge_may_depend_on_time(&self) -> bool {
+        !self.lib.is_pinned_psp103(&self.model().name)
+            && (self.reactive_entries().any(|react| react)
+                || self.reactive_residuals().any(|react| react))
+    }
+    /// Whether two pure instances can share an unlimited transient evaluation
+    /// at identical compact bias, time and gmin. Compare actual settings,
+    /// including given flags, rather than a qualification cache key.
+    pub fn same_pure_setup(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.configured_model, &other.configured_model)
+            && self.num_states() == 0
+            && self.purity_report().purity == crate::Purity::Pure
+            && other.purity_report().purity == crate::Purity::Pure
+            && self.temperature.to_bits() == other.temperature.to_bits()
+            && self.scatter.terminals == other.scatter.terminals
+            && self.scatter.node_mapping == other.scatter.node_mapping
+            && self.scatter.collapse_bits == other.scatter.collapse_bits
+            && self
+                .settings
+                .iter()
+                .map(|s| (s.param.id, &s.value))
+                .eq(other.settings.iter().map(|s| (s.param.id, &s.value)))
+    }
     pub fn active_nodes(&self) -> usize {
         self.scatter.local_to_external.len()
     }
@@ -849,6 +898,12 @@ impl OsdiArena {
     }
     pub fn num_states(&self) -> usize {
         self.model().states
+    }
+    /// Whether rollback needs only OSDI state and voltages. Native outputs
+    /// are then scratch, valid until the next evaluation. The Berkeley shim
+    /// rejects nonzero trnqsMod and acnqsMod before publishing an instance.
+    pub fn stateless_instance(&self) -> bool {
+        self.lib.stateless_instance
     }
     /// One name per compact voltage slot. Tied or collapsed nodes use the first
     /// descriptor name for that slot. Ground has no compact slot.
@@ -1159,16 +1214,57 @@ impl OsdiArena {
         }
     }
 
+    /// Capture history for replay with a caller-supplied bias. For stateless
+    /// instances the next evaluation overwrites the voltage scratch and
+    /// restore invalidates the chord. Other models need the full image.
+    pub fn snapshot_states(&self) -> OsdiStateSnapshot {
+        let mut image = StateImage::default();
+        self.capture_states(&mut image);
+        OsdiStateSnapshot {
+            owner: self.owner.clone(),
+            image: Arc::new(image),
+        }
+    }
+
+    /// Refresh a replay image, reusing its buffers when no clone holds them.
+    pub fn snapshot_states_into(&self, dest: &mut OsdiStateSnapshot) {
+        if Arc::ptr_eq(&self.owner, &dest.owner)
+            && let Some(image) = Arc::get_mut(&mut dest.image)
+        {
+            self.capture_states(image);
+        } else {
+            *dest = self.snapshot_states();
+        }
+    }
+
+    fn capture_states(&self, image: &mut StateImage) {
+        if self.stateless_instance() {
+            image.epoch = self.epoch;
+            image.state_values.clear();
+            image.state_values.extend_from_slice(self.state_values());
+            image.prev_solve.clear();
+            image.inst_bytes.clear();
+        } else {
+            self.capture(image);
+        }
+    }
+
     fn capture(&self, image: &mut StateImage) {
         image.epoch = self.epoch;
         image.state_values.clear();
         image.state_values.extend_from_slice(self.state_values());
+        let mut solve = self.storage.values(self.layout.prev_solve);
+        if self.stateless_instance() {
+            // The extra ground sentinel is always zero, even after a swap.
+            solve = &solve[..self.model().nodes.len()];
+        }
         image.prev_solve.clear();
-        image
-            .prev_solve
-            .extend_from_slice(self.storage.values(self.layout.prev_solve));
+        image.prev_solve.extend_from_slice(solve);
         let bytes = &mut image.inst_bytes;
         bytes.clear();
+        if self.stateless_instance() {
+            return;
+        }
         bytes.resize(self.model().inst_bytes, MaybeUninit::new(0));
         for r in self.numeric_ranges.iter() {
             unsafe {
@@ -1193,12 +1289,23 @@ impl OsdiArena {
     // Both callers use an image captured from this arena.
     fn restore_image(&mut self, image: &StateImage) {
         self.chord = None;
+        // A state-only restore can leave voltage scratch from another bias
+        // at this epoch. A subsequent full restore still has to replace it.
+        if self.epoch == image.epoch && (!self.stateless_instance() || image.prev_solve.is_empty())
+        {
+            return;
+        }
+        if !image.inst_bytes.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    image.inst_bytes.as_ptr(),
+                    self.storage.ptr(self.layout.inst),
+                    image.inst_bytes.len(),
+                );
+            }
+            self.rebind();
+        }
         unsafe {
-            ptr::copy_nonoverlapping(
-                image.inst_bytes.as_ptr(),
-                self.storage.ptr(self.layout.inst),
-                image.inst_bytes.len(),
-            );
             ptr::copy_nonoverlapping(
                 image.prev_solve.as_ptr(),
                 self.storage.ptr(self.layout.prev_solve.off),
@@ -1206,7 +1313,6 @@ impl OsdiArena {
             );
         }
         self.restore_state_values(&image.state_values);
-        self.rebind();
         self.epoch = image.epoch;
     }
 
@@ -1580,6 +1686,13 @@ impl OsdiArena {
         let l = &mut self.layout;
         let m = &self.lib.models[self.id];
         self.chord = None;
+        // A failed callback can still modify a stateful instance. Its entry
+        // snapshot must not be skipped when the caller rolls back.
+        self.last_issued_epoch = self
+            .last_issued_epoch
+            .checked_add(1)
+            .ok_or_else(|| invalid("arena epoch exhausted"))?;
+        self.epoch = self.last_issued_epoch;
         let flags = mode.native_flags(flags);
         if l.state.len != 0 {
             self.storage.copy(l.state, l.next);
@@ -1621,11 +1734,6 @@ impl OsdiArena {
         if l.state.len != 0 {
             self.storage.copy(l.next, l.state);
         }
-        self.last_issued_epoch = self
-            .last_issued_epoch
-            .checked_add(1)
-            .ok_or_else(|| invalid("arena epoch exhausted"))?;
-        self.epoch = self.last_issued_epoch;
         if let EvalMode::Combined(k) = mode
             && l.state.len == 0
             && flags == mode.native_flags(ANALYSIS_TRAN | ENABLE_LIM)
@@ -1881,6 +1989,24 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
     let library = unsafe { OsdiLibrary::load(&path)? };
     std::fs::remove_file(path)?;
     std::fs::remove_dir(dir)?;
+    // The full gate, access and body network needs more than the 49 core
+    // entries at a single bias, including both junction capacitances.
+    let mut expanded = library.instance("bsim4_ecl")?;
+    for (name, value) in [("rdsmod", 1), ("rgatemod", 3), ("rbodymod", 1)] {
+        expanded.set_int_param(ParamScope::Model, name, value)?;
+    }
+    let mut expanded = expanded.setup_native(300.15, &[0, 1, 2, 3], 4, 300.15, 1e-12)?;
+    let bias = [
+        0.8, 1., 0., -0.1, 0.797, -0.002, 0.999, 1., -0.099, -0.098, -0.097,
+    ];
+    let out = expanded.eval(&bias, 0., ANALYSIS_TRAN)?;
+    let nonzero = out
+        .jr
+        .iter()
+        .zip(out.jq)
+        .filter(|&(&g, &c)| g != 0. || c != 0.)
+        .count();
+    assert_eq!(nonzero, 52);
     for t in [0, 1, 2] {
         for f in [0, 1] {
             let mut m = library.instance("bsim4_ecl")?;
@@ -1889,6 +2015,27 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
             }
             let mut a = m.setup(300.15, &[0, 1, 2, 3], 4)?;
             a.qualify()?;
+            let mut scratch = StateImage::default();
+            scratch.inst_bytes.push(MaybeUninit::new(1));
+            a.capture(&mut scratch);
+            assert!(scratch.inst_bytes.is_empty());
+            assert_eq!(
+                (scratch.state_values.len(), scratch.prev_solve.len()),
+                (12, 11)
+            );
+            let mut replay = a.snapshot();
+            let states = replay.state_values().as_ptr();
+            a.snapshot_states_into(&mut replay);
+            assert!(replay.prev_solve().is_empty());
+            assert_eq!(states, replay.state_values().as_ptr());
+            let saved = replay.clone();
+            // An equal epoch needs no snapshot data but still ends the chord.
+            a.chord = Some((0., 1e-12, 1.));
+            a.restore_image(&StateImage {
+                epoch: scratch.epoch,
+                ..Default::default()
+            });
+            assert!(a.chord.is_none());
             assert!(a.supports_bsim4_noise() && a.purity_report().limiter_replays);
             assert!(a.dae_mode(ANALYSIS_TRAN, false) == EvalMode::Residuals);
             assert_eq!(a.active_nodes(), if t == 1 { 6 } else { 4 });
@@ -1900,6 +2047,10 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
             }
             let out = a.eval(&v, 0., ANALYSIS_TRAN)?;
             let values = (out.f.to_vec(), out.q.to_vec());
+            a.snapshot_states_into(&mut replay);
+            assert_ne!(saved.epoch(), replay.epoch());
+            assert_eq!(saved.state_values(), scratch.state_values);
+            assert_eq!(replay.state_values(), a.state_values());
             let out = a.eval_dae_with_gmin(&v, 0., ANALYSIS_TRAN, 1e-12, false)?;
             assert!(values.1.iter().any(|q| q.abs() > 1e-20));
             assert!(out.jr.is_empty() && out.jq.is_empty());

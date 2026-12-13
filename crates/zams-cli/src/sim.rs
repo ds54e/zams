@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use zams_solve::{voltage, Simulator, TralConfig, GROUND};
+use zams_solve::{voltage, Simulator, TralConfig};
 use zams_vams::typed::Capabilities;
 
 const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE)|i(BRANCH)'] [OPTIONS]
@@ -23,7 +23,7 @@ Sweep axes precede time in waveform columns and label each JSON run.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
   --wave-out FILE      Write binary samples (default: compressed indexed XWF2)
   --wave-grid print|accepted   Record print samples (default) or initial bias and accepted endpoints
-                       Accepted jumps keep both values at the same timestamp
+                       Both grids retain the two limits of delayed AM and SFFM jumps
   --wave-format FORMAT Select xwf1 or xwf2 (default)
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
   --save-at SEC        Save at the first accepted endpoint at or after SEC
@@ -144,6 +144,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let rtol = tolerance("--rtol", 1e-3)?;
     let json = flags.get("--json-out").map(String::as_str);
+    let load_start = flags.contains_key("--profile").then(Instant::now);
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
     let plan = DeckPlan::new(&cards, &flags, parasitics)?;
     let supports = |bit| {
@@ -298,6 +299,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         config.osdi_workers = workers;
         let resistances = deck.resistances(&circuit)?;
         let profile = flags.contains_key("--profile");
+        if point == 0 {
+            if let Some(start) = load_start {
+                eprintln!("profile deck_s={:.9}", start.elapsed().as_secs_f64());
+            }
+        }
         let ((mut sim, saved), _) = timed(profile, "initialization", || {
             if let Some(path) = flags.get("--restart") {
                 let (sim, context) = deck.restart(circuit, config, Path::new(path))?;
@@ -337,16 +343,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let expressions = probes
                 .iter()
                 .zip(&nodes)
-                .map(|(p, &n)| {
-                    if n == GROUND {
-                        "0*time".into()
-                    } else {
-                        p.to_string()
-                    }
-                })
+                .map(|(p, &n)| p.ngspice_expression(&deck, n))
                 .collect::<Vec<_>>();
             Some(ng_waveform(
                 &deck,
+                &sim.circuit,
                 &cards,
                 &lines,
                 &expressions,
@@ -360,14 +361,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 writeln!(csv, "{}", labels.join(","))?;
             }
         }
+        let drives = print_drives(&deck, &sim.circuit);
+        let laws: Vec<_> = nodes.iter().map(|node| drives.get(node)).collect();
         let mut row = vec![0.; labels.len()];
         row[..coords.len()].copy_from_slice(&coords);
         if let Some((writer, _, _)) = &mut recording {
             writer.start_run();
         }
-        let mut emit = |row: &[f64]| -> Result<()> {
+        let recording_wave = recording.is_some();
+        let mut emit = |row: &[f64], incoming: bool| -> Result<()> {
             let time = row[coords.len()];
-            let expected = reference.as_mut().map(|r| r.sample(time)).transpose()?;
+            let expected = reference
+                .as_mut()
+                .map(|r| r.sample_side(time, incoming))
+                .transpose()?;
             for (i, &value) in row[coords.len() + 1..].iter().enumerate() {
                 let probe = &probes[i];
                 if !value.is_finite() {
@@ -414,20 +421,34 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if accepted_grid {
             endpoint(&mut row, sim.time, &sim.x);
             if last_sample.is_none() {
-                emit(&row)?;
+                emit(&row, false)?;
             }
             last_sample = Some(sim.time);
         }
         // Sample the solver's accepted trajectory without forcing a Newton step at
         // each print time (which can fall just before a source breakpoint).
+        // Equivalent decimal and computed print intervals can differ by an
+        // ulp. Use the closing cell's value consistently, including on replay.
+        let print_time = |index: u64, sim: &Simulator| {
+            sim.config
+                .noise_sample_time(deck.tran_start + dt * index as f64)
+        };
+        // A rounded tstop just past a cell boundary can leave a one-ulp
+        // final step. Keep the requested label and sample the closing cell.
+        let print_stop = sim.config.noise_sample_time(stop).min(stop);
+        if !accepted_grid && sim.time == print_stop && print_stop < stop {
+            endpoint(&mut row, stop, &sim.x);
+            emit(&row, false)?;
+            last_sample = Some(stop);
+        }
         let mut index = u64::from(deck.tran_start == 0.);
-        if !accepted_grid && sim.time > 0. && sim.time >= deck.tran_start {
+        if !accepted_grid && sim.time > 0. && sim.time >= print_time(index, &sim) {
             // Locate the first unprinted point with the same multiply/add as the
             // uninterrupted writer, including when the endpoint is exactly on-grid.
             let (mut lo, mut hi) = (index, u64::MAX);
             while lo < hi {
                 let m = lo + (hi - lo) / 2;
-                if deck.tran_start + dt * m as f64 <= sim.time {
+                if print_time(m, &sim) <= sim.time {
                     lo = m + 1;
                 } else {
                     hi = m;
@@ -435,47 +456,88 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             index = lo;
         }
+        let initial_counts = profile.then(|| {
+            (
+                sim.circuit.newton_timing(),
+                sim.circuit.sparse_calls(),
+                sim.stats.accepted,
+                sim.stats.rejected,
+            )
+        });
         let ((), transient) = timed(profile, "transient", || {
             advance(
                 &mut sim,
-                stop,
+                &deck,
                 &resistances,
                 &mut measurements,
-                |sim, step, measurements| {
+                |sim, step, measurements, landing| {
                     for r in &mut four {
                         r.observe(step);
                     }
-                    pending.save(sim, measurements)?;
+                    if landing != Landing::Replay {
+                        pending.save(sim, measurements)?;
+                    }
                     if accepted_grid {
                         for (time, state) in crate::measure::accepted_samples(step, sim) {
                             if endpoint(&mut row, time, state) {
-                                emit(&row)?;
+                                let incoming = landing == Landing::ModulationJump
+                                    && time == step.end
+                                    && std::ptr::eq(state, &*step.last);
+                                emit(&row, incoming)?;
                             }
                         }
                         last_sample = Some(step.end);
                         return Ok(());
                     }
-                    loop {
-                        let sample = deck.tran_start + dt * index as f64;
-                        let time = if stop - sample <= 8. * f64::EPSILON * stop {
-                            stop
+                    // CSV is a point query on the requested grid. Wave files
+                    // also describe the segments between those points.
+                    let record_jump = recording_wave
+                        && landing == Landing::ModulationJump
+                        && step.end >= deck.tran_start
+                        && nodes
+                            .iter()
+                            .any(|&n| voltage(&step.last, n) != voltage(&sim.x, n));
+                    while last_sample != Some(stop) {
+                        let sample = print_time(index, sim);
+                        let (time, label) = if stop - sample <= 8. * f64::EPSILON * stop {
+                            (print_stop, stop)
                         } else {
-                            sample
+                            (sample, sample)
                         };
+                        if record_jump && time >= step.end {
+                            endpoint(&mut row, step.end, &step.last);
+                            emit(&row, true)?;
+                            endpoint(&mut row, step.end, &sim.x);
+                            emit(&row, false)?;
+                            last_sample = Some(step.end);
+                            // The right limit replaces a coincident print sample.
+                            if time == step.end {
+                                index += 1;
+                            }
+                            break;
+                        }
                         if time > step.end {
                             break;
                         }
                         if time <= step.start {
                             return Err("unrepresentable sample interval".into());
                         }
-                        row[coords.len()] = time;
+                        row[coords.len()] = label;
                         let u = (time - step.start) / (step.end - step.start);
-                        for (value, &node) in row[coords.len() + 1..].iter_mut().zip(&nodes) {
-                            *value = step.node_at(node, u);
+                        for ((value, &node), law) in
+                            row[coords.len() + 1..].iter_mut().zip(&nodes).zip(&laws)
+                        {
+                            *value = match law {
+                                Some((expr, sign)) => sign * expr.eval(&[], time, usize::MAX).0,
+                                None if landing == Landing::ModulationJump && time == step.end => {
+                                    voltage(&sim.x, node)
+                                }
+                                None => step.node_at(node, u),
+                            };
                         }
-                        emit(&row)?;
-                        last_sample = Some(time);
-                        if time == stop {
+                        emit(&row, false)?;
+                        last_sample = Some(label);
+                        if label == stop {
                             break;
                         }
                         index += 1;
@@ -485,6 +547,19 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             )
         })?;
         if let Some(elapsed) = transient {
+            let (init, (f0, r0), accepted, rejected) = initial_counts.unwrap();
+            let stats = sim.circuit.newton_timing();
+            let (f, r) = sim.circuit.sparse_calls();
+            eprintln!(
+                "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
+                sim.stats.accepted - accepted,
+                sim.stats.rejected - rejected,
+                stats.newton_iters_total() - init.newton_iters_total(),
+                stats.osdi_residual_evals - init.osdi_residual_evals,
+                stats.chord_solves - init.chord_solves,
+                f - f0,
+                r - r0,
+            );
             eprintln!(
                 "sim threads={workers} transient_s={:.9} trajectory_hash={:016x}",
                 elapsed.as_secs_f64(),
@@ -592,6 +667,41 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+// A grounded ideal voltage law fixes its node exactly. Re-evaluate it on
+// the print grid so a dense polynomial cannot round off a kink. Delayed and
+// state-dependent expressions still need the solver's accepted trajectory.
+fn print_drives<'a>(
+    deck: &'a LoadedDeck,
+    circuit: &zams_solve::Circuit,
+) -> std::collections::BTreeMap<zams_solve::Node, (&'a crate::expr::Expr, f64)> {
+    use crate::devices::{BehaviorKind, Extra};
+    use zams_solve::GROUND;
+    let mut drives = std::collections::BTreeMap::new();
+    for (extra, _) in &deck.extra {
+        let Extra::Behavior {
+            kind: BehaviorKind::Voltage,
+            p,
+            n,
+            expr,
+            td: None,
+            ..
+        } = extra
+        else {
+            continue;
+        };
+        if !expr.uses_time() || !expr.independent(true) {
+            continue;
+        }
+        let (node, sign) = match (circuit.node(p), circuit.node(n)) {
+            (Some(node), Some(GROUND)) => (node, 1.),
+            (Some(GROUND), Some(node)) => (node, -1.),
+            _ => continue,
+        };
+        drives.insert(node, (expr, sign));
+    }
+    drives
+}
+
 pub(super) fn limit_measurement_step(
     config: &mut zams_solve::Config,
     circuit: &zams_solve::Circuit,
@@ -629,24 +739,43 @@ pub(super) fn measurement_config(
     Ok((config, four))
 }
 
+#[derive(PartialEq)]
+pub(super) enum Landing {
+    Regular,
+    Replay,
+    ModulationJump,
+}
+
 pub(super) fn advance(
     sim: &mut Simulator,
-    stop: f64,
+    deck: &LoadedDeck,
     resistances: &crate::devices::resistance::Resistances,
     readings: &mut [crate::measure::Reading],
     mut observe: impl FnMut(
         &Simulator,
         &zams_solve::DenseStep,
         &[crate::measure::Reading],
+        Landing,
     ) -> Result<()>,
 ) -> Result<()> {
+    let (_, stop) = deck.tran.ok_or("missing .tran")?;
+    let jumps = crate::measure::modulation_jumps(deck)?;
     while sim.time < stop {
-        let (step, _) = sim.step(stop)?;
+        let (step, jump) =
+            crate::measure::transient_step(sim, stop, &jumps, readings, |sim, part, readings| {
+                observe(sim, part, readings, Landing::Replay)
+            })?;
         resistances.check_endpoint(sim, &step)?;
-        for reading in &mut *readings {
-            reading.sample_step(&step, sim);
-        }
-        observe(sim, &step, readings)?;
+        observe(
+            sim,
+            &step,
+            readings,
+            if jump {
+                Landing::ModulationJump
+            } else {
+                Landing::Regular
+            },
+        )?;
     }
     Ok(())
 }
@@ -700,6 +829,7 @@ fn verify_endpoint(last_sample: Option<f64>, stop: f64) -> Result<f64> {
 
 fn ng_waveform(
     deck: &crate::deck::LoadedDeck,
+    circuit: &zams_solve::Circuit,
     cards: &crate::cards::Cards,
     lines: &[zams_solve::SpiceLine],
     probes: &[String],
@@ -757,6 +887,35 @@ fn ng_waveform(
         file.flush()?;
         body.push_str(".include parasitics.inc\n");
     }
+    let (dt, mut stop) = deck.tran.ok_or("missing .tran")?;
+    let mut config = deck.transient_config()?;
+    let jumps = crate::measure::modulation_jumps(deck)?;
+    let mut edges = Vec::new();
+    if !jumps.is_empty() {
+        limit_measurement_step(&mut config, circuit);
+        // ngspice can step across TD and reports the left limit at TD itself.
+        // Schedule independent samples on both sides with a zero-current PWL
+        // between ground terminals. No circuit node or drive is changed.
+        let mut name = "i__zams_breaks".to_owned();
+        let lower = body.to_ascii_lowercase();
+        while lower.contains(&name) {
+            name.push('_');
+        }
+        write!(body, "{name} 0 0 PWL(0 0")?;
+        let gap = (dt.min(config.max_step) * 1e-6).max(128. * f64::EPSILON * stop);
+        let mut prev = 0.;
+        for (i, &td) in jumps.iter().enumerate() {
+            let next = jumps.get(i + 1).copied().unwrap_or(f64::INFINITY);
+            let delta = gap.min((td - prev).min(next - td) * 0.25);
+            let left = td - delta;
+            let right = td + delta;
+            write!(body, " {left:e} 0 {right:e} 0")?;
+            edges.push((left, td, right));
+            stop = stop.max(right);
+            prev = td;
+        }
+        body.push_str(")\n");
+    }
     body.push_str(".control\n");
     for (i, lib) in deck.libraries.iter().enumerate() {
         // pre_osdi tokenizes paths differently from .include. Give every
@@ -768,8 +927,7 @@ fn ng_waveform(
         fs::copy(lib, scratch.0.join(&name))?;
         writeln!(body, "pre_osdi ./{name}")?;
     }
-    let (dt, stop) = deck.tran.ok_or("missing .tran")?;
-    let max = deck.transient_config()?.max_step;
+    let max = config.max_step;
     writeln!(
         body,
         "set numdgt=17\nset wr_singlescale\ntran {dt:e} {stop:e} 0 {max:e}\nwrdata wave.dat {probe}\nquit\n.endc\n.end"
@@ -791,16 +949,15 @@ fn ng_waveform(
         )
         .into());
     }
-    Ok(Reference::new(
-        io::BufReader::new(data?),
-        probes.len(),
-        Some(scratch),
-    ))
+    let mut reference = Reference::new(io::BufReader::new(data?), probes.len(), Some(scratch));
+    reference.edges = edges;
+    Ok(reference)
 }
 
 // Bracket the next print time with two oracle rows, even for a wide waveform.
 struct Reference<R> {
     reader: R,
+    edges: Vec<(f64, f64, f64)>,
     previous: Vec<f64>,
     next: Vec<f64>,
     values: Vec<f64>,
@@ -811,12 +968,22 @@ impl<R: BufRead> Reference<R> {
     fn new(reader: R, width: usize, scratch: Option<Scratch>) -> Self {
         Self {
             reader,
+            edges: Vec::new(),
             previous: Vec::new(),
             next: Vec::new(),
             values: vec![0.; width],
             line: String::new(),
             _scratch: scratch,
         }
+    }
+    fn sample_side(&mut self, time: f64, incoming: bool) -> Result<&[f64]> {
+        let index = self.edges.partition_point(|&(_, _, right)| right < time);
+        if let Some(&(left, td, right)) = self.edges.get(index) {
+            if time >= left {
+                return self.sample(if time < td || incoming { left } else { right });
+            }
+        }
+        self.sample(time)
     }
     fn sample(&mut self, time: f64) -> Result<&[f64]> {
         let tol = 32. * f64::EPSILON * time.abs();

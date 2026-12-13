@@ -17,7 +17,69 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+// Model receipt verification hashes the entire OSDI binary on startup.
+// SHA-NI advances two rounds at once using the ABEF and CDGH halves.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+fn compress_sha(state: &mut [u32; 8], block: &[u8; 64]) {
+    use std::arch::x86_64::*;
+    let [a, b, c, d, e, f, g, h] = state.map(|v| v as i32);
+    let mut abef = _mm_set_epi32(a, b, e, f);
+    let mut cdgh = _mm_set_epi32(c, d, g, h);
+    let mut words = [_mm_setzero_si128(); 4];
+    for (i, bytes) in block.as_chunks::<16>().0.iter().enumerate() {
+        let [w, x, y, z] = bytes.as_chunks::<4>().0 else {
+            unreachable!()
+        };
+        words[i] = _mm_setr_epi32(
+            i32::from_be_bytes(*w),
+            i32::from_be_bytes(*x),
+            i32::from_be_bytes(*y),
+            i32::from_be_bytes(*z),
+        );
+    }
+    for (i, &[k0, k1, k2, k3]) in K.as_chunks::<4>().0.iter().enumerate() {
+        let j = i % 4;
+        if i >= 4 {
+            // The message schedule uses W[t-7..t-3] across two vectors.
+            let last = words[(j + 3) % 4];
+            let mid = _mm_alignr_epi8::<4>(last, words[(j + 2) % 4]);
+            let first = _mm_sha256msg1_epu32(words[j], words[(j + 1) % 4]);
+            words[j] = _mm_sha256msg2_epu32(_mm_add_epi32(first, mid), last);
+        }
+        let k = _mm_setr_epi32(k0 as i32, k1 as i32, k2 as i32, k3 as i32);
+        let wk = _mm_add_epi32(k, words[j]);
+        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128::<8>(wk));
+    }
+    let result = [
+        _mm_extract_epi32::<3>(abef),
+        _mm_extract_epi32::<2>(abef),
+        _mm_extract_epi32::<3>(cdgh),
+        _mm_extract_epi32::<2>(cdgh),
+        _mm_extract_epi32::<1>(abef),
+        _mm_extract_epi32::<0>(abef),
+        _mm_extract_epi32::<1>(cdgh),
+        _mm_extract_epi32::<0>(cdgh),
+    ];
+    for (slot, value) in state.iter_mut().zip(result) {
+        *slot = slot.wrapping_add(value as u32);
+    }
+}
+
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sha")
+        && is_x86_feature_detected!("ssse3")
+        && is_x86_feature_detected!("sse4.1")
+    {
+        // SAFETY: All features required by compress_sha were detected above.
+        return unsafe { compress_sha(state, block) };
+    }
+    compress_scalar(state, block);
+}
+
+fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for (i, bytes) in block.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_be_bytes(*bytes);
@@ -94,6 +156,18 @@ pub(crate) fn digest(mut reader: impl Read) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dispatched_compression_matches_scalar() {
+        let mut state = INITIAL;
+        let mut scalar = INITIAL;
+        for n in 0..128 {
+            let data = std::array::from_fn(|i| (i * 113 + n) as u8);
+            compress(&mut state, &data);
+            compress_scalar(&mut scalar, &data);
+            assert_eq!(state, scalar);
+        }
+    }
+
     #[test]
     fn known_answers_across_buffer_and_padding_boundaries() {
         for (input, expected) in [

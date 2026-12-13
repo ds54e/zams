@@ -1,10 +1,10 @@
-# zams
+# Zams
 
-**0.2.0 · v0.3.0 in preparation · verified on Linux x86_64 with Rust 1.100.0**
+**0.4.0 · verified on Linux x86_64 with Rust 1.100.0**
 
-zams is a pure-Rust SPICE solver for analog and mixed-signal circuits. It can run a netlist on its own, load Verilog-A compact models through OSDI, or close a feedback loop with a SystemVerilog controller.
+Zams is a pure-Rust SPICE solver for analog and mixed-signal circuits. It can run a netlist on its own, load Verilog-A compact models through OSDI, or close a feedback loop with a SystemVerilog controller.
 
-[Limits](docs/limits.md) · [Provenance](docs/provenance.md) · [v0.3.0 roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Limits](docs/limits.md) · [Provenance](docs/provenance.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## Quick Start
 
@@ -12,7 +12,7 @@ Once built, the pure-Rust solver takes less than 10 seconds to compute the stabi
 
 ```sh
 cargo build --release --locked
-./target/release/zams --version  # zams 0.3.0
+./target/release/zams --version  # zams 0.4.0
 ./target/release/zams floquet --netlist crates/zams-cli/examples/floquet_rc.sp --period 1n --seam x3,x0 --cells 4
 ```
 
@@ -34,11 +34,11 @@ To install `zams` on your Cargo binary path from a fresh clone, run `cargo insta
 
 The [release workflow](.github/workflows/release.yml) builds and tests the CLI on native x86_64 and aarch64 Linux runners. The archives include license notices. Install simulators and PDK models separately.
 
-Once v0.3.0 is published, download the tarball for your architecture and `SHA256SUMS` from the [same release](https://github.com/ds54e/zams/releases). In the download directory, run the following commands with Bash and GNU coreutils.
+Download the tarball for your architecture and `SHA256SUMS` from the [same release](https://github.com/ds54e/zams/releases). In the download directory, run the following commands with Bash and GNU coreutils.
 
 ```bash
 set -euo pipefail
-tag=v0.3.0
+tag=v0.4.0
 asset="zams-$tag-linux-$(uname -m).tar.gz"
 awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
 tar -xzf "$asset" zams
@@ -50,9 +50,9 @@ In GitHub Actions, the [setup-zams action](.github/actions/setup-zams/action.yml
 
 ```yaml
 steps:
-  - uses: ds54e/zams/.github/actions/setup-zams@v0.3.0
+  - uses: ds54e/zams/.github/actions/setup-zams@v0.4.0
     with:
-      version: v0.3.0
+      version: v0.4.0
   - run: zams --version
 ```
 
@@ -60,7 +60,7 @@ For an independent checksum pin, pass the expected 64-digit hexadecimal digest f
 
 ## Release scope
 
-The [changelog](CHANGELOG.md) groups the draft v0.3.0 highlights and the shipped 0.2.0 changes by capability. Use the following maturity levels when choosing a workflow.
+The [changelog](CHANGELOG.md) groups the 0.4.0, 0.3.0, and 0.2.0 changes by capability. Use the following maturity levels when choosing a workflow.
 
 | Maturity | Workflows | What to expect |
 | --- | --- | --- |
@@ -104,23 +104,34 @@ Cargo cache and ngspice-47 with KLU and OSDI. The runner uses a temporary
 PDK cache. It checks the ngspice version and KLU log on live runs.
 
 ```sh
-./scripts/zams-bench.sh --out target/bench --format json
+./scripts/zams-bench.sh --warmup 1 --repeats 3 --out target/bench --format json
 ./scripts/zams-bench.sh --out target/bench --verify
 ```
 
-Omit `--out` to regenerate `docs/status.md`, `status.json`, `timings.json` and
-`status.sha256`. The Markdown footer hashes all preceding bytes and the
-sidecar covers all three files. Only the timing file and its checksum depend
-on exact wall times. The script builds both release binaries offline.
-Set `NGSPICE` or `VACASK` to override executable discovery. An absent VACASK
-is recorded as a skip. A failed comparison, missing required kit or missed
-deliberate fault makes the run fail.
+Run `./scripts/zams-bench.sh --warmup 1 --repeats 3` to generate a release
+seal in `docs/`. Quick runs default to `--warmup 0 --repeats 1`. The runner
+discards warm-up timings, checks the case results on every run and writes
+the measured pairs in order to `timings.json` as `runs_ns`. Speedup divides
+the median reference time by the median Zams time. The Markdown report
+includes these host-dependent speedups and the promotion gates.
+Its footer hashes all preceding bytes. The `status.sha256` sidecar covers
+`status.md`, `status.json` and `timings.json`.
 
-The shared divider sweep compares all available engines. The foundry suite
-checks 60 circuits at 1 and 20 threads and compares DC and transient voltages
-with ngspice. Simulator timings include startup and output, with one run per
-circuit. Each mismatch benchmark uses the ratio of median process times over
-three paired runs of the same deck. The MC scalar is DC voltage, AC magnitude,
+The script builds both release binaries offline. Set `NGSPICE` or `VACASK`
+to override executable discovery. The runner looks for VACASK 0.3.4 on
+`PATH` and then in `$HOME/.local/bin`. Only a missing executable skips
+VACASK comparisons. A wrong version, failed ECL probe, crash, failed
+comparison, missing required kit or missed deliberate fault fails the run.
+Keep the pinned `osdi.h` and `tarballs/ngspice-47.tar.gz` in the bundle
+to rebuild a prebuilt BSIM4 ECL library older than its adapter sources.
+
+The three-way table compares the divider and 40 foundry DC and transient
+traces against ngspice-47 KLU and VACASK. VACASK uses the same PSP103 and
+BSIM4 ECL bundles as Zams. ngspice uses native BSIM4 for SKY130. The Tier-A
+suite checks 60 circuits at 1 and 20 threads. Simulator timings include
+startup and output. VACASK deck conversion runs before timing.
+
+The MC scalar is DC voltage, AC magnitude,
 rising crossing time, unity-gain frequency or first harmonic magnitude.
 The self-check injects voltage, grid, non-finite, truncation, speed and σ faults.
 
@@ -134,12 +145,12 @@ counts, hashes or exit status.
 
 The chain and ring use the IHP SG13G2 PSP103 model. Both chain timing ratios use the same single-thread ngspice-47 KLU baseline.
 
-| Circuit | zams | Reference and result |
+| Circuit | Zams | Reference and result |
 | --- | --- | --- |
 | 1,000-MOS PSP103 chain, 1T | 37.684 s | **1.20× slower** than ngspice-47 KLU (31.288 s). Medians of three alternating runs. |
 | Same chain, 4T | 13.780 s with four OSDI workers | **2.27× faster** than the 31.288 s reference. |
 | 11-stage PSP103 ring, 9 PVT corners | Frequency error **≤ 12 ppm** vs ngspice-47 | TT, FF and SS, each at −40, 27 and 125 °C. |
-| PSP103 and MOS1 inverters | 1.495 mV and 1.664 mV waveform error with a 10 ps TR-BDF2 step | ngspice-47 reference at 0.5 ps. At a 0.5 ps zams step the errors were 14.85 µV and 10.86 µV. |
+| PSP103 and MOS1 inverters | 1.495 mV and 1.664 mV waveform error with a 10 ps TR-BDF2 step | ngspice-47 reference at 0.5 ps. At a 0.5 ps Zams step the errors were 14.85 µV and 10.86 µV. |
 | 61-MOS hierarchical PSP103 10-bit SAR front end | 9.96 µV maximum sample-and-hold error, 1.80 mV maximum DAC error | All four comparator decisions agreed with ngspice-47. Resolve-time errors ranged from 0.07 to 0.32 ps. |
 
 In separate development runs, Valgrind reported zero errors and no definitely or indirectly lost bytes across four OSDI checks. With Icarus Verilog 12.0, the synchronization fixture completed 20,000 handshakes at queue depth 1. The 1,024-sample SAR and 2.4 GHz PLL fixtures produced identical trajectory and event hashes across depths 1, 8 and 64. [VPI parity measurements](tests_icarus_vpi/RESULTS.md)

@@ -142,14 +142,20 @@ impl Circuit {
             layout.word(s.control.is_some() as u64);
             if let Some((a, b)) = s.control {
                 layout.nodes(&[a, b]);
-                // A current control reads a branch unknown. Its initial
-                // hysteresis state belongs to the deck even after settling.
-                if [a, b]
+                // Hash the declaration, since settling can overwrite s.on before
+                // the first checkpoint. Preserve the original current-control
+                // encoding and the default non-hysteretic voltage switch key.
+                let initial = self.core.switch_initial_on[index];
+                let current = [a, b]
                     .iter()
-                    .any(|&node| node != GROUND && self.source_branch(node.0))
-                {
-                    params.bytes(b"current switch initial state");
-                    params.words(&[index as u64, self.core.switch_initial_on[index] as u64]);
+                    .any(|&node| node != GROUND && self.source_branch(node.0));
+                if current || s.hysteresis > 0. || initial {
+                    params.bytes(if current {
+                        b"current switch initial state"
+                    } else {
+                        b"voltage switch initial state"
+                    });
+                    params.words(&[index as u64, initial as u64]);
                 }
             }
             params.numbers(&[s.ron, s.roff, s.threshold, s.hysteresis]);

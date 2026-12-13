@@ -20,6 +20,14 @@ a `pdk_manifest.json` at the bundle root with exactly one matching
 `osdi_libraries` entry (`file` basename and `sha256`), or an adjacent
 `<model>.osdi.sha256` containing just the 64 hexadecimal digits. If both
 are present, both must match. Obtain the checksum from a trusted source.
+
+When distributing a cached BSIM4 library, include its adjacent
+`bsim4_ecl.osdi.sources.sha256`. This digest covers the adapter C file,
+shim header, preparation script and upstream hash list. A mismatch triggers
+an offline rebuild even if timestamps were preserved. For older bundles
+without this file, installation checks the checkout timestamps and any
+source digest previously cached for the same library bytes.
+
 The SG13G2 source build checks OpenVAF-R, `psp103.va` and its includes
 against the hashes embedded from `scripts/osdi-inputs.sha256` before
 using the build cache or compiling.

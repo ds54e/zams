@@ -342,8 +342,11 @@ M1 d g s b m l=.5 w=.5";
     for key in ["vth0", "k1"] {
         assert_eq!(params[key].parse::<f64>()?, numeric[key]);
     }
-    let replaced = format!(".model m.1 nmos level=54 lmin=0 payload={{unavailable}}\n{src}");
-    assert_eq!(elaborate(&replaced)?.models.len(), 1);
+    // A duplicate is a declaration error even when the first bin's
+    // unevaluated payload would otherwise be discarded.
+    let duplicate = format!(".model m.1 nmos level=54 lmin=0 payload={{unavailable}}\n{src}");
+    let err = elaborate(&duplicate).unwrap_err().to_string();
+    assert!(err.contains("duplicate .model m.1"), "{err}");
     Ok(())
 }
 
@@ -816,6 +819,31 @@ fn space_separated_model_values_accept_bare_functions() -> Result<()> {
 }
 
 #[test]
+fn reference_preserves_local_tnom_and_inductor_current() -> Result<()> {
+    let input = cards(
+        ".options tnom=27
+.subckt cell p seed=2m
+.options tnom=57
+.model local D(is=1p)
+.model fixed D(TNOM=33)
+L1 p 0 1u ic={-seed}
+.ends
+X1 a cell",
+    );
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    let lines: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+    assert!(lines.contains(&".model local D is=1p tnom=5.7e1"));
+    assert!(lines.contains(&".model fixed D TNOM=33"));
+    assert!(!lines.contains(&".options tnom=5.7e1"));
+    assert!(lines.contains(&"l1 p 0 1e-6 ic=-2e-3"));
+    let deck = template.elaborate(0, &mut BTreeSet::new())?.0;
+    let c = unsafe { deck.build_circuit()? };
+    assert_eq!(c.initial()[c.branch("x1.l1").unwrap().0], -0.002);
+    Ok(())
+}
+
+#[test]
 fn reference_capacitor_cards_preserve_modeled_and_scalar_initial_voltages() -> Result<()> {
     let input = cards(".model mim C(cj=1)\n.subckt cap_rfcmim p n bn params: ic=0\nCic1 p bn c=1p ic=ic\nCmim p n mim l=1 w=1 ic=ic\n.ends\n.subckt cparasitic p n params: c=1p ic=0\nC1 p n c=c*2 tc1=0 ic=ic\n.ends\nX1 a b 0 cap_rfcmim ic=0.2\nX2 b 0 cparasitic ic=-0.4");
     let template = Template::new(&input, 0)?;
@@ -834,5 +862,27 @@ fn reference_capacitor_cards_preserve_modeled_and_scalar_initial_voltages() -> R
         ]
     );
     template.elaborate(0, &mut BTreeSet::new())?;
+    Ok(())
+}
+
+#[test]
+fn supplied_global_cards_keep_dollar_identifiers_and_local_nodes() -> Result<()> {
+    for prefix in ["", ".if (1)\n.endif\n"] {
+        let deck = elaborate(&format!(
+            "{prefix}.global VDD rail$1 $ bias
+.subckt div out
+R1 VDD bias 1k
+R2 bias out 1k
+R3 out rail$1 1k
+.ends
+X1 output div"
+        ))?;
+        let [a, b, c] = deck.elements() else {
+            panic!("expected divider")
+        };
+        assert_eq!(a.nodes, ["vdd", "x1.bias"]);
+        assert_eq!(b.nodes, ["x1.bias", "output"]);
+        assert_eq!(c.nodes, ["output", "rail$1"]);
+    }
     Ok(())
 }

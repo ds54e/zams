@@ -14,15 +14,16 @@ module ams_pins;
         $fflush();
         if ($fscanf(replies, "%d", value) != 1) $fatal(1, "AMS supervisor closed");
     endtask
+    // Start every protocol record on its own line even after a DUT $write.
     task automatic configuration(output logic [15:0] bits);
         integer value;
-        $display("AMS_CFG");
+        $display("\nAMS_CFG");
         read_reply(value);
         bits = value;
     endtask
     task automatic sample(input logic [`AMS_WIDTH-1:0] pins, input bit por, output logic level);
         integer value;
-        $display("AMS_SAMPLE %0d %0d %b", $time, por, pins);
+        $display("\nAMS_SAMPLE %0d %0d %b", $time, por, pins);
         read_reply(value);
         level = value[0];
     endtask
@@ -30,9 +31,9 @@ module ams_pins;
         sample(pins, 0, cmp);
     endtask
     task automatic check(input logic ok);
-        $display("AMS_CHECK %0d %b", $time, ok);
+        $display("\nAMS_CHECK %0d %b", $time, ok);
     endtask
     task automatic result(input logic [63:0] value);
-        $display("AMS_RESULT %0d %h", $time, value);
+        $display("\nAMS_RESULT %0d %h", $time, value);
     endtask
 endmodule

@@ -187,6 +187,50 @@ fn driven_hundred_charge_rows_accept_decay_and_reject_one_growing_mode() -> Resu
 }
 
 #[test]
+fn noise_attribution_keeps_both_signed_mixer_bands_at_dc_and_half_pump() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [pump, input, out] = ["pump", "in", "out"].map(|s| b.node(s));
+    b.voltage(pump, GROUND, tone(0., 1., 90.)?);
+    b.named_current("noise", GROUND, input, Source::Dc(0.), Z::default())?;
+    b.resistor(input, GROUND, 1.);
+    b.resistor(out, GROUND, 1.);
+    b.device(Box::new(Mixer([pump, input, out])));
+    let c = b.build()?;
+    let solve = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 1)?;
+        let mut bits = Vec::new();
+        for hz in [0., F0 / 2.] {
+            let probe = (out, GROUND);
+            assert!(c.hb_pxf(&orbit, hz, probe).is_err());
+            let xf = c.hb_noise_transfers(&orbit, hz, probe)?;
+            let psd = c.hb_pnoise(&orbit, hz, out, |_, _| {
+                Ok(vec![NoiseSource::between(
+                    input,
+                    GROUND,
+                    NoiseSpectrum::White(1.),
+                )])
+            })?;
+            assert_eq!(xf.points.len(), 3);
+            let mut total = 0.;
+            for (point, h) in xf.points.iter().zip(-1..=1) {
+                assert_eq!(point.frequency_hz, hz + f64::from(h) * F0);
+                let gain = point.gains[0];
+                close(gain.abs(), if h == 0 { 1. } else { B / 2. }, 1e-12);
+                total += gain.norm2();
+                bits.extend([gain.re.to_bits(), gain.im.to_bits()]);
+            }
+            close(total, psd.output_psd, 1e-12);
+            close(psd.half_band_psd, 1., 1e-12);
+            bits.extend([psd.output_psd.to_bits(), psd.half_band_psd.to_bits()]);
+        }
+        Ok(bits)
+    };
+    assert_eq!(solve(1)?, solve(20)?);
+    Ok(())
+}
+
+#[test]
 fn phase_sensitive_correlation_and_inner_band_diagnostic() -> Result<()> {
     let a = 0.8;
     let s0 = 1e-18;

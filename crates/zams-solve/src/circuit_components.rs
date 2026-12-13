@@ -390,18 +390,18 @@ fn grounded_rail(p: Node, n: Node) -> Option<(Node, f64)> {
     }
 }
 
-struct Components {
+pub(super) struct Components {
     parent: Vec<usize>,
 }
 
 impl Components {
-    fn new(dim: usize) -> Self {
+    pub(super) fn new(dim: usize) -> Self {
         Self {
             parent: (0..dim).collect(),
         }
     }
 
-    fn root(&mut self, mut i: usize) -> usize {
+    pub(super) fn root(&mut self, mut i: usize) -> usize {
         while self.parent[i] != i {
             self.parent[i] = self.parent[self.parent[i]];
             i = self.parent[i];
@@ -409,7 +409,7 @@ impl Components {
         i
     }
 
-    fn join(&mut self, a: usize, b: usize) {
+    pub(super) fn join(&mut self, a: usize, b: usize) {
         let a = self.root(a);
         let b = self.root(b);
         self.parent[b] = a;

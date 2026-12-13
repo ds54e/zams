@@ -1,6 +1,6 @@
 use super::vcd;
 use crate::{number, output_path, parse_flags, Result, Scratch};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::ops::Range;
@@ -42,14 +42,22 @@ The default threshold is mid-swing for one probe and zero for a differential pai
 Use --wave-in FILE and --other FILE in place of positional input files.
 Output defaults to stdout. Diff requires equal time grids and defaults to zero tolerance.";
 
-fn column(r: &Recording, name: &str) -> Result<usize> {
+pub(super) fn column(r: &Recording, name: &str) -> Result<usize> {
     if name == "time_s" {
         return Ok(r.time_column()?);
     }
-    r.labels()
-        .iter()
-        .position(|s| s == name)
-        .ok_or_else(|| format!("unknown waveform column {name:?}").into())
+    // Preserve exact names for arbitrary recording columns and sweep axes.
+    let labels = r.labels();
+    if let Some(index) = labels.iter().position(|s| s == name) {
+        return Ok(index);
+    }
+    let probe = post::canonical_label(name.trim().to_owned());
+    if probe.starts_with("v(") || probe.starts_with("i(") {
+        if let Some(index) = labels.iter().position(|s| s.eq_ignore_ascii_case(&probe)) {
+            return Ok(index);
+        }
+    }
+    Err(format!("unknown waveform column {name:?}").into())
 }
 
 fn columns(r: &Recording, probes: Option<&String>) -> Result<Vec<usize>> {
@@ -205,6 +213,7 @@ fn export(
         cols.retain(|&c| c != time);
         cols.insert(0, time);
     }
+    let variables = raw.then(|| raw_variables(r, &cols)).transpose()?;
     let runs = if command == "export" && !flags.contains_key("--run") {
         0..r.run_count()
     } else {
@@ -242,8 +251,8 @@ fn export(
         }
         for run in runs.clone() {
             let rows = window.rows(r, run)?;
-            if raw {
-                raw_header(w, r, &cols, rows.end - rows.start, run)?;
+            if let Some(variables) = &variables {
+                raw_header(w, variables, rows.end - rows.start, run)?;
             }
             write_rows(w, r, &cols, rows, raw)?;
         }
@@ -345,13 +354,59 @@ fn csv_field(w: &mut dyn Write, label: &str) -> io::Result<()> {
     }
 }
 
-fn raw_header(
-    w: &mut dyn Write,
-    r: &Recording,
-    cols: &[usize],
-    count: u64,
-    run: u64,
-) -> Result<()> {
+struct RawVariable {
+    name: String,
+    kind: &'static str,
+}
+
+fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
+    let time = r.time_column()?;
+    let mut reserved = BTreeSet::from(["time".to_owned()]);
+    // ngspice also exposes v(node) as node. Reserve all selected probes
+    // before assigning any coordinate names, regardless of export order.
+    for &col in cols {
+        let label = &r.labels()[col];
+        if label.is_empty() || label.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!("invalid RAW variable name {label:?}").into());
+        }
+        if col > time {
+            let name = label.to_ascii_lowercase();
+            let alias = name.strip_prefix("v(").and_then(|s| s.strip_suffix(')'));
+            if !reserved.insert(name.clone())
+                || alias.is_some_and(|a| !reserved.insert(a.to_owned()))
+            {
+                return Err(format!("ambiguous RAW variable name {label:?}").into());
+            }
+        }
+    }
+    Ok(cols
+        .iter()
+        .map(|&col| {
+            let label = &r.labels()[col];
+            let (name, kind) = if col == time {
+                ("time".to_owned(), "time")
+            } else if col < time {
+                let base = format!("sweep_{label}");
+                let mut name = base.clone();
+                let mut suffix = 2;
+                while !reserved.insert(name.to_ascii_lowercase()) {
+                    name = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                (name, "notype")
+            } else if label.starts_with("v(") {
+                (label.clone(), "voltage")
+            } else if label.starts_with("i(") {
+                (label.clone(), "current")
+            } else {
+                (label.clone(), "notype")
+            };
+            RawVariable { name, kind }
+        })
+        .collect())
+}
+
+fn raw_header(w: &mut dyn Write, variables: &[RawVariable], count: u64, run: u64) -> Result<()> {
     writeln!(
         w,
         "Title: XWF2 run {run}\nPlotname: Transient Analysis\nFlags: real"
@@ -359,22 +414,9 @@ fn raw_header(
     writeln!(
         w,
         "No. Variables: {}\nNo. Points: {count}\nVariables:",
-        cols.len()
+        variables.len()
     )?;
-    for (i, &c) in cols.iter().enumerate() {
-        let label = &r.labels()[c];
-        if label.is_empty() || label.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(format!("invalid RAW variable name {label:?}").into());
-        }
-        let (name, kind) = if i == 0 {
-            ("time", "time")
-        } else if label.starts_with("v(") {
-            (label.as_str(), "voltage")
-        } else if label.starts_with("i(") {
-            (label.as_str(), "current")
-        } else {
-            (label.as_str(), "notype")
-        };
+    for (i, RawVariable { name, kind }) in variables.iter().enumerate() {
         writeln!(w, "\t{i}\t{name}\t{kind}")?;
     }
     writeln!(w, "Binary:")?;

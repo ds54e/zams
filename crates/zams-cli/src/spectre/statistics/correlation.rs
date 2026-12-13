@@ -251,8 +251,8 @@ impl Plans {
                 }
             }
         }
-        plans.process = Groups::compile(process, |p| laws[p].process.as_ref().unwrap())?;
-        plans.mismatch = Groups::compile(mismatch, |p| laws[p].mismatch.as_ref().unwrap())?;
+        plans.process = Groups::compile(process)?;
+        plans.mismatch = Groups::compile(mismatch)?;
         Ok(plans)
     }
 }
@@ -267,12 +267,11 @@ struct Vector {
     members: Vec<Member>,
     correlations: Vec<Vec<(Member, f64)>>,
     lower: Vec<Vec<f64>>,
-    limits: Vec<f64>,
     origin: SourceLine,
 }
 
 impl Groups {
-    fn compile<'a>(graph: Graph<'_>, law: impl Fn(&str) -> &'a Vary) -> Result<Self> {
+    fn compile(graph: Graph<'_>) -> Result<Self> {
         let mut result = Self::default();
         let mut remaining: BTreeSet<_> = graph.keys().collect();
         while let Some(first) = remaining.pop_first() {
@@ -292,17 +291,12 @@ impl Groups {
                 }).collect::<Vec<_>>().join(", ");
                 error(format!("{origin}: non-PSD correlation matrix for [{names}] (not positive semidefinite)"))
             })?;
-            let mut limits = Vec::with_capacity(members.len());
             for (i, (path, param)) in members.iter().enumerate() {
                 result
                     .coordinates
                     .entry(path.clone())
                     .or_default()
                     .insert(param.clone(), (result.vectors.len(), i));
-                // Literal cutoffs can be checked before any coordinate is consumed.
-                // Expressions are checked in the declaring parameter's lexical scope.
-                let cutoff = law(param).truncate.parse::<f64>().unwrap_or(f64::INFINITY);
-                limits.push(if cutoff <= 0. { f64::INFINITY } else { cutoff });
             }
             let correlations = members
                 .iter()
@@ -317,7 +311,6 @@ impl Groups {
                 members,
                 correlations,
                 lower,
-                limits,
                 origin: origin.clone(),
             });
         }
@@ -397,7 +390,7 @@ struct Draw {
 }
 
 impl Vector {
-    fn redraw(&self, draw: &mut Draw, keys: &[DrawKey]) -> Result<()> {
+    fn redraw(&self, draw: &mut Draw, keys: &[DrawKey], limits: &[f64]) -> Result<()> {
         let mut independent = vec![0.; keys.len()];
         draw.values.resize(keys.len(), 0.);
         loop {
@@ -419,12 +412,7 @@ impl Vector {
                     .map(|(a, b)| a * b)
                     .sum();
             }
-            if draw
-                .values
-                .iter()
-                .zip(&self.limits)
-                .all(|(z, t)| z.abs() <= *t)
-            {
+            if draw.values.iter().zip(limits).all(|(z, t)| z.abs() <= *t) {
                 return Ok(());
             }
         }
@@ -438,6 +426,8 @@ pub(crate) struct Trial<'a> {
     pub(crate) stats: &'a Statistics,
     pub(crate) variation: Variation,
     bound: OnceCell<Plans>,
+    cutoffs: RefCell<BTreeMap<String, BTreeMap<String, f64>>>,
+    process_cutoffs: RefCell<BTreeMap<String, f64>>,
     draws: RefCell<BTreeMap<u64, Draw>>,
     rejected: Cell<bool>,
 }
@@ -448,22 +438,23 @@ impl<'a> Trial<'a> {
             stats,
             variation,
             bound: OnceCell::new(),
+            cutoffs: RefCell::default(),
+            process_cutoffs: RefCell::default(),
             draws: Default::default(),
             rejected: Cell::new(false),
         }
     }
 
     pub(crate) fn replay<T>(&self, mut elaborate: impl FnMut() -> Result<T>) -> Result<T> {
-        const MAX_ATTEMPTS: usize = 1024;
-        for _ in 0..MAX_ATTEMPTS {
+        // Every rejection consumes a candidate in Vector::redraw. Its counter
+        // survives replay and bounds each vector independently, including
+        // cutoffs that cannot be evaluated until after a draw.
+        loop {
             let result = elaborate();
             if !self.rejected.replace(false) {
                 return result;
             }
         }
-        Err(error(format!(
-            "correlated expression truncation exhausted {MAX_ATTEMPTS} elaboration attempts"
-        )))
     }
 
     pub(crate) fn bind_coefficients(&self, eval: impl FnMut(&str) -> Result<f64>) -> Result<()> {
@@ -474,6 +465,52 @@ impl<'a> Trial<'a> {
             }
         }
         Ok(())
+    }
+
+    // Bind only cutoffs known to be independent of the random candidate.
+    // They share the literal cutoff's joint rejection stream and retry budget.
+    pub(crate) fn bind_cutoffs(
+        &self,
+        path: &str,
+        parent: Option<&str>,
+        defines: impl Fn(&str) -> bool,
+        mut resolve: impl FnMut(&str, Option<f64>) -> Option<f64>,
+    ) {
+        let mut cutoffs = self.cutoffs.borrow_mut();
+        if cutoffs.contains_key(path)
+            || (self.plans().process.vectors.is_empty() && self.plans().mismatch.vectors.is_empty())
+        {
+            return;
+        }
+        let inherited = parent.and_then(|p| cutoffs.get(p));
+        let mut bound = BTreeMap::new();
+        for laws in self.stats.laws.values() {
+            for law in laws.process.iter().chain(&laws.mismatch) {
+                let expr = &law.truncate;
+                if expr.parse::<f64>().is_ok() || bound.contains_key(expr) {
+                    continue;
+                }
+                let outer = inherited.and_then(|m| m.get(expr)).copied();
+                if let Some(value) = resolve(expr, outer) {
+                    bound.insert(expr.clone(), value);
+                }
+            }
+        }
+        // A process draw is shared, but its cutoff is evaluated where the
+        // varied parameter is defined. An unrelated outer definition of the
+        // same cutoff expression must not discard candidates for this row.
+        let mut process = self.process_cutoffs.borrow_mut();
+        for (name, laws) in &self.stats.laws {
+            if let Some(&limit) = laws
+                .process
+                .as_ref()
+                .filter(|_| defines(name))
+                .and_then(|law| bound.get(&law.truncate))
+            {
+                process.entry(name.clone()).or_insert(limit);
+            }
+        }
+        cutoffs.insert(path.into(), bound);
     }
 
     fn plans(&self) -> &Plans {
@@ -540,7 +577,32 @@ impl<'a> Trial<'a> {
             let draw = draws.entry(key(&vector.members[0]).0).or_default();
             if draw.values.is_empty() {
                 let keys = vector.members.iter().map(key).collect::<Vec<_>>();
-                vector.redraw(draw, &keys)?;
+                let limits = vector
+                    .members
+                    .iter()
+                    .map(|(device, name)| {
+                        let laws = &self.stats.laws[name];
+                        let law = if path.is_some() {
+                            &laws.mismatch
+                        } else {
+                            &laws.process
+                        };
+                        let expr = &law.as_ref().unwrap().truncate;
+                        let scope = if device.is_empty() { path_name } else { device };
+                        expr.parse::<f64>()
+                            .ok()
+                            .or_else(|| {
+                                if path.is_none() {
+                                    self.process_cutoffs.borrow().get(name).copied()
+                                } else {
+                                    self.cutoffs.borrow().get(scope)?.get(expr).copied()
+                                }
+                            })
+                            .filter(|v| *v > 0.)
+                            .unwrap_or(f64::INFINITY)
+                    })
+                    .collect::<Vec<_>>();
+                vector.redraw(draw, &keys, &limits)?;
             }
             if draw.values[row].abs() > limit {
                 // An expression cutoff can itself depend on this candidate.
@@ -627,8 +689,9 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("truncation exhausted"));
-        assert_eq!(attempts, 1024);
+            .contains("truncation exhausted one million draws"));
+        // The final call detects exhaustion before generating another vector.
+        assert_eq!(attempts, 1_000_001);
         Ok(())
     }
 

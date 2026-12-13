@@ -388,3 +388,67 @@ fn short_source_ramps_bound_restart_charge() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn computed_pulse_edge_merges_only_with_a_roundoff_tail() -> Result<()> {
+    // 2 us + 8 us rounds one ulp below the decimal stop.
+    let deck = parse_spice_str(
+        "ramp\nV1 p 0 pulse(0 1 2u 8u 1u 1u 20u)\nC1 p 0 1n\n.tran 1u 10u",
+        None,
+    )?;
+    let stop = deck.tran.unwrap().1;
+    let c = unsafe { deck.build_circuit()? };
+    let branch = c.branch("v1").unwrap();
+    let edge = c.next_break(2e-6).unwrap();
+    assert_eq!(edge, stop.next_down());
+    let run = |workers| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                osdi_workers: workers,
+                ..deck.transient_config()?
+            },
+            vec![],
+            true,
+        )?;
+        sim.advance(stop)?;
+        let current = sim.x[branch.0];
+        assert!((current + 1.25e-4).abs() < 1e-15, "{current}");
+        assert_eq!(sim.step(11e-6)?.0.method, Method::BackwardEuler);
+        Ok((current.to_bits(), sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    let mut sim = Simulator::new(c, fixed(Method::BackwardEuler, 1e-6), vec![], true)?;
+    sim.advance(9.5e-6)?;
+    assert_eq!(sim.step(stop + 1e-12)?.0.end, edge);
+    Ok(())
+}
+
+#[test]
+fn inductor_flux_error_uses_abstol_for_branch_current() -> Result<()> {
+    let run = |workers, abstol: &str| -> Result<_> {
+        let deck = parse_spice_str(&format!(
+            "RL ramp\nV1 in 0 PWL(0 0 10n 1m)\nR1 in x 0.1\nL1 x 0 100u\n.options method=be reltol=1e-6 abstol={abstol} vntol=1e-8\n.tran 2n 10n"
+        ), None)?;
+        let c = unsafe { deck.build_circuit()? };
+        let branch = c.branch("l1").unwrap();
+        let mut cfg = deck.transient_config()?;
+        cfg.osdi_workers = workers;
+        let mut sim = Simulator::new(c, cfg, vec![], true)?;
+        sim.advance(10e-9)?;
+        Ok((
+            sim.x[branch.0].to_bits(),
+            sim.trajectory_hash,
+            sim.stats.accepted,
+        ))
+    };
+    let loose = run(1, "1e-8")?;
+    let tight = run(1, "1e-15")?;
+    assert_eq!(tight, run(20, "1e-15")?);
+    assert!(tight.2 > loose.2);
+    // i(t) = (s/R) * (t + tau * expm1(-t/tau)).
+    let exact = 1e6 * (1e-8 + 1e-3 * (-1e-5_f64).exp_m1());
+    let current = f64::from_bits(tight.0);
+    assert!((current - exact).abs() < 0.001 * exact, "{current:e}");
+    Ok(())
+}

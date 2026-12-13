@@ -88,6 +88,91 @@ impl Boundary {
     }
 }
 
+impl DrivenSystem {
+    // Summing KCL over an island connected by only one bias branch gives
+    // exactly zero DC current through that branch. Capacitors carry no mean
+    // current. Keep the original port voltage instead of reconstructing it
+    // from separately rounded Norton current and conductance stamps.
+    fn restore_open_bias(&self, dc: &mut [Z]) {
+        let core = &self.system.workers[0].core;
+        if !core.rf_ports.iter().any(|p| p.dc != 0.)
+            && !core.kvl.iter().any(|law| law.source.is_some())
+        {
+            return;
+        }
+        let ground = core.init.len();
+        let mut sets = super::super::circuit_components::Components::new(ground + 1);
+        let mut bias = vec![false; core.linear_branches.len()];
+        for port in &core.rf_ports {
+            bias[port.conductance_index] = port.dc != 0.;
+        }
+        for law in &core.kvl {
+            bias[law.voltage_term - 1] = law.source.is_some();
+        }
+        for (i, &(p, n, _, _, _)) in core.linear_branches.iter().enumerate() {
+            if !bias[i] {
+                sets.join(p.0.min(ground), n.0.min(ground));
+            }
+        }
+        // Exclude device, constrained and distributed rows from the
+        // open-circuit inference. Even a linear DeviceEval can draw DC
+        // current without appearing in linear_branches.
+        for node in core.devices.iter().flat_map(|d| d.0.nodes()) {
+            sets.join(node.0.min(ground), ground);
+        }
+        for (i, &linear) in self.devices.linear_rows.iter().enumerate() {
+            if !linear {
+                sets.join(i, ground);
+            }
+        }
+        for &(row, _, _) in &self.system.waves[0] {
+            if row < ground {
+                sets.join(row, ground);
+            }
+        }
+        for &(p, n) in &core.shorts {
+            sets.join(p.0.min(ground), ground);
+            sets.join(n.0.min(ground), ground);
+        }
+        let mut count = vec![0; ground + 1];
+        let mut drive = self.system.dc_drive.clone();
+        for port in &core.rf_ports {
+            for (node, sign) in [(port.p, 1.), (port.n, -1.)] {
+                if node != GROUND {
+                    drive[node.0] -= sign * (port.dc / port.z0);
+                }
+            }
+        }
+        for (i, &rhs) in drive[..ground].iter().enumerate() {
+            if rhs != 0. {
+                sets.join(i, ground);
+            }
+        }
+        for (i, &(p, n, _, _, _)) in core.linear_branches.iter().enumerate() {
+            if bias[i] {
+                for node in [p, n] {
+                    count[sets.root(node.0.min(ground))] += 1;
+                }
+            }
+        }
+        count[sets.root(ground)] = 0;
+        let mut open = |node: Node| count[sets.root(node.0.min(ground))] == 1;
+        for law in core.kvl.iter().filter(|law| law.source.is_some()) {
+            let (p, n, ..) = core.linear_branches[law.voltage_term - 1];
+            if open(p) || open(n) {
+                dc[law.row.0] = Z::default();
+            }
+        }
+        for port in core.rf_ports.iter().filter(|port| port.dc != 0.) {
+            for (p, n, v) in [(port.p, port.n, port.dc), (port.n, port.p, -port.dc)] {
+                if open(p) {
+                    dc[p.0] = dc.get(n.0).copied().unwrap_or_default() + ONE * v;
+                }
+            }
+        }
+    }
+}
+
 impl Circuit {
     /// Apply a DC-blocked load across (p,n), in addition to the circuit elements.
     /// `gamma[h-1]` is the reflection coefficient at `h*f0` for `h=1..=K` (up to 31).
@@ -142,6 +227,7 @@ impl Circuit {
             set_radius(&mut driven.system, 1.);
             x[1] = driven.linear_fundamental(&mut blocks)?;
         }
+        driven.restore_open_bias(&mut x[0]);
         driven.verify(&x)?;
         let load_current = x.iter_mut().map(|block| block.pop().unwrap()).collect();
         Ok(LoadPullPoint {

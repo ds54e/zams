@@ -79,4 +79,5 @@ jobs:
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "Zams $GITHUB_REF_NAME" \
             --verify-tag --generate-notes "${flags[@]}" "${assets[@]}" SHA256SUMS

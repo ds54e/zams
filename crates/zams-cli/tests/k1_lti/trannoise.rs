@@ -417,3 +417,48 @@ fn white_transient_rejects_compact_and_foundry_diode_kf_before_output() {
         }
     }
 }
+
+#[test]
+fn one_resistor_draw_per_print_interval_at_the_noise_clock() {
+    let bench = Bench::new("noise-print-clock");
+    let run = |dt: &str, workers: &str, extra: &[&str]| {
+        let deck = format!("resistor\nR1 out 0 1k\n.tran {dt} 100u\n.trannoise fmax=10meg seed=17");
+        success(bench.output(
+            &deck,
+            "sim",
+            &[PROBE, &["--threads", workers], extra].concat(),
+        ))
+    };
+    let reference = run("50n", "1", &[]);
+    let samples: Vec<_> = reference
+        .lines()
+        .skip(1)
+        .map(|row| row.split_once(',').unwrap().1.parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(samples.len(), 2000);
+    assert!(samples.windows(2).all(|pair| pair[0] != pair[1]));
+    // Midpoints are unambiguous, even in the final cell where the requested
+    // stop time rounds just beyond the edge.
+    let twice = run("25n", "1", &[]);
+    let midpoints = twice.lines().skip(1).step_by(2).map(|row| {
+        row.split_once(',')
+            .unwrap()
+            .1
+            .parse::<f64>()
+            .unwrap()
+            .to_bits()
+    });
+    assert!(samples.iter().map(|v| v.to_bits()).eq(midpoints));
+    // The product rounds one ulp above the literal. Both must select the
+    // ending cell, including when the saved endpoint is on both grids.
+    for workers in ["1", "20"] {
+        let trace = run(
+            "{50*1n}",
+            workers,
+            &["--save-at", "5.12e-5", "--save-state", "state"],
+        );
+        assert_eq!(trace, reference);
+        let suffix = run("{50*1n}", workers, &["--restore", "state"]);
+        assert!(suffix.lines().skip(1).eq(reference.lines().skip(1025)));
+    }
+}

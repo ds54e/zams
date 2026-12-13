@@ -1,8 +1,8 @@
 //! Verilog-AMS 2.4 Laplace filters. Preserve the scalar input and output wiring
 //! for a solver-owned transfer stamp. Coefficients are in ascending powers of s.
 use super::{
-    error, AccessKind, Binary, Contribution, Diagnostic, Expr, Op, Parts, Scope, Span, Terminals,
-    TypedAnalogIr, Unary, UnaryOp,
+    error, fold_constant, AccessKind, Contribution, Diagnostic, Expr, Op, Parameters, Parts, Scope,
+    Span, Terminals, TypedAnalogIr, Unary,
 };
 use std::collections::BTreeMap;
 
@@ -91,6 +91,7 @@ impl TypedAnalogIr {
             self.ops
                 .push((Op::Unary(Unary::Neg, site.input), site.span));
             self.contributions.push(Contribution {
+                always_present: true,
                 kind: AccessKind::Current,
                 positive: Some(launch),
                 negative: None,
@@ -116,7 +117,7 @@ impl TypedAnalogIr {
                 continue;
             }
             let (p, n, span) = (row.positive, row.negative, row.span);
-            let key = (p.max(n), p.min(n));
+            let key = row.canonical_pair();
             let branch = if let Some(&branch) = branches.get(&key) {
                 branch
             } else {
@@ -130,6 +131,7 @@ impl TypedAnalogIr {
                 let current = self.emit(Op::Voltage(Some(branch), None), span);
                 self.contributions.extend([
                     Contribution {
+                        always_present: true,
                         kind: AccessKind::Current,
                         positive: key.0,
                         negative: key.1,
@@ -138,6 +140,7 @@ impl TypedAnalogIr {
                         span,
                     },
                     Contribution {
+                        always_present: true,
                         kind: AccessKind::Current,
                         positive: Some(branch),
                         negative: None,
@@ -223,74 +226,18 @@ impl TypedAnalogIr {
     }
 }
 
-fn constant(expr: &Expr, params: &BTreeMap<String, f64>) -> Result<f64, Diagnostic> {
-    fold_constant(expr, params, true)
+fn constant(expr: &Expr, params: &Parameters) -> Result<f64, Diagnostic> {
+    fold_constant(expr, params)
+        .map(|n| n.value)
+        .map_err(|span| {
+            error(
+                span,
+                "expected a finite Laplace constant or parameter expression",
+            )
+        })
 }
 
-// All operands must be constant. Only the selected operands have a numeric domain.
-fn fold_constant(
-    expr: &Expr,
-    params: &BTreeMap<String, f64>,
-    active: bool,
-) -> Result<f64, Diagnostic> {
-    let invalid = || {
-        error(
-            expr.span(),
-            "expected a finite Laplace constant or parameter expression",
-        )
-    };
-    let eval = |e: &Expr| fold_constant(e, params, active);
-    let value = match expr {
-        Expr::Number(v, _) => *v,
-        Expr::Ident(name, _) => *params.get(name).ok_or_else(invalid)?,
-        Expr::Unary { op, expr, .. } => {
-            let v = eval(expr)?;
-            match op {
-                UnaryOp::Pos => v,
-                UnaryOp::Neg => -v,
-                UnaryOp::Not => f64::from(v == 0.),
-            }
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            let a = eval(lhs)?;
-            let skip = (*op == Binary::And && a == 0.) || (*op == Binary::Or && a != 0.);
-            op.value(a, fold_constant(rhs, params, active && !skip)?)
-        }
-        Expr::Call { name, args, .. } => match args.as_slice() {
-            [a, b] if name == "pow" => eval(a)?.powf(eval(b)?),
-            [a] => Unary::math(name).ok_or_else(invalid)?.value(eval(a)?),
-            _ => return Err(invalid()),
-        },
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            // Both arms must be constant even when the selector is known.
-            let select = eval(cond)? != 0.;
-            let yes = fold_constant(then_expr, params, active && select)?;
-            let no = fold_constant(else_expr, params, active && !select)?;
-            if select {
-                yes
-            } else {
-                no
-            }
-        }
-        _ => return Err(invalid()),
-    };
-    if !active || value.is_finite() {
-        Ok(value)
-    } else {
-        Err(invalid())
-    }
-}
-
-fn polynomial(
-    expr: &Expr,
-    roots: bool,
-    params: &BTreeMap<String, f64>,
-) -> Result<Vec<f64>, Diagnostic> {
+fn polynomial(expr: &Expr, roots: bool, params: &Parameters) -> Result<Vec<f64>, Diagnostic> {
     let Expr::Array(elements, span) = expr else {
         return Err(error(expr.span(), "expected a Laplace constant array"));
     };

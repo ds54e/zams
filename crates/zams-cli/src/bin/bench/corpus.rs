@@ -1,19 +1,26 @@
-use super::{csv, env, finite, fs, run, stdout, Command, Path, PathBuf, Report, Row, State, Work};
+use super::{
+    csv, env, finite, fs, run, stdout, vacask, Command, Path, PathBuf, Report, Row, State, Work,
+};
 use std::fmt::Write as _;
 
 // Shared with pdk_certification, including the activity and grid requirements.
 include!("../../../tests/silicon_corpus/inventory.rs");
 
-const NG: &str = "ngspice-47 KLU";
+pub(super) const NG: &str = "ngspice-47 KLU";
 const DIVIDER: &str = include_str!("divider.sp");
 const SWEEP: &str = "dc Vin 0 1 0.001";
-const VACASK: &str = concat!(include_str!("divider.sim"), "\n");
 
-fn executable(key: &str, names: &[&str]) -> Option<PathBuf> {
-    if let Some(path) = env::var_os(key) {
+#[derive(Clone, Copy)]
+struct Engines<'a> {
+    ng: Option<&'a Path>,
+    vacask: Option<&'a Path>,
+}
+
+pub(super) fn executable(key: &str, names: &[&str]) -> Option<PathBuf> {
+    if let Some(path) = env::var_os(key).filter(|path| !path.is_empty()) {
         let p = PathBuf::from(path);
         return Some(if p.components().count() > 1 {
-            std::path::absolute(&p).unwrap()
+            std::path::absolute(&p).ok()?
         } else {
             p
         });
@@ -51,7 +58,13 @@ pub fn benchmark(work: &Work, report: &mut Report) -> super::Result<()> {
         },
         None => None,
     };
-    comparison(work, report, ng);
+    let vacask = vacask::executable(work)?;
+    report.vacask_absent = vacask.is_none();
+    let engines = Engines {
+        ng,
+        vacask: vacask.as_deref(),
+    };
+    comparison(work, report, engines);
     for kit in &KITS {
         let installed = if bundle.is_dir() || zams_cli::env_compat::OSDI_DIR.get().is_some() {
             Some(install(work, &bundle, kit))
@@ -60,6 +73,11 @@ pub fn benchmark(work: &Work, report: &mut Report) -> super::Result<()> {
         };
         if let Some(Err(e)) = &installed {
             eprintln!("{} installation failed: {e}", kit.name);
+        }
+        if let (Some(exe), Some(Ok(files))) = (engines.vacask, &installed) {
+            if kit.name == "SKY130" {
+                vacask::probe_ecl(work, exe, &files.model)?;
+            }
         }
         for case in inventory(kit) {
             let mut row = Row::new(kit.name, case.name);
@@ -70,7 +88,9 @@ pub fn benchmark(work: &Work, report: &mut Report) -> super::Result<()> {
                     Ok(())
                 }
                 Some(Err(_)) => Err("kit unavailable".into()),
-                Some(Ok(kit_files)) => case.measure(work, kit, kit_files, ng, &mut row, report),
+                Some(Ok(kit_files)) => {
+                    case.measure(work, kit, kit_files, engines, &mut row, report)
+                }
             };
             report.record(row, result);
         }
@@ -121,7 +141,7 @@ impl Case {
         work: &Work,
         kit: &Kit,
         files: &Installed,
-        ng: Option<&Path>,
+        engines: Engines,
         row: &mut Row,
         report: &mut Report,
     ) -> super::Result<()> {
@@ -162,7 +182,7 @@ impl Case {
         self.validate(&rows, kit)?;
         row.metrics.push(("points", rows.len() as f64));
         if matches!(action, "dc" | "sim") {
-            let Some(ng) = ng else {
+            let Some(ng) = engines.ng else {
                 row.state = State::Skip;
                 return Ok(());
             };
@@ -170,7 +190,22 @@ impl Case {
             let (reference, t) = reference(work, ng, &body, &self.analysis, model)?;
             let worst = compare(&rows, &reference, &self.grid)?;
             row.metrics.push(("max_error_v", worst));
-            report.time(&format!("{}/{}", kit.name, self.name), NG, ns, t);
+            let name = format!("{}/{}", kit.name, self.name);
+            report.time(&name, NG, ns, t);
+            Trace {
+                rows: &rows,
+                ns,
+                grid: &self.grid,
+                tran: action == "sim",
+            }
+            .compare_vacask(
+                work,
+                report,
+                engines.vacask,
+                &name,
+                Some(&files.model),
+                Some(worst),
+            );
         }
         Ok(())
     }
@@ -242,18 +277,62 @@ pub fn compare(rows: &[Vec<f64>], reference: &[Vec<f64>], grid: &[f64]) -> super
     Ok(worst)
 }
 
-fn comparison(work: &Work, report: &mut Report, ng: Option<&Path>) {
-    let vacask = executable("VACASK", &["vacask", "VACASK"]);
+// Reuse each validated one-thread zams run and its KLU comparison. Optional
+// VACASK rows belong to a separate table, never to the 60 Tier-A rows.
+struct Trace<'a> {
+    rows: &'a [Vec<f64>],
+    grid: &'a [f64],
+    ns: u128,
+    tran: bool,
+}
+
+impl Trace<'_> {
+    fn compare_vacask(
+        &self,
+        work: &Work,
+        report: &mut Report,
+        exe: Option<&Path>,
+        name: &str,
+        model: Option<&str>,
+        ng_error: Option<f64>,
+    ) {
+        let mut row = Row::new(
+            model
+                .and_then(|m| m.rsplit('/').next())
+                .unwrap_or("divider"),
+            name,
+        );
+        row.metrics.push(("points", self.grid.len() as f64));
+        if let Some(err) = ng_error {
+            row.metrics.push(("ngspice_max_error_v", err));
+        }
+        let result = (|| -> super::Result<()> {
+            row.input(&fs::read_to_string(work.dir.join("dut.sp"))?);
+            let Some(exe) = exe else {
+                row.state = State::Skip;
+                return Ok(());
+            };
+            let (other, t) = vacask::simulate(work, exe, model, self.tran, self.grid, &mut row)?;
+            let worst = compare(self.rows, &other, self.grid)?;
+            row.metrics.push(("vacask_max_error_v", worst));
+            report.time(name, vacask::NAME, self.ns, t);
+            Ok(())
+        })();
+        report.three_way(row, result);
+    }
+}
+
+fn comparison(work: &Work, report: &mut Report, engines: Engines) {
     let grid: Vec<_> = (0..=1000).map(|i| f64::from(i) / 1000.).collect();
     let mut base = Row::new("DC divider", "zams");
     let deck = format!("{DIVIDER}.{SWEEP}\n.end\n");
     base.input(&deck);
     let zams = || -> super::Result<_> {
-        fs::write(work.dir.join("divider.sp"), deck)?;
+        fs::write(work.dir.join("dut.sp"), deck)?;
         let (out, ns) = run(&mut work.cli(&[
             "dc",
             "--netlist",
-            "divider.sp",
+            "dut.sp",
             "--threads",
             "1",
             "--probe",
@@ -275,89 +354,39 @@ fn comparison(work: &Work, report: &mut Report, ng: Option<&Path>) {
         }
     }
     report.record(base, Ok(()));
-    for (name, exe) in [(NG, ng), ("VACASK", vacask.as_deref())] {
-        let mut row = Row::new("DC divider", name);
-        if name == NG {
-            row.input(&format!("{DIVIDER}{SWEEP}"));
-        } else {
-            row.input(VACASK);
+    let mut row = Row::new("DC divider", NG);
+    row.input(&format!("{DIVIDER}{SWEEP}"));
+    let result = (|| -> super::Result<f64> {
+        let ng = engines.ng.ok_or("requires ngspice-47 with KLU")?;
+        let (rows, ns) = actual.as_ref().map_err(|_| "missing zams comparison")?;
+        let (reference, t) = reference(work, ng, DIVIDER, SWEEP, None)?;
+        let worst = compare(rows, &reference, &grid)?;
+        row.metrics.push(("max_error_v", worst));
+        report.time("DC divider", NG, *ns, t);
+        Ok(worst)
+    })();
+    let ng_error = result.as_ref().ok().copied();
+    report.record(row, result.map(|_| ()));
+    if let Ok((rows, ns)) = actual {
+        Trace {
+            rows: &rows,
+            grid: &grid,
+            ns,
+            tran: false,
         }
-        let result = (|| -> super::Result<()> {
-            let Some(exe) = exe else {
-                if name == NG {
-                    return Err("requires ngspice-47 with KLU".into());
-                }
-                row.state = State::Skip;
-                return Ok(());
-            };
-            let (rows, ns) = actual.as_ref().map_err(|_| "missing zams comparison")?;
-            let (reference, t) = if name == NG {
-                reference(work, exe, DIVIDER, SWEEP, None)?
-            } else {
-                vacask_sweep(work, exe)?
-            };
-            let worst = compare(rows, &reference, &grid)?;
-            row.metrics.push(("max_error_v", worst));
-            report.time("DC divider", name, *ns, t);
-            Ok(())
-        })();
-        report.record(row, result);
+        .compare_vacask(work, report, engines.vacask, "DC divider", None, ng_error);
     }
-}
-
-fn vacask_sweep(work: &Work, exe: &Path) -> super::Result<(Vec<Vec<f64>>, u128)> {
-    fs::write(work.dir.join("divider.sim"), VACASK)?;
-    let (out, t) = run(work.command(exe).args(["-n", "1", "divider.sim"]))?;
-    stdout(out)?;
-    Ok((raw(&fs::read(work.dir.join("dc1.raw"))?)?, t))
-}
-
-// VACASK's real, point-major binary SPICE raw file, with an explicit sweep axis.
-fn raw(bytes: &[u8]) -> super::Result<Vec<Vec<f64>>> {
-    let marker = b"Binary:\n";
-    let at = bytes
-        .windows(marker.len())
-        .position(|w| w == marker)
-        .ok_or("expected binary VACASK raw file")?;
-    let header = std::str::from_utf8(&bytes[..at])?;
-    let vars: Vec<_> = header
-        .split_once("Variables:")
-        .ok_or("missing variables")?
-        .1
-        .lines()
-        .filter_map(|s| s.split_whitespace().nth(1))
-        .collect();
-    let col = |s: &str| {
-        vars.iter()
-            .position(|v| *v == s)
-            .ok_or("missing VACASK vector")
-    };
-    let x = col("vin")?;
-    let y = col("out").or_else(|_| col("v(out)"))?;
-    let data = &bytes[at + marker.len()..];
-    let expected = 1001 * vars.len() * 8;
-    if data.len() < expected || !data[expected..].iter().all(u8::is_ascii_whitespace) {
-        return Err("invalid VACASK data length".into());
-    }
-    Ok(data[..expected]
-        .chunks_exact(8 * vars.len())
-        .map(|r| {
-            let read = |i: usize| f64::from_ne_bytes(r[i * 8..i * 8 + 8].try_into().unwrap());
-            vec![read(x), read(y)]
-        })
-        .collect())
 }
 
 #[test]
 fn vacask_sweep_checks_real_voltage_vector_and_length() {
-    let mut rawfile =
-        b"Flags: real\nVariables:\n 0 vin voltage\n 1 out voltage\nBinary:\n".to_vec();
+    let mut rawfile = b"Flags: real\nNo. Variables: 2\nNo. Points: 1001\nVariables:\n 0 bias voltage\n 1 out voltage\nBinary:\n".to_vec();
     for i in 0..=1000 {
         let v = f64::from(i) * 0.001;
         rawfile.extend(v.to_ne_bytes());
         rawfile.extend((v / 2.).to_ne_bytes());
     }
-    assert_eq!(raw(&rawfile).unwrap()[500], [0.5, 0.25]);
+    assert_eq!(vacask::raw(&rawfile, "bias").unwrap()[500], [0.5, 0.25]);
     rawfile.pop();
-    assert!(raw(&rawfile).is_err());
+    assert!(vacask::raw(&rawfile, "bias").is_err());
 }

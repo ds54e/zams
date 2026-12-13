@@ -33,6 +33,8 @@ mod sim;
 mod soa;
 mod spectre;
 mod touchstone;
+#[path = "bin/bench/vacask/deck.rs"]
+mod vacask_deck;
 mod wave;
 mod why;
 
@@ -46,9 +48,7 @@ use std::process::{Command, ExitCode};
 
 use zams_cli::env_compat::{self, osdi_dir};
 use zams_solve::adjoint::AdjointTape;
-use zams_solve::{
-    parse_spice_file, parse_spice_str, Config, Method, Node, Simulator, Source, SpiceDeck, GROUND,
-};
+use zams_solve::{parse_spice_str, Config, Method, Node, Simulator, Source, SpiceDeck, GROUND};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;
@@ -248,7 +248,39 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
 // Preserve the original model and instance cards, including relative includes
 // nested in other files. Replace analysis/control cards with our exact readout.
 fn inline_cards(path: &Path, inputs: &mut BTreeSet<PathBuf>, body: &mut String) -> Result<()> {
-    render_cards(&cards::Cards::load(path)?, inputs, body, None)?;
+    render_cards(&cards::Cards::load(path)?, inputs, body, None, None)?;
+    Ok(())
+}
+
+// Resolve SIN's omitted or zero frequency before replacing the transient
+// control. Keep the surrounding source card (including AC and phase) intact.
+fn bind_sine_frequency(line: &mut String, hz: f64) -> Result<()> {
+    let fields = front::table_fields(line)?;
+    let Some(i) = fields
+        .iter()
+        .enumerate()
+        .skip(3)
+        .find_map(|(i, s)| s.eq_ignore_ascii_case("sin").then_some(i))
+    else {
+        return Ok(());
+    };
+    let args = &fields[i + 1..];
+    let args = args.strip_prefix(&["("]).unwrap_or(args);
+    let [_, amplitude, rest @ ..] = args else {
+        return Ok(());
+    };
+    let offset = |s: &str| s.as_ptr() as usize - line.as_ptr() as usize;
+    match rest.first() {
+        None | Some(&")") => {
+            line.insert_str(offset(amplitude) + amplitude.len(), &format!(" {hz:e}"))
+        }
+        Some(f) if f.eq_ignore_ascii_case("ac") => line.insert_str(offset(f), &format!("{hz:e} ")),
+        Some(f) if expr::scalar(f).ok() == Some(0.) => {
+            let start = offset(f);
+            line.replace_range(start..start + f.len(), &format!("{hz:e}"));
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -257,12 +289,13 @@ fn render_cards(
     inputs: &mut BTreeSet<PathBuf>,
     body: &mut String,
     scope: Option<&str>,
+    sine_hz: Option<f64>,
 ) -> Result<usize> {
     let mut insertion = None;
     let mut definition = String::new();
     inputs.extend(cards.inputs.iter().cloned());
     writeln!(body, "{}", cards.title)?;
-    let lines = if scope.is_some() || cards.has_deferred_cards() {
+    let lines = if scope.is_some() || cards.has_deferred_cards() || sine_hz.is_some() {
         front::Template::new(cards, 0)?.reference_at(
             0,
             cards,
@@ -294,7 +327,11 @@ fn render_cards(
                 | ".measure"
                 | "pre_osdi"
         ) {
-            writeln!(body, "{}", cards.waves.render_reference(card)?)?;
+            let mut rendered = cards.waves.render_reference(card)?;
+            if let Some(hz) = sine_hz.filter(|_| cmd.starts_with(['v', 'V', 'i', 'I'])) {
+                bind_sine_frequency(&mut rendered, hz)?;
+            }
+            writeln!(body, "{rendered}")?;
             if cmd.eq_ignore_ascii_case(".subckt") && cards::split(args).0 == definition {
                 insertion = Some(body.len());
             }
@@ -331,11 +368,12 @@ struct Deck {
     body: String,
     control: String,
     insertion: usize,
+    sine_hz: Option<f64>,
 }
 
 impl Deck {
     fn load(opts: &Options, cards: &cards::Cards) -> Result<Self> {
-        let original = parse_spice_file(&opts.netlist)?;
+        let original = crate::front::parse_spice_file(&opts.netlist)?;
         crate::sim::noise::reject_unsupported(&original, "upset")?;
         if original
             .elements()
@@ -354,7 +392,20 @@ impl Deck {
         };
         let mut inputs = BTreeSet::new();
         let mut body = String::new();
-        let insertion = render_cards(cards, &mut inputs, &mut body, None)?;
+        let sine_hz = original
+            .tran
+            .filter(|&(_, stop)| stop != opts.stop)
+            .filter(|_| {
+                original.elements().iter().any(|e| {
+                    matches!(e.kind, 'v' | 'i')
+                        && e.args.first().is_some_and(|wave| wave == "sin")
+                        && e.args
+                            .get(3)
+                            .is_none_or(|f| expr::scalar(f).ok() == Some(0.))
+                })
+            })
+            .map(|(_, stop)| stop.recip());
+        let insertion = render_cards(cards, &mut inputs, &mut body, None, sine_hz)?;
         let mut control = String::from(".control\n");
         for lib in &original.libraries {
             let lib = lib
@@ -383,6 +434,7 @@ impl Deck {
             body,
             control,
             insertion,
+            sine_hz,
         })
     }
 
@@ -436,7 +488,13 @@ impl Deck {
             return Err(format!("netlist already defines {scope}.I_upset").into());
         }
         self.body.clear();
-        self.insertion = render_cards(cards, &mut BTreeSet::new(), &mut self.body, Some(scope))?;
+        self.insertion = render_cards(
+            cards,
+            &mut BTreeSet::new(),
+            &mut self.body,
+            Some(scope),
+            self.sine_hz,
+        )?;
         Ok(spice_spelling(local))
     }
 
@@ -927,6 +985,10 @@ fn upset(mut opts: Options) -> Result<()> {
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
+        // Private subprocess interface for the sibling zams-bench binary.
+        Some("__bench-vacask") => {
+            vacask_deck::emit(&args.next().ok_or("missing deck")?, args.next())
+        }
         Some("check-bin") => check_bin::run(args.collect()),
         Some("pdk") => pdk::run(args.collect()),
         Some("compile") => compile::run(args.collect()),

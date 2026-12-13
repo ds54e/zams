@@ -20,4 +20,4 @@ Temporary instrumentation in `Panel::numeric` counted each recomputed column wit
 | NONE share of Refactor | 0% |
 | Trajectory hash (80 output rows) | `bbf21cd423a6e446` |
 
-Every refactor used the static HELIX factors. With zero entries into the uncached path, its wall-time contribution was exactly zero even with concurrent workers. This is below the 20% threshold for the slot map and index packing. The five-pair 200k timing is deferred to a follow-up benchmark.
+Every refactor used the static HELIX factors. With zero entries into the uncached path, its wall-time contribution was exactly zero even with concurrent workers. This is below the 20% threshold for the slot map and index packing. The five-pair 200k timing remains deferred.

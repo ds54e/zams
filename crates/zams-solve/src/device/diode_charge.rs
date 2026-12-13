@@ -68,7 +68,7 @@ impl Breakdown {
     }
 
     // Return current per unit amplitude and its voltage derivative. Continue
-    // linearly 80 thermal voltages beyond BV, as for the forward junction.
+    // linearly 80 thermal voltages beyond the calibrated breakdown voltage.
     pub fn shape(self, v: f64, vt: f64) -> (f64, f64) {
         let z = -(self.bv + v) / vt;
         let e = z.min(80.).exp();
@@ -285,11 +285,29 @@ impl DiodeCapacitance {
     }
 }
 
-// The built-in conduction diode and its stored diffusion charge must use
-// the same linear continuation above 80 thermal voltages.
+// Keep the usual 80 VT tangent when it already reaches one ampere.
+// Otherwise extend in blocks of 16 VT. This keeps the continuation
+// locally independent of IS (including for parameter derivatives) and
+// bounds the new knee current between 1 A and exp(16) A.
+pub(crate) fn diode_limit(isat: f64) -> f64 {
+    if isat > 0. && isat < (-80_f64).exp() {
+        16. * (-isat.ln() / 16.).ceil()
+    } else {
+        80.
+    }
+}
+
 pub(crate) fn diode_tangent(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
-    let z = (v / vt).min(80.);
-    (v.min(80. * vt), isat * z.exp_m1(), isat / vt * z.exp())
+    let limit = diode_limit(isat);
+    let z = (v / vt).min(limit);
+    let knee = v.min(limit * vt);
+    if z > 700. {
+        // The unscaled exponential can overflow even at modest currents.
+        let e = (isat.ln() + z).exp();
+        (knee, e - isat, e / vt)
+    } else {
+        (knee, isat * z.exp_m1(), isat / vt * z.exp())
+    }
 }
 
 // The DC stamp and TT charge must use identical current and slope, including
@@ -324,7 +342,7 @@ pub(crate) struct DiodeCharge {
 impl DeviceEval for DiodeCharge {
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         if self.cap.tt != 0. {
-            knots.push(80. * self.vt);
+            knots.push(diode_limit(self.isat) * self.vt);
             if let Some(b) = self.breakdown {
                 knots.push(-b.bv - 80. * self.vt);
             }
@@ -500,7 +518,7 @@ impl FoundryDiodeModel {
         let temp = builder.temp_c.unwrap_or(27.) + 273.15;
         let nominal = self.tnom + 273.15;
         let n = model.vt / (K_OVER_Q * nominal);
-        let ns = self.ns.unwrap_or(1.);
+        let ns = self.ns.unwrap_or(n);
         let nbv = self.nbv.unwrap_or(n);
         if !matches!(self.level, 1 | 3)
             || self.tlev > 2
@@ -540,7 +558,9 @@ impl FoundryDiodeModel {
             }
         };
         let isat = scale(model.isat, area, n);
-        let jsw = scale(self.jsw, perimeter, ns);
+        // ngspice-47 uses N for the sidewall voltage law when NS is
+        // omitted, but retains unity for the JSW temperature exponent.
+        let jsw = scale(self.jsw, perimeter, self.ns.unwrap_or(1.));
         let isr = scale(self.isr, area, self.nr);
         let dt = temp - nominal;
         let avalanche = model
@@ -581,7 +601,7 @@ impl FoundryDiodeModel {
             knee: self.ik * area,
             isr,
             vtr: self.nr * vt,
-            avalanche,
+            avalanche: avalanche.filter(|_| area > 0.),
             cap,
             multiplier: self.multiplier,
         };
@@ -591,13 +611,16 @@ impl FoundryDiodeModel {
             knee: self.ikp * perimeter,
             isr: 0.,
             vtr: vt,
-            avalanche,
+            avalanche: avalanche.filter(|_| jsw > 0.),
             cap: side_cap,
             multiplier: self.multiplier,
         };
         bottom.validate()?;
         side.validate()?;
         let rs_factor = 1. + dt * (self.trs + dt * self.trs2);
+        // RS / AREA tends to an open circuit. Omit everything behind
+        // that open path, including GMIN, without adding a floating node.
+        let open = area == 0. && model.rs > 0. && rs_factor > 0.;
         let resistance = if area > 0. {
             model.rs / area * rs_factor
         } else {
@@ -622,15 +645,17 @@ impl FoundryDiodeModel {
             }
         };
         let j = series(resistance);
-        let js = if self.rsw.is_some() && (jsw != 0. || side_cap.cjo != 0.) {
+        let has_side = (jsw != 0. || side_cap.cjo != 0.) && (!open || self.rsw.is_some());
+        let js = if self.rsw.is_some() && has_side {
             series(rsw)
         } else {
             j
         };
-        builder.diode_gmin(j, n, cap.tt);
+        if !open {
+            builder.diode_gmin(j, n, cap.tt);
+        }
         // A shared pair has one flicker source, but still stamps each
         // junction's charge, conduction and shot noise independently.
-        let has_side = jsw != 0. || side_cap.cjo != 0.;
         let (bottom_noise, side_noise) = if has_side && j == js && model.kf != 0. {
             (Flicker::Combined(Box::new(side)), Flicker::OwnedByBottom)
         } else {
@@ -657,6 +682,7 @@ impl FoundryDiodeModel {
 struct Avalanche {
     onset: f64,
     vt: f64,
+    direct: Option<Breakdown>,
 }
 
 impl Avalanche {
@@ -676,7 +702,18 @@ impl Avalanche {
                 onset = next;
             }
         }
-        Ok(Self { onset, vt: vtb })
+        // Without bottom or sidewall leakage no onset shift can scale IS
+        // to IBV. Use the directly calibrated law on the bottom junction.
+        let direct = if isat == 0. && ibv > 0. {
+            Some(Breakdown::new(bv, ibv, 0., vtb)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            onset,
+            vt: vtb,
+            direct,
+        })
     }
 }
 
@@ -721,13 +758,26 @@ impl JunctionLaw {
 
     fn current(&self, v: f64) -> (f64, f64) {
         let reverse = -3. * self.vt;
-        let (mut i, mut g) = if v >= reverse {
+        let direct = self.avalanche.and_then(|a| {
+            let br = a.direct?;
+            let (i, g) = br.shape(v, a.vt);
+            Some((br.amplitude * i, br.amplitude * g))
+        });
+        let (mut i, mut g) = if let Some(pair) = direct {
+            pair
+        } else if v >= reverse {
             let (v0, i, g) = diode_tangent(v, self.isat, self.vt);
             (i + g * (v - v0), g)
         } else if let Some(a) = self.avalanche.filter(|a| v < -a.onset) {
             let z = -(v + a.onset) / a.vt;
-            let e = self.isat * z.min(80.).exp();
-            (-e * (1. + (z - 80.).max(0.)), e / a.vt)
+            let limit = diode_limit(self.isat);
+            let exponent = z.min(limit);
+            let e = if exponent > 700. {
+                (self.isat.ln() + exponent).exp()
+            } else {
+                self.isat * exponent.exp()
+            };
+            (-e * (1. + (z - limit).max(0.)), e / a.vt)
         } else {
             let r = (3. * self.vt / (std::f64::consts::E * v)).powi(3);
             (-self.isat * (1. + r), 3. * self.isat * r / v)
@@ -774,7 +824,9 @@ impl DeviceEval for FoundryJunction {
         true
     }
     fn has_nonlinear_resist(&self) -> bool {
-        self.law.isat != 0. || self.law.isr != 0.
+        self.law.isat != 0.
+            || self.law.isr != 0.
+            || self.law.avalanche.is_some_and(|a| a.direct.is_some())
     }
     fn resist_entry(&self, _: usize, _: usize) -> bool {
         self.has_nonlinear_resist()
@@ -805,6 +857,9 @@ impl DeviceEval for FoundryJunction {
         }
         if let Some(a) = self.law.avalanche {
             h.numbers(&[a.onset, a.vt]);
+            if let Some(br) = a.direct {
+                h.numbers(&[br.ibv]);
+            }
         }
         Some(h.0)
     }

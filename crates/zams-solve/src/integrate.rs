@@ -121,6 +121,31 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// Select a reproducible transient noise stream by absolute Monte Carlo
+    /// trial index. Trial zero replays the base simulation. The translated
+    /// SplitMix64 permutation matches cosimulation and keeps distinct indices
+    /// independent of worker assignment, scheduling and failed trials.
+    pub fn for_noise_trial(mut self, trial: u64) -> Self {
+        use crate::noise::mix;
+        self.white_noise_seed = self
+            .white_noise_seed
+            .map(|base| base ^ mix(base) ^ mix(base ^ trial));
+        self
+    }
+
+    /// Align print times equivalent to a noise edge to the exact endpoint
+    /// used by the held current. Do not round solver steps or event times.
+    pub fn noise_sample_time(&self, time: f64) -> f64 {
+        if let Some((_, fmax)) = self.noise_seed().zip(self.noise_fmax) {
+            let width = 0.5 / fmax;
+            let edge = (time / width).round() * width;
+            if (time - edge).abs() <= 8. * f64::EPSILON * time {
+                return edge;
+            }
+        }
+        time
+    }
+
     pub(crate) fn noise_seed(&self) -> Option<u64> {
         self.white_noise_seed.filter(|_| self.noise_scale != 0.)
     }
@@ -381,8 +406,8 @@ pub(crate) struct ChargeSample {
     pub(crate) x: Arc<[f64]>,
     pub(crate) q: Arc<[f64]>,
 }
-// Native images contain descriptor state values only. Circuit topology and the
-// Newton workspace stay with the live simulator.
+// Replay uses descriptor states when sufficient, plus private instance
+// history for models that require it. The Newton workspace stays live.
 pub(crate) type NativeImage = Arc<[(usize, zams_osdi::OsdiStateSnapshot)]>;
 /// Accepted numerical state and pending events for replay on the originating simulator.
 pub struct SimSnapshot {
@@ -718,7 +743,7 @@ fn settle_events(
         let changed = apply_assignments(circuit, &assignments, &x, t, config.min_step, false)?;
         let switched = cell.is_some() && circuit.update_switches(&x);
         if !switched && !changed {
-            circuit.accept_lines(t, &x, None);
+            circuit.accept_lines(t, &x, None, false);
             for channel in Arc::make_mut(&mut circuit.channels) {
                 channel.accept_jump(&x);
             }
@@ -1283,11 +1308,8 @@ impl Simulator {
         let suspect = |i: usize| {
             let delta = end.x[i] - self.x[i];
             let prior = self.x[i] - old.x[i];
-            let floor = if c.source_branch(i) {
-                c.current_tolerance()
-            } else {
-                c.state_atol(i, self.config.atol)
-            } + 64. * f64::EPSILON * self.x[i].abs().max(end.x[i].abs());
+            let floor = c.storage_state_atol(i, self.config.atol)
+                + 64. * f64::EPSILON * self.x[i].abs().max(end.x[i].abs());
             if delta.abs() <= floor || !c.differential(i) {
                 return false;
             }
@@ -1455,9 +1477,38 @@ impl Simulator {
         matches!(method, Method::SpiceTrap | Method::Gear2)
             || (method == Method::TrBdf2 && self.circuit.traits().osdi)
     }
+    // Second divided difference on the accepted LTE stencil. At a
+    // corner, a large step ratio or a large excursion, fall back to the
+    // junction-limited linear predictor. This never changes integration order.
+    fn quadratic_predictor(&self, dt: f64) -> Option<Vec<f64>> {
+        let [old, recent] = &self.controller.charge_history[..] else {
+            return None;
+        };
+        let h = self.time - recent.time;
+        let k = recent.time - old.time;
+        if dt > 2. * h || h > 2. * k || h < 0.5 * k {
+            return None;
+        }
+        let curve = dt * (dt + h) / (h + k);
+        let mut pred = Vec::with_capacity(self.x.len());
+        for ((&x, &y), &z) in self.x.iter().zip(recent.x.iter()).zip(old.x.iter()) {
+            let change = (dt / h) * (x - y) + curve * ((x - y) / h - (y - z) / k);
+            if !change.is_finite() || change.abs() > 0.05 {
+                return None;
+            }
+            pred.push(x + change);
+        }
+        Some(pred)
+    }
+
     fn predict(&self, dt: f64) -> std::borrow::Cow<'_, [f64]> {
         if let Some(previous) = &self.controller.previous {
             let ratio = dt / (self.time - previous.time);
+            if self.config.method == Method::SpiceTrap && self.circuit.limiter_only() {
+                if let Some(guess) = self.quadratic_predictor(dt) {
+                    return guess.into();
+                }
+            }
             return self.circuit.extrapolate(&self.x, &previous.x, ratio).into();
         }
         std::borrow::Cow::Borrowed(&self.x)
@@ -1498,11 +1549,24 @@ impl Simulator {
         };
         let sample = self.current_sample()?;
         let q = sample.q.as_ref();
-        let qdot = &sample.qdot;
+        // Project the incoming DC or left-limit state at fixed charge. The
+        // outgoing current belongs in both the TR history and the embedded
+        // interpolant. A rejected trial must leave the accepted state intact.
+        let (first, qdot) = if self.config.adaptive
+            && matches!(method, Method::BackwardEuler | Method::TrBdf2)
+            && c.capacitive_source_corner(t)
+        {
+            let right = c.jump_with_charge(t, &self.x, q, &self.config.backend)?;
+            let rate = negative(c.flow(t, &right)?);
+            c.native_restore(&sample.native)?;
+            (right.into(), rate)
+        } else {
+            (self.x.clone(), sample.qdot.clone())
+        };
         let tr = |frac: f64| {
             let k = 2. / (h * frac);
             let hist: Vec<_> = q.iter().zip(qdot.iter()).map(|(q, d)| k * q + d).collect();
-            stage(t + h * frac, &self.x, k, hist, 2., &mut None)
+            stage(t + h * frac, &first, k, hist, 2., &mut None)
         };
         let spice = method == Method::SpiceTrap;
         let previous = self
@@ -1516,7 +1580,7 @@ impl Simulator {
             Some(match &sample.truncation {
                 Some(q) => q.clone(),
                 None => {
-                    let q = c.truncation_charges(t, &self.x)?;
+                    let q = c.truncation_charges(t, &first)?;
                     c.native_restore(&sample.native)?;
                     q
                 }
@@ -1533,14 +1597,14 @@ impl Simulator {
             Method::TrBdf2 => {
                 let k = 2. / (GAMMA * h);
                 let tm = t + h * GAMMA;
-                let first: Vec<_> = q.iter().zip(qdot.iter()).map(|(q, d)| k * q + d).collect();
+                let history: Vec<_> = q.iter().zip(qdot.iter()).map(|(q, d)| k * q + d).collect();
                 let mut factors = None;
                 let guess = if predict && charge_control {
                     self.predict(GAMMA * h)
                 } else {
-                    std::borrow::Cow::Borrowed(&self.x[..])
+                    std::borrow::Cow::Borrowed(&first[..])
                 };
-                let (mid, _) = stage(tm, &guess, k, first, 2., &mut factors)?;
+                let (mid, _) = stage(tm, &guess, k, history, 2., &mut factors)?;
                 if factors.is_some() && !c.factor_reusable(tm, end) {
                     factors = None;
                 }
@@ -1555,7 +1619,7 @@ impl Simulator {
                     .map(|(m, q)| k * (q + weight * (m - q)))
                     .collect();
                 let guess = if predict && charge_control {
-                    c.extrapolate(&mid, &self.x, (1. - GAMMA) / GAMMA).into()
+                    c.extrapolate(&mid, &first, (1. - GAMMA) / GAMMA).into()
                 } else {
                     std::borrow::Cow::Borrowed(&mid[..])
                 };
@@ -1646,21 +1710,21 @@ impl Simulator {
                 let hist = q.iter().map(|v| v / h).collect::<Vec<_>>();
                 let half = if self.config.adaptive && (c.stateful() || c.tral.is_some()) {
                     let history: Vec<_> = q.iter().map(|q| 2. * q / h).collect();
-                    let mid = stage(t + 0.5 * h, &self.x, 2. / h, history, 1., &mut None)?.0;
+                    let mid = stage(t + 0.5 * h, &first, 2. / h, history, 1., &mut None)?.0;
                     middle_flow = Some(c.flow(t + 0.5 * h, &mid)?);
                     c.native_restore(&sample.native)?;
                     Some(mid)
                 } else {
                     None
                 };
-                let (last, report) = stage(end, &self.x, 1. / h, hist, 1., &mut None)?;
+                let (last, report) = stage(end, &first, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
                     mid
                 } else if self.config.adaptive {
                     let half_history: Vec<_> = q.iter().map(|q| 2. * q / h).collect();
-                    stage(t + 0.5 * h, &self.x, 2. / h, half_history, 1., &mut None)?.0
+                    stage(t + 0.5 * h, &first, 2. / h, half_history, 1., &mut None)?.0
                 } else {
-                    self.x
+                    first
                         .iter()
                         .zip(&last)
                         .map(|(a, b)| (a + b) * 0.5)
@@ -1671,16 +1735,16 @@ impl Simulator {
         };
         let metrics = report.metrics;
         let crate::circuit::EndpointSample {
+            native: endpoint_image,
             charge: qe,
             flow: fe,
             bound_step,
             truncation,
         } = c.sample_endpoint(end, &last, report, charge_control)?;
-        let endpoint_image = c.native_snapshot();
         // Keep the accepted DAE charge untouched. Only the LTE stencil needs
         // its old affine samples re-evaluated when switching back to true q.
         let repaired_history = if let Some(q0) = &mut start_storage {
-            c.repair_tral_history(&self.controller.charge_history, t, &self.x, q0)?
+            c.repair_tral_history(&self.controller.charge_history, t, &first, q0)?
         } else {
             None
         };
@@ -1714,7 +1778,7 @@ impl Simulator {
             let ports = c
                 .port_quadrature_errors(
                     end,
-                    [&self.x, &mid, &last],
+                    [&first, &mid, &last],
                     [w0 - first_weight, we - last_weight],
                     self.config.atol,
                     self.config.rtol,
@@ -1727,9 +1791,9 @@ impl Simulator {
             let launches = c.tap_histories().filter_map(|(tap, _)| {
                 let prev = previous?;
                 let i = tap.a.0;
-                let predicted = self.x[i] + (self.x[i] - prev.x[i]) * (h / (t - prev.time));
+                let predicted = first[i] + (first[i] - prev.x[i]) * (h / (t - prev.time));
                 let tol = c.state_atol(i, self.config.atol)
-                    + self.config.rtol * self.x[i].abs().max(last[i].abs());
+                    + self.config.rtol * first[i].abs().max(last[i].abs());
                 Some((LteKind::Algebraic, i, (last[i] - predicted).abs() / tol))
             });
             let ports = ports.chain(launches);
@@ -1788,10 +1852,13 @@ impl Simulator {
                 } else {
                     // Until three old truncation samples exist, compare the DAE charge
                     // increment to the integrated endpoint flows (also bounds BE startup).
+                    // Clocked noise clears history every cell. Without a startup
+                    // check on differential rows, one unchecked Euler step can
+                    // consume the whole cell before trap ever runs.
+                    let check_differential = method == Method::Gear2 || (restart && cell.is_some());
                     let startup = |rows: Range<usize>| {
                         rows.filter(|&i| {
-                            c.has_charge_storage(i)
-                                && (method == Method::Gear2 || !c.differential(i))
+                            c.has_charge_storage(i) && (check_differential || !c.differential(i))
                         })
                         .map(|i| {
                             let defect = (qe[i] - q[i]) / h - 0.5 * (qdot[i] - fe[i]);
@@ -1805,7 +1872,7 @@ impl Simulator {
                             );
                             let state_tol = c.charge_scale(
                                 i,
-                                &self.x,
+                                &first,
                                 &last,
                                 self.config.atol,
                                 self.config.rtol,
@@ -1882,9 +1949,9 @@ impl Simulator {
                                     .iter()
                                     .map(|&(j, v)| {
                                         v.abs()
-                                            * (c.state_atol(j, self.config.atol)
+                                            * (c.storage_state_atol(j, self.config.atol)
                                                 + self.config.rtol
-                                                    * self.x[j]
+                                                    * first[j]
                                                         .abs()
                                                         .max(mid[j].abs())
                                                         .max(last[j].abs()))
@@ -1895,16 +1962,16 @@ impl Simulator {
                                 0.
                             }
                         } else {
-                            c.charge_scale(i, &self.x, &last, self.config.atol, self.config.rtol)
+                            c.charge_scale(i, &first, &last, self.config.atol, self.config.rtol)
                         };
                         if scale > 0. {
                             Some((LteKind::Charge, i, charge_defect(i) / scale))
                         } else if !c.traits().osdi || !c.source_branch(i) {
                             // The current of an ideal voltage source can jump at a
                             // waveform corner. It carries no independent stored charge.
-                            let interpolated = self.x[i] + m * (last[i] - self.x[i]);
+                            let interpolated = first[i] + m * (last[i] - first[i]);
                             let scale = c.state_atol(i, self.config.atol)
-                                + self.config.rtol * self.x[i].abs().max(last[i].abs());
+                                + self.config.rtol * first[i].abs().max(last[i].abs());
                             Some((LteKind::Algebraic, i, (mid[i] - interpolated).abs() / scale))
                         } else {
                             None
@@ -1958,7 +2025,7 @@ impl Simulator {
                 start: t,
                 end,
                 middle: m,
-                first: self.x.clone(),
+                first,
                 stage: mid,
                 last,
                 method: if restart {
@@ -2161,6 +2228,16 @@ impl Simulator {
                 }
             }
         }
+        // Decimal endpoints and computed source edges can differ by a few
+        // ulps. A separate tail step loses (Q_new - Q_old) / dt to cancellation.
+        // Keep the requested time and retain the corner for history restart.
+        let merged_source = cap < limit
+            && limit <= cell_end
+            && limit - cap <= (8. * f64::EPSILON * limit).min(0.25 * next_h.min(cap - self.time))
+            && self.circuit.isolated_source_break(cap, limit);
+        if merged_source {
+            cap = limit;
+        }
         let mut end = (self.time + next_h).min(cap);
         let mut damping = self.controller.damp;
         let mut method = match self.config.method {
@@ -2194,13 +2271,27 @@ impl Simulator {
                 return Err(error("time step below floating point resolution"));
             }
             self.circuit.native_restore(&self.accepted.native)?;
-            if self.circuit.tral.is_some() {
+            if let Some(config) = self.circuit.tral {
                 let image = self
                     .accepted
                     .tral
                     .as_ref()
                     .filter(|_| self.circuit.same_devices(&self.accepted.circuit));
-                self.circuit.begin_tral(image, end, end == limit);
+                // Reinitializing a dormant limiter can cost several Newton
+                // passes. During rapid motion use exact stamps throughout.
+                // Finish any outstanding affine history repair first.
+                let moving = self.circuit.limiter_only()
+                    && self.controller.previous.as_ref().is_some_and(|prev| {
+                        prev.x
+                            .iter()
+                            .zip(self.x.iter())
+                            .any(|(a, b)| (a - b).abs() > config.rho_v)
+                    })
+                    && image
+                        .is_none_or(|im| im.anchors.iter().flatten().all(|a| a.step == im.step));
+                if !moving {
+                    self.circuit.begin_tral(image, end, end == limit);
+                }
             }
             let trial = self.trial(end, method, force_restart, predict, &device_noise);
             if trial.is_err() {
@@ -2333,7 +2424,10 @@ impl Simulator {
             let mut guards = self.guards.clone();
             let mut events = report.batch();
             let mut cut = f64::INFINITY;
-            let smooth_end = end != cell_end && self.circuit.next_break(self.time) != Some(end);
+            let merged_corner = merged_source && end == limit;
+            let smooth_end = !merged_corner
+                && end != cell_end
+                && self.circuit.next_break(self.time) != Some(end);
             let mut assignments = vec![];
             let mut at_start = false;
             for g in &mut guards {
@@ -2425,7 +2519,7 @@ impl Simulator {
                     }
                 }
             }
-            sample.circuit.accept_wave_step(&s)?;
+            sample.circuit.accept_wave_step(&s, merged_corner)?;
             let mut post = None;
             let line_jump = self.circuit.line_jump_arrives(end);
             let ramp_end = self
@@ -2558,8 +2652,9 @@ impl Simulator {
             } else if !self.controller.charge_history.is_empty() {
                 self.controller.charge_history.clear();
             }
-            if (self.controller.previous.is_some() || charge_control) && self.circuit.is_corner(end)
-            {
+            let corner = (self.controller.previous.is_some() || charge_control)
+                && (merged_corner || self.circuit.is_corner(end));
+            if corner {
                 self.controller.charge_history.clear();
                 self.controller.previous = None;
                 self.controller.damp = 0;
@@ -2582,7 +2677,7 @@ impl Simulator {
                 };
                 self.controller.next_h =
                     (h * growth).clamp(self.config.min_step, self.config.max_step);
-                if self.circuit.is_corner(end) {
+                if corner {
                     self.controller.next_h = self.controller.next_h.min(0.1 * self.config.max_step);
                 }
             } else if self.config.adaptive {
@@ -2725,6 +2820,69 @@ mod tests {
         }
         sim.advance(10.)?;
         assert!(sim.stats.accepted < 600, "{}", sim.stats.accepted);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_capacitor_ramp_uses_the_outgoing_source_current() -> Result<()> {
+        let c = crate::parse_netlist("V1 p 0 PWL(0 0 1u 1 2u 1 3u 0)\nC1 p 0 1n")?;
+        let branch = c.branch("v1").unwrap();
+        for method in [Method::BackwardEuler, Method::TrBdf2] {
+            let run = |osdi_workers| -> Result<_> {
+                let mut sim = Simulator::new(
+                    c.clone(),
+                    Config {
+                        method,
+                        osdi_workers,
+                        initial_step: 0.25e-6,
+                        max_step: 0.25e-6,
+                        ..Default::default()
+                    },
+                    vec![],
+                    true,
+                )?;
+                assert_eq!(sim.x[branch.0], 0.);
+                for (time, current) in [(0.5e-6, -1e-3), (1.5e-6, 0.), (2.5e-6, 1e-3)] {
+                    sim.advance(time)?;
+                    assert!(
+                        (sim.x[branch.0] - current).abs() < 1e-14,
+                        "{method:?} at {time}"
+                    );
+                }
+                assert_eq!(sim.stats.lte_rejected, 0);
+                Ok(sim.trajectory_hash)
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_corner_next_to_stop_preserves_capacitor_current() -> Result<()> {
+        let stop = 1e-5_f64;
+        let edge = stop.next_down();
+        let c = crate::parse_netlist(&format!("V1 p 0 PWL(0 0 {edge:e} 1)\nC1 p 0 1n"))?;
+        let branch = c.branch("v1").unwrap();
+        for method in [
+            Method::BackwardEuler,
+            Method::SpiceTrap,
+            Method::Gear2,
+            Method::TrBdf2,
+        ] {
+            let config = Config {
+                method,
+                initial_step: 1e-6,
+                max_step: 1e-6,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+            sim.advance(stop)?;
+            assert_eq!(sim.time, stop);
+            let current = sim.x[branch.0];
+            assert!((current + 1e-4).abs() < 1e-15, "{method:?}: {current}");
+            assert_eq!(sim.stats.accepted, 10);
+        }
         Ok(())
     }
 

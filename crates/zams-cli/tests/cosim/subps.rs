@@ -536,3 +536,34 @@ fn cdr_tdc_50ghz_closed_loop_rms_and_cross_backend_restore() {
     assert!((coarse - 5.773).abs() < 0.001 && fine <= 0.7);
     assert!(fine_tie * 2. <= coarse_tie);
 }
+
+#[test]
+fn coincident_edges_count_for_both_margins_and_inclusive_jitter_window() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule dut(input data, clk); endmodule",
+    );
+    b.put("edges.sp", "Timing and jitter
+Vdd vdd 0 1
+Vd d 0 PWL(0 0 10p 0 22p 1 30p 1 40p 0 50p 0 62p 1 70p 1 80p 0 90p 0 102p 1 110p 1 120p 0 130p 0 142p 1)
+Vc c 0 PWL(0 0 12p 0 20p 1)
+.tran 1p 150p
+.end");
+    b.put(
+        "map.json",
+        r#"{"low_ratio":0.25,"high_ratio":0.5,
+        "a2d":[{"port":"data","node":"d"},{"port":"clk","node":"c"}],
+        "jitter":{"node":"d","threshold_v":0.5,"period_ps":40,"start_ps":16,"stop_ps":136},
+        "timing_checks":[{"name":"io","data":"data","clock":"clk","setup_ps":1,"hold_ps":1}]}"#,
+    );
+    let report = b.recording("edges.sp", "dut", "edges", &["--wave-grid", "uniform"]);
+    for slack in margins(&report) {
+        assert!((slack + 1e-12).abs() < 1e-25, "{report}");
+    }
+    let count = report
+        .lines()
+        .find_map(|s| s.strip_prefix("jitter_edges = "))
+        .unwrap();
+    assert_eq!(count.parse::<f64>().unwrap(), 4., "{report}");
+}

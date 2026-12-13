@@ -353,7 +353,7 @@ fn unchanged_drive_cut_reproduces_budget_limited_deadlines() -> Result<()> {
     let mut restored = bridge()?;
     restored.restore_checkpoint(&live.checkpoint()?)?;
 
-    // AE8 takes the floor of the explored time after four 64-step polls.
+    // Round the explored time down to a whole tick after four 64-step polls.
     for expected in [SvTick(10), SvTick(18)] {
         for b in [&mut live, &mut restored] {
             for _ in 0..4 {

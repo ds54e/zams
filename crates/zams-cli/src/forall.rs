@@ -230,9 +230,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     )];
     match (flags.get("--por"), flags.get("--por-window")) {
         (Some(node), Some(range)) => {
-            if !exp.deck.elements().iter().any(|e| e.nodes.contains(node)) {
-                return Err("unknown POR node".into());
-            }
             channels.push((node, window(range)?));
         }
         (None, None) => {}
@@ -248,8 +245,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         guards.push((first, thresholds.len() - 1));
     }
-    let runner = exp.prepare(Path::new(get("--sv")?), include_str!("forall/pins.sv"))?;
     let mut tree = WorldTree::new(exp.bridge_with(&thresholds)?)?;
+    let runner = exp.prepare(Path::new(get("--sv")?), include_str!("forall/pins.sv"))?;
     let mut witness = None;
     let mut runs = 0;
     let mut failing_runs = 0;

@@ -22,6 +22,60 @@ fn clock(method: Method, h: f64) -> Config {
     }
 }
 
+#[test]
+fn monte_carlo_resistor_noise_is_keyed_by_trial() -> Result<()> {
+    const N: usize = 4096;
+    let mut b = CircuitBuilder::new();
+    let v = b.node("out");
+    b.resistor(v, GROUND, 1000.);
+    let c = b.build()?;
+    let base = Config {
+        white_noise_seed: Some(0),
+        noise_fmax: Some(500e6),
+        ..clock(Method::SpiceTrap, 1e-9)
+    };
+    assert_eq!(base.clone().for_noise_trial(0).white_noise_seed, Some(0));
+    assert_eq!(Config::default().for_noise_trial(1).white_noise_seed, None);
+    let run = |workers: usize| -> Result<Vec<f64>> {
+        let mut samples = vec![0.; N];
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = vec![];
+            let size = N.div_ceil(workers);
+            for (batch, chunk) in samples.chunks_mut(size).enumerate() {
+                let circuit = c.worker_clone()?;
+                let config = base.clone();
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for (i, sample) in chunk.iter_mut().enumerate() {
+                        let cfg = config.clone().for_noise_trial((batch * size + i) as u64);
+                        let mut sim = Simulator::new(circuit.clone(), cfg, vec![], true)?;
+                        sim.advance(1e-9)?;
+                        *sample = sim.voltage(v);
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        Ok(samples)
+    };
+    let samples = run(1)?;
+    for (a, b) in samples.iter().zip(run(20)?) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    let mean = samples.iter().sum::<f64>() / N as f64;
+    let variance = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / N as f64;
+    let expected = 4. * 1.380649e-23 * 300.15 * 1000. * 500e6;
+    assert!(
+        (variance / expected - 1.).abs() < 0.1,
+        "σ = {} V",
+        variance.sqrt()
+    );
+    Ok(())
+}
+
 // Capacitor driven only by white noise. sqrt(S) = (1+|v|)/sqrt(fmax).
 // Every stage in a cell must follow the same straight line. Recording the
 // bias also distinguishes a refreeze at a jump from a redraw at a retry.
@@ -870,5 +924,82 @@ fn clamped_capacitor_still_rejects_conflicting_charge() -> Result<()> {
         .jump_with_charge(0., &c.initial(), &q, &linear::Backend::Auto)
         .unwrap_err();
     assert!(err.to_string().contains("incompatible charge"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn adaptive_trap_resolves_held_noise_after_each_restart() -> Result<()> {
+    for (rtol, atol, trtol, bound) in [(1e-4, 1e-6, None, 0.01), (1e-6, 1e-10, Some(1.), 0.002)] {
+        // The same resistor without C gives R times the exact held current.
+        let build = |loaded, workers| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let x = b.node("x");
+            b.resistor(x, GROUND, R);
+            if loaded {
+                b.capacitor(x, GROUND, H / R);
+            }
+            let cfg = Config {
+                adaptive: true,
+                rtol,
+                atol,
+                trtol,
+                osdi_workers: workers,
+                ..clock(Method::SpiceTrap, H)
+            };
+            Ok((Simulator::new(b.build()?, cfg, vec![], true)?, x))
+        };
+        let (mut drive, x) = build(false, 1)?;
+        let (mut serial, _) = build(true, 1)?;
+        let (mut parallel, _) = build(true, 20)?;
+        let decay = (-1_f64).exp();
+        let mut expected = 0.;
+        let (mut squared_error, mut expected_power) = (0., 0.);
+        for cell in 1..=512 {
+            let end = cell as f64 * H;
+            drive.advance(end)?;
+            expected = decay * expected + (1. - decay) * drive.voltage(x);
+            serial.advance(end)?;
+            parallel.advance(end)?;
+            let actual = serial.voltage(x);
+            squared_error += (actual - expected).powi(2);
+            expected_power += expected * expected;
+            assert_eq!(actual.to_bits(), parallel.voltage(x).to_bits());
+            assert_eq!(serial.trajectory_hash, parallel.trajectory_hash);
+        }
+        let relative_rms = (squared_error / expected_power).sqrt();
+        assert!(
+            relative_rms < bound,
+            "rtol={rtol} relative RMS error {relative_rms}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_print_times_select_each_resistor_noise_cell_once() -> Result<()> {
+    let samples = |workers, step: f64| -> Result<Vec<u64>> {
+        let mut b = CircuitBuilder::new();
+        let v = b.node("out");
+        b.resistor(v, GROUND, 1e3);
+        let config = Config {
+            white_noise_seed: Some(17),
+            noise_fmax: Some(1e7),
+            osdi_workers: workers,
+            initial_step: 50e-9,
+            max_step: 50e-9,
+            adaptive: false,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        let mut bits = Vec::new();
+        for i in 1..=2000 {
+            sim.advance(sim.config.noise_sample_time(i as f64 * step))?;
+            bits.push(sim.voltage(v).to_bits());
+        }
+        Ok(bits)
+    };
+    let reference = samples(1, 50e-9)?;
+    assert!(reference.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_eq!(reference, samples(20, 50. * 1e-9)?);
     Ok(())
 }

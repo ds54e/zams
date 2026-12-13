@@ -8,7 +8,10 @@ import subprocess
 import sys
 
 root, cache, stage = map(Path, sys.argv[1:4])
-kit, model = sys.argv[4:]
+kit, model = sys.argv[4:6]
+# Only legacy bundles without source metadata need checkout timestamps.
+source_dir = (Path(sys.argv[6]) if len(sys.argv) > 6 else
+              Path(__file__).resolve().parents[2] / "zams-osdi/pdk")
 dest = stage / "object" / model
 cards = stage / "cards"
 
@@ -27,6 +30,26 @@ def unique_fields(pairs):
     if len(fields) != len(pairs):
         raise ValueError("duplicate JSON field")
     return fields
+
+
+def stale_ecl(src, builder_digest):
+    if model != "bsim4_ecl.osdi":
+        return False
+    sources = []
+    if source_dir.is_dir():
+        sources = [source_dir / p.name for p in (stage / "builder").iterdir()]
+        if fingerprint(source_dir, sources) != builder_digest:
+            return True
+    sidecar = src.with_suffix(".osdi.sources.sha256")
+    if sidecar.exists() or sidecar.is_symlink():
+        return sidecar.read_text().strip().lower() != builder_digest
+    # Keep the legacy timestamp check, but remember which adapter sources
+    # were used with these exact bytes even if a checkout preserves mtimes.
+    stamp = src.stat().st_mtime_ns
+    if any(p.stat().st_mtime_ns > stamp for p in sources):
+        return True
+    cached = cache / sha(src) / sidecar.name
+    return cached.is_file() and cached.read_text().strip() != builder_digest
 
 
 def prebuilt(src):
@@ -102,7 +125,7 @@ def build():
         inputs = [root / "osdi.h", root / "tarballs/ngspice-47.tar.gz"]
         if not all(p.is_file() for p in inputs):
             sys.exit(f"{root}: need {model} or osdi.h and tarballs/ngspice-47.tar.gz")
-        key = fingerprint(root, inputs) + fingerprint(stage, (stage / "builder").iterdir())
+        key = fingerprint(root, inputs) + builder_digest
         command = [sys.executable, "-I", stage / "builder/prepare_bsim4_ecl.py", root, dest]
     key = hashlib.sha256((model + key).encode()).hexdigest()
     (stage / "key").write_text(key)
@@ -171,13 +194,22 @@ try:
         if not sidecar.is_file() or sidecar.read_text() != sha(dest):
             sys.exit(f"{dest}: missing or mismatched SHA-256")
     else:
+        builder = stage / "builder"
+        builder_digest = fingerprint(builder, builder.iterdir())
         for path in (root / "osdi" / model, root / model):
             if path.is_file():
-                digest = prebuilt(path)
+                if stale_ecl(path, builder_digest):
+                    # build() keys cache hits on every embedded source and
+                    # checked offline input. Missing inputs must fail closed.
+                    digest = build()
+                else:
+                    digest = prebuilt(path)
                 break
         else:
             digest = build()
         sidecar.write_text(digest)
+        if model == "bsim4_ecl.osdi":
+            dest.with_suffix(".osdi.sources.sha256").write_text(builder_digest)
     stage_cards()
     if cards.exists():
         key = fingerprint(cards, cards.rglob("*"))

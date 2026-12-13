@@ -634,6 +634,64 @@ fn in_circuit_extrinsic_noise_uses_prime_nodes_and_bc_transport_area_squared() -
 }
 
 #[test]
+fn ngspice47_base_conductance_follows_trb_when_rbm_is_omitted() -> Result<()> {
+    // ngspice-47 @q1[gx], Q1 c b 0 qm, Vc=1, Vb=.55, TNOM=27.
+    for (temp, gx) in [
+        (27., 0.01),
+        (67., 1.0775862068965516e-2),
+        (125., 1.1736813689819488e-2),
+    ] {
+        for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+            let c = build(&format!(
+                "* base conductance\n.temp {temp}\nVc c 0 1\nVb b 0 .55\nQ1 c b 0 qm\n.model qm npn(is=1e-16 rb=100 trb1=-.002 trb2=5e-6 bf=100)"
+            ))?;
+            let x = c.dc(0., &Backend::Auto)?;
+            let b = c.node("b").unwrap().0;
+            close(c.jacobians(0., &x)?.0.get(b, b), gx, 1e-15);
+        }
+    }
+    // Even under high injection, omitted RBM follows scaled RB including AREA.
+    let c = spice("* omitted rbm\n.temp 77\nQ1 c b 0 q 2\n.model q npn(rb=100 trb1=.01 irb=1p)")?;
+    let mut x = c.initial();
+    x[c.bjt_nodes(0)[1].0] = 0.8;
+    let b = c.node("b").unwrap().0;
+    close(c.jacobians(0., &x)?.0.get(b, b), 1. / 75., 1e-15);
+
+    // TRM cannot create a separate minimum when RBM is absent. At 77 C
+    // ngspice-47 reports GX = 1 / (100 * (1 + .002*50 + 5e-6*50^2)).
+    let c = spice(
+        "* hot base\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=100 trb1=.002 trb2=5e-6 trm1=.01)",
+    )?;
+    let b = c.node("b").unwrap().0;
+    close(
+        c.jacobians(0., &c.initial())?.0.get(b, b),
+        8.988764044943821e-3,
+        1e-15,
+    );
+    Ok(())
+}
+
+#[test]
+fn parameterized_base_resistance_tracks_temperature_in_both_readers() -> Result<()> {
+    let deck = "* temperature-dependent RB, no RBM
+.param slope=2m curvature=5u
+.temp 77
+Vc c 0 1
+Vb b 0 .55
+Q1 c b 0 qm 2
+.model qm npn(RB=100 TRB1={-slope} TRB2={curvature} TRM1=.01)";
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        let c = build(deck)?;
+        let x = c.dc(0., &Backend::Sparse)?;
+        let b = c.node("b").unwrap().0;
+        // With RBM omitted, even a nonzero TRM1 leaves GX = AREA / RB(T).
+        let rb = 100. * (1. - 0.002 * 50. + 5e-6 * 50. * 50.);
+        close(c.jacobians(0., &x)?.0.get(b, b), 2. / rb, 1e-15);
+    }
+    Ok(())
+}
+
+#[test]
 fn base_resistance_bounds_are_checked_after_card_assignment_and_scaling() -> Result<()> {
     let build = |card: &str| spice(&format!("* rb bounds\nQ1 c b 0 q\n.model q npn({card})"));
     for card in ["rbm=11 rb=10", "rb=10 rbm=11", "rbm=1"] {
@@ -642,5 +700,42 @@ fn base_resistance_bounds_are_checked_after_card_assignment_and_scaling() -> Res
     build("rbm=10 rb=10")?;
     let hot = spice("* scaled rbm\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=10 rbm=9 trm1=0.01)");
     assert!(hot.unwrap_err().to_string().contains("rbm"));
+    Ok(())
+}
+
+#[test]
+fn cryogenic_junctions_retain_exponential_dc_and_ac_gain() -> Result<()> {
+    let kelvin = 77.;
+    let vt = VT * kelvin / KELVIN;
+    let isat = 1e-15 * (kelvin / KELVIN).powi(3) * (1.11 * (VT.recip() - vt.recip())).exp();
+    let v = vt * (1e-3 / isat).ln_1p();
+    assert!(v / vt > 80.);
+    for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+        let c = build(&format!(
+            "* cryogenic junctions
+.temp -196.15
+.options gmin=0
+Vb b 0 {v} AC 1
+Vc c 0 1.5
+Q1 c b 0 qm
+Vd d 0 {v} AC 1
+D1 d 0 dm
+I1 0 x 1m
+D2 x 0 dm
+.model qm NPN(IS=1f BF=100)
+.model dm D(IS=1f TT=1n)"
+        ))?;
+        let dc = c.dc(0., &Backend::Auto)?;
+        close(dc[c.node("x").unwrap().0], v, 1e-7);
+        for name in ["vc", "vd"] {
+            let branch = c.branch(name).unwrap();
+            close(dc[branch.0], -1e-3, 1e-10);
+            let y = c.map_ac_frequencies(&[1e6], None, 1, &Backend::Auto, |p| p.x[branch.0])?[0];
+            close(y.re, -1e-3 / vt, 1e-9);
+            if name == "vd" {
+                close(y.im, std::f64::consts::TAU * 1e-3 * y.re, 1e-12);
+            }
+        }
+    }
     Ok(())
 }

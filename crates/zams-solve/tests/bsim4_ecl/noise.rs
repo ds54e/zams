@@ -736,3 +736,116 @@ Eamp ref 0 a ptat 10000";
     }
     Ok(())
 }
+
+#[test]
+fn sky130_pfet_small_newton_reuses_lu_and_wakes_limiters(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some(lib) = library() else { return Ok(()) };
+    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, "pfet-tran")?;
+    for corner in ["tt", "ss", "ff"] {
+        check_pfet(&bench, &lib, corner)?;
+    }
+    Ok(())
+}
+
+fn check_pfet(bench: &Bench, lib: &Path, corner: &str) -> Result<()> {
+    // Four independent loads sharing the gate and supply give eight MNA
+    // unknowns before any internal nodes added by the selected card.
+    let mut body = format!(
+        "{}
+.options temp=27 tnom=27 reltol=1e-5 method=trap
+Vdd dd 0 -1.8
+Vin in 0 PWL(0 -0.9 100p -0.9 500p -1.4 700p -1.4 950p -0.9)",
+        sky("pfet_01v8", corner)
+    );
+    for i in 0..4 {
+        write!(
+            body,
+            "
+X{i} out{i} in 0 0 sky130_fd_pr__pfet_01v8 l=0.15u w=1.26u
+R{i} dd out{i} {}k
+C{i} out{i} 0 20f",
+            6 + 2 * i
+        )
+        .unwrap();
+    }
+    let probes = "v(out0) v(out1) v(out2) v(out3)";
+    let dc = bench.oracle(&body, "dc Vin -0.9 -1.4 -0.05", probes);
+    let wave = bench.oracle(
+        &body,
+        &format!("tran 10p 1n 0 0.5p\nlinearize {probes}"),
+        probes,
+    );
+    assert_eq!((dc.len(), wave.len()), (11, 101));
+    let mut deck = parse_spice_str(&format!("{body}\n.tran 10p 1n 0 1p"), Some(&bench.0))?;
+    deck.libraries.push(lib.into());
+    let run = |workers, tral: bool| -> Result<_> {
+        let c = unsafe { deck.build_circuit()? };
+        c.set_osdi_workers(workers);
+        let outputs = [0, 1, 2, 3].map(|i| c.node(&format!("out{i}")).unwrap());
+        let mut bits = Vec::new();
+        let mut peak = 0_f64;
+        let mut check = |row: &[f64], values: [f64; 4]| {
+            assert_eq!(row.len(), 5);
+            for (v, reference) in values.into_iter().zip(&row[1..]) {
+                let error = (v - reference).abs();
+                assert!(error <= 2e-3, "{row:?} got {v} error {error}");
+                peak = peak.max(error);
+            }
+        };
+        let sweep = zams_solve::DcSweep {
+            source: "vin".into(),
+            start: -0.9,
+            stop: -1.4,
+            step: -0.05,
+        };
+        let points = c.dc_sweep(&sweep, &Backend::Auto)?;
+        assert_eq!(c.newton_timing().dense_fallbacks, 0);
+        assert_eq!(points.len(), dc.len());
+        for (point, row) in points.iter().zip(&dc) {
+            assert!((point.value - row[0]).abs() < 1e-12);
+            check(row, outputs.map(|n| point.x[n.0]));
+            bits.extend(point.x.iter().map(|v| v.to_bits()));
+        }
+        let mut config = deck.transient_config()?;
+        config.osdi_workers = workers;
+        config.tral = tral.then(zams_solve::TralConfig::default);
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        assert!((8..=32).contains(&sim.x.len()));
+        let mut sample = 0;
+        while sim.time < 1e-9 {
+            let (step, _) = sim.step(1e-9)?;
+            bits.extend([step.end.to_bits(), step.middle.to_bits()]);
+            bits.extend(
+                step.stage
+                    .iter()
+                    .chain(step.last.iter())
+                    .map(|v| v.to_bits()),
+            );
+            for i in 0..4 {
+                let states = sim.accepted_osdi_states(i).unwrap();
+                assert_eq!(states.len(), 12);
+                bits.extend(states.iter().map(|v| v.to_bits()));
+            }
+            while sample < wave.len() && wave[sample][0] <= step.end + 1e-23 {
+                let u = ((wave[sample][0] - step.start) / (step.end - step.start)).clamp(0., 1.);
+                check(&wave[sample], outputs.map(|n| step.node_at(n, u)));
+                sample += 1;
+            }
+        }
+        assert_eq!(sample, wave.len());
+        let stats = sim.tral_stats();
+        let calls = sim.circuit.sparse_calls();
+        eprintln!("PFET {corner} {workers}T TRAL={tral} peak={peak:e} V LU={calls:?} {stats:?}");
+        assert_eq!(sim.circuit.newton_timing().dense_fallbacks, 0);
+        assert!(calls.1 > 100);
+        if tral {
+            assert!(stats.latent_hits > 0 && stats.wake_events > 0);
+        }
+        Ok(bits)
+    };
+    for tral in [false, true] {
+        assert!(run(1, tral)? == run(20, tral)?, "{corner}, TRAL={tral}");
+    }
+    Ok(())
+}

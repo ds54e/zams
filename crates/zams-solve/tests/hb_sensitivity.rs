@@ -327,3 +327,117 @@ fn pumped_mixer_readout_at_harmonic_k_requires_the_adjoint_sideband() -> Result<
     check(&table, "vin.dc", 0.5, (y(0.501)? - y(0.499)?) * 500.);
     Ok(())
 }
+
+#[test]
+fn constant_opaque_tangents_match_linear_pac_pxf_and_sensitivity() -> Result<()> {
+    use zams_solve::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, Mos1, MosType};
+
+    struct ClippedShunt([Node; 1]);
+    impl DeviceEval for ClippedShunt {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = p.x[0].clamp(-1., 1.) / 50.;
+            s.jf[0] = if p.x[0].abs() < 1. { 1. / 50. } else { 0. };
+            EvalFlags::default()
+        }
+    }
+    for cutoff in [true, false] {
+        let deck = parse_spice_str(
+            "divider\nVin in 0 SIN(1 0.2 1G) AC 1\nRs in out 50\nRl out 0 50",
+            None,
+        )?;
+        let mut b = unsafe { deck.circuit_builder()? };
+        let out = b.node("out");
+        let gain = if cutoff {
+            let mut m = Mos1::new(MosType::Nmos, out, GROUND, GROUND, GROUND);
+            m.vth = 0.7;
+            m.cox = 0.;
+            m.cj = 0.;
+            m.cgdo = 0.;
+            b.mos1(m);
+            0.5
+        } else {
+            b.device(Box::new(ClippedShunt([out])));
+            1. / 3.
+        };
+        check_constant_tangent(b.build()?, out, gain)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_behavioral_current_source_has_constant_hb_tangent() -> Result<()> {
+    use zams_solve::{DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+
+    // B1 out 0 I=0.01*V(in) uses the nonlinear device interface even
+    // though its Jacobian is constant throughout the driven orbit.
+    struct LinearSource([Node; 3]);
+    impl DeviceEval for LinearSource {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = 0.01 * p.x[2];
+            s.f[1] = -s.f[0];
+            s.jf[2] = 0.01;
+            s.jf[5] = -0.01;
+            EvalFlags::default()
+        }
+    }
+
+    let deck = parse_spice_str("linear B\nVin in 0 SIN(0 0.2 1G) AC 1\nRl out 0 50", None)?;
+    let mut b = unsafe { deck.circuit_builder()? };
+    let input = b.node("in");
+    let out = b.node("out");
+    b.device(Box::new(LinearSource([out, GROUND, input])));
+    check_constant_tangent(b.build()?, out, -0.5)
+}
+
+fn check_constant_tangent(c: Circuit, out: Node, gain: f64) -> Result<()> {
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(1e9, 5)?;
+        let mut rhs = vec![Z::default(); orbit.harmonics[0].len()];
+        rhs[c.branch("vin").unwrap().0] = Z::new(1., 0.);
+        let pac = c.hb_pac(&orbit, 1.01e9, &rhs)?;
+        let pxf = c.hb_pxf(&orbit, 1.01e9, (out, GROUND))?;
+        let sens = c.hb_sensitivity(&orbit, 1, (out, GROUND))?;
+        assert_eq!(pac.len(), 11);
+        assert_eq!(pxf.points.len(), pac.len());
+        let mut bits = Vec::new();
+        for (i, (band, point)) in pac.iter().zip(&pxf.points).enumerate() {
+            let target = Z::new(if i == 5 { gain } else { 0. }, 0.);
+            for z in [band[out.0], point.gains[0]] {
+                assert!((z - target).abs() < 1e-9, "{z:?}");
+                bits.push((z.re.to_bits(), z.im.to_bits()));
+            }
+        }
+        check(&sens, "vin.amplitude", 0.2, Z::new(0., -0.5 * gain));
+        Ok((bits, sens))
+    };
+    let one = run(1)?;
+    let twenty = run(20)?;
+    assert_eq!(one.0, twenty.0);
+    bitwise(&one.1, &twenty.1);
+    Ok(())
+}

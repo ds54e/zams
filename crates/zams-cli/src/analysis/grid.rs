@@ -1,5 +1,4 @@
-//! Visit deck sweep coordinates without storing the generated axis. Use the
-//! same indexed formulas and endpoint snapping as the solver's SPICE grids.
+//! Merge explicit frequencies with the generated sweep in ascending order.
 use super::*;
 use crate::spectre::{FrequencyGrid, Spacing};
 use zams_solve::{AcScale, AcSweep};
@@ -18,55 +17,19 @@ fn intervals(span: f64) -> Result<(usize, bool)> {
 
 fn visit(
     count: usize,
-    ascending: bool,
     sample: impl Fn(usize) -> f64,
     mut emit: impl FnMut(f64) -> Result<()>,
 ) -> Result<()> {
     let mut previous = None;
     for index in 0..count {
         let value = sample(index);
-        if !value.is_finite()
-            || previous.is_some_and(|p| if ascending { value <= p } else { value >= p })
-        {
+        if !value.is_finite() || previous.is_some_and(|p| value <= p) {
             return Err("unrepresentable sweep increment".into());
         }
         emit(value)?;
         previous = Some(value);
     }
     Ok(())
-}
-
-pub(super) fn dc(sweep: &DcSweep, emit: impl FnMut(f64) -> Result<()>) -> Result<()> {
-    let DcSweep {
-        start, stop, step, ..
-    } = *sweep;
-    if ![start, stop, step].iter().all(|x| x.is_finite())
-        || step == 0.
-        || (stop > start && step < 0.)
-        || (stop < start && step > 0.)
-    {
-        return Err("invalid DC sweep".into());
-    }
-    let delta = stop - start;
-    let (n, aligned) = intervals(if delta.is_finite() {
-        delta / step
-    } else {
-        stop / step - start / step
-    })?;
-    visit(
-        n + 1,
-        step > 0.,
-        |i| {
-            if i == 0 {
-                start
-            } else if i == n && aligned {
-                stop
-            } else {
-                step.mul_add(i as f64, start)
-            }
-        },
-        emit,
-    )
 }
 
 pub(super) fn frequencies(
@@ -88,19 +51,31 @@ pub(super) fn frequencies(
     if explicit.is_empty() && spec.is_some_and(|s| !s.range) {
         return Err("empty frequency grid".into());
     }
-    let mut merged = |hz| {
-        while extra.peek().is_some_and(|&f| f <= hz) {
-            let f = extra.next().unwrap();
-            if f < hz {
-                emit(f)?;
-            }
-        }
-        emit(hz)
-    };
     if spec.is_none_or(|s| s.range) {
         let spacing = spec.map(|s| &s.spacing);
         let log = matches!(spacing, Some(Spacing::Log))
             || (matches!(spacing, Some(Spacing::Auto)) && start > 0. && stop / start >= 10.);
+        // Log interpolation and exponentiation can round to either side
+        // of an exact requested frequency. Prefer the explicit coordinate.
+        let mut merged = |hz: f64| {
+            let tolerance = if log || scale != AcScale::Lin {
+                32. * f64::EPSILON * hz
+            } else {
+                0.
+            };
+            while let Some(f) = extra.next_if(|&f| f < hz) {
+                emit(f)?;
+                if hz - f <= tolerance {
+                    return Ok(());
+                }
+            }
+            // Leave a matching upper neighbor in sorted order for the
+            // next iteration (or the explicit tail after the range).
+            if extra.peek().is_some_and(|&f| f - hz <= tolerance) {
+                return Ok(());
+            }
+            emit(hz)
+        };
         if points == 0
             || !start.is_finite()
             || !stop.is_finite()
@@ -114,21 +89,20 @@ pub(super) fn frequencies(
             if *step <= 0. {
                 return Err("frequency step must be positive".into());
             }
-            dc(
-                &DcSweep {
-                    source: String::new(),
-                    start,
-                    stop,
-                    step: *step,
-                },
-                merged,
-            )?;
+            DcSweep {
+                source: String::new(),
+                start,
+                stop,
+                step: *step,
+            }
+            .values()?
+            .into_iter()
+            .try_for_each(merged)?;
         } else if start == stop || (points == 1 && (log || scale == AcScale::Lin)) {
             merged(start)?;
         } else if log || scale == AcScale::Lin {
             visit(
                 points,
-                true,
                 |i| {
                     if i == 0 {
                         return start;
@@ -160,7 +134,6 @@ pub(super) fn frequencies(
             let (n, aligned) = intervals(span / base * points as f64)?;
             visit(
                 n + 1,
-                true,
                 |i| {
                     if i == 0 {
                         return start;

@@ -16,6 +16,7 @@ pub(super) use expansion::{ElementView, Expansion};
 #[derive(Default)]
 struct Block {
     formal_m: bool,
+    local_tnom: Option<(String, Option<SourceLine>)>,
     ports: Vec<String>,
     params: Definitions,
     origins: BTreeMap<String, SourceLine>,
@@ -287,6 +288,21 @@ fn block(
                 }
             }
             ".global" => globals.extend(args.split_whitespace().map(str::to_ascii_lowercase)),
+            ".option" | ".options" if name.is_some() => {
+                // A local TNOM applies even to models preceding this card. Keep
+                // its expression until the instance parameters are available.
+                let fields = fields(args)?;
+                let mut rest = fields.as_slice();
+                while let Some((key, value)) = next_option(&mut rest)? {
+                    if key == "tnom" {
+                        let expr = value.ok_or_else(|| {
+                            super::located(card.source.as_ref(), error("missing tnom value"))
+                        })?;
+                        body.local_tnom = Some((expr, card.source.clone()));
+                    }
+                }
+                body.cards.push(card);
+            }
             _ => {
                 if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x' && !instances.insert(cmd.clone())
                 {
@@ -319,6 +335,7 @@ enum MosModel<'a> {
 #[derive(Default)]
 struct Scope<'a> {
     multiplier: f64,
+    local_tnom: Option<f64>,
     prefix: u32,
     ports: BTreeMap<String, (u32, String)>,
     lexical: Vec<Arc<Declarations<'a>>>,
@@ -442,14 +459,31 @@ impl SpiceTemplate {
         let mut root = block(&mut cards.into_iter(), None, &mut globals)?;
         let mut grid = super::SweepGrid::default();
         let mut ordinary = Vec::new();
+        let mut temp_source = None;
         for card in root.cards {
-            if !grid.take_card(&card.cmd, &card.args, |s| {
-                super::expr::definition_value(s, &root.params)
-            })? {
-                ordinary.push(card);
+            let at = |e| super::located(card.source.as_ref(), e);
+            if grid
+                .take_card(&card.cmd, &card.args, |s| {
+                    super::expr::definition_value(s, &root.params)
+                })
+                .map_err(at)?
+            {
+                continue;
+            }
+            if card.cmd == ".temp"
+                || (matches!(card.cmd.as_str(), ".option" | ".options")
+                    && grid.take_temperature_option(&card.args).map_err(at)?)
+            {
+                temp_source = card.source.clone();
+            }
+            ordinary.push(card);
+        }
+        if !root.params.contains_key("temp") {
+            grid.bind_temperature(&mut root.params);
+            if let Some(source) = temp_source {
+                root.origins.insert("temp".into(), source);
             }
         }
-        grid.bind_temperature(&mut root.params);
         root.cards = ordinary;
         Ok(Self {
             root,
@@ -526,6 +560,13 @@ impl<'a> Elaborator<'a> {
     ) -> Result<()> {
         let globals = self.globals;
         self.active.push(body);
+        if let Some((expr, source)) = &body.local_tnom {
+            scope.local_tnom = Some(
+                scope
+                    .num(expr)
+                    .map_err(|e| super::located(source.as_ref(), e))?,
+            );
+        }
         let mut declarations = BTreeMap::new();
         for Card {
             cmd, args, source, ..
@@ -536,6 +577,12 @@ impl<'a> Elaborator<'a> {
                 let [name, ty, rest @ ..] = &w[..] else {
                     return Err(error("malformed .model"));
                 };
+                // A child scope can shadow an inherited model. Within this
+                // scope only geometry bins support replacement.
+                let key = name.to_ascii_lowercase();
+                if matches!(declarations.get(&key), Some((_, None))) {
+                    continue;
+                }
                 let mut card = ModelCard {
                     model_type: ty.to_ascii_lowercase(),
                     numeric: vec![],
@@ -553,7 +600,7 @@ impl<'a> Elaborator<'a> {
                 } else {
                     None
                 };
-                for (k, v) in params {
+                for (k, v) in super::model_assignments(ty, params) {
                     let k = card
                         .numeric_parameter(&k)
                         .map_err(|e| super::located(source.as_ref(), e))?
@@ -566,11 +613,20 @@ impl<'a> Elaborator<'a> {
                         Err(e) => return Err(super::located(source.as_ref(), e)),
                     }
                 }
+                // Bind the default where the model is declared, even if a
+                // descendant uses it under a different nominal temperature.
+                if let Some(tnom) = scope.local_tnom {
+                    if matches!(card.model_type.as_str(), "d" | "npn" | "pnp" | "c")
+                        && card.value("tnom").is_none()
+                    {
+                        card.numeric.push(("tnom".into(), tnom));
+                    }
+                }
                 if super::BjtType::from_model(&card.model_type).is_some() {
                     card.bjt_model()
                         .map_err(|e| super::located(source.as_ref(), e))?;
                 }
-                declarations.insert(name.to_ascii_lowercase(), (qualified.clone(), bin));
+                declarations.insert(key, (qualified.clone(), bin));
                 deck.models.insert(qualified, card);
             }
         }
@@ -687,6 +743,7 @@ impl<'a> Elaborator<'a> {
                 }
                 let child = Scope {
                     multiplier,
+                    local_tnom: scope.local_tnom,
                     prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
                     ports: inner
                         .ports
@@ -809,6 +866,25 @@ fn next_expression(fields: &mut &[&str]) -> Result<String> {
     *fields = &fields[len..];
     Ok(text)
 }
+// Keep option discovery and point-by-point evaluation on the same grammar.
+// A bare flag has no assigned expression.
+pub(super) fn next_option(w: &mut &[&str]) -> Result<Option<(String, Option<String>)>> {
+    let Some((key, rest)) = w.split_first() else {
+        return Ok(None);
+    };
+    if *key == "=" {
+        return Err(error("missing option name"));
+    }
+    *w = rest;
+    let value = if let ["=", tail @ ..] = rest {
+        *w = tail;
+        Some(next_expression(w)?)
+    } else {
+        None
+    };
+    Ok(Some((key.to_ascii_lowercase(), value)))
+}
+
 fn positional_values(mut fields: &[&str], scope: &Scope) -> Result<Vec<f64>> {
     let mut values = vec![];
     while !fields.is_empty() {
@@ -869,15 +945,11 @@ fn card(
                 .insert("temp".into(), numeric_text(&fields.join(" "), scope)?);
         }
         (".option" | ".options", mut w) => {
-            while let [key, rest @ ..] = w {
-                if *key == "=" {
-                    return Err(error("missing option name"));
+            while let Some((key, value)) = next_option(&mut w)? {
+                if key == "tnom" && scope.prefix != 0 {
+                    continue;
                 }
-                let key = key.to_ascii_lowercase();
-                w = rest;
-                let v = if let ["=", tail @ ..] = w {
-                    w = tail;
-                    let v = next_expression(&mut w)?;
+                let v = if let Some(v) = value {
                     let numeric = matches!(
                         key.as_str(),
                         "temp" | "tnom" | "abstol" | "vntol" | "gmin" | "reltol" | "trtol"
@@ -933,6 +1005,12 @@ fn card(
             {
                 return Err(error("invalid transient window"));
             }
+            // Preserve the integrator's historical startup mesh for a bare
+            // step literal, independently of the decimal output coordinates.
+            deck.tran_seed = super::stamp_number(&next_expression(&mut &fields[..])?)
+                .ok()
+                .filter(|step| step != h)
+                .map(|step| (*h, step * 0.01));
             deck.tran = Some((*h, *t));
             deck.tran_start = start;
             deck.tran_max_step = max;
@@ -1129,6 +1207,21 @@ fn combined_multiplier(inherited: f64, local: f64) -> Result<f64> {
         return Err(error("instance multiplier m must be finite and positive"));
     }
     Ok(m)
+}
+
+/// Split at the IC assignment, since both values can span multiple fields.
+pub(super) fn inductor_args(args: &[&str]) -> (String, Option<String>) {
+    if let Some(i) = args
+        .windows(2)
+        .position(|w| w[0].eq_ignore_ascii_case("ic") && w[1] == "=")
+    {
+        return (args[..i].join(" "), Some(args[i + 2..].join(" ")));
+    }
+    // The compact netlist syntax also accepts "IC current".
+    match args {
+        [l, key, ic] if key.eq_ignore_ascii_case("ic") => ((*l).into(), Some((*ic).into())),
+        _ => (args.join(" "), None),
+    }
 }
 
 // Model-backed devices take an instance parameter. Merge it with a local
@@ -1354,8 +1447,17 @@ fn primitive(
                 e.push(m.to_string()); // implicit unit modulation amplitude
             }
         }
+        (b'l', _) => {
+            let (l, ic) = inductor_args(args);
+            e.push(scaled_text(&l)?);
+            if let Some(ic) = ic {
+                // Parallel copies share voltage and add their initial currents.
+                let current = scope.num(&ic)? * m;
+                e.extend(["ic".into(), current.to_string()]);
+            }
+        }
         (b'v', _) => e.push(numeric_text(&args.join(" "), scope)?),
-        (b'r' | b'c' | b'l' | b'i', _) => e.push(scaled_text(&args.join(" "))?),
+        (b'r' | b'c' | b'i', _) => e.push(scaled_text(&args.join(" "))?),
         (b'd', []) if m != 1. => e.extend([(1e-14 * m).to_string(), "0.02585".into()]),
         _ => {
             let mut fields = args;

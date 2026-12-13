@@ -234,3 +234,59 @@ fn exp_peak_is_resolved_on_the_main_mesh_and_replays_exactly() -> Result<()> {
     assert!(!missed.time_resolved && missed.value < 0.5, "{missed:?}");
     Ok(())
 }
+
+#[test]
+fn soa_includes_outgoing_capacitor_current_at_ramp_corner() -> Result<()> {
+    let deck = zams_solve::parse_spice_str(
+        "Supply ramp with a falling load
+V1 rail 0 PWL(0 1 1u 1 1.01u 2)
+C1 rail 0 10p
+I1 rail 0 PWL(0 1m 1u 1m 1.01u 0)
+.tran 100n 2u",
+        None,
+    )?;
+    let run = |workers| -> Result<_> {
+        let mut cfg = deck.transient_config()?;
+        cfg.osdi_workers = workers;
+        let mut sim = Simulator::new(unsafe { deck.build_circuit()? }, cfg, vec![], true)?;
+        let branch = sim.circuit.branch("v1").unwrap();
+        let peak = sim.peak_soa(branch, GROUND, 2e-6)?;
+        // At the corner the load still draws 1 mA and C dV/dt adds another 1 mA.
+        assert!(
+            peak.time_resolved && (peak.value + 2e-3).abs() < 1e-14,
+            "{peak:?}"
+        );
+        assert_eq!(peak.time, 1e-6);
+        Ok((bits(peak), sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn soa_retains_accepted_peak_missed_by_opaque_replay() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.resistor(out, GROUND, 1.);
+        b.smooth_current(GROUND, out, |t| {
+            let u = (t - 128e-9) / 1e-9;
+            let pulse = (-u * u).exp();
+            (pulse, -2e9 * u * pulse)
+        });
+        let cfg = Config {
+            osdi_workers: workers,
+            method: Method::SpiceTrap,
+            initial_step: 1e-9,
+            max_step: 100e-9,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        let peak = sim.peak_soa(out, GROUND, 10e-6)?;
+        assert!(!peak.time_resolved);
+        assert_eq!((peak.time, peak.value), (128e-9, 1.));
+        Ok((bits(peak), sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

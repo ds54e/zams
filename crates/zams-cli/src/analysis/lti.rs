@@ -214,8 +214,13 @@ pub(super) fn run(
             let output = (node(&p)?, node(&n)?);
             if flags.contains_key("--top-k") {
                 let k = usize::try_from(count(flags, "--top-k")?)?;
+                let grouped = typed_noise
+                    .as_ref()
+                    .filter(|t| k != 0 && t.has_repeated_labels());
+                // A source can win even if none of its calls is in the top K.
+                let limit = if grouped.is_some() { usize::MAX } else { k };
                 let ranked =
-                    c.ranked_noise_sweep(&freqs, output, source, k, workers, &Backend::Auto)?;
+                    c.ranked_noise_sweep(&freqs, output, source, limit, workers, &Backend::Auto)?;
                 table.columns(
                     [
                         "frequency_hz",
@@ -227,7 +232,10 @@ pub(super) fn run(
                     ]
                     .map(str::to_owned),
                 )?;
-                for point in ranked {
+                for mut point in ranked {
+                    if let Some(typed) = grouped {
+                        typed.combine(&mut point.contributors, k);
+                    }
                     let p = point.point;
                     let totals = format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd);
                     if point.contributors.is_empty() {
@@ -463,7 +471,7 @@ fn needs_refinement(a: Complex64, b: Complex64) -> bool {
         && x.max(y) > 8. * f64::EPSILON
         && (x > 2. * y
             || y > 2. * x
-            || (a.im.atan2(a.re) - b.im.atan2(b.re)).cos() < std::f64::consts::FRAC_1_SQRT_2)
+            || (a.im.atan2(a.re) - b.im.atan2(b.re)).cos() < 15_f64.to_radians().cos())
 }
 
 impl StabilityTrace {
@@ -475,35 +483,45 @@ impl StabilityTrace {
         workers: usize,
         mut emit: impl FnMut(f64, [Option<f64>; 8]),
     ) -> Result<()> {
-        // A DC point alone cannot distinguish a small phase lead from a
-        // multi-pole lag. Follow the phase up to the first requested point
-        // on a logarithmic grid. Only requested points can bracket margins.
-        const DECADES: i32 = 12;
-        const PER_DECADE: i32 = 16;
+        // Cover sparse intervals as well as the approach from DC. A
+        // second-order all-pass has constant magnitude. With 16 intervals
+        // per decade and the mandatory midpoint, the largest log gap is
+        // 0.075. Even a centered Q=100 turn then leaves ~30 degrees of
+        // wrapped phase change, above the 15 degree refinement threshold.
+        const PER_DECADE: usize = 16;
         let mut grid = Vec::new();
-        if let Some(&first) = hz.first().filter(|&&f| self.last_point.is_none() && f > 0.) {
+        let implicit_dc = self.last_point.is_none() && hz.first().is_some_and(|&f| f > 0.);
+        if implicit_dc {
             grid.push(0.);
-            grid.extend(
-                (1..=DECADES * PER_DECADE)
-                    .rev()
-                    .map(|i| first * 10_f64.powf(-f64::from(i) / f64::from(PER_DECADE)))
-                    .filter(|&f| f > 0. && f < first),
-            );
         }
-        let count = grid.len();
-        let sweep = if count == 0 {
-            hz
-        } else {
-            grid.extend_from_slice(hz);
-            &grid
-        };
+        let mut lo = self.last_point.map_or(0., |p| p.frequency_hz);
+        for &hi in hz {
+            if lo == 0. && hi > 0. {
+                grid.extend(
+                    (1..=12 * PER_DECADE)
+                        .rev()
+                        .map(|i| hi * 10_f64.powf(-(i as f64) / PER_DECADE as f64))
+                        .filter(|&f| f > 0. && f < hi),
+                );
+            } else if lo > 0. {
+                // Space the extra points evenly. Anchoring a fixed ratio
+                // at one end can leave a one-ULP sliver at the other.
+                let span = hi.log10() - lo.log10();
+                let n = (span * PER_DECADE as f64).ceil() as usize;
+                for i in 1..n {
+                    grid.push(10_f64.powf(lo.log10() + span * (i as f64 / n as f64)));
+                }
+            }
+            grid.push(hi);
+            lo = hi;
+        }
         let solve = |grid: &[f64]| {
             circuit.directed_stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)
         };
-        let (points, warmup) = match solve(sweep) {
+        let mut points = match solve(&grid) {
             // A loop with a pole at the origin can have no finite DC gain.
-            Err(_) if count > 0 => (solve(&sweep[1..])?, count - 1),
-            result => (result?, count),
+            Err(_) if implicit_dc => solve(&grid[1..])?,
+            result => result?,
         };
         // In a chunked sweep the first interval starts in the previous batch.
         let mut intervals = Vec::with_capacity(points.len());
@@ -511,7 +529,18 @@ impl StabilityTrace {
             intervals.push((left, right));
         }
         intervals.extend(points.windows(2).map(|w| (w[0], w[1])));
-        let mut history = points[..warmup].to_vec();
+        // Keep all hidden points together so the reciprocal-bridge
+        // roundoff fallback discards the logarithmic samples too.
+        let mut requested = hz.iter().copied().peekable();
+        let mut history = Vec::new();
+        points.retain(|point| {
+            if requested.next_if_eq(&point.frequency_hz).is_some() {
+                true
+            } else {
+                history.push(*point);
+                false
+            }
+        });
         // Probe every midpoint: even similar endpoint gains can hide
         // a full turn. Batch the recursive bisections by depth so each
         // level shares one linearization across all active intervals.
@@ -571,7 +600,7 @@ impl StabilityTrace {
         // Merge in frequency order. Hidden samples guide phase only, so the
         // requested grid still determines both rows and margin brackets.
         let mut history = history.into_iter().peekable();
-        for point in points.into_iter().skip(warmup) {
+        for point in points {
             while let Some(mid) = history.next_if(|p| p.frequency_hz < point.frequency_hz) {
                 self.unwrap_phase(mid.return_ratio);
             }
