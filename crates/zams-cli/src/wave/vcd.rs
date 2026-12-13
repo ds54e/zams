@@ -420,8 +420,11 @@ impl<'a> Signals<'a> {
                 return Err(format!("unexpected cosim waveform column {label:?}").into());
             }
         }
-        if signals.pins.is_empty() || !signals.selected.iter().any(|&s| s) {
-            return Err("trace requires boundary pins and a selected signal".into());
+        if signals.pins.is_empty() && !tracing {
+            return Err("pulse checking requires boundary pins".into());
+        }
+        if !signals.selected.iter().any(|&s| s) {
+            return Err("trace requires a selected signal".into());
         }
         Ok(signals)
     }

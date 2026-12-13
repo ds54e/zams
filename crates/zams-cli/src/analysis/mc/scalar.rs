@@ -8,6 +8,7 @@ pub(super) struct ScalarRequest<'a> {
     flags: &'a Flags,
     probes: Vec<Probe>,
     stb_field: usize,
+    hb: Option<hbmatch::Grid>,
 }
 
 impl<'a> ScalarRequest<'a> {
@@ -22,7 +23,17 @@ impl<'a> ScalarRequest<'a> {
             "dc" if deck.dc2.is_some() => return Err("scalar DC measurements require a single sweep axis; use .step for the outer source".into()),
             _ => {}
         }
-        if analysis == "stb" {
+        let mut hb = None;
+        if analysis == "hb" {
+            required(flags, "--probe")?;
+            let grid = hbmatch::Grid::new(deck, flags)?;
+            for (i, h) in grid.bins.iter().enumerate() {
+                if grid.bins[..i].contains(h) {
+                    return Err("MC requires distinct HB harmonics".into());
+                }
+            }
+            hb = Some(grid);
+        } else if analysis == "stb" {
             if let Some(name) = selected {
                 stb_field = lti::STB_COLUMNS
                     .iter()
@@ -42,10 +53,21 @@ impl<'a> ScalarRequest<'a> {
             flags,
             probes,
             stb_field,
+            hb,
         })
     }
 
     pub(super) fn labels(&self, deck: &LoadedDeck) -> Vec<String> {
+        if let Some(grid) = &self.hb {
+            let mut labels = Vec::new();
+            for &h in &grid.bins {
+                labels.extend(["real", "imag", "mag"].map(|key| format!("h{h}_{key}")));
+                if h >= 2 {
+                    labels.push(format!("h{h}_hd_dbc"));
+                }
+            }
+            return labels;
+        }
         if self.analysis == "stb" {
             return vec![lti::STB_COLUMNS[self.stb_field].into()];
         }
@@ -66,6 +88,10 @@ impl<'a> ScalarRequest<'a> {
         deck: &'d LoadedDeck,
         c: &Circuit,
     ) -> Result<(Vec<Node>, Vec<Reading<'d>>)> {
+        if self.hb.is_some() {
+            let (p, n) = dcmatch::pair(deck, c, required(self.flags, "--probe")?)?;
+            return Ok((vec![p, n], Vec::new()));
+        }
         let nodes = self
             .probes
             .iter()
@@ -84,6 +110,13 @@ impl<'a> ScalarRequest<'a> {
         nodes: Vec<Node>,
         mut measures: Vec<Reading>,
     ) -> Result<Vec<Option<f64>>> {
+        if let Some(grid) = &self.hb {
+            if *grid != hbmatch::Grid::new(deck, self.flags)? {
+                return Err("MC draw changes HB grid".into());
+            }
+            c.set_osdi_workers(1);
+            return grid.sample(deck, &c, &nodes);
+        }
         let resistances = deck.resistances(&c)?;
         let mut probes = vec![None; nodes.len()];
         match self.analysis {
@@ -151,15 +184,11 @@ impl<'a> ScalarRequest<'a> {
                 let mut trace = lti::StabilityTrace::default();
                 let mut selected = None;
                 frequency_batches(deck, "stb", card.sweep, |hz| {
-                    for point in
-                        c.directed_stb_sweep_with_workers(hz, &card.probe, 1, &Backend::Auto)?
-                    {
-                        let fields = trace.sample(point.frequency_hz, point.return_ratio)?;
+                    trace.directed_batch(&c, hz, &card.probe, 1, |_, fields| {
                         if self.stb_field < 4 || selected.is_none() {
                             selected = fields[self.stb_field];
                         }
-                    }
-                    Ok(())
+                    })
                 })?;
                 return Ok(vec![selected]);
             }

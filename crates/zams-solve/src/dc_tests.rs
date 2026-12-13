@@ -179,7 +179,7 @@ fn rosenbrock_step_uses_off_diagonal_osdi_charge() -> Result<()> {
     let (r, _) = path.sample(&[0., 0.])?;
     assert_eq!(c.excursion(&[0.8, -0.8]), 1.6);
     let h = 2e-12;
-    let d = path.rosenbrock_step(&[0., 0.], &r, h)?;
+    let (_, d) = path.rosenbrock_step(&[0., 0.], &r, h)?;
     let coupling = 1e-3 + 1e-12 + 2e-15 / h;
     let det = 1e-3 * 0.5e-3 + 1.5e-3 * coupling;
     let expected = [1e-3 * (0.5e-3 + coupling) / det, 1e-3 * coupling / det];
@@ -489,5 +489,88 @@ fn closed_loop_integrator_auxiliary_row_has_no_continuation_shunt() -> Result<()
         |pt| pt.x[state.0],
     )?;
     assert!((response[0] - crate::Complex64::new(0.5, -0.5)).abs() < 1e-14);
+    Ok(())
+}
+
+#[test]
+fn pta_crosses_a_regenerative_region_and_checks_the_clean_root() -> Result<()> {
+    // No decreasing-residual step exists in the forward direction near zero.
+    let c = one_port(|x| {
+        (
+            1e-3 * (x.powi(3) - 0.5 * x - 0.1),
+            1e-3 * (3. * x * x - 0.5),
+        )
+    })?;
+    let mut reference = None;
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        let stop = AtomicBool::new(false);
+        let path = search(&c, &stop);
+        let x = path.pta(&[0.], 1e-10)?;
+        assert!(x[0] > 0.7 && c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        let state = (x[0].to_bits(), c.dc_stats().iterations);
+        assert_eq!(*reference.get_or_insert(state), state);
+        c.workspace.lock().unwrap().dc_stats = Default::default();
+    }
+    Ok(())
+}
+
+#[test]
+fn shunted_source_ladder_crosses_cutoff_and_removes_the_shunt() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("bias");
+    b.device(Box::new(Polynomial {
+        node: [p],
+        law: |v| {
+            let u = (v - 0.45).max(0.);
+            (1e-3 * u * u, 2e-3 * u)
+        },
+    }));
+    b.current(GROUND, p, Source::Dc(40e-6));
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let mut path = search(&c, &stop);
+    assert!(path.sources(&[0.], 0.125, 0.).is_err());
+    let x = path.lane(&[0.], 6)?;
+    assert!((x[0] - 0.65).abs() < 1e-12);
+    assert!(c.dc_residual(0., &x)?[0].abs() < 1e-15);
+    Ok(())
+}
+
+#[test]
+fn gmin_release_continues_below_a_picosiemens_when_needed() -> Result<()> {
+    // The 1 pS shunt holds a 100 Tohm node near 1 V. The clean
+    // correction exceeds the watchdog's 100 one-volt updates.
+    let c = one_port(|x| (1e-14 * (x - 120.), 1e-14))?;
+    let stop = AtomicBool::new(false);
+    let path = search(&c, &stop);
+    let shunted = path.newton(
+        &[0.],
+        DcTerms {
+            g: 1e-12,
+            ..DcTerms::CLEAN
+        },
+    )?;
+    assert!(path.newton(&shunted, DcTerms::CLEAN).is_err());
+    let x = path.gmin(&[0.], 1e-3)?;
+    assert!((x[0] - 120.).abs() < 1e-10);
+    Ok(())
+}
+
+#[test]
+fn arclength_retries_an_out_of_domain_predictor() -> Result<()> {
+    // With ds=0.5 the third predictor reaches 3/(2 sqrt(2)) > 1.05.
+    let c = one_port(|x| {
+        if x > 1.05 {
+            (f64::NAN, f64::NAN)
+        } else {
+            (x - 1., 1.)
+        }
+    })?;
+    let stop = AtomicBool::new(false);
+    let mut accepted = Vec::new();
+    let x = search(&c, &stop).arclength(&[0.], 0.5, |a| accepted.push(a))?;
+    assert!(accepted.len() > 3 && accepted.iter().all(|&a| a <= 1.05));
+    assert_eq!(x, [1.]);
     Ok(())
 }

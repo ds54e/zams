@@ -118,7 +118,7 @@ pub(super) fn ratio(deck: &LoadedDeck, flags: &Flags) -> Result<Option<Ratio>> {
     ))
 }
 
-fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Parameter> {
+pub(super) fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Parameter> {
     parameters
         .into_iter()
         .map(|p| match p {

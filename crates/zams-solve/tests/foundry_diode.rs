@@ -63,7 +63,7 @@ fn ihp_area_and_sidewall_dc_ac_and_conservation() -> Result<()> {
         ),
     ] {
         for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
-            let c = build(&format!("* intrinsic junction\n.temp {t}\nVx a k {v} AC 1\nVk k 0 .125\nD1 a k dm {geometry}\n.model dm D({params})"))?;
+            let c = build(&format!("* intrinsic junction\n.options gmin=1e-30\n.temp {t}\nVx a k {v} AC 1\nVk k 0 .125\nD1 a k dm {geometry}\n.model dm D({params})"))?;
             let a = c.node("a").unwrap().0;
             let k = c.node("k").unwrap().0;
             let branch = c.branch("vx").unwrap().0;
@@ -254,7 +254,7 @@ fn breakdown_uses_both_calibrated_junctions_with_explicit_rsw() -> Result<()> {
 fn omitted_sidewall_emission_is_unity_in_voltage_and_temperature_laws() -> Result<()> {
     // ngspice-47 @d1[id] with explicit NS=1, V(a)=0.15 and GMIN=1e-30.
     for (temp, expected) in [(37., 1.6367634334130076e-12), (67., 1.385290945465382e-11)] {
-        let c = spice(&format!("* sidewall\n.temp {temp}\nD1 a 0 dm pj=2\n.model dm D(is=0 jsw=3e-15 n=2 tnom=37 eg=.7 xti=3.5)"))?;
+        let c = spice(&format!("* sidewall\n.options gmin=1e-30\n.temp {temp}\nD1 a 0 dm pj=2\n.model dm D(is=0 jsw=3e-15 n=2 tnom=37 eg=.7 xti=3.5)"))?;
         let a = c.node("a").unwrap().0;
         let mut bias = c.initial();
         bias[a] = 0.15;
@@ -292,7 +292,7 @@ fn flicker_and_high_injection_match_parallel_unit_diodes() -> Result<()> {
             unit_current
         };
         for instances in ["D1 a 0 dm m=2", "D1 a 0 dm\nD2 a 0 dm"] {
-            let c = spice(&format!("* parallel junctions\nV1 a 0 {bias} AC 1\n{instances}\n.model dm D(is=1e-18 ik={ik} tt=1n kf=.25 af=1.5)"))?;
+            let c = spice(&format!("* parallel junctions\n.options gmin=0\nV1 a 0 {bias} AC 1\n{instances}\n.model dm D(is=1e-18 ik={ik} tt=1n kf=.25 af=1.5)"))?;
             let a = c.node("a").unwrap().0;
             let branch = c.branch("v1").unwrap();
             let mut x = c.initial();
@@ -313,7 +313,7 @@ fn unit_area_standard_diode_preserves_is_sensitivity() -> Result<()> {
     for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
         for instance in ["area=1", "m=1", "area=1 m=1"] {
             let c = build(&format!(
-                "* standard diode\nV1 a 0 .2\nD1 a 0 dm {instance}\n.model dm D(is=1e-14)"
+                "* standard diode\n.options gmin=0\nV1 a 0 .2\nD1 a 0 dm {instance}\n.model dm D(is=1e-14)"
             ))?;
             let table = c.dc_sensitivity(
                 (c.branch("v1").unwrap(), zams_solve::GROUND),
@@ -331,6 +331,44 @@ fn unit_area_standard_diode_preserves_is_sensitivity() -> Result<()> {
             );
             assert!(table.points[0].output.re < 0.);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_junction_flicker_uses_total_unit_current() -> Result<()> {
+    let noise = |model: &str, instances: &str, af: i32, kf: f64| -> Result<_> {
+        let c = spice(&format!("* diode flicker\n.options gmin=0 reltol=1e-10\nI1 0 a 1m AC 1\n{instances}\n.model dm D(n=1 ns=1 {model} kf={kf} af={af})"))?;
+        let output = (c.node("a").unwrap(), zams_solve::GROUND);
+        let run =
+            |workers| c.noise_sweep_with_workers(&[1., 10.], output, "i1", workers, &Backend::Auto);
+        let serial = run(1)?;
+        for (a, b) in serial.iter().zip(run(20)?) {
+            assert_eq!(a.input_psd.to_bits(), b.input_psd.to_bits());
+            assert_eq!(a.output_psd.to_bits(), b.output_psd.to_bits());
+        }
+        Ok(serial.into_iter().map(|p| p.input_psd).collect::<Vec<_>>())
+    };
+    let split = "is=1e-14 jsw=1e-9";
+    let single = "D1 a 0 dm pj=10u";
+    for (af, kf) in [(2, 1e-12), (1, 1e-12), (2, 0.)] {
+        let combined = noise("is=2e-14 jsw=0", single, af, kf)?;
+        let divided = noise(split, single, af, kf)?;
+        let multiple = noise(split, "D1 a 0 dm pj=10u m=2", af, kf)?;
+        let parallel = noise(split, "D1 a 0 dm pj=10u\nD2 a 0 dm pj=10u", af, kf)?;
+        for (i, hz) in [1., 10.].into_iter().enumerate() {
+            let shot = 2. * 1.602176634e-19 * 1e-3;
+            relative(divided[i], combined[i], 1e-10);
+            relative(divided[i], shot + kf * 1e-3_f64.powi(af) / hz, 1e-9);
+            relative(multiple[i], parallel[i], 1e-10);
+            relative(multiple[i], shot + 2. * kf * 5e-4_f64.powi(af) / hz, 1e-9);
+        }
+    }
+    // Separate, identical 10-ohm paths have independent flicker sources.
+    let series = noise("is=1e-14 jsw=1e-9 rs=10 rsw=100u", single, 2, 1e-12)?;
+    let reference = noise("is=1e-14 rs=10", "D1 a 0 dm\nD2 a 0 dm", 2, 1e-12)?;
+    for (a, b) in series.into_iter().zip(reference) {
+        relative(a, b, 1e-10);
     }
     Ok(())
 }

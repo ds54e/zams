@@ -178,6 +178,30 @@ fn checkpoint_rejects_edited_sources_and_unsupported_laws_before_sv_startup() {
 }
 
 #[test]
+fn vams_map_rejects_conditional_branches_before_loading_islands() {
+    for path in ["models/detect.vams", "models/filter.va"] {
+        let b = bench();
+        let source = String::from_utf8(b.bytes(path)).unwrap();
+        b.put(
+            path,
+            &format!(
+                "`include \"disciplines.vams\"\n  `ifdef ALT\n{source}\n`else\n{source}\n`endif\n"
+            ),
+        );
+        fs::remove_file(b.0.join("models/island.sp")).unwrap();
+        let out = b.run(&[&["cosim"], FLAGS, &["--sv-bin", "missing"]].concat());
+        assert!(!out.status.success());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains(&format!(
+                "{path}:2:3: unsupported preprocessor directive `ifdef ALT"
+            )),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn vams_requires_explicit_owners_and_matching_selectors() {
     let b = bench();
     for (from, to, error) in [

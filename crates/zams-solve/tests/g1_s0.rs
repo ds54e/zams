@@ -437,7 +437,16 @@ fn reference_contains_the_coupled_pll_measurement() {
 
 #[test]
 fn tier2_solver_step_sets_a_runner_temp_verdict() {
-    let workflow = include_str!("../../../.github/workflows/ci.yml");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+    let workflow = match std::fs::read_to_string(&path) {
+        Ok(workflow) => workflow,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping Tier 2 workflow check ({} absent)", path.display());
+            return;
+        }
+        Err(e) => panic!("Cannot read {}: {e}", path.display()),
+    };
     let step = workflow
         .split("      - ")
         .find(|step| step.contains("cd crates/zams-solve") && step.contains("--ignored"))

@@ -1,7 +1,6 @@
-//! White phase diffusion, band-limited timing jitter and DC-source pulling.
+//! Phase spectra, white diffusion, band-limited timing jitter and DC-source pulling.
 use super::{
-    autonomous, frequency_argument, quoted, scalar, Circuit, Flags, HarmonicBalance, LoadedDeck,
-    Result, Table,
+    autonomous, quoted, scalar, Circuit, Flags, HarmonicBalance, LoadedDeck, Result, Table,
 };
 use crate::{analysis::lti, scaled::Scaled};
 use std::{
@@ -11,13 +10,7 @@ use std::{
 use zams_solve::floquet::PhaseDiffusion;
 
 fn offsets(deck: &LoadedDeck, flags: &Flags) -> Result<Vec<f64>> {
-    let values = if let Some(s) = frequency_argument(flags, "--pnoise")? {
-        s.split(',')
-            .map(|v| scalar(v.trim()))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        lti::prepare_sweep(deck, "hbnoise", flags)?
-    };
+    let values = super::frequencies(deck, flags, "--pnoise", "hbnoise")?;
     if values.iter().any(|v| !v.is_finite() || *v < 0.) {
         return Err("phase noise offsets must be nonnegative and finite".into());
     }
@@ -114,9 +107,15 @@ pub(super) fn run(
         return Err("an offset grid requires --pnoise".into());
     }
 
+    let flicker = pnoise && crate::periodic::noise::flicker(deck, flags, "hbnoise")?;
+    if flicker && (flags.contains_key("--jitter-band") || flags.contains_key("--sens")) {
+        return Err("flicker phase spectra do not support --jitter-band or --sens".into());
+    }
     let circuit = deck.circuit()?;
     let grid = if pnoise {
-        crate::periodic::noise::validate_hb(deck, &circuit)?;
+        if !flicker {
+            crate::periodic::noise::validate_hb(deck, &circuit)?;
+        }
         if deck.rf.hb_readouts.get("hbnoise").is_some_and(|card| {
             card.source.is_some() || card.reference.is_some() || card.limit.is_some()
         }) {
@@ -132,6 +131,9 @@ pub(super) fn run(
     };
     let (_, hb, _) = autonomous::solve(deck, &circuit, flags, workers, &mut table.diagnostics)?;
     let f0 = hb.frequency_hz;
+    if let (true, Some((offsets, _))) = (flicker, &grid) {
+        return table.phase_spectrum(f0, offsets, |df| circuit.hb_auto_pnoise_at(&hb, df));
+    }
     let mut columns = if pnoise {
         vec![
             "offset_hz",

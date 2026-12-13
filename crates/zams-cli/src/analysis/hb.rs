@@ -4,12 +4,13 @@ mod conversion;
 mod noise;
 mod phase_noise;
 mod sensitivity;
+pub(super) use sensitivity::harmonics;
 mod sp;
 use super::{Flags, LoadedDeck, Result, Table};
 use crate::{expr::scalar, four::Spectrum, measure::Signal};
 pub(crate) use autonomous::{period_estimate, pss};
 use conversion::Orbit;
-use zams_solve::{Circuit, Complex64, HarmonicBalance, Node, GROUND};
+use zams_solve::{Circuit, Complex64, HarmonicBalance, Node, XfSource, GROUND};
 
 pub(super) const FLAGS: &[&str] = &[
     "--sp",
@@ -31,6 +32,7 @@ pub(super) const FLAGS: &[&str] = &[
     "--pac",
     "--pxf",
     "--pnoise",
+    "--flicker",
     "--top-k",
     "--spectrum",
     "--frequency",
@@ -60,7 +62,8 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
                   selects autonomous HB. CLI probe and grid options override card values.
   --autonomous --pnoise [DF[,DF...]]  SSB phase noise at offsets in Hz, with one-period
                   RMS jitter in seconds. Alternatively use --frequency or an offset sweep.
-                  Only white noise is supported. A declared 1/f process is an error.
+                  White diffusion is the default. With --flicker, report linearized phase
+                  and flicker PSD (rad^2/Hz) at positive offsets, without diffusion or jitter.
   --jitter-band LO,HI  Integrate twice the linear SSB spectrum over this offset band in Hz,
                   divide the RMS phase by 2*pi*f0, and report seconds. Defaults to the
                   offset span. A lower limit below the oscillator linewidth emits a warning.
@@ -97,7 +100,10 @@ phases are cosine-referenced to source time zero, and THD is in percent.
                   --top-k K ranks device and input sideband pairs, with omitted PSD.
                   An unreferenced --sideband filters the ranking. Thermal
                   densities use the deck temperature. half_band_psd retains |h| <= floor(K/2)
-                  before maxsideband filtering. Active 1/f is unsupported.
+                  before maxsideband filtering.
+  --flicker       Include cyclostationary 1/f device noise in PNoise totals (no ranking
+                  or sideband limits). Avoid singular DC translations. Also accepted as
+                  flicker=yes on Spectre hbnoise or .hbnoise V(out) DEC count start stop.
   --noise-truncation-tol X  Maximum relative difference between the full and half-band PSD
                   folds (default 0.01). Increase --harmonics to resolve the noise.
   --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
@@ -250,6 +256,9 @@ pub(super) fn run(
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    if flags.contains_key("--flicker") && mode != "--pnoise" {
+        return Err("--flicker requires HB PNoise".into());
+    }
     if mode == "--sp" {
         if auto || qp {
             return Err("--sp requires driven single-tone HB".into());
@@ -359,7 +368,10 @@ pub(super) fn run(
     } else {
         let (fund, k) = prepare(deck, flags)?;
         let harmonics = (mode == "--sens")
-            .then(|| sensitivity::harmonics(flags, k))
+            .then(|| {
+                let key = "--sens-harmonics";
+                harmonics(key, flags.get(key).map_or("1", String::as_str), k)
+            })
             .transpose()?;
         let periodic = circuit.harmonic_balance(fund, k).map_err(|e| {
             let message = e.to_string();
@@ -479,6 +491,7 @@ fn pac_table(
     let frequencies = frequencies(deck, flags, "--pac", analysis)?;
     let card = deck.rf.hb_readouts.get(analysis);
     let drive = crate::periodic::drive(
+        "HB PAC",
         deck,
         circuit,
         orbit.dimension(),
@@ -487,9 +500,6 @@ fn pac_table(
             .or_else(|| card.and_then(|c| c.source.as_ref()))
             .map(String::as_str),
     )?;
-    if drive.active_sources == 0 {
-        return Err("HB PAC requires a nonzero AC drive or --source NAME".into());
-    }
     let bands = orbit.bands(
         flags,
         card,
@@ -549,6 +559,9 @@ pub(super) fn parse_signal(deck: &LoadedDeck, label: &str) -> Result<Signal> {
 
 fn frequencies(deck: &LoadedDeck, flags: &Flags, mode: &str, analysis: &str) -> Result<Vec<f64>> {
     Ok(if let Some(value) = frequency_argument(flags, mode)? {
+        if mode == "--pnoise" {
+            return value.split(',').map(|v| scalar(v.trim())).collect();
+        }
         vec![scalar(value)?]
     } else {
         super::lti::prepare_sweep(deck, analysis, flags)?
@@ -565,7 +578,7 @@ fn frequency_argument<'a>(flags: &'a Flags, mode: &str) -> Result<Option<&'a str
     Ok(hz.or(frequency).map(String::as_str))
 }
 
-pub(super) fn quoted(value: &str, json: bool) -> String {
+pub(crate) fn quoted(value: &str, json: bool) -> String {
     if json {
         crate::quoted(value)
     } else {
@@ -573,11 +586,8 @@ pub(super) fn quoted(value: &str, json: bool) -> String {
     }
 }
 
-fn source_name<'a>(
-    deck: &'a LoadedDeck,
-    source: &'a zams_solve::XfSource,
-) -> (&'a str, &'static str) {
-    use zams_solve::XfSource::*;
+fn source_name<'a>(deck: &'a LoadedDeck, source: &'a XfSource) -> (&'a str, &'static str) {
+    use XfSource::*;
     match source {
         Voltage(s) => (deck.display_name(s), "V"),
         Current(s) => (deck.display_name(s), "A"),
@@ -629,6 +639,10 @@ fn pxf_table(
             .sources
             .iter()
             .enumerate()
+            // Keep indices into the full gain vector, including noise probes.
+            .filter(|(_, s)| {
+                !matches!(s, XfSource::Voltage(name) if deck.rf.line_meter_sources.contains(name))
+            })
             .map(|(i, s)| (i, source_name(deck, s)))
             .filter(|(_, (s, _))| source.is_none_or(|v| v.eq_ignore_ascii_case(s)))
             .collect();

@@ -47,17 +47,22 @@ pub(super) fn device(e: &SpiceElement, card: &ModelCard) -> Result<Extra> {
             _ => return Err(format!("unsupported MOS1 model parameter {key}").into()),
         }
     }
-    let mut multiplier = 1.;
+    let mut multiplier = None;
     for pair in e.args[1..].as_chunks::<2>().0 {
         let v = scalar(&pair[1])?;
         match pair[0].as_str() {
             "w" => m.w = v,
             "l" => m.l = v,
-            "m" => multiplier = v,
+            "m" | "$mfactor" => {
+                if multiplier.replace(v).is_some() {
+                    return Err("duplicate MOS1 instance multiplier".into());
+                }
+            }
             k => return Err(format!("unsupported MOS1 instance parameter {k}").into()),
         }
     }
     // Parallel instances add their channel current, charge and leakage.
+    let multiplier = multiplier.unwrap_or(1.);
     m.kp *= multiplier;
     m.cox *= multiplier;
     m.cgso *= multiplier;

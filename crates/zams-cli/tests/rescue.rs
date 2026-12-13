@@ -37,7 +37,9 @@ fn report(run: Output) -> String {
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    String::from_utf8(run.stdout).unwrap()
+    let json = String::from_utf8(run.stdout).unwrap();
+    assert!(json.starts_with(r#"{"schema_version":1,"#));
+    json
 }
 
 // Closed-form solution of the example's first-order linear ramp then hold.
@@ -68,6 +70,21 @@ fn rc_score(input: f64, policy: u8) -> (u16, u8) {
         }
     }
     (code.abs_diff(input.floor() as u16), ticks)
+}
+
+#[test]
+fn rescue_documents_the_cold_start_reference_and_requires_icarus() {
+    let f = Fixture::new();
+    let help = f.run(&["--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    for text in [help.as_str(), include_str!("../examples/rescue.md")] {
+        assert!(text.contains("ngspice-47") && text.contains("Icarus"));
+        assert!(text.contains("internal cold-start reference"));
+    }
+    let run = f.run(&["--demo", "--sv-backend", "xezim"]);
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("rescue supports only the icarus"));
 }
 
 #[test]

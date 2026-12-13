@@ -4,6 +4,8 @@ mod diff_stb;
 mod osdi_dir;
 #[path = "k1_lti/pstb.rs"]
 mod pstb;
+#[path = "k1_lti/pz.rs"]
+mod pz;
 #[path = "k1_lti/typed_laplace.rs"]
 mod typed_laplace;
 
@@ -294,6 +296,13 @@ fn directed_gain_resolves_high_gain_and_reciprocal_bridge() {
         assert!(phasor(&row).abs() < 1e-8);
         assert!(row[5..].iter().all(|v| v.is_nan()));
     }
+    // An isolated active element disables the passive RLC shortcut. The
+    // reciprocal bridge still has zero directed gain up to cancellation noise.
+    let mixed = passive.replace("Rp p", "Vdrive in 0 1\nGload in 0 in 0 1m\nRp p");
+    let rows = bench.cli(&mixed, "stb", &[]);
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().all(|row| phasor(row).abs() < 1e-8));
+    assert!(rows.windows(2).all(|w| (w[1][4] - w[0][4]).abs() <= 180.));
 }
 
 const THREE_POLES: &str = "three identical buffered poles
@@ -311,6 +320,39 @@ C3 f 0 1u
 Gforward p 0 f 0 8m
 Vprobe p n 0
 .stb Vprobe dec 100 1 100k";
+
+#[test]
+fn stb_and_mc_interpolate_crossings_from_dc() {
+    let bench = Bench::new("dc-crossings");
+    let deck = THREE_POLES.replace("dec 100 1 100k", "lin 2 0 1000");
+    let rows = bench.cli(&deck, "stb", &[]);
+    let (dc, end) = (&rows[0], &rows[1]);
+    let unity = end[0] * dc[3].ln() / (dc[3].ln() - end[3].ln());
+    let phase = end[0] * -180. / end[4];
+    assert!((end[5] - unity).abs() < 1e-12);
+    assert!((end[7] - phase).abs() < 1e-12);
+
+    let json =
+        |threads| success(bench.output(&deck, "stb", &["--format", "json", "--threads", threads]));
+    let serial = json("1");
+    assert_eq!(serial, json("20"));
+    assert!(!serial.contains("NaN"));
+    let grid = [
+        "--start", "0", "--stop", "1000", "--points", "2", "--scale", "lin", "--format", "json",
+    ];
+    assert_eq!(serial, success(bench.output(THREE_POLES, "stb", &grid)));
+    for (probe, expected) in [("unity_gain_hz", end[5]), ("phase_crossing_hz", end[7])] {
+        let mc = success(bench.output(
+            &deck,
+            "mc",
+            &["--analysis", "stb", "--probe", probe, "--runs", "2"],
+        ));
+        assert_eq!(
+            mc,
+            format!("run,status,{probe}\n0,ok,{expected}\n1,ok,{expected}\n")
+        );
+    }
+}
 
 #[test]
 fn three_pole_loop_reports_both_interpolated_margins() {
@@ -756,3 +798,139 @@ fn laplace_ideal_drive_adds_exactly_zero_noise() {
 
 #[path = "k1_lti/trannoise.rs"]
 mod trannoise;
+
+#[test]
+fn late_stb_sweep_and_mc_keep_the_low_frequency_phase_branch() {
+    let bench = Bench::new("late-stb");
+    let deck = THREE_POLES
+        .replace("8m", "2")
+        .replace("100 1 100k", "100 1k 10k");
+    let rows = bench.cli(&deck, "stb", &[]);
+    assert_eq!(rows.len(), 101);
+    assert_eq!(rows[0][0], 1e3);
+    assert!(rows
+        .iter()
+        .all(|r| r[4] < -180. && r[7].is_nan() && r[8].is_nan()));
+    let pm = rows.iter().find(|r| r[6].is_finite()).unwrap()[6];
+    let expected = 180. - 3. * 99_f64.sqrt().atan().to_degrees();
+    assert!((pm - expected).abs() < 0.01, "{pm}");
+    let mc = success(bench.output(&deck, "mc", &["--analysis", "stb", "--runs", "2"]));
+    for row in mc.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        assert_eq!(fields[1], "ok");
+        assert_eq!(fields[2].parse::<f64>().unwrap(), pm);
+    }
+}
+
+fn resonant_loop(r: &str, l: &str, c: &str) -> String {
+    format!(
+        "resonant loop
+Rp p 0 1k
+Rn n 0 1k
+E1 a 0 n 0 1
+R1 a a1 {r}
+L1 a1 b {l}
+C1 b 0 {c}
+E2 c 0 b 0 1
+R2 c c1 {r}
+L2 c1 d {l}
+C2 d 0 {c}
+Gforward p 0 d 0 8m
+Vprobe p n 0"
+    )
+}
+
+#[test]
+fn late_stb_sweep_tracks_a_full_turn_through_high_q_resonance() {
+    let bench = Bench::new("resonant-stb");
+    // Two buffered series RLC sections, each with sqrt(L/C)/R = 10.
+    let deck = resonant_loop("10", "1m", "100n");
+    check_resonant_phase(&bench, &deck, 1e-10, &[18000, 90000, 100000]);
+}
+
+#[test]
+fn stb_refines_q100_turn_inside_the_requested_grid() {
+    let bench = Bench::new("q100-in-band");
+    let deck = resonant_loop("1", "10m", "1u");
+    let rows = bench.cli(
+        &format!("{deck}\n.stb Vprobe dec 10 1400 14000"),
+        "stb",
+        &[],
+    );
+    assert_eq!(rows.len(), 11);
+    for (i, row) in rows.iter().enumerate() {
+        let hz = 1400. * 10_f64.powf(i as f64 / 10.);
+        assert!((row[0] - hz).abs() < 1e-9);
+        let w = TAU * hz;
+        let phase = -2. * (w * 1e-6).atan2(1. - w * w * 1e-8).to_degrees();
+        assert!((row[4] - phase).abs() < 1e-7, "{row:?} vs {phase}");
+        assert_eq!(row[7].is_finite(), i == 1);
+    }
+    // Only the requested endpoints bracket the reported -180 degree crossing.
+    let u = (-180. - rows[0][4]) / (rows[1][4] - rows[0][4]);
+    let crossing = rows[0][0] * (rows[1][0] / rows[0][0]).powf(u);
+    assert!((rows[1][7] - crossing).abs() < 1e-9);
+}
+
+#[test]
+fn mc_stb_refines_q100_turn_between_batches() {
+    let bench = Bench::new("q100-batches");
+    // The resonance is between samples 32 and 33 (1555 and 1605 Hz).
+    let deck = format!(
+        "{}\n.stb Vprobe lin 33 5 1605",
+        resonant_loop("1", "10m", "1u")
+    );
+    let mc = success(bench.output(
+        &deck,
+        "mc",
+        &["--analysis", "stb", "--probe", "phase_deg", "--runs", "2"],
+    ));
+    let w = TAU * 1605.;
+    let expected = -2. * (w * 1e-6).atan2(1. - w * w * 1e-8).to_degrees();
+    assert_eq!(mc.lines().count(), 3);
+    for row in mc.lines().skip(1) {
+        let phase: f64 = row.split(',').nth(2).unwrap().parse().unwrap();
+        assert!((phase - expected).abs() < 1e-7, "{row} vs {expected}");
+    }
+}
+
+#[test]
+fn stb_warmup_resolves_hidden_and_undersampled_q100_turns() {
+    let bench = Bench::new("q100-stb");
+    let deck = resonant_loop("1", "10m", "1u");
+    // At 1700 Hz the bracketing gains look alike. At 5000 Hz even eight
+    // subdivisions leave a phase step greater than 180 degrees.
+    check_resonant_phase(&bench, &deck, 1e-8, &[1700, 1750, 5000, 90000]);
+}
+
+fn check_resonant_phase(bench: &Bench, deck: &str, lc: f64, starts: &[i32]) {
+    for &start in starts {
+        let rows = bench.cli(
+            &format!("{deck}\n.stb Vprobe dec 10 {start} {}", start * 10),
+            "stb",
+            &[],
+        );
+        assert_eq!(rows.len(), 11);
+        assert_eq!(rows[0][0], f64::from(start));
+        for row in rows {
+            let w = TAU * row[0];
+            let expected = -2. * (w * 1e-6).atan2(1. - w * w * lc).to_degrees();
+            assert!((row[4] - expected).abs() < 1e-7, "{row:?} vs {expected}");
+            assert!(row[7].is_nan() && row[8].is_nan());
+        }
+    }
+}
+
+#[test]
+fn stb_warmup_reports_unresolved_turn_at_refinement_limit() {
+    let bench = Bench::new("unresolved-stb");
+    let deck = resonant_loop("1u", "10m", "1u");
+    let result = bench.output(
+        &format!("{deck}\n.stb Vprobe dec 10 1700 17000"),
+        "stb",
+        &[],
+    );
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(error.contains("unresolved STB phase"), "{error}");
+}

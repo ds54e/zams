@@ -28,8 +28,19 @@ struct Writer {
 
 impl Writer {
     fn model(&mut self, name: &str, card: &ModelCard, shifts: Vec<Axis>) -> Result<()> {
-        writeln!(self.text, ".model {name} {}", card.model_type)?;
+        // The same level-54 card selects native BSIM4 in ngspice and ECL in zams.
+        let ecl = card.model_type == "bsim4_ecl";
+        if ecl {
+            let pmos = card.numeric.iter().any(|(k, v)| k == "type" && *v < 0.);
+            let kind = if pmos { "pmos" } else { "nmos" };
+            writeln!(self.text, ".model {name} {kind} level=54")?;
+        } else {
+            writeln!(self.text, ".model {name} {}", card.model_type)?;
+        }
         for (key, value) in &card.numeric {
+            if ecl && matches!(key.as_str(), "type" | "level") {
+                continue;
+            }
             if !shifts.iter().any(|axis| axis.spec.name == *key) {
                 writeln!(self.text, "+ {key}={value:e}")?;
             }
@@ -194,7 +205,12 @@ impl WitnessDeck {
                     w.model(&private, card, model_shifts)?;
                     private
                 };
-                write!(w.text, "n.{} {} {name}", e.name, e.nodes.join(" "))?;
+                let prefix = if card.model_type == "bsim4_ecl" {
+                    'm'
+                } else {
+                    'n'
+                };
+                write!(w.text, "{prefix}.{} {} {name}", e.name, e.nodes.join(" "))?;
                 for [key, val] in params.as_chunks::<2>().0 {
                     if !instance_shifts.iter().any(|axis| axis.spec.name == *key) {
                         write!(w.text, " {key}={val}")?;

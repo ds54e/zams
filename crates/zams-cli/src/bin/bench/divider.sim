@@ -1,0 +1,12 @@
+DC divider
+load "resistor.osdi"
+model res resistor
+model vs vsource
+v1 (in 0) vs dc=1
+r1 (in out) res r=1k
+r2 (out 0) res r=1k
+control
+  save v(out)
+  sweep vin instance="v1" parameter="dc" from=0 to=1 mode="lin" points=1001
+    analysis dc1 op
+endc

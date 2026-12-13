@@ -603,9 +603,15 @@ impl SsE2l {
         }
     }
     fn flush(&mut self, t: f64) -> Option<Crossing> {
-        let (due, value) = self.pending.filter(|(due, _)| *due <= t)?;
+        let (due, value) = self.pending?;
+        // The interval endpoint and crossing + dwell can be different
+        // roundings of the same instant. Complete the dwell before the
+        // next interval can cancel it, without publishing past the cut.
+        if !due.is_finite() || due > t.next_up().next_up() {
+            return None;
+        }
         let previous = self.state;
-        let edge = self.emit(due, value);
+        let edge = self.emit(due.min(t), value);
         (self.publishes(value)
             && !(self.vams.is_some() && previous == Logic::X && !self.initial_above))
             .then_some(edge)
@@ -852,6 +858,21 @@ mod tests {
                 ordinal: 1,
             },
         )
+    }
+
+    #[test]
+    fn dwell_completes_at_a_rounded_interval_endpoint() {
+        for target in [Logic::High, Logic::X] {
+            let mut g = ratio_receiver();
+            g.initialize(&[0., 1., 0.]);
+            g.tx = if target == Logic::High { 2e-12 } else { 1e-12 };
+            g.tx_x = 2e-12;
+            g.request(3e-12, target);
+            assert!(g.flush(4.999999e-12).is_none());
+            let edge = g.flush(5e-12).unwrap();
+            assert_eq!((edge.time, edge.value), (5e-12, target));
+            assert!(g.flush(6e-12).is_none());
+        }
     }
 
     #[test]

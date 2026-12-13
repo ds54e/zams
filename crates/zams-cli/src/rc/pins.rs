@@ -23,6 +23,34 @@ pub(crate) struct PinBindings<'a> {
 }
 
 impl Network {
+    // A coupling can reference a lumped pin before its *D_NET has appeared.
+    // Rewrite endpoints only after matching mirrored SPEF coupling records.
+    pub(super) fn resolve_aliases(&mut self, spef: bool) {
+        if self.aliases.is_empty() {
+            return;
+        }
+        let canonical = |id| self.aliases.get(&id).copied().unwrap_or(id);
+        for pin in &mut self.pins {
+            pin.node = canonical(pin.node);
+        }
+        self.ports = self.ports.iter().copied().map(canonical).collect();
+        for port in self.formal_ports.iter_mut().flatten() {
+            *port = canonical(*port);
+        }
+        self.capacitors.retain_mut(|(p, n, _)| {
+            let was_self = p == n;
+            *p = canonical(*p);
+            *n = canonical(*n);
+            !spef || was_self || p != n
+        });
+        if !spef {
+            for (p, n, _) in &mut self.resistors {
+                *p = canonical(*p);
+                *n = canonical(*n);
+            }
+        }
+    }
+
     pub(crate) fn has_pins(&self) -> bool {
         !self.pins.is_empty()
     }

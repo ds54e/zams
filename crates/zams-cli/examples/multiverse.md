@@ -4,7 +4,7 @@ Run from the workspace root with the KT-5 OSDI bundle installed under
 `third_party/osdi`, or set `ZAMS_OSDI_DIR` to the bundle's absolute path.
 
 ```sh
-cargo run --offline --release -p zams-cli -- multiverse --demo > branches.csv
+cargo run --offline --release -p zams-cli --bin zams -- multiverse --demo > branches.csv
 ```
 
 The LDO model has a 10 Ω output resistance and 100 pF of decoupling. Its

@@ -80,6 +80,50 @@ pub(crate) fn eg_value(tail: &str) -> Option<&str> {
 }
 
 impl Extra {
+    // Local branches carry the sum over parallel copies. Evaluate the law
+    // with per-copy inputs, then sum only current outputs.
+    pub(crate) fn apply_multiplicity(&mut self, m: f64) -> Result<()> {
+        match self {
+            Self::Behavior { kind, expr, .. } => {
+                expr.bind(&mut |input| match input {
+                    Expr::Current(_) => Ok(Expr::Op(
+                        "/".into(),
+                        Box::new(input.clone()),
+                        Box::new(Expr::Number(m)),
+                    )),
+                    _ => Ok(input.clone()),
+                })?;
+                if matches!(kind, BehaviorKind::Current) {
+                    let law = std::mem::replace(expr, Expr::Number(0.));
+                    *expr = Expr::Op("*".into(), Box::new(law), Box::new(Expr::Number(m)));
+                }
+            }
+            Self::Linear {
+                voltage,
+                control,
+                gain,
+                ..
+            } => {
+                match (control, *voltage) {
+                    (Control::Voltage { .. }, false) => *gain *= m,
+                    (Control::Current(_), true) => *gain /= m,
+                    // For F the input and output factors cancel exactly.
+                    _ => (),
+                }
+                if !gain.is_finite() {
+                    return Err("non-finite multiplied gain".into());
+                }
+            }
+            Self::Laplace {
+                voltage: false,
+                transfer,
+                ..
+            } => transfer.multiply_gain(m)?,
+            _ => (),
+        }
+        Ok(())
+    }
+
     pub fn parse(
         name: &str,
         cmd: &str,

@@ -174,6 +174,19 @@ impl Circuit {
         // A failed local tangent can still be recovered by the full-system paths.
         let mut seed = None;
         if self.traits().nl_static && self.dc_blocks().is_ok_and(|b| b.len() > 1) {
+            // Each local SCC iteration samples the entire netlist. On a
+            // fragmented extraction, try the sparse full system once before
+            // paying for a separate global evaluation per load.
+            if guess.len() >= 2048 && self.dc_blocks()?.len() > 64 {
+                let direct = self.dc_newton(t, guess, backend, terms, &stop);
+                if direct.is_ok() {
+                    return direct;
+                }
+                self.native_restore(history)?;
+                if direct.as_ref().is_err_and(is_fatal_osdi_error) {
+                    return direct;
+                }
+            }
             match search.scc(guess) {
                 Ok(x) => seed = Some(x),
                 Err(e) if is_fatal_osdi_error(&e) => {
@@ -348,8 +361,23 @@ impl<'a> DcSearch<'a> {
             };
         }
         let x = match index % 5 {
-            0 => self.gmin(&seed, [1e-3, 1e-2, 1e-4, 1e-1][variant])?,
-            1 => self.sources(&seed, 0.125 / (variant + 1) as f64)?,
+            0 => return self.gmin(&seed, [1e-3, 1e-2, 1e-4, 1e-1][variant]),
+            1 => {
+                let step = 0.125 / (variant + 1) as f64;
+                match self.sources(&seed, step, 0.) {
+                    Ok(x) => x,
+                    // With all sources off, cutoff devices can leave floating
+                    // nodes. Keep the first portfolio round unchanged. On a
+                    // later lane ramp the sources under a temporary shunt, then
+                    // remove it at full bias from the last accepted point.
+                    Err(e) if variant == 0 || is_fatal_osdi_error(&e) => return Err(e),
+                    Err(_) => {
+                        let g = [0., 1e-3, 1e-4, 1e-5][variant];
+                        let x = self.sources(&seed, step, g)?;
+                        return self.reduce_gmin(x, g, self.terms);
+                    }
+                }
+            }
             2 => self.pta(&seed, [1e-9, 1e-10, 1e-8, 1e-7][variant])?,
             3 => return self.arclength(&seed, 0.125 / (variant + 1) as f64, |_| ()),
             _ => self.scc(&seed)?,
@@ -402,23 +430,41 @@ impl<'a> DcSearch<'a> {
         self.gmin_steps(seed, g, true)
     }
 
-    fn gmin_steps(&self, seed: &[f64], mut g: f64, watchdog: bool) -> Result<Vec<f64>> {
+    fn gmin_steps(&self, seed: &[f64], g: f64, watchdog: bool) -> Result<Vec<f64>> {
         let terms = DcTerms {
             watchdog,
             ..self.terms
         };
-        let mut x = self.newton(seed, DcTerms { g, ..terms })?;
+        let x = self.newton(seed, DcTerms { g, ..terms })?;
+        self.reduce_gmin(x, g, terms)
+    }
+
+    fn reduce_gmin(&self, mut x: Vec<f64>, mut g: f64, terms: DcTerms) -> Result<Vec<f64>> {
         let mut decades = 1.;
+        let mut floor = 1e-12;
         // Near an inverter's switching point a long cascade can amplify a
         // small conductance change enough to overflow its next tangent.
         // The 20k MOS baseline needs one 1/2048-decade limiter-only step
         // through that interval before full-decade progress resumes.
-        let min_decades = if watchdog { 1. / 128. } else { 1. / 2048. };
+        let min_decades = if terms.watchdog {
+            1. / 128.
+        } else {
+            1. / 2048.
+        };
         for _ in 0..2048 {
-            if g <= 1e-12 {
-                return Ok(x);
+            if g <= floor {
+                // A pS can still dominate a high-impedance node. If removing
+                // it in one Newton solve fails, continue from the shunted
+                // solution. Only the original equations can finish the lane.
+                match self.newton(&x, self.terms) {
+                    Err(e) if floor > 1e-18 && !is_fatal_osdi_error(&e) => {
+                        check_stop(self.stop)?;
+                        floor = 1e-18;
+                    }
+                    result => return result,
+                }
             }
-            let next = (g * 10f64.powf(-decades)).max(1e-12);
+            let next = (g * 10f64.powf(-decades)).max(floor);
             match self.newton(&x, DcTerms { g: next, ..terms }) {
                 Ok(y) => {
                     x = y;
@@ -438,15 +484,10 @@ impl<'a> DcSearch<'a> {
         Err(error("Gmin continuation step limit"))
     }
 
-    fn sources(&self, seed: &[f64], mut step: f64) -> Result<Vec<f64>> {
+    fn sources(&self, seed: &[f64], mut step: f64, g: f64) -> Result<Vec<f64>> {
         let mut alpha = 0.;
-        let mut x = self.newton(
-            seed,
-            DcTerms {
-                alpha,
-                ..self.terms
-            },
-        )?;
+        let terms = DcTerms { g, ..self.terms };
+        let mut x = self.newton(seed, DcTerms { alpha, ..terms })?;
         for _ in 0..2048 {
             if alpha >= 1. {
                 return Ok(x);
@@ -456,7 +497,7 @@ impl<'a> DcSearch<'a> {
                 &x,
                 DcTerms {
                     alpha: next,
-                    ..self.terms
+                    ..terms
                 },
             ) {
                 Ok(y) => {
@@ -466,18 +507,18 @@ impl<'a> DcSearch<'a> {
                 }
                 Err(e)
                     if self.stop.load(Ordering::Relaxed)
-                        || step <= 1e-6
+                        || next - alpha <= 1e-6
                         || is_fatal_osdi_error(&e) =>
                 {
                     return Err(e)
                 }
-                Err(_) => step *= 0.5,
+                Err(_) => step = (next - alpha) * 0.5,
             }
         }
         Err(error("source continuation step limit"))
     }
 
-    fn rosenbrock_step(&self, x: &[f64], r: &[f64], h: f64) -> Result<Vec<f64>> {
+    fn rosenbrock_step(&self, x: &[f64], r: &[f64], h: f64) -> Result<(Vec<f64>, Vec<f64>)> {
         let j = self.tangent(x)?;
         // Compact models can suppress storage in ANALYSIS_STATIC. Load the
         // dynamic charge Jacobian at the same bias, time and callback history.
@@ -508,7 +549,7 @@ impl<'a> DcSearch<'a> {
         check_stop(self.stop)?;
         Factorization::with_workers(&a, self.backend, self.workers)?
             .solve(&a, &rhs)
-            .map(|(d, _)| d)
+            .map(|(d, _)| (j.product(&d), d))
     }
 
     /// One linear solve per Rosenbrock-Euler attempt, (J_F + J_Q/h) d = -F.
@@ -527,7 +568,7 @@ impl<'a> DcSearch<'a> {
                     return Err(e.clone());
                 }
             }
-            if let Ok(d) = step {
+            if let Ok((jd, d)) = step {
                 let alpha = 1. / self.circuit.excursion(&d).max(1.);
                 let trial: Vec<_> = x.iter().zip(d).map(|(v, d)| v + alpha * d).collect();
                 let sample = self.sample(&trial);
@@ -539,8 +580,25 @@ impl<'a> DcSearch<'a> {
                 if let Ok((next, s)) = sample {
                     let before = norm(&r);
                     let after = norm(&next);
-                    if after < before {
-                        h = (h * (before / after).clamp(1.25, 8.)).min(1e9);
+                    // Regeneration initially increases |F| on the way out of
+                    // a negative-conductance region. Follow that motion only
+                    // while the tangent predicts it accurately. Limit growth
+                    // per step and keep h small until the residual turns over.
+                    let defect = next
+                        .iter()
+                        .zip(&r)
+                        .zip(jd)
+                        .fold(0_f64, |e, ((b, a), j)| e.hypot((b - a) - alpha * j));
+                    let rising = after > before && after <= 1.25 * before && defect < 0.1 * before;
+                    if after < before || rising {
+                        let growth = if rising {
+                            (1.1 * before / after).clamp(0.8, 1.1)
+                        } else if defect > 0.75 * before {
+                            0.5
+                        } else {
+                            (before / after).clamp(1.25, 8.)
+                        };
+                        h = (h * growth).min(1e9);
                         (x, r, scale) = (trial, next, s);
                         continue;
                     }
@@ -646,7 +704,17 @@ impl<'a> DcSearch<'a> {
             let mut param = lambda + ds * dl;
             let mut converged = false;
             for _ in 0..12 {
-                let (mut h, scale) = self.sample(&y)?;
+                // The predictor can overshoot the model's finite domain.
+                // Backtrack from the accepted point just as for a failed
+                // corrector, without swallowing cancellation or fatal errors.
+                let (mut h, scale) = match self.sample(&y) {
+                    Ok(sample) => sample,
+                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                    Err(_) => {
+                        check_stop(self.stop)?;
+                        break;
+                    }
+                };
                 for (v, a) in h.iter_mut().zip(&anchor) {
                     *v -= (1. - param) * a;
                 }
@@ -677,23 +745,29 @@ impl<'a> DcSearch<'a> {
                 }
                 param += delta[x.len()];
             }
-            if converged {
+            if converged && param < 1. {
                 accepted(param);
-                if param >= 1. {
-                    let frac = (1. - lambda) / (param - lambda);
-                    let endpoint: Vec<_> =
-                        x.iter().zip(&y).map(|(v, w)| v + frac * (w - v)).collect();
-                    return self.newton(&endpoint, self.terms);
-                }
                 x = y;
                 lambda = param;
                 tangent = direction;
                 ds = (1.4 * ds).min(0.5);
-            } else {
-                ds *= 0.5;
-                if ds < 1e-8 {
-                    break;
+                continue;
+            }
+            if converged {
+                let frac = (1. - lambda) / (param - lambda);
+                let endpoint: Vec<_> = x.iter().zip(&y).map(|(v, w)| v + frac * (w - v)).collect();
+                match self.newton(&endpoint, self.terms) {
+                    Ok(root) => {
+                        accepted(param);
+                        return Ok(root);
+                    }
+                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                    Err(_) => check_stop(self.stop)?,
                 }
+            }
+            ds *= 0.5;
+            if ds < 1e-8 {
+                break;
             }
         }
         Err(error("pseudo-arclength path did not reach full bias"))

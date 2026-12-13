@@ -580,6 +580,7 @@ impl PassiveModel {
             direct: dc.into_iter().map(|v| v.re).collect(),
             modes: Vec::new(),
             scale: 1.,
+            through: None,
             rlgc: Some(Box::new(Distributed {
                 line: line.clone(),
                 reference: z0,
@@ -831,18 +832,37 @@ impl RlgcLine {
         if hz.windows(2).any(|p| (p[1] - p[0]) * flight >= 0.5) {
             return Err(error("frequency grid does not resolve RLGC flight times"));
         }
+        // C is C_inf for a Debye dielectric. Its wavefront precedes the
+        // low-frequency flight used above to check the sampling grid.
+        let dispersive = ds.is_some_and(|d| d.delta_c[0] != 0.)
+            || self.rs.iter().chain(&self.gd).any(|v| v[0] != 0.);
+        let (native, td) = if dispersive {
+            self.scalar_impedance_delay()
+        } else {
+            (z0, 0.)
+        };
+        if dispersive && !(td > 0. && td.is_finite() && native > 0. && native.is_finite()) {
+            return Err(error("unrepresentable RLGC impedance or delay"));
+        }
+        // Fit at native impedance so the rational core need not approximate
+        // the repeated round trips caused by a reference mismatch.
         let n = 2;
         let mut data = Vec::with_capacity(hz.len() * n * n);
         for &f in hz {
-            data.extend(self.response(1, f, z0, ds)?);
+            data.extend(self.response(1, f, native, ds)?);
         }
-        let delays = vec![0.; n];
+        let through = dispersive.then(|| super::Through {
+            td,
+            mismatch: (native - z0) / (native + z0),
+            dc: data[1].re,
+        });
+        let delays = [td * 0.5; 2];
 
         // Retry the LTRA card's automatic order on the same physical data.
         // Different orders can have different out-of-band feedthrough.
         let mut failure = error("unresolved RLGC fit");
         for order in orders {
-            let model = match PassiveModel::fit(n, hz, &data, order, Some(&delays)) {
+            let model = match super::fit::fit(n, hz, &data, order, Some(&delays), through) {
                 Ok(model) => model,
                 Err(e) => {
                     failure = e;
@@ -874,15 +894,24 @@ impl RlgcLine {
                     .zip(exact)
                     .all(|(&a, &b)| (a - b).abs() <= 2e-3)
             };
-            if !hz
-                .iter()
-                .zip(data.chunks_exact(n * n))
-                .all(|(&f, s)| agrees(f, s))
-            {
+            let mut resolved = true;
+            for (&f, s) in hz.iter().zip(data.chunks_exact(n * n)) {
+                let external;
+                let exact = if native == z0 {
+                    s
+                } else {
+                    external = self.response(1, f, z0, ds)?;
+                    &external
+                };
+                if !agrees(f, exact) {
+                    resolved = false;
+                    break;
+                }
+            }
+            if !resolved {
                 failure = error("unresolved RLGC fit on sample grid");
                 continue;
             }
-            let mut resolved = true;
             'grid: for interval in hz.windows(2) {
                 for fraction in [0.25, 0.5, 0.75] {
                     let f = interval[0] + (interval[1] - interval[0]) * fraction;
@@ -904,6 +933,71 @@ impl RlgcLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispersive_transmission_waits_for_the_high_frequency_front() -> Result<()> {
+        use crate::passive::WaveState;
+        let dielectric = DjordjevicSarkar {
+            f_low: 1e6,
+            f_high: 1e10,
+            delta_c: vec![10e-12],
+        };
+        for (rs, gd, ds) in [
+            (1e-5, 0., None),
+            (0., 1e-14, None),
+            (0., 0., Some(&dielectric)),
+        ] {
+            let mut line = RlgcLine::single(1., 10., 250e-9, 0., 100e-12);
+            line.rs = Some(vec![rs]);
+            line.gd = Some(vec![gd]);
+            let RlgcModel::Fitted { model, .. } = line.transient_model(ds)? else {
+                panic!()
+            };
+            let td = 5e-9;
+            assert_eq!(model.delays(), &[td * 0.5; 2]);
+            assert_eq!(model.passivity_scale(), 1.);
+            for launch in [0, 1] {
+                let mut state = WaveState::new(model.clone());
+                let mut u = [0.; 2];
+                u[launch] = 1.;
+                for fraction in [0.13, 0.57, 0.96, 1.] {
+                    let y = state.advance(fraction * td, &u)?;
+                    assert_eq!(y[1 - launch], 0.);
+                    assert!(y[launch].abs() > 1e-5);
+                }
+                assert!(state.advance(1.03 * td, &u)?[1 - launch] > 0.2);
+                assert!(state.supplied_energy() > 0.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coupled_dispersive_loss_keeps_a_passive_transient() -> Result<()> {
+        let pair = |d, m| vec![d, m, m, d];
+        for (rs, gd) in [(1e-3, 0.), (0., 1e-12)] {
+            let line = RlgcLine {
+                length: 0.1,
+                r: pair(20., 0.),
+                l: pair(250e-9, 40e-9),
+                g: pair(0.004, 0.),
+                c: pair(100e-12, -10e-12),
+                rs: Some(pair(rs, 0.)),
+                gd: Some(pair(gd, 0.)),
+            };
+            let RlgcModel::Modal(modes) = line.transient_model(None)? else {
+                panic!()
+            };
+            for (_, mode) in modes.modes() {
+                let RlgcModel::Fitted { model, .. } = mode else {
+                    panic!()
+                };
+                assert_eq!(model.passivity_scale(), 1.);
+                assert!(model.delays().iter().all(|&t| t > 0.));
+            }
+        }
+        Ok(())
+    }
 
     fn three_conductors() -> RlgcLine {
         let identity = vec![1., 0., 0., 0., 1., 0., 0., 0., 1.];

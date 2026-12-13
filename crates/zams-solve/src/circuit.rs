@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use zams_osdi::SlotClass;
 #[path = "hb.rs"]
 mod hb;
+pub(crate) use hb::continue_from;
 #[cfg(test)]
 pub(crate) use hb::fft;
 pub use hb::{
@@ -140,6 +141,17 @@ pub struct PulseWaveform {
 }
 
 impl PulseWaveform {
+    fn active_duration(&self) -> f64 {
+        // Decimal conversion and two additions can put an exactly full
+        // pulse a few ulps above the period. Use the same edge everywhere.
+        let end = self.rise + self.width + self.fall;
+        if end > self.period && end - self.period <= 4. * f64::EPSILON * self.period {
+            self.period
+        } else {
+            end
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.lo.is_finite()
             && self.hi.is_finite()
@@ -149,7 +161,7 @@ impl PulseWaveform {
             && self.fall > 0.
             && self.width >= 0.
             && self.period.is_finite()
-            && self.period >= self.rise + self.width + self.fall
+            && self.period >= self.active_duration()
     }
 
     fn points(&self, t: f64) -> [(f64, f64); 5] {
@@ -164,7 +176,7 @@ impl PulseWaveform {
         let start = cycle_start(k);
         let next = cycle_start(k + 1.);
         let high = self.rise + self.width;
-        let end = high + self.fall;
+        let end = self.active_duration();
         let edge = |offset: f64| {
             if offset == self.period {
                 next
@@ -264,6 +276,7 @@ struct Diode {
     af: f64,
     series_resistor: Option<usize>,
     breakdown: Option<Breakdown>,
+    cap_scale: Option<Box<crate::device::DepletionScale>>,
     nominal_is: f64,
     nominal_vt: f64,
     log_is_scale: f64,
@@ -281,7 +294,7 @@ pub struct Traits {
     pub smooth_src: bool,
 }
 impl Traits {
-    fn nonlinear(self) -> bool {
+    pub(crate) fn nonlinear(self) -> bool {
         self.nl_static || self.nl_charge || self.osdi
     }
     pub(crate) fn can_prove_clear(self) -> bool {
@@ -954,7 +967,27 @@ impl CircuitBuilder {
             });
             return Ok(());
         }
-        self.temperature_scaled_diode(p, n, model, 1., 0.)
+        self.temperature_scaled_diode(p, n, model, (300.15, 300.15), 0.)
+    }
+
+    pub(crate) fn set_netlist_gmin(&mut self, gmin: f64) -> Result<()> {
+        if !gmin.is_finite() || gmin < 0. {
+            return Err(error("invalid gmin"));
+        }
+        self.gmin = Some(gmin);
+        Ok(())
+    }
+
+    // One noiseless shunt across the intrinsic junction, after RS. SPICE
+    // includes its current in TT charge, even for a multiplied diode.
+    pub(crate) fn diode_gmin(&mut self, p: Node, n: Node, tt: f64) {
+        let g = self.gmin.unwrap_or(0.);
+        if g != 0. {
+            self.stamp_vccs(p, n, p, n, g);
+            if tt != 0. {
+                Self::quad(&mut self.q, p, n, p, n, tt * g);
+            }
+        }
     }
 
     pub(crate) fn temperature_scaled_diode(
@@ -962,11 +995,12 @@ impl CircuitBuilder {
         p: Node,
         n: Node,
         model: DiodeModel,
-        temperature_ratio: f64,
+        (kelvin, nominal): (f64, f64),
         log_is_scale: f64,
     ) -> Result<()> {
         let isat = model.isat * log_is_scale.exp();
-        let vt = model.vt * temperature_ratio;
+        let vt = model.vt * (kelvin / nominal);
+        let (cap, cap_scale) = model.capacitance.at_temperature(kelvin, nominal)?;
         let breakdown = model
             .breakdown
             .map(|(bv, ibv)| Breakdown::new(bv, ibv, isat, vt))
@@ -987,12 +1021,14 @@ impl CircuitBuilder {
         } else {
             (p, None)
         };
-        if model.capacitance.enabled() {
+        self.diode_gmin(p, n, cap.tt);
+        if cap.enabled() {
             self.device(Box::new(DiodeCharge {
                 nodes: [p, n],
                 isat,
                 vt,
-                cap: model.capacitance,
+                breakdown,
+                cap,
             }));
         }
         self.diode_instances
@@ -1004,6 +1040,7 @@ impl CircuitBuilder {
             n,
             isat,
             vt,
+            cap_scale,
             nominal_is: model.isat,
             nominal_vt: model.vt,
             log_is_scale,
@@ -1248,10 +1285,16 @@ impl CircuitBuilder {
             return Err(error("invalid circuit data"));
         }
         let mut breaks = Vec::new();
+        let mut exp_edges = Vec::new();
         for (_, _, src) in &self.sources {
             match src {
                 Source::Pwl(p) => breaks.extend(p.iter().map(|&(t, _)| t)),
-                Source::Analytic(w) => breaks.extend_from_slice(w.breaks()),
+                Source::Analytic(w) => {
+                    breaks.extend_from_slice(w.breaks());
+                    if let Some(edges) = w.exp_edges() {
+                        exp_edges.extend(edges);
+                    }
+                }
                 _ => (),
             }
         }
@@ -1453,6 +1496,7 @@ impl CircuitBuilder {
             },
             tlines: self.tlines,
             delay_taps: self.delay_taps,
+            switch_initial_on: self.switches.iter().map(|s| s.on).collect(),
             switch_branches: self.switch_branches,
             kvl: self.kvl,
             origins: self.origins,
@@ -1483,6 +1527,7 @@ impl CircuitBuilder {
             diode_instances: self.diode_instances,
             bjts: self.bjts,
             breaks,
+            exp_edges,
             groups,
             ports,
             port_backend,
@@ -1565,6 +1610,7 @@ struct Core {
     layouts: Arc<[osdi::BoundLayout]>,
     branches: BTreeMap<String, Node>,
     current_rows: Vec<bool>,
+    switch_initial_on: Vec<bool>,
     switch_branches: BTreeMap<usize, Node>,
     kvl: Vec<Kvl>,
     origins: diagnosis::Origins,
@@ -1601,6 +1647,7 @@ struct Core {
     devices: Vec<Device>,
     smooth: Vec<SmoothCurrent>,
     breaks: Vec<f64>,
+    exp_edges: Vec<(f64, f64)>,
     has_pulse: bool,
     groups: Vec<Vec<usize>>,
     ports: Vec<crate::lumped::PartitionPort>,
@@ -2020,6 +2067,7 @@ struct Workspace {
     other_nonlinear: bool,
     direct_csc: bool,
     delta_plan: Option<osdi::LinearDeltaPlan>,
+    fused: Option<osdi::Fused>,
     timing: NewtonTiming,
     native_error: Option<crate::api::AmsError>,
     projection: Projection,
@@ -2374,6 +2422,7 @@ impl Workspace {
             native,
             direct_csc: false,
             delta_plan: None,
+            fused: None,
             workers: 1,
             other_nonlinear: !core.devices.is_empty()
                 || !core.diodes.is_empty()
@@ -2409,6 +2458,32 @@ impl Workspace {
             rhs: vec![0.; g.dim()],
         }
     }
+    fn use_fused(&self) -> bool {
+        // Large native-only systems retain their parallel linear reductions.
+        self.workers == 1 || self.other_nonlinear
+    }
+
+    // Only symbolic bindings survive a change of switches or Norton drives.
+    // Reload their numerical values from frozen_linear on each direct pass.
+    fn prepare_fused(&mut self, core: &Core) {
+        if self.fused.is_none() {
+            let factor = self.sparse[0]
+                .as_mut()
+                .unwrap()
+                .factorization
+                .sparse_numeric()
+                .unwrap();
+            self.fused = Some(osdi::Fused::new(
+                factor.csr_to_csc(),
+                core,
+                &self.linear_terms,
+                &self.charge,
+                &self.diodes,
+                &mut self.prepared,
+            ));
+        }
+    }
+
     fn stamp(&mut self, circuit: &Circuit, t: f64, x: &[f64], eq: Equation) {
         self.stamp_locked(circuit, t, x, eq, None);
     }
@@ -2551,7 +2626,6 @@ impl Workspace {
             if linear_frozen {
                 if !self.frozen_linear.is_empty() {
                     self.frozen_linear.copy_from_slice(entries);
-                    self.delta_plan = None;
                 }
                 self.constant_devices = Some((
                     Arc::downgrade(circuit.drivers.storage()),
@@ -2564,6 +2638,16 @@ impl Workspace {
             }
         }
         if self.direct_csc && self.constant_devices.is_some() {
+            if self.use_fused() {
+                let Equation::Transient(k, history) = eq else {
+                    unreachable!()
+                };
+                match self.stamp_fused(&circuit.core, t, x, k, history, arenas) {
+                    Ok(limited) => self.limited = limited,
+                    Err(e) => self.native_error = Some(e),
+                }
+                return;
+            }
             if let (Equation::Transient(k, history), Some(native), Some(pool)) =
                 (eq, &mut self.native, arenas)
             {
@@ -2582,12 +2666,11 @@ impl Workspace {
                             osdi::LinearDeltaPlan::new(
                                 native,
                                 &self.linear_terms,
-                                &self.frozen_linear,
                                 &circuit.core.q.lin,
                                 &self.charge,
                             )
                         });
-                        native.delta_system(&mut self.rhs, plan, x, k, history)
+                        native.delta_system(&mut self.rhs, plan, &self.frozen_linear, x, k, history)
                     });
                 self.native_error = result.err();
                 self.limited = native.limited;
@@ -2865,6 +2948,12 @@ impl Workspace {
         } else {
             &self.matrix
         };
+        let csc = self.direct_csc.then(|| {
+            self.native.as_ref().map_or_else(
+                || self.fused.as_ref().unwrap().values.as_slice(),
+                |native| native.jr.as_slice(),
+            )
+        });
         let cache = &mut self.sparse[usize::from(jump)];
         let sparse = nonlinear && a.dim() > 32;
         // On the first iteration re-run dispatch for patterns where the star
@@ -2883,11 +2972,6 @@ impl Workspace {
                 let start = Instant::now();
                 let cross_stage = matches!(eq, Equation::Transient(..))
                     && lu_mode == crate::SparseLuMode::CrossStageRefactor;
-                let csc = self
-                    .native
-                    .as_ref()
-                    .filter(|_| self.direct_csc)
-                    .map(|n| n.jr.as_slice());
                 if cross_stage {
                     let _stage = crate::profiling::Stage::Refactor.enter();
                     factor.update_stage(
@@ -3094,17 +3178,7 @@ impl Diode {
     }
 
     fn tangent(&self, v: f64) -> (f64, f64, f64) {
-        let forward = crate::device::diode_tangent(v, self.isat, self.vt);
-        let Some(b) = self.breakdown else {
-            return forward;
-        };
-        let (v0, i0, g) = forward;
-        let (i_rev, g_rev) = b.shape(v, self.vt);
-        (
-            v,
-            i0 + g * (v - v0) + b.amplitude * i_rev,
-            g + b.amplitude * g_rev,
-        )
+        crate::device::junction_tangent(v, self.isat, self.vt, self.breakdown)
     }
 }
 fn merge_row(m: &mut Matrix, keep: Node, tie: Node) {
@@ -3780,6 +3854,23 @@ impl Circuit {
                 _ => None,
             })
     }
+    // Change only the AC swing on a private replay. Keep pulse edges and
+    // sinusoidal bias, frequency and phase identical to the target strobe.
+    pub(crate) fn scale_drive(&mut self, gain: f64) -> bool {
+        let mut changed = false;
+        for (_, _, src) in &mut Arc::make_mut(&mut self.core).sources {
+            match src {
+                Source::Pulse(p) if p.hi != p.lo => {
+                    p.hi = p.lo + (p.hi - p.lo) * gain;
+                    changed = true;
+                }
+                Source::Analytic(w) => changed |= w.scale_drive(gain),
+                _ => (),
+            }
+        }
+        changed
+    }
+
     pub(crate) fn autonomous_after(&self, start: f64) -> bool {
         !self.traits().smooth_src
             && self.core.sources.iter().all(|(_, _, src)| match src {
@@ -3800,7 +3891,7 @@ impl Circuit {
             Source::Analytic(w) => w.repeats(start, period),
             Source::Pulse(p) => {
                 // A delay inside the preceding low plateau is just a phase shift.
-                let idle = p.period - (p.rise + p.width + p.fall);
+                let idle = p.period - p.active_duration();
                 p.lo == p.hi || start >= p.delay - idle && whole_cycles(period / p.period)
             }
             Source::Pwl(points) => {
@@ -3860,6 +3951,28 @@ impl Circuit {
             .map(crate::AnalyticWaveform::max_frequency)
             .fold(self.device_tone_frequency(), f64::max)
     }
+    // Only the outgoing segment matters for the first BE step. A distant
+    // short edge or an unrelated device breakpoint must not set this scale.
+    pub(crate) fn source_ramp_duration(&self, t: f64) -> Option<f64> {
+        if self.core.q.pat.nnz() == 0 {
+            return None;
+        }
+        let ramp = |points: &[(f64, f64)]| {
+            let i = points.partition_point(|&(time, _)| time <= t);
+            let &(end, to) = points.get(i)?;
+            let &(start, from) = points.get(i.checked_sub(1)?)?;
+            (start == t && from != to).then_some(end - start)
+        };
+        self.core
+            .sources
+            .iter()
+            .filter_map(|(_, _, source)| match source {
+                Source::Pwl(points) => ramp(points),
+                Source::Pulse(pulse) => ramp(&pulse.points(t)),
+                _ => None,
+            })
+            .min_by(f64::total_cmp)
+    }
     /// Shortest positive interval between corners on a piecewise-linear source.
     pub fn min_source_interval(&self) -> f64 {
         self.core
@@ -3870,15 +3983,10 @@ impl Circuit {
                     .windows(2)
                     .map(|w| w[1].0 - w[0].0)
                     .fold(f64::INFINITY, f64::min),
-                Source::Pulse(p) => [
-                    p.rise,
-                    p.width,
-                    p.fall,
-                    p.period - (p.rise + p.width + p.fall),
-                ]
-                .into_iter()
-                .filter(|width| *width > 0.)
-                .fold(f64::INFINITY, f64::min),
+                Source::Pulse(p) => [p.rise, p.width, p.fall, p.period - p.active_duration()]
+                    .into_iter()
+                    .filter(|width| *width > 0.)
+                    .fold(f64::INFINITY, f64::min),
                 _ => f64::INFINITY,
             })
             .fold(f64::INFINITY, f64::min)
@@ -3929,6 +4037,29 @@ impl Circuit {
         self.analytic_sources()
             .map(crate::AnalyticWaveform::max_step)
             .fold((20. * self.device_tone_frequency()).recip(), f64::min)
+    }
+
+    pub(crate) fn exp_step_limit(&self, time: f64) -> f64 {
+        let mut limit = f64::INFINITY;
+        for &(delay, tau) in &self.core.exp_edges {
+            if time < delay {
+                continue;
+            }
+            // Resolve the first four time constants uniformly. Thereafter
+            // grow h as the inverse square root of curvature, keeping the
+            // leading interpolation error proportional to h² exp(-age).
+            let age = (time - delay) / tau;
+            let bound = if age <= 4. {
+                tau / 20.
+            } else if age < 38. {
+                tau / 20. * (0.5 * (age - 4.)).exp()
+            } else {
+                // The sampled 1 - exp(-age) has rounded to unity.
+                continue;
+            };
+            limit = limit.min(bound);
+        }
+        limit
     }
 
     fn next_source_break(&self, t: f64) -> Option<f64> {
@@ -4508,6 +4639,10 @@ impl Circuit {
             } = &mut *w;
             CachedNewtonLu::prepare(&mut sparse[0], matrix, plan, *workers)?;
         }
+        let direct = fixed_sparse && matches!(eq, Equation::Transient(..)) && w.shorts.is_empty();
+        if direct && w.use_fused() {
+            w.prepare_fused(&self.core);
+        }
         let pool = w.native.as_ref().map(|n| n.pool.clone());
         let mut arenas = pool.as_ref().map(|p| p.lock().unwrap());
         let private_history = arenas
@@ -4541,10 +4676,7 @@ impl Circuit {
                     Vec::new()
                 };
                 let delta = nonlinear;
-                w.direct_csc = fixed_sparse
-                    && matches!(eq, Equation::Transient(..))
-                    && w.native.is_some()
-                    && !w.other_nonlinear;
+                w.direct_csc = direct;
                 w.stamp_newton(self, t, x, eq, arenas.as_deref_mut(), delta);
                 if let Some(e) = w.native_error.take() {
                     return Err(e.into());
@@ -5635,6 +5767,23 @@ mod workspace_tests {
     }
 
     #[test]
+    fn pulse_filling_period_rounds_to_the_cycle_boundary() -> Result<()> {
+        let line = "V1 p 0 PULSE(0 1 0 1n 1n 8n 10n)";
+        let deck = crate::parse_spice_str(&format!("clock\n{line}\n.tran 1p 20n"), None)?;
+        for c in [crate::parse_netlist(line)?, unsafe {
+            deck.build_circuit()?
+        }] {
+            assert!(c.forcing_repeats(0., 10e-9));
+            assert_eq!(c.min_source_interval(), 1e-9);
+            let source = &c.core.sources[0].2;
+            assert_eq!(source.value(10e-9), 0.);
+            assert_eq!(c.next_break(10e-9), Some(10e-9 + 1e-9));
+        }
+        assert!(crate::parse_netlist(&line.replace("8n", "8.000001n")).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn analytical_pulse_at_the_hundred_millionth_cycle() {
         let deck = crate::parse_spice_str(
             "Long clock\nVclk p 0 PULSE(0 1 20p 100p 200p 300p 1n)\n.tran 1p 100m\n.end",
@@ -5715,6 +5864,114 @@ mod workspace_tests {
             bridge.recycle_proofs(proofs);
         }
         assert_eq!(ALLOCATIONS.replace(None), Some(0));
+    }
+
+    #[test]
+    fn fused_stamps_match_csr_bits_and_allocate_nothing() -> Result<()> {
+        for (count, primitives) in [(0, true), (7, true), (385, true), (385, false)] {
+            let mut b = CircuitBuilder::new();
+            let rail = b.node("rail");
+            b.resistor(rail, GROUND, 1.7);
+            b.norton_port(rail, None, 0.1, 0.)?;
+            let rows = if primitives { 65 } else { 8193 };
+            let nodes: Vec<_> = (0..rows).map(|i| b.node(&format!("n{i}"))).collect();
+            for &n in &nodes {
+                b.resistor(n, rail, 3.1);
+                b.capacitor(n, rail, 0.125);
+                if primitives {
+                    b.diode(n, GROUND, 1e-15, 0.025);
+                    b.diode_with_capacitance(
+                        n,
+                        rail,
+                        1e-14,
+                        0.026,
+                        DiodeCapacitance::new(0.001, 0.8, 0.5, 0.2, 1e-10)?,
+                    );
+                    b.nonlinear_capacitor(NonlinearCapacitor::new(n, GROUND, 0.03, 0.01));
+                }
+            }
+            if count > 0 {
+                unsafe { b.load_osdi_library(crate::mock_fixture::mock_mos())? };
+                for i in 0..count {
+                    b.add_osdi_instance(
+                        "mos4",
+                        &[],
+                        &[],
+                        &[("rd".into(), 0.)],
+                        &[nodes[i % 65], nodes[(i + 1) % 65], rail, rail],
+                        27.,
+                    )?;
+                }
+            }
+            let mut c = b.build()?;
+            let mut w = c.workspace.lock().unwrap();
+            let Workspace { sparse, matrix, .. } = &mut *w;
+            CachedNewtonLu::prepare(&mut sparse[0], matrix, &Backend::Sparse, 1)?;
+            w.prepare_fused(&c.core);
+            let pool = w.native.as_ref().map(|n| n.pool.clone());
+            let mut arenas = pool.as_ref().map(|p| p.lock().unwrap());
+            let snapshots = arenas.as_ref().map(|p| p.snapshots()).unwrap_or_default();
+            w.mode.limit = true;
+            for (g, k) in [(0.11, 3.1), (1., 0.), (0.11, 5e10)] {
+                let x: Vec<_> = (0..w.matrix.dim())
+                    .map(|i| (i % 11) as f64 / (11. + g))
+                    .collect();
+                let eq = Equation::Transient(k, &x[..x.len() - 1]);
+                let mut reference = None;
+                for (direct, workers) in [
+                    (false, 1),
+                    (true, 1),
+                    (true, 20),
+                    (true, 4),
+                    (true, 8),
+                    (true, 20),
+                    (true, 1),
+                ] {
+                    if let Some(pool) = &mut arenas {
+                        pool.restore(&snapshots)?;
+                    }
+                    w.workers = workers;
+                    if let Some(n) = &mut w.native {
+                        n.set_workers(workers);
+                    }
+                    if !direct || workers == 20 {
+                        c.norton_drives = vec![NortonRamp::constant((g, 0.25))].into();
+                    }
+                    w.direct_csc = direct;
+                    // Arm each pool thread as well as the caller after binding.
+                    let measure = direct && (w.use_fused() || w.delta_plan.is_some());
+                    let mut counts = [0; 20];
+                    if measure {
+                        crate::linear::parallel(&mut counts, 20, 1, |_, _| {
+                            ALLOCATIONS.set(Some(0));
+                            Ok(())
+                        })?;
+                    }
+                    w.stamp_newton(&c, 1., &x, eq, arenas.as_deref_mut(), true);
+                    if measure {
+                        crate::linear::parallel(&mut counts, 20, 1, |_, n| {
+                            *n = ALLOCATIONS.replace(None).unwrap();
+                            Ok(())
+                        })?;
+                        assert_eq!(counts, [0; 20], "{workers}T count={count} k={k}");
+                    }
+                    assert!(w.native_error.is_none());
+                    assert_eq!(w.direct_csc, direct);
+                    let values = if direct {
+                        w.native.as_ref().map_or_else(
+                            || w.fused.as_ref().unwrap().values.clone(),
+                            |n| n.jr.clone(),
+                        )
+                    } else {
+                        crate::linear::Csc::from(&w.matrix).values
+                    };
+                    let bits: Vec<_> = values.iter().chain(&w.rhs).map(|v| v.to_bits()).collect();
+                    let image = (bits, w.limited);
+                    assert_eq!(&image, reference.get_or_insert_with(|| image.clone()));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

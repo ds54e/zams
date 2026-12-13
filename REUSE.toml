@@ -1,0 +1,43 @@
+version = 1
+
+# Defaults for the public source distribution. Keep in-file SPDX expressions,
+# including Apache-2.0 OR MIT on the Berkeley adapter and its tests.
+[[annotations]]
+path = [
+    ".github/workflows/public-ci.yml", ".gitignore", "Cargo.lock", "Cargo.toml",
+    "CHANGELOG.md", "CONTRIBUTING.md", "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
+    "crates/**", "docs/**", "scripts/**", "tests_icarus_vpi/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "zams contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "crates/zams-cli/tests/pdk/sky130.lib.spice"
+SPDX-FileCopyrightText = "2020 The SkyWater PDK Authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "crates/zams-solve/tests/support/pnpmpa.lib"
+SPDX-FileCopyrightText = "2023 IHP PDK Authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
+    "crates/zams-osdi/tests/osdi_mock/osdi_0_3.h",
+    "crates/zams-osdi/tests/osdi_mock/osdi_0_4.h",
+]
+SPDX-FileCopyrightText = "SemiMod GmbH and OpenVAF contributors"
+SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = "crates/zams-osdi/pdk/bsim4_ecl.sha256"
+SPDX-FileCopyrightText = "2025 University of California"
+SPDX-License-Identifier = "ECL-2.0"
+
+# The individual kernels retain additional upstream notices in their headers.
+[[annotations]]
+path = ["crates/zams-detmath/src/kernels/**", "crates/zams-detmath/LICENSE-libm.txt"]
+SPDX-FileCopyrightText = ["2018 Jorge Aparicio", "rust-lang/libm contributors"]
+SPDX-License-Identifier = "MIT"
+SPDX-FileComment = "See LICENSE-libm.txt and the BSD-2-Clause and SunPro notices in the kernel sources."

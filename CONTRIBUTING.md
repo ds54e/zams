@@ -1,0 +1,44 @@
+# Contributing to zams
+
+For a simulation bug, share the smallest redistributable deck that shows the
+problem. Include the command, `zams --version`, host, model versions, expected
+and observed values with units, and the first point where they diverge. For a
+timing issue, include the simulator version, tick size and synchronization
+mode. Replace proprietary models with a small equivalent circuit where possible.
+Use [private reporting](SECURITY.md) for security concerns.
+
+## Run a focused check
+
+Public CI uses Ubuntu 24.04 on x86_64, Rust 1.100.0, GCC, Icarus Verilog,
+Verilator's GTKWave FST sources and zlib development headers. From the
+repository root, start with the CLI workflow tests or substitute the crate
+and test target you changed.
+
+```sh
+rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+cargo +1.100.0 fetch --locked
+cargo +1.100.0 fmt --all -- --check
+cargo +1.100.0 clippy --offline --locked -p zams-cli --all-targets -- -D warnings
+cargo +1.100.0 test --offline --locked -p zams-cli --test workflow
+```
+
+For scheduler or solver bridge changes, run
+`KT5B_TARGET_DIR="$PWD/target" ./tests_icarus_vpi/run_kt5b.sh` with the
+same Rust toolchain active. Compare the trajectory and event hashes with
+[the reference runs](tests_icarus_vpi/RESULTS.md).
+
+The [public workflow](.github/workflows/public-ci.yml) runs without a PDK.
+Tests that use external models may skip when the bundle is absent. Report
+which live checks you ran and which inputs you used. See
+[bundle requirements](docs/provenance.md) before setting `ZAMS_OSDI_DIR`.
+
+## Open a pull request
+
+- Describe the behavior change and include a regression test. For numerical
+  changes, explain the reference, error measure and tolerance. Include the
+  seed and thread count for statistical or parallel results.
+- Keep generated libraries, caches, waveforms and private decks out of the
+  patch. Include attribution and license terms for new third-party material.
+- List the checks you ran and update affected examples or
+  [documented limits](docs/limits.md). The project uses [Apache-2.0](LICENSE)
+  with [third-party notices](THIRD_PARTY_NOTICES.md).

@@ -280,16 +280,6 @@ impl Aperture {
                 self.codes[i].re = code - previous;
                 previous = code;
             }
-        } else if self.hann {
-            // Codes are exact integers. Center before rounding so a large DC
-            // offset cannot leak accumulation error into bin 1 through the window.
-            let n = self.n as i128;
-            let sum: i128 = self.codes.iter().map(|z| z.re as i128).sum();
-            for (i, sample) in self.codes.iter_mut().enumerate() {
-                let centered = (sample.re as i128 * n - sum) as f64 / self.n as f64;
-                let phase = std::f64::consts::PI * i as f64 / self.n as f64;
-                sample.re = centered * phase.sin().powi(2);
-            }
         } else {
             let offset = self.codes[0].re;
             for sample in &mut self.codes {
@@ -299,6 +289,17 @@ impl Aperture {
         crate::four::fft(&mut self.codes);
         let nyquist = self.n / 2;
         let band = nyquist / self.osr;
+        if self.hann {
+            // Remove DC exactly, then convolve with the periodic Hann's three
+            // Fourier coefficients. Empty bands of a repeating code stay zero
+            // without imposing a noise floor on high-resolution conversions.
+            let mut left = Complex64::default();
+            for k in 1..=band {
+                let center = self.codes[k];
+                self.codes[k] = center * 0.5 - (left + self.codes[k + 1]) * 0.25;
+                left = center;
+            }
+        }
         let radius = usize::from(self.hann);
         let aliases: BTreeSet<_> = retained_harmonics(self.n, self.bin, self.harmonics, band)
             .flat_map(|k| k.saturating_sub(radius)..=k + radius)

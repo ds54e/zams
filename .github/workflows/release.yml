@@ -1,0 +1,82 @@
+name: Release Linux binaries
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'ds54e/zams'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build native Linux binaries
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
+          ./target/release/zams-bench --verify
+      - name: Package and test the archived CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          asset="zams-$tag-linux-$ARCH.tar.gz"
+          mkdir dist
+          tar -czf "dist/$asset" LICENSE LICENSES THIRD_PARTY_NOTICES.md \
+            crates/zams-detmath/LICENSE-libm.txt -C target/release zams
+          tar -xzf "dist/$asset" -C "$RUNNER_TEMP" zams
+          test "$("$RUNNER_TEMP/zams" --version)" = "zams ${tag#v}"
+          "$RUNNER_TEMP/zams" floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
+            --period 1n --seam x3,x0 --cells 4 > "$RUNNER_TEMP/floquet.csv"
+          awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
+                   NF != 6 || $6 + 0 >= 0 { exit 1 }
+                   END { if (NR != 17) exit 1 }' "$RUNNER_TEMP/floquet.csv"
+          cd dist
+          sha256sum "$asset" > "$asset.sha256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Verify both tarballs and create the release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=("zams-$GITHUB_REF_NAME-linux-"{x86_64,aarch64}.tar.gz)
+          cat "${assets[@]/%/.sha256}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${flags[@]}" "${assets[@]}" SHA256SUMS

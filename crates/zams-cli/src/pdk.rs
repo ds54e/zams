@@ -1,0 +1,376 @@
+//! Offline PDK installation. A kit receipt is the last file replaced on update.
+use crate::{compile, env_compat, osdi_dir, quoted, Result, Scratch, SpiceDeck};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const HELP: &str = "Usage: zams pdk doctor [--format json]
+       zams pdk install {sg13g2,sky130,bsim4-ecl} [--from DIR]
+
+Install from a trusted offline bundle (default ZAMS_OSDI_DIR). Python 3 stages
+prebuilt OSDI (requires pdk_manifest.json or .osdi.sha256) or builds PSP103
+with pinned OpenVAF-R and Berkeley BSIM4 with a C compiler.
+The cache uses ZAMS_CACHE_DIR or zams/osdi under XDG_CACHE_HOME or ~/.cache.
+Use .lib sg13g2 mos_tt or .lib sky130 tt when the bundle includes model cards.
+Explicit --osdi and pre_osdi libraries take precedence.";
+
+const KITS: [&str; 3] = ["sg13g2", "sky130", "bsim4-ecl"];
+
+fn model(kit: &str) -> (&'static str, &'static str) {
+    if kit == "sg13g2" {
+        ("psp103.osdi", "PSP103VA")
+    } else {
+        ("bsim4_ecl.osdi", "bsim4_ecl")
+    }
+}
+
+fn cache() -> Result<PathBuf> {
+    Ok(compile::cache_dir(&Default::default())?.join("pdk"))
+}
+
+struct Installed {
+    path: PathBuf,
+    digest: String,
+    cards: Option<PathBuf>,
+}
+
+fn installed(base: &Path, kit: &str) -> Result<Option<Installed>> {
+    let file = base.join(kit);
+    let text = match fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let valid = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    let (digest, cards) = text
+        .trim()
+        .split_once(' ')
+        .filter(|(d, c)| valid(d) && (*c == "-" || valid(c)))
+        .ok_or_else(|| format!("invalid PDK receipt {}", file.display()))?;
+    let index = if kit == "sg13g2" {
+        "cornerMOSlv.lib"
+    } else {
+        "models/sky130.lib.spice"
+    };
+    Ok(Some(Installed {
+        path: base.join(digest).join(model(kit).0),
+        digest: digest.into(),
+        cards: (cards != "-").then(|| base.join(cards).join(index)),
+    }))
+}
+
+pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
+    let kit = match file.to_ascii_lowercase().as_str() {
+        "sg13g2" | "cornermoslv.lib" => "sg13g2",
+        "sky130" | "sky130.lib.spice" => "sky130",
+        _ => return Ok(None),
+    };
+    let cards = installed(&cache()?, kit)?.and_then(|entry| entry.cards);
+    if cards.is_none() {
+        return Err(format!(
+            "cannot open include {file}: run zams pdk install {kit} --from DIR with model cards"
+        )
+        .into());
+    }
+    Ok(cards)
+}
+
+fn checked_digest(path: &Path) -> Result<String> {
+    let recorded = fs::read_to_string(path.with_added_extension("sha256"))
+        .map_err(|e| format!("cannot verify SHA-256 for {}: {e}", path.display()))?;
+    if compile::osdi_sha256(path)? != recorded {
+        return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
+    }
+    Ok(recorded)
+}
+
+fn verify(path: &Path, digest: &str) -> Result<()> {
+    if checked_digest(path)? != digest {
+        return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
+    }
+    Ok(())
+}
+
+// Resolve after the active corner, hierarchy and geometry bins have been selected.
+pub(super) fn bind(deck: &mut SpiceDeck, verified: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let mut needed = BTreeSet::new();
+    for e in deck
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'm' | 'n'))
+    {
+        if let Some(card) = deck.models.get(&e.args[0]) {
+            match card.model_type.to_ascii_lowercase().as_str() {
+                "psp103va" => needed.insert("sg13g2"),
+                "bsim4_ecl" => needed.insert("bsim4-ecl"),
+                _ => continue,
+            };
+        }
+    }
+    for kit in needed {
+        let base = cache()?;
+        let mut entry = installed(&base, kit)?;
+        if kit == "bsim4-ecl" && entry.is_none() {
+            entry = installed(&base, "sky130")?;
+        }
+        if let Some(entry) = entry {
+            if !verified.contains(&entry.path) {
+                verify(&entry.path, &entry.digest)?;
+                verified.insert(entry.path.clone());
+            }
+            deck.libraries.push(entry.path);
+        }
+    }
+    Ok(())
+}
+
+fn check_descriptor(path: &Path, kit: &str) -> Result<()> {
+    // SAFETY: installing a native model requires the same trust as --osdi.
+    let lib = unsafe { zams_osdi::OsdiLibrary::load(path) }?;
+    let expected = model(kit).1;
+    if !lib.model_names().any(|s| s.eq_ignore_ascii_case(expected)) {
+        return Err(format!("{}: expected OSDI descriptor {expected}", path.display()).into());
+    }
+    Ok(())
+}
+
+fn publish(stage: &Path, dest: &Path, value: &str) -> Result<()> {
+    if fs::read_to_string(dest).as_deref().ok() != Some(value) {
+        let tmp = stage.join("record");
+        fs::write(&tmp, value)?;
+        fs::rename(tmp, dest)?;
+    }
+    Ok(())
+}
+
+fn install(kit: &str, root: PathBuf) -> Result<()> {
+    let root = root.canonicalize().map_err(|e| {
+        format!(
+            "bundle {}: {e}, supply --from DIR or set ZAMS_OSDI_DIR",
+            root.display()
+        )
+    })?;
+    let base = cache()?;
+    fs::create_dir_all(&base)?;
+    let base = base.canonicalize()?;
+    // A temporary directory can itself be hosted under an outer checkout.
+    let temp = std::env::temp_dir();
+    if base
+        .ancestors()
+        .take_while(|p| *p != temp)
+        .any(env_compat::is_source_root)
+    {
+        return Err("set ZAMS_CACHE_DIR outside the source repository".into());
+    }
+    let scratch = Scratch::in_dir(&base)?;
+    let stage = &scratch.0;
+    let object = stage.join("object");
+    fs::create_dir(&object)?;
+    let builder = stage.join("builder");
+    fs::create_dir(&builder)?;
+    // Embed the pinned builder so a relocated executable needs no source checkout.
+    macro_rules! embed {
+        ($($file:literal),*) => {
+            $(fs::write(builder.join($file), include_bytes!(concat!("../../zams-osdi/pdk/", $file)))?;)*
+        }
+    }
+    if kit == "sg13g2" {
+        fs::write(
+            builder.join("osdi-inputs.sha256"),
+            include_bytes!("../../../scripts/osdi-inputs.sha256"),
+        )?;
+    } else {
+        embed!(
+            "prepare_bsim4_ecl.py",
+            "bsim4_ecl.sha256",
+            "bsim4_ecl_osdi.c",
+            "bsim4_ecl_shim.h"
+        );
+    }
+    let name = model(kit).0;
+    let mut command = Command::new("python3");
+    // A standalone SKY130 model tree can use the installed Berkeley engine.
+    if kit == "sky130"
+        && root.join("models/sky130.lib.spice").is_file()
+        && !root.join("tarballs/ngspice-47.tar.gz").exists()
+        && !root.join(name).exists()
+        && !root.join("osdi").join(name).exists()
+    {
+        let engine = installed(&base, "bsim4-ecl")?
+            .ok_or("install bsim4-ecl before installing standalone SKY130 cards")?;
+        verify(&engine.path, &engine.digest)?;
+        fs::copy(engine.path, object.join(name))?;
+        fs::write(
+            object.join(name).with_added_extension("sha256"),
+            engine.digest,
+        )?;
+    }
+    let output = command
+        .args(["-I", "-c", include_str!("../pdk/stage.py")])
+        .args([&root, &base, stage])
+        .args([kit, name])
+        .output()
+        .map_err(|e| format!("running python3: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "install {kit}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let path = object.join(name);
+    // Recheck the staged bytes before loading any native code.
+    let digest = checked_digest(&path)?;
+    check_descriptor(&path, kit)?;
+    let dest = base.join(&digest);
+    let installed_path = dest.join(name);
+    // Concurrent installers can publish the same object. Keep a healthy hit
+    // untouched, and replace a damaged file only from the validated stage.
+    if let Err(e) = fs::rename(&object, &dest) {
+        if !dest.is_dir() {
+            return Err(e.into());
+        }
+        if verify(&installed_path, &digest).is_err() {
+            fs::rename(&path, &installed_path)?;
+            publish(
+                stage,
+                &installed_path.with_added_extension("sha256"),
+                &digest,
+            )?;
+        }
+    }
+    verify(&installed_path, &digest)?;
+    let mut cards = "-".to_owned();
+    if stage.join("cards").exists() {
+        cards = fs::read_to_string(stage.join("cards-key"))?;
+        let dest = base.join(&cards);
+        if let Err(e) = fs::rename(stage.join("cards"), &dest) {
+            if !dest.is_dir() {
+                return Err(e.into());
+            }
+        }
+    }
+    if stage.join("key").exists() {
+        let key = fs::read_to_string(stage.join("key"))?;
+        publish(stage, &base.join(format!("build-{key}")), &digest)?;
+    }
+    publish(stage, &base.join(kit), &format!("{digest} {cards}\n"))?;
+    println!("{}", installed_path.display());
+    Ok(())
+}
+
+fn doctor(json: bool) -> Result<()> {
+    let base = cache()?;
+    let bundle = osdi_dir(None)?;
+    let compiler = env_compat::OPENVAF_BIN
+        .absolute_path()?
+        .unwrap_or_else(|| bundle.join("bin/openvaf-r"));
+    let ngspice = crate::ngspice_binary(None).unwrap_or_else(|_| bundle.join("local/bin/ngspice"));
+    let mut tools = Vec::new();
+    let mut kits = Vec::new();
+    if !json {
+        println!(
+            "OSDI bundle {}\nPDK cache {}",
+            bundle.display(),
+            base.display()
+        );
+    }
+    for (name, path) in [
+        ("openvaf", compiler),
+        ("ngspice", ngspice),
+        ("python3", "python3".into()),
+        (
+            "cc",
+            std::env::var_os("CC").unwrap_or_else(|| "cc".into()).into(),
+        ),
+    ] {
+        let output = Command::new(&path).arg("--version").output();
+        let ok = output.as_ref().is_ok_and(|out| out.status.success());
+        let version = match output {
+            Ok(out) => String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find(|s| s.contains(|c: char| c.is_alphanumeric()))
+                .unwrap_or_default()
+                .trim_matches(['*', ' '])
+                .to_owned(),
+            Err(e) => e.to_string(),
+        };
+        tools.push(format!(
+            r#""{name}":{{"path":{},"ok":{ok},"version":{}}}"#,
+            quoted(&path.to_string_lossy()),
+            quoted(&version)
+        ));
+        if !json {
+            println!(
+                "{name} {} ({}) {version}",
+                if ok { "ok" } else { "unavailable" },
+                path.display()
+            );
+        }
+    }
+    for kit in KITS {
+        let mut fields = String::new();
+        let result = installed(&base, kit).and_then(|entry| {
+            let Some(entry) = entry else { return Ok(false) };
+            verify(&entry.path, &entry.digest)?;
+            if let Some(index) = entry.cards {
+                if !index.is_file() {
+                    return Err(format!("missing {}", index.display()).into());
+                }
+                fields = format!(r#","library":{}"#, quoted(&index.to_string_lossy()));
+            }
+            fields += &format!(
+                r#","path":{},"sha256":"{}""#,
+                quoted(&entry.path.to_string_lossy()),
+                entry.digest
+            );
+            Ok(true)
+        });
+        let ready = matches!(result, Ok(true));
+        let status = match result {
+            Ok(true) => "installed".to_string(),
+            Ok(false) => format!("missing, run zams pdk install {kit} --from DIR"),
+            Err(e) => format!("invalid: {e}, rerun zams pdk install {kit}"),
+        };
+        let descriptor = model(kit).1;
+        kits.push(format!(
+            r#""{kit}":{{"descriptor":"{descriptor}","installed":{},"status":{}{fields}}}"#,
+            ready,
+            quoted(&status)
+        ));
+        if !json {
+            println!("{kit} ({descriptor}) {status}");
+        }
+    }
+    if json {
+        println!(
+            r#"{{"schema_version":1,"osdi_dir":{},"cache_dir":{},"tools":{{{}}},"pdks":{{{}}}}}"#,
+            quoted(&bundle.to_string_lossy()),
+            quoted(&base.to_string_lossy()),
+            tools.join(","),
+            kits.join(",")
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    match args.as_slice() {
+        [] | ["--help" | "-h"] | ["install" | "doctor", "--help" | "-h"] => println!("{HELP}"),
+        ["doctor"] => return doctor(false),
+        ["doctor", "--format", "json"] => return doctor(true),
+        ["install", kit, rest @ ..] if KITS.contains(kit) => {
+            let root = match rest {
+                [] => osdi_dir(None)?,
+                ["--from", dir] if !dir.starts_with('-') && !dir.is_empty() => PathBuf::from(dir),
+                _ => return Err(HELP.into()),
+            };
+            return install(kit, root);
+        }
+        _ => return Err(HELP.into()),
+    }
+    Ok(())
+}

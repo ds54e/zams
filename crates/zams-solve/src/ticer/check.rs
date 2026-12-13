@@ -12,19 +12,32 @@ pub(super) struct Original {
     values: Vec<Y>,
 }
 
+// One per edge list. A zero caused by underflow can change the graph,
+// so cache the exact minimum-degree order only for a complete pattern.
+#[derive(Default)]
+pub(super) struct Order {
+    ids: Vec<u32>,
+    complete: bool,
+    pub stats: super::KronStats,
+    measured: bool,
+}
+
 fn response<'a>(
     edges: &[Edge],
     fixed: &'a [bool],
     ground: Option<u32>,
     hz: f64,
+    plan: &mut Order,
 ) -> Result<(usize, impl Iterator<Item = (Key, Y)> + 'a)> {
     // Allow 3 GiB for active adjacency at 768 bytes per undirected edge.
     const MAX_EDGES: usize = 4 * 1024 * 1024;
     let mut graph = Graph::<Y>::new();
     let mut nnz = 0usize;
+    let mut complete = true;
     for &(i, j, b) in edges {
         let y = Y::new(b.g, (std::f64::consts::TAU * hz) * b.c);
         if i == j || y == Y::default() {
+            complete &= i == j || b.c == 0.;
             continue;
         }
         let old = graph.get(&i).and_then(|row| row.get(&j));
@@ -37,19 +50,43 @@ fn response<'a>(
         }
         put(&mut graph, i, j, sum);
     }
-    let mut order: BTreeSet<_> = graph
-        .iter()
-        .filter(|(i, _)| !fixed[**i as usize])
-        .map(|(&i, row)| (row.len(), i))
-        .collect();
-    while let Some((degree, k)) = order.pop_first() {
+    let replay = complete && plan.complete;
+    let mut order = BTreeSet::new();
+    if !replay {
+        plan.ids.clear();
+        for (&i, row) in &graph {
+            if !fixed[i as usize] {
+                order.insert((row.len(), i));
+            }
+        }
+    }
+    let mut stats = super::KronStats::default();
+    let mut star = Vec::new();
+    loop {
+        let k = if replay {
+            let Some(&k) = plan.ids.get(stats.pivots) else {
+                break;
+            };
+            k
+        } else if let Some((_, k)) = order.pop_first() {
+            plan.ids.push(k);
+            k
+        } else {
+            break;
+        };
+        let row = graph.remove(&k).unwrap();
+        let degree = row.len();
+        stats.pivots += 1;
+        stats.max_degree = stats.max_degree.max(degree);
+        let grounded = ground.is_some_and(|g| row.contains_key(&g));
+        stats.nnz_lu += 2 * (degree + 1 - usize::from(grounded));
         // Every pair of neighbors will occupy one entry after this pivot,
         // even when the clique overlaps existing edges.
         if degree as u64 * degree.saturating_sub(1) as u64 / 2 > MAX_EDGES as u64 {
             return Err(error("AC Kron fill exceeds the 16 GiB workspace budget"));
         }
-        let row = graph.remove(&k).unwrap();
-        let star: Vec<_> = row.into_iter().collect();
+        star.clear();
+        star.extend(row);
         let pivot = star.iter().fold(Y::default(), |sum, (_, y)| sum + *y);
         if degree > 1 && (pivot == Y::default() || !pivot.is_finite()) {
             return Err(error("invalid AC Kron pivot"));
@@ -57,7 +94,7 @@ fn response<'a>(
         nnz -= degree;
         for &(i, _) in &star {
             let other = graph.get_mut(&i).unwrap();
-            if !fixed[i as usize] {
+            if !replay && !fixed[i as usize] {
                 order.remove(&(other.len(), i));
             }
             other.remove(&k);
@@ -84,10 +121,15 @@ fn response<'a>(
             }
         }
         for &(i, _) in &star {
-            if !fixed[i as usize] {
+            if !replay && !fixed[i as usize] {
                 order.insert((graph[&i].len(), i));
             }
         }
+    }
+    plan.complete = complete;
+    if !plan.measured {
+        plan.stats = stats;
+        plan.measured = true;
     }
     // One diagonal per signal port and one off-diagonal per non-ground edge.
     let grounded = ground.and_then(|g| graph.get(&g));
@@ -119,8 +161,9 @@ impl Original {
         ground: Option<u32>,
         hz: f64,
         previous: Option<&Self>,
+        plan: &mut Order,
     ) -> Result<Self> {
-        let (len, matrix) = response(edges, fixed, ground, hz)?;
+        let (len, matrix) = response(edges, fixed, ground, hz, plan)?;
         let mut keys = Vec::with_capacity(len);
         let mut values = Vec::with_capacity(len);
         for (key, y) in matrix {
@@ -143,6 +186,7 @@ pub(super) fn compare(
     fixed: &[bool],
     ground: Option<u32>,
     hz: f64,
+    plan: &mut Order,
 ) -> Result<(f64, f64)> {
     let entries = original
         .keys
@@ -173,7 +217,7 @@ pub(super) fn compare(
         Ok(())
     };
     // Merge the sparse upper triangles, treating absent entries as zero.
-    let (_, matrix) = response(reduced, fixed, ground, hz)?;
+    let (_, matrix) = response(reduced, fixed, ground, hz, plan)?;
     let mut reduced = matrix.peekable();
     for (key, mut y) in entries {
         while let Some((k, v)) = reduced.next_if(|&(k, _)| k < key) {
@@ -204,19 +248,28 @@ mod tests {
             c: f64::from_bits(1),
         };
         let input = [(1, 0, cap), (2, 0, resistor), (3, 0, cap)];
-        let low = Original::new(&input, &fixed, Some(0), 0.001, None).unwrap();
-        let high = Original::new(&input, &fixed, Some(0), 1., Some(&low)).unwrap();
+        let mut plan = Order::default();
+        let low = Original::new(&input, &fixed, Some(0), 0.001, None, &mut plan).unwrap();
+        let high = Original::new(&input, &fixed, Some(0), 1., Some(&low), &mut plan).unwrap();
         assert_eq!(*low.keys, [(2, 2)]);
         assert_eq!(*high.keys, [(1, 1), (2, 2), (3, 3)]);
         let wide = [(0, 1, resistor), (0, 2, resistor), (0, 3, resistor)];
         // Candidate-only entries on both sides of the sole original entry.
         assert_eq!(
-            compare(&low, &wide, &fixed, Some(0), 0.001).unwrap(),
+            compare(&low, &wide, &fixed, Some(0), 0.001, &mut Order::default()).unwrap(),
             (1., f64::INFINITY)
         );
         // The high-frequency reference also has entries absent in this candidate.
         assert_eq!(
-            compare(&high, &input[1..2], &fixed, Some(0), 1.).unwrap(),
+            compare(
+                &high,
+                &input[1..2],
+                &fixed,
+                Some(0),
+                1.,
+                &mut Order::default()
+            )
+            .unwrap(),
             (f64::from_bits(6), 1.)
         );
     }

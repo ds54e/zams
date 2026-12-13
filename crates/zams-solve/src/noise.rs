@@ -279,6 +279,28 @@ impl NoiseCell {
     }
 }
 
+// The pole varies with bias, so project both branches at each orbit
+// sample and apply the signed frequency response inside the fold.
+use crate::Complex64 as Z;
+#[derive(Clone, Copy)]
+pub(crate) struct PairGain(Z, Z, f64);
+
+impl PairGain {
+    pub fn new(pair: zams_osdi::DrainGate, weight: impl Fn(u32) -> Z) -> Self {
+        let common = weight(pair.source);
+        Self(
+            (weight(pair.drain) - common) * pair.drain_amplitude,
+            (weight(pair.gate) - common) * pair.gate_amplitude,
+            pair.tau,
+        )
+    }
+
+    pub fn at(self, hz: f64) -> Z {
+        let x = std::f64::consts::TAU * hz * self.2;
+        self.0 + self.1 * Z::new(0., x / x.hypot(1.))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,3 +1,6 @@
+#[path = "bsim4.rs"]
+mod bsim4;
+
 #[path = "certification.rs"]
 mod certification;
 pub use certification::QualificationCache;
@@ -68,13 +71,39 @@ pub struct InstanceEvalOutput<'a> {
     pub bound_step: Option<f64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum EvalMode {
     Full,
     Newton,
+    Combined(f64),
     StaticNewton,
     Residuals,
     DynamicResiduals,
+}
+
+impl EvalMode {
+    fn native_flags(self, flags: u32) -> u32 {
+        const JACOBIANS: u32 = CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN;
+        const LIM_RHS: u32 = CALC_RESIST_LIM_RHS | CALC_REACT_LIM_RHS;
+        // The full API accepts additional caller requests. The solver modes
+        // select their own calculations and preserve the caller's analysis flags.
+        let solver_flags = flags & !(JACOBIANS | LIM_RHS | CALC_OP | CALC_NOISE);
+        let mut flags = match self {
+            Self::Full => flags | JACOBIANS | CALC_OP,
+            Self::Newton | Self::Combined(_) | Self::DynamicResiduals => solver_flags | JACOBIANS,
+            Self::StaticNewton => solver_flags | CALC_RESIST_JACOBIAN,
+            Self::Residuals => solver_flags,
+        } | CALC_RESIST_RESIDUAL
+            | CALC_REACT_RESIDUAL;
+        if flags & ENABLE_LIM != 0 {
+            flags |= LIM_RHS
+        }
+        flags
+    }
+
+    fn residual_only(self) -> bool {
+        matches!(self, Self::Residuals | Self::DynamicResiduals)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,8 +145,12 @@ impl Storage {
     fn values(&self, b: Buffer) -> &[f64] {
         unsafe { std::slice::from_raw_parts(self.ptr(b.off), b.len) }
     }
-    fn clear(&mut self, b: Buffer) {
-        unsafe { self.ptr::<f64>(b.off).write_bytes(0, b.len) }
+    // Layout::plan places each group of additive loader targets back to
+    // back, with only alignment padding between them.
+    fn clear_group(&mut self, first: Buffer, last: Buffer) {
+        let bytes = last.off + last.len * size_of::<f64>() - first.off;
+        // SAFETY: both endpoints belong to this arena's output scratch.
+        unsafe { self.ptr::<u8>(first.off).write_bytes(0, bytes) }
     }
     fn copy(&mut self, a: Buffer, b: Buffer) {
         debug_assert_eq!(a.len, b.len);
@@ -291,6 +324,11 @@ pub struct OsdiArena {
     storage: Storage,
     layout: Layout,
     id: usize,
+    tran_residuals: EvalMode,
+    combine_psp: bool,
+    combined: bool,
+    chord: Option<(f64, f64, f64)>,
+    junctions: Option<Box<bsim4::Junctions>>,
     owner: Arc<()>,
     epoch: u64,
     last_issued_epoch: u64,
@@ -402,11 +440,26 @@ impl InstanceBuilder {
         model: Arc<OsdiModel>,
         scatter: Arc<ScatterMap>,
     ) -> Self {
+        // Some OpenVAF implicit equations use the Jacobian request bits to
+        // select their dynamic branch. PSP103VA and the Berkeley BSIM4 adapter have
+        // explicit charge contributions and need neither bit for F or Q.
+        // Resolve this once per arena, including on the qualification path.
+        let descriptor = &lib.models[id].name;
+        let tran_residuals = if lib.is_pinned_psp103(descriptor) || lib.explicit_residuals {
+            EvalMode::Residuals
+        } else {
+            EvalMode::DynamicResiduals
+        };
         Self(OsdiArena {
             configured_model: model,
             storage: Storage(memory),
             layout,
             id,
+            tran_residuals,
+            combine_psp: lib.is_pinned_psp103(descriptor),
+            combined: false,
+            chord: None,
+            junctions: None,
             owner: Arc::new(()),
             epoch: 0,
             last_issued_epoch: 0,
@@ -429,6 +482,13 @@ impl InstanceBuilder {
     }
     pub fn set_param_numeric(&mut self, scope: ParamScope, name: &str, value: f64) -> Result<()> {
         let param = self.0.scalar_parameter(scope, name)?;
+        let value = if self.0.is_berkeley_bsim4() {
+            bsim4::numeric(name, value, param, false)?
+        } else if self.0.model().name.eq_ignore_ascii_case("bsim4va") {
+            bsim4::numeric(name, value, param, true)?
+        } else {
+            value
+        };
         let value = match param.flags & PARA_TY_MASK {
             PARA_TY_REAL if value.is_finite() => Value::Real(value.to_bits()),
             PARA_TY_INT if value.trunc() == f64::from(value as i32) => Value::Int(value as i32),
@@ -662,13 +722,7 @@ impl InstanceBuilder {
             {
                 a.scatter = Arc::new(ScatterMap::build(m, terminals, first_internal, collapsed)?);
             }
-            for (i, &v) in a.scatter.node_mapping.iter().enumerate() {
-                map.add(i).write(if v == GROUND {
-                    a.active_nodes() as u32
-                } else {
-                    v
-                })
-            }
+            a.bind_nodes();
             for i in 0..m.states {
                 a.storage
                     .ptr::<u32>(a.layout.inst + m.state_idx as usize)
@@ -694,11 +748,29 @@ impl InstanceBuilder {
             a.numeric_ranges = a.snapshot_ranges()?;
         }
         a.rebind();
+        a.prepare_bsim4()?;
         Ok(a)
     }
 }
 
 impl OsdiArena {
+    fn bind_nodes(&mut self) {
+        let map = self
+            .storage
+            .ptr::<u32>(self.layout.inst + self.model().mapping as usize);
+        // The validated mapping has one entry per descriptor node. The extra
+        // voltage slot following the compact rows always reads zero.
+        for (i, &v) in self.scatter.node_mapping.iter().enumerate() {
+            unsafe {
+                map.add(i).write(if v == GROUND {
+                    self.active_nodes() as u32
+                } else {
+                    v
+                })
+            }
+        }
+    }
+
     fn setup_private_model(&mut self, tnom: f64, gmin: f64) -> Result<()> {
         self.private_builder_model()?;
         let model = self.configured_model.storage.ptr(0);
@@ -888,6 +960,17 @@ impl OsdiArena {
     }
     fn scalar_parameter(&self, scope: ParamScope, name: &str) -> Result<Parameter> {
         let params = &self.model().params;
+        let name = if self.is_berkeley_bsim4() {
+            match bsim4::alias(name) {
+                "$mfactor" => "m",
+                "minsd" => "min",
+                n => n,
+            }
+        } else if self.model().name.eq_ignore_ascii_case("bsim4va") {
+            bsim4::alias(name)
+        } else {
+            name
+        };
         let &p = params
             .get(name)
             .or_else(|| params.get(&name.to_ascii_lowercase()))
@@ -946,7 +1029,14 @@ impl OsdiArena {
         Ok(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
     }
     /// Read a scalar real or integer output of the most recent CALC_OP evaluation.
+    /// For bsim4va without native outputs, sample the quasi-static terminal
+    /// quantities at the last evaluated voltages. See [Self::dc_opvars].
     pub fn get_opvar(&mut self, name: &str) -> Result<f64> {
+        if self.epoch != 0 && self.bsim4_without_outputs() {
+            let v = self.storage.values(self.layout.prev_solve)[..self.active_nodes()].to_vec();
+            return self.bsim4_opvars(&v, [name])?[0]
+                .ok_or_else(|| OsdiError::UnknownParam(name.into()));
+        }
         let p = *self
             .model()
             .params
@@ -969,11 +1059,17 @@ impl OsdiArena {
 
     /// Evaluate all requested outputs once at a frozen DC bias. An absent output
     /// (including a name used only by a model parameter) has no table entry.
+    /// For bsim4va without native outputs this includes signed terminal currents
+    /// and charges, Vgs/Vds/Vbs/Vbd, gm/gds/gmbs and Cgg/Cgd/Cgs/Cgb from the
+    /// low-frequency terminal admittance. Internal Vth and Vdsat are unavailable.
     pub fn dc_opvars<const N: usize>(
         &mut self,
         v: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
+        if self.bsim4_without_outputs() {
+            return self.bsim4_opvars(v, names);
+        }
         let image = self.snapshot();
         let result = (|| {
             self.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
@@ -1040,7 +1136,8 @@ impl OsdiArena {
             .map(move |(i, j)| {
                 (
                     l.inst + j.react_ptr_off as usize,
-                    self.storage.ptr(l.jac[1].off + i * 8),
+                    self.storage
+                        .ptr(l.jac[usize::from(!self.combined)].off + i * 8),
                 )
             });
         resist.chain(react)
@@ -1095,6 +1192,7 @@ impl OsdiArena {
 
     // Both callers use an image captured from this arena.
     fn restore_image(&mut self, image: &StateImage) {
+        self.chord = None;
         unsafe {
             ptr::copy_nonoverlapping(
                 image.inst_bytes.as_ptr(),
@@ -1183,10 +1281,12 @@ impl OsdiArena {
             .try_reserve_exact(len)
             .map_err(|e| invalid(e.to_string()))?;
         densities.resize(len, 0.);
+        let mut drain_gate = None;
         if !grid.is_empty() {
             let image = self.snapshot();
             let result = (|| {
                 self.eval(bias, 0., ANALYSIS_NOISE | CALC_NOISE)?;
+                drain_gate = self.drain_gate()?;
                 if !sources.is_empty() {
                     let mut log_density = Vec::new();
                     for (&hz, block) in grid.iter().zip(densities.chunks_exact_mut(sources.len())) {
@@ -1198,7 +1298,20 @@ impl OsdiArena {
             self.restore(&image)?;
             result?;
         }
+        // Native b4noi.c uses N_GAIN for 1/f, which does not stamp RF
+        // covariance. ngspice osdinoise.c stamps every Verilog-A injection.
+        let model_flicker = self
+            .is_berkeley_bsim4()
+            .then(|| {
+                self.model()
+                    .noise
+                    .iter()
+                    .position(|s| matches!(s.transfer, crate::noise::NoiseTransfer::Flicker))
+            })
+            .flatten();
         Ok(crate::NoiseTape {
+            drain_gate,
+            model_flicker,
             grid,
             sources,
             densities,
@@ -1209,6 +1322,11 @@ impl OsdiArena {
     pub fn spectral_noise(&mut self, bias: &[f64], hz: f64) -> Result<Vec<(u32, u32, f64)>> {
         let grid = [hz];
         let tape = self.noise_tape(bias, &grid)?;
+        if tape.drain_gate.is_some() {
+            return Err(OsdiError::UnsupportedFeature(
+                "use noise_tape for coherent spectra".into(),
+            ));
+        }
         Ok(tape
             .sources()
             .iter()
@@ -1233,7 +1351,11 @@ impl OsdiArena {
     /// Spectral support of the configured instance. For the pinned PSP103
     /// global geometry model, both flicker powers are homogeneous in the
     /// three channel and three edge fluctuation coefficients at every bias.
+    /// The pinned BSIM4 FNOIMOD=0 law vanishes for KF=0.
     pub fn noise_capability(&mut self) -> crate::NoiseCapability {
+        if self.bsim4_flicker_disabled() {
+            return crate::NoiseCapability::WhiteOnly;
+        }
         let declared = self.model().noise_capability();
         if declared == crate::NoiseCapability::Colored
             && self.lib.is_pinned_psp103(&self.model().name)
@@ -1258,6 +1380,20 @@ impl OsdiArena {
     /// Load one-sided white spectra at a frozen bias. Restore native history
     /// on both success and failure so sampling never advances a transient.
     pub fn white_noise(&mut self, v: &[f64], time: f64) -> Result<crate::WhiteNoiseSample> {
+        self.sample_noise(v, time, false)
+    }
+
+    /// Frequency-domain adjoints already include internal flow equations.
+    pub fn periodic_noise(&mut self, v: &[f64], time: f64) -> Result<crate::WhiteNoiseSample> {
+        self.sample_noise(v, time, true)
+    }
+
+    fn sample_noise(
+        &mut self,
+        v: &[f64],
+        time: f64,
+        spectral: bool,
+    ) -> Result<crate::WhiteNoiseSample> {
         let desc = self.model();
         if !desc.noise_sources.is_empty() && !desc.typed_noise {
             return Err(OsdiError::UnsupportedFeature(
@@ -1284,13 +1420,23 @@ impl OsdiArena {
                 unsafe { load(inst, model, power.as_mut_ptr(), exponent.as_mut_ptr()) };
                 (power, exponent)
             });
-            crate::WhiteNoiseSample::from_density(
+            let mut sample = crate::WhiteNoiseSample::from_density(
                 desc,
                 &self.scatter,
-                self.storage.values(self.layout.jac[0]),
+                (!spectral).then(|| self.storage.values(self.layout.jac[0])),
                 &density,
                 params.as_ref().map(|(p, e)| (p.as_slice(), e.as_slice())),
-            )
+            )?;
+            if let Some((_, exponents)) = params {
+                sample.bsim4_channel = self.bsim4_channel_noise(&density, &exponents)?;
+            }
+            sample.drain_gate = self.drain_gate()?;
+            if !spectral && sample.drain_gate.is_some() {
+                return Err(OsdiError::UnsupportedFeature(
+                    "TNOIMOD=2 requires signed frequency projection".into(),
+                ));
+            }
+            Ok(sample)
         })();
         self.restore(&image)?;
         sample
@@ -1326,9 +1472,9 @@ impl OsdiArena {
     }
 
     /// Evaluate the static operating-point or dynamic DAE equations as requested
-    /// by the solver. Dynamic residuals request the same native calculations
-    /// as Newton so implicit equations and charge use the same branches.
-    /// Residual-only calls skip both Jacobian loaders.
+    /// by the solver. Residual-only calls skip both Jacobian loaders. Transient
+    /// calls also omit native derivative requests when the model's equations
+    /// are known to be independent of those flags.
     pub fn eval_dae_with_gmin(
         &mut self,
         v: &[f64],
@@ -1337,13 +1483,70 @@ impl OsdiArena {
         gmin: f64,
         load_jacobians: bool,
     ) -> Result<InstanceEvalOutput<'_>> {
-        let mode = match (flags & ANALYSIS_STATIC != 0, load_jacobians) {
+        let mode = self.dae_mode(flags, load_jacobians);
+        self.eval_mode(v, abstime, flags, gmin, mode)
+    }
+
+    /// Transient Newton stamp. For the pinned additive PSP103 loaders,
+    /// return JR + k*JQ in jr and an empty jq. Other models return both.
+    pub fn eval_transient_stamp(
+        &mut self,
+        v: &[f64],
+        time: f64,
+        flags: u32,
+        gmin: f64,
+        k: f64,
+    ) -> Result<InstanceEvalOutput<'_>> {
+        // A local chord is valid only inside this Newton stage. The solver
+        // always checks the true unlimited residual before accepting a step.
+        if self.chord == Some((time, gmin, k))
+            && flags == ANALYSIS_TRAN | ENABLE_LIM
+            && v.len() == self.active_nodes()
+        {
+            let l = &self.layout;
+            let old = self.storage.values(l.prev_solve);
+            if v.iter().zip(old).all(|(a, b)| (a - b).abs() <= 1e-9) {
+                let jr = self.storage.values(l.jac[0]);
+                // Equivalent limiter correction J*(v_anchor - v), including kQ.
+                // SAFETY: the limiter buffer is disjoint from the read-only stamp.
+                let rhs = unsafe {
+                    std::slice::from_raw_parts_mut(self.storage.ptr::<f64>(l.lim[0].off), v.len())
+                };
+                rhs.fill(0.);
+                for (&(r, c), &g) in self.scatter.jacobian.iter().zip(jr) {
+                    if r != GROUND && c != GROUND {
+                        rhs[r as usize] += g * (old[c as usize] - v[c as usize]);
+                    }
+                }
+                return Ok(InstanceEvalOutput {
+                    scatter: &self.scatter,
+                    jr,
+                    jq: &[],
+                    limited: false,
+                    bound_step: None,
+                    f: &self.storage.values(l.residual[0])[..v.len()],
+                    q: &self.storage.values(l.residual[1])[..v.len()],
+                    lim_rhs_resist: rhs,
+                    lim_rhs_react: &self.storage.values(l.lim[1])[..v.len()],
+                });
+            }
+        }
+        let mode = if self.combine_psp {
+            EvalMode::Combined(k)
+        } else {
+            EvalMode::Newton
+        };
+        self.eval_mode(v, time, flags, gmin, mode)
+    }
+
+    fn dae_mode(&self, flags: u32, load_jacobians: bool) -> EvalMode {
+        match (flags & ANALYSIS_STATIC != 0, load_jacobians) {
             (true, true) => EvalMode::StaticNewton,
             (false, true) => EvalMode::Newton,
             (true, false) => EvalMode::Residuals,
+            (false, false) if flags & ANALYSIS_TRAN != 0 => self.tran_residuals,
             (false, false) => EvalMode::DynamicResiduals,
-        };
-        self.eval_mode(v, abstime, flags, gmin, mode)
+        }
     }
 
     /// Evaluate only the residuals and, when limiting is enabled, the limiter RHS.
@@ -1376,28 +1579,18 @@ impl OsdiArena {
         let (inst, model) = self.data();
         let l = &mut self.layout;
         let m = &self.lib.models[self.id];
-        const JACOBIANS: u32 = CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN;
-        const LIM_RHS: u32 = CALC_RESIST_LIM_RHS | CALC_REACT_LIM_RHS;
-        // The full API accepts additional caller requests. The solver modes
-        // select their own calculations and preserve the caller's analysis flags.
-        let solver_flags = flags & !(JACOBIANS | LIM_RHS | CALC_OP | CALC_NOISE);
-        let mut flags = match mode {
-            EvalMode::Full => flags | JACOBIANS | CALC_OP,
-            EvalMode::Newton | EvalMode::DynamicResiduals => solver_flags | JACOBIANS,
-            EvalMode::StaticNewton => solver_flags | CALC_RESIST_JACOBIAN,
-            EvalMode::Residuals => solver_flags,
-        } | CALC_RESIST_RESIDUAL
-            | CALC_REACT_RESIDUAL;
-        if flags & ENABLE_LIM != 0 {
-            flags |= LIM_RHS
+        self.chord = None;
+        let flags = mode.native_flags(flags);
+        if l.state.len != 0 {
+            self.storage.copy(l.state, l.next);
         }
-        let residual_only = matches!(mode, EvalMode::Residuals | EvalMode::DynamicResiduals);
-        self.storage.clear(l.v);
-        self.storage.copy(l.state, l.next);
         let bound_step;
         let ret;
         unsafe {
-            ptr::copy_nonoverlapping(v.as_ptr(), self.storage.ptr(l.v.off), n);
+            let solve = self.storage.ptr::<f64>(l.v.off);
+            ptr::copy_nonoverlapping(v.as_ptr(), solve, n);
+            // Collapsed nodes and the ground sentinel must still read zero.
+            solve.add(n).write_bytes(0, l.v.len - n);
             ret = with_paras(gmin, self.tnom, |paras| {
                 let mut info = OsdiSimInfo {
                     paras: *paras,
@@ -1422,17 +1615,33 @@ impl OsdiArena {
                 None
             };
         }
+        std::mem::swap(&mut l.v, &mut l.prev_solve);
         self.load_stamp(flags, mode);
         let l = &mut self.layout;
-        std::mem::swap(&mut l.v, &mut l.prev_solve);
-        self.storage.copy(l.next, l.state);
+        if l.state.len != 0 {
+            self.storage.copy(l.next, l.state);
+        }
         self.last_issued_epoch = self
             .last_issued_epoch
             .checked_add(1)
             .ok_or_else(|| invalid("arena epoch exhausted"))?;
         self.epoch = self.last_issued_epoch;
-        let (jr, jq) = if residual_only {
+        if let EvalMode::Combined(k) = mode
+            && l.state.len == 0
+            && flags == mode.native_flags(ANALYSIS_TRAN | ENABLE_LIM)
+            && ret == 0
+            && bound_step.is_none()
+            && self
+                .report
+                .as_ref()
+                .is_some_and(|r| r.purity == crate::Purity::Pure)
+        {
+            self.chord = Some((abstime, gmin, k));
+        }
+        let (jr, jq) = if mode.residual_only() {
             (&[][..], &[][..])
+        } else if self.combined {
+            (self.storage.values(l.jac[0]), &[][..])
         } else {
             (self.storage.values(l.jac[0]), self.storage.values(l.jac[1]))
         };
@@ -1451,25 +1660,39 @@ impl OsdiArena {
     // Load the stamp from the current native instance without advancing it.
     fn load_stamp(&mut self, flags: u32, mode: EvalMode) {
         let (inst, model) = self.data();
+        // Pointer targets survive residual-only passes and are reconstructed
+        // from the current binding on restore, never from snapshot addresses.
+        if !mode.residual_only() && self.combined != matches!(mode, EvalMode::Combined(_)) {
+            self.combined = !self.combined;
+            self.rebind();
+        }
         let l = &self.layout;
         let m = &self.lib.models[self.id];
+        self.storage.clear_group(l.residual[0], l.lim[1]);
         unsafe {
             for j in 0..2 {
-                self.storage.clear(l.residual[j]);
                 (m.residual[j])(inst, model, self.storage.ptr(l.residual[j].off));
-                self.storage.clear(l.lim[j]);
                 if flags & ENABLE_LIM != 0
                     && let Some(load) = m.limit[j]
                 {
                     load(inst, model, self.storage.ptr(l.lim[j].off))
                 }
             }
-            if !matches!(mode, EvalMode::Residuals | EvalMode::DynamicResiduals) {
-                self.storage.clear(l.jac[0]);
-                self.storage.clear(l.jac[1]);
+            if !mode.residual_only() {
+                self.storage
+                    .clear_group(l.jac[0], l.jac[usize::from(!self.combined)]);
                 (m.jr)(inst, model);
-                if mode != EvalMode::StaticNewton {
+                if let EvalMode::Combined(k) = mode {
+                    (m.jq)(inst, model, k);
+                } else if mode != EvalMode::StaticNewton {
                     (m.jq)(inst, model, 1.0);
+                    if let Some(junctions) = &self.junctions {
+                        let jq = std::slice::from_raw_parts_mut(
+                            self.storage.ptr(l.jac[1].off),
+                            l.jac[1].len,
+                        );
+                        junctions.stamp(&self.scatter, self.storage.values(l.prev_solve), jq);
+                    }
                 }
             }
         }
@@ -1587,4 +1810,105 @@ impl ParamProbe {
         }
         Ok(&self.partials)
     }
+}
+
+#[cfg(test)]
+#[path = "../../zams-solve/tests/support/osdi_dir.rs"]
+mod osdi_dir;
+
+#[test]
+#[ignore = "requires third_party/osdi pinned PSP103 library"]
+fn psp103_transient_residual_request_omits_both_jacobians() {
+    let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    let lib = unsafe { OsdiLibrary::load(path) }.unwrap();
+    let mut arena = lib
+        .instance("PSP103VA")
+        .unwrap()
+        .setup(300.15, &[0, 1, 2, 3], 4)
+        .unwrap();
+    let jac = CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN;
+    let rhs = CALC_RESIST_LIM_RHS | CALC_REACT_LIM_RHS;
+    for lim in [0, ENABLE_LIM, ENABLE_LIM | INIT_LIM] {
+        let flags = ANALYSIS_TRAN | lim | jac | CALC_OP | CALC_NOISE | rhs;
+        let residual = arena.dae_mode(flags, false);
+        let expected = ANALYSIS_TRAN
+            | lim
+            | CALC_RESIST_RESIDUAL
+            | CALC_REACT_RESIDUAL
+            | if lim != 0 { rhs } else { 0 };
+        assert!(residual.residual_only());
+        assert_eq!(residual.native_flags(flags), expected);
+        assert_eq!(
+            arena.dae_mode(flags, true).native_flags(flags),
+            expected | jac
+        );
+    }
+    assert_eq!(
+        arena.dae_mode(ANALYSIS_AC, false).native_flags(ANALYSIS_AC) & jac,
+        jac
+    );
+    let mut v = vec![0.; arena.active_nodes()];
+    v[..2].copy_from_slice(&[1., 0.8]);
+    let image = arena.snapshot();
+    let k = 1.23e12;
+    let stamp = arena
+        .eval_transient_stamp(&v, 0., ANALYSIS_TRAN, 1e-12, k)
+        .unwrap();
+    assert!(stamp.jq.is_empty());
+    let fused = stamp.jr.to_vec();
+    arena.restore(&image).unwrap();
+    let split = arena
+        .eval_newton_with_gmin(&v, 0., ANALYSIS_TRAN, 1e-12)
+        .unwrap();
+    assert!(split.jq.iter().any(|&q| q != 0.));
+    for ((x, g), q) in fused.iter().zip(split.jr).zip(split.jq) {
+        assert_eq!(*x, g + k * q);
+    }
+}
+
+#[test]
+#[ignore = "requires third_party/osdi"]
+fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("bsim4-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("bsim4_ecl.osdi");
+    let mut build = std::process::Command::new("python3");
+    build
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg("pdk/prepare_bsim4_ecl.py")
+        .arg(osdi_dir::osdi_dir());
+    assert!(build.arg(&path).status()?.success());
+    let library = unsafe { OsdiLibrary::load(&path)? };
+    std::fs::remove_file(path)?;
+    std::fs::remove_dir(dir)?;
+    for t in [0, 1, 2] {
+        for f in [0, 1] {
+            let mut m = library.instance("bsim4_ecl")?;
+            for (key, val) in [("tnoimod", t), ("fnoimod", f), ("binunit", t % 2 + 1)] {
+                m.set_int_param(ParamScope::Model, key, val)?;
+            }
+            let mut a = m.setup(300.15, &[0, 1, 2, 3], 4)?;
+            a.qualify()?;
+            assert!(a.supports_bsim4_noise() && a.purity_report().limiter_replays);
+            assert!(a.dae_mode(ANALYSIS_TRAN, false) == EvalMode::Residuals);
+            assert_eq!(a.active_nodes(), if t == 1 { 6 } else { 4 });
+            let mut v = vec![0.; a.active_nodes()];
+            v[0] = 0.75;
+            v[1] = 1.;
+            if t == 1 {
+                v[4] = v[0];
+            }
+            let out = a.eval(&v, 0., ANALYSIS_TRAN)?;
+            let values = (out.f.to_vec(), out.q.to_vec());
+            let out = a.eval_dae_with_gmin(&v, 0., ANALYSIS_TRAN, 1e-12, false)?;
+            assert!(values.1.iter().any(|q| q.abs() > 1e-20));
+            assert!(out.jr.is_empty() && out.jq.is_empty());
+            assert_eq!((out.f, out.q), (values.0.as_slice(), values.1.as_slice()));
+            v[1] = 10.;
+            v[3] = 1.5;
+            let limited = a.eval(&v, 0., ANALYSIS_DC | ENABLE_LIM)?;
+            assert!(limited.limited && limited.lim_rhs_resist.iter().any(|v| *v != 0.));
+        }
+    }
+    Ok(())
 }

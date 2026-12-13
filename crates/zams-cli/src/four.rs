@@ -9,11 +9,19 @@ pub(super) const HELP: &str = "Analyze the final fundamental period of a .tran d
   .four FREQ V(node[,ref]) [I(branch) ...] selects frequencies and probes.
   --fundamental HZ --probe EXPR   Supply a frequency and probe in place of deck cards.
   --harmonics N                   Highest harmonic, 1 through 1024 (default 9).
-  --noise-fmax, --noise-seed and --noise-scale configure transient noise as in sim.
+  --noise-fmax, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
 four integrates each dense step with Hermite quadrature. fft samples dense output on a
 uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is signed,
 and phases use a cosine reference at the beginning of the window. THD is a percentage.";
 pub(super) const DEFAULT_HARMONICS: usize = 9;
+
+pub(crate) fn covers_period(start: f64, stop: f64, period: f64) -> bool {
+    // Each timestamp can round by half an ULP before subtraction. At a
+    // large offset their combined error can dwarf the period's own ULP.
+    let scale = start.abs().max(stop.abs());
+    let tolerance = (8. * f64::EPSILON * period).max(scale - scale.next_down());
+    period.is_finite() && stop > start && period - (stop - start) <= tolerance
+}
 
 pub(super) struct Request {
     hz: f64,
@@ -66,8 +74,7 @@ impl Reading {
             return Err("--harmonics requires an integer from 1 through 1024".into());
         }
         let period = request.hz.recip();
-        let duration = stop - available;
-        if !period.is_finite() || period - duration > 8. * f64::EPSILON * period {
+        if !covers_period(available, stop, period) {
             return Err(
                 ".four requires a complete fundamental period in the transient window".into(),
             );
@@ -371,5 +378,26 @@ pub(crate) fn fft(x: &mut [Z]) {
             }
         }
         width *= 2;
+    }
+}
+
+#[test]
+fn thd_resolution_tracks_centered_excursion() {
+    let floor = 64. * f64::EPSILON * 2.;
+    for dc in [0., 1e6] {
+        let spectrum = |fundamental, harmonics| {
+            let mut bins = vec![Z::new(dc, 0.), Z::new(fundamental, 0.)];
+            if harmonics == 2 {
+                bins.push(Z::new(0., 1.));
+            }
+            Spectrum::from_bins("v(out)".into(), 1., bins, 2.)
+        };
+        for n in [1, 2] {
+            let err = spectrum(floor, n).err().unwrap();
+            assert!(err.to_string().contains("undefined THD"));
+            let above = f64::from_bits(floor.to_bits() + 1);
+            let expected = if n == 1 { 0. } else { (1. / above) * 100. };
+            assert_eq!(spectrum(above, n).unwrap().thd, expected);
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! A typed law is lowered once per deck. Each circuit gets its own MNA rows.
-use super::typed_diagnostic;
+use super::vams_diagnostic;
 use crate::{devices::laplace::Transfer, Result};
 use std::{path::Path, sync::Arc};
 use zams_solve::{CircuitBuilder, Node, GROUND};
@@ -17,12 +17,8 @@ impl TypedLaw {
             top_module,
             ..Default::default()
         };
-        let ir = zams_vams::compile_typed_vams_for_circuit(source, &options).map_err(|ds| {
-            ds.into_iter()
-                .map(|d| typed_diagnostic(path, d))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
+        let ir = zams_vams::compile_typed_vams_for_circuit(source, &options)
+            .map_err(|ds| super::vams_diagnostics(path, ds))?;
         Self::new(ir, path)
     }
 
@@ -33,7 +29,7 @@ impl TypedLaw {
             .iter()
             .map(|site| {
                 Transfer::from_site(site).map_err(|e| {
-                    typed_diagnostic(
+                    vams_diagnostic(
                         path,
                         Diagnostic::error("VAMS-BIND001", site.span, e.to_string()),
                     )
@@ -42,10 +38,10 @@ impl TypedLaw {
             .collect::<std::result::Result<_, _>>()?;
         let (ir, _) = ir
             .bind_laplace_sites(vec![(); terminals], |_| Ok(()))
-            .map_err(|d| typed_diagnostic(path, d))?;
+            .map_err(|d| vams_diagnostic(path, d))?;
         if ir.delay_taps().is_empty() {
             ir.validate_current_law()
-                .map_err(|d| typed_diagnostic(path, d))?;
+                .map_err(|d| vams_diagnostic(path, d))?;
         }
         Ok(Self {
             ir: Arc::new(ir),

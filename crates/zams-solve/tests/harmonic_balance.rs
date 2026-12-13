@@ -93,10 +93,11 @@ fn compare(hb: &HarmonicBalance, out: Node, values: &[f64], tol: f64) {
 }
 
 fn reproducible(c: &Circuit) -> Result<HarmonicBalance> {
-    let hb = c.harmonic_balance(F0, K)?;
+    let (hb, count) = c.harmonic_balance_counted(F0, K)?;
     assert_eq!(hb.fft_size, 128);
     c.set_osdi_workers(20);
-    let parallel = c.harmonic_balance(F0, K)?;
+    let (parallel, parallel_count) = c.harmonic_balance_counted(F0, K)?;
+    assert_eq!(count, parallel_count);
     for (a, b) in hb
         .harmonics
         .iter()
@@ -439,3 +440,107 @@ fn detects_narrow_conduction_between_staggered_samples() -> Result<()> {
 
 #[path = "support/auto_hb.rs"]
 mod auto_hb;
+
+#[test]
+fn injection_locked_divider_hb_and_shooting() -> Result<()> {
+    // z' = (i + 0.2(1-|z|²))z + 0.1 exp(2it) conj(z). The two locked
+    // phases have z = ±sqrt(1.5) exp(it), distinct from the pump-only root.
+    struct Divider([Node; 4]);
+    impl DeviceEval for Divider {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            let (x, y, u, v) = (p.x[0], p.x[1], p.x[2], p.x[3]);
+            let a = 0.2 * (x * x + y * y - 1.);
+            let d = 0.4 * x * y - 0.1 * v;
+            s.f[0] = a * x + y - 0.1 * (u * x + v * y);
+            s.f[1] = a * y - x - 0.1 * (v * x - u * y);
+            s.jf[..8].copy_from_slice(&[
+                a + 0.4 * x * x - 0.1 * u,
+                d + 1.,
+                -0.1 * x,
+                -0.1 * y,
+                d - 1.,
+                a + 0.4 * y * y + 0.1 * u,
+                0.1 * y,
+                -0.1 * x,
+            ]);
+            Default::default()
+        }
+    }
+    let mut b = CircuitBuilder::new();
+    let nodes @ [x, y, u, v] = ["x", "y", "u", "v"].map(|n| b.node(n));
+    for n in [x, y] {
+        b.capacitor(n, GROUND, 1.);
+    }
+    for (n, phase) in [(u, 90.), (v, 0.)] {
+        b.resistor(n, GROUND, 1.);
+        b.current(
+            GROUND,
+            n,
+            Source::Analytic(AnalyticWaveform::parse(
+                "sin",
+                &[0., 1., 2. / TAU, 0., 0., phase],
+                0.01,
+                TAU,
+            )?),
+        );
+    }
+    b.device(Box::new(Divider(nodes)));
+    b.ic(x, 1.06);
+    b.ic(u, 0.25);
+    let circuit = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let c = circuit.worker_clone()?;
+        c.set_osdi_workers(osdi_workers);
+        let mut seed = [Complex64::default(); 4];
+        seed[0].re = 0.5;
+        seed[1].im = -0.5;
+        let (hb, steps) = c.harmonic_balance_divider(1. / TAU, 15, 2, &seed)?;
+        assert!((2. * hb.harmonics[1][0].re - 1.5_f64.sqrt()).abs() < 1e-9);
+        let sim = Simulator::new(
+            c,
+            Config {
+                initial_step: TAU / 256.,
+                max_step: TAU / 256.,
+                adaptive: false,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            false,
+        )?;
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: TAU,
+                max_newton: 2,
+                atol: 1e-10,
+                rtol: 1e-9,
+            },
+        )?;
+        assert!((orbit.samples().next().unwrap().1[0] - 1.5_f64.sqrt()).abs() < 1e-4);
+        let bits = hb
+            .harmonics
+            .iter()
+            .flatten()
+            .flat_map(|z| [z.re, z.im])
+            .chain(orbit.samples().flat_map(|(_, s)| s.iter().copied()))
+            .map(f64::to_bits)
+            .collect::<Vec<_>>();
+        assert!(orbit.newton_iterations() > 2 && orbit.closure_error() <= 1.);
+        Ok((bits, steps, orbit.newton_iterations()))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

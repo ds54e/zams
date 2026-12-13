@@ -13,7 +13,7 @@ fn white_phase_diffusion_matches_512_spicetrap_seeds() -> Result<()> {
         ("--frequency".into(), "10k".into()),
     ]);
     let mut report = Vec::new();
-    run(&flags, &autonomous::Options::parse(&flags)?, &mut report)?;
+    run(&flags, &mut report)?;
     let report = String::from_utf8(report)?;
     let row: Vec<_> = report.lines().nth(1).unwrap().split(',').collect();
     let sigma: f64 = row[4].parse()?;

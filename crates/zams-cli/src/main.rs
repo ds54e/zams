@@ -19,6 +19,7 @@ mod measure;
 mod mtline;
 mod multiverse;
 mod native;
+mod pdk;
 mod periodic;
 mod prove;
 mod pvt;
@@ -50,6 +51,7 @@ use zams_solve::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;
 const FC: f64 = 1e-15;
 const PS: f64 = 1e-12;
 const UPSET_HELP: &str = "\
@@ -130,6 +132,7 @@ fn parse_flags_with(
             || matches!(
                 flag.as_str(),
                 "--p1db"
+                    | "--poles-only"
                     | "--hot-s"
                     | "--mixed-mode"
                     | "--sweep"
@@ -140,6 +143,8 @@ fn parse_flags_with(
                     | "--envelope"
                     | "--adaptive"
                     | "--periodic"
+                    | "--flicker"
+                    | "--noise-flicker"
                     | "--autonomous"
                     | "--cross-check"
                     | "--verify-ngspice"
@@ -276,6 +281,7 @@ fn render_cards(
                 | ".dc"
                 | ".tf"
                 | ".xf"
+                | ".pz"
                 | ".op"
                 | ".ac"
                 | ".sens"
@@ -834,11 +840,12 @@ impl Report {
             .unwrap_or_default();
         format!(
             concat!(
-                "{{\n  \"clean_vdiff\": {:e},\n",
+                "{{{}\n  \"clean_vdiff\": {:e},\n",
                 "  \"winner\": {{\"node\": {}, \"t_peak_s\": {:e}, ",
                 "\"q_miss_fc\": {:e}, \"q_hit_fc\": {:e}, \"q_witness_fc\": {:e}}},\n",
                 "  \"top_k\": [\n{}\n  ]{}\n}}\n"
             ),
+            JSON_V1_PREFIX,
             self.clean,
             quoted(&best.name),
             best.time,
@@ -921,12 +928,13 @@ fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("check-bin") => check_bin::run(args.collect()),
+        Some("pdk") => pdk::run(args.collect()),
         Some("compile") => compile::run(args.collect()),
         Some("soa") => soa::run(args.collect()),
         Some(
-            cmd @ ("hb" | "four" | "fft" | "dc" | "tf" | "xf" | "ac" | "acmatch" | "dcmatch"
-            | "tranmatch" | "stbmatch" | "sens" | "noise" | "stb" | "sp" | "rf" | "mc"
-            | "op" | "gm-id"),
+            cmd @ ("hb" | "four" | "fft" | "dc" | "tf" | "xf" | "pz" | "ac" | "acmatch" | "dcmatch"
+            | "hbmatch" | "tranmatch" | "stbmatch" | "sens" | "noise" | "stb" | "sp" | "rf"
+            | "mc" | "op" | "gm-id"),
         ) => analysis::run(cmd, args.collect()),
         Some("multiverse") => multiverse::run(args.collect()),
         Some("forall" | "symbolic-x") => forall::run(args.collect()),

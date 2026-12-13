@@ -1,0 +1,49 @@
+# Schema v1 CLI compatibility corpus
+
+Run `cargo test -p zams-cli --test schema_v1` from the repository root. The tests
+use Python 3's standard library and Icarus Verilog (`iverilog` and `vvp`).
+The flicker cases include a typed Verilog-AMS noise source. No OSDI bundle is needed.
+
+[golden.json](golden.json) records version 1 and the expected CLI payloads.
+Every report carries `"schema_version": 1`. The `compat_v020` suite also checks
+frozen legacy bytes after adding the version field.
+Each `argv` starts with the subcommand and uses paths relative to this directory.
+To replay a case, run `zams` with those arguments and append `--threads 1` or
+`--threads 20` and the output option below. Omit the thread flag for
+`sens`, `four`, `fft` and `soa`.
+
+| Analysis | JSON option | Default stdout |
+| --- | --- | --- |
+| DC, AC, TF, XF, STB, SP, sensitivity, noise, SPICE and Spectre PZ | `--format json` | CSV table |
+| Fourier, FFT, HB, RF, both envelope modes, all five mismatch commands and Monte Carlo | `--format json` | CSV table |
+| PSS, PAC and PNoise including autonomous and driven HB | `--format json` | CSV table |
+| Co-simulation with `--sweep` | `--format json` | CSV table with two hexadecimal hash strings |
+| Transient `sim` | `--json-out -` | CSV waveform |
+| SOA | Default | One versioned monitor object or an ordered array of versioned objects |
+
+* Tables have `columns`, `rows` and `schema_version`. Column order, labels, units embedded
+  in names, row width, row order, and cell types are part of the contract.
+  JSON nulls correspond to empty CSV fields. Explicit CSV must match the default.
+* A transient report describes one run or wraps stepped reports in `runs`.
+  `waveform` in the corpus describes the separate CSV samples. With
+  `--json-out FILE`, the file must match the JSON-only output and stdout must
+  retain the waveform.
+* JSON object order and whitespace are immaterial. Duplicate keys, nonfinite
+  numbers and extra fields fail. Numbers must match the golden binary64 values
+  exactly, including signed zero. Each stdout stream must also match byte for
+  byte between worker counts. Large autonomous PSS waveforms use a full CSV
+  comparison plus sample count, period, swing and closure checks.
+* Error cases require exit code 1, empty stdout and the recorded final diagnostic
+  on stderr. Earlier sweep diagnostics may precede the error.
+
+Review changes to the golden values alongside their deck or CLI changes. Check
+the affected quantity independently before accepting a numerical change.
+Keep incompatible output formats in a separately versioned corpus.
+
+
+The command-specific integration tests cover the remaining reports. Run
+`upset` for file and PVT corner reports, `prove` for stdout and file agreement,
+`rescue` for policy results, `wave` for postprocessing, and
+`pdk_certification offline_pdk_install_and_doctor` for PDK diagnostics.
+With the OSDI bundle, `cargo test -p zams-cli --test k12_core psp103_tables_match_ngspice47 -- --ignored`
+checks the `op` and `gm-id` tables.

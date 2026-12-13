@@ -1,5 +1,8 @@
 use super::{Input, Recording, Segments};
-use crate::{four::Spectrum, quoted, Result};
+use crate::{
+    four::{covers_period, Spectrum},
+    quoted, Result,
+};
 use std::{
     f64::consts::PI,
     io::{self, Write},
@@ -26,7 +29,7 @@ pub(super) fn report(
     let available = r.samples(time, rows.start..rows.start + 1)?[0];
     let stop = r.samples(time, rows.end - 1..rows.end)?[0];
     let period = hz.recip();
-    if !period.is_finite() || period - (stop - available) > 8. * f64::EPSILON * period {
+    if !covers_period(available, stop, period) {
         return Err("recording requires a complete fundamental period".into());
     }
     // Clip relative to the final sample: stop - period can round to a different
@@ -93,7 +96,8 @@ pub(super) fn report(
     let mut out = io::BufWriter::new(io::stdout().lock());
     write!(
         out,
-        "{{\"probe\":{},\"fundamental_hz\":{hz},\"thd_percent\":{},\"harmonics\":[",
+        "{{{}\"probe\":{},\"fundamental_hz\":{hz},\"thd_percent\":{},\"harmonics\":[",
+        crate::JSON_V1_PREFIX,
         quoted(label),
         spectrum.thd
     )?;

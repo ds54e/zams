@@ -1,3 +1,5 @@
+#[path = "support/bsim4_ecl.rs"]
+mod berkeley;
 #[path = "../../zams-solve/tests/support/osdi_dir.rs"]
 mod osdi_dir;
 
@@ -914,60 +916,41 @@ fn native_library(file: &str) -> zams_osdi::Result<Arc<OsdiLibrary>> {
     unsafe { OsdiLibrary::load(path) }
 }
 
+// Keep the historical regression name for the test inventory. The Berkeley
+// descriptor must qualify and reproduce the zero-bias junction tangent.
 #[test]
-fn k5_qualifies_all_native_libraries_bsim4va_zero_bias_verdict() {
-    if missing_default_bundle() {
-        return;
-    }
-    // In the archived bsim4.va the vbs_jct == 0 branch assigns a constant
-    // zero to BSIM4qbs. AD loses the 10 fF default junction tangent. Check
-    // the specific failure, or independently check the tangent of a fixed DSO.
-    match native_library("bsim4") {
-        Err(OsdiError::QualificationFailed { model, reason }) => {
-            assert_eq!(model, "bsim4va");
-            let (stamp, rest) = reason
-                .strip_prefix("dQ/dV row 2 col 2: stamped ")
-                .and_then(|detail| detail.split_once(", FD "))
-                .expect(&reason);
-            let (fd, samples) = rest.split_once(", samples ").expect(&reason);
-            assert!(
-                samples.ends_with("at bias [-0.75, -1.0, -0.0, -0.0]"),
-                "{reason}"
-            );
-            let missing = fd.parse::<f64>().unwrap() - stamp.parse::<f64>().unwrap();
-            assert!((missing - 1e-14).abs() < 1e-18, "{reason}");
-        }
-        Ok(library) => {
-            let mut arena = library
-                .instance("bsim4va")
-                .unwrap()
-                .setup(300.15, &[0, 1, 2, 3], 4)
-                .unwrap();
-            let mut bias = vec![0.; arena.active_nodes()];
-            bias[0] = -0.75;
-            bias[1] = -1.;
-            let start = arena.snapshot();
-            let out = arena.eval(&bias, 0., ANALYSIS_TRAN).unwrap();
-            let stamp: f64 = out
-                .scatter
-                .jacobian
-                .iter()
-                .zip(out.jq)
-                .filter_map(|(&(r, c), &q)| ((r, c) == (2, 2)).then_some(q))
-                .sum();
-            let [plus, minus] = [1e-6, -1e-6].map(|step| {
-                arena.restore(&start).unwrap();
-                bias[2] = step;
-                arena.eval(&bias, 0., ANALYSIS_TRAN).unwrap().q[2]
-            });
-            let fd = (plus - minus) / 2e-6;
-            assert!(
-                (fd - stamp).abs() <= 1e-19 + 1e-3 * fd.abs(),
-                "stamp {stamp:e}, FD {fd:e}"
-            );
-        }
-        Err(error) => panic!("loading native bsim4: {error}"),
-    }
+fn k5_qualifies_all_native_libraries_bsim4va_zero_bias_verdict() -> zams_osdi::Result<()> {
+    let Some(path) = berkeley::library() else {
+        return Ok(());
+    };
+    let library = unsafe { OsdiLibrary::load(path)? };
+    let mut arena = library
+        .instance("bsim4_ecl")?
+        .setup(300.15, &[0, 1, 2, 3], 4)?;
+    arena.purity_report().require_charge_conservation()?;
+    let mut bias = vec![0.; arena.active_nodes()];
+    bias[0] = -0.75;
+    bias[1] = -1.;
+    let start = arena.snapshot();
+    let out = arena.eval(&bias, 0., ANALYSIS_TRAN).unwrap();
+    let stamp: f64 = out
+        .scatter
+        .jacobian
+        .iter()
+        .zip(out.jq)
+        .filter_map(|(&(r, c), &q)| ((r, c) == (2, 2)).then_some(q))
+        .sum();
+    let [plus, minus] = [1e-6, -1e-6].map(|step| {
+        arena.restore(&start).unwrap();
+        bias[2] = step;
+        arena.eval(&bias, 0., ANALYSIS_TRAN).unwrap().q[2]
+    });
+    let fd = (plus - minus) / 2e-6;
+    assert!(
+        (fd - stamp).abs() <= 1e-19 + 1e-3 * fd.abs(),
+        "stamp {stamp:e}, FD {fd:e}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -1106,7 +1089,12 @@ fn live_openvaf_psp103_eval_modes_match_bit_for_bit() {
     );
     let start = psp.snapshot();
     v[1] = 0.9;
-    for flags in [ANALYSIS_DC, ANALYSIS_TRAN | ENABLE_LIM] {
+    for flags in [
+        ANALYSIS_DC,
+        ANALYSIS_TRAN,
+        ANALYSIS_TRAN | ENABLE_LIM,
+        ANALYSIS_TRAN | ENABLE_LIM | INIT_LIM,
+    ] {
         psp.restore(&start).unwrap();
         let full = psp.eval_with_gmin(&v, 1e-9, flags, 1e-10).unwrap();
         let expected_residuals = fingerprint(InstanceEvalOutput {
@@ -1126,6 +1114,18 @@ fn live_openvaf_psp103_eval_modes_match_bit_for_bit() {
             .unwrap();
         assert!(residuals.jr.is_empty() && residuals.jq.is_empty());
         assert_eq!(fingerprint(residuals), expected_residuals);
+
+        psp.restore(&start).unwrap();
+        let dae = psp
+            .eval_dae_with_gmin(&v, 1e-9, flags, 1e-10, false)
+            .unwrap();
+        assert!(dae.jr.is_empty() && dae.jq.is_empty());
+        assert_eq!(fingerprint(dae), expected_residuals);
+        // A subsequent Newton evaluation must refresh both Jacobians.
+        let upgraded = psp
+            .eval_dae_with_gmin(&v, 1e-9, flags, 1e-10, true)
+            .unwrap();
+        assert_eq!(fingerprint(upgraded), expected_full);
     }
 }
 
@@ -1632,4 +1632,190 @@ fn osdi_bundle_override_precedence() {
         });
         assert_eq!(selected.as_deref(), expected.map(Path::new));
     }
+}
+
+#[test]
+fn bsim4_card_and_zero_bias_junctions() -> zams_osdi::Result<()> {
+    let Some(path) = berkeley::library() else {
+        return Ok(());
+    };
+    let lib = unsafe { OsdiLibrary::load(path)? };
+    for sign in [-1., 1.] {
+        let mut card = lib.instance("BSIM4_ECL")?;
+        for (name, value) in [("type", sign), ("VTHO", sign * 0.6), ("binunit", 2.)] {
+            card.set_param_numeric(Model, name, value)?;
+        }
+        for (name, value) in [
+            ("W", 4e-6),
+            ("L", 0.5e-6),
+            ("NF", 2.),
+            ("M", 3.),
+            ("AD", 1e-12),
+            ("AS", 4e-12),
+            ("PD", 6e-6),
+            ("PS", 5e-6),
+            ("delvt0", 0.01),
+        ] {
+            card.set_param_numeric(Instance, name, value)?;
+        }
+        assert_eq!(card.get_real_param(Model, "vth0")?, sign * 0.6);
+        assert_eq!(card.get_int_param(Model, "binunit")?, 2);
+        assert_eq!(card.get_real_param(Instance, "m")?, 3.);
+        assert_eq!(card.get_real_param(Instance, "delvto")?, 0.01);
+        for (name, value) in [
+            ("nf", 1.5),
+            ("M", 0.),
+            ("L", f64::NAN),
+            ("vth0", 0.5),
+            ("bad", 1.),
+        ] {
+            assert!(card.set_param_numeric(Instance, name, value).is_err());
+        }
+        assert!(card.set_param_numeric(Model, "type", 0.).is_err());
+        let mut arena = card.setup(320., &[0, 1, 2, 3], 4)?;
+        assert_eq!(arena.active_nodes(), 4);
+        for pin in [0, 2] {
+            let mut v = [0., sign, 0., 0.];
+            v[2 - pin] = sign * 0.4;
+            let state = arena.snapshot();
+            let out = arena.eval(&v, 0., ANALYSIS_AC)?;
+            let c: f64 = out
+                .scatter
+                .jacobian
+                .iter()
+                .zip(out.jq)
+                .filter(|&(&(r, j), _)| (r, j) == (pin as u32, pin as u32))
+                .map(|(_, c)| c)
+                .sum();
+            let [hi, lo] = [1e-6, -1e-6].map(|delta| {
+                arena.restore(&state).unwrap();
+                v[pin] = delta;
+                arena.eval(&v, 1e-9, ANALYSIS_TRAN).unwrap().q[pin]
+            });
+            let fd = (hi - lo) / 2e-6;
+            assert!(
+                c > 0. && (c - fd).abs() < 1e-19 + 1e-3 * c,
+                "{sign} {pin} {c:e} vs {fd:e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim4_tied_pin_queries_restore_the_native_map_and_bias() -> zams_osdi::Result<()> {
+    let Some(path) = berkeley::library() else {
+        return Ok(());
+    };
+    let lib = unsafe { OsdiLibrary::load(path)? };
+    let mut full = lib.instance("bsim4_ecl")?.setup(300.15, &[0, 1, 2, 3], 4)?;
+    let mut tied =
+        full.instance_template()
+            .instance()?
+            .setup(300.15, &[0, 0, GROUND, GROUND], 1)?;
+    let out = tied.eval(&[1.], 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+    let original = [out.f[0], out.q[0]].map(f64::to_bits);
+    let before = tied.snapshot();
+    let names = [
+        "id", "vgs", "vds", "vbs", "gm", "gmbs", "gds", "cgg", "qg", "qd", "qs", "qb",
+    ];
+    let independent = full
+        .dc_opvars(&[1., 1., 0., 0.], names)?
+        .map(Option::unwrap);
+    let queried = tied.dc_opvars(&[1.], names)?.map(Option::unwrap);
+    assert_eq!(independent.map(f64::to_bits), queried.map(f64::to_bits));
+    assert_ne!(queried[4], 0.);
+    assert_eq!(&queried[1..4], &[1., 1., 0.]);
+    assert!(queried[8..].iter().sum::<f64>().abs() < 1e-25);
+    assert!(
+        full.eval(&[1., 1., 0., 0.], 0., ANALYSIS_DC)?
+            .f
+            .iter()
+            .sum::<f64>()
+            .abs()
+            < 1e-16
+    );
+    assert_eq!(tied.get_opvar("GM")?, queried[4]);
+    assert!(tied.get_opvar("not_an_output").is_err());
+    assert!(tied.dc_opvars(&[f64::NAN], names).is_err());
+    let after = tied.snapshot();
+    assert_eq!(before.epoch(), after.epoch());
+    assert_eq!(before.prev_solve(), after.prev_solve());
+    let out = tied.eval(&[1.], 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+    assert_eq!(original, [out.f[0], out.q[0]].map(f64::to_bits));
+    Ok(())
+}
+
+#[test]
+fn bsim4_channel_noise_frozen_bias_and_multiplicity() -> zams_osdi::Result<()> {
+    let Some(path) = berkeley::library() else {
+        return Ok(());
+    };
+    let lib = unsafe { OsdiLibrary::load(path)? };
+    for sign in [-1., 1.] {
+        let measure = |m, kf| -> zams_osdi::Result<_> {
+            let mut card = lib.instance("bsim4_ecl")?;
+            for (key, value) in [
+                ("type", sign),
+                ("vth0", sign * 0.55),
+                ("tnoimod", 0.),
+                ("fnoimod", 0.),
+                ("kf", kf),
+                ("ef", 0.85),
+            ] {
+                card.set_param_numeric(Model, key, value)?;
+            }
+            for (key, value) in [("m", m), ("w", 2e-6), ("l", 0.5e-6)] {
+                card.set_param_numeric(Instance, key, value)?;
+            }
+            let mut arena = card.setup(300.15, &[9, 3, GROUND, GROUND], 10)?;
+            assert!(arena.supports_bsim4_noise());
+            assert_eq!(
+                arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly,
+                kf == 0.
+            );
+            arena.eval(&[sign * 0.5, sign * 0.7], 0., ANALYSIS_DC)?;
+            let before = arena.snapshot();
+            let bias = [sign * 0.8, sign];
+            let sample = arena.white_noise(&bias, 0.)?;
+            let channel = sample.bsim4_channel.unwrap();
+            assert_eq!((channel.drain, channel.source), (9, GROUND));
+            assert_eq!(channel.exponent, 0.85);
+            assert!(channel.thermal > 0.);
+            assert_eq!(channel.flicker > 0., kf > 0.);
+            assert_eq!(sample.has_nonzero_colored, kf > 0.);
+            assert_eq!(
+                sample
+                    .sources
+                    .iter()
+                    .find(|s| s.name == "thermal")
+                    .unwrap()
+                    .density,
+                channel.thermal
+            );
+            let grid = [1., 1e3, 1e7];
+            let tape = arena.noise_tape(&bias, &grid)?;
+            for (i, hz) in grid.into_iter().enumerate() {
+                let psd = |name| {
+                    tape.densities(i).unwrap()[tape
+                        .sources()
+                        .iter()
+                        .position(|(s, _, _)| s == name)
+                        .unwrap()]
+                };
+                assert_eq!(psd("thermal"), channel.thermal);
+                let expected = channel.flicker / hz.powf(channel.exponent);
+                assert!((psd("flicker") - expected).abs() <= 1e-13 * expected);
+            }
+            assert_eq!(arena.snapshot().epoch(), before.epoch());
+            assert_eq!(arena.snapshot().prev_solve(), before.prev_solve());
+            Ok([channel.thermal, channel.flicker])
+        };
+        let one = measure(1., 1e-25)?;
+        for (a, b) in one.into_iter().zip(measure(3., 1e-25)?) {
+            assert!((b / a - 3.).abs() < 1e-12, "{a} {b}");
+        }
+        assert_eq!(measure(1., 0.)?, [one[0], 0.]);
+    }
+    Ok(())
 }

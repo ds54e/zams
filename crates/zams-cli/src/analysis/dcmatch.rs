@@ -8,6 +8,7 @@ use zams_solve::{adjoint::ScopedParam, DcMismatchParameter, GROUND};
 pub(super) const HELP: &str = "Estimate first-order DC mismatch at zero statistical draw.
   --probe EXPR          v(node), v(positive,negative), or i(branch). Overrides the deck output.
 Spectre accepts NAME (p n) dcmatch or NAME dcmatch oprobe=VSOURCE porti=1.
+A native DC sweep reports each source_value, or outer_value and inner_value for two axes.
 Gaussian sigma uses the declared width before truncation. Correlated contributions are
 signed shares of variance in the declared mismatch coordinates.
   --h VALUE             Elaboration half-step in standard deviations (default 0.001)
@@ -90,7 +91,7 @@ pub(super) struct Changes {
 enum FixedDevice<'a> {
     Linear(&'a str, &'a str, &'a str, bool, &'a crate::devices::Control),
     Nodeset(&'a str, f64),
-    Mutual(&'a str, &'a str, &'a str, f64),
+    Mutual(&'a str, &'a str, &'a str),
     Mos1(&'a [String; 4], zams_solve::MosType, [f64; 13]),
 }
 
@@ -106,7 +107,7 @@ fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
             ..
         } => FixedDevice::Linear(name, p, n, *voltage, control),
         Extra::Nodeset(node, v) => FixedDevice::Nodeset(node, *v),
-        Extra::Mutual(k, a, b, x) => FixedDevice::Mutual(k, a, b, *x),
+        Extra::Mutual(name, a, b, _) => FixedDevice::Mutual(name, a, b),
         Extra::Mos1(pins, m) => FixedDevice::Mos1(
             pins,
             m.kind,
@@ -149,18 +150,26 @@ fn changes(
             let at = loc.as_ref().map(|l| format!(" at {l}")).unwrap_or_default();
             return Err(format!("changed or unsupported mismatch auxiliary device{at}").into());
         }
-        use crate::devices::Extra::Linear;
-        if let (Linear { name, gain, .. }, Linear { gain: shifted, .. }) = (a, b) {
-            if gain != shifted {
-                if !matches!(command, "acmatch" | "stbmatch") {
-                    return Err(
-                        format!("unsupported mismatch auxiliary device gain at {name}").into(),
-                    );
-                }
-                changes
-                    .axes
-                    .insert(Axis::Primitive(name.clone()), (*gain, *shifted));
+        use crate::devices::Extra::{Linear, Mutual};
+        let (name, value, shifted, supported) = match (a, b) {
+            (Linear { name, gain, .. }, Linear { gain: shifted, .. }) => (
+                name,
+                gain,
+                shifted,
+                matches!(command, "acmatch" | "stbmatch" | "hbmatch"),
+            ),
+            (Mutual(name, _, _, k), Mutual(_, _, _, shifted)) => {
+                (name, k, shifted, command == "hbmatch")
             }
+            _ => continue,
+        };
+        if value != shifted {
+            if !supported {
+                return Err(format!("unsupported mismatch auxiliary device gain at {name}").into());
+            }
+            changes
+                .axes
+                .insert(Axis::Primitive(name.clone()), (*value, *shifted));
         }
     }
     let mut instance = 0;
@@ -311,6 +320,14 @@ fn changes(
                 'v' | 'i' if args.len() == 1 || (args[0] == "dc" && i == 1) => {
                     format!("{}.dc", e.name)
                 }
+                'v' | 'i' if command == "hbmatch" && args[0] == "sin" && matches!(i, 1 | 2 | 6) => {
+                    let field = match i {
+                        1 => "offset",
+                        2 => "amplitude",
+                        _ => "phase",
+                    };
+                    format!("{}.{field}", e.name)
+                }
                 'd' if args.len() == 2 && scalar(&args[0]).is_ok() => {
                     format!("{}.{}", e.name, ["is", "vt"][i])
                 }
@@ -331,6 +348,7 @@ fn changes(
     Ok(changes)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Readout<'a> {
     pub probe: &'a str,
     pub flags: &'a Flags,
@@ -362,7 +380,7 @@ pub(super) fn pair(
 }
 
 pub(super) fn run(
-    deck: &LoadedDeck,
+    deck: &mut LoadedDeck,
     ledger: DrawLedger,
     readout: Readout<'_>,
     table: &mut Table,
@@ -375,6 +393,16 @@ pub(super) fn run(
         return Err("--h must be positive".into());
     }
     let command = readout.command;
+    // Native DC axes live inside a deck point. Clamp the swept sources on
+    // both sides of every draw so their original cards contribute no loading.
+    let dc = if command == "dcmatch" {
+        dc_sweep(deck, flags)?
+    } else {
+        None
+    };
+    if let Some(grid) = &dc {
+        grid.set_start(deck)?;
+    }
     let sweep = match command {
         "acmatch" => Some("ac"),
         "stbmatch" => Some("stb"),
@@ -382,6 +410,9 @@ pub(super) fn run(
     };
     let frequencies = sweep
         .map(|kind| lti::prepare_sweep(deck, kind, flags))
+        .transpose()?;
+    let hb_grid = (command == "hbmatch")
+        .then(|| hbmatch::Grid::new(deck, flags))
         .transpose()?;
     let ratio = acmatch::ratio(deck, flags)?;
     // Only ordinary AC uses the phasors printed on the source cards.
@@ -410,7 +441,18 @@ pub(super) fn run(
         let (key, label) = ordered[i as usize];
         let perturb = |delta| -> Result<Changes> {
             let side = DrawLedger::shifted(*key, delta);
-            let shifted = elaborate(&side)?;
+            let mut shifted = elaborate(&side)?;
+            if let Some(grid) = &dc {
+                fn axis(a: &DcSweep) -> (&str, f64, f64, f64) {
+                    (&a.source, a.start, a.stop, a.step)
+                }
+                if deck.dc.as_ref().map(axis) != shifted.dc.as_ref().map(axis)
+                    || deck.dc2.as_ref().map(axis) != shifted.dc2.as_ref().map(axis)
+                {
+                    return Err("draw changes DC sweep grid".into());
+                }
+                grid.set_start(&mut shifted)?;
+            }
             if side.sites() != sites {
                 return Err("draw changes active statistical sites or correlation".into());
             }
@@ -428,6 +470,11 @@ pub(super) fn run(
                         kind.to_ascii_uppercase()
                     )
                     .into());
+                }
+            }
+            if let Some(grid) = &hb_grid {
+                if hbmatch::Grid::new(&shifted, flags)? != *grid {
+                    return Err("draw changes HB frequency grid or harmonics".into());
                 }
             }
             if command == "tranmatch"
@@ -453,7 +500,7 @@ pub(super) fn run(
         .iter()
         .filter(|e| matches!(e.kind, 'm' | 'n'))
         .collect();
-    let mut c = deck.circuit()?;
+    let c = deck.circuit()?;
     let mut sides: Vec<_> = batches.into_iter().flatten().collect();
     if let Some(hz) = drive_hz {
         acmatch::resolve_drives(&c, hz, &mut sides)?;
@@ -507,6 +554,10 @@ pub(super) fn run(
         labels,
         correlation,
     };
+    if let Some(grid) = hb_grid {
+        c.set_osdi_workers(workers);
+        return hbmatch::report(deck, &c, readout.probe, grid, draws, table);
+    }
     if let Some(grid) = frequencies {
         c.set_osdi_workers(workers);
         if command == "stbmatch" {
@@ -515,10 +566,72 @@ pub(super) fn run(
         let output = pair(deck, &c, readout.probe)?;
         return acmatch::report(&c, output, &grid, draws, ratio, workers, table);
     }
-    let result = if command == "tranmatch" {
-        let t = tranmatch::measure(deck, c, readout, &draws, workers)?;
+    let axes: &[&str] = match &dc {
+        Some(grid) if grid.outer.is_some() => &NESTED_COLUMNS,
+        Some(_) => &["source_value"],
+        None => &[],
+    };
+    table.columns(
+        axes.iter()
+            .copied()
+            .chain([
+                "draw",
+                "nominal",
+                "variance",
+                "sigma",
+                "sensitivity",
+                "contribution",
+            ])
+            .map(String::from),
+    )?;
+    if let Some(grid) = dc {
+        let inner = grid.inner.values()?;
+        let outer = grid.outer.as_ref().map(DcSweep::values).transpose()?;
+        // The first circuit was assembled at the start of both axes.
+        let mut first = Some(c);
+        let prefix = table.prefix.len();
+        for &y in outer.as_deref().unwrap_or(&[0.]) {
+            if let Some(axis) = &grid.outer {
+                deck.set_dc_source(&axis.source, y)?;
+            }
+            for &x in &inner {
+                deck.set_dc_source(&grid.inner.source, x)?;
+                table.prefix.truncate(prefix);
+                if outer.is_some() {
+                    table.prefix.push_str(&format!("{y},"));
+                }
+                table.prefix.push_str(&format!("{x},"));
+                let circuit = match first.take() {
+                    Some(c) => c,
+                    None => deck.circuit()?,
+                };
+                scalar_report(deck, circuit, readout, &draws, workers, table)?;
+            }
+        }
+        table.prefix.truncate(prefix);
+        return Ok(());
+    }
+    scalar_report(deck, c, readout, &draws, workers, table)
+}
+
+fn scalar_report(
+    deck: &LoadedDeck,
+    mut c: Circuit,
+    readout: Readout<'_>,
+    draws: &Projection,
+    workers: usize,
+    table: &mut Table,
+) -> Result<()> {
+    let result = if readout.command == "tranmatch" {
+        let t = tranmatch::measure(deck, c, readout, draws, workers)?;
         if draws.parameters.is_empty() {
-            return scalar_rows(table, draws.labels, t.time, 0., std::iter::repeat((0., 0.)));
+            return scalar_rows(
+                table,
+                &draws.labels,
+                t.time,
+                0.,
+                std::iter::repeat((0., 0.)),
+            );
         }
         t.project(&draws.columns, draws.correlation.as_deref())?
     } else {
@@ -526,7 +639,7 @@ pub(super) fn run(
         if draws.parameters.is_empty() {
             let x = c.operating_point(None, None, &Backend::Auto)?;
             let v = voltage(&x, pair.0) - voltage(&x, pair.1);
-            return scalar_rows(table, draws.labels, v, 0., std::iter::repeat((0., 0.)));
+            return scalar_rows(table, &draws.labels, v, 0., std::iter::repeat((0., 0.)));
         }
         c.dc_mismatch_projected(
             pair,
@@ -538,7 +651,7 @@ pub(super) fn run(
     };
     scalar_rows(
         table,
-        draws.labels,
+        &draws.labels,
         result.output,
         result.variance,
         result
@@ -550,24 +663,13 @@ pub(super) fn run(
 
 fn scalar_rows(
     table: &mut Table,
-    labels: Vec<String>,
+    labels: &[String],
     nominal: f64,
     variance: f64,
     factors: impl Iterator<Item = (f64, f64)>,
 ) -> Result<()> {
-    table.columns(
-        [
-            "draw",
-            "nominal",
-            "variance",
-            "sigma",
-            "sensitivity",
-            "contribution",
-        ]
-        .map(str::to_string),
-    )?;
     let sigma = variance.sqrt();
-    for (label, (s, contribution)) in labels.into_iter().zip(factors) {
+    for (label, (s, contribution)) in labels.iter().zip(factors) {
         table.row(&format!(
             "{label},{nominal},{variance},{sigma},{s},{contribution}"
         ));

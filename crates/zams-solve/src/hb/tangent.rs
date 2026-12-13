@@ -45,6 +45,7 @@ impl Tangent {
         }
         local.hb_instantaneous();
         let system = System {
+            drive_bin: 1,
             load: None,
             workers: local.into_phase_workers(n)?,
             n,

@@ -235,6 +235,12 @@ fn expression(s: &str) -> Result<String> {
             let (literal, tail) = rest.split_at(n);
             let suffix = tail.bytes().take_while(u8::is_ascii_alphabetic).count();
             let suffix_text = &tail[..suffix];
+            // Substitution must not join a scaled value to another literal.
+            if matches!(tail.as_bytes().get(suffix), Some(b'0'..=b'9' | b'.')) {
+                return Err(error(format!(
+                    "invalid Spectre number in {s}: missing operator after {literal}{suffix_text}"
+                )));
+            }
             let scale_text = ["Ohm", "Hz", "V", "A", "F", "H", "s", "m"]
                 .iter()
                 .filter(|&&unit| unit != "m" || suffix_text.len() > 1)
@@ -490,31 +496,36 @@ fn lower(
                 check_node(n)?;
             }
             let mut p = Params::read(rest)?;
-            let (kind, args) = match *master {
-                "resistor" => (b'r', p.take("r")?),
-                "capacitor" => (b'c', p.take("c")?),
-                "inductor" => (b'l', p.take("l")?),
-                "vsource" | "isource" => (master.as_bytes()[0], source(&mut p)?),
-                "diode" => (b'd', String::new()),
-                _ => loop {
-                    match scopes[scope].masters.get(&master.to_ascii_lowercase()) {
-                        Some(Master::Diode) => break (b'd', master.to_string()),
-                        Some(Master::Subckt) => {
-                            let params = p.render(None)?;
-                            return Ok((
-                                name.to_ascii_lowercase(),
-                                Some(b'x'),
-                                format!("{pins} {master} {params}"),
-                            ));
-                        }
-                        None => {
-                            scope = scopes[scope]
-                                .parent
-                                .ok_or_else(|| {
-                                    error(format!("unknown or unsupported Spectre master {master}"))
-                                })?
-                                .0
-                        }
+            let key = master.to_ascii_lowercase();
+            let declared = loop {
+                if let Some(found) = scopes[scope].masters.get(&key) {
+                    break Some(*found);
+                }
+                let Some((parent, ..)) = scopes[scope].parent else {
+                    break None;
+                };
+                scope = parent;
+            };
+            let (kind, args) = match declared {
+                Some(Master::Diode) => (b'd', master.to_string()),
+                Some(Master::Subckt) => {
+                    let params = p.render(None)?;
+                    return Ok((
+                        name.to_ascii_lowercase(),
+                        Some(b'x'),
+                        format!("{pins} {master} {params}"),
+                    ));
+                }
+                None => match *master {
+                    "resistor" => (b'r', p.take("r")?),
+                    "capacitor" => (b'c', p.take("c")?),
+                    "inductor" => (b'l', p.take("l")?),
+                    "vsource" | "isource" => (master.as_bytes()[0], source(&mut p)?),
+                    "diode" => (b'd', String::new()),
+                    _ => {
+                        return Err(error(format!(
+                            "unknown or unsupported Spectre master {master}"
+                        )))
                     }
                 },
             };

@@ -22,7 +22,8 @@ fn elaborate(src: &str) -> Result<SpiceDeck> {
 #[test]
 fn foundry_levels_preserve_polarity_and_native_models() {
     for (level, target, kinds) in [
-        ("54.0", "bsim4va", ["NMOS", "PMOS"]),
+        ("14", "bsim4_ecl", ["NMOS", "PMOS"]),
+        ("54.0", "bsim4_ecl", ["NMOS", "PMOS"]),
         ("103.60", "psp103va", ["NMOS", "PMOS"]),
         ("72", "bsimcmg_va", ["NMOS", "PMOS"]),
         ("77", "bsimbulk", ["NMOS", "PMOS"]),
@@ -38,6 +39,44 @@ fn foundry_levels_preserve_polarity_and_native_models() {
             assert_eq!(deck.models["native"].numeric, [("type".into(), -1.)]);
         }
     }
+}
+
+#[test]
+fn level_54_preserves_ecl_binunit_and_descriptor() -> Result<()> {
+    for units in [1, 2] {
+        let deck = elaborate(&format!(
+            ".param units={units}\n.model nch nmos LEVEL=54 BINUNIT={{units}}\nM1 d g 0 0 nch"
+        ))?;
+        let model = &deck.models["nch"];
+        assert_eq!(model.model_type, "bsim4_ecl");
+        assert!(model.numeric.contains(&("binunit".into(), units as f64)));
+    }
+    Ok(())
+}
+
+#[test]
+fn port_fields_have_distinct_replayable_draws() -> Result<()> {
+    let draw = "{agauss(50,1,1)}";
+    for seed in 0..32 {
+        let key = DrawKey::new(seed, 0).named("p1");
+        let port = |args: &str| {
+            crate::rf::spice_port("p1", args, |field, s| {
+                value(s, &Env::new(), key.named(field))
+            })
+        };
+        let p = port(&format!("a 0 num=1 z0={draw} dc={draw}"))?;
+        assert_ne!(p.dc, p.z0);
+        for args in [
+            format!("a 0 1 {draw} {draw}"),
+            format!("a 0 {draw} DC {draw}"),
+            format!("a 0 {draw} R={draw} PORT=1"),
+            format!("a 0 dc={draw} portnum=1 r={draw}"),
+        ] {
+            let q = port(&args)?;
+            assert_eq!((q.number, q.z0, q.dc), (p.number, p.z0, p.dc));
+        }
+    }
+    Ok(())
 }
 
 #[test]

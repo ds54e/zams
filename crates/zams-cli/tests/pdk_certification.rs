@@ -1,10 +1,13 @@
 //! Live ngspice-47 comparisons using the installed PDK bundle. Run with
 //! `cargo test --offline -p zams-cli --test pdk_certification -- --nocapture`.
-//! Gate 1 tests 14 stock OSDI DSOs and one BSIM4 adapter (pdk/bsim4_junction.c)
-//! linked to the archived BSIM4 DSO. Set ZAMS_OSDI_DIR to the bundle root.
-//! Gate 3 uses the Sky130-compatible VA build against ngspice's native BSIM4.
+//! Set ZAMS_OSDI_DIR to the bundle root. SKY130 uses Berkeley BSIM4
+//! against ngspice's native BSIM4 throughout.
+#[path = "silicon_corpus/foundry.rs"]
+mod foundry;
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
+#[path = "../../zams-solve/tests/support/tier2.rs"]
+mod tier2;
 
 use std::{
     fmt::Write as _,
@@ -23,6 +26,11 @@ fn root() -> &'static Path {
 }
 const IHP: &str = "pdk_models/ihp-sg13g2-models/models";
 const SKY: &str = "pdk_models/sky130-models";
+const SKY130_LNA_INPUTS: &[&str] = &[
+    "local/bin/ngspice",
+    "pdk_manifest.json",
+    "pdk_models/sky130-models/models/parameters/lod.spice",
+];
 const VOLTAGE_LIMIT: f64 = 2e-3;
 const RELATIVE_LIMIT: f64 = 0.005;
 
@@ -46,6 +54,8 @@ fn certification_available(path: &Path, explicitly_selected: bool) -> bool {
     explicitly_selected || path.try_exists().unwrap()
 }
 
+static ECL_INSTALLED: OnceLock<bool> = OnceLock::new();
+
 struct Bench(PathBuf);
 
 impl Drop for Bench {
@@ -66,49 +76,69 @@ impl Bench {
     }
 
     fn ngspice(&self) -> Command {
-        let mut command = Command::new(root().join("local/bin/ngspice"));
+        let bundled = root().join("local/bin/ngspice");
+        let mut command = if bundled.try_exists().unwrap() {
+            Command::new(bundled)
+        } else {
+            Command::new("ngspice")
+        };
         command.current_dir(&self.0).env("TMPDIR", &self.0);
         command
     }
 
     fn installed() -> Option<Self> {
+        let bench = Self::models()?;
+        assert!(bench.has_ngspice47(), "expected ngspice-47");
+        Some(bench)
+    }
+
+    fn has_ngspice47(&self) -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let version = match self.ngspice().arg("--version").output() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                result => success(result.unwrap()),
+            };
+            let supported = version.split_whitespace().any(|s| s == "ngspice-47");
+            assert!(
+                supported || !root().join("local/bin/ngspice").exists(),
+                "{version}"
+            );
+            supported
+        })
+    }
+
+    fn models() -> Option<Self> {
         if !certification_available(root(), zams_cli::env_compat::OSDI_DIR.get().is_some()) {
             eprintln!("skipping live certification: no OSDI bundle installed");
             return None;
         }
         let bench = Self::scratch();
-        static VERIFIED: OnceLock<()> = OnceLock::new();
-        VERIFIED.get_or_init(|| {
-            success(verify_manifest(root()));
-            let version = success(bench.ngspice().arg("--version").output().unwrap());
-            assert!(
-                version.split_whitespace().any(|s| s == "ngspice-47"),
-                "{version}"
-            );
-        });
+        ECL_INSTALLED.get_or_init(|| success(verify_manifest(root())).trim() == "installed");
         // ngspice pre_osdi treats quotes as part of the filename. Use a relative
         // path in the decks so installations with spaces work in both engines.
         std::os::unix::fs::symlink(root(), bench.0.join("bundle")).unwrap();
         Some(bench)
     }
 
-    fn bsim4(&self, sky130: bool) -> PathBuf {
-        // Build each variant once per test process. Keep the bytes in memory so
-        // concurrently running cases can release their own temporary files.
-        static JUNCTION: OnceLock<Vec<u8>> = OnceLock::new();
-        static SKY130: OnceLock<Vec<u8>> = OnceLock::new();
-        let dest = self.0.join("bsim4.osdi");
-        let cache = if sky130 { &SKY130 } else { &JUNCTION };
-        let bytes = cache.get_or_init(|| {
-            let mut build = Command::new("python3");
-            build
-                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/pdk/prepare_bsim4.py"))
-                .args([root(), &dest]);
-            if sky130 {
-                build.arg("--sky130");
-            }
-            let selected = success(build.output().unwrap());
-            assert_eq!(Path::new(selected.trim()), dest);
+    fn bsim4(&self) -> PathBuf {
+        if *ECL_INSTALLED.get().unwrap() {
+            return library("bsim4_ecl");
+        }
+        // The offline builder checks the archive, ABI and individual source hashes.
+        static ECL: OnceLock<Vec<u8>> = OnceLock::new();
+        let dest = self.0.join("bsim4_ecl.osdi");
+        let bytes = ECL.get_or_init(|| {
+            success(
+                Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../zams-osdi/pdk/prepare_bsim4_ecl.py"
+                    ))
+                    .args([root(), &dest])
+                    .output()
+                    .unwrap(),
+            );
             fs::read(&dest).unwrap()
         });
         if !dest.exists() {
@@ -117,14 +147,60 @@ impl Bench {
         dest
     }
 
+    // Project the foundry index onto the two cell families shipped in the bundle.
+    // Preserve the section boundaries and relative include paths for both engines.
+    fn sky130_index(&self) {
+        let index =
+            fs::read_to_string(root().join(format!("{SKY}/models/sky130.lib.spice"))).unwrap();
+        let mut lib = String::new();
+        for corner in ["tt", "ss", "ff"] {
+            let start = format!(".lib {corner}\n");
+            let (_, section) = index.split_once(&start).unwrap();
+            let (section, _) = section.split_once(".endl").unwrap();
+            writeln!(
+                lib,
+                "{start}.include bundle/{SKY}/models/parameters/lod.spice"
+            )
+            .unwrap();
+            for line in section.lines() {
+                if line.contains("/nfet_01v8/") || line.contains("/pfet_01v8/") {
+                    let path = line.replace("../cells/", &format!("bundle/{SKY}/cells/"));
+                    writeln!(lib, "{path}").unwrap();
+                }
+            }
+            writeln!(lib, ".endl {corner}").unwrap();
+        }
+        fs::write(self.0.join("sky130.lib.spice"), lib).unwrap();
+    }
+
+    fn replay(&self, action: &str, lib: &Path, probe: &str) -> Output {
+        let run = |threads| self.cli_with(action, lib, probe, &["--threads", threads]);
+        let one = run("1");
+        let many = run("20");
+        assert!(
+            many.status.success(),
+            "{}",
+            String::from_utf8_lossy(&many.stderr)
+        );
+        assert!(
+            one.stdout == many.stdout && one.stderr == many.stderr,
+            "{action} differs at 1/20 threads"
+        );
+        one
+    }
+
     fn cli(&self, action: &str, lib: &Path, probes: &str) -> Output {
         self.cli_with(action, lib, probes, &[])
     }
 
     fn cli_with(&self, action: &str, lib: &Path, probes: &str, flags: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&self.0)
-            .args([action, "--netlist", "dut.sp", "--probe", probes, "--osdi"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.arg(action);
+        if !probes.is_empty() {
+            cmd.args(["--probe", probes]);
+        }
+        cmd.current_dir(&self.0)
+            .args(["--netlist", "dut.sp", "--osdi"])
             .arg(lib)
             .args(flags)
             .output()
@@ -166,17 +242,20 @@ impl Bench {
         let step = (hi - lo) / 4.;
         let sweep = format!("dc Vin {lo} {hi} {step}");
         let body = format!("PDK {lib}\n{circuit}\nVin in 0 PWL(0 {lo} 100p {lo} 500p {hi} 700p {hi} 950p {lo})\n.options temp=27 tnom=27 method=trap reltol=1e-5");
-        self.reference(&body, Some(lib), &format!("{sweep}\nwrdata dc.dat v(out)\ntran 10p 1n 0 0.5p\nlinearize v(out) i(vsense)\nwrdata wave.dat v(out) i(vsense)"));
+        let native = lib == "bsim4_ecl";
+        let reference = if native {
+            body.replace("dut bsim4_ecl", "dut nmos level=54")
+                .replace("\nN1 ", "\nM1 ")
+        } else {
+            body.clone()
+        };
+        self.reference(&reference, (!native).then_some(lib), &format!("{sweep}\nwrdata dc.dat v(out)\ntran 10p 1n 0 0.5p\nlinearize v(out) i(vsense)\nwrdata wave.dat v(out) i(vsense)"));
         fs::write(
             self.0.join("dut.sp"),
             format!("{body}\n.{sweep}\n.tran 10p 1n 0 1p\n.end\n"),
         )
         .unwrap();
-        let dut = if lib == "bsim4" {
-            self.bsim4(false)
-        } else {
-            library(lib)
-        };
+        let dut = if native { self.bsim4() } else { library(lib) };
         let dc = cli_rows(self.cli("dc", &dut, "v(out)"), "source_value,v(out)");
         let expected = self.data("dc.dat", 2);
         assert_eq!((dc.len(), expected.len()), (5, 5));
@@ -378,6 +457,30 @@ fn only_an_absent_default_bundle_skips_live_certification() {
 }
 
 #[test]
+fn tier2_rejects_missing_and_legacy_bundles() {
+    let test = "rf::sky130_lna";
+    tier2::assert_missing_bundle_fails(test);
+    let b = Bench::scratch();
+    tier2::assert_rejected(test, &b.0, "missing bundle input");
+    for input in SKY130_LNA_INPUTS {
+        let file = b.0.join(input);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "fixture").unwrap();
+    }
+    fs::create_dir(b.0.join("osdi")).unwrap();
+    let retired = b.0.join("osdi/bsim4.osdi");
+    fs::write(&retired, "").unwrap();
+    tier2::assert_rejected(test, &b.0, "found legacy artifact");
+    fs::remove_file(retired).unwrap();
+    for separator in ['-', '_'] {
+        let legacy = b.0.join(format!("pdk_models/VA{separator}Models"));
+        fs::create_dir(&legacy).unwrap();
+        tier2::assert_rejected(test, &b.0, "found legacy artifact");
+        fs::remove_dir(legacy).unwrap();
+    }
+}
+
+#[test]
 fn certification_rejects_missing_manifest_and_hash_mismatch_in_selected_bundle() {
     let b = Bench::scratch();
     let run = || {
@@ -412,15 +515,16 @@ fn certification_rejects_missing_manifest_and_hash_mismatch_in_selected_bundle()
     fs::write(&bad, "corrupt").unwrap();
     failure(run(), &bad, "SHA-256 mismatch");
 
-    let archive = b.0.join("osdi/bsim4.osdi");
-    fs::write(&archive, "wrong BSIM4 revision").unwrap();
-    let out = Command::new("python3")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/pdk/prepare_bsim4.py"))
-        .arg(&b.0)
-        .arg(b.0.join("adapter.osdi"))
-        .output()
-        .unwrap();
-    failure(out, &archive, "SHA-256 mismatch");
+    let ecl = b.0.join("osdi/bsim4_ecl.osdi");
+    fs::write(&ecl, "corrupt").unwrap();
+    let mut entries = entries;
+    entries.sort_by_key(|e| !e.contains("bsim4_ecl"));
+    fs::write(
+        &manifest,
+        format!(r#"{{"osdi_libraries":[{}]}}"#, entries.join(",")),
+    )
+    .unwrap();
+    failure(run(), &ecl, "SHA-256 mismatch");
 }
 
 #[test]
@@ -495,9 +599,9 @@ mod margin {
             include_str!("analysis/margin_sky130.sp"),
         )
         .unwrap();
-        let witness = verify(&b, &b.bsim4(true), &["vth0:model=0.01", "u0:model=0.001"]);
+        let witness = verify(&b, &b.bsim4(), &["vth0:model=0.01", "u0:model=0.001"]);
         let deck = zams_solve::parse_spice_str(&witness, None).unwrap();
-        let devices: Vec<_> = deck.elements().iter().filter(|e| e.kind == 'n').collect();
+        let devices: Vec<_> = deck.elements().iter().filter(|e| e.kind == 'm').collect();
         assert_eq!(devices.len(), 2);
         assert_ne!(devices[0].args[0], devices[1].args[0]);
         for key in ["vth0", "u0"] {
@@ -589,13 +693,29 @@ mod gate1 {
     use super::*;
 
     #[test]
+    fn level_54_matches_direct_ecl_with_si_binning() {
+        let Some(b) = Bench::installed() else { return };
+        let lib = b.bsim4();
+        let run = |model: &str, kind: char, binunit: u8| {
+            let deck = format!("BSIM4 routing\nVd d 0 1\nVg g 0 1\n{kind}1 d g 0 0 dut l=1u w=10u\n.model dut {model} binunit={binunit} vth0=0.5 lvth0=1e-7\n.end\n");
+            fs::write(b.0.join("dut.sp"), deck).unwrap();
+            let rows = cli_rows(b.cli("dc", &lib, "i(vd)"), "i(vd)");
+            rows[0][0]
+        };
+        let routed = run("nmos level=54", 'M', 2);
+        let direct = run("bsim4_ecl type=1", 'N', 2);
+        assert!((routed / direct - 1.).abs() < 1e-12);
+        // At L=1 um, SI binning adds 0.1 V to VTH0.
+        assert!((routed / run("nmos level=54", 'M', 1) - 1.).abs() > 0.1);
+    }
+
+    #[test]
     fn bsim4_zero_bias_junctions() {
         use zams_osdi::{abi::ANALYSIS_TRAN, OsdiLibrary, ParamScope};
         let Some(b) = Bench::installed() else { return };
-        // The library and its linked native dependency come from the PDK bundle.
-        let lib = unsafe { OsdiLibrary::load(b.bsim4(false)) }.unwrap();
+        let lib = unsafe { OsdiLibrary::load(b.bsim4()) }.unwrap();
         for polarity in [-1, 1] {
-            let mut builder = lib.instance("bsim4va").unwrap();
+            let mut builder = lib.instance("bsim4_ecl").unwrap();
             builder
                 .set_int_param(ParamScope::Model, "type", polarity)
                 .unwrap();
@@ -652,7 +772,7 @@ mod gate1 {
     const SERIES: &str = "Vsense in supply 0\nRload supply out 2k";
     models! {
         asmhemt: "asmhemt", "asmhemt", "out in 0 0 0 dut", ACTIVE, -2., 0.;
-        bsim4: "bsim4", "bsim4va tnom=27", "out in 0 0 dut", ACTIVE, 0.6, 1.2;
+        bsim4: "bsim4_ecl", "bsim4_ecl tnom=27", "out in 0 0 dut l=1u w=10u", ACTIVE, 0.6, 1.2;
         bsimbulk: "bsimbulk", "bsimbulk", "out in 0 0 0 dut", ACTIVE, 0.6, 1.2;
         bsimcmg: "bsimcmg", "bsimcmg_va", "out in 0 0 0 dut", ACTIVE, 0.6, 1.2;
         bsimsoi: "bsimsoi", "bsimsoi_va", "out in 0 0 dut", ACTIVE, 0.6, 1.2;
@@ -1046,8 +1166,8 @@ mod gate3 {
 
     fn check_bins(cell: &str, corner: &str, count: usize, sign: f64) {
         let Some(b) = Bench::installed() else { return };
-        let library = includes(cell, corner);
-        let mut body = format!("Sky130 {cell} {corner}\n.options scale=1u temp=27 tnom=27 reltol=1e-5\n.include bundle/{SKY}/models/parameters/lod.spice\n{library}\nVdd dd 0 {}\nVin in 0 0\n",VDD * sign);
+        b.sky130_index();
+        let mut body = format!("Sky130 {cell} {corner}\n.options scale=1u temp=27 tnom=27 reltol=1e-5\n.lib \"sky130.lib.spice\" {corner}\nVdd dd 0 {}\nVin in 0 0\n",VDD * sign);
         let mut measures = String::new();
         let mut probes = Vec::new();
         let biases = [0.9 * sign, 1.4 * sign];
@@ -1082,7 +1202,7 @@ mod gate3 {
             format!("{body}.{sweep}\n{measures}.end\n"),
         )
         .unwrap();
-        let out = b.cli("dc", &b.bsim4(true), &probes[0]);
+        let out = b.replay("dc", &b.bsim4(), &probes[0]);
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let csv = cli_rows(out, "source_value,v(out0)");
         assert_eq!(csv.len(), 2);
@@ -1107,6 +1227,53 @@ mod gate3 {
                 );
             }
         }
+        eprintln!(
+            "SKY130 {cell}/{corner}: {} DC comparisons passed",
+            count * 2
+        );
+    }
+
+    #[test]
+    fn sky130_ring_oscillator() {
+        let Some(b) = Bench::installed() else { return };
+        b.sky130_index();
+        let mut body = String::from(
+            "SKY130 three-stage ring\n.lib \"sky130.lib.spice\" tt
+.options scale=1u temp=27 tnom=27 reltol=1e-5 method=trap
+Vdd dd 0 1.8
+Ikick 0 x0 PWL(0 0 100p 0 110p 1m 150p 1m 160p 0)\n",
+        );
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            writeln!(
+                body,
+                "Xn{i} x{j} x{i} 0 0 sky130_fd_pr__nfet_01v8 l=.15 w=1
+Xp{i} x{j} x{i} dd dd sky130_fd_pr__pfet_01v8 l=.15 w=3
+C{i} x{j} 0 20f"
+            )
+            .unwrap();
+        }
+        let tran = "tran 1p 6n 0 1p";
+        b.reference(&body, None, &format!("{tran}\nwrdata wave.dat v(x0)"));
+        fs::write(b.0.join("dut.sp"), format!("{body}.{tran}\n.end\n")).unwrap();
+        let frequency = |wave: Vec<Vec<f64>>| {
+            let edges: Vec<_> = wave
+                .windows(2)
+                .filter_map(|w| {
+                    let (a, b) = (&w[0], &w[1]);
+                    (a[0] >= 2e-9 && a[1] < 0.9 && b[1] >= 0.9)
+                        .then(|| a[0] + (b[0] - a[0]) * (0.9 - a[1]) / (b[1] - a[1]))
+                })
+                .collect();
+            assert!(edges.len() >= 5, "{edges:?}");
+            (edges.len() - 1) as f64 / (edges.last().unwrap() - edges[0])
+        };
+        let ng = frequency(b.data("wave.dat", 2));
+        let hz = frequency(cli_rows(
+            b.replay("sim", &b.bsim4(), "v(x0)"),
+            "time_s,v(x0)",
+        ));
+        eprintln!("SKY130 ring {hz} Hz vs ngspice {ng} Hz");
+        assert!((hz / ng - 1.).abs() < 0.005);
     }
 
     fn tt_nfet_circuit() -> String {
@@ -1125,7 +1292,7 @@ Cload out 0 20f",
     #[test]
     fn tt_nfet_transient() {
         let Some(b) = Bench::installed() else { return };
-        let dut = b.bsim4(true);
+        let dut = b.bsim4();
         let circuit = tt_nfet_circuit();
         let body = format!("{circuit}\nVin in 0 PWL(0 1.2 100p 1.2 500p 1.6 700p 1.6 950p 1.2)");
         b.reference(
@@ -1148,7 +1315,7 @@ Cload out 0 20f",
     #[test]
     fn tt_nfet_threshold_mismatch_mc() {
         let Some(b) = Bench::installed() else { return };
-        let dut = b.bsim4(true);
+        let dut = b.bsim4();
         let circuit = tt_nfet_circuit();
         // The TT card defaults the standardized VTH0 mismatch draw to zero.
         // Replay the same sampled coefficient explicitly in native BSIM4.
@@ -1195,7 +1362,7 @@ Cload out 0 20f",
             "{}\nVin in 0 PWL(0 1.2 100p 1.2 500p 1.6)",
             tt_nfet_circuit()
         );
-        mc_tran_replay(&b, &b.bsim4(true), None, &body, draw, "1");
+        mc_tran_replay(&b, &b.bsim4(), None, &body, draw, "1");
     }
 
     macro_rules! corners {
@@ -1230,7 +1397,7 @@ Cload out 0 20f",
             "missing Sky130 cell\n.lib models/sky130.lib.spice tt\n.end\n",
         )
         .unwrap();
-        let out = b.cli("dc", &library("bsim4"), "v(out)");
+        let out = b.cli("dc", &b.bsim4(), "v(out)");
         assert_eq!(out.status.code(), Some(1));
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -1313,25 +1480,28 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
     const HEADER: &str = "frequency_hz,s11_re,s11_im,s12_re,s12_im,s21_re,s21_im,s22_re,s22_im,nf_db,nfmin_db,rn_ohm,gamma_opt_re,gamma_opt_im,k,delta_mag,mu,mu_prime";
 
     fn verify(deck: &str, sky: bool) {
+        if sky {
+            tier2::check_bundle(root(), SKY130_LNA_INPUTS);
+        }
         let Some(bench) = Bench::installed() else {
+            assert!(!sky || !tier2::required(), "required SKY130 LNA skipped");
             return;
         };
+        let mut max_nf_error_db = 0.0_f64;
+        let mut comparisons = 0;
+        let mut check_nf = |hz: f64, db: f64| {
+            assert!(db.abs() <= 0.05, "SKY130 NF error {db} dB at {hz} Hz");
+            max_nf_error_db = max_nf_error_db.max(db.abs());
+            comparisons += 1;
+        };
         let lib = if sky {
-            bench.bsim4(true)
+            bench.bsim4()
         } else {
             library("psp103")
         };
         let run = |cmd, text: &str, header| {
-            fs::write(bench.0.join("rf.sp"), text).unwrap();
-            cli_rows(
-                Command::new(env!("CARGO_BIN_EXE_zams"))
-                    .current_dir(&bench.0)
-                    .args([cmd, "--netlist", "rf.sp", "--osdi"])
-                    .arg(&lib)
-                    .output()
-                    .unwrap(),
-                header,
-            )
+            fs::write(bench.0.join("dut.sp"), text).unwrap();
+            cli_rows(bench.replay(cmd, &lib, ""), header)
         };
         let sp = run("sp", deck, HEADER);
         assert_eq!(sp.len(), 3);
@@ -1349,20 +1519,28 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
                 (-5.584609, 1.280779),
             ]
         };
-        // ngspice-47 .sp noise parameters with the corresponding OSDI model.
-        // For the Sky130 reference, use TT bin 8 with BINUNIT=0 and evaluate
-        // its TNOIMOD=1 noise derivatives unconditionally: ngspice-47 omits
-        // the analysis("noise") flag in the OSDI operating-point evaluation.
-        let reference = if sky {
-            [5.25813123, 0.02466676, 117.67204610, 0.99550935, 0.06448116]
+        if sky {
+            let native = deck
+                .split_once(".sp lin")
+                .unwrap()
+                .0
+                .replace("P1 in 0 dc 1.05 port=1", "V1 in 0 1.05 portnum 1 z0 50")
+                .replace("P2 out 0 port=2", "V2 out 0 0 portnum 2 z0 50");
+            bench.reference(&native, None, "sp lin 3 1G 3G 1\nwrdata ac.dat real(nf) real(nfmin) real(rn) real(sopt) imag(sopt)");
+            let ng = bench.data("ac.dat", 6);
+            assert_eq!(ng.len(), sp.len());
+            for (p, row) in sp.iter().zip(ng) {
+                assert_eq!(p[0], row[0]);
+                check_nf(p[0], p[9] - row[1]);
+                for (v, r) in p[10..14].iter().zip(&row[2..]) {
+                    assert!((v - r).abs() < 0.005 * (1. + r.abs()), "{v} vs {r}");
+                }
+            }
         } else {
-            [1.07248650, 0.02926727, 13.98396610, 0.97353602, 0.07193936]
-        };
-        for (&measured, expected) in sp[0][9..14].iter().zip(reference) {
-            assert!(
-                (measured - expected).abs() < 1e-6 * (1. + expected),
-                "{measured} / {expected}"
-            );
+            let reference = [1.07248650, 0.02926727, 13.98396610, 0.97353602, 0.07193936];
+            for (&measured, expected) in sp[0][9..14].iter().zip(reference) {
+                assert!((measured - expected).abs() < 1e-6 * (1. + expected));
+            }
         }
         for (p, (re, im)) in sp.iter().zip(s21) {
             assert!(
@@ -1390,7 +1568,34 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
                 .replace(&format!("P1 in 0 dc {bias} port=1"), &drive)
                 .replace("P2 out 0 port=2", "Gout out 0 out 0 0.02")
                 .replace(".sp lin", ".noise V(out) Vdrive lin");
-            let psd = run("noise", &netlist, "frequency_hz,output_psd,input_psd");
+            let mut psd = run("noise", &netlist, "frequency_hz,output_psd,input_psd");
+            assert_eq!(psd.len(), sp.len());
+            if sky {
+                let native = netlist
+                    .split_once(".noise")
+                    .unwrap()
+                    .0
+                    .replace("Vdrive src 0 1.05", "Vdrive src 0 1.05 AC 1");
+                bench.reference(&native, None, "noise v(out) Vdrive lin 3 1G 3G\nsetplot noise1\nwrdata ac.dat inoise_spectrum");
+                let ng = bench.data("ac.dat", 2);
+                assert_eq!(ng.len(), psd.len());
+                for (n, row) in psd.iter().zip(ng) {
+                    assert_eq!(n[0], row[0]);
+                    let source = 4. * 1.380649e-23 * 290. * r;
+                    let db = 10. * ((source + n[2]) / (source + row[1].powi(2))).log10();
+                    check_nf(n[0], db);
+                }
+                // Native .sp excludes BSIM4 flicker. Remove its measured fraction
+                // only for the independent noise-parameter identity below.
+                let ranked = success(bench.cli_with("noise", &lib, "", &["--top-k", "20"]));
+                let mut flicker = ranked.lines().filter(|line| line.contains(".flicker["));
+                for n in &mut psd {
+                    let line = flicker.next().unwrap();
+                    let power: f64 = line.rsplit_once(',').unwrap().1.parse().unwrap();
+                    n[2] *= 1. - power / n[1];
+                }
+                assert!(flicker.next().is_none());
+            }
             for (p, n) in sp.iter().zip(psd) {
                 let x = std::f64::consts::TAU * p[0] * l;
                 let denom = (r + 50.).powi(2) + x * x;
@@ -1409,6 +1614,10 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
                     assert!((p[9] - 10. * measured.log10()).abs() < 1e-7);
                 }
             }
+        }
+        if sky {
+            assert_eq!(comparisons, 12);
+            println!("TIER2 check=sky130_lna model=bsim4_ecl comparisons={comparisons} max_nf_error_db={max_nf_error_db:e} limit_db=0.05");
         }
     }
 
@@ -1568,7 +1777,7 @@ mod spectre_statistics {
         let (library, models, parameter, devices, bias) = if sky {
             let cell = "sky130_fd_pr__nfet_01v8";
             let base = format!("bundle/{SKY}/cells/nfet_01v8/{cell}");
-            (bench.bsim4(true),
+            (bench.bsim4(),
              format!(".options scale=1u\n.include bundle/{SKY}/models/parameters/lod.spice\n.include {base}__mismatch.corner.spice\n.include {base}__tt.corner.spice"),
              format!("{cell}__vth0_slope_spectre"),
              format!("Xleft a g tail 0 {cell} l=0.15 w=1.26\nXright b g tail 0 {cell} l=0.15 w=1.26"),1.05)
@@ -1668,7 +1877,7 @@ Ediff out 0 a b 1
             ))
             .arg(env!("CARGO_BIN_EXE_zams"))
             .arg(root())
-            .arg(bench.bsim4(true))
+            .arg(bench.bsim4())
             .output()
             .unwrap();
         eprint!("{}", success(out));
@@ -1687,7 +1896,7 @@ Ediff out 0 a b 1
             ))
             .arg(env!("CARGO_BIN_EXE_zams"))
             .arg(root())
-            .arg(bench.bsim4(true))
+            .arg(bench.bsim4())
             .output()
             .unwrap();
         eprint!("{}", success(out));
@@ -2240,4 +2449,17 @@ X1 out gate 0 0 sg13_lv_nmos w=0.5u l=0.13u ng=1 m=1"
     for (a, b) in [(0, 1), (0, 2), (1, 2)] {
         assert!((volts[a] - volts[b]).abs() > 0.01, "{volts:?}");
     }
+}
+
+#[test]
+fn offline_pdk_install_and_doctor() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk");
+    success(
+        Command::new("python3")
+            .current_dir(tests)
+            .args(["-I", "-B", "install.py", env!("CARGO_BIN_EXE_zams")])
+            .arg(root())
+            .output()
+            .unwrap(),
+    );
 }

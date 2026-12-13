@@ -5,16 +5,17 @@ use crate::lexer::{tokenize, Token, TokenKind};
 
 /// Parses a Verilog-AMS source string into a [`SourceFile`] AST.
 pub fn parse_vams(src: &str) -> Result<SourceFile, Vec<Diagnostic>> {
-    let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens);
-    parser.parse_file()
+    parse_source(src, false)
 }
 
 pub(crate) fn parse_typed_source(src: &str) -> Result<SourceFile, Vec<Diagnostic>> {
+    parse_source(src, true)
+}
+
+fn parse_source(src: &str, typed: bool) -> Result<SourceFile, Vec<Diagnostic>> {
     let tokens = tokenize(src)?;
-    // The emission frontend ignores directives. Skipping an include or an
-    // ifdef here could silently change the evaluated law. Electrical access
-    // functions from the standard disciplines header are built in.
+    // Validate before parsing, including tokens in ranges the emission
+    // parser skips. The standard electrical access functions are built in.
     for token in &tokens {
         let message = match &token.kind {
             TokenKind::Directive { name, rest }
@@ -22,13 +23,18 @@ pub(crate) fn parse_typed_source(src: &str) -> Result<SourceFile, Vec<Diagnostic
                     && !(name == "include" && rest == "\"disciplines.vams\"") =>
             {
                 format!("unsupported preprocessor directive `{name} {rest}")
+                    .trim_end()
+                    .to_owned()
             }
             // The emission parser skips these constraints. A typed model cannot
             // claim to enforce them after the parser has discarded their bounds.
-            TokenKind::From | TokenKind::Exclude => "unsupported parameter range constraint".into(),
+            TokenKind::From | TokenKind::Exclude if typed => {
+                "unsupported parameter range constraint".into()
+            }
             _ => continue,
         };
-        return Err(vec![Diagnostic::error("VAMS-TYPE001", token.span, message)]);
+        let code = if typed { "VAMS-TYPE001" } else { "VAMS-PAR016" };
+        return Err(vec![Diagnostic::error(code, token.span, message)]);
     }
     Parser::new(tokens).parse_file()
 }
@@ -133,7 +139,6 @@ impl Parser {
                             ));
                         }
                     }
-                    // Other directives (`include, `define, etc.) are accepted and ignored.
                 }
                 TokenKind::Nature => {
                     if let Some(n) = self.parse_nature() {
@@ -1353,6 +1358,32 @@ fn parse_time_literal(raw: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directives_require_preprocessing_except_timescale_and_builtin_disciplines() {
+        let ast = parse_vams(
+            "`include \"disciplines.vams\" // built in\n`timescale 1ns/1ps /* ok */\nmodule m; endmodule",
+        ).unwrap();
+        assert_eq!(ast.timescale.unwrap().precision_sec, 1e-12);
+        assert_eq!(ast.items.len(), 1);
+        for directive in [
+            "`ifdef A",
+            "`ifndef A",
+            "`else",
+            "`elsif B",
+            "`endif",
+            "`define A 1",
+            "`include \"custom.vams\"",
+            "`include \"disciplines.vams\" extra",
+            "`unknown",
+        ] {
+            let src = format!("// header\n  {directive}\nmodule m; endmodule");
+            let err = &parse_vams(&src).unwrap_err()[0];
+            assert_eq!(err.code, "VAMS-PAR016");
+            assert_eq!((err.span.line, err.span.col), (2, 3));
+            assert!(err.message.contains(directive), "{err}");
+        }
+    }
 
     #[test]
     fn comma_separated_ports_inherit_their_declaration_group() {

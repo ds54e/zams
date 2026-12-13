@@ -411,3 +411,18 @@ fn tranmatch_stbmatch_and_acmatch_ratios_sg13g2() {
         .unwrap();
     eprint!("{}", success(out));
 }
+
+#[test]
+fn hbmatch_correlated_and_sg13g2_mc_ngspice() {
+    let out = Command::new("python3")
+        .args(["-B", "-E", "-s"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/analysis/hbmatch.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(zams_cli::env_compat::osdi_dir(None).unwrap())
+        .output()
+        .unwrap();
+    eprint!("{}", success(out));
+}

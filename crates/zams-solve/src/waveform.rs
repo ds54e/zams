@@ -173,6 +173,14 @@ impl AnalyticWaveform {
         })
     }
 
+    pub(crate) fn scale_drive(&mut self, gain: f64) -> bool {
+        if let Shape::Sin { amplitude, .. } = &mut self.shape {
+            *amplitude *= gain;
+            return *amplitude != 0.;
+        }
+        false
+    }
+
     /// Differentiate the normalized fundamental per unit amplitude. A zero
     /// amplitude SIN can supply DC even if its tone is outside the HB grid.
     pub(crate) fn hb_sin_parameters(&self, hz: f64) -> Option<HbSin> {
@@ -242,12 +250,7 @@ impl AnalyticWaveform {
                 tone,
                 ..
             } => amplitude == 0. || active && damping == 0. && repeats(tone),
-            Shape::Exp {
-                initial,
-                pulsed,
-                rise,
-                fall,
-            } => initial == pulsed || self.delays[0] == self.delays[1] && rise == fall,
+            Shape::Exp { .. } => self.exp_edges().is_none(),
             Shape::Sffm {
                 amplitude,
                 carrier,
@@ -296,16 +299,26 @@ impl AnalyticWaveform {
         }
     }
 
+    /// Delay and time constant for each nonconstant EXP contribution.
+    pub(crate) fn exp_edges(&self) -> Option<[(f64, f64); 2]> {
+        let Shape::Exp {
+            initial,
+            pulsed,
+            rise,
+            fall,
+        } = self.shape
+        else {
+            return None;
+        };
+        let [up, down] = self.delays;
+        (initial != pulsed && (up != down || rise != fall)).then_some([(up, rise), (down, fall)])
+    }
+
     pub(crate) fn transient_bandwidth(&self) -> f64 {
         match self.shape {
-            Shape::Exp {
-                initial,
-                pulsed,
-                rise,
-                fall,
-            } if initial != pulsed && (self.delays[0] != self.delays[1] || rise != fall) => {
-                (TAU * rise.min(fall)).recip()
-            }
+            Shape::Exp { .. } => self
+                .exp_edges()
+                .map_or(0., |[(_, rise), (_, fall)]| (TAU * rise.min(fall)).recip()),
             Shape::Sin {
                 amplitude,
                 tone,
@@ -583,6 +596,29 @@ mod tests {
             assert_eq!(w.sample(0.).1, 0.);
             assert_eq!(w.sample(0.).0, w.sample(0.25).0);
             assert!((w.sample(0.25_f64.next_up()).0 - expected).abs() < 1e-13);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exp_edges_affect_transient_resolution_only() -> Result<()> {
+        for (pulsed, delay, fall, constant) in [
+            (0., 3., 0.01, true),
+            (1., 1., 0.1, true),
+            (1., 1., 0.01, false),
+            (1., 3., 0.1, false),
+        ] {
+            let wave =
+                AnalyticWaveform::parse("exp", &[0., pulsed, 1., 0.1, delay, fall], 1., 10.)?;
+            assert_eq!(wave.breaks(), &[1., delay]);
+            assert_eq!(wave.max_frequency(), 0.);
+            assert!(wave.max_step().is_infinite());
+            assert_eq!(wave.repeats(0., 1.), constant);
+            assert_eq!(wave.exp_edges().is_none(), constant);
+            assert_eq!(
+                wave.transient_bandwidth(),
+                if constant { 0. } else { (TAU * fall).recip() }
+            );
         }
         Ok(())
     }

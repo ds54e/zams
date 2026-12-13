@@ -10,7 +10,15 @@ pub(crate) use typed::TypedLaw;
 use zams_solve::{linear::SparseFactor, Circuit, Node, SpiceDeck};
 use zams_vams::Diagnostic;
 
-fn typed_diagnostic(path: &Path, d: Diagnostic) -> String {
+pub(crate) fn vams_diagnostics(path: &Path, diagnostics: Vec<Diagnostic>) -> String {
+    diagnostics
+        .into_iter()
+        .map(|d| vams_diagnostic(path, d))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn vams_diagnostic(path: &Path, d: Diagnostic) -> String {
     format!(
         "{}:{}:{}: {} [{}]",
         path.display(),
@@ -330,7 +338,7 @@ impl LoadedDeck {
                 .map_or(Ok(27.), |value| crate::expr::scalar(value))?;
             let mut device =
                 zams_cli::vams::TypedDevice::bind(&mut b, ir.clone(), nodes, temp_c + 273.15)
-                    .map_err(|d| typed_diagnostic(path, d))?;
+                    .map_err(|d| vams_diagnostic(path, d))?;
             if legacy_fingerprint {
                 device.use_legacy_checkpoint_fingerprint();
             }
@@ -382,8 +390,7 @@ pub(super) fn load_analysis_deck(
         && flags.contains_key("--top-k")
         && !flags.contains_key("--autonomous");
     let (cards, parasitics) = load_inputs(path, flags, meters, None)?;
-    let mut plan = DeckPlan::new(&cards, flags, parasitics)?;
-    plan.noise_analysis = noise_analysis;
+    let plan = DeckPlan::new(&cards, flags, parasitics)?;
     if plan.template.point_count() != 1 {
         return Err("this command requires a single deck point".into());
     }
@@ -393,9 +400,6 @@ pub(super) fn load_analysis_deck(
 pub(super) struct DeckPlan<'a> {
     pub template: crate::front::Template<'a>,
     pub resample_params: bool,
-    pub noise_analysis: bool,
-    pub sp_analysis: bool,
-    pub hb_analysis: bool,
     pub line_domain: crate::mtline::Domain,
     mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
@@ -512,13 +516,10 @@ impl<'a> DeckPlan<'a> {
         };
         Ok(Self {
             template,
-            noise_analysis: false,
-            sp_analysis: false,
-            hb_analysis: false,
             line_domain: crate::mtline::Domain::Transient,
             resample_params: cards.statistics.is_some() || spice_draws,
             mismatch: &cards.mismatch,
-            statistics: cards.statistics.as_ref(),
+            statistics: cards.statistics.as_deref(),
             variation: crate::spectre::statistics::Variation::parse(
                 flags.get("--variation").map_or("all", String::as_str),
             )?,
@@ -579,17 +580,19 @@ impl<'a> DeckPlan<'a> {
         let coordinates = self.template.coordinates(index)?;
         let spectre = self.template.spectre_at(index)?;
         let stats = variation
-            .zip(self.statistics)
+            .zip(spectre.map_or(self.statistics, |t| t.statistics.as_deref()))
             .map(|(v, s)| crate::spectre::statistics::Trial::new(s, v));
         let elaborate = || {
             let mut inputs = self.inputs.clone();
             let sampled = match (spectre.and_then(|t| t.sampling.as_ref()), stats.as_ref()) {
-                (Some(layout), Some(trial)) => Some(layout.sample(
-                    self.template.point_parameters(index)?,
-                    key,
-                    trial,
-                    &mut inputs,
-                )?),
+                (Some(layout), trial) if trial.is_some() || layout.conditional => {
+                    Some(layout.sample(
+                        self.template.point_parameters(index)?,
+                        key,
+                        trial,
+                        &mut inputs,
+                    )?)
+                }
                 _ => None,
             };
             let deck = self.template.elaborate_sample(
@@ -610,6 +613,9 @@ impl<'a> DeckPlan<'a> {
         let spectre = sampled.as_ref().or(spectre);
         if let Some(lib) = self.flags.get("--osdi") {
             deck.libraries.insert(0, lib.into());
+        }
+        if deck.libraries.is_empty() && self.artifact.is_none() {
+            crate::pdk::bind(&mut deck, &mut self.verified.lock().unwrap())?;
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
@@ -687,16 +693,11 @@ impl<'a> DeckPlan<'a> {
             .map(|t| t.frequency_grids(&mut deck, &mut rf))
             .transpose()?
             .unwrap_or_default();
-        if let Some(grid) = mismatch.bind(&mut deck)? {
+        if let Some(grid) = mismatch.bind(&mut deck, &mut rf)? {
             grids.insert("ac".into(), grid);
         }
         rf.order_ports()?;
-        let needs_noise = self.flags.contains_key("--noise-fmax")
-            || deck.options.contains_key("trannoise_fmax")
-            || self.noise_analysis
-            || (self.hb_analysis && rf.hb_readouts.contains_key("hbnoise"))
-            || (self.sp_analysis && rf.noise.unwrap_or(true) && rf.analyzed_ports().len() == 2);
-        router.bind(&mut deck, &self.routing_libraries, needs_noise)?;
+        router.bind(&mut deck, &self.routing_libraries)?;
         let nports = rf
             .nports
             .drain(..)

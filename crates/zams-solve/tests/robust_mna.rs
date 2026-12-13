@@ -215,3 +215,68 @@ S1 cap 0 ctl 0 {ron} 1meg 0.5 0
         assert!(sim.voltage(cap).abs() < 1e-12);
     }
 }
+
+#[test]
+fn current_switch_restart_checks_initial_state_even_after_transition() -> zams_solve::Result<()> {
+    use zams_solve::{CircuitBuilder, Simulator, Source, Switch};
+    let build = |on, branch, transition| {
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("rail");
+        let sense = b.node("sense");
+        let out = b.node("out");
+        b.voltage(rail, GROUND, Source::Dc(1.));
+        let control = b.voltage(sense, GROUND, Source::Dc(0.));
+        let drive = if transition {
+            Source::Pwl(vec![(0., 1e-4), (0.5e-9, 3e-4), (1e-9, 1e-4)])
+        } else {
+            Source::Dc(1e-4)
+        };
+        b.current(GROUND, sense, drive);
+        b.resistor(out, GROUND, 1e3);
+        let sw = Switch {
+            p: rail,
+            n: out,
+            control: Some((control, GROUND)),
+            ron: 10.,
+            roff: 1e6,
+            threshold: 0.,
+            hysteresis: 2e-4,
+            on,
+        };
+        if branch {
+            b.branch_switch(sw);
+        } else {
+            b.switch(sw);
+        }
+        Simulator::new(b.build()?, Default::default(), vec![], true)
+    };
+    for branch in [false, true] {
+        for (initial, transition) in [(true, false), (false, false), (false, true)] {
+            let mut source = build(initial, branch, transition)?;
+            let out = source.circuit.node("out").unwrap().0;
+            source.advance(1e-9)?;
+            let expected = 1e3 / (1e3 + if initial || transition { 10. } else { 1e6 });
+            assert!((source.x[out] - expected).abs() < 1e-12);
+            let cp = source.checkpoint(&[])?;
+            let mut bytes = Vec::new();
+            source.save_analog(&mut bytes)?;
+            let mut other = build(!initial, branch, transition)?;
+            assert!(other.resume(&cp).is_err());
+            assert!(other.restart_analog(bytes.as_slice()).is_err());
+            assert_eq!(other.time, 0.);
+            source.advance(2e-9)?;
+            for disk in [true, false] {
+                let mut same = build(initial, branch, transition)?;
+                if disk {
+                    same.restart_analog(bytes.as_slice())?;
+                } else {
+                    same.resume(&cp)?;
+                }
+                same.advance(2e-9)?;
+                assert_eq!(same.trajectory_hash, source.trajectory_hash);
+                assert_eq!(same.x[out].to_bits(), source.x[out].to_bits());
+            }
+        }
+    }
+    Ok(())
+}

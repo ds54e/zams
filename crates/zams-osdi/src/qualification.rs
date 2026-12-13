@@ -256,7 +256,12 @@ impl OsdiArena {
         let gain = if corr == 0. {
             0.
         } else {
-            self.get_opvar("sdint")? * corr * (self.get_opvar("sid")? / density[source]).sqrt()
+            // OSDI $mfactor scales the loaded density and the stamped
+            // Jacobian, but not PSP's own operating-point variables. Undo
+            // the density scaling before deriving the per-instance gain.
+            let copies = self.get_real_param(crate::ParamScope::Instance, "$mfactor")?;
+            let igig = density[source] / copies;
+            copies * self.get_opvar("sdint")? * corr * (self.get_opvar("sid")? / igig).sqrt()
         };
         let mut transfer = vec![0.; bias.len() + 1];
         for (name, sign) in [("DI", 1.), ("SI", -1.)] {

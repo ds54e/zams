@@ -29,6 +29,7 @@ fn number(s: &str) -> Result<f64> {
     }
     for (suffix, k) in [
         ("meg", 1e6),
+        ("mil", 25.4e-6),
         ("t", 1e12),
         ("g", 1e9),
         ("k", 1e3),
@@ -384,13 +385,15 @@ fn stamp_diode<'a>(
         [isat, vt] => (number(isat)?, number(vt)?),
         [] => (1e-14, 0.02585),
         _ => {
-            // Compact cards without temperature information historically use 25.85 mV.
-            let thermal_voltage =
-                if temperatures.is_none() && card.and_then(|c| c.value("tnom")).is_none() {
-                    0.02585
-                } else {
-                    K_OVER_Q * nominal
-                };
+            // Preserve the legacy compact Shockley default. The avalanche
+            // slope needs the full thermal voltage even at the default 27 C.
+            let thermal_voltage = if temperatures.is_none()
+                && card.is_some_and(|c| c.value("tnom").is_none() && c.value("bv").is_none())
+            {
+                0.02585
+            } else {
+                K_OVER_Q * nominal
+            };
             (param("is", 1e-14), param("n", 1.) * thermal_voltage)
         }
     };
@@ -404,7 +407,7 @@ fn stamp_diode<'a>(
         return Err(error("invalid diode temperature scaling"));
     }
     let model = diode_model(nominal_is, vt_nom, |k| card.and_then(|c| c.value(k)))?;
-    builder.temperature_scaled_diode(p, n, model, ratio, log_is_scale)?;
+    builder.temperature_scaled_diode(p, n, model, (kelvin, nominal), log_is_scale)?;
     builder.record_sens_diode(name, model.capacitance);
     Ok(())
 }
@@ -488,6 +491,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut geometry_scale = 1.;
     let mut branch_switch = false;
     let mut params = expr::Definitions::new();
+    let mut gmin = 1e-12;
     let mut temp = None;
     let mut tnom = None;
     for s in &lines {
@@ -506,7 +510,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         if matches!(w.first(), Some(&".option" | &".options")) {
             let mut options = &w[1..];
             while let [key, tail @ ..] = options {
-                let needs_value = matches!(*key, "switch" | "temp" | "tnom" | "scale");
+                let needs_value = matches!(*key, "switch" | "temp" | "tnom" | "scale" | "gmin");
                 let (value, rest) = match tail {
                     ["=", value, rest @ ..] if *key != "=" && *value != "=" => (value, rest),
                     [value, rest @ ..] if needs_value && *value != "=" => (value, rest),
@@ -521,6 +525,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 match *key {
                     "switch" => branch_switch = branch_switch_option(value)?,
                     "temp" => temp = Some(number(value)?),
+                    "gmin" => gmin = number(value)?,
                     "tnom" => tnom = Some(number(value)?),
                     "scale" => geometry_scale = number(value)?,
                     _ => (),
@@ -561,6 +566,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
         models.insert(*model, card);
     }
+    b.tnom = tnom;
     let temperatures = temp
         .or(tnom)
         .map(|_| (temp.unwrap_or(27.), tnom.unwrap_or(27.)));
@@ -569,7 +575,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         return Err(error("temperature must exceed absolute zero"));
     }
     b.temp_c = Some(temp);
-    b.tnom = Some(tnom);
+    b.set_netlist_gmin(gmin)?;
     for (line, s) in lines.iter().enumerate() {
         let mut grouped = None;
         let w: Vec<_> = if s.starts_with(['q', 't', 'o', 'd', 'c']) {
@@ -840,6 +846,14 @@ impl ModelCard {
                     )));
                 }
                 ("capacitor", key)
+            }
+            "sw" => {
+                if !matches!(key, "ron" | "roff" | "vt" | "vh") {
+                    return Err(error(format!(
+                        "unknown SW model parameter {key} (expected ron, roff, vt or vh)"
+                    )));
+                }
+                ("SW", key)
             }
             "mtl" => ("MTL", key),
             "ltra" => {
@@ -1352,14 +1366,11 @@ impl SpiceDeck {
         if !temp.is_finite() || temp <= -273.15 {
             return Err(error("temperature must exceed absolute zero"));
         }
-        let gmin = self.option("gmin", 1e-12)?;
-        if !gmin.is_finite() || gmin < 0. {
-            return Err(error("invalid gmin"));
-        }
+        b.set_netlist_gmin(self.option("gmin", 1e-12)?)?;
         b.temp_c = Some(temp);
-        b.gmin = Some(gmin);
-        let tnom = self.option("tnom", 27.)?;
-        b.tnom = Some(tnom);
+        // Only an explicit option overrides native model defaults.
+        b.tnom = self.options.get("tnom").map(|s| number(s)).transpose()?;
+        let tnom = b.tnom.unwrap_or(27.);
         b.set_newton_tolerances(
             self.option("reltol", 1e-4)?,
             self.option("abstol", 1e-12)?,

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible fetch, build, and SHA-256 verification script for the external
-# OSDI 0.4 + ngspice-47 + IHP Open-PDK SG13G2 (PSP103) toolchain bundle.
+# OSDI 0.4 + ngspice-47 + IHP SG13G2 (PSP103) + Berkeley BSIM4 bundle.
 #
 # Usage:
 #   ./scripts/setup_osdi_toolchain.sh              # Fetch, build, and verify
@@ -21,7 +21,8 @@ OPENVAF_VERSION="v24.0.2mob"
 OPENVAF_ARCHIVE="openvaf-r-${OPENVAF_VERSION}-linux-x86_64.tar.gz"
 OPENVAF_URL="https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/${OPENVAF_VERSION}/${OPENVAF_ARCHIVE}"
 NGSPICE_VERSION="47"
-NGSPICE_URL="https://sourceforge.net/projects/ngspice/files/ng-spice-rework/${NGSPICE_VERSION}/ngspice-${NGSPICE_VERSION}.tar.gz/download"
+NGSPICE_ARCHIVE="ngspice-${NGSPICE_VERSION}.tar.gz"
+NGSPICE_URL="https://sourceforge.net/projects/ngspice/files/ng-spice-rework/${NGSPICE_VERSION}/${NGSPICE_ARCHIVE}/download"
 IHP_PDK_REPO="https://github.com/IHP-GmbH/IHP-Open-PDK.git"
 IHP_PDK_COMMIT="e73adb4045731ddec21634146d536380057f6a26"
 
@@ -40,8 +41,11 @@ for arg in "$@"; do
   esac
 done
 
-verify_input() {
-  local file="$1" sum
+fetch_archive() {
+  local file="tarballs/$1" url="$2" sum
+  if [[ ! -f "${OSDI_DIR}/${file}" ]]; then
+    curl -fL --remove-on-error "$url" -o "${OSDI_DIR}/${file}"
+  fi
   sum=$(awk -v file="$file" '$2 == file {print $1}' "${SCRIPT_DIR}/osdi-inputs.sha256")
   [[ "$sum" =~ ^[0-9a-f]{64}$ ]]
   (cd "${OSDI_DIR}" && printf '%s  %s\n' "$sum" "$file" | sha256sum -c -)
@@ -57,26 +61,29 @@ verify_bundle() {
     "local/bin/ngspice" \
     "osdi/psp103.osdi" \
     "osdi/psp103_nqs.osdi" \
+    "osdi/bsim4_ecl.osdi" \
     "osdi.h"; do
-    if [[ ! -e "${root}/${req}" ]]; then
+    if [[ ! -f "${root}/${req}" || ! -s "${root}/${req}" ]]; then
       echo "MISSING: ${root}/${req}" >&2
+      failed=1
+    elif [[ "$req" == *bin/* && ! -x "${root}/${req}" ]]; then
+      echo "NOT EXECUTABLE: ${root}/${req}" >&2
       failed=1
     fi
   done
 
   (cd "${root}" && sha256sum --quiet -c "${SCRIPT_DIR}/osdi-inputs.sha256") || failed=1
 
-  if [[ -f "${root}/oracle/oracle.sha256" ]]; then
-    echo "--- Checking oracle/oracle.sha256 ---"
-    (cd "${root}/oracle" && sha256sum -c oracle.sha256 --quiet) || failed=1
-    echo "PASS: oracle/oracle.sha256 ($(wc -l < "${root}/oracle/oracle.sha256") files)"
-  fi
-
-  if [[ -f "${root}/oracle/kt5/kt5.sha256" ]]; then
-    echo "--- Checking oracle/kt5/kt5.sha256 ---"
-    (cd "${root}/oracle/kt5" && sha256sum -c kt5.sha256 --quiet) || failed=1
-    echo "PASS: oracle/kt5/kt5.sha256 ($(wc -l < "${root}/oracle/kt5/kt5.sha256") files)"
-  fi
+  for manifest in oracle/oracle.sha256 oracle/kt5/kt5.sha256; do
+    if [[ -f "${root}/${manifest}" ]]; then
+      echo "--- Checking ${manifest} ---"
+      if (cd "${root}/${manifest%/*}" && sha256sum -c "${manifest##*/}" --quiet); then
+        echo "PASS: ${manifest} ($(wc -l < "${root}/${manifest}") files)"
+      else
+        failed=1
+      fi
+    fi
+  done
 
   if [[ "$failed" -ne 0 ]]; then
     echo "FAIL: OSDI toolchain bundle verification failed." >&2
@@ -96,9 +103,8 @@ fi
 mkdir -p "${OSDI_DIR}"/{bin,tarballs,osdi,local,ihp_sg13g2}
 
 echo "=== [1/4] Fetching OpenVAF-Reloaded ${OPENVAF_VERSION} ==="
+fetch_archive "${OPENVAF_ARCHIVE}" "${OPENVAF_URL}"
 if [[ ! -x "${OSDI_DIR}/bin/openvaf-r" ]]; then
-  curl -fL "${OPENVAF_URL}" -o "${OSDI_DIR}/tarballs/${OPENVAF_ARCHIVE}"
-  verify_input "tarballs/${OPENVAF_ARCHIVE}"
   OVAF_TMP="$(mktemp -d)"
   tar -xzf "${OSDI_DIR}/tarballs/${OPENVAF_ARCHIVE}" -C "${OVAF_TMP}"
   OVAF_BIN="$(find "${OVAF_TMP}" -type f -name 'openvaf-r' | head -n 1)"
@@ -111,12 +117,11 @@ if [[ ! -f "${OSDI_DIR}/osdi.h" ]] && [[ -f "${REPO_ROOT}/crates/zams-osdi/tests
 fi
 
 echo "=== [2/4] Fetching and building ngspice-${NGSPICE_VERSION} (OSDI 0.4 + KLU + XSPICE) ==="
+fetch_archive "${NGSPICE_ARCHIVE}" "${NGSPICE_URL}"
 if [[ ! -x "${OSDI_DIR}/local/bin/ngspice" ]]; then
-  curl -fL "${NGSPICE_URL}" -o "${OSDI_DIR}/tarballs/ngspice-${NGSPICE_VERSION}.tar.gz"
-  verify_input "tarballs/ngspice-${NGSPICE_VERSION}.tar.gz"
   BUILD_TMP="$(mktemp -d)"
   trap 'rm -rf "${BUILD_TMP}"' EXIT
-  tar -xzf "${OSDI_DIR}/tarballs/ngspice-${NGSPICE_VERSION}.tar.gz" -C "${BUILD_TMP}"
+  tar -xzf "${OSDI_DIR}/tarballs/${NGSPICE_ARCHIVE}" -C "${BUILD_TMP}"
   (
     cd "${BUILD_TMP}/ngspice-${NGSPICE_VERSION}"
     ./configure \
@@ -153,12 +158,20 @@ fi
 
 (cd "${OSDI_DIR}" && sha256sum --quiet -c "${SCRIPT_DIR}/osdi-inputs.sha256")
 
-echo "=== [4/4] Compiling PSP103 OSDI 0.4 binaries ==="
+echo "=== [4/4] Compiling PSP103 and Berkeley BSIM4 OSDI binaries ==="
 "${OSDI_DIR}/bin/openvaf-r" --target_cpu generic \
   -o "${OSDI_DIR}/osdi/psp103.osdi" \
   "${OSDI_DIR}/ihp_sg13g2/psp103/psp103.va"
 "${OSDI_DIR}/bin/openvaf-r" --target_cpu generic \
   -o "${OSDI_DIR}/osdi/psp103_nqs.osdi" \
   "${OSDI_DIR}/ihp_sg13g2/psp103/psp103_nqs.va"
+python3 "${REPO_ROOT}/crates/zams-osdi/pdk/prepare_bsim4_ecl.py" \
+  "${OSDI_DIR}" "${OSDI_DIR}/osdi/bsim4_ecl.osdi"
+
+# Record checksums only for outputs freshly built from the pinned inputs.
+for model in psp103 psp103_nqs bsim4_ecl; do
+  library="${OSDI_DIR}/osdi/${model}.osdi"
+  sha256sum < "${library}" | cut -d ' ' -f 1 > "${library}.sha256"
+done
 
 verify_bundle "${OSDI_DIR}"

@@ -1,0 +1,3 @@
+module load(inout electrical tank);
+analog I(tank) <+ flicker_noise(1e-18,1);
+endmodule

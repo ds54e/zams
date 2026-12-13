@@ -20,9 +20,13 @@ pub fn compile_mock(model: &str) -> PathBuf {
     std::fs::create_dir_all(&target).unwrap();
     let build = BUILD_ID.fetch_add(1, Ordering::Relaxed);
     let output = target.join(format!("mock_{model}-{}-{build}.osdi", std::process::id()));
+    let source = match model {
+        "tnom" => root.join("tests/support/mock_tnom.c"),
+        _ => root.join(format!("../zams-osdi/tests/osdi_mock/mock_{model}.c")),
+    };
     assert!(Command::new("cc")
         .args(["-O2", "-fPIC", "-shared"])
-        .arg(root.join(format!("../zams-osdi/tests/osdi_mock/mock_{model}.c")))
+        .arg(source)
         .arg("-lm")
         .arg("-o")
         .arg(&output)

@@ -3,10 +3,26 @@ use crate::abi::{GROUND, NOISE_TYPE_FLICKER, NOISE_TYPE_WHITE, OsdiDescriptor04,
 use crate::library::{Model, array, invalid};
 use crate::{Result, ScatterMap, SlotClass};
 
+/// One independent process on the intrinsic drain and gate branches.
+/// The gate amplitude is in quadrature and rolls off towards DC.
+#[derive(Clone, Copy, Debug)]
+pub struct DrainGate {
+    pub drain: u32,
+    pub gate: u32,
+    pub source: u32,
+    pub drain_amplitude: f64,
+    pub gate_amplitude: f64,
+    pub tau: f64,
+}
+
 /// Immutable spectra of one native instance on a caller-supplied frequency grid.
 /// Source indices follow descriptor order, including colored and internal flow sources.
 #[derive(Debug)]
 pub struct NoiseTape<'grid> {
+    /// Additional coherent drive, excluded from the scalar densities.
+    pub drain_gate: Option<DrainGate>,
+    /// Native model 1/f term excluded by ngspice RF noise accounting.
+    pub model_flicker: Option<usize>,
     pub(crate) grid: &'grid [f64],
     pub(crate) sources: Vec<(String, u32, u32)>,
     pub(crate) densities: Vec<f64>,
@@ -30,7 +46,7 @@ impl NoiseTape<'_> {
     }
 }
 
-enum NoiseTransfer {
+pub(crate) enum NoiseTransfer {
     Flicker,
     Colored,
     Kcl,
@@ -42,7 +58,7 @@ pub(crate) struct NoiseEntry {
     pub index: usize,
     pub name: String,
     pub nodes: OsdiNodePair,
-    transfer: NoiseTransfer,
+    pub(crate) transfer: NoiseTransfer,
 }
 
 /// Spectral support declared by an OSDI descriptor, independent of bias.
@@ -124,11 +140,28 @@ pub struct WhiteNoiseSource {
     pub rows: Vec<(u32, f64)>,
 }
 
+/// Independent one-sided current spectra at the intrinsic BSIM4 channel.
+/// The thermal contribution is already included in the white sources.
+#[derive(Clone, Copy, Debug)]
+pub struct Bsim4ChannelNoise {
+    /// Circuit rows after node collapse. Either can be [GROUND].
+    pub drain: u32,
+    pub source: u32,
+    /// Channel thermal PSD in A²/Hz, excluding access and bulk resistances.
+    pub thermal: f64,
+    /// Flicker PSD in A²/Hz at 1 Hz. At f Hz divide by f^exponent.
+    pub flicker: f64,
+    pub exponent: f64,
+}
+
 #[derive(Debug, Default)]
 pub struct WhiteNoiseSample {
     /// A non-white source lacks proof of zero power at all frequencies at this bias.
     pub has_nonzero_colored: bool,
+    pub drain_gate: Option<DrainGate>,
     pub sources: Vec<WhiteNoiseSource>,
+    /// Both BSIM4 channel laws from this same frozen operating point.
+    pub bsim4_channel: Option<Bsim4ChannelNoise>,
     /// Fraction of channel power carried by the projected NOII source.
     pub c_igid_squared: Option<f64>,
 }
@@ -137,7 +170,7 @@ impl WhiteNoiseSample {
     pub(crate) fn from_density(
         desc: &Model,
         scatter: &ScatterMap,
-        jr: &[f64],
+        jr: Option<&[f64]>,
         density: &[f64],
         flicker_params: Option<(&[f64], &[f64])>,
     ) -> Result<Self> {
@@ -160,7 +193,13 @@ impl WhiteNoiseSample {
                 }
                 Ok(())
             };
-            match src.transfer {
+            let transfer = match (&src.transfer, jr) {
+                (NoiseTransfer::PspNoii | NoiseTransfer::UnsupportedFlow, None) => {
+                    &NoiseTransfer::Kcl
+                }
+                (kind, _) => kind,
+            };
+            match transfer {
                 NoiseTransfer::Flicker => {
                     let zero_law = flicker_params
                         .is_some_and(|(p, e)| p[src.index] == 0. && e[src.index].is_finite());
@@ -172,7 +211,7 @@ impl WhiteNoiseSample {
                     continue;
                 }
                 NoiseTransfer::PspNoii => {
-                    let gain = project_noii(desc, jr, src.nodes.node_1, add)?;
+                    let gain = project_noii(desc, jr.unwrap(), src.nodes.node_1, add)?;
                     correlated = Some(gain * gain * power);
                 }
                 NoiseTransfer::Kcl => {

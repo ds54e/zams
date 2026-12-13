@@ -97,6 +97,8 @@ fn coupled_capacitor_accepts_a_driven_current_reversal_after_restart() -> Result
         b.build()?,
         Config {
             adaptive: true,
+            // The second step must span [1, 2] to straddle the reversal.
+            min_step: 1.,
             ..fixed(Method::SpiceTrap, 1.)
         },
         vec![],
@@ -269,6 +271,120 @@ fn fixed_steps_snap_only_roundoff_sized_endpoint_gaps() -> Result<()> {
         let limit = h * (1. + gap);
         let (step, _) = sim.step(limit)?;
         assert_eq!(step.end, if snap { limit } else { h });
+    }
+    Ok(())
+}
+
+#[test]
+fn spice_trap_bounds_first_step_on_zero_delay_ramp() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let c = zams_solve::parse_netlist("V1 in 0 PWL(0 0 3p 1)\nR1 in out 1k\nC1 out 0 1f")?;
+        let out = c.node("out").unwrap();
+        let mut sim = Simulator::new(
+            c,
+            Config {
+                method: Method::SpiceTrap,
+                initial_step: 1e-12,
+                osdi_workers: workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let ramp = 3e-12;
+        let first = sim.step(ramp)?.0;
+        assert_eq!(first.method, Method::BackwardEuler);
+        assert_eq!(first.end, ramp * 0.01);
+        let first_v = sim.voltage(out);
+        // For a unit ramp, Vout = (t - tau * (1 - exp(-t/tau))) / ramp.
+        let tau = 1e-12;
+        let exact = |t: f64| (t + tau * (-t / tau).exp_m1()) / ramp;
+        assert!((first_v - exact(first.end)).abs() < 2e-4);
+        sim.advance(1e-12)?;
+        assert!(
+            (sim.voltage(out) - exact(1e-12)).abs() < 1e-3,
+            "v={} expected={}",
+            sim.voltage(out),
+            exact(1e-12)
+        );
+        Ok((
+            first.end.to_bits(),
+            first_v.to_bits(),
+            sim.voltage(out).to_bits(),
+            sim.trajectory_hash,
+        ))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn short_source_ramps_bound_restart_charge() -> Result<()> {
+    use zams_solve::{PulseWaveform, Source};
+    const START: f64 = 10e-9;
+    const RISE: f64 = 2e-12;
+    const HIGH: f64 = START + RISE;
+    const FALL: f64 = START + 5e-12;
+    const END: f64 = START + 13e-12;
+    const C: f64 = 1e-12;
+    let run = |source: Source, method, workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let v = b.node("cap");
+        b.voltage(input, GROUND, source);
+        b.resistor(input, v, 1000.);
+        b.capacitor(v, GROUND, C);
+        let mut sim = Simulator::new(
+            b.build()?,
+            Config {
+                method,
+                osdi_workers: workers,
+                initial_step: 1e-12,
+                max_step: 1e-9,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let mut trace = Vec::new();
+        for (time, area) in [(START, 0.), (HIGH, RISE / 2.), (FALL, 4e-12), (END, 8e-12)] {
+            sim.advance(time)?;
+            let q = sim.accepted_charge()[v.0];
+            // The input supplies at most integral(Vin/R). The exact RC
+            // convolution is bounded below by the oldest decay factor.
+            let bound = area / 1000.;
+            assert!(
+                q <= bound * 1.0002 && q >= bound * ((START - time) / 1e-9).exp() * 0.9998,
+                "{method:?} t={time:e} q={q:e} bound={bound:e}"
+            );
+            trace.push((sim.trajectory_hash, q.to_bits()));
+        }
+        Ok(trace)
+    };
+    for source in [
+        Source::Pwl(vec![
+            (0., 0.),
+            (START, 0.),
+            (HIGH, 1.),
+            (FALL, 1.),
+            (END, 0.),
+        ]),
+        Source::Pulse(PulseWaveform {
+            lo: 0.,
+            hi: 1.,
+            delay: START,
+            rise: RISE,
+            fall: 8e-12,
+            width: 3e-12,
+            period: 20e-9,
+        }),
+    ] {
+        for method in [Method::SpiceTrap, Method::Gear2] {
+            assert_eq!(
+                run(source.clone(), method, 1)?,
+                run(source.clone(), method, 20)?
+            );
+        }
     }
     Ok(())
 }

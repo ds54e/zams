@@ -199,6 +199,14 @@ impl Transfer {
         })
     }
 
+    pub(super) fn multiply_gain(&mut self, m: f64) -> Result<()> {
+        for k in &mut self.numer {
+            *k = representable(Scaled::new(*k).mul(Scaled::new(m)))?;
+        }
+        self.charge_atol = Self::state_charge_atol(&self.numer, self.tau, DEFAULT_OUTPUT_ATOL);
+        Ok(())
+    }
+
     fn state_charge_atol(numer: &[f64], tau: f64, atol: f64) -> f64 {
         // y = sum(k_i*x_i), Q_i = tau*x_i. The gain sum can exceed f64.
         let gain = numer

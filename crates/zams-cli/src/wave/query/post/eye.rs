@@ -433,7 +433,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     }
     let pp = (eye.ties.1 - eye.ties.0) / eye.clock.scale;
     let rms = (eye.scaled_squares / eye.arrivals as f64).sqrt() * eye.max_abs_tie / eye.clock.scale;
-    println!("{{\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", quoted(label), eye.arrivals);
+    println!("{{{}\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", crate::JSON_V1_PREFIX, quoted(label), eye.arrivals);
     Ok(())
 }
 

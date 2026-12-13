@@ -8,9 +8,7 @@ pub fn scalar(s: &str) -> Result<f64> {
     let x = if let Ok(x) = s.parse::<f64>() {
         x
     } else {
-        let (number, power) =
-            engineering_literal(s).ok_or_else(|| format!("invalid scalar {s}"))?;
-        scale_decimal(number, power)?
+        engineering_literal(s).ok_or_else(|| format!("invalid scalar {s}"))?
     };
     x.is_finite()
         .then_some(x)
@@ -46,14 +44,26 @@ fn numeric_token_len(s: &str) -> usize {
 
 // Normalize only numeric tokens in parameter declarations and sweep axes.
 // Names containing digits and the surrounding expression syntax stay intact.
-pub(super) fn decimal_bindings(mut rest: &str) -> String {
+pub(super) fn decimal_bindings(rest: &str) -> String {
+    normalize_literals(rest, false)
+}
+
+pub(super) fn normalize_literals(mut rest: &str, mil_only: bool) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(rest.len());
     while let Some(ch) = rest.chars().next() {
         if ch.is_ascii_digit() || ch == '.' {
             let (token, tail) = rest.split_at(numeric_token_len(rest));
-            let value = engineering_literal(token)
-                .and_then(|(number, power)| scale_decimal(number, power).ok());
+            let value = if !mil_only
+                || token
+                    .as_bytes()
+                    .windows(3)
+                    .any(|w| w.eq_ignore_ascii_case(b"mil"))
+            {
+                engineering_literal(token)
+            } else {
+                None
+            };
             if let Some(value) = value {
                 write!(out, "{value:e}").unwrap();
             } else {
@@ -92,10 +102,14 @@ fn engineering_literals_scale_before_rounding_and_reject_nonfinite_results() {
     }
 }
 
-fn engineering_literal(s: &str) -> Option<(&str, i32)> {
+fn engineering_literal(s: &str) -> Option<f64> {
     let i = s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
     let suffix = s[i..].to_ascii_lowercase();
-    let power = if suffix.starts_with("meg") {
+    let power = if suffix.starts_with("mil") {
+        // One thousandth of an inch. Apply the exponent before rounding
+        // so even a large mantissa such as 1e310mil can be represented.
+        return Some(scale_decimal(&s[..i], -5).ok()? * 2.54);
+    } else if suffix.starts_with("meg") {
         6
     } else {
         match suffix.as_bytes().first() {
@@ -110,7 +124,21 @@ fn engineering_literal(s: &str) -> Option<(&str, i32)> {
             _ => return None,
         }
     };
-    Some((&s[..i], power))
+    scale_decimal(&s[..i], power).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn spice_mil_is_a_thousandth_of_an_inch() -> Result<()> {
+    for literal in ["1mil", "1MIL", "0.1e1Mil", "1mils"] {
+        assert_eq!(scalar(literal)?, 25.4e-6);
+    }
+    assert_eq!(scalar("1m")?, 1e-3);
+    assert_eq!(scalar("1meg")?, 1e6);
+    assert_eq!(Expr::parse("2 * 1Mil")?.constant_value()?, 50.8e-6);
+    assert_eq!(decimal_bindings("a1mil={1MIL}"), "a1mil={2.54e-5}");
+    assert!(crate::spectre::number("1mil").is_err());
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -338,7 +366,12 @@ impl Expr {
                                 0.
                             } else {
                                 b * a.powf(b - 1.) * da
-                            } + if db == 0. { 0. } else { v * a.ln() * db },
+                            } + if db == 0. || (a == 0. && b > 0.) {
+                                // 0^b is constant in b throughout b > 0.
+                                0.
+                            } else {
+                                v * a.ln() * db
+                            },
                         )
                     }
                     "&&" => (f64::from(a != 0. && b != 0.), 0.),
@@ -357,20 +390,23 @@ impl Expr {
                 match name.as_str() {
                     "if" => args[if a != 0. { 1 } else { 2 }].eval_path(x, time, dt, seed),
                     "gauss" | "agauss" => {
-                        let variation = args[1].eval_path(x, time, dt, seed).0;
-                        let sigma = args[2].eval_path(x, time, dt, seed).0;
+                        let (variation, dv) = args[1].eval_path(x, time, dt, seed);
+                        let (sigma, ds) = args[2].eval_path(x, time, dt, seed);
+                        if sigma <= 0. || variation <= 0. {
+                            return (a, d);
+                        }
+                        // The draw is fixed at parse time. Only the relative
+                        // spread in gauss scales with the nominal value.
                         let draw = args[3].eval_path(x, time, dt, seed).0;
-                        let scale = if name == "gauss" { a } else { 1. };
-                        let v = if sigma <= 0. || variation <= 0. {
-                            a
-                        } else {
-                            a + scale * variation / sigma * draw
-                        };
-                        (v, 0.)
+                        let (scale, dscale) = if name == "gauss" { (a, d) } else { (1., 0.) };
+                        let spread = scale * variation / sigma;
+                        let dspread = (dscale * variation + scale * dv - spread * ds) / sigma;
+                        (a + spread * draw, d + dspread * draw)
                     }
                     "max" | "min" => {
                         let b = args[1].eval_path(x, time, dt, seed);
-                        if (name == "max" && b.0 > a) || (name == "min" && b.0 < a) {
+                        if b.0.is_nan() || (name == "max" && b.0 > a) || (name == "min" && b.0 < a)
+                        {
                             b
                         } else {
                             (a, d)
@@ -561,4 +597,88 @@ impl Parser<'_> {
         }
         Ok(Expr::Call(name, args))
     }
+}
+
+#[test]
+fn gaussian_draws_differentiate_all_three_arguments() {
+    for (name, value, gradient) in [
+        ("gauss", 4.5, [0.75, -0.75, 0.375]),
+        ("agauss", 5.75, [1., -0.125, 0.0625]),
+    ] {
+        // The parser appends the fixed draw as the fourth argument.
+        let expr = Expr::Call(
+            name.into(),
+            vec![
+                Expr::Input(0),
+                Expr::Input(1),
+                Expr::Input(2),
+                Expr::Number(-0.5),
+            ],
+        );
+        for (col, derivative) in gradient.into_iter().enumerate() {
+            assert_eq!(expr.eval(&[6., 2., 4.], 0., col), (value, derivative));
+        }
+        for inputs in [[6., 0., 4.], [6., 2., -1.]] {
+            assert_eq!(expr.eval_path(&inputs, 0., 0., &|_| 2.), (6., 2.));
+        }
+    }
+}
+
+#[test]
+fn zero_base_has_zero_exponent_derivative_for_positive_exponents() -> Result<()> {
+    for formula in ["pow(0,v(in))", "0^v(in)", "0**v(in)"] {
+        let mut expr = Expr::parse(formula)?;
+        expr.bind(&mut |_| Ok(Expr::Input(0)))?;
+        assert_eq!(expr.eval(&[0.5], 0., 0), (0., 0.));
+    }
+    // The base contribution still matters if both operands vary.
+    let expr = Expr::parse("time^(1+time)")?;
+    assert_eq!(expr.eval_path(&[], 0., 1., &|_| 0.), (0., 1.));
+    Ok(())
+}
+
+#[test]
+fn extrema_propagate_domain_errors_in_either_operand() -> Result<()> {
+    for func in ["min", "max"] {
+        for operands in ["sqrt(-1),2", "2,sqrt(-1)", "1,0/0", "0/0,1"] {
+            let expr = Expr::parse(&format!("{func}({operands})"))?;
+            assert!(expr.eval(&[], 0., 0).0.is_nan(), "{func}({operands})");
+            assert!(expr.constant_value().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn comparisons_share_precedence_and_associate_left() -> Result<()> {
+    // Each row distinguishes the two groupings for both equality operators.
+    for (rel, right, equal, grouped) in [
+        (">", "0.5", 0., 1.),
+        (">=", "1", 0., 1.),
+        ("<", "0.5", 1., 0.),
+        ("<=", "0", 1., 0.),
+    ] {
+        for (op, left, inner) in [("==", equal, grouped), ("!=", 1. - equal, 1. - grouped)] {
+            for (expr, expected) in [
+                (format!("1{op}2{rel}{right}"), left),
+                (format!("(1{op}2){rel}{right}"), left),
+                (format!("1{op}(2{rel}{right})"), inner),
+            ] {
+                assert_eq!(Expr::parse(&expr)?.constant_value()?, expected, "{expr}");
+            }
+        }
+    }
+    for (expr, expected) in [
+        ("2+3*4==14", 1.),
+        ("3>4==0", 1.),
+        ("1||0&&0", 1.),
+        ("0&&2<3 ? 4 : 5", 5.),
+        ("-2^2", -4.),
+        ("+2**-2", 0.25),
+        ("2^-2^2", 0.0625),
+        ("2**3^2", 512.),
+    ] {
+        assert_eq!(Expr::parse(expr)?.constant_value()?, expected, "{expr}");
+    }
+    Ok(())
 }

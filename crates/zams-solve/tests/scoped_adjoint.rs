@@ -1,4 +1,4 @@
-#[path = "support/bsim4.rs"]
+#[path = "../../zams-osdi/tests/support/bsim4_ecl.rs"]
 mod bsim4;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
@@ -132,9 +132,9 @@ fn scoped_adjoints_agree_with_central_fd() -> std::result::Result<(), Box<dyn st
             (Instance, "delvto", 1e-5),
         ],
     )?;
-    let bsim4 = bsim4::prepare(&bundle)?;
+    let bsim4 = bsim4::library().unwrap();
     Card {
-        model: "bsim4va",
+        model: "bsim4_ecl",
         params: &[("vth0", 0.65), ("u0", 0.06)],
     }
     .check(
@@ -146,6 +146,5 @@ fn scoped_adjoints_agree_with_central_fd() -> std::result::Result<(), Box<dyn st
             (Instance, "delvto", 1e-5),
         ],
     )?;
-    std::fs::remove_file(bsim4)?;
     Ok(())
 }

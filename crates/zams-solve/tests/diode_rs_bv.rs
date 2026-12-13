@@ -136,7 +136,7 @@ fn reverse_bias_sensitivities_follow_the_calibrated_current() -> Result<()> {
     let build = |[isat, vt, rs]: [f64; 3]| {
         parse_netlist(&format!(
             "* reverse bias\nV1 a 0 -0.038 AC 1\nD1 a 0 z\n.model z D(IS={isat} N={} RS={rs} BV=0.035 IBV=100u)",
-            vt / 0.02585
+            vt / (1.380649e-23 / 1.602176634e-19 * 300.15)
         ))
     };
     let c = build(params)?;

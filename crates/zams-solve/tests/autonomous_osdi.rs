@@ -97,11 +97,19 @@ fn gate(lc: bool) -> Result<()> {
     let root = root.canonicalize()?;
     let deck = oscillator(&root, lc);
     let spice = parse_spice_str(&format!("{deck}.endc\n.end\n"), None)?;
-    let (sim, cfg) = seeded(&spice, lc)?;
+    let (mut sim, cfg) = seeded(&spice, lc)?;
     let probe = cfg.probe;
     let cross = cfg.v_cross;
     let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
     assert!(orbit.newton_iterations > 0 && orbit.closure_error <= 1.);
+    sim.config.osdi_workers = 20;
+    sim.circuit.set_osdi_workers(20);
+    let parallel = AutonomousOrbit::shoot(&sim, cfg)?;
+    assert_eq!(orbit.newton_iterations, parallel.newton_iterations);
+    assert_eq!(orbit.period.to_bits(), parallel.period.to_bits());
+    for ((_, a), (_, b)) in orbit.samples().zip(parallel.samples()) {
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
     assert_eq!(orbit.samples().count(), 2 * cfg.intervals + 1);
     assert_eq!(orbit.samples().next().unwrap().1[probe.0], cross);
 
@@ -219,7 +227,7 @@ fn psp103_auto_hb_lc_against_shooting() -> Result<()> {
         harmonics: 31,
     };
     circuit.set_osdi_workers(1);
-    let hb = circuit.harmonic_balance_auto(cfg)?;
+    let (hb, count) = circuit.harmonic_balance_auto_counted(cfg)?;
     let rejection = circuit.hb_auto_pnoise(&hb).unwrap_err();
     assert!(
         rejection.to_string().contains("declared 1/f"),
@@ -245,7 +253,8 @@ fn psp103_auto_hb_lc_against_shooting() -> Result<()> {
         );
     }
     circuit.set_osdi_workers(20);
-    let parallel = circuit.harmonic_balance_auto(cfg)?;
+    let (parallel, parallel_count) = circuit.harmonic_balance_auto_counted(cfg)?;
+    assert_eq!(count, parallel_count);
     let replay = circuit.hb_auto_adjoint(&parallel)?;
     assert_eq!(replay.mu.to_bits(), ppv.mu.to_bits());
     for (a, b) in ppv
@@ -318,7 +327,7 @@ fn psp103_ring_hb_flicker() -> Result<()> {
     };
     let solve = |workers| -> Result<_> {
         c.set_osdi_workers(workers);
-        let hb = c.harmonic_balance_auto(cfg)?;
+        let (hb, count) = c.harmonic_balance_auto_counted(cfg)?;
         // Test the close-in asymptote where white timing diffusion is negligible.
         let a = c.hb_auto_pnoise_at(&hb, 0.1)?;
         let b = c.hb_auto_pnoise_at(&hb, 1.)?;
@@ -326,13 +335,82 @@ fn psp103_ring_hb_flicker() -> Result<()> {
         let flicker = 10. * (b.flicker_phase_psd / a.flicker_phase_psd).log10();
         eprintln!("PSP103 ring {workers}T: total {total:.10}, flicker {flicker:.10} dB/dec");
         assert!((total + 30.).abs() < 1e-6 && (flicker + 30.).abs() < 1e-6);
-        Ok([a, b].map(|p| {
-            [
-                p.phase_psd.to_bits(),
-                p.flicker_phase_psd.to_bits(),
-                p.l_dbc_per_hz.to_bits(),
-            ]
-        }))
+        // Seed near the rising crossing at -pi/2. Solve a separate
+        // time-domain orbit on two meshes and compare the phase spectra.
+        let mut sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                osdi_workers: workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        for (j, v) in std::sync::Arc::make_mut(&mut sim.x).iter_mut().enumerate() {
+            *v = hb.harmonics[0][j].re;
+            for (h, row) in hb.harmonics.iter().enumerate().skip(1) {
+                let z = row[j];
+                *v += 2. * [z.re, z.im, -z.re, -z.im][h % 4];
+            }
+        }
+        let probe = cfg.probe.0;
+        let shot = AutonomousOrbit::shoot(
+            &sim,
+            AutonomousShooting {
+                shooting: Shooting {
+                    period: 1.01 / hb.frequency_hz,
+                    max_newton: 12,
+                    atol: 1e-10,
+                    rtol: 1e-8,
+                },
+                probe,
+                v_cross: hb.harmonics[0][probe.0].re,
+                min_swing: 0.02,
+                intervals: 128,
+                mesh_rtol: 1e-3,
+            },
+        )?;
+        assert!(shot.closure_error <= 1. && (shot.period * hb.frequency_hz - 1.).abs() < 1e-3);
+        let pn = shot.phase_noise_at(1.)?;
+        eprintln!(
+            "ring shooting {} vs HB {} dBc/Hz",
+            pn.l_dbc_per_hz, b.l_dbc_per_hz
+        );
+        assert!((pn.l_dbc_per_hz - b.l_dbc_per_hz).abs() < 0.1);
+        let root = hb
+            .harmonics
+            .iter()
+            .flatten()
+            .flat_map(|z| [z.re, z.im])
+            .chain(
+                shot.samples()
+                    .flat_map(|(t, x)| std::iter::once(t).chain(x.iter().copied())),
+            )
+            .map(|x| {
+                assert!(x.is_finite());
+                x.to_bits()
+            })
+            .collect::<Vec<_>>();
+        Ok((
+            count,
+            root,
+            hb.frequency_hz.to_bits(),
+            shot.period.to_bits(),
+            shot.closure_error.to_bits(),
+            shot.newton_iterations,
+            [a, b, pn].map(|p| {
+                assert!(
+                    p.phase_psd.is_finite()
+                        && p.flicker_phase_psd.is_finite()
+                        && p.l_dbc_per_hz.is_finite()
+                );
+                [
+                    p.phase_psd.to_bits(),
+                    p.flicker_phase_psd.to_bits(),
+                    p.l_dbc_per_hz.to_bits(),
+                ]
+            }),
+        ))
     };
     assert_eq!(solve(1)?, solve(20)?);
     Ok(())

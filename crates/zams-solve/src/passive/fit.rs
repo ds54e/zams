@@ -220,6 +220,7 @@ pub(super) fn fit(
     data: &[C],
     order: usize,
     delays: Option<&[f64]>,
+    through: Option<super::Through>,
 ) -> Result<PassiveModel> {
     if !(1..=16).contains(&n)
         || hz.len() < 2
@@ -253,7 +254,12 @@ pub(super) fn fit(
     let mut responses = vec![vec![0.; 2 * w.len()]; n * n];
     for (idx, &z) in data.iter().enumerate() {
         let (f, k) = (idx / (n * n), idx % (n * n));
-        let (s, c) = (w[f] * (delays[k / n] + delays[k % n])).sin_cos();
+        let delay = if through.is_some() && k / n == k % n {
+            0.
+        } else {
+            delays[k / n] + delays[k % n]
+        };
+        let (s, c) = (w[f] * delay).sin_cos();
         let h = z * C::new(c, s);
         responses[k][2 * f] = h.re;
         responses[k][2 * f + 1] = h.im;
@@ -360,41 +366,69 @@ pub(super) fn fit(
     // Eliminate the feedthrough using H(0) = D + sum r_j B_j(0).
     // Each free residue now multiplies B_j(w) - B_j(0), so the fit
     // honors the DC constraint even when the measured band is dense.
-    let mut cols = basis(&best, &w);
-    cols.pop();
     let at_dc = basis(&best, &[0.]);
-    for (col, value) in cols.iter_mut().zip(&at_dc) {
-        for z in col.as_chunks_mut::<2>().0 {
-            z[0] -= value[0];
+    let solve = |regularize: bool| {
+        let mut cols = basis(&best, &w);
+        cols.pop();
+        let weight_edge = |values: &mut Vec<f64>| {
+            for (z, f) in values.as_chunks_mut::<2>().0.iter_mut().zip(&w) {
+                let weight = 1. + f.powi(10);
+                z[0] *= weight;
+                z[1] *= weight;
+            }
+            values.resize(2 * w.len() + order, 0.);
+        };
+        for (i, (col, value)) in cols.iter_mut().zip(&at_dc).enumerate() {
+            for z in col.as_chunks_mut::<2>().0 {
+                z[0] -= value[0];
+            }
+            if regularize {
+                weight_edge(col);
+                col[2 * w.len() + i] = 0.01 * (w.len() as f64).sqrt();
+            }
         }
-    }
-    let qr = Qr::new(cols);
-    let mut modes: Vec<_> = best
-        .iter()
-        .map(|p| Mode {
-            pole: *p * unit,
-            residue: Vec::with_capacity(n * n),
-        })
-        .collect();
-    let mut direct = Vec::with_capacity(n * n);
-    for (mut y, offset) in responses.into_iter().zip(dc) {
-        for a in y.as_chunks_mut::<2>().0 {
-            a[0] -= offset;
-        }
-        let x = qr.solve(&y);
-        let mut i = 0;
-        for m in &mut modes {
-            let re = x[i];
-            i += 1;
-            let im = if m.pole.im == 0. {
-                0.
-            } else {
+        let qr = Qr::new(cols);
+        let mut modes: Vec<_> = best
+            .iter()
+            .map(|p| Mode {
+                pole: *p * unit,
+                residue: Vec::with_capacity(n * n),
+            })
+            .collect();
+        let mut direct = Vec::with_capacity(n * n);
+        for (response, &offset) in responses.iter().zip(&dc) {
+            let mut y = response.clone();
+            for a in y.as_chunks_mut::<2>().0 {
+                a[0] -= offset;
+            }
+            if regularize {
+                weight_edge(&mut y);
+            }
+            let x = qr.solve(&y);
+            let mut i = 0;
+            for m in &mut modes {
+                let re = x[i];
                 i += 1;
-                x[i - 1]
-            };
-            m.residue.push(C::new(re, im));
+                let im = if m.pole.im == 0. {
+                    0.
+                } else {
+                    i += 1;
+                    x[i - 1]
+                };
+                m.residue.push(C::new(re, im));
+            }
+            direct.push(x.iter().zip(&at_dc).fold(offset, |d, (r, b)| d - r * b[0]));
         }
-        direct.push(x.iter().zip(&at_dc).fold(offset, |d, (r, b)| d - r * b[0]));
+        PassiveModel::realize(delays.clone(), direct, modes, through)
+    };
+    let model = solve(false);
+    if through.is_some() && model.is_err() {
+        // After flight removal, large cancelling residues can produce
+        // excessive out-of-band gain. Retry the same poles with a 1% RMS
+        // residue penalty, doubling the weight at the upper band edge to
+        // limit roll-off there. DC, passivity and error checks still apply.
+        solve(true)
+    } else {
+        model
     }
-    PassiveModel::from_modes(delays, direct, modes)
 }

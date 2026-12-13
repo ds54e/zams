@@ -91,6 +91,13 @@ impl<F: FnMut(&str) -> Result<f64>> Parser<'_, F> {
                 .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
                 .count();
             self.rest = &s[n..];
+            if s[..n].eq_ignore_ascii_case("sqrt") && self.eat("(") {
+                let v = self.sum()?;
+                if !self.eat(")") {
+                    return Err(error("expression syntax: expected ) after sqrt argument"));
+                }
+                return finite(v.sqrt());
+            }
             if s[..n].parse::<f64>().is_ok_and(|v| !v.is_finite()) {
                 return Err(error("non-finite parameter expression"));
             }

@@ -585,6 +585,15 @@ impl Map {
         let mut json = Json(src);
         json.object(|key, j| {
             match key {
+                // v0.2.0 maps omitted this field. Match the integer token
+                // exactly so a rounded decimal cannot select a schema.
+                "schema_version" => {
+                    if !matches!(j.number(), Ok("1")) {
+                        return Err(
+                            "unsupported connect map schema_version (expected integer 1)".into(),
+                        );
+                    }
+                }
                 "vams" => declarations = j.array(vams::Declaration::parse)?,
                 "islands" => {
                     j.object(|name, j| {

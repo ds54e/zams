@@ -38,7 +38,7 @@ impl Params {
 
 impl Declarations {
     pub(in crate::spectre) fn shadowed_dc(&self, lines: &[Line]) -> Result<BTreeSet<usize>> {
-        if let Some(&top) = self.dc_cards.iter().rev().find(|&&i| self.scope_at[i] == 0) {
+        if let Some(&top) = self.dc_cards.iter().find(|&&i| self.scope_at[i] == 0) {
             return Ok(self
                 .dc_cards
                 .iter()
@@ -56,8 +56,10 @@ impl Declarations {
             let (cmd, args) = split(&line.text);
             let master = if line.spice && cmd.starts_with(['x', 'X']) {
                 crate::front::header(args)?.0.pop()
-            } else if !line.spice && args.starts_with('(') {
-                tokens(args)?.get(1).map(|s| s.to_string())
+            } else if !line.spice
+                && !matches!(cmd, "subckt" | "ends" | "model" | "parameters" | "global")
+            {
+                super::instance_parts(&tokens(&line.text)?[1..]).map(|(_, name, _)| name.to_owned())
             } else {
                 None
             };

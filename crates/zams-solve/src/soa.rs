@@ -107,10 +107,14 @@ impl Simulator {
 
     fn peaks_on_mesh(&mut self, monitors: &mut [Monitor], stop: f64, cap: f64) -> Result<()> {
         let mut scratch = None;
+        let periodic_limit = self.circuit.max_source_step();
         while self.time < stop {
+            let limit = self.circuit.exp_step_limit(self.time).min(periodic_limit);
+            let floor = self.config.min_step.max(self.time.next_up() - self.time);
             let left = self.snapshot()?;
             let (step, _) = self.step(stop.min(self.time + cap))?;
             for m in monitors.iter_mut() {
+                m.peak.time_resolved &= limit >= floor;
                 m.stress.endpoints(self, &step, &mut m.peak)?;
                 if matches!(step.method, Method::TrBdf2 | Method::Trapezoidal) {
                     m.peak

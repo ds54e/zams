@@ -93,7 +93,7 @@ impl Circuit {
         })
     }
 
-    /// Include all circuit noise hooks, including diode, device and PSP103 flicker.
+    /// Include all circuit noise hooks, including diode, device, PSP103 and BSIM4 flicker.
     pub fn hb_pnoise_devices(
         &self,
         orbit: &HarmonicBalance,
@@ -213,11 +213,33 @@ impl Circuit {
             });
             let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
             let mut bands: [Band; 2] = Default::default();
+            let mut pairs: Vec<Vec<[[crate::noise::PairGain; 2]; 2]>> = Vec::new();
             let mut traces: Vec<Trace> = Vec::new();
             for (i, bias) in synthesize(&shifted, n).iter().enumerate() {
                 let t = ((i as f64 + shift) / n as f64) / orbit.frequency_hz;
                 let mut index = 0;
+                let mut pair_index = 0;
                 for source in sources(t, bias)? {
+                    if let Some(pair) = source.pair(dim)? {
+                        if i == 0 {
+                            pairs.push(Vec::new());
+                        }
+                        let gains = std::array::from_fn(|j| {
+                            std::array::from_fn(|a| {
+                                let w = &weights[j][a % adjoints.len()];
+                                crate::noise::PairGain::new(pair, |r| {
+                                    w.get(self.noise_tape_row(r).0)
+                                        .map_or(Z::default(), |v| v[i].conj())
+                                })
+                            })
+                        });
+                        pairs
+                            .get_mut(pair_index)
+                            .ok_or_else(|| error("extra HB drain/gate source"))?
+                            .push(gains);
+                        pair_index += 1;
+                        continue;
+                    }
                     let (amplitude, trace) = if let Some(law) = source.power_law(dim)? {
                         if i == 0 && n == m {
                             laws.push((
@@ -264,7 +286,7 @@ impl Circuit {
                         }
                     }
                 }
-                if index != laws.len() {
+                if index != laws.len() || pair_index != pairs.len() {
                     return Err(error("inconsistent HB power-law source count"));
                 }
             }
@@ -274,6 +296,29 @@ impl Circuit {
                 }
                 for v in band.floor.iter_mut().flatten() {
                     *v /= n as f64;
+                }
+            }
+            // Apply the instantaneous gate pole before summing over phase.
+            // Each translated input drives both branches coherently.
+            for samples in pairs {
+                let limit = (n / 2) as i32;
+                for r in -limit..=limit {
+                    let f = hz + f64::from(r) * orbit.frequency_hz;
+                    for (j, band) in bands.iter_mut().enumerate() {
+                        let mut gains = [Z::default(); 2];
+                        if 2 * r.unsigned_abs() as usize != n {
+                            for (i, sample) in samples.iter().enumerate() {
+                                let phase = super::phase(
+                                    f64::from(r) * (TAU * i as f64 / n as f64 + offset),
+                                ) * (1. / n as f64);
+                                for (g, p) in gains.iter_mut().zip(sample[j]) {
+                                    *g += p.at(f) * phase;
+                                }
+                            }
+                        }
+                        add_mode(&mut band.white, gains);
+                        band.pair_modes.push(gains);
+                    }
                 }
             }
             for (mut trace, &(exp, _)) in traces.into_iter().zip(&laws) {
@@ -305,6 +350,7 @@ struct Band {
     colored: Psd,
     // Power-law amplitudes in source order, then signed frequency order.
     modes: Vec<[Z; 2]>,
+    pair_modes: Vec<[Z; 2]>,
     // Keep cancellation floors separate so white power cannot mask aliased flicker.
     floor: [[f64; 2]; 2],
 }
@@ -376,15 +422,21 @@ impl Band {
     }
 
     fn agrees(&self, other: &Self) -> bool {
-        if self.modes.len() != other.modes.len() {
+        if self.modes.len() != other.modes.len() || self.pair_modes.len() != other.pair_modes.len()
+        {
             return false;
         }
         // Compare the power of the complex residual before independent
         // sources or opposite sidebands can hide each other's errors.
-        let mut residual = [0.; 2];
-        for (a, b) in self.modes.iter().zip(&other.modes) {
-            for i in 0..2 {
-                residual[i] += (a[i] - b[i]).norm2();
+        let mut residual = [[0.; 2]; 2];
+        for (row, (left, right)) in residual.iter_mut().zip([
+            (&self.pair_modes, &other.pair_modes),
+            (&self.modes, &other.modes),
+        ]) {
+            for (a, b) in left.iter().zip(right) {
+                for i in 0..2 {
+                    row[i] += (a[i] - b[i]).norm2();
+                }
             }
         }
         [(self.white, other.white), (self.colored, other.colored)]
@@ -401,7 +453,7 @@ impl Band {
                     floor[i].is_finite()
                         && p[i].is_finite()
                         && (a[i][i].re - b[i][i].re).abs() <= tolerance
-                        && (j == 0 || residual[i] <= tolerance)
+                        && residual[j][i] <= tolerance
                 }) && (a[0][1] - b[0][1]).abs() <= cross
             })
     }

@@ -1,4 +1,4 @@
-//! Fold independent white processes about the forced orbit. For attribution,
+//! Fold independent noise processes about the forced orbit. For attribution,
 //! Fourier transform sqrt(S(t)) b(t)^T lambda(t) before taking powers.
 //! Squaring individual MNA rows or individual Jacobian bands loses cross terms.
 use super::*;
@@ -329,7 +329,7 @@ pub(super) fn run(
     label: &str,
     rf: bool,
 ) -> Result<()> {
-    devices::validate(deck)?;
+    let flicker = devices::flicker(deck, flags, "hbnoise")?;
     let tolerance = flags
         .get("--noise-truncation-tol")
         .map_or(Ok(0.01), |s| scalar(s))?;
@@ -366,6 +366,9 @@ pub(super) fn run(
     }
     let filter = h.filter(|_| source.is_none() && !rf);
     let ranked = top.is_some_and(|v| v > 0) || filter.is_some() || limit.is_some();
+    if flicker && (ranked || rf) {
+        return Err("flicker PNoise does not support sideband filtering or noise figure".into());
+    }
     let mode = flags.get("--nf").map_or("", String::as_str);
     if !matches!(mode, "" | "ssb" | "dsb") {
         return Err("--nf accepts ssb or dsb".into());
@@ -391,7 +394,11 @@ pub(super) fn run(
     } else {
         Vec::new()
     };
-    let mut models = devices::load(deck, &mut circuit, typed)?;
+    let mut models = if flicker {
+        Vec::new()
+    } else {
+        devices::load(deck, &mut circuit, typed)?
+    };
     circuit.set_osdi_workers(workers);
     let hb = circuit.harmonic_balance(fund, k)?;
     deck.resistances(&circuit)?.check_hb(&hb)?;
@@ -450,18 +457,28 @@ pub(super) fn run(
             .map(|xf| Attribution::new(xf, &row_names, k, models.len()))
             .transpose()?;
         let mut sample = 0;
-        let point = circuit.hb_pnoise(&hb, hz, output, |t, x| {
-            let mut sources = Vec::new();
-            for (j, device) in models.iter_mut().enumerate() {
-                let start = sources.len();
-                device.sample(&circuit, t, x, &mut sources)?;
-                if let Some(a) = &mut attribution {
-                    a.sample(j, sample, &sources[start..])?
-                }
+        let point = if flicker {
+            // The device path includes intrinsic power laws and passive channels.
+            // Each diagonal entry is the one-sided PSD of its probe.
+            let p = circuit.hb_pnoise_devices(&hb, hz, [(output, GROUND); 2])?;
+            zams_solve::HbNoisePoint {
+                output_psd: p.output_psd[0][0].re,
+                half_band_psd: p.half_band_psd[0][0].re,
             }
-            sample += 1;
-            Ok(sources)
-        })?;
+        } else {
+            circuit.hb_pnoise(&hb, hz, output, |t, x| {
+                let mut sources = Vec::new();
+                for (j, device) in models.iter_mut().enumerate() {
+                    let start = sources.len();
+                    device.sample(&circuit, t, x, &mut sources)?;
+                    if let Some(a) = &mut attribution {
+                        a.sample(j, sample, &sources[start..])?
+                    }
+                }
+                sample += 1;
+                Ok(sources)
+            })?
+        };
         check_truncation(hz, k, point.output_psd, point.half_band_psd, tolerance)?;
         let mut total = point.output_psd;
         let mut powers = Powers::new();

@@ -21,6 +21,18 @@ struct Output {
     mc_files: Vec<std::path::PathBuf>,
 }
 
+impl Table {
+    pub(crate) fn write(self, writer: impl io::Write) -> Result<()> {
+        let json = self.json;
+        let mut output = Output::default();
+        output.commit(Point {
+            table: self,
+            error: None,
+        })?;
+        output.finish(vec![], json, std::iter::empty(), writer)
+    }
+}
+
 impl Output {
     fn commit(&mut self, point: Point) -> Result<()> {
         let table = point.table;
@@ -73,7 +85,8 @@ impl Output {
                 .map(|s| crate::quoted(&s))
                 .collect::<Vec<_>>()
                 .join(",");
-            write!(out, "{{\"columns\":[{columns}],\"rows\":[")?;
+            let schema = crate::JSON_V1_PREFIX;
+            write!(out, "{{{schema}\"columns\":[{columns}],\"rows\":[")?;
         } else {
             writeln!(out, "{}", columns.collect::<Vec<_>>().join(","))?;
         }
@@ -196,15 +209,17 @@ pub(super) fn run(
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }
             if mismatch {
+                let probe = if command == "stbmatch" {
+                    super::lti::stb_probe(&deck, flags)?
+                } else {
+                    plan.mismatch_probe(i)?
+                }
+                .to_owned();
                 super::dcmatch::run(
-                    &deck,
+                    &mut deck,
                     ledger,
                     super::dcmatch::Readout {
-                        probe: if command == "stbmatch" {
-                            super::lti::stb_probe(&deck, flags)?
-                        } else {
-                            plan.mismatch_probe(i)?
-                        },
+                        probe: &probe,
                         flags,
                         command,
                     },

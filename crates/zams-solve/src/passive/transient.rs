@@ -1,6 +1,6 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
-use super::PassiveModel;
+use super::{PassiveModel, Through};
 use crate::{error, Complex64 as C, Node, Result};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -99,6 +99,27 @@ struct Trial {
     slopes: Vec<C>,
 }
 
+impl Through {
+    // Internal waves are scaled by the junction transmission coefficient.
+    // With external incident u and reflected y, the lossless junction gives
+    // a = u - rho y, b = y - rho u for the native incident and reflected waves.
+    fn incident(self, u: &[f64], y: &[f64]) -> Vec<f64> {
+        u.iter()
+            .zip(y)
+            .map(|(u, y)| u - self.mismatch * y)
+            .collect()
+    }
+}
+
+impl PassiveModel {
+    fn delay_window(&self) -> Option<(f64, f64)> {
+        self.through.map(|line| (line.td, line.td)).or_else(|| {
+            self.transport_taps()
+                .map(|(td, taps)| (td, taps.last().unwrap().0))
+        })
+    }
+}
+
 /// An accepted scattering trajectory. Clones share immutable model, state
 /// arrays and delay history. Each branch retains its own delay window.
 #[derive(Clone, Debug)]
@@ -120,15 +141,22 @@ impl WaveState {
         Self::steady(model, &zero)
     }
     fn steady(model: Arc<PassiveModel>, u: &[f64]) -> Self {
-        let states = model
-            .modes
-            .iter()
-            .flat_map(|m| u.iter().map(|&v| C::new(m.pole.re * v, 0.) / m.pole))
-            .collect();
         let y: Arc<[f64]> = model
             .dc_scattering()
             .chunks_exact(u.len())
             .map(|row| row.iter().zip(u).map(|(r, v)| r.re * v).sum())
+            .collect();
+        let native = model.through.map(|line| line.incident(u, &y));
+        let states = model
+            .modes
+            .iter()
+            .flat_map(|m| {
+                native
+                    .as_deref()
+                    .unwrap_or(u)
+                    .iter()
+                    .map(|&v| C::new(m.pole.re * v, 0.) / m.pole)
+            })
             .collect();
         Self {
             model,
@@ -238,7 +266,76 @@ impl WaveState {
         }
     }
 
+    fn dispersive_trial(&self, line: Through, end: f64) -> Trial {
+        let h = end - self.time;
+        let rho = line.mismatch;
+        let mut states = Vec::with_capacity(self.states.len());
+        let mut slopes = Vec::with_capacity(self.states.len());
+        let mut output = Affine::zero(2);
+        let mut launch = Affine::zero(2);
+        let mut reflection = self.model.direct[0];
+        let mut transmission = self.model.direct[1];
+        // Both paths share the same midpoint states. Only the through
+        // component enters history, so a local reflection never waits for td.
+        for (m, pair) in self.model.modes.iter().zip(self.states.as_chunks::<2>().0) {
+            let inv = C::new(1., 0.) / (C::new(1., 0.) - m.pole * (0.5 * h));
+            let force = inv * (-m.pole.re * 0.5 * h);
+            let mult = if m.pole.im == 0. { 1. } else { 2. };
+            reflection += mult * (m.residue[0] * force).re;
+            transmission += mult * (m.residue[1] * force).re;
+            for (j, &state) in pair.iter().enumerate() {
+                let base = state * inv;
+                states.push(base * 2. - state);
+                slopes.push(force * 2.);
+                output.bias[j] += mult * (m.residue[0] * base).re;
+                launch.bias[1 - j] += mult * (m.residue[1] * base).re;
+            }
+        }
+        for i in 0..2 {
+            launch.gain[1 + i] = transmission;
+            let j = 1 - i;
+            let initial = line.dc * (self.initial_input[j] - rho * self.initial_output[j]);
+            output.bias[i] += if end <= line.td {
+                initial
+            } else {
+                self.core.average_part(
+                    self.time - line.td,
+                    (end - line.td).min(self.time),
+                    i,
+                    initial,
+                    h,
+                )
+            };
+        }
+        // A public WaveState step can exceed the whole flight time.
+        let overlap = ((h - line.td) / h).max(0.);
+        let cross = overlap * transmission;
+        // Eliminate the reference junction: (I + rho S)y = (rho I + S)u + bias.
+        let a = 1. + rho * reflection;
+        let b = rho * cross;
+        let det = a * a - b * b;
+        let bias = [
+            output.bias[0] + overlap * launch.bias[0],
+            output.bias[1] + overlap * launch.bias[1],
+        ];
+        for i in 0..2 {
+            output.bias[i] = (a * bias[i] - b * bias[1 - i]) / det;
+            output.gain[3 * i] = (a * (rho + reflection) - b * cross) / det;
+            output.gain[1 + i] = (a * cross - b * (rho + reflection)) / det;
+        }
+        Trial {
+            end,
+            output,
+            subcells: vec![(end, launch)],
+            states,
+            slopes,
+        }
+    }
+
     fn trial(&self, end: f64, endpoints: bool) -> Trial {
+        if let Some(line) = self.model.through {
+            return self.dispersive_trial(line, end);
+        }
         if let Some((_, taps)) = self.model.transport_taps() {
             return self.transport_trial(taps, end, endpoints);
         }
@@ -349,18 +446,20 @@ impl WaveState {
         }
     }
     fn commit(&mut self, trial: &Trial, u: &[f64]) -> Result<()> {
+        let y = trial.output.eval(u);
+        let native = self.model.through.map(|line| line.incident(u, &y));
+        let incident = native.as_deref().unwrap_or(u);
         let states: Vec<_> = trial
             .states
             .iter()
             .zip(&trial.slopes)
-            .zip(u.iter().cycle())
+            .zip(incident.iter().cycle())
             .map(|((&b, &m), &v)| b + m * v)
             .collect();
-        let y = trial.output.eval(u);
         let cells: Vec<_> = trial
             .subcells
             .iter()
-            .map(|(t, law)| (*t, law.eval(u)))
+            .map(|(t, law)| (*t, law.eval(incident)))
             .collect();
         let power: f64 = u
             .iter()
@@ -382,13 +481,15 @@ impl WaveState {
             self.core.push(left, t, v);
             left = t;
         }
-        if let Some((_, taps)) = self.model.transport_taps() {
+        if let Some(line) = self.model.through {
+            self.core.prune(trial.end - line.td);
+        } else if let Some((_, taps)) = self.model.transport_taps() {
+            let delay = taps.last().unwrap().0;
             let mut launches = u.to_vec();
             launches.extend_from_slice(&self.last_input);
             self.input.push(self.time, trial.end, launches);
             // Keep the interval bracketing the oldest tap and the preceding
             // secant needed to estimate curvature at the next accept.
-            let delay = taps.last().unwrap().0;
             let cells = Arc::make_mut(&mut self.input.cells);
             while cells.len() > 3 && cells[1].end + delay < trial.end {
                 cells.pop_front();
@@ -456,15 +557,18 @@ impl Channel {
                 bias: vec![0.; n],
                 gain: self.dc_gain(),
             });
-        } else if time > self.state.time || self.flight_time().is_some() {
+        } else if time > self.state.time || self.state.model.transport_taps().is_some() {
             f(&self.at(time).output);
         } else {
             let mut law = Affine::zero(n);
             law.bias.copy_from_slice(&self.state.last_output);
             for (i, &di) in self.state.model.delays.iter().enumerate() {
                 for (j, &dj) in self.state.model.delays.iter().enumerate() {
-                    if di + dj == 0. {
-                        let d = self.state.model.direct[i * n + j];
+                    if di + dj == 0. || (i == j && self.state.model.through.is_some()) {
+                        let mut d = self.state.model.direct[i * n + j];
+                        if let Some(line) = self.state.model.through {
+                            d = (line.mismatch + d) / (1. + line.mismatch * d);
+                        }
                         law.gain[i * n + j] = d;
                         law.bias[i] -= d * self.state.last_input[j];
                     }
@@ -477,7 +581,7 @@ impl Channel {
         self.state.supplied_energy() / self.energy_divisor
     }
     pub(crate) fn flight_time(&self) -> Option<f64> {
-        self.state.model.transport_taps().map(|(td, _)| td)
+        self.state.model.delay_window().map(|(td, _)| td)
     }
     pub(crate) fn fit_band_hz(&self) -> Option<f64> {
         self.state.model.fit_band_hz()
@@ -491,7 +595,16 @@ impl Channel {
         Ok(())
     }
     pub(crate) fn accept_jump(&mut self, x: &[f64]) {
-        if self.flight_time().is_some() {
+        if let Some(line) = self.state.model.through {
+            if self
+                .waves
+                .iter()
+                .zip(&self.state.last_input[..])
+                .any(|(p, &v)| x[p.0] != v)
+            {
+                self.launch_corner(self.state.time, line.td);
+            }
+        } else if self.flight_time().is_some() {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
             if u.as_slice() != self.state.last_input.as_ref()
                 && self.jumps.back() != Some(&self.state.time)
@@ -590,7 +703,16 @@ impl Channel {
         let time = step.end;
         let t = self.at(time);
         let u: Vec<_> = self.waves.iter().map(|p| step.last[p.0]).collect();
-        if let Some((td, taps)) = self.state.model.transport_taps() {
+        if let Some(line) = self.state.model.through {
+            // Rational histories hold interval means. Secant changes on a
+            // nonuniform mesh are not evidence of new launch discontinuities.
+            if source_corner {
+                self.launch_corner(time, line.td);
+            }
+            while self.corners.front().is_some_and(|&t| t + line.td < time) {
+                Arc::make_mut(&mut self.corners).pop_front();
+            }
+        } else if let Some((td, taps)) = self.state.model.transport_taps() {
             let max_delay = taps.last().unwrap().0;
             // Detect changes in the accepted incident wave, including the
             // start of a ramp received from a previous channel. The flight

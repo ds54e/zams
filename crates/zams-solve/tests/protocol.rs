@@ -1295,3 +1295,114 @@ fn internal_vams_guard_leaves_norton_slot_available_in_either_bind_order() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn receiver_dwell_at_large_offsets_keeps_exact_femtosecond_tick() -> Result<()> {
+    let run = |workers, crossing_fs: u64, delay| -> Result<_> {
+        let end = (2 * crossing_fs) as f64 / 1e15;
+        let mut c = CircuitBuilder::new();
+        let pad = c.node("p");
+        c.voltage(pad, GROUND, Source::Pwl(vec![(0., 0.), (end, 1.)]));
+        let mut guard = cross(
+            pad,
+            Threshold::Absolute {
+                low: 0.5,
+                high: 0.5,
+            },
+            0,
+            0,
+            handle(0),
+        );
+        guard.tx = delay;
+        let sim = Simulator::new(
+            c.build()?,
+            Config {
+                method: Method::BackwardEuler,
+                osdi_workers: workers,
+                ..fixed(end)
+            },
+            vec![guard],
+            true,
+        )?;
+        let mut bridge = AnalogSolverBridge::new(sim, 1e-15, 8)?;
+        let stop = PhysTime::at(SvTick(2 * crossing_fs));
+        bridge.stop_at(stop)?;
+        let Certification::Earliest(events) = bridge.certify(PhysTime(0), stop, 0, &[0])? else {
+            panic!("missing rising edge");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].drive.value, Logic::High.value());
+        let at = events[0].at;
+        bridge.seal(at.tick_rn()?, at)?;
+        let checkpoint = bridge.checkpoint()?;
+        bridge.restore_checkpoint(&checkpoint)?;
+        Ok(at)
+    };
+    // At 10 us the sum is one ULP late. At 2.2 s scaling the seconds
+    // back to femtoseconds alone introduces a quarter-tick residue.
+    let ten_us = 10_000_000_000;
+    for crossing in [ten_us, 2_200_000_000_000_000] {
+        let at = run(1, crossing, 10e-12)?;
+        assert_eq!(at, run(20, crossing, 10e-12)?);
+        assert_eq!(at, PhysTime::at(SvTick(crossing + 10_000)));
+    }
+    let late = run(1, ten_us, 10e-12 + 0.25e-15)?;
+    assert_eq!(late, run(20, ten_us, 10e-12 + 0.25e-15)?);
+    assert_eq!(late.0.div_ceil(ONE_TICK), u128::from(ten_us + 10_001));
+    Ok(())
+}
+
+#[test]
+fn receiver_delay_preserves_exact_ticks_and_minimum_pulse_width() -> Result<()> {
+    const PS: f64 = 1e-12;
+    let run = |workers, delay| -> Result<_> {
+        let c = parse_netlist("V1 p 0 PWL(0 0 6p 1 10p 0 20p 0)")?;
+        let mut guard = cross(
+            c.node("p").unwrap(),
+            Threshold::Absolute {
+                low: 0.5,
+                high: 0.5,
+            },
+            0,
+            0,
+            handle(0),
+        );
+        guard.tx = delay;
+        let sim = Simulator::new(
+            c,
+            Config {
+                osdi_workers: workers,
+                ..fixed(20. * PS)
+            },
+            vec![guard],
+            true,
+        )?;
+        let epoch = SvTick((1 << 53) + 7);
+        let origin = PhysTime::at(epoch);
+        let mut b = AnalogSolverBridge::new_at(sim, PS, 8, origin)?;
+        let stop = PhysTime::at(SvTick(epoch.0 + 15));
+        b.stop_at(stop)?;
+        let mut phi = origin;
+        let mut trace = vec![];
+        while let Certification::Earliest(events) = b.certify(phi, stop, 0, &[0])? {
+            phi = events[0].at;
+            trace.push((phi.0 - origin.0, events[0].drive.value.clone()));
+            b.seal(phi.tick_rn()?, phi)?;
+        }
+        Ok(trace)
+    };
+    let trace = run(1, 2. * PS)?;
+    assert_eq!(trace, run(20, 2. * PS)?);
+    assert_eq!(
+        trace,
+        [
+            (5 * ONE_TICK, Logic::High.value()),
+            (10 * ONE_TICK, Logic::Low.value())
+        ]
+    );
+    let delivered = |i: usize| trace[i].0.div_ceil(ONE_TICK);
+    assert_eq!(delivered(1) - delivered(0), 5);
+    let late = run(1, 2.000001 * PS)?;
+    assert_eq!(late[0].0.div_ceil(ONE_TICK), 6);
+    Ok(())
+}

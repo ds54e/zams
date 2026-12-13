@@ -207,8 +207,7 @@ Cload out 0 0.5p
         Path(wrapper).write_text(original.replace(token, f".param {param} = {.1*z}"))
         return ac(sky.replace(str(folder / corner), corner), None)
     binding = f".param z=agauss(0,.1,1) {param}={{z}}\n"
-    # At .8 V the slope is nearly radial. The VA and native BSIM4 differ
-    # by 0.00034 degrees in its small tangential component.
+    # At .8 V the slope is nearly radial. Use absolute tolerance for phase.
     certify(sky + binding, bsim, sky_ac, ["z.[0]"], phase_abs_tol=.0004)
     sky = sky.replace("DC .8 AC", "DC 1.2 AC")
     certify(sky + binding, bsim, sky_ac, ["z.[0]"], trials=512)

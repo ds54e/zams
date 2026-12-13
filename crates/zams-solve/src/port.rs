@@ -133,19 +133,38 @@ impl Circuit {
         workers: usize,
         backend: &Backend,
     ) -> Result<Vec<PortPoint>> {
+        self.port_sweep_noise(frequencies, workers, false, backend)
+    }
+
+    /// Opt in to native BSIM4 and junction flicker. As in ngspice-47 .sp,
+    /// explicit Verilog-A and behavioral noise injections always apply.
+    pub fn port_sweep_noise(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        flicker: bool,
+        backend: &Backend,
+    ) -> Result<Vec<PortPoint>> {
         if self.core.rf_ports.is_empty() || frequencies.is_empty() {
             return Err(error("RF sweep requires ports and frequencies"));
         }
         self.validate_noise_sweep(frequencies, workers)?;
         self.with_lti(backend, |c, bias, matrix| {
-            let sources = c.noise_at_bias(bias, None)?;
+            let sources = c.bias_sources(bias, None, flicker)?;
             let mut points = Vec::with_capacity(frequencies.len());
             for chunk in frequencies.chunks(c.noise_chunk_len()) {
                 let tapes = c.record_noise_tapes(bias, chunk, workers)?;
                 let rows: Vec<_> = tapes
                     .iter()
-                    .flat_map(|t| t.sources())
-                    .map(|(_, p, n)| (c.noise_tape_row(*p), c.noise_tape_row(*n)))
+                    .flat_map(|t| {
+                        t.sources().iter().enumerate().map(move |(i, (_, p, n))| {
+                            (
+                                c.noise_tape_row(*p),
+                                c.noise_tape_row(*n),
+                                flicker || t.model_flicker != Some(i),
+                            )
+                        })
+                    })
                     .collect();
                 points.extend(matrix.indexed_sweep(
                     chunk,
@@ -157,8 +176,17 @@ impl Circuit {
                         let native = rows
                             .iter()
                             .zip(tapes.iter().flat_map(|t| t.densities(index).unwrap()))
-                            .map(|(&(p, n), &density)| (p, n, density));
-                        c.port_point(hz, lu, work, builtin.chain(native), scattering)
+                            .filter_map(|(&(p, n, include), &density)| {
+                                include.then_some((p, n, density))
+                            });
+                        c.port_point(
+                            hz,
+                            lu,
+                            work,
+                            builtin.chain(native),
+                            tapes.iter().filter_map(|t| t.drain_gate),
+                            scattering,
+                        )
                     },
                 )?);
             }
@@ -172,6 +200,7 @@ impl Circuit {
         lu: &ComplexGpLu,
         work: &mut [Z],
         sources: impl Iterator<Item = (Node, Node, f64)>,
+        pairs: impl Iterator<Item = zams_osdi::DrainGate>,
         scattering: &[Vec<Z>],
     ) -> Result<PortPoint> {
         let ports = &self.core.rf_ports;
@@ -233,6 +262,12 @@ impl Circuit {
             let amplitude = density.sqrt();
             for (out, h) in b.iter_mut().zip(&adjoints) {
                 *out = (value(h, p) - value(h, m)) * amplitude;
+            }
+            accumulate(&b);
+        }
+        for pair in pairs {
+            for (out, h) in b.iter_mut().zip(&adjoints) {
+                *out = self.pair_transfer(pair, h, hz);
             }
             accumulate(&b);
         }

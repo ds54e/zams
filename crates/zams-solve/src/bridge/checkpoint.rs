@@ -375,11 +375,17 @@ impl Timeline {
             .any(|g| (g.part, g.slot) == key && driver.is_none_or(|d| d == g.driver))
     }
 
-    fn valid_event_clock(&self, at: PhysTime, recorded: PhysTime, time: f64) -> Result<bool> {
+    fn valid_event_clock(
+        &self,
+        at: PhysTime,
+        recorded: PhysTime,
+        time: f64,
+        receiver: bool,
+    ) -> Result<bool> {
         if at < self.origin || at > recorded {
             return Ok(false);
         }
-        let projected = self.physical(time)?;
+        let projected = self.project_time(time, receiver)?;
         // A past noisy stop may have since been extended and sealed away.
         if projected == at || (self.noise_stop().is_some() && self.seconds(at) == time) {
             return Ok(true);
@@ -559,8 +565,12 @@ impl Timeline {
         g.truncate_replay_stops(horizon);
         for _ in 0..r.count(64)? {
             let q = Queued::decode(r)?;
-            if !g.valid_event_clock(q.at, q.recorded, q.event.time)?
-                || q.at > horizon
+            if !g.valid_event_clock(
+                q.at,
+                q.recorded,
+                q.event.time,
+                q.event.norton_sample.is_none(),
+            )? || q.at > horizon
                 || stop.is_some_and(|s| q.at > s)
                 || (q.recorded > horizon && q.at != horizon)
                 || g.queue.back().is_some_and(|prev| prev.at > q.at)
@@ -606,7 +616,7 @@ impl Timeline {
             };
             if !bound
                 || d.at > phi
-                || !g.valid_event_clock(d.at, d.recorded, d.time)?
+                || !g.valid_event_clock(d.at, d.recorded, d.time, d.norton_sample.is_none())?
                 || g.delivered.insert(key, d).is_some()
             {
                 return Err(invalid());

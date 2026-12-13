@@ -170,6 +170,9 @@ Np d g rail rail sg13g2_lv_pmos_psp w=2u l=0.13u nf=1
     .unwrap();
     let sweep = json::parse(&run("gm-id", &deck, &["--format", "json"]));
     let op = json::parse(&run("op", &deck, &["--format", "json", "--instance", "NP"]));
+    for report in [&op, &sweep] {
+        assert_eq!(report["schema_version"].number(), 1.);
+    }
     assert_eq!(op["rows"].array().len(), 1);
     assert_eq!(sweep["rows"].array().len(), 10);
     let mut worst = 0_f64;

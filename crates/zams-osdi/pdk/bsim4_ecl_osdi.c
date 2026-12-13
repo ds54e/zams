@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+#include "bsim4_ecl_shim.h"
+
+// Quasi-static D/G/S/B wrapper. Configured cards are shared read-only.
+typedef struct { IFvalue value[NP]; bool given[NP]; } Card;
+enum { NS=12, NN=14 };
+typedef struct {
+    IFvalue value[NI], op[NO];
+    bool given[NI], collapse[7];
+    uint32_t map[N], state[NS];
+    double *jr[N*N], *jq[N*N], g[N*N], c[N*N];
+    double f[N], q[N], lr[N], lq[N], temp, power[NN];
+    BSIM4model model;
+    BSIM4instance device;
+    struct bsim4SizeDependParam size;
+} Instance;
+
+static void *access_param(void *inst,void *card,uint32_t id,uint32_t flags) {
+    Instance *x=inst;
+    Card *m=card;
+    if (id>=NP) return id<NP+NO && x ? &x->op[id-NP] : NULL;
+    if (flags & ACCESS_FLAG_INSTANCE) {
+        if (id>=NI) return NULL;
+        if (flags & ACCESS_FLAG_SET) x->given[id]=true;
+        return &x->value[id];
+    }
+    if (flags & ACCESS_FLAG_SET) m->given[id]=true;
+    return &m->value[id];
+}
+
+static void setup_model(void *handle,void *card,OsdiSimParas *p,OsdiInitInfo *result) {
+    Card *m=card;
+    if (!m->given[P_type]) m->value[P_type].iValue=1;
+    if (!m->given[P_binunit]) m->value[P_binunit].iValue=1;
+    if (!m->given[P_fnoimod]) m->value[P_fnoimod].iValue=1;
+    if (!m->given[P_version]) m->value[P_version].rValue=4.83;
+    if ((m->value[P_type].iValue!=1 && m->value[P_type].iValue!=-1) || (unsigned)m->value[P_tnoimod].iValue>2 ||
+        (unsigned)m->value[P_fnoimod].iValue>1) result->flags=EVAL_RET_FLAG_FATAL;
+}
+
+static double sim_param(OsdiSimParas *p,char *key,double fallback) {
+    for (int i=0;p->names && p->names[i];i++)
+        if (!strcmp(key,p->names[i])) return p->vals[i];
+    return fallback;
+}
+
+static void setup(void *handle,void *inst,void *card,double temp,uint32_t terminals,
+                  OsdiSimParas *p,OsdiInitInfo *result) {
+    Card *a=card;
+    Instance *x=inst;
+    BSIM4instance *h=&x->device;
+    BSIM4model *m=&x->model;
+    CKTcircuit c={.CKTtemp=temp,.CKTnomTemp=sim_param(p,"tnom",27)+CONSTCtoK,.size=&x->size};
+    int states=0;
+    result->flags=EVAL_RET_FLAG_FATAL;
+    if (terminals!=4) return;
+    m->BSIM4type=a->value[P_type].iValue;
+    m->BSIM4typeGiven=1;
+    for (int j=0;j<NP;j++)
+        if (a->given[j] && mid[j] && BSIM4mParam(mid[j],&a->value[j],&m->gen)) return;
+    for (int j=0;j<NI;j++) {
+        if (!x->given[j] && !mid[j] && a->given[j]) {
+            x->given[j]=true;
+            x->value[j]=a->value[j];
+        }
+        if (x->given[j] && BSIM4param(iid[j],&x->value[j],&h->gen,NULL)) return;
+    }
+    c.CKTtemp+=h->BSIM4dtemp;
+    if (c.CKTtemp<=0) return;
+    h->BSIM4gNodeExt=1;
+    h->BSIM4sNode=2;
+    h->BSIM4bNode=3;
+    h->BSIM4name=m->BSIM4modName="bsim4_ecl";
+    m->gen.GENinstances=h;
+    int error=BSIM4setup(NULL,&m->gen,&c,&states) || h->BSIM4trnqsMod || h->BSIM4acnqsMod ||
+        h->BSIM4nf!=floor(h->BSIM4nf) || BSIM4temp(&m->gen,&c);
+    m->gen.GENinstances=m->pSizeDependParamKnot=NULL;
+    h->BSIM4name=m->BSIM4modName=m->BSIM4version=NULL;
+    h->pParam=NULL;
+    if (error) return;
+    x->temp=c.CKTtemp;
+    int nodes[]={h->BSIM4dNodePrime,h->BSIM4sNodePrime,h->BSIM4gNodePrime,
+        h->BSIM4gNodeMid,h->BSIM4bNodePrime,h->BSIM4sbNode,h->BSIM4dbNode};
+    for (int j=0;j<7;j++) x->collapse[j]=nodes[j]<4;
+    result->flags=0;
+}
+
+static int bind_matrix(BSIM4instance *here,BSIM4model *model,SMPmatrix *matrix) {
+#include "bind.h"
+    return OK;
+}
+
+static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
+    Instance *x=inst;
+    BSIM4model model=x->model;
+    BSIM4instance h=x->device;
+    model.gen.GENinstances=&h;
+    h.pParam=&x->size;
+    SMPmatrix mat={0};
+    bind_matrix(&h,&model,&mat);
+    double v[N], rhs[N]={0}, s[BSIM4numStates]={0}, delta[N]={0};
+    for (int j=0;j<N;j++) v[j]=info->prev_solve[x->map[j]];
+    uint32_t flags=info->flags;
+    CKTcircuit c={.CKTtemp=x->temp,.CKTomega=1,.CKTmode=MODEDCTRANCURVE,
+        .CKTgmin=sim_param(&info->paras,"gmin",1e-12),.CKTstates={s},
+        .CKTrhsOld=v,.CKTrhs=rhs,.limit=flags&ENABLE_LIM,.init=flags&INIT_LIM};
+    if (c.limit && !c.init) {
+        for (int j=0;j<11;j++) s[j]=info->prev_state[x->state[j]];
+        h.BSIM4von=info->prev_state[x->state[11]];
+    }
+    // DC sweep mode evaluates terminal charges but does no time integration.
+    if (BSIM4load(&model.gen,&c)) return EVAL_RET_FLAG_FATAL;
+    int d=h.BSIM4dNodePrime, g=h.BSIM4gNodePrime, b=h.BSIM4bNodePrime, u=h.BSIM4sNodePrime;
+    double sign=model.BSIM4type;
+    if (info->next_state) {
+        for (int j=0;j<11;j++) info->next_state[x->state[j]]=s[j];
+        info->next_state[x->state[11]]=h.BSIM4von;
+    }
+    if (c.limited) {
+        // State voltages are polarity-normalized and referenced to intrinsic S.
+        int nodes[]={0,b,g,d,h.BSIM4dbNode,0,h.BSIM4sbNode,1,h.BSIM4gNodeMid,2,0};
+        for (int j=10;j>0;j--) if (j!=5)
+            delta[nodes[j]]=v[u]+sign*s[j]-v[nodes[j]];
+    }
+    memset(x->q,0,sizeof x->q);
+    double scale=sign*h.BSIM4mult_q*h.BSIM4m;
+    x->q[g]=scale*s[h.BSIM4qg];
+    x->q[d]=scale*s[h.BSIM4qd];
+    x->q[u]=scale*s[h.BSIM4qs];
+    x->q[b]=scale*s[h.BSIM4qb];
+    if (h.BSIM4rgateMod==3) x->q[7]=scale*s[h.BSIM4qgmid];
+    if (h.BSIM4rbodyMod) {
+        x->q[9]=scale*s[h.BSIM4qbs];
+        x->q[10]=scale*s[h.BSIM4qbd];
+    }
+    // Native RHS = G*Vlimited - F. OSDI expects F and J*(Vlimited-V)
+    // separately. Imaginary admittance at omega=1 gives the charge tangent.
+    for (int r=0;r<N;r++) {
+        x->f[r]=-rhs[r];
+        x->lr[r]=x->lq[r]=0;
+        for (int j=0;j<N;j++) {
+            double y=mat.v[r][j][0];
+            if (flags&CALC_RESIST_JACOBIAN) x->g[N*r+j]=y;
+            x->f[r]+=y*((v[j]-v[r])+(delta[j]-delta[r]));
+            x->lr[r]+=y*delta[j];
+        }
+    }
+    if (flags&(CALC_REACT_JACOBIAN|CALC_OP) || c.limited) {
+        BSIM4acLoad(&model.gen,&c);
+        for (int r=0;r<N;r++) for (int j=0;j<N;j++) {
+            x->c[N*r+j]=mat.v[r][j][1];
+            x->lq[r]+=mat.v[r][j][1]*delta[j];
+        }
+    }
+    if (flags&CALC_OP) {
+        for (int j=0;j<NO;j++) if (oid[j]) BSIM4ask(&c,&h.gen,oid[j],&x->op[j],NULL);
+        x->op[P_id-NP].rValue=x->f[0];
+        x->op[P_vgs-NP].rValue=v[1]-v[2];
+        x->op[P_vds-NP].rValue=v[0]-v[2];
+        x->op[P_vbs-NP].rValue=v[3]-v[2];
+        x->op[P_cgg-NP].rValue=x->c[g*N+g];
+    }
+    if (flags&(CALC_NOISE|CALC_OP)) {
+        Ndata data={.freq=1,.legacy=((Card*)card)->value[P_version].rValue==4.5};
+        BSIM4noise(N_DENS,0,&model.gen,&c,&data,x->power);
+        x->op[P_corl_d-NP].rValue=data.drain;
+        x->op[P_corl_g-NP].rValue=data.gate;
+        x->op[P_corl_tau-NP].rValue=data.tau;
+        x->op[P_corl_mode-NP].rValue=h.BSIM4mode;
+        x->power[13]=h.BSIM4rgateMod==3 ? x->power[2] : 0;
+        if (h.BSIM4rgateMod==3) x->power[2]=0;
+    }
+    return c.limited ? EVAL_RET_FLAG_LIM : 0;
+}
+
+static void noise(void *inst,void *model,double hz,double *out) {
+    Instance *x=inst;
+    memcpy(out,x->power,sizeof x->power);
+    // The one-sided flicker law has no DC bin, even at zero drain current.
+    if (hz>0.0) out[BSIM4FLNOIZ]/=pow(hz,x->model.BSIM4ef);
+    else out[BSIM4FLNOIZ]=0.0;
+}
+static void laws(void *inst,void *model,double *power,double *exp) {
+    noise(inst,model,1,power);
+    memset(exp,0,NN*sizeof(double));
+    exp[BSIM4FLNOIZ]=((Instance*)inst)->model.BSIM4ef;
+}
+#define LOAD(field) static void load_##field(void *inst,void *model,double *out) { \
+    Instance *x=inst; for (int j=0;j<N;j++) out[x->map[j]]+=x->field[j]; }
+LOAD(f)
+LOAD(q)
+LOAD(lr)
+LOAD(lq)
+static void resist(void *inst,void *model) {
+    Instance *x=inst;
+    for (int j=0;j<N*N;j++) *x->jr[j]+=x->g[j];
+}
+static void react(void *inst,void *model,double alpha) {
+    Instance *x=inst;
+    for (int j=0;j<N*N;j++) *x->jq[j]+=alpha*x->c[j];
+}
+static void tran(void *inst,void *model,double alpha) {
+    resist(inst,model);
+    react(inst,model,alpha);
+}
+
+#define OFF(field) offsetof(Instance,field)
+#define NODE(i,name) {name,"V","A",OFF(f[i]),OFF(q[i]),OFF(lr[i]),OFF(lq[i]),false}
+static OsdiNode nodes[]={NODE(0,"d"),NODE(1,"g"),NODE(2,"s"),NODE(3,"b"),
+    NODE(4,"di"),NODE(5,"si"),NODE(6,"gi"),NODE(7,"gm"),NODE(8,"bi"),
+    NODE(9,"sbulk"),NODE(10,"dbulk")};
+static OsdiNodePair pairs[]={{4,0},{5,2},{6,1},{7,1},{8,3},{9,3},{10,3}};
+#define ENTRY(r,c) {{r,c},OFF(jq[N*r+c]),JACOBIAN_ENTRY_RESIST|JACOBIAN_ENTRY_REACT}
+#define ROW(r) ENTRY(r,0),ENTRY(r,1),ENTRY(r,2),ENTRY(r,3),ENTRY(r,4),ENTRY(r,5), \
+    ENTRY(r,6),ENTRY(r,7),ENTRY(r,8),ENTRY(r,9),ENTRY(r,10)
+static OsdiJacobianEntry jac[]={ROW(0),ROW(1),ROW(2),ROW(3),ROW(4),ROW(5),
+    ROW(6),ROW(7),ROW(8),ROW(9),ROW(10)};
+static OsdiNoiseSource sources[NN]={
+    {"rd",{4,0}},{"rs",{5,2}},{"rg",{6,1}},{"rbps",{8,9}},{"rbpd",{8,10}},
+    {"rbpb",{8,3}},{"rbsb",{3,9}},{"rbdb",{3,10}},{"thermal",{4,5}},
+    {"flicker",{4,5}},{"igs",{6,5}},{"igd",{6,4}},{"igb",{6,8}},{"rgmid",{7,1}}};
+static uint32_t types[NN]={[BSIM4FLNOIZ]=NOISE_TYPE_FLICKER};
+const uint32_t ZAMS_OSDI_EXPLICIT_RESIDUALS=1;
+uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=4, OSDI_NUM_DESCRIPTORS=1;
+uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor);
+OsdiDescriptor OSDI_DESCRIPTORS[]={{
+    .name="bsim4_ecl",.num_nodes=N,.num_terminals=4,.nodes=nodes,
+    .num_jacobian_entries=N*N,.jacobian_entries=jac,.num_collapsible=7,
+    .collapsible=pairs,.collapsed_offset=OFF(collapse),.node_mapping_offset=OFF(map),
+    .num_params=NP,.num_instance_params=NI,.num_opvars=NO,.param_opvar=params,
+    .num_states=NS,.state_idx_off=OFF(state),.bound_step_offset=UINT32_MAX,
+    .jacobian_ptr_resist_offset=OFF(jr),.instance_size=sizeof(Instance),.model_size=sizeof(Card),
+    .setup_model=setup_model,.setup_instance=setup,.access=access_param,.eval=eval,
+    .load_residual_resist=load_f,.load_residual_react=load_q,
+    .load_limit_rhs_resist=load_lr,.load_limit_rhs_react=load_lq,
+    .load_jacobian_resist=resist,.load_jacobian_react=react,.load_jacobian_tran=tran,
+    .num_noise_src=NN,.noise_sources=sources,.noise_source_type=types,
+    .load_noise=noise,.load_noise_params=laws
+}};

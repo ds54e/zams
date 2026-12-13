@@ -18,6 +18,8 @@ K_VCO uses a local three-voltage quadratic fit (one-sided at the endpoints),
 or the secant for a two-voltage sweep.
 Each corner deck sets its model cards, supply and temperature. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
+With sim --json-out -, one corner prints the sim report directly. Multiple
+corners print a JSON object keyed by corner name, with null for failed runs.
 For multi-corner upset output files, include {corner} in each output pathname.";
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
@@ -63,6 +65,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in pvt").into()),
             "--autonomous" if analysis == "pss" => common.push(arg),
+            "--profile" if analysis == "sim" => common.push(arg),
             "--verify-ngspice" => common.push(arg),
             _ => {
                 let val = args
@@ -88,6 +91,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .args(common.iter().map(|s| s.replace("{corner}", name)))
             .output()
     };
+    let json = analysis == "sim" && common.windows(2).any(|p| p == ["--json-out", "-"]);
+    // Preserve sim's report for a single corner. Group multiple reports by
+    // corner name so the stream still contains exactly one JSON document.
+    let grouped = json && corners.len() > 1;
+    if grouped {
+        print!("{{");
+    }
     let mut failed = Vec::new();
     for batch in corners.chunks(jobs) {
         thread::scope(|scope| -> Result<()> {
@@ -97,8 +107,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 .collect();
             for ((name, _), run) in batch.iter().zip(runs) {
                 let output = run.join().map_err(|_| "corner worker panicked")??;
-                println!("[{name}]");
-                io::stdout().write_all(&output.stdout)?;
+                if grouped {
+                    let separator = if name == &corners[0].0 { "" } else { "," };
+                    print!("{separator}{}:", crate::quoted(name));
+                } else if !json {
+                    println!("[{name}]");
+                }
+                if grouped && !output.status.success() {
+                    print!("null");
+                } else {
+                    io::stdout().write_all(&output.stdout)?;
+                }
                 if !output.stderr.is_empty() {
                     eprintln!("[{name}] {}", String::from_utf8_lossy(&output.stderr));
                 }
@@ -108,6 +127,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             Ok(())
         })?;
+    }
+    if grouped {
+        println!("}}");
     }
     if failed.is_empty() {
         Ok(())

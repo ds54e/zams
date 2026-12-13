@@ -1,24 +1,43 @@
 use super::*;
 
-// An alias can be defined at the sampled device value but singular at its
-// process-only nominal. Report that error only if a call uses the alias.
-pub(super) type ProcessValues = BTreeMap<String, std::result::Result<f64, String>>;
+#[derive(Clone)]
+pub(super) struct Binding {
+    pub value: f64,
+    // Only pure name aliases carry a draw across parameter and call boundaries.
+    pub process: Option<String>,
+}
 
-impl Scope {
-    pub(super) fn call_argument(
-        &self,
-        formal: &str,
+impl Binding {
+    fn nominal(value: f64) -> Self {
+        Self {
+            value,
+            process: None,
+        }
+    }
+
+    fn expression(
         rhs: &str,
         key: DrawKey,
-    ) -> Result<(f64, bool)> {
+        mut resolve: impl FnMut(&str) -> Result<Self>,
+    ) -> Result<Self> {
         let expr = Expr::parse_with_seed(rhs, Some(key))?;
-        let forwarded =
-            matches!(&expr, Expr::Name(k) if k == formal && self.process_values.contains_key(k));
-        let value = eval_constant(expr, rhs, &mut |k| match self.process_values.get(k) {
+        if let Expr::Name(name) = expr {
+            return resolve(&name);
+        }
+        eval_constant(expr, rhs, &mut |k| Ok(resolve(k)?.value)).map(Self::nominal)
+    }
+}
+
+// An alias can be defined at the sampled device value but singular at its
+// process-only nominal. Report that error only if a call uses the alias.
+pub(super) type ProcessValues = BTreeMap<String, std::result::Result<Binding, String>>;
+
+impl Scope {
+    pub(super) fn call_argument(&self, rhs: &str, key: DrawKey) -> Result<Binding> {
+        Binding::expression(rhs, key, |k| match self.process_values.get(k) {
             Some(value) => Ok(value.clone()?),
-            None => lookup(&self.env, k),
-        })?;
-        Ok((value, forwarded))
+            None => lookup(&self.env, k).map(Binding::nominal),
+        })
     }
 }
 
@@ -29,7 +48,7 @@ struct Bindings<'a> {
     defs: &'a Defs,
     env: ProcessValues,
     overrides: &'a Env,
-    process_args: &'a BTreeSet<String>,
+    process_args: &'a BTreeMap<String, String>,
     process: &'a ProcessValues,
     key: DrawKey<'a>,
     path: &'a str,
@@ -39,7 +58,7 @@ struct Bindings<'a> {
     active: BTreeSet<String>,
 }
 impl Bindings<'_> {
-    fn get(&mut self, name: &str) -> Result<f64> {
+    fn get(&mut self, name: &str) -> Result<Binding> {
         if let Some(v) = self.env.get(name) {
             return Ok(v.clone()?);
         }
@@ -50,41 +69,41 @@ impl Bindings<'_> {
         self.active.remove(name);
         self.env.insert(
             name.into(),
-            value.as_ref().copied().map_err(ToString::to_string),
+            value.as_ref().cloned().map_err(ToString::to_string),
         );
         value
     }
 
-    fn evaluate(&mut self, name: &str) -> Result<f64> {
-        let needs_process = !self.process_args.contains(name)
-            && (self.overrides.contains_key(name) || self.defs.contains_key(name));
-        let nominal = if let Some(&v) = self.overrides.get(name) {
-            v
+    fn evaluate(&mut self, name: &str) -> Result<Binding> {
+        let mut binding = if let Some(&value) = self.overrides.get(name) {
+            Binding {
+                value,
+                process: self.process_args.get(name).cloned(),
+            }
         } else if let Some(rhs) = self.defs.get(name) {
-            constant(rhs, Some(self.key.named(self.path).named(name)), &mut |k| {
-                self.get(k)
-            })?
+            Binding::expression(rhs, self.key.named(self.path).named(name), |k| self.get(k))?
         } else if let Some(v) = self.process.get(name) {
             v.clone()?
         } else {
-            lookup(&Env::new(), name)?
+            Binding::nominal(lookup(&Env::new(), name)?)
         };
-        let mut x = nominal;
         if let Some(laws) = self.trial.stats.laws(name) {
             let key = self.key;
             let path = self.path;
             let trial = self.trial;
-            let draw_process = self.draw_process && needs_process;
+            let draw_process = self.draw_process && binding.process.as_deref() != Some(name);
             let draw_mismatch = self.draw_mismatch;
-            let mut width = |rhs: &str| constant(rhs, None, &mut |k| self.get(k));
+            let mut width = |rhs: &str| constant(rhs, None, &mut |k| Ok(self.get(k)?.value));
             if let Some(law) = laws.process.as_ref().filter(|_| draw_process) {
-                x = trial.draw(name, None, law, x, key, &mut width)?;
+                binding.value = trial.draw(name, None, law, binding.value, key, &mut width)?;
+                binding.process = Some(name.to_owned());
             }
             if let Some(law) = laws.mismatch.as_ref().filter(|_| draw_mismatch) {
-                x = trial.draw(name, Some(path), law, x, key, &mut width)?;
+                binding.value =
+                    trial.draw(name, Some(path), law, binding.value, key, &mut width)?;
             }
         }
-        Ok(x)
+        Ok(binding)
     }
 }
 impl Expansion<'_> {
@@ -178,13 +197,24 @@ impl Expansion<'_> {
         // mismatch. Call operands, including transitive aliases, use only the
         // shared process draw and the same keyed nominal expressions.
         let mut devices = binder(
-            scope.env.iter().map(|(k, &v)| (k.clone(), Ok(v))).collect(),
+            scope
+                .env
+                .iter()
+                .map(|(k, &value)| {
+                    let process = scope
+                        .process_values
+                        .get(k)
+                        .and_then(|v| v.as_ref().ok())
+                        .and_then(|v| v.process.clone());
+                    (k.clone(), Ok(Binding { value, process }))
+                })
+                .collect(),
             trial.variation != Variation::Process,
         );
         let mut process = binder(scope.process_values.clone(), false);
         let mut sampled = Env::new();
         for name in &targets {
-            sampled.insert((*name).clone(), devices.get(name)?);
+            sampled.insert((*name).clone(), devices.get(name)?.value);
             self.bound_statistics.insert((*name).clone());
         }
         for name in targets
@@ -202,16 +232,16 @@ impl Expansion<'_> {
 }
 
 pub(crate) fn sample_hierarchy(
-    lines: &[SpiceLine],
+    layout: &crate::spectre::sampling::Layout,
     coordinates: Env,
     key: DrawKey,
-    trial: &Trial,
+    trial: Option<&Trial>,
 ) -> Result<Vec<SpiceLine>> {
-    let root = Block::read(&mut lines.iter(), None)?;
+    let root = Block::read(&mut layout.hierarchy.iter(), None)?;
     let mut expansion = Expansion {
         seed: key,
-        statistics: Some(trial),
-        spectre_hierarchy: true,
+        statistics: trial,
+        spectre_hierarchy: Some(layout),
         ..Default::default()
     };
     let mut out = Vec::new();

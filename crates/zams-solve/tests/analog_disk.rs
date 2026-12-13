@@ -3,12 +3,15 @@ use zams_solve::{parse_spice_str, Result, Simulator};
 #[test]
 fn non_line_xamsckp2_wire_image() -> Result<()> {
     // Captured from the pre-Tline XAMSCKP2 writer for this circuit at t=0.
-    let original = include_bytes!("support/analog-disk-v2.ckp");
+    let original: Vec<u8> = include_str!("support/analog-disk-v2.hex")
+        .split_ascii_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+        .collect();
     assert_eq!(original.len(), 380);
     let context = b"TLINHST1";
     let mut image = Vec::new();
     simulator()?.save_analog_with_context(&mut image, context)?;
-    assert_eq!(image.as_slice(), original);
+    assert_eq!(image, original);
     assert_eq!(
         simulator()?.restart_analog_with_context(&original[..])?,
         context

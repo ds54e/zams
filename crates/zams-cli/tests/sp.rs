@@ -1920,3 +1920,145 @@ rs (src out) resistor r=50";
 }
 #[path = "sp/hbsp.rs"]
 mod hbsp;
+
+#[test]
+fn native_line_pxf_shows_only_user_sources_and_preserves_noise_ranking() {
+    let b = Bench::new();
+    let line = "simulator lang=spectre
+tone hb fund=1M harms=3
+read (out 0) hbxf freq=200k maxsideband=0
+simulator lang=spice
+Vin src 0 SIN(0 1 1meg)
+Rs src a 50
+O1 a 0 out 0 cable
+.model cable LTRA(len=1 r=10 l=250n g=0.004 c=100p)
+Rl out 0 50";
+    let run = |deck: &str, args: &[&str]| b.analysis("hb", "readout.scs", deck, args);
+    let compare = |deck: &str, names: &[&str]| {
+        let read = |args: &[&str]| {
+            let output = |threads| success(run(deck, &[args, &["--threads", threads]].concat()));
+            let serial = output("1");
+            assert_eq!(serial, output("20"));
+            assert_eq!(serial.lines().count(), names.len() + 1, "{serial}");
+            for (row, name) in serial.lines().skip(1).zip(names) {
+                assert!(row.contains(&format!(",\"{name}\",\"V/V\",")), "{row}");
+            }
+            serial
+        };
+        let implicit = read(&[]);
+        let explicit = read(&["--pxf"]);
+        for i in 0..names.len() {
+            for key in ["real", "imag"] {
+                close(cell(&implicit, i, key), cell(&explicit, i, key));
+            }
+        }
+        // Matched divider and distortionless line, exp(-R*length/Z0)/2.
+        close(cell(&implicit, 0, "magnitude"), 0.5 * (-0.2_f64).exp());
+        implicit
+    };
+    let data = compare(line, &["vin"]);
+    assert_eq!(data, success(run(line, &["--source", "VIN"])));
+    for name in ["vzams_line_meter_4_0", "missing"] {
+        let out = run(line, &["--source", name]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unknown HB PXF source"));
+    }
+    let user = line.replace("Rl out 0 50", "Rl out ref 50\nVzams_line_meter_4_0 ref 0 0");
+    let data = compare(&user, &["vin", "vzams_line_meter_4_0"]);
+    let selected = success(run(&user, &["--source", "vzams_line_meter_4_0"]));
+    assert_eq!(selected.lines().count(), 2);
+    assert_eq!(selected.lines().nth(1), data.lines().nth(2));
+    close(cell(&selected, 0, "real"), 0.5);
+
+    let nested = line
+        .replace("O1 a", ".subckt link a out\nO1 a")
+        .replace("Rl out", ".ends\nXlink a out link\nRl out");
+    compare(&nested, &["vin"]);
+    let noise = success(run(
+        &nested,
+        &["--pnoise", "200k", "--probe", "v(out)", "--top-k", "3"],
+    ));
+    assert!(
+        noise.lines().nth(3).unwrap().contains("\"xlink.o1\",0,"),
+        "{noise}"
+    );
+    let loss = 1. - (-0.4_f64).exp();
+    close(
+        cell(&noise, 2, "contributor_psd") / (1.380649e-23 * 300.15 * 50. * loss),
+        1.,
+    );
+
+    let qp = line
+        .replace("fund=1M harms=3", "fundfreqs=[1M 1.025M] maxharms=[3 1]")
+        .replace(
+            "hbxf freq=200k maxsideband=0",
+            "qpxf freq=200k maxsideband=[0 0]",
+        )
+        .replace("Vin src 0 SIN", "Vin src 0 0\nVlo lo 0 SIN");
+    compare(&qp, &["vin", "vlo"]);
+}
+
+#[test]
+fn shooting_and_hb_pac_share_excitation_precedence() {
+    let b = Bench::new();
+    let ac = "simulator lang=spectre
+LO (pump 0) vsource type=sine ampl=1 freq=1M
+Vin (src 0) vsource dc=0 mag=1
+R1 (src out) resistor r=1k
+R2 (out 0) resistor r=1k
+tone hb fund=1M harms=3
+simulator lang=spice
+.tran 10n 2u";
+    let inactive = ac.replace("freq=1M", "freq=1M pacmag=0");
+    let phased = ac.replace("mag=1", "mag=1 pacmag=2 pacphase=90");
+    let absent = ac.replace(" mag=1", "");
+    for (cmd, args) in [
+        ("pac", &["--period", "1u", "--frequency", "1.1meg"][..]),
+        ("hb", &["--pac", "1.1meg"]),
+    ] {
+        let run = |deck, source: &[&str], threads| {
+            b.analysis(
+                cmd,
+                "divider.scs",
+                deck,
+                &[
+                    args,
+                    &["--probe", "v(out)", "--sideband", "0", "--threads", threads],
+                    source,
+                ]
+                .concat(),
+            )
+        };
+        for (deck, source, message) in [
+            (&inactive, &[][..], "requires a nonzero AC drive"),
+            (&absent, &[], "requires a nonzero AC drive"),
+            (
+                &inactive,
+                &["--source", "missing"],
+                "unknown independent PAC source",
+            ),
+        ] {
+            let out = run(deck, source, "1");
+            assert!(
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && String::from_utf8_lossy(&out.stderr).contains(message),
+                "{cmd}: {out:?}"
+            );
+        }
+        for (deck, source, real, imag) in [
+            (ac, &[][..], 0.5, 0.),
+            (&phased, &[], 0., 1.),
+            (&inactive, &["--source", "Vin"], 0.5, 0.),
+            (&phased, &["--source", "Vin"], 0.5, 0.),
+            // An active source on an isolated node has a valid zero transfer.
+            (&inactive, &["--source", "LO"], 0., 0.),
+        ] {
+            let result = success(run(deck, source, "1"));
+            assert_eq!(result, success(run(deck, source, "20")));
+            assert_eq!(result.lines().count(), 2);
+            close(cell(&result, 0, "real"), real);
+            close(cell(&result, 0, "imag"), imag);
+        }
+    }
+}

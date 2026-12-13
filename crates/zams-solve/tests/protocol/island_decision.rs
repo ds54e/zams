@@ -1,4 +1,4 @@
-//! Cycle #21 automatic-island decision experiment. See benches/island_decision.md.
+//! Automatic-island decision experiment. See benches/island_decision.md.
 use super::handle;
 use std::time::Instant;
 use zams_solve::{api::*, *};

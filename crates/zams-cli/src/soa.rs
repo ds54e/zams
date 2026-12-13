@@ -41,8 +41,8 @@ impl Monitor {
             eprintln!("warning: SOA for {} is undecidable because the time dependence has no known resolution bound", self.probe);
         }
         format!(
-            "{{\"probe\":{},\"time_s\":{},\"value\":{},\"peak_abs\":{},\"limit\":{},\"violated\":{}}}",
-            quoted(&self.probe), peak.time, peak.value, peak.value.abs(), self.limit,
+            "{{{}\"probe\":{},\"time_s\":{},\"value\":{},\"peak_abs\":{},\"limit\":{},\"violated\":{}}}",
+            crate::JSON_V1_PREFIX, quoted(&self.probe), peak.time, peak.value, peak.value.abs(), self.limit,
             verdict
         )
     }

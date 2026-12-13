@@ -222,3 +222,56 @@ V3 out 0 3
         );
     }
 }
+
+#[test]
+fn declared_diode_master_precedes_primitive_even_before_declaration() {
+    let input = "simulator lang=spectre
+        drive (a 0) vsource dc=0.2
+        top (a 0) diode
+        subckt nested (p)
+        local (p 0) diode
+        model diode diode is=3p n=1.2
+        ends nested
+        child (a) nested
+        model diode diode is=1p";
+    let deck = parse_spice_str(input, None).unwrap();
+    assert_eq!(deck.elements()[1].args, ["diode"]);
+    assert_eq!(deck.elements()[2].args, ["child.diode"]);
+    let reference = parse_spice_str("* explicit\nVdrive a 0 .2\nD1 a 0 dtop\nD2 a 0 dlocal\n.model dtop d(is=1p)\n.model dlocal d(is=3p n=1.2)", None).unwrap();
+    let expected = unsafe { reference.build_circuit().unwrap() }
+        .dc(0., &Backend::Auto)
+        .unwrap();
+    for c in [
+        unsafe { deck.build_circuit().unwrap() },
+        zams_solve::parse_netlist(input).unwrap(),
+    ] {
+        assert_eq!(c.dc(0., &Backend::Auto).unwrap(), expected);
+    }
+    let primitive = parse_spice_str("simulator lang=spectre\nj (a 0) diode", None).unwrap();
+    assert!(primitive.elements()[0].args.is_empty());
+}
+
+#[test]
+fn spectre_rejects_digits_after_a_scale_or_unit() {
+    for body in [
+        "r (p 0) resistor r=4k7",
+        "parameters gain=(1+2M3)*4",
+        "r (p 0) resistor r=1k.5",
+        "c (p 0) capacitor c=1e2pF3",
+        "v (p 0) vsource type=pwl wave=[0 0 1n5 1]",
+    ] {
+        let message = parse_spice_str(&format!("simulator lang=spectre\n{body}"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("<input>:2:") && message.contains("invalid Spectre number"),
+            "{message}"
+        );
+    }
+}
+
+pair!(
+    scaled_numbers_and_identifier_digits,
+    "R1 in out 4700\nR2 out 0 2500",
+    "parameters r4k7=4.7kOhm\nr1 (in out) resistor r=r4k7\nr2 (out 0) resistor r=1e0k+1.5k"
+);

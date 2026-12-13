@@ -8,6 +8,8 @@ use crate::{deck::Probe, Result};
 #[derive(Default)]
 pub(crate) struct MatchCard {
     pub probe: Option<String>,
+    hb: Option<(String, String)>,
+    harmonics: Vec<String>,
     sweep: Option<(String, super::FrequencyGrid<String>)>,
 }
 
@@ -15,11 +17,22 @@ impl MatchCard {
     pub fn bind(
         &self,
         deck: &mut zams_solve::SpiceDeck,
+        rf: &mut crate::rf::Deck,
     ) -> Result<Option<super::FrequencyGrid<f64>>> {
+        let eval = |s: &str| crate::front::bound_value(s, &deck.parameters);
+        if let Some((fund, k)) = &self.hb {
+            rf.set_hb(Some((eval(fund)?, eval(k)?)), false)?;
+        }
+        for field in &self.harmonics {
+            let h = eval(field)?;
+            if h.fract() != 0. || !(0.0..=31.0).contains(&h) {
+                return Err("hbmatch harmonic must be an integer from 0 to 31".into());
+            }
+            rf.match_harmonics.push(h as usize);
+        }
         let Some((sweep, grid)) = &self.sweep else {
             return Ok(None);
         };
-        let eval = |s: &str| crate::front::bound_value(s, &deck.parameters);
         let fields = crate::front::tokens(sweep)?;
         let [scale, count, start, stop] = fields[..] else {
             return Err("invalid acmatch frequency grid".into());
@@ -55,7 +68,7 @@ pub(super) fn keyword(words: &[&str]) -> Option<usize> {
         return None;
     }
     (1..words.len().min(4)).find(|&i| {
-        matches!(words[i], "acmatch" | "dcmatch")
+        matches!(words[i], "acmatch" | "dcmatch" | "hbmatch")
             && !words[1..i].contains(&"=")
             && (i + 1 == words.len() || words.get(i + 2) == Some(&"="))
     })
@@ -97,8 +110,42 @@ fn output(words: &[&str], i: usize) -> Result<MatchCard> {
     let sweep = (words[i] == "acmatch" && !params.0.is_empty())
         .then(|| params.sweep())
         .transpose()?;
+    let mut card = MatchCard {
+        probe,
+        sweep,
+        ..Default::default()
+    };
+    if words[i] == "hbmatch" {
+        if params.contains("fund") || params.contains("fundfreqs") {
+            let (fund, second) = params.hb_operand(&["fund", "fundfreqs"])?;
+            let (k, k2) = params.hb_operand(&["maxharms", "harms", "harmonics"])?;
+            if second.is_some() || k2.is_some() {
+                return Err("hbmatch requires driven single-tone HB".into());
+            }
+            card.hb = Some((fund, k));
+        }
+        // A separate HB card can supply the order, leaving a vector of output bins.
+        let plural = params
+            .0
+            .get("harmonics")
+            .is_some_and(|s| s.starts_with('['));
+        if params.contains("harmonic") || plural {
+            let raw = params.raw(if plural { "harmonics" } else { "harmonic" })?;
+            let list = raw
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .unwrap_or(&raw);
+            card.harmonics = fields(list)?
+                .into_iter()
+                .map(super::front::expression)
+                .collect::<Result<_>>()?;
+            if card.harmonics.is_empty() {
+                return Err("empty hbmatch harmonic list".into());
+            }
+        }
+    }
     params.finish()?;
-    Ok(MatchCard { probe, sweep })
+    Ok(card)
 }
 
 pub(super) fn take(lines: &mut Vec<Line>, selected: Option<&str>) -> Result<(MatchCard, bool)> {
@@ -116,7 +163,7 @@ pub(super) fn take(lines: &mut Vec<Line>, selected: Option<&str>) -> Result<(Mat
                 "subckt" | ".subckt" | "model" | ".model"
             ) && matches!(
                 split(args).0.to_ascii_lowercase().as_str(),
-                "acmatch" | "dcmatch"
+                "acmatch" | "dcmatch" | "hbmatch"
             )
         })
         .then(|| Declarations::new(lines))

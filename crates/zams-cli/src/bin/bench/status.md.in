@@ -1,0 +1,33 @@
+# zams public benchmark
+
+**{verdict}** · {total_pass} passed · {total_fail} failed · {total_skip} skipped
+
+detected deliberate faults: {faults} of {FAULTS}
+
+Run `./scripts/zams-bench.sh --verify` from the repository root to check the SHA-256 hashes of this report, the [case results and input hashes](status.json) and the [host-dependent timings](timings.json). Verification requires no model downloads. To repeat the simulations, follow the [reproduction steps](provenance.md#published-evidence).
+
+## Simulator comparison
+
+The DC sweep checks 1,001 divider voltages at a gain of 0.5.
+
+| Engine | Result |
+| --- | --- |
+{engines}
+## Mismatch speed and accuracy
+
+Each `*match` command must reach at least 100× speedup over naive Monte Carlo (seed {seed}, one thread, median of three). The sample standard deviation must fall within 5% of the projected σ.
+
+| Command | Trials | Projected σ | MC σ | Gate |
+| --- | ---: | ---: | ---: | --- |
+{projections}
+## Tier-A foundry results
+
+Both kits use TT at 27 °C. At least 57 of 60 circuits must converge. Only solver nonconvergence is allowed within that margin. Results at 1 and 20 threads must agree exactly (0 ULP).
+
+| Open PDK | Pass | Fail | Skip |
+| --- | ---: | ---: | ---: |
+{kits}
+{passed}/60 passed. {compared}/40 DC and transient circuits passed against ngspice-47 KLU across {points} samples (2 mV absolute limit).{peak}
+AC and noise use five-point gain and power spectral density checks.
+{failures}
+SHA-256 of `status.json` is `{digest}`.

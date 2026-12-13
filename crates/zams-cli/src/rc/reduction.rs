@@ -1,6 +1,7 @@
 use super::Network;
 use crate::{expr::scalar, output_path, parse_flags, Result, Scratch};
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
@@ -14,6 +15,20 @@ const HELP: &str = "Usage: zams rc --netlist FILE.dspf|FILE.spef
   --rtol VALUE        Maximum relative port admittance error (default 0.01)
   --threads N         Reduction workers, 1 through 20 (default 20)
 The four port checks run at fmax times 0.001, 0.01, 0.1 and 1.";
+
+fn escape(name: &str) -> Cow<'_, str> {
+    if !name.contains(['\\', '$', ';']) {
+        return Cow::Borrowed(name);
+    }
+    let mut escaped = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\\' | '$' | ';') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    Cow::Owned(escaped)
+}
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(flags) = parse_flags(
@@ -70,13 +85,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .map(|s| s.parse())
         .transpose()?
         .unwrap_or(20);
-    let mut n = Network::load_bounded(path)?;
+    let mut n = Network::load_for_reduction(path)?;
     if let Some(ports) = flags.get("--ports") {
         let mut exported: std::collections::BTreeSet<_> =
             n.formal_ports.iter().flatten().copied().collect();
         for name in ports.split(',') {
             let name = name.trim();
-            let name = if name.eq_ignore_ascii_case("gnd") {
+            let name = if name.eq_ignore_ascii_case("gnd") && !n.names.contains_key("gnd") {
                 "0"
             } else {
                 name
@@ -85,6 +100,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 .names
                 .get(&name.to_ascii_lowercase())
                 .ok_or_else(|| format!("unknown reduction port {name}"))?;
+            let id = n.aliases.get(id).unwrap_or(id);
             n.ports.insert(*id);
             if let Some(formals) = &mut n.formal_ports {
                 if exported.insert(*id) {
@@ -121,7 +137,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let scratch = Scratch::in_dir(dest.parent().ok_or("missing output parent")?)?;
     let stage = scratch.0.join("reduced.dspf");
     let mut out = BufWriter::new(File::create(&stage)?);
-    let names = n.ordered_names();
+    let names: Vec<_> = n.ordered_names().into_iter().map(escape).collect();
     write!(out, ".subckt extracted")?;
     for row in n.formal_ports.as_deref().unwrap_or(&ports).chunks(16) {
         writeln!(out)?;
@@ -131,14 +147,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     writeln!(out)?;
+    if let Some(id) = n.formal_ground {
+        writeln!(out, "*|GROUND_NET {}", names[id as usize])?;
+    }
     for pin in &n.pins {
         writeln!(
             out,
             "*|NET {} 0\n*|I ({} {} {} B 0 0 0)",
-            pin.net, names[pin.node as usize], pin.instance, pin.terminal
+            escape(&pin.net),
+            names[pin.node as usize],
+            escape(&pin.instance),
+            escape(&pin.terminal)
         )?;
     }
-    n.write_spice(&mut out)?;
+    n.write_branches(&mut out, &names)?;
     writeln!(out, ".ends")?;
     out.flush()?;
     drop(out);
@@ -153,4 +175,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         n.capacitors.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dspf_names_round_trip_before_comments() {
+    for name in [r"a$b", r"$top$1", r"x\$pin", r"n;1", r"n\\2"] {
+        for comment in [" $ trailing", "; trailing"] {
+            let line = format!("{}{comment}", escape(name));
+            assert_eq!(super::dspf_record(&line).trim(), name);
+        }
+    }
 }

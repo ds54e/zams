@@ -66,17 +66,24 @@ pub(super) fn quotient_amd(mut graph: Vec<Vec<usize>>) -> Vec<usize> {
     let mut elements: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut degree = Vec::with_capacity(n);
+    // On large blocks prefer independent pivots at equal degree. Otherwise
+    // sequential node IDs can put an entire RC run on one dependency path.
+    let wide = n >= 2048;
+    let mut priority: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut visited = vec![NONE; n];
+    let mut stamp = 0;
     let mut queue = BinaryHeap::new();
     for (j, edges) in graph.iter_mut().enumerate() {
         edges.sort_unstable();
         edges.dedup();
         degree.push(edges.len());
-        queue.push(Reverse((edges.len(), j)));
+        priority.push((edges.len(), 0));
+        queue.push(Reverse((priority[j], j)));
     }
     let mut marked = vec![NONE; n];
     let mut order = Vec::with_capacity(n);
     while let Some(Reverse((d, j))) = queue.pop() {
-        if degree[j] != d {
+        if degree[j] == NONE || priority[j] != d {
             continue;
         }
         degree[j] = NONE;
@@ -107,9 +114,37 @@ pub(super) fn quotient_amd(mut graph: Vec<Vec<usize>>) -> Vec<usize> {
                 degree[v] += peers.len() - 1;
                 incident[v].push(j);
             }
-            queue.push(Reverse((degree[v], v)));
         }
         elements[j] = peers;
+        for &v in &elements[j] {
+            let mut rank = degree[v];
+            // Overlapping cliques double-count nearby taps. Count distinct
+            // neighbors for sparse rows only, so a global rail is never
+            // rescanned for each of its thousands of attached devices.
+            if wide && rank <= 32 {
+                graph[v].retain(|&i| degree[i] != NONE);
+                incident[v].retain(|&e| !elements[e].is_empty());
+                stamp += 1;
+                visited[v] = stamp;
+                rank = graph[v]
+                    .iter()
+                    .chain(incident[v].iter().flat_map(|&e| &elements[e]))
+                    .filter(|&&i| std::mem::replace(&mut visited[i], stamp) != stamp)
+                    .count();
+            }
+            let depth = if wide { priority[v].1.max(d.1 + 1) } else { 0 };
+            priority[v] = (rank, depth);
+            queue.push(Reverse((priority[v], v)));
+        }
+        // Lazy degree updates can otherwise retain O(fill) stale heap keys.
+        if queue.len() > 3 * n {
+            queue.clear();
+            queue.extend(
+                (0..n)
+                    .filter(|&v| degree[v] != NONE)
+                    .map(|v| Reverse((priority[v], v))),
+            );
+        }
     }
     order
 }
@@ -267,6 +302,24 @@ pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degree_ties_expose_independent_pivots_on_a_supply_ring() {
+        let n = 4096;
+        let mut graph = vec![vec![]; n + 1];
+        for i in 1..=n {
+            graph[0].push(i);
+            graph[i] = vec![0, if i == 1 { n } else { i - 1 }, i % n + 1];
+        }
+        let order = quotient_amd(graph);
+        // Even though the rail has the lowest ID, first eliminate an
+        // independent half-ring, then an independent quarter-ring.
+        assert!(order[..n / 2].iter().copied().eq((1..n).step_by(2)));
+        assert!(order[n / 2..3 * n / 4]
+            .iter()
+            .copied()
+            .eq((2..n).step_by(4)));
+    }
 
     #[test]
     fn weighted_matching_maximizes_product_and_scales_both_axes() {

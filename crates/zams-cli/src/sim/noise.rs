@@ -14,11 +14,13 @@ pub(crate) fn spice_options(
     crate::front::visit_assignments(&fields, |key, words| {
         let key = key.to_ascii_lowercase();
         let key = key.strip_prefix("noise").unwrap_or(&key);
-        if !matches!(key, "fmax" | "seed" | "scale") {
+        if !matches!(key, "fmax" | "seed" | "scale" | "flicker") {
             return Err(format!("unsupported .trannoise parameter {key}").into());
         }
         let raw = words.join(" ");
-        let val = if key == "seed" && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let val = if key == "flicker" {
+            u8::from(crate::rf::flicker_switch(&raw)?).to_string()
+        } else if key == "seed" && raw.bytes().all(|b| b.is_ascii_digit()) {
             raw.parse::<u64>()?.to_string()
         } else {
             bind(key, &raw)?
@@ -89,7 +91,7 @@ impl LoadedDeck {
         stop: f64,
     ) -> Result<Config> {
         let config = self.transient_noise_settings(flags, stop)?;
-        self.validate_noise_config(circuit, &config)?;
+        self.validate_noise_config(circuit, &config, flags)?;
         Ok(config)
     }
 
@@ -97,12 +99,34 @@ impl LoadedDeck {
         &self,
         circuit: &zams_solve::Circuit,
         config: &Config,
+        flags: &Map,
     ) -> Result<()> {
-        if config.noise_fmax.is_some() {
+        if config.noise_fmax.is_none() {
+            return Ok(());
+        }
+        if self.flicker_enabled(flags)? {
+            // Simulator checks the actual device hooks and pinned PSP103
+            // descriptors when initializing the clocked noise bank.
+            crate::periodic::noise::validate_models(self)?;
+        } else {
+            // Clocked noise includes all declared diode KF sources. Reject
+            // them before starting the bank, even with zero noise scale.
+            crate::periodic::noise::validate_white_models(self)?;
             crate::periodic::noise::validate_native(self, circuit, true)?;
             self.check_transient_noise()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn flicker_enabled(&self, flags: &Map) -> Result<bool> {
+        Ok(setting(flags, &self.options, "flicker", |v| {
+            if v.is_empty() {
+                Ok(true)
+            } else {
+                crate::rf::flicker_switch(v)
+            }
+        })?
+        .unwrap_or(false))
     }
 
     pub(crate) fn transient_noise_settings(&self, flags: &Map, stop: f64) -> Result<Config> {
@@ -111,7 +135,7 @@ impl LoadedDeck {
         let options = &self.options;
         if let Some(key) = options.keys().find(|key| {
             key.strip_prefix("trannoise_")
-                .is_some_and(|name| !matches!(name, "fmax" | "seed" | "scale"))
+                .is_some_and(|name| !matches!(name, "fmax" | "seed" | "scale" | "flicker"))
         }) {
             return Err(format!("unsupported transient noise option {key}").into());
         }
@@ -119,8 +143,12 @@ impl LoadedDeck {
         let seed = setting(flags, options, "seed", |v| Ok(v.parse::<u64>()?))?;
         let scale = setting(flags, options, "scale", scalar)?;
         let Some(fmax) = fmax else {
-            if seed.is_some() || scale.is_some() {
-                return Err("transient noise seed and scale require a noise fmax".into());
+            if seed.is_some()
+                || scale.is_some()
+                || flags.contains_key("--noise-flicker")
+                || options.contains_key("trannoise_flicker")
+            {
+                return Err("transient noise options require a noise fmax".into());
             }
             return Ok(config);
         };

@@ -370,3 +370,24 @@ fn psp103_noii_matches_scalar_noise_probes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn passive_two_port_current_covariance() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [p, q, h] = ["p", "q", "h"].map(|name| b.node(name));
+    for (n, r) in [(p, 30.), (q, 90.)] {
+        b.rf_port(n, GROUND, 50., 0.)?;
+        b.resistor(n, h, r);
+    }
+    b.capacitor(h, GROUND, 1e-12);
+    for pt in b.build()?.port_sweep(&[1e8, 1e10], &Backend::Sparse)? {
+        let y = pt.y.unwrap();
+        let cy = pt.c_y.unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                close(cy[i][j] * (4. * KT).recip(), ONE * y[i][j].re, 1e-14);
+            }
+        }
+    }
+    Ok(())
+}

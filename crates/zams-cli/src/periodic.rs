@@ -19,7 +19,14 @@ zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start 
 zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
 HB returns one period starting at the positive cosine phase of the probe fundamental.
 zams pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
-zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ [--readout average|sampled]
+zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
+  --flicker includes cyclostationary 1/f noise from diode KF, typed flicker_noise
+  and pinned PSP103 (swgeo=1). Avoid frequencies that translate to DC.
+  SPICE .pnoise V(out) LIN|DEC|OCT count start stop flicker=yes or Spectre
+  pn (out 0) pnoise freq=HZ flicker=yes supplies the probe and frequencies.
+
+All three commands accept --format csv|json and --threads 1..20.
+For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 
 zams pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
 Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
@@ -27,15 +34,17 @@ one-period RMS jitter sigma_dT = sqrt(c*T) in seconds. Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
-Use --top-k 0 for totals alone. Nonzero diode KF or evaluated colored OSDI
-noise is an error. Startup options are the same as for autonomous PSS.
+Use --top-k 0 for totals alone. These diffusion results require white noise.
+With --flicker both engines report linearized SSB and one-sided phase_psd
+and flicker_phase_psd in rad^2/Hz at positive offsets, without linewidth,
+jitter or rankings. Startup options are the same as for autonomous PSS.
 
 For autonomous HB PNoise, add --engine hb and supply --fund HZ (or --period T)
 and --harmonics K, or use an autonomous HB card. --frequency accepts a list
 of offsets. --start/--stop select an offset sweep in this mode. --jitter-band
 LO,HI sets the RMS timing jitter integration limits in Hz (default offset span).
 --sens Vtune,Vdd adds signed df0/dp in Hz/V for tuning and supply voltages.
-HB returns totals and rejects models declaring colored noise, even at zero power.
+HB returns totals. Use --flicker for declared colored sources.
 
 Use --osdi FILE to load a native model library, --parasitics FILE for extracted RC,
 and --typed-vams FILE [--top MODULE] for a typed current law.
@@ -43,13 +52,16 @@ and --typed-vams FILE [--top MODULE] for a typed current law.
 Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
 then solves for the period using TR-BDF2. --start skips a startup prefix.
 A --period guess guides startup sampling and is refined from measured cycles.
-The waveform is CSV on stdout. Frequency, peak-to-peak swing and amplitude
+The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
 (half the swing, in probe units) are on stderr.
 
 For forced analyses use a smooth forced circuit, a .tran mesh, and --method be|trbdf2 (default TR-BDF2
 unless the deck specifies a method). --start SEC advances the initial strobe past
-startup. --max-newton N limits shooting corrections (default 10). PAC uses deck
-AC phasors or a named unit source. The output sideband is HZ + K/T. PNoise uses
+startup. --max-newton N limits shooting corrections (default 10).
+PAC --source NAME applies a unit phasor to that source alone. Otherwise any Spectre
+PAC declaration (even pacmag=0) selects PAC phasors for the entire deck. Only decks
+without PAC declarations use AC phasors. At least one drive must be nonzero.
+The output sideband is HZ + K/T. PNoise uses
 thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds to [0, 1/(2T)].
 For native T and O lines, forced time-average PNoise uses single-tone HB at 1/T.
 The HB card sets the order (default 9). --top-k ranks device/sideband pairs.";
@@ -67,6 +79,7 @@ pub(super) struct PacDrive {
 }
 
 pub(super) fn drive(
+    analysis: &str,
     deck: &LoadedDeck,
     circuit: &Circuit,
     dim: usize,
@@ -134,6 +147,16 @@ pub(super) fn drive(
     if selected.is_some() && !found {
         return Err("unknown independent PAC source".into());
     }
+    if active == 0 {
+        let hint = if deck.rf.pac_sources.is_empty() {
+            ""
+        } else {
+            ". Spectre PAC declarations override AC drives. Set a nonzero pacmag."
+        };
+        return Err(
+            format!("{analysis} requires a nonzero AC drive or --source NAME{hint}").into(),
+        );
+    }
     Ok(PacDrive {
         rhs,
         active_sources: active,
@@ -144,6 +167,8 @@ pub(super) fn drive(
 pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let mut allowed = vec![
         "--netlist",
+        "--format",
+        "--threads",
         "--typed-vams",
         "--top",
         "--osdi",
@@ -162,7 +187,6 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             "--harmonics",
             "--cross-check",
             "--initial-amplitude",
-            "--threads",
         ]);
     }
     if cmd != "pss" {
@@ -174,10 +198,10 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     if cmd == "pnoise" {
         allowed.extend([
             "--readout",
+            "--flicker",
             "--top-k",
             "--jitter-band",
             "--sens",
-            "--format",
             "--stop",
             "--points",
             "--scale",
@@ -189,16 +213,18 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     };
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
     match flags.get("--engine").map(String::as_str) {
-        Some("hb") if flags.contains_key("--autonomous") => {
-            if flags.contains_key("--readout") {
-                return Err("--readout is only supported for forced PNoise".into());
+        Some("hb") if flags.contains_key("--autonomous") || cmd == "pnoise" => {
+            if flags.contains_key("--readout")
+                && (flags.contains_key("--autonomous") || flags["--readout"] != "average")
+            {
+                return Err("HB supports only forced average PNoise readout".into());
             }
             if ["--method", "--max-newton"]
                 .iter()
                 .any(|k| flags.contains_key(*k))
                 || (cmd == "pss" && flags.contains_key("--start"))
             {
-                return Err("autonomous HB does not take shooting startup options".into());
+                return Err("HB does not take shooting startup options".into());
             }
             if cmd == "pnoise" {
                 crate::analysis::hb::period_estimate(&mut flags)?;
@@ -214,7 +240,6 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     if [
         "--jitter-band",
         "--sens",
-        "--format",
         "--stop",
         "--points",
         "--scale",
@@ -222,18 +247,17 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         "--initial-amplitude",
         "--fund",
         "--harmonics",
-        "--threads",
     ]
     .iter()
     .any(|k| flags.contains_key(*k))
     {
-        return Err("harmonic balance options require --autonomous --engine hb".into());
+        return Err("harmonic balance options require --engine hb".into());
     }
     if flags.contains_key("--autonomous") {
-        let options = autonomous::Options::parse(&flags)?;
         if cmd == "pnoise" {
-            return phase_noise::run(&flags, &options, std::io::stdout().lock());
+            return phase_noise::run(&flags, std::io::stdout().lock());
         }
+        let options = autonomous::Options::parse(&flags)?;
         let deck = load_analysis_deck(Path::new(get("--netlist")?), &flags, false)?;
         let (orbit, output) = options.shoot(&deck)?;
         let swing = autonomous::swing(&orbit, output);
@@ -241,15 +265,17 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e} newton_iterations={} scaled_closure={:.8e}",
             orbit.period, orbit.period.recip(), swing / 2., orbit.newton_iterations, orbit.closure_error
         );
-        println!("time_s,{}", options.probe);
-        for (t, x) in orbit.samples() {
-            println!("{t:.15e},{:.15e}", x[output.0]);
-        }
-        return Ok(());
+        return write_pss(
+            &flags,
+            options.probe.to_string(),
+            orbit.samples().map(|(t, x)| (t, x[output.0])),
+        );
     }
     let period = forced_period(get("--period")?)?;
     let start = autonomous::start(&flags)?;
     let mut deck = load_analysis_deck(Path::new(get("--netlist")?), &flags, cmd == "pnoise")?;
+    let card = deck.rf.hb_readouts.get("pnoise");
+    let flicker = cmd == "pnoise" && noise::flicker(&deck, &flags, "pnoise")?;
     if cmd == "pnoise" && deck.elements().iter().any(|e| matches!(e.kind, 'o' | 't')) {
         if flags.get("--readout").is_some_and(|mode| mode != "average") {
             return Err("native-line PNoise supports the time-average HB readout".into());
@@ -261,15 +287,15 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         {
             return Err("native-line PNoise uses HB and cannot apply shooting options".into());
         }
-        get("--frequency")?;
-        deck.rf.hb_readouts.remove("hbnoise");
+        crate::analysis::promote_pnoise_card(&mut deck);
         deck.line_domain = crate::mtline::Domain::Frequency;
         return crate::analysis::line_pnoise(&deck, flags, period);
     }
-    if flags.contains_key("--top-k") {
+    if flags.contains_key("--top-k") && !flicker {
         return Err("--top-k requires autonomous or native-line PNoise".into());
     }
-    let config = forced_config(&deck, period, &flags)?;
+    let mut config = forced_config(&deck, period, &flags)?;
+    config.osdi_workers = shooting_workers(&flags)?;
     let (circuit, typed_noise) = if cmd == "pnoise" {
         deck.noise_circuit()?
     } else {
@@ -278,7 +304,15 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let resistances = deck.resistances(&circuit)?;
     let mut sim = resistances.start(circuit, config, vec![])?;
     resistances.advance(&mut sim, start)?;
-    let probe = Probe::parse(get("--probe")?)?;
+    let probe = Probe::parse(
+        flags
+            .get("--probe")
+            .or_else(|| {
+                card.filter(|_| cmd == "pnoise")
+                    .and_then(|c| c.probe.as_ref())
+            })
+            .ok_or("missing --probe")?,
+    )?;
     let output = deck.resolve(&probe, &sim.circuit)?;
     if output == GROUND {
         return Err("periodic analysis requires a non-ground probe".into());
@@ -290,48 +324,111 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         orbit.closure_error()
     );
     if cmd == "pss" {
-        println!("time_s,{probe}");
-        for (t, x) in orbit.samples() {
-            println!("{t:.15e},{:.15e}", x[output.0]);
-        }
-    } else {
+        return write_pss(
+            &flags,
+            probe.to_string(),
+            orbit.samples().map(|(t, x)| (t, x[output.0])),
+        );
+    }
+    let mut table = crate::analysis::Table::for_flags(&flags)?;
+    if cmd == "pac" {
         let hz = scalar(get("--frequency")?)?;
-        if cmd == "pac" {
-            let k = flags
-                .get("--sideband")
-                .map_or(Ok(0), |s| s.parse::<i32>())?;
-            let drive = drive(
-                &deck,
-                &sim.circuit,
-                sim.x.len(),
-                flags.get("--source").map(String::as_str),
-            )?;
-            let response = orbit.pac(hz, &drive.rhs, output, k)?;
-            println!("input_hz,sideband,output_hz,real,imag,strobe_real,strobe_imag");
-            println!(
-                "{hz:.15e},{k},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
-                hz + f64::from(k) / period,
-                response.sideband.re,
-                response.sideband.im,
-                response.strobe.re,
-                response.strobe.im
-            );
+        let k = flags
+            .get("--sideband")
+            .map_or(Ok(0), |s| s.parse::<i32>())?;
+        let drive = drive(
+            "PAC",
+            &deck,
+            &sim.circuit,
+            sim.x.len(),
+            flags.get("--source").map(String::as_str),
+        )?;
+        let response = orbit.pac(hz, &drive.rhs, output, k)?;
+        table.columns(
+            [
+                "input_hz",
+                "sideband",
+                "output_hz",
+                "real",
+                "imag",
+                "strobe_real",
+                "strobe_imag",
+            ]
+            .map(String::from),
+        )?;
+        table.row(&format!(
+            "{hz:.15e},{k},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
+            hz + f64::from(k) / period,
+            response.sideband.re,
+            response.sideband.im,
+            response.strobe.re,
+            response.strobe.im
+        ));
+    } else {
+        let readout = match flags.get("--readout").map(String::as_str) {
+            None | Some("average") => NoiseReadout::TimeAverage,
+            Some("sampled") => NoiseReadout::Sampled,
+            _ => return Err("PNoise readout must be average or sampled".into()),
+        };
+        let mut models = if flicker {
+            Vec::new()
         } else {
-            let readout = match flags.get("--readout").map(String::as_str) {
-                None | Some("average") => NoiseReadout::TimeAverage,
-                Some("sampled") => NoiseReadout::Sampled,
-                _ => return Err("PNoise readout must be average or sampled".into()),
+            noise::load(&deck, &mut sim.circuit, typed_noise)?
+        };
+        table.columns(["frequency_hz", "output_psd"].map(String::from))?;
+        for hz in noise_grid(&deck, &flags)? {
+            let psd = if flicker {
+                orbit.pnoise_devices(hz, output, readout)?
+            } else {
+                orbit.pnoise(hz, output, readout, |t, x| {
+                    noise::at(&mut models, &sim.circuit, t, x)
+                })?
             };
-            noise::validate(&deck)?;
-            let mut models = noise::load(&deck, &mut sim.circuit, typed_noise)?;
-            let psd = orbit.pnoise(hz, output, readout, |t, x| {
-                noise::at(&mut models, &sim.circuit, t, x)
-            })?;
-            println!("frequency_hz,output_psd");
-            println!("{hz:.15e},{psd:.15e}");
+            if flicker {
+                table.row(&format!("{hz},{psd}"));
+            } else {
+                table.row(&format!("{hz:.15e},{psd:.15e}"));
+            }
         }
     }
-    Ok(())
+    table.write(std::io::stdout().lock())
+}
+
+pub(crate) fn write_pss(
+    flags: &BTreeMap<String, String>,
+    label: String,
+    samples: impl Iterator<Item = (f64, f64)>,
+) -> Result<()> {
+    let mut table = crate::analysis::Table::for_flags(flags)?;
+    let label = if !table.json && label.contains(',') {
+        format!(r#""{label}""#)
+    } else {
+        label
+    };
+    table.columns(["time_s".into(), label])?;
+    for (time, value) in samples {
+        table.row(&format!("{time:.15e},{value:.15e}"));
+    }
+    table.write(std::io::stdout().lock())
+}
+
+fn shooting_workers(flags: &BTreeMap<String, String>) -> Result<usize> {
+    if flags.contains_key("--threads") {
+        crate::analysis::threads(flags)
+    } else {
+        Ok(1)
+    }
+}
+
+fn noise_grid(deck: &LoadedDeck, flags: &BTreeMap<String, String>) -> Result<Vec<f64>> {
+    if let Some(hz) = flags.get("--frequency") {
+        hz.split(',').map(|s| scalar(s.trim())).collect()
+    } else if deck.rf.hb_readouts.contains_key("pnoise") {
+        // --start is a shooting time, never an offset override.
+        crate::analysis::prepare_sweep(deck, "pnoise", &BTreeMap::new())
+    } else {
+        Err("missing --frequency or PNoise card".into())
+    }
 }
 
 pub(super) fn forced_period(value: &str) -> Result<f64> {

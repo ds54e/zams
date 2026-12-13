@@ -12,11 +12,25 @@ pub(super) fn frequency_analysis(words: &[&str]) -> Option<usize> {
     (1..words.len().min(4)).rev().find(|&i| {
         let keyword = match words[i] {
             "ac" | "stb" | "sp" | "hbac" => i == 1,
-            "noise" | "xf" | "hbxf" | "hbnoise" | "qpac" | "qpxf" => true,
+            "noise" | "pz" | "xf" | "hbxf" | "hbnoise" | "pnoise" | "qpac" | "qpxf" => true,
             _ => false,
         };
         keyword && !words[1..i].contains(&"=") && Params::read(&words[i + 1..]).is_ok()
     })
+}
+
+pub(super) fn instance_parts<'a, 's>(
+    tail: &'a [&'s str],
+) -> Option<(&'a [&'s str], &'s str, &'a [&'s str])> {
+    let end = match tail {
+        [group, _, ..] if group.starts_with('(') => 2,
+        _ => tail
+            .windows(2)
+            .position(|w| w[1] == "=")
+            .unwrap_or(tail.len()),
+    };
+    let (master, pins) = tail[..end].split_last()?;
+    (!pins.is_empty()).then_some((pins, *master, &tail[end..]))
 }
 
 fn pin_names(pins: &str) -> impl Iterator<Item = &str> {
@@ -27,6 +41,14 @@ fn pin_names(pins: &str) -> impl Iterator<Item = &str> {
 // Only convert numeric literals. Parameter names (including embedded digits)
 // and quoted OSDI string parameters must reach the lexical evaluator intact.
 pub(super) fn expression(s: &str) -> Result<String> {
+    normalize(s, false)
+}
+
+pub(super) fn condition(s: &str) -> Result<String> {
+    normalize(s, true)
+}
+
+fn normalize(s: &str, condition: bool) -> Result<String> {
     let mut out = String::new();
     let mut rest = s;
     while !rest.is_empty() {
@@ -54,7 +76,7 @@ pub(super) fn expression(s: &str) -> Result<String> {
                 .count();
             out.push_str(&format!("{:e}", number(&rest[..n])?));
             rest = &rest[n..];
-        } else if b"+-*/(){} \t".contains(&first) {
+        } else if b"+-*/(){} \t".contains(&first) || (condition && b"=!<>&|,?:".contains(&first)) {
             out.push(char::from(first));
             rest = &rest[1..];
         } else {
@@ -100,7 +122,7 @@ impl Params {
         Ok(format!("{{{}}}", expression(&self.raw(key)?)?))
     }
     // Preserve each vector component as a separate scoped model expression.
-    fn hb_operand(&mut self, keys: &[&str]) -> Result<(String, Option<String>)> {
+    pub(super) fn hb_operand(&mut self, keys: &[&str]) -> Result<(String, Option<String>)> {
         let key = keys
             .iter()
             .find(|&&key| self.contains(key))
@@ -130,18 +152,20 @@ impl Params {
         }
         Ok(())
     }
+    pub(super) fn model_value(key: &str, value: String) -> Result<String> {
+        match (key, value.as_str()) {
+            (_, v) if v.starts_with(['"', '\'']) => Ok(value),
+            ("type", "n") => Ok("1".into()),
+            ("type", "p") => Ok("-1".into()),
+            _ => expression(&value),
+        }
+    }
     pub(super) fn render(self, model: bool) -> Result<String> {
         self.0
             .into_iter()
             .map(|(k, v)| {
-                let v = if model && v.starts_with(['"', '\'']) {
-                    v
-                } else if model && k == "type" && matches!(v.as_str(), "n" | "p") {
-                    if v == "n" {
-                        "1".into()
-                    } else {
-                        "-1".into()
-                    }
+                let v = if model {
+                    Self::model_value(&k, v)?
                 } else {
                     expression(&v)?
                 };
@@ -327,11 +351,18 @@ pub(super) struct Declarations {
 }
 impl Declarations {
     pub fn new(lines: &[Line]) -> Result<Self> {
+        Self::collect(lines, false)
+    }
+
+    // Before per-instance selection only cell declarations and lexical
+    // scopes are needed. Validate models and instances in the selected body.
+    pub(super) fn collect(lines: &[Line], cells_only: bool) -> Result<Self> {
         let mut scopes = vec![Scope::default()];
         let mut current = 0;
         let mut taken = BTreeSet::new();
         let mut scope_at = Vec::with_capacity(lines.len());
         let mut dc_cards = Vec::new();
+        let mut top_dc = None;
         let mut instances = BTreeSet::new();
         // SPICE folds node names. Check the original spellings before any
         // extended instance is lowered to a SPICE card.
@@ -349,11 +380,19 @@ impl Declarations {
         for (index, line) in lines.iter().enumerate() {
             scope_at.push(current);
             let (cmd, _) = split(&line.text);
+            if cells_only
+                && !matches!(
+                    cmd.to_ascii_lowercase().as_str(),
+                    "subckt" | ".subckt" | "ends" | ".ends"
+                )
+            {
+                continue;
+            }
             taken.insert(cmd.to_ascii_lowercase());
             let words = tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
             let name = words.get(1).copied().unwrap_or("");
             if !line.spice
-                && matches!(words.as_slice(),[_,pins,master,..] if pins.starts_with('(') && !matches!(*master, "noise" | "tf" | "xf"))
+                && matches!(words.as_slice(),[_,pins,master,..] if pins.starts_with('(') && !matches!(*master, "noise" | "tf" | "xf" | "pz"))
             {
                 if !instances.insert((current, words[0].to_ascii_lowercase())) {
                     return Err(format!(
@@ -409,17 +448,31 @@ impl Declarations {
                 }
                 "global" | "parameters" | ".global" | ".param" => (),
                 _ => {
+                    let mut bare = false;
                     let sweep = if line.spice {
                         matches!(keyword.as_str(), "dc" | ".dc")
                     } else if let [_, "dc", args @ ..] = words.as_slice() {
+                        bare = args.is_empty();
+                        // An annotation-only operating point can accompany a sweep.
                         line.outer.is_some()
-                            || !Params::dc_params(args)
-                                .map_err(|e| super::located(Some(&line.origin), e))?
-                                .0
-                                .is_empty()
+                            || ((instance_parts(&words[1..]).is_none()
+                                || super::parameter_group(args).is_some())
+                                && !Params::dc_params(args)
+                                    .map_err(|e| super::located(Some(&line.origin), e))?
+                                    .0
+                                    .is_empty())
                     } else {
                         false
                     };
+                    if current == 0 && (sweep || bare) {
+                        if let Some(first) = top_dc.replace(&line.origin) {
+                            return Err(format!(
+                                "{}: duplicate dc analysis (first at {first})",
+                                line.origin
+                            )
+                            .into());
+                        }
+                    }
                     if sweep {
                         dc_cards.push(index);
                     }
@@ -686,7 +739,57 @@ impl Declarations {
                 Ok(Some((false, card)))
             }
             ["subckt" | "ends" | "global", ..] => Ok(None),
-            [name, "tran", args @ ..] if !self.cell(index, "tran") => {
+            // Resolve a grouped or positional instance before testing analysis
+            // keywords. A genuine "run dc dev=..." has no positional pins.
+            [name, tail @ ..]
+                if let Some((pins, master, rest)) = instance_parts(tail)
+                    && let Some(kind) = self.master(self.scope, master) =>
+            {
+                let group = pins.join(" ");
+                let nodes = group
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(&group);
+                match kind {
+                    Master::Mos1 | Master::Osdi => {
+                        if kind == Master::Mos1 {
+                            self.device = Some(super::Device::Mos1);
+                        }
+                        let name = self.name(name, 'm');
+                        spice(format!(
+                            "{name} {nodes} {master} {}",
+                            Params::read(rest)?.render(false)?
+                        ))
+                    }
+                    Master::Mtline => {
+                        let params = super::mtline::operands(Params::read(rest)?.0)?;
+                        self.device = Some(super::Device::Mtline);
+                        spice(format!("{} {nodes} {master}{params}", self.name(name, 'n')))
+                    }
+                    Master::Cell(_) | Master::Diode => {
+                        // Native primitive keywords are case sensitive, while
+                        // lexical master lookup folds case. Use the folded
+                        // namespace without changing instance or path names.
+                        let native = matches!(
+                            master,
+                            "diode" | "resistor" | "capacitor" | "inductor" | "vsource" | "isource"
+                        );
+                        if !native && group.starts_with('(') {
+                            return Ok(None);
+                        }
+                        let master = if native {
+                            master.to_ascii_uppercase()
+                        } else {
+                            master.to_owned()
+                        };
+                        Ok(Some((
+                            false,
+                            format!("{name} ({nodes}) {master} {}", rest.join(" ")),
+                        )))
+                    }
+                }
+            }
+            [name, "tran", args @ ..] => {
                 let mut p = Params::read(args)?;
                 let mut noise = Vec::new();
                 for (key, option) in [
@@ -704,6 +807,12 @@ impl Declarations {
                         noise.push(format!("trannoise_{option}={value}"));
                     }
                 }
+                if let Some(raw) = p.0.remove("noiseflicker") {
+                    noise.push(format!(
+                        "trannoise_flicker={}",
+                        u8::from(crate::rf::flicker_switch(&raw)?)
+                    ));
+                }
                 if noise.is_empty() {
                     return Ok(None);
                 }
@@ -718,7 +827,7 @@ impl Declarations {
             [_, "dc", rest @ ..] if !rest.is_empty() || line.outer.is_some() => {
                 spice(self.dc(rest, line)?)
             }
-            [_, "envlp", rest @ ..] if !self.cell(index, "envlp") => {
+            [_, "envlp", rest @ ..] => {
                 let mut p = Params::read(rest)?;
                 let (fund, second) = p.hb_operand(&["fund", "fundfreq", "fundfreqs"])?;
                 let (k, k2) = p.hb_operand(&["harms", "harmonics", "maxharms"])?;
@@ -773,21 +882,29 @@ impl Declarations {
                 }
                 spice(model)
             }
-            [_, "tf", rest @ ..] if !self.cell(index, "tf") && Params::read(rest).is_ok() => {
+            [_, "tf", rest @ ..] if Params::read(rest).is_ok() => {
                 spice(Params::read(rest)?.transfer(None)?)
             }
-            [_, group, "tf", rest @ ..] if group.starts_with('(') && !self.cell(index, "tf") => {
+            [_, group, "tf", rest @ ..] if group.starts_with('(') => {
                 spice(Params::read(rest)?.transfer(Some(group))?)
             }
-            words
-                if let Some(i) = frequency_analysis(words)
-                    && !self.cell(index, words[i]) =>
-            {
+            words if let Some(i) = frequency_analysis(words) => {
                 let analysis = &words[i];
                 let rest = &words[i + 1..];
                 let terminals = &words[1..i];
                 let pins = (!terminals.is_empty()).then(|| terminals.join(" "));
                 let mut p = Params::read(rest)?;
+                if *analysis == "pz" {
+                    let nodes = p.voltage_output(pins.as_deref())?;
+                    let source = p.0.remove("iprobe").or_else(|| p.0.remove("input"));
+                    p.annotate()?;
+                    p.finish()?;
+                    let tag = self.grid_name("pz");
+                    self.grid_card = Some(format!(".model {tag} grid"));
+                    self.device = Some(super::Device::Pz(source));
+                    let instance = self.unique_name(format!("n{tag}"));
+                    return spice(format!("{instance} {} {tag}", nodes.join(" ")));
+                }
                 let (sweep, grid) = p.sweep()?;
                 // The model-card IR already binds numeric expressions in their
                 // declaring subcircuit. Keep custom grid operands in a private
@@ -803,7 +920,7 @@ impl Declarations {
                 }
                 if matches!(
                     *analysis,
-                    "sp" | "hbac" | "hbxf" | "hbnoise" | "qpac" | "qpxf"
+                    "sp" | "hbac" | "hbxf" | "hbnoise" | "pnoise" | "qpac" | "qpxf"
                 ) {
                     let parts = crate::front::tokens(&sweep)?;
                     let [scale, count, start, stop] = parts[..] else {
@@ -812,6 +929,10 @@ impl Declarations {
                     operands.extend([format!("start={start}"), format!("stop={stop}")]);
                     if *analysis != "sp" {
                         operands.push(format!("{scale}={count}"));
+                        if matches!(*analysis, "pnoise" | "hbnoise") && p.contains("flicker") {
+                            let enabled = crate::rf::flicker_switch(&p.raw("flicker")?)?;
+                            operands.push(format!("flicker={}", u8::from(enabled)));
+                        }
                         let qp = matches!(*analysis, "qpac" | "qpxf");
                         for key in ["maxsideband", "refsideband"] {
                             if !p.contains(key) || (*analysis == "hbac" && key == "refsideband") {
@@ -937,7 +1058,7 @@ impl Declarations {
             }
             [name, group, master, rest @ ..] if group.starts_with('(') && group.ends_with(')') => {
                 let pins = &group[1..group.len() - 1];
-                if matches!(*master, "svcvs" | "svccs") && !self.cell(index, master) {
+                if matches!(*master, "svcvs" | "svccs") {
                     let pins: Vec<_> = pin_names(pins).collect();
                     if pins.len() != 4 {
                         return Err(format!("{master} requires four terminals").into());
@@ -952,17 +1073,9 @@ impl Declarations {
                     params.finish()?;
                     return spice(self.nport(name, pins, &file, &line.origin)?);
                 }
-                if self.master(self.scope, master) == Some(Master::Mtline)
-                    || (*master == "mtline" && self.master(self.scope, master).is_none())
-                {
-                    let model = if *master == "mtline" && self.master(self.scope, master).is_none()
-                    {
-                        let tag = self.grid_name("mtline");
-                        self.grid_card = Some(format!(".model {tag} __cli_mtline"));
-                        tag
-                    } else {
-                        master.to_string()
-                    };
+                if *master == "mtline" {
+                    let model = self.grid_name("mtline");
+                    self.grid_card = Some(format!(".model {model} __cli_mtline"));
                     let params = super::mtline::operands(Params::read(rest)?.0)?;
                     self.device = Some(super::Device::Mtline);
                     return spice(format!("{} {pins} {model}{params}", self.name(name, 'n')));
@@ -1024,17 +1137,6 @@ impl Declarations {
                     }
                     return Ok(Some((false, format!("{name} {group} vsource dc=0"))));
                 }
-                if let Some(kind @ (Master::Mos1 | Master::Osdi)) = self.master(self.scope, master)
-                {
-                    if kind == Master::Mos1 {
-                        self.device = Some(super::Device::Mos1);
-                    }
-                    let name = self.name(name, 'm');
-                    return spice(format!(
-                        "{name} {pins} {master} {}",
-                        Params::read(rest)?.render(false)?
-                    ));
-                }
                 if !matches!(*master, "vsource" | "isource") {
                     return Ok(None);
                 }
@@ -1063,7 +1165,9 @@ impl Declarations {
                     "pwl" | "pwlfile" if p.0.contains_key("file") => {
                         let points = files.load(&p.raw("file")?, &line.origin, inputs, true)?;
                         self.device = Some(super::Device::File(points));
-                        "0".into()
+                        // The unit source in the metadata deck returns the
+                        // inherited current multiplier after elaboration.
+                        "1".into()
                     }
                     "pwl" => {
                         let wave = p.raw("wave")?;
@@ -1115,17 +1219,11 @@ impl Declarations {
             }
             // The native parser expects grouped pins. Resolve the positional master
             // before grouping so a terminal may itself be an analysis keyword.
-            [name, ..]
-                if !matches!(*name, "subckt" | "ends" | "parameters" | "global" | "model") =>
-            {
-                let end = w.windows(2).position(|p| p[1] == "=").unwrap_or(w.len());
-                let [_, pins @ .., master] = &w[..end] else {
-                    return Ok(None);
-                };
-                if pins.is_empty()
-                    || pins[0].starts_with('(')
-                    || !(matches!(
-                        *master,
+            [name, tail @ ..]
+                if let Some((pins, master, rest)) = instance_parts(tail)
+                    && !pins[0].starts_with('(')
+                    && matches!(
+                        master,
                         "resistor"
                             | "capacitor"
                             | "inductor"
@@ -1139,16 +1237,10 @@ impl Declarations {
                             | "nport"
                             | "svcvs"
                             | "svccs"
-                    ) || self.master(self.scope, master).is_some())
-                {
-                    return Ok(None);
-                }
+                    ) =>
+            {
                 let mut grouped = line.clone();
-                grouped.text = format!(
-                    "{name} ({}) {master} {}",
-                    pins.join(" "),
-                    w[end..].join(" ")
-                );
+                grouped.text = format!("{name} ({}) {master} {}", pins.join(" "), rest.join(" "));
                 Ok(self
                     .lower(&grouped, index, inputs, files)?
                     .or(Some((false, grouped.text))))
@@ -1163,11 +1255,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forward_masters_and_dc_analysis_have_distinct_positions() -> Result<()> {
+        let lines =
+            ["dut dc 0 pz", "model pz diode", "run dc", "model dc diode"].map(|text| Line {
+                spice: false,
+                ..Line::directive(
+                    text.into(),
+                    zams_solve::SourceLine {
+                        file: std::path::Path::new("test.scs").into(),
+                        line: 1,
+                    },
+                )
+            });
+        let mut declarations = Declarations::new(&lines)?;
+        let lowered = declarations.lower(
+            &lines[0],
+            0,
+            &mut BTreeSet::new(),
+            &mut pwl::Files::default(),
+        )?;
+        assert_eq!(lowered.unwrap().1.trim(), "dut (dc 0) pz");
+        let mut duplicate = lines.to_vec();
+        duplicate.push(lines[2].clone());
+        assert!(Declarations::new(&duplicate)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("duplicate dc analysis"));
+        Ok(())
+    }
+
+    #[test]
     fn extended_masters_lower_with_and_without_grouped_pins() -> Result<()> {
         let lower = |text| {
             let line = Line {
                 text,
                 spice: false,
+                inline: None,
+                primary: false,
                 outer: None,
                 origin: zams_solve::SourceLine {
                     file: std::path::Path::new("test.scs").into(),

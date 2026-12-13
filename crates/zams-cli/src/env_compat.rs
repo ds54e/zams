@@ -55,13 +55,27 @@ pub fn absolute_env_path(name: &str) -> Result<Option<PathBuf>, String> {
         .transpose()
 }
 
+pub fn is_source_root(path: &Path) -> bool {
+    path.join("Cargo.toml").is_file() && path.join("crates/zams-cli/Cargo.toml").is_file()
+}
+
 pub fn osdi_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return Ok(path.to_owned());
     }
-    Ok(OSDI_DIR
-        .absolute_path()?
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/osdi")))
+    if let Some(path) = OSDI_DIR.absolute_path()? {
+        return Ok(path);
+    }
+    // Never discover a compiler from the caller's working directory.
+    let exe = env::current_exe().map_err(|e| format!("locating executable: {e}"))?;
+    let bin = exe.parent().ok_or("missing executable directory")?;
+    let root = bin
+        .ancestors()
+        .find(|p| p.ends_with("target"))
+        .and_then(Path::parent)
+        .filter(|p| is_source_root(p))
+        .unwrap_or(bin);
+    Ok(root.join("third_party/osdi"))
 }
 
 #[cfg(test)]

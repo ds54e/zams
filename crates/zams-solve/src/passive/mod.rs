@@ -51,14 +51,33 @@ pub struct PassiveModel {
     direct: Vec<f64>,
     modes: Vec<Mode>,
     scale: f64,
+    // Dispersive lines have a local reflection and a delayed transmission.
+    through: Option<Through>,
     // Physical frequency response for channels synthesized from a distributed line.
     rlgc: Option<Box<rlgc::Distributed>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Through {
+    td: f64,
+    // Reflection at the lossless junction from the requested to native Z.
+    mismatch: f64,
+    dc: f64,
 }
 
 impl PassiveModel {
     /// Validate a real, stable pole-residue realization and enforce bounded
     /// realness over the full imaginary axis, including DC and feedthrough.
     pub fn from_modes(delays: Vec<f64>, direct: Vec<f64>, modes: Vec<Mode>) -> Result<Self> {
+        Self::realize(delays, direct, modes, None)
+    }
+
+    fn realize(
+        delays: Vec<f64>,
+        direct: Vec<f64>,
+        modes: Vec<Mode>,
+        through: Option<Through>,
+    ) -> Result<Self> {
         let n = delays.len();
         if !(1..=16).contains(&n)
             || direct.len() != n * n
@@ -83,9 +102,14 @@ impl PassiveModel {
             direct,
             modes,
             scale: 1.,
+            through,
             rlgc: None,
         };
-        model.enforce()?;
+        if let Some(line) = through {
+            model.check_delayed_passivity(line.td)?;
+        } else {
+            model.enforce()?;
+        }
         Ok(model)
     }
 
@@ -106,9 +130,11 @@ impl PassiveModel {
         poles: usize,
         delays: Option<&[f64]>,
     ) -> Result<Self> {
-        fit::fit(ports, hz, samples, poles, delays)
+        fit::fit(ports, hz, samples, poles, delays, None)
     }
 
+    /// Reference-plane delays. For dispersive RLGC lines these split the
+    /// through flight time equally, while same-end reflections remain local.
     pub fn delays(&self) -> &[f64] {
         &self.delays
     }
@@ -143,8 +169,7 @@ impl PassiveModel {
     }
 
     fn dc_scattering(&self) -> Vec<C> {
-        self.segmented()
-            .map_or_else(|| self.core(0.), |line| line.dc.clone())
+        self.realization_scattering(0.)
     }
 
     /// Scattering of this realization. Frequency-only lines return NaNs for
@@ -164,6 +189,21 @@ impl PassiveModel {
         }
         let omega = TAU * hz;
         let mut h = self.core(omega);
+        if let Some(line) = self.through {
+            let (sin, cos) = (-omega * line.td).sin_cos();
+            let t = h[1] * C::new(cos, sin);
+            if line.mismatch == 0. {
+                return vec![h[0], t, t, h[0]];
+            }
+            // A lossless change of reference maps each even/odd eigenvalue
+            // s to (rho + s)/(1 + rho s).
+            let rho = line.mismatch;
+            let change = |s: C| (C::new(rho, 0.) + s) / (C::new(1., 0.) + s * rho);
+            let even = change(h[0] + t);
+            let odd = change(h[0] - t);
+            let (r, t) = ((even + odd) * 0.5, (even - odd) * 0.5);
+            return vec![r, t, t, r];
+        }
         for (k, v) in h.iter_mut().enumerate() {
             let phase = -omega * (self.delays[k / self.ports()] + self.delays[k % self.ports()]);
             let (sin, cos) = phase.sin_cos();

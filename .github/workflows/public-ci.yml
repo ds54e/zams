@@ -1,5 +1,13 @@
 name: Public CI
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -16,22 +24,28 @@ jobs:
     timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.0"
-          components: rustfmt, clippy
-      - run: sudo apt-get update && sudo apt-get install -y gcc iverilog verilator zlib1g-dev
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt && rustup default 1.100.0
+      - name: Install simulators and FST dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc iverilog verilator zlib1g-dev
+          test -f /usr/share/verilator/include/gtkwave/fstapi.c
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
       - run: cargo test --offline --locked --workspace
       - name: Build the solver bridge and run the KT-5b Icarus VPI oracle
+        env:
+          KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
         run: |
           cargo build --release --offline --locked -p zams-cli
-          test "$(./target/release/zams --version)" = "zams 0.2.0"
+          test "$(./target/release/zams --version)" = "zams 0.3.0"
+      - name: Verify the published benchmark report
+        run: ./target/release/zams-bench --verify
       - name: Check the Floquet RC ring
         run: |
           ./target/release/zams floquet --netlist crates/zams-cli/examples/floquet_rc.sp --period 1n --seam x3,x0 --cells 4 > "$RUNNER_TEMP/floquet.csv"
@@ -58,12 +72,3 @@ jobs:
           ./target/release/zams wave export "$RUNNER_TEMP/cdr.xwf2" --format fst \
             --events "$RUNNER_TEMP/cdr.events" --out "$RUNNER_TEMP/replay.fst"
           cmp "$RUNNER_TEMP/cdr.fst" "$RUNNER_TEMP/replay.fst"
-
-  stable:
-    if: github.repository == 'ds54e/zams'
-    runs-on: ubuntu-24.04
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked --workspace --all-targets

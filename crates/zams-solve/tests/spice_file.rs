@@ -28,7 +28,7 @@ fn diode_temperature_dc_sweep_and_initial_conditions() {
     let vt = 1.2 * (1.380649e-23 / 1.602176634e-19) * (273.15 - 40.);
     let ratio: f64 = (273.15 - 40.) / 300.15;
     let isat = 2e-14 * ratio.powf(3. / 1.2) * ((ratio - 1.) * 1.11 / vt).exp();
-    let current = isat * (0.24_f64 / vt).exp_m1();
+    let current = isat * (0.24_f64 / vt).exp_m1() + 1e-12 * 0.24;
     assert!((x[circuit.branch("Vbias").unwrap().0] + current).abs() < 1e-20);
     let out = circuit.node("out").unwrap();
     let aux = circuit.node("aux").unwrap();
@@ -231,6 +231,7 @@ fn expression_and_hierarchy_diagnostics() {
         (".param a=b b={c} c=a", "circular .param"),
         (".param broken = 1/(2-2)", "division by zero"),
         (".param bad=1e300^2", "non-finite"),
+        (".param bad={sqrt(-1)}", "non-finite"),
         (".option custom=missing/2", "undefined parameter missing"),
         (".model local native gain=NaN", "non-finite"),
         (".param bad='4**'", "syntax"),
@@ -247,6 +248,16 @@ fn expression_and_hierarchy_diagnostics() {
             .to_string();
         assert!(err.contains(diagnostic), "{card}: {err}");
     }
+}
+
+#[test]
+fn geometry_expression_square_root() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "mismatch scaling\n.param l=2 w=8 mult=4 factor={1/SQRT(l*w*mult)}",
+        None,
+    )?;
+    assert_eq!(deck.parameters["factor"], 0.125);
+    Ok(())
 }
 
 #[test]
@@ -626,5 +637,231 @@ fn single_deck_sparse_native_checkpoints_replay_bit_exactly() -> zams_solve::Res
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mil_is_distinct_from_milli_in_literals_and_expressions() -> zams_solve::Result<()> {
+    let input = "* ngspice-47 unit scales\nV1 p 0 1mil\nV2 n 0 2.5MIL\nV3 x 0 1M";
+    let deck = parse_spice_str(
+        &format!("{input}\n.param trace=1MiL\nV4 y 0 {{2*trace}}"),
+        None,
+    )?;
+    let c = unsafe { deck.build_circuit()? };
+    assert_eq!(c.dc(0., &Backend::Auto)?[c.node("y").unwrap().0], 50.8e-6);
+    for c in [c, zams_solve::parse_netlist(input)?] {
+        let x = c.dc(0., &Backend::Auto)?;
+        for (node, want) in [("p", 25.4e-6), ("n", 63.5e-6), ("x", 1e-3)] {
+            assert!((x[c.node(node).unwrap().0] - want).abs() < 1e-19);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_x_names_are_rejected_in_each_lexical_scope() {
+    for instances in [
+        "Xa p cell\nxA q cell",
+        ".subckt parent p q\nXa p cell\nxA q cell\n.ends\nXtop p q parent",
+    ] {
+        let text = format!(
+            "* duplicate\n.subckt cell a\nR1 a private 1k\nR2 private 0 1k\n.ends\n{instances}"
+        );
+        let err = parse_spice_str(&text, None).unwrap_err().to_string();
+        assert!(err.contains("duplicate subcircuit instance xa"), "{err}");
+    }
+}
+
+#[test]
+fn nested_multiplier_specializes_siblings_in_flat_and_compact_decks() -> zams_solve::Result<()> {
+    let text = ".param copies=2
+        V1 a 0 1 ac 1
+        V2 b 0 1 ac 1
+        Xone a outer m={copies}
+        Xtwo b outer M=5
+        .subckt outer p
+        Xinner p cell
+        .ends
+        .subckt cell p
+        R1 p 0 1k
+        C1 p 0 1n
+        I1 p 0 1m ac 2m
+        .ends";
+    let t = zams_solve::SpiceTemplate::from_lines(
+        text.lines()
+            .map(|line| zams_solve::SpiceLine {
+                text: line.trim().to_owned(),
+                source: None,
+            })
+            .collect(),
+    )?;
+    for deck in [t.point(0)?, t.point_flat(0)?] {
+        let c = unsafe { deck.build_circuit()? };
+        let dc = c.dc(0., &Backend::Auto)?;
+        let ac = c.map_ac_frequencies(&[1e3], None, 1, &Backend::Auto, |p| p.x)?;
+        // ngspice-47 OP and AC at 1 kHz with m=2 and m=5.
+        for (name, current, re, im) in [
+            ("v1", -4e-3, -6e-3, -1.256637061435917e-5),
+            ("v2", -1e-2, -1.5e-2, -3.141592653589793e-5),
+        ] {
+            let i = c.branch(name).unwrap().0;
+            assert!((dc[i] - current).abs() < 1e-16);
+            assert!((ac[0][i].re - re).abs() < 1e-16);
+            assert!((ac[0][i].im - im).abs() < 1e-18);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hierarchical_m_composes_but_formal_m_is_consumed_once() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "* formal and implicit m
+        .model dm d(is=1f m=0.4 cjo=1p)
+        .model native mos
+        .subckt unit p
+        D1 p 0 dm m=2
+        M1 p p 0 0 native w=1u
+        L1 p 0 12n
+        Q1 p p 0 qmod 2
+        .ends
+        .subckt group p
+        Xunit p unit m=3
+        .ends
+        .subckt wrapper p params: M=1
+        M1 p p 0 0 native w=1u m={m}
+        D1 p 0 dm m={m}
+        R1 p 0 {1000/m}
+        .ends
+        .model qmod npn
+        Xg a group m=2
+        Xw b wrapper m=4",
+        None,
+    )?;
+    let args = |name| {
+        &deck
+            .elements()
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .args
+    };
+    assert_eq!(args("xg.xunit.d1"), &["dm", "m", "12"]);
+    assert_eq!(args("xg.xunit.m1"), &["native", "w", "1u", "$mfactor", "6"]);
+    assert_eq!(args("xg.xunit.l1")[0].parse::<f64>().unwrap(), 2e-9);
+    assert_eq!(args("xg.xunit.q1"), &["qmod", "12"]);
+    assert_eq!(args("xw.m1"), &["native", "w", "1u", "m", "4"]);
+    assert_eq!(args("xw.d1"), &["dm", "m", "4"]);
+    assert_eq!(args("xw.r1"), &["250"]);
+    for m in ["0", "-1", "1e309"] {
+        assert!(parse_spice_str(
+            &format!("* invalid\n.subckt load p\nr1 p 0 1k\n.ends\nx1 a load m={m}"),
+            None
+        )
+        .is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn named_switch_model_validates_parameters_in_both_readers() -> zams_solve::Result<()> {
+    for key in ["VTH", "hyst", "rofn"] {
+        let card = format!(".model gate SW (Ron=1 Roff=1meg {key}=0.7)");
+        let compact = format!("{card}\nS1 p 0 c 0 gate");
+        let scoped = format!("* switch\n.subckt stage p c\n{compact}\n.ends\nX1 p c stage");
+        let err = parse_spice_str(&scoped, None).unwrap_err().to_string();
+        assert!(err.contains("<input>:3:"), "{err}");
+        for message in [
+            err,
+            zams_solve::parse_netlist(&compact)
+                .err()
+                .unwrap()
+                .to_string(),
+        ] {
+            assert!(
+                message.contains("SW model parameter")
+                    && message.contains(&key.to_ascii_lowercase()),
+                "{message}"
+            );
+        }
+    }
+    for params in ["", "(RON=2 ROFF=1meg VT=.5 VH=.1)"] {
+        let text = format!(".model gate SW {params}\nS1 p 0 c 0 gate\nV1 c 0 1\nI1 0 p 1");
+        let compact = zams_solve::parse_netlist(&text)?;
+        let deck = parse_spice_str(&format!("* switch\n{text}"), None)?;
+        // Only built-in components.
+        for circuit in [compact, unsafe { deck.build_circuit()? }] {
+            let p = circuit.node("p").unwrap();
+            let sim = Simulator::new(circuit, Default::default(), vec![], true)?;
+            assert_eq!(sim.voltage(p), if params.is_empty() { 1. } else { 2. });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hierarchical_multiplier_uses_the_native_instance_key() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "* native multiplier
+    .model mos psp103va
+    .model cm c(cj=1p)
+    .model dm d
+    .subckt stage p
+    M1 p p 0 0 mos
+    N1 p p 0 0 mos
+    M2 p p 0 0 mos m=2
+    N2 p p 0 0 mos $mfactor=4
+    C1 p 0 cm l=1u w=1u
+    D1 p 0 dm
+    .ends
+    X1 a stage m=3",
+        None,
+    )?;
+    for (name, key, value) in [
+        ("m1", "$mfactor", "3"),
+        ("n1", "$mfactor", "3"),
+        ("m2", "m", "6"),
+        ("n2", "$mfactor", "12"),
+        ("c1", "m", "3"),
+        ("d1", "m", "3"),
+    ] {
+        let e = deck
+            .elements()
+            .iter()
+            .find(|e| e.name == format!("x1.{name}"))
+            .unwrap();
+        assert!(e.args.ends_with(&[key.into(), value.into()]), "{e:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires third_party/osdi PSP103"]
+fn inherited_m_builds_psp103_instances() -> zams_solve::Result<()> {
+    let deck = parse_spice_str(
+        "* PSP103
+    pre_osdi osdi/psp103.osdi
+    .include oracle/models/ihp_sg13g2_lv_flat_tt.mod
+    .subckt stage d g
+    M1 d g 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u
+    N1 d g 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u
+    .ends
+    X1 a b stage m=2
+    X2 ref b stage
+    Vref ref 0 1
+    V1 a 0 1
+    V2 b 0 0.7",
+        Some(&osdi_dir()),
+    )?;
+    // The library is the pinned PSP103 artifact in the local oracle.
+    let c = unsafe { deck.build_circuit()? };
+    let x = c.dc(0., &Backend::Auto)?;
+    let reference = x[c.branch("vref").unwrap().0];
+    let doubled = x[c.branch("v1").unwrap().0];
+    assert!(reference.abs() > 1e-8);
+    assert!(
+        (doubled / reference - 2.).abs() < 1e-5,
+        "{doubled} vs {reference}"
+    );
     Ok(())
 }

@@ -1,0 +1,562 @@
+{
+  "schema_version": 1,
+  "errors": [
+    {"argv": ["dc", "--netlist", "sweep.sp", "--format", "xml"],
+     "error": "--format requires csv or json"},
+    {"argv": ["dc", "--netlist", "sweep.sp", "--format", "json", "--format", "csv"],
+     "error": "repeated option --format"},
+    {"argv": ["ac", "--netlist", "../analysis/rc.sp", "--source", "Vin", "--start", "1", "--format", "json"],
+     "error": "missing --probe"},
+    {"argv": ["sim", "--netlist", "tone.sp", "--format", "json"],
+     "error": "unknown option --format"},
+    {"argv": ["hb", "--netlist", "../analysis/forced_tank.sp", "--probe", "v(out)",
+              "--fund", "1", "--harmonics", "0", "--format", "json"],
+     "error": "HB requires a positive --fund and 1 through 31 harmonics"},
+    {"argv": ["pnoise", "--netlist", "oscillator.sp", "--autonomous", "--engine", "hb",
+              "--frequency", "-1", "--format", "json"],
+     "error": "phase noise offsets must be nonnegative and finite"},
+    {"argv": ["cosim", "--format", "json"],
+     "error": "--format requires --sweep"},
+    {"argv": ["dcmatch", "--netlist", "../analysis/rc.sp", "--probe", "v(out)", "--format", "json"],
+     "error": "mismatch analysis found no statistical draw sites"},
+    {"argv": ["mc", "--netlist", "late.sp", "--analysis", "tran", "--runs", "2", "--probe", "v(out)", "--format", "json"],
+     "error": "inconsistent sweep output columns"}
+  ],
+  "dc": [
+    {
+      "argv": ["dc", "--netlist", "../analysis/rc.sp", "--probe", "V(OUT)"],
+      "json": {"schema_version": 1, "columns": ["v(out)"], "rows": [[2]]}
+    },
+    {
+      "argv": ["dc", "--netlist", "../analysis/divider.sp", "--probe", "i(Vbias)",
+               "--source", "Vbias", "--start", "0", "--stop", "0.75", "--step", "0.375"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["source_value", "i(vbias)"],
+        "rows": [[0, 0], [0.375, -0.000125], [0.75, -0.00025]]
+      }
+    },
+    {
+      "argv": ["dc", "--netlist", "sweep.sp", "--probe", "V(Out)",
+               "--source", "VREF", "--start", "0", "--stop", "1", "--step", "0.5"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["load", "source_value", "v(out)"],
+        "rows": [
+          [100, 0, 0], [100, 0.5, 0.25], [100, 1, 0.5],
+          [300, 0, 0], [300, 0.5, 0.375], [300, 1, 0.75]
+        ]
+      }
+    }
+  ],
+  "pz": [
+    {
+      "argv": ["pz", "--netlist", "pz.scs"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["kind", "index", "real_rad_s", "imag_rad_s", "gain", "max_relative_error"],
+        "rows": [
+          ["pole", 1, -1000.0000000000002, 0, 999.9999999999998, 4.386171382934437e-16]
+        ]
+      }
+    },
+    {
+      "argv": ["pz", "--netlist", "pz.sp"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["kind", "index", "real_rad_s", "imag_rad_s", "gain", "max_relative_error"],
+        "rows": [
+          ["pole", 1, -1000000, 0, -1, 1.8310267194088946e-15],
+          ["zero", 1, 999999.9999999999, 0, -1, 1.8310267194088946e-15]
+        ]
+      }
+    }
+  ],
+  "flicker": [
+    {
+      "argv": ["pnoise", "--netlist", "../analysis/pnoise_flicker.sp", "--probe", "v(out)",
+               "--period", "1", "--frequency", "0.1,0.2", "--flicker"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "output_psd"],
+        "rows": [[0.1, 2.812688938716819e-19], [0.2, 2.478192381141991e-19]]
+      }
+    },
+    {
+      "argv": ["pnoise", "--netlist", "oscillator.sp", "--autonomous", "--engine", "hb",
+               "--frequency", "10,100", "--typed-vams", "flicker.va", "--flicker"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["offset_hz", "l_dbc_per_hz", "f0_hz", "phase_psd", "flicker_phase_psd"],
+        "rows": [
+          [10, -102.38838805862233, 50329212.10370064, 1.1539611552448928e-10, 6.291151492873172e-11],
+          [100, -122.38838805861307, 50329212.10370064, 1.1539611552473516e-12, 6.291151492897759e-13]
+        ]
+      }
+    },
+    {
+      "argv": ["sim", "--netlist", "flicker.sp", "--probe", "v(tank)", "--typed-vams", "flicker.va"],
+      "json": {
+        "schema_version": 1, "tstop": 8e-6, "t_last": 8e-6, "tral_enabled": false,
+        "latent_hits": 0, "active_evals": 0,
+        "trannoise": {"flicker": true, "fmax_hz": 500000, "seed": 31, "scale": 1}
+      },
+      "waveform": {
+        "columns": ["time_s", "v(tank)"],
+        "rows": [
+          [1e-6, 4.98546654474677869e-6], [2e-6, 1.87443534628698948e-6],
+          [3e-6, -1.02221653390004141e-6], [4e-6, 1.23867308955861780e-6],
+          [4.99999999999999956e-6, 2.10596539797566971e-6], [6e-6, 7.98569329564338036e-6],
+          [7e-6, 8.61165182120908807e-6], [8e-6, 6.71668098766683533e-6]
+        ]
+      }
+    }
+  ],
+  "ac": [
+    {
+      "argv": ["ac", "--netlist", "../analysis/rc.sp", "--source", "Vin", "--probe", "V(OUT)",
+               "--start", "50", "--stop", "150", "--points", "3", "--scale", "lin"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "real(v(out))", "imag(v(out))", "magnitude", "phase_deg"],
+        "rows": [
+          [50, 0.9101698376462755, -0.28593828754685535, 0.9540282163784651, -17.44059449051187],
+          [100, 0.7169568003248977, -0.45047724336838857, 0.8467330159648303, -32.14190763534206],
+          [150, 0.5295868534440547, -0.49912385046527286, 0.7277271833895272, -43.30380730717066]
+        ]
+      }
+    }
+  ],
+  "tran": [
+    {
+      "argv": ["sim", "--netlist", "tone.sp", "--probe", "v(out)"],
+      "json": {
+        "schema_version": 1,
+        "tstop": 1, "t_last": 1, "tral_enabled": true, "latent_hits": 0, "active_evals": 0,
+        "measurements": {"half": 2},
+        "four": [{
+          "probe": "v(out)", "fundamental_hz": 1, "thd_percent": 5.117050813101447e-14,
+          "harmonics": [
+            {"harmonic": 0, "frequency_hz": 0, "amplitude": 2.000000000000001, "phase_deg": 0},
+            {"harmonic": 1, "frequency_hz": 1, "amplitude": 0.9999999999988504, "phase_deg": -90.00000004841756},
+            {"harmonic": 2, "frequency_hz": 2, "amplitude": 4.688077809065051e-16, "phase_deg": -123.37574639325715},
+            {"harmonic": 3, "frequency_hz": 3, "amplitude": 1.339081696695694e-16, "phase_deg": 110.09413102162827},
+            {"harmonic": 4, "frequency_hz": 4, "amplitude": 1.003085202611282e-16, "phase_deg": -64.9072858240925},
+            {"harmonic": 5, "frequency_hz": 5, "amplitude": 9.118030682970583e-17, "phase_deg": 149.11439840168114},
+            {"harmonic": 6, "frequency_hz": 6, "amplitude": 1.2588844945944257e-17, "phase_deg": 99.61929722854072},
+            {"harmonic": 7, "frequency_hz": 7, "amplitude": 3.038649758530659e-17, "phase_deg": -99.33539212237734},
+            {"harmonic": 8, "frequency_hz": 8, "amplitude": 6.201298550489958e-17, "phase_deg": 2.460748975267008},
+            {"harmonic": 9, "frequency_hz": 9, "amplitude": 2.8755533049162926e-17, "phase_deg": -38.37689805722442}
+          ]
+        }]
+      },
+      "waveform": {
+        "columns": ["time_s", "v(out)"],
+        "rows": [[0.25, 3], [0.5, 2], [0.75, 1], [1, 1.9999999999999998]]
+      }
+    },
+    {
+      "argv": ["sim", "--netlist", "sweep.sp", "--probe", "v(out)"],
+      "json": {
+        "schema_version": 1,
+        "runs": [
+          {"tstop": 2e-12, "t_last": 2e-12, "tral_enabled": true, "latent_hits": 0, "active_evals": 0,
+           "step": 0, "parameters": {"load": 100}, "measurements": {"vmax": 0.5}},
+          {"tstop": 2e-12, "t_last": 2e-12, "tral_enabled": true, "latent_hits": 0, "active_evals": 0,
+           "step": 1, "parameters": {"load": 300}, "measurements": {"vmax": 0.75}}
+        ]
+      },
+      "waveform": {
+        "columns": ["load", "time_s", "v(out)"],
+        "rows": [[100, 1e-12, 0.5], [100, 2e-12, 0.5], [300, 1e-12, 0.75], [300, 2e-12, 0.75]]
+      }
+    }
+  ],
+  "hb": [
+    {
+      "argv": ["hb", "--netlist", "../analysis/forced_tank.sp", "--probe", "v(out)",
+               "--fund", "1", "--harmonics", "2"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["probe", "fundamental_hz", "harmonic", "frequency_hz", "amplitude", "phase_deg", "thd_percent"],
+        "rows": [
+          ["v(out)", 1, 0, 0, -0.0, 0, 0],
+          ["v(out)", 1, 1, 1, 100, -180, 0],
+          ["v(out)", 1, 2, 2, 0, 0, 0]
+        ]
+      }
+    }
+  ],
+  "pnoise": [
+    {
+      "argv": ["pnoise", "--netlist", "oscillator.sp", "--autonomous", "--engine", "hb", "--frequency", "10k"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["offset_hz", "l_dbc_per_hz", "f0_hz", "diffusion_s", "sigma_dT_s",
+                    "jitter_lo_hz", "jitter_hi_hz", "integrated_rms_jitter_s"],
+        "rows": [
+          [10000, -165.80998099064294, 50329212.10370064, 1.0360044900909876e-24, 1.4347318948661325e-16,
+           null, null, null]
+        ]
+      }
+    },
+    {
+      "argv": ["pnoise", "--netlist", "oscillator.sp", "--autonomous", "--engine", "hb", "--frequency", "10k,100k"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["offset_hz", "l_dbc_per_hz", "f0_hz", "diffusion_s", "sigma_dT_s",
+                    "jitter_lo_hz", "jitter_hi_hz", "integrated_rms_jitter_s"],
+        "rows": [
+          [10000, -165.80998099064294, 50329212.10370064, 1.0360044900909876e-24, 1.4347318948661325e-16,
+           10000, 100000, 2.173387690626271e-15],
+          [100000, -185.80998099064294, 50329212.10370064, 1.0360044900909876e-24, 1.4347318948661325e-16,
+           10000, 100000, 2.173387690626271e-15]
+        ]
+      }
+    },
+    {
+      "argv": ["hb", "--netlist", "../analysis/forced_tank.sp", "--probe", "v(out)",
+               "--fund", "1", "--harmonics", "2", "--pnoise", "0.1", "--top-k", "2"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "output_psd", "units", "half_band_psd", "rank",
+                    "contributor", "sideband", "contributor_psd", "others_psd"],
+        "rows": [
+          [0.1, 1.691261604059175e-22, "V^2/Hz", 1.691261604059175e-22, 1, "r1", 0, 1.6912616040591742e-22, 0]
+        ]
+      }
+    }
+  ],
+  "cosim": [
+    {
+      "argv": ["mc", "--analysis", "cosim", "--runs", "1", "--netlist", "sweep.sp", "--sv", "drive.sv", "--top", "drive", "--sv-backend", "icarus", "--sv-bin", "iverilog", "--connect", "map.json", "--probe", "v(out),r(level)"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["load", "run", "status", "v(out)", "r(level)", "vmax", "committed_trajectory_hash", "event_log_hash"],
+        "rows": [
+          [100, 0, "ok", 0.6666666666666667, 1, 0.6666666666666667, "dec60c481ade0278", "1c0708094792459d"],
+          [300, 0, "ok", 0.8571428571428571, 1, 0.8571428571428571, "a49b38424e901644", "1c0708094792459d"]
+        ]
+      }
+    },
+    {
+      "argv": ["cosim", "--sweep", "--netlist", "sweep.sp", "--sv", "drive.sv", "--top", "drive",
+               "--sv-backend", "icarus", "--sv-bin", "iverilog", "--connect", "map.json", "--probe", "v(out),r(level)"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["load", "point", "v(out)", "r(level)", "vmax", "committed_trajectory_hash", "event_log_hash"],
+        "rows": [
+          [100, 0, 0.6666666666666667, 1, 0.6666666666666667, "dec60c481ade0278", "1c0708094792459d"],
+          [300, 1, 0.8571428571428571, 1, 0.8571428571428571, "a49b38424e901644", "1c0708094792459d"]
+        ]
+      }
+    }
+  ],
+  "mismatch": [
+    {
+      "argv": ["hbmatch", "--netlist", "../../examples/hbmatch.scs", "--harmonic", "1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["probe", "harmonic", "frequency_hz", "draw", "nominal_real", "nominal_imag", "sensitivity_real", "sensitivity_imag", "cov_rr", "cov_ri", "cov_ir", "cov_ii", "sigma_re", "sigma_im", "rms", "sigma_mag", "sigma_db", "sigma_phase_deg", "hd_dbc", "sigma_dbc"],
+        "rows": [
+          ["v(in)", 1, 1000000, "mismatch.amp", 1, -6.123233995736766e-17, 0.09999999999998899, -6.1232339957360915e-18, 0.009999999999997797, 0.0008726646260012348, 0.0008726646260012348, 0.00030461741978961754, 0.09999999999998899, 0.01745329252002663, 0.10151166149653652, 0.09999999999998899, 0.8685889638064078, 1.000000000004775, null, null],
+          ["v(in)", 1, 1000000, "mismatch.phi", 1, -6.123233995736766e-17, 1.0687059409616528e-18, 0.01745329252002663, 0.009999999999997797, 0.0008726646260012348, 0.0008726646260012348, 0.00030461741978961754, 0.09999999999998899, 0.01745329252002663, 0.10151166149653652, 0.09999999999998899, 0.8685889638064078, 1.000000000004775, null, null]
+        ]
+      }
+    },
+    {
+      "argv": ["mc", "--netlist", "linear.sp", "--source", "vin", "--mean", "1", "--sigma", "0.1", "--runs", "2", "--probe", "v(out)"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["run", "source_value", "v(out)"],
+        "rows": [
+          [0, 0.9547242259782541, 0.47736211298912706],
+          [1, 1.265060581207967, 0.6325302906039835]
+        ]
+      }
+    },
+    {
+      "argv": ["dcmatch", "--netlist", "divider.sp", "--probe", "v(out)"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["draw", "nominal", "variance", "sigma", "sensitivity", "contribution"],
+        "rows": [
+          ["bottom.[0]", 0.5, 3.1249999999943155e-5, 0.00559016994374439, 0.0049999999999954525, 2.4999999999954526e-5],
+          ["top.[0]", 0.5, 3.1249999999943155e-5, 0.00559016994374439, -0.0024999999999977263, 6.249999999988631e-6]
+        ]
+      }
+    },
+    {
+      "argv": ["acmatch", "--netlist", "bridge.sp", "--probe", "v(a,b)", "--cmrr", "Vp,Vn"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "draw", "nominal_real", "nominal_imag", "sensitivity_real", "sensitivity_imag",
+                    "cov_rr", "cov_ri", "cov_ir", "cov_ii", "rms", "sigma_mag", "sigma_db", "sigma_phase_deg",
+                    "rejection_floor", "iq_gain_db", "iq_phase_error_deg"],
+        "rows": [
+          [1000, "r.[0]", 0, 0, -0.0049999999999954525, 0, 2.4999999999954526e-5, 0, 0, 0,
+           0.0049999999999954525, null, null, null, 200.0000000001819, null, null]
+        ]
+      }
+    },
+    {
+      "argv": ["tranmatch", "--netlist", "divider.sp", "--probe", "v(out)", "--threshold", "0.125", "--direction", "falling"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["draw", "nominal", "variance", "sigma", "sensitivity", "contribution"],
+        "rows": [
+          ["bottom.[0]", 0.75, 7.812499999985784e-6, 0.002795084971872194, 0.0024999999999977254, 6.249999999988627e-6],
+          ["top.[0]", 0.75, 7.812499999985784e-6, 0.002795084971872194, -0.0012499999999988627, 1.5624999999971568e-6]
+        ]
+      }
+    },
+    {
+      "argv": ["stbmatch", "--netlist", "feedback.sp"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["metric", "nominal", "sigma", "draw", "variance", "sensitivity", "contribution"],
+        "rows": [
+          ["unity_gain_hz", 0.27566444771089604, 0.0018377629847513475, "gain.[0]",
+           3.3773727881221816e-6, 0.0018377629847513475, 3.3773727881221816e-6],
+          ["phase_margin_deg", 120.00000000000001, 0.16539866862762118, "gain.[0]",
+           0.027356719583789636, -0.16539866862762118, 0.027356719583789636],
+          ["gain_margin_db", null, null, "gain.[0]", null, null, null]
+        ]
+      }
+    },
+    {
+      "argv": ["mc", "--netlist", "divider.sp", "--analysis", "tran", "--variation", "mismatch",
+               "--seed", "42", "--runs", "3", "--probe", "v(out)"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["run", "status", "v(out)", "peak", "crossing"],
+        "rows": [
+          [0, "ok", 0, 0.497857051525865, 0.005738698522213534],
+          [1, "unresolved", 0, 0.49032615422945425, null],
+          [2, "unresolved", 0, 0.49251248403530806, null]
+        ]
+      }
+    }
+  ],
+  "linear": [
+    {
+      "argv": ["tf", "--netlist", "linear.sp"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["gain", "rin", "rout"],
+        "rows": [
+          [0.5, 2000, 500]
+        ]
+      }
+    },
+    {
+      "argv": ["xf", "--netlist", "linear.sp"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "source", "units", "real", "imag", "magnitude", "phase_deg"],
+        "rows": [
+          [1000, "vin", "V/V", 0.5, 0, 0.5, 0]
+        ]
+      }
+    },
+    {
+      "argv": ["sens", "--netlist", "linear.sp"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["parameter", "value", "derivative"],
+        "rows": [
+          ["vin.dc", 1, 0.5],
+          ["rtop", 1000, -0.00025],
+          ["rbot", 1000, 0.00025]
+        ]
+      }
+    },
+    {
+      "argv": ["noise", "--netlist", "linear.sp"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "output_psd", "input_psd"],
+        "rows": [
+          [1000, 8.288035947000001e-18, 3.3152143788000005e-17]
+        ]
+      }
+    },
+    {
+      "argv": ["stb", "--netlist", "feedback.sp", "--start", "1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "real(T)", "imag(T)", "magnitude", "phase_deg", "unity_gain_hz", "phase_margin_deg", "phase_crossing_hz", "gain_margin_db"],
+        "rows": [
+          [1, 0.04924519978130565, -0.30941671571502294, 0.31331101746566786, -80.95693892096232, null, null, null, null]
+        ]
+      }
+    },
+    {
+      "argv": ["sp", "--netlist", "../sp/lattice.sp", "--start", "1000000"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "s11_re", "s11_im", "s12_re", "s12_im", "s21_re", "s21_im", "s22_re", "s22_im", "nf_db", "nfmin_db", "rn_ohm", "gamma_opt_re", "gamma_opt_im", "k", "delta_mag", "mu", "mu_prime"],
+        "rows": [
+          [1000000, -5.551115123125783e-17, -1.8399521000200489e-19, 0.666664838964152, -0.001745327338028731, 0.6666648389641523, -0.001745327338028732, -3.885780586188048e-16, 1.4719616800160391e-18, 3.5218192279093303, 3.5218192279093303, 22.569398275970237, 1.3718163434246372e-16, -2.262973720144137e-20, 1.3472209847174255, 0.44444505367861575, 2.2499969157562334, 2.2499969157562343]
+        ]
+      }
+    }
+  ],
+  "spectrum": [
+    {
+      "argv": ["four", "--netlist", "tone.sp", "--harmonics", "2"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["probe", "fundamental_hz", "harmonic", "frequency_hz", "amplitude", "phase_deg", "thd_percent"],
+        "rows": [
+          ["v(out)", 1, 0, 0, 2, 0, 1.3155189304810997e-14],
+          ["v(out)", 1, 1, 1, 0.999999999527518, -90.00000441189087, 1.3155189304810997e-14],
+          ["v(out)", 1, 2, 2, 1.3155189298595406e-16, 8.285478479299025, 1.3155189304810997e-14]
+        ]
+      }
+    },
+    {
+      "argv": ["fft", "--netlist", "tone.sp", "--harmonics", "2"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["probe", "fundamental_hz", "harmonic", "frequency_hz", "amplitude", "phase_deg", "thd_percent"],
+        "rows": [
+          ["v(out)", 1, 0, 0, 2, 0, 5.304428454617855e-15],
+          ["v(out)", 1, 1, 1, 1, -90.00000000000001, 5.304428454617855e-15],
+          ["v(out)", 1, 2, 2, 5.304428454617855e-17, -84.4627649749316, 5.304428454617855e-15]
+        ]
+      }
+    }
+  ],
+  "periodic": [
+    {
+      "argv": ["pss", "--autonomous", "--engine", "hb", "--netlist", "oscillator.sp"],
+      "orbit_samples": 513, "swing_v": 2
+    },
+    {
+      "argv": ["pss", "--autonomous", "--netlist", "../analysis/leeson_rlc.sp", "--probe", "v(tank)"],
+      "orbit_samples": 257, "swing_v": 1.4
+    },
+    {
+      "argv": ["pnoise", "--autonomous", "--netlist", "../analysis/leeson_rlc.sp", "--probe", "v(tank)",
+               "--frequency", "10k", "--top-k", "1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["offset_hz", "l_dbc_per_hz", "f0_hz", "diffusion_s", "sigma_dT_s", "rank", "device",
+                    "period_variance_s2", "coverage", "others_variance_s2"],
+        "rows": [[10000, -138.7325465504426, 50327986.04334548, 5.285988834859105e-22,
+                  3.240845629475472e-15, 1, "rloss", 7.002053596060165e-30, 0.6666666666666666, 3.501026798030083e-30]]
+      }
+    },
+    {
+      "argv": ["pss", "--netlist", "driven.sp", "--probe", "v(out)", "--period", "1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["time_s", "v(out)"],
+        "rows": [
+          [0.0, 0.0],
+          [0.03125, 0.09754516100806412],
+          [0.0625, 0.1913417161825449],
+          [0.09375, 0.2777851165098011],
+          [0.125, 0.3535533905932737],
+          [0.15625, 0.4157348061512726],
+          [0.1875, 0.4619397662556434],
+          [0.21875, 0.4903926402016152],
+          [0.25, 0.5],
+          [0.28125, 0.4903926402016152],
+          [0.3125, 0.4619397662556434],
+          [0.34375, 0.4157348061512727],
+          [0.375, 0.3535533905932738],
+          [0.40625, 0.2777851165098011],
+          [0.4375, 0.1913417161825449],
+          [0.46875, 0.0975451610080643],
+          [0.5, 6.123233995736766e-17],
+          [0.53125, -0.09754516100806418],
+          [0.5625, -0.1913417161825448],
+          [0.59375, -0.277785116509801],
+          [0.625, -0.3535533905932737],
+          [0.65625, -0.4157348061512726],
+          [0.6875, -0.4619397662556433],
+          [0.71875, -0.4903926402016152],
+          [0.75, -0.5],
+          [0.78125, -0.4903926402016152],
+          [0.8125, -0.4619397662556433],
+          [0.84375, -0.4157348061512727],
+          [0.875, -0.3535533905932738],
+          [0.90625, -0.2777851165098011],
+          [0.9375, -0.1913417161825452],
+          [0.96875, -0.09754516100806436],
+          [1.0, -1.224646799147353e-16]
+        ]
+      }
+    },
+    {
+      "argv": ["pac", "--netlist", "driven.sp", "--probe", "v(out)", "--period", "1", "--source", "Vin", "--frequency", "0.1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["input_hz", "sideband", "output_hz", "real", "imag", "strobe_real", "strobe_imag"],
+        "rows": [
+          [0.1, 0, 0.1, 0.5, 0.0, 0.5, 0.0]
+        ]
+      }
+    },
+    {
+      "argv": ["pnoise", "--netlist", "driven.sp", "--probe", "v(out)", "--period", "1", "--frequency", "0.1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["frequency_hz", "output_psd"],
+        "rows": [
+          [0.1, 8.288834744525538e-18]
+        ]
+      }
+    }
+  ],
+  "rf": [
+    {
+      "argv": ["rf", "--netlist", "../sp/cubic.sp", "--f1", "1meg", "--engine", "hb", "--rs", "40", "--rl", "80", "--p1db"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["f1_hz", "gain_db", "input_p1db_dbm", "output_p1db_dbm"],
+        "rows": [
+          [1000000, 3.0102999566398125, -2.193359375, -0.18186694939631387]
+        ]
+      }
+    },
+    {
+      "argv": ["rf", "--netlist", "driven.sp", "--engine", "envlp", "--probe", "v(out)", "--dtau", "2", "--iq", "1,0;0,1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["time_s", "drive_i", "drive_q", "probe", "harmonic", "frequency_hz", "real", "imag", "amplitude", "phase_deg"],
+        "rows": [
+          [0, 1, 0, "v(out)", 0, 0, 0, 0, 0, 0],
+          [0, 1, 0, "v(out)", 1, 1, 0, -0.5, 0.5, -90],
+          [2, 0, 1, "v(out)", 0, 0, 0, 0, 0, 0],
+          [2, 0, 1, "v(out)", 1, 1, 0.5, 0, 0.5, 0]
+        ]
+      }
+    },
+    {
+      "argv": ["hb", "--netlist", "driven.sp", "--envelope", "--probe", "v(out)", "--dtau", "2", "--iq", "1,0;0,1"],
+      "json": {
+        "schema_version": 1,
+        "columns": ["time_s", "drive_i", "drive_q", "probe", "harmonic", "frequency_hz", "real", "imag", "amplitude", "phase_deg"],
+        "rows": [
+          [0, 1, 0, "v(out)", 0, 0, 0, 0, 0, 0],
+          [0, 1, 0, "v(out)", 1, 1, 0, -0.5, 0.5, -90],
+          [2, 0, 1, "v(out)", 0, 0, 0, 0, 0, 0],
+          [2, 0, 1, "v(out)", 1, 1, 0.5, 0, 0.5, 0]
+        ]
+      }
+    }
+  ],
+  "soa": [
+    {
+      "argv": ["soa", "--netlist", "../analysis/soa_batch.sp"],
+      "json": [{"schema_version": 1, "probe": "v(0,rail)", "time_s": 0, "value": -2, "peak_abs": 2, "limit": 2, "violated": false}, {"schema_version": 1, "probe": "i(vrail)", "time_s": 0, "value": -0.002, "peak_abs": 0.002, "limit": 0.001, "violated": true}, {"schema_version": 1, "probe": "v(0,rail)", "time_s": 0, "value": -2, "peak_abs": 2, "limit": 1.5, "violated": true}]
+    },
+    {
+      "argv": ["soa", "--netlist", "../analysis/soa_batch.sp", "--probe", "v(rail)", "--limit", "2"],
+      "json": {"schema_version": 1, "probe": "v(rail)", "time_s": 0, "value": 2, "peak_abs": 2, "limit": 2, "violated": false}
+    }
+  ]
+}

@@ -4,7 +4,9 @@ pub use zams_api::noise::NoiseCapability;
 mod bjt;
 pub use bjt::{Bjt, BjtModel, BjtType};
 mod diode_charge;
-pub(crate) use diode_charge::{diode_tangent, Breakdown, DiodeCharge};
+pub(crate) use diode_charge::{
+    diode_tangent, junction_tangent, Breakdown, DepletionScale, DiodeCharge,
+};
 pub use diode_charge::{DiodeCapacitance, DiodeModel, FoundryDiodeModel};
 mod tabulated;
 pub use tabulated::TabulatedPassive;
@@ -168,6 +170,10 @@ pub trait DeviceEval: Send + Sync {
         // This implementation has no power-law sources at any bias.
         zams_api::noise::report_declaration(NoiseCapability::WhiteOnly);
         Ok(Vec::new())
+    }
+    /// Distinguish intrinsic model flicker from explicit behavioral injections.
+    fn model_flicker(&self) -> bool {
+        false
     }
     /// Bias-independent spectral support for white-only analyses.
     fn noise_capability(&self) -> NoiseCapability {

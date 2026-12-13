@@ -17,6 +17,7 @@ pub(crate) struct Options {
     period: Option<f64>,
     start: f64,
     max_newton: usize,
+    workers: usize,
 }
 
 pub(super) fn start(flags: &BTreeMap<String, String>) -> Result<f64> {
@@ -29,6 +30,13 @@ pub(super) fn start(flags: &BTreeMap<String, String>) -> Result<f64> {
 
 impl Options {
     pub fn parse(flags: &BTreeMap<String, String>) -> Result<Self> {
+        Self::with_probe(flags, None)
+    }
+
+    pub(super) fn with_probe(
+        flags: &BTreeMap<String, String>,
+        card: Option<&String>,
+    ) -> Result<Self> {
         if flags
             .get("--method")
             .is_some_and(|m| !m.eq_ignore_ascii_case("trbdf2"))
@@ -41,9 +49,10 @@ impl Options {
         }
         let start = start(flags)?;
         Ok(Self {
-            probe: Probe::parse(flags.get("--probe").ok_or("missing --probe")?)?,
+            probe: Probe::parse(flags.get("--probe").or(card).ok_or("missing --probe")?)?,
             period,
             start,
+            workers: super::shooting_workers(flags)?,
             max_newton: flags.get("--max-newton").map_or(Ok(12), |s| s.parse())?,
         })
     }
@@ -62,6 +71,7 @@ impl Options {
         if self.start >= stop {
             return Err("--start must precede the .tran stop time".into());
         }
+        config.osdi_workers = self.workers;
         config.method = Method::TrBdf2;
         config.adaptive = false;
         if let Some(period) = self.period {

@@ -29,7 +29,7 @@ The release script checks these Icarus 12.0 results at every listed queue depth.
 | --- | --- | --- | --- | ---: |
 | Sync | 1 | `b653ef0ad5936fc2` | `dec20208449f1e25` | 40,001 |
 | SAR | 1, 8, 64 | `ca1a3cd593154e3f` | `5082db04b466433d` | 32,263 |
-| PLL | 1, 8, 64 | `d829489eee70c227` | `1211dbe08afbc247` | 48,338 |
+| PLL | 1, 8, 64 | `d829489eee70c227` | `1c6a5b4dc20730df` | 48,338 |
 
 Two checks reproduced the changed hashes without the Icarus scheduler. For sync, `replay_recorded_da` drove the request low at tick 0 and toggled it every nanosecond through tick 20,000. For the PLL, `run_cp_pll_standalone` with VCO driver net 8 reproduced both hashes and the locked frequency of 2,399,999,838.105670452 Hz. Replaying its trace with the two initial low drives from the SV harness also reproduced the boundary count.
 

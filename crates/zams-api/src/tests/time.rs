@@ -57,3 +57,41 @@ fn signed_differences_preserve_subtick_offsets_across_the_entire_range() {
         -(ONE_TICK as f64)
     );
 }
+
+#[test]
+fn receiver_deadline_at_large_femtosecond_offset() {
+    let deadline = PhysTime::from_sec(10e-6 + 10e-12, 1e-15).unwrap();
+    let expected = PhysTime::at(SvTick(10_000_010_000));
+    for origin in [PhysTime(0), PhysTime::at(SvTick(1 << 54))] {
+        let at = PhysTime(origin.0 + deadline.0);
+        assert_eq!(at.receiver_deadline(origin).0, origin.0 + expected.0);
+    }
+}
+
+#[test]
+fn receiver_deadlines_round_only_within_conversion_error() {
+    for tick in [1e-9, 1e-12, 1e-13, 1e-14, 1e-15, 0.3] {
+        let deadline = |sec| {
+            PhysTime::from_sec(sec, tick)
+                .unwrap()
+                .receiver_deadline(PhysTime(0))
+        };
+        for (a, b) in [(3, 2), (12, 6), (13, 7), (120, 81)] {
+            let seconds = a as f64 * tick + b as f64 * tick;
+            let exact = PhysTime::at(SvTick(a + b));
+            assert_eq!(deadline(seconds), exact);
+            assert!(deadline(seconds + 1e-8 * tick) > exact);
+            assert!(deadline(seconds - 1e-8 * tick) < exact);
+        }
+    }
+    let epoch = PhysTime::from_tick_and_frac(1 << 54, 1 << 63);
+    let at = PhysTime(epoch.0 + PhysTime::from_sec(3e-12 + 1.5e-12, 1e-12).unwrap().0);
+    assert_eq!(
+        at.receiver_deadline(epoch),
+        PhysTime::at(SvTick((1 << 54) + 5))
+    );
+    let large = PhysTime::from_tick_and_frac(1 << 50, 1 << 62);
+    assert_eq!(large.receiver_deadline(PhysTime(0)), large);
+    let exact = PhysTime(ONE_TICK + 1);
+    assert_eq!(exact.receiver_deadline(PhysTime(1)), exact);
+}

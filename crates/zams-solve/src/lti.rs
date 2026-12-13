@@ -610,6 +610,11 @@ impl Circuit {
                         }
                     }
                     if top_k != 0 {
+                        for (i, t) in native.iter().enumerate() {
+                            if t.drain_gate.is_some() {
+                                labels.push(format!("osdi[{i}].corl").into());
+                            }
+                        }
                         labels.extend(
                             (0..circuit.channels.len()).map(|i| format!("channel[{i}]").into()),
                         );
@@ -635,8 +640,8 @@ impl Circuit {
                             .map(|src| contribute(src.p, src.n, src.density(hz)))
                             .sum();
                         power += if scalar {
-                            circuit.native_noise_power(bias, hz, |p, n| {
-                                transfer(circuit.residual_row(p), circuit.residual_row(n))
+                            circuit.native_noise_power(bias, hz, |r| {
+                                value(&h, circuit.noise_tape_row(r))
                             })?
                         } else {
                             let psds = native
@@ -647,6 +652,13 @@ impl Circuit {
                                 .map(|(&(p, n), &psd)| contribute(p, n, psd))
                                 .fold(0., |sum, power| sum + power)
                         };
+                        for pair in native.iter().filter_map(|t| t.drain_gate) {
+                            let p = circuit.pair_transfer(pair, &h, hz).norm2();
+                            if top_k != 0 {
+                                contributions.push((contributions.len(), p));
+                            }
+                            power += p;
+                        }
                         for (channel, s) in circuit.channels.iter().zip(scattering) {
                             let modes = channel.noise_modes(s, circuit.core.temperature)?;
                             let channel_power = modes
@@ -691,7 +703,11 @@ impl Circuit {
         })
     }
 
-    fn noise_tape_row(&self, row: u32) -> Node {
+    fn pair_transfer(&self, pair: zams_osdi::DrainGate, h: &[Z], hz: f64) -> Z {
+        crate::noise::PairGain::new(pair, |r| value(h, self.noise_tape_row(r))).at(hz)
+    }
+
+    pub(crate) fn noise_tape_row(&self, row: u32) -> Node {
         if row == zams_osdi::abi::GROUND {
             GROUND
         } else {
@@ -742,7 +758,16 @@ impl Circuit {
     fn noise_at_bias(
         &self,
         bias: &[f64],
+        labels: Option<&mut Vec<Arc<str>>>,
+    ) -> Result<Vec<BiasNoise>> {
+        self.bias_sources(bias, labels, true)
+    }
+
+    fn bias_sources(
+        &self,
+        bias: &[f64],
         mut labels: Option<&mut Vec<Arc<str>>>,
+        model_flicker: bool,
     ) -> Result<Vec<BiasNoise>> {
         let thermal = |r| crate::device::thermal_noise(self.core.temperature, r);
         let mut sources = Vec::new();
@@ -792,7 +817,7 @@ impl Circuit {
         }
         for (i, d) in self.core.diodes.iter().enumerate() {
             let current = d.current(bias);
-            let flicker = if d.kf == 0. {
+            let flicker = if !model_flicker || d.kf == 0. {
                 0.
             } else {
                 d.kf * current.abs().powf(d.af)
@@ -818,6 +843,9 @@ impl Circuit {
                     PowerLaw::default(),
                     format_args!("device[{i}].source[{j}]"),
                 )?;
+            }
+            if !model_flicker && d.0.model_flicker() {
+                continue;
             }
             for (j, (p, n, law)) in d
                 .flicker_sources(&local, bias.len())?

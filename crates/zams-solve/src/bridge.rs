@@ -350,6 +350,10 @@ impl Timeline {
     }
 
     fn physical(&self, t: f64) -> Result<PhysTime> {
+        self.project_time(t, false)
+    }
+
+    fn project_time(&self, t: f64, receiver: bool) -> Result<PhysTime> {
         // Preserve the exact host endpoint when the finite noise limit rounds
         // to solver seconds and back to a neighbouring fixed-point stamp.
         let index = self
@@ -363,11 +367,22 @@ impl Timeline {
         if let Some(stop) = stop.filter(|&s| t == self.seconds(s)) {
             return Ok(stop);
         }
-        self.origin
+        let offset = if receiver {
+            PhysTime::receiver_offset(t, self.tick_sec)?
+        } else {
+            PhysTime::from_sec(t, self.tick_sec)?
+        };
+        let time = self
+            .origin
             .0
-            .checked_add(PhysTime::from_sec(t, self.tick_sec)?.0)
+            .checked_add(offset.0)
             .map(PhysTime)
-            .ok_or_else(|| error("physical time overflow"))
+            .ok_or_else(|| error("physical time overflow"))?;
+        Ok(if receiver {
+            time.receiver_deadline(self.origin)
+        } else {
+            time
+        })
     }
     fn floor(&self, t: PhysTime) -> &Mark {
         std::iter::once(&self.anchor)
@@ -731,7 +746,9 @@ impl Timeline {
     ) -> Result<Vec<Queued>> {
         let mut queue = Vec::new();
         for event in events {
-            let at = self.physical(event.time)?.clamp(start, end);
+            let at = self
+                .project_time(event.time, event.norton_sample.is_none())?
+                .clamp(start, end);
             if self.stop.is_some_and(|stop| at > stop)
                 || self
                     .delivered

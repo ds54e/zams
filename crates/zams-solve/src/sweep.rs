@@ -56,10 +56,15 @@ pub struct AcPoint {
 
 // Indexed grids avoid accumulated roundoff. Snap only an on-grid endpoint
 // whose interval count rounded slightly away from an integer.
-fn intervals(span: f64) -> Result<(usize, bool)> {
+fn validate_span(span: f64) -> Result<()> {
     if !(0.0..((1_u64 << 53) as f64).min(usize::MAX as f64)).contains(&span) {
         return Err(error("unrepresentable sweep size"));
     }
+    Ok(())
+}
+
+fn log_intervals(span: f64) -> Result<(usize, bool)> {
+    validate_span(span)?;
     let nearest = span.round();
     let aligned = (span - nearest).abs() <= 4. * f64::EPSILON * span;
     Ok((
@@ -81,11 +86,24 @@ impl DcSweep {
             return Err(error("invalid DC sweep"));
         }
         let delta = stop - start;
-        intervals(if delta.is_finite() {
+        let span = if delta.is_finite() {
             delta / step
         } else {
             stop / step - start / step
-        })
+        };
+        validate_span(span)?;
+        // Subtraction can lose most of the significant bits at a large DC
+        // offset. Budget roundoff in source units, scaling before addition
+        // to avoid overflow, and never snap a substantial fraction of a step.
+        let nearest = span.round();
+        let eps = f64::EPSILON;
+        let tolerance = (eps * start.abs() + eps * stop.abs() + (eps * nearest) * step.abs())
+            .min(step.abs() / 8.);
+        let aligned = nearest > 0. && (step.mul_add(nearest, start) - stop).abs() <= tolerance;
+        Ok((
+            if aligned { nearest } else { span.floor() } as usize,
+            aligned,
+        ))
     }
 
     /// Applied source values in continuation order, including an on-grid stop.
@@ -165,7 +183,7 @@ impl AcSweep {
         } else {
             self.stop.ln() - self.start.ln()
         };
-        let (n, aligned) = intervals(log_range / log_base * self.points as f64)?;
+        let (n, aligned) = log_intervals(log_range / log_base * self.points as f64)?;
         grid(n + 1, true, |k| {
             if k == 0 {
                 return self.start;
@@ -435,6 +453,44 @@ mod tests {
         assert!(values(0., 1., 0.).is_err());
         assert!(values(0., f64::NAN, 1.).is_err());
         assert!(values(1e16, 1e16 + 4., 1.).is_err());
+    }
+
+    #[test]
+    fn dc_decimal_grids_snap_only_roundoff_at_the_stop() -> Result<()> {
+        let sweep = |start, stop, step| DcSweep {
+            source: "v1".into(),
+            start,
+            stop,
+            step,
+        };
+        for (a, b, h) in [
+            (1.1, 1.2, 0.05),
+            (1.2, 1.1, -0.05),
+            (1e12 + 0.1, 1e12 + 0.2, 0.05),
+        ] {
+            let grid = sweep(a, b, h).values()?;
+            assert_eq!(grid, [a, h.mul_add(1., a), b]);
+            assert_eq!(sweep(a, a + h * 0.1, h).values()?, [a]);
+            assert_eq!(sweep(a, a + h * 0.75, h).values()?, [a]);
+        }
+        for h in [0.05, -0.05] {
+            let start = 1.1;
+            let stop = start + 2. * h;
+            let before = sweep(start, stop - h * 1e-10, h).values()?;
+            assert_eq!(before.len(), 2);
+            let after = sweep(start, stop + h * 1e-10, h).values()?;
+            assert_eq!(after[2], stop);
+        }
+        assert_eq!(sweep(1e15, 1e15 + 1.75, 1.).values()?.len(), 2);
+        let c = crate::parse_netlist("V1 x 0 0\nV2 y 0 0")?;
+        let outer = DcSweep {
+            source: "v2".into(),
+            ..sweep(1.2, 1.1, -0.05)
+        };
+        let points = c.dc_sweep_nested(&sweep(1.1, 1.2, 0.05), &outer, &Backend::Auto)?;
+        assert_eq!(points.len(), 9);
+        assert_eq!((points[8].inner, points[8].outer), (1.2, 1.1));
+        Ok(())
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use zams_solve::{Simulator, TralConfig, GROUND};
+use zams_solve::{voltage, Simulator, TralConfig, GROUND};
 use zams_vams::typed::Capabilities;
 
 const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE)|i(BRANCH)'] [OPTIONS]
@@ -23,16 +23,19 @@ Sweep axes precede time in waveform columns and label each JSON run.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
   --wave-out FILE      Write binary samples (default: compressed indexed XWF2)
   --wave-grid print|accepted   Record print samples (default) or initial bias and accepted endpoints
+                       Accepted jumps keep both values at the same timestamp
   --wave-format FORMAT Select xwf1 or xwf2 (default)
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
   --restore FILE       Alias for --restart
-  --noise-fmax HZ      Hold one white current draw per 1/(2*fmax) seconds (up to 1e7 cells)
+  --noise-fmax HZ      Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells)
   --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
   --noise-scale K      Nonnegative current amplitude multiplier (default 1)
   .trannoise fmax=HZ [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
-  Transient noise requires white sources.
+  --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
+                       Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
+                       Sources include diode KF, typed flicker_noise and pinned PSP103 (swgeo=1).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE    Stamp a DSPF or SPEF RC extraction into the circuit
   --vams FILE          Compile and load a module instantiated by the deck
@@ -69,6 +72,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--restore",
             "--noise-fmax",
             "--noise-seed",
+            "--noise-flicker",
             "--noise-scale",
             "--parasitics",
             "--param-seed",
@@ -269,9 +273,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let circuit = deck.circuit()?;
         let (mut config, mut four) = measurement_config(&deck, &circuit, &flags, stop)?;
+        let flicker = deck.flicker_enabled(&flags)?;
         if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
+            let kind = if flicker { "white + flicker" } else { "white" };
             eprintln!(
-                "transient white noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
+                "transient {kind} noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
                 0.5 / fmax,
                 config.noise_scale
             );
@@ -392,18 +398,24 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             Ok(())
         };
-        let endpoint = |row: &mut [f64], sim: &Simulator| {
-            row[coords.len()] = sim.time;
+        let endpoint = |row: &mut [f64], time: f64, state: &[f64]| {
+            let mut changed = row[coords.len()] != time;
+            row[coords.len()] = time;
             for (value, &node) in row[coords.len() + 1..].iter_mut().zip(&nodes) {
-                *value = sim.voltage(node);
+                let next = voltage(state, node);
+                changed |= *value != next;
+                *value = next;
             }
+            changed
         };
         // A restored endpoint belongs to the previous recording. At tstop it
         // already satisfies the endpoint check and the suffix has zero rows.
         let mut last_sample = flags.contains_key("--restart").then_some(sim.time);
-        if accepted_grid && last_sample.is_none() {
-            endpoint(&mut row, &sim);
-            emit(&row)?;
+        if accepted_grid {
+            endpoint(&mut row, sim.time, &sim.x);
+            if last_sample.is_none() {
+                emit(&row)?;
+            }
             last_sample = Some(sim.time);
         }
         // Sample the solver's accepted trajectory without forcing a Newton step at
@@ -435,8 +447,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     }
                     pending.save(sim, measurements)?;
                     if accepted_grid {
-                        endpoint(&mut row, sim);
-                        emit(&row)?;
+                        for (time, state) in crate::measure::accepted_samples(step, sim) {
+                            if endpoint(&mut row, time, state) {
+                                emit(&row)?;
+                            }
+                        }
                         last_sample = Some(step.end);
                         return Ok(());
                     }
@@ -522,14 +537,28 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             } else {
                 format!(r#","four":[{}]"#, spectra.join(","))
             };
-            let metadata = if axes.is_empty() {
+            let mut metadata = if axes.is_empty() {
                 String::new()
             } else {
                 format!(",\"step\":{point},\"parameters\":{{{coordinate_json}}}")
             };
+            if flicker {
+                write!(
+                    metadata,
+                    r#","trannoise":{{"flicker":true,"fmax_hz":{},"seed":{},"scale":{}}}"#,
+                    sim.config.noise_fmax.unwrap(),
+                    sim.config.white_noise_seed.unwrap(),
+                    sim.config.noise_scale
+                )?;
+            }
+            let schema = if axes.is_empty() {
+                crate::JSON_V1_PREFIX
+            } else {
+                ""
+            };
             reports.push(format!(
-            "{{\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{measures}{four}}}"
-        ));
+                "{{{schema}\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{measures}{four}}}"
+            ));
         }
         eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
     }
@@ -544,7 +573,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let report = if axes.is_empty() {
             format!("{}\n", reports[0])
         } else {
-            format!("{{\"runs\":[{}]}}\n", reports.join(","))
+            format!(
+                "{{{}\"runs\":[{}]}}\n",
+                crate::JSON_V1_PREFIX,
+                reports.join(",")
+            )
         };
         if dest == "-" {
             io::stdout().lock().write_all(report.as_bytes())?;

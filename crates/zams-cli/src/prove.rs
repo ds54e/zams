@@ -256,7 +256,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let white_seed = s.white_seed.map_or("null".into(), |v| v.to_string());
     let result = format!(
-        r#"{{
+        r#"{{{schema}
   "type":"ProveReport",
   "tier":"{tier:?}",
   "probability":{probability},
@@ -280,6 +280,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     "xezim_signed_v":{fail:e},"ngspice_signed_v":{ng_fail:e},"oracle":"ngspice-47","ngspice_verified":true}}
 }}
 "#,
+        schema = crate::JSON_V1_PREFIX,
         lo = boundary.pass,
         hi = boundary.fail,
         sigma = s.sigma,

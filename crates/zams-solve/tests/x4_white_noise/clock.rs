@@ -799,3 +799,76 @@ fn clocked_psp103_flicker() -> std::result::Result<(), Box<dyn std::error::Error
     assert_eq!(run(1)?, run(20)?);
     Ok(())
 }
+
+#[test]
+fn clamped_capacitor_keeps_charge_across_noise_cells() -> Result<()> {
+    let run = |method, seed, workers, ramp| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let v = b.node("clamp");
+        let load = b.node("load");
+        let drive = if ramp {
+            Source::Pwl(vec![(0., 0.), (1e-9, 1.), (2e-9, 0.)])
+        } else {
+            Source::Dc(0.)
+        };
+        let branch = b.voltage(v, GROUND, drive.clone());
+        let cap = if ramp { 1e-9 } else { 1e-12 };
+        b.capacitor(v, GROUND, cap);
+        b.resistor(v, load, 1000.);
+        b.capacitor(load, GROUND, 1e-12);
+        b.resistor(load, GROUND, 1000.);
+        let cfg = Config {
+            method,
+            osdi_workers: workers,
+            noise_fmax: Some(1e9),
+            white_noise_seed: Some(seed),
+            initial_step: 1e-11,
+            max_step: 1e-10,
+            adaptive: false,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        let mut trace = Vec::new();
+        for cell in 1..=6 {
+            let end = f64::from(cell) * 0.5e-9;
+            sim.advance(end)?;
+            let expected = drive.value(end);
+            assert!((sim.voltage(v) - expected).abs() <= 1e-14 * expected.abs());
+            assert!(
+                (sim.accepted_charge()[v.0] - cap * expected).abs() <= 1e-14 * cap * expected.abs()
+            );
+            assert_ne!(sim.voltage(branch), 0.);
+            trace.push((
+                sim.trajectory_hash,
+                sim.voltage(branch).to_bits(),
+                sim.voltage(load).to_bits(),
+            ));
+        }
+        Ok(trace)
+    };
+    for method in METHODS {
+        for ramp in [false, true] {
+            for seed in 0..32 {
+                assert_eq!(
+                    run(method, seed, 1, ramp)?,
+                    run(method, seed, 20, ramp)?,
+                    "{method:?}, seed {seed}"
+                );
+            }
+            assert_ne!(run(method, 0, 1, ramp)?, run(method, 1, 1, ramp)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn clamped_capacitor_still_rejects_conflicting_charge() -> Result<()> {
+    let c = parse_netlist("V1 v 0 0\nC1 v 0 1p\nR1 v 0 1k")?;
+    let mut q = c.charges(&c.initial())?;
+    q[c.node("v").unwrap().0] = 1e-18;
+    let err = c
+        .jump_with_charge(0., &c.initial(), &q, &linear::Backend::Auto)
+        .unwrap_err();
+    assert!(err.to_string().contains("incompatible charge"), "{err}");
+    Ok(())
+}

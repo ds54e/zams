@@ -385,6 +385,8 @@ mod tests {
             text: "statistics { process { vary w dist=lnorm std=5 percent=yes vary r dist=lnorm std=5 percent=yes } }".into(),
             spice: false,
             origin,
+            inline: None,
+            primary: false,
             outer: None,
         }];
         let stats = Statistics::take(&mut lines)?.unwrap();

@@ -255,7 +255,9 @@ impl Fixture {
         let mut scan = args.to_vec();
         scan.push("--no-prune");
         assert_eq!(pruned, self.success(&scan), "{args:?}");
-        json::parse(std::str::from_utf8(&pruned).unwrap())
+        let report = json::parse(std::str::from_utf8(&pruned).unwrap());
+        assert_eq!(report["schema_version"].number(), 1.);
+        report
     }
 }
 
@@ -618,6 +620,34 @@ fn post_queries_require_a_run_and_canonicalize_differential_probe_names() {
 }
 
 #[test]
+fn four_accepts_a_complete_millisecond_at_a_large_time_offset() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "x"]);
+    for i in 0..=16 {
+        let u = f64::from(i) / 16.;
+        w.row(&[1000. + u * 1e-3, u]).unwrap();
+    }
+    w.finish().unwrap();
+    let args = [
+        "four",
+        "wave",
+        "--probe",
+        "x",
+        "--harmonics",
+        "1",
+        "--fundamental",
+    ];
+    let report = f.post(&[&args[..], &["1000"]].concat());
+    let bins = report["harmonics"].array();
+    assert!((bins[0]["amplitude"].number() - 0.5).abs() < 1e-10);
+    assert!((bins[1]["amplitude"].number() - 1. / std::f64::consts::PI).abs() < 1e-10);
+
+    let short = f.run(&[&args[..], &["999.999"]].concat());
+    assert!(!short.status.success());
+    assert!(String::from_utf8_lossy(&short.stderr).contains("complete fundamental period"));
+}
+
+#[test]
 fn four_uses_requested_period_at_large_absolute_times_and_rejects_sparse_samples() {
     let f = Fixture::new();
     let mut w = f.writer("wave", &["time_s", "x"]);
@@ -878,4 +908,95 @@ fn sub_ps_event_header_scales_vcd_and_decimal_pulse_checks() {
     assert!(String::from_utf8_lossy(&cmd("0.0026").stderr).contains("high pulse"));
     fs::write(&path, log.replace("tick_fs=10", "tick_fs=2")).unwrap();
     assert!(String::from_utf8_lossy(&cmd("0.025").stderr).contains("tick_fs header"));
+}
+
+#[test]
+fn accepted_switch_records_incoming_and_settled_values_at_the_same_time() {
+    let f = Fixture::new();
+    let cards = [
+        "tran incoming find v(out) at=1",
+        "tran hit when v(out)=0.25 rise=1",
+        "tran delay trig at=0.25 targ v(out) val=0.4 rise=1",
+        "tran area integ v(out)",
+        "tran peak max v(out)",
+    ];
+    for stop in [1, 2] {
+        let mut deck = format!(
+            "switch
+V1 rail 0 1
+V2 gate 0 pwl(0 0 2 2)
+S1 rail out gate 0 sw1
+.model sw1 sw(ron=1k roff=1meg vt=0.75 vh=0.25)
+R1 out 0 1k
+.tran 0.125 {stop}\n"
+        );
+        for card in cards {
+            deck.push_str(&format!(".meas {card}\n"));
+        }
+        fs::write(f.0.join("switch.sp"), deck).unwrap();
+        let sim = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args([
+                "sim",
+                "--netlist",
+                "switch.sp",
+                "--probe",
+                "v(out)",
+                "--wave-out",
+                "wave",
+                "--wave-grid",
+                "accepted",
+                "--json-out",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sim.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sim.stderr)
+        );
+        let online = json::parse(std::str::from_utf8(&sim.stdout).unwrap());
+        assert!((online["measurements"]["hit"].number() - 1.).abs() < 1e-12);
+        for card in cards {
+            let name = card.split_whitespace().nth(1).unwrap();
+            let post = f.post(&["meas", "wave", "--meas", card]);
+            assert_eq!(
+                post["measurements"][name].number(),
+                online["measurements"][name].number(),
+                "{card}"
+            );
+        }
+    }
+}
+
+#[test]
+fn voltage_only_vcd_preserves_clipped_samples_and_validates_events() {
+    let f = Fixture::new();
+    let mut w = f.writer("trace", &["time_s", "v(a)", "v(b)"]);
+    for (ps, value) in [(0., 1.25), (2., -0.5), (4., 0.)] {
+        w.row(&[ps * 1e-12, 3., value]).unwrap();
+    }
+    w.finish().unwrap();
+    let events = f.0.join("edges");
+    let base = [
+        "export", "trace", "--format", "vcd", "--events", "edges", "--probe",
+    ];
+    for log in ["", "#tick_fs=10\n"] {
+        fs::write(&events, log).unwrap();
+        let out = f.success(&[&base[..], &["v(b)", "--start", "1e-12", "--end", "3e-12"]].concat());
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("v(a)") && text.contains("$var real 64 s2 \\v(b) $end"));
+        assert!(
+            text.ends_with("#1000\nr1.25e0 s2\n#2000\nr-5e-1 s2\n#3000\n"),
+            "{text}"
+        );
+        assert!(!f.run(&[&base[..], &["time_s"]].concat()).status.success());
+    }
+    fs::write(events, "#tick_fs=10\n0.0000000000000000\ta2d\tb\t1\n").unwrap();
+    let bad = f.run(&[&base[..], &["v(b)"]].concat());
+    assert!(
+        !bad.status.success()
+            && String::from_utf8_lossy(&bad.stderr).contains("unknown boundary pin")
+    );
 }

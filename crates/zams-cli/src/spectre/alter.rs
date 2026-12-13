@@ -120,8 +120,8 @@ fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
         return Some("dc");
     }
     [
-        "dc", "dcmatch", "acmatch", "tran", "ac", "sp", "stb", "tf", "xf", "hb", "noise", "pac",
-        "hbac", "hbxf", "hbnoise", "qpac", "qpxf", "sens",
+        "dc", "dcmatch", "acmatch", "hbmatch", "tran", "ac", "sp", "stb", "tf", "xf", "pz", "hb",
+        "noise", "pac", "hbac", "hbxf", "hbnoise", "pnoise", "qpac", "qpxf", "sens",
     ]
     .into_iter()
     .find(|k| {
@@ -156,8 +156,10 @@ impl EpochScope {
 pub(super) fn epochs(
     flat: Flat,
     wanted: Option<&str>,
-    mut compile: impl FnMut(usize, Vec<Line>) -> Result<()>,
+    only: Option<usize>,
+    mut compile: impl FnMut(usize, Vec<Line>, &[Line]) -> Result<()>,
 ) -> Result<()> {
+    let structural = !flat.conditions.path.is_empty();
     let mut state = Vec::new();
     let mut steps = vec![Step::default()];
     let mut group = None::<SourceLine>;
@@ -166,7 +168,18 @@ pub(super) fn epochs(
     for line in &flat.lines {
         if depth.top_level(line) {
             let (cmd, tail) = split(&line.text);
-            if cmd == "subckt" || (line.spice && cmd.eq_ignore_ascii_case(".subckt")) {
+            // SPICE grid coordinates are bound after structural selection.
+            // Only native sweep rows are available when replaying an epoch.
+            if structural && line.spice && cmd.eq_ignore_ascii_case(".step") {
+                return Err(format!(
+                    "{}: .step with structural if and alter is unsupported, use Spectre sweep",
+                    line.origin
+                )
+                .into());
+            }
+            if matches!(cmd, "subckt" | "model")
+                || (line.spice && matches!(cmd.to_ascii_lowercase().as_str(), ".subckt" | ".model"))
+            {
                 if let Some(name) = fields(tail)?.first() {
                     scope.cells.insert(name.to_ascii_lowercase());
                 }
@@ -274,15 +287,33 @@ pub(super) fn epochs(
     let scheduled = steps.iter().skip(1).any(|step| !step.analyses.is_empty());
     let base_analyses = steps[0].analyses.clone();
     let mut compiled = false;
+    // Keep just the parameter overlays for structural re-selection. Copying
+    // the entire environment would leak defaults from the original branch.
+    let mut overrides = Vec::new();
     for (index, step) in steps.into_iter().enumerate() {
+        // When replaying a structural branch, later overlays belong to
+        // other epochs and can refer to different declarations.
+        if only.is_some_and(|target| index > target) {
+            break;
+        }
         for change in step.changes {
             if change.section.is_some() {
+                if structural {
+                    return Err(format!(
+                        "{}: section changes with structural if and alter are unsupported",
+                        change.origin()
+                    )
+                    .into());
+                }
                 replace_section(&mut state, &mut slots, change)?;
             } else {
                 let line = &change.lines[0];
-                apply(&mut state, line, &scope.cells)
+                apply(&mut state, line, &scope.cells, &mut overrides)
                     .map_err(|e| located(Some(&line.origin), e))?;
             }
+        }
+        if only.is_some_and(|target| index != target) {
+            continue;
         }
         let analyses = if scheduled {
             &step.analyses
@@ -305,7 +336,7 @@ pub(super) fn epochs(
             .chain(analyses)
             .cloned()
             .collect();
-        compile(index, lines)?;
+        compile(index, lines, &overrides)?;
         compiled = true;
     }
     if !compiled {
@@ -475,7 +506,16 @@ fn update(
         }
         // Inherited file operands keep resolving relative to their declaring card.
         let inherited_file = params.contains("file") && !patch.contains("file");
-        params.0.extend(patch.0);
+        for (key, value) in patch.0 {
+            // Only the patch uses Spectre units. Inherited SPICE literals
+            // retain their original meaning (in particular, M is milli).
+            let value = if line.spice {
+                Params::model_value(&key, value)?
+            } else {
+                value
+            };
+            params.0.insert(key, value);
+        }
         line.text = format!("{a} {b} {c} {}", assignments(params));
         if !inherited_file {
             line.origin = at.origin.clone();
@@ -493,6 +533,7 @@ fn parameter(
     value: &str,
     at: &Line,
     must_exist: bool,
+    overrides: &mut Vec<Line>,
 ) -> Result<()> {
     let mut depth = ScopeDepth::default();
     let mut slot = None;
@@ -526,6 +567,7 @@ fn parameter(
         text: format!("parameters {name}={value}"),
         ..at.clone()
     };
+    overrides.push(card.clone());
     if let Some((i, j)) = slot {
         state[i].lines.insert(j + 1, card);
     } else if must_exist {
@@ -536,7 +578,12 @@ fn parameter(
     Ok(())
 }
 
-fn apply(state: &mut Vec<Chunk>, line: &Line, cells: &BTreeSet<String>) -> Result<()> {
+fn apply(
+    state: &mut Vec<Chunk>,
+    line: &Line,
+    cells: &BTreeSet<String>,
+    overrides: &mut Vec<Line>,
+) -> Result<()> {
     if line.spice {
         return Err("expected a Spectre declaration in altergroup".into());
     }
@@ -568,7 +615,7 @@ fn apply(state: &mut Vec<Chunk>, line: &Line, cells: &BTreeSet<String>) -> Resul
         if key == "temp" {
             card.text = format!("alterOptions options temp={value}");
         } else {
-            return parameter(state, &key, &value, line, true);
+            return parameter(state, &key, &value, line, true, overrides);
         }
     } else {
         let words = fields(&line.text)?;
@@ -585,7 +632,7 @@ fn apply(state: &mut Vec<Chunk>, line: &Line, cells: &BTreeSet<String>) -> Resul
                         .0
                         .get(&name.to_ascii_lowercase())
                         .ok_or_else(|| format!("invalid parameter assignment at {name}"))?;
-                    parameter(state, name, value, line, false)?;
+                    parameter(state, name, value, line, false, overrides)?;
                 }
                 return Ok(());
             }

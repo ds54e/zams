@@ -9,6 +9,9 @@ zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
   --connect crates/zams-cli/tests/cosim/map.json
 ```
 
+Connect maps accept an optional top-level `"schema_version": 1`. Omitting it
+preserves the v0.2.0 format. Any other version or type is an error.
+
 The analog deck can use SPICE or Spectre syntax. Its transient analysis supplies
 the stop time as a whole number of boundary ticks. The generated SystemVerilog harness
 instantiates the module named by `--top` and connects its ordinary named ports.
@@ -41,7 +44,7 @@ optional ADC metrics, and the trajectory and event hashes. Each point uses the
 same seeds as a standalone run. Icarus and Xezim compile the harness once and
 start a fresh simulation at each point, including points with different stop times.
 
-Use `--format json` for a `columns` and `rows` object. Unresolved measurements
+Use `--format json` for an object with `schema_version` set to 1, `columns` and `rows`. Unresolved measurements
 produce empty CSV fields or JSON nulls. The table is published after every
 point succeeds. Recording and checkpoint options apply to single-point runs.
 

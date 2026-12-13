@@ -186,6 +186,20 @@ mod tests {
     }
 
     #[test]
+    fn unequal_modes_inside_the_kurtosis_threshold_leave_an_open_eye() {
+        // In ps, the 80:20 mix has excess kurtosis 0.248 < sqrt(24/100).
+        let mut samples: Vec<_> = (0..100)
+            .map(|i| (if i % 5 == 0 { 100. } else { -100. }) + if i % 2 == 0 { 5. } else { -5. })
+            .collect();
+        let (dj, rj) = fit(&mut samples);
+        assert!((dj - 200.).abs() < 1e-12);
+        assert!((rj - 5.).abs() < 1e-12);
+        let (_, width) = opening(dj, rj, 1000., 1., 1e-12).unwrap();
+        assert!((width - 730.63).abs() < 0.01);
+        assert!(opening(0., 6425_f64.sqrt(), 1000., 1., 1e-12).is_err());
+    }
+
+    #[test]
     fn both_walls_contribute_near_the_floor() {
         // Independently evaluated with erfc at both walls and both modes.
         let (_, width) = opening(0.24, 0.18, 1., 0.5, 0.01).unwrap();

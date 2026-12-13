@@ -477,9 +477,8 @@ endmodule
     assert_eq!(reparsed.content_hash(), out.manifest.content_hash());
 }
 
-#[test]
-fn connectrules_selection_and_parameter_override_precedence() {
-    let src = format!(
+fn two_connectrules() -> String {
+    format!(
         r#"{STD_DISCIPLINES}
 connectmodule L2E_fast(input logic d, output electrical a);
   parameter real vsup = 1.8;
@@ -502,7 +501,21 @@ module top;
   rcv u1(.a(sig));
 endmodule
 "#
-    );
+    )
+}
+
+#[test]
+fn default_connectrules_follow_declaration_order() {
+    // cr_low_v precedes the lexicographically smaller cr_high_v.
+    let default = compile_vams(&two_connectrules(), &Default::default()).unwrap();
+    assert_eq!(default.inserted_connectmodules.len(), 1);
+    let params = &default.inserted_connectmodules[0].params;
+    assert_eq!((params["vsup"], params["rout"]), (1.1, 25.0));
+}
+
+#[test]
+fn connectrules_selection_and_parameter_override_precedence() {
+    let src = two_connectrules();
     let opts = ElaborateOptions {
         connectrules: Some("cr_high_v".into()),
         ..Default::default()

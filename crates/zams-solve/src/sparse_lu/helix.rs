@@ -312,20 +312,19 @@ impl HelixLu {
             };
             if self.workers > 1 && n >= 2048 {
                 let mut rest = &mut self.input[..];
-                let mut jobs: Vec<_> = self
-                    .scaled_input_changed
-                    .chunks_mut(512)
-                    .enumerate()
-                    .map(|(id, flags)| {
-                        let first = id * 512;
-                        let (data, tail) = std::mem::take(&mut rest)
-                            .split_at_mut(ptr[first + flags.len()] - ptr[first]);
-                        rest = tail;
-                        (first, flags, data)
-                    })
-                    .collect();
-                parallel_batches(&mut jobs, self.workers, |(j, flags, data)| {
-                    group(*j, flags, data);
+                let jobs =
+                    self.scaled_input_changed
+                        .chunks_mut(512)
+                        .enumerate()
+                        .map(|(id, flags)| {
+                            let first = id * 512;
+                            let (data, tail) = std::mem::take(&mut rest)
+                                .split_at_mut(ptr[first + flags.len()] - ptr[first]);
+                            rest = tail;
+                            (first, flags, data)
+                        });
+                crate::linear::parallel_jobs(jobs, self.workers, |(j, flags, data)| {
+                    group(j, flags, data);
                     Ok(())
                 })?;
             } else {
@@ -435,7 +434,9 @@ impl HelixLu {
             // Static panels have immutable pivots. Once they need a numerical
             // fallback, its first pivots must be independent of earlier stages.
             let repivot = factor || stage_entry || !self.fallback;
-            lu.update_stage(if repivot { 4 } else { 0 }, |s| value(src[s]))?;
+            // Within a stage, monitor pivot health without forcing the
+            // fresh-factor tie break on every off-diagonal pivot.
+            lu.update_stage(if repivot { 4 } else { 1 }, |s| value(src[s]))?;
             self.stats.nnz_off_block = 0;
             self.stats.factor_calls += lu.stats.factor_calls - before.factor_calls;
             self.stats.refactor_calls += lu.stats.refactor_calls - before.refactor_calls;

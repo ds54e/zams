@@ -104,6 +104,15 @@ impl Default for DiodeCapacitance {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DepletionScale {
+    potential: f64,
+    factor: f64,
+    dv_dvj: f64,
+    dc_dvj: f64,
+    dc_dm: f64,
+}
+
 impl DiodeCapacitance {
     /// CJO in farads, VJ in volts and TT in seconds. FC is the fraction
     /// of VJ where the depletion capacitance switches to its forward tangent.
@@ -124,6 +133,82 @@ impl DiodeCapacitance {
             ));
         }
         Ok(Self { cjo, vj, m, fc, tt })
+    }
+
+    // The same SPICE TLEVC=0 law applies to basic and foundry junctions.
+    // Keep the derivatives for sensitivities to the nominal model card.
+    fn temperature_scale(
+        self,
+        kelvin: f64,
+        nominal: f64,
+        process: &FoundryDiodeModel,
+    ) -> DepletionScale {
+        let shift = |t: f64| {
+            process.bandgap(t) - t / REF_TEMP * 1.1150877 - 3. * K_OVER_Q * t * (t / REF_TEMP).ln()
+        };
+        let p0 = (self.vj - shift(nominal)) * REF_TEMP / nominal;
+        let potential = shift(kelvin) + kelvin / REF_TEMP * p0;
+        let slope = |t, p| 4e-4 * (t - REF_TEMP) - (p - p0) / p0;
+        let a = slope(kelvin, potential);
+        let b = slope(nominal, self.vj);
+        let denom = 1. + self.m * b;
+        let factor = (1. + self.m * a) / denom;
+        // d(slope)/dVJ = shift(T) * d(p0)/dVJ / p0^2.
+        let dc_dvj =
+            self.cjo * self.m * (shift(kelvin) - factor * shift(nominal)) * (REF_TEMP / nominal)
+                / (p0 * p0 * denom);
+        DepletionScale {
+            potential,
+            factor,
+            dv_dvj: kelvin / nominal,
+            dc_dvj,
+            dc_dm: self.cjo * (a - factor * b) / denom,
+        }
+    }
+
+    pub(crate) fn at_temperature(
+        self,
+        kelvin: f64,
+        nominal: f64,
+    ) -> crate::Result<(Self, Option<Box<DepletionScale>>)> {
+        if self.cjo == 0. || kelvin == nominal {
+            return Ok((self, None));
+        }
+        let scale = self.temperature_scale(kelvin, nominal, &FoundryDiodeModel::default());
+        let cap = Self::new(
+            self.cjo * scale.factor,
+            scale.potential,
+            self.m,
+            self.fc,
+            self.tt,
+        )?;
+        Ok((cap, Some(Box::new(scale))))
+    }
+
+    pub(crate) fn nominal_partials(
+        self,
+        v: f64,
+        scale: Option<&DepletionScale>,
+    ) -> Option<[(&'static str, f64, f64, f64); 3]> {
+        let Some(s) = scale else {
+            return self.depletion_partials(v);
+        };
+        let scaled = Self {
+            cjo: self.cjo * s.factor,
+            vj: s.potential,
+            ..self
+        };
+        let [(_, _, q0, c0), (_, _, qv, cv), (_, _, qm, cm)] = scaled.depletion_partials(v)?;
+        Some([
+            ("cjo", self.cjo, q0 * s.factor, c0 * s.factor),
+            (
+                "vj",
+                self.vj,
+                q0 * s.dc_dvj + qv * s.dv_dvj,
+                c0 * s.dc_dvj + cv * s.dv_dvj,
+            ),
+            ("m", self.m, qm + q0 * s.dc_dm, cm + c0 * s.dc_dm),
+        ])
     }
 
     pub(crate) fn enabled(self) -> bool {
@@ -207,7 +292,29 @@ pub(crate) fn diode_tangent(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
     (v.min(80. * vt), isat * z.exp_m1(), isat / vt * z.exp())
 }
 
+// The DC stamp and TT charge must use identical current and slope, including
+// the linear continuations on both sides of the junction.
+pub(crate) fn junction_tangent(
+    v: f64,
+    isat: f64,
+    vt: f64,
+    breakdown: Option<Breakdown>,
+) -> (f64, f64, f64) {
+    let forward = diode_tangent(v, isat, vt);
+    let Some(b) = breakdown else {
+        return forward;
+    };
+    let (v0, i0, g) = forward;
+    let (i_rev, g_rev) = b.shape(v, vt);
+    (
+        v,
+        i0 + g * (v - v0) + b.amplitude * i_rev,
+        g + b.amplitude * g_rev,
+    )
+}
+
 pub(crate) struct DiodeCharge {
+    pub(crate) breakdown: Option<Breakdown>,
     pub(crate) nodes: [Node; 2],
     pub(crate) isat: f64,
     pub(crate) vt: f64,
@@ -218,6 +325,9 @@ impl DeviceEval for DiodeCharge {
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         if self.cap.tt != 0. {
             knots.push(80. * self.vt);
+            if let Some(b) = self.breakdown {
+                knots.push(-b.bv - 80. * self.vt);
+            }
         }
         if self.cap.cjo != 0. {
             knots.push(self.cap.fc * self.cap.vj);
@@ -235,6 +345,9 @@ impl DeviceEval for DiodeCharge {
         h.bytes(b"DiodeCharge");
         let c = self.cap;
         h.numbers(&[self.isat, self.vt, c.cjo, c.vj, c.m, c.fc, c.tt]);
+        if let Some(b) = self.breakdown {
+            h.numbers(&[b.bv, b.ibv]);
+        }
         Some(h.0)
     }
     fn is_time_invariant(&self) -> bool {
@@ -261,7 +374,7 @@ impl DeviceEval for DiodeCharge {
             depletion(v, cap.cjo, cap.m, cap.vj, cap.fc)
         };
         if cap.tt != 0. {
-            let (v0, i0, g) = diode_tangent(v, self.isat, self.vt);
+            let (v0, i0, g) = junction_tangent(v, self.isat, self.vt, self.breakdown);
             q += cap.tt * (i0 + g * (v - v0));
             c += cap.tt * g;
         }
@@ -371,14 +484,9 @@ impl FoundryDiodeModel {
             cap.cjo *= 1. + temp_coeff * (kelvin - nominal);
             cap.vj -= potential_coeff * (kelvin - nominal);
         } else if kelvin != nominal {
-            let shift = |t: f64| {
-                self.bandgap(t) - t / REF_TEMP * 1.1150877 - 3. * K_OVER_Q * t * (t / REF_TEMP).ln()
-            };
-            let p0 = (cap.vj - shift(nominal)) * REF_TEMP / nominal;
-            let potential = shift(kelvin) + kelvin / REF_TEMP * p0;
-            let scale = |t, p| 1. + cap.m * (4e-4 * (t - REF_TEMP) - (p - p0) / p0);
-            cap.cjo *= scale(kelvin, potential) / scale(nominal, cap.vj);
-            cap.vj = potential;
+            let scale = cap.temperature_scale(kelvin, nominal, self);
+            cap.cjo *= scale.factor;
+            cap.vj = scale.potential;
         }
         DiodeCapacitance::new(cap.cjo, cap.vj, cap.m, cap.fc, cap.tt)
     }
@@ -467,8 +575,7 @@ impl FoundryDiodeModel {
             self.ctp,
             self.tphp,
         )?;
-        let bottom = FoundryJunction {
-            nodes,
+        let bottom = JunctionLaw {
             isat,
             vt: n * vt,
             knee: self.ik * area,
@@ -477,11 +584,8 @@ impl FoundryDiodeModel {
             avalanche,
             cap,
             multiplier: self.multiplier,
-            kf: model.kf,
-            af: model.af,
         };
-        let side = FoundryJunction {
-            nodes,
+        let side = JunctionLaw {
             isat: jsw,
             vt: ns * vt,
             knee: self.ikp * perimeter,
@@ -490,8 +594,6 @@ impl FoundryDiodeModel {
             avalanche,
             cap: side_cap,
             multiplier: self.multiplier,
-            kf: model.kf,
-            af: model.af,
         };
         bottom.validate()?;
         side.validate()?;
@@ -525,15 +627,25 @@ impl FoundryDiodeModel {
         } else {
             j
         };
-        builder.device(Box::new(FoundryJunction {
-            nodes: [j, n],
-            ..bottom
-        }));
-        if jsw != 0. || side_cap.cjo != 0. {
-            builder.device(Box::new(FoundryJunction {
-                nodes: [js, n],
-                ..side
-            }));
+        builder.diode_gmin(j, n, cap.tt);
+        // A shared pair has one flicker source, but still stamps each
+        // junction's charge, conduction and shot noise independently.
+        let has_side = jsw != 0. || side_cap.cjo != 0.;
+        let (bottom_noise, side_noise) = if has_side && j == js && model.kf != 0. {
+            (Flicker::Combined(Box::new(side)), Flicker::OwnedByBottom)
+        } else {
+            (Flicker::Local, Flicker::Local)
+        };
+        let junction = |anode, law, flicker| FoundryJunction {
+            nodes: [anode, n],
+            law,
+            kf: model.kf,
+            af: model.af,
+            flicker,
+        };
+        builder.device(Box::new(junction(j, bottom, bottom_noise)));
+        if has_side {
+            builder.device(Box::new(junction(js, side, side_noise)));
         }
         Ok(())
     }
@@ -568,8 +680,22 @@ impl Avalanche {
     }
 }
 
+enum Flicker {
+    Local,
+    Combined(Box<JunctionLaw>),
+    OwnedByBottom,
+}
+
 struct FoundryJunction {
     nodes: [Node; 2],
+    law: JunctionLaw,
+    kf: f64,
+    af: f64,
+    flicker: Flicker,
+}
+
+#[derive(Clone, Copy)]
+struct JunctionLaw {
     isat: f64,
     vt: f64,
     knee: f64,
@@ -578,11 +704,9 @@ struct FoundryJunction {
     avalanche: Option<Avalanche>,
     cap: DiodeCapacitance,
     multiplier: f64,
-    kf: f64,
-    af: f64,
 }
 
-impl FoundryJunction {
+impl JunctionLaw {
     fn validate(&self) -> crate::Result<()> {
         if ![self.isat, self.isr, self.knee, self.cap.vj, self.cap.m]
             .iter()
@@ -650,26 +774,36 @@ impl DeviceEval for FoundryJunction {
         true
     }
     fn has_nonlinear_resist(&self) -> bool {
-        self.isat != 0. || self.isr != 0.
+        self.law.isat != 0. || self.law.isr != 0.
     }
     fn resist_entry(&self, _: usize, _: usize) -> bool {
         self.has_nonlinear_resist()
     }
     fn has_nonlinear_charge(&self) -> bool {
-        self.cap.enabled()
+        self.law.cap.enabled()
     }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"FoundryDiode");
-        let cap = self.cap;
+        let cap = self.law.cap;
         h.numbers(&[
-            self.isat, self.vt, self.knee, self.isr, self.vtr, cap.cjo, cap.vj, cap.m, cap.fc,
-            cap.tt, self.kf, self.af,
+            self.law.isat,
+            self.law.vt,
+            self.law.knee,
+            self.law.isr,
+            self.law.vtr,
+            cap.cjo,
+            cap.vj,
+            cap.m,
+            cap.fc,
+            cap.tt,
+            self.kf,
+            self.af,
         ]);
-        if self.multiplier != 1. {
-            h.numbers(&[self.multiplier]);
+        if self.law.multiplier != 1. {
+            h.numbers(&[self.law.multiplier]);
         }
-        if let Some(a) = self.avalanche {
+        if let Some(a) = self.law.avalanche {
             h.numbers(&[a.onset, a.vt]);
         }
         Some(h.0)
@@ -679,31 +813,39 @@ impl DeviceEval for FoundryJunction {
         Ok(vec![(
             p,
             n,
-            super::shot_noise(self.current(bias[0] - bias[1]).0),
+            super::shot_noise(self.law.current(bias[0] - bias[1]).0),
         )])
+    }
+    fn model_flicker(&self) -> bool {
+        true
     }
     fn flicker_noise_sources(
         &self,
         bias: &[f64],
     ) -> crate::Result<Vec<(Node, Node, super::PowerLaw)>> {
-        if self.kf == 0. {
+        if self.kf == 0. || matches!(self.flicker, Flicker::OwnedByBottom) {
             return Ok(Vec::new());
         }
         let [p, n] = self.nodes;
-        let unit_current = self.current(bias[0] - bias[1]).0 / self.multiplier;
+        let v = bias[0] - bias[1];
+        let mut current = self.law.current(v).0;
+        if let Flicker::Combined(side) = &self.flicker {
+            current += side.current(v).0;
+        }
+        let unit_current = current / self.law.multiplier;
         Ok(vec![(
             p,
             n,
             super::PowerLaw {
-                pwr: self.multiplier * (self.kf * unit_current.abs().powf(self.af)),
+                pwr: self.law.multiplier * (self.kf * unit_current.abs().powf(self.af)),
                 exp: 1.,
             },
         )])
     }
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
         let v = point.x[0] - point.x[1];
-        let (i, g) = self.current(v);
-        let cap = self.cap;
+        let (i, g) = self.law.current(v);
+        let cap = self.law.cap;
         let (q, c) = depletion(v, cap.cjo, cap.m, cap.vj, cap.fc);
         out.pair(i, g, q + cap.tt * i, c + cap.tt * g);
         EvalFlags::default()
@@ -714,11 +856,11 @@ impl DeviceEval for FoundryJunction {
         if a == b {
             return 1.;
         }
-        let limit = if let Some(br) = self.avalanche.filter(|x| b < -x.onset && b < a) {
+        let limit = if let Some(br) = self.law.avalanche.filter(|x| b < -x.onset && b < a) {
             -br.onset - super::pnjlim(-br.onset - b, -br.onset - a, br.vt, 0.)
         } else {
-            let critical = self.vt * (self.vt / (2f64.sqrt() * self.isat)).ln();
-            super::pnjlim(b, a, self.vt, critical)
+            let critical = self.law.vt * (self.law.vt / (2f64.sqrt() * self.law.isat)).ln();
+            super::pnjlim(b, a, self.law.vt, critical)
         };
         ((limit - a) / (b - a)).clamp(1e-12, 1.)
     }

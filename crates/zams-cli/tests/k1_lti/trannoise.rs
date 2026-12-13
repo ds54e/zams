@@ -359,3 +359,61 @@ fn scaled_restore_rejects_a_cell_inconsistent_with_checkpoint_time() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid analog disk checkpoint"));
 }
+
+#[test]
+fn flicker_analytical_oracles_and_cards() {
+    flicker_suite("analytical");
+}
+
+#[test]
+fn flicker_sg13g2_mixer() {
+    let root = osdi_dir::osdi_dir();
+    if zams_cli::env_compat::OSDI_DIR.get().is_none() && !root.try_exists().unwrap() {
+        return;
+    }
+    flicker_suite("sg13g2");
+}
+
+fn flicker_suite(case: &str) {
+    let bench = Bench::new(case);
+    success(
+        std::process::Command::new("python3")
+            .current_dir(&bench.0)
+            .args([
+                "-I",
+                "-B",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/k1_lti/flicker.py"),
+                env!("CARGO_BIN_EXE_zams"),
+                case,
+            ])
+            .arg(osdi_dir::osdi_dir())
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn white_transient_rejects_compact_and_foundry_diode_kf_before_output() {
+    let b = Bench::new("diode-kf");
+    for instance in ["D1 out 0 jd", "D1 out 0 jd area=2"] {
+        let body = format!("{RC}\n.param k=1e-24\n.model jd D(is=1e-15 KF={{k}})\n{instance}\n.trannoise fmax=500meg seed=3");
+        let mut baseline = None;
+        for workers in ["1", "20"] {
+            let run =
+                |deck: &str| b.output(deck, "sim", &["--probe", "v(out)", "--threads", workers]);
+            for switch in ["flicker=no", "flicker=no scale=0", ""] {
+                let out = run(&format!("{body} {switch}"));
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(out.stdout.is_empty());
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert!(err.contains("1/f") && err.contains("KF"), "{err}");
+            }
+            let enabled = success(run(&format!("{body} flicker=yes")));
+            let white = success(run(&format!("{body} flicker=no").replace("k=1e-24", "k=0")));
+            assert_eq!(
+                baseline.get_or_insert_with(|| (enabled.clone(), white.clone())),
+                &(enabled, white)
+            );
+        }
+    }
+}

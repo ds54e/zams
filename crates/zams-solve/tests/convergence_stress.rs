@@ -1,0 +1,389 @@
+//! Cold bias, rejected-step replay and RF cross-checks at both worker budgets.
+#[path = "support/osdi_dir.rs"]
+mod osdi_dir;
+
+use std::f64::consts::TAU;
+use zams_solve::{
+    floquet::{ForcedOrbit, NoiseReadout, Shooting},
+    linear::Backend,
+    *,
+};
+
+fn bits(values: impl IntoIterator<Item = f64>) -> Vec<u64> {
+    values
+        .into_iter()
+        .map(|x| {
+            assert!(x.is_finite(), "non-finite solver output {x}");
+            x.to_bits()
+        })
+        .collect()
+}
+
+fn clean_dc(c: &Circuit, workers: usize) -> Result<Vec<f64>> {
+    c.set_osdi_workers(workers);
+    let x = c.dc(0., &Backend::Auto)?;
+    let r = c.dc_residual(0., &x)?;
+    assert!(r.iter().all(|v| v.abs() < 1e-9), "{r:?}");
+    Ok(x)
+}
+
+// Diode-connected square-law transistor with exact cutoff. At zero bias
+// there is no tangent. A downward extrapolation can also land in cutoff.
+struct Load(Node);
+impl DeviceEval for Load {
+    fn nodes(&self) -> &[Node] {
+        std::slice::from_ref(&self.0)
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        let v = (p.x[0] - 0.45).max(0.);
+        s.f[0] = 1e-3 * v * v;
+        s.jf[0] = 2e-3 * v;
+        EvalFlags::default()
+    }
+}
+
+#[test]
+fn gear_recovers_from_cutoff_without_changing_the_mesh() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let n = b.node("bias");
+    b.device(Box::new(Load(n)));
+    // The bias drops from 1.2 to 0.65 V, then holds. The Gear predictor
+    // gives 0.1 V on the second step, whose Jacobian is singular.
+    b.smooth_current(GROUND, n, |t| {
+        let u = (1. - t / 1e-9).max(0.);
+        (40e-6 + 522.5e-6 * u * u, -1.045e6 * u)
+    });
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                method: Method::Gear2,
+                min_step: 1e-9,
+                max_step: 1e-9,
+                initial_step: 1e-9,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        assert_eq!(sim.circuit.dc_stats().portfolio_index, Some(0));
+        assert!((sim.voltage(n) - 1.2).abs() < 1e-12);
+        sim.step(1e-9)?;
+        let mark = sim.snapshot()?;
+        let replay = |s: &mut Simulator| -> Result<_> {
+            let step = s.step(2e-9)?.0;
+            assert_eq!(step.method, Method::Gear2);
+            assert_eq!(step.end, 2e-9);
+            assert_eq!(s.stats.rejection_reasons.newton, 1);
+            assert!(s.stats.failures.is_empty());
+            assert!((s.voltage(n) - 0.65).abs() < 1e-12);
+            Ok((s.trajectory_hash, bits(step.last.iter().copied())))
+        };
+        let first = replay(&mut sim)?;
+        sim.restore(&mark)?;
+        assert_eq!(first, replay(&mut sim)?);
+        Ok(first)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+type PdkResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn ihp(deck: &str) -> PdkResult<Option<Circuit>> {
+    let root = osdi_dir::osdi_dir();
+    if osdi_dir::configured_dir().is_none() && !root.try_exists()? {
+        eprintln!("IHP PSP103 model bundle unavailable");
+        return Ok(None);
+    }
+    let text = format!("SG13G2 stress\n.include oracle/models/ihp_sg13g2_lv_flat_tt.mod\n.option temp=27 reltol=1e-9 abstol=1e-15 vntol=1e-11\n{deck}\n.end");
+    let mut spice = parse_spice_str(&text, Some(&root))?;
+    spice.libraries.push(root.join("osdi/psp103.osdi"));
+    Ok(Some(unsafe { spice.build_circuit()? }))
+}
+
+#[test]
+fn ihp_lna_harmonics_and_noise_match_shooting() -> PdkResult<()> {
+    const F: f64 = 1_073_741_824.;
+    const N: usize = 256;
+    // A power-of-two frequency makes each DFT sample time exact.
+    let deck = format!("Vdd rail 0 1.2
+Vin src 0 SIN(0.6 0.05 {F})
+Rg src gate 50
+Rd rail out 1k
+Lo rail out 11n
+Co out 0 2p
+N1 out gate 0 0 sg13g2_lv_nmos_psp w=4u l=0.13u nf=1 mult=2 as=1.36e-12 ad=1.36e-12 ps=8.68u pd=8.68u ngcon=2");
+    let Some(c) = ihp(&deck)? else { return Ok(()) };
+    let out = c.node("out").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let c = c.worker_clone()?;
+        let dc = clean_dc(&c, osdi_workers)?;
+        let mut trace = bits(dc);
+        let (hb, count) = c.harmonic_balance_counted(F, 15)?;
+        trace.extend(bits(
+            hb.harmonics.iter().flatten().flat_map(|z| [z.re, z.im]),
+        ));
+        assert!(hb.harmonics[1][out.0].abs() > 0.025);
+        let h = 1. / (F * N as f64);
+        let sim = Simulator::new(
+            c,
+            Config {
+                method: Method::TrBdf2,
+                osdi_workers,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let shot = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1. / F,
+                max_newton: 10,
+                atol: 1e-11,
+                rtol: 1e-9,
+            },
+        )?;
+        assert!(shot.closure_error() <= 1.);
+        assert_eq!(shot.samples().count(), N + 1);
+        for (t, x) in shot.samples() {
+            trace.extend(bits(std::iter::once(t).chain(x.iter().copied())));
+        }
+        for (k, block) in hb.harmonics.iter().take(4).enumerate() {
+            let mut z = Complex64::default();
+            for (t, x) in shot.samples().take(N) {
+                let (sin, cos) = (-TAU * F * t * k as f64).sin_cos();
+                z += Complex64::new(cos, sin) * (x[out.0] / N as f64);
+            }
+            let err = (z - block[out.0]).abs() / block[out.0].abs();
+            assert!(err < 0.001, "harmonic {k}: {err:e}");
+        }
+        for hz in [F / 4., 1.25 * F] {
+            let p = sim.circuit.hb_pnoise_devices(&hb, hz, [(out, GROUND); 2])?;
+            let psd = p.output_psd[0][0].re;
+            let reference = shot.pnoise_devices(hz, out, NoiseReadout::TimeAverage)?;
+            assert!(
+                psd > 0. && (psd / reference - 1.).abs() < 0.002,
+                "{psd:e} vs {reference:e}"
+            );
+            trace.extend(bits([psd, p.half_band_psd[0][0].re, reference]));
+        }
+        Ok((
+            count,
+            shot.newton_iterations(),
+            shot.closure_error().to_bits(),
+            trace,
+        ))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+// Saturating transconductor discharging a capacitor from a large initial
+// swing. As the bias falls, the relative tolerance shrinks faster than the
+// absolute mismatch. The only periodic solution is zero.
+struct Limiter(Node);
+impl DeviceEval for Limiter {
+    fn nodes(&self) -> &[Node] {
+        std::slice::from_ref(&self.0)
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        let y = p.x[0].tanh();
+        s.f[0] = 1e-3 * y;
+        s.jf[0] = 1e-3 * (1. - y * y);
+        EvalFlags::default()
+    }
+}
+
+#[test]
+fn shooting_leaves_saturation_as_the_relative_scale_collapses() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let v = b.node("out");
+    b.capacitor(v, GROUND, 1e-12);
+    b.device(Box::new(Limiter(v)));
+    b.ic(v, 3.);
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                method: Method::BackwardEuler,
+                initial_step: 1e-9,
+                max_step: 1e-9,
+                adaptive: false,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            false,
+        )?;
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1e-9,
+                max_newton: 10,
+                atol: 1e-12,
+                rtol: 1e-7,
+            },
+        )?;
+        assert_eq!(sim.voltage(v), 3.);
+        assert!(orbit.closure_error() <= 1.);
+        let trace = bits(orbit.samples().map(|(_, x)| {
+            assert!(x[v.0].abs() <= 2e-12);
+            x[v.0]
+        }));
+        Ok((orbit.newton_iterations(), trace))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn bipolar_bandgap_cold_start_tracks_area_ratio() -> Result<()> {
+    for temp in [260., 300.15, 360.] {
+        let mut b = CircuitBuilder::new();
+        let [a, p, e, out] = ["unit", "ptat", "area8", "vref"].map(|n| b.node(n));
+        for (node, area) in [(a, 1.), (e, 8.)] {
+            let mut model = BjtModel::default();
+            model.set("is", 1e-15 * area)?;
+            b.bjt(Bjt::new(
+                BjtType::Npn,
+                [node, node, GROUND, GROUND],
+                model,
+                temp,
+            )?);
+        }
+        b.resistor(out, a, 10e3);
+        b.resistor(out, p, 10e3);
+        b.resistor(p, e, 1e3);
+        b.current(GROUND, a, Source::Dc(1e-6));
+        b.vcvs(out, GROUND, a, p, 1e5);
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            let c = c.worker_clone()?;
+            let x = clean_dc(&c, workers)?;
+            let ptat = (x[p.0] - x[e.0]) / 1e3;
+            let ratio = ((x[out.0] - x[a.0]) / 10e3 + 1e-6) / ptat;
+            let vt = temp * (1.380649e-23 / 1.602176634e-19);
+            assert!(ptat > 40e-6 && (x[a.0] - x[e.0] - vt * (8. * ratio).ln()).abs() < 1e-8);
+            Ok(bits(x))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn ihp_ldo_load_step_replays_rejected_steps() -> PdkResult<()> {
+    let Some(c) = ihp("Vdd rail 0 1.2
+Vref ref 0 0.75
+Itail tail 0 20u
+Ntap mirror tap tail 0 sg13g2_lv_nmos_psp w=4u l=1u
+Nref gate ref tail 0 sg13g2_lv_nmos_psp w=4u l=1u
+Np1 mirror mirror rail rail sg13g2_lv_pmos_psp w=8u l=1u
+Np2 gate mirror rail rail sg13g2_lv_pmos_psp w=8u l=1u
+Npass out gate rail rail sg13g2_lv_pmos_psp w=10u l=0.13u nf=1 mult=8
+R1 out tap 2k
+R2 tap 0 10k
+Resr out cap 10
+Cout cap 0 50p
+Ccomp out gate 500f
+Iload out 0 PWL(0 50u 1n 50u 1.05n 800u 3n 800u 3.05n 50u)")?
+    else {
+        return Ok(());
+    };
+    let out = c.node("out").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let c = c.worker_clone()?;
+        let x = clean_dc(&c, osdi_workers)?;
+        assert!((x[out.0] - 0.9).abs() < 0.005);
+        let mut sim = Simulator::new(
+            c,
+            Config {
+                method: Method::TrBdf2,
+                osdi_workers,
+                initial_step: 0.5e-9,
+                max_step: 0.5e-9,
+                rtol: 1e-6,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        sim.advance(1e-9)?;
+        let mark = sim.snapshot()?;
+        let prior_rejections = sim.stats.lte_rejected;
+        let replay = |s: &mut Simulator| -> Result<_> {
+            let mut trace = bits(x.iter().copied());
+            let mut low = s.voltage(out);
+            while s.time < 300e-9 {
+                let step = s.step(300e-9)?.0;
+                assert!(step.end > step.start && s.stats.accepted < 5000);
+                trace.extend(bits([step.start, step.middle, step.end]));
+                trace.extend(bits(step.stage.iter().chain(step.last.iter()).copied()));
+                low = low.min(s.voltage(out));
+            }
+            assert!(s.stats.lte_rejected > prior_rejections && s.stats.failures.is_empty());
+            assert!(low > 0.85 && low < x[out.0] - 1e-4);
+            assert!((s.voltage(out) - x[out.0]).abs() < 1e-4);
+            Ok((s.stats.rejection_reasons, s.trajectory_hash, trace))
+        };
+        let result = replay(&mut sim)?;
+        sim.restore(&mark)?;
+        assert_eq!(result, replay(&mut sim)?);
+        Ok(result)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn bicmos_mirror_ota_resolves_microvolt_inputs() -> PdkResult<()> {
+    // Bipolar differential pair and long-channel IHP PMOS current mirror.
+    let mut output = Vec::new();
+    for delta in [-10e-6, 0., 10e-6] {
+        let Some(c) = ihp(&format!(
+            "Vdd rail 0 1.2
+Vp p 0 {}
+Vm m 0 0.75
+Itail tail 0 20u
+.model np NPN(IS=1f BF=120 VAF=100)
+Qp mirror p tail np
+Qm out m tail np
+Np1 mirror mirror rail rail sg13g2_lv_pmos_psp w=16u l=2u
+Np2 out mirror rail rail sg13g2_lv_pmos_psp w=16u l=2u",
+            0.75 + delta
+        ))?
+        else {
+            return Ok(());
+        };
+        let x = clean_dc(&c.worker_clone()?, 1)?;
+        output.push(x[c.node("out").unwrap().0]);
+        assert_eq!(bits(x), bits(clean_dc(&c.worker_clone()?, 20)?));
+    }
+    assert!(output
+        .windows(2)
+        .all(|pair| (pair[1] - pair[0]) / 10e-6 > 100.));
+    Ok(())
+}

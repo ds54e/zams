@@ -12,6 +12,20 @@ from psp103.replay import cross, transitions
 
 
 def main():
+    bundle = os.environ.get("ZAMS_OSDI_DIR")
+    if bundle:
+        binary = (Path(bundle) / "local/bin/ngspice").resolve()
+        if not binary.is_file():
+            sys.exit(f"Missing ngspice in ZAMS_OSDI_DIR at {binary}")
+    else:
+        binary = shutil.which("ngspice")
+        if binary is None:
+            if os.environ.get("ZAMS_REQUIRE_NGSPICE") == "1":
+                sys.exit("ZAMS_REQUIRE_NGSPICE=1 but ngspice is missing")
+            print("Skipping I2C oracle replay because ngspice is missing")
+            return
+    assert "ngspice-47" in subprocess.check_output([binary, "--version"], text=True).split()
+
     log = list(transitions(Path(sys.argv[1])))
     mapping = json.loads(Path("map.json").read_text())
     cards = []
@@ -39,17 +53,6 @@ def main():
         cards += [f"V{name} g{name} 0 PWL({' '.join(points)})",
                   f"B{name} {pad} 0 I=v(g{name})*v({pad})"]
 
-    bundle = Path(os.environ.get("ZAMS_OSDI_DIR", "")) / "local/bin/ngspice"
-    if bundle.is_file():
-        binary = str(bundle.resolve())
-    else:
-        binary = shutil.which("ngspice")
-    if binary is None:
-        if os.environ.get("ZAMS_OSDI_DIR") or os.environ.get("ZAMS_REQUIRE_NGSPICE") == "1":
-            raise RuntimeError("ngspice-47 required but not found")
-        print("Skipping ngspice-47 replay (ngspice not installed)")
-        return
-    assert "ngspice-47" in subprocess.check_output([binary, "--version"], text=True).split()
     deck = Path("bus.sp").read_text().split(".tran")[0]
     Path("replay.sp").write_text(deck + "\n".join(cards) + """
 .control

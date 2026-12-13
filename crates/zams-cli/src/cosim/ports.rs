@@ -400,18 +400,52 @@ fn array_inputs(name: &str, size: usize, words: &[&str], locals: &mut String) ->
     Ok(inputs)
 }
 
+// A non-ANSI .external({a[bit], b}) refers to a and b. Identifiers
+// inside selects are not port references. Several aliases may share a net.
+fn record_port_refs<'a>(
+    internal: &mut BTreeMap<&'a str, Vec<&'a str>>,
+    name: &'a str,
+    port: &[&'a str],
+) {
+    let [".", _, "(", expression @ .., ")"] = port else {
+        internal.entry(name).or_default().push(name);
+        return;
+    };
+    let mut expr = expression;
+    while let Some((&token, rest)) = expr.split_first() {
+        expr = rest;
+        if token == "[" {
+            expr = rest.get(boundary(rest, &["]"]) + 1..).unwrap_or_default();
+        } else if token.starts_with(ident) || token.starts_with('\\') {
+            internal
+                .entry(token.trim_start_matches('\\'))
+                .or_default()
+                .push(name);
+        }
+    }
+}
+
 fn check<'a>(
     words: &[&'a str],
     top: &str,
-    mapped: &BTreeSet<&str>,
+    mapped: &BTreeMap<&str, (&str, &str)>,
     udn: &BTreeMap<String, usize>,
 ) -> Result<Vec<(&'a str, String)>> {
     let mut lower = Vec::new();
     let mut found = BTreeSet::new();
     let mut rest = words;
-    let reject = |name: &str| -> Result<()> {
-        if mapped.contains(name) {
+    let validate_direction = |name: &str, actual: &str| -> Result<()> {
+        let Some(&(mapping, expected)) = mapped.get(name) else {
+            return Ok(());
+        };
+        if matches!(actual, "inout" | "interconnect") {
             return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
+        }
+        if actual != expected {
+            return Err(format!(
+                "COSIM-DIRECTION: {top}.{name} is {actual}, expected {expected} for {mapping}"
+            )
+            .into());
         }
         Ok(())
     };
@@ -430,8 +464,7 @@ fn check<'a>(
         rest = after_header_imports_and_parameters(header);
         let parameters = &header[..header.len() - rest.len()];
 
-        // A non-ANSI external port may rename or concatenate internal nets.
-        let mut internal = BTreeSet::new();
+        let mut internal = BTreeMap::new();
         if let Some(header) = rest.strip_prefix(&["("]) {
             let end = boundary(header, &[")"]);
             let mut ports = &header[..end];
@@ -449,7 +482,7 @@ fn check<'a>(
                                 .is_some_and(|w| w.trim_start_matches('\\') != name)
                         })
                 };
-            let mut inout = true; // Default direction of the first ANSI port.
+            let mut direction = "inout"; // Default direction of the first ANSI port.
             let mut kind = &[][..];
             let mut lowered = false;
             let mut locals = String::new();
@@ -457,14 +490,22 @@ fn check<'a>(
                 let comma = boundary(ports, &[","]);
                 let port = &ports[..comma];
                 ports = ports.get(comma + 1..).unwrap_or_default();
-                match port.first() {
-                    Some(&"inout" | &"interconnect") => inout = true,
-                    Some(&"input" | &"output" | &"ref") => inout = false,
-                    _ => (),
-                }
                 if let Some(name) = declared_name(port) {
+                    if !ansi {
+                        if mapped.contains_key(name) {
+                            record_port_refs(&mut internal, name, port);
+                        }
+                        continue;
+                    }
                     let tail = match port {
-                        ["input" | "inout" | "output" | "ref", tail @ ..] => tail,
+                        ["input" | "inout" | "output" | "ref", tail @ ..] => {
+                            direction = port[0];
+                            tail
+                        }
+                        ["interconnect", ..] => {
+                            direction = "inout";
+                            port
+                        }
                         _ => port,
                     };
                     let pos = tail
@@ -477,9 +518,9 @@ fn check<'a>(
                         lowered = false;
                     }
                     let ic = kind.first() == Some(&"interconnect");
-                    if let Some(&size) = udn.get(name).filter(|_| ansi) {
+                    if let Some(&size) = udn.get(name) {
                         let dimension = tail.get(pos + 1..).unwrap_or_default();
-                        if !inout
+                        if direction != "inout"
                             || !matches_shape(dimension, size, parameters)
                             || tail.get(pos) != Some(&name)
                             || !matches!(
@@ -503,18 +544,11 @@ fn check<'a>(
                             lower.push((kind[0], format!("{direction}zams_ee_pkg::EEnet")));
                             lowered = true;
                         }
-                    } else if ansi && (inout || ic) {
-                        reject(name)?;
+                    } else {
+                        validate_direction(name, if ic { "interconnect" } else { direction })?;
                         if lowered {
                             lower.push((port[0], format!("inout {} {}", kind.join(""), port[0])));
                             lowered = false;
-                        }
-                    } else if !ansi && mapped.contains(name) {
-                        if port.starts_with(&["."]) {
-                            internal
-                                .extend(port.iter().skip(3).map(|w| w.trim_start_matches('\\')));
-                        } else {
-                            internal.insert(name);
                         }
                     }
                 }
@@ -563,11 +597,13 @@ fn check<'a>(
                         .position(|&w| w == end)
                         .map_or(&[][..], |i| &rest[i + 1..]);
                 }
-                "inout" | "interconnect" => loop {
+                "input" | "output" | "inout" | "interconnect" | "ref" => loop {
                     let i = boundary(rest, &[",", ";"]);
                     if let Some(name) = declared_name(&rest[..i]) {
-                        if internal.contains(name) {
-                            return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
+                        if let Some(externals) = internal.get(name) {
+                            for external in externals {
+                                validate_direction(external, word)?;
+                            }
                         }
                     }
                     let more = rest.get(i) == Some(&",");
@@ -768,15 +804,20 @@ pub(super) fn validate(
         expanded = String::from_utf8(output.stdout)?;
         words = tokens(&expanded);
     }
-    let mapped = map
-        .d2a
-        .iter()
-        .chain(&map.a2d)
-        .map(|p| &p.name)
-        .chain(map.packed_drives())
-        .chain(map.packed_senses().iter().map(|p| &p.port))
-        .map(String::as_str)
-        .collect();
+    // Split io ports have already been expanded into the digital lists.
+    let mut mapped = BTreeMap::new();
+    for pin in &map.d2a {
+        mapped.insert(pin.name.as_str(), ("d2a", "output"));
+    }
+    for pin in &map.a2d {
+        mapped.insert(pin.name.as_str(), ("a2d", "input"));
+    }
+    for name in map.packed_drives() {
+        mapped.insert(name.as_str(), ("d2a_real", "output"));
+    }
+    for pin in map.packed_senses() {
+        mapped.insert(pin.port.as_str(), ("a2d_real", "input"));
+    }
     let udn = &map.udn_shapes;
     let lower = check(&words, top, &mapped, udn)?;
     if !udn.is_empty() {
@@ -788,7 +829,8 @@ pub(super) fn validate(
     let lowered = if lower.is_empty() {
         None
     } else {
-        let original = check(&tokens(&src), top, &mapped, udn)?;
+        // Only locate edits here. Directions were checked after preprocessing.
+        let original = check(&tokens(&src), top, &BTreeMap::new(), udn)?;
         if original != lower {
             return Err("io_udn requires literal array and interconnect declarations".into());
         }
@@ -843,7 +885,7 @@ mod tests {
         let udn = BTreeMap::from([("p".to_owned(), 0), ("q".to_owned(), 0)]);
         for dir in ["input", "output"] {
             let src = format!("module dut({dir} x, interconnect p, q); endmodule");
-            let edits = check(&tokens(&src), "dut", &BTreeSet::new(), &udn).unwrap();
+            let edits = check(&tokens(&src), "dut", &BTreeMap::new(), &udn).unwrap();
             assert_eq!(
                 edits,
                 [
@@ -852,7 +894,7 @@ mod tests {
                 ]
             );
             let src = format!("module dut({dir} interconnect p, q); endmodule");
-            assert!(check(&tokens(&src), "dut", &BTreeSet::new(), &udn).is_err());
+            assert!(check(&tokens(&src), "dut", &BTreeMap::new(), &udn).is_err());
         }
     }
 
@@ -864,7 +906,7 @@ mod tests {
         assert_eq!(pin.port, "p[0]");
         assert_eq!(pin.reference.as_deref(), Some("ss"));
         assert_eq!(map.d2a_real[0].transition, 20. * crate::PS);
-        let mapped = BTreeSet::new();
+        let mapped = BTreeMap::new();
         let scalar = tokens("module dut(inout EEnet p); endmodule");
         assert!(check(&scalar, "dut", &mapped, &map.udn_shapes).is_err());
         let array = tokens("module dut(inout EEnet p[0:0]); timeunit 1ps; endmodule");
@@ -958,7 +1000,7 @@ mod tests {
 
     #[test]
     fn non_ansi_clocking_and_covergroup_declarations_are_local() {
-        let mapped = BTreeSet::from(["data"]);
+        let mapped = BTreeMap::from([("data", ("d2a", "output"))]);
         let scope = "clocking cb @(posedge clk); inout data; endclocking
                      default clocking cb;
                      covergroup cg with function sample(bit data); endgroup";

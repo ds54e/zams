@@ -1,0 +1,133 @@
+"""Exercise native binding in an isolated cache, including without a PDK bundle."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def run(*args, error=None, **overrides):
+    result = subprocess.run([sys.argv[1], *args], cwd=work, capture_output=True,
+                            env={**env, **overrides})
+    if error:
+        assert result.returncode == 1 and not result.stdout and error in result.stderr, result
+    else:
+        assert result.returncode == 0, result
+    return result.stdout
+
+
+def doctor():
+    report = json.loads(run("pdk", "doctor", "--format", "json"))
+    assert report["schema_version"] == 1
+    return report["pdks"]
+
+
+def install(kit, *args, **overrides):
+    path = Path(os.fsdecode(run("pdk", "install", kit, *args, **overrides)).strip())
+    assert cache in path.parents
+    assert path.parent.name == hashlib.sha256(path.read_bytes()).hexdigest()
+    return path
+
+
+def replay(deck, path):
+    (work / "dut.sp").write_text(deck)
+    args = ["dc", "--netlist", "dut.sp", "--probe", "v(out)"]
+    reference = run(*args, "--osdi", path, "--threads", "1")
+    assert len(reference.splitlines()) >= 2
+    for n in ("1", "20"):
+        assert run(*args, "--threads", n) == reference
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    cache = work / 'cache "dir"'
+    env = dict(os.environ, ZAMS_CACHE_DIR=str(cache), ZAMS_OSDI_DIR=str(work / "absent"))
+    # A distributed executable resolves its fallback from its new location.
+    package = work / "package"
+    package.mkdir()
+    binary = shutil.copy(sys.argv[1], package)
+    report = subprocess.check_output([binary, "pdk", "doctor", "--format", "json"],
+                                     cwd=work, env={**env, "ZAMS_OSDI_DIR": ""})
+    assert Path(json.loads(report)["osdi_dir"]) == package / "third_party/osdi"
+    assert not any(entry["installed"] for entry in doctor().values())
+    assert not cache.exists() and b"sg13g2" in run("pdk", "doctor")
+    run("pdk", "install", "unknown", error=b"Usage")
+    run("pdk", "install", "sg13g2", "--from", work, error=b"psp103")
+    src = work / "bsim4_ecl.osdi"
+    subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-I", "../../../zams-osdi/tests/osdi_mock",
+                    '-DMODEL_NAME="bsim4_ecl"', "router_model.c", "-o", src], check=True)
+    args = ("bsim4-ecl", "--from", work)
+    manifest = work / "pdk_manifest.json"
+    sidecar = src.with_suffix(".osdi.sha256")
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    entry = {"file": src.name, "sha256": digest}
+    run("pdk", "install", *args, error=b"missing SHA-256")
+    for value in ["invalid", "0" * 64]:
+        sidecar.write_text(value)
+        run("pdk", "install", *args, error=b"SHA-256")
+    sidecar.unlink()
+    for entries in [[], [entry, entry], [{"file": src.name, "sha256": "0" * 64}]]:
+        manifest.write_text(json.dumps({"osdi_libraries": entries}))
+        run("pdk", "install", *args, error=b"SHA-256")
+    for malformed in ["{", '{"osdi_libraries":null}',
+                      '{"osdi_libraries": [], "osdi_libraries": [' + json.dumps(entry) + ']}']:
+        manifest.write_text(malformed)
+        run("pdk", "install", *args, error=b"SHA-256")
+    assert not doctor()["bsim4-ecl"]["installed"]
+    manifest.write_text(json.dumps({"osdi_libraries": [entry]}))
+    path = install(*args)
+    sidecar.write_text("0" * 64)
+    run("pdk", "install", *args, error=b"SHA-256")
+    manifest.unlink()
+    sidecar.write_text(digest + "\n")
+    stamp = path.stat().st_mtime_ns
+    assert install(*args) == path and path.stat().st_mtime_ns == stamp
+    assert doctor()["bsim4-ecl"]["path"] == str(path)
+    (work / "cells.lib").write_text(".lib tt\n.model foo nmos level=54\n.endl tt\n")
+    replay("local\n.lib cells.lib tt\nVd d 0 1\nR1 d out 1\nM1 out 0 0 0 foo\n.op\n", src)
+    manifest.write_text('{"osdi_libraries":[]}')
+    run("pdk", "install", *args, error=b"SHA-256")
+    assert doctor()["bsim4-ecl"]["installed"]
+    dc = ["dc", "--netlist", "dut.sp", "--probe", "v(out)"]
+    installed_sum = path.with_suffix(".osdi.sha256")
+    installed_sum.unlink()
+    run(*dc, error=b"SHA-256")
+    assert not doctor()["bsim4-ecl"]["installed"]
+    installed_sum.write_text(digest)
+    path.write_bytes(b"broken")
+    assert not doctor()["bsim4-ecl"]["installed"]
+    run(*dc, error=b"SHA-256")
+    run(*dc, "--osdi", src)
+    manifest.unlink()
+    assert install(*args) == path
+    assert doctor()["bsim4-ecl"]["installed"]
+
+    bundle = Path(sys.argv[2])
+    if bundle.is_dir():
+        env.update(ZAMS_OSDI_DIR=str(bundle))
+        cache = work / "real"
+        env.update(ZAMS_CACHE_DIR=str(cache))
+        source = bundle / "ihp_sg13g2/psp103"
+        if source.is_dir():
+            private = shutil.copytree(source, work / "psp103")
+            compiler = str(bundle / "bin/openvaf-r")
+            sg = ("sg13g2", "--from", private)
+            run("pdk", "install", *sg, ZAMS_OPENVAF_BIN=str(src), error=b"SHA-256")
+            built = install(*sg, ZAMS_OPENVAF_BIN=compiler)
+            assert install(*sg, ZAMS_OPENVAF_BIN=compiler) == built
+            (private / "PSP103_module.include").write_text("changed")
+            run("pdk", "install", *sg, ZAMS_OPENVAF_BIN=compiler, error=b"SHA-256")
+        psp = install("sg13g2")
+        bsim = install("sky130", "--from", bundle)
+        assert install("bsim4-ecl", CC="unavailable") == bsim
+        assert install("sky130", "--from", bundle / "pdk_models/sky130-models") == bsim
+        env.update(ZAMS_OSDI_DIR=str(work / "absent"))
+        assert all(entry["installed"] for entry in doctor().values())
+        common = "\nVdd rail 0 1.2\nVin gate 0 0.55\nRd rail out 3k\n.dc Vin 0.45 0.65 0.1\n"
+        replay("IHP\n.lib sg13g2 mos_tt" + common +
+               "X1 out gate 0 0 sg13_lv_nmos w=0.5u l=0.13u ng=1 m=1\n", psp)
+        replay("SKY\n.lib sky130 tt\n.options scale=1u" + common +
+               "X1 out gate 0 0 sky130_fd_pr__nfet_01v8 l=0.15 w=1\n", bsim)

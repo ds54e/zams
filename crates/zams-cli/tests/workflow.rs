@@ -712,10 +712,34 @@ fn tral_modes_report_solver_work_and_exact_endpoint() {
         assert_eq!(
             json.trim(),
             format!(
-                r#"{{"tstop":4e-9,"t_last":4e-9,"tral_enabled":{enabled},"latent_hits":{hits},"active_evals":{active}}}"#
+                r#"{{"schema_version":1,"tstop":4e-9,"t_last":4e-9,"tral_enabled":{enabled},"latent_hits":{hits},"active_evals":{active}}}"#
             )
         );
     }
+}
+
+#[test]
+fn compile_rejects_unsupported_directives_before_compiler_lookup() {
+    let f = Fixture::new();
+    for directive in [
+        "`ifdef ALT",
+        "`else",
+        "`endif",
+        "`define ALT 1",
+        "`include \"user.va\"",
+    ] {
+        let src = format!("`timescale 1ns/1ps\n  {directive}\n{MODEL}");
+        fs::write(f.0.join("load.vams"), src).unwrap();
+        let run = f.run(&["compile", "load.vams", "--openvaf-bin", "missing"]);
+        assert!(!run.status.success() && run.stdout.is_empty());
+        let err = String::from_utf8(run.stderr).unwrap();
+        assert!(
+            err.contains("load.vams:2:3: unsupported preprocessor directive"),
+            "{err}"
+        );
+        assert!(err.contains(directive), "{err}");
+    }
+    assert!(!f.0.join("cache").exists());
 }
 
 #[cfg(unix)]
@@ -726,6 +750,11 @@ fn compile_verifies_cached_model_digest_before_reuse() {
     let compiler = f.0.join("compiler");
     fs::write(&compiler, "#!/bin/sh\nprintf abc > model.osdi\n").unwrap();
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        format!("`include \"disciplines.vams\" // standard\n`timescale 1ns/1ps\n{MODEL}"),
+    )
+    .unwrap();
     let args = ["compile", "load.vams", "--openvaf-bin", "compiler"];
     let built = f.success(&args);
     let path = PathBuf::from(built.trim());
@@ -1359,7 +1388,15 @@ fn kt5b_bridge_resolves_offline_with_its_checked_in_lockfile() {
 
 #[test]
 fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
-    let ci = include_str!("../../../.github/workflows/ci.yml");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+    let ci = match fs::read_to_string(&path) {
+        Ok(ci) => ci,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping workflow check ({} absent)", path.display());
+            return;
+        }
+        Err(e) => panic!("Cannot read {}: {e}", path.display()),
+    };
     let triggers: Vec<_> = ci
         .lines()
         .skip_while(|line| *line != "on:")
@@ -1385,6 +1422,103 @@ fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
             "{suite}"
         );
     }
+}
+
+#[test]
+fn release_tarballs_include_libloading_isc_notice() {
+    let workflow = include_str!("../../../.github/workflows/release.yml");
+    let archive = workflow
+        .split_once("tar -czf")
+        .unwrap()
+        .1
+        .split_once("tar -xzf")
+        .unwrap()
+        .0;
+    assert!(archive
+        .split_whitespace()
+        .any(|s| s == "THIRD_PARTY_NOTICES.md"));
+    let notices = include_str!("../../../THIRD_PARTY_NOTICES.md");
+    let isc = notices
+        .split_once("`libloading`")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(isc.contains("Copyright © 2015, Simonas Kazlauskas"));
+    assert!(isc.contains("Permission to use, copy, modify, and/or distribute"));
+    assert!(isc.contains("this permission notice appear in all copies."));
+    assert!(isc.contains("THE SOFTWARE IS PROVIDED \"AS IS\""));
+    assert!(isc.contains("USE OR PERFORMANCE OF THIS SOFTWARE."));
+}
+
+#[test]
+fn release_workflow_verifies_both_linux_archives_before_publication() {
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let (build, publish) = release.split_once("\n  publish:\n").unwrap();
+    assert!(build.contains("on:\n  push:\n    tags: ['v*']\n"));
+    assert!(build.contains("github.repository == 'ds54e/zams'"));
+    assert!(!build.contains("contents: write"));
+    for (arch, runner) in [("x86_64", "ubuntu-24.04"), ("aarch64", "ubuntu-24.04-arm")] {
+        assert!(build.contains(&format!("arch: {arch}\n            runner: {runner}\n")));
+        assert!(publish.contains(arch));
+    }
+    let mut actions = Vec::new();
+    for line in release.lines() {
+        if let Some((_, uses)) = line.split_once("uses: ") {
+            let (action, sha) = uses
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .split_once('@')
+                .unwrap();
+            assert_eq!(sha.len(), 40, "{action}");
+            assert!(sha.bytes().all(|c| c.is_ascii_hexdigit()), "{action}");
+            actions.push(action);
+        }
+    }
+    assert_eq!(
+        actions,
+        [
+            "actions/checkout",
+            "actions/upload-artifact",
+            "actions/download-artifact"
+        ]
+    );
+    assert!(build.contains("build --release --locked"));
+    assert!(build.contains("zams-bench --verify"));
+    assert!(build.contains("zams-$tag-linux-$ARCH.tar.gz"));
+    let (_, unpacked) = build.split_once("tar -xzf").unwrap();
+    let (checks, _) = unpacked.split_once("sha256sum ").unwrap();
+    assert!(checks.contains("--version") && checks.contains("floquet"));
+    assert!(publish.contains("needs: build") && publish.contains("contents: write"));
+    let (verify, upload) = publish.split_once("gh release create").unwrap();
+    assert!(verify.contains("sha256sum --check --strict SHA256SUMS"));
+    assert!(upload.contains("--verify-tag") && upload.contains("SHA256SUMS"));
+}
+
+#[test]
+fn setup_zams_requires_a_release_and_verifies_before_extraction() {
+    let action = include_str!("../../../.github/actions/setup-zams/action.yml");
+    let (inputs, steps) = action.split_once("runs:\n  using: composite").unwrap();
+    assert!(inputs.contains("version:") && inputs.contains("required: true"));
+    assert!(steps.contains("TAG: ${{ inputs.version }}"));
+    let (download, verified) = steps.split_once("sha256sum --check").unwrap();
+    for marker in [
+        "set -euo pipefail",
+        "Linux-X64) arch=x86_64",
+        "Linux-ARM64) arch=aarch64",
+        "zams-$TAG-linux-$arch.tar.gz",
+        "https://github.com/ds54e/zams/releases/download/$TAG",
+        "$url/SHA256SUMS",
+        "$url/$asset",
+    ] {
+        assert!(download.contains(marker), "{marker}");
+    }
+    assert!(!download.contains("tar -") && !download.contains("GITHUB_PATH"));
+    let (_, installed) = verified.split_once("tar -xzf").unwrap();
+    let (before_path, _) = installed.split_once("$GITHUB_PATH").unwrap();
+    assert!(before_path.contains("zams --version"));
 }
 
 #[cfg(unix)]
@@ -2019,5 +2153,47 @@ fn laplace_rejects_bad_laws_at_the_card_and_preserves_uic_diagnostic() {
     assert_eq!(baseline.stdout, filtered.stdout);
     if !baseline.status.success() {
         assert_eq!(baseline.stderr, filtered.stderr);
+    }
+}
+
+#[path = "../../zams-solve/tests/support/json.rs"]
+#[allow(dead_code)]
+mod json;
+
+#[test]
+fn pvt_sim_forwards_profile_and_keeps_json_stdout_parseable() {
+    let f = Fixture::new();
+    fs::write(f.0.join("corner.sp"), "corner\nV1 x 0 1\n.tran 1n 4n").unwrap();
+    let base = [
+        "pvt",
+        "sim",
+        "--corner",
+        "slow=corner.sp",
+        "--probe",
+        "v(x)",
+    ];
+    let profile = f.run(&[&base[..], &["--profile"]].concat());
+    assert!(profile.status.success());
+    assert!(String::from_utf8_lossy(&profile.stderr).contains("trajectory_hash="));
+    assert!(profile.stdout.starts_with(b"[slow]\n"));
+    let args = [&base[..], &["--profile", "--json-out", "-"]].concat();
+    let one = f.success(&args);
+    assert_eq!(
+        one,
+        f.success(&[
+            "sim",
+            "--netlist",
+            "corner.sp",
+            "--probe",
+            "v(x)",
+            "--json-out",
+            "-"
+        ])
+    );
+    assert_eq!(json::parse(&one)["t_last"].number(), 4e-9);
+    let both = f.success(&[&args[..], &["--corner", "fast=corner.sp", "--jobs", "1"]].concat());
+    let report = json::parse(&both);
+    for corner in ["slow", "fast"] {
+        assert_eq!(report[corner]["t_last"].number(), 4e-9);
     }
 }

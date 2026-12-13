@@ -135,6 +135,21 @@ R1 a 0 1k
 }
 
 #[test]
+fn shifted_transient_window_covers_one_rounded_period() {
+    // The stored endpoints differ by slightly less than 1/40 second.
+    let deck = Deck::new(
+        "shifted",
+        "shifted tone\nV1 a 0 sin(0 1 40)\nR1 a 0 1k\n.tran 1m 1.025 1\n.four 40 v(a)",
+    );
+    for method in ["four", "fft"] {
+        let report = deck
+            .run(method, &["--harmonics", "1", "--format", "json"])
+            .unwrap();
+        close(json::parse(&report)["rows"].array()[1].at(4), 1.);
+    }
+}
+
+#[test]
 fn invalid_window_and_undefined_thd_are_errors() {
     let deck = Deck::new(
         "invalid",
@@ -384,5 +399,45 @@ Bout out 0 V=v(in)+0.12*v(in)^2+0.4*v(in)^3
         &["--harmonics", "1"],
     ] {
         assert!(run(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn filtered_doubler_retains_resolved_sub_ppm_fundamental() {
+    for step in ["1n", "100p"] {
+        let deck = Deck::new(
+            "doubler",
+            &format!(
+                "filtered doubler
+Vin in 0 sin(0 1 1meg)
+E1 sq 0 poly(1) in 0 0 0 1
+R1 sq out 1k
+C1 out 0 100p
+.tran {step} 5u 0 {step}
+.four 1meg v(out)"
+            ),
+        );
+        let mut replay = None;
+        for cmd in ["fft", "four"] {
+            let csv = deck.run(cmd, &["--harmonics", "5"]).unwrap();
+            let value = |k: usize, column| -> f64 {
+                csv.lines()
+                    .nth(k + 1)
+                    .unwrap()
+                    .split(',')
+                    .nth(column)
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let fundamental = value(1, 4);
+            let h2 = value(2, 4);
+            close(h2, 0.5 / 1_f64.hypot(std::f64::consts::TAU * 0.2));
+            assert!(fundamental > 0. && fundamental < 1e-6 * h2);
+            close(value(1, 6), 100. * h2 / fundamental);
+            if let Some(previous) = replay.replace(fundamental) {
+                assert_eq!(previous, fundamental);
+            }
+        }
     }
 }

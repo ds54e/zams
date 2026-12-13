@@ -20,9 +20,23 @@ zams sim --netlist inverter.sp --osdi osdi/psp103.osdi \
   --probe 'v(in),v(out),i(vdd)' --wave-out inverter.xwf --json-out stats.json
 ```
 
+In SPICE mode the case-insensitive suffix `mil` means one thousandth of an inch.
+For example, `1mil` and `25.4u` both give `25.4e-6`, while `1m` gives `1e-3`.
+Spectre uses its own case-sensitive scale factors. Write `25.4um` in Spectre.
+
+In xschem netlists, a `tran` command inside `.control` and `.endc` supplies the same analysis as a `.tran` card. Use CLI probes and output flags to select the results. Zams skips `save`, `write`, `wrdata`, `plot`, `print`, `let` and `quit` without executing them. Unsupported commands, including `alter`, `reset`, `option`, `set temp`, loops and conditionals, stop the run with the file and line number.
+
+Every CLI JSON report includes `"schema_version": 1`. Tables use `--format json` and contain `columns` and `rows`, including `pss`, `pac` and `pnoise`. A transient sweep carries one version for the entire `runs` array. For multiple monitors, `zams soa` keeps the ordered array and versions each monitor object.
+
+Transient noise defaults to white noise. A diode with nonzero model `KF` requires `.trannoise flicker=yes` with a noise bandwidth or the corresponding CLI options. With `flicker=no`, such a diode stops the run before simulation.
+
 With `.option switch=branch`, the on-state equation uses a minimum resistance of 1e-12 Ω so the branch current remains determined during capacitor charge jumps.
 
-Behavioral sources take `Bname p n V=expr` or `I=expr`. Expressions can read time, parameters, node voltages and branch currents. E/G use a pair of control nodes and a gain. F/H use a named controlling branch and a gain. A K card takes two inductor names and their signed coupling coefficient. A voltage `.nodeset` supplies a Newton starting guess. A Gaussian in a global `.param` supplies one process draw to every instance in a trial. A Gaussian in a subcircuit parameter or device field supplies a mismatch draw keyed by its hierarchical name. The PDK expressions control variation through switches such as `mc_pr_switch`, `mc_mm_switch` and `mm_ok`. Reordering siblings or adding an unrelated draw preserves existing samples.
+Behavioral sources take `Bname p n V=expr` or `I=expr`. Expressions can read time, parameters, node voltages and branch currents.
+
+From highest to lowest precedence, expressions use powers (`^`, `**`), unary signs, multiplication and division, addition and subtraction, comparisons, `&&`, `||`, then the conditional operator (`?:`). Powers associate right to left. All six comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) share one level and associate left to right. With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` evaluates as `(v(cmd)==v(sense))>0.5` and returns 0. Write `v(cmd)==(v(sense)>0.5)` to compare against the threshold result and get 1.
+
+E/G use a pair of control nodes and a gain. F/H use a named controlling branch and a gain. A K card takes two inductor names and their signed coupling coefficient. A voltage `.nodeset` supplies a Newton starting guess. A Gaussian in a global `.param` supplies one process draw to every instance in a trial. A Gaussian in a subcircuit parameter or device field supplies a mismatch draw keyed by its hierarchical name. The PDK expressions control variation through switches such as `mc_pr_switch`, `mc_mm_switch` and `mm_ok`. Reordering siblings or adding an unrelated draw preserves existing samples.
 
 Use `--param-seed N` to select the realization for a single analysis. For multiple dies, run `zams mc --netlist pair.sp --probe 'v(out)' --runs 100 --seed 7`. Trial zero uses the same deck draws as a single analysis with parameter seed 7. Each later trial gets a new realization, independent of worker count. An explicit `--param-seed` selects the deck seed when sampling a source with a separate `--seed`.
 
@@ -66,7 +80,9 @@ A `.four` card measures one or more voltages or branch currents over the last co
 
 `zams four --netlist amp.sp` integrates the accepted dense steps using Hermite quadrature. `zams fft --netlist amp.sp` samples the same window on a uniform grid for a radix-2 FFT. Both commands accept `--harmonics N` and `--format csv|json`. A deck with only a `.tran` card can select a signal with `--fundamental 1000 --probe 'v(out)'`.
 
-Harmonic zero is the signed mean. Each higher row reports peak amplitude and phase in degrees, referenced to a cosine at the start of the window. THD in percent is 100 times the root-sum-square of harmonics 2 through N divided by the fundamental amplitude. A fundamental at or below one part per million of the AC excursion or distortion is numerically unresolved and produces an error. The print interval can be coarser than the analysis grid.
+Harmonic zero is the signed mean. Each higher row reports peak amplitude and phase in degrees, referenced to a cosine at the start of the window. THD in percent is 100 times the root-sum-square of harmonics 2 through N divided by the fundamental amplitude. With only one harmonic, THD is zero for a resolved fundamental. The print interval can be coarser than the analysis grid.
+
+For transient `four` and `fft`, the AC excursion is the largest observed absolute change from the signal at the start of the window. When the excursion is positive and the initial fundamental is at most one part per million of it, a deterministic run remeasures the fundamental at uniformly spaced solved points. Noisy runs keep the original projection. Both commands report undefined THD if the final fundamental is at or below `64 × f64::EPSILON × excursion` (about `1.42e-14` times the excursion). A sub-ppm fundamental above that floor can yield very large THD. For example, a filtered frequency doubler can leave a small numerical residual that varies with the transient step.
 
 `sim` also executes deck `.four` cards and includes each spectrum in its `--json-out` report. A restarted run needs checkpoint coverage from the start of the Fourier window.
 
@@ -105,6 +121,18 @@ each include. A plain include can supply shared parameters, models, and
 subcircuits. Instances can precede declarations. The shared IR folds names
 to lowercase, so use consistent spelling for identifiers. The scale factor in `1M` means one
 million, while `1m` means one thousandth. Lengths can carry units such as `1um` or `130nm`. Use `simulator lang=spice` and `simulator lang=spectre` to switch syntax within a file. Case-colliding parameter declarations, repeated analyses of the same kind, and the Spectre XOR operator `^` produce errors.
+
+A structural `if (condition) { ... } else { ... }` can use parameters.
+Declare top-level parameters before the condition. A subcircuit evaluates
+the condition for each call using its local defaults and overrides. The reader
+skips conditions in inactive branches. Each active `inline subckt` body
+must contain exactly one primary instance named after the cell.
+
+A declared model or subcircuit takes precedence over a built-in keyword in
+the master position. For example, `dut (in 0) pz` uses the model declared
+by `model pz diode is=2p`. A second top-level DC sweep in the same analysis
+group raises `duplicate dc analysis`. Use a second axis on one sweep for a
+nested source scan.
 
 ### Correlated corner rows
 
@@ -162,6 +190,8 @@ Save the deck as `divider.scs` and run
 With `--variation process`, the legs share a draw each trial and the midpoint
 stays at 0.5 V. With `mismatch`, each leg draws independently around its nominal
 resistance. The default `all` applies mismatch around the process sample.
+
+A parameter alias such as `unit=r` carries the process draw through a call such as `upper (top out) leg r=unit`. Each leg still draws its own mismatch. A literal or arithmetic argument such as `r=2k` or `r=unit+0` supplies a fresh nominal value for the leg's process variation.
 
 Use `std` for Gaussian or lognormal variation and `N` for the half-width of a
 uniform distribution. For `dist=lnorm`, the Gaussian draw is in natural-log
@@ -492,15 +522,10 @@ and `--step-db` to set the per-tone or blocker input power grid.
 The `rf` tests in `pdk_certification` run the SG13G2 and Sky130 LNA decks at
 1, 2 and 3 GHz. They check forward gain against ngspice-47 and the noise
 parameters against separate input-referred voltage-noise sweeps with three
-source impedances. Build the Sky130 noise-capable descriptor with
-`pdk/prepare_bsim4.py` using `--sky130`.
-
-At 1 GHz, matched NF is 1.0725 dB for SG13G2. For the Sky130 deck, the prepared
-OSDI model gives 5.2581 dB and ngspice-47’s built-in BSIM4 gives 2.2108 dB.
-The 5.2581 dB OSDI reference uses TT bin 8 with BINUNIT=0. Reproducing
-it in ngspice-47 requires evaluating the TNOIMOD=1 thermal-noise derivatives
-unconditionally because its OSDI operating-point evaluation omits the
-`analysis("noise")` flag.
+source impedances. SKY130 uses ngspice-47’s native BSIM4 as the reference
+for both analyses. The 0.05 dB limit applies separately to `.noise` with
+flicker and `.sp` with white noise. At 1 GHz the matched SKY130 `.sp`
+noise figure is about 2.21 dB.
 
 ### Small-signal analyses and model cards
 
@@ -631,7 +656,14 @@ For a numbered MOS model family such as `nfet.0`, `nfet.1`, and `nfet.2`, elabor
 
 The `sky130_288_bin_elaborated_size` test exercises the Sky130 01v8 TT geometry grid offline. Set `ZAMS_SKY130_MODELS` to a SkyWater `sky130-models` checkout to measure the full NMOS and PMOS cards in the same test.
 
-For live PDK certification, set `ZAMS_OSDI_DIR` to the bundle containing `pdk_manifest.json` and run `cargo test --offline -p zams-cli --test pdk_certification`. Gate 1 compares 14 stock OSDI DSOs and one BSIM4 adapter against ngspice-47. The adapter in `pdk/bsim4_junction.c` links the archived BSIM4 DSO and corrects its zero-bias junction stamp. To build it for use with `--osdi`, run `python3 crates/zams-cli/pdk/prepare_bsim4.py "$ZAMS_OSDI_DIR" /tmp/bsim4-adapter.osdi` from the workspace root.
+For live PDK certification, set `ZAMS_OSDI_DIR` to the bundle containing `pdk_manifest.json` and run `cargo test --offline -p zams-cli --test pdk_certification`. Gate 1 checks 14 stock DSOs and Berkeley BSIM4. Certification verifies the manifest hash of `bsim4_ecl.osdi` or builds it offline from pinned sources for older bundles.
+
+For level 54 or 14 MOS cards, including `.lib "sky130.lib.spice" tt`, use the ECL-2.0 descriptor. From the workspace root run
+
+```sh
+python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py "$ZAMS_OSDI_DIR" target/bsim4_ecl.osdi
+zams dc --netlist amplifier.sp --osdi target/bsim4_ecl.osdi --probe 'v(out)'
+```
 
 The SG13G2 passive certification checks SHA-256 for the upstream resistor and
 capacitor library files and their included models. It runs rppd and rhigh
@@ -645,7 +677,7 @@ the scoped terminal voltage divided by the resistance expression. Both native
 MOSVAR instances receive `dta=trise`. The X4 diode stamp handles the well's
 sidewall geometry and the Level-3 models in `dantenna` and `dpantenna`.
 
-Gate 3 uses a Sky130-specific BSIM4 VA build and ngspice-47's native BSIM4. It checks DC bin selection and mid-rail drain voltage across the 01v8 TT, SS and FF cards for both polarities. Its transient waveform and threshold-voltage mismatch Monte Carlo comparisons use the TT NFET.
+Gate 3 selects TT, SS and FF from a corner index restricted to the two supplied SKY130 01v8 families. It checks 180 NFET and 108 PFET bins at two biases per corner (1,728 comparisons), a three-stage TT ring oscillator within 0.5% of ngspice-47, and TT NFET transient and mismatch results.
 
 To check adjoining geometry bins, use a single-point SPICE deck whose top-level parameters `l` and `w` drive its normal model selection and instance geometry. This command elaborates it at 130 nm ± 1 pm, keeping width at 1 µm. It probes the selected instance at the same descriptor-node voltages on both sides. Unspecified bias nodes default to zero. Select intrinsic drain and gate rows for devices with access resistances.
 
@@ -680,7 +712,9 @@ zams sim --netlist driver.sp --parasitics chip.spef --probe 'v(out)'
 
 The `rc` command reports the number of nodes, resistors and capacitors loaded. `--parasitics` connects a flat extraction to the deck by node name. DSPF uses SPICE R/C values and its declared ground net. SPEF import expands the name map, scales resistance and capacitance units, reads grounded and coupling capacitors, and selects the typical value in a min:typ:max triplet.
 
-Use `rc --reduce reduced.dspf --fmax 1g --rtol 0.01` with an input extraction to reduce internal nodes. TICER keeps a pivot when elimination would produce a negative capacitance. It checks the worst row-relative admittance error at four frequencies and halves the elimination time-constant cutoff if a check exceeds tolerance. After 16 unsuccessful attempts it exports the original branches. DSPF output retains the declared positional port order.
+Use `rc --reduce reduced.dspf --fmax 1g --rtol 0.01` with an input extraction to reduce internal nodes. TICER keeps a pivot when elimination would produce a negative capacitance. It checks the worst row-relative admittance error at four frequencies and halves the elimination time-constant cutoff if a check exceeds tolerance. After 16 unsuccessful attempts it exports the original branches. DSPF output retains the declared positional port order. If the declared ground is a named subcircuit port, reduction preserves that return separately from global node `0`. Flat `--parasitics` imports ground the declared net.
+
+In a SPEF `*D_NET` without resistor records, instance pins share the net's node. This also applies to capacitors that refer to those pins from other nets. A net with resistor records retains its individual pin connections.
 
 ## Binary format
 
@@ -753,7 +787,13 @@ With `--cdr pll`, the first crossing anchors a type-II clock recovery loop. `--u
 
 Between transitions the clock advances by an integer number of recovered UIs. An ambiguous count under ±1000 ppm holdover uncertainty, a repeated bit edge, or a phase wrap relative to the midpoint of the locked phase errors starts a new acquisition. Runs and nonfinite samples also start a fresh track. Only confirmed locked intervals contribute to recovered eye measurements. The report includes the mean recovered period `ui_hat` in seconds, `locked_transitions`, `lock_segments`, and `lock_losses`. Each locked transition contributes its TIE **before** phase and frequency correction.
 
-`--target-ber` fits the TIE samples from the selected clock to two equally weighted Gaussian components with a common standard deviation. The report gives their separation `dj_pp` and standard deviation `rj_rms` in seconds. When sample excess kurtosis is within one Gaussian standard error of zero, the fit assigns the spread to random jitter. Exact two-point samples retain their measured separation and zero random jitter. On a fixed clock, the fit uses the first crossing at each bit edge. The `repeat_crossings` field counts later crossings at the same edge, which still contribute to the raw eye measurements. The report estimates transition density `rho_t` from the number of complete inter-edge intervals divided by their total bit count. With F the fitted CDF, the solver finds the two crossings of `rho_t * (1 − F(x) + F(x − ui_hat)) = target_ber`. Their separation is `eye_width_at_ber`, and `tj_at_ber` is the remaining part of one UI, both in seconds. Zero random jitter uses the limiting step boundaries. Recovery and BER analysis require at least 64 qualifying transitions. A target below the modeled BER floor produces a closed-eye diagnostic. A target at or above the transition BER gives a full UI of opening.
+`--target-ber` fits the TIE samples from the selected clock to two equally weighted Gaussian components with a common standard deviation. The report gives their separation `dj_pp` and standard deviation `rj_rms` in seconds. Exact two-point samples bypass the fit and retain their measured separation with zero random jitter, regardless of how often each value occurs.
+
+For other samples, the fitter uses expectation maximization (EM). If the excess kurtosis of `N` samples is below `−sqrt(24/N)`, it initializes the two means and shared variance from the second and fourth moments. Otherwise it splits the samples at their mean and initializes EM with the two group means and pooled within-group variance. In this second case, a split with positive variance must improve the log likelihood over a single Gaussian by more than `ln(N)/2`, the Bayesian information criterion (BIC) penalty for one additional mean. Otherwise the fit reports zero `dj_pp` and assigns the full standard deviation to `rj_rms`.
+
+Near-zero excess kurtosis alone cannot establish unimodality. For example, 80 edges near −100 ps and 20 near +100 ps, each group evenly jittered by ±5 ps, give excess kurtosis 0.248. The fit resolves 200 ps of deterministic jitter and 5 ps of random jitter. At 1 ns UI with a transition every bit, the opening at BER `1e-12` is about 730.63 ps.
+
+On a fixed clock, the fit uses the first crossing at each bit edge. The `repeat_crossings` field counts later crossings at the same edge, which still contribute to the raw eye measurements. The report estimates transition density `rho_t` from the number of complete inter-edge intervals divided by their total bit count. With F the fitted CDF, the solver finds the two crossings of `rho_t * (1 − F(x) + F(x − ui_hat)) = target_ber`. Their separation is `eye_width_at_ber`, and `tj_at_ber` is the remaining part of one UI, both in seconds. Zero random jitter uses the limiting step boundaries. Recovery and BER analysis require at least 64 qualifying transitions. A target below the modeled BER floor produces a closed-eye diagnostic. A target at or above the transition BER gives a full UI of opening.
 
 ### XWF2 file layout
 

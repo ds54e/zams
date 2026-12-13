@@ -10,7 +10,7 @@ and uses the same stdin/stdout convention as in [rerun](rerun.md).
 This example samples a comparator that crosses at 10.75 ps. Run it from the workspace root.
 
 ```sh
-cargo run --offline -p zams-cli -- forall \
+cargo run --offline -p zams-cli --bin zams -- forall \
   --netlist crates/zams-cli/tests/forall/rounding.sp \
   --sv crates/zams-cli/tests/forall/rounding.sv \
   --rail vdd --inputs pin --output cmp --threshold 0.75 --bits 1

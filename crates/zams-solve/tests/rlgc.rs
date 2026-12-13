@@ -703,6 +703,33 @@ Rl b 0 50
 }
 
 #[test]
+fn dispersive_line_delays_a_ramp_launched_after_startup() -> Result<()> {
+    let deck = "delayed launch
+V1 src 0 PWL(0 0 137p 0 2137p 1)
+Rs src a 50
+O1 a 0 b 0 cable
+Rl b 0 50
+.model cable LTRA(len=1 r=10 l=250n g=2m c=100p rs=10u gd=1e-14)";
+    let mut one = simulator(deck, 1)?;
+    let mut twenty = simulator(deck, 20)?;
+    let far = one.circuit.node("b").unwrap();
+    let arrival = 137e-12 + 5e-9;
+    while one.time < arrival + 1e-9 {
+        let (step, _) = one.step(7e-9)?;
+        twenty.step(7e-9)?;
+        assert_eq!(one.trajectory_hash, twenty.trajectory_hash);
+        assert_eq!(one.voltage(far).to_bits(), twenty.voltage(far).to_bits());
+        for u in [0.25, 0.5, 0.75, 1.] {
+            if step.time_at(u) < arrival {
+                assert!(step.node_at(far, u).abs() < 1e-12);
+            }
+        }
+    }
+    assert!(one.voltage(far) > 0.1);
+    Ok(())
+}
+
+#[test]
 fn dispersive_transient_reports_source_bandwidth_above_two_over_td() -> Result<()> {
     let deck = |drive| {
         format!("dispersive line\nV1 src 0 {drive}\nRs src a 50\nO1 a 0 b 0 cable\nRl b 0 50\n.model cable LTRA(len=1 r=10 l=250n g=2m c=100p gd=1e-14)")

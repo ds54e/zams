@@ -14,8 +14,22 @@ pub struct Branch {
 pub type Edge = (u32, u32, Branch);
 type Graph<T> = HashMap<u32, BTreeMap<u32, T>>;
 
+/// Symbolic work in the lowest-frequency port check (one factorization).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KronStats {
+    pub pivots: usize,
+    /// L and U include both diagonals and couplings to signal ports.
+    /// Ground and the uneliminated port Schur complement are excluded.
+    pub nnz_lu: usize,
+    pub max_degree: usize,
+}
+
 #[derive(Debug)]
 pub struct Reduction {
+    pub original: KronStats,
+    pub reduced: KronStats,
+    /// Successful pivots in the block phase, included in `eliminated`.
+    pub block_eliminated: usize,
     pub edges: Vec<Edge>,
     pub eliminated: usize,
     /// (Hz, max-entry |Delta Y| in siemens, worst row-relative max-entry error).
@@ -147,13 +161,29 @@ fn sweep(graph: &mut Graph<Branch>, protected: &[bool], max_tau: f64) -> usize {
         .filter(|&i| !protected[i as usize])
         .collect();
     ids.sort_unstable();
-    let mut queue = VecDeque::from(ids);
+    // FIFO within degree buckets preserves the established chain sweep.
+    // Only the neighbors of a successful pivot can change eligibility.
+    let mut queues: [VecDeque<u32>; 9] = Default::default();
+    let enqueue = |queues: &mut [VecDeque<u32>; 9], i, degree: usize| {
+        if degree <= 8 && !protected[i as usize] {
+            queues[degree.max(2)].push_back(i);
+        }
+    };
+    for i in ids {
+        enqueue(&mut queues, i, graph[&i].len());
+    }
     let mut count = 0;
     let mut spare_edges = graph.len() + 8;
-    while let Some(k) = queue.pop_front() {
+    while let Some(d) = queues.iter().position(|q| !q.is_empty()) {
+        let k = queues[d].pop_front().unwrap();
+        if graph.get(&k).is_none_or(|row| row.len().max(2) != d) {
+            continue;
+        }
         if let Some(neighbors) = eliminate(graph, k, max_tau, &mut spare_edges) {
             count += 1;
-            queue.extend(neighbors.into_iter().filter(|&i| !protected[i as usize]));
+            for i in neighbors {
+                enqueue(&mut queues, i, graph[&i].len());
+            }
         }
     }
     count
@@ -189,7 +219,10 @@ pub fn reduce(
     // Reserve headroom for the importer's strings, the two graph phases and
     // the post-check. No worker allocates a whole-network private copy.
     if nodes.saturating_add(input.len()) > MAX_RECORDS {
-        return Err(error("TICER graph exceeds the 16 GiB workspace budget"));
+        return Err(error(format!(
+            "TICER MAX_RECORDS={MAX_RECORDS} exceeded by {nodes} nodes and {} branches",
+            input.len()
+        )));
     }
     let mut fixed = vec![false; nodes];
     for &p in ports.iter().chain(ground.iter()) {
@@ -204,10 +237,12 @@ pub fn reduce(
     let factors = [0.001, 0.01, 0.1, 1.];
     // A failed check can skip later frequencies. Cache only the prefix reached.
     let mut originals = Vec::with_capacity(factors.len());
+    let mut original_order = check::Order::default();
     // Bound retries on ill-conditioned or roundoff-limited networks. The input
     // itself is an exact fallback even when rtol is zero.
     'retry: for _ in 0..16 {
-        let (edges, eliminated) = candidate(input, &fixed, tau, threads)?;
+        let (edges, block_eliminated, eliminated) = candidate(input, &fixed, tau, threads)?;
+        let mut reduced_order = check::Order::default();
         let mut delta_y = [(0., 0., 0.); 4];
         for (index, factor) in factors.into_iter().enumerate() {
             let freq = fmax * factor;
@@ -218,9 +253,17 @@ pub fn reduce(
                     ground,
                     freq,
                     originals.first(),
+                    &mut original_order,
                 )?);
             }
-            let (delta, rel) = check::compare(&originals[index], &edges, &fixed, ground, freq)?;
+            let (delta, rel) = check::compare(
+                &originals[index],
+                &edges,
+                &fixed,
+                ground,
+                freq,
+                &mut reduced_order,
+            )?;
             delta_y[index] = (freq, delta, rel);
             if rel > rtol {
                 tau *= 0.5;
@@ -228,12 +271,18 @@ pub fn reduce(
             }
         }
         return Ok(Reduction {
+            original: original_order.stats,
+            reduced: reduced_order.stats,
+            block_eliminated,
             edges,
             eliminated,
             delta_y,
         });
     }
     Ok(Reduction {
+        original: original_order.stats,
+        reduced: original_order.stats,
+        block_eliminated: 0,
         edges: input.to_vec(),
         eliminated: 0,
         delta_y: factors.map(|factor| (fmax * factor, 0., 0.)),
@@ -245,7 +294,7 @@ fn candidate(
     fixed: &[bool],
     tau: f64,
     threads: usize,
-) -> Result<(Vec<Edge>, usize)> {
+) -> Result<(Vec<Edge>, usize, usize)> {
     let nodes = fixed.len();
     let mut boundary = fixed.to_vec();
     let mut blocks: Vec<Graph<Branch>> = (0..nodes.div_ceil(BLOCK)).map(|_| Graph::new()).collect();
@@ -271,30 +320,19 @@ fn candidate(
         }
         accumulate(&mut blocks[block], (i, j, b))?;
     }
-    let workers = threads.min(blocks.len());
-    let mut eliminated = std::thread::scope(|scope| -> Result<usize> {
-        let mut jobs = Vec::with_capacity(workers);
-        let mut remaining = &mut blocks[..];
-        for n in (1..=workers).rev() {
-            let (part, tail) = remaining.split_at_mut(remaining.len().div_ceil(n));
-            remaining = tail;
-            let boundary = &boundary;
-            jobs.push(scope.spawn(move || {
-                part.iter_mut()
-                    .map(|g| sweep(g, boundary, tau))
-                    .sum::<usize>()
-            }));
-        }
-        jobs.into_iter()
-            .map(|job| job.join().map_err(|_| error("TICER worker failed")))
-            .sum()
+    let mut counts = vec![0; blocks.len()];
+    let jobs = blocks.iter_mut().zip(&mut counts);
+    crate::linear::parallel_jobs(jobs, threads, |(graph, count)| {
+        *count = sweep(graph, &boundary, tau);
+        Ok(())
     })?;
+    let local: usize = counts.iter().sum();
     let mut graph = Graph::new();
     for block in blocks {
         for edge in edges(block) {
             accumulate(&mut graph, edge)?;
         }
     }
-    eliminated += sweep(&mut graph, fixed, tau);
-    Ok((edges(graph), eliminated))
+    let total = local + sweep(&mut graph, fixed, tau);
+    Ok((edges(graph), local, total))
 }

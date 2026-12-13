@@ -262,12 +262,10 @@ pub(super) fn diode_partials(
     let mut rhs_is = -current / d.nominal_is;
     let mut rhs_vt = (g * dv + current * d.log_is_scale) / d.nominal_vt;
     let stored = |v| if tt == 0. { 0. } else { tt * v };
-    let q_is = stored(-rhs_is);
-    let q_vt = stored(-rhs_vt);
     let (mut conductance_is, mut conductance_vt) = (dg_dis, dg_dvt);
     if let Some(b) = d.breakdown {
         // Differentiate the calibrated amplitude as well as the
-        // avalanche exponential. Only forward diffusion stores charge.
+        // avalanche exponential before forming the TT charge derivatives.
         let (shape, slope) = b.shape(dv, d.vt);
         let u = -b.bv / d.vt;
         let z = -(b.bv + dv) / d.vt;
@@ -287,9 +285,9 @@ pub(super) fn diode_partials(
             d.nominal_is,
             DiodePartial {
                 rhs: rhs_is,
-                q: q_is,
+                q: stored(-rhs_is),
                 g: conductance_is,
-                c: stored(dg_dis),
+                c: stored(conductance_is),
             },
         ),
         (
@@ -297,15 +295,15 @@ pub(super) fn diode_partials(
             d.nominal_vt,
             DiodePartial {
                 rhs: rhs_vt,
-                q: q_vt,
+                q: stored(-rhs_vt),
                 g: conductance_vt,
-                c: stored(dg_dvt),
+                c: stored(conductance_vt),
             },
         ),
     ]
     .into_iter()
     .chain(
-        cap.depletion_partials(dv)
+        cap.nominal_partials(dv, d.cap_scale.as_deref())
             .into_iter()
             .flatten()
             .map(|(name, value, q, c)| {
@@ -974,19 +972,28 @@ impl Circuit {
             }
             let bias: Vec<_> = nodes.iter().map(|&n| voltage(bias, n)).collect();
             let x: Vec<_> = nodes.iter().map(|&n| value(x, n)).collect();
+            if x.iter().all(|&v| v == Z::default()) {
+                return Ok(());
+            }
+            let (g0, c0) = eval(&bias)?;
             for imag in [false, true] {
                 let component = |v: Z| if imag { v.im } else { v.re };
                 let norm = x.iter().map(|&v| component(v).abs()).fold(0., f64::max);
                 if norm == 0. {
                     continue;
                 }
-                // Scale the direction to the local bias. Compare successive
-                // centered derivatives to resolve curvature below that scale.
+                // A one-volt reference is useful near zero voltage, but a
+                // one-amp reference can saturate a current-controlled law
+                // on both sides of several successive centered differences.
                 let mut step = bias
                     .iter()
                     .zip(&x)
-                    .filter(|(_, u)| component(**u) != 0.)
-                    .map(|(v, u)| v.abs().max(1.) / (component(*u).abs() / norm))
+                    .zip(nodes)
+                    .filter(|((_, u), _)| component(**u) != 0.)
+                    .map(|((&v, &u), &node)| {
+                        let reference = if self.source_branch(node.0) { 1e-6 } else { 1. };
+                        v.abs().max(reference) / (component(u).abs() / norm)
+                    })
                     .fold(f64::INFINITY, f64::min)
                     * relative_step;
                 let mut sample = |step: f64| {
@@ -999,21 +1006,35 @@ impl Circuit {
                 };
                 let mut previous: Option<Vec<Z>> = None;
                 let mut previous_extrapolated: Option<Vec<Z>> = None;
+                let mut offsets = vec![[0.; 2]; entries.len()];
                 for refinement in 0..24 {
                     let (gp, cp) = sample(step)?;
                     let (gm, cm) = sample(-step)?;
                     let mut estimate = vec![Z::default(); nodes.len()];
+                    let mut stalled = false;
                     for (k, &(row, col)) in entries.iter().enumerate() {
                         // Native ground indices are outside the local vector.
                         if row >= nodes.len() || col >= nodes.len() || nodes[col] == GROUND {
                             continue;
+                        }
+                        // Two saturated samples can give the same slope at
+                        // every refinement. Their mean must also approach the
+                        // bias Jacobian, normally with O(step²) error.
+                        for (old, (plus, minus, center)) in offsets[k]
+                            .iter_mut()
+                            .zip([(gp[k], gm[k], g0[k]), (cp[k], cm[k], c0[k])])
+                        {
+                            let offset = (0.5 * plus + 0.5 * minus - center).abs();
+                            let scale = plus.abs().max(minus.abs()).max(center.abs());
+                            stalled |= offset > 1e-6 * scale && offset > 0.5 * *old;
+                            *old = offset;
                         }
                         let dg = (gp[k] - gm[k]) / (2. * step);
                         let dc = (cp[k] - cm[k]) / (2. * step);
                         let dy = Z::new(dg, omega * dc);
                         estimate[col] -= dual[row] * if imag { Z::new(-dy.im, dy.re) } else { dy };
                     }
-                    if let Some(coarse) = &previous {
+                    if let Some(coarse) = previous.as_ref().filter(|_| !stalled) {
                         // Cancel the leading O(step^2) curvature error before
                         // further refinement magnifies noise in compact models.
                         let extrapolated: Vec<_> = estimate
@@ -1166,6 +1187,61 @@ mod tests {
             s.jf[0] = 1. + sin;
             EvalFlags::default()
         }
+    }
+
+    #[test]
+    fn small_control_current_preserves_ac_curvature_sign() -> Result<()> {
+        struct Limiter([Node; 2], f64);
+        impl DeviceEval for Limiter {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                s.clear(2);
+                let x = p.x[1] / self.1;
+                let y = x.tanh();
+                s.f[0] = self.1 * (y + 0.1 * x * x);
+                s.jf[1] = 1. - y * y + 0.2 * x;
+                EvalFlags::default()
+            }
+        }
+        for scale in [1e-9, 1e-14] {
+            let mut b = CircuitBuilder::new();
+            let out = b.node("out");
+            let sense = b.node("sense");
+            let control = b.voltage(sense, GROUND, Source::Dc(0.));
+            b.resistor(out, GROUND, 1.);
+            b.device(Box::new(Limiter([out, control], scale)));
+            let drive = Z::new(scale, -2. * scale);
+            b.named_current("i1", GROUND, sense, Source::Dc(0.5 * scale), drive)?;
+            b.record_sens_primitive("i1", 'i', None);
+            let c = b.build()?;
+            // Vout = -I_limiter. Saturated samples see only the quadratic term.
+            let y = 0.5_f64.tanh();
+            let expected = drive * ((2. * y * (1. - y * y) - 0.2) / scale);
+            let run = |workers| -> Result<Vec<_>> {
+                c.set_osdi_workers(workers);
+                let grid = (1..=41).map(f64::from).collect::<Vec<_>>();
+                let table = c.ac_sensitivity(&grid, (out, GROUND), &Backend::Sparse)?;
+                Ok(table
+                    .points
+                    .iter()
+                    .map(|p| {
+                        let d = p.derivatives[0];
+                        assert!((d - expected).abs() < 1e-6 * expected.abs(), "{d:?}");
+                        [d.re.to_bits(), d.im.to_bits()]
+                    })
+                    .collect())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
     }
 
     #[test]

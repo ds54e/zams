@@ -1,4 +1,4 @@
-# Cycle #21 decision for `--islands auto`
+# Decision for `--islands auto`
 
 **Defer a general bit-equivalent automatic split.** Both fast/slow RC fixtures yield two structural components. Giving those components independent adaptive meshes changes sampled voltages and physical threshold times. On the ground-only fixture the slow output crosses 0.625 V **19.47 µs earlier** after splitting, with the same two rising events, payloads and delivery order.
 

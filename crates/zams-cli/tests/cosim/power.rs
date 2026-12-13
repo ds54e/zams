@@ -131,3 +131,58 @@ module sar(output reg drive=0); initial begin #13 drive=1; #18 drive=0; end endm
         }
     }
 }
+
+#[test]
+fn power_only_voltage_traces_match_offline_exports() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar; endmodule");
+    b.put(
+        "dut.sp",
+        "supply\nVdd vdd 0 1\nRload vdd 0 100\n.tran 1p 8p\n.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"power_rails":[{"name":"load","node":"vdd","branch":"Vdd"}],"probes":["vdd"]}"#,
+    );
+    let pulse = b.cosim("dut.sp", &["--min-pulse-ps", "1"]);
+    assert!(
+        !pulse.status.success() && String::from_utf8_lossy(&pulse.stderr).contains("boundary pins")
+    );
+    for threads in ["1", "20"] {
+        let vcd = format!("{threads}.vcd");
+        let fst = format!("{threads}.fst");
+        let report = b.recording(
+            "dut.sp",
+            "sar",
+            threads,
+            &[
+                "--threads",
+                threads,
+                "--wave-grid",
+                "uniform",
+                "--vcd-out",
+                &vcd,
+                "--fst-out",
+                &fst,
+            ],
+        );
+        let watts = report
+            .lines()
+            .find_map(|s| s.strip_prefix("rail_load_avg_power_w = "))
+            .unwrap();
+        assert!((watts.parse::<f64>().unwrap() - 0.01).abs() < 1e-14);
+        let wave = format!("{threads}.xwf2");
+        let log = format!("{threads}.events");
+        assert!(b.bytes(&log).is_empty());
+        assert_eq!(super::column(&mut b.wave(&wave), "v(vdd)"), vec![1.; 9]);
+        assert!(b.bytes(&vcd).ends_with(b"#0\nr1e0 s1\n#8000\n"));
+        for format in ["vcd", "fst"] {
+            let offline = format!("offline-{threads}.{format}");
+            success(b.run(&[
+                "wave", "export", &wave, "--format", format, "--events", &log, "--out", &offline,
+            ]));
+            assert_eq!(b.bytes(&offline), b.bytes(&format!("{threads}.{format}")));
+            assert_eq!(b.bytes(&offline), b.bytes(&format!("1.{format}")));
+        }
+    }
+}

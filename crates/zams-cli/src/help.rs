@@ -35,6 +35,7 @@ const DOMAINS: &[Domain] = &[
                 "xf",
                 "Sweep complex gain from every independent source to a voltage output",
             ),
+            ("pz", "Find small-signal poles and transfer zeros"),
             ("sens", "Tabulate DC and AC adjoint sensitivities"),
             (
                 "noise",
@@ -63,7 +64,7 @@ const DOMAINS: &[Domain] = &[
             ),
             (
                 "pnoise",
-                "Compute periodic white noise or autonomous oscillator phase noise",
+                "Compute periodic white and flicker noise or autonomous oscillator phase noise",
             ),
             (
                 "floquet",
@@ -110,7 +111,7 @@ const DOMAINS: &[Domain] = &[
             ),
             (
                 "mc",
-                "Sample DC, transient, AC or stability scalars across seeded trials",
+                "Sample DC, transient, AC, HB or stability scalars across seeded trials",
             ),
             (
                 "multiverse",
@@ -127,6 +128,10 @@ const DOMAINS: &[Domain] = &[
             (
                 "stbmatch",
                 "Project bidirectional Tian stability margin mismatch",
+            ),
+            (
+                "hbmatch",
+                "Project harmonic and distortion mismatch from statistical draws",
             ),
             ("dcmatch", "Project DC mismatch from statistical draw sites"),
             ("upset", "Rank sensitivities and bracket a decision flip"),
@@ -149,6 +154,10 @@ const DOMAINS: &[Domain] = &[
     Domain {
         name: "Models and diagnostics",
         commands: &[
+            (
+                "pdk",
+                "Diagnose the PDK toolchain or install offline models",
+            ),
             (
                 "compile",
                 "Compile Verilog-AMS to a native OSDI library and ams.toml",

@@ -15,6 +15,9 @@ fn three_port_star_matches_analytic_dc_and_complex_admittances() {
     ];
     let r = reduce(4, &input, &[1, 2], Some(0), 1e6, 1e-14, 20).unwrap();
     assert_eq!(r.eliminated, 1);
+    assert_eq!(r.original.nnz_lu, 6); // two diagonals and two signal arms
+    assert_eq!(r.reduced.nnz_lu, 0);
+    assert_eq!(r.block_eliminated, 1);
     assert_eq!(r.edges.len(), 3);
     for ((i, j, b), (p, n, g)) in r
         .edges
@@ -206,5 +209,14 @@ fn large_rc_ladders_match_uncached_reductions() {
                 "{nodes} nodes, {threads} workers"
             );
         }
+    }
+}
+
+#[test]
+fn record_limit_checks_nodes_plus_branches_before_allocating() {
+    use zams_solve::ticer::MAX_RECORDS;
+    for nodes in [MAX_RECORDS, usize::MAX] {
+        let err = reduce(nodes, &[edge(0, 1, 1., 0.)], &[1], Some(0), 1., 0., 1).unwrap_err();
+        assert!(err.to_string().contains("MAX_RECORDS"));
     }
 }

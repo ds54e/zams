@@ -1,0 +1,13 @@
+simulator lang=spectre
+parameters amp=2 phi=90 bias=1 freq=1M
+statistics {
+  mismatch {
+    vary amp dist=gauss std=0.2
+    vary phi dist=gauss std=1
+    correlate param=[amp phi] cc=0.5
+  }
+}
+drive (in 0) vsource type=sine sinedc=bias ampl=amp freq=freq sinephase=phi
+load (in 0) resistor r=1k
+carrier hb fund=freq harmonics=5
+spread (in 0) hbmatch harmonic=[0 1 2]

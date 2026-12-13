@@ -70,7 +70,8 @@ const HELP: &str =
   --probe LIST                   Final v(node), d(port), r(port) scalars, followed by .meas tran
   --islands [report]             Report structural components, DC rail cuts and vetoes per deck
   --profile                      Print exclusive wall times in milliseconds
-  --noise-fmax HZ                White noise bandwidth (cell width = 1/(2*fmax))
+  --noise-fmax HZ                Noise bandwidth (cell width = 1/(2*fmax))
+  --noise-flicker                Include causal 1/f noise as in sim
   --noise-seed N                 Base noise seed mixed with each named island (u64, default 0)
   --noise-scale GAIN             Nonnegative noise current multiplier (default 1)
   --osdi FILE                    Load an OSDI model library
@@ -628,7 +629,7 @@ impl<'a> Circuit<'a> {
                 };
             }
             noisy |= config.noise_fmax.is_some();
-            deck.validate_noise_config(&circuit, &config)?;
+            deck.validate_noise_config(&circuit, &config, flags)?;
             let checks = deck.resistances(&circuit)?;
             prepared.push((circuit, config, group.guards, checks));
         }
@@ -1285,6 +1286,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         "--wave-grid",
         "--max-step",
         "--noise-seed",
+        "--noise-flicker",
         "--noise-scale",
         "--errpreset",
         "--profile",

@@ -566,6 +566,8 @@ mod tests {
                 file: std::path::Path::new("joint.scs").into(),
                 line: 1,
             },
+            inline: None,
+            primary: false,
             outer: None,
         }];
         Ok(Statistics::take(&mut lines)?.unwrap())

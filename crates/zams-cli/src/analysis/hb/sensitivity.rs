@@ -1,5 +1,5 @@
 //! Driven single-tone sensitivities use the solver's normalized Fourier coefficients.
-use super::{quoted, Flags, LoadedDeck, Result, Table};
+use super::{quoted, LoadedDeck, Result, Table};
 use zams_solve::{Complex64, SensitivityTable};
 
 pub(super) fn order_hint(needed: usize) -> String {
@@ -10,16 +10,15 @@ pub(super) fn order_hint(needed: usize) -> String {
     }
 }
 
-pub(super) fn harmonics(flags: &Flags, k: usize) -> Result<Vec<usize>> {
-    let list = flags.get("--sens-harmonics").map_or("1", String::as_str);
+pub(in crate::analysis) fn harmonics(flag: &str, list: &str, k: usize) -> Result<Vec<usize>> {
     let harmonics = list
         .split(',')
         .map(|s| s.trim().parse::<usize>())
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| "--sens-harmonics expects comma-separated nonnegative integers")?;
+        .map_err(|_| format!("{flag} expects comma-separated nonnegative integers"))?;
     if let Some(&highest) = harmonics.iter().max().filter(|&&h| h > k) {
         return Err(format!(
-            "--sens-harmonics requests {highest} at K={k}, {}",
+            "{flag} requests {highest} at K={k}, {}",
             order_hint(highest)
         )
         .into());

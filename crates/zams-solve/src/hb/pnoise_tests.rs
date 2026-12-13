@@ -939,6 +939,33 @@ fn modulated_power_law_mixer_cross_spectrum() -> Result<()> {
             .map(|m| m.map(|row| row.map(|z| [z.re.to_bits(), z.im.to_bits()]))))
     };
     assert_eq!(solve(1)?, solve(20)?);
+
+    // Drain transfer 1+B cos, quadrature gate envelope 1-a sin.
+    // At r=±1 the gate terms interfere with B/2 with opposite Fourier signs.
+    let pair = |t: f64, _: &[f64]| {
+        Ok(vec![NoiseSource {
+            rows: vec![],
+            spectrum: NoiseSpectrum::DrainGate(zams_osdi::DrainGate {
+                drain: input.0 as u32,
+                gate: out.0 as u32,
+                source: zams_osdi::abi::GROUND,
+                drain_amplitude: 1.,
+                gate_amplitude: 1. - a * (TAU * F0 * t).sin(),
+                tau: T / TAU,
+            }),
+        }])
+    };
+    let pole = |x: f64| x / (1. + x * x).sqrt();
+    let expected =
+        1. + pole(0.3).powi(2) + ((B + a * pole(1.3)).powi(2) + (B - a * pole(-0.7)).powi(2)) / 4.;
+    let hb = c.hb_pnoise(&c.harmonic_balance(F0, 1)?, hz, out, pair)?;
+    close(hb.output_psd, expected, 1e-12);
+    let shot = shoot_noise(c, 1, 128.)?;
+    close(
+        shot.pnoise(hz, out, NoiseReadout::TimeAverage, pair)?,
+        expected,
+        1e-3,
+    );
     Ok(())
 }
 

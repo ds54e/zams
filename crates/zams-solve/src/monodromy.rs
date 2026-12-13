@@ -1,4 +1,5 @@
 //! Matrix-free shooting and small-signal analyses for forced and autonomous periodic orbits.
+use crate::circuit::{continue_from, is_fatal_osdi_error};
 use crate::{
     adjoint::step_linearize, error, linear::Matrix, sparse_lu::GpLu, sparse_lu::SparseLuBackend,
     Complex64, DenseStep, Method, Node, Result, Simulator, GAMMA, GROUND,
@@ -17,6 +18,7 @@ use shooting_noise::Projection;
 pub struct Shooting {
     /// Period in seconds. Fixed for forced shooting and an initial estimate for autonomous shooting.
     pub period: f64,
+    /// Maximum corrections per continuation stage or shooting mesh.
     pub max_newton: usize,
     /// Absolute and relative componentwise endpoint closure tolerances.
     pub atol: f64,
@@ -270,7 +272,12 @@ pub(crate) fn gmres_with_rtol(
         axpy(&mut residual, -1., &apply(&x));
         // I-Phi loses digits in a slow mode. Its matrix-free residual has
         // absolute roundoff proportional to the propagated state correction.
-        if norm(&residual) <= target + product_roundoff * norm(&x) {
+        let tolerance = target + product_roundoff * norm(&x);
+        let defect = norm(&residual);
+        if !tolerance.is_finite() || !defect.is_finite() {
+            return Err(error("non-finite periodic GMRES correction or residual"));
+        }
+        if defect <= tolerance {
             return Ok(x);
         }
     }
@@ -324,10 +331,45 @@ impl ForcedOrbit {
                 "prescribed forcing does not repeat at the requested period",
             ));
         }
-        with_native_entry(sim, || Self::shoot_period(sim, config, end))
+        with_native_entry(sim, || {
+            let direct = Self::shoot_period(sim, config, end, sim.x.clone());
+            if direct.is_ok()
+                || config.max_newton == 0
+                || direct.as_ref().is_err_and(is_fatal_osdi_error)
+            {
+                return direct;
+            }
+            let mark = sim.snapshot()?;
+            if !sim.circuit.clone().scale_drive(0.5) {
+                return direct;
+            }
+            // Carry only a closed initial state between amplitudes. The
+            // final solve uses the unmodified forcing and original mark.
+            let mut result = None;
+            let mut iterations = 0;
+            continue_from(sim.x.clone(), "shooting drive", |seed, gain| {
+                let mut trial;
+                let stage = if gain == 1. {
+                    sim
+                } else {
+                    trial = sim.replay(&mark)?;
+                    trial.circuit.scale_drive(gain);
+                    &trial
+                };
+                let mut orbit = Self::shoot_period(stage, config, end, seed)?;
+                iterations += orbit.newton_iterations;
+                let next = orbit.initial.clone();
+                if gain == 1. {
+                    orbit.newton_iterations = iterations;
+                    result = Some(orbit);
+                }
+                Ok(next)
+            })?;
+            result.ok_or_else(|| error("shooting drive continuation did not reach full amplitude"))
+        })
     }
 
-    fn shoot_period(sim: &Simulator, config: Shooting, end: f64) -> Result<Self> {
+    fn shoot_period(sim: &Simulator, config: Shooting, end: f64, seed: Arc<[f64]>) -> Result<Self> {
         let mark = sim.snapshot()?;
         let record = |initial: Arc<[f64]>, iterations| -> Result<Self> {
             let mut trial = sim.replay(&mark)?;
@@ -347,12 +389,15 @@ impl ForcedOrbit {
                     }
                 })?);
             }
-            let closure_error = trial
-                .x
-                .iter()
-                .zip(initial.iter())
-                .map(|(&b, &a)| (b - a).abs() / (config.atol + config.rtol * a.abs().max(b.abs())))
-                .fold(0., f64::max);
+            let mut closure_error = 0_f64;
+            for (&b, &a) in trial.x.iter().zip(initial.iter()) {
+                let scale = config.atol + config.rtol * a.abs().max(b.abs());
+                let mismatch = (b - a).abs() / scale;
+                if !scale.is_finite() || !mismatch.is_finite() {
+                    return Err(error("non-finite forced shooting endpoint mismatch"));
+                }
+                closure_error = closure_error.max(mismatch);
+            }
             Ok(Self {
                 circuit: sim.circuit.clone(),
                 constant_pencil: if constant { pencil } else { None },
@@ -369,7 +414,7 @@ impl ForcedOrbit {
                 closure_error,
             })
         };
-        let mut orbit = record(sim.x.clone(), 0)?;
+        let mut orbit = record(seed, 0)?;
         loop {
             let endpoint = &orbit.steps.last().unwrap().state;
             let scale: Vec<_> = endpoint
@@ -415,10 +460,24 @@ impl ForcedOrbit {
                     .map(|((&a, &d), &s)| a + damping * d * s)
                     .collect();
                 let candidate = record(initial, orbit.newton_iterations + 1);
+                if candidate.as_ref().is_err_and(is_fatal_osdi_error) {
+                    return candidate;
+                }
                 if let Ok(next) = &candidate {
-                    if next.closure_error < orbit.closure_error
-                        || next.closure_error <= 1. && orbit.closure_error <= 1.
-                    {
+                    // Keep the Newton row weights fixed during backtracking.
+                    // Reweighting at a trial can reward an arbitrarily large
+                    // overshoot into saturation just for increasing |x|.
+                    // The next iteration still checks its own closure and dx.
+                    let improves = next
+                        .steps
+                        .last()
+                        .unwrap()
+                        .state
+                        .iter()
+                        .zip(next.initial.iter())
+                        .zip(&scale)
+                        .all(|((&b, &a), s)| (b - a).abs() / s < orbit.closure_error);
+                    if improves || next.closure_error <= 1. {
                         // Once endpoints are close, the next correction tests
                         // progress in slow modes below the drift roundoff floor.
                         break candidate?;
@@ -479,6 +538,7 @@ impl ForcedOrbit {
         Ok(())
     }
 
+    /// Sum over the successfully closed drive stages.
     pub fn newton_iterations(&self) -> usize {
         self.newton_iterations
     }
@@ -679,12 +739,14 @@ impl Shot {
         cfg: AutonomousShooting,
         seed: Arc<[f64]>,
         period: f64,
+        open: &mut bool,
         mut record: impl FnMut(Arc<[f64]>, f64) -> Result<Self>,
     ) -> Result<(Self, usize, f64)> {
         let tol = cfg.shooting;
         let mut shot = record(seed, period)?;
         for iter in 0..=tol.max_newton {
             let p = cfg.probe.0;
+            *open = shot.error > 1.;
             let closed = shot.error <= 1. && shot.initial[p] == cfg.v_cross;
             let dx = shot.correction(p)?;
             // Even a small endpoint mismatch can require a large correction
@@ -706,6 +768,9 @@ impl Shot {
                     x[p] = cfg.v_cross;
                 }
                 let trial = record(x.into(), shot.period + damping * dx[shot.initial.len()]);
+                if trial.as_ref().is_err_and(is_fatal_osdi_error) {
+                    return Err(trial.err().unwrap());
+                }
                 if trial
                     .as_ref()
                     .is_ok_and(|next| next.error < shot.error || next.error <= 1.)
@@ -954,13 +1019,30 @@ impl AutonomousOrbit {
         let tol = cfg.shooting;
         let mark = sim.snapshot()?;
         let mut scratch = None;
+        let coarse_count = cfg.intervals;
         let mut solve = |cfg: AutonomousShooting, seed, period| -> Result<(Shot, usize, f64)> {
-            let record = |initial, period| {
+            let mut open = false;
+            let mut record = |initial, period| {
                 sim.with_isolated_replay(&mark, &mut scratch, |trial| {
                     Shot::record(trial, initial, period, cfg)
                 })
             };
-            Shot::solve(cfg, seed, period, record)
+            let direct = Shot::solve(cfg, seed, period, &mut open, &mut record);
+            // Only reseed a stalled open coarse orbit. A closed orbit
+            // failing section verification or mesh agreement must fail.
+            if direct.is_err()
+                && open
+                && cfg.intervals == coarse_count
+                && tol.max_newton > 0
+                && !direct.as_ref().is_err_and(is_fatal_osdi_error)
+            {
+                match sim.circuit.hb_shooting_seed(sim.time, cfg) {
+                    Ok((x, period)) => return Shot::solve(cfg, x, period, &mut open, record),
+                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                    Err(_) => (),
+                }
+            }
+            direct
         };
         let (coarse, coarse_iters, _) = solve(cfg, sim.x.clone(), tol.period)?;
         let fine_cfg = AutonomousShooting {
@@ -1221,6 +1303,23 @@ impl NoiseSource {
         }
     }
 
+    pub(crate) fn pair(&self, dim: usize) -> Result<Option<zams_osdi::DrainGate>> {
+        let NoiseSpectrum::DrainGate(p) = self.spectrum else {
+            return Ok(None);
+        };
+        if !self.rows.is_empty()
+            || [p.drain, p.source, p.gate]
+                .iter()
+                .any(|&r| r != zams_osdi::abi::GROUND && r as usize >= dim)
+            || [p.drain_amplitude, p.gate_amplitude, p.tau]
+                .iter()
+                .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err(error("invalid correlated injection"));
+        }
+        Ok(Some(p))
+    }
+
     pub(crate) fn power_law(&self, dim: usize) -> Result<Option<crate::PowerLaw>> {
         let (NoiseSpectrum::PowerLaw(law) | NoiseSpectrum::Flicker(law)) = self.spectrum else {
             return Ok(None);
@@ -1256,6 +1355,8 @@ impl NoiseSource {
 }
 
 pub enum NoiseSpectrum {
+    /// A single signed-frequency mode with its own intrinsic equation rows.
+    DrainGate(zams_osdi::DrainGate),
     /// One-sided white density in A²/Hz (V²/Hz for a KVL source).
     White(f64),
     /// Stationary power law amplitude modulated by sqrt(pwr).
@@ -1366,10 +1467,13 @@ impl ForcedOrbit {
                     weight(s.end, 1. - 2. * w),
                 )
             } else {
+                // BE has one drive per interval, at its right endpoint.
+                // Its white variance scales as 1/h, so the entire readout
+                // weight must use that same interval's duration.
                 (
-                    weight(s.start, 0.5),
                     Complex64::default(),
-                    weight(s.end, 0.5),
+                    Complex64::default(),
+                    weight(s.end, 1.),
                 )
             };
             let weights = std::array::from_fn::<_, 2, _>(|k| {
@@ -1474,7 +1578,8 @@ impl ForcedOrbit {
         self.reverse_readout(hz, probe, readout, &terminal, |s, first, weights| {
             projection.step(s, first, weights, &mut sources)
         })?;
-        let power = projection.white + projection.fold(hz, hz)?;
+        let (thermal, flicker) = projection.fold(hz, hz)?;
+        let power = thermal + flicker;
         if !power.is_finite() {
             return Err(error("non-finite PNoise spectrum"));
         }
@@ -1486,6 +1591,55 @@ impl ForcedOrbit {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, NonlinearCapacitor};
+
+    #[test]
+    fn backward_euler_white_noise_with_short_final_interval() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.resistor(out, GROUND, 2.);
+        let sim = Simulator::new(
+            b.build()?,
+            Config {
+                method: Method::BackwardEuler,
+                initial_step: 0.25,
+                max_step: 0.25,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        for period in [1., 1. + 1e-8] {
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period,
+                    max_newton: 3,
+                    atol: 1e-10,
+                    rtol: 1e-8,
+                },
+            )?;
+            for hz in [0., 0.375] {
+                let psd = orbit.pnoise(hz, out, NoiseReadout::TimeAverage, |_, _| {
+                    Ok(vec![NoiseSource::between(
+                        out,
+                        GROUND,
+                        NoiseSpectrum::White(3.),
+                    )])
+                })?;
+                // A memoryless resistor gives S_v = R² S_i on any mesh.
+                assert!((psd - 12.).abs() < 1e-12, "{period} {hz} {psd}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gmres_rejects_an_overflowing_correction() {
+        // Both the fresh residual and roundoff bound overflow. Comparing
+        // infinity <= infinity would otherwise certify an infinite state.
+        assert!(gmres(&[1.], 1e-14, |x| vec![1e-310 * x[0]]).is_err());
+    }
 
     // Unit-radius attracting cycle with angular frequency 1 rad/s. Capacitors
     // supply storage; this device stamps the two autonomous current equations.
@@ -1606,6 +1760,15 @@ mod tests {
             assert_eq!(entry[0].1.epoch(), restored[0].1.epoch());
             assert_eq!(entry[0].1.prev_solve(), restored[0].1.prev_solve());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn harmonic_seed_recovers_open_coarse_shot() -> Result<()> {
+        let (sim, mut cfg) = oscillator(-0.7, false, 0.2)?;
+        cfg.shooting.max_newton = 2;
+        let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
+        assert!(orbit.closure_error <= 1. && (orbit.period / TAU - 1.).abs() < 0.001);
         Ok(())
     }
 

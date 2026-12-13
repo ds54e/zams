@@ -173,3 +173,116 @@ fn saturated_deck_cache_builds_uncached_libraries_and_model_cards() -> Result<()
     assert_eq!(builder.arenas.len(), MAX_MODEL_CARDS + 1);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires third_party/osdi SG13G2 PSP103 library and model cards"]
+fn sg13g2_psp103_residual_bypass() -> Result<()> {
+    use std::fmt::Write;
+
+    // Twenty independent batches of 64 devices with a shared supply reduction.
+    const PAIRS: usize = 640;
+    let dir = crate::osdi_dir::osdi_dir();
+    let mut deck = format!(
+        "SG13G2 residual comparison\n.include {}\npre_osdi {}\n",
+        dir.join("oracle/models/ihp_sg13g2_lv_flat_tt.mod")
+            .display(),
+        dir.join("osdi/psp103.osdi").display()
+    );
+    for i in 0..PAIRS {
+        writeln!(
+            deck,
+            "Mp{i} d{i} g{i} vdd vdd sg13g2_lv_pmos_psp w=1u l=0.13u"
+        )
+        .unwrap();
+        writeln!(
+            deck,
+            "Mn{i} d{i} g{i} 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u"
+        )
+        .unwrap();
+    }
+    let deck = crate::parse_spice_str(&deck, None)?;
+    let c = unsafe { deck.build_circuit()? };
+    assert_eq!(c.core.recipes.len(), 2 * PAIRS);
+    assert!(c
+        .core
+        .recipes
+        .iter()
+        .all(|(r, _)| r.library.is_pinned_psp103(&r.model)));
+    let mut points = vec![c.initial(); 8];
+    for (step, x) in points.iter_mut().enumerate() {
+        x[c.node("vdd").unwrap().0] = 1.2;
+        for i in 0..PAIRS {
+            x[c.node(&format!("g{i}")).unwrap().0] = ((i + 7 * step) % 25) as f64 * 0.05;
+            x[c.node(&format!("d{i}")).unwrap().0] = ((3 * i + step) % 13) as f64 * 0.1;
+        }
+    }
+
+    let mut w = c.workspace.lock().unwrap();
+    let n = w.native.as_mut().unwrap();
+    assert!(n.colors.is_some());
+    let residual_bits = |n: &Native| {
+        [&n.f, &n.q, &n.lr, &n.lq, &n.local_charge, &n.current_scale]
+            .into_iter()
+            .flatten()
+            .map(|v| {
+                assert!(v.is_finite());
+                v.to_bits()
+            })
+            .chain([n.limited as u64, n.bound_step.to_bits()])
+            .collect::<Vec<_>>()
+    };
+    let jacobian_bits = |n: &Native| {
+        n.jr.iter()
+            .chain(&n.jq_csc)
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let mode = EvalMode::SAMPLE;
+    let gmin = c.core.gmin;
+    for (step, x) in points.iter().enumerate() {
+        let t = step as f64 * 1e-12;
+        n.set_workers(1);
+        n.eval(t, x, mode, gmin, true)?;
+        let expected = residual_bits(n);
+        let jac = jacobian_bits(n);
+        assert!(n.f.iter().any(|v| *v != 0.) && n.q.iter().any(|v| *v != 0.));
+        for workers in [1, 20] {
+            n.set_workers(workers);
+            // Seed different Jacobians and prevent a whole-point cache hit.
+            n.eval(t, &points[(step + 1) % points.len()], mode, gmin, true)?;
+            let previous = jacobian_bits(n);
+            assert_ne!(previous, jac);
+            n.eval(t, x, mode, gmin, false)?;
+            assert!(!n.has_jacobian);
+            assert_eq!(residual_bits(n), expected);
+            assert_eq!(jacobian_bits(n), previous);
+            n.eval(t, x, mode, gmin, true)?;
+            assert!(n.has_jacobian);
+            assert_eq!(residual_bits(n), expected);
+            assert_eq!(jacobian_bits(n), jac);
+        }
+    }
+
+    // Alternate order and time only uncached assembly, excluding setup and comparisons.
+    n.set_workers(1);
+    let mut times = [Vec::new(), Vec::new()];
+    for round in 0..9 {
+        for jac in [round % 2 == 0, round % 2 != 0] {
+            let start = Instant::now();
+            for (i, x) in points.iter().cycle().take(24).enumerate() {
+                n.eval(i as f64 * 1e-12, x, mode, gmin, jac)?;
+            }
+            times[jac as usize].push(start.elapsed() / 24);
+        }
+    }
+    let [residual, full] = times.map(|mut samples| {
+        samples.sort_unstable();
+        samples[4]
+    });
+    println!(
+        "SG13G2 PSP103 1T medians for {} devices, full {full:?}, residual {residual:?}, {:.3}x",
+        n.devices.len(),
+        full.as_secs_f64() / residual.as_secs_f64()
+    );
+    Ok(())
+}

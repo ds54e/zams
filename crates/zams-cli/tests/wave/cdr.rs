@@ -438,3 +438,37 @@ fn pll_tracks_alternating_point_six_ui_peak_to_peak_jitter() {
         }
     }
 }
+
+#[test]
+fn fixed_ber_resolves_unequal_modes_with_near_zero_kurtosis() {
+    let f = Fixture::new();
+    let mut w = f.writer("eye", &["time_s", "rail"]);
+    for i in 0..100 {
+        let level = if i % 2 == 0 { 1. } else { -1. };
+        let offset_ps = if i % 5 == 0 { 100. } else { -100. };
+        let edge = f64::from(i + 1) * 1e-9 + (offset_ps + 5. * level) * 1e-12;
+        w.row(&[edge - 10e-12, -level]).unwrap();
+        w.row(&[edge + 10e-12, level]).unwrap();
+    }
+    w.finish().unwrap();
+    let r = f.post(&[
+        "eye",
+        "eye",
+        "--probe",
+        "rail",
+        "--ui",
+        "1e-9",
+        "--target-ber",
+        "1e-12",
+    ]);
+    assert_eq!(r["locked_transitions"].number(), 100.);
+    assert_eq!(r["rho_t"].number(), 1.);
+    for (key, ps) in [
+        ("dj_pp", 200.),
+        ("rj_rms", 5.),
+        ("eye_width_at_ber", 730.63),
+    ] {
+        let actual = r[key].number() * 1e12;
+        assert!((actual - ps).abs() < 0.01, "{key} = {actual} ps");
+    }
+}

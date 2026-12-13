@@ -2,11 +2,29 @@
 mod archived_deck;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
+#[path = "support/tier2.rs"]
+mod tier2;
 use osdi_dir::osdi_dir;
 use std::path::PathBuf;
 use zams_solve::*;
 
 fn oracle() -> PathBuf {
+    static CHECK: std::sync::Once = std::sync::Once::new();
+    CHECK.call_once(|| {
+        tier2::check_bundle(
+            &osdi_dir(),
+            &[
+                "osdi/psp103.osdi",
+                "oracle/models/ihp_sg13g2_lv_flat_tt.mod",
+                "oracle/osdi/mos1_smoke.osdi",
+                "oracle/osdi/diode_lim.osdi",
+                "oracle/decks/mos1_inv_tran.sp",
+                "oracle/decks/psp103_inv_tran.sp",
+                "oracle/decks/psp103_ring11_tt_27c.sp",
+                "oracle/decks/diode_lim_tran.sp",
+            ],
+        );
+    });
     osdi_dir().join("oracle")
 }
 fn deck(name: &str) -> SpiceDeck {
@@ -617,10 +635,25 @@ fn kt4_psp103_ring11_all_9_pvt_and_rollback() {
     rollback("psp103_ring11_tt_27c", "n0");
 }
 
+#[test]
+fn tier2_rejects_missing_bundle() {
+    tier2::assert_missing_bundle_fails("tier2_rollback");
+}
+
+#[test]
+fn tier2_rollback() {
+    if tier2::required() {
+        rollback("mos1_inv_tran", "out");
+        rollback("psp103_inv_tran", "out");
+        rollback("psp103_ring11_tt_27c", "n0");
+        rollback("diode_lim_tran", "a");
+    }
+}
+
 // Exercise an input edit after certification has run beyond the sealed tick.
 fn rollback(name: &str, node: &str) -> (u64, u64, Option<u64>) {
     use zams_solve::{api::*, benchmarks::VpiSolverAdapter};
-    let run = |depth| {
+    let run = |depth, osdi_workers| {
         let d = deck(name);
         let mut b = unsafe { d.circuit_builder() }.unwrap();
         let out = b.node(node);
@@ -647,6 +680,7 @@ fn rollback(name: &str, node: &str) -> (u64, u64, Option<u64>) {
         );
         let c = b.build().unwrap();
         let cfg = Config {
+            osdi_workers,
             initial_step: 80e-12,
             max_step: 80e-12,
             rtol: 1e-5,
@@ -690,22 +724,21 @@ fn rollback(name: &str, node: &str) -> (u64, u64, Option<u64>) {
         } else {
             None
         };
-        if let Some(bits) = state {
-            println!("diode_lim depth {depth} accepted limiter state bits {bits:016x}");
-        }
         let h = (b.committed_trajectory_hash(), b.event_hash(), state);
         println!(
-            "{name} rollback depth {depth} trajectory {:016x} events {:016x} rejected {} LTE {}",
+            "TIER2 check=rollback deck={name} depth={depth} workers={osdi_workers} trajectory={:016x} events={:016x} state={} rollbacks={} d2a_changes={} lte_rejected={}",
             h.0,
             h.1,
-            b.simulator().stats.rejected,
+            state.map_or_else(|| "none".into(), |bits| format!("{bits:016x}")),
+            b.metrics().rollback_count,
+            b.metrics().d2a_changes,
             b.simulator().stats.lte_rejected
         );
         h
     };
-    let h = run(1);
-    for d in [8, 64] {
-        assert_eq!(h, run(d));
+    let h = run(1, 1);
+    for (d, workers) in [(8, 1), (64, 1), (1, 20), (8, 20), (64, 20)] {
+        assert_eq!(h, run(d, workers));
     }
     h
 }
@@ -796,4 +829,105 @@ fn kt4a_mos1_trbdf2_inverter() {
 #[ignore = "requires third_party/osdi toolchain"]
 fn kt4a_psp103_trbdf2_inverter() {
     inverter("psp103", Method::TrBdf2);
+}
+
+#[test]
+#[ignore = "requires third_party/osdi toolchain"]
+fn fused_psp103_chain_load_and_parity() {
+    let path = oracle().join("decks/psp103_1kmos_chain.sp");
+    let source = archived_deck::read_deck(&path).replace("tran 20p 45n", "tran 20p 1n");
+    println!("PSP103 chain");
+    compare_load(&source, &path);
+
+    // Drive a bank of diode clamps through independent RC branches. The
+    // coupling capacitors also exercise off-diagonal reactive scatter.
+    let mut loads = String::from(".model clamp D(IS=1e-14)\n");
+    use std::fmt::Write;
+    for i in 1..=2048 {
+        writeln!(
+            loads,
+            "R{i} n0 p{i} 1k\nD{i} p{i} 0 clamp\nCp{i} p{i} 0 10f"
+        )
+        .unwrap();
+        if i > 1 {
+            writeln!(loads, "Cx{i} p{i} p{} 1f", i - 1).unwrap();
+        }
+    }
+    let (head, rest) = source.split_once("Nmp0 ").unwrap();
+    let (stage, _) = rest.split_once("Nmp1 ").unwrap();
+    let (_, control) = rest.split_once(".control").unwrap();
+    println!("PSP103 inverter with 2048 diode clamps");
+    compare_load(
+        &format!("{head}Nmp0 {stage}{loads}.control{control}"),
+        &path,
+    );
+}
+
+fn compare_load(source: &str, path: &std::path::Path) {
+    use profiling::{Stage, StageTimings};
+    let d = parse_spice_str(source, path.parent()).unwrap();
+    let stop = d.tran.unwrap().1;
+    assert_eq!(stop, 1e-9);
+    let run = |workers| {
+        let mut config = d.transient_config().unwrap();
+        config.osdi_workers = workers;
+        let mut sim =
+            Simulator::new(unsafe { d.build_circuit() }.unwrap(), config, vec![], true).unwrap();
+        let before = sim.circuit.newton_timing();
+        let mut timings = StageTimings::default();
+        timings.measure(|| sim.advance(stop)).unwrap();
+        let after = sim.circuit.newton_timing();
+        let passes = after.osdi_newton_evals - before.osdi_newton_evals;
+        assert!(passes > 0);
+        let load = timings.elapsed(Stage::Eval)
+            + timings.elapsed(Stage::Scatter)
+            + timings.elapsed(Stage::Assembly);
+        println!("{workers}T transient load {load:?}, {passes} Newton and {} residual evaluations, scatter {:?}, assembly {:?}",
+            after.osdi_residual_evals - before.osdi_residual_evals, timings.elapsed(Stage::Scatter), timings.elapsed(Stage::Assembly));
+        let bits = sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        ((sim.trajectory_hash, bits), load.as_secs_f64())
+    };
+    let (reference, load) = run(1);
+    assert_eq!(reference, run(20).0);
+    let klu = source
+        .lines()
+        .map(|line| {
+            if let Some(model) = line.strip_prefix("pre_osdi ") {
+                format!("pre_osdi {}", model.trim_matches('"'))
+            } else if line == ".control" {
+                ".control\nset num_threads=1".into()
+            } else {
+                line.replace(".option ", ".option klu ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let input = std::env::temp_dir().join(format!("psp103-load-{}.sp", std::process::id()));
+    std::fs::write(&input, klu + "\n").unwrap();
+    let result = std::process::Command::new(oracle().join("../local/bin/ngspice"))
+        .env("OMP_NUM_THREADS", "1")
+        .arg("-b")
+        .arg(&input)
+        .output()
+        .unwrap();
+    std::fs::remove_file(input).unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success()
+            && stdout.contains("Using KLU as Direct Linear Solver")
+            && stdout.contains("No. of Data Rows")
+            && !String::from_utf8_lossy(&result.stderr).contains("aborted")
+    );
+    let live: f64 = stdout
+        .lines()
+        .find_map(|s| s.strip_prefix("Transient load time = "))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(live > 0.);
+    println!(
+        "ngspice KLU transient load {live}s, 1T load ratio {:.4}",
+        load / live
+    );
 }

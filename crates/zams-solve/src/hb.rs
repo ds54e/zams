@@ -237,6 +237,7 @@ fn add_waves(waves: &[Vec<WaveTerm>], r: &mut [Vec<Z>], x: &[Vec<Z>]) {
 }
 
 struct System {
+    drive_bin: usize,
     load: Option<load_pull::Boundary>,
     workers: Vec<Circuit>,
     n: usize,
@@ -329,6 +330,12 @@ struct DrivenSystem {
     system: System,
     jacobian: Jacobian,
     devices: HbDevices,
+}
+
+// Use the final sampling mesh throughout. Only the number of retained
+// Fourier unknowns changes, so prolongation preserves phase and amplitude.
+fn orders(k: usize) -> impl Iterator<Item = usize> {
+    [1, 3, 7].into_iter().filter(move |&h| h < k).chain([k])
 }
 
 fn collocation_size(k: usize) -> usize {
@@ -520,17 +527,77 @@ impl Circuit {
     /// uses its own equation scale. Omitted harmonics are measured relative
     /// to the row's largest retained AC scale, with relative tolerance 1e-6.
     pub fn harmonic_balance(&self, f0: f64, k: usize) -> Result<HarmonicBalance> {
+        self.harmonic_balance_counted(f0, k).map(|v| v.0)
+    }
+
+    /// Also report the number of linear corrections, including rejected attempts.
+    pub fn harmonic_balance_counted(&self, f0: f64, k: usize) -> Result<(HarmonicBalance, usize)> {
         self.solve_hb(f0, k, self.hb_transient_control)
     }
 
-    fn solve_hb(&self, f0: f64, k: usize, unsupported: Option<&str>) -> Result<HarmonicBalance> {
+    fn solve_hb(
+        &self,
+        f0: f64,
+        k: usize,
+        unsupported: Option<&str>,
+    ) -> Result<(HarmonicBalance, usize)> {
         let (driven, seed) = self.driven_hb(f0, k, unsupported)?;
-        let harmonics = driven.stationary(seed)?;
-        Ok(HarmonicBalance {
-            frequency_hz: f0,
-            harmonics,
-            fft_size: driven.system.n,
-        })
+        let (harmonics, steps) = driven.stationary_counted(seed)?;
+        Ok((
+            HarmonicBalance {
+                frequency_hz: f0,
+                harmonics,
+                fft_size: driven.system.n,
+            },
+            steps,
+        ))
+    }
+
+    /// Injection-locked divider with a SIN pump at division * f0. Supply
+    /// the normalized positive-frequency MNA coefficient at f0 to select
+    /// the phase branch. Returns the orbit and linear correction count.
+    pub fn harmonic_balance_divider(
+        &self,
+        f0: f64,
+        k: usize,
+        division: usize,
+        fundamental: &[Z],
+    ) -> Result<(HarmonicBalance, usize)> {
+        if !(2..=k).contains(&division)
+            || fundamental.len() != self.core.init.len()
+            || fundamental.iter().any(|z| !z.is_finite())
+        {
+            return Err(error("invalid divider order or seed"));
+        }
+        let (probe, peak) = fundamental
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.core.current_rows[*i])
+            .map(|(i, z)| (i, z.abs()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, a)| *a > 0. && a.is_finite())
+            .ok_or_else(|| error("missing divider voltage seed"))?;
+        let (mut driven, mut seed) =
+            self.driven_hb(f0 * division as f64, k, self.hb_transient_control)?;
+        driven.system.omega = TAU * f0;
+        driven.system.drive_bin = division;
+        driven.system.waves = (0..=k)
+            .map(|h| self.hb_wave_terms(h as f64 * f0))
+            .collect::<Result<_>>()?;
+        seed[1].copy_from_slice(fundamental);
+        let (harmonics, count) = driven.stationary_counted(seed)?;
+        let swing = harmonics[1][probe].abs();
+        if swing <= VERIFY_RTOL * peak.max(harmonics[division][probe].abs()) {
+            return Err(error("divider collapsed to the pump period"));
+        }
+        Ok((
+            HarmonicBalance {
+                frequency_hz: f0,
+                harmonics,
+                fft_size: driven.system.n,
+            },
+            count,
+        ))
     }
 
     fn driven_hb(
@@ -553,6 +620,7 @@ impl Circuit {
         let jacobian = circuit.transient_jacobians(0., &dc)?;
         let devices = HbDevices::new(&circuit);
         let system = System {
+            drive_bin: 1,
             load: None,
             workers: circuit.into_phase_workers(n)?,
             n,
@@ -577,15 +645,37 @@ impl Circuit {
 }
 
 impl DrivenSystem {
-    fn stationary(&self, x: Spectrum) -> Result<Spectrum> {
-        Ok(self.stationary_counted(x)?.0)
-    }
-
     fn stationary_counted(&self, mut x: Spectrum) -> Result<(Spectrum, usize)> {
         let nonlinear = self.system.workers[0].traits().nonlinear();
-        let mut blocks = Blocks::new(&self.jacobian.0, if nonlinear { x.len() } else { 2 })?;
-        if nonlinear {
-            x = self.continue_drive(x, &mut blocks, |a| a)?;
+        let mut blocks = Blocks::new(&self.jacobian.0, 2)?;
+        let bin = self.system.drive_bin;
+        if nonlinear || bin > 1 {
+            let k = x.len() - 1;
+            let staged = (|| {
+                // Below the pump bin the phase is undetermined. Carry the
+                // supplied fundamental to the first forced projection.
+                let mut stages = orders(k).filter(|&h| h >= bin);
+                let first = stages.next().unwrap();
+                blocks.extend(first)?;
+                let mut y = self.continue_drive(x[..=first].to_vec(), &mut blocks, |a| a)?;
+                for h in stages {
+                    blocks.extend(h)?;
+                    y.resize(h + 1, vec![Z::default(); x[0].len()]);
+                    y = self.newton(y, 1., &mut blocks)?;
+                }
+                self.verify(&y)?;
+                Ok(y)
+            })();
+            match staged {
+                Ok(y) => return Ok((y, blocks.linear_solves)),
+                Err(e) if k == 1 || is_fatal_osdi_error(&e) => return Err(e),
+                // A low-order projection can miss a branch. Restart full-order
+                // drive stepping from DC, never from a rejected iterate.
+                Err(_) => {
+                    blocks.extend(k)?;
+                    x = self.continue_drive(x, &mut blocks, |a| a)?;
+                }
+            }
         } else {
             // In a linear circuit each harmonic is independent. Solve the
             // forced block directly, even when the AC swing is below a DC ulp.
@@ -603,14 +693,14 @@ impl DrivenSystem {
         let mut work = vec![Z::default(); tone.len()];
         blocks.linear_solves += 1;
         blocks.factors[1].solve(&mut tone, &mut work);
-        self.fundamental_balance(&tone, 1., &mut work, 1e-11)?
+        self.forced_balance(&tone, 1., &mut work, 1e-11)?
             .then_some(tone)
             .ok_or_else(|| error("linear HB fundamental exceeds residual tolerance"))
     }
 
     // Replace the sampled fundamental of linear equations with (G+jωC)X
     // plus the wave stamps. Neither the RHS nor its tolerance involves DC.
-    fn fundamental_balance(
+    fn forced_balance(
         &self,
         tone: &[Z],
         amplitude: f64,
@@ -618,15 +708,25 @@ impl DrivenSystem {
         rtol: f64,
     ) -> Result<bool> {
         let system = &self.system;
-        let forcing = harmonic_rhs(&system.drive, &system.waves[1], tone, amplitude);
+        let forcing = harmonic_rhs(
+            &system.drive,
+            &system.waves[system.drive_bin],
+            tone,
+            amplitude,
+        );
         let mut scales = vec![0.; tone.len()];
         system.add_branch_magnitudes(tone, &mut scales);
         let mut balanced = true;
         for (row, ((r, rhs), extra)) in residual.iter_mut().zip(forcing).zip(scales).enumerate() {
             let (scale, tolerance) = match self.devices.linear_rows.get(row) {
                 Some(true) => {
-                    let (value, scale) =
-                        linear_harmonic_balance(&self.jacobian, row, system.omega, tone, rhs);
+                    let (value, scale) = linear_harmonic_balance(
+                        &self.jacobian,
+                        row,
+                        system.omega * system.drive_bin as f64,
+                        tone,
+                        rhs,
+                    );
                     *r = value;
                     (scale + extra, rtol)
                 }
@@ -669,6 +769,7 @@ impl Simulator {
         }
         self.circuit
             .solve_hb(f0, k, self.config.hb_unsupported_control())
+            .map(|v| v.0)
     }
 }
 
@@ -851,7 +952,7 @@ impl System {
         let dim = self.drive.len();
         let mut scale = vec![vec![0_f64; dim]; x.len() + 1];
         scale[0] = self.dc_drive.iter().map(|v| v.abs()).collect();
-        for (s, &tone) in scale[1].iter_mut().zip(&self.drive) {
+        for (s, &tone) in scale[self.drive_bin].iter_mut().zip(&self.drive) {
             *s = (tone * amplitude).abs();
         }
         let mut roundoff = vec![(0_f64, 0_f64); dim];
@@ -918,7 +1019,7 @@ impl System {
         for (r, &dc) in residual[0].iter_mut().zip(&self.dc_drive) {
             r.re -= dc;
         }
-        for (r, &tone) in residual[1].iter_mut().zip(&self.drive) {
+        for (r, &tone) in residual[self.drive_bin].iter_mut().zip(&self.drive) {
             *r -= tone * amplitude;
         }
         if residual.iter().flatten().any(|z| !z.is_finite())
@@ -947,7 +1048,8 @@ impl DrivenSystem {
     // short conduction pulses cannot fold solely into the retained band.
     fn verify(&self, x: &[Vec<Z>]) -> Result<()> {
         let mut e = self.system.evaluate(x, 1., SampleMode::Verify)?;
-        if !self.fundamental_balance(&x[1], 1., &mut e.residual[1], VERIFY_RTOL)? {
+        let bin = self.system.drive_bin;
+        if !self.forced_balance(&x[bin], 1., &mut e.residual[bin], VERIFY_RTOL)? {
             return Err(error("HB forced fundamental exceeds residual tolerance"));
         }
         let defect = scaled_peak(
@@ -986,11 +1088,11 @@ struct NewtonSample {
 }
 
 // Retry from the last accepted spectrum, reducing only the parameter step.
-fn continue_from(
-    mut x: Spectrum,
+pub(crate) fn continue_from<T: Clone>(
+    mut x: T,
     parameter: &str,
-    mut solve: impl FnMut(Spectrum, f64) -> Result<Spectrum>,
-) -> Result<Spectrum> {
+    mut solve: impl FnMut(T, f64) -> Result<T>,
+) -> Result<T> {
     let mut fraction = 0.;
     let mut step: f64 = 0.25;
     while fraction < 1. {
@@ -1002,10 +1104,12 @@ fn continue_from(
                 step *= 2.;
             }
             Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-            Err(_) if step > 1. / 1024. => step *= 0.5,
+            // The last step may be clipped to full drive. Bisect the
+            // interval that actually failed, avoiding identical retries.
+            Err(_) if target - fraction > 1. / 1024. => step = (target - fraction) * 0.5,
             Err(e) => {
                 return Err(error(format!(
-                    "harmonic balance failed at {parameter} {target}: {e}"
+                    "continuation failed at {parameter} {target}: {e}"
                 )))
             }
         }
@@ -1096,7 +1200,8 @@ impl HbNewton for DrivenSystem {
         mode: SampleMode,
     ) -> Result<NewtonSample> {
         let mut e = self.system.evaluate(x, amplitude, mode)?;
-        let forced = self.fundamental_balance(&x[1], amplitude, &mut e.residual[1], 1e-11)?;
+        let bin = self.system.drive_bin;
+        let forced = self.forced_balance(&x[bin], amplitude, &mut e.residual[bin], 1e-11)?;
         let converged = mode == SampleMode::Newton
             && forced
             && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-11) <= 1.;
@@ -1188,6 +1293,13 @@ impl Blocks {
             linear_solves: 0,
         })
     }
+    fn extend(&mut self, k: usize) -> Result<()> {
+        while self.factors.len() <= k {
+            self.factors.push(ComplexGpLu::analyze(&self.pattern)?);
+        }
+        Ok(())
+    }
+
     // Diagonal blocks of the exact Jacobian: the zeroth Fourier coefficients
     // of dF/dx and dQ/dx, plus the exact linear wave terms at each frequency.
     fn factor(
@@ -1247,6 +1359,30 @@ mod tests {
     use crate::{CircuitBuilder, NonlinearCapacitor};
 
     #[test]
+    fn drive_backtracks_from_the_clipped_endpoint() -> Result<()> {
+        let mut attempts = Vec::new();
+        let result = continue_from(0., "gain", |seed, target| {
+            attempts.push((seed, target));
+            if seed == 0.75 && target == 1. {
+                return Err(error("step too large"));
+            }
+            Ok(target)
+        })?;
+        assert_eq!(result, 1.);
+        assert_eq!(
+            attempts,
+            [
+                (0., 0.25),
+                (0.25, 0.75),
+                (0.75, 1.),
+                (0.75, 0.875),
+                (0.875, 1.)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn batched_harmonic_scales_match_scalar_row_sums() -> Result<()> {
         let mut builder = CircuitBuilder::new();
         let a = builder.node("a");
@@ -1292,6 +1428,7 @@ mod tests {
         builder.nonlinear_capacitor(NonlinearCapacitor::new(p, GROUND, 0.5, 1.5));
         builder.diode(p, GROUND, 0.1, 0.3);
         let system = System {
+            drive_bin: 1,
             load: None,
             workers: vec![builder.build()?],
             n: 16,

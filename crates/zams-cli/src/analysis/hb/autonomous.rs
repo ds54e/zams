@@ -20,6 +20,7 @@ pub(super) fn solve(
     let label = flags
         .get("--probe")
         .or(deck.rf.osc_probe.as_ref())
+        .or_else(|| deck.rf.hb_readouts.get("hbnoise")?.probe.as_ref())
         .ok_or("missing --probe")?
         .to_ascii_lowercase();
     crate::rf::voltage_nodes(&label)?;
@@ -112,15 +113,15 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
         hb.frequency_hz,
         swing / 2.
     );
-    if label.contains(',') {
-        println!("time_s,\"{label}\"");
-    } else {
-        println!("time_s,{label}");
-    }
-    for (i, x) in values.iter().chain(&values[..1]).enumerate() {
-        println!("{:.15e},{x:.15e}", period * (i as f64 / n as f64));
-    }
-    Ok(())
+    crate::periodic::write_pss(
+        &flags,
+        label,
+        values
+            .iter()
+            .chain(&values[..1])
+            .enumerate()
+            .map(|(i, &x)| (period * (i as f64 / n as f64), x)),
+    )
 }
 
 fn shoot(

@@ -318,7 +318,7 @@ fn shot_noise_at_clamped_junctions_matches_terminal_currents() -> Result<()> {
     const Q: f64 = 1.602176634e-19;
     const H: f64 = 1e-9;
     for (kind, sign) in [("npn", 1.), ("pnp", -1.)] {
-        let circuit = spice(&format!("* isolated shot noise\nVC c 0 {sign}\nVB b 0 {}\nVD d 0 .62\nIC 0 c 0\nIB 0 b 0\nID 0 d 0\nQ1 c b 0 m\nD1 d 0 dm\n.model m {kind}(IS=1f BF=80)\n.model dm D(IS=2f)", sign*0.62))?;
+        let circuit = spice(&format!("* isolated shot noise\n.options gmin=0\nVC c 0 {sign}\nVB b 0 {}\nVD d 0 .62\nIC 0 c 0\nIB 0 b 0\nID 0 d 0\nQ1 c b 0 m\nD1 d 0 dm\n.model m {kind}(IS=1f BF=80)\n.model dm D(IS=2f)", sign*0.62))?;
         let rows = ["vc", "vb", "vd"].map(|name| circuit.branch(name).unwrap());
         let bias = circuit.dc(0., &Backend::Auto)?;
         let expected = rows.map(|n| 2. * Q * bias[n.0].abs());

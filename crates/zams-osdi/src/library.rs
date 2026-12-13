@@ -78,6 +78,7 @@ pub(crate) struct Model {
 }
 
 pub struct OsdiLibrary {
+    pub(crate) explicit_residuals: bool,
     version: AbiVersion,
     file_hash: Option<u64>,
     pub(crate) models: Vec<Model>,
@@ -212,6 +213,8 @@ impl OsdiLibrary {
             }
             let library = Arc::new(Self {
                 version,
+                // Opt-in for DSOs whose F and Q are independent of Jacobian flags.
+                explicit_residuals: lib.get::<Data>(b"ZAMS_OSDI_EXPLICIT_RESIDUALS").is_ok(),
                 file_hash: path
                     .as_ref()
                     .parent()

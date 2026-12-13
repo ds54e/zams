@@ -9,6 +9,33 @@ use zams_solve::{
     voltage, DeviceEval, SpiceElement, TabulatedPassive,
 };
 
+pub(crate) fn flicker(
+    deck: &LoadedDeck,
+    flags: &BTreeMap<String, String>,
+    analysis: &str,
+) -> Result<bool> {
+    let cli = flags.contains_key("--flicker");
+    let card = deck.rf.hb_readouts.get(analysis);
+    if cli && card.is_some_and(|c| c.flicker == Some(false)) {
+        return Err(format!("--flicker conflicts with {analysis} flicker=no").into());
+    }
+    if analysis == "pnoise"
+        && card.is_some_and(|c| c.source.is_some() || c.reference.is_some() || c.limit.is_some())
+    {
+        return Err("shooting PNoise does not support input references or sideband limits".into());
+    }
+    let enabled = cli || card.is_some_and(|c| c.flicker == Some(true));
+    if enabled {
+        validate_models(deck)?;
+        if flags.get("--top-k").map_or(Ok(0), |k| k.parse::<usize>())? != 0 {
+            return Err("flicker PNoise supports totals only (--top-k 0)".into());
+        }
+    } else {
+        validate_white_models(deck)?;
+    }
+    Ok(enabled)
+}
+
 fn invalid(msg: impl Into<String>) -> AmsError {
     AmsError::ProtocolViolation(msg.into())
 }
@@ -48,11 +75,11 @@ fn native_arena(
 // Check the instantiated descriptors before the orbit search. A transient
 // startup source or a failed Newton solve must not mask declared flicker.
 pub(crate) fn validate_hb(deck: &LoadedDeck, circuit: &Circuit) -> Result<()> {
+    validate_white_models(deck)?;
     validate_native(deck, circuit, false)
 }
 
 pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: bool) -> Result<()> {
-    validate(deck)?;
     let mut native = deck
         .elements()
         .iter()
@@ -175,19 +202,28 @@ pub(crate) struct Device {
 
 // Validate source types even for totals-only runs, without opening native
 // libraries or setting up private attribution arenas.
-pub(crate) fn validate(deck: &LoadedDeck) -> Result<()> {
+pub(crate) fn validate_models(deck: &LoadedDeck) -> Result<()> {
     if deck.extra.iter().any(|(e, _)| matches!(e, Extra::Mos1(..))) {
-        return Err(
-            "MOS1 has no registered white noise model; non-white 1/f noise is unsupported".into(),
-        );
+        return Err("MOS1 has no registered noise model".into());
     }
+    Ok(())
+}
+
+pub(crate) fn validate_white_models(deck: &LoadedDeck) -> Result<()> {
+    validate_models(deck)?;
+    // Circuit::has_diode_flicker is solver-private. Both compact and foundry
+    // diodes take KF from the first argument's model after deck expansion.
     for e in deck.elements().iter().filter(|e| e.kind == 'd') {
         if e.args
             .first()
             .and_then(|m| deck.models.get(m))
             .is_some_and(|m| m.numeric.iter().any(|(k, v)| k == "kf" && *v != 0.))
         {
-            return Err(format!("{}: non-white 1/f noise is unsupported", e.name).into());
+            return Err(format!(
+                "{}: non-white 1/f diode flicker noise (nonzero KF) is unsupported",
+                e.name
+            )
+            .into());
         }
     }
     Ok(())

@@ -29,7 +29,7 @@ fn compiler(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
         .map_err(|e| format!("compiler {}: {e}", path.display()).into())
 }
 
-fn cache_dir(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
+pub(super) fn cache_dir(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
     if let Some(dir) = flags.get("--cache-dir") {
         return Ok(dir.into());
     }
@@ -57,12 +57,8 @@ pub(super) fn build(flags: &BTreeMap<String, String>) -> Result<Artifact> {
         top_module: flags.get("--top").cloned(),
         ..Default::default()
     };
-    let out = compile_vams(&text, &opts).map_err(|ds| {
-        ds.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
+    let out = compile_vams(&text, &opts)
+        .map_err(|ds| crate::deck::vams_diagnostics(Path::new(src), ds))?;
     for diagnostic in &out.diagnostics {
         eprintln!("{src}: {diagnostic}");
     }
@@ -143,7 +139,7 @@ pub(super) fn verify_osdi_digest(path: &Path, required: bool) -> Result<()> {
     Ok(())
 }
 
-fn osdi_sha256(path: &Path) -> Result<String> {
+pub(super) fn osdi_sha256(path: &Path) -> Result<String> {
     let meta = fs::metadata(path).map_err(|e| format!("OSDI {}: {e}", path.display()))?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(format!("invalid OSDI artifact {}", path.display()).into());

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: ECL-2.0
+# UC Berkeley BSIM Research Group, Copyright (c) 2025 University of California
+# ngspice-47/src/spicelib/devices/bsim4/ BSIM4 4.8.3 (05/19/2025)
+# Each file carries its own Educational Community License 2.0 notice.
+# SHA256  SPDX-License-Identifier  upstream filename
+a42c76237c568710fe586797c4ac4a784d125bc982295a367454580850db2abf  ECL-2.0  b4.c
+bcde2b1c21b15114939988ac245b9a2af0e7ae9cd0b9f19f979587e729921e7f  ECL-2.0  b4acld.c
+5974f474a901f671932bb909923f7b99b7a88220c4f95f3f41fe2a4a48f61e3c  ECL-2.0  b4ask.c
+b07199e9d7bb832722e64c33cb071707e1eb4f79b35970fbab446336084502d5  ECL-2.0  b4check.c
+728b18bcf8c1621ea70f122aae17d34d9dc57e741e0aea0bf0cedf7f43aa9d67  ECL-2.0  b4cvtest.c
+05f120454cc0cb24143549b006be9f5b9ab8963edbd0317a7c27e54ab2e7bbe7  ECL-2.0  b4geo.c
+fe8e8f382efb4acba3a33c8b26318459c5049ecd8b2404a628823358545a201e  ECL-2.0  b4getic.c
+cdff60297be2153763cdea198a0edda17c60d6cc659a78024b3e1c9eb0a91672  ECL-2.0  b4ld.c
+b85bc2de8de41106745380519f40abdb312c0ed08eeaed3d858fb4427200a9cc  ECL-2.0  b4mask.c
+59e335355133ba408a989600efb0eda28a537ca59b8763094898a9b2caa86bdd  ECL-2.0  b4mdel.c
+33d564f24a7d16ef4e817b80015941bb8f3ab5f8328a5200196129d8a932e272  ECL-2.0  b4mpar.c
+bd229f7fd338b065e69912782a5956a32884699d6e2e9c6727a39c09d9a71360  ECL-2.0  b4noi.c
+4bffeaf4f3bc284f4678f5169e3427ae6d2a745b8cdae7f285b56a726a98a1a5  ECL-2.0  b4par.c
+020cfd1f827c11ce43201012b7faac2ef2f76407b240880a535c4dacb90d6e04  ECL-2.0  b4pzld.c
+0997544e9bc5c6b424d7a3e44ec2f4f53f03636e9c16dbe54c07cbbbee065da8  ECL-2.0  b4set.c
+cc31b9264579514c15a6dfa6680075f6ae78cf13c48cd3812cbee22238d0abbd  ECL-2.0  b4temp.c
+65ac3947da1f3472f042b2faac7150c71d6de67c0fb032aef63c5aa163da6754  ECL-2.0  b4trunc.c
+b5f204a18580bd43595bd0a17f3f105c233c2e73a23ac7bfbd087b89e1a054ad  ECL-2.0  bsim4def.h
+40e42034f50e3331f106976a107870b428fc917875880318a34acdec8d6389c7  ECL-2.0  bsim4ext.h

@@ -23,15 +23,16 @@ pub(super) fn parameters(fields: &[&str]) -> Result<String> {
 }
 
 pub(crate) struct Layout {
-    hierarchy: Vec<SpiceLine>,
+    pub(crate) conditional: bool,
+    pub(crate) hierarchy: Vec<SpiceLine>,
     cards: Vec<Line>,
     directory: PathBuf,
     call_pins: BTreeMap<(std::sync::Arc<Path>, usize), String>,
 }
 
 impl Layout {
-    pub(super) fn new(lines: &[Line], dir: &Path) -> Result<Self> {
-        let declarations = Declarations::new(lines)?;
+    pub(super) fn new(lines: &[Line], dir: &Path, conditional: bool) -> Result<Self> {
+        let declarations = Declarations::collect(lines, true)?;
         let mut hierarchy = Vec::new();
         let mut call_pins = BTreeMap::new();
         for (index, line) in lines.iter().enumerate() {
@@ -40,9 +41,11 @@ impl Layout {
             let text = if line.spice {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
-                } else if [".subckt", ".ends", ".param"]
-                    .iter()
-                    .any(|k| cmd.eq_ignore_ascii_case(k))
+                } else if [
+                    ".subckt", ".ends", ".param", ".if", ".elseif", ".else", ".endif",
+                ]
+                .iter()
+                .any(|k| cmd.eq_ignore_ascii_case(k))
                 {
                     line.text.clone()
                 } else {
@@ -64,20 +67,24 @@ impl Layout {
                             Params::read(&tail[i..])?.render(false)?
                         )
                     }
-                    [name, pins, master, params @ ..]
-                        if pins.starts_with('(') && declarations.cell(index, master) =>
-                    {
-                        // Preserve the original pins (including case) when replaying
-                        // the call. Only the selected master changes.
-                        call_pins.insert(
-                            (line.origin.file.clone(), line.origin.line),
-                            format!("{name} {pins}"),
-                        );
-                        format!(
-                            "x{name} {} {master} {}",
-                            pins.trim_matches(['(', ')']),
-                            Params::read(params)?.render(false)?
-                        )
+                    [name, tail @ ..] if !matches!(*name, "global" | "model") => {
+                        // Group positional calls just as in ordinary device lowering.
+                        // Preserve the pin spelling when replaying the specialized cell.
+                        match super::front::instance_parts(tail) {
+                            Some((pins, master, rest)) if declarations.cell(index, master) => {
+                                let group = pins.join(" ");
+                                let pins = group.trim_matches(['(', ')']);
+                                call_pins.insert(
+                                    (line.origin.file.clone(), line.origin.line),
+                                    format!("{name} ({pins})"),
+                                );
+                                format!(
+                                    "x{name} {pins} {master} {}",
+                                    Params::read(rest)?.render(false)?
+                                )
+                            }
+                            _ => marker(),
+                        }
                     }
                     _ => marker(),
                 }
@@ -86,8 +93,17 @@ impl Layout {
                 text,
                 source: Some(line.origin.clone()),
             });
+            if line.inline.is_some() {
+                // The expanded header receives a generated master name. Carry
+                // its original inline name into each selected definition.
+                hierarchy.push(SpiceLine {
+                    text: format!(".spectre_inline {index}"),
+                    source: Some(line.origin.clone()),
+                });
+            }
         }
         Ok(Self {
+            conditional,
             hierarchy,
             cards: lines.to_vec(),
             directory: dir.into(),
@@ -95,33 +111,79 @@ impl Layout {
         })
     }
 
+    pub(crate) fn native_call(&self, origin: &zams_solve::SourceLine) -> bool {
+        self.call_pins
+            .contains_key(&(origin.file.clone(), origin.line))
+    }
+
     pub(crate) fn sample(
         &self,
         coordinates: BTreeMap<String, f64>,
         key: DrawKey,
-        trial: &Trial,
+        trial: Option<&Trial>,
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Template> {
+        let lines = self.expand(coordinates, key, trial)?;
+        Template::compile_lines(&lines, inputs, &self.directory, None, false)
+    }
+
+    pub(super) fn expand(
+        &self,
+        coordinates: BTreeMap<String, f64>,
+        key: DrawKey,
+        trial: Option<&Trial>,
+    ) -> Result<Vec<Line>> {
+        let bound = !coordinates.is_empty();
         let temperature = coordinates.get("temp").copied();
-        let expanded = front::sample_hierarchy(&self.hierarchy, coordinates, key, trial)?;
+        let expanded = front::sample_hierarchy(self, coordinates, key, trial)?;
         let mut lines = Vec::new();
         if let Some(t) = temperature {
             lines.push(Line {
                 spice: true,
                 text: format!(".temp {t:e}"),
                 origin: self.cards[0].origin.clone(),
+                inline: None,
+                primary: false,
                 outer: None,
             });
         }
+        let mut header = None;
         for card in expanded {
             let (cmd, args) = split(&card.text);
+            if cmd == ".subckt" {
+                header = Some(lines.len());
+            }
+            if cmd == ".spectre_inline" {
+                let original = &self.cards[args.parse::<usize>()?];
+                let index = header.take().ok_or("missing inline subckt header")?;
+                lines[index].inline.clone_from(&original.inline);
+                lines[index].origin.clone_from(&original.origin);
+                continue;
+            }
             if cmd == ".spectre_card" {
                 let line = &self.cards[args.parse::<usize>()?];
                 if line.spice {
                     let command = split(&line.text).0;
-                    if command.eq_ignore_ascii_case(".step")
+                    if (bound && command.eq_ignore_ascii_case(".step"))
                         || (temperature.is_some() && command.eq_ignore_ascii_case(".temp"))
                     {
+                        continue;
+                    }
+                }
+                if temperature.is_some() && !line.spice && split(split(&line.text).1).0 == "options"
+                {
+                    // The row's .temp supersedes only temp, not tnom or solver tolerances.
+                    let words = fields(&line.text)?;
+                    let mut options = Params::read(&words[2..])?;
+                    if options.0.remove("temp").is_some() {
+                        if !options.0.is_empty() {
+                            let mut card = line.clone();
+                            card.text = format!("{} options", words[0]);
+                            for (key, value) in options.0 {
+                                card.text.push_str(&format!(" {key}={value}"));
+                            }
+                            lines.push(card);
+                        }
                         continue;
                     }
                 }
@@ -130,12 +192,18 @@ impl Layout {
             }
             let origin = card.source.unwrap_or_else(|| self.cards[0].origin.clone());
             let (spice, text) = if let Some(name) = cmd.strip_prefix('x') {
-                let master = args
-                    .split_whitespace()
-                    .next_back()
-                    .ok_or("missing specialized subcircuit")?;
                 match self.call_pins.get(&(origin.file.clone(), origin.line)) {
-                    Some(prefix) => (false, format!("{prefix} {master}")),
+                    Some(prefix) => {
+                        // The generated call has only the specialized master
+                        // and an optional local multiplier after its pins.
+                        let (pos, params) = front::header(args)?;
+                        let master = pos.last().ok_or("missing specialized subcircuit")?;
+                        let mut text = format!("{prefix} {master}");
+                        if let Some(m) = params.get("m") {
+                            text.push_str(&format!(" m={m}"));
+                        }
+                        (false, text)
+                    }
                     None => (true, format!("{name} {args}")),
                 }
             } else {
@@ -145,9 +213,12 @@ impl Layout {
                 spice,
                 text,
                 origin,
+                inline: None,
+                primary: false,
                 outer: None,
             });
         }
-        Template::compile_lines(&lines, inputs, &self.directory, None, false)
+        super::input::inline_cells(&mut lines)?;
+        Ok(lines)
     }
 }

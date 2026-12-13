@@ -1,6 +1,10 @@
 //! Post-processing uses only the selected run's recorded binary64 samples.
 use super::{column, Flags, Recording, Window};
-use crate::{expr::scalar, measure::Measure, quoted, Result};
+use crate::{
+    expr::scalar,
+    measure::{Measure, Sample},
+    quoted, Result,
+};
 use std::{fs::File, io, ops::Range, path::Path};
 use zams_cli::xwf2::TreeSpan;
 
@@ -178,12 +182,16 @@ pub(super) fn run(
             }
             reading.may_contribute(|index| inputs[index].bounds(r, span, true))
         })? {
-            for ((t0, x), (t, y)) in block {
-                reading.record_segment(t0, x, t, y);
+            for (left, right) in block {
+                reading.record_segment(left, right);
             }
         }
         let (name, value) = reading.finish()?;
-        println!("{{\"measurements\":{{{}:{value:.17e}}}}}", quoted(name));
+        println!(
+            "{{{}\"measurements\":{{{}:{value:.17e}}}}}",
+            crate::JSON_V1_PREFIX,
+            quoted(name)
+        );
     } else if command == "four" {
         let hz = scalar(get("--fundamental")?)?;
         let harmonics = flags
@@ -206,13 +214,11 @@ pub(super) fn run(
             return Err("SOA limit must be nonnegative".into());
         }
         let (t, value) = peak(&mut r, rows, inputs[1], prune)?;
-        println!("{{\"sampled_grid\": true,\"probe\":{},\"time_s\":{t},\"value\":{value},\"peak_abs\":{},\"limit\":{limit},\"violated\":{}}}",
-            quoted(&probes[0].as_ref().unwrap().label), value.abs(), value.abs() > limit);
+        println!("{{{}\"sampled_grid\": true,\"probe\":{},\"time_s\":{t},\"value\":{value},\"peak_abs\":{},\"limit\":{limit},\"violated\":{}}}",
+            crate::JSON_V1_PREFIX, quoted(&probes[0].as_ref().unwrap().label), value.abs(), value.abs() > limit);
     }
     Ok(())
 }
-
-type Sample = (f64, [f64; 2]);
 
 // Each right endpoint owns exactly one segment. On a gap restore its actual
 // predecessor without feeding the skipped interval into the accumulator.

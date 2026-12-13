@@ -1,0 +1,227 @@
+* dc transfer
+Xp out in dd dd @P@
+Xn out in 0 0 @N@
+
+* dc n_mirror
+Rref in gate 10k
+Xref gate gate 0 0 @N@
+Xcopy out gate 0 0 @N@
+Rload dd out 6k
+
+* dc p_mirror
+Rref gate in 8k
+Xref gate gate dd dd @P@
+Xcopy out gate dd dd @P@
+Rload out 0 6k
+
+* dc widlar
+Rref in gate 8k
+Xref gate gate 0 0 @N@
+Xcopy out gate source 0 @N@
+Rs source 0 2k
+Rload dd out 10k
+
+* dc cascode_mirror
+Rbias dd top 12k
+Rref in top 4k
+Xbias top top lower 0 @N@
+Xref lower lower 0 0 @N@
+Xcas out top middle 0 @N@
+Xsink middle lower 0 0 @N@
+Rload dd out 10k
+
+* dc source_follower
+Xbuf dd in out 0 @N@
+Rs out 0 20k
+
+* dc diode_load
+Xload out out dd dd @P@
+Xgain out in 0 0 @N@
+Ibias out 0 1u
+
+* dc comparator
+Vref ref 0 @BIAS@
+Xleft left in tail 0 @N@
+Xright right ref tail 0 @N@
+Itail tail 0 30u
+Xload left left dd dd @P@
+Xcopy right left dd dd @P@
+Xup out right dd dd @P@
+Xdown out right 0 0 @N@
+
+* line bandgap
+Ibias gate 0 1u
+Xbias gate gate dd dd @P@
+Xmirror1 a gate dd dd @P@
+Xmirror2 b gate dd dd @P@
+* Forward-biased p+ to well junctions at 4:1 current density
+Xunit a a a 0 @P@
+Xquad1 b b b 0 @P@
+Xquad2 b b b 0 @P@
+Xquad3 b b b 0 @P@
+Xquad4 b b b 0 @P@
+* Sum the junction drop and amplified PTAT difference
+Esum out a a b 10
+
+* line ldo
+Vref ref 0 @BIAS@
+Xref drive ref tail 0 @N@
+Xfb left sense tail 0 @N@
+Itail tail 0 20u
+Xload left left dd dd @P@
+Xcopy drive left dd dd @P@
+Xpass out drive dd dd @P@
+Rtop out sense 15k
+Rbot sense 0 30k
+Rload out 0 25k
+Cout out 0 10p
+
+* ac ota
+Vref ref 0 @BIAS@
+Xleft left in tail 0 @N@
+Xright out ref tail 0 @N@
+Itail tail 0 30u
+Xload left left dd dd @P@
+Xcopy out left dd dd @P@
+Cload out 0 1p
+
+* ac p_input_ota
+Vref ref 0 @BIAS@
+Xleft left in tail dd @P@
+Xright out ref tail dd @P@
+Itail dd tail 0.5u
+Xload left left 0 0 @N@
+Xcopy out left 0 0 @N@
+Cload out 0 500f
+
+* ac common_source
+Rd dd out 3k
+Xgain out in 0 0 @N@
+Cload out 0 100f
+
+* ac cascode
+Vgate gate 0 @HIGH@
+Rd dd out 3k
+Xcas out gate mid 0 @N@
+Xgain mid in 0 0 @N@
+Cload out 0 100f
+
+* ac shunt_feedback
+Cin in gate 1p
+Rfb out gate 40k
+Xn out gate 0 0 @N@
+Xp out gate dd dd @P@
+Cload out 0 200f
+
+* ac lna
+Rs in port 50
+Lg port gate 6n
+Xgain out gate source 0 @RF@
+Ls source 0 1n
+Ld dd out 8n
+Rd dd out 2k
+Ctune out 0 3.1p
+
+* noise degenerated
+Rd dd out 4k
+Xgain out in source 0 @N@
+Rs source 0 1k
+Cload out 0 50f
+
+* noise common_gate
+Vbias gate 0 @HIGH@
+Cin in source 1p
+Rs source 0 2k
+Xgain out gate source 0 @N@
+Rd dd out 2k
+
+* noise differential
+Vref ref 0 @BIAS@
+Xleft out in tail 0 @N@
+Xright right ref tail 0 @N@
+Rtail tail 0 4k
+Rl dd out 4k
+Rr dd right 4k
+
+* noise active_load
+Vgate bias 0 @BIAS@
+Xgain out in 0 0 @N@
+Xload out bias dd dd @P@
+Rload dd out 8k
+
+* tran buffer
+Xpa mid in dd dd @P@
+Xna mid in 0 0 @N@
+Xpb out mid dd dd @P@
+Xnb out mid 0 0 @N@
+
+* tran nand
+Vsecond b 0 PWL(0 @VDD@ 300p @VDD@ 400p 0)
+Xpa out in dd dd @P@
+Xpb out b dd dd @P@
+Xna out in mid 0 @N@
+Xnb mid b 0 0 @N@
+
+* tran nor
+Vsecond b 0 PWL(0 @VDD@ 300p @VDD@ 400p 0)
+Xpa mid in dd dd @P@
+Xpb out b mid dd @P@
+Xna out in 0 0 @N@
+Xnb out b 0 0 @N@
+
+* tran sample_hold
+Vclk clk 0 PWL(0 @VDD@ 350p @VDD@ 450p 0)
+Xpass out clk in 0 @N@
+Rleak out 0 1meg
+Cstore out 0 50f
+
+* tran transmission_gate
+Xpassn out dd in 0 @N@
+Xpassp out 0 in dd @P@
+Rload out 0 10k
+
+* tran mux
+Vdata data 0 @BIAS@
+Xpc selb in dd dd @P@
+Xnc selb in 0 0 @N@
+Xn1 out in data 0 @N@
+Xp1 out selb data dd @P@
+Xn0 out selb 0 0 @N@
+Xp0 out in 0 dd @P@
+
+* tran tristate
+Ven en 0 PWL(0 @VDD@ 450p @VDD@ 550p 0)
+Xep enb en dd dd @P@
+Xen enb en 0 0 @N@
+Xphead high enb dd dd @P@
+Xp out in high dd @P@
+Xn out in low 0 @N@
+Xnfoot low en 0 0 @N@
+Rpull dd out 8k
+
+* tran current_starved
+Vbias bias 0 @BIAS@
+Xhead high bias dd dd @P@
+Xp out in high dd @P@
+Xn out in low 0 @N@
+Xfoot low bias 0 0 @N@
+
+* tran differential_switch
+Vref ref 0 @BIAS@
+Xleft out in tail 0 @N@
+Xright right ref tail 0 @N@
+Rtail tail 0 3k
+Rl dd out 5k
+Rr dd right 5k
+Cr right 0 10f
+
+* ring ring_vco
+Ikick 0 out PWL(0 0 50p 0 60p 500u 90p 500u 100p 0)
+Xpa a out dd dd @P@
+Xna a out 0 0 @N@
+Xpb b a dd dd @P@
+Xnb b a 0 0 @N@
+Xpc out b dd dd @P@
+Xnc out b 0 0 @N@
+Ca a 0 20f
+Cb b 0 20f

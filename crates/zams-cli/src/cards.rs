@@ -15,7 +15,7 @@ pub struct Cards {
     pub meter_native_lines: bool,
     pub waves: crate::spectre::pwl::Files,
     pub title: String,
-    pub statistics: Option<crate::spectre::statistics::Statistics>,
+    pub statistics: Option<std::sync::Arc<crate::spectre::statistics::Statistics>>,
     pub spectre: Vec<crate::spectre::Template>,
     pub lines: Vec<SpiceLine>,
     pub inputs: BTreeSet<PathBuf>,
@@ -37,6 +37,39 @@ pub fn split(s: &str) -> (&str, &str) {
         .map(|(a, b)| (a, b.trim()))
         .unwrap_or((s.trim(), ""))
 }
+
+/// Translate analyses to ordinary cards. Output and vector commands belong
+/// to ngspice's UI. Never execute them or silently discard simulation edits.
+pub(crate) fn control_card(cmd: &str, args: &str, dir: &Path) -> Result<Option<String>> {
+    let text = match cmd {
+        "op" | "dc" | "tf" | "xf" | "pz" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp"
+        | "hb" | "four" | "meas" | "measure" => format!(".{cmd} {args}"),
+        "fourier" => format!(".four {args}"),
+        "pre_osdi" => format!(
+            "pre_osdi {}",
+            dir.join(args.trim_matches(['\'', '"'])).display()
+        ),
+        "save" | "write" | "wrdata" | "plot" | "print" | "let" | "quit" | "run" | "echo"
+        | "display" | "setplot" | "remzerovec" | "linearize" => return Ok(None),
+        "set" if output_setting(args) => return Ok(None),
+        _ => return Err(format!("unsupported .control command: {cmd} {args}").into()),
+    };
+    Ok(Some(text))
+}
+
+fn output_setting(args: &str) -> bool {
+    let (key, value) = args.split_once('=').unwrap_or((args, ""));
+    match key.trim().to_ascii_lowercase().as_str() {
+        "numdgt" | "measdgt" => value.trim().parse::<u32>().is_ok(),
+        "filetype" => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "ascii" | "binary"
+        ),
+        "wr_singlescale" | "wr_vecnames" | "noaskquit" | "appendwrite" => value.is_empty(),
+        _ => false,
+    }
+}
+
 /// Find a top-level scalar option and remove just its assignment from the card.
 pub(crate) fn take_scalar_option<'a>(
     text: &'a str,
@@ -146,7 +179,7 @@ impl Cards {
         analysis.filter(|k| {
             matches!(
                 *k,
-                "acmatch" | "dc" | "dcmatch" | "tran" | "ac" | "stb" | "sp" | "noise"
+                "hbmatch" | "acmatch" | "dc" | "dcmatch" | "tran" | "ac" | "stb" | "sp" | "noise"
             )
         })
     }
@@ -193,6 +226,7 @@ impl Cards {
             let spice_analysis = analysis.map(|k| match k {
                 "dcmatch" => "dc",
                 "acmatch" => "ac",
+                "hbmatch" => "hb",
                 _ => k,
             });
             cards.rows = crate::rows::hspice(&mut cards.lines, Self::row_analysis(spice_analysis))?;
@@ -220,11 +254,13 @@ impl Cards {
         stack: &mut Vec<(PathBuf, Option<String>)>,
     ) -> Result<()> {
         let (file, section) = include_args(raw).map_err(|e| format!("{origin}: {e}"))?;
-        let path = origin
-            .file
-            .parent()
-            .unwrap()
-            .join(file)
+        let mut path = origin.file.parent().unwrap().join(file);
+        if section.is_some() && !path.try_exists()? {
+            if let Some(installed) = crate::pdk::library(file)? {
+                path = installed;
+            }
+        }
+        let path = path
             .canonicalize()
             .map_err(|e| format!("{origin}: cannot open include {file}: {e}"))?;
         self.read(&path, section, stack)
@@ -263,7 +299,7 @@ impl Cards {
         let dir = path.parent().unwrap();
         let mut conditional_depth = 0usize;
         let mut subckt_depth = 0usize;
-        let mut control = false;
+        let mut control = None;
         let mut previous = None;
         let mut data = false;
         for (i, raw) in lines {
@@ -288,6 +324,16 @@ impl Cards {
             }
             let (command, args) = split(raw);
             let cmd = command.to_ascii_lowercase();
+            if control.is_some() {
+                if cmd == ".endc" && args.is_empty() {
+                    control = None;
+                } else if let Some(text) = control_card(&cmd, args, dir)
+                    .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?
+                {
+                    self.lines.push(card(text));
+                }
+                continue;
+            }
             if cmd == ".lib" && conditional_depth == 0 {
                 let (file, tail) = file_arg(args)?;
                 if tail.is_empty() {
@@ -325,7 +371,7 @@ impl Cards {
                     .push(card(raw.strip_prefix('+').unwrap_or(raw).trim().into()));
                 continue;
             }
-            data = !control && cmd == ".data";
+            data = cmd == ".data";
             if let Some(rest) = raw.strip_prefix('+') {
                 let index: usize = previous.ok_or("unexpected continuation")?;
                 self.lines[index].text.push(' ');
@@ -333,30 +379,22 @@ impl Cards {
                 continue;
             }
             previous = None;
-            if !control {
-                match cmd.as_str() {
-                    ".subckt" => subckt_depth += 1,
-                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
-                    ".if" => conditional_depth += 1,
-                    ".endif" => conditional_depth = conditional_depth.saturating_sub(1),
-                    _ => (),
-                }
+            match cmd.as_str() {
+                ".subckt" => subckt_depth += 1,
+                ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                ".if" => conditional_depth += 1,
+                ".endif" => conditional_depth = conditional_depth.saturating_sub(1),
+                _ => (),
             }
             match cmd.as_str() {
-                ".control" => control = true,
-                ".endc" => control = false,
+                ".control" if args.is_empty() => control = Some(i + 1),
+                ".control" | ".endc" => {
+                    return Err(format!("{}:{}: invalid {raw}", path.display(), i + 1).into())
+                }
                 "pre_osdi" => self.lines.push(card(format!(
                     "pre_osdi {}",
                     dir.join(args.trim_matches(['\'', '"'])).display()
                 ))),
-                "fourier" if control => self.lines.push(card(format!(".four {args}"))),
-                "op" | "dc" | "tf" | "xf" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp"
-                | "hb" | "four" | "meas" | "measure"
-                    if control =>
-                {
-                    self.lines.push(card(format!(".{cmd} {args}")))
-                }
-                _ if control => (),
                 ".end" => break,
                 ".include" | ".inc" | ".lib" => {
                     if conditional_depth > 0 || subckt_depth > 0 {
@@ -380,6 +418,9 @@ impl Cards {
                     }));
                 }
             }
+        }
+        if let Some(line) = control {
+            return Err(format!("{}:{line}: unclosed .control", path.display()).into());
         }
         if active.is_some() {
             return Err(format!("unclosed .lib section in {}", path.display()).into());

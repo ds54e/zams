@@ -15,6 +15,7 @@ pub(super) use expansion::{ElementView, Expansion};
 
 #[derive(Default)]
 struct Block {
+    formal_m: bool,
     ports: Vec<String>,
     params: Definitions,
     origins: BTreeMap<String, SourceLine>,
@@ -246,6 +247,7 @@ fn block(
     globals: &mut BTreeSet<String>,
 ) -> Result<Block> {
     let mut body = Block::default();
+    let mut instances = BTreeSet::new();
     while let Some(card) = cards.next() {
         let Card { cmd, args, .. } = &card;
         match cmd.as_str() {
@@ -264,6 +266,7 @@ fn block(
                             .or_insert_with(|| loc.clone());
                     }
                 }
+                inner.formal_m = params.contains_key("m");
                 params.append(&mut inner.params);
                 inner.params = params;
                 inner.ports = names;
@@ -284,7 +287,16 @@ fn block(
                 }
             }
             ".global" => globals.extend(args.split_whitespace().map(str::to_ascii_lowercase)),
-            _ => body.cards.push(card),
+            _ => {
+                if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x' && !instances.insert(cmd.clone())
+                {
+                    return Err(super::located(
+                        card.source.as_ref(),
+                        error(format!("duplicate subcircuit instance {cmd}")),
+                    ));
+                }
+                body.cards.push(card);
+            }
         }
     }
     if let Some(name) = name {
@@ -306,6 +318,7 @@ enum MosModel<'a> {
 }
 #[derive(Default)]
 struct Scope<'a> {
+    multiplier: f64,
     prefix: u32,
     ports: BTreeMap<String, (u32, String)>,
     lexical: Vec<Arc<Declarations<'a>>>,
@@ -466,6 +479,7 @@ impl SpiceTemplate {
             .map(|(k, v)| (k.clone(), v.to_string()))
             .collect();
         let scope = Scope {
+            multiplier: 1.,
             values: resolve(
                 &Values::new(),
                 &Values::new(),
@@ -619,7 +633,7 @@ impl<'a> Elaborator<'a> {
             let explicit = kind.is_some();
             let kind = kind.unwrap_or(cmd.as_bytes()[0]);
             if kind == b'x' {
-                let (mut names, params) = header(&w)?;
+                let (mut names, mut params) = header(&w)?;
                 let sub = names
                     .pop()
                     .ok_or_else(|| error("missing subcircuit name"))?;
@@ -655,12 +669,24 @@ impl<'a> Elaborator<'a> {
                         names.len()
                     ))));
                 }
+                // Undeclared m replicates the whole instance. SPICE formals
+                // live on the header. Spectre also allows local parameters
+                // to be overridden, so a declared m there is a formal too.
+                let mut multiplier = scope.multiplier;
+                let formal_m = inner.formal_m || (explicit && inner.params.contains_key("m"));
+                if !formal_m {
+                    if let Some(expr) = params.remove("m") {
+                        multiplier = combined_multiplier(multiplier, scope.num(&expr).map_err(at)?)
+                            .map_err(at)?;
+                    }
+                }
                 if explicit {
                     if let Some(key) = params.keys().find(|k| !inner.params.contains_key(*k)) {
                         return Err(at(error(format!("unknown parameter {key} on {sub}"))));
                     }
                 }
                 let child = Scope {
+                    multiplier,
                     prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
                     ports: inner
                         .ports
@@ -1097,6 +1123,28 @@ pub(super) fn model_instance_args(
     Ok(())
 }
 
+fn combined_multiplier(inherited: f64, local: f64) -> Result<f64> {
+    let m = inherited * local;
+    if !m.is_finite() || m <= 0. {
+        return Err(error("instance multiplier m must be finite and positive"));
+    }
+    Ok(m)
+}
+
+// Model-backed devices take an instance parameter. Merge it with a local
+// multiplier, leaving model parameters (e.g. diode grading coefficient M) alone.
+fn model_multiplier(args: &mut Vec<String>, m: f64, default_key: &str) -> Result<()> {
+    if m != 1. {
+        let (params, _) = args[1..].as_chunks_mut::<2>();
+        if let Some([_, value]) = params.iter_mut().find(|[k, _]| k == "m" || k == "$mfactor") {
+            *value = combined_multiplier(m, super::number(value)?)?.to_string();
+        } else {
+            args.extend([default_key.into(), m.to_string()]);
+        }
+    }
+    Ok(())
+}
+
 fn primitive(
     scope: &Scope,
     cmd: &str,
@@ -1106,7 +1154,20 @@ fn primitive(
     flat: Option<(&Paths, &BTreeSet<String>)>,
 ) -> Result<ParsedPrimitive> {
     let (expanded, grouped) = ungroup_pins(w)?;
-    let w = expanded.as_ref();
+    let mut w = expanded.as_ref();
+    let mut m = scope.multiplier;
+    // Scalar passives, current sources and BJTs are lowered to equivalent
+    // values. Model-based C and D instead keep m in their instance arguments.
+    if matches!(kind, b'r' | b'l' | b'i' | b'q')
+        || (matches!(kind, b'c' | b'd') && w.get(2).is_some_and(|v| scope.model(v).is_err()))
+    {
+        if let [rest @ .., key, "=", value] = w {
+            if key.eq_ignore_ascii_case("m") {
+                m = combined_multiplier(m, scope.num(value)?)?;
+                w = rest;
+            }
+        }
+    }
     let mos = if matches!(kind, b'm' | b'n') {
         let positional = w.windows(2).position(|p| p[1] == "=").unwrap_or(w.len());
         Some(
@@ -1145,6 +1206,20 @@ fn primitive(
     if kind == b'q' && count == 3 {
         nodes.push("0".into());
     }
+    let scaled = |value: f64| {
+        if matches!(kind, b'r' | b'l') {
+            value / m
+        } else {
+            value * m
+        }
+    };
+    let scaled_text = |expr: &str| {
+        if m == 1. {
+            numeric_text(expr, scope)
+        } else {
+            Ok(scaled(scope.num(expr)?).to_string())
+        }
+    };
     let mut e = Vec::new();
     let mut args = &w[count..];
     let bias;
@@ -1156,7 +1231,11 @@ fn primitive(
         args = &bias;
         if let Some(fields) = fields {
             let polar = ac_polar(&positional_values(fields, scope)?)?;
-            excitation = Some(polar);
+            excitation = Some(if kind == b'i' {
+                (polar.0 * m, polar.1)
+            } else {
+                polar
+            });
         }
     }
     match (kind, args) {
@@ -1165,12 +1244,17 @@ fn primitive(
                 return Err(error("expected TABLE (voltages) (kelvins) (values)"));
             }
             e.push("table".into());
-            for axis in axes {
+            for (index, axis) in axes.iter().enumerate() {
                 let group = axis
                     .strip_prefix('(')
                     .and_then(|s| s.strip_suffix(')'))
                     .ok_or_else(|| error("expected parenthesized table vector"))?;
-                let values = positional_values(&fields(group)?, scope)?;
+                let mut values = positional_values(&fields(group)?, scope)?;
+                if index == 2 && m != 1. {
+                    for value in &mut values {
+                        *value = scaled(*value);
+                    }
+                }
                 let text = values
                     .iter()
                     .map(ToString::to_string)
@@ -1197,12 +1281,14 @@ fn primitive(
             for (k, v) in params {
                 e.extend([k, v]);
             }
+            model_multiplier(&mut e, m, "$mfactor")?;
         }
         (b'c' | b'd', [model, rest @ ..])
             if scope.model(model).is_ok() && rest.first() != Some(&"=") =>
         {
             e.push(scope.model(model)?.into());
             model_instance_args(kind, rest, &mut e, |s| scope.num(s))?;
+            model_multiplier(&mut e, m, "m")?;
         }
         (b's' | b'd', params) if params.contains(&"=") => {
             let mut params: BTreeMap<_, _> = assignments(params)?.into_iter().collect();
@@ -1212,11 +1298,12 @@ fn primitive(
                 &[("is", 1e-14), ("vt", 0.02585)]
             };
             for &(name, default) in defaults {
-                e.push(
-                    params
-                        .remove(name)
-                        .map_or_else(|| Ok(default.to_string()), |v| numeric_text(&v, scope))?,
-                );
+                let value = params.remove(name).unwrap_or_else(|| default.to_string());
+                e.push(if name == "is" {
+                    scaled_text(&value)?
+                } else {
+                    numeric_text(&value, scope)?
+                });
             }
             if let Some(k) = params.keys().next() {
                 return Err(error(format!("unknown inline parameter {k}")));
@@ -1224,10 +1311,13 @@ fn primitive(
         }
         (b'q', [model, area] | [model, _, "=", area]) => {
             e.push(scope.model(model)?.into());
-            e.push(numeric_text(area, scope)?);
+            e.push(scaled_text(area)?);
         }
         (b's' | b'd' | b'q' | b'o', [model]) => {
             e.push(scope.model(model)?.into());
+            if kind == b'q' && m != 1. {
+                e.push(m.to_string());
+            }
         }
         (b'v' | b'i', [wave, rest @ ..])
             if super::SOURCE_KEYWORDS.contains(&wave.to_ascii_lowercase().as_str()) =>
@@ -1246,14 +1336,36 @@ fn primitive(
             }
             let mut args = list.as_slice();
             while !args.is_empty() {
-                e.push(numeric_text(&next_expression(&mut args)?, scope)?);
+                let value = next_expression(&mut args)?;
+                // Only current amplitudes scale. Keep all time, frequency
+                // and phase arguments unchanged.
+                let amplitude = match e[0].as_str() {
+                    "pwl" => e.len() % 2 == 0,
+                    "am" => e.len() <= 3,
+                    _ => e.len() <= 2,
+                };
+                e.push(if kind == b'i' && amplitude {
+                    scaled_text(&value)?
+                } else {
+                    numeric_text(&value, scope)?
+                });
+            }
+            if kind == b'i' && m != 1. && e[0] == "am" && e.len() == 3 {
+                e.push(m.to_string()); // implicit unit modulation amplitude
             }
         }
-        (b'r' | b'c' | b'l' | b'v' | b'i', _) => e.push(numeric_text(&args.join(" "), scope)?),
+        (b'v', _) => e.push(numeric_text(&args.join(" "), scope)?),
+        (b'r' | b'c' | b'l' | b'i', _) => e.push(scaled_text(&args.join(" "))?),
+        (b'd', []) if m != 1. => e.extend([(1e-14 * m).to_string(), "0.02585".into()]),
         _ => {
             let mut fields = args;
             while !fields.is_empty() {
-                e.push(numeric_text(&next_expression(&mut fields)?, scope)?);
+                let value = next_expression(&mut fields)?;
+                e.push(if kind == b'd' && e.is_empty() {
+                    scaled_text(&value)?
+                } else {
+                    numeric_text(&value, scope)?
+                });
             }
         }
     }

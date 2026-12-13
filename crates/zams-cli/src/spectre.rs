@@ -11,6 +11,7 @@ mod mtline;
 pub(crate) mod pwl;
 pub(crate) mod sampling;
 pub(crate) mod statistics;
+mod structural;
 mod sweep;
 
 use crate::{cards::split, Result};
@@ -86,6 +87,7 @@ pub(super) fn number(s: &str) -> Result<f64> {
 enum Device {
     Laplace(laplace::Filter),
     Xf(String),
+    Pz(Option<String>),
     OscProbe,
     HbOutput {
         voltage: bool,
@@ -190,6 +192,9 @@ struct SpAnalysis {
 
 pub struct Template {
     pub(super) epoch: Option<usize>,
+    variant_by_row: Vec<usize>,
+    variants: Vec<Template>,
+    pub(super) statistics: Option<std::sync::Arc<statistics::Statistics>>,
     pub(super) rows: Option<crate::rows::RowAxis>,
     pub(super) mismatch: MatchCard,
     pub(super) sampling: Option<sampling::Layout>,
@@ -198,6 +203,7 @@ pub struct Template {
     envlp_tags: Vec<String>,
     hb_tags: Vec<(String, bool)>,
     pac_sources: BTreeMap<String, String>,
+    line_meters: BTreeSet<String>,
     grids: Vec<(String, FrequencyGrid<String>, String)>,
     row_text: Option<RowText>,
     inner: SpiceTemplate,
@@ -205,8 +211,12 @@ pub struct Template {
     bindings: BTreeMap<usize, Device>,
     pub(super) osdi: Option<(String, SourceLine)>,
     origins: Vec<Option<SourceLine>>,
-    // Local SPICE names introduced only for extensions with an arbitrary Spectre name.
-    names: BTreeMap<usize, (String, String)>,
+    names: BTreeMap<usize, InstanceName>,
+}
+
+enum InstanceName {
+    Inline,
+    Renamed(String, String),
 }
 const LOWERED: &str = "<translated-spectre>";
 // Keep the lowered cards and source map shared. The solver accepts overrides
@@ -244,8 +254,10 @@ impl Template {
             }
             other => other,
         };
-        if flat.lines.iter().any(alter::is_alter) {
-            alter::epochs(flat, wanted, |ordinal, lines| {
+        if !flat.conditions.path.is_empty() {
+            structural::compile(src, path, dir, wanted, flat, cards)?;
+        } else if flat.lines.iter().any(alter::is_alter) {
+            alter::epochs(flat, wanted, None, |ordinal, lines, _| {
                 Self::read_lines(lines, dir, None, Some(ordinal), wanted, cards)
             })?;
         } else {
@@ -269,13 +281,13 @@ impl Template {
         wanted: Option<&str>,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
-        let row_analysis = if epoch.is_some() {
+        let row_analysis = if epoch.is_some() || wanted == Some("pz") {
             wanted
         } else {
             crate::cards::Cards::row_analysis(wanted)
         };
         let (rows, mut changed) = sweep::take(&mut lines, row_analysis)?;
-        cards.statistics = statistics::Statistics::take(&mut lines)?;
+        cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         let (mismatch, has_match) = dcmatch::take(&mut lines, wanted)?;
         changed |= has_match;
         // A Spectre statistics file can drive an otherwise SPICE foundry
@@ -305,18 +317,28 @@ impl Template {
             }
             return Ok(());
         }
+        let mut line_meters = BTreeSet::new();
         if cards.meter_native_lines {
-            changed |= crate::rf::insert_line_meters(
+            line_meters = crate::rf::insert_line_meters(
                 &mut lines,
                 |l| (&l.text, l.spice),
                 |l, text| l.text = text,
             );
+            changed |= !line_meters.is_empty();
         }
-        let sampling = cards
-            .statistics
-            .as_ref()
-            .map(|_| sampling::Layout::new(&lines, dir))
+        let conditional = lines.iter().any(|l| l.spice && split(&l.text).0 == ".if");
+        let sampling = (conditional || cards.statistics.is_some())
+            .then(|| sampling::Layout::new(&lines, dir, conditional))
             .transpose()?;
+        if conditional {
+            lines = sampling
+                .as_ref()
+                .unwrap()
+                .expand(BTreeMap::new(), Default::default(), None)?;
+            changed = true;
+        } else {
+            input::inline_cells(&mut lines)?;
+        }
         let mut template = Self::compile_lines(
             &lines,
             &mut cards.inputs,
@@ -324,7 +346,11 @@ impl Template {
             original.filter(|_| !changed && sampling.is_none()),
             rows.is_some(),
         )?;
-        template.sampling = sampling;
+        template.line_meters = line_meters;
+        template.statistics = cards.statistics.clone();
+        template.sampling = sampling.filter(|_| {
+            cards.statistics.is_some() || rows.is_some() || !template.grid().axes().is_empty()
+        });
         template.mismatch = mismatch;
         template.epoch = epoch;
         template.rows = rows;
@@ -358,6 +384,8 @@ impl Template {
                 source: Some(line.origin.clone()),
             };
             let lang = if line.spice {
+                crate::front::normalize_mils(&mut card);
+                changed |= card.text != line.text;
                 changed |= crate::cards::normalize_dc_voltage_unit(&mut card.text);
                 let (name, args) = split(&line.text);
                 if name.eq_ignore_ascii_case(".trannoise") {
@@ -394,7 +422,8 @@ impl Template {
                 }
                 files.bind(&mut card, inputs)?;
                 if let Some((_, points)) = files.source(&card, inputs)? {
-                    card.text.push_str(" DC 0");
+                    // Match the unit metadata source used by native PWL files.
+                    card.text.push_str(" DC 1");
                     declarations.device = Some(Device::File(points));
                     changed = true;
                 }
@@ -418,8 +447,11 @@ impl Template {
                 origins.push(None);
                 spice = lang;
             }
-            if let Some(alias) = declarations.alias.take() {
-                names.insert(origins.len() + 1, alias);
+            let alias = declarations.alias.take();
+            if line.primary {
+                names.insert(origins.len() + 1, InstanceName::Inline);
+            } else if let Some((internal, external)) = alias {
+                names.insert(origins.len() + 1, InstanceName::Renamed(internal, external));
             }
             if let Some(device) = declarations.device.take() {
                 bindings.insert(origins.len() + 1, device);
@@ -473,6 +505,9 @@ impl Template {
         };
         Ok(Self {
             epoch: None,
+            variant_by_row: vec![],
+            variants: vec![],
+            statistics: None,
             rows: None,
             row_text: rows.then(|| RowText {
                 inner: text,
@@ -493,7 +528,14 @@ impl Template {
             envlp_tags: declarations.envlp_tags,
             hb_tags: declarations.hb_tags,
             pac_sources: declarations.pac_sources,
+            line_meters: BTreeSet::new(),
         })
+    }
+    pub(super) fn at_point(&self, point: usize) -> &Self {
+        match self.variant_by_row.get(point / self.grid().point_count()) {
+            Some(&index) if index > 0 => &self.variants[index - 1],
+            _ => self,
+        }
     }
     pub fn grid(&self) -> &SweepGrid {
         self.inner.grid()
@@ -591,7 +633,7 @@ impl Template {
                             let [p, n] = &element.nodes[..] else {
                                 return Err("expected two HB output terminals".into());
                             };
-                            Some(format!("v({p},{n})"))
+                            Some(crate::rf::voltage_label([p.clone(), n.clone()]))
                         } else {
                             current.as_ref().map(|s| format!("i({})", scoped(s)))
                         };
@@ -601,6 +643,26 @@ impl Template {
                             .is_some()
                         {
                             return Err("multiple instances of the HB readout".into());
+                        }
+                        continue;
+                    }
+                    Device::Pz(source) => {
+                        let scope = element.name.rsplit_once('.').map(|(path, _)| path);
+                        let input = source.as_ref().map(|name| match scope {
+                            Some(path) => format!("{path}.{name}"),
+                            None => name.clone(),
+                        });
+                        let output = element
+                            .nodes
+                            .clone()
+                            .try_into()
+                            .map_err(|_| "expected two PZ terminals")?;
+                        let card = crate::analysis::pz::Card::named(output, input);
+                        if rf.pz.replace(card).is_some() {
+                            return Err(located(
+                                origin.as_ref(),
+                                error("multiple .pz analysis cards"),
+                            ));
                         }
                         continue;
                     }
@@ -663,7 +725,12 @@ impl Template {
                             .clone()
                             .try_into()
                             .map_err(|_| "expected two source terminals")?,
-                        points: points.clone(),
+                        points: pwl::scaled(
+                            points.clone(),
+                            crate::expr::scalar(
+                                element.args.last().ok_or("missing PWL source value")?,
+                            )?,
+                        )?,
                         ac: element.ac.unwrap_or_default(),
                         dc: None,
                     },
@@ -675,6 +742,19 @@ impl Template {
             &self.inner,
             self.row_text.as_ref().map(|t| t.inner.as_str()),
         )?;
+        // The generated local names are unique across the input. A subcircuit
+        // can contribute several instances of the same meter to the solver.
+        if !self.line_meters.is_empty() {
+            for element in deck.elements() {
+                if element.kind == 'v'
+                    && self
+                        .line_meters
+                        .contains(element.name.rsplit('.').next().unwrap())
+                {
+                    rf.line_meter_sources.insert(element.name.clone());
+                }
+            }
+        }
         // Model records carry the evaluated PAC phasor in each source's instance scope.
         if !self.pac_sources.is_empty() {
             for (key, record) in deck.models.extract_if(.., |key, _| {
@@ -792,7 +872,7 @@ impl Template {
             };
             if matches!(
                 analysis.as_str(),
-                "hbac" | "hbxf" | "hbnoise" | "qpac" | "qpxf"
+                "hbac" | "hbxf" | "hbnoise" | "pnoise" | "qpac" | "qpxf"
             ) {
                 let scale = ["lin", "oct", "dec"]
                     .into_iter()
@@ -823,6 +903,7 @@ impl Template {
                 } else {
                     let (probe, source) = rf.hb_outputs.remove(tag).ok_or("missing HB readout")?;
                     let card = crate::rf::HbReadout {
+                        flicker: values.get("flicker").map(|&v| v == 1.),
                         sweep,
                         limit,
                         probe,
@@ -872,8 +953,12 @@ impl Template {
     }
 
     fn original(&self, line: usize, name: &str) -> Option<String> {
-        let (internal, external) = self.names.get(&line)?;
-        Some(format!("{}{external}", name.strip_suffix(internal)?))
+        match self.names.get(&line)? {
+            InstanceName::Inline => Some(name.rsplit_once('.')?.0.to_owned()),
+            InstanceName::Renamed(internal, external) => {
+                Some(format!("{}{external}", name.strip_suffix(internal)?))
+            }
+        }
     }
     pub fn aliases(&self, deck: &SpiceDeck) -> BTreeMap<String, String> {
         if self.names.is_empty() {

@@ -1,0 +1,276 @@
+use super::*;
+#[path = "../../../zams-solve/tests/support/json.rs"]
+mod json;
+
+const HEADER: &str = "kind,index,real_rad_s,imag_rad_s,gain,max_relative_error";
+const DRIVE: &[&str] = &["--source", "VIN", "--probe", "V(out)"];
+
+fn replay(bench: &Bench, deck: &str, flags: &[&str]) -> String {
+    let run = |n| success(bench.output(deck, "pz", &[flags, &["--threads", n]].concat()));
+    let serial = run("1");
+    assert_eq!(serial, run("20"));
+    serial
+}
+
+fn check(bench: &Bench, deck: &str, flags: &[&str], poles: &[Z], zeros: &[Z], gain: f64) {
+    let text = replay(bench, deck, &[flags, &["--format", "json"]].concat());
+    let data = json::parse(&text);
+    let columns: Vec<_> = data["columns"].array().iter().map(|v| v.string()).collect();
+    assert_eq!(columns.join(","), HEADER);
+    let rows = data["rows"].array();
+    assert_eq!(rows.len(), poles.len() + zeros.len(), "{text}");
+    let mut rows = rows.iter();
+    for (kind, expected) in [("pole", poles), ("zero", zeros)] {
+        let mut remaining = expected.to_vec();
+        for i in 1..=expected.len() {
+            let row = rows.next().unwrap();
+            assert_eq!(row.array().len(), columns.len());
+            assert_eq!(row.array()[0].string(), kind);
+            assert_eq!(row.at(1), i as f64);
+            let root = Z::new(row.at(2), row.at(3));
+            let matched = remaining
+                .iter()
+                .position(|&r| (root - r).abs() <= 1e-9 * r.abs().max(1.));
+            remaining.swap_remove(matched.unwrap_or_else(|| panic!("{root:?} vs {remaining:?}")));
+            assert!((row.at(4) / gain - 1.).abs() < 1e-9, "{text}");
+            assert!((0.0..=1e-6).contains(&row.at(5)));
+        }
+    }
+}
+
+// Use a DC return for an otherwise floating input. The ideal voltage
+// drive shorts this shunt when computing the denominator.
+fn standard(bench: &Bench, body: &str, poles: &[Z], zeros: &[Z], gain: f64) {
+    let deck = format!("Voltage drive\nRbias in 0 1meg\n{body}\n.pz in 0 out 0 vol pz");
+    check(bench, &deck, &[], poles, zeros, gain);
+    if osdi_dir::osdi_dir().join("bin/ngspice").is_file() {
+        let vectors = (1..=poles.len())
+            .map(|i| format!("pole({i})"))
+            .chain((1..=zeros.len()).map(|i| format!("zero({i})")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rows = bench.oracle(&deck, "", "run", &vectors);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 1 + 2 * (poles.len() + zeros.len()));
+        let roots: Vec<_> = rows[0][1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| Z::new(v[0], v[1]))
+            .collect();
+        let (poles, zeros) = roots.split_at(poles.len());
+        check(bench, &deck, &[], poles, zeros, gain);
+    }
+}
+
+#[test]
+fn rc_rlc_and_active_biquad() {
+    let bench = Bench::new("pz-filters");
+    check(&bench, RC, DRIVE, &[real(-1e3)], &[], 1e3);
+    standard(&bench, "R1 in out 1k\nC1 out 0 1u", &[real(-1e3)], &[], 1e3);
+    let rlc = "R1 in a 1\nL1 a out 1u\nC1 out 0 1u";
+    let p = Z::new(-5e5, 5e5 * 3_f64.sqrt());
+    standard(&bench, rlc, &[p, p.conj()], &[], 1e12);
+    let named = format!("series RLC\nVin in 0 DC 0 AC 3 49\n{rlc}\n.pz V(OUT) Vin");
+    check(&bench, &named, &[], &[p, p.conj()], &[], 1e12);
+    // Integrators satisfy (s+1)x + y = u, sy = x.
+    let p = Z::new(-0.5, 0.5 * 3_f64.sqrt());
+    let biquad = "R1 out 0 1
+C1 out 0 1
+C2 y 0 1
+G1 0 out in 0 1
+G2 out 0 y 0 1
+G3 0 y out 0 1";
+    standard(&bench, biquad, &[p, p.conj()], &[real(0.)], 1.);
+}
+
+#[test]
+fn all_pass_and_miller_rhp_zeros() {
+    let bench = Bench::new("pz-rhp");
+    let filter = "R1 in a 1k\nC1 a 0 1n\nE1 out in a in 2";
+    standard(&bench, filter, &[real(-1e6)], &[real(1e6)], -1.);
+    let allpass = format!("all-pass\nVin 0 in 1\n{filter}\n.PZ IN GND OUT 0 VOL PZ");
+    check(&bench, &allpass, &[], &[real(-1e6)], &[real(1e6)], -1.);
+    // Overriding the port with the reversed source changes the gain sign.
+    check(
+        &bench,
+        &allpass,
+        &["--source", "vin"],
+        &[real(-1e6)],
+        &[real(1e6)],
+        1.,
+    );
+    let miller = "Gm out 0 in 0 2m\nR2 out 0 2k\nC1 in out 1n\nC2 out 0 3n";
+    standard(&bench, miller, &[real(-125000.)], &[real(2e6)], 0.25);
+    let card =
+        format!("Floating input\nVdd rail 0 2\n{miller}\n.control\npz in 0 out 0 vol pz\n.endc");
+    check(&bench, &card, &[], &[real(-125000.)], &[real(2e6)], 0.25);
+    let zer = format!("Zeros only\n{miller}\n.pz in 0 out 0 vol zer");
+    check(&bench, &zer, &[], &[], &[real(2e6)], 0.25);
+}
+
+#[test]
+fn coupled_ladder_against_ngspice47() {
+    let bench = Bench::new("pz-ladder");
+    let deck = "R1 in a 1k
+R2 a b 2k
+R3 b out 3k
+R4 out 0 4k
+C1 a 0 1n
+C2 b 0 2n
+C3 out 0 3n
+C4 a out 0.5n";
+    // Captured with ngspice-47 SPARSE 1.3 for builds without the oracle bundle.
+    let z = Z::new(-2.083333333333333e5, 3.510895738823483e5);
+    let poles = [
+        -1.200176380136768e6,
+        -3.391144758419637e5,
+        -1.023758106879349e5,
+    ]
+    .map(real);
+    standard(&bench, deck, &poles, &[z, z.conj()], 1e5);
+}
+
+#[test]
+fn differential_current_rf_and_scoped_sources() {
+    let bench = Bench::new("pz-diff");
+    let body = "Differential\nRp p 0 20\nRn n 0 30\nC1 p n 1u\nI1 p n 0";
+    check(
+        &bench,
+        &format!("{body}\n.pz p n p n cur pz"),
+        &[],
+        &[real(-2e4)],
+        &[],
+        1e6,
+    );
+    check(
+        &bench,
+        body,
+        &["--probe", "v(p,n)", "--source", "I1"],
+        &[real(-2e4)],
+        &[],
+        -1e6,
+    );
+    check(
+        &bench,
+        &format!("{body}\nP1 p n z0=50\n.pz V(p,n) P1"),
+        &[],
+        &[real(-4e4)],
+        &[],
+        2e4,
+    );
+    let scoped = "scoped
+X1 out filter
+.subckt filter pin
+Vi a 0 1
+R1 a pin 2k
+C1 pin 0 1u
+.pz V(pin) Vi
+.ends";
+    check(&bench, scoped, &[], &[real(-500.)], &[], 500.);
+}
+
+#[test]
+fn poles_only_multiplicity_and_constant_gain() {
+    let bench = Bench::new("pz-modes");
+    let body = format!("{RC}\nR2 b 0 1k\nC2 b 0 1u");
+    check(&bench, &body, DRIVE, &[real(-1e3); 2], &[real(-1e3)], 1e3);
+    let csv = replay(&bench, &body, &[]);
+    assert_eq!(csv.lines().next(), Some(HEADER));
+    assert_eq!(csv.lines().count(), 3);
+    assert!(csv
+        .lines()
+        .skip(1)
+        .all(|s| s.starts_with("\"pole\",") && s.ends_with(",,")));
+    assert_eq!(
+        csv,
+        replay(&bench, &format!("{body}\n.pz in 0 out 0 vol pol"), &[])
+    );
+    let text = replay(
+        &bench,
+        &format!("{body}\n.pz V(out) Vin"),
+        &["--format", "json", "--poles-only"],
+    );
+    assert_eq!(text.matches(",null,null]").count(), 2);
+    let constant = "divider\nVin in 0 0\nR1 in out 1k\nR2 out 0 1k";
+    let text = replay(&bench, constant, DRIVE);
+    let row: Vec<_> = text.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(row[..4], ["\"summary\"", "", "", ""]);
+    assert!((row[4].parse::<f64>().unwrap() - 0.5).abs() < 1e-12);
+}
+
+#[test]
+fn voltage_port_preserves_bias_and_order_across_sweep() {
+    let bench = Bench::new("pz-bias");
+    // The derivative of V(in)^2 at the open-circuit bias is 2*drive.
+    let deck = "biased voltage port
+.step param drive list 1 2 3
+Vb b 0 {drive}
+Rb b in 1k
+E1 a 0 POLY(1) in 0 0 0 1
+R1 a out 1k
+C1 out 0 1u
+.pz in 0 out 0 vol pz";
+    let text = replay(&bench, deck, &["--format", "json"]);
+    let data = json::parse(&text);
+    assert_eq!(data["columns"].array()[0].string(), "drive");
+    assert_eq!(data["rows"].array().len(), 3);
+    for (row, bias) in data["rows"].array().iter().zip([1., 2., 3.]) {
+        assert_eq!(row.at(0), bias);
+        assert!((row.at(5) - 2e3 * bias).abs() < 1e-8);
+    }
+    let bad = format!("{deck}\n.if (drive>2)\n.pz V(out) Vb\n.endif");
+    for n in ["1", "20"] {
+        let out = bench.output(&bad, "pz", &["--threads", n]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("multiple .pz"));
+    }
+}
+
+#[test]
+fn invalid_requests_fail_without_output() {
+    let bench = Bench::new("pz-errors");
+    for (card, flags, expected) in [
+        (".pz in 0 out 0 ac pz", &[][..], "vol or cur"),
+        (".pz in 0 out 0 vol bad", &[], "pol, zer or pz"),
+        (".pz in in out 0 vol pz", &[], "distinct input"),
+        (".pz bad 0 out 0 cur pz", &[], "input node bad"),
+        (".pz V(missing) Vin", &[], "output node missing"),
+        (".pz V(out) Rload", &[], "unknown independent source"),
+        (".pz V(out,out) Vin", &[], "singular pole-zero pencil"),
+        ("", &["--source", "Vin"], "--probe"),
+        ("", &["--probe", "i(Vin)"], "V(out"),
+        ("", &["--threads", "21"], "--threads"),
+    ] {
+        let out = bench.output(&format!("{RC}\n{card}"), "pz", flags);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && log.contains(expected),
+            "{card} {flags:?}: {log}"
+        );
+    }
+}
+
+#[test]
+fn twenty_mode_ladder_csv_is_bit_exact_across_workers() {
+    use std::fmt::Write;
+    let bench = Bench::new("pz-20");
+    let mut deck = String::from("RC ladder\nVin x0 0 1\n");
+    for i in 1..=20 {
+        writeln!(deck, "R{i} x{} x{i} 1k\nC{i} x{i} 0 1n", i - 1).unwrap();
+    }
+    deck.push_str(".pz V(x20) Vin");
+    let csv = replay(&bench, &deck, &[]);
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some(HEADER));
+    // Fixed input and open output give odd quarter-wave modes, most negative first.
+    for k in (1..=20).rev() {
+        let fields: Vec<_> = lines.next().unwrap().split(',').collect();
+        assert_eq!(fields[0], "\"pole\"");
+        let theta = f64::from(2 * k - 1) * std::f64::consts::PI / 41.;
+        let expected = -2e6 * (1. - theta.cos());
+        assert!((fields[2].parse::<f64>().unwrap() / expected - 1.).abs() < 1e-9);
+        assert_eq!(fields[3].parse::<f64>().unwrap(), 0.);
+    }
+    assert!(lines.next().is_none());
+}

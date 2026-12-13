@@ -12,9 +12,16 @@ enum Drive {
 impl Drive {
     // Each source can inject into several residual rows coherently.
     fn gain(self, circuit: &Circuit, source: &NoiseSource, weights: &[DriveWeights]) -> Complex64 {
+        let row_gain = self.row_gain(weights);
         let mut gain = Complex64::default();
         for &(node, weight) in &source.rows {
-            let row = circuit.residual_row(node);
+            gain += row_gain(circuit.residual_row(node)) * weight;
+        }
+        gain
+    }
+
+    fn row_gain(self, weights: &[DriveWeights]) -> impl Fn(Node) -> Complex64 + '_ {
+        move |row| {
             let component = |w: &DriveWeights| {
                 let end = crate::voltage(&w.end, row);
                 let tr = w.tr.get(row.0).copied().unwrap_or_default();
@@ -24,10 +31,8 @@ impl Drive {
                     Self::End => end,
                 }
             };
-            gain += Complex64::new(component(&weights[0]), weights.get(1).map_or(0., component))
-                * weight;
+            Complex64::new(component(&weights[0]), weights.get(1).map_or(0., component))
         }
-        gain
     }
 }
 
@@ -42,9 +47,10 @@ pub(super) struct Projection<'a> {
     period: f64,
     start: f64,
     max_step: f64,
-    pub(super) white: f64,
+    white: f64,
     times: Vec<f64>,
     traces: Vec<Trace>,
+    pairs: Vec<Vec<crate::noise::PairGain>>,
 }
 
 impl<'a> Projection<'a> {
@@ -57,6 +63,7 @@ impl<'a> Projection<'a> {
             white: 0.,
             times: Vec::new(),
             traces: Vec::new(),
+            pairs: Vec::new(),
         }
     }
 
@@ -76,11 +83,28 @@ impl<'a> Projection<'a> {
         let dim = first.len();
         let mut initialize = self.max_step == 0.;
         self.max_step = self.max_step.max(h);
-        // White noise is an interval average. Only flicker needs the extra
+        // White noise is an interval average. Spectral drives need the extra
         // evaluations. For BE its sole drive is at the right endpoint.
         let mut sample = |t, bias: &[f64], drive: Option<Drive>, white: bool| -> Result<bool> {
             let mut index = 0;
+            let mut pair_index = 0;
             for source in sources(t, bias)? {
+                if let Some(pair) = source.pair(dim)? {
+                    if initialize {
+                        self.pairs.push(Vec::new());
+                    }
+                    if let Some(drive) = drive {
+                        let gains = crate::noise::PairGain::new(pair, |r| {
+                            drive.row_gain(weights)(self.circuit.noise_tape_row(r))
+                        });
+                        self.pairs
+                            .get_mut(pair_index)
+                            .ok_or_else(|| error("extra shooting drain/gate source"))?
+                            .push(gains);
+                    }
+                    pair_index += 1;
+                    continue;
+                }
                 if let Some(law) = source.power_law(dim)? {
                     if initialize {
                         self.traces.push(Trace {
@@ -115,9 +139,10 @@ impl<'a> Projection<'a> {
                     }
                 }
             }
-            if index != self.traces.len() {
-                return Err(error("inconsistent shooting 1/f source count"));
+            if index != self.traces.len() || pair_index != self.pairs.len() {
+                return Err(error("inconsistent shooting spectral source count"));
             }
+            index += pair_index;
             if index != 0 && drive.is_some() {
                 self.times.push(t - self.start);
             }
@@ -138,9 +163,10 @@ impl<'a> Projection<'a> {
     // The timing PPV is periodic: Fourier analyze it at k/T alone, but still
     // evaluate the stationary density at |offset+k/T|. The stage solves
     // already include the local integration weights, even on a nonuniform mesh.
-    pub(super) fn fold(&self, hz: f64, demod_hz: f64) -> Result<f64> {
-        if self.traces.is_empty() {
-            return Ok(0.);
+    pub(super) fn fold(&self, hz: f64, demod_hz: f64) -> Result<(f64, f64)> {
+        let mut thermal = self.white;
+        if self.traces.is_empty() && self.pairs.is_empty() {
+            return Ok((thermal, 0.));
         }
         if demod_hz * self.max_step >= 0.5 {
             return Err(error("unresolved shooting 1/f frequency at mesh Nyquist"));
@@ -159,6 +185,18 @@ impl<'a> Projection<'a> {
                 continue;
             }
             let f = (hz + shift).abs();
+            for pair in &self.pairs {
+                let gain = pair
+                    .iter()
+                    .zip(&self.times)
+                    .fold(Complex64::default(), |sum, (p, &t)| {
+                        sum + p.at(hz + shift) * phase(drive, t)
+                    });
+                thermal += gain.norm2();
+            }
+            if self.traces.is_empty() {
+                continue;
+            }
             if f == 0. || !f.is_finite() {
                 return Err(error("singular shooting 1/f sideband frequency"));
             }
@@ -177,7 +215,7 @@ impl<'a> Projection<'a> {
                 .density(f);
             }
         }
-        Ok(power)
+        Ok((thermal, power))
     }
 }
 
@@ -204,8 +242,9 @@ impl AutonomousOrbit {
         // Convert integrated timing to fractional frequency (divide by T),
         // then integrate to phase with amplitude gain f0 / offset.
         let scale = (shot.period.recip().powi(2) / offset_hz).powi(2);
-        let flicker_phase_psd = projection.fold(offset_hz, 0.)? * scale;
-        let phase_psd = projection.white * scale + flicker_phase_psd;
+        let (thermal, flicker) = projection.fold(offset_hz, 0.)?;
+        let flicker_phase_psd = flicker * scale;
+        let phase_psd = thermal * scale + flicker_phase_psd;
         if !phase_psd.is_finite() {
             return Err(error("non-finite shooting phase noise"));
         }

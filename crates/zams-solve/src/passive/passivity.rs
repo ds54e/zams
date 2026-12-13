@@ -186,6 +186,86 @@ impl PassiveModel {
             .collect()
     }
 
+    // A delayed symmetric two-port has gains r +/- exp(-jx)t, x = w td.
+    // Delaying only t changes singular values, so the ordinary rational
+    // bounded-real test on the undelayed matrix would be insufficient.
+    pub(super) fn check_delayed_passivity(&self, td: f64) -> Result<()> {
+        let failure = || error("unresolved delayed RLGC passivity");
+        let mut terms = Vec::new();
+        let mut end = 1_f64;
+        for m in &self.modes {
+            let p = m.pole * td;
+            let weight = -p.re * (m.residue[0].abs() + m.residue[1].abs());
+            terms.push((p, weight));
+            if p.im != 0. {
+                terms.push((p.conj(), weight));
+            }
+            end = end.max(p.abs());
+        }
+        // Beyond the last pole, bound the entire tail by the feedthrough
+        // and the decreasing magnitudes of the individual pole terms.
+        let direct = self.direct[0].abs() + self.direct[1].abs();
+        if direct >= 1. {
+            return Err(failure());
+        }
+        while end.is_finite() {
+            let tail = terms
+                .iter()
+                .map(|(p, w)| w / p.re.hypot(end - p.im))
+                .sum::<f64>();
+            if direct + tail <= 1. {
+                break;
+            }
+            end *= 2.;
+        }
+        if !end.is_finite() {
+            return Err(failure());
+        }
+        let sample = |x: f64| {
+            let h = self.core(x / td);
+            let (s, c) = (-x).sin_cos();
+            let t = h[1] * C::new(c, s);
+            let peak = (h[0] + t).abs().max((h[0] - t).abs());
+            (peak, h[0].abs() + h[1].abs(), h[1])
+        };
+        let mut work = vec![(0., end, sample(0.), sample(end))];
+        let limit = 1. + 64. * f64::EPSILON;
+        for _ in 0..100_000 {
+            let Some((a, b, left, right)) = work.pop() else {
+                return Ok(());
+            };
+            let peak = left.0.max(right.0);
+            if peak > limit {
+                return Err(failure());
+            }
+            let dx = b - a;
+            // Bound the error of the linear chords of r and t by
+            // dx² sup(|r''| + |t''|)/8, independent of the delay phase.
+            let curvature = terms
+                .iter()
+                .map(|(p, w)| {
+                    let dist = p.re.hypot(p.im - p.im.clamp(a, b));
+                    2. * w / dist.powi(3)
+                })
+                .sum::<f64>();
+            // For the chord T of t, |(exp(-jx)T)''| <= |T| + 2|T'|.
+            // Use the phase-independent triangle bound when it is tighter.
+            let phase = left.2.abs().max(right.2.abs()) + 2. * (right.2 - left.2).abs() / dx;
+            let chord = left.1.max(right.1).min(peak + dx * dx * phase / 8.);
+            if chord + dx * dx * curvature / 8. <= limit {
+                continue;
+            }
+            let mid = a + 0.5 * dx;
+            if mid == a || mid == b {
+                return Err(failure());
+            }
+            let center = sample(mid);
+            work.push((a, mid, left, center));
+            work.push((mid, b, center, right));
+        }
+        Err(failure())
+    }
+
     pub(super) fn enforce(&mut self) -> Result<()> {
         let n = self.ports();
         let direct: Vec<_> = self.direct.iter().map(|&v| C::new(v, 0.)).collect();
@@ -298,6 +378,25 @@ mod tests {
     use crate::passive::Mode;
 
     #[test]
+    fn through_phase_can_break_passivity_of_a_rational_core() -> Result<()> {
+        // r = 0.8/(1+s), t = s r. The undelayed gains both have
+        // magnitude 0.8. A quarter-cycle delay aligns r and t at w = 1.
+        let model = PassiveModel::from_modes(
+            vec![0.; 2],
+            vec![0., 0.8, 0.8, 0.],
+            vec![Mode {
+                pole: C::new(-1., 0.),
+                residue: [0.8, -0.8, -0.8, 0.8].map(|v| C::new(v, 0.)).to_vec(),
+            }],
+        )?;
+        assert_eq!(model.passivity_scale(), 1.);
+        assert!(model
+            .check_delayed_passivity(std::f64::consts::FRAC_PI_2)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_real_hamiltonian_finds_level_crossing() {
         // H_11(s) = 1/4 + 2/(1+s) reaches unit gain at sqrt(65/15).
         let raw = PassiveModel {
@@ -308,6 +407,7 @@ mod tests {
                 residue: vec![C::new(2., 0.), C::default(), C::default(), C::default()],
             }],
             scale: 1.,
+            through: None,
             rlgc: None,
         };
         let w = (65.0_f64 / 15.).sqrt();

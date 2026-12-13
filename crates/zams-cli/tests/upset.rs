@@ -76,6 +76,7 @@ fn rc_table_and_runnable_witness_at_decision_strobe() {
         String::from_utf8_lossy(&run.stderr)
     );
     let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+    assert_eq!(report["schema_version"].number(), 1.);
     assert!((report["clean_vdiff"].number() - 0.3).abs() < 1e-7);
     let rows = report["top_k"].array();
     assert_eq!(rows.len(), 2);
@@ -280,6 +281,7 @@ fn pvt_upset_writes_per_corner_reports() {
     );
     for (name, expected) in [("low", 0.29), ("nominal", 0.3)] {
         let report = json::parse(&fs::read_to_string(f.0.join(format!("{name}.json"))).unwrap());
+        assert_eq!(report["schema_version"].number(), 1.);
         assert!((report["clean_vdiff"].number() - expected).abs() < 1e-7);
     }
 }

@@ -44,7 +44,7 @@ fn design_parameter(key: &str, defs: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
+pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
     let mut defs = BTreeMap::new();
     let mut scope = ScopeDepth::default();
     for line in lines {
@@ -67,6 +67,9 @@ fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
 
 fn analysis(text: &str) -> Result<Option<&str>> {
     let words = fields(text)?;
+    if super::front::frequency_analysis(&words).is_some_and(|i| words[i] == "pz") {
+        return Ok(Some("pz"));
+    }
     if let Some(i) = super::dcmatch::keyword(&words) {
         return Ok(Some(words[i]));
     }
@@ -276,7 +279,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
                 .filter(|_| !child.spice)
                 .ok_or_else(|| {
                     format!(
-                        "{}: expected dc, dcmatch, acmatch, tran, ac, stb, noise or sp in sweep",
+                        "{}: expected dc, dcmatch, acmatch, hbmatch, tran, ac, stb, noise, pz or sp in sweep",
                         child.origin
                     )
                 })?;
@@ -348,6 +351,9 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
     }
     if let Some((name, param, key, at)) = device {
         bind_device(lines, &name, &param, &key, &at)?;
+        if param.eq_ignore_ascii_case("dc") {
+            selected.as_mut().unwrap().dc_source = Some(name);
+        }
     }
     Ok((selected, changed))
 }

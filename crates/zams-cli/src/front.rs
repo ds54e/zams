@@ -121,7 +121,10 @@ impl<'a> Template<'a> {
             let c = cmd.to_ascii_lowercase();
             specialize |= c.starts_with('p') && c != "pre_osdi"
                 || c.starts_with(['w', 'y'])
-                || matches!(c.as_str(), ".sp" | ".xf" | ".hb" | ".data" | ".trannoise")
+                || matches!(
+                    c.as_str(),
+                    ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise" | ".pnoise" | ".data" | ".trannoise"
+                )
                 || crate::rows::data_reference(&c, args)?.is_some()
                 || dialect_expression(args)
                 || (c.starts_with('r') && behavioral_resistance(args))
@@ -200,6 +203,7 @@ impl<'a> Template<'a> {
             if cards.meter_native_lines {
                 meter_lines(&mut lines);
             }
+            lines.iter_mut().for_each(normalize_mils);
             Body::Native {
                 template: SpiceTemplate::from_lines(lines)?,
                 measurements,
@@ -218,8 +222,9 @@ impl<'a> Template<'a> {
         .validate_rows()
     }
     pub(super) fn spectre_at(&self, index: usize) -> Result<Option<&'a crate::spectre::Template>> {
-        Ok(match &self.case(index)?.0.body {
-            Body::Spectre(template) => Some(*template),
+        let (case, point, _) = self.case(index)?;
+        Ok(match &case.body {
+            Body::Spectre(template) => Some(template.at_point(point)),
             _ => None,
         })
     }
@@ -248,8 +253,7 @@ impl<'a> Template<'a> {
         root.changes.retain(retain);
         root.grid_lines.retain(retain);
         root.grid_changes.retain(retain);
-        let selection = root.needs_temperature_pass().then_some((&root, seed));
-        let (grid, temperature) = plan.build(rows, selection)?;
+        let (grid, temperature) = plan.build(rows, Some((&root, seed)))?;
         Ok(Body::Specialized {
             temperature,
             root,
@@ -362,6 +366,10 @@ impl<'a> Template<'a> {
     }
 
     pub(super) fn point_parameters(&self, index: usize) -> Result<Env> {
+        if let Body::Alter { .. } = self.body {
+            let (case, point, _) = self.case(index)?;
+            return case.point_parameters(point);
+        }
         if self.rows.is_none() {
             return Ok(self.grid().coordinates(index)?);
         }
@@ -516,11 +524,12 @@ impl<'a> Template<'a> {
         let deck = match &self.body {
             Body::Alter { .. } => {
                 let (case, point, _) = self.case(index)?;
-                return case.elaborate_sample(point, key, inputs, statistics, None);
+                return case.elaborate_sample(point, key, inputs, statistics, sampled);
             }
             Body::Spectre(template) => {
                 let (i, bindings) = self.row_point(index)?;
-                let (template, index) = sampled.map_or((*template, i), |t| (t, 0));
+                let (template, index) =
+                    sampled.map_or_else(|| (template.at_point(index), i), |t| (t, 0));
                 template.point(index, &bindings, &mut data.extra, &mut data.rf)?
             }
             Body::Native {
@@ -578,6 +587,7 @@ impl<'a> Template<'a> {
                 if !globals.is_empty()
                     && !(data.extra.is_empty()
                         && data.rf.xf.is_none()
+                        && data.rf.pz.is_none()
                         && data.rf.ports.is_empty()
                         && data.rf.nports.is_empty()
                         && data.rf.lines.is_empty()
@@ -588,7 +598,7 @@ impl<'a> Template<'a> {
                     data = Expansion {
                         globals,
                         temperature: data.temperature,
-                        grid_temper: data.grid_temper,
+                        grid_temperature: data.grid_temperature,
                         ..expansion()
                     };
                     out.clear();
@@ -603,6 +613,7 @@ impl<'a> Template<'a> {
                 if self.meter_native_lines {
                     meter_lines(&mut out);
                 }
+                out.iter_mut().for_each(normalize_mils);
                 parse_spice_lines(out)?
             }
         };
@@ -616,6 +627,30 @@ impl<'a> Template<'a> {
             data.router,
             data.rf,
         ))
+    }
+}
+
+// The solver's native SPICE grammar has only power-of-ten suffixes.
+// Preserve device and terminal names when forwarding literal card values.
+pub(super) fn normalize_mils(line: &mut SpiceLine) {
+    if !line
+        .text
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"mil"))
+    {
+        return;
+    }
+    let (cmd, args) = split(&line.text);
+    let values = match cmd.as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'v' | b'i' | b'r' | b'c' | b'l') => split(split(args).1).1,
+        Some(b'.') if !cmd.eq_ignore_ascii_case(".subckt") => args,
+        _ => args.split_once('=').map_or("", |(_, tail)| tail),
+    };
+    if !values.is_empty() {
+        let start = line.text.len() - values.len();
+        let normalized = crate::expr::normalize_literals(values, true);
+        line.text.replace_range(start.., &normalized);
     }
 }
 
@@ -913,6 +948,7 @@ struct Block<'a> {
     name: String,
     ports: Vec<String>,
     defaults: Defs,
+    formal_m: bool,
     lines: Vec<&'a SpiceLine>,
     changes: Vec<&'a SpiceLine>,
     swept_analyses: Option<&'a BTreeSet<String>>,
@@ -920,8 +956,15 @@ struct Block<'a> {
     grid_lines: Vec<&'a SpiceLine>,
     grid_changes: Vec<&'a SpiceLine>,
     children: BTreeMap<String, Arc<Block<'a>>>,
+    altered_children: BTreeSet<String>,
 }
 impl<'a> Block<'a> {
+    fn has_deferred_parameters(&self) -> bool {
+        self.lines.iter().chain(&self.changes).any(|l| {
+            let cmd = split(&l.text).0;
+            cmd.eq_ignore_ascii_case(".param") || crate::cards::is_include(cmd)
+        })
+    }
     fn needs_temperature_pass(&self) -> bool {
         self.lines.iter().chain(&self.changes).any(|line| {
             let (cmd, args) = split(&line.text);
@@ -953,27 +996,31 @@ impl<'a> Block<'a> {
     }
     fn overlay(&mut self, overlay: Self) {
         self.defaults.extend(overlay.defaults);
+        self.altered_children = overlay.children.keys().cloned().collect();
         self.children.extend(overlay.children);
         self.deferred_temperature |= overlay.deferred_temperature;
         self.grid_changes = overlay.grid_lines;
         self.changes = overlay.lines;
     }
+    fn step_name(args: &str) -> Option<&str> {
+        let mut words = args.split_whitespace();
+        let mut key = words.next()?;
+        if matches!(key, "lin" | "oct" | "dec") {
+            key = words.next()?;
+        }
+        if key == "param" {
+            key = words.next()?;
+        }
+        Some(key)
+    }
     fn key(line: &SpiceLine) -> Option<String> {
         let (cmd, args) = split(&line.text);
         let cmd = cmd.to_ascii_lowercase();
         match cmd.as_str() {
-            ".step" => {
-                let lower = args.to_ascii_lowercase();
-                let mut w = lower.split_whitespace();
-                let mut key = w.next()?;
-                if matches!(key, "lin" | "oct" | "dec") {
-                    key = w.next()?;
-                }
-                if key == "param" {
-                    key = w.next()?;
-                }
-                Some(format!(".step {key}"))
-            }
+            ".step" => Some(format!(
+                ".step {}",
+                Self::step_name(&args.to_ascii_lowercase())?
+            )),
             ".model" => Some(format!(".model {}", split(args).0.to_ascii_lowercase())),
             ".meas" | ".measure" => Some(format!(
                 ".meas {}",
@@ -984,7 +1031,8 @@ impl<'a> Block<'a> {
                     .to_ascii_lowercase()
             )),
             ".op" | ".dc" | ".tf" | ".ac" | ".noise" | ".stb" | ".tran" | ".temp" | ".sens"
-            | ".four" | ".soa" | ".sp" | ".xf" | ".hb" | ".trannoise" => Some(cmd),
+            | ".four" | ".soa" | ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise" | ".pnoise"
+            | ".trannoise" => Some(cmd),
             _ if !cmd.starts_with('.') && cmd != "pre_osdi" => Some(cmd),
             _ => None,
         }
@@ -1075,6 +1123,7 @@ impl<'a> Block<'a> {
                 let name = names.remove(0);
                 let mut child = Self::read(lines, Some(split(a).0))?;
                 child.ports = names;
+                child.formal_m = defaults.contains_key("m");
                 for (k, v) in defaults {
                     child.defaults.entry(k).or_insert(v);
                 }
@@ -1186,6 +1235,7 @@ fn resolve(
 struct TemperaturePlan {
     deferred: bool,
     bindings: BTreeMap<(usize, &'static str), GridTemperature>,
+    list_parameters: BTreeMap<usize, BTreeMap<String, GridTemperature>>,
     // With unconditional declarations, every row shares one nominal binding.
     unconditional_temper: Option<GridTemperature>,
 }
@@ -1247,13 +1297,40 @@ impl<'a> GridPlan<'a> {
         self.build(Some(rows), None).map(|_| ())
     }
 
+    // Use the same guard evaluation and source order as device elaboration.
+    // Discard values cached by guards so grid resolution checks row dependencies.
+    fn temperature_defaults(
+        &self,
+        root: &Block<'_>,
+        seed: DrawKey,
+        coordinates: Env,
+    ) -> Result<Defs> {
+        let mut data = Expansion {
+            // A guard can need a step coordinate unavailable at grid creation.
+            // Recheck the list operands in the fully selected point scope.
+            collecting_temperature: true,
+            seed,
+            ..Default::default()
+        };
+        let mut scope = Scope::point(coordinates);
+        scope.env.clone_from(&scope.overrides);
+        let mut defs = self.defs.as_ref().clone();
+        let mut includes = BTreeSet::new();
+        for lines in [&root.lines, &root.changes] {
+            data.expand_includes(lines, &mut scope, &mut defs, &mut includes)?;
+        }
+        Ok(defs)
+    }
+
     // Evaluate deferred temperature only when an axis actually reads it.
     // Row bindings select declarations but cannot bind ordinary grid parameters.
     fn build(
         &self,
         rows: Option<&crate::rows::RowAxis>,
-        selection: Option<(&Block<'_>, DrawKey)>,
+        source: Option<(&Block<'_>, DrawKey)>,
     ) -> Result<(SweepGrid, TemperaturePlan)> {
+        let selection = source.filter(|(root, _)| root.needs_temperature_pass());
+        let parameters = source.filter(|(root, _)| root.has_deferred_parameters());
         let mut temperature_plan = TemperaturePlan {
             deferred: selection.is_some(),
             ..Default::default()
@@ -1262,67 +1339,94 @@ impl<'a> GridPlan<'a> {
         let mut shared: Option<SweepGrid> = None;
         for row in 0..rows.map_or(1, |r| r.rows.len()).max(1) {
             let mut grid = SweepGrid::default();
-            let mut constants = Env::new();
             let mut selected = None;
-            let mut temper_axis = None;
-            let mut binding = |k: &str, at: Option<&SourceLine>| -> Result<Option<f64>> {
-                if columns
-                    .iter()
-                    .any(|c| c == k || (c == "temp" && k == "temper"))
-                {
-                    return Err(format!("inner sweep grid depends on row parameter {k}").into());
-                }
-                if let Some((root, seed)) = selection
-                    .filter(|_| k == "temper" || (k == "temp" && !self.defs.contains_key(k)))
-                {
-                    if selected.is_none() {
-                        let coords = rows
-                            .into_iter()
-                            .flat_map(|r| r.bindings(row))
-                            .map(|(key, v)| (key.clone(), v))
-                            .collect();
-                        let data = Expansion {
-                            seed,
-                            ..Default::default()
-                        };
-                        selected = Some(data.temperature_declarations(
-                            root,
-                            &coords,
-                            &mut BTreeSet::new(),
-                        )?);
-                    }
-                    let bindings = selected.unwrap();
-                    let (key, value) = if k == "temper" {
-                        ("temper", bindings.temper)
-                    } else {
-                        ("temp", bindings.temp)
-                    };
-                    temperature_plan
-                        .bindings
-                        .entry((row, key))
-                        .or_insert_with(|| GridTemperature {
-                            source: at.cloned(),
-                            value,
-                        });
-                    return Ok(value);
-                }
-                if k == "temper" {
-                    temper_axis.get_or_insert(at.cloned());
-                }
-                Ok(None)
+            let coordinates = || {
+                rows.into_iter()
+                    .flat_map(|r| r.bindings(row))
+                    .map(|(key, v)| (key.clone(), v))
+                    .collect()
             };
             for &(cmd, args, at) in &self.axes {
+                let mut parameters = parameters.filter(|_| {
+                    cmd.eq_ignore_ascii_case(".temp")
+                        || Block::step_name(&args.to_ascii_lowercase()) == Some("temp")
+                });
+                let mut defs = Cow::Borrowed(self.defs.as_ref());
+                let mut constants = Env::new();
+                let mut temper_axis = None;
+                let mut binding = |k: &str, defs: &Defs| -> Result<Option<f64>> {
+                    if columns
+                        .iter()
+                        .any(|c| c == k || (c == "temp" && k == "temper"))
+                    {
+                        return Err(format!("inner sweep grid depends on row parameter {k}").into());
+                    }
+                    if let Some((root, seed)) = selection
+                        .filter(|_| k == "temper" || (k == "temp" && !defs.contains_key(k)))
+                    {
+                        if selected.is_none() {
+                            let data = Expansion {
+                                seed,
+                                ..Default::default()
+                            };
+                            selected = Some(data.temperature_declarations(
+                                root,
+                                &coordinates(),
+                                &mut BTreeSet::new(),
+                            )?);
+                        }
+                        let bindings = selected.unwrap();
+                        let (key, value) = if k == "temper" {
+                            ("temper", bindings.temper)
+                        } else {
+                            ("temp", bindings.temp)
+                        };
+                        temperature_plan
+                            .bindings
+                            .entry((row, key))
+                            .or_insert_with(|| GridTemperature {
+                                source: at.cloned(),
+                                value,
+                            });
+                        return Ok(value);
+                    }
+                    if k == "temper" {
+                        temper_axis.get_or_insert(at.cloned());
+                    }
+                    Ok(None)
+                };
                 let consumed = grid
                     .take_card(cmd, args, |s| {
                         constant(s, Some(self.rng.named(s)), &mut |k| {
-                            resolve_with(
+                            // Literal temperature lists need no guards, which
+                            // may themselves depend on a sweep coordinate.
+                            if let Some((root, seed)) = parameters.take() {
+                                defs = Cow::Owned(self.temperature_defaults(
+                                    root,
+                                    seed,
+                                    coordinates(),
+                                )?);
+                            }
+                            let value = resolve_with(
                                 k,
-                                &self.defs,
+                                &defs,
                                 &mut constants,
                                 &mut BTreeSet::new(),
                                 self.rng,
-                                &mut |k| binding(k, at),
-                            )
+                                &mut |k| binding(k, &defs),
+                            )?;
+                            if matches!(defs, Cow::Owned(_)) && defs.contains_key(k) {
+                                temperature_plan
+                                    .list_parameters
+                                    .entry(row)
+                                    .or_default()
+                                    .entry(k.to_owned())
+                                    .or_insert_with(|| GridTemperature {
+                                        source: at.cloned(),
+                                        value: Some(value),
+                                    });
+                            }
+                            Ok(value)
                         })
                         .map_err(|e| zams_api::AmsError::ProtocolViolation(e.to_string()))
                     })
@@ -1341,14 +1445,14 @@ impl<'a> GridPlan<'a> {
                     )
                     .into());
                 }
-            }
-            if selected.is_none() {
                 if let Some(source) = temper_axis {
                     temperature_plan.unconditional_temper = Some(GridTemperature {
                         source,
                         value: Some(lookup(&constants, "temper")?),
                     });
                 }
+            }
+            if selected.is_none() && !temperature_plan.list_parameters.contains_key(&row) {
                 return Ok((grid, temperature_plan));
             }
             shared.get_or_insert(grid);
@@ -1386,9 +1490,11 @@ fn resolve_with(
 }
 #[derive(Default)]
 struct Scope {
+    // Extracted devices bypass the solver's hierarchy expansion.
+    multiplier: f64,
     process_values: statistics::ProcessValues,
-    // Call arguments that already include the process draw for their formal.
-    process_args: BTreeSet<String>,
+    // Map each forwarded formal to the parameter whose process draw it carries.
+    process_args: BTreeMap<String, String>,
     definition: String,
     path: String,
     ports: BTreeMap<String, String>,
@@ -1401,6 +1507,7 @@ impl Scope {
     fn point(overrides: Env) -> Self {
         Self {
             overrides,
+            multiplier: 1.,
             tnom: 27.,
             ..Self::default()
         }
@@ -1568,7 +1675,7 @@ impl FoundryModel {
         let level = value(level, env, seed.named("level"))?;
         let kind = kind.to_ascii_lowercase();
         let descriptor = match (kind.as_str(), level) {
-            ("nmos" | "pmos", 54.) => "bsim4va",
+            ("nmos" | "pmos", 54. | 14.) => "bsim4_ecl",
             ("nmos" | "pmos", 103.6) => "PSP103VA",
             ("nmos" | "pmos", 72.) => "bsimcmg_va",
             ("nmos" | "pmos", 77.) => "bsimbulk",
@@ -1644,10 +1751,9 @@ impl ModelRouter {
         self,
         deck: &mut SpiceDeck,
         cache: &std::sync::Mutex<BTreeMap<PathBuf, Arc<zams_osdi::OsdiLibrary>>>,
-        noise_analysis: bool,
     ) -> Result<()> {
         use zams_osdi::{OsdiError, OsdiLibrary, ParamScope};
-        if self.cards.is_empty() {
+        if self.cards.is_empty() && deck.libraries.is_empty() {
             return Ok(());
         }
         let libraries = {
@@ -1661,6 +1767,12 @@ impl ModelRouter {
                             .map_err(|e| format!("{}: {e}", path.display()))?,
                     ),
                 };
+                if library
+                    .model_names()
+                    .any(|n| n.eq_ignore_ascii_case("bsim4va"))
+                {
+                    return Err(format!("{}: legacy bsim4va is unsupported. Build bsim4_ecl.osdi with crates/zams-osdi/pdk/prepare_bsim4_ecl.py and load it with --osdi", path.display()).into());
+                }
                 libraries.push(library.clone());
             }
             libraries
@@ -1695,21 +1807,10 @@ impl ModelRouter {
                 match result {
                     Ok(()) => Ok(true),
                     Err(OsdiError::UnknownParam(_)) if spice_metadata(key) => Ok(false),
-                    // LINTNOI corrects the effective length for flicker noise.
-                    // The VA port omits it. Only noise analysis needs it.
-                    Err(OsdiError::UnknownParam(_))
-                        if !noise_analysis && card.model_type == "bsim4va" && key == "lintnoi" =>
-                    {
-                        Ok(false)
-                    }
                     Err(e) => Err(format!("{origin}model {name}, parameter {key}: {e}").into()),
                 }
             };
-            for (key, mut val) in std::mem::take(&mut card.numeric) {
-                // SPICE BINUNIT=2 and bsim4va BINUNIT=0 select SI inverse lengths.
-                if card.model_type == "bsim4va" && key == "binunit" && val == 2. {
-                    val = 0.;
-                }
+            for (key, val) in std::mem::take(&mut card.numeric) {
                 if keep(
                     &key,
                     builder.set_param_numeric(ParamScope::Model, &key, val),
@@ -1888,12 +1989,12 @@ struct Expansion<'a> {
     statistics: Option<&'a Trial<'a>>,
     bound_statistics: BTreeSet<String>,
     bound_devices: BTreeMap<String, BTreeSet<String>>,
-    spectre_hierarchy: bool,
+    spectre_hierarchy: Option<&'a crate::spectre::sampling::Layout>,
     reference: bool,
     reference_instance: Option<(&'a str, &'a mut String)>,
     collecting_temperature: bool,
     temperature: Option<f64>,
-    grid_temper: Option<&'a GridTemperature>,
+    grid_temperature: Option<(&'a TemperaturePlan, usize)>,
     selected_temperature: SelectedTemperature,
     deferred_temperature_error: Option<String>,
     router: ModelRouter,
@@ -1946,7 +2047,7 @@ impl<'a> Expansion<'a> {
         row: usize,
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
-        self.grid_temper = plan.unconditional_temper.as_ref();
+        self.grid_temperature = Some((plan, row));
         let selected = if let Some(&temp) = coordinates.get("temp") {
             SelectedTemperature {
                 operating: Some(temp),
@@ -2103,6 +2204,7 @@ impl<'a> Expansion<'a> {
                 Expr::Name(k) => Ok(Expr::Number(lookup(env, k)?)),
                 _ => unreachable!(),
             })?;
+            let factor = factor / scope.multiplier;
             if factor != 1. {
                 resistance = Expr::Op(
                     "*".into(),
@@ -2301,29 +2403,25 @@ impl<'a> Expansion<'a> {
         for k in defaults.keys() {
             scope.env.remove(k);
         }
-        if b.deferred_temperature
-            || b.lines.iter().chain(&b.changes).any(|l| {
-                let cmd = split(&l.text).0;
-                cmd.eq_ignore_ascii_case(".param") || crate::cards::is_include(cmd)
-            })
-        {
+        if b.deferred_temperature || b.has_deferred_parameters() {
             let mut selected = BTreeSet::new();
             let mut defs = defaults.into_owned();
             scope.env.extend(scope.overrides.clone());
             let lines = self.expand_includes(&b.lines, &mut scope, &mut defs, &mut selected)?;
             let changes = self.expand_includes(&b.changes, &mut scope, &mut defs, &mut selected)?;
             let mut block = Block::read(&mut lines.iter(), None)?;
+            // A selected base include can replace a base definition, but
+            // both direct and included .alter definitions take precedence.
+            for (name, child) in &b.children {
+                if b.altered_children.contains(name) || !block.children.contains_key(name) {
+                    block.children.insert(name.clone(), child.clone());
+                }
+            }
             block.overlay(Block::read(&mut changes.iter(), None)?);
             block.defaults = defs;
             block.swept_analyses = b.swept_analyses;
             block.name.clone_from(&b.name);
             block.ports.clone_from(&b.ports);
-            for (name, child) in &b.children {
-                block
-                    .children
-                    .entry(name.clone())
-                    .or_insert_with(|| child.clone());
-            }
             self.includes.extend(selected.iter().cloned());
             self.render(&block, outer, scope, out)?;
             for key in selected {
@@ -2369,8 +2467,15 @@ impl<'a> Expansion<'a> {
             self.selected_temperature.temp = scope.env.get("temp").copied();
         }
         if outer.is_empty() && !self.collecting_temperature {
-            if let Some(expected) = self.grid_temper {
-                expected.check("temper", scope.env.get("temper").copied())?;
+            if let Some((plan, row)) = self.grid_temperature {
+                if let Some(expected) = &plan.unconditional_temper {
+                    expected.check("temper", scope.env.get("temper").copied())?;
+                }
+                if let Some(parameters) = plan.list_parameters.get(&row) {
+                    for (key, expected) in parameters {
+                        expected.check(key, scope.env.get(key).copied())?;
+                    }
+                }
             }
             if let Some(temp) = self.temperature {
                 out.push(SpiceLine {
@@ -2536,15 +2641,21 @@ impl<'a> Expansion<'a> {
                         source: None,
                     });
                 }
+                let m = if c.starts_with('i') {
+                    scope.multiplier
+                } else {
+                    1.
+                };
                 let (sin, cos) = (phase % 360.).to_radians().sin_cos();
                 self.extra.push((
                     Extra::FileSource {
                         name: scope.name(&c),
                         pins: [scope.node(p, &self.globals), scope.node(n, &self.globals)],
                         voltage: c.starts_with('v'),
-                        points: points.clone(),
+                        points: crate::spectre::pwl::scaled(points, m)
+                            .map_err(|e| located(l, e))?,
                         dc: None,
-                        ac: zams_solve::Complex64::new(mag * cos, mag * sin),
+                        ac: zams_solve::Complex64::new(mag * cos, mag * sin) * m,
                     },
                     l.source.clone(),
                 ));
@@ -2573,6 +2684,52 @@ impl<'a> Expansion<'a> {
                     self.rf.osc_probe = card.pins.map(|pins| {
                         crate::rf::voltage_label(pins.map(|n| scope.probe_node(&n, &self.globals)))
                     });
+                }
+                ".hbnoise" | ".pnoise" => {
+                    let fields = tokens(a)?;
+                    let [output, scale, count, start, stop, rest @ ..] = fields.as_slice() else {
+                        return Err(located(
+                            l,
+                            "expected V(out) LIN|DEC|OCT count start stop [flicker=yes]",
+                        )
+                        .into());
+                    };
+                    let flicker = match rest {
+                        [] => None,
+                        [k, "=", v] if k.eq_ignore_ascii_case("flicker") => {
+                            Some(crate::rf::flicker_switch(v)?)
+                        }
+                        _ => return Err(located(l, "expected flicker=yes or flicker=no").into()),
+                    };
+                    let pins = crate::rf::voltage_nodes(output)?
+                        .map(|n| scope.probe_node(&n, &self.globals));
+                    let eval = |s| value(s, &scope.env, key);
+                    let card = crate::rf::HbReadout {
+                        sweep: crate::rf::sweep(scale, eval(count)?, eval(start)?, eval(stop)?)?,
+                        probe: Some(crate::rf::voltage_label(pins)),
+                        flicker,
+                        source: None,
+                        reference: None,
+                        limit: None,
+                        reference2: None,
+                        limit2: None,
+                    };
+                    if self.rf.hb_readouts.insert(c[1..].into(), card).is_some() {
+                        return Err(located(l, format!("duplicate {c}")).into());
+                    }
+                }
+                ".pz" => {
+                    if self.rf.pz.is_some() {
+                        return Err(located(l, "multiple .pz analysis cards").into());
+                    }
+                    self.rf.pz = Some(
+                        crate::analysis::pz::Card::parse(
+                            a,
+                            |n| scope.probe_node(n, &self.globals),
+                            |name| scope.path_to(name),
+                        )
+                        .map_err(|e| located(l, e))?,
+                    );
                 }
                 ".xf" => {
                     let fields = tokens(a)?;
@@ -2631,8 +2788,10 @@ impl<'a> Expansion<'a> {
                     });
                 }
                 _ if c.starts_with('p') && c != "pre_osdi" => {
-                    let port = crate::rf::spice_port(&c, a, |s| value(s, &scope.env, key))
-                        .map_err(|e| located(l, e))?;
+                    let port = crate::rf::spice_port(&c, a, |field, s| {
+                        value(s, &scope.env, key.named(field))
+                    })
+                    .map_err(|e| located(l, e))?;
                     self.rf.ports.push(crate::rf::Port {
                         name: scope.name(&c),
                         pins: port.pins.map(|n| scope.node(&n, &self.globals)),
@@ -2680,15 +2839,23 @@ impl<'a> Expansion<'a> {
                         continue;
                     }
                     let mut overrides = Env::new();
-                    let mut process_args = BTreeSet::new();
+                    let native_call = self
+                        .spectre_hierarchy
+                        .zip(l.source.as_ref())
+                        .is_some_and(|(layout, at)| layout.native_call(at));
+                    let formal_m =
+                        child.formal_m || (native_call && child.defaults.contains_key("m"));
+                    let mut multiplier = None;
+                    let mut process_args = BTreeMap::new();
                     let mut deferred_args = BTreeSet::new();
                     for (name, expr) in defs {
-                        match scope.call_argument(&name, &expr, key.named(&name)) {
-                            Ok((x, forwarded)) => {
-                                if forwarded {
-                                    process_args.insert(name.clone());
+                        match scope.call_argument(&expr, key.named(&name)) {
+                            Ok(arg) if name == "m" && !formal_m => multiplier = Some(arg.value),
+                            Ok(arg) => {
+                                if let Some(source) = arg.process {
+                                    process_args.insert(name.clone(), source);
                                 }
-                                overrides.insert(name, x);
+                                overrides.insert(name, arg.value);
                             }
                             Err(_) if self.collecting_temperature => {
                                 deferred_args.insert(name);
@@ -2704,14 +2871,34 @@ impl<'a> Expansion<'a> {
                         .collect();
                     self.serial += 1;
                     let id = format!("__zams_instance_{}", self.serial);
-                    out.push(rendered(format!("{c} {} {id}", pos.join(" "))));
+                    let mut call = format!("{c} {} {id}", pos.join(" "));
+                    if let Some(m) = multiplier {
+                        call.push_str(&format!(" m={m:e}"));
+                    }
+                    out.push(rendered(call));
                     let mut definition =
                         vec![rendered(format!(".subckt {id} {}", child.ports.join(" ")))];
+                    // Emit only local m on the call. Extracted devices need
+                    // the product along the instance path, not the lexical path.
+                    let multiplier = scope.multiplier * multiplier.unwrap_or(1.);
+                    if !self.collecting_temperature && (!multiplier.is_finite() || multiplier <= 0.)
+                    {
+                        return Err(located(
+                            l,
+                            "instance multiplier m must be finite and positive",
+                        )
+                        .into());
+                    }
                     let child_scope = Scope {
+                        multiplier,
                         process_values: frames[i].scope.process_values.clone(),
                         process_args,
                         definition: id.clone(),
-                        path: scope.name(if self.spectre_hierarchy { &c[1..] } else { &c }),
+                        path: scope.name(if self.spectre_hierarchy.is_some() {
+                            &c[1..]
+                        } else {
+                            &c
+                        }),
                         ports,
                         env: frames[i].scope.env.clone(),
                         overrides,
@@ -2743,7 +2930,7 @@ impl<'a> Expansion<'a> {
                     Some(b'b' | b'k' | b'e' | b'g' | b'f' | b'h')
                 ) =>
                 {
-                    let extra = Extra::parse(
+                    let mut extra = Extra::parse(
                         &scope.name(&c),
                         &c,
                         a,
@@ -2785,6 +2972,11 @@ impl<'a> Expansion<'a> {
                         } else {
                             out.push(l.clone());
                         }
+                    }
+                    if !self.reference && scope.multiplier != 1. {
+                        extra
+                            .apply_multiplicity(scope.multiplier)
+                            .map_err(|e| located(l, e))?;
                     }
                     self.extra.push((extra, l.source.clone()));
                 }

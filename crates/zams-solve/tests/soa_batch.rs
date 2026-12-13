@@ -188,3 +188,49 @@ fn invalid_batch_is_rejected_before_advancing_and_empty_batch_advances() -> Resu
     assert_eq!(bits(peaks[1]), (H.to_bits(), 0));
     Ok(())
 }
+
+#[test]
+fn exp_peak_is_resolved_on_the_main_mesh_and_replays_exactly() -> Result<()> {
+    let deck = zams_solve::parse_spice_str(
+        "EXP stress\nV1 out 0 EXP(0 1 10u 1n 10u 10n)\nR1 out 0 1k\n.tran 1u 100u",
+        None,
+    )?;
+    let build = |min_step, workers| -> Result<Simulator> {
+        let mut cfg = deck.transient_config()?;
+        cfg.min_step = min_step;
+        cfg.osdi_workers = workers;
+        Simulator::new(unsafe { deck.build_circuit()? }, cfg, vec![], true)
+    };
+    let mut batch = build(1e-21, 1)?;
+    let out = batch.circuit.node("out").unwrap();
+    let stop = 100e-6;
+    let peaks = batch.peak_soa_batch(&[(out, GROUND), (GROUND, out)], stop)?;
+    let peak = peaks[0];
+    let dt = 10_f64.ln() / (1e9 - 1e8);
+    let expected = (-dt * 1e8).exp() - (-dt * 1e9).exp();
+    assert!(peak.time_resolved && peak.value > 0.5, "{peak:?}");
+    assert!((peak.time - (10e-6 + dt)).abs() < 15e-12, "{peak:?}");
+    assert!((peak.value - expected).abs() < 1e-5, "{peak:?}");
+    assert_eq!(peaks[1].value, -peak.value);
+    assert_eq!(peaks[1].time, peak.time);
+    assert!(batch.stats.accepted < 1000, "{}", batch.stats.accepted);
+
+    let mut bare = build(1e-21, 1)?;
+    bare.advance(stop)?;
+    assert_eq!(batch.trajectory_hash, bare.trajectory_hash);
+    assert_eq!(batch.stats.accepted, bare.stats.accepted);
+    let mut parallel = build(1e-21, 20)?;
+    assert_eq!(bits(peak), bits(parallel.peak_soa(out, GROUND, stop)?));
+    assert_eq!(batch.trajectory_hash, parallel.trajectory_hash);
+
+    let mut limited = build(1e-9, 1)?;
+    assert!(limited.peak_soa(out, GROUND, 9e-6)?.time_resolved);
+    let observed = limited.peak_soa(out, GROUND, stop)?;
+    assert!(
+        !observed.time_resolved && observed.value > 0.5,
+        "{observed:?}"
+    );
+    let missed = build(1e-6, 1)?.peak_soa(out, GROUND, stop)?;
+    assert!(!missed.time_resolved && missed.value < 0.5, "{missed:?}");
+    Ok(())
+}

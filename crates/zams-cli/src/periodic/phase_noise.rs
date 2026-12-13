@@ -1,5 +1,5 @@
 //! Device-resolved timing variance on an autonomous shooting orbit.
-use super::{autonomous, load_analysis_deck, noise, scalar, Result};
+use super::{autonomous, load_analysis_deck, noise, Result};
 use std::{collections::BTreeMap, io::Write, path::Path};
 use zams_solve::{
     adjoint::step_linearize,
@@ -9,30 +9,35 @@ use zams_solve::{
     voltage, Circuit, Node, GAMMA,
 };
 
-pub(super) fn run(
-    flags: &BTreeMap<String, String>,
-    options: &autonomous::Options,
-    mut out: impl Write,
-) -> Result<()> {
+pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<()> {
     if flags.contains_key("--readout") {
         return Err("--readout is only supported for forced PNoise".into());
     }
-    let offsets = flags
-        .get("--frequency")
-        .ok_or("missing --frequency")?
-        .split(',')
-        .map(|s| scalar(s.trim()))
-        .collect::<Result<Vec<_>>>()?;
-    if offsets.iter().any(|f| !f.is_finite() || *f < 0.) {
-        return Err("phase noise offsets must be nonnegative and finite".into());
-    }
-    let k: usize = flags.get("--top-k").map_or(Ok(5), |s| s.parse())?;
     let deck = load_analysis_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         flags,
         true,
     )?;
-    noise::validate(&deck)?;
+    let probe = deck
+        .rf
+        .hb_readouts
+        .get("pnoise")
+        .and_then(|c| c.probe.as_ref());
+    let options = autonomous::Options::with_probe(flags, probe)?;
+    let offsets = super::noise_grid(&deck, flags)?;
+    if offsets.iter().any(|f| !f.is_finite() || *f < 0.) {
+        return Err("phase noise offsets must be nonnegative and finite".into());
+    }
+    let k: usize = flags.get("--top-k").map_or(Ok(5), |s| s.parse())?;
+    let flicker = noise::flicker(&deck, flags, "pnoise")?;
+    let mut table = crate::analysis::Table::for_flags(flags)?;
+    if flicker {
+        let (orbit, _) = options.shoot(&deck)?;
+        table.phase_spectrum(orbit.period.recip(), &offsets, |df| {
+            orbit.phase_noise_at(df)
+        })?;
+        return table.write(out);
+    }
     let (mut circuit, typed) = deck.noise_circuit()?;
     let (orbit, probe) = options.shoot_circuit(&deck, circuit.clone())?;
     let diffusion = orbit.phase_diffusion()?;
@@ -41,31 +46,36 @@ pub(super) fn run(
         let mut models = noise::load(&deck, &mut circuit, typed)?;
         contributions(&circuit, &orbit, probe, &mut models)
     })?;
-    writeln!(
-        out,
-        "offset_hz,l_dbc_per_hz,f0_hz,diffusion_s,sigma_dT_s,rank,device,period_variance_s2,coverage,others_variance_s2"
-    )?;
+    table.columns("offset_hz,l_dbc_per_hz,f0_hz,diffusion_s,sigma_dT_s,rank,device,period_variance_s2,coverage,others_variance_s2"
+        .split(',').map(String::from))?;
     for offset in offsets {
+        let level = diffusion.l_dbc_per_hz(offset)?;
+        let db = if table.json && level == f64::NEG_INFINITY {
+            "null".into()
+        } else {
+            format!("{level:.15e}")
+        };
         let total = format!(
-            "{offset:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
-            diffusion.l_dbc_per_hz(offset)?,
+            "{offset:.15e},{db},{:.15e},{:.15e},{:.15e}",
             diffusion.f0_hz,
             diffusion.c,
             variance.sqrt()
         );
         if ranked.is_empty() {
-            writeln!(out, "{total},,,,{coverage:.15e},{others:.15e}")?;
+            let blank = table.missing();
+            table.row(&format!(
+                "{total},{blank},{blank},{blank},{coverage:.15e},{others:.15e}"
+            ));
         }
         for (i, (name, power)) in ranked.iter().enumerate() {
-            writeln!(
-                out,
-                "{total},{},\"{}\",{power:.15e},{coverage:.15e},{others:.15e}",
+            table.row(&format!(
+                "{total},{},{},{power:.15e},{coverage:.15e},{others:.15e}",
                 i + 1,
-                name.replace('"', "\"\"")
-            )?;
+                crate::analysis::hb::quoted(name, table.json)
+            ));
         }
     }
-    Ok(())
+    table.write(out)
 }
 
 type Contributions = Vec<(String, f64)>;

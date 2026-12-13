@@ -83,6 +83,7 @@ awk '/^V_prove_/ {gsub(/\)/, "", $NF); if ($1 == "V_prove_0") p=$NF; else n=$NF}
             String::from_utf8_lossy(&output.stderr)
         );
         let json = String::from_utf8(output.stdout).unwrap();
+        assert!(json.starts_with(r#"{"schema_version":1,"#));
         assert_eq!(json, fs::read_to_string(f.0.join("report.json")).unwrap());
         let reported: f64 = json
             .split_once("\"beta\":")

@@ -61,7 +61,9 @@ impl Declaration {
                 Some(self.module.clone()),
             )?))
         } else {
-            Model::Driver(source)
+            let ast = zams_vams::parse_vams(&source)
+                .map_err(|ds| crate::deck::vams_diagnostics(&path, ds))?;
+            Model::Driver(ast)
         };
         Ok(Binding {
             island: self.island,
@@ -75,7 +77,7 @@ impl Declaration {
 
 enum Model {
     Typed(Arc<TypedLaw>),
-    Driver(String),
+    Driver(zams_vams::SourceFile),
 }
 
 pub(super) struct Binding {
@@ -103,9 +105,16 @@ impl Map {
     ) -> Result<DriverEvents> {
         let mut events = DriverEvents::default();
         for b in self.vams.iter().filter(|b| b.island == name) {
-            if let Model::Driver(source) = &b.model {
-                zams_cli::vams::bind_driver(builder, source, &b.path, &b.module, part, &mut events)
-                    .map_err(|e| format!("island {name:?}, {}: {e}", b.path.display()))?;
+            if let Model::Driver(ast) = &b.model {
+                zams_cli::vams::bind_parsed_driver(
+                    builder,
+                    ast,
+                    &b.path,
+                    &b.module,
+                    part,
+                    &mut events,
+                )
+                .map_err(|e| format!("island {name:?}, {}: {e}", b.path.display()))?;
             }
         }
         Ok(events)

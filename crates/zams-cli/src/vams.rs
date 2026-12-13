@@ -207,11 +207,6 @@ pub fn bind_driver(
     part: u32,
     events: &mut DriverEvents,
 ) -> Result<()> {
-    let file: Arc<Path> = file.into();
-    let location = |span: zams_vams::Span| SourceLine {
-        file: file.clone(),
-        line: span.line,
-    };
     let ast = parse_vams(source).map_err(|ds| {
         error(
             ds.iter()
@@ -220,6 +215,23 @@ pub fn bind_driver(
                 .join("\n"),
         )
     })?;
+    bind_parsed_driver(builder, &ast, file, name, part, events)
+}
+
+/// Bind a driver parsed when its connect map was loaded.
+pub fn bind_parsed_driver(
+    builder: &mut CircuitBuilder,
+    ast: &zams_vams::SourceFile,
+    file: &Path,
+    name: &str,
+    part: u32,
+    events: &mut DriverEvents,
+) -> Result<()> {
+    let file: Arc<Path> = file.into();
+    let location = |span: zams_vams::Span| SourceLine {
+        file: file.clone(),
+        line: span.line,
+    };
     let (ports, params, nets, blocks) = ast
         .items
         .iter()

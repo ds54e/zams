@@ -1,7 +1,7 @@
 //! Topological schedules for the triangular solves on BTF diagonal blocks.
 use super::helix::HelixLu;
 use super::NONE;
-use crate::linear::{parallel, parallel_batches};
+use crate::linear::{parallel, parallel_chunks, parallel_jobs};
 
 struct Block {
     first: usize,
@@ -254,16 +254,13 @@ impl SolvePlan {
                 }
             };
             if lu.workers > 1 && level.len() > 1 {
-                let mut jobs: Vec<_> = level
-                    .iter()
-                    .map(|b| {
-                        let (out, tail) = std::mem::take(&mut rest).split_at_mut(b.size);
-                        rest = tail;
-                        offset += b.size;
-                        (b, out)
-                    })
-                    .collect();
-                parallel_batches(&mut jobs, lu.workers, |(b, out)| {
+                let jobs = level.iter().map(|b| {
+                    let (out, tail) = std::mem::take(&mut rest).split_at_mut(b.size);
+                    rest = tail;
+                    offset += b.size;
+                    (b, out)
+                });
+                parallel_jobs(jobs, lu.workers, |(b, out)| {
                     run(b, out);
                     Ok(())
                 })
@@ -289,12 +286,8 @@ impl SolvePlan {
         if lu.workers == 1 || rhs.len() < 4 * 4096 {
             unpermute(0, rhs);
         } else {
-            let mut chunks: Vec<_> = rhs.chunks_mut(4096).collect();
-            parallel(&mut chunks, lu.workers, 2, |chunk, out| {
-                unpermute(chunk * 4096, out);
-                Ok(())
-            })
-            .expect("BTF solution permutation failed");
+            parallel_chunks(rhs, 4096, lu.workers, unpermute)
+                .expect("BTF solution permutation failed");
         }
     }
 

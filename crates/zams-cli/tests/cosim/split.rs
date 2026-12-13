@@ -359,3 +359,110 @@ fn sub_ps_sampled_watchdog_breaks_the_chain_after_a_gap_over_one_ps() {
     );
     success(b.cosim("pad.sp", &["--mode", "sampled", "--tick", "10fs"]));
 }
+
+#[test]
+fn mapped_directions_are_checked_before_launch() {
+    let b = Bench::new();
+    pad(&b, "", "");
+    let reject = |module: &str, name: &str, mapping: &str, actual: &str, expected: &str| {
+        b.put("dut.sv", module);
+        let out = if module.starts_with('`') {
+            b.cosim("pad.sp", &["--sv-backend", "icarus"])
+        } else {
+            b.cosim(
+                "pad.sp",
+                &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+            )
+        };
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && err.contains(&format!(
+                    "sar.{name} is {actual}, expected {expected} for {mapping}"
+                )),
+            "{module}: {err}"
+        );
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+    };
+    reject(
+        "module sar(output o, input i,e); endmodule",
+        "e",
+        "d2a",
+        "input",
+        "output",
+    );
+    reject(
+        "module sar(output o,e,i); endmodule",
+        "i",
+        "a2d",
+        "output",
+        "input",
+    );
+    for (mapping, actual, expected) in [("d2a", "input", "output"), ("a2d", "output", "input")] {
+        b.put(
+            "map.json",
+            &format!(r#"{{"{mapping}":[{{"port":"enable","node":"p"}}]}}"#),
+        );
+        for module in [
+            format!("module sar({actual} enable); endmodule"),
+            format!("module sar({actual} wire [1:0] other, enable); endmodule"),
+            format!("module sar(other, enable); {actual} other, enable; endmodule"),
+            format!("module sar(.enable(a)); {actual} a; endmodule"),
+            format!("module sar(.enable({{a[0],b}})); {expected} a; {actual} b; endmodule"),
+            format!("`define DIR {actual}\nmodule sar(`DIR enable); endmodule"),
+        ] {
+            reject(&module, "enable", mapping, actual, expected);
+        }
+    }
+    // An alias need not be a hierarchical name usable by the harness's
+    // $bits check. Verify that a valid alias reaches peer launch.
+    b.put("map.json", r#"{"d2a":[{"port":"enable","node":"p"}]}"#);
+    b.put(
+        "dut.sv",
+        "module sar(.enable({a,b})); output a,b; task t(input a); endtask endmodule",
+    );
+    let out = b.cosim(
+        "pad.sp",
+        &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("starting missing-peer"),
+        "{out:?}"
+    );
+    b.put(
+        "map.json",
+        r#"{"d2a_real":[{"node":"p","port":"v","r_port":"r"}]}"#,
+    );
+    reject(
+        "module sar(output [63:0] v, input [63:0] r); endmodule",
+        "r",
+        "d2a_real",
+        "input",
+        "output",
+    );
+    b.put("map.json", r#"{"a2d_real":[{"node":"p","port":"sense"}]}"#);
+    reject(
+        "module sar(output [63:0] sense); endmodule",
+        "sense",
+        "a2d_real",
+        "output",
+        "input",
+    );
+}
+
+#[test]
+fn valid_ansi_and_non_ansi_drivers_raise_a_grounded_pad() {
+    for module in [
+        "module sar(output wire unused, enable, input sense); assign enable=1; endmodule",
+        "module sar(enable,sense); output enable; input sense; task t(input enable, output sense); endtask assign enable=1; endmodule",
+    ] {
+        let b = Bench::new();
+        b.put("pad.sp", "pad\nVdd vdd 0 1\nRpad p 0 1k\n.tran 1p 5p\n.end");
+        b.put("dut.sv", module);
+        b.put("map.json", r#"{"d2a":[{"port":"enable","node":"p"}],"a2d":[{"port":"sense","node":"p"}]}"#);
+        success(b.cosim("pad.sp", &[]));
+        let mut wave = b.wave("cosim.xwf2");
+        assert!(column(&mut wave, "v(p)").iter().all(|&v| v > 0.9));
+        assert!(column(&mut wave, "d(sense)").iter().all(|&v| v == 1.));
+    }
+}

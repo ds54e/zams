@@ -83,10 +83,9 @@ impl Filter {
         let [p, n, cp, cn] = e.nodes.as_slice() else {
             return Err("expected four filter terminals".into());
         };
+        let params = e.args[1..].as_chunks::<2>().0;
         let get = |key: &str| {
-            let pair = e.args[1..]
-                .as_chunks::<2>()
-                .0
+            let pair = params
                 .iter()
                 .find(|p| p[0] == key)
                 .ok_or_else(|| format!("missing filter operand {key}"))?;
@@ -97,7 +96,17 @@ impl Filter {
                 .map(|i| get(&format!("{prefix}{i}")))
                 .collect::<Result<Vec<_>>>()
         };
-        let gain = get("gain")?;
+        let mut gain = get("gain")?;
+        // The solver folds inherited copies into a local m or adds $mfactor
+        // to the N-device carrying the filter operands.
+        if !self.voltage {
+            if let Some([_, m]) = params
+                .iter()
+                .find(|[key, _]| matches!(key.as_str(), "m" | "$mfactor"))
+            {
+                gain *= scalar(m)?;
+            }
+        }
         let transfer = Transfer::new(
             &vector('b', self.numer)?,
             &vector('a', self.denom)?,

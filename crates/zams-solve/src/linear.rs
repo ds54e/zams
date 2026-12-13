@@ -181,6 +181,55 @@ impl Matrix {
     }
 }
 
+// Rebuild the numerical graph from this stamp. Structural zero slots can
+// couple homogeneous source constraints to driven blocks during pivoting.
+// HELIX computes fresh matching and row/column scales from the live values.
+// Keep this factor private: its slots cannot serve subsequent CSC updates.
+fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Result<Vec<f64>> {
+    let mut live = Matrix::new(a.dim());
+    let mut slot = 0;
+    for (i, row) in a.rows().enumerate() {
+        for &(j, v) in row {
+            live.add(i, j, value(slot, v));
+            slot += 1;
+        }
+    }
+    let lu = Lu::sparse(&live, 1)?;
+    // Some compact-model currents decay into the subnormal range. Lift
+    // the whole RHS by an exact binary factor so that even a correction
+    // below one subnormal ulp can be checked before rounding it to f64.
+    // This leaves |b-Ax|/(|b|+|A||x|) invariant in every row.
+    let lift = if b.iter().all(|v| v.abs() < 2_f64.powi(512)) {
+        2_f64.powi(512)
+    } else {
+        1.
+    };
+    let rhs: Vec<_> = b.iter().map(|v| v * lift).collect();
+    let solve = |r: &[f64]| {
+        let mut y = lu.solve(r);
+        // Pivoting across a prescribed voltage can pollute an exact zero.
+        for (i, row) in live.rows().enumerate() {
+            if let &[(j, v)] = row {
+                y[j] = r[i] / v;
+            }
+        }
+        Ok(y)
+    };
+    let mut x = solve(&rhs)?;
+    let eta = refine_solution(
+        &mut x,
+        |x, r| a.compensated_residual(x, &rhs, r, &value),
+        solve,
+    )?;
+    if eta > 1e-10 || x.iter().any(|v| !v.is_finite()) {
+        return Err(error("fresh LU failed backward error check"));
+    }
+    for v in &mut x {
+        *v /= lift;
+    }
+    Ok(x)
+}
+
 const REFINEMENT_GATE: f64 = 1e-13;
 
 // Called only when the inexpensive original-coordinate backward error fails
@@ -409,6 +458,10 @@ impl SparseFactor {
         })
     }
 
+    pub(crate) fn csr_to_csc(&self) -> &[usize] {
+        &self.slots.csr_to_csc
+    }
+
     fn load(&mut self, a: &Matrix) -> Result<()> {
         let pattern = &self.slots.pattern;
         if a.dim() != pattern.n || a.nnz() != self.values.len() {
@@ -523,6 +576,9 @@ impl SparseFactor {
                 },
             )?;
             if eta > 1e-10 {
+                if let Ok(y) = fresh_solve(a, b, |s, _| csc[map[s]]) {
+                    return Ok(y);
+                }
                 let kappa = self.backend.estimate_kappa_1(csc);
                 return Err(error(format!("CSC solve failed backward error check (eta={eta:e}, estimated kappa_1={kappa:e})")));
             }
@@ -678,24 +734,50 @@ struct Job {
 // SAFETY: parallel constructs Job only for Send elements and a Sync closure,
 // splits exclusive slices, and waits for every completion, including panics.
 unsafe impl Send for Job {}
+// One producer and one consumer, alternating strictly. A condvar avoids
+// allocating channel waiter records when a worker (or its caller) parks.
+struct Mailbox<T>(std::sync::Mutex<Option<T>>, std::sync::Condvar);
+
+impl<T> Mailbox<T> {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(Default::default(), Default::default()))
+    }
+    fn put(&self, value: T) {
+        *self.0.lock().unwrap() = Some(value);
+        self.1.notify_one();
+    }
+    fn take(&self) -> T {
+        let mut slot = self.0.lock().unwrap();
+        loop {
+            if let Some(value) = slot.take() {
+                return value;
+            }
+            slot = self.1.wait(slot).unwrap();
+        }
+    }
+}
 struct Worker {
-    send: std::sync::mpsc::SyncSender<Job>,
-    done: std::sync::mpsc::Receiver<Result<()>>,
+    send: std::sync::Arc<Mailbox<Option<Job>>>,
+    done: std::sync::Arc<Mailbox<Result<()>>>,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.send.put(None);
+    }
 }
 impl Worker {
     fn new() -> Self {
-        let (send, jobs) = std::sync::mpsc::sync_channel::<Job>(1);
-        let (reply, done) = std::sync::mpsc::sync_channel(1);
+        let send = Mailbox::<Option<Job>>::new();
+        let done = Mailbox::new();
+        let (jobs, reply) = (send.clone(), done.clone());
         std::thread::spawn(move || {
-            while let Ok(job) = jobs.recv() {
+            while let Some(job) = jobs.take() {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // SAFETY: the caller keeps both borrows alive until done.
                     unsafe { (job.run)(&job) }
                 }))
                 .unwrap_or_else(|_| Err(error("local block worker panicked")));
-                if reply.send(outcome).is_err() {
-                    break;
-                }
+                reply.put(outcome);
             }
         });
         Self { send, done }
@@ -712,17 +794,35 @@ pub(crate) fn parallel_chunks<T: Send>(
     workers: usize,
     op: impl Fn(usize, &mut [T]) + Sync,
 ) -> Result<()> {
-    if workers <= 1 || values.len() <= size {
-        for (chunk, part) in values.chunks_mut(size).enumerate() {
-            op(chunk * size, part);
-        }
-    } else {
-        let mut chunks: Vec<_> = values.chunks_mut(size).collect();
-        parallel(&mut chunks, workers, 1, |chunk, part| {
+    parallel_jobs(
+        values.chunks_mut(size).enumerate(),
+        workers,
+        |(chunk, part)| {
             op(chunk * size, part);
             Ok(())
-        })?;
+        },
+    )
+}
+
+// Claim disjoint borrows lazily. Only iterator advancement is serialized,
+// and the worker tokens are zero-sized even on a many-core host.
+pub(crate) fn parallel_jobs<I: Iterator + Send>(
+    mut jobs: I,
+    workers: usize,
+    op: impl Fn(I::Item) -> Result<()> + Sync,
+) -> Result<()> {
+    let count = workers.min(jobs.size_hint().1.unwrap_or(workers));
+    if count <= 1 {
+        return jobs.try_for_each(op);
     }
+    let pending = std::sync::Mutex::new(jobs);
+    parallel(&mut vec![(); count], count, 1, |_, ()| loop {
+        let job = pending.lock().unwrap().next();
+        match job {
+            Some(job) => op(job)?,
+            None => return Ok(()),
+        }
+    })?;
     Ok(())
 }
 
@@ -734,13 +834,15 @@ pub(crate) fn all_rows(
     if workers <= 1 || rows <= CHUNK_ROWS {
         return Ok((0..rows).all(predicate));
     }
-    let mut passed = vec![false; rows.div_ceil(CHUNK_ROWS)];
-    parallel(&mut passed, workers, 1, |chunk, ok| {
-        let start = chunk * CHUNK_ROWS;
-        *ok = (start..rows.min(start + CHUNK_ROWS)).all(&predicate);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let passed = AtomicBool::new(true);
+    parallel_jobs((0..rows).step_by(CHUNK_ROWS), workers, |start| {
+        if !(start..rows.min(start + CHUNK_ROWS)).all(&predicate) {
+            passed.store(false, Ordering::Relaxed);
+        }
         Ok(())
     })?;
-    Ok(passed.into_iter().all(|ok| ok))
+    Ok(passed.into_inner())
 }
 
 pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
@@ -776,40 +878,26 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
         let extra = items.len() % count;
         let (first, mut tail) = items.split_at_mut(chunk + usize::from(extra > 0));
         let mut offset = first.len();
-        let mut dispatched = 0;
         let mut result = Ok(());
         for (i, worker) in pool[..count - 1].iter().enumerate() {
             let (part, rest) = tail.split_at_mut(chunk + usize::from(i + 1 < extra));
             tail = rest;
             let len = part.len();
-            if worker
-                .send
-                .send(Job {
-                    data: part.as_mut_ptr().cast(),
-                    len,
-                    offset,
-                    op: (&op as *const F).cast(),
-                    run: invoke::<T, F>,
-                })
-                .is_err()
-            {
-                result = Err(error("local worker disconnected"));
-                break;
-            }
+            worker.send.put(Some(Job {
+                data: part.as_mut_ptr().cast(),
+                len,
+                offset,
+                op: (&op as *const F).cast(),
+                run: invoke::<T, F>,
+            }));
             offset += len;
-            dispatched += 1;
         }
         let main = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             first.iter_mut().enumerate().try_for_each(|(i, v)| op(i, v))
         }));
         let wait = Instant::now();
-        for worker in &pool[..dispatched] {
-            result = result.and(
-                worker
-                    .done
-                    .recv()
-                    .unwrap_or_else(|_| Err(error("local worker disconnected"))),
-            );
+        for worker in &pool[..count - 1] {
+            result = result.and(worker.done.take());
         }
         main.unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         result.map(|()| wait.elapsed())
@@ -826,19 +914,11 @@ pub(crate) fn parallel_batches<T: Send>(
     if workers <= 1 || items.len() <= 1 {
         return items.iter_mut().try_for_each(op);
     }
-    let mut runners = vec![(); workers.min(items.len())];
-    // Retain spatial locality across adjacent panels while leaving enough
-    // claims for faster cores to pick up a larger fraction of the level.
-    let per_claim = (items.len() / runners.len() / 8).max(1);
-    let it = std::sync::Mutex::new(items.chunks_mut(per_claim));
-    parallel(&mut runners, workers, 1, |_, ()| loop {
-        let next = it.lock().unwrap().next();
-        let Some(chunk) = next else {
-            return Ok(());
-        };
-        chunk.iter_mut().try_for_each(&op)?;
-    })?;
-    Ok(())
+    // Retain spatial locality across adjacent panels.
+    let per_claim = (items.len() / workers / 8).max(1);
+    parallel_jobs(items.chunks_mut(per_claim), workers, |chunk| {
+        chunk.iter_mut().try_for_each(&op)
+    })
 }
 
 struct PortRow {
@@ -1283,6 +1363,12 @@ impl Factorization {
         }
         if x.iter().any(|v| !v.is_finite()) || residual > 1e-10 {
             if let Some(f) = self.sparse_numeric() {
+                if let Ok(y) = fresh_solve(a, b, |_, v| v) {
+                    let mut metrics = self.metrics;
+                    metrics.sparse_fallback = true;
+                    metrics.rail_solve = start.elapsed();
+                    return Ok((y, metrics));
+                }
                 let kappa = f.backend.estimate_kappa_1(&Csc::from(a).values);
                 return Err(error(format!("linear solve failed backward error check (eta={residual:e}, estimated kappa_1={kappa:e})")));
             }
@@ -1309,6 +1395,10 @@ pub(crate) fn constrained_state(
     n: usize,
     verify: bool,
 ) -> Result<Vec<f64>> {
+    // Structural zeros must not hide one-variable equations.
+    for (row, _, _) in &mut equations {
+        row.retain(|_, v| *v != 0.);
+    }
     // Redundant nonlinear constraints need only agree at the root. Intermediate
     // Newton tangents can intersect different right-hand sides.
     let original = verify.then(|| equations.clone());
@@ -1319,12 +1409,13 @@ pub(crate) fn constrained_state(
             .iter()
             .enumerate()
             .filter_map(|(i, (r, _, _))| {
-                r.get(&j)
-                    .filter(|&&v| v != 0.)
-                    .map(|v| (start + i, v.abs()))
+                // A one-variable constraint fixes this state exactly. Pivot
+                // it before a larger KCL coefficient, or back substitution
+                // can recover a zero charge by cancelling noisy currents.
+                r.get(&j).map(|v| (start + i, r.len() == 1, v.abs()))
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((p, _)) = p else { continue };
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+        let Some((p, _, _)) = p else { continue };
         equations.swap(start, p);
         let (head, rest) = equations.split_at_mut(start + 1);
         let (r, b, _) = &head[start];
@@ -1370,6 +1461,23 @@ pub(crate) fn constrained_state(
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+    #[test]
+    fn subnormal_newton_rhs_uses_current_csc_values() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.);
+        a.add(1, 0, 2.);
+        a.add(1, 1, 1.);
+        a.freeze();
+        let mut f = SparseFactor::analyze(&a)?;
+        let csc = [1., 2., 37.];
+        let rhs = [0., 1e-316];
+        f.factor_csc(&csc)?;
+        let correction = f.solve_csc(&a, &csc, &rhs, 20)?;
+        assert_eq!(correction, [0., rhs[1] / 37.]);
+        assert!(fresh_solve(&a, &rhs, |_, _| 0.).is_err());
+        Ok(())
+    }
+
     #[test]
     fn residual_retains_product_and_sum_roundoff() {
         let delta = 2_f64.powi(-27);
@@ -1499,22 +1607,39 @@ mod worker_tests {
 
     #[test]
     fn workers_keep_their_partitions_and_threads_between_dispatches() {
-        let run = || {
+        let run = |workers| {
             let mut ids = [None; 20];
-            parallel(&mut ids, 8, 1, |_, id| {
+            parallel(&mut ids, workers, 1, |_, id| {
                 *id = Some(std::thread::current().id());
                 Ok(())
             })
             .unwrap();
             ids
         };
-        let ids = run();
-        assert_eq!(ids, run());
+        let all = run(20);
+        for workers in [1, 4, 8, 20] {
+            let ids = run(workers);
+            assert_eq!(ids, run(workers));
+            let mut distinct = ids.to_vec();
+            distinct.dedup();
+            assert_eq!(distinct, all[..workers]);
+        }
         assert_eq!(
-            ids.into_iter()
+            all.into_iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            8
+            20
         );
+        let mut touched = [false; 20];
+        assert!(parallel(&mut touched, 20, 1, |i, flag| {
+            *flag = true;
+            if i == 1 {
+                return Err(error("worker failure"));
+            }
+            Ok(())
+        })
+        .is_err());
+        assert!(touched.into_iter().all(|v| v));
+        assert_eq!(all, run(20));
     }
 }

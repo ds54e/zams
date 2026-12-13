@@ -1,4 +1,7 @@
 //! Native device assembly. All descriptor indices are resolved before Newton.
+#[path = "osdi/fused.rs"]
+mod fused;
+pub(super) use fused::Fused;
 #[path = "osdi/mismatch.rs"]
 mod mismatch;
 pub use mismatch::{PelgromMismatch, PelgromParameter};
@@ -279,6 +282,9 @@ impl CircuitBuilder {
             .map_err(native_error)
     }
 
+    /// BSIM4 accepts bsim4_ecl, bsim4va, BSIM4, or a level 54/14
+    /// NMOS/PMOS card. Supply D, G, S, B in order, total width and length in
+    /// metres, junction areas in m², and temperature in degrees Celsius.
     pub fn add_osdi_instance(
         &mut self,
         model: &str,
@@ -288,6 +294,52 @@ impl CircuitBuilder {
         terminals: &[Node],
         temp_c: f64,
     ) -> Result<()> {
+        let kind = model.to_ascii_lowercase();
+        let mos = matches!(kind.as_str(), "nmos" | "pmos")
+            && params
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("level"))
+                .is_some_and(|(_, level)| matches!(*level, 54. | 14.));
+        let mut numeric: Vec<_> = params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_bits()))
+            .collect();
+        let mut instance = instance.to_vec();
+        let mut temperature = temp_c;
+        let model = if mos || matches!(kind.as_str(), "bsim4" | "bsim4va" | "bsim4_ecl") {
+            if terminals.len() != 4 {
+                return Err(error("BSIM4 requires D, G, S, B terminals"));
+            }
+            if mos {
+                numeric.retain(|(k, _)| !k.eq_ignore_ascii_case("type"));
+                let polarity: f64 = if kind == "pmos" { -1. } else { 1. };
+                numeric.push(("type".into(), polarity.to_bits()));
+            }
+            let mut delta = 0.;
+            instance.retain(|(k, v)| {
+                match k.to_ascii_lowercase().as_str() {
+                    "temp" => temperature = *v,
+                    "dtemp" => delta = *v,
+                    // VA exposes these SPICE instance selectors at model scope.
+                    // Include overrides in the immutable card key before lookup.
+                    "rgatemod" | "rbodymod" | "geomod" | "trnqsmod" | "acnqsmod" => {
+                        numeric.push((k.clone(), v.to_bits()));
+                    }
+                    _ => return true,
+                }
+                false
+            });
+            temperature += delta;
+            let mut available = self.libraries.loaded.iter().flat_map(|l| l.model_names());
+            match kind.as_str() {
+                "bsim4va" | "bsim4_ecl" => &kind,
+                _ if available.any(|n| n == "bsim4_ecl") => "bsim4_ecl",
+                _ => "bsim4va",
+            }
+        } else {
+            model
+        };
         let lib = self
             .libraries
             .loaded
@@ -308,10 +360,7 @@ impl CircuitBuilder {
             })
             .collect::<Result<Vec<_>>>()?;
         let inputs = Arc::new(ModelInputs {
-            numeric: params
-                .iter()
-                .map(|(k, v)| (k.clone(), v.to_bits()))
-                .collect(),
+            numeric,
             strings: strings.to_vec(),
         });
         let key = ModelCard {
@@ -336,10 +385,10 @@ impl CircuitBuilder {
             library: lib.clone(),
             model: model.into(),
             inputs,
-            instance: instance.to_vec(),
+            instance,
             terminals: terms.into(),
             first,
-            temp_c,
+            temp_c: temperature,
             tnom_c: self.tnom,
             gmin: self.gmin.unwrap_or(1e-12),
         };
@@ -402,11 +451,19 @@ impl Circuit {
         }
     }
 
+    fn noise_node(row: u32) -> Node {
+        if row == abi::GROUND {
+            GROUND
+        } else {
+            Node(row as usize)
+        }
+    }
+
     pub(super) fn native_noise_power(
         &self,
         bias: &[f64],
         hz: f64,
-        transfer: impl Fn(Node, Node) -> f64,
+        weight: impl Fn(u32) -> crate::Complex64,
     ) -> Result<f64> {
         let workspace = self.workspace.lock().unwrap();
         let Some(native) = &workspace.native else {
@@ -414,13 +471,6 @@ impl Circuit {
         };
         let mut pool = native.pool.lock().unwrap();
         let mut power = 0.;
-        let node = |row| {
-            if row == abi::GROUND {
-                GROUND
-            } else {
-                Node(row as usize)
-            }
-        };
         for arena in &mut pool.devices {
             let local = arena
                 .scatter()
@@ -428,9 +478,13 @@ impl Circuit {
                 .iter()
                 .map(|&row| bias[row as usize])
                 .collect::<Vec<_>>();
-            let sources = arena.spectral_noise(&local, hz).map_err(native_error)?;
-            for (p, n, density) in sources {
-                power += density * transfer(node(p), node(n));
+            let grid = [hz];
+            let t = arena.noise_tape(&local, &grid).map_err(native_error)?;
+            for ((_, p, n), density) in t.sources().iter().zip(t.densities(0).unwrap()) {
+                power += density * (weight(*p) - weight(*n)).norm2();
+            }
+            if let Some(pair) = t.drain_gate {
+                power += crate::noise::PairGain::new(pair, &weight).at(hz).norm2();
             }
         }
         Ok(power)
@@ -453,6 +507,7 @@ impl Circuit {
                 .zip(&mut native.pool.lock().unwrap().devices)
             {
                 if arena.noise_capability() != zams_osdi::NoiseCapability::WhiteOnly
+                    && !arena.supports_bsim4_noise()
                     && !Self::supports_psp_flicker(recipe, arena)?
                 {
                     arena
@@ -571,7 +626,13 @@ impl Circuit {
                 .iter()
                 .map(|&row| bias[row as usize])
                 .collect();
-            let sample = arena.white_noise(&local, t).map_err(native_error)?;
+            let sample = arena.periodic_noise(&local, t).map_err(native_error)?;
+            if let Some(pair) = sample.drain_gate {
+                sources.push(NoiseSource {
+                    rows: Vec::new(),
+                    spectrum: NoiseSpectrum::DrainGate(pair),
+                });
+            }
             for white in sample.sources {
                 sources.push(NoiseSource {
                     rows: white
@@ -588,6 +649,11 @@ impl Circuit {
                 }
                 continue;
             }
+            if let Some(channel) = sample.bsim4_channel {
+                let (p, n, law) = Self::bsim4_flicker(channel);
+                sources.push(NoiseSource::between(p, n, NoiseSpectrum::PowerLaw(law)));
+                continue;
+            }
             if !Self::supports_psp_flicker(recipe, arena)? {
                 return Err(error("unsupported colored HB OSDI noise"));
             }
@@ -598,17 +664,21 @@ impl Circuit {
         Ok(sources)
     }
 
+    fn bsim4_flicker(channel: zams_osdi::Bsim4ChannelNoise) -> (Node, Node, PowerLaw) {
+        (
+            Self::noise_node(channel.drain),
+            Self::noise_node(channel.source),
+            PowerLaw {
+                pwr: channel.flicker,
+                exp: channel.exponent,
+            },
+        )
+    }
+
     // The pinned PSP103 global card uses EFO/EFEDGEO for the two
     // DI-SI power laws. Read their 1 Hz powers in descriptor order.
     fn psp_flicker(arena: &mut OsdiArena, local: &[f64]) -> Result<Vec<(Node, Node, PowerLaw)>> {
         let tape = arena.noise_tape(local, &[1.]).map_err(native_error)?;
-        let node = |n| {
-            if n == abi::GROUND {
-                GROUND
-            } else {
-                Node(n as usize)
-            }
-        };
         let mut laws = Vec::with_capacity(2);
         for ((name, p, n), &pwr) in tape.sources().iter().zip(tape.densities(0).unwrap()) {
             let key = match name.as_str() {
@@ -623,8 +693,8 @@ impl Circuit {
                 return Err(error("invalid PSP103 flicker exponent"));
             }
             laws.push((
-                node(*p),
-                node(*n),
+                Self::noise_node(*p),
+                Self::noise_node(*n),
                 PowerLaw {
                     pwr,
                     exp: exp.max(0.),
@@ -798,14 +868,17 @@ impl Circuit {
                     .as_mut()
                     .filter(|_| arena.noise_capability() == zams_osdi::NoiseCapability::Colored)
                 {
-                    // Only the pinned global PSP card passed clock qualification.
-                    let local: Vec<_> = arena
-                        .scatter()
-                        .local_to_external
-                        .iter()
-                        .map(|&row| x[row as usize])
-                        .collect();
-                    laws.extend(Self::psp_flicker(arena, &local)?);
+                    if let Some(channel) = sample.bsim4_channel {
+                        laws.push(Self::bsim4_flicker(channel));
+                    } else {
+                        let local: Vec<_> = arena
+                            .scatter()
+                            .local_to_external
+                            .iter()
+                            .map(|&row| x[row as usize])
+                            .collect();
+                        laws.extend(Self::psp_flicker(arena, &local)?);
+                    }
                 } else if sample.has_nonzero_colored {
                     return Err(error(format!(
                         "{FATAL_PREFIX} transient white noise requires colored OSDI noise (including 1/f) on instance {i} to be identically zero"
@@ -829,6 +902,9 @@ impl Circuit {
 
     /// Observe a native instance at a converged time-zero operating point.
     /// Instances follow OSDI assembly order, including flattened subcircuits.
+    /// For bsim4va without native outputs, signed terminal currents, voltages,
+    /// charges, gm, gds, gmbs and the gate capacitance row come from its stamps.
+    /// Internal Vth, Vdsat and region remain absent.
     pub fn dc_opvars<const N: usize>(
         &self,
         instance: usize,
@@ -1302,6 +1378,7 @@ struct DeviceEvaluation<'a> {
     mode: EvalMode,
     need_jacobian: bool,
     affine_stamp: bool,
+    combined: Option<f64>,
 }
 impl DeviceEvaluation<'_> {
     #[inline]
@@ -1334,6 +1411,11 @@ impl DeviceEvaluation<'_> {
         local: &[f64],
         jac: bool,
     ) -> Result<zams_osdi::InstanceEvalOutput<'a>> {
+        if let Some(k) = self.combined {
+            return arena
+                .eval_transient_stamp(local, self.t, self.flags, self.gmin, k)
+                .map_err(native_error);
+        }
         arena
             .eval_dae_with_gmin(local, self.t, self.flags, self.gmin, jac)
             .map_err(native_error)
@@ -1394,7 +1476,8 @@ pub(super) enum StampForm {
 // adding their sum to a device Jacobian would change its rounding.
 #[derive(Debug, Default)]
 struct LinearTerms {
-    resist: Vec<(usize, f64)>,
+    // Read the current frozen conductance by CSR slot, including after rollback.
+    resist: Vec<(usize, usize)>,
     charge: Vec<(usize, f64)>,
 }
 
@@ -1410,21 +1493,19 @@ impl LinearDeltaPlan {
     pub(super) fn new(
         native: &Native,
         linear: &[(usize, usize, usize)],
-        base: &[(usize, f64)],
         q: &Matrix,
         charge_slots: &[(usize, f64)],
     ) -> Self {
         let mut offsets = vec![[0; 2]; q.dim() + 1];
         let mut rows = LinearTerms::default();
-        let mut csc: Vec<_> = (0..base.len().div_ceil(CHUNK_CSC))
+        let mut csc: Vec<_> = (0..native.jr.len().div_ceil(CHUNK_CSC))
             .map(|_| LinearTerms::default())
             .collect();
         for &(i, j, slot) in linear {
-            let g = base[slot].1;
-            rows.resist.push((j, g));
+            rows.resist.push((j, slot));
             offsets[i + 1][0] += 1;
             let dst = native.resist_csc[slot];
-            csc[dst / CHUNK_CSC].resist.push((dst % CHUNK_CSC, g));
+            csc[dst / CHUNK_CSC].resist.push((dst % CHUNK_CSC, slot));
         }
         for i in 0..q.dim() {
             rows.charge.extend_from_slice(q.row(i));
@@ -2014,6 +2095,7 @@ impl Native {
             mode,
             need_jacobian,
             affine_stamp,
+            combined,
         };
         let colored = self.colors.is_some();
         if let Some(colors) = &mut self.colors {
@@ -2156,6 +2238,7 @@ impl Native {
         &mut self,
         rhs: &mut [f64],
         plan: &LinearDeltaPlan,
+        base: &[(usize, f64)],
         x: &[f64],
         k: f64,
         history: &[f64],
@@ -2165,8 +2248,8 @@ impl Native {
                 let row = start + offset;
                 let [g0, q0] = plan.offsets[row];
                 let [g1, q1] = plan.offsets[row + 1];
-                for &(j, g) in &plan.rows.resist[g0..g1] {
-                    *b -= g * x[j];
+                for &(j, slot) in &plan.rows.resist[g0..g1] {
+                    *b -= base[slot].1 * x[j];
                 }
                 *b += self.lr[row] - self.f[row];
                 for &(j, c) in &plan.rows.charge[q0..q1] {
@@ -2181,8 +2264,8 @@ impl Native {
         })?;
         parallel_chunks(&mut self.jr, CHUNK_CSC, self.workers, |start, values| {
             let chunk = &plan.csc[start / CHUNK_CSC];
-            for &(dst, g) in &chunk.resist {
-                values[dst] += g;
+            for &(dst, slot) in &chunk.resist {
+                values[dst] += base[slot].1;
             }
             for &(dst, c) in &chunk.charge {
                 values[dst] += k * c;
@@ -2567,6 +2650,49 @@ mod tests {
             assert_eq!(bits(&x.stage), bits(&y.stage));
             assert_eq!(bits(&x.last), bits(&y.last));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_tnom_defaults_survive_cache_and_worker_rebuilds() -> Result<()> {
+        let lib = mock_fixture::compile_mock("tnom");
+        let mut cache = DeckModelCache::default();
+        let mut keys = Vec::new();
+        for (temp, option, card, nominal, given) in [
+            (25., "", "", 25., 0.),
+            (25., "tnom=27", "", 27., 1.),
+            (25., "tnom=40", "", 40., 1.),
+            (25., "tnom=40", "tnom=35", 35., 1.),
+            (45., "", "", 25., 0.),
+            (25., "", "", 25., 0.),
+        ] {
+            let mut deck = crate::parse_spice_str(&format!(
+                "native temperature\n.options temp={temp} {option}\nV1 p 0 1\nN1 p 0 dut\n.model dut resistor({card})"
+            ), None)?;
+            deck.libraries.push(lib.clone());
+            let c = unsafe { deck.circuit_builder_cached(&mut cache)? }.build()?;
+            let (_, params) = c.checkpoint_key(true)?;
+            keys.push(params.0);
+            let mut currents = Vec::new();
+            for (workers, circuit) in [(1, c.worker_clone()?), (20, c)] {
+                circuit.set_osdi_workers(workers);
+                let x = circuit.dc_op(0., &circuit.initial(), &Backend::Auto)?;
+                let current = x[circuit.branch("v1").unwrap().0];
+                let flag = circuit.dc_opvars(0, &x, ["given"])?[0];
+                assert_eq!(flag, Some(given), "{option} {card} current={current}");
+                let expected = -1e-3 / (1. + 0.004 * (temp - nominal));
+                assert!(
+                    (current - expected).abs() < 1e-14,
+                    "{current} vs {expected}"
+                );
+                currents.push(current.to_bits());
+                let (_, rebuilt) = circuit.checkpoint_key(true)?;
+                assert_eq!(rebuilt.0, params.0);
+            }
+            assert_eq!(currents[0], currents[1]);
+        }
+        assert_ne!(keys[0], keys[1]);
+        assert_eq!(keys.first(), keys.last());
         Ok(())
     }
 

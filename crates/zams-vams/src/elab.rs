@@ -116,7 +116,7 @@ pub(crate) fn elaborate_inner(
 
     let mut nature_tolerances = BTreeMap::new();
     let mut custom_domains: BTreeMap<String, DomainKind> = BTreeMap::new();
-    let mut connect_rules_map: BTreeMap<String, &ConnectRulesDecl> = BTreeMap::new();
+    let mut active_rules = None;
     let mut connect_modules: BTreeMap<String, &ConnectModuleDecl> = BTreeMap::new();
     let mut modules: BTreeMap<String, &ModuleDecl> = BTreeMap::new();
     let mut module_order: Vec<String> = Vec::new();
@@ -129,7 +129,15 @@ pub(crate) fn elaborate_inner(
                 }
             }
             TopItem::ConnectRules(cr) => {
-                connect_rules_map.insert(cr.name.clone(), cr);
+                // Visit declarations in source order. An explicit selector
+                // takes precedence over the first-declared default.
+                if opts
+                    .connectrules
+                    .as_ref()
+                    .map_or(active_rules.is_none(), |name| name == &cr.name)
+                {
+                    active_rules = Some(cr);
+                }
             }
             TopItem::ConnectModule(cm) => {
                 connect_modules.insert(cm.name.clone(), cm);
@@ -161,11 +169,6 @@ pub(crate) fn elaborate_inner(
             Span::default(),
             format!("top module '{top_name}' not found"),
         )]);
-    };
-
-    let active_rules = match &opts.connectrules {
-        Some(name) => connect_rules_map.get(name).copied(),
-        None => connect_rules_map.values().next().copied(),
     };
 
     // Collect net domains & connected port endpoints in the top module (and recursively).

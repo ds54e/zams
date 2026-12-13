@@ -320,6 +320,7 @@ impl Oscillator {
             self.system.factor(blocks, &e.jacobians)?;
             let rhs = blocks.solve(e.residual);
             let before = norm(&rhs);
+            blocks.linear_solves += 1;
             let dx = self.solve_step(blocks, &rhs, stage, &e.jacobians, &column)?;
             let mut damping = 1.;
             x = loop {
@@ -495,7 +496,24 @@ impl Oscillator {
             let mut trial = interpolate(fraction);
             trial[1][p].re = low.0 + (high.0 - low.0) * fraction;
             match self.newton(trial, stage, blocks) {
-                Ok(x) => {
+                Ok(mut x) => {
+                    // Carry the free probe amplitude and log frequency to
+                    // each larger basis. The original conductance bracket
+                    // belongs to the first projection only.
+                    let mut stage = stage;
+                    let k = self.system.waves.len() - 1;
+                    let first = x.len() - 1;
+                    for h in orders(k).filter(|&h| h > first) {
+                        blocks.extend(h)?;
+                        x.resize(h + 1, vec![Z::default(); x[0].len()]);
+                        let half = x[1][p].re;
+                        stage = Stage::Free {
+                            lo: 0.5 * half,
+                            hi: 2. * half,
+                            dg_dhalf: dg / (high.0 - low.0),
+                        };
+                        x = self.newton(x, stage, blocks)?;
+                    }
                     self.check_kurokawa(&x, blocks)?;
                     return self.verify_orbit(&x, stage);
                 }
@@ -548,6 +566,36 @@ impl Oscillator {
 }
 
 impl Circuit {
+    // Only called after autonomous_after has certified constant forcing.
+    // Replace completed startup pulses in the seed circuit only.
+    pub(crate) fn hb_shooting_seed(
+        &self,
+        time: f64,
+        cfg: crate::floquet::AutonomousShooting,
+    ) -> Result<(Arc<[f64]>, f64)> {
+        let mut c = self.clone();
+        for (_, _, source) in &mut Arc::make_mut(&mut c.core).sources {
+            *source = Source::Dc(source.value(time));
+        }
+        let hz = cfg.shooting.period.recip();
+        let orbit = c.harmonic_balance_auto(AutoHb {
+            probe: (cfg.probe, GROUND),
+            frequency_band_hz: (0.8 * hz, 1.25 * hz),
+            initial_amplitude: 0.02 * cfg.min_swing,
+            harmonics: MAX_HARMONICS,
+        })?;
+        let wave = synthesize(&orbit.harmonics, 512);
+        let p = cfg.probe.0;
+        for (a, b) in wave.iter().zip(wave.iter().cycle().skip(1)) {
+            if a[p] <= cfg.v_cross && b[p] > cfg.v_cross {
+                let u = (cfg.v_cross - a[p]) / (b[p] - a[p]);
+                let x = a.iter().zip(b).map(|(x, y)| x + u * (y - x)).collect();
+                return Ok((x, orbit.frequency_hz.recip()));
+            }
+        }
+        Err(error("HB seed misses shooting section"))
+    }
+
     pub(super) fn autonomous_bias(&self) -> Result<Vec<f64>> {
         if let Some(control) = self.hb_transient_control {
             return Err(error(format!("autonomous HB does not support {control}")));
@@ -577,6 +625,14 @@ impl Circuit {
     /// Acceptance requires positive tuned conductance and clamped susceptance slopes and physical
     /// residuals through Nyquist on a coprime 2N+1 grid (relative tolerance 1e-6).
     pub fn harmonic_balance_auto(&self, options: AutoHb) -> Result<HarmonicBalance> {
+        self.harmonic_balance_auto_counted(options).map(|v| v.0)
+    }
+
+    /// Also report all Newton corrections attempted across orders and amplitudes.
+    pub fn harmonic_balance_auto_counted(
+        &self,
+        options: AutoHb,
+    ) -> Result<(HarmonicBalance, usize)> {
         let k = options.harmonics;
         let (lo, hi) = options.frequency_band_hz;
         let band = (lo * TAU, hi * TAU);
@@ -602,9 +658,14 @@ impl Circuit {
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let jac = circuit.transient_jacobians(0., &dc)?;
         let seed = probe.seed(&jac, band)?;
-        let mut blocks = Blocks::with_probe(&jac.0, k + 1, Some(probe))?;
+        // Through the last intermediate order, preserve the rounding of
+        // already convergent amplitude ladders (including phase noise).
+        // Larger bases start with the fundamental to limit Krylov work.
+        let first = if k <= 7 { k } else { 1 };
+        let mut blocks = Blocks::with_probe(&jac.0, first + 1, Some(probe))?;
         let n = collocation_size(k);
         let system = System {
+            drive_bin: 1,
             load: None,
             workers: circuit.into_phase_workers(n)?,
             n,
@@ -613,13 +674,23 @@ impl Circuit {
             drive: vec![Z::default(); dc.len()],
             waves: vec![vec![]; k + 1],
         };
-        Oscillator {
+        let mut oscillator = Oscillator {
             system,
             seed,
             probe,
             band,
-        }
-        .orbit(dc, k, 0.5 * options.initial_amplitude, &mut blocks)
+        };
+        let half = 0.5 * options.initial_amplitude;
+        let orbit = match oscillator.orbit(dc.clone(), first, half, &mut blocks) {
+            Err(e) if k > 1 && !is_fatal_osdi_error(&e) => {
+                let retry = if first == 1 { k } else { 1 };
+                blocks.factors.truncate(retry + 1);
+                blocks.extend(retry)?;
+                oscillator.orbit(dc, retry, half, &mut blocks)?
+            }
+            result => result?,
+        };
+        Ok((orbit, blocks.linear_solves))
     }
 }
 
@@ -680,6 +751,7 @@ mod tests {
         let n = collocation_size(3);
         let mut oscillator = Oscillator {
             system: System {
+                drive_bin: 1,
                 load: None,
                 workers: vec![c],
                 omega: 1.,

@@ -121,7 +121,9 @@ pub(super) fn verify(
         let observed = conversion(&prepared, dir, ng, plant, s, input)?;
         let reference = cold(s, plant, input, policy)?;
         if observed != reference {
-            return Err(format!("ngspice-47/Icarus disagreement at input {input:e}, policy {policy}: {observed:?} vs {reference:?}").into());
+            return Err(format!(
+                "ngspice-47/Icarus replay disagrees with internal cold-start reference at input {input:e}, policy {policy}: {observed:?} vs {reference:?}"
+            ).into());
         }
         score.add(s, input, observed);
     }

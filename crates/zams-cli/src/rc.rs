@@ -1,10 +1,13 @@
 //! Streaming RC-only DSPF and IEEE SPEF import. Node names are interned
 //! once, including expanded SPEF name-map references.
+#[cfg(test)]
+mod pex;
 mod pins;
 mod reduction;
 
 use crate::{expr::scalar, Result};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     fs::File,
     io::{BufRead, BufReader, Read},
@@ -17,6 +20,8 @@ pub struct Network {
     names: HashMap<String, u32>,
     ports: BTreeSet<u32>,
     formal_ports: Option<Vec<u32>>,
+    formal_ground: Option<u32>,
+    aliases: HashMap<u32, u32>,
     name_bytes: usize,
     pins: Vec<pins::Pin>,
     resistors: Vec<(u32, u32, f64)>,
@@ -29,6 +34,19 @@ impl Network {
         } else {
             name
         };
+        self.intern(name)
+    }
+    fn dspf_node(&mut self, name: &str, ground: &str, reduction: bool) -> Result<u32> {
+        if reduction {
+            // A later formal or ground declaration can make this a local return.
+            self.intern(name)
+        } else if name.eq_ignore_ascii_case(ground) {
+            self.id("0")
+        } else {
+            self.id(name)
+        }
+    }
+    fn intern(&mut self, name: &str) -> Result<u32> {
         let lower;
         let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
             lower = name.to_ascii_lowercase();
@@ -92,8 +110,14 @@ impl Network {
             }
         }
     }
-    pub fn write_spice(&self, mut out: impl std::io::Write) -> Result<()> {
-        let names = self.ordered_names();
+    pub fn write_spice(&self, out: impl std::io::Write) -> Result<()> {
+        self.write_branches(out, &self.ordered_names())
+    }
+    fn write_branches(
+        &self,
+        mut out: impl std::io::Write,
+        names: &[impl std::fmt::Display],
+    ) -> Result<()> {
         for (kind, entries) in [("R", &self.resistors), ("C", &self.capacitors)] {
             for (i, &(p, n, x)) in entries.iter().enumerate() {
                 writeln!(
@@ -120,11 +144,11 @@ impl Network {
     pub fn load(path: &Path) -> Result<Self> {
         Self::read(path, false)
     }
-    fn load_bounded(path: &Path) -> Result<Self> {
+    fn load_for_reduction(path: &Path) -> Result<Self> {
         Self::read(path, true)
     }
-    fn read(path: &Path, bounded: bool) -> Result<Self> {
-        if bounded && path.metadata()?.len() > 1 << 30 {
+    fn read(path: &Path, reduction: bool) -> Result<Self> {
+        if reduction && path.metadata()?.len() > 1 << 30 {
             return Err("TICER extraction exceeds input memory budget".into());
         }
         let mut spef = path
@@ -144,7 +168,7 @@ impl Network {
             line.clear();
             // Bound a single allocation before parsing or expanding a name-map
             // reference. Normal import retains its streaming behavior.
-            let len = if bounded {
+            let len = if reduction {
                 let len = reader.by_ref().take(1024 * 1024 + 1).read_line(&mut line)?;
                 if len > 1024 * 1024 {
                     return Err("TICER input line exceeds memory budget".into());
@@ -156,7 +180,7 @@ impl Network {
             if len == 0 {
                 break;
             }
-            if bounded
+            if reduction
                 && (net.name_bytes > 1 << 30
                     || net.names.len()
                         + formals.len()
@@ -173,6 +197,12 @@ impl Network {
             if s.starts_with("*SPEF ") {
                 spef = true;
             }
+            let record = if spef {
+                Cow::Borrowed(s)
+            } else {
+                dspf_record(s)
+            };
+            let s = record.as_ref();
             if !spef {
                 let cmd = s.split_whitespace().next().unwrap_or("");
                 if cmd.eq_ignore_ascii_case(".subckt") {
@@ -185,13 +215,11 @@ impl Network {
                     }
                     subckt_seen = true;
                     port_continuation = true;
-                    let header = s.split([';', '$']).next().unwrap();
-                    formals.extend(header.split_whitespace().skip(2).map(str::to_owned));
+                    formals.extend(s.split_whitespace().skip(2).map(str::to_owned));
                     continue;
                 }
                 if let Some(rest) = s.strip_prefix('+').filter(|_| port_continuation) {
-                    let header = rest.split([';', '$']).next().unwrap();
-                    formals.extend(header.split_whitespace().map(str::to_owned));
+                    formals.extend(rest.split_whitespace().map(str::to_owned));
                     continue;
                 }
                 if !s.is_empty() && !s.starts_with('*') {
@@ -201,7 +229,7 @@ impl Network {
             let parsed = if spef {
                 spef_state.card(s, &mut net)
             } else {
-                dspf(s, &mut ground, &mut dspf_net, &mut net)
+                dspf(s, &mut ground, &mut dspf_net, &mut net, reduction)
             };
             parsed.map_err(|e| format!("{}:{count}: {e}", path.display()))?;
         }
@@ -213,20 +241,69 @@ impl Network {
         }
         let mut ordered = Vec::with_capacity(formals.len());
         for name in formals {
-            let id = net.id(if name.eq_ignore_ascii_case(&ground) {
-                "0"
-            } else {
-                &name
-            })?;
+            let id = net.dspf_node(&name, &ground, reduction)?;
+            if reduction && ground != "0" && name.eq_ignore_ascii_case(&ground) {
+                net.formal_ground = Some(id);
+            }
             net.ports.insert(id);
             ordered.push(id);
         }
         net.formal_ports = subckt_seen.then_some(ordered);
+        // During reduction the entire header (including continuations) decides
+        // whether the declared return is a local port or a global reference.
+        if reduction && !spef {
+            let ground = ground.to_ascii_lowercase();
+            for name in [ground.as_str(), "gnd"] {
+                if let Some(&id) = net.names.get(name) {
+                    if name != "0" && Some(id) != net.formal_ground {
+                        let zero = net.id("0")?;
+                        net.aliases.insert(id, zero);
+                    }
+                }
+            }
+        }
+        net.resolve_aliases(spef);
         Ok(net)
     }
 }
-fn dspf(s: &str, ground: &mut String, owner: &mut Option<String>, net: &mut Network) -> Result<()> {
-    let mut w = s.split([';', '$']).next().unwrap().split_whitespace();
+// Decode names and strip comments in one pass for headers, annotations and RC cards.
+fn dspf_record(s: &str) -> Cow<'_, str> {
+    let mut decoded = String::new();
+    let mut start = 0;
+    let mut end = s.len();
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if matches!(chars.peek(), Some((_, '$' | ';' | '\\'))) => {
+                decoded.push_str(&s[start..i]);
+                start = i + 1;
+                chars.next();
+            }
+            // Also accept unescaped, embedded dollars in extracted names.
+            '$' if i > 0 && !s[..i].ends_with(char::is_whitespace) => (),
+            ';' | '$' => {
+                end = i;
+                break;
+            }
+            _ => (),
+        }
+    }
+    if start == 0 {
+        Cow::Borrowed(&s[..end])
+    } else {
+        decoded.push_str(&s[start..end]);
+        Cow::Owned(decoded)
+    }
+}
+
+fn dspf(
+    s: &str,
+    ground: &mut String,
+    owner: &mut Option<String>,
+    net: &mut Network,
+    reduction: bool,
+) -> Result<()> {
+    let mut w = s.split_whitespace();
     let Some(cmd) = w.next() else { return Ok(()) };
     if cmd.eq_ignore_ascii_case("*|GROUND_NET") {
         *ground = w.next().ok_or("missing ground name")?.into();
@@ -246,11 +323,7 @@ fn dspf(s: &str, ground: &mut String, owner: &mut Option<String>, net: &mut Netw
             .trim_matches(['(', ')'])
             .split_whitespace();
         let name = fields.next().ok_or("missing DSPF pin")?;
-        let id = net.id(if name.eq_ignore_ascii_case(ground) {
-            "0"
-        } else {
-            name
-        })?;
+        let id = net.dspf_node(name, ground, reduction)?;
         net.ports.insert(id);
         if cmd.eq_ignore_ascii_case("*|I") {
             net.add_pin(pins::Pin {
@@ -286,16 +359,8 @@ fn dspf(s: &str, ground: &mut String, owner: &mut Option<String>, net: &mut Netw
     if w.next().is_some() {
         return Err("unexpected RC fields".into());
     }
-    let p = net.id(if p.eq_ignore_ascii_case(ground) {
-        "0"
-    } else {
-        p
-    })?;
-    let n = net.id(if n.eq_ignore_ascii_case(ground) {
-        "0"
-    } else {
-        n
-    })?;
+    let p = net.dspf_node(p, ground, reduction)?;
+    let n = net.dspf_node(n, ground, reduction)?;
     net.add(r, p, n, x)
 }
 #[derive(Default, PartialEq)]
@@ -315,6 +380,8 @@ struct Spef {
     owner: String,
     delimiter: Option<char>,
     net_index: u64,
+    pin_start: usize,
+    resistor_start: usize,
     // SPEF can list a coupling in both incident nets. Counts preserve
     // multiple equal-valued physical capacitors within a single net.
     couplings: HashMap<(u32, u32, u64), (u64, usize)>,
@@ -379,6 +446,8 @@ impl Spef {
                 self.owner = self
                     .name(w.next().ok_or("missing *D_NET name")?)?
                     .to_ascii_lowercase();
+                self.pin_start = net.pins.len();
+                self.resistor_start = net.resistors.len();
                 self.net_index += 1;
                 self.inside_net = true;
                 self.section = Section::Other;
@@ -386,6 +455,12 @@ impl Spef {
             "*END" => {
                 if !self.inside_net {
                     return Err("unexpected *END".into());
+                }
+                if net.resistors.len() == self.resistor_start && net.pins.len() > self.pin_start {
+                    let owner = net.id(&self.owner)?;
+                    for pin in &net.pins[self.pin_start..] {
+                        net.aliases.insert(pin.node, owner);
+                    }
                 }
                 self.inside_net = false;
                 self.section = Section::Other;

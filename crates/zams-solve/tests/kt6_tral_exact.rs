@@ -4,6 +4,8 @@ mod archived_deck;
 mod json;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
+#[path = "support/tier2.rs"]
+mod tier2;
 
 #[path = "support/psp_chain.rs"]
 mod psp_chain;
@@ -57,9 +59,14 @@ impl Edges {
         list.push(step.start + (step.end - step.start) * (0.6 - a) / (b - a));
     }
 }
-fn chain_run(d: &SpiceDeck, on: bool) -> (f64, [f64; 2]) {
+fn chain_run(d: &SpiceDeck, on: bool, workers: usize, trace: &mut Vec<u64>) -> (f64, [f64; 2]) {
     let start = Instant::now();
-    let mut sim = simulator(d, on);
+    let mut cfg = d.transient_config().unwrap();
+    cfg.osdi_workers = workers;
+    cfg.tral = on.then(TralConfig::default);
+    cfg.sparse_lu_mode = SparseLuMode::CrossStageRefactor;
+    assert_eq!(cfg.method, Method::SpiceTrap);
+    let mut sim = Simulator::new(unsafe { d.build_circuit() }.unwrap(), cfg, vec![], true).unwrap();
     let (input, output) = (
         sim.circuit.node("n0").unwrap(),
         sim.circuit.node("n500").unwrap(),
@@ -69,6 +76,8 @@ fn chain_run(d: &SpiceDeck, on: bool) -> (f64, [f64; 2]) {
     assert!((stop - 45e-9).abs() <= f64::EPSILON * stop);
     while sim.time < stop {
         let (s, _) = sim.step(stop).unwrap();
+        trace.extend([s.middle.to_bits(), s.end.to_bits()]);
+        trace.extend(s.stage.iter().chain(s.last.iter()).map(|v| v.to_bits()));
         a.observe(&s, input);
         b.observe(&s, output);
     }
@@ -76,7 +85,7 @@ fn chain_run(d: &SpiceDeck, on: bool) -> (f64, [f64; 2]) {
     let stats = sim.tral_stats();
     let delays = [b.rise[0] - a.rise[0], b.fall[0] - a.fall[0]];
     println!(
-        "1k MOS TRAL={on} wall={wall:.9}s delays={delays:?} accepted={} rejected={} {stats:?}",
+        "1k MOS {workers}T TRAL={on} wall={wall:.9}s delays={delays:?} accepted={} rejected={} {stats:?}",
         sim.stats.accepted, sim.stats.rejected
     );
     if on {
@@ -86,7 +95,7 @@ fn chain_run(d: &SpiceDeck, on: bool) -> (f64, [f64; 2]) {
             stats.active_evals + stats.latent_hits
         );
         println!(
-            "skipped {:.9}%",
+            "TRAL latent hit rate {:.9}%",
             100. * stats.latent_hits as f64 / stats.total_device_evals as f64
         );
     }
@@ -118,6 +127,8 @@ fn live_klu() -> f64 {
     let start = Instant::now();
     let out = Command::new(binary)
         .env("OMP_NUM_THREADS", "1")
+        .env("TMPDIR", env!("CARGO_TARGET_TMPDIR"))
+        .arg("-n")
         .arg("-b")
         .arg(&input)
         .output()
@@ -141,8 +152,31 @@ fn median(mut a: [f64; 3]) -> f64 {
 }
 
 #[test]
+fn tier2_rejects_missing_bundle() {
+    tier2::assert_missing_bundle_fails("tier2_gate1_chain");
+}
+
+// Keep the manual --ignored benchmark and opt in at runtime for release CI.
+#[test]
+fn tier2_gate1_chain() {
+    if tier2::required() {
+        gate1_chain();
+    }
+}
+
+#[test]
 #[ignore = "requires third_party/osdi toolchain"]
 fn gate1_chain() {
+    tier2::check_bundle(
+        &osdi_dir::osdi_dir(),
+        &[
+            "local/bin/ngspice",
+            "osdi/psp103.osdi",
+            "oracle/decks/psp103_1kmos_chain.sp",
+            "oracle/models/ihp_sg13g2_lv_flat_tt.mod",
+            "oracle/golden/psp103_1kmos_bench.json",
+        ],
+    );
     let _lock = BENCH.lock().unwrap_or_else(|e| e.into_inner());
     let d = deck("psp103_1kmos_chain");
     let g = golden("psp103_1kmos_bench");
@@ -153,10 +187,22 @@ fn gate1_chain() {
     );
     let mut on = [0.; 3];
     let mut live = [0.; 3];
+    let mut off = [0.; 3];
+    let mut traces = [Vec::new(), Vec::new()];
     let mut measured = None;
     for i in 0..3 {
         let delays;
-        (on[i], delays) = chain_run(&d, true);
+        for t in &mut traces {
+            t.clear();
+        }
+        let off_delays;
+        (off[i], off_delays) = chain_run(&d, false, 1, &mut traces[0]);
+        live[i] = live_klu();
+        println!("ngspice-47 KLU 1T {:.9}s", live[i]);
+        (on[i], delays) = chain_run(&d, true, 1, &mut traces[1]);
+        for (x, y) in delays.into_iter().zip(off_delays) {
+            assert!((x / y - 1.).abs() <= 0.005);
+        }
         assert_eq!(*measured.get_or_insert(delays), delays);
         for (v, key) in delays
             .into_iter()
@@ -166,21 +212,24 @@ fn gate1_chain() {
             println!("{key} error={:.9}%", 100. * e);
             assert!(e.abs() < 0.001);
         }
-        live[i] = live_klu();
-        println!("ngspice-47 KLU 1T {:.9}s", live[i]);
     }
-    let (off, off_delays) = chain_run(&d, false);
-    for (on, off) in measured.unwrap().into_iter().zip(off_delays) {
-        assert!((on / off - 1.).abs() <= 0.005);
+    for (on, expected) in [false, true].into_iter().zip(traces) {
+        let mut actual = Vec::new();
+        chain_run(&d, on, 20, &mut actual);
+        assert!(expected == actual, "1T/20T trajectory mismatch TRAL={on}");
     }
+    let (off, on, klu) = (median(off), median(on), median(live));
+    println!("1T median / KLU off={} on={}", off / klu, on / klu);
+    assert!(off / klu <= 0.90 && on / klu <= 0.50);
+    if !cfg!(debug_assertions) {
+        assert!(on <= 10.0, "TRAL ON 1T median {on:.3}s exceeds 10s");
+        assert!(off <= 28.0, "TRAL OFF 1T median {off:.3}s exceeds 28s");
+    }
+    let [rise, fall] = measured.unwrap();
     println!(
-        "medians TRAL {:.9}s KLU {:.9}s speedup vs KLU {:.6}x vs OFF {:.6}x",
-        median(on),
-        median(live),
-        median(live) / median(on),
-        off / median(on)
+        "TIER2 check=gate1_chain workers=1,20 trajectory_equal=true rise_s={rise:e} fall_s={fall:e} off_s={off:.6} on_s={on:.6} klu_s={klu:.6} off_ratio={:.6} on_ratio={:.6}",
+        off / klu, on / klu
     );
-    assert!(median(on) <= 10.);
 }
 
 fn quadratic_capacitor(case: &str) -> std::path::PathBuf {
@@ -338,6 +387,8 @@ fn affine_charge_wakes_at_age_radius_and_final_sync() {
         .unwrap();
     let config = Config {
         method: Method::SpiceTrap,
+        // Place the first anchor at v=0 while keeping adaptive LTE active.
+        min_step: h,
         initial_step: h,
         max_step: h,
         tral: Some(TralConfig {

@@ -1,6 +1,6 @@
 mod diff_stb;
 use super::*;
-use zams_solve::{AcSweep, Complex64, Node, GROUND};
+use zams_solve::{AcSweep, Complex64, Node, StabilityPoint, GROUND};
 
 pub(super) fn sweep_override(flags: &Flags) -> bool {
     ["--start", "--stop", "--points", "--scale"]
@@ -8,7 +8,7 @@ pub(super) fn sweep_override(flags: &Flags) -> bool {
         .any(|k| flags.contains_key(*k))
 }
 
-pub(super) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> Result<Vec<f64>> {
+pub(crate) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> Result<Vec<f64>> {
     let (card, grid) = match command {
         "ac" => (deck.ac, "ac"),
         "xf" => deck
@@ -17,7 +17,7 @@ pub(super) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> 
             .as_ref()
             .map_or((deck.ac, "ac"), |xf| (Some(xf.1), "xf")),
         "sp" => (deck.rf.sweep, "sp"),
-        "hbxf" | "hbnoise" | "qpac" | "qpxf" => deck
+        "hbxf" | "hbnoise" | "pnoise" | "qpac" | "qpxf" => deck
             .rf
             .hb_readouts
             .get(command)
@@ -33,7 +33,7 @@ pub(super) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> 
         flags,
         card,
         deck.grids.get(grid),
-        matches!(command, "xf" | "hbnoise"),
+        matches!(command, "xf" | "hbnoise" | "stb"),
     )?;
     if frequencies.is_empty() {
         return Err("empty frequency grid".into());
@@ -180,9 +180,14 @@ pub(super) fn run(
         }
         "stb" => {
             let probe = stb_probe(deck, flags)?;
-            let points =
-                c.directed_stb_sweep_with_workers(&freqs, probe, workers, &Backend::Auto)?;
-            stability_table(&points, table)
+            table.columns(
+                std::iter::once("frequency_hz")
+                    .chain(STB_COLUMNS)
+                    .map(str::to_owned),
+            )?;
+            StabilityTrace::default().directed_batch(&c, &freqs, probe, workers, |hz, row| {
+                table.row(&format!("{hz},{}", format_stb_fields(row, table.json)));
+            })
         }
         "noise" => {
             let card = deck.noise.as_ref();
@@ -420,18 +425,13 @@ fn periodic_stb(
     Ok(())
 }
 
-fn stability_table(points: &[zams_solve::StabilityPoint], table: &mut Table) -> Result<()> {
-    table.columns(
-        std::iter::once("frequency_hz")
-            .chain(STB_COLUMNS)
-            .map(str::to_owned),
-    )?;
-    let mut trace = StabilityTrace::default();
-    for s in points {
-        let fields = trace.fields(s.frequency_hz, s.return_ratio, table.json)?;
-        table.row(&format!("{},{fields}", s.frequency_hz));
-    }
-    Ok(())
+fn format_stb_fields(row: [Option<f64>; 8], json: bool) -> String {
+    row.map(|v| match v {
+        Some(v) => v.to_string(),
+        None if json => "null".into(),
+        None => String::new(),
+    })
+    .join(",")
 }
 
 pub(super) const STB_COLUMNS: [&str; 8] = [
@@ -447,55 +447,193 @@ pub(super) const STB_COLUMNS: [&str; 8] = [
 
 #[derive(Default)]
 pub(super) struct StabilityTrace {
+    // Frequency, linear magnitude and unwrapped phase on the requested grid.
     previous: Option<(f64, f64, f64)>,
+    phase: Option<f64>,
+    last_point: Option<StabilityPoint>,
+}
+
+fn needs_refinement(a: Complex64, b: Complex64) -> bool {
+    let (x, y) = (a.abs(), b.abs());
+    // At a zero the phase is undefined and unwrap_phase starts a new trace.
+    x > 0.
+        && y > 0.
+        // The directed numerator subtracts two injection responses.
+        // In reciprocal networks both gains can be just roundoff.
+        && x.max(y) > 8. * f64::EPSILON
+        && (x > 2. * y
+            || y > 2. * x
+            || (a.im.atan2(a.re) - b.im.atan2(b.re)).cos() < std::f64::consts::FRAC_1_SQRT_2)
 }
 
 impl StabilityTrace {
+    pub(super) fn directed_batch(
+        &mut self,
+        circuit: &Circuit,
+        hz: &[f64],
+        probe: &str,
+        workers: usize,
+        mut emit: impl FnMut(f64, [Option<f64>; 8]),
+    ) -> Result<()> {
+        // A DC point alone cannot distinguish a small phase lead from a
+        // multi-pole lag. Follow the phase up to the first requested point
+        // on a logarithmic grid. Only requested points can bracket margins.
+        const DECADES: i32 = 12;
+        const PER_DECADE: i32 = 16;
+        let mut grid = Vec::new();
+        if let Some(&first) = hz.first().filter(|&&f| self.last_point.is_none() && f > 0.) {
+            grid.push(0.);
+            grid.extend(
+                (1..=DECADES * PER_DECADE)
+                    .rev()
+                    .map(|i| first * 10_f64.powf(-f64::from(i) / f64::from(PER_DECADE)))
+                    .filter(|&f| f > 0. && f < first),
+            );
+        }
+        let count = grid.len();
+        let sweep = if count == 0 {
+            hz
+        } else {
+            grid.extend_from_slice(hz);
+            &grid
+        };
+        let solve = |grid: &[f64]| {
+            circuit.directed_stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)
+        };
+        let (points, warmup) = match solve(sweep) {
+            // A loop with a pole at the origin can have no finite DC gain.
+            Err(_) if count > 0 => (solve(&sweep[1..])?, count - 1),
+            result => (result?, count),
+        };
+        // In a chunked sweep the first interval starts in the previous batch.
+        let mut intervals = Vec::with_capacity(points.len());
+        if let (Some(left), Some(&right)) = (self.last_point, points.first()) {
+            intervals.push((left, right));
+        }
+        intervals.extend(points.windows(2).map(|w| (w[0], w[1])));
+        let mut history = points[..warmup].to_vec();
+        // Probe every midpoint: even similar endpoint gains can hide
+        // a full turn. Batch the recursive bisections by depth so each
+        // level shares one linearization across all active intervals.
+        const MAX_DEPTH: usize = 24;
+        // Always allow the initial midpoint on every sweep interval.
+        let mut budget = intervals.len() + 8192;
+        for depth in 0..=MAX_DEPTH {
+            if intervals.is_empty() {
+                break;
+            }
+            // Subtracting the two injections in a reciprocal bridge can
+            // amplify roundoff. If refinement fails and even the largest
+            // sampled gain is negligible, don't unwrap turns from that noise.
+            if (depth == MAX_DEPTH || intervals.len() > budget)
+                && self
+                    .last_point
+                    .iter()
+                    .chain(&points)
+                    .chain(&history)
+                    .all(|p| p.return_ratio.abs() <= f64::EPSILON.sqrt())
+            {
+                history.clear();
+                break;
+            }
+            let mut midpoints = Vec::with_capacity(intervals.len());
+            for (left, right) in &intervals {
+                let (lo, hi) = (left.frequency_hz, right.frequency_hz);
+                let mid = lo + (hi - lo) / 2.;
+                if depth == MAX_DEPTH || budget == 0 || !(lo < mid && mid < hi) {
+                    return Err(format!(
+                        "unresolved STB phase between {lo} and {hi} Hz: refinement limit"
+                    )
+                    .into());
+                }
+                budget -= 1;
+                midpoints.push(mid);
+            }
+            let mut next = Vec::new();
+            for ((left, right), mid) in intervals.into_iter().zip(solve(&midpoints)?) {
+                history.push(mid);
+                // A steep flank can be adjacent to a nearly symmetric
+                // interval spanning the peak. Probe both children again.
+                if needs_refinement(left.return_ratio, mid.return_ratio)
+                    || needs_refinement(mid.return_ratio, right.return_ratio)
+                {
+                    if left.return_ratio.abs() > 0. {
+                        next.push((left, mid));
+                    }
+                    if right.return_ratio.abs() > 0. {
+                        next.push((mid, right));
+                    }
+                }
+            }
+            intervals = next;
+        }
+        history.sort_by(|a, b| a.frequency_hz.total_cmp(&b.frequency_hz));
+        // Merge in frequency order. Hidden samples guide phase only, so the
+        // requested grid still determines both rows and margin brackets.
+        let mut history = history.into_iter().peekable();
+        for point in points.into_iter().skip(warmup) {
+            while let Some(mid) = history.next_if(|p| p.frequency_hz < point.frequency_hz) {
+                self.unwrap_phase(mid.return_ratio);
+            }
+            emit(
+                point.frequency_hz,
+                self.sample(point.frequency_hz, point.return_ratio)?,
+            );
+            self.last_point = Some(point);
+        }
+        Ok(())
+    }
+
+    fn unwrap_phase(&mut self, gain: Complex64) -> f64 {
+        let mut phase = gain.im.atan2(gain.re).to_degrees();
+        if gain.re == 0. && gain.im == 0. {
+            self.phase = None;
+            return phase;
+        }
+        if let Some(last) = self.phase {
+            phase -= 360. * ((phase - last + 180.) / 360.).floor();
+        } else if phase == 180. {
+            phase = -180.;
+        }
+        self.phase = Some(phase);
+        phase
+    }
+
     fn fields(&mut self, hz: f64, gain: Complex64, json: bool) -> Result<String> {
-        Ok(self
-            .sample(hz, gain)?
-            .map(|v| match v {
-                Some(v) => v.to_string(),
-                None if json => "null".into(),
-                None => String::new(),
-            })
-            .join(","))
+        Ok(format_stb_fields(self.sample(hz, gain)?, json))
     }
 
     pub(super) fn sample(&mut self, hz: f64, gain: Complex64) -> Result<[Option<f64>; 8]> {
-        let [_, re, im, mag, mut phase] = phasor_row(hz, gain);
+        let (re, im, mag) = (gain.re, gain.im, gain.abs());
         if !mag.is_finite() {
             return Err(format!("non-finite STB magnitude at {hz} Hz").into());
         }
+        let phase = self.unwrap_phase(gain);
         let mut margins = [None; 4];
-        if mag > 0. {
+        let (last_hz, last_mag, last_phase) = self.previous.unwrap_or((hz, mag, phase));
+        // Attribute each crossing to its right-hand row, counting a
+        // crossing exactly on a grid point only on arrival.
+        let fraction = |left: f64, right: f64, target: f64| {
+            if right == target && (self.previous.is_none() || left != target) {
+                Some(1.)
+            } else if left.min(right) < target && target < left.max(right) {
+                Some((target - left) / (right - left))
+            } else {
+                None
+            }
+        };
+        let frequency = |u: f64| {
+            if u == 1. {
+                hz
+            } else if last_hz == 0. {
+                u * hz
+            } else {
+                (last_hz.ln() + u * (hz.ln() - last_hz.ln())).exp()
+            }
+        };
+        if last_mag > 0. && mag > 0. {
+            let last_db = 20. * last_mag.log10();
             let db = 20. * mag.log10();
-            if phase == 180. {
-                phase = -180.;
-            }
-            let (last_hz, last_db, last_phase) = self.previous.unwrap_or((hz, db, phase));
-            if self.previous.is_some() {
-                phase = last_phase + (phase - last_phase + 180.).rem_euclid(360.) - 180.;
-            }
-            // Interpolate dB and unwrapped phase against log frequency.
-            // Attribute each crossing to its right-hand row, counting a
-            // crossing exactly on a grid point only on arrival.
-            let fraction = |left: f64, right: f64, target: f64| {
-                if right == target && (self.previous.is_none() || left != target) {
-                    Some(1.)
-                } else if left.min(right) < target && target < left.max(right) {
-                    Some((target - left) / (right - left))
-                } else {
-                    None
-                }
-            };
-            let frequency = |u: f64| {
-                if u == 1. {
-                    hz
-                } else {
-                    (last_hz.ln() + u * (hz.ln() - last_hz.ln())).exp()
-                }
-            };
             if let Some(u) = fraction(last_db, db, 0.) {
                 margins[0] = Some(frequency(u));
                 margins[1] = Some(180. + last_phase + u * (phase - last_phase));
@@ -505,10 +643,20 @@ impl StabilityTrace {
                 margins[2] = Some(frequency(u));
                 margins[3] = Some(-(last_db + u * (db - last_db)));
             }
-            self.previous = Some((hz, db, phase));
         } else {
-            self.previous = None;
+            // At a notch neither dB nor phase is defined. Interpolate the
+            // magnitude linearly and use the phase of the nonzero phasor.
+            if let Some(u) = fraction(last_mag, mag, 1.) {
+                margins[0] = Some(frequency(u));
+                margins[1] = Some(180. + if mag == 0. { last_phase } else { phase });
+            }
+            // An exact phase crossing on arrival needs no interpolation.
+            if mag > 0. && phase.abs() % 360. == 180. {
+                margins[2] = Some(hz);
+                margins[3] = Some(-20. * mag.log10());
+            }
         }
+        self.previous = Some((hz, mag, phase));
         let [unity, pm, crossing, gm] = margins;
         Ok([
             Some(re),
@@ -525,4 +673,45 @@ impl StabilityTrace {
 
 fn phasor_row(hz: f64, z: Complex64) -> [f64; 5] {
     [hz, z.re, z.im, z.abs(), z.im.atan2(z.re).to_degrees()]
+}
+
+#[cfg(test)]
+#[test]
+fn unity_crossings_on_both_sides_of_an_exact_notch() -> Result<()> {
+    let mut trace = StabilityTrace::default();
+    trace.sample(1., Complex64::new(0., -2.))?;
+    let falling = trace.sample(4., Complex64::default())?;
+    let rising = trace.sample(16., Complex64::new(0., 2.))?;
+    for (row, hz, pm) in [(falling, 2., 90.), (rising, 8., 270.)] {
+        assert!((row[4].unwrap() - hz).abs() < 1e-14);
+        assert_eq!(row[5..], [Some(pm), None, None]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn exact_crossings_after_zero_gain_count_only_on_arrival() -> Result<()> {
+    let mut trace = StabilityTrace::default();
+    trace.sample(0., Complex64::default())?;
+    let gain = Complex64::new(-1., 0.);
+    let row = trace.sample(1., gain)?;
+    assert_eq!(row[4..], [Some(1.), Some(0.), Some(1.), Some(0.)]);
+    assert_eq!(trace.sample(2., gain)?[4..], [None; 4]);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn phase_history_does_not_create_out_of_band_crossings() -> Result<()> {
+    let mut trace = StabilityTrace::default();
+    for angle in [0.0_f64, -90., -170., -210.] {
+        let (im, re) = angle.to_radians().sin_cos();
+        trace.unwrap_phase(Complex64::new(re, im));
+    }
+    let row = trace.sample(100., Complex64::new(0., 1.))?;
+    assert_eq!(row[3..], [Some(-270.), Some(100.), Some(-90.), None, None]);
+    trace.sample(101., Complex64::default())?;
+    assert_eq!(trace.sample(102., Complex64::new(1., 1.))?[3], Some(45.));
+    Ok(())
 }

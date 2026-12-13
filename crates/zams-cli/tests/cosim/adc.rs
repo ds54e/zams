@@ -234,6 +234,37 @@ fn adc_spectrum_rejects_unknowns_and_bad_apertures() {
 }
 
 #[test]
+fn hann_idle_pattern_has_no_in_band_conversion_metrics() {
+    let (b, _) = bench();
+    b.put(
+        "map.json",
+        &MAP.replace("\"bin\":15", "\"bin\":3,\"osr\":2,\"harmonics\":2"),
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module dut(output reg ready=0, output reg code=0);
+initial repeat (64) begin code=~code; #2 ready=1; #2 ready=0; end
+endmodule",
+    );
+    let run = |threads| {
+        let args = [
+            "mc",
+            "--analysis",
+            "cosim",
+            "--runs",
+            "2",
+            "--threads",
+            threads,
+        ];
+        success(b.run(&[&args[..], INPUT].concat()))
+    };
+    let csv = run("1");
+    assert_eq!(csv.matches(",unresolved,,,,,").count(), 2, "{csv}");
+    assert_eq!(run("20"), csv);
+}
+
+#[test]
 fn adc_spectrum_failed_mc_row_preserves_schema() {
     let (b, sv) = bench();
     b.put(

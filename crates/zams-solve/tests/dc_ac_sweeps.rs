@@ -94,7 +94,7 @@ fn diode_conductance_and_differential_charge_at_dc_bias() -> Result<()> {
         b.nonlinear_capacitor(NonlinearCapacitor::new(p, GROUND, 1e-9, 4e-9));
         let c = b.build()?;
         let branch = c.branch("v1").unwrap().0;
-        let gd = 1e-12 / 0.025 * (bias / 0.025).exp();
+        let gd = 1e-12 / 0.025 * (bias / 0.025).exp() + 1e-12;
         let cd = 1e-9 + 3. * 4e-9 * bias * bias;
         for point in c.ac_sweep(&deck.ac.unwrap(), &Backend::Auto)? {
             close(point.x[branch].re, -gd);

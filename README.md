@@ -1,8 +1,10 @@
 # zams
 
-**0.2.0 · Cycles #1–#25 · Linux x86_64 · verified on Rust 1.100.0**
+**0.2.0 · v0.3.0 in preparation · verified on Linux x86_64 with Rust 1.100.0**
 
 zams is a pure-Rust SPICE solver for analog and mixed-signal circuits. It can run a netlist on its own, load Verilog-A compact models through OSDI, or close a feedback loop with a SystemVerilog controller.
+
+[Limits](docs/limits.md) · [Provenance](docs/provenance.md) · [v0.3.0 roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## Quick Start
 
@@ -10,7 +12,7 @@ Once built, the pure-Rust solver takes less than 10 seconds to compute the stabi
 
 ```sh
 cargo build --release --locked
-./target/release/zams --version  # zams 0.2.0
+./target/release/zams --version  # zams 0.3.0
 ./target/release/zams floquet --netlist crates/zams-cli/examples/floquet_rc.sp --period 1n --seam x3,x0 --cells 4
 ```
 
@@ -28,9 +30,37 @@ The run writes `cosim.xwf2` and `cosim.events`. For another run, choose fresh pa
 
 To install `zams` on your Cargo binary path from a fresh clone, run `cargo install --locked --path crates/zams-cli`.
 
+## Linux release binaries
+
+The [release workflow](.github/workflows/release.yml) builds and tests the CLI on native x86_64 and aarch64 Linux runners. The archives include license notices. Install simulators and PDK models separately.
+
+Once v0.3.0 is published, download the tarball for your architecture and `SHA256SUMS` from the [same release](https://github.com/ds54e/zams/releases). In the download directory, run the following commands with Bash and GNU coreutils.
+
+```bash
+set -euo pipefail
+tag=v0.3.0
+asset="zams-$tag-linux-$(uname -m).tar.gz"
+awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
+tar -xzf "$asset" zams
+install -Dm755 zams "$HOME/.local/bin/zams"
+"$HOME/.local/bin/zams" --version
+```
+
+In GitHub Actions, the [setup-zams action](.github/actions/setup-zams/action.yml) selects the runner architecture, verifies the archive and adds `zams` to the path for later steps. After publication, pin the release tag explicitly.
+
+```yaml
+steps:
+  - uses: ds54e/zams/.github/actions/setup-zams@v0.3.0
+    with:
+      version: v0.3.0
+  - run: zams --version
+```
+
+For an independent checksum pin, pass the expected 64-digit hexadecimal digest for that architecture as the `sha256` input. The action always checks the release's `SHA256SUMS`.
+
 ## Release scope
 
-The [changelog](CHANGELOG.md) covers Cycles #12–#25 and the 0.2.0 feature freeze. Use the following maturity levels when choosing a workflow.
+The [changelog](CHANGELOG.md) groups the draft v0.3.0 highlights and the shipped 0.2.0 changes by capability. Use the following maturity levels when choosing a workflow.
 
 | Maturity | Workflows | What to expect |
 | --- | --- | --- |
@@ -38,16 +68,16 @@ The [changelog](CHANGELOG.md) covers Cycles #12–#25 and the 0.2.0 feature free
 | **experimental** | Two-tone and autonomous harmonic balance, envelope analysis, mismatch projections, solver flicker noise and pole-zero extraction | Check convergence and compare with a reference circuit before relying on a new model or operating range. |
 | **experimental** | VPI synchronization at 1 fs, multi-island co-simulation, real-number and EEnet ports, cross-backend restore and FST export | Pin the simulator version and retain the XWF2 recording and event log for comparison. |
 
-## Analysis and dialect support, Cycles #1–#25
+## Analysis and dialect support
 
 | Analysis | Supported inputs and results |
 | --- | --- |
 | DC and small signal | `.op` computes the operating point, `.dc` sweeps a source, and `.ac` gives the complex response about the bias point. `.xf` gives gain from each independent source to a selected output. |
-| Noise, stability and sensitivity | `.noise` gives output and input-referred spectra. `.stb` measures loop gain and stability margins at a directed probe. `.sens` computes DC and AC adjoint sensitivities. The Rust solver exposes `Circuit::pole_zero` for lumped circuits. The CLI has no `.pz` card. |
+| Noise, stability and sensitivity | `.noise` gives output and input-referred spectra. `.stb` measures loop gain and stability margins at a directed probe. `.sens` computes DC and AC adjoint sensitivities. Use `zams pz` with a `.pz` card to extract poles and zeros for lumped circuits. |
 | Ports and networks | `.sp` computes scattering parameters and two-port noise and stability metrics. Import Touchstone `.s1p` through `.s16p`. Use `--mixed-mode` for the mixed-mode scattering matrix (`S_mm`) with Sdd, Sdc, Scd and Scc blocks. Touchstone v1 export uses physical ports. |
 | Transient | `.tran` integrates the circuit. `sim --save-state` and `--restart` save and resume an analog run with an XAMSCKP2 checkpoint. |
 | Monte Carlo | Use `zams mc` for seeded DC, transient, AC, stability or co-simulation trials. Spectre statistics blocks support process and mismatch variation, including `correlate` across parameters or instances. |
-| Mismatch | `dcmatch` and `acmatch` project statistical variation onto DC and AC outputs. `tranmatch` estimates crossing or delay spread and `stbmatch` estimates stability margin spread. |
+| Mismatch | `dcmatch` and `acmatch` project statistical variation onto DC and AC outputs. `tranmatch` estimates crossing or delay spread, `stbmatch` estimates stability margin spread and `hbmatch` estimates harmonic spread. |
 | Shooting | `pss` finds a forced or autonomous periodic orbit. `pac` measures small-signal frequency conversion and `pnoise` computes periodic white noise or oscillator phase noise. For PXF, use the harmonic-balance readout below. |
 | Harmonic balance | Single-tone `hb` reports the spectrum and THD. Use `--tones` for two-tone mixing and `--envelope` for modulated carriers. Spectre `hbac`, `hbxf` and `hbnoise` select conversion gain, periodic transfer and periodic noise. Use `zams hb --pxf` for unit-source gains. `zams rf --engine hb` measures compression, IIP3 and noise figure (NF). |
 | Transmission lines | SPICE O cards accept LTRA models for distributed lines. Multiconductor transmission lines (MTL) support up to four signal conductors and frequency-domain RLGC models with Djordjevic-Sarkar dielectric dispersion. The front end accepts Spectre `mtline` and HSPICE W cards. |
@@ -55,11 +85,52 @@ The [changelog](CHANGELOG.md) covers Cycles #12–#25 and the 0.2.0 feature free
 | Mixed signal | `cosim` supports event-driven and sampled exchange, explicit analog islands, checkpoint replay, ADC spectra, jitter and power measurements. Use `--tick 1fs --sync vpi` on Unix with a C compiler and a simulator with 1 fs precision. |
 | Waveforms and parasitics | `zams wave eye` measures an NRZ eye from a `XEZIMWF2` recording. Use `--cdr pll` for recovered timing and `--target-ber` for a fitted eye opening. Add `--fst-out` to `cosim` for GTKWave or Surfer. `zams rc --reduce` applies TICER RC reduction to DSPF or SPEF extractions. |
 
-**Model limits.** The CLI periodic noise path requires white sources. The solver has separate experimental APIs for flicker noise. Lossy coupled lines need a shared modal basis for transient analysis. A LAPLACE pole at the origin requires feedback that gives a regular DC operating point.
+**Model limits.** Periodic noise uses white sources by default. Use `flicker=yes` on `.pnoise` or `.hbnoise` to include flicker noise. Lossy coupled lines need a shared modal basis for transient analysis. A LAPLACE pole at the origin requires feedback that gives a regular DC operating point.
 
 The front-end guide gives deck syntax, terminal order, and working commands. The Floquet guide covers periodic forcing, sidebands, and the sampled-noise readout. [SPICE and Spectre guide](crates/zams-cli/examples/spice-front.md) · [Floquet and shooting examples](crates/zams-cli/examples/floquet.md)
 
 ## Measured performance and accuracy
+
+### Reproduce the public benchmark
+
+The benchmark compares simulations with open PDK models. It contains no measured silicon data. [Coverage and accuracy limits](docs/limits.md)
+
+Run `./scripts/zams-bench.sh --verify` to check the [published results](docs/status.md).
+To measure a new run, point `ZAMS_OSDI_DIR` at the absolute path of a trusted
+[two-kit certification bundle](crates/zams-cli/tests/silicon_corpus/README.md).
+It must include SG13G2 and SKY130 model cards, PSP103 and either Berkeley
+BSIM4 ECL or its offline build inputs. Use Python 3, a C compiler, a populated
+Cargo cache and ngspice-47 with KLU and OSDI. The runner uses a temporary
+PDK cache. It checks the ngspice version and KLU log on live runs.
+
+```sh
+./scripts/zams-bench.sh --out target/bench --format json
+./scripts/zams-bench.sh --out target/bench --verify
+```
+
+Omit `--out` to regenerate `docs/status.md`, `status.json`, `timings.json` and
+`status.sha256`. The Markdown footer hashes all preceding bytes and the
+sidecar covers all three files. Only the timing file and its checksum depend
+on exact wall times. The script builds both release binaries offline.
+Set `NGSPICE` or `VACASK` to override executable discovery. An absent VACASK
+is recorded as a skip. A failed comparison, missing required kit or missed
+deliberate fault makes the run fail.
+
+The shared divider sweep compares all available engines. The foundry suite
+checks 60 circuits at 1 and 20 threads and compares DC and transient voltages
+with ngspice. Simulator timings include startup and output, with one run per
+circuit. Each mismatch benchmark uses the ratio of median process times over
+three paired runs of the same deck. The MC scalar is DC voltage, AC magnitude,
+rising crossing time, unity-gain frequency or first harmonic magnitude.
+The self-check injects voltage, grid, non-finite, truncation, speed and σ faults.
+
+Add `--tier-b` for the [first-party predictive manifest](crates/zams-cli/src/bin/bench/tier-b/manifest.csv).
+It tests a synthetic MOS1 inverter and a 6T SRAM write and hold. These
+**zero-silicon predictive** checks run separately after publication and write
+only under `tier-b/` in the output directory. They never enter Tier-A foundry
+counts, hashes or exit status.
+
+### Earlier measurements
 
 The chain and ring use the IHP SG13G2 PSP103 model. Both chain timing ratios use the same single-thread ngspice-47 KLU baseline.
 
@@ -84,9 +155,9 @@ In separate development runs, Valgrind reported zero errors and no definitely or
 | [zams-detmath](crates/zams-detmath/) | Deterministic math kernels for compact models |
 | [zams-cli](crates/zams-cli/) | Netlist front ends, simulation, waveform queries and co-simulation |
 
-Public CI runs formatting, Clippy, workspace tests and the KT-5b Icarus VPI oracle on Rust 1.100.0. It checks the CLI version, 16 decaying Floquet modes, the SAR code and three 1 fs clock-recovery measurements. It also compares live and offline FST exports byte for byte. A separate stable-toolchain job reports compatibility. [Public CI workflow](.github/workflows/public-ci.yml)
+Public CI runs formatting, Clippy, workspace tests and the KT-5b Icarus VPI oracle on Rust 1.100.0. It checks the CLI version, benchmark checksums, 16 decaying Floquet modes, the SAR code and three 1 fs clock-recovery measurements. It also compares live and offline FST exports byte for byte. [Public CI workflow](.github/workflows/public-ci.yml)
 
-For silicon comparisons, `./scripts/setup_osdi_toolchain.sh` fetches and verifies the pinned OpenVAF, ngspice-47 and IHP SG13G2 inputs. Use `--check-only` to verify an existing bundle, then run `./scripts/check_release.sh` with a populated Cargo cache for the full release checks. [Toolchain manifest](docs/phase1_toolchain_manifest.md)
+For local model builds, `./scripts/setup_osdi_toolchain.sh` verifies pinned OpenVAF, ngspice-47 and IHP SG13G2 inputs and builds PSP103 and Berkeley BSIM4. Use `--check-only` to verify an existing toolchain. For `./scripts/check_release.sh`, point `ZAMS_OSDI_DIR` at a complete bundle with archived SG13G2 fixtures and the SG13G2 and SKY130 certification inputs. [Required inputs and reproduction steps](docs/provenance.md)
 
 ## Compile, simulate and sweep corners
 
@@ -131,4 +202,4 @@ With the Tier 2 bundle installed, run both live CLI regression tests using `ZAMS
 
 ## License
 
-Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for external toolchain and PDK license terms.
+Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)). See [third-party notices](THIRD_PARTY_NOTICES.md), [file annotations](REUSE.toml) and [license texts](LICENSES/).

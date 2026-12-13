@@ -1,0 +1,39 @@
+# Simulation limits
+
+## Interpreting the benchmark
+
+The [published results](status.md) compare simulators using open PDK models.
+They provide no measured silicon data or foundry sign-off. The 60 cases use
+30 circuits per kit at the typical corner and 27 °C. SG13G2 uses 1.2 V and
+SKY130 uses 1.8 V. A different process corner, temperature, load or time
+step needs a new comparison.
+
+| Check | What it establishes |
+| --- | --- |
+| DC and transient | For 40 circuits the ngspice-47 comparison checks output voltage on the specified grid with a 2 mV absolute limit. Peaks between samples can be missed. |
+| AC and noise | Five frequency points check gain and power spectral density. The 2 mV voltage criterion applies only to DC and transient. |
+| Thread counts | Agreement at 1 and 20 threads checks repeatability for the tested configurations. Compiler, library and platform changes can affect rounding. |
+| Predictive examples | The optional Tier B inverter and SRAM use synthetic models and are excluded from foundry counts. |
+
+The [corpus specification](../crates/zams-cli/tests/silicon_corpus/README.md)
+allows up to three solver nonconvergences. Check the actual pass, fail and skip
+counts before quoting a result. An unavailable simulator provides no comparison.
+
+## Choosing a model or analysis
+
+- The [front end](../crates/zams-cli/examples/spice-front.md) accepts subsets
+  of SPICE and Spectre. Check terminal order, scale, device type and the
+  selected library section when importing a deck.
+- The Berkeley BSIM4 adapter supports quasi-static operation. It lacks
+  non-quasi-static support. The SKY130 test library covers the two 1.8 V MOS
+  families used by the corpus.
+- Periodic noise defaults to white sources. Enable flicker noise with
+  `flicker=yes` on `.pnoise` or `.hbnoise`. For a LAPLACE pole at the
+  origin, provide feedback that yields a regular DC operating point. Lossy
+  coupled lines need a common modal basis for transient analysis.
+- For [experimental workflows](../README.md#release-scope), check convergence
+  against a simpler reference. Halve the maximum time step or increase the
+  harmonic count and compare the quantity you intend to report.
+- A 1 fs tick requires matching simulator precision. Keep the event log with
+  its XWF2 recording to reproduce a mixed-signal export. See the
+  [co-simulation guide](../crates/zams-cli/examples/cosim.md).

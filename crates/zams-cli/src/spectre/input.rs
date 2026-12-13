@@ -2,7 +2,7 @@
 use super::{error, fields, located};
 use crate::Result;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -11,15 +11,33 @@ use zams_solve::SourceLine;
 #[derive(Clone)]
 pub(super) struct Line {
     pub spice: bool,
+    pub inline: Option<String>,
+    pub primary: bool,
     pub text: String,
     pub origin: SourceLine,
     pub outer: Option<Box<(String, SourceLine)>>,
 }
 
+impl Line {
+    pub(super) fn directive(text: String, origin: SourceLine) -> Self {
+        Self {
+            text,
+            origin,
+            spice: true,
+            primary: false,
+            inline: None,
+            outer: None,
+        }
+    }
+}
+
 fn uncomment(raw: &str) -> &str {
     let mut quote = None;
-    for (i, c) in raw.char_indices() {
-        if quote == Some(c) {
+    let mut chars = raw.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if quote.is_some() && c == '\\' {
+            chars.next();
+        } else if quote == Some(c) {
             quote = None;
         } else if quote.is_none() {
             if matches!(c, '"' | '\'') {
@@ -113,6 +131,7 @@ pub(super) struct Flat {
     pub lines: Vec<Line>,
     pub sections: Vec<Section>,
     pub translated: bool,
+    pub conditions: super::structural::Conditions,
 }
 
 struct Reader<'a> {
@@ -120,6 +139,7 @@ struct Reader<'a> {
     stack: Vec<(PathBuf, Option<String>)>,
     flat: Flat,
     in_section_include: bool,
+    cells: usize,
 }
 
 impl Reader<'_> {
@@ -132,13 +152,14 @@ impl Reader<'_> {
         mut spice: bool,
     ) -> Result<()> {
         let mut previous = None::<usize>;
-        let mut control = false;
+        let mut control = None;
         let file: Arc<Path> = path.into();
         let mut selection = Selection {
             wanted: section,
             ..Default::default()
         };
         let mut conditions = zams_solve::SpiceConditions::default();
+        let mut branches = super::structural::Branches::default();
         let mut pending = None::<Line>;
         for (i, raw) in src.trim_start_matches('\u{feff}').lines().enumerate() {
             let text = if spice {
@@ -152,6 +173,8 @@ impl Reader<'_> {
             let line = pending.get_or_insert_with(|| Line {
                 spice,
                 text: String::new(),
+                inline: None,
+                primary: false,
                 outer: None,
                 origin: SourceLine {
                     file: file.clone(),
@@ -166,13 +189,26 @@ impl Reader<'_> {
                 continue;
             }
             line.text.push_str(text);
-            let line = pending.take().unwrap();
+            let mut line = pending.take().unwrap();
             let (cmd, args) = line
                 .text
                 .split_once(char::is_whitespace)
                 .unwrap_or((&line.text, ""));
             let args = args.trim();
             let at = |e| located(Some(&line.origin), e);
+            let directive = cmd.to_ascii_lowercase();
+            if control.is_some() && !cmd.starts_with('+') {
+                previous = None;
+                if directive == ".endc" && args.is_empty() {
+                    control = None;
+                } else if let Some(text) =
+                    crate::cards::control_card(&directive, args, dir).map_err(at)?
+                {
+                    previous = Some(self.flat.lines.len());
+                    self.flat.lines.push(Line { text, ..line });
+                }
+                continue;
+            }
             if selection.boundary(cmd, args, &line.origin).map_err(at)? {
                 previous = None;
                 continue;
@@ -181,7 +217,6 @@ impl Reader<'_> {
             if !language_header && !selection.active() {
                 continue;
             }
-            let directive = cmd.to_ascii_lowercase();
             if !conditions
                 .select(if spice { &directive } else { "" }, || {
                     let expr = crate::expr::Expr::parse(args)?;
@@ -192,6 +227,52 @@ impl Reader<'_> {
                 self.flat.translated = true;
                 previous = None;
                 continue;
+            }
+            if !spice {
+                match branches
+                    .select(
+                        &line.text,
+                        &line.origin,
+                        &mut self.flat.conditions,
+                        self.cells != 0,
+                        &mut self.flat.lines,
+                    )
+                    .map_err(at)?
+                {
+                    None => {
+                        self.flat.translated = true;
+                        previous = None;
+                        continue;
+                    }
+                    Some(text) if text != line.text => {
+                        self.flat.translated = true;
+                        line.text = text.to_owned();
+                    }
+                    _ => (),
+                }
+            }
+            let (cmd, args) = super::split(&line.text);
+            if !spice && cmd == "inline" && super::split(args).0 == "subckt" {
+                let words = fields(args).map_err(at)?;
+                let name = words
+                    .get(1)
+                    .ok_or_else(|| at(error("missing inline subckt name")))?;
+                line.inline = Some(name.to_string());
+                line.text = args.into();
+                self.flat.translated = true;
+            }
+            let (cmd, args) = super::split(&line.text);
+            match cmd.to_ascii_lowercase().as_str() {
+                "subckt" | ".subckt" => self.cells += 1,
+                "ends" | ".ends" => self.cells = self.cells.saturating_sub(1),
+                _ if self.cells == 0
+                    && (super::is_parameters(&line.text)
+                        || cmd.eq_ignore_ascii_case(".param")
+                        || cmd.starts_with('+')) =>
+                {
+                    self.flat.conditions.defaults = None
+                }
+                _ => (),
             }
             match cmd {
                 "simulator" => {
@@ -210,31 +291,13 @@ impl Reader<'_> {
                     self.flat.lines[index].text.push_str(line.text[1..].trim());
                 }
                 _ if spice && cmd.eq_ignore_ascii_case(".end") => break,
-                _ if spice && cmd.eq_ignore_ascii_case(".control") => {
-                    control = true;
-                    previous = None;
-                }
-                _ if spice && cmd.eq_ignore_ascii_case(".endc") => {
-                    control = false;
-                    previous = None;
-                }
-                _ if spice
-                    && control
-                    && matches!(
-                        directive.as_str(),
-                        "op" | "tran" | "dc" | "ac" | "noise" | "sens" | "stb" | "tf" | "xf" | "hb"
-                    ) =>
-                {
-                    // Preserve command identity after removing .control/.endc.
+                _ if spice && directive == ".control" && args.is_empty() => {
                     self.flat.translated = true;
-                    previous = Some(self.flat.lines.len());
-                    self.flat.lines.push(Line {
-                        text: format!(".{cmd} {args}"),
-                        ..line
-                    });
-                }
-                _ if spice && control && !matches!(directive.as_str(), "fourier" | "pre_osdi") => {
+                    control = Some(line.origin);
                     previous = None;
+                }
+                _ if spice && matches!(directive.as_str(), ".control" | ".endc") => {
+                    return Err(at(error(format!("invalid {}", line.text))));
                 }
                 _ if (!spice && cmd == "include")
                     || (spice
@@ -257,6 +320,10 @@ impl Reader<'_> {
                     self.flat.lines.push(line);
                 }
             }
+        }
+        branches.finish(&mut self.flat.lines)?;
+        if let Some(origin) = control {
+            return Err(error(format!("{origin}: unclosed .control")));
         }
         conditions
             .finish()
@@ -325,12 +392,69 @@ pub(super) fn read(
     dir: &Path,
     inputs: &mut BTreeSet<PathBuf>,
 ) -> Result<Flat> {
+    read_bound(src, path, dir, inputs, BTreeMap::new())
+}
+
+pub(super) fn read_bound(
+    src: &str,
+    path: &Path,
+    dir: &Path,
+    inputs: &mut BTreeSet<PathBuf>,
+    bindings: BTreeMap<String, String>,
+) -> Result<Flat> {
     let mut reader = Reader {
         inputs,
         stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
         flat: Flat::default(),
         in_section_include: false,
+        cells: 0,
     };
+    reader.flat.conditions.bindings = bindings;
     reader.read(src, path, dir, None, false)?;
     Ok(reader.flat)
+}
+
+// Keep the ordinary hierarchy for pin binding, local parameters and mismatch
+// draws. Only the device named after its inline master sheds a path component.
+pub(super) fn inline_cells(lines: &mut [Line]) -> Result<()> {
+    // Check each specialized body after branch selection. Mutually exclusive
+    // primaries can share a name, but two active ones are still an error.
+    if !lines.iter().any(|l| l.inline.is_some()) {
+        return Ok(());
+    }
+    let mut scopes = Vec::new();
+    for line in lines {
+        let (cmd, _) = super::split(&line.text);
+        match cmd.to_ascii_lowercase().as_str() {
+            "subckt" | ".subckt" => scopes.push(
+                line.inline
+                    .as_ref()
+                    .map(|name| (name.clone(), line.origin.clone(), false)),
+            ),
+            "ends" | ".ends" => {
+                if let Some(Some((name, origin, false))) = scopes.pop() {
+                    return Err(format!(
+                        "{origin}: inline subckt {name} requires a primary instance named {name}"
+                    )
+                    .into());
+                }
+            }
+            _ => {
+                if let Some(Some((name, _, found))) = scopes.last_mut() {
+                    if cmd.split('(').next() == Some(name.as_str()) {
+                        if *found {
+                            return Err(format!(
+                                "{}: duplicate inline primary {name}",
+                                line.origin
+                            )
+                            .into());
+                        }
+                        *found = true;
+                        line.primary = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

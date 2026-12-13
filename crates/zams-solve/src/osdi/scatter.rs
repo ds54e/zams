@@ -24,7 +24,7 @@ struct BatchPlan {
     color: usize,
     ops: [Vec<(u32, u32)>; 4],
     device_offsets: Vec<[usize; 4]>,
-    charge_len: usize,
+    charge: std::ops::Range<usize>,
     shared: Vec<(Field, usize)>,
 }
 #[derive(Clone, Debug)]
@@ -37,7 +37,8 @@ struct Batch {
 #[derive(Clone, Debug)]
 pub(super) struct Colors {
     batches: Vec<Batch>,
-    count: usize,
+    order: Arc<[usize]>,
+    color_sizes: Arc<[usize]>,
     clear: Arc<[Vec<usize>; 4]>,
 }
 
@@ -168,11 +169,14 @@ impl Colors {
         let mut unavailable = Vec::new();
         let mut private_index = vec![0; last.len()];
         last.fill(usize::MAX);
+        let mut offset = 0;
         for (id, group) in devices.chunks(BATCH).enumerate() {
+            let end = offset + group.iter().map(|d| d.rows.len()).sum::<usize>();
             let mut batch = BatchPlan {
-                charge_len: group.iter().map(|d| d.rows.len()).sum(),
+                charge: offset..end,
                 ..Default::default()
             };
+            offset = end;
             let mut public = Vec::new();
             unavailable.resize(num_colors, false);
             unavailable.fill(false);
@@ -218,7 +222,7 @@ impl Colors {
         let mut seen = vec![false; last.len()];
         let mut ids: Vec<_> = (0..batches.len()).collect();
         ids.sort_by_key(|&b| batches[b].color);
-        for id in ids {
+        for &id in &ids {
             for (f, ops) in batches[id].ops.iter_mut().enumerate() {
                 for (_, dst) in ops {
                     if *dst & PRIVATE == 0
@@ -234,7 +238,12 @@ impl Colors {
                 .filter(|&k| !seen[base[f] + k])
                 .collect()
         });
+        let mut sizes = vec![0; num_colors];
+        for batch in &batches {
+            sizes[batch.color] += 1;
+        }
         Some(Self {
+            color_sizes: sizes.into(),
             clear: Arc::new(clear),
             batches: batches
                 .into_iter()
@@ -245,7 +254,7 @@ impl Colors {
                     limited: false,
                 })
                 .collect(),
-            count: num_colors,
+            order: ids.into(),
         })
     }
 
@@ -300,21 +309,12 @@ impl Colors {
             jr: buffers.jr.into(),
             jq: buffers.jq.into(),
         };
-        let mut colors: Vec<Vec<_>> = (0..self.count).map(|_| Vec::new()).collect();
-        let mut rest = charge;
-        for (id, ((batch, devs), arenas)) in self
-            .batches
-            .iter_mut()
-            .zip(devices.chunks_mut(BATCH))
-            .zip(arenas.chunks_mut(BATCH))
-            .enumerate()
-        {
-            let (local, tail) = rest.split_at_mut(batch.plan.charge_len);
-            rest = tail;
-            colors[batch.plan.color].push((id, batch, devs, arenas, local));
-        }
-        for jobs in &mut colors {
-            crate::linear::parallel_batches(jobs, workers, |(id, batch, devs, arenas, local)| {
+        self.dispatch(
+            devices,
+            arenas,
+            charge,
+            workers,
+            |(id, batch, devs, arenas, local)| {
                 batch.bound = f64::INFINITY;
                 batch.limited = false;
                 batch.sums.fill([0.; 3]);
@@ -366,7 +366,7 @@ impl Colors {
                         add(Charge, s, [out.q[k], out.lim_rhs_react[k], 0.]);
                     }
                     if jac {
-                        if let Some(c) = combined {
+                        if let Some(c) = combined.filter(|_| !out.jq.is_empty()) {
                             for &(key, s) in terms(ResistJac) {
                                 let k = (key & !REACTIVE) as usize;
                                 let mut v = out.jr[k];
@@ -379,6 +379,9 @@ impl Colors {
                             for &(key, s) in terms(ResistJac) {
                                 add(ResistJac, s, [out.jr[(key & !REACTIVE) as usize], 0., 0.]);
                             }
+                            if combined.is_some() {
+                                continue;
+                            }
                             for &(k, s) in terms(ChargeJac) {
                                 add(ChargeJac, s, [out.jq[k as usize], 0., 0.]);
                             }
@@ -386,8 +389,8 @@ impl Colors {
                     }
                 }
                 Ok(())
-            })?;
-        }
+            },
+        )?;
         let mut limited = false;
         let mut bound = f64::INFINITY;
         for batch in &self.batches {
@@ -402,4 +405,70 @@ impl Colors {
         }
         Ok((limited, bound))
     }
+
+    fn dispatch(
+        &mut self,
+        devices: &mut [Instance],
+        arenas: &mut [OsdiArena],
+        charge: &mut [f64],
+        workers: usize,
+        run: impl Fn(&mut Job<'_>) -> Result<()> + Sync,
+    ) -> Result<()> {
+        if workers == 1 {
+            // FIRST flags and floating-point sums depend on color order.
+            // Borrow one batch at a time, with no per-pass job lists.
+            for &id in self.order.iter() {
+                let batch = &mut self.batches[id];
+                let range = id * BATCH..devices.len().min((id + 1) * BATCH);
+                let local = &mut charge[batch.plan.charge.clone()];
+                run(&mut (
+                    id,
+                    batch,
+                    &mut devices[range.clone()],
+                    &mut arenas[range],
+                    local,
+                ))?;
+            }
+            return Ok(());
+        }
+        // Stable color sort makes IDs within each barrier increasing.
+        // Skip intervening batches in O(1) without building a job list.
+        let mut order = &self.order[..];
+        for &count in self.color_sizes.iter() {
+            let (ids, tail) = order.split_at(count);
+            order = tail;
+            let mut batches = self.batches.iter_mut();
+            let mut devs = devices.chunks_mut(BATCH);
+            let mut native = arenas.chunks_mut(BATCH);
+            let mut rest = &mut *charge;
+            let (mut next, mut offset) = (0, 0);
+            let jobs = ids.iter().map(|&id| {
+                let skip = id - next;
+                next = id + 1;
+                let batch = batches.nth(skip).unwrap();
+                let range = &batch.plan.charge;
+                let (prefix, tail) = std::mem::take(&mut rest).split_at_mut(range.end - offset);
+                let local = &mut prefix[range.start - offset..];
+                rest = tail;
+                offset = range.end;
+                (
+                    id,
+                    batch,
+                    devs.nth(skip).unwrap(),
+                    native.nth(skip).unwrap(),
+                    local,
+                )
+            });
+            crate::linear::parallel_jobs(jobs, workers, |mut job| run(&mut job))?;
+        }
+        Ok(())
+    }
 }
+
+type Job<'a> = (
+    usize,
+    &'a mut Batch,
+    &'a mut [Instance],
+    &'a mut [OsdiArena],
+    &'a mut [f64],
+);

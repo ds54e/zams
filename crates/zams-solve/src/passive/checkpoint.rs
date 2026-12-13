@@ -84,6 +84,10 @@ impl Channel {
             params.bytes(b"pure delay with launch events");
             params.numbers(&[td]);
         }
+        if let Some(line) = m.through {
+            params.bytes(b"dispersive RLGC through delay");
+            params.numbers(&[line.td, line.mismatch, line.dc]);
+        }
         params.numbers(&m.delays);
         params.numbers(&m.direct);
         params.word(m.modes.len() as u64);
@@ -113,7 +117,7 @@ impl Channel {
         }
         s.input.encode(w);
         s.core.encode(w);
-        if s.model.transport_taps().is_some() {
+        if s.model.delay_window().is_some() {
             for launches in [&self.corners, &self.jumps] {
                 w.word(launches.len() as u64);
                 for &t in launches.iter() {
@@ -156,8 +160,7 @@ impl Channel {
             return Err(invalid());
         }
         s.core = History::decode(r, ports, time)?;
-        if let Some((td, taps)) = s.model.transport_taps() {
-            let tail = taps.last().unwrap().0;
+        if let Some((td, tail)) = s.model.delay_window() {
             if !launch_events {
                 // ecc83ce saved end-left and start-right waves, but no event
                 // queues. Rebuild jumps at their exact launches. Retain each

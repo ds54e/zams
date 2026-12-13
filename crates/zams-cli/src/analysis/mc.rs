@@ -165,6 +165,18 @@ pub(super) fn run(
         .source
         .as_ref()
         .map(|(s, _, _)| deck.name(s).to_owned());
+    // A device row is already bound before the trial, even for probe-only
+    // MC. Compare resolved source identities, not synthesized column names.
+    if let Some(name) = &source {
+        let swept = plan
+            .template
+            .spectre_at(point)?
+            .and_then(|t| t.rows.as_ref())
+            .and_then(|rows| rows.dc_source.as_deref());
+        if swept.is_some_and(|axis| name.eq_ignore_ascii_case(deck.name(axis))) {
+            return Err(format!("MC --source {name} is also the .dc sweep axis").into());
+        }
+    }
     let runs = count(flags, "--runs")?;
     let mut columns = vec!["run".into()];
     if source.is_some() {
@@ -181,8 +193,9 @@ pub(super) fn run(
             if analysis == "dc"
                 && die
                     .dc
-                    .as_ref()
-                    .is_some_and(|dc| name.eq_ignore_ascii_case(&dc.source))
+                    .iter()
+                    .chain(&die.dc2)
+                    .any(|dc| name.eq_ignore_ascii_case(&dc.source))
             {
                 return Err(format!("MC --source {name} is also the .dc sweep axis").into());
             }

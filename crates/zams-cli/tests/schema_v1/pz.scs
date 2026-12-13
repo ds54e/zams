@@ -1,0 +1,5 @@
+simulator lang=spectre
+excite (in 0) vsource dc=1 mag=1
+r (in out) resistor r=1k
+c (out 0) capacitor c=1u
+roots (out 0) pz iprobe=excite

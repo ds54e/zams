@@ -1,4 +1,4 @@
-#[path = "support/bsim4.rs"]
+#[path = "../../zams-osdi/tests/support/bsim4_ecl.rs"]
 mod bsim4;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
@@ -13,10 +13,10 @@ fn quasi_static_cards_pass_periodic_memoryless() -> Result<(), Box<dyn std::erro
         return Ok(());
     }
     let root = root.canonicalize()?;
-    let bsim4 = bsim4::prepare(&root)?;
+    let bsim4 = bsim4::library().unwrap();
     for (model, library, terminals) in [
         ("PSP103VA", root.join("osdi/psp103.osdi"), 4),
-        ("bsim4va", bsim4.clone(), 4),
+        ("bsim4_ecl", bsim4, 4),
         ("bsimcmg_va", root.join("osdi/bsimcmg.osdi"), 5),
         ("vbic13_4t", root.join("osdi/vbic_1p3.osdi"), 4),
     ] {
@@ -27,9 +27,6 @@ fn quasi_static_cards_pass_periodic_memoryless() -> Result<(), Box<dyn std::erro
             .collect();
         builder.add_osdi_instance(model, &[], &[], &[], &pins, 27.)?;
         assert!(builder.build()?.periodic_memoryless(), "{model}");
-    }
-    if bsim4.try_exists()? {
-        std::fs::remove_file(bsim4)?;
     }
     Ok(())
 }

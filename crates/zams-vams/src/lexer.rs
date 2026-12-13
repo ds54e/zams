@@ -218,9 +218,17 @@ impl<'a> Lexer<'a> {
                     }
                     let name = self.src[name_start..self.pos].to_string();
                     let rest_start = self.pos;
+                    // Leave trailing comments to skip_ws_and_comments, including
+                    // block comments that extend beyond this line.
+                    let mut quoted = false;
                     while let Some(c) = self.peek() {
-                        if c == b'\n' {
+                        if c == b'\n'
+                            || (!quoted && c == b'/' && matches!(self.peek2(), Some(b'/' | b'*')))
+                        {
                             break;
+                        }
+                        if c == b'"' {
+                            quoted = !quoted;
                         }
                         self.bump();
                     }

@@ -458,3 +458,49 @@ fn fst_ten_million_rows_under_256_mib() {
     assert_eq!(word(&header, 17), 9_999_999_000);
     assert!(word(&header, 65) > 1);
 }
+
+#[test]
+fn voltage_only_fst_clips_and_anchors_held_samples_without_events() {
+    let f = Fixture::new();
+    let mut w = f.writer("trace", &["time_s", "v(a)"]);
+    for (fs, value) in [(0., 1.25), (20., 1.25), (30., -0.5), (50., 0.)] {
+        w.row(&[fs * 1e-15, value]).unwrap();
+    }
+    w.finish().unwrap();
+    let mut expected = Fst::new(
+        File::create(f.0.join("expected")).unwrap(),
+        &[("v(a)", Kind::Real)],
+    )
+    .unwrap();
+    for (fs, value) in [(5, 1.25), (20, 1.25), (30, -0.5)] {
+        expected.change_at(fs, 0, value).unwrap();
+    }
+    expected.time(45).unwrap();
+    expected.finish().unwrap();
+    let events = f.0.join("edges");
+    let export = |dest| {
+        f.run(&[
+            "export", "trace", "--format", "fst", "--events", "edges", "--start", "5e-15", "--end",
+            "4.5e-14", "--out", dest,
+        ])
+    };
+    for (dest, log) in [("empty.fst", ""), ("header.fst", "#tick_fs=10\n")] {
+        fs::write(&events, log).unwrap();
+        let out = export(dest);
+        assert!(out.status.success(), "{out:?}");
+        let bytes = fs::read(f.0.join(dest)).unwrap();
+        assert_eq!((word(&bytes, 9), word(&bytes, 17)), (5, 45));
+        assert_eq!(bytes, fs::read(f.0.join("expected")).unwrap());
+    }
+    fs::write(
+        events,
+        "0.0000000000000000\td2a_real\ta\t3ff0000000000000\n",
+    )
+    .unwrap();
+    let bad = export("bad.fst");
+    assert!(
+        !bad.status.success()
+            && String::from_utf8_lossy(&bad.stderr).contains("unknown boundary pin")
+    );
+    assert!(!f.0.join("bad.fst").exists());
+}

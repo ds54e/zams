@@ -2,14 +2,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve a caller-supplied relative path before changing directories.
+KT5B_TARGET_DIR="${KT5B_TARGET_DIR:-$ROOT/solver_bridge/target}"
+if [[ "$KT5B_TARGET_DIR" != /* ]]; then
+  KT5B_TARGET_DIR="$PWD/$KT5B_TARGET_DIR"
+fi
 cd "$ROOT"
 
 echo "=== [1/4] Building KT-5b C VPI module (kt5b_vpi_oracle.vpi) ==="
 iverilog-vpi --name=kt5b_vpi_oracle kt5b_vpi_oracle.c -ldl
 
 echo "=== [2/4] Building KT-5b Rust solver bridge (libkt5b_solver.so, offline) ==="
-(cd solver_bridge && CARGO_BUILD_JOBS=2 cargo build --release --offline --locked --target-dir target)
-cp solver_bridge/target/release/libkt5b_solver.so "$ROOT/libkt5b_solver.so"
+(cd solver_bridge && CARGO_BUILD_JOBS=2 cargo build --release --offline --locked --target-dir "$KT5B_TARGET_DIR")
+cp "$KT5B_TARGET_DIR/release/libkt5b_solver.so" "$ROOT/libkt5b_solver.so"
 
 echo "=== [3/4] Compiling SystemVerilog testbenches (iverilog -g2012) ==="
 for tb in tb_sched_oracle tb_round5p2 tb_sync tb_sar tb_pll; do
@@ -70,7 +75,7 @@ for d in 1 8 64; do
   out="$(vvp -M . -m kt5b_vpi_oracle tb_pll.vvp +kt5b_mode=bridge +kt5b_case=pll +kt5b_depth=$d +kt5b_end=10000000 +kt5b_driver_net=8)"
   echo "$out"
   check_contains "pll-d$d" "$out" "SV_PLL end_ps=10000000 rising=24000 divider=0 complete=1"
-  check_contains "pll-d$d" "$out" "traj_hash=d829489eee70c227 event_hash=1211dbe08afbc247 boundary_events=48338 f_locked_hz=2399999838.105670452"
+  check_contains "pll-d$d" "$out" "traj_hash=d829489eee70c227 event_hash=1c6a5b4dc20730df boundary_events=48338 f_locked_hz=2399999838.105670452"
   check_contains "pll-d$d" "$out" "error=0"
 done
 

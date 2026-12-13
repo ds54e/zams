@@ -137,11 +137,20 @@ impl Circuit {
                 channel.fingerprint(&mut layout, &mut params, launch_events);
             }
         }
-        for s in self.switches.iter() {
+        for (index, s) in self.switches.iter().enumerate() {
             layout.nodes(&[s.p, s.n]);
             layout.word(s.control.is_some() as u64);
             if let Some((a, b)) = s.control {
                 layout.nodes(&[a, b]);
+                // A current control reads a branch unknown. Its initial
+                // hysteresis state belongs to the deck even after settling.
+                if [a, b]
+                    .iter()
+                    .any(|&node| node != GROUND && self.source_branch(node.0))
+                {
+                    params.bytes(b"current switch initial state");
+                    params.words(&[index as u64, self.core.switch_initial_on[index] as u64]);
+                }
             }
             params.numbers(&[s.ron, s.roff, s.threshold, s.hysteresis]);
         }

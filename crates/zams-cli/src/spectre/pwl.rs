@@ -12,6 +12,19 @@ use std::{
 use zams_solve::{SourceLine, SpiceLine};
 
 pub(crate) type Points = Arc<[(f64, f64)]>;
+
+pub(crate) fn scaled(mut points: Points, m: f64) -> Result<Points> {
+    if m != 1. {
+        for (_, value) in Arc::make_mut(&mut points) {
+            *value *= m;
+            if !value.is_finite() {
+                return Err("non-finite multiplied PWL current".into());
+            }
+        }
+    }
+    Ok(points)
+}
+
 #[derive(Default)]
 pub(crate) struct Files {
     data: Mutex<BTreeMap<(PathBuf, bool), Points>>,

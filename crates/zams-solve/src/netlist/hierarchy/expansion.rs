@@ -113,7 +113,7 @@ impl SubcktTemplate {
 }
 
 // Card addresses identify immutable lexical definitions during a single elaboration.
-type Specialization = (*const Card, u32, Vec<(String, u64)>);
+type Specialization = (*const Card, u32, u64, Vec<(String, u64)>);
 
 #[derive(Default)]
 pub(super) struct Compiler {
@@ -140,6 +140,7 @@ impl Compiler {
                 .rev()
                 .find(|f| !f.models.is_empty())
                 .map_or(0, |f| f.prefix),
+            scope.multiplier.to_bits(),
             scope
                 .values
                 .iter()

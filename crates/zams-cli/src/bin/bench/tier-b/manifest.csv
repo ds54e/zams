@@ -1,0 +1,5 @@
+# Tier-B first-party zero-silicon predictive, non-gating
+# Synthetic MOS1, 1 V supply. Low <= 0.1 V and high >= 0.9 V.
+deck,out_at_800ps,out_at_2000ps
+inv.sp,high,low
+sram6t.sp,low,high

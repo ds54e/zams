@@ -391,9 +391,22 @@ pub struct Reading<'a> {
     nodes: [(Node, Node, Component); 2],
     accumulator: Accumulator<'a>,
 }
+pub(crate) type Sample = (f64, [f64; 2]);
+
+// A projection can change the starting state. At a switch or line arrival,
+// the incoming endpoint precedes the settled state, even at tstop.
+pub(super) fn accepted_samples<'a>(
+    step: &'a DenseStep,
+    sim: &'a zams_solve::Simulator,
+) -> impl Iterator<Item = (f64, &'a [f64])> {
+    [(step.start, &*step.first), (step.end, &*step.last)]
+        .into_iter()
+        .chain((!std::sync::Arc::ptr_eq(&step.last, &sim.x)).then_some((step.end, &*sim.x)))
+}
+
 pub(crate) struct Accumulator<'a> {
     spec: &'a Measure,
-    prev: Option<(f64, [f64; 2])>,
+    prev: Option<Sample>,
     result: Option<f64>,
     edges: [Option<f64>; 2],
     counts: [u64; 2],
@@ -569,18 +582,10 @@ impl Reading<'_> {
             self.sample_dense(step, [0., 1.], [step.start, step.end]);
             return;
         }
-        let start = self.values(|n| (step.node_at(n, 0.), 0.));
-        // A projection between adjacent segments can cross a threshold at one instant.
-        if self.accumulator.prev != Some((step.start, start)) {
-            self.record(step.start, start);
-        }
-        self.sample(step.end, |n| step.node_at(n, 1.));
-        // A switch or line arrival can settle at the endpoint, including tstop.
-        // Keep the incoming sample first so FIND retains its endpoint convention.
-        if !std::sync::Arc::ptr_eq(&step.last, &sim.x) {
-            let settled = self.values(|n| (sim.voltage(n), 0.));
-            if self.accumulator.prev != Some((step.end, settled)) {
-                self.record(step.end, settled);
+        for (time, state) in accepted_samples(step, sim) {
+            let values = self.values(|n| (zams_solve::voltage(state, n), 0.));
+            if self.accumulator.prev != Some((time, values)) {
+                self.record(time, values);
             }
         }
     }
@@ -916,12 +921,13 @@ impl Accumulator<'_> {
     }
 
     pub fn record(&mut self, t: f64, y: [f64; 2]) {
-        let (t0, x) = self.prev.unwrap_or((t, y));
-        self.record_segment(t0, x, t, y);
-        self.prev = Some((t, y));
+        let sample = (t, y);
+        self.record_segment(self.prev.unwrap_or(sample), sample);
+        self.prev = Some(sample);
     }
 
-    pub(crate) fn record_segment(&mut self, t0: f64, x: [f64; 2], t: f64, y: [f64; 2]) {
+    // Equal times with different values represent an instantaneous crossing.
+    pub(crate) fn record_segment(&mut self, (t0, x): Sample, (t, y): Sample) {
         self.record_arcs(std::array::from_fn(|i| SignalArc {
             t0,
             t,

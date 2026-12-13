@@ -28,7 +28,7 @@ latency on the input grid. Ties select the smallest breadth-first policy word.
   --inputs V,...         Training input voltages (required with --netlist)
   --validation-inputs V,...  Additional proof inputs, excluded from search
   --out-rtl FILE         Write verified synthesizable module zams_rescue
-  --sv-backend icarus    Digital replay backend (default icarus)
+  --sv-backend icarus    Only supported digital replay backend (default icarus)
   --sv-bin PATH          Icarus compiler (default iverilog)
   --osdi-dir DIR         Toolchain bundle for ngspice-47
 
@@ -36,8 +36,9 @@ Provide a transient plant with undriven vin and dac pins. The command drives vin
 with the held input and dac through 1 kOhm, initially settled at midscale.
 The comparator pin is 1 for V(P)>V(N). Input codes are floor(Vin/Vref * 2^bits),
 saturated at full scale. The demo uses a settling-limited RC DAC, 16 training
-inputs and 200 held-out inputs. Both the baseline and selected policy are
-replayed using ngspice-47 and Icarus. JSON on stdout describes the finite grid.
+inputs and 200 held-out inputs. For the baseline and selected policy, rescue
+compares the code and per-bit waits from ngspice-47 and Icarus replay against
+an internal cold-start reference. JSON on stdout describes the finite grid.
 An infeasible grid returns a no-policy report and leaves the RTL destination alone.";
 
 struct Settings {
@@ -207,7 +208,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         path.canonicalize()?.display().to_string()
     };
     let header = format!(
-        r#""netlist":{},"vdiff":[{},{}],"bits":{},"window":{},"max_extra_ticks":{},"tick_s":{:e},"vref_v":{:e},"training_inputs_v":{train:?},"validation_inputs_v":{validation:?},"policies":{},"cold_start_conversions":{},"feasible_policies":{},"policy_scores_error_lsb_and_ticks":[{table}]"#,
+        r#"{}"netlist":{},"vdiff":[{},{}],"bits":{},"window":{},"max_extra_ticks":{},"tick_s":{:e},"vref_v":{:e},"training_inputs_v":{train:?},"validation_inputs_v":{validation:?},"policies":{},"cold_start_conversions":{},"feasible_policies":{},"policy_scores_error_lsb_and_ticks":[{table}]"#,
+        crate::JSON_V1_PREFIX,
         quoted(&netlist),
         quoted(&s.pos),
         quoted(&s.neg),

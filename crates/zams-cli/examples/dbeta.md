@@ -3,7 +3,7 @@
 Point `ZAMS_OSDI_DIR` at the KT5 bundle containing the archived deck, PSP103 OSDI model and ngspice-47. Run from the workspace root.
 
 ```sh
-cargo run --offline --release -p zams-cli -- synthesize \
+cargo run --offline --release -p zams-cli --bin zams -- synthesize \
   --workers 16 --max-steps 50 --mc-2000 --out-netlist sized.sp
 ```
 

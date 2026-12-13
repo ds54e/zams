@@ -1,0 +1,43 @@
+name: Set up zams
+description: Install a specific Linux zams release and verify its SHA-256 checksum
+inputs:
+  version:
+    description: Exact release tag, e.g. v0.3.0
+    required: true
+  sha256:
+    description: Optional trusted SHA-256 digest for the runner's tarball
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Download, verify and install zams
+      shell: bash
+      env:
+        TAG: ${{ inputs.version }}
+        PIN: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+          echo "Expected a release tag such as v0.3.0" >&2
+          exit 1
+        fi
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) arch=x86_64 ;;
+          Linux-ARM64) arch=aarch64 ;;
+          *) echo "Unsupported runner $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        asset="zams-$TAG-linux-$arch.tar.gz"
+        url="https://github.com/ds54e/zams/releases/download/$TAG"
+        work=$(mktemp -d "$RUNNER_TEMP/zams.XXXXXXXX")
+        cd "$work"
+        curl --fail-early --fail --silent --show-error --location --retry 3 -O "$url/SHA256SUMS" -O "$url/$asset"
+        digest=$(awk -v file="$asset" '$2 == file {print $1}' SHA256SUMS)
+        if [[ ! "$digest" =~ ^[0-9a-f]{64}$ || (-n "$PIN" && "$digest" != "${PIN,,}") ]]; then
+          echo "Missing, ambiguous or unexpected SHA-256 for $asset" >&2
+          exit 1
+        fi
+        printf '%s  %s\n' "$digest" "$asset" | sha256sum --check --strict -
+        mkdir bin
+        tar -xzf "$asset" -C bin zams
+        test "$(bin/zams --version)" = "zams ${TAG#v}"
+        echo "$work/bin" >> "$GITHUB_PATH"

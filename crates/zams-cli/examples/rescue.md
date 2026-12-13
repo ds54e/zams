@@ -4,7 +4,7 @@ From the workspace root, run the settling-limited four-bit DAC example with
 ngspice-47, iverilog and vvp installed.
 
 ```sh
-cargo run --offline --release -p zams-cli -- rescue --demo --out-rtl rescue.sv > rescue.json
+cargo run --offline --release -p zams-cli --bin zams -- rescue --demo --out-rtl rescue.sv > rescue.json
 ```
 
 The first trial starts at settled midscale. Each subsequent trial changes the
@@ -20,11 +20,14 @@ code and per-bit waits with fresh, time-zero conversions for all 128 policies.
 The report gives the maximum error in LSBs and maximum ticks for each policy in
 numeric order. The fastest feasible policy wins, with ties broken by policy word.
 
-Icarus runs the generated module one clock edge at a time. Its trial code and
-sample enable determine the DAC waveform and readout time. At each sample,
-ngspice-47 runs the entire applied waveform from DC and returns a comparator
-bit to Icarus. Both the original timing and the selected timing are checked
-against Xezim on the 16 search voltages and 200 additional input voltages.
+Rescue supports only the Icarus digital backend. Icarus runs the generated
+module one clock edge at a time. Its trial code and sample enable determine
+the DAC waveform and readout time. At each sample, ngspice-47 runs the entire
+applied waveform from DC and returns a comparator bit to Icarus.
+
+For both the baseline and the selected policy, rescue compares the replayed
+code and per-bit waits against an internal cold-start reference. The demo
+checks all 16 search voltages and 200 additional input voltages.
 The accuracy and latency bounds apply to those inputs on the supplied plant.
 
 The emitted module has a synchronous active-high reset. Drive the DAC from
@@ -38,7 +41,7 @@ For example, the command below finds a history-dependent one-tick rescue on
 two inputs of the same plant.
 
 ```sh
-cargo run --offline --release -p zams-cli -- rescue \
+cargo run --offline --release -p zams-cli --bin zams -- rescue \
   --netlist crates/zams-cli/examples/rescue_rc.sp \
   --inputs 0.190625,0.621875 --vdiff vin,settled --out-rtl rescue.sv
 ```

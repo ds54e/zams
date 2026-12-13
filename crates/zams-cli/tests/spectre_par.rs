@@ -191,14 +191,59 @@ fn unused_subcircuit_dc_cannot_override_the_top_level_grid() {
 
 #[test]
 fn explicit_step_replaces_a_previous_top_level_linear_grid() {
+    // Regression: this used to silently replace the first grid.
     let src = "simulator lang=spectre
 drive (out 0) vsource dc=1
 first dc dev=drive start=0 stop=10 lin=2
 last dc dev=drive start=3 stop=1 step=-1";
-    assert_eq!(
-        success(run("dc", src, &["--probe", "v(out)"])),
-        "source_value,v(out)\n3,3\n2,2\n1,1\n"
-    );
+    assert_dc_error(src, 4, "duplicate dc analysis");
+}
+
+#[test]
+fn duplicate_dc_analysis_is_located_for_both_sweep_orders() {
+    let prefix = "simulator lang=spectre\ndrive (out 0) vsource dc=1";
+    for last in ["dc", "dc dev=drive start=0 stop=2 step=1"] {
+        assert_dc_error(
+            &format!("{prefix}\nfirst dc\nsecond {last}"),
+            4,
+            "duplicate dc analysis",
+        );
+    }
+    for last in ["step=1", "lin=3"] {
+        let src = format!("{prefix}\nfirst dc dev=drive start=0 stop=2 step=1\nsecond dc dev=drive start=0 stop=3 {last}");
+        assert_dc_error(&src, 4, "duplicate dc analysis");
+        assert!(success(run(
+            "dc",
+            &format!("{} }}", src.replace("second dc", "if (0) { second dc")),
+            &["--probe", "v(out)"]
+        ))
+        .contains("2,2"));
+    }
+}
+
+#[test]
+fn declared_masters_override_analysis_and_primitive_keywords() {
+    let prefix = "simulator lang=spectre\ndrive (in 0) vsource dc=.5";
+    let args = ["--probe", "i(drive)"];
+    let reference = success(run(
+        "dc",
+        &format!("{prefix}\ndut (in 0) regular\nmodel regular diode is=2p"),
+        &args,
+    ));
+    for master in [
+        "pz", "dc", "ac", "tf", "noise", "xf", "tran", "diode", "port",
+    ] {
+        for pins in ["(in 0)", "in 0"] {
+            let deck = format!("{prefix}\ndut {pins} {master}\nmodel {master} diode is=2p");
+            assert_eq!(success(run("dc", &deck, &args)), reference, "{master}");
+            let deck = format!("{prefix}\ndut {pins} {master}\nsubckt {master} (a b)\nload (a b) resistor r=1k\nends {master}");
+            assert_eq!(
+                success(run("dc", &deck, &args)),
+                "i(drive)\n-0.0005\n",
+                "{master}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1247,6 +1292,36 @@ fn local_tables_must_close_before_the_enclosing_scope() {
 }
 
 #[test]
+fn spectre_alter_keeps_spice_model_and_patch_units_distinct() {
+    let deck = "simulator lang=spectre
+simulator lang=spice
+V1 a 0 .7
+D1 a 0 clamp
+.model clamp D(IS=1p RS=1M)
+simulator lang=spectre
+op1 dc
+keep alter mod=clamp param=is value=1pA
+raise alter mod=clamp param=rs value=1M
+expr alter mod=clamp param=rs value=(2MOhm / 2)
+lower alter mod=clamp param=rs value=1m";
+    let current = |rs| {
+        let reference =
+            format!("reference\nV1 a 0 .7\nD1 a 0 clamp\n.model clamp D(IS=1p RS={rs})");
+        let csv = success(run("dc", &reference, &["--probe", "i(v1)"]));
+        csv.lines().nth(1).unwrap().to_owned()
+    };
+    let milli = current("1m");
+    let mega = current("1meg");
+    assert_ne!(milli, mega);
+    for threads in ["1", "20"] {
+        assert_eq!(
+            success(run("dc", deck, &["--probe", "i(v1)", "--threads", threads])),
+            format!("alter,i(v1)\n0,{milli}\n1,{milli}\n2,{mega}\n3,{mega}\n4,{milli}\n")
+        );
+    }
+}
+
+#[test]
 fn altergroup_and_scalar_alters_retain_prior_changes() {
     let base = |bias, r, dc, is, n, temp| {
         format!(
@@ -1637,4 +1712,568 @@ next dc";
         success(run("dc", deck, &["--probe", "v(out)"])),
         "alter,v(out)\n0,0.5\n1,1\n"
     );
+}
+
+fn deterministic(command: &str, deck: &str, flags: &[&str]) -> String {
+    let solve = |n| success(run(command, deck, &[flags, &["--threads", n]].concat()));
+    let serial = solve("1");
+    assert_eq!(serial, solve("20"));
+    serial
+}
+
+#[test]
+fn structural_selection_precedes_includes_and_declarations() {
+    let deck = r#"simulator lang=spectre
+if (2*3 < 6) {
+  include "never-open.scs"
+} else if ((1M > 2k) && (3m == 0.003)) {
+  if (0) { drive (a 0) vsource dc=10 }
+  else { drive (a 0) vsource dc=3 }
+}
+else {
+  drive (a 0) vsource dc=1
+}
+if (1)
+{
+  R1 (a 0) resistor r=1k
+}"#;
+    let probe = ["--probe", "v(a)"];
+    assert_eq!(deterministic("dc", deck, &probe), "v(a)\n3\n");
+    for expr in ["v(a)", "time", "unknown", "1/0"] {
+        let bad = run("dc", &deck.replace("2*3 < 6", expr), &probe);
+        let err = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            !bad.status.success() && err.contains(":2:") && err.contains("constant"),
+            "{err}"
+        );
+    }
+    for syntax in ["if (1) {", "else { }", "if (1) {} else {} else {}"] {
+        let bad = run(
+            "dc",
+            &format!("{deck}\nR2 (a 0) resistor r=2k\n{syntax}"),
+            &probe,
+        );
+        assert!(!bad.status.success());
+    }
+}
+
+#[test]
+fn inline_primary_path_and_mismatch_draws() {
+    let deck = "simulator lang=spectre
+statistics { mismatch { vary dr dist=gauss std=1 } }
+inline subckt unit (p n) dr=0 scale=1
+  parasitic (p a) resistor r=100
+  unit (a n) resistor r=900+scale*dr
+ends unit
+subckt pair (p o)
+  hi (p o) unit scale=10
+  lo (o 0) unit scale=20
+ends
+bias (rail 0) vsource dc=1
+dut (rail out) pair
+read out dcmatch";
+    let report = deterministic("dcmatch", deck, &[]);
+    assert!(
+        report.contains("mismatch.dut.hi.dr") && report.contains("mismatch.dut.lo.dr"),
+        "{report}"
+    );
+    assert_eq!(
+        report,
+        deterministic("dcmatch", &deck.replace("inline ", ""), &[])
+    );
+    let bad = run("dcmatch", &deck.replace("unit (a n)", "wrong (a n)"), &[]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("primary"));
+
+    let source = "simulator lang=spectre
+inline subckt bias (p n)
+  bias (p n) vsource dc=1
+  shunt (p n) resistor r=1k
+ends
+supply (rail 0) bias";
+    assert_eq!(
+        deterministic("dc", source, &["--probe", "i(supply)"]),
+        "i(supply)\n-0.001\n"
+    );
+}
+
+#[test]
+fn inline_operating_point_selects_primary_and_preserves_auxiliary() {
+    let library = zams_cli::env_compat::osdi_dir(None)
+        .unwrap()
+        .join("osdi/psp103.osdi");
+    if !library.is_file() {
+        return;
+    }
+    let deck = "simulator lang=spectre
+statistics { mismatch { vary dw dist=gauss std=1n } }
+model nch psp103
+inline subckt fet (d g s b) width=1u dw=0
+  aux (d g s b) nch w=1u l=1u
+  fet (d g s b) nch w=width+dw l=1u
+ends fet
+subckt cell (d g)
+  m1 (d g 0 0) fet width=2u
+ends
+x (d g) cell
+vg (g 0) vsource dc=1 mag=1
+vd (dd 0) vsource dc=1
+rl (dd d) resistor r=1k
+match d dcmatch
+acm d acmatch freq=1k";
+    let args = ["--osdi", library.to_str().unwrap()];
+    for command in ["dcmatch", "acmatch"] {
+        let report = deterministic(command, deck, &args);
+        assert!(report.contains(r#""mismatch.x.m1.dw""#), "{report}");
+        let positional = deck.replace("m1 (d g 0 0)", "m1 d g 0 0");
+        assert_eq!(report, deterministic(command, &positional, &args));
+    }
+    let op = deterministic("op", deck, &args);
+    assert!(
+        op.contains("\"x.m1.aux\"") && op.contains("\"x.m1\""),
+        "{op}"
+    );
+    let selected = deterministic("op", deck, &[&args[..], &["--instance", "x.m1"]].concat());
+    assert_eq!(selected.lines().count(), 2);
+    assert_eq!(
+        selected.lines().nth(1),
+        op.lines().find(|r| r.starts_with("\"x.m1\""))
+    );
+}
+
+#[test]
+fn native_pz_uses_scoped_terminals_and_source() {
+    let base = "simulator lang=spectre
+subckt stage (pin)
+  excite (in 0) vsource dc=1 mag=1
+  r (in pin) resistor r=1k
+  c (pin 0) capacitor c=1u
+  CARD
+ends
+x (out) stage";
+    let reference = deterministic(
+        "pz",
+        "RC\nVin in 0 1\nR1 in out 1k\nC1 out 0 1u\n.pz V(out) Vin",
+        &[],
+    );
+    for card in [
+        "roots (pin 0) pz iprobe=excite annotate=status",
+        "roots pin pz input=excite",
+        "roots pz output=V(pin,0) iprobe=excite",
+    ] {
+        assert_eq!(
+            deterministic("pz", &base.replace("CARD", card), &[]),
+            reference
+        );
+    }
+    let poles = base.replace("CARD", "roots (pin 0) pz");
+    let inverted = base.replace("CARD", "roots (0 pin) pz iprobe=excite");
+    assert_ne!(deterministic("pz", &inverted, &[]), reference);
+    assert_eq!(
+        deterministic("pz", &inverted, &["--probe", "v(out)"]),
+        reference
+    );
+    assert_eq!(
+        deterministic("pz", &poles, &["--source", "x.excite"]),
+        reference
+    );
+    assert_eq!(
+        deterministic("pz", &poles, &[]),
+        deterministic("pz", &base.replace("CARD", ""), &[])
+    );
+    for card in [
+        "p pin pz iprobe=missing",
+        "p pin pz junk=1",
+        "p pin pz\nq pin pz",
+    ] {
+        assert!(!run("pz", &base.replace("CARD", card), &[]).status.success());
+    }
+}
+
+#[test]
+fn hb_engine_prefers_pnoise_and_retains_hbnoise_fallback() {
+    let base = "Noise\nV1 a 0 sin(0 1 1)\nR1 a b 1k\nR2 a c 2k\n.hb 1 3";
+    let hb = ".hbnoise v(b) lin 2 0.1 0.2";
+    let pn = ".pnoise v(c) lin 3 0.2 0.4";
+    let both = format!("{base}\n{hb}\n{pn}");
+    let noise = |deck: &str| deterministic("pnoise", deck, &["--engine", "hb"]);
+    let expected = noise(&format!("{base}\n{pn}"));
+    let fallback = noise(&format!("{base}\n{hb}"));
+    assert_ne!(expected, fallback);
+    assert_eq!(noise(&both), expected);
+    assert_eq!(deterministic("hb", &both, &[]), fallback);
+
+    let spectre = "simulator lang=spectre
+V1 (a 0) vsource type=sine ampl=1 freq=1
+R1 (a b) resistor r=1k
+R2 (a c) resistor r=2k
+h hb fund=1 harms=3
+pn (c 0) pnoise values=[0.2 0.27 0.4]";
+    let both = format!("{spectre}\nhn (b 0) hbnoise values=[0.1 0.2]");
+    assert_eq!(noise(&both), noise(spectre));
+    assert!(noise(&both).contains("\n0.27,"));
+}
+
+#[test]
+fn parameterized_structural_arms_are_lazy_and_respect_quotes_and_braces() {
+    let deck = r#"simulator lang=spectre
+parameters (choice=base*2 base=1M)
+if (0) { if (undef) { include "never}opened.scs" } }
+if (choice < 1M) {
+    if (undef) { bogus "}" }
+} else if (({choice} == 2M) && (base > 1m)) {
+    parameters v=3
+    if (v == 3) { drive (out 0) vsource dc={v+{1}} }
+} else if (undef) {
+    include "never{//opened.scs"
+} else { drive (out 0) vsource dc=0 }
+load (out 0) resistor r=1k"#;
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "v(out)\n4\n"
+    );
+    assert_dc_error(&deck.replace("if (0)", "if (1)"), 3, "undef");
+}
+
+#[test]
+fn conditional_inline_primary_is_checked_per_call_with_nested_cells() {
+    let deck = "simulator lang=spectre
+parameters pick=0
+inline subckt bias (p n) pick=1
+  inline subckt load (a b) mode=0
+    if (mode) { load (a b) resistor r=1k } else { load (a b) resistor r=2k }
+  ends load
+  if (pick > 0) {
+    bias (p n) vsource dc=3
+  } else if (pick == 0) {
+    if (0) { if (undef) { bias (p n) vsource dc=8 } }
+    bias (p n) vsource dc=1
+  } else { bias (p n) vsource dc=2 }
+  shunt (p n) load mode=pick
+ends bias
+s1 (one 0) bias
+s2 (two 0) bias pick=pick";
+    let args = ["--probe", "i(s1)"];
+    assert_eq!(success(run("dc", deck, &args)), "i(s1)\n-0.003\n");
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "i(s2)"])),
+        "i(s2)\n-0.0005\n"
+    );
+    for (replacement, error) in [
+        ("other (p n) vsource dc=1", "requires a primary"),
+        (
+            "bias (p n) vsource dc=1\nbias (p n) vsource dc=2",
+            "duplicate inline primary",
+        ),
+    ] {
+        let bad = run(
+            "dc",
+            &deck.replace("bias (p n) vsource dc=1", replacement),
+            &args,
+        );
+        let err = String::from_utf8_lossy(&bad.stderr);
+        assert!(!bad.status.success() && err.contains(error), "{err}");
+    }
+}
+
+#[test]
+fn ordinary_subckt_if_uses_local_and_inherited_parameters() {
+    let deck = "simulator lang=spectre
+parameters threshold=1M
+subckt if (p) setting=2M
+  parameters level=setting/2
+  if (level >= threshold) { src (p 0) vsource dc=3 }
+  else { src (p 0) vsource dc=1 }
+ends if
+hi (a) if
+lo (b) if setting=1m";
+    assert_eq!(success(run("dc", deck, &["--probe", "v(a)"])), "v(a)\n3\n");
+    assert_eq!(success(run("dc", deck, &["--probe", "v(b)"])), "v(b)\n1\n");
+}
+
+const MATCH_DIVIDER: &str = "simulator lang=spectre
+statistics { mismatch { vary dr dist=gauss std=1 } }
+subckt leg (p n) dr=0
+res (p n) resistor r=1000+4*dr
+ends
+bias (rail 0) vsource dc=4
+upper (rail out) leg
+lower (out 0) resistor r=1k";
+
+#[test]
+fn sampled_temperature_supersedes_options_without_losing_tnom() {
+    let circuit = MATCH_DIVIDER.replace(
+        "lower (out 0) resistor r=1k",
+        "lower (out 0) clamp\nmodel clamp diode is=1p n=1",
+    );
+    let temperatures = [-10, 85];
+    let swept = format!(
+        "{circuit}
+setup options temp=27 tnom=45
+again options temp=30
+corners sweep param=temp values=[-10 85] {{
+ op1 dc
+}}"
+    );
+    for command in ["mc", "dcmatch"] {
+        let report = |deck: &str| match command {
+            "mc" => mc(deck, "v(out)", "mismatch", "2", "2"),
+            _ => success(run(command, deck, &["--probe", "v(out)"])),
+        };
+        let mut expected = Vec::new();
+        for t in temperatures {
+            let manual = report(&format!(
+                "{circuit}\nsetup options temp={t} tnom=45\nop1 dc"
+            ));
+            expected.extend(manual.lines().skip(1).map(|line| format!("{t},{line}")));
+        }
+        let output = report(&swept);
+        assert!(output.starts_with("temp,"), "{output}");
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            expected,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn dcmatch_uses_every_native_dc_bias_for_nominal_and_sensitivity() {
+    let report = |card: &str| {
+        deterministic(
+            "dcmatch",
+            &format!("{MATCH_DIVIDER}\n{card}"),
+            &["--probe", "v(out)"],
+        )
+    };
+    let direct = report("scan dc dev=bias start=3 stop=1 step=-1");
+    for card in [
+        "s sweep dev=bias param=dc start=3 stop=1 step=-1 {\nop1 dc\n}",
+        "scan dc dev=bias start=3 stop=1 lin=2",
+    ] {
+        assert_eq!(report(card), direct);
+    }
+    assert!(direct.starts_with("source_value,draw,nominal,"), "{direct}");
+    assert_eq!(direct.lines().count(), 4);
+    for (row, bias) in direct.lines().skip(1).zip([3., 2., 1.]) {
+        let values: Vec<_> = row.split(',').collect();
+        let value = |i: usize| values[i].parse::<f64>().unwrap();
+        assert_eq!(value(0), bias);
+        assert_eq!(value(2), bias / 2.);
+        assert!((value(5) + bias * 0.001).abs() < 1e-12);
+    }
+    let explicit = report("s sweep dev=bias values=[3 2 1] {\nmatch out dcmatch\n}");
+    assert_eq!(explicit, direct.replacen("source_value", "bias_dc", 1));
+}
+
+#[test]
+fn mc_rejects_sampling_a_swept_device_but_allows_independent_sources() {
+    let deck = "simulator lang=spectre
+bias (rail 0) vsource dc=4
+other (in 0) vsource dc=2
+s sweep dev=bias param=dc values=[3 1] {
+ op1 dc
+}";
+    for analysis in [&[][..], &["--analysis", "dc"][..]] {
+        let sample = |name| {
+            run(
+                "mc",
+                deck,
+                &[
+                    analysis,
+                    &[
+                        "--source", name, "--mean", "9", "--sigma", "0", "--probe", "v(rail)",
+                        "--runs", "1",
+                    ],
+                ]
+                .concat(),
+            )
+        };
+        let bad = sample("BIAS");
+        assert!(!bad.status.success() && bad.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("sweep axis"));
+        let output = success(sample("other"));
+        assert!(output.starts_with("bias_dc,"));
+        let rows: Vec<_> = output.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2);
+        for (row, expected) in rows.iter().zip(["3", "1"]) {
+            assert_eq!(row.split(',').next(), Some(expected));
+            assert_eq!(row.rsplit(',').next(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn structural_if_rebinds_derived_parameters_for_each_sweep_row() {
+    let deck = r#"simulator lang=spectre
+parameters pick=0 mode=pick*2
+if (mode == 2) {
+  drive (out 0) vsource dc=10+pick
+} else if (mode == 0) {
+  drive (out 0) vsource dc=3
+} else {
+  if (mode < 0) { include "not-selected.scs" }
+  drive (out 0) vsource dc=20+pick
+}
+load (out 0) resistor r=1k
+s sweep param=pick values=[1 0 2 1 3] {
+ op1 dc
+}"#;
+    let probe = ["--probe", "v(out)"];
+    assert_eq!(
+        deterministic("dc", deck, &probe),
+        "pick,v(out)\n1,11\n0,3\n2,22\n1,11\n3,23\n"
+    );
+    let local = "simulator lang=spectre
+parameters pick=0
+subckt cell (y) choice=0
+ if (choice) { drive (y 0) vsource dc=5 } else { drive (y 0) vsource dc=2 }
+ends
+dut (out) cell choice=pick
+s sweep param=pick start=0 stop=1 step=1 {
+ op1 dc
+}";
+    assert_eq!(
+        deterministic("dc", local, &probe),
+        "pick,v(out)\n0,2\n1,5\n"
+    );
+}
+
+#[test]
+fn structural_sweep_selects_the_sampled_circuit_for_each_trial() {
+    let circuit = MATCH_DIVIDER.replace(
+        "bias (rail 0) vsource dc=4",
+        "parameters pick=0
+if (pick) { bias (rail 0) vsource dc=4 }
+else { bias (rail 0) vsource dc=2 }",
+    );
+    let swept = format!("{circuit}\ns sweep param=pick values=[0 1 0] {{\nop1 dc\n}}");
+    for command in ["dcmatch", "mc"] {
+        let report = |deck: &str| {
+            if command == "mc" {
+                mc(deck, "v(out)", "mismatch", "2", "2")
+            } else {
+                success(run(command, deck, &["--probe", "v(out)"]))
+            }
+        };
+        let mut expected = Vec::new();
+        for pick in [0, 1, 0] {
+            let manual = report(&circuit.replace("pick=0", &format!("pick={pick}")));
+            expected.extend(manual.lines().skip(1).map(|line| format!("{pick},{line}")));
+        }
+        assert_eq!(report(&swept).lines().skip(1).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn specialized_native_calls_preserve_nested_m_and_declared_m() {
+    let deck = "simulator lang=spectre
+parameters copies=1
+subckt leaf (p) m=1
+ if (m == 2) { load (p 0) resistor r=m*1k }
+ends
+subckt unit (p)
+ inner (p) leaf m=2
+ends
+subckt group (p)
+ part (p) unit m=3
+ends
+drive (out 0) vsource dc=1
+dut (out) group m=copies
+s sweep param=copies values=[1 2] {
+ op1 dc
+}";
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "i(drive)"]),
+        "copies,i(drive)\n1,-0.0015\n2,-0.003\n"
+    );
+}
+
+#[test]
+fn structural_if_reselects_for_alters_and_their_sweep_rows() {
+    let deck = "simulator lang=spectre
+parameters pick=0 offset=0 mode=pick+offset
+if (mode == 1) { drive (out 0) vsource dc=10 }
+else { drive (out 0) vsource dc=20 }
+s sweep param=pick values=[0 1] {
+ op1 dc
+}
+flip alter param=offset value=1
+restore altergroup {
+ parameters offset=0
+}";
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "v(out)"]),
+        "alter,pick,v(out)\n0,0,20\n0,1,10\n1,0,10\n1,1,20\n2,0,20\n2,1,10\n"
+    );
+    let mixed = deck.replace(
+        "s sweep param=pick values=[0 1] {\n op1 dc\n}",
+        "simulator lang=spice\n.step param pick list 0 1\nsimulator lang=spectre\nop1 dc",
+    );
+    let result = run("dc", &mixed, &["--probe", "v(out)"]);
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(".step with structural if"));
+}
+
+#[test]
+fn structural_if_reselects_without_a_sweep_and_rejects_changing_alter_plans() {
+    let deck = "simulator lang=spectre
+parameters pick=0
+if (pick) { drive (out 0) vsource dc=3 }
+else { drive (out 0) vsource dc=2 }
+a dc
+change alter param=pick value=1
+b dc";
+    let probe = ["--probe", "v(out)"];
+    assert_eq!(
+        deterministic("dc", deck, &probe),
+        "alter,v(out)\n0,2\n1,3\n"
+    );
+    let changed = format!("{deck}\nif (pick) {{ reset alter param=pick value=0 }}");
+    let result = run("dc", &changed, &probe);
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("alter schedule"));
+}
+
+#[test]
+fn process_draw_follows_aliases_and_renamed_formals() {
+    let direct = "simulator lang=spectre
+parameters r=1k
+statistics { process { vary r dist=gauss std=5 percent=yes } mismatch { vary r dist=gauss std=2 percent=yes } }
+subckt arm (p n) r=100
+load (p n) resistor r=r
+ends
+subckt upper (p n) pass=100
+leg (p n) arm r=r
+ends
+drive (in 0) vsource dc=1
+top (in out) upper pass=r
+bottom (out 0) arm r=r";
+    let alias = direct
+        .replace("parameters r=1k", "parameters unit=r r=1k")
+        .replace("leg (p n) arm r=r", "leg (p n) arm r=unit");
+    let nested = alias
+        .replace("pass=r", "pass=unit")
+        .replace("pass=100", "pass=100\nparameters unit=next next=pass");
+    // A fresh nominal shadows the outer alias. A compound expression, even
+    // one with an identity operation, also receives the destination's draw.
+    let shadowed = nested.replace("next=pass", "next=2k");
+    let literal = direct.replace("leg (p n) arm r=r", "leg (p n) arm r=2k");
+    let compound = nested.replace("next=pass", "next=pass+0");
+    let arithmetic = direct.replace("leg (p n) arm r=r", "leg (p n) arm r=r+0");
+    for mode in ["process", "mismatch", "all"] {
+        let run = |deck, threads| mc(deck, "v(out)", mode, "2", threads);
+        let reference = run(direct, "1");
+        for deck in [&alias, &nested] {
+            assert_eq!(run(deck, "1"), reference);
+            assert_eq!(run(deck, "20"), reference);
+        }
+        assert_eq!(run(&shadowed, "20"), run(&literal, "1"));
+        assert_eq!(run(&compound, "20"), run(&arithmetic, "1"));
+        if mode == "process" {
+            assert_eq!(samples(&reference), [0.5, 0.5]);
+            assert_ne!(run(&compound, "1"), reference);
+        } else {
+            assert!(samples(&reference).iter().any(|&v| v != 0.5));
+        }
+    }
 }

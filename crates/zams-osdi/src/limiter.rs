@@ -20,18 +20,20 @@ unsafe extern "C" fn log(_handle: Data, msg: *mut c_char, level: u32) {
         LOG_LVL_FATAL => ("OSDI(fatal)", true),
         _ => ("OSDI(unknown)", true),
     };
-    let display = |dst: &mut dyn Write| {
-        if level & LOG_FMT_ERR != 0 {
-            writeln!(dst, "{label}: failed to format\"{msg}\"")
-        } else {
-            write!(dst, "{label}: {msg}")
-        }
-    };
-    let _ = if stderr {
-        display(&mut std::io::stderr().lock())
+    let (prefix, suffix) = if level & LOG_FMT_ERR != 0 {
+        ("failed to format\"", "\"\n")
     } else {
-        display(&mut std::io::stdout().lock())
+        ("", "")
     };
+    // Direct stdout writes bypass Rust's per-test capture and can interrupt
+    // another test's result. Keep I/O failures inside the native callback.
+    if stderr {
+        let _ = write!(std::io::stderr().lock(), "{label}: {prefix}{msg}{suffix}");
+    } else if cfg!(panic = "abort") {
+        let _ = write!(std::io::stdout().lock(), "{label}: {prefix}{msg}{suffix}");
+    } else {
+        let _ = std::panic::catch_unwind(|| print!("{label}: {prefix}{msg}{suffix}"));
+    }
 }
 
 // OpenVAF passes the current Newton iterate first, then the prior iterate.
@@ -197,7 +199,7 @@ mod tests {
     #[test]
     fn log_borrows_sender_owned_message() {
         let msg = c"static OSDI message\n".as_ptr().cast_mut();
-        for level in [LOG_LVL_WARN, LOG_LVL_WARN | LOG_FMT_ERR] {
+        for level in [LOG_LVL_DISPLAY, LOG_LVL_WARN, LOG_LVL_WARN | LOG_FMT_ERR] {
             unsafe { log(std::ptr::null_mut(), msg, level) }
         }
     }

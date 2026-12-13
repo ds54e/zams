@@ -45,7 +45,7 @@ fn ac_admittance_matches_differentiated_terminal_charge() -> Result<()> {
                 let fd = (q(v + step)? - q(v - step)?) / (2. * step);
                 let source_current =
                     circ.map_ac_frequencies(&[hz], None, 1, &Backend::Auto, |p| p.x[branch])?[0];
-                let g = 1e-12 / vt * (v / vt).exp();
+                let g = 1e-12 / vt * (v / vt).exp() + 1e-12;
                 close(-source_current.re, g, 1e-8);
                 let c = -source_current.im / (TAU * hz);
                 worst = worst.max(close(c, fd, 1e-5));
@@ -65,7 +65,7 @@ fn ac_admittance_matches_differentiated_terminal_charge() -> Result<()> {
 
 #[test]
 fn ramp_current_integrates_to_stored_charge_across_fc() -> Result<()> {
-    let circ = parse_netlist("* ramp\nV1 a 0 PWL(0 -0.2 100n 0.5 101n 0.5)\nD1 a 0 dm\n.model dm D(IS=1p CJO=3p VJ=0.8 M=1 FC=0.25 TT=100n)")?;
+    let circ = parse_netlist("* ramp\n.options gmin=0\nV1 a 0 PWL(0 -0.2 100n 0.5 101n 0.5)\nD1 a 0 dm\n.model dm D(IS=1p CJO=3p VJ=0.8 M=1 FC=0.25 TT=100n)")?;
     let a = circ.node("a").unwrap();
     let source = circ.branch("v1").unwrap();
     let h = 1e-9;
@@ -153,7 +153,7 @@ fn diffusion_tracks_temperature_scaled_current_and_its_sensitivities() -> Result
     // Both below and above the conduction law's linear continuation at 80 VT.
     for bias in [0.48, 2.6] {
         let c = spice(&format!(
-            "* diffusion\n.temp 65\nV1 a 0 DC {bias} AC 1\nD1 a 0 dm\n.model dm D(IS=1e-38 TT={tt})"
+            "* diffusion\n.options gmin=0\n.temp 65\nV1 a 0 DC {bias} AC 1\nD1 a 0 dm\n.model dm D(IS=1e-38 TT={tt})"
         ))?;
         let a = c.node("a").unwrap();
         let branch = c.branch("v1").unwrap();
@@ -246,5 +246,176 @@ fn diode_model_aliases_and_extreme_depletion_parameters() -> Result<()> {
             1e-12,
         );
     }
+    Ok(())
+}
+
+// Use enough frequencies to exercise every worker. Compare the complete MNA
+// solutions bit for bit, then return the driving-point conductance and capacitance.
+fn junction_ac(c: &Circuit) -> Result<(f64, f64)> {
+    let frequencies: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e3).collect();
+    let run = |threads| c.map_ac_frequencies(&frequencies, None, threads, &Backend::Auto, |p| p.x);
+    let serial = run(1)?;
+    let parallel = run(20)?;
+    let bits = |x: &Complex64| (x.re.to_bits(), x.im.to_bits());
+    for (a, b) in serial.iter().zip(&parallel) {
+        assert!(a.iter().map(bits).eq(b.iter().map(bits)));
+    }
+    let y = serial[0][c.branch("v1").unwrap().0];
+    Ok((-y.re, -y.im / (TAU * frequencies[0])))
+}
+
+#[test]
+fn basic_and_level_one_depletion_track_ngspice47_across_temperature() -> Result<()> {
+    // ngspice-47, -imag(i(v1))/(2*pi*frequency) at 1 kHz. Include
+    // non-default model TNOM and both sides of the moving FC*VJ knee.
+    for (temp, bias, expected) in [
+        (-40, -0.3, 1.6106302127008925e-12),
+        (85, -0.3, 1.7969082056028928e-12),
+        (125, 0.45, 3.688783495942455e-12),
+    ] {
+        for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+            let run = |level: &str| -> Result<_> {
+                let c = build(&format!(
+                    "* depletion\n.temp {temp}\n.options tnom=11\nV1 a 0 {bias} ac 1\nD1 a 0 dm\n.model dm d({level} tnom=40 is=1f n=1.2 cjo=2p vj=.7 m=.4 fc=.5)"
+                ))?;
+                let (_, cap) = junction_ac(&c)?;
+                close(cap, expected, 1e-4);
+                let mut x = c.initial();
+                let a = c.node("a").unwrap().0;
+                x[a] = bias;
+                Ok((cap.to_bits(), c.charges(&x)?[a].to_bits()))
+            };
+            assert_eq!(run("")?, run("level=1")?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn breakdown_tt_matches_ngspice47_and_differentiated_charge() -> Result<()> {
+    // ngspice-47 at 27 C, AC 1 kHz, unit excitation, TT=10 ns.
+    for (bias, gd, cd) in [
+        (-5.55, 5.594295033068085e-3, 5.594295033068085e-11),
+        (-5.6, 3.866240899057387e-2, 3.866240899057387e-10),
+        (-5.65, 2.671975396925109e-1, 2.67197539692511e-9),
+    ] {
+        for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+            for level in ["", "level=1"] {
+                let c = build(&format!(
+                    "* breakdown\nV1 a 0 {bias} ac 1\nD1 a 0 dm\n.model dm d({level} is=1f bv=5.6 ibv=1m tt=10n)"
+                ))?;
+                let (g, cap) = junction_ac(&c)?;
+                close(g, gd, 1e-4);
+                close(cap, cd, 1e-4);
+                let mut x = c.initial();
+                let a = c.node("a").unwrap().0;
+                let mut charge = |v| -> Result<f64> {
+                    x[a] = v;
+                    let q = c.charges(&x)?[a];
+                    close(q, 1e-8 * c.dc_residual(0., &x)?[a], 1e-12);
+                    Ok(q)
+                };
+                let h = 1e-6;
+                close(
+                    (charge(bias + h)? - charge(bias - h)?) / (2. * h),
+                    cap,
+                    1e-7,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gmin_shunts_the_intrinsic_junction_once_and_defaults_to_zero_in_builder() -> Result<()> {
+    // ngspice-47 operating points with a floating anode loaded by 1 Tohm.
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        for (opts, expected) in [
+            ("", 0.5000000000004999),
+            (".options gmin=3p", 0.7500000000002497),
+            (".option gmin=0", 9.999_767_397_924_22e-13),
+        ] {
+            for level in ["", "level=1"] {
+                let c = build(&format!("* leakage\n{opts}\nVk k 0 1\nR1 a 0 1t\nD1 a k dm\n.model dm d({level} is=1e-24)"))?;
+                let x = c.dc(0., &Backend::Auto)?;
+                close(x[c.node("a").unwrap().0], expected, 1e-4);
+            }
+        }
+        for (instance, extra) in [("", ""), ("m=3 pj=2", "jsw=1e-26")] {
+            let c = build(&format!("* intrinsic shunt\n.options gmin=2n\nV1 a k -.5 ac 1\nVk k 0 1\nD1 a k dm {instance}\n.model dm d(is=1e-25 tt=100n rs=1meg {extra})"))?;
+            let mut x = c.initial();
+            let j = c.diode_anode(0).0;
+            x[c.node("a").unwrap().0] = 0.5;
+            x[j] = 0.5;
+            x[c.node("k").unwrap().0] = 1.;
+            close(c.dc_residual(0., &x)?[j], -1e-9, 1e-12);
+            close(c.charges(&x)?[j], -1e-16, 1e-12);
+        }
+        assert!(build("* invalid\n.options gmin=-1\nD1 a 0").is_err());
+    }
+    let mut b = CircuitBuilder::new();
+    let a = b.node("a");
+    b.diode(a, GROUND, 1e-24, 0.025);
+    let c = b.build()?;
+    let mut x = c.initial();
+    x[a.0] = -1.;
+    assert_eq!(c.dc_residual(0., &x)?[a.0], -1e-24);
+    Ok(())
+}
+
+#[test]
+fn heated_depletion_sensitivities_use_nominal_card_values() -> Result<()> {
+    let nominal = [2e-12, 0.7, 0.4];
+    for bias in [-0.3, 0.45] {
+        let build = |[cjo, vj, m]: [f64; 3]| {
+            spice(&format!("* sensitivity\n.temp 85\nV1 a 0 {bias} ac 1\nD1 a 0 dm\n.model dm d(tnom=40 cjo={cjo} vj={vj} m={m})"))
+        };
+        let c = build(nominal)?;
+        let branch = c.branch("v1").unwrap();
+        let table = c.ac_sensitivity(&[1e3], (branch, GROUND), &Backend::Auto)?;
+        let current = |p| -> Result<f64> {
+            Ok(build(p)?
+                .map_ac_frequencies(&[1e3], None, 1, &Backend::Auto, |v| v.x[branch.0].im)?[0])
+        };
+        for (i, label) in ["d1.cjo", "d1.vj", "d1.m"].iter().enumerate() {
+            let j = table.parameters.iter().position(|p| p.0 == *label).unwrap();
+            assert_eq!(table.parameters[j].1, nominal[i]);
+            let mut hi = nominal;
+            let mut lo = nominal;
+            hi[i] *= 1.00001;
+            lo[i] *= 0.99999;
+            let fd = (current(hi)? - current(lo)?) / (hi[i] - lo[i]);
+            close(table.points[0].derivatives[j].im, fd, 1e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn implicit_and_formal_m_match_a_single_multiplied_diode() -> Result<()> {
+    let sample = |instance: &str| -> Result<_> {
+        let c = spice(&format!(
+            "* multiplier\n.temp 85\nV1 a 0 .35 ac 1\n{instance}
+             .model dm d(is=1f cjo=2p vj=.7 m=.4 tt=1n rs=10)
+             .subckt plain p
+             D1 p 0 dm
+             .ends
+             .subckt wrapper p params: m=1
+             D1 p 0 dm m={{m}}
+             .ends"
+        ))?;
+        let dc = c.dc(0., &Backend::Auto)?;
+        let (g, cap) = junction_ac(&c)?;
+        Ok((
+            dc[c.branch("v1").unwrap().0].to_bits(),
+            g.to_bits(),
+            cap.to_bits(),
+        ))
+    };
+    let expected = sample("D1 a 0 dm m=4")?;
+    assert_eq!(sample("X1 a plain m=4")?, expected);
+    assert_eq!(sample("X1 a wrapper m=4")?, expected);
+    assert_ne!(sample("X1 a plain")?, expected);
     Ok(())
 }

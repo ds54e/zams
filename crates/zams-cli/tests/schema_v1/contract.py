@@ -1,0 +1,122 @@
+"""Exercise the public executable against the checked-in v1 JSON and CSV contract."""
+import csv
+import io
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        assert key not in result, f"duplicate JSON key {key!r}"
+        result[key] = value
+    return result
+
+
+def parse(data):
+    # JSON has one numeric type. Parsing integer tokens as floats preserves -0.
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_int=float)
+
+
+def compare(actual, expected, path):
+    # Python considers True == 1 and -0.0 == 0.0. Both distinctions matter here.
+    assert type(actual) is type(expected), (path, actual, expected)
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys(), (path, actual.keys(), expected.keys())
+        for key in expected:
+            compare(actual[key], expected[key], f"{path}.{key}")
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected), (path, len(actual), len(expected))
+        for i, value in enumerate(expected):
+            compare(actual[i], value, f"{path}[{i}]")
+    elif isinstance(expected, float):
+        assert math.isfinite(actual) and actual.hex() == expected.hex(), (path, actual, expected)
+    else:
+        assert actual == expected, (path, actual, expected)
+
+
+def check_csv(data, table):
+    columns, rows = table["columns"], table["rows"]
+    assert columns and len(set(columns)) == len(columns) and rows
+    header, *records = csv.reader(io.StringIO(data.decode("utf-8")), strict=True)
+    compare(header, columns, "csv.columns")
+    assert len(records) == len(rows), (len(records), len(rows))
+    for i, (fields, row) in enumerate(zip(records, rows)):
+        assert len(fields) == len(row) == len(columns), (i, fields, row)
+        for name, text, expected in zip(columns, fields, row):
+            actual = float(text) if isinstance(expected, float) else text
+            compare(actual, "" if expected is None else expected, f"csv.rows[{i}].{name}")
+
+
+def run(argv, error=None):
+    result = subprocess.run([sys.argv[1], *argv], capture_output=True, timeout=30)
+    if error is not None:
+        assert result.returncode == 1 and result.stdout == b"", result
+        assert result.stderr.decode().splitlines()[-1] == f"zams: {error}", result
+    else:
+        assert result.returncode == 0, result
+        assert result.stdout.endswith(b"\n"), result
+    return result.stdout
+
+
+def check(case):
+    argv = case["argv"]
+    if argv[0] == "soa":
+        actual = parse(run(argv))
+        compare(actual, case["json"], "json")
+        for monitor in actual if isinstance(actual, list) else [actual]:
+            assert monitor["schema_version"] == 1
+        return
+    transient = argv[0] == "sim"
+    flag = ["--json-out", "-"] if transient else ["--format", "json"]
+    budgets = (None,) if argv[0] in ("four", "fft", "sens") else ("1", "20")
+    for threads in budgets:
+        args = argv if threads is None else [*argv, "--threads", threads]
+        report = run([*args, *flag])
+        actual = parse(report)
+        assert actual["schema_version"] == 1
+        if "orbit_samples" in case:
+            # Check the complete large waveforms against CSV, plus their
+            # independent period, swing and endpoint constraints.
+            assert set(actual) == {"schema_version", "columns", "rows"}
+            assert actual["columns"] == ["time_s", "v(tank)"]
+            assert len(actual["rows"]) == case["orbit_samples"]
+            times, volts = zip(*actual["rows"])
+            assert all(a < b for a, b in zip(times, times[1:]))
+            assert math.isclose(times[-1] - times[0], 2 * math.pi * math.sqrt(50e-9 * 200e-12),
+                                rel_tol=1e-3)
+            assert math.isclose(max(volts) - min(volts), case["swing_v"], rel_tol=1e-3)
+            assert abs(volts[-1] - volts[0]) < 1e-6
+        else:
+            compare(actual, case["json"], "json")
+        default = run(args)
+        if transient:
+            check_csv(default, case["waveform"])
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp, "report.json")
+                assert run([*args, "--json-out", dest]) == default
+                assert dest.read_bytes() == report
+        else:
+            check_csv(default, actual)
+            assert run([*args, "--format", "csv"]) == default
+        if threads != "20":
+            serial = report, default
+        else:
+            assert (report, default) == serial, f"stdout changed with --threads 20 for {argv}"
+
+
+corpus = parse(Path("golden.json").read_bytes())
+assert corpus["schema_version"] == 1
+family = sys.argv[2]
+assert corpus[family]
+for case in corpus[family]:
+    print("checking", *case["argv"], file=sys.stderr)
+    if family == "errors":
+        for threads in ("1", "20"):
+            run([*case["argv"], "--threads", threads], case["error"])
+    else:
+        check(case)

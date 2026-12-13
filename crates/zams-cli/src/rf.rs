@@ -11,7 +11,16 @@ pub struct Port {
     pub dc: f64,
 }
 
+pub fn flicker_switch(s: &str) -> Result<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "yes" | "1" | "on" => Ok(true),
+        "no" | "0" | "off" => Ok(false),
+        _ => Err("flicker requires yes or no".into()),
+    }
+}
+
 pub struct HbReadout {
+    pub flicker: Option<bool>,
     pub sweep: AcSweep,
     pub probe: Option<String>,
     pub source: Option<String>,
@@ -46,11 +55,14 @@ pub struct Deck {
     /// Replace the second analyzed port with the HB solver's DC-blocked load.
     pub load_pull: bool,
     pub native_line_meters: bool,
+    /// Elaborated voltage source names reserved for native line noise measurements.
+    pub line_meter_sources: BTreeSet<String>,
     pub mixed_mode: bool,
     pub nports: Vec<crate::touchstone::Instance>,
     pub sweep: Option<AcSweep>,
     pub hb: Option<(f64, usize)>,
     pub envlp: Option<EnvelopeCard>,
+    pub match_harmonics: Vec<usize>,
     pub hb_autonomous: bool,
     pub fund2: Option<f64>,
     pub harmonics2: Option<usize>,
@@ -60,6 +72,7 @@ pub struct Deck {
     pub hb_readouts: BTreeMap<String, HbReadout>,
     pub max_sideband: Option<usize>,
     pub pac_sources: BTreeMap<String, zams_solve::Complex64>,
+    pub pz: Option<crate::analysis::pz::Card>,
     pub xf: Option<([String; 2], AcSweep)>,
     pub noise: Option<bool>,
     pub selection: Vec<String>,
@@ -316,7 +329,11 @@ pub fn spice_sweep(
     ))
 }
 
-pub fn spice_port(name: &str, args: &str, eval: impl Fn(&str) -> Result<f64>) -> Result<Port> {
+pub fn spice_port(
+    name: &str,
+    args: &str,
+    eval: impl Fn(&str, &str) -> Result<f64>,
+) -> Result<Port> {
     let t = tokens(args)?;
     let [p, n, fields @ ..] = &t[..] else {
         return Err(format!("{name} requires two port terminals").into());
@@ -338,13 +355,13 @@ pub fn spice_port(name: &str, args: &str, eval: impl Fn(&str) -> Result<f64>) ->
                 .windows(2)
                 .any(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("dc")) =>
         {
-            dc = Some(eval(bias)?)
+            dc = Some(eval("dc", bias)?)
         }
-        [r] => z0 = Some(eval(r)?),
+        [r] => z0 = Some(eval("z0", r)?),
         [num, r] | [num, r, _] => {
-            number = Some(eval(num)?);
-            z0 = Some(eval(r)?);
-            dc = pos.get(2).map(|s| eval(s)).transpose()?;
+            number = Some(eval("num", num)?);
+            z0 = Some(eval("z0", r)?);
+            dc = pos.get(2).map(|s| eval("dc", s)).transpose()?;
         }
         _ => {
             return Err(
@@ -363,13 +380,13 @@ pub fn spice_port(name: &str, args: &str, eval: impl Fn(&str) -> Result<f64>) ->
         let (&expr, tail) = tail
             .split_first()
             .ok_or("missing RF port parameter value")?;
-        let slot = match key.to_ascii_lowercase().as_str() {
-            "port" | "num" | "portnum" => &mut number,
-            "z0" | "r" => &mut z0,
-            "dc" => &mut dc,
+        let (field, slot) = match key.to_ascii_lowercase().as_str() {
+            "port" | "num" | "portnum" => ("num", &mut number),
+            "z0" | "r" => ("z0", &mut z0),
+            "dc" => ("dc", &mut dc),
             _ => return Err(format!("{name}: unsupported port parameter {key}").into()),
         };
-        if slot.replace(eval(expr)?).is_some() {
+        if slot.replace(eval(field, expr)?).is_some() {
             return Err(format!("{name}: duplicate port parameter {key}").into());
         }
         rest = tail;
@@ -393,13 +410,14 @@ pub(crate) fn insert_line_meters<L: Clone>(
     lines: &mut Vec<L>,
     view: impl Fn(&L) -> (&str, bool),
     replace: impl Fn(&mut L, String),
-) -> bool {
+) -> BTreeSet<String> {
+    let mut meters = BTreeSet::new();
     let is_line = |card: &L| {
         let (text, spice) = view(card);
         spice && text.trim_start().starts_with(['o', 'O'])
     };
     if !lines.iter().any(is_line) {
-        return false;
+        return meters;
     }
     let mut prefix = "vzams_line_meter_".to_owned();
     let text = lines
@@ -414,7 +432,7 @@ pub(crate) fn insert_line_meters<L: Clone>(
     let mut metered = Vec::with_capacity(lines.len());
     for (i, mut line) in lines.drain(..).enumerate() {
         if is_line(&line) {
-            if let Some((device, sensors)) = line_meters(view(&line).0, &prefix, i) {
+            if let Some((device, sensors)) = line_meters(view(&line).0, &prefix, i, &mut meters) {
                 for sensor in sensors {
                     let mut card = line.clone();
                     replace(&mut card, sensor);
@@ -426,10 +444,15 @@ pub(crate) fn insert_line_meters<L: Clone>(
         metered.push(line);
     }
     *lines = metered;
-    true
+    meters
 }
 
-fn line_meters(text: &str, prefix: &str, i: usize) -> Option<(String, Vec<String>)> {
+fn line_meters(
+    text: &str,
+    prefix: &str,
+    i: usize,
+    meters: &mut BTreeSet<String>,
+) -> Option<(String, Vec<String>)> {
     let fields = crate::front::grouped_fields(text, true).ok()?;
     let (name, args) = fields.split_first()?;
     let (model, pins) = args.split_last()?;
@@ -449,6 +472,7 @@ fn line_meters(text: &str, prefix: &str, i: usize) -> Option<(String, Vec<String
         let meter = format!("{prefix}{i}_{j}");
         cards.push(format!("{meter} {} {meter} 0", pair[0]));
         line.push_str(&format!(" {meter} {}", pair[1]));
+        meters.insert(meter);
     }
     Some((format!("{line} {model}"), cards))
 }

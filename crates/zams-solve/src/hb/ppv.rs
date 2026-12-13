@@ -156,6 +156,7 @@ impl Circuit {
         let dc_drive = circuit.take_hb_dc_drive();
         circuit.hb_instantaneous();
         let system = System {
+            drive_bin: 1,
             load: None,
             workers: circuit.into_phase_workers(n)?,
             omega,

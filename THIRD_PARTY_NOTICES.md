@@ -6,7 +6,7 @@
 - `crates/zams-solve/tests/support/pnpmpa.lib` contains parameters from the IHP SG13G2 typical HBT corner. Copyright 2023 IHP PDK Authors, Apache-2.0.
 - The deterministic math kernels are derived from rust-lang/libm. The original notices and applicable terms accompany the kernels in [LICENSE-libm.txt](crates/zams-detmath/LICENSE-libm.txt).
 - The mock OSDI fixtures use the OpenVAF 0.3 interface header and the OpenVAF-Reloaded v24.0.2mob `osdi_0_4.h` for ABI checks. The MPL-2.0 interface headers are in [osdi_mock](crates/zams-osdi/tests/osdi_mock/).
-- The four zams PDK preparation and verification helpers in [pdk](crates/zams-cli/pdk/) are Apache-2.0. The Sky130 preparation tool adapts the BSIM4 model from an externally installed VA-Models checkout. The model retains its upstream terms, including CC BY-NC 4.0 for the pinned BSIM4 Verilog-A source.
+- The [CLI PDK helpers](crates/zams-cli/pdk/) use Apache-2.0. The [Berkeley BSIM4 adapter and builder](crates/zams-osdi/pdk/) use Apache-2.0 OR MIT. The checksum list identifies the upstream ECL-2.0 files.
 
 ---
 
@@ -34,6 +34,49 @@
   - Upstream: `https://steveicarus.github.io/iverilog/`
   - License: **GPL-2.0-or-later** (invoked as an external system binary for independent IEEE 1800 VPI verification).
 
+### UC Berkeley BSIM Research Group, Berkeley BSIM4 4.8.3
+
+The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins the upstream files from `ngspice-47/src/spicelib/devices/bsim4/`. The [builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) adapts simulator integration, parameter checks and noise handling for OSDI. The locally generated `osdi/bsim4_ecl.osdi` contains Berkeley code. The source archive and compiled library are external to the zams source and Linux binary distributions.
+
+The complete [Educational Community License, Version 2.0 (ECL-2.0)](LICENSES/ECL-2.0.txt) accompanies this distribution. The upstream model notice follows.
+
+> BSIM4 4.8.3 released on 05/19/2025
+>
+> BSIM4 Model Equations
+>
+> Copyright (c) 2025 University of California
+>
+> Project Directors: Prof. Sayeef Salahuddin and Prof. Chenming Hu
+>
+> Developers list: https://www.bsim.berkeley.edu/models/bsim4/auth_bsim4/
+>
+> Licensed under Educational Community License, Version 2.0 (the "License"); you may
+> not use this file except in compliance with the License. You may obtain a copy of the license at
+> http://opensource.org/licenses/ECL-2.0
+> Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+> WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations
+> under the License.
+>
+> BSIM4 model is supported by the members of Silicon Integration Initiative's Compact Model Coalition. A link to the most recent version of this
+> standard can be found at: http://www.si2.org/cmc
+
 ## 3. Rust Crate Dependencies
 - **`libloading` (`0.8.9`)** — ISC License (used exclusively by `crates/zams-osdi` to load `.osdi` shared libraries).
 - **`zams-api`**, **`zams-solve`** — zero external runtime crates beyond the Rust standard library and workspace crates.
+
+### libloading ISC License
+
+```text
+Copyright © 2015, Simonas Kazlauskas
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+fee is hereby granted, provided that the above copyright notice and this permission notice appear
+in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
