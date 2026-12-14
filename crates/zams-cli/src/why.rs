@@ -1,5 +1,5 @@
 use crate::{
-    deck::{load_inputs, DeckPlan, ModelCache},
+    deck::{load_inputs, DeckPlan, LoadedDeck, ModelCache},
     number, parse_flags, Result,
 };
 use std::path::Path;
@@ -47,13 +47,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mode = requested.filter(|&s| s == "dc");
     let (mut cards, parasitics) = load_inputs(path, &flags, false, mode)?;
     let cache = ModelCache::default();
-    let elaborate = |cards: &crate::cards::Cards| {
-        let plan = DeckPlan::new(cards, &flags, parasitics.clone())?;
-        if plan.template.point_count() != 1 {
-            return Err("this command requires a single deck point".into());
-        }
-        plan.point(0, &cache)
-    };
+    let live = flags.contains_key("--live");
+    let time = flags
+        .get("--time")
+        .map(|s| number("--time", s))
+        .transpose()?;
     // Spectre templates and deferred SPICE cards need elaboration to
     // determine whether a transient analysis is active.
     let auto = requested.is_none();
@@ -66,22 +64,39 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     {
         cards.analysis = Some("dc".into());
     }
-    let mut deck = elaborate(&cards)?;
-    if auto && cards.analysis.is_none() && deck.tran.is_none() {
+    let deck = loop {
+        let sweep_temp = live
+            && time.is_none()
+            && cards.analysis.as_deref() == Some("dc")
+            && lower_temperature_sweep(&mut cards)?;
+        let plan = DeckPlan::new(&cards, &flags, parasitics.clone())?;
+        if sweep_temp {
+            if plan.template.axes() != ["temp"] {
+                return Err("this command requires a single deck point".into());
+            }
+            for i in 0..plan.template.point_count() {
+                let temp = plan.template.point_parameters(i)?["temp"];
+                plan.point(i, &cache)
+                    .and_then(|deck| inspect(deck, &flags, ConstraintAnalysis::Dc, None))
+                    .map_err(|e| format!("DC solve at temp={temp}: {e}"))?;
+            }
+            println!("Live Dc solve completed.");
+            return Ok(());
+        }
+        if plan.template.point_count() != 1 {
+            return Err("this command requires a single deck point".into());
+        }
+        let deck = plan.point(0, &cache)?;
+        if !auto || cards.analysis.is_some() || deck.tran.is_some() {
+            break deck;
+        }
         if cards.spectre.is_empty() {
             cards.analysis = Some("dc".into());
         } else {
             // Embedded SPICE sources were lowered when the templates were read.
             cards = crate::cards::Cards::load_with_line_meters(path, false, Some("dc"))?;
         }
-        deck = elaborate(&cards)?;
-    }
-    crate::sim::noise::reject_unsupported(&deck, "why")?;
-    let live = flags.contains_key("--live");
-    let time = flags
-        .get("--time")
-        .map(|s| number("--time", s))
-        .transpose()?;
+    };
     let analysis = match requested {
         None if deck.tran.is_some() && (live || time.is_some_and(|t| t > 0.)) => {
             ConstraintAnalysis::Transient
@@ -93,6 +108,63 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Some("jump") => ConstraintAnalysis::Jump,
         _ => return Err("--analysis requires dc, initial-dc, tran or jump".into()),
     };
+    inspect(deck, &flags, analysis, time)?;
+    if live {
+        println!("Live {analysis:?} solve completed.");
+    }
+    Ok(())
+}
+
+// Temperature changes device stamps and parameter bindings. Schedule a fresh
+// deck point for each temperature, leaving any source axis for the DC solver.
+fn lower_temperature_sweep(cards: &mut crate::cards::Cards) -> Result<bool> {
+    let mut depth = 0usize;
+    for line in &mut cards.lines {
+        let (cmd, args) = crate::cards::split(&line.text);
+        if cmd.eq_ignore_ascii_case(".if") || cmd.eq_ignore_ascii_case(".subckt") {
+            depth += 1;
+        } else if cmd.eq_ignore_ascii_case(".endif") || cmd.eq_ignore_ascii_case(".ends") {
+            depth = depth.saturating_sub(1);
+        }
+        if depth != 0 || !cmd.eq_ignore_ascii_case(".dc") {
+            continue;
+        }
+        let (source, rest) = crate::cards::split(args);
+        let list = crate::cards::split(rest).0.eq_ignore_ascii_case("list");
+        let fields = crate::front::tokens(args)?;
+        let (temp, other) = if source.eq_ignore_ascii_case("temp") {
+            if list || fields.len() != 8 {
+                line.text = format!(".step {args}");
+                return Ok(true);
+            }
+            if fields[4].eq_ignore_ascii_case("temp") {
+                return Err(crate::front::located(line, "duplicate .dc temperature axis").into());
+            }
+            fields.split_at(4)
+        } else if !list && fields.len() == 8 && fields[4].eq_ignore_ascii_case("temp") {
+            (&fields[4..], &fields[..4])
+        } else {
+            continue;
+        };
+        let step = zams_solve::SpiceLine {
+            text: format!(".step {}", temp.join(" ")),
+            source: line.source.clone(),
+        };
+        line.text = format!(".dc {}", other.join(" "));
+        cards.lines.push(step);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn inspect(
+    mut deck: LoadedDeck,
+    flags: &std::collections::BTreeMap<String, String>,
+    analysis: ConstraintAnalysis,
+    time: Option<f64>,
+) -> Result<()> {
+    crate::sim::noise::reject_unsupported(&deck, "why")?;
+    let live = flags.contains_key("--live");
     let t = time.unwrap_or_else(|| {
         if live && analysis == ConstraintAnalysis::Transient {
             deck.tran.map_or(0., |(_, stop)| stop)
@@ -103,15 +175,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if t < 0. || (analysis == ConstraintAnalysis::InitialDc && t != 0.) {
         return Err("time must be nonnegative and initial DC requires time zero".into());
     }
-    let sweep = deck
-        .dc
-        .clone()
-        .filter(|_| live && analysis == ConstraintAnalysis::Dc && time.is_none());
-    if let Some(s) = &sweep {
-        deck.set_dc_source(&s.source, s.start)?;
-        if let Some(outer) = deck.dc2.clone() {
-            deck.set_dc_source(&outer.source, outer.start)?;
-        }
+    let sweep_dc = live && analysis == ConstraintAnalysis::Dc && time.is_none();
+    if sweep_dc {
+        deck.set_dc_start()?;
     }
     let builder = deck.base_builder(&deck.base, None)?;
     let (mut builder, guards) = match (flags.get("--driver-vams"), flags.get("--module")) {
@@ -129,7 +195,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         _ => return Err("--driver-vams and --module must be supplied together".into()),
     };
     deck.stamp_typed(&mut builder, false, false)?;
-    let mut c = if live && analysis == ConstraintAnalysis::Dc {
+    let mut c = if analysis == ConstraintAnalysis::Dc {
         deck.finish_circuit_at(builder, t)?
     } else {
         deck.finish_circuit(builder)?
@@ -138,7 +204,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let resistances = deck.resistances(&c)?;
         match analysis {
             ConstraintAnalysis::Dc => {
-                if let Some(sweep) = &sweep {
+                if let Some(list) = deck.dc_list.as_ref().filter(|_| sweep_dc) {
+                    crate::analysis::single_dc(
+                        &deck,
+                        &mut c,
+                        &resistances,
+                        &list.source,
+                        &list.values,
+                        |_, _| {},
+                    )?;
+                } else if let Some(sweep) = deck.dc.as_ref().filter(|_| sweep_dc) {
                     if let Some(outer) = &deck.dc2 {
                         let result = c.dc_sweep_nested(sweep, outer, &Backend::Auto);
                         for point in resistances.sweep_result(result, &c)? {
@@ -168,7 +243,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 resistances.check(t, &x)?;
             }
         }
-        println!("Live {analysis:?} solve completed.");
         return Ok(());
     }
 

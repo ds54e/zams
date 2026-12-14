@@ -32,8 +32,11 @@ pub(super) fn report(
     if !covers_period(available, stop, period) {
         return Err("recording requires a complete fundamental period".into());
     }
-    // Clip relative to the final sample: stop - period can round to a different
-    // absolute timestamp even when all recorded sample intervals are exact.
+    // Keep the low part of the window boundary. Rounding either the
+    // absolute start or t - stop can hide an overlapping sparse interval.
+    // Pruning and integration must use the same overlap predicate.
+    let (start, low) = crate::measure::difference(stop, period);
+    let overlap = |t: f64| (t - start) - low;
     let mut bins = vec![Z::default(); harmonics + 1];
     let mut offset = None;
     let mut excursion = 0_f64;
@@ -43,29 +46,31 @@ pub(super) fn report(
             return Ok(true);
         }
         Ok(r.span_bounds(time, span, true)?
-            .is_some_and(|(_, hi)| hi - stop > -period))
+            .is_some_and(|(_, hi)| overlap(hi) > 0.))
     })? {
         for ((t0, x), (t, y)) in block {
-            let right = t - stop;
-            if right <= -period || t == t0 {
+            let inside = overlap(t);
+            if inside <= 0. || t == t0 {
                 continue;
             }
-            let left = (t0 - stop).max(-period);
-            let width = (right - left) / period;
-            // Require sampling above Nyquist for the highest reported harmonic.
-            if width >= 0.5 / harmonics as f64 {
+            // Interpolating the window boundary does not add a recorded sample.
+            // Check the full interval before clipping it for integration.
+            let interval = t - t0;
+            if interval >= period / (2. * harmonics as f64) {
                 return Err(
                     format!("insufficient samples per period for {harmonics} harmonics").into(),
                 );
             }
-            let a = if t0 - stop < -period {
-                crate::measure::interpolate(y[0], x[0], (right - left) / (t - t0))
+            let left = overlap(t0);
+            let width = interval.min(inside) / period;
+            let a = if left < 0. {
+                crate::measure::interpolate(y[0], x[0], inside / interval)
             } else {
                 x[0]
             };
             let bias = *offset.get_or_insert(a);
             let (a, b) = (a - bias, y[0] - bias);
-            let mid = (left / period + 1.) + 0.5 * width;
+            let mid = left.max(0.) / period + 0.5 * width;
             excursion = excursion.max(a.abs()).max(b.abs());
             for (k, bin) in bins.iter_mut().enumerate() {
                 // Exact integral of a line times exp(-i*w*t), centered at its

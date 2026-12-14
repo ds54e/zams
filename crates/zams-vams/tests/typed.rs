@@ -1100,3 +1100,51 @@ fn integer_division_checks_only_active_domains() {
     let ir = compile("I(a) <+ (0 && 1/0) + (1 || 1/0); if (0) I(a) <+ 1/0;");
     assert_eq!(ir.evaluate(&[0.]).unwrap().branches[0].f, 1.);
 }
+
+#[test]
+fn extracting_capacitors_preserves_static_currents_and_other_charge_laws() {
+    let mut ir = compile(
+        "I(a,b) <+ V(a,b)/10 + 2*ddt(V(a,b));
+         I(a) <+ ddt(V(c));
+         I(b) <+ ddt(V(b)*V(b));",
+    );
+    let mut caps = Vec::new();
+    ir.extract_capacitors(|p, n, c| caps.push((p, n, c)));
+    assert_eq!(caps, [(Some(0), Some(1), 2.)]);
+    let rows = ir.evaluate(&[3., 2., 7.]).unwrap().branches;
+    assert_eq!((rows[0].f, rows[0].q), (0.1, 0.));
+    assert_eq!(rows[1].q, 7.);
+    assert_eq!(rows[2].q, 4.);
+    assert_eq!(rows[2].dq_dv[1], 4.);
+}
+
+#[test]
+fn laplace_gain_folding_respects_explicit_output_tolerance() {
+    let mut ir = compile(
+        "I(a) <+ 3*laplace_nd(2*V(c), {1, 2}, {1, 1});
+         I(b) <+ 3*laplace_nd(2*V(c), {1, 2}, {1, 1}, 1p);",
+    );
+    ir.fold_laplace_gains();
+    let sites = ir.laplace_sites();
+    assert_eq!(sites[0].numerator, [6., 12.]);
+    assert_eq!(sites[1].numerator, [2., 4.]);
+    assert_eq!(ir.nodes(), ["a", "c", "b"]);
+    let (bound, _) = ir.bind_laplace_sites(vec![(); 3], |_| Ok(())).unwrap();
+    let rows = bound
+        .evaluate(&[0., 5., 0., 0., 9., 0., 3.])
+        .unwrap()
+        .branches;
+    assert_eq!(
+        [rows[0].f, rows[1].f, rows[2].f, rows[3].f],
+        [9., 9., -5., -5.]
+    );
+}
+
+#[test]
+fn gain_between_nested_laplace_calls_is_applied_once() {
+    let mut ir = compile("I(a) <+ laplace_nd(2*laplace_nd(V(b), {1}, {1,1}), {3}, {1,2});");
+    ir.fold_laplace_gains();
+    let sites = ir.laplace_sites();
+    assert_eq!(sites[0].output, sites[1].input);
+    assert_eq!(sites[0].numerator[0] * sites[1].numerator[0], 6.);
+}

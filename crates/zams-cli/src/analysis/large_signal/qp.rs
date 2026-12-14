@@ -1,20 +1,104 @@
 //! Finite-amplitude, equal-tone intercepts and fixed-wanted blocker sweeps.
 use super::{cubic_slope, Flags, Result, Sweep, Table};
-use std::ops::RangeInclusive;
-use zams_solve::{QpLattice, GROUND};
+use crate::{deck::LoadedDeck, devices::Extra, expr::Expr};
+use std::collections::{BTreeMap, BTreeSet};
+use zams_solve::{QpLattice, SpiceDeck, GROUND};
 
 const PRODUCTS: [(i32, i32); 6] = [(1, 0), (0, 1), (2, -1), (-1, 2), (3, -2), (-2, 3)];
+
+// A constant voltage offset on a capacitively isolated group contributes
+// only constant stored charge. Remove it before sampling the torus: rounding
+// the small RF waveform on top of the offset can swamp the IM3 coefficients.
+// Keep the original bias wherever a port or a control observes the group.
+fn centered_bias(deck: &LoadedDeck) -> Result<Option<SpiceDeck>> {
+    if !deck.typed.is_empty()
+        || !deck.nports.is_empty()
+        || deck.parasitics.is_some()
+        || !deck.rf.lines.is_empty()
+        || !deck.ic.is_empty()
+        || !deck.elements().iter().any(|e| e.kind == 'c')
+    {
+        return Ok(None);
+    }
+    let mut fixed = BTreeSet::from(["0".to_owned(), "gnd".to_owned()]);
+    for port in &deck.rf.ports {
+        fixed.extend(port.pins.clone());
+    }
+    let mut links: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut connect = |p, n| {
+        links.entry(p).or_default().push(n);
+        links.entry(n).or_default().push(p);
+    };
+    let mut supplies = BTreeMap::new();
+    for e in deck.elements() {
+        match e.kind {
+            'c' if e.args.len() == 1 => (),
+            'v' if e.nodes[1] == "0" => {
+                if supplies
+                    .insert(e.nodes[0].as_str(), e.name.as_str())
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+            'r' | 'l' => connect(&e.nodes[0], &e.nodes[1]),
+            _ => return Ok(None),
+        }
+    }
+    for (device, _) in &deck.extra {
+        let Extra::Behavior { p, n, expr, .. } = device else {
+            return Ok(None);
+        };
+        connect(p, n);
+        expr.clone().bind(&mut |input| {
+            if let Expr::Voltage(p, n) = input {
+                fixed.extend([p.clone(), n.clone()]);
+            }
+            Ok(input.clone())
+        })?;
+    }
+    let mut base = None;
+    let mut seen = BTreeSet::new();
+    for (&root, &name) in &supplies {
+        if seen.contains(root) {
+            continue;
+        }
+        let mut pending = vec![root];
+        let mut isolated = true;
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if fixed.contains(node) || (node != root && supplies.contains_key(node)) {
+                isolated = false;
+            }
+            if let Some(neighbors) = links.get(node) {
+                pending.extend(neighbors);
+            }
+        }
+        if isolated {
+            base.get_or_insert_with(|| deck.base.clone())
+                .set_dc_source(name, 0.)?;
+        }
+    }
+    Ok(base)
+}
 
 impl Sweep<'_> {
     fn qp_output(
         &self,
+        base: &SpiceDeck,
         f2: f64,
         pin: f64,
         second: Option<f64>,
         lattice: QpLattice,
     ) -> Result<[Option<f64>; 6]> {
-        let peak = |dbm: f64| (8e-3 * self.rs).sqrt() * 10_f64.powf(dbm / 20.);
-        let tone = self.tone(peak(pin), second.map(|p| (f2, peak(p))))?;
+        let second = second.map(|p| self.drive_peak(p)).transpose()?;
+        let tone = self.tone_with_builder(
+            self.drive_peak(pin)?,
+            second.map(|peak| (f2, peak)),
+            self.deck.builder_from(base)?,
+        )?;
         tone.circuit.set_osdi_workers(self.workers);
         let hb = tone.circuit.harmonic_balance_qp(self.f1, f2, lattice)?;
         tone.resistances.check_qp(&hb)?;
@@ -59,12 +143,12 @@ impl EqualPoint {
         let fund = self.powers[side]?;
         let fund_delta = fund - last.powers[side]?;
         let im3 = self.powers[side + 2]?;
-        let im3_delta = im3 - last.powers[side + 2]?;
+        let last_im3 = last.powers[side + 2]?;
         let intercept = self.pin + (fund - im3) / 2.;
-        let previous = last.pin + (last.powers[side]? - last.powers[side + 2]?) / 2.;
+        let previous = last.pin + (last.powers[side]? - last_im3) / 2.;
         ((fund - self.pin - gain).abs() <= 0.05
             && (last.powers[side]? - last.pin - gain).abs() <= 0.05
-            && cubic_slope(step, im3_delta)
+            && cubic_slope(self.pin, last.pin, im3, last_im3)
             && (fund_delta / step - 1.).abs() <= 0.1
             && (intercept - previous).abs() <= 0.05)
             .then_some((intercept, intercept + fund - self.pin))
@@ -76,8 +160,7 @@ pub(super) fn run(
     flags: &Flags,
     table: &mut Table,
     ip3: Option<f64>,
-    range: RangeInclusive<f64>,
-    step: f64,
+    powers: impl Iterator<Item = Result<f64>>,
 ) -> Result<()> {
     let blocker = flags.get("--blocker");
     let blocker_hz = blocker
@@ -120,9 +203,12 @@ pub(super) fn run(
         },
     ];
     let sides = if sweep.f1 < f2 { [0, 1] } else { [1, 0] };
+    let centered = centered_bias(sweep.deck)?;
+    let base = centered.as_ref().unwrap_or(&sweep.deck.base);
     let baseline = wanted
         .map(|p| -> Result<f64> {
-            sweep.qp_output(f2, p, None, lattice)?[0].ok_or_else(|| "unresolved wanted tone".into())
+            sweep.qp_output(base, f2, p, None, lattice)?[0]
+                .ok_or_else(|| "unresolved wanted tone".into())
         })
         .transpose()?;
     let mut columns = vec!["f1_hz", "f2_hz", "input_dbm", "gain_db"];
@@ -151,11 +237,11 @@ pub(super) fn run(
     table.columns(columns.into_iter().map(str::to_owned))?;
     let mut previous: Option<EqualPoint> = None;
     let mut intercepts = [None; 2];
-    let mut pin = *range.start();
-    loop {
+    for pin in powers {
+        let pin = pin?;
         let mut fields = vec![Some(sweep.f1), Some(f2), Some(pin), Some(gain)];
         if equal {
-            let powers = sweep.qp_output(f2, pin, Some(pin), lattice)?;
+            let powers = sweep.qp_output(base, f2, pin, Some(pin), lattice)?;
             let current = EqualPoint { pin, powers };
             fields.extend([powers[0], powers[1]]);
             for order in [2, 4] {
@@ -173,7 +259,7 @@ pub(super) fn run(
             previous = Some(current);
         }
         if let (Some(wanted), Some(baseline)) = (wanted, baseline) {
-            let output = sweep.qp_output(f2, wanted, Some(pin), lattice)?[0]
+            let output = sweep.qp_output(base, f2, wanted, Some(pin), lattice)?[0]
                 .ok_or("unresolved wanted tone under blocker")?;
             fields.extend([wanted, output, output - wanted, baseline - output].map(Some));
         }
@@ -185,14 +271,6 @@ pub(super) fn run(
                 .collect::<Vec<_>>()
                 .join(","),
         );
-        if pin == *range.end() {
-            break;
-        }
-        let next = (pin + step).min(*range.end());
-        if next <= pin {
-            return Err("power sweep step too small to advance".into());
-        }
-        pin = next;
     }
     if equal && intercepts.contains(&None) {
         return Err(

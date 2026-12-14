@@ -854,3 +854,20 @@ fn envelope_iq_detects_the_floor_pulse_residual() {
         );
     }
 }
+
+#[test]
+fn shooting_ip3_rejects_overlapping_pac_sidebands() {
+    for f2 in ["500k", "1.5meg", "1.5000000000000002meg", "2.5meg", "3meg"] {
+        let out = run(
+            "cubic.sp",
+            &[
+                "--engine", "shooting", "--ip3", f2, "--rs", "40", "--rl", "80",
+            ],
+        );
+        assert!(!out.status.success() && out.stdout.is_empty(), "{f2}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("alias"),
+            "{out:?}"
+        );
+    }
+}

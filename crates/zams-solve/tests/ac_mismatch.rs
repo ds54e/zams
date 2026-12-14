@@ -854,3 +854,57 @@ fn mutual_axis_collects_both_windings_once() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn psrr_accepts_a_pwl_supply_added_after_deck_parsing() -> Result<()> {
+    // File-backed waveforms are registered by the front end on the builder,
+    // so the parsed deck has no element for the supply.
+    let deck = parse_spice_str("divider\nVin in 0 0\nR1 in out 1k\nR2 out dd 2k", None)?;
+    let mut builder = unsafe { deck.circuit_builder()? };
+    let dd = builder.node("dd");
+    let out = builder.node("out");
+    let wave = zams_solve::Source::Pwl(vec![(0., 1.), (1e-6, 1.2)]);
+    builder.named_voltage("VDD", dd, GROUND, wave.clone(), Z::default())?;
+    builder.record_sens_source("VDD", None)?;
+    builder.named_current("Load", out, GROUND, wave, Z::default())?;
+    let c = builder.build()?;
+    assert_eq!(c.xf_source("LOAD")?, XfSource::Current("load".into()));
+    assert!(c.xf_source("missing").is_err());
+    let output = (out, GROUND);
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let grid = [1e3];
+        let psrr = c.ac_ratio_mismatch(
+            &grid,
+            [
+                XfPath {
+                    output,
+                    excitation: &[(c.xf_source("VdD")?, Z::new(1., 0.))],
+                },
+                XfPath {
+                    output,
+                    excitation: &[(c.xf_source("Vin")?, Z::new(1., 0.))],
+                },
+            ],
+            &[primitive("r1")],
+            &[[(0, 1.)]],
+            None,
+            &Backend::Auto,
+        )?;
+        let point = &psrr.points[0];
+        let ac =
+            c.map_ac_frequencies(&grid, Some("VDD"), workers, &Backend::Auto, |p| p.x[out.0])?;
+        let xf = c.xf_sweep_with_workers(&grid, output, workers, &Backend::Auto)?;
+        let supply = xf
+            .sources
+            .iter()
+            .position(|s| matches!(s, XfSource::Voltage(name) if name == "vdd"))
+            .unwrap();
+        close(point.numerator.output.re, ac[0].re);
+        close(point.numerator.output.re, xf.points[0].gains[supply].re);
+        close(point.ratio.output.re, 0.5);
+        Ok(bits(&point.ratio))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

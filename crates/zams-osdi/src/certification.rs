@@ -1,6 +1,7 @@
 //! Sweep-local certificates contain only the numerical classification. Native storage,
 //! snapshot owners and caller-declared common-mode symmetries belong to each arena.
 use super::*;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
@@ -52,20 +53,20 @@ struct WitnessScratch {
     stamp: [Vec<u64>; 6],
 }
 
+// Borrow in place instead of moving the class and both state images in and
+// out of TLS for every worker instance. Nested setup gets private scratch.
 thread_local! {
-    static LOOKUP_CLASS: std::cell::Cell<Class> = Default::default();
-    static WITNESS: std::cell::Cell<WitnessScratch> = Default::default();
+    static LOOKUP_CLASS: RefCell<Class> = Default::default();
+    static WITNESS: RefCell<WitnessScratch> = Default::default();
 }
 
 impl QualificationCache {
     pub(super) fn certify(&self, arena: &mut OsdiArena) -> Result<PurityReport> {
         // Keep the lookup buffers on a hit. Only a newly published certificate
         // takes ownership of them, and each arena still supplies its own values.
-        LOOKUP_CLASS.with(|slot| {
-            let mut class = slot.take();
-            let result = self.certify_arena(arena, &mut class);
-            slot.set(class);
-            result
+        LOOKUP_CLASS.with(|slot| match slot.try_borrow_mut() {
+            Ok(mut class) => self.certify_arena(arena, &mut class),
+            Err(_) => self.certify_arena(arena, &mut Class::default()),
         })
     }
 
@@ -107,11 +108,9 @@ impl QualificationCache {
 
 impl OsdiArena {
     pub(super) fn qualification_witness(&mut self) -> Result<f64> {
-        WITNESS.with(|slot| {
-            let mut scratch = slot.take();
-            let result = self.witness(&mut scratch);
-            slot.set(scratch);
-            result
+        WITNESS.with(|slot| match slot.try_borrow_mut() {
+            Ok(mut scratch) => self.witness(&mut scratch),
+            Err(_) => self.witness(&mut WitnessScratch::default()),
         })
     }
 

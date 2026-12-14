@@ -387,3 +387,55 @@ Np2 out mirror rail rail sg13g2_lv_pmos_psp w=16u l=2u",
         .all(|pair| (pair[1] - pair[0]) / 10e-6 > 100.));
     Ok(())
 }
+
+#[test]
+fn shooting_resolves_resonance_on_a_dc_inductor_current() -> Result<()> {
+    // Parallel tank at resonance. The initial disturbance is almost
+    // entirely in the inductor at the sine's zero crossing.
+    let period = 1. / 1048576.;
+    let omega = TAU / period;
+    let mut b = CircuitBuilder::new();
+    let v = b.node("tank");
+    b.inductor(v, GROUND, 1000. / omega);
+    b.capacitor(v, GROUND, 1. / (1000. * omega));
+    b.resistor(v, GROUND, 200e3);
+    let tone = AnalyticWaveform::parse("sin", &[0.5, 0.25e-9, 1. / period], 1e-9, 1.)?;
+    b.current(GROUND, v, Source::Analytic(tone));
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let h = period / 8192.;
+        let sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                adaptive: false,
+                initial_step: h,
+                max_step: h,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period,
+                max_newton: 10,
+                atol: 1e-9,
+                rtol: 1e-7,
+            },
+        )?;
+        let trace: Vec<_> = orbit.samples().map(|(_, x)| x[v.0]).collect();
+        let pp = trace.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - trace.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            (pp - 100e-6).abs() < 1e-6,
+            "{pp:e} in {} corrections",
+            orbit.newton_iterations()
+        );
+        assert!(orbit.newton_iterations() > 0);
+        Ok((orbit.newton_iterations(), bits(trace)))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

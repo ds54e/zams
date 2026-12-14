@@ -138,6 +138,13 @@ impl Simulator {
                 }
             }
 
+            // A nonlinear clamp can turn a smooth drive into a narrow
+            // current pulse invisible to the stress polynomial. Solve at
+            // each drive extremum on a private path shared by all probes.
+            for t in self.circuit.source_extrema(step.start, step.end) {
+                self.with_isolated_replay(&left, &mut scratch, |sim| sim.observe_to(t, monitors))?;
+            }
+
             // A chord (including the Euler restart of Trap/Gear) can hide a
             // turning point. Solve to its midpoint once for the whole batch.
             let midpoint = step.time_at(0.5);

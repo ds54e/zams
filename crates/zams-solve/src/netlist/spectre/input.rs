@@ -28,6 +28,40 @@ fn uncomment(raw: &str) -> &str {
     raw.trim()
 }
 
+// A front end adding an AC clause may have wrapped each whitespace
+// fragment of the vector in braces, including commas and operators.
+// Reassemble those fragments before checking balanced parentheses.
+fn fold_pwl_fragments(text: &mut String) {
+    if !text.starts_with(['v', 'V', 'i', 'I']) {
+        return;
+    }
+    let Some(start) = text
+        .as_bytes()
+        .windows(5)
+        .position(|s| s.eq_ignore_ascii_case(b"pwl({"))
+        .map(|i| i + 4)
+    else {
+        return;
+    };
+    let Some(end) = text[start..].find("})").map(|i| start + i + 1) else {
+        return;
+    };
+    let vector = &text[start..end];
+    let Some(parts) = vector
+        .split_whitespace()
+        .map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    if parts
+        .iter()
+        .any(|s| s.contains(',') || s.ends_with(['+', '-', '*', '/']))
+    {
+        text.replace_range(start..end, &parts.join(" "));
+    }
+}
+
 pub(super) fn detected(src: &str, path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("scs"))
@@ -128,7 +162,8 @@ impl Reader<'_> {
             } else {
                 uncomment(raw)
             };
-            if text.is_empty() || text.starts_with('*') {
+            // After a Spectre backslash, '*' can multiply the preceding term.
+            if text.is_empty() || (text.starts_with('*') && (spice || pending.is_none())) {
                 continue;
             }
             let line = pending.get_or_insert_with(|| Line {
@@ -296,5 +331,10 @@ pub(super) fn read(
         lines: Vec::new(),
     };
     reader.read(src, path, dir, None, false)?;
+    for line in &mut reader.lines {
+        if line.spice {
+            fold_pwl_fragments(&mut line.text);
+        }
+    }
     Ok(reader.lines)
 }

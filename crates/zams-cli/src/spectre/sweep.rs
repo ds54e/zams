@@ -311,6 +311,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
             && p.0.get("param").is_none_or(|v| v == "dc");
         let mut saw_card = false;
         let mut active = false;
+        let mut dc_operating_points = false;
         loop {
             let mut child = iter
                 .next()
@@ -335,6 +336,14 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
                 child.outer = Some(Box::new((header.trim().into(), at.clone())));
             } else {
                 active = true;
+                if name == "dc" && p.contains("dev") && p.contains("values") {
+                    // A nested DC scan needs its own history for every outer row.
+                    dc_operating_points = fields(&child.text)
+                        .and_then(|words| Params::dc_params(&words[2..]))
+                        .map_err(|e| located(Some(&child.origin), e))?
+                        .0
+                        .is_empty();
+                }
             }
             lines.push(child);
         }
@@ -369,7 +378,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
                     if defs.contains_key(&key) {
                         return Err(format!("duplicate sweep parameter {key}").into());
                     }
-                    device = Some((name, param, key.clone(), at.clone()));
+                    device = Some((name, param, key.clone(), at.clone(), dc_operating_points));
                     key
                 } else {
                     let key = p.raw("param")?.to_ascii_lowercase();
@@ -405,10 +414,12 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
             .map(|l| (l.text.as_str(), Some(&l.origin)));
         crate::front::GridPlan::read(&defs, spice, Default::default())?.validate_rows(rows)?;
     }
-    if let Some((name, param, key, at)) = device {
-        bind_device(lines, &name, &param, &key, &at)?;
+    if let Some((name, param, key, at, dc_operating_points)) = device {
+        let source = bind_device(lines, &name, &param, &key, &at)?;
         if param.eq_ignore_ascii_case("dc") {
-            selected.as_mut().unwrap().dc_source = Some(name);
+            let axis = selected.as_mut().unwrap();
+            axis.dc_source = Some(name);
+            axis.dc_operating_points = source && dc_operating_points;
         }
     }
     Ok((selected, changed))
@@ -420,10 +431,10 @@ fn bind_device(
     param: &str,
     key: &str,
     at: &SourceLine,
-) -> Result<()> {
+) -> Result<bool> {
     let cells = super::front::top_masters(lines)?;
     let mut scope = ScopeDepth::default();
-    let mut found = false;
+    let mut found = None;
     for line in lines {
         if !scope.top_level(line) || line.spice || !line.text.starts_with(name) {
             continue;
@@ -437,13 +448,10 @@ fn bind_device(
         };
         let mut params = Params::read(header.args).map_err(|e| located(Some(&line.origin), e))?;
         params.0.insert(param.to_ascii_lowercase(), key.into());
+        found = Some(matches!(header.master, "vsource" | "isource"));
         line.text = format!("{} {}", header.grouped(name), params.assignments());
-        found = true;
     }
-    if !found {
-        return Err(format!("{at}: unknown sweep device {name}").into());
-    }
-    Ok(())
+    found.ok_or_else(|| format!("{at}: unknown sweep device {name}").into())
 }
 
 #[cfg(test)]

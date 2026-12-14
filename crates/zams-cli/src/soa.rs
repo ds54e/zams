@@ -5,12 +5,12 @@ use zams_solve::{Circuit, Node, SoaPeak, GROUND};
 
 fn terminals(deck: &LoadedDeck, label: &str, c: &Circuit) -> Result<(Node, Node)> {
     let label = label.to_ascii_lowercase();
+    let node = |s: &str| deck.resolve(&Probe::Voltage(s.trim().into()), c);
     if let Some((p, n)) = label
         .strip_prefix("v(")
         .and_then(|s| s.strip_suffix(')'))
         .and_then(|s| s.split_once(','))
     {
-        let node = |s: &str| deck.resolve(&Probe::Voltage(s.trim().into()), c);
         Ok((node(p)?, node(n)?))
     } else {
         Ok((deck.resolve(&Probe::parse(&label)?, c)?, GROUND))

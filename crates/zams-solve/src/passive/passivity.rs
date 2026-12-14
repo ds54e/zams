@@ -186,10 +186,43 @@ impl PassiveModel {
             .collect()
     }
 
+    // A series-loss line has a nearly lossless even mode near DC. Small
+    // fit errors can put it just outside the unit disk. Retry with a
+    // transmission correction -epsilon s/(s+a) at the slowest real pole
+    // -a. This leaves DC and the wavefront time intact. Limit the correction
+    // to 10 ppm, well below the 0.002 scattering error budget. Every candidate
+    // still has to pass the full-band bound and the RLGC holdout tests.
+    pub(super) fn enforce_delayed(&mut self, td: f64) -> Result<()> {
+        let Err(failure) = self.check_delayed_passivity(td) else {
+            return Ok(());
+        };
+        let Some((index, _)) = self
+            .modes
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.pole.im == 0.)
+            .max_by(|(_, a), (_, b)| a.pole.re.total_cmp(&b.pole.re))
+        else {
+            return Err(failure);
+        };
+        let mut previous = 0.;
+        for epsilon in [1e-8, 1e-7, 1e-6, 1e-5] {
+            for k in [1, 2] {
+                self.direct[k] -= epsilon - previous;
+                self.modes[index].residue[k].re += epsilon - previous;
+            }
+            if self.check_delayed_passivity(td).is_ok() {
+                return Ok(());
+            }
+            previous = epsilon;
+        }
+        Err(failure)
+    }
+
     // A delayed symmetric two-port has gains r +/- exp(-jx)t, x = w td.
     // Delaying only t changes singular values, so the ordinary rational
     // bounded-real test on the undelayed matrix would be insufficient.
-    pub(super) fn check_delayed_passivity(&self, td: f64) -> Result<()> {
+    fn check_delayed_passivity(&self, td: f64) -> Result<()> {
         let failure = || error("unresolved delayed RLGC passivity");
         let mut terms = Vec::new();
         let mut end = 1_f64;

@@ -5,6 +5,18 @@ use std::collections::BTreeSet;
 pub(super) type Values = BTreeMap<String, f64>;
 pub(super) type Definitions = BTreeMap<String, String>;
 
+// A bare source sweep binds a DC literal on the element. Only the other
+// axes participate in parameter lookup and dependency resolution.
+pub(super) fn sweep_bindings(
+    coordinates: &Values,
+    sources: &[String],
+) -> (Definitions, Definitions) {
+    coordinates
+        .iter()
+        .map(|(name, value)| (name.clone(), value.to_string()))
+        .partition(|(name, _)| sources.contains(name))
+}
+
 fn finite(v: f64) -> Result<f64> {
     if v.is_finite() {
         Ok(v)
@@ -91,12 +103,16 @@ impl<F: FnMut(&str) -> Result<f64>> Parser<'_, F> {
                 .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
                 .count();
             self.rest = &s[n..];
-            if s[..n].eq_ignore_ascii_case("sqrt") && self.eat("(") {
+            let sqrt = s[..n].eq_ignore_ascii_case("sqrt");
+            if (sqrt || s[..n].eq_ignore_ascii_case("int")) && self.eat("(") {
                 let v = self.sum()?;
                 if !self.eat(")") {
-                    return Err(error("expression syntax: expected ) after sqrt argument"));
+                    return Err(error(format!(
+                        "expression syntax: expected ) after {} argument",
+                        &s[..n]
+                    )));
                 }
-                return finite(v.sqrt());
+                return finite(if sqrt { v.sqrt() } else { v.trunc() });
             }
             if s[..n].parse::<f64>().is_ok_and(|v| !v.is_finite()) {
                 return Err(error("non-finite parameter expression"));

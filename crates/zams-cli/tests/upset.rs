@@ -75,6 +75,9 @@ fn rc_table_and_runnable_witness_at_decision_strobe() {
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
+    assert!(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .any(|line| line.starts_with("Zams bit 0 -> 1 ")));
     let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
     assert_eq!(report["schema_version"].number(), 1.);
     assert!((report["clean_vdiff"].number() - 0.3).abs() < 1e-7);
@@ -212,13 +215,39 @@ fn ngspice_mismatches_fail_even_when_process_succeeds() {
     fs::set_permissions(&ng, fs::Permissions::from_mode(0o700)).unwrap();
     let run = f.cmd().arg("--verify-ngspice").output().unwrap();
     assert!(!run.status.success());
-    assert!(String::from_utf8_lossy(&run.stderr).contains("polarity disagrees"));
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(
+        run.stderr,
+        b"zams: ngspice clean/witness polarity disagrees with Zams\n"
+    );
     let calls = fs::read_to_string(f.0.join("no-pdk/calls")).unwrap();
     assert_eq!(calls.lines().count(), 2);
     assert!(calls.lines().last().unwrap().ends_with("/w.sp"));
     assert!(fs::read_to_string(f.0.join("r.json"))
         .unwrap()
         .contains("\"ngspice_verified\": false"));
+}
+
+#[test]
+fn unrelated_pwl_corner_does_not_create_an_adjoint_peak() {
+    let f = Fixture::new();
+    for extra in ["", "V2 other 0 PWL(0 0 51p 1 150p 0)"] {
+        fs::write(
+            f.0.join("src.sp"),
+            format!("RC threshold\nV1 rail 0 .3\nR1 rail p 1meg\nC1 p 0 100f\n{extra}\n.end\n"),
+        )
+        .unwrap();
+        let run = f.cmd_with_vdiff("p,0").output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+        let peak = &report["top_k"].array()[0];
+        // The latest legal center is 90 ps, within one nominal 2 ps step.
+        let time = peak["t_peak_s"].number();
+        assert!((87.99e-12..=90e-12).contains(&time), "{time}");
+        // RC = 100 ns >> 100 ps. Moving 100 fF by 50 mV takes ~5 fC.
+        let charge = peak["predicted_q_est_fc"].number();
+        assert!((charge - 5.).abs() < 0.005, "{charge}");
+    }
 }
 
 #[test]
@@ -335,5 +364,98 @@ fn shortened_upset_preserves_sine_frequency_in_clean_and_witness_decks() {
         sim.advance(100e-12).unwrap();
         assert!((sim.voltage(sim.circuit.node("rail").unwrap()) - 1.).abs() < 1e-12);
         assert!(sim.voltage(sim.circuit.node("p").unwrap()) < 0.5);
+    }
+}
+
+#[test]
+fn settled_output_keeps_late_injections_and_uses_decision_margin() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src.sp"), "settled RC\nVrail rail 0 PWL(0 0 25p 0 26p .3)\nR1 rail p 1k\nC1 p 0 10f\n.tran 1p 220p\n.end\n").unwrap();
+    for adjoint in [None, Some("35p")] {
+        let mut cmd = f.cmd_with_vdiff("p,0");
+        if let Some(at) = adjoint {
+            cmd.args(["--adjoint-strobe", at]);
+        }
+        let run = cmd.output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+        let row = &report["top_k"].array()[0];
+        let peak = row["t_peak_s"].number();
+        if adjoint.is_none() {
+            assert!((88e-12..=90e-12).contains(&peak), "{peak}");
+            assert!(report["winner"]["q_hit_fc"].number() < 2.);
+        } else {
+            assert!(peak <= 25e-12, "{peak}");
+        }
+        let estimated =
+            row["predicted_q_est_fc"].number() * 1e-15 * row["lambda_v_per_c"].number().abs();
+        assert!((estimated - (report["clean_vdiff"].number() - 0.35).abs()).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn selected_library_section_is_inlined_in_upset_witness() {
+    let f = Fixture::new();
+    fs::write(f.0.join("parts/corners.lib"), ".lib slow\nVrail rail 0 .2\n.endl slow\n.lib typ\nVrail rail 0 .3\n.include r.inc\n.endl typ\n").unwrap();
+    fs::write(
+        f.0.join("src.sp"),
+        "library RC\n.lib 'parts/corners.lib' typ\n.end\n",
+    )
+    .unwrap();
+    let run = f.cmd().output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+    assert!((report["clean_vdiff"].number() - 0.3).abs() < 1e-7);
+    let witness = fs::read_to_string(f.0.join("w.sp")).unwrap();
+    assert!(!witness.contains(".lib") && !witness.contains(".include"));
+    parse_spice_str(&witness, None).unwrap();
+}
+
+#[test]
+fn dotted_instance_in_library_preserves_sibling_and_rejects_ambiguous_path() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("pair.lib"),
+        ".lib tt\n.subckt cell rail\nR1 rail q.n 1k\nC1 q.n 0 10f\n.ends\n.endl tt",
+    )
+    .unwrap();
+    let src = "RC\n.lib pair.lib tt\nVrail rail 0 0.3\nX.1 rail cell\nX.2 rail cell\n";
+    fs::write(f.0.join("src.sp"), src).unwrap();
+    let run = f.cmd_with_vdiff("x.1.q.n,0").output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let witness = fs::read_to_string(f.0.join("w.sp")).unwrap();
+    assert!(!witness.contains(".lib") && !witness.contains("%2e"));
+    let deck = parse_spice_str(&witness, None).unwrap();
+    let hits: Vec<_> = deck.elements().iter().filter(|e| e.kind == 'i').collect();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].nodes, ["x%2e1.q%2en", "0"]);
+    fs::write(
+        f.0.join("src.sp"),
+        format!("{src}Rother x.1.q.n 0 100\n.end"),
+    )
+    .unwrap();
+    let bad = f.cmd_with_vdiff("x.1.q.n,0").output().unwrap();
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("ambiguous SPICE name"));
+    assert_eq!(fs::read_to_string(f.0.join("w.sp")).unwrap(), witness);
+}
+
+#[test]
+fn twenty_ps_upset_keeps_the_last_legal_center() {
+    let f = Fixture::new();
+    for (strobe, end) in [("100p", 100e-12), ("97p", 97e-12)] {
+        let run = f
+            .cmd()
+            .args(["--pulse-width", "20p", "--adjoint-strobe", strobe])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+        let peak = report["winner"]["t_peak_s"].number();
+        assert!((peak - (end - 10e-12)).abs() < 1e-24);
     }
 }

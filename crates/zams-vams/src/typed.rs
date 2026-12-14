@@ -26,7 +26,7 @@ mod eval;
 mod feedback;
 mod laplace;
 pub use eval::{BranchValue, Evaluation, DEFAULT_TEMPERATURE_K};
-pub(crate) use laplace::is_laplace;
+pub(crate) use laplace::{is_laplace, resolve_laplace, resolve_tolerance};
 pub use laplace::{LaplaceSite, LaplaceTolerance};
 
 use crate::ast::{
@@ -204,7 +204,7 @@ impl Parts {
 
 #[derive(Clone, Copy)]
 struct Scope<'a> {
-    map: &'a dyn Fn(&str) -> Option<String>,
+    map: &'a crate::elab::NodeResolver<'a>,
     params: &'a Parameters,
     nature_tolerances: &'a BTreeMap<String, Option<f64>>,
     conditional: bool,
@@ -225,6 +225,7 @@ impl Scope<'_> {
 #[derive(Clone)]
 pub struct TypedAnalogIr {
     pub(crate) top_ports: Vec<String>,
+    pub(crate) top_span: Span,
     nodes: Vec<String>,
     ops: Vec<(Op, Span)>,
     contributions: Vec<Contribution>,
@@ -260,6 +261,7 @@ impl Default for TypedAnalogIr {
     fn default() -> Self {
         Self {
             top_ports: Vec::new(),
+            top_span: Span::default(),
             nodes: Vec::new(),
             ops: vec![(Op::Constant(0.), Span::default())],
             contributions: Vec::new(),
@@ -273,6 +275,21 @@ impl Default for TypedAnalogIr {
             has_absdelay: false,
         }
     }
+}
+
+pub(crate) fn delay_duration(delay: &Expr, params: &Parameters) -> Result<f64, Diagnostic> {
+    let td = fold_constant(delay, params)
+        .map_err(|span| {
+            error(
+                span,
+                "absdelay td must be a finite time-independent parameter expression",
+            )
+        })?
+        .value;
+    if td < 0. {
+        return Err(error(delay.span(), "absdelay td must be nonnegative"));
+    }
+    Ok(td)
 }
 
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -565,8 +582,15 @@ impl TypedAnalogIr {
                 "unsupported typed device capabilities",
             ));
         }
+        self.validate_current_contributions()?;
+        self.validate_current_continuity()
+    }
+
+    /// Check branch kinds after voltage binding, even when transport taps
+    /// still await solver allocation.
+    pub fn validate_current_contributions(&self) -> Result<(), Diagnostic> {
         if self.contributions.is_empty() {
-            return Err(error(Span::default(), "expected a current contribution"));
+            return Err(error(self.top_span, "expected a current contribution"));
         }
         if let Some(row) = self
             .contributions
@@ -578,7 +602,7 @@ impl TypedAnalogIr {
                 "typed device requires an I(p,n) contribution",
             ));
         }
-        self.validate_current_continuity()
+        Ok(())
     }
 
     /// Whether a deterministic stamp needs an implicit reference terminal.
@@ -590,6 +614,63 @@ impl TypedAnalogIr {
                 .ops
                 .iter()
                 .any(|(op, _)| matches!(op, Op::Voltage(None, _) | Op::Voltage(_, None)))
+    }
+
+    // Recognize k * operand structurally, including parameter arithmetic.
+    // A zero slope at a particular bias does not prove a constant gain.
+    fn scaled_operands(&self) -> Vec<Option<(f64, usize)>> {
+        let mut constants = vec![None; self.ops.len()];
+        let mut scaled = vec![None; self.ops.len()];
+        for (i, &(op, _)) in self.ops.iter().enumerate() {
+            constants[i] = match op {
+                Op::Constant(x) => Some(x),
+                Op::Unary(f, a) => constants[a].map(|x| f.value(x)),
+                Op::IntegerDiv(a, b) => constants[a]
+                    .zip(constants[b])
+                    .map(|(x, y)| integer_div(x, y)),
+                Op::Binary(f, a, b) => constants[a].zip(constants[b]).map(|(x, y)| f.value(x, y)),
+                _ => None,
+            }
+            .filter(|k| k.is_finite());
+            scaled[i] = match op {
+                Op::Unary(Unary::Neg, arg) => Some((-1., arg)),
+                Op::Binary(Binary::Mul, a, b) => constants[a]
+                    .map(|k| (k, b))
+                    .or_else(|| constants[b].map(|k| (k, a))),
+                Op::Binary(Binary::Div, a, b) => {
+                    constants[b].filter(|&k| k != 0.).map(|k| (k.recip(), a))
+                }
+                // Register zero is the absent charge in a static + ddt sum.
+                Op::Binary(Binary::Add, 0, arg) | Op::Binary(Binary::Add | Binary::Sub, arg, 0) => {
+                    Some((1., arg))
+                }
+                _ => None,
+            };
+        }
+        scaled
+    }
+
+    /// Move ordinary positive two-terminal capacitors into the solver's
+    /// linear charge matrix. Leave controlled and nonlinear charges in the VM.
+    pub fn extract_capacitors(&mut self, mut stamp: impl FnMut(Option<usize>, Option<usize>, f64)) {
+        let scaled = self.scaled_operands();
+        for row in &mut self.contributions {
+            let Some(mut q) = row.q else { continue };
+            if row.kind != AccessKind::Current || row.positive == row.negative {
+                continue;
+            }
+            let mut c = 1.;
+            while let Some((factor, arg)) = scaled[q] {
+                c *= factor;
+                q = arg;
+            }
+            if let Op::Voltage(p, n) = self.ops[q].0 {
+                if (p, n) == (row.positive, row.negative) && c > 0. && c.is_finite() {
+                    stamp(p, n, c);
+                    row.q = None;
+                }
+            }
+        }
     }
 
     /// Structural voltage and state dependencies of each branch charge, including the reference
@@ -634,19 +715,19 @@ impl TypedAnalogIr {
     fn terminals(
         &mut self,
         branch: &BranchAccess,
-        map: &dyn Fn(&str) -> Option<String>,
+        map: &crate::elab::NodeResolver<'_>,
     ) -> Result<(Option<usize>, Option<usize>), Diagnostic> {
-        let mut index = |name: &str| {
-            let name = map(name).ok_or_else(|| {
-                error(
-                    branch.span,
-                    format!("undeclared or unconnected terminal '{name}'"),
-                )
-            })?;
+        let (p, n) = branch.resolved_nodes(map)?;
+        // Shorted voltages cannot introduce a private floating node into
+        // the DC system, even if this is its only occurrence.
+        if p == n && branch.kind == AccessKind::Voltage {
+            return Ok((None, None));
+        }
+        let mut index = |name: String| {
             if name == "0" {
-                return Ok(None);
+                return None;
             }
-            Ok(Some(
+            Some(
                 self.nodes
                     .iter()
                     .position(|n| n == &name)
@@ -654,18 +735,15 @@ impl TypedAnalogIr {
                         self.nodes.push(name);
                         self.nodes.len() - 1
                     }),
-            ))
+            )
         };
-        Ok((
-            index(&branch.p)?,
-            branch.n.as_deref().map(index).transpose()?.flatten(),
-        ))
+        Ok((index(p), index(n)))
     }
 
     pub(crate) fn lower_stmt(
         &mut self,
         stmt: &AnalogStmt,
-        map: &dyn Fn(&str) -> Option<String>,
+        map: &crate::elab::NodeResolver<'_>,
         params: &Parameters,
         nature_tolerances: &BTreeMap<String, Option<f64>>,
     ) -> Result<(), Diagnostic> {
@@ -693,6 +771,11 @@ impl TypedAnalogIr {
                 let (positive, negative) = self.terminals(lhs, scope.map)?;
                 if positive == negative {
                     crate::elab::check_shorted_branch(lhs, rhs, scope.params)?;
+                    // A redundant V(p,p) = 0 would allocate an unconstrained
+                    // branch current and a singular KVL equation.
+                    if lhs.kind == AccessKind::Voltage {
+                        return Ok(());
+                    }
                 }
                 let branch = (lhs.kind == AccessKind::Current && !scope.conditional)
                     .then_some((positive, negative));
@@ -920,7 +1003,11 @@ impl TypedAnalogIr {
                         "branch current reads require a current unknown",
                     ));
                 }
-                Parts::scalar(self.emit(Op::Voltage(p, n), span), false)
+                if p == n {
+                    Parts::scalar(0, true)
+                } else {
+                    Parts::scalar(self.emit(Op::Voltage(p, n), span), false)
+                }
             }
             Expr::Unary { op, expr, .. } => {
                 let branch = if *op == UnaryOp::Not {
@@ -1165,17 +1252,7 @@ impl TypedAnalogIr {
                 let [input, delay] = args else {
                     return Err(error(span, "expected absdelay(u, td)"));
                 };
-                let td = fold_constant(delay, scope.params)
-                    .map_err(|_| {
-                        error(
-                            delay.span(),
-                            "absdelay td must be a finite time-independent parameter expression",
-                        )
-                    })?
-                    .value;
-                if td < 0. {
-                    return Err(error(delay.span(), "absdelay td must be nonnegative"));
-                }
+                let td = delay_duration(delay, scope.params)?;
                 let u = self.lower_expr(input, scope)?;
                 let arg = u.scalar_arg(input.span())?;
                 self.has_absdelay = true;

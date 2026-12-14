@@ -32,8 +32,20 @@ module ams_pins;
     endtask
     task automatic check(input logic ok);
         $display("\nAMS_CHECK %0d %b", $time, ok);
+        // A running clock may keep the simulator from flushing at EOF.
+        $fflush();
     endtask
     task automatic result(input logic [63:0] value);
         $display("\nAMS_RESULT %0d %h", $time, value);
+        $fflush();
     endtask
 endmodule
+
+// Keep the second root expected by Icarus and command wrappers. Unlike rerun,
+// forall must observe pending checks even after the analog transient ends.
+`timescale 1ps/1ps
+`ifdef AMS_STOP_PS
+module ams_deadline;
+endmodule
+`timescale 1ps/1fs
+`endif

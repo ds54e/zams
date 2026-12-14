@@ -1,4 +1,4 @@
-//! Crossing times and delays on one nominal TR-BDF2 trajectory.
+//! Crossing times and delays on a fixed TR-BDF2 mesh.
 use super::{
     dcmatch::{pair, Projection, Readout},
     *,
@@ -83,6 +83,48 @@ pub(super) fn measure(
     config.initial_step = config.max_step;
     config.osdi_workers = workers;
     let mut sim = deck.resistances(&c)?.start(c, config, vec![])?;
+    if deck.elements().iter().any(|e| e.kind == 'l') {
+        // A forced inductor current can have a nonzero slope at t=0+. Starting
+        // TR from the DC voltage instead doubles L di/dt at the first stage.
+        // Project at fixed charge/flux to get the outgoing voltage and flow.
+        let dc = sim.snapshot()?;
+        let bias = sim.x.clone();
+        sim.jump()?;
+        // A jump makes the tape treat its entire initial state as fixed.
+        let changed = |spec: &CrossingSpec| {
+            let delta: f64 = spec
+                .terms
+                .iter()
+                .map(|&(n, w)| w * (sim.voltage(n) - voltage(&bias, n)))
+                .sum();
+            delta.abs() > sim.config.atol
+        };
+        let target_jumps = changed(&target);
+        if let Some(t) = trigger.as_ref().filter(|t| changed(t) != target_jumps) {
+            // Only the discontinuous probe needs the outgoing voltage. Record
+            // the other crossing from DC so its bias derivative survives.
+            let outgoing = sim.snapshot()?;
+            let mut crossing = |spec, jumps| -> Result<TimingSensitivity> {
+                sim.restore(if jumps { &outgoing } else { &dc })?;
+                Ok(AdjointTape::record(&mut sim, stop)?.crossing_gradient(
+                    spec,
+                    &draws.parameters,
+                    workers,
+                )?)
+            };
+            let mut delay = crossing(&target, target_jumps)?;
+            let start = crossing(t, !target_jumps)?;
+            // Subtract signed derivatives before projecting onto shared draws.
+            delay.time -= start.time;
+            for (end, start) in delay.parameters.iter_mut().zip(start.parameters) {
+                end.derivative -= start.derivative;
+            }
+            return Ok(delay);
+        }
+        if !target_jumps {
+            sim.restore(&dc)?;
+        }
+    }
     let tape = AdjointTape::record(&mut sim, stop)?;
     Ok(match trigger {
         Some(t) => tape.delay_gradient(&t, &target, &draws.parameters, workers)?,

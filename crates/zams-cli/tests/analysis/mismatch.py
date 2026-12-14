@@ -129,6 +129,52 @@ near(row["nominal"], 2.6 - 1.2)
 near(row["sensitivity"], .003)
 near(row["sigma"], .003)
 
+# v(feed) = L di/dt + R i, bounded by 0.2*pi + 0.019 V.
+rl = """Sine current through a series RL load
+Iin 0 feed SIN(0 1m 100k)
+L1 feed out 1m
+R1 out 0 {agauss(19,1,1)}
+"""
+omega = math.tau * 1e5
+reactance = omega * 1e-3
+for step in ("100n", "50n"):
+    inductive = rl + f".tran {step} 10u\n"
+    for direction, phase in [("rising", 1.5 * math.pi), ("falling", .5 * math.pi)]:
+        report(inductive, "tranmatch", "--probe", "v(feed)", "--threshold", "1",
+               "--direction", direction, error="crossing not found")
+        # The real zero crossings move with the phase atan(R / (omega L)).
+        row, = report(inductive, "tranmatch", "--probe", "v(feed)", "--threshold", "0",
+                      "--direction", direction)
+        near(row["nominal"], (phase + math.atan(19 / reactance)) / omega)
+        near(row["sensitivity"], reactance / (19**2 + reactance**2) / omega, .001)
+    report(inductive, "tranmatch", "--probe", "v(out)", "--threshold", ".01",
+           "--trigger", "v(feed)", "--trigger-threshold", "1", error="crossing not found")
+
+# The inductor's startup voltage must not freeze an unrelated capacitor's DC bias.
+biased = rl.replace("{agauss(19,1,1)}", "19") + """Vbias bias 0 {agauss(.1,.001,1)}
+Rbias bias ref 1k
+Cref ref 0 1u
+Vramp ramp 0 PWL(0 0 10u 1)
+.tran 100n 10u
+"""
+row, = report(biased, "tranmatch", "--probe", "v(ramp,ref)", "--threshold", ".5")
+near(row["nominal"], 6e-6)
+near(row["sensitivity"], 1e-8)
+
+# Only the feed crossing needs the outgoing inductor voltage. Swapping the
+# crossings negates the delay and its signed sensitivity to the DC bias.
+feed_time = (.5 * math.pi + math.atan(19 / reactance)) / omega
+for probe, threshold, edge, trigger, level, trigger_edge, sign in [
+    ("v(ramp,ref)", ".5", "rising", "v(feed)", "0", "falling", 1),
+    ("v(feed)", "0", "falling", "v(ramp,ref)", ".5", "rising", -1),
+]:
+    delay, = report(biased, "tranmatch", "--probe", probe, "--threshold", threshold,
+                    "--direction", edge, "--trigger", trigger, "--trigger-threshold", level,
+                    "--trigger-direction", trigger_edge)
+    near(delay["nominal"], sign * (row["nominal"] - feed_time))
+    near(delay["sensitivity"], sign * row["sensitivity"])
+    near(delay["sigma"], 1e-8)
+
 model = root / "oracle/models/ihp_sg13g2_lv_flat_tt.mod"
 lib = root / "osdi/psp103.osdi"
 if not (lib.is_file() and model.is_file()):

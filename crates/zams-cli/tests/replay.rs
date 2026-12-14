@@ -6,6 +6,10 @@ use zams_solve::{
 };
 
 fn fixture() -> Result<ReplayBridge> {
+    fixture_with_thresholds(&[0.7, 0.7])
+}
+
+fn fixture_with_thresholds(thresholds: &[f64]) -> Result<ReplayBridge> {
     let mut b = CircuitBuilder::new();
     let rail = b.node("rail");
     let pad = b.node("pad");
@@ -13,13 +17,10 @@ fn fixture() -> Result<ReplayBridge> {
     b.capacitor(pad, GROUND, 0.02);
     let mut d = SsL2e::new(rail, pad, GROUND, 50., Coupling::Pin4);
     d.drive(-1., Logic::Low, 6, 6);
-    let guards = [1, 2].map(|slot| {
+    let guards = (1..).zip(thresholds).map(|(slot, &high)| {
         above(
             pad,
-            Threshold::Absolute {
-                low: 0.3,
-                high: 0.7,
-            },
+            Threshold::Absolute { low: 0.3, high },
             slot,
             slot,
             AmsDriverHandle {
@@ -36,7 +37,7 @@ fn fixture() -> Result<ReplayBridge> {
             ..Config::default()
         },
         vec![d],
-        guards.into(),
+        guards.collect(),
         1.,
         SvTick(12),
     )
@@ -304,4 +305,121 @@ fn rerun_rejects_a_fractional_picosecond_edit_before_replay() {
         !out.status.success() && message.contains("10400 fs is off the 1 ps grid"),
         "{message}"
     );
+}
+
+#[test]
+fn settle_drains_earlier_uncertified_producer_once() -> Result<()> {
+    let change = |logic: Logic| BoundaryChange {
+        slot: 0,
+        value: logic.value(),
+        forced_bits: vec![],
+        strength: vec![(-6, 6)],
+    };
+    for poll in [false, true] {
+        // The two uncertified producers cross in reverse producer order.
+        let mut b = fixture_with_thresholds(&[0.7, 0.65, 0.6])?;
+        for replay in [false, true] {
+            if replay {
+                b.begin_rerun()?;
+            }
+            b.open(SvTick(0))?;
+            b.settle(PhysTime(0), 1, &[change(Logic::High)])?;
+            let end = PhysTime::slot_upper_bound(SvTick(1))?;
+            let Certification::Earliest(first) = b.certify(PhysTime(0), end, 1, &[1])? else {
+                panic!("missing later crossing");
+            };
+            let at = first[0].at;
+            let changes = [change(Logic::Low)];
+            let pending = b.settle(at, 1, if poll { &[] } else { &changes })?;
+            assert_eq!(pending.len(), 2);
+            assert_eq!((pending[0].part, pending[0].seq), (3, 1));
+            assert_eq!((pending[1].part, pending[1].seq), (2, 1));
+            assert!(pending[0].at < pending[1].at && pending[1].at < at);
+            assert!(b.settle(at, 1, &[])?.is_empty());
+            b.seal(SvTick(1), at)?;
+            assert!(b.open(SvTick(2))?.is_empty());
+            b.finish()?;
+            assert_eq!(b.analog_steps() == 0, replay);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_past_recorded_drive_does_not_commit_a_speculative_crossing() -> Result<()> {
+    let change = |value: Logic| BoundaryChange {
+        slot: 0,
+        value: value.value(),
+        forced_bits: vec![],
+        strength: vec![(-6, 6)],
+    };
+    let mut bridge = fixture()?;
+    let at = PhysTime::at(SvTick(1));
+    let mut baseline = None;
+    for replay in [false, true] {
+        if replay {
+            bridge.begin_rerun()?;
+        }
+        assert!(bridge.open(SvTick(0))?.is_empty());
+        assert!(bridge
+            .settle(PhysTime(0), 1, &[change(Logic::High)])?
+            .is_empty());
+        let preview = bridge.negotiate(None, 1)?;
+        assert_eq!(preview, bridge.negotiate(None, 1)?);
+        let Certification::Earliest(edges) = preview else {
+            panic!("expected held-input crossings")
+        };
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().all(|e| e.at > at && e.seq == 1));
+        assert_eq!(bridge.divergence(), None);
+        let steps = bridge.analog_steps();
+        assert!(bridge.settle(at, 2, &[change(Logic::Low)])?.is_empty());
+        assert!(bridge.settle(PhysTime::at(SvTick(12)), 2, &[])?.is_empty());
+        let endpoint = bridge.finish()?;
+        if let Some(expected) = &baseline {
+            assert_eq!(&endpoint, expected);
+            assert_eq!(bridge.analog_steps(), steps);
+        }
+        baseline = Some(endpoint);
+        assert!(bridge.negotiate(None, 2).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_open_and_invalid_input_preserve_pending_prefix_for_retry() -> Result<()> {
+    let mut bridge = fixture_with_thresholds(&[0.7, 0.6, 0.7])?;
+    for replay in [false, true] {
+        if replay {
+            bridge.begin_rerun()?;
+        }
+        let change = |slot| BoundaryChange {
+            slot,
+            value: Logic::High.value(),
+            forced_bits: vec![],
+            strength: vec![(-6, 6)],
+        };
+        bridge.settle(PhysTime(0), 1, &[change(0)])?;
+        let end = PhysTime::at(SvTick(3));
+        let Certification::Earliest(first) = bridge.certify(PhysTime(0), end, 1, &[1])? else {
+            panic!("expected producer 1 to cross")
+        };
+        assert_eq!(first.len(), 1);
+        assert!(bridge.open(SvTick(3)).is_err());
+        assert!(bridge.settle(end, 2, &[change(99)]).is_err());
+        let rest = bridge.settle(end, 1, &[])?;
+        assert_eq!(
+            rest.iter()
+                .map(|e| (e.part, e.seq, e.generation))
+                .collect::<Vec<_>>(),
+            [(2, 1, 1), (3, 1, 1)]
+        );
+        assert!(rest[0].at < first[0].at);
+        assert_eq!(rest[1].at, first[0].at);
+        assert!(bridge.open(SvTick(3))?.is_empty());
+        assert!(bridge.settle(end, 1, &[])?.is_empty());
+        bridge.finish()?;
+        assert_eq!(bridge.analog_steps() == 0, replay);
+    }
+    Ok(())
 }

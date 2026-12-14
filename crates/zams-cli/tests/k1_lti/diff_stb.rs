@@ -97,12 +97,8 @@ Gn rn 0 dn 0 6m
     assert!(row[17] < 1e-12 && row[18] < 1e-12);
 }
 
-#[test]
-fn both_modes_report_gain_and_phase_margins_for_three_poles() {
-    // Each matched half has T = 4/(1+s*1ms)^3. Its unwrapped phase
-    // passes -180 degrees at sqrt(3)/(2*pi*1ms), where |T| = 1/2.
-    let bench = Bench::new("diff-three-poles");
-    let circuit = format!(
+fn three_poles() -> String {
+    format!(
         "Three buffered poles per leg
 .subckt loop r d
 Rin d 0 1k
@@ -121,7 +117,52 @@ Gout r 0 g 0 8m
 Xp rp dp loop
 Xn rn dn loop
 {PROBES}"
-    );
+    )
+}
+
+#[test]
+fn zoomed_waveform_probes_keep_both_negative_margins() {
+    let bench = Bench::new("diff-zoom");
+    let deck = three_poles().replace("8m", "32m");
+    let waves = deck.replace(PROBES, "Vp rp dp PWL(0 0 1 1)\nVn rn dn SIN(0 1 1k)");
+    let args = [
+        "--diff-probes",
+        "Vp,Vn",
+        "--start",
+        "366",
+        "--stop",
+        "370",
+        "--points",
+        "41",
+    ];
+    let report = |body, workers| {
+        success(bench.output(body, "stb", &[&args[..], &["--threads", workers]].concat()))
+    };
+    let serial = report(&waves, "1");
+    assert_eq!(serial, report(&waves, "20"));
+    assert_eq!(serial, report(&deck, "1"));
+
+    // T = 16/(1+s*1ms)^3 has already passed -180 degrees at 276 Hz.
+    let omega = (16_f64.powf(2. / 3.) - 1.).sqrt();
+    let rows = bench.cli(&waves, "stb", &args);
+    assert_eq!(rows.len(), 41);
+    for off in [0, 8] {
+        assert!(rows
+            .iter()
+            .all(|r| r[off + 4] < -180. && r[off + 7].is_nan() && r[off + 8].is_nan()));
+        let crossings: Vec<_> = rows.iter().filter(|r| r[off + 6].is_finite()).collect();
+        assert_eq!(crossings.len(), 1);
+        assert!((crossings[0][off + 5] - omega * 1e3 / TAU).abs() < 1e-4);
+        assert!((crossings[0][off + 6] - (180. - 3. * omega.atan().to_degrees())).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn both_modes_report_gain_and_phase_margins_for_three_poles() {
+    // Each matched half has T = 4/(1+s*1ms)^3. Its unwrapped phase
+    // passes -180 degrees at sqrt(3)/(2*pi*1ms), where |T| = 1/2.
+    let bench = Bench::new("diff-three-poles");
+    let circuit = three_poles();
     let rows = bench.cli(
         &circuit,
         "stb",
@@ -149,6 +190,50 @@ Xn rn dn loop
 }
 
 #[test]
+fn diff_stb_validates_both_probes_like_single_probe_stb() {
+    let bench = Bench::new("diff-source");
+    let body = format!(
+        "probe eligibility
+Rp rp 0 1k
+Rn rn 0 1k
+Rdp dp 0 2k
+Rdn dn 0 2k
+Gp rp 0 dp 0 6m
+Gn rn 0 dn 0 6m
+{PROBES}
+.stb Vp lin 1 1 1"
+    );
+    let args = ["--diff-probes", "Vp,Vn"];
+    let expected = success(bench.output(&body, "stb", &args));
+    let waveforms = body.replace(PROBES, "Vp rp dp PWL(0 0 1 1)\nVn rn dn SIN(0 1 1k)");
+    assert_eq!(success(bench.output(&waveforms, "stb", &args)), expected);
+    let units = body.replace(PROBES, "Vp rp dp PWL(0 0V 1 1V)\nVn rn dn SIN(0mV 1V 1k)");
+    assert_eq!(success(bench.output(&units, "stb", &args)), expected);
+    let dc = body.replace(
+        PROBES,
+        "Vp rp dp DC 0V SIN(1 1 1k)\nVn rn dn PWL(0 1 1 0) DC 0mV",
+    );
+    assert_eq!(success(bench.output(&dc, "stb", &args)), expected);
+    let ac = body.replace(PROBES, "Vp rp dp AC 1 DC 0V\nVn rn dn 0mV AC 1");
+    assert_eq!(success(bench.output(&ac, "stb", &args)), expected);
+    let file = body.replace(PROBES, "Vp rp dp PWL FILE=\"probe.txt\"\nVn rn dn 0");
+    fs::write(bench.0.join("probe.txt"), "0 0\n1 1\n").unwrap();
+    assert_eq!(success(bench.output(&file, "stb", &args)), expected);
+    fs::write(bench.0.join("probe.txt"), "0 1\n1 0\n").unwrap();
+    let rejected = bench.output(&file, "stb", &args);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("zero-volt probe"));
+    for name in ["Vp", "Vn"] {
+        let sensed = format!("{body}\nFsense load 0 {name} 2\nRload load 0 1k");
+        let out = bench.output(&sensed, "stb", &args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("probe branch current"), "{err}");
+    }
+}
+
+#[test]
 fn diff_stb_rejects_invalid_probe_pairs() {
     let bench = Bench::new("diff-validation");
     for (probe, pair) in [
@@ -157,6 +242,8 @@ fn diff_stb_rejects_invalid_probe_pairs() {
         ("Vp rp dp 0", "vp,missing"),
         ("Vp rp dp 0.1", "vp,vn"),
         ("Vp rp dp DC 1mV", "vp,vn"),
+        ("Vp rp dp DC 1mV SIN(0 1 1k)", "vp,vn"),
+        ("Vp rp dp PWL(0 1 1 0)", "vp,vn"),
         ("Vp 0 dp 0", "vp,vn"),
         ("Ip rp dp 0", "ip,vn"),
     ] {

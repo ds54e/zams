@@ -611,3 +611,98 @@ fn arclength_retries_an_out_of_domain_predictor() -> Result<()> {
     assert_eq!(x, [1.]);
     Ok(())
 }
+
+#[test]
+fn current_into_capacitively_isolated_resistor_chain_is_singular() -> Result<()> {
+    // The rounded diagonal at b exceeds the two branches by 2^-65 S.
+    // Treating that error as a shunt yields a spurious -1.8446744 MV.
+    let deck = "* floating DC island
+V1 in 0 1
+C1 in a 1n
+R1 a b 3k
+R2 b c 5k
+C2 c 0 1n
+I1 b 0 50f
+";
+    let mut reference = None;
+    for workers in [1, 20] {
+        let c = crate::parse_netlist(deck)?;
+        c.set_osdi_workers(workers);
+        for backend in [Backend::Auto, Backend::Sparse] {
+            let err = c.dc(0., &backend).unwrap_err();
+            assert!(err.to_string().contains("singular"), "{err}");
+            if backend == Backend::Auto {
+                assert!(err.to_string().contains("no DC path to ground"), "{err}");
+            }
+        }
+        let grounded = crate::parse_netlist(&format!("{deck}R3 b 0 1e9"))?;
+        grounded.set_osdi_workers(workers);
+        let x = grounded.dc(0., &Backend::Auto)?;
+        assert!((x[grounded.node("b").unwrap().0] + 5e-5).abs() < 1e-12);
+        let bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+    }
+    Ok(())
+}
+
+#[test]
+fn picoamp_limiter_obeys_deck_abstol() -> Result<()> {
+    let compact = crate::parse_netlist(".options abstol=1e-18\nR1 p 0 1")?;
+    assert_eq!(compact.current_tolerance(), 1e-18);
+    let deck = crate::parse_spice_str("limiter\n.options abstol=1e-18\nI1 0 p 12p", None)?;
+    let run = |workers| -> Result<_> {
+        let mut b = unsafe { deck.circuit_builder()? };
+        let p = b.node("p");
+        // A steep limiter makes the voltage update small before KCL balances.
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |v| {
+                let t = (v / 1e-12).tanh();
+                (13e-12 * t, 13. * (1. - t * t))
+            },
+        }));
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let x = c.dc(0., &Backend::Auto)?;
+        let residual = c.dc_residual(0., &x)?[p.0];
+        assert!(residual.abs() <= 1.01e-18, "{residual:e}");
+        Ok(x[p.0].to_bits())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn tight_abstol_allows_roundoff_across_base_resistance() -> Result<()> {
+    // The base current is computed from the difference of two nearly
+    // equal voltages. A single ulp at 0.55 V across RB exceeds ABSTOL.
+    let deck = crate::parse_spice_str(
+        "Hot base sweep
+.options gmin=1e-30 reltol=1e-10 abstol=1e-20
+.temp 125
+Vb b 0 .55
+Vc c 0 1
+Q1 c b 0 qm
+.model qm npn(is=1e-16 rb=100 trb1=-.002 trb2=5e-6 bf=100)
+.dc Vb .55 .60 .002",
+        None,
+    )?;
+    let c = unsafe { deck.build_circuit()? };
+    let branch = c.branch("vb").unwrap();
+    let sweep = deck.dc.unwrap();
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let points = c.dc_sweep(&sweep, &Backend::Auto)?;
+        assert_eq!(points.len(), 26);
+        let current = -points[0].x[branch.0];
+        // ngspice-47 reference at the first bias point.
+        assert!((current / 8.253171197170756e-7 - 1.).abs() < 1e-5);
+        Ok(points
+            .into_iter()
+            .flat_map(|p| p.x)
+            .map(f64::to_bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

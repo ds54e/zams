@@ -71,7 +71,7 @@ pub enum WithholdReason {
     InvalidEstimate,
 }
 
-/// Both published intervals lie above the publication floor and overlap over a positive width.
+/// Only a deterministic failure can have a point interval at one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualifiedEstimate {
     probability: f64,
@@ -127,9 +127,18 @@ impl Estimate {
         let mean = samples.iter().sum::<f64>() / RUNS as f64;
         let ss = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
         let radius = T95 * (ss / (RUNS * (RUNS - 1)) as f64).sqrt();
+        // For independent nonnegative run estimates with expectation p,
+        // P(all runs >= 1) <= p^RUNS by Markov's inequality. Invert this
+        // test at the lower 2.5% tail when the Student interval collapses.
+        // Counting resampled descendants as independent would overstate n.
+        let lower = if mean == 1. && mean - radius == 1. {
+            0.025_f64.powf(1. / RUNS as f64)
+        } else {
+            (mean - radius).max(0.)
+        };
         Self {
             mean,
-            ci: [(mean - radius).max(0.), (mean + radius).min(1.)],
+            ci: [lower, (mean + radius).min(1.)],
         }
     }
 
@@ -152,7 +161,9 @@ fn qualify(a: Estimate, b: Estimate, ess: f64) -> ProveReport {
         Some(WithholdReason::InvalidEstimate)
     } else if a.ci[0].min(b.ci[0]) < FLOOR {
         Some(WithholdReason::BelowFloor)
-    } else if a.ci[1].min(b.ci[1]) <= a.ci[0].max(b.ci[0]) {
+    } else if a.ci[1].min(b.ci[1]) <= a.ci[0].max(b.ci[0])
+        && !(a.ci == [1., 1.] && b.ci == [1., 1.])
+    {
         Some(WithholdReason::DisjointIntervals)
     } else if ess < 0.1 {
         Some(WithholdReason::LowEss)
@@ -194,6 +205,11 @@ impl Stream {
 // q(z)/p(z) = 0.1 + sum_k 0.9/K * exp(mu_k.z - |mu_k|^2/2).
 // Log-sum-exp keeps well-separated modes from overflowing the density ratio.
 fn likelihood(z: &[f64], shifts: &[Vec<f64>]) -> f64 {
+    // An unshifted prefix has exactly unit weight, including when several
+    // proposal components differ only after the terminal strobe.
+    if shifts.iter().all(|s| s[..z.len()].iter().all(|&m| m == 0.)) {
+        return 1.;
+    }
     let log_mass = (0.9 / shifts.len() as f64).ln();
     let mut log_ratio = 0.1_f64.ln();
     for shift in shifts {
@@ -221,13 +237,13 @@ struct Experiment<'a> {
 
 impl Experiment<'_> {
     fn step(&mut self, stage: usize, z: f64, rng: &mut Stream) -> Result<Outcome> {
-        // Past Wiener increments are embodied in the accepted checkpoint. Draw
-        // an independent continuation and retain that seed through solver retries.
-        // Restore the experiment's base seed before portable compatibility checks.
+        // Fork future innovations while preserving a partially consumed noise
+        // cell. Restore the base seed before portable compatibility checks.
         let base = self.sim.config.white_noise_seed;
-        self.sim.config.white_noise_seed = base.map(|seed| mix(seed ^ rng.key()));
+        self.sim
+            .set_continuation_seed(base.map(|seed| mix(seed ^ rng.key())));
         let result = (self.advance)(&mut self.sim, &mut self.sar, stage, z);
-        self.sim.config.white_noise_seed = base;
+        self.sim.set_continuation_seed(base);
         let outcome = result?;
         if stage + 1 == self.stages && matches!(outcome, Outcome::Continue { .. }) {
             return Err(error("prove path has no final verdict"));
@@ -267,6 +283,7 @@ impl Experiment<'_> {
         // resampling chooses parents proportional to their incoming mass.
         let mut strata = [vec![(self.root.clone(), 1.)], vec![]];
         let mut failure_mass = 0.;
+        let mut all_failed = true;
         for stage in 0..self.stages {
             let occupied = strata.iter().filter(|s| !s.is_empty()).count();
             if occupied == 0 {
@@ -290,7 +307,7 @@ impl Experiment<'_> {
                     let z = normal(rng.key());
                     match self.step(stage, z, rng)? {
                         Outcome::Failed => failure_mass += weight,
-                        Outcome::Safe => (),
+                        Outcome::Safe => all_failed = false,
                         Outcome::Continue { promising } => {
                             next[usize::from(promising)]
                                 .push((CoSimCheckpoint::capture(&self.sim, &self.sar)?, weight));
@@ -300,20 +317,32 @@ impl Experiment<'_> {
             }
             strata = next;
         }
-        Ok(failure_mass.min(1.))
+        // Resampling preserves total mass. Adding e.g. seven 1/7 weights
+        // can otherwise move an all-failure run below the endpoint.
+        Ok(if all_failed { 1. } else { failure_mass.min(1.) })
     }
 }
 
 /// Run both estimators from the same accepted state on a private worker. Each
 /// transition consumes one independent standard normal under the nominal law.
 /// Keep all evolving model state in the simulator and SAR controller. When
-/// SpiceTrap white noise is enabled, solver innovations are sampled under the
-/// nominal law, independently for each continuation in both estimators.
+/// transient noise is enabled, future innovations are independent for each
+/// continuation. A held noise cell and its flicker history belong to the prefix.
 pub fn prove(
     sim: &Simulator,
     sar: &SarZoomController,
     cfg: &ProveConfig,
     advance: impl Fn(&mut Simulator, &mut SarZoomController, usize, f64) -> Result<Outcome>,
+) -> Result<ProveReport> {
+    run_experiment(sim, sar, cfg, false, &advance)
+}
+
+fn run_experiment(
+    sim: &Simulator,
+    sar: &SarZoomController,
+    cfg: &ProveConfig,
+    deterministic: bool,
+    advance: &Transition<'_>,
 ) -> Result<ProveReport> {
     let stages = cfg.shifts.first().map_or(0, Vec::len);
     if stages == 0
@@ -332,8 +361,26 @@ pub fn prove(
         sar: SarZoomController::from_snapshot(root.digital),
         root,
         stages,
-        advance: &advance,
+        advance,
     };
+    if deterministic {
+        // The comparator has neither input offsets nor device noise.
+        // A single unperturbed trajectory determines the verdict.
+        let mut rng = Stream(cfg.seed);
+        for stage in 0..stages {
+            let mean = match run.step(stage, 0., &mut rng)? {
+                Outcome::Continue { .. } => continue,
+                Outcome::Failed => 1.,
+                Outcome::Safe => 0.,
+            };
+            let exact = Estimate {
+                mean,
+                ci: [mean; 2],
+            };
+            return Ok(qualify(exact, exact, mean));
+        }
+        return Err(error("prove path has no final verdict"));
+    }
     let mut a = [0.; RUNS];
     let mut b = [0.; RUNS];
     let mut sum = 0.;
@@ -367,6 +414,42 @@ mod tests {
             mean,
             ci: [mean; 2],
         }
+    }
+
+    #[test]
+    fn sampled_gaussian_all_hits_have_a_nontrivial_interval() -> Result<()> {
+        let circuit = crate::parse_netlist("R1 n 0 1")?;
+        let sar = SarZoomController::new(Default::default(), 0.6)?;
+        let cfg = ProveConfig {
+            seed: 295027,
+            population: 4,
+            shifts: vec![vec![0.]],
+        };
+        let run = |osdi_workers| {
+            let config = crate::Config {
+                osdi_workers,
+                ..Default::default()
+            };
+            let sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+            prove(&sim, &sar, &cfg, |_, _, _, z| {
+                Ok(if z < 1.5 {
+                    Outcome::Failed
+                } else {
+                    Outcome::Safe
+                })
+            })
+        };
+        let report = run(1)?;
+        assert_eq!(report, run(20)?);
+        let Probability::Qualified { mixture, splitting } = report.probability() else {
+            panic!("{report:?}");
+        };
+        for estimate in [mixture, splitting] {
+            assert_eq!(estimate.probability(), 1.);
+            let [lo, hi] = estimate.ci95().unwrap();
+            assert!(lo > 0. && lo < 0.933193 && hi == 1.);
+        }
+        Ok(())
     }
 
     #[test]
@@ -443,6 +526,25 @@ mod tests {
             assert_eq!(report.tier(), Tier::Withheld);
             assert_eq!(report.probability, Probability::Withheld(reason));
         }
+    }
+
+    #[test]
+    fn only_matching_unit_intervals_bypass_positive_width_overlap() {
+        let unit = exact(1.);
+        let near = Estimate {
+            mean: 0.99,
+            ci: [0.98, 1.],
+        };
+        for (a, b) in [(unit, near), (near, unit), (exact(0.5), exact(0.5))] {
+            assert_eq!(
+                qualify(a, b, 1.).probability(),
+                Probability::Withheld(WithholdReason::DisjointIntervals)
+            );
+        }
+        assert_eq!(
+            qualify(unit, unit, 0.09).probability(),
+            Probability::Withheld(WithholdReason::LowEss)
+        );
     }
 
     #[test]

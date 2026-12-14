@@ -18,8 +18,51 @@ pub struct Cards {
     pub statistics: Option<std::sync::Arc<crate::spectre::statistics::Statistics>>,
     pub spectre: Vec<crate::spectre::Template>,
     pub lines: Vec<SpiceLine>,
+    pub(crate) control_blocks: Vec<std::ops::Range<usize>>,
+    pub control_runs: Vec<Vec<SpiceLine>>,
+    pub has_control_output: bool,
     pub inputs: BTreeSet<PathBuf>,
 }
+
+// A control measurement reads the most recent transient plot. Keep ordinary
+// dot cards and non-transient commands common to every run.
+pub(crate) fn take_control_runs<T>(
+    lines: &mut Vec<T>,
+    blocks: &[std::ops::Range<usize>],
+    text: impl Fn(&T) -> &str,
+) -> Vec<Vec<T>> {
+    let count = blocks
+        .iter()
+        .flat_map(|range| &lines[range.clone()])
+        .filter(|l| split(text(l)).0 == ".tran")
+        .count();
+    if count < 2 {
+        return Vec::new();
+    }
+    let mut runs = Vec::with_capacity(count);
+    // Count across the whole deck, including separate control blocks.
+    // Leave single-plot decks in their original lexical order.
+    let mut indices = blocks.iter().cloned().flatten().peekable();
+    for (i, line) in std::mem::take(lines).into_iter().enumerate() {
+        if indices.next_if_eq(&i).is_none() {
+            lines.push(line);
+            continue;
+        }
+        let (cmd, args) = split(text(&line));
+        if cmd == ".tran" {
+            runs.push(vec![line]);
+        } else if let Some(run) = runs.last_mut().filter(|_| {
+            cmd == ".four"
+                || matches!(cmd, ".meas" | ".measure") && split(args).0.eq_ignore_ascii_case("tran")
+        }) {
+            run.push(line);
+        } else {
+            lines.push(line);
+        }
+    }
+    runs
+}
+
 fn file_arg(s: &str) -> Result<(&str, &str)> {
     let s = s.trim();
     if let Some(q @ ('\'' | '"')) = s.chars().next() {
@@ -59,7 +102,7 @@ pub(crate) fn global_line<'a>(text: &'a str, previous: Option<&str>) -> &'a str 
     end.map_or(text, |(i, _)| text[..i].trim_end())
 }
 
-/// Translate analyses to ordinary cards. Output and vector commands belong
+/// Translate analyses to ordinary cards. Output commands belong
 /// to ngspice's UI. Never execute them or silently discard simulation edits.
 pub(crate) fn control_card(cmd: &str, args: &str, dir: &Path) -> Result<Option<String>> {
     let text = match cmd {
@@ -70,8 +113,8 @@ pub(crate) fn control_card(cmd: &str, args: &str, dir: &Path) -> Result<Option<S
             "pre_osdi {}",
             dir.join(args.trim_matches(['\'', '"'])).display()
         ),
-        "save" | "write" | "wrdata" | "plot" | "print" | "let" | "quit" | "run" | "echo"
-        | "display" | "setplot" | "remzerovec" | "linearize" => return Ok(None),
+        "save" | "write" | "wrdata" | "plot" | "print" | "quit" | "run" | "echo" | "display"
+        | "remzerovec" | "linearize" | "rusage" => return Ok(None),
         "set" if output_setting(args) => return Ok(None),
         _ => return Err(format!("unsupported .control command: {cmd} {args}").into()),
     };
@@ -249,6 +292,11 @@ impl Cards {
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
         cards.read(&path, None, &mut vec![])?;
+        if analysis == Some("tran") && !cards.control_blocks.is_empty() {
+            cards.control_runs =
+                take_control_runs(&mut cards.lines, &cards.control_blocks, |l| &l.text);
+            cards.has_control_output = cards.control_runs.iter().any(|run| run.len() > 1);
+        }
         for line in &mut cards.lines {
             normalize_dc_voltage_unit(&mut line.text);
         }
@@ -269,6 +317,12 @@ impl Cards {
             }
         }
         Ok(cards)
+    }
+    pub fn has_spice_draws(&self) -> bool {
+        self.lines.iter().any(|line| {
+            let (cmd, args) = split(&line.text);
+            is_include(cmd) || crate::front::statistical_expression(args)
+        })
     }
     pub fn has_deferred_cards(&self) -> bool {
         // The native parser collects globals from every definition and
@@ -337,15 +391,18 @@ impl Cards {
             Ok(utf8) => std::borrow::Cow::Borrowed(utf8),
             Err(_) => std::borrow::Cow::Owned(bytes.into_iter().map(char::from).collect()),
         };
-        if root && crate::spectre::Template::read(&src, path, path.parent().unwrap(), self)? {
-            stack.pop();
-            return Ok(());
-        }
-        let file: std::sync::Arc<Path> = path.into();
         let mut lines = src.lines().enumerate();
         if root {
-            self.title = lines.next().map_or("", |(_, s)| s).into();
+            let header = crate::spectre::spice_alter_header(&src);
+            if header.is_none()
+                && crate::spectre::Template::read(&src, path, path.parent().unwrap(), self)?
+            {
+                stack.pop();
+                return Ok(());
+            }
+            self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         }
+        let file: std::sync::Arc<Path> = path.into();
         let mut active = None::<String>;
         let mut found = false;
         let dir = path.parent().unwrap();
@@ -368,7 +425,7 @@ impl Cards {
             }
             // The preceding card already belongs to the selected section.
             // Fold its continuations before allocating another command name.
-            if !data && control.is_none() && raw.starts_with('+') {
+            if !data && raw.starts_with('+') {
                 if let Some(index) = previous {
                     let line = &mut self.lines[index].text;
                     let rest = global_line(raw, Some(line))[1..].trim();
@@ -388,12 +445,17 @@ impl Cards {
             let raw = global_line(raw, previous.map(|i| self.lines[i].text.as_str()));
             let (command, args) = split(raw);
             let cmd = command.to_ascii_lowercase();
-            if control.is_some() {
+            if let Some((_, start)) = control {
+                previous = None;
                 if cmd == ".endc" && args.is_empty() {
+                    if self.analysis.as_deref() == Some("tran") {
+                        self.control_blocks.push(start..self.lines.len());
+                    }
                     control = None;
                 } else if let Some(text) = control_card(&cmd, args, dir)
                     .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?
                 {
+                    previous = Some(self.lines.len());
                     self.lines.push(card(text));
                 }
                 continue;
@@ -451,7 +513,7 @@ impl Cards {
                 _ => (),
             }
             match cmd.as_str() {
-                ".control" if args.is_empty() => control = Some(i + 1),
+                ".control" if args.is_empty() => control = Some((i + 1, self.lines.len())),
                 ".control" | ".endc" => {
                     return Err(format!("{}:{}: invalid {raw}", path.display(), i + 1).into())
                 }
@@ -483,7 +545,7 @@ impl Cards {
                 }
             }
         }
-        if let Some(line) = control {
+        if let Some((line, _)) = control {
             return Err(format!("{}:{line}: unclosed .control", path.display()).into());
         }
         if active.is_some() {

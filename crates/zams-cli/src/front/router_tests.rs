@@ -80,6 +80,37 @@ fn port_fields_have_distinct_replayable_draws() -> Result<()> {
 }
 
 #[test]
+fn parasitics_exclude_mos_model_and_space_separated_parameters() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("pins.dspf");
+    let cards = cards("M1 d g 0 0 nf l 1u w 10u\n.model nf nmos level=54");
+    let bind = |net: &str, pin: usize| -> Result<SpiceDeck> {
+        std::fs::write(
+            &path,
+            format!("*|NET {net} 0\n*|I (tap M1 {pin} I 0 0 0)\nRw {net} tap 100\n"),
+        )?;
+        let network = Arc::new(crate::rc::Network::load(&path)?);
+        let template = Template::with_pins(&cards, 0, Some(network), DrawKey::default())?;
+        Ok(template.elaborate(0, &mut BTreeSet::new())?.0)
+    };
+    // Matching the net to the model name would let a bad pin rewrite it.
+    let err = bind("nf", 5).expect_err("model accepted as a pin");
+    assert!(
+        err.to_string().contains("unknown extraction pin m1:5"),
+        "{err}"
+    );
+    let deck = bind("d", 1)?;
+    let mos = &deck.elements()[0];
+    assert_eq!(mos.nodes, ["tap", "g", "0", "0"]);
+    assert_eq!(mos.args[0], "nf");
+    assert_eq!(mos.args[1], "l");
+    assert_eq!(mos.args[2].parse::<f64>()?, 1e-6);
+    assert_eq!(mos.args[3], "w");
+    assert_eq!(mos.args[4].parse::<f64>()?, 1e-5);
+    Ok(())
+}
+
+#[test]
 fn scale_uses_drawn_parameters_and_scales_only_instance_geometry_before_binning() {
     let src = ".param l=2 w=3
 .subckt cell a
@@ -280,6 +311,22 @@ XB a pair";
             assert_eq!(v["process"], first[&name]["process"]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn scaled_geometry_roundoff_respects_shared_length_and_width_edges() -> Result<()> {
+    let deck = elaborate(
+        ".option scale=1u
+.model family.0 mos4 lmin=0 lmax=220n wmin=0 wmax=1u
+.model family.1 mos4 lmin=220n lmax=1u wmin=0 wmax=220n
+.model family.2 mos4 lmin=220n lmax=1u wmin=220n wmax=1u
+M1 d g 0 0 family l=0.22 w=0.22
+M2 d g 0 0 family l=0.22 w=0.219999999
+M3 d g 0 0 family l=0.219999999 w=0.22",
+    )?;
+    let names: Vec<_> = deck.elements().iter().map(|e| e.args[0].as_str()).collect();
+    assert_eq!(names, ["family%2e2", "family%2e1", "family%2e0"]);
     Ok(())
 }
 
@@ -603,6 +650,51 @@ fn bare_dialect_expressions_route_to_the_constant_evaluator() -> Result<()> {
 }
 
 #[test]
+fn call_arguments_resolve_forward_references_after_caller_bindings() -> Result<()> {
+    let src = ".param base=4
+.subckt cell a
+R1 a 0 {derived}
+.ends
+X1 a cell derived={gain*base} base=10 gain={later+1} later=2
+E1 b 0 a 0 1";
+    let deck = elaborate(src)?;
+    assert_eq!(deck.elements()[0].args[0].parse::<f64>()?, 12.);
+    let cycle = src.replace("later=2", "later={gain}");
+    let error = elaborate(&cycle).err().unwrap();
+    assert!(error.to_string().contains("circular"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn reference_preserves_signed_source_fields_and_evaluates_scalar_calls() -> Result<()> {
+    let input = cards(
+        "V1 a 0 SIN(0 -1)
+I1 0 b EXP(0 -1m) AC 1
+V2 c 0 sin(0 - 1)
+I2 0 d {exp(0 -1m)}
+V3 e 0 DC sin(0 -1) AC 1
+.tran .125 1",
+    );
+    let template = Template::new(&input, 0)?;
+    let reference = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    for line in &input.lines[..2] {
+        assert!(
+            reference.iter().any(|l| l.text == line.text),
+            "{}",
+            line.text
+        );
+    }
+    let deck = template.elaborate(0, &mut BTreeSet::new())?.0;
+    let elements = deck.elements();
+    assert_eq!(elements[0].args[0], "sin");
+    assert_eq!(elements[1].args[0], "exp");
+    assert_eq!(elements[2].args[0].parse::<f64>()?, (-1_f64).sin());
+    assert_eq!(elements[3].args[0].parse::<f64>()?, (-0.001_f64).exp());
+    assert_eq!(elements[4].args[0].parse::<f64>()?, (-1_f64).sin());
+    Ok(())
+}
+
+#[test]
 fn failed_scalar_parse_preserves_group_and_subsequent_random_draws() -> Result<()> {
     // The waveform takes the grouped-expression fallback even though ordinary
     // scalar DC + AC cards now parse directly.
@@ -815,6 +907,58 @@ fn space_separated_model_values_accept_bare_functions() -> Result<()> {
             .iter()
             .any(|l| l.text.contains("vth0=2e0 vfb=3e0")));
     }
+    Ok(())
+}
+
+#[test]
+fn ngspice_folds_signed_power_inside_a_live_behavioral_law() -> Result<()> {
+    let input = cards(
+        ".subckt amp p n av=2 stages=3
+B1 p 0 I={av^stages*v(n)}
+.ends
+X1 out in amp av=-2",
+    );
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    let card = lines
+        .iter()
+        .find(|l| split(&l.text).0.eq_ignore_ascii_case("b1"))
+        .unwrap();
+    let (_, law) = card.text.split_once('=').unwrap();
+    let mut expr = Expr::parse(law)?;
+    expr.bind(&mut |e| match e {
+        Expr::Voltage(p, n) if p == "n" && n == "0" => Ok(Expr::Input(0)),
+        _ => Err(format!("unexpected unbound operand {e:?}").into()),
+    })?;
+    assert_eq!(expr.eval(&[0.5], 0., 0), (-4., -8.));
+    Ok(())
+}
+
+#[test]
+fn ngspice_nested_resistor_keeps_nominal_value_and_coefficients() -> Result<()> {
+    let input = cards(
+        ".options temp=127 tnom=27
+.subckt divider p out
+.options tnom=77
+.subckt leaf p n base=1k alpha=0.04
+Rtop p n {base} tc1={alpha}
+.ends
+Xtop p out leaf
+Rbottom out 0 3k
+.ends
+X1 in out divider",
+    );
+    let template = Template::new(&input, 0)?;
+    let local = template.elaborate(0, &mut BTreeSet::new())?.0;
+    for r in local.elements() {
+        assert_eq!(crate::expr::scalar(&r.args[0])?, 3000.);
+    }
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    let top = lines.iter().find(|l| l.text.starts_with("rtop ")).unwrap();
+    let (args, params) = header(split(&top.text).1)?;
+    assert_eq!(args[2].parse::<f64>()?, 1000.);
+    assert_eq!(params["tc1"].parse::<f64>()?, 0.04);
+    assert_eq!(params["dtemp"].parse::<f64>()?, -50.);
     Ok(())
 }
 

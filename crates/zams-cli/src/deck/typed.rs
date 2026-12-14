@@ -22,7 +22,8 @@ impl TypedLaw {
         Self::new(ir, path)
     }
 
-    fn new(ir: TypedAnalogIr, path: &Path) -> Result<Self> {
+    fn new(mut ir: TypedAnalogIr, path: &Path) -> Result<Self> {
+        ir.fold_laplace_gains();
         let terminals = ir.nodes().len();
         let filters = ir
             .laplace_sites()
@@ -41,8 +42,10 @@ impl TypedLaw {
             .map_err(|d| vams_diagnostic(path, d))?;
         if ir.delay_taps().is_empty() {
             ir.validate_current_law()
-                .map_err(|d| vams_diagnostic(path, d))?;
+        } else {
+            ir.validate_current_contributions()
         }
+        .map_err(|d| vams_diagnostic(path, d))?;
         Ok(Self {
             ir: Arc::new(ir),
             terminals,
@@ -77,7 +80,7 @@ impl TypedLaw {
             // The local law supplies -input on a. Complete a=input and y=H(s)*a.
             b.vccs(a, GROUND, a, GROUND, 1.);
             b.vccs(y, GROUND, y, GROUND, 1.);
-            transfer.stamp(b, [GROUND, y], [a, GROUND]);
+            transfer.stamp_typed(b, a, y);
         }
     }
 }

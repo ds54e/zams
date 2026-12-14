@@ -3,7 +3,7 @@ use super::{
     canonical_label, is_ground, terminal, Flags, Input, Probe, Recording, Segments, Window,
 };
 use crate::measure::{crossing_coordinate, interpolate};
-use crate::{expr::scalar, quoted, Result};
+use crate::{number, quoted, Result};
 use std::{fs::File, ops::Range, path::Path};
 
 mod bathtub;
@@ -365,13 +365,13 @@ fn split_probe(label: &str) -> Result<(&str, Option<&str>)> {
 }
 
 pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>) -> Result<()> {
-    let ui = scalar(flags.get("--ui").ok_or("missing --ui")?)?;
+    let ui = number("--ui", flags.get("--ui").ok_or("missing --ui")?)?;
     if ui <= 0. || ui * 0.5 == 0. {
         return Err("--ui must have a positive, representable half-period".into());
     }
     let phase = flags
         .get("--phase")
-        .map(|s| scalar(s))
+        .map(|s| number("--phase", s))
         .transpose()?
         .unwrap_or(0.);
     let label = flags.get("--probe").ok_or("missing --probe")?;
@@ -401,7 +401,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
         .or_else(|| p.terminals.as_ref().map(|pair| pair.each_ref()));
     let differential = pair.is_some_and(|pins| pins.iter().all(|pin| !is_ground(pin)));
     let threshold = match flags.get("--threshold") {
-        Some(s) => scalar(s)?,
+        Some(s) => number("--threshold", s)?,
         None if differential => 0.,
         None => mid_swing(&mut r, signal, window, runs.clone(), prune)?,
     };

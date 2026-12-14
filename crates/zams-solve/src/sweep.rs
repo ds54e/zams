@@ -192,6 +192,17 @@ impl AcSweep {
             if k == n && aligned {
                 return self.stop;
             }
+            // Whole octaves are exact binary scalings. Keep the multiplier
+            // finite even when a tiny start spans more than 1023 octaves.
+            if self.scale == AcScale::Oct {
+                let mut octaves = k as f64 / self.points as f64;
+                let mut value = self.start;
+                while octaves > 1023. {
+                    value *= 2_f64.powi(1023);
+                    octaves -= 1023.;
+                }
+                return value * octaves.exp2();
+            }
             let exponent = log_base * (k as f64 / self.points as f64);
             let ratio = exponent.exp();
             if ratio.is_finite() {
@@ -357,15 +368,31 @@ impl Circuit {
     /// Sweep a named independent source at time zero on the assembled circuit.
     /// Predict from the last two accepted biases, falling back to the last point.
     pub fn dc_sweep(&self, sweep: &DcSweep, backend: &Backend) -> Result<Vec<DcPoint>> {
-        let source = self.source_index(&sweep.source)?;
-        let values = sweep.values()?;
+        self.dc_sweep_values(&sweep.source, &sweep.values()?, backend)
+    }
+
+    /// Continue one source through an explicit bias list in declaration
+    /// order. Repeated points and direction changes retain switch history.
+    pub fn dc_sweep_values(
+        &self,
+        name: &str,
+        values: &[f64],
+        backend: &Backend,
+    ) -> Result<Vec<DcPoint>> {
+        let source = self.source_index(name)?;
+        if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+            return Err(error("expected a nonempty list of finite DC biases"));
+        }
         self.with_sweep_state(|circuit| {
             let mut points = Vec::<DcPoint>::new();
             let initial = self.initial();
-            for value in values {
+            for &value in values {
                 let guess = points.last().map_or(initial.as_slice(), |p| p.x.as_slice());
                 let secant = match points.as_slice() {
-                    [.., a, b] => Some((a.x.as_slice(), (value - b.value) / (b.value - a.value))),
+                    [.., a, b] if a.value != b.value => {
+                        let ratio = (value - b.value) / (b.value - a.value);
+                        (ratio > 0. && ratio <= 2.).then_some((a.x.as_slice(), ratio))
+                    }
                     _ => None,
                 };
                 let terms = DcTerms {
@@ -375,7 +402,7 @@ impl Circuit {
                 };
                 let x = circuit
                     .sweep_bias(guess, secant, backend, terms)
-                    .map_err(|e| error(format!("DC sweep {}={value}: {e}", sweep.source)))?;
+                    .map_err(|e| error(format!("DC sweep {name}={value}: {e}")))?;
                 points.push(DcPoint { value, x });
             }
             Ok(points)
@@ -634,6 +661,62 @@ mod tests {
         assert!(hit.load(Ordering::Relaxed));
         assert_eq!(c.dc_stats().stage, 0);
         assert!((points[2].x[p.0] - (17_f64.sqrt() - 1.) / 2.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_biases_continue_switch_history_like_a_step_grid() -> Result<()> {
+        let text = "simulator lang=spectre
+Vctl (ctl 0) vsource dc=0
+Vin (in 0) vsource dc=1
+R1 (in out) resistor r=1k
+simulator lang=spice
+S1 out 0 ctl 0 sm
+.model sm sw(ron=1k roff=1g vt=0.5 vh=0.2)
+simulator lang=spectre
+";
+        let deck = crate::parse_spice_str(
+            &format!(
+                "{text}bias sweep dev=Vctl param=dc values=[1 0.75 0.5 0.25 0] {{
+point dc
+}}"
+            ),
+            None,
+        )?;
+        let grid = crate::parse_spice_str(
+            &format!("{text}bias dc dev=Vctl start=1 stop=0 step=-0.25"),
+            None,
+        )?;
+        let irregular = crate::parse_spice_str(
+            &format!("{text}bias dc dev=Vctl values=[0.5 1 0.5 0.5 0 0.5]"),
+            None,
+        )?;
+        let (source, values) = irregular.dc_list.as_ref().unwrap();
+        let run = |workers| -> Result<_> {
+            let c = unsafe { deck.build_circuit()? };
+            c.set_osdi_workers(workers);
+            let node = c.node("out").unwrap().0;
+            let stepped = c.dc_sweep(grid.dc.as_ref().unwrap(), &Backend::Auto)?;
+            let listed = c.dc_sweep(deck.dc.as_ref().unwrap(), &Backend::Auto)?;
+            assert_eq!(listed.len(), 5);
+            assert_eq!(listed[2].x[node], 0.5);
+            assert!(listed[3].x[node] > 0.99);
+            let bits = |points: Vec<DcPoint>| {
+                points
+                    .into_iter()
+                    .flat_map(|p| p.x)
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            let result = bits(listed);
+            assert_eq!(result, bits(stepped));
+            let cycle = c.dc_sweep_values(source, values, &Backend::Auto)?;
+            assert!(cycle[0].x[node] > 0.99 && cycle[5].x[node] > 0.99);
+            assert_eq!(cycle[2].x[node], 0.5);
+            assert_eq!(cycle[3].x[node], 0.5);
+            Ok(result)
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 

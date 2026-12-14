@@ -1,6 +1,6 @@
 # Closed-loop analog and SystemVerilog simulation
 
-Run the three-bit SAR fixture from the repository root. Its SV controller drives a
+Run the three-bit SAR fixture from the workspace root. Its SV controller drives a
 weighted DAC, samples a comparator with a 2 ps pole and prints `SAR code 101`.
 
 ```sh
@@ -50,7 +50,7 @@ point succeeds. Recording and checkpoint options apply to single-point runs.
 
 ## Parallel Monte Carlo trials
 
-From the repository root, sample the SAR input and report each die's final comparator state.
+From the workspace root, sample the SAR input and report each die's final comparator state.
 
 ```sh
 zams mc --analysis cosim --runs 256 --threads 20 \
@@ -400,7 +400,7 @@ ports in each direction or use a single direction.
 | `rhi`, `rlo`, `rz` | 50, 50, 1e9 Ω | Pull-up, pull-down and released resistance |
 | `low_ratio`, `high_ratio` | 1/3, 2/3 | Falling and rising thresholds as fractions of the live rail span |
 | `sample_ps` | 1 | Uniform waveform period in ps and exchange period in sampled mode |
-| `probes` | `[]` | Additional analog nodes to record, with one voltage column per distinct node |
+| `probes` | `[]` | Additional nodes or voltage expressions such as `V(plant.out,ref)` to record |
 
 A 1 connects the pad to VDD through `rhi`. A 0 connects it to VSS through
 `rlo`. X enables both branches at nominal strong strength. Z leaves a leakage
@@ -408,6 +408,50 @@ path to VSS through `rz`. The analog DC operating point starts with the logic dr
 released. Receivers use `VSS + ratio * (VDD - VSS)` at each solve. They retain
 their last state between thresholds and start at X if the initial voltage is in
 that band.
+
+### Verilog-AMS connectrules and cycle checks
+
+A Verilog-AMS `connectrules` block selects the `connectmodule` to insert
+when a net crosses disciplines. The [pad example](pad.vams) connects a
+logic output to an electrical pad with a 1 kΩ load. It declares two
+possible drive resistances.
+
+```verilog
+connectmodule drive(input logic d, output electrical a);
+    parameter real vsup=1.8, rout=50, rhi=rout, rlo=rout;
+endconnectmodule
+
+connectrules nominal;
+    connect drive merged #(.rout(25)) (logic, electrical);
+endconnectrules
+connectrules alternate;
+    connect drive merged #(.rout(40)) (logic, electrical);
+endconnectrules
+```
+
+With [OpenVAF installed](../../../docs/provenance.md#base-toolchain), run
+`zams compile pad.vams --top top` from the examples directory. The command
+prints the OSDI path. Check `ams.toml` beside it for a boundary at
+`top.pad` with `direction = "l2e"`. The CLI selects the first block in
+source order, `nominal`. Its override sets `rout` to 25 Ω and both
+dependent defaults, `rhi` and `rlo`, follow it.
+
+In Rust, pass `ElaborateOptions { connectrules: Some("alternate".into()), ..Default::default() }`
+to `zams_vams::compile_vams` to select 40 Ω. An unknown block name gives
+`VAMS-ELAB010`. The CLI's `--top` selects a module. The JSON `rules`
+in a `zams cosim --connect` map configure individual pins separately.
+
+Within the active block, the first matching rule wins. For a one-way
+connection, list the source discipline first. A bidirectional bridge
+needs an `inout` port of each discipline and accepts either order.
+Unmatched boundaries use the built-in bridge for their direction.
+Untyped wrapper ports inherit disciplines and bus ranges per instance.
+
+Both `compile_vams` and `compile_typed_vams` check the hierarchy reachable
+from the selected top. Direct or indirect recursive instantiation produces
+`VAMS-ELAB009` at the instance that closes the cycle, with a path such as
+`alpha -> beta -> alpha`. Two branches may reuse the same module. Recursion
+in an unreachable module does not trigger this check.
 
 ### Supply domains and connect rules
 
@@ -437,7 +481,10 @@ lower leg uses 80 Ω. `d2a`, `a2d`, and split `io` entries accept `rule` and
 `domain`. Selecting a domain replaces both inherited rails. Explicit `vdd` and
 `vss` (also spelled `vdd_node` and `vss_node`) override individual rails.
 Every supply pair must resolve to distinct electrical nodes. A drive targeting
-ground or any declared supply rail fails during setup.
+ground or any declared supply rail fails during setup. This includes both
+terminals of a `power_rails` entry on the selected island. A rule overriding
+one rail inherits the other rail's island qualifier. Other islands can use
+the same local names for independent signals.
 
 | Setting | Units and behavior |
 | --- | --- |
@@ -573,12 +620,12 @@ voltage visible to the DUT. Keep array declarations literal in the source.
 `vss`. B starts turning on at 40 ps. A starts turning off at 100 ps.
 Both are high impedance from 180 to 240 ps while the 2 pF decoupling
 capacitor discharges. A finite return impedance allows `vss` to move.
-The CLI reports the solver's Conservation audit across all islands.
-`conservation_intervals` counts audited subintervals. The four maxima
+The CLI checks conservation across all islands.
+`conservation_intervals` counts the subintervals checked. The four maxima
 `conservation_r_v`, `_i`, `_q` and `_e` measure voltage, current, charge and
 energy residuals in SI units, including the return row.
 
-Run the transistor example from the repository root with Xezim and
+Run the transistor example from the workspace root with Xezim and
 the SG13G2 OSDI bundle. Use `linear.sp` directly for the passive load.
 
 ```sh
@@ -921,6 +968,9 @@ also accepts this check without a VCD or FST output file.
 Use `--probe 'v(out),d(ready),r(code)'` for values at the final settled
 exchange. Digital probes use the waveform encoding 0, 1, 2 (X), and 3 (Z).
 Named islands accept qualified voltage probes such as `v(plant.out)`.
+Both `--probe` and map `probes` accept `V(plant.out,ref)` to subtract the
+local reference voltage. Both terminals must belong to the same island.
+The voltage prefix accepts either case and island names retain their case.
 
 Cosim prints the selected probes in order, followed by the decks’ `.meas tran`
 results. Each measurement follows its island’s committed analog steps on
@@ -1002,7 +1052,7 @@ The adaptive PMIC test uses a voltage-dependent load and checks
 or DRIVE settlement, stays within 260. Both counters cover the current run
 or the suffix after restore.
 
-From the repository root, this test prints all six profile buckets and checks
+From the workspace root, this test prints all six profile buckets and checks
 byte parity when Xezim is available.
 
 ```sh
@@ -1040,7 +1090,7 @@ At startup the 64 Ω DAC drives 125 mV relative to the common-mode node through
 its `dc_g` and `dc_j` stamp. Each latch decision selects 0 or 250 mV for the
 next feedback interval. The SV decimator counts ones over four decisions.
 
-Run the signoff from the repository root with the SG13G2 OSDI bundle, its
+Run the signoff from the workspace root with the SG13G2 OSDI bundle, its
 ngspice-47 executable, Icarus, Xezim and Python 3 installed. Set
 `ZAMS_OSDI_DIR` to the bundle directory and `XEZIM_BIN` to the Xezim executable
 if it is outside `PATH`. The test stages the model card and device includes.
@@ -1066,7 +1116,7 @@ measurements against the uninterrupted run.
 
 ## SG13G2 PSP103 closed-loop benchmarks
 
-Run the live benchmarks from the repository root with Icarus, Xezim, Python 3
+Run the live benchmarks from the workspace root with Icarus, Xezim, Python 3
 and the SG13G2 bundle installed. Set `ZAMS_OSDI_DIR` if the bundle is outside
 `third_party/osdi`.
 

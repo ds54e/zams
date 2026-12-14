@@ -147,3 +147,53 @@ fn jitter_psp103_cp_pll_ngspice47() {
         .unwrap();
     print!("{}", success(output));
 }
+
+#[test]
+fn noiseless_floor_preserves_noise_cell_breakpoints() {
+    let b = Bench::new();
+    b.put("dut.sv", "module dut; endmodule");
+    b.put(
+        "map.json",
+        r#"{"sample_ps":250,"jitter":{"node":"clk","threshold_v":0.13,"period_ps":100.908173562}}"#,
+    );
+    b.put(
+        "dut.sp",
+        "Ideal clock without device noise\nVclk clk 0 sin(0 1 9.91g)\n.tran 2p 1200p 0 10p\n.end",
+    );
+    let run = |name, gain| {
+        b.recording(
+            "dut.sp",
+            "dut",
+            name,
+            &[
+                "--wave-grid",
+                "adaptive",
+                "--noise-fmax",
+                "1t",
+                "--noise-scale",
+                gain,
+            ],
+        )
+    };
+    let clocked = run("clocked", "1");
+    let quiet = run("quiet", "0");
+    let (measured, floor) = (values(&clocked), values(&quiet));
+    assert_eq!(measured["jitter_edges"], floor["jitter_edges"]);
+    for metric in ["period", "c2c", "tie"] {
+        let sigma = format!("jitter_{metric}_sigma_s");
+        let matched = format!("jitter_{metric}_sigma_floor_s");
+        assert_eq!(measured[matched.as_str()], floor[sigma.as_str()]);
+        assert_eq!(
+            measured[format!("jitter_{metric}_sigma_excess_s").as_str()],
+            "unresolved"
+        );
+    }
+    // The 0.5 ps noise grid is finer than the solver maximum and SV tick.
+    let times = super::column(&mut b.wave("quiet.xwf2"), "time_s");
+    assert_eq!(times, super::column(&mut b.wave("clocked.xwf2"), "time_s"));
+    for k in 1..2400 {
+        let edge = k as f64 * 0.5e-12;
+        let i = times.partition_point(|t| *t < edge - 1e-23);
+        assert!((times[i] - edge).abs() < 1e-23, "{edge:e}");
+    }
+}

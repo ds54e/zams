@@ -346,6 +346,31 @@ impl AnalyticWaveform {
         }
     }
 
+    // At most one turning point lies inside a source-limited step.
+    // For a damped sine, omega*cos(theta) = damping*sin(theta).
+    pub(crate) fn sin_extremum(&self, start: f64, end: f64) -> Option<f64> {
+        let Shape::Sin {
+            amplitude,
+            tone,
+            damping,
+            ..
+        } = self.shape
+        else {
+            return None;
+        };
+        let delay = self.delays[0];
+        if amplitude == 0. || tone.hz == 0. || end <= delay {
+            return None;
+        }
+        let phase = ((TAU * tone.hz).atan2(damping) - tone.phase) / TAU;
+        let middle = start + 0.5 * (end - start);
+        let half_cycles = (2. * (tone.hz * (middle - delay) - phase)).round();
+        let time = delay + (phase + 0.5 * half_cycles) / tone.hz;
+        // Avoid a separate DAE solve a few ulps from an existing sample.
+        let margin = (8. * f64::EPSILON * end).min(0.25 * (end - start));
+        (time > delay && time - start > margin && end - time > margin).then_some(time)
+    }
+
     pub(crate) fn max_step(&self) -> f64 {
         let rate = match self.shape {
             Shape::Sin { tone, damping, .. } => tone.hz.max(damping.abs()),
@@ -504,6 +529,21 @@ impl AnalyticWaveform {
 mod tests {
     use super::*;
     use crate::{parse_spice_str, Simulator};
+
+    #[test]
+    fn damped_sine_extrema_respect_phase_delay_and_step_endpoints() -> Result<()> {
+        // Damping equals angular frequency, so the first maximum is at
+        // 45 degrees. Starting at -45 degrees gives a quarter-cycle delay.
+        let wave = AnalyticWaveform::parse("sin", &[0., 1., 1., 1., TAU, -45.], 1e-3, 2.)?;
+        assert_eq!(wave.sin_extremum(0.749, 0.751), None);
+        for t in [1.25, 1.75] {
+            assert_eq!(wave.sin_extremum(t - 0.001, t + 0.001), Some(t));
+            assert_eq!(wave.sin_extremum(t - 0.001, t), None);
+            assert_eq!(wave.sin_extremum(t, t + 0.001), None);
+            assert!(wave.sample(t).1.abs() < 1e-14);
+        }
+        Ok(())
+    }
 
     #[test]
     fn hb_tone_accepts_reciprocal_roundoff() -> Result<()> {

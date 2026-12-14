@@ -270,3 +270,117 @@ fn invalid_nested_axes_and_transfer_ports_report_errors() {
         .is_err());
     }
 }
+
+#[test]
+fn ac_inverting_gain_ring() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let reference = b.node("ref");
+    b.named_voltage(
+        "vref",
+        reference,
+        GROUND,
+        Source::Dc(1.),
+        Complex64::new(1., 0.),
+    )?;
+    // V[i] = 3 (1 - V[i-1]). The unique periodic solution is 3/4.
+    let nodes: Vec<_> = (0..101).map(|i| b.node(&format!("n{i}"))).collect();
+    for (i, &node) in nodes.iter().enumerate() {
+        b.vcvs(
+            node,
+            GROUND,
+            reference,
+            nodes[(i + nodes.len() - 1) % nodes.len()],
+            3.,
+        );
+    }
+    let c = b.build()?;
+    let frequencies: Vec<_> = (1..=41).map(f64::from).collect();
+    let run = |workers| c.map_ac_frequencies(&frequencies, None, workers, &Backend::Auto, |p| p.x);
+    let serial = run(1)?;
+    for (x, parallel) in serial.iter().zip(run(20)?) {
+        for (a, b) in x.iter().zip(parallel) {
+            assert_eq!(
+                (a.re.to_bits(), a.im.to_bits()),
+                (b.re.to_bits(), b.im.to_bits())
+            );
+        }
+        for &node in &nodes {
+            close(x[node.0].re, 0.75);
+            close(x[node.0].im, 0.);
+        }
+    }
+    Ok(())
+}
+
+fn step_template(text: &str) -> Result<SpiceTemplate> {
+    SpiceTemplate::from_lines(
+        text.lines()
+            .map(|line| SpiceLine {
+                text: line.into(),
+                source: None,
+            })
+            .collect(),
+    )
+}
+
+fn step_dc(c: &Circuit) -> Result<Vec<f64>> {
+    c.set_osdi_workers(1);
+    let serial = c.dc(0., &Backend::Auto)?;
+    c.set_osdi_workers(20);
+    let parallel = c.dc(0., &Backend::Auto)?;
+    assert!(serial
+        .iter()
+        .map(|v| v.to_bits())
+        .eq(parallel.iter().map(|v| v.to_bits())));
+    Ok(serial)
+}
+
+#[test]
+fn octave_steps_preserve_integral_leg_counts() -> Result<()> {
+    let template = step_template("V1 in 0 1\nR1 in 0 {1k/int(n)}\n.step oct param n 1 16 1")?;
+    let legs = [1., 2., 4., 8., 16.];
+    assert_eq!(template.grid().axes()[0].1, legs);
+    for (i, n) in legs.into_iter().enumerate() {
+        let deck = template.point(i)?;
+        let c = unsafe { deck.build_circuit()? };
+        let x = step_dc(&c)?;
+        close(x[c.branch("v1").unwrap().0], -n * 1e-3);
+    }
+    Ok(())
+}
+
+#[test]
+fn bare_steps_apply_to_top_level_independent_sources() -> Result<()> {
+    let template = step_template(
+        "V2 out 0 DC 1 AC 4 PWL(0 3 1n 4)
+I1 0 load 9 m=3
+R1 load 0 2
+V3 other 0 7
+.subckt cell n
+V2 n 0 5
+.ends
+X1 local cell
+.step V2 list 1 2
+.step lin I1 2 1 -1
+.step param V3 list 9",
+    )?;
+    for (i, (volts, amps)) in [(1., 2.), (1., 1.), (2., 2.), (2., 1.)]
+        .into_iter()
+        .enumerate()
+    {
+        for deck in [template.point(i)?, template.point_flat(i)?] {
+            assert_eq!(deck.ac_polar(0), Some((4., 0.)));
+            let c = unsafe { deck.build_circuit()? };
+            let x = step_dc(&c)?;
+            let v = |name| x[c.node(name).unwrap().0];
+            assert_eq!(
+                (v("out"), v("load"), v("local"), v("other")),
+                (volts, 6. * amps, 5., 7.)
+            );
+            let out = c.node("out").unwrap();
+            let sim = Simulator::new(c, Config::default(), vec![], true)?;
+            assert_eq!(sim.voltage(out), 3.);
+        }
+    }
+    Ok(())
+}

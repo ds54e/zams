@@ -927,3 +927,103 @@ fn visible_pump_cannot_hide_a_collapsed_tone_on_the_same_input() -> Result<()> {
     }
     Ok(())
 }
+
+fn check_weak_im3(supplies: &[f64], direct: bool) -> Result<()> {
+    // Matched 50 ohm ports, Vout(open) = 4 Vin - 0.4 Vin^3.
+    // At -75 dBm the IM3 term is only a few ulps of the supply.
+    struct Amplifier {
+        nodes: [Node; 2],
+        gain: f64,
+    }
+    impl DeviceEval for Amplifier {
+        fn nodes(&self) -> &[Node] {
+            &self.nodes
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            let v = p.x[0];
+            s.f[1] = self.gain * (-4. * v + 0.4 * v.powi(3));
+            s.jf[2] = self.gain * (-4. + 1.2 * v * v);
+            EvalFlags::default()
+        }
+    }
+
+    let pin = -75.;
+    let peak = (0.1 * 10_f64.powf(pin / 10.)).sqrt();
+    let f2 = 1.025e6;
+    let run = |supply, workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [input, rail, mid, out] = ["in", "rail", "mid", "out"].map(|name| b.node(name));
+        b.resistor(input, GROUND, 50.);
+        for hz in [F1, f2] {
+            let tone = AnalyticWaveform::parse("sin", &[0., peak / 50., hz], 1e-9, 1.)?;
+            b.current(GROUND, input, Source::Analytic(tone));
+        }
+        b.voltage(rail, GROUND, Source::Dc(supply));
+        let (terminal, gain) = if direct {
+            // Norton equivalent with the capacitor directly on the drain.
+            b.resistor(rail, mid, 50.);
+            (mid, 1. / 50.)
+        } else {
+            let amp = b.node("amp");
+            let branch = b.voltage(amp, rail, Source::Dc(0.));
+            b.resistor(amp, mid, 50.);
+            (branch, 1.)
+        };
+        b.device(Box::new(Amplifier {
+            nodes: [input, terminal],
+            gain,
+        }));
+        b.capacitor(mid, out, 1e-6);
+        b.resistor(out, GROUND, 50.);
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance_qp(F1, f2, DIAMOND)?;
+        close(
+            orbit.coefficient(0, 0, mid).unwrap(),
+            Z::new(supply, 0.),
+            1e-12,
+        );
+        for (a, b, hz) in [(1, 0, 2. * F1 - f2), (0, 1, 2. * f2 - F1)] {
+            let fund = orbit.coefficient(a, b, out).unwrap();
+            let im3 = orbit.coefficient(2 * a - b, 2 * b - a, out).unwrap();
+            // Peak cubic product times the series RC divider, then
+            // divide by two for the positive-frequency coefficient.
+            let expected = 0.75 * 0.4 * peak.powi(3) * 25. / 100_f64.hypot(1. / (TAU * hz * 1e-6));
+            let iip3 = pin + 10. * (fund.abs() / im3.abs()).log10();
+            assert!(
+                (im3.abs() / expected - 1.).abs() < 1e-4,
+                "{supply} V, {im3:?}"
+            );
+            assert!((iip3 - 21.2494).abs() < 0.001, "{supply} V, {iip3} dBm");
+        }
+        Ok(orbit
+            .harmonics
+            .iter()
+            .flatten()
+            .map(|z| [z.re.to_bits(), z.im.to_bits()])
+            .collect::<Vec<_>>())
+    };
+    for &supply in supplies {
+        assert_eq!(run(supply, 1)?, run(supply, 20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn weak_im3_through_a_dc_block_is_independent_of_supply() -> Result<()> {
+    check_weak_im3(&[0., 28.], false)
+}
+
+#[test]
+fn weak_im3_with_dc_block_directly_on_nonlinear_drain() -> Result<()> {
+    check_weak_im3(&[28., 48.], true)
+}

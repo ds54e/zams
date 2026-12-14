@@ -260,7 +260,31 @@ impl Transfer {
         Ok(cards)
     }
 
+    /// Put large typed gains ahead of the integrators. Otherwise a tiny
+    /// input followed by a large gain can hide a full-scale transient below
+    /// the solver's absolute state tolerance. Preserve the full coefficient
+    /// range when scaling down would underflow a nonzero output term.
+    pub fn stamp_typed(&self, b: &mut CircuitBuilder, launch: Node, output: Node) {
+        let gain = self.numer.iter().map(|k| k.abs()).fold(1., f64::max);
+        let scale = if self.numer.iter().any(|&k| k != 0. && k / gain == 0.) {
+            1.
+        } else {
+            gain
+        };
+        self.stamp_scaled(b, [GROUND, output], [launch, GROUND], scale);
+    }
+
     pub fn stamp(&self, b: &mut CircuitBuilder, output: [Node; 2], input: [Node; 2]) {
+        self.stamp_scaled(b, output, input, 1.);
+    }
+
+    fn stamp_scaled(
+        &self,
+        b: &mut CircuitBuilder,
+        output: [Node; 2],
+        input: [Node; 2],
+        scale: f64,
+    ) {
         let [p, n] = output;
         let [cp, cn] = input;
         if self.denom.len() == 1 {
@@ -272,17 +296,17 @@ impl Transfer {
         let x: Vec<_> = self.denom.iter().map(|_| b.aux_unknown()).collect();
         for pair in x.windows(2) {
             b.capacitor(pair[0], GROUND, self.tau);
-            b.charge_atol(pair[0], self.charge_atol);
+            b.charge_atol(pair[0], (self.charge_atol * scale).min(f64::MAX));
             b.vccs(pair[0], GROUND, pair[1], GROUND, -1.);
         }
         let row = x[x.len() - 1];
-        b.vccs(row, GROUND, cp, cn, -1.);
+        b.vccs(row, GROUND, cp, cn, -scale);
         for (&state, &a) in x.iter().zip(&self.denom) {
             b.vccs(row, GROUND, state, GROUND, a);
         }
         for (&state, &k) in x.iter().zip(&self.numer) {
             if k != 0. {
-                b.vccs(p, n, state, GROUND, k);
+                b.vccs(p, n, state, GROUND, k / scale);
             }
         }
     }

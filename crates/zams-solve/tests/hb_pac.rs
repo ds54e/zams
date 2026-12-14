@@ -498,3 +498,77 @@ fn opaque_conduction_window_between_phase_samples_rejects_pac_and_pxf() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn small_lo_shooting_mixer() -> Result<()> {
+    struct Mixer([Node; 3]);
+    impl DeviceEval for Mixer {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = -p.x[1] * p.x[2];
+            s.jf[1] = -p.x[2];
+            s.jf[2] = -p.x[1];
+            EvalFlags::default()
+        }
+    }
+    // Downconvert a unit input to 1 Hz. With RC = 0.1 s the filter
+    // responds by only about 5e-11 V per LO cycle at the smaller amplitude.
+    let hz = 100e6;
+    for amplitude in [1e-3, 0.1] {
+        let mut b = CircuitBuilder::new();
+        let [lo, input, mix, out] = ["lo", "in", "mix", "out"].map(|s| b.node(s));
+        b.voltage(lo, GROUND, tone(0., amplitude, hz, 0.)?);
+        let src = b.voltage(input, GROUND, Source::Dc(0.));
+        let branch = b.dependent_voltage("Bmix", mix, GROUND)?;
+        b.device(Box::new(Mixer([branch, lo, input])));
+        b.resistor(mix, out, 1e3);
+        b.capacitor(out, GROUND, 100e-6);
+        let c = b.build()?;
+        let mut rhs = vec![Z::default(); c.initial().len()];
+        rhs[src.0].re = 1.;
+        let run = |osdi_workers| -> Result<_> {
+            let step = 1. / hz / 200.;
+            let sim = Simulator::new(
+                c.worker_clone()?,
+                Config {
+                    initial_step: step,
+                    max_step: step,
+                    adaptive: false,
+                    osdi_workers,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1. / hz,
+                    max_newton: 10,
+                    atol: 1e-9,
+                    rtol: 1e-7,
+                },
+            )?;
+            let actual = orbit.pac(hz + 1., &rhs, out, -1)?.sideband;
+            let expected = Z::new(0., 0.5 * amplitude) / Z::new(1., TAU * 0.1);
+            assert!(
+                (actual - expected).abs() < 1e-5 * expected.abs(),
+                "{actual:?} vs {expected:?}"
+            );
+            Ok((actual.re.to_bits(), actual.im.to_bits()))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}

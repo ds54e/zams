@@ -166,6 +166,10 @@ impl DiodeCapacitance {
         }
     }
 
+    pub(crate) fn scaled_area(self, area: f64) -> crate::Result<Self> {
+        Self::new(self.cjo * area, self.vj, self.m, self.fc, self.tt)
+    }
+
     pub(crate) fn at_temperature(
         self,
         kelvin: f64,
@@ -317,7 +321,12 @@ pub(crate) fn junction_tangent(
     isat: f64,
     vt: f64,
     breakdown: Option<Breakdown>,
+    level_one: bool,
 ) -> (f64, f64, f64) {
+    if level_one && v < -3. * vt {
+        let (i, g) = reverse_leakage(v, isat, vt);
+        return (v, i, g);
+    }
     let forward = diode_tangent(v, isat, vt);
     let Some(b) = breakdown else {
         return forward;
@@ -331,7 +340,13 @@ pub(crate) fn junction_tangent(
     )
 }
 
+fn reverse_leakage(v: f64, isat: f64, vt: f64) -> (f64, f64) {
+    let r = (3. * vt / (std::f64::consts::E * v)).powi(3);
+    (-isat * (1. + r), 3. * isat * r / v)
+}
+
 pub(crate) struct DiodeCharge {
+    pub(crate) level_one: bool,
     pub(crate) breakdown: Option<Breakdown>,
     pub(crate) nodes: [Node; 2],
     pub(crate) isat: f64,
@@ -343,6 +358,9 @@ impl DeviceEval for DiodeCharge {
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         if self.cap.tt != 0. {
             knots.push(diode_limit(self.isat) * self.vt);
+            if self.level_one {
+                knots.push(-3. * self.vt);
+            }
             if let Some(b) = self.breakdown {
                 knots.push(-b.bv - 80. * self.vt);
             }
@@ -392,7 +410,8 @@ impl DeviceEval for DiodeCharge {
             depletion(v, cap.cjo, cap.m, cap.vj, cap.fc)
         };
         if cap.tt != 0. {
-            let (v0, i0, g) = junction_tangent(v, self.isat, self.vt, self.breakdown);
+            let (v0, i0, g) =
+                junction_tangent(v, self.isat, self.vt, self.breakdown, self.level_one);
             q += cap.tt * (i0 + g * (v - v0));
             c += cap.tt * g;
         }
@@ -480,14 +499,14 @@ impl FoundryDiodeModel {
         intercept - 7.02e-4 * kelvin * kelvin / (kelvin + 1108.)
     }
 
-    fn saturation_scale(&self, temp: f64, nominal: f64, emission: f64) -> f64 {
+    pub(crate) fn log_saturation_scale(&self, temp: f64, nominal: f64, emission: f64) -> f64 {
         let ratio = temp / nominal;
         let activation = if self.tlev == 2 {
             self.bandgap(nominal) / nominal - self.bandgap(temp) / temp
         } else {
             (ratio - 1.) * self.eg / temp
         };
-        ((activation / K_OVER_Q + self.xti * ratio.ln()) / emission).exp()
+        (activation / K_OVER_Q + self.xti * ratio.ln()) / emission
     }
 
     fn junction_cap(
@@ -554,7 +573,7 @@ impl FoundryDiodeModel {
             if density == 0. || size == 0. {
                 0.
             } else {
-                density * size * self.saturation_scale(temp, nominal, emission)
+                density * size * self.log_saturation_scale(temp, nominal, emission).exp()
             }
         };
         let isat = scale(model.isat, area, n);
@@ -584,13 +603,7 @@ impl FoundryDiodeModel {
         cap.cjo *= area;
         let cap = self.junction_cap(cap, temp, self.cta, self.tpb)?;
         let side_cap = self.junction_cap(
-            DiodeCapacitance::new(
-                self.cjp * perimeter,
-                self.php,
-                self.mjsw,
-                self.fcs,
-                if self.rsw.is_some() { 0. } else { cap.tt },
-            )?,
+            DiodeCapacitance::new(self.cjp * perimeter, self.php, self.mjsw, self.fcs, cap.tt)?,
             temp,
             self.ctp,
             self.tphp,
@@ -779,8 +792,7 @@ impl JunctionLaw {
             };
             (-e * (1. + (z - limit).max(0.)), e / a.vt)
         } else {
-            let r = (3. * self.vt / (std::f64::consts::E * v)).powi(3);
-            (-self.isat * (1. + r), 3. * self.isat * r / v)
+            reverse_leakage(v, self.isat, self.vt)
         };
         if self.isr != 0. {
             let u = v.max(reverse);

@@ -466,3 +466,342 @@ fn valid_ansi_and_non_ansi_drivers_raise_a_grounded_pad() {
         assert!(column(&mut wave, "d(sense)").iter().all(|&v| v == 1.));
     }
 }
+
+#[test]
+fn dq_turnaround_rc_eye_and_readback_handshake_are_bit_exact() {
+    let b = Bench::new();
+    b.put(
+        "link.sp",
+        "terminated link
+Vreturn ss 0 0.2
+Vsupply dd ss 1
+Rpull dd dq 400
+Ctrace dq ss 40f
+.tran 0.25p 1200p
+.end",
+    );
+    b.put(
+        "core.sp",
+        "readback buffer
+Vcore vdd 0 0.8
+Vsample clk 0 PULSE(0 0.8 48.5p 2p 2p 9.5p 100p)
+Rload dd 0 1k
+.tran 0.5p 1200p
+.end",
+    );
+    b.put(
+        "map.json",
+        r#"{
+        "islands":{"link":"link.sp","core":"core.sp"},
+        "domains":{"pad":{"vdd":"link.dd","vss":"link.ss"}},
+        "rules":{"bus":{"domain":"pad","rlo":50,"rhi":50,"low_ratio":0.3,"high_ratio":0.7}},
+        "io":[{"out":"dq_o","oe":"dq_oe","in":"dq_i","node":"link.dq","rule":"bus"}],
+        "a2d":[{"port":"strobe","node":"core.clk","low_ratio":0.25,"high_ratio":0.5}],
+        "timing_checks":[{"name":"dq","data":"dq_i","clock":"strobe","setup_ps":10,"hold_ps":5}],
+        "d2a":[{"port":"echo","island":"core","node":"dd"}]
+    }"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+module sar(output reg dq_o, dq_oe, input wire dq_i, strobe, output wire echo);
+    assign echo = dq_i;
+    initial begin
+        dq_o=0; dq_oe=1;
+        repeat (3) begin
+            #100 dq_oe <= 0;
+            #25 dq_o <= 1;
+            #75 begin dq_o <= 0; dq_oe <= 1; end
+            #100 dq_o <= 1;
+            #100 dq_o <= 0;
+        end
+    end
+    integer bit_number = 0;
+    always @(posedge strobe) begin
+        if (dq_i !== bit_number[0]) $fatal(1, "bad data at UI %d", bit_number);
+        bit_number = bit_number + 1;
+    end
+endmodule"#,
+    );
+    let mut baseline = None;
+    for threads in ["1", "20"] {
+        let summary = b.recording(
+            "link.sp",
+            "sar",
+            threads,
+            &[
+                "--sv-backend",
+                "icarus",
+                "--mode",
+                "event",
+                "--threads",
+                threads,
+                "--wave-grid",
+                "uniform",
+            ],
+        );
+        for expected in [
+            "cross_island_rollbacks=0",
+            "exchanges_startup=1",
+            "exchanges_stop=1",
+            "exchanges_crossing=36",
+        ] {
+            assert!(summary.lines().any(|l| l == expected), "{summary}");
+        }
+        assert!(!summary.contains("ZAMS_COSIM"));
+        // Strobe crosses at 49.5 ps and reaches SV at 50 ps. The latest
+        // data rise is passive, the earliest is driven through 50 ohms.
+        let rise = (8f64 / 9. / 0.3).ln();
+        let margins = [
+            ("physical_setup", 49.5 - 16. * rise - 10.),
+            ("physical_hold", 50.5 + (16. / 9.) * rise - 5.),
+            ("wire_setup", 50. - 18. - 10.),
+            ("wire_hold", 50. + 2. - 5.),
+        ]
+        .map(|(key, ps)| {
+            let prefix = format!("timing_dq_{key}_slack_s = ");
+            let slack = summary
+                .lines()
+                .find_map(|l| l.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("missing {prefix} in {summary}"))
+                .parse::<f64>()
+                .unwrap();
+            assert!(
+                (slack * 1e12 - ps).abs() < 0.03,
+                "{key}: {slack} vs {ps} ps"
+            );
+            slack.to_bits()
+        });
+        let file = format!("{threads}.xwf2");
+        let events = b.bytes(&format!("{threads}.events"));
+        let eye = success(b.run(&[
+            "wave",
+            "eye",
+            &file,
+            "--probe",
+            "v(link.dq,link.ss)",
+            "--ui",
+            "100p",
+            "--threshold",
+            "0.5",
+        ]));
+        let metric = |name: &str| -> f64 {
+            eye.split_once(&format!("\"{name}\":"))
+                .unwrap()
+                .1
+                .split([',', '}'])
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(metric("crossings"), 12., "{eye}");
+        assert!((88e-12..93e-12).contains(&metric("eye_width")), "{eye}");
+        assert!((0.84..0.86).contains(&metric("eye_height")), "{eye}");
+        let trajectory = summary
+            .lines()
+            .find_map(|line| line.strip_prefix("committed_trajectory_hash="))
+            .unwrap();
+        let recording = (b.bytes(&file), events, eye, margins, trajectory.to_owned());
+        if let Some(reference) = &baseline {
+            assert!(
+                &recording == reference,
+                "different XWF2, events, eye, margins or trajectory at {threads} threads"
+            );
+            continue;
+        }
+        let mut wave = b.wave(&file);
+        let pad = column(&mut wave, "v(link.dq)");
+        let echo = column(&mut wave, "v(core.dd)");
+        let sense = column(&mut wave, "d(dq_i)");
+        assert_eq!(pad.len(), 1201);
+        for bit in 0..12 {
+            let i = bit * 100 + 50;
+            let target = match bit % 4 {
+                1 => 1.2 - (8. / 9.) * (-50f64 / 16.).exp(),
+                3 => 1.2,
+                _ => 0.2 + 1. / 9.,
+            };
+            assert!((pad[i] - target).abs() < 5e-4, "UI {bit}: {}", pad[i]);
+            assert_eq!(sense[i], (bit % 2) as f64);
+            assert!((echo[i] - sense[i] * 0.8 * 1000. / 1050.).abs() < 1e-7);
+        }
+        check_dq_handshake(&recording.1);
+        baseline = Some(recording);
+    }
+}
+
+// A data change during release is visible on the wire but cannot restart
+// the passive rise. Each crossing must reach SV exactly once, rounded up
+// to the first whole tick. The combinational echo witnesses that delivery.
+fn check_dq_handshake(events: &[u8]) {
+    let log = std::str::from_utf8(events).unwrap();
+    let mut previous = (0, 0);
+    let mut drives = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut crossings = Vec::new();
+    let mut strobe = Vec::new();
+    for line in log.lines() {
+        let mut fields = line.split('\t');
+        let (whole, frac) = fields.next().unwrap().split_once('.').unwrap();
+        let stamp = (
+            whole.parse::<usize>().unwrap(),
+            u64::from_str_radix(frac, 16).unwrap(),
+        );
+        assert!(stamp >= previous, "{log}");
+        previous = stamp;
+        let direction = fields.next().unwrap();
+        let port = fields.next().unwrap();
+        let value = fields.next().unwrap().parse::<u8>().unwrap();
+        assert_eq!(fields.next(), None);
+        match (direction, port) {
+            ("a2d", "dq_i" | "strobe") => {
+                let ps = stamp.0 as f64 + stamp.1 as f64 * 2f64.powi(-64);
+                if port == "strobe" {
+                    strobe.push((ps, value));
+                } else {
+                    crossings.push((ps, value));
+                }
+            }
+            ("d2a", "echo" | "dq_o" | "dq_oe") => {
+                assert_eq!(stamp.1, 0);
+                drives.entry(port).or_default().push((stamp.0, value));
+            }
+            _ => panic!("unexpected event {line}"),
+        }
+    }
+    assert_eq!(previous, (1200, 0));
+    assert_eq!(strobe.len(), 25, "{log}");
+    assert_eq!(strobe[0], (0., 0));
+    for (i, &(ps, value)) in strobe[1..].iter().enumerate() {
+        let expected = 100. * (i / 2) as f64 + [49.5, 61.5][i % 2];
+        assert!((ps - expected).abs() < 1e-6, "{strobe:?}");
+        assert_eq!(value, [1, 0][i % 2]);
+    }
+    assert_eq!(crossings.len(), 13, "{log}");
+    assert_eq!(crossings[0], (0., 1));
+    let replies = &drives["echo"];
+    assert_eq!(replies.len(), 13, "{log}");
+    assert_eq!(replies[0], (0, 1));
+    // With a 1 V span the divider sits at 1/9 V above return.
+    // (400 || 50) ohm times 40 fF gives 16/9 ps while driving,
+    // versus 16 ps through the pull-up alone during release.
+    for (bit, &(ps, value)) in crossings[1..].iter().enumerate() {
+        let delay = match bit % 4 {
+            1 => 16. * (8f64 / 9. / 0.3).ln(),
+            3 => (16. / 9.) * (8f64 / 9. / 0.3).ln(),
+            _ => (16. / 9.) * ((8f64 / 9.) / (0.3 - 1. / 9.)).ln(),
+        };
+        assert!(
+            (ps - 100. * bit as f64 - delay).abs() < 0.03,
+            "{crossings:?}"
+        );
+        assert_eq!(value, (bit % 2) as u8);
+        assert_eq!(replies[bit + 1], (ps.ceil() as usize, value));
+    }
+    let mut expected_oe = vec![(0, 1)];
+    let mut expected_data = vec![(0, 0)];
+    for start in [0, 400, 800] {
+        expected_oe.extend([(start + 100, 0), (start + 200, 1)]);
+        expected_data.extend([
+            (start + 125, 1),
+            (start + 200, 0),
+            (start + 300, 1),
+            (start + 400, 0),
+        ]);
+    }
+    assert_eq!(drives["dq_oe"], expected_oe);
+    assert_eq!(drives["dq_o"], expected_data);
+}
+
+#[test]
+fn split_dq_protects_supplies_only_in_their_declaring_island() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "module sar(output dq_o, dq_oe, input dq_i);
+        assign dq_o=1; assign dq_oe=1; endmodule",
+    );
+    b.put(
+        "a.sp",
+        "local supplies
+Vdd vdd 0 1
+Vret ret 0 0.1
+Vaux aux ret 0.8
+Rpad pad 0 1k
+.tran 1p 10p
+.end",
+    );
+    b.put(
+        "b.sp",
+        "other die
+Vdd vdd 0 1
+Rpad pad 0 1k
+Ra aux 0 1k
+Rr ret 0 1k
+.tran 1p 10p
+.end",
+    );
+    let map = |node: &str, extra: &str| {
+        b.put(
+            "map.json",
+            &format!(
+                r#"{{
+            "islands":{{"a":"a.sp","b":"b.sp"}},
+            {extra}
+            "io":[{{"node":"{node}","out":"dq_o","oe":"dq_oe","in":"dq_i"}}]
+        }}"#
+            ),
+        );
+    };
+    let meter = r#""power_rails":[{"name":"bias","island":"a","node":"aux","ref_node":"ret","branch":"Vaux"}],"#;
+    let rule = r#""domains":{"bias":{"vdd":"a.aux","vss":"0"}},
+        "rules":{"local":{"domain":"bias","vss":"ret"}},"#;
+    for (node, declaration, diagnostic) in [
+        ("a.AUX", meter, "supply rail"),
+        ("a.ret", meter, "supply rail"),
+        ("a.RET", rule, "supply rail"),
+        (
+            "a.pad",
+            r#""domain":"bias","domains":{"bias":{"vdd":"a.aux","vss":"0"}},
+                "rules":{"invalid":{"vss":"b.ret"}},"#,
+            "cross-island",
+        ),
+        (
+            "a.pad",
+            r#""power_rails":[{"name":"m","node":"aux","branch":"Vaux"}],"#,
+            "ambiguous island",
+        ),
+        (
+            "a.pad",
+            r#""domains":{"d":{"vdd":"a.aux","vss":"b.ret"}},"#,
+            "cross-island",
+        ),
+        (
+            "a.pad",
+            r#""domains":{"d":{"vdd":"a.aux","vss":"AUX"}},"#,
+            "distinct",
+        ),
+        (
+            "a.pad",
+            r#""power_rails":[{"island":"a","name":"m","node":"aux","ref_node":"AUX","branch":"Vaux"}],"#,
+            "distinct",
+        ),
+    ] {
+        map(node, declaration);
+        let out = b.cosim("a.sp", &["--sv-backend", "cmd", "--sv-bin", "missing-peer"]);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+            "{node} {out:?}"
+        );
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+    }
+    for (node, declaration) in [("aux", meter), ("ret", rule)] {
+        map(&format!("b.{node}"), declaration);
+        b.recording("a.sp", "sar", node, &[]);
+        let v = column(
+            &mut b.wave(&format!("{node}.xwf2")),
+            &format!("v(b.{node})"),
+        );
+        assert!(!v.is_empty() && v.iter().all(|&x| (x - 1000. / 1050.).abs() < 1e-8));
+    }
+}

@@ -111,10 +111,10 @@ impl Statistics {
                     _ => (),
                 }
                 tokens.push((word.to_owned(), line.origin.clone()));
-            }
-            if depth == 0 && tokens.len() > 1 {
-                result.block(&tokens, &mut correlations)?;
-                tokens.clear();
+                if depth == 0 && tokens.len() > 1 {
+                    result.block(&tokens, &mut correlations)?;
+                    tokens.clear();
+                }
             }
         }
         if let Some((_, loc)) = tokens.first() {
@@ -149,6 +149,13 @@ impl Statistics {
                             "truncate" => p.truncate(&mut limit)?,
                             "correlate" => correlations.push(p.correlate(Some(group))?),
                             "vary" => {
+                                if matches!(p.peek(), None | Some("{" | "}" | "[" | "]" | "="))
+                                    || p.tokens.get(p.i + 1).is_some_and(|t| t.0 == "=")
+                                {
+                                    return Err(error(format!(
+                                        "{origin}: expected vary parameter name"
+                                    )));
+                                }
                                 let name = p.word()?.to_ascii_lowercase();
                                 let law = p.vary(origin)?;
                                 laws.push((group, name, law, None));
@@ -238,7 +245,7 @@ impl<'a> Parser<'a> {
         if start == self.i {
             return Err(error(format!(
                 "{}: expected statistics option value",
-                self.origin()
+                self.tokens[start.saturating_sub(1)].1
             )));
         }
         Ok(self.tokens[start..self.i]
@@ -248,12 +255,27 @@ impl<'a> Parser<'a> {
             .join(" "))
     }
     fn truncate(&mut self, limit: &mut Option<String>) -> Result<()> {
-        let loc = self.origin().clone();
+        let loc = &self.tokens[self.i - 1].1;
         if self.peek() == Some("tr") {
             self.expect("tr")?;
             self.expect("=")?;
         }
-        let expr = expression(&self.value()?).map_err(|e| located(Some(&loc), e))?;
+        let expr = expression(&self.value()?).map_err(|e| located(Some(loc), e))?;
+        let parsed = crate::expr::Expr::parse(&expr)
+            .map_err(|e| error(format!("{loc}: invalid truncation limit: {e}")))?;
+        // Joint rejection needs constant limits even for coordinates that
+        // aren't bound in this instance. Leave scoped expressions for binding.
+        let expr = if parsed.independent(false) {
+            let value = parsed
+                .constant_value()
+                .map_err(|_| error(format!("{loc}: non-finite truncation limit")))?;
+            if value == 0. {
+                return Err(error(format!("{loc}: zero truncation limit")));
+            }
+            format!("{value:e}")
+        } else {
+            expr
+        };
         if limit.replace(expr).is_some() {
             return Err(error(format!("{loc}: duplicate truncation limit")));
         }
@@ -293,6 +315,8 @@ impl<'a> Parser<'a> {
             .remove(key)
             .ok_or_else(|| error(format!("{origin}: vary requires {key}")))?;
         let width = expression(&width).map_err(|e| located(Some(&origin), e))?;
+        crate::expr::Expr::parse(&width)
+            .map_err(|e| error(format!("{origin}: invalid vary {key}: {e}")))?;
         let percent = match args.remove("percent").as_deref() {
             Some("yes") => true,
             None | Some("no") => false,

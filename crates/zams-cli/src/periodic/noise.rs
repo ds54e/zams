@@ -27,7 +27,11 @@ pub(crate) fn flicker(
     let enabled = cli || card.is_some_and(|c| c.flicker == Some(true));
     if enabled {
         validate_models(deck)?;
-        if flags.get("--top-k").map_or(Ok(0), |k| k.parse::<usize>())? != 0 {
+        if flags
+            .get("--top-k")
+            .map_or(Ok(0), |k| crate::integer::<usize>(k))?
+            != 0
+        {
             return Err("flicker PNoise supports totals only (--top-k 0)".into());
         }
     } else {
@@ -277,10 +281,17 @@ pub(crate) fn load(
     let mut bjt_index = 0;
     let mut switch_index = 0;
     for e in deck.elements() {
-        let p = node(c, &e.nodes[0])?;
-        let n = node(c, &e.nodes[1])?;
+        let resistor_pins = || -> Result<_> {
+            let [p, n] = e.nodes.as_slice() else {
+                return Err(format!("{}: expected two resistor terminals", e.name).into());
+            };
+            Ok([node(c, p)?, node(c, n)?])
+        };
         let law = match (e.kind, e.args.as_slice()) {
-            ('r', [r]) => Law::Resistor(p, n, 4. * 1.380649e-23 * kelvin / scalar(r)?),
+            ('r', [r]) => {
+                let [p, n] = resistor_pins()?;
+                Law::Resistor(p, n, 4. * 1.380649e-23 * kelvin / scalar(r)?)
+            }
             ('r', [table, v, t, r]) if table == "table" => {
                 let parse = |s: &str| {
                     s.trim_matches(['(', ')'])
@@ -289,7 +300,7 @@ pub(crate) fn load(
                         .collect::<Result<Vec<_>>>()
                 };
                 Law::Device(Box::new(TabulatedPassive::resistor(
-                    [p, n],
+                    resistor_pins()?,
                     kelvin,
                     &parse(v)?,
                     &parse(t)?,

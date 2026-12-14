@@ -299,7 +299,7 @@ impl Circuit {
         let devices = self.core.sens_devices.iter().filter(|(name, dev)| {
             let name = name.to_ascii_lowercase();
             match dev {
-                Device::Resistor(_) | Device::DiodeSeries(_) | Device::Gain { .. } => {
+                Device::Resistor(_) | Device::DiodeSeries(..) | Device::Gain { .. } => {
                     names.contains(&name)
                 }
                 Device::Switch(_) => {
@@ -329,8 +329,8 @@ impl Circuit {
             if !names.contains(name) && !names.contains(&dc) {
                 continue;
             }
-            let (p, n, ref source) = self.core.sources[source.index];
-            let super::Source::Dc(nominal) = *source else {
+            let (p, n, _) = self.core.sources[source.index];
+            let Some(nominal) = self.core.dc_bias(source.index) else {
                 return Err(error(format!(
                     "unsupported DC mismatch axis {dc} for time-varying source"
                 )));

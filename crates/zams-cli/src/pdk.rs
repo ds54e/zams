@@ -368,7 +368,8 @@ fn doctor(json: bool) -> Result<()> {
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
-        [] | ["--help" | "-h"] | ["install" | "doctor", "--help" | "-h"] => println!("{HELP}"),
+        [] => return Err("missing pdk command (see pdk --help)".into()),
+        ["--help" | "-h"] | ["install" | "doctor", "--help" | "-h"] => println!("{HELP}"),
         ["doctor"] => return doctor(false),
         ["doctor", "--format", "json"] => return doctor(true),
         ["install", kit, rest @ ..] if KITS.contains(kit) => {

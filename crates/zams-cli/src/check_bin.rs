@@ -46,6 +46,16 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let length = scalar(required("--length")?)?;
     let width = scalar(required("--width")?)?;
     let step = scalar(required("--step")?)?;
+    let (dimension, boundary) = match axis {
+        BinAxis::Length => ("l", length),
+        BinAxis::Width => ("w", width),
+    };
+    if boundary - step == boundary || boundary + step == boundary {
+        return Err(format!(
+            "--step {step:e} is too small to probe both sides of {dimension}={boundary:e} in f64"
+        )
+        .into());
+    }
     let bias = required("--bias")?
         .split(',')
         .map(|pair| {
@@ -92,12 +102,41 @@ pub fn run(args: Vec<String>) -> Result<()> {
         if temperature.replace(temp).is_some_and(|old| old != temp) {
             return Err("bin probe requires the same temperature on both sides".into());
         }
-        let index = deck
+        let (index, device) = deck
             .elements()
             .iter()
             .filter(|e| matches!(e.kind, 'n' | 'm'))
-            .position(|e| e.name.eq_ignore_ascii_case(instance))
+            .enumerate()
+            .find(|(_, e)| e.name.eq_ignore_ascii_case(instance))
             .ok_or_else(|| format!("unknown OSDI instance {instance}"))?;
+        // A conditional may select a card without explicit dimensions. When
+        // dimensions are supplied, check the elaborated instance itself.
+        for [key, value] in device.args[1..].as_chunks::<2>().0 {
+            let expected = match key.as_str() {
+                "l" => l,
+                "w" => w,
+                _ => continue,
+            };
+            let actual = scalar(value)?;
+            // The matching tolerance can span both probes for very small steps.
+            // An explicit dimension must still land on the requested side.
+            if key == dimension && actual.partial_cmp(&boundary) != expected.partial_cmp(&boundary)
+            {
+                let side = if expected < boundary {
+                    "below"
+                } else {
+                    "above"
+                };
+                return Err(format!(
+                    "instance {instance} geometry {key}={actual:e} must be {side} the boundary {boundary:e} for --step {step:e} (probe {expected:e})"
+                ).into());
+            }
+            if (actual - expected).abs() > 8. * f64::EPSILON * expected {
+                return Err(format!(
+                    "instance {instance} geometry {key}={actual:e} does not match probe {key}={expected:e}"
+                ).into());
+            }
+        }
         Ok(deck
             .builder()?
             .bin_sample(index, &bias, drain, gate, &charges)?)

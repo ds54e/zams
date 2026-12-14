@@ -82,7 +82,7 @@ impl TypedDevice {
             ));
         }
         let has_delay = !ir.delay_taps().is_empty();
-        let ir = if let Some(first) = ir.delay_taps().first() {
+        let mut ir = if let Some(first) = ir.delay_taps().first() {
             let builder = builder.as_deref_mut().ok_or_else(|| {
                 Diagnostic::error(
                     "VAMS-BIND001",
@@ -107,6 +107,16 @@ impl TypedDevice {
             ir.validate_current_law()?;
             ir
         };
+        // A linear ddt(C*V) should not switch every independent storage
+        // row in the circuit to nonlinear charge error control.
+        if ir.capabilities().contains(Capabilities::DDT) && ir.integrator_sites().len() == 0 {
+            if let Some(b) = builder.as_deref_mut() {
+                let terminal = |i: Option<usize>| i.map_or(GROUND, |i| nodes[i]);
+                Arc::make_mut(&mut ir).extract_capacitors(|p, n, c| {
+                    b.capacitor(terminal(p), terminal(n), c);
+                });
+            }
+        }
         if let Some(site) = ir.integrator_sites().next() {
             let builder = builder.ok_or_else(|| {
                 Diagnostic::error(
@@ -249,6 +259,12 @@ impl DeviceEval for TypedDevice {
 
     fn is_time_invariant(&self) -> bool {
         true
+    }
+
+    fn soa_time_resolved(&self) -> bool {
+        // A smooth terminal ramp can drive a narrow peak through a nonlinear
+        // typed law. Its input mesh gives no bound on the output peak width.
+        false
     }
 
     fn has_nonlinear_resist(&self) -> bool {

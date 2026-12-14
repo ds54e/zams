@@ -201,6 +201,8 @@ pub trait DeviceEval: Send + Sync {
     fn nodes(&self) -> &[Node];
     fn has_nonlinear_resist(&self) -> bool;
     fn has_nonlinear_charge(&self) -> bool;
+    /// Append branch voltages at which the differential capacitance jumps.
+    fn charge_corners(&self, _corners: &mut Vec<(Node, Node, f64)>) {}
     /// For an HB tangent controlled by a branch voltage, append the voltage
     /// knots separating its smooth regions and return the controlling terminals.
     /// An empty knot list declares a smooth law over the full voltage range.

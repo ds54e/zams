@@ -5,9 +5,15 @@ use super::{
 use crate::{error, Complex64 as C, Result};
 use std::f64::consts::TAU;
 
-fn flight_times(n: usize, w: &[f64], data: &[C]) -> Vec<f64> {
+fn flight_times(n: usize, w: &[f64], data: &[C], peak: f64) -> Vec<f64> {
     // d(arg S_ij)/dw -> -(tau_i+tau_j) in the high-frequency tail of a
     // proper real rational core. Phase increments must be unambiguous (< pi).
+    if peak == 0. {
+        return vec![0.; n];
+    }
+    // Scale before forming products so the phase test and the incidence
+    // weights are independent of the absolute scattering amplitude.
+    let normalized = |z: C| C::new(z.re / peak, z.im / peak);
     let mut equations = Vec::new();
     for k in 0..n * n {
         let mut increments = Vec::new();
@@ -15,7 +21,7 @@ fn flight_times(n: usize, w: &[f64], data: &[C]) -> Vec<f64> {
         for j in (w.len() / 2).max(1)..w.len() {
             let a = data[(j - 1) * n * n + k];
             let b = data[j * n * n + k];
-            let cross = b * a.conj();
+            let cross = normalized(b) * normalized(a).conj();
             if cross.abs() > 1e-24 {
                 let t = -cross.im.atan2(cross.re) / (w[j] - w[j - 1]);
                 increments.push(((w[w.len() - 1] / (0.5 * w[j] + 0.5 * w[j - 1])).powi(2), t));
@@ -246,11 +252,55 @@ pub(super) fn fit(
             }
         }
     }
-    let mut w: Vec<_> = hz.iter().map(|f| f * TAU).collect();
-    let delays = delays.map_or_else(|| flight_times(n, &w, data), |d| d.to_vec());
-    if delays.len() != n || delays.iter().any(|v| !v.is_finite() || *v < 0.) {
-        return Err(error("expected a finite nonnegative delay for each port"));
+    let w: Vec<_> = hz.iter().map(|f| f * TAU).collect();
+    let peak = data
+        .iter()
+        .map(|z| z.re.abs().max(z.im.abs()))
+        .fold(0., f64::max);
+    let candidate = |d: Vec<f64>| {
+        if d.len() != n || d.iter().any(|v| !v.is_finite() || *v < 0.) {
+            return Err(error("expected a finite nonnegative delay for each port"));
+        }
+        fit_core(w.clone(), data, order, d, through, peak)
+    };
+    if let Some(d) = delays {
+        return candidate(d.to_vec());
     }
+    let estimated = flight_times(n, &w, data, peak);
+    if estimated.iter().all(|&d| d == 0.) {
+        return candidate(estimated);
+    }
+    // Through phase can suggest a flight time even when both ports have
+    // prompt reflections. Advancing those reflections makes the core
+    // noncausal. Compare the actual passive realizations on the input grid.
+    let error = |model: &PassiveModel| {
+        hz.iter()
+            .flat_map(|&f| model.scattering(f))
+            .zip(data)
+            .map(|(fit, &sample)| (fit - sample).abs())
+            .fold(0., f64::max)
+    };
+    let delayed = candidate(estimated);
+    let residual = delayed.as_ref().map_or(f64::INFINITY, error);
+    if residual > peak * 1e-12 {
+        if let Ok(local) = candidate(vec![0.; n]) {
+            if error(&local) < residual {
+                return Ok(local);
+            }
+        }
+    }
+    delayed
+}
+
+fn fit_core(
+    mut w: Vec<f64>,
+    data: &[C],
+    order: usize,
+    delays: Vec<f64>,
+    through: Option<super::Through>,
+    peak: f64,
+) -> Result<PassiveModel> {
+    let n = delays.len();
     let mut responses = vec![vec![0.; 2 * w.len()]; n * n];
     for (idx, &z) in data.iter().enumerate() {
         let (f, k) = (idx / (n * n), idx % (n * n));
@@ -316,7 +366,7 @@ pub(super) fn fit(
             v[0] -= dc;
         }
         let max = y.iter().copied().map(f64::abs).fold(0., f64::max);
-        if max > 1e-12 {
+        if max > peak * 1e-12 {
             for v in &mut y {
                 *v /= max;
             }

@@ -3,6 +3,7 @@ use super::{
     add_waves, fft, is_fatal_osdi_error, phase, sample_grid, Blocks, Circuit, DcTerms, HbDevices,
     HbNewton, Jacobian, NewtonSample, SampleMode, Simulator, Spectrum, WaveTerm, Z,
 };
+use crate::circuit::{finite_sample, EvalMode, FlowRequest};
 use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Node, Result};
 use std::f64::consts::TAU;
@@ -193,19 +194,32 @@ impl Torus {
     }
 
     fn synthesize(&self, x: &[Vec<Z>]) -> Vec<Vec<f64>> {
+        let mut states = self.synthesize_ac(x);
+        Self::add_bias(&mut states, &x[0]);
+        states
+    }
+
+    fn add_bias(states: &mut [Vec<f64>], dc: &[Z]) {
+        for state in states {
+            for (v, bias) in state.iter_mut().zip(dc) {
+                *v += bias.re;
+            }
+        }
+    }
+
+    fn synthesize_ac(&self, x: &[Vec<Z>]) -> Vec<Vec<f64>> {
         let count = self.size.iter().product();
         let mut samples = vec![vec![0.; x[0].len()]; count];
         let mut bins = vec![Z::default(); count];
         for row in 0..x[0].len() {
             bins.fill(Z::default());
-            // Add the DC bias once, after reconstructing the AC waveform.
             for (&(a, b), block) in self.indices[1..].iter().zip(&x[1..]) {
                 bins[self.slot(a, b)] = block[row];
                 bins[self.slot(-a, -b)] = block[row].conj();
             }
             self.transform(&mut bins, true);
             for (sample, v) in samples.iter_mut().zip(&bins) {
-                sample[row] = x[0][row].re + v.re;
+                sample[row] = v.re;
             }
         }
         samples
@@ -269,6 +283,7 @@ impl Torus {
 
 struct QpSystem {
     dc_jacobian: Jacobian,
+    offset: Vec<f64>,
     devices: HbDevices,
     workers: Vec<Circuit>,
     grid: Torus,
@@ -304,24 +319,57 @@ impl Samples {
     fn push(
         &mut self,
         circuit: &Circuit,
-        s: &[f64],
+        signal: &[f64],
+        bias: &[f64],
         mode: SampleMode,
         ac: Option<&[(f64, f64)]>,
     ) -> Result<()> {
-        let (f, magnitudes, _) = circuit.terminal_balance(0., s, DcTerms::CLEAN, true)?;
-        let q = circuit.charges(s)?;
+        // Form C_lin*(s - dc) before adding the bias to device inputs.
+        // Subtracting it afterwards cannot recover a sub-ulp sideband.
+        let state: Vec<_> = signal.iter().zip(bias).map(|(v, dc)| v + dc).collect();
+        let s = state.as_slice();
+        let mut q = circuit.core.q.lin.product(signal);
+        let (f, magnitudes, _) = {
+            let mut w = circuit.workspace.lock().unwrap();
+            if let Some(native) = &mut w.native {
+                native.eval(0., s, EvalMode::SAMPLE, circuit.core.gmin, false)?;
+            }
+            let flow = circuit.physical_flow(
+                0.,
+                s,
+                DcTerms::CLEAN,
+                true,
+                w.native.as_ref(),
+                Some(FlowRequest::QpAc(signal, &mut q)),
+            );
+            if let Some(native) = &w.native {
+                for (value, device) in q.iter_mut().zip(&native.q) {
+                    *value += device;
+                }
+            }
+            flow
+        };
+        let q = finite_sample(q)?;
         for (i, value) in magnitudes.into_iter().enumerate() {
             self.peak_f[i] = self.peak_f[i].max(value);
             self.peak_q[i] = self.peak_q[i].max(q[i].abs());
         }
         if mode != SampleMode::LineSearch {
             let (g, c) = circuit.transient_jacobians(0., s)?;
-            let magnitude = |entries: &[(usize, f64)]| {
-                entries.iter().map(|&(j, v)| (v * s[j]).abs()).sum::<f64>()
+            // Bound sample roundoff using the same split. In particular
+            // |C_lin * dc| must not set the Newton floor for mixing products.
+            let magnitude = |i, entries: &[(usize, f64)], linear: &super::Matrix| {
+                entries
+                    .iter()
+                    .map(|&(j, v)| {
+                        let a = linear.get(i, j);
+                        (a * signal[j]).abs() + ((v - a) * s[j]).abs()
+                    })
+                    .sum::<f64>()
             };
             for i in 0..s.len() {
-                self.peak_f[i] = self.peak_f[i].max(magnitude(g.row(i)));
-                self.peak_q[i] = self.peak_q[i].max(magnitude(c.row(i)));
+                self.peak_f[i] = self.peak_f[i].max(magnitude(i, g.row(i), &circuit.core.g));
+                self.peak_q[i] = self.peak_q[i].max(magnitude(i, c.row(i), &circuit.core.q.lin));
                 if let Some(ac) = ac {
                     let flow: f64 = g.row(i).iter().map(|&(j, v)| v.abs() * ac[j].0).sum();
                     let charge: f64 = c.row(i).iter().map(|&(j, v)| v.abs() * ac[j].1).sum();
@@ -357,14 +405,20 @@ impl QpSystem {
     fn sample(
         &self,
         states: &[Vec<f64>],
+        dc: &[Z],
         mode: SampleMode,
         ac: Option<&[(f64, f64)]>,
     ) -> Result<Samples> {
+        let bias: Vec<_> = dc
+            .iter()
+            .zip(&self.offset)
+            .map(|(z, offset)| z.re - offset)
+            .collect();
         let batches = sample_grid(
             &self.workers,
             states,
             Samples::new(states[0].len()),
-            |circuit, state, batch| batch.push(circuit, state, mode, ac),
+            |circuit, state, batch| batch.push(circuit, state, &bias, mode, ac),
         )?;
         let mut batches = batches.into_iter();
         let mut samples = batches.next().unwrap();
@@ -375,18 +429,47 @@ impl QpSystem {
     }
 
     fn forcing(&self, i: usize, x: &[Z], gain: f64) -> Vec<(Z, f64)> {
-        super::harmonic_rhs(&self.drive[i], &self.waves[i], x, gain)
+        let mut rhs = super::harmonic_rhs(&self.drive[i], &self.waves[i], x, gain);
+        if i == 0 {
+            for (row, (value, scale)) in rhs.iter_mut().enumerate() {
+                // Retain the DC roundoff scale even when large terms cancel.
+                let mut flow = 0.;
+                for &(j, g) in self.dc_jacobian.0.row(row) {
+                    let term = g * self.offset[j];
+                    flow += term;
+                    *scale += term.abs();
+                }
+                value.re -= flow;
+            }
+            // Linear branches also omit the remaining bias at nonlinear
+            // terminals. Restore it only at DC, without device tangents.
+            let circuit = &self.workers[0];
+            for row in 0..x.len() {
+                if let Some((value, scale)) = rhs.get_mut(circuit.residual_row(Node(row)).0) {
+                    for &(j, g) in circuit.core.g.row(row) {
+                        let term = g * (x[j].re - self.offset[j]);
+                        value.re -= term;
+                        *scale += term.abs();
+                    }
+                }
+            }
+        }
+        rhs
     }
 
-    fn check_forced_row(&self, i: usize, row: usize) -> bool {
+    fn is_tone(&self, i: usize) -> bool {
         matches!(self.grid.indices[i], (1, 0) | (0, 1))
-            && (self.devices.linear_rows[row] || self.drive[i][row] != Z::default())
+    }
+
+    fn check_ac_row(&self, i: usize, row: usize) -> bool {
+        (i != 0 && self.devices.linear_rows[row])
+            || (self.is_tone(i) && self.drive[i][row] != Z::default())
     }
 
     // A sampled sum of DC and AC may have lost the entire drive to rounding.
     // For a structurally linear row evaluate its local F + jwQ directly.
     // Nonlinear rows must resolve the forced coefficient on the sample grid.
-    fn forced_balance(
+    fn ac_balance(
         &self,
         i: usize,
         row: usize,
@@ -439,8 +522,8 @@ impl QpSystem {
                 }
             }
         }
-        let states = fine.synthesize(&shifted);
-        let s = self.sample(&states, SampleMode::Verify, Some(&ac))?;
+        let mut states = fine.synthesize_ac(&shifted);
+        let s = self.sample(&states, &shifted[0], SampleMode::Verify, Some(&ac))?;
         let signed = |j: usize, n: usize| {
             if j <= n / 2 {
                 j as i32
@@ -458,17 +541,19 @@ impl QpSystem {
                 let rhs = forcing[i][row].0 * rotations[i];
                 expected[slot] = rhs;
                 expected[fine.slot(-a, -b)] = rhs.conj();
-                if !self.check_forced_row(i, row) {
+                if !self.check_ac_row(i, row) {
                     continue;
                 }
                 let local = f[slot] + Z::new(0., fine.omega[i]) * q[slot];
-                let (r, scale) = self.forced_balance(
-                    i,
-                    row,
-                    &x[i],
-                    local * rotations[i].conj(),
-                    forcing[i][row],
-                )?;
+                let (r, scale) =
+                    self.ac_balance(i, row, &x[i], local * rotations[i].conj(), forcing[i][row])?;
+                // Unforced bins can vanish by symmetry. Normalize those
+                // against the same AC row scale as the shifted-grid check.
+                let scale = if self.is_tone(i) {
+                    scale
+                } else {
+                    s.ac_scale[row] + wave_scale[row]
+                };
                 let defect = if scale == 0. { 0. } else { r.abs() / scale };
                 if defect > peak {
                     peak = defect;
@@ -483,12 +568,17 @@ impl QpSystem {
                 // omitted bin's frequency. Only the arithmetic floor grows
                 // with |w| when differentiating sampled charge.
                 let scale = if slot == 0 {
-                    s.peak_f[row] + rhs.abs()
+                    s.peak_f[row] + forcing[0][row].1
                 } else {
                     s.ac_scale[row] + wave_scale[row]
                 };
-                let floor =
-                    32. * f64::EPSILON * (s.peak_f[row] + w.abs() * s.peak_q[row] + rhs.abs());
+                let floor = 32.
+                    * f64::EPSILON
+                    * if slot == 0 {
+                        scale
+                    } else {
+                        s.peak_f[row] + w.abs() * s.peak_q[row] + rhs.abs()
+                    };
                 if !residual.is_finite() || !scale.is_finite() || !floor.is_finite() {
                     return Err(error("non-finite QP HB verification"));
                 }
@@ -512,6 +602,7 @@ impl QpSystem {
                 .filter(|&(_, i)| self.drive[i].iter().any(|&z| z != Z::default()))
                 .collect();
             let inputs = &self.devices.nonlinear_inputs;
+            Torus::add_bias(&mut states, &shifted[0]);
             fine.check_inputs(&shifted, &states, inputs, &driven)?;
             self.grid
                 .check_inputs(x, &self.grid.synthesize(x), inputs, &driven)?;
@@ -529,7 +620,7 @@ impl HbNewton for QpSystem {
         gain: Self::Gain,
         mode: SampleMode,
     ) -> Result<NewtonSample> {
-        let samples = self.sample(&self.grid.synthesize(x), mode, None)?;
+        let samples = self.sample(&self.grid.synthesize_ac(x), &x[0], mode, None)?;
         let mut residual = self.grid.balance(&samples.flow, &samples.charge);
         let mut converged = true;
         for (i, block) in residual.iter_mut().enumerate() {
@@ -547,12 +638,15 @@ impl HbNewton for QpSystem {
                     return Err(error("non-finite QP HB residual scale"));
                 }
                 let roundoff = 32. * f64::EPSILON * sample_scale;
-                if self.check_forced_row(i, row) {
-                    let (value, scale) = self.forced_balance(i, row, &x[i], *r, rhs[row])?;
+                if self.check_ac_row(i, row) {
+                    let (value, scale) = self.ac_balance(i, row, &x[i], *r, rhs[row])?;
                     *r = value;
-                    // Only sampled equations incur DC-to-AC roundoff. Bound
-                    // that allowance by the independently verified tone tolerance.
-                    let tolerance = if self.devices.linear_rows[row] {
+                    // A mixing bin may be zero by symmetry. Keep the row
+                    // roundoff floor there and enforce relative accuracy
+                    // separately for each source tone.
+                    let tolerance = if !self.is_tone(i) {
+                        roundoff
+                    } else if self.devices.linear_rows[row] {
                         1e-11 * scale
                     } else {
                         (1e-11 * scale + roundoff).min(super::VERIFY_RTOL * scale)
@@ -589,6 +683,20 @@ impl HbNewton for QpSystem {
             .map(|(v, (g, c))| (g.product(v), c.product(v)))
             .unzip();
         let mut r = self.grid.balance(&f, &q);
+        for (i, block) in r.iter_mut().enumerate().skip(1) {
+            for (row, value) in block.iter_mut().enumerate() {
+                if self.devices.linear_rows[row] {
+                    *value = super::linear_harmonic_balance(
+                        &self.dc_jacobian,
+                        row,
+                        self.grid.omega[i],
+                        &x[i],
+                        (Z::default(), 0.),
+                    )
+                    .0;
+                }
+            }
+        }
         add_waves(&self.waves, &mut r, x);
         r
     }
@@ -660,7 +768,17 @@ impl Circuit {
         let mut blocks = Blocks::new(&jacobian.0, grid.indices.len())?;
         let nonlinear = circuit.traits().nonlinear();
         let devices = HbDevices::new(&circuit);
+        // Device samples retain the full bias at every nonlinear terminal.
+        // Linear branches and capacitors use the AC waveform separately.
+        // Only the flow needs a DC correction in forcing().
+        let mut x = vec![vec![Z::default(); dc.len()]; grid.indices.len()];
+        x[0] = dc.iter().map(|&v| Z::new(v, 0.)).collect();
+        let mut offset = dc;
+        for &i in &devices.nonlinear_inputs {
+            offset[i] = 0.;
+        }
         let system = QpSystem {
+            offset,
             dc_jacobian: jacobian,
             devices,
             workers: circuit.into_phase_workers(worker_limit)?,
@@ -668,13 +786,11 @@ impl Circuit {
             drive,
             waves,
         };
-        let mut x = vec![vec![Z::default(); dc.len()]; system.grid.indices.len()];
-        x[0] = dc.iter().map(|&v| Z::new(v, 0.)).collect();
         if nonlinear {
             x = system.solve_nonlinear(x, &mut blocks)?;
         } else {
             system.factor(&mut blocks, std::slice::from_ref(&system.dc_jacobian))?;
-            let mut work = vec![Z::default(); dc.len()];
+            let mut work = vec![Z::default(); x[0].len()];
             for (i, block) in x.iter_mut().enumerate().skip(1) {
                 block.copy_from_slice(&system.drive[i]);
                 blocks.factors[i].solve(block, &mut work);

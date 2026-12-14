@@ -1457,3 +1457,170 @@ fn segmented_resonance_refinement() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn lossy_line_pulse_energy_on_different_launch_and_arrival_meshes() -> Result<()> {
+    use zams_solve::{CircuitBuilder, Source, GROUND};
+    // The first flight boundary at 1 ns splits the rising edge on launch.
+    // The received ramp need not be split at the same point.
+    let hz: Vec<_> = (0..=100).map(|i| i as f64 * 2e7).collect();
+    for g in [0.0004, 0.] {
+        let line = RlgcLine::single(0.2, 1., 250e-9, g, 100e-12);
+        let RlgcModel::Fitted { model, .. } = PassiveModel::from_rlgc(&line, 50., &hz, 8)? else {
+            panic!("expected lossy two-port");
+        };
+        let mut b = CircuitBuilder::new();
+        let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
+        b.voltage(
+            src,
+            GROUND,
+            Source::Pwl(vec![
+                (0., 0.),
+                (0.9e-9, 0.),
+                (1.1e-9, 1.),
+                (1.7e-9, 1.),
+                (1.9e-9, 0.),
+            ]),
+        );
+        b.resistor(src, tx, 50.);
+        b.resistor(rx, GROUND, 50.);
+        let id = b.passive_channel(&[tx, rx], 50., model)?;
+        let c = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let mut sim = Simulator::new(
+                c.clone(),
+                Config {
+                    initial_step: 0.37e-9,
+                    max_step: 0.37e-9,
+                    adaptive: false,
+                    osdi_workers,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            while sim.time < 5e-9 {
+                sim.step(5e-9)?;
+                assert!(sim.passive_channel_energy(id) >= -1e-24);
+            }
+            Ok((sim.passive_channel_energy(id), sim.trajectory_hash))
+        };
+        let (energy, hash) = run(1)?;
+        let (parallel, parallel_hash) = run(20)?;
+        assert_eq!(
+            (energy.to_bits(), hash),
+            (parallel.to_bits(), parallel_hash)
+        );
+        // With R/L = G/C the line is distortionless. Each linear edge
+        // contributes a third of its duration at full incident power.
+        let incident = (0.6e-9 + 2. * 0.2e-9 / 3.) * 0.5_f64.powi(2) / 50.;
+        if g > 0. {
+            let expected = incident * (1. - (-2. * line.length * line.r[0] / 50.).exp());
+            assert!((energy - expected).abs() < 1e-24, "{energy} vs {expected}");
+        } else {
+            // With series loss only, the segmented line dissipates about half as much.
+            assert!((0.0039..0.0041).contains(&(energy / incident)), "{energy}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_loss_below_first_uniform_frequency_bin() -> Result<()> {
+    use zams_solve::{AnalyticWaveform, CircuitBuilder, Source, GROUND};
+    // W uses automatic scalar synthesis. The low-impedance terminations
+    // make the skin resistance significant even at 100 kHz.
+    let mut line = RlgcLine::single(1., 0.12, 250e-9, 0., 100e-12);
+    line.rs = Some(vec![1e-3]);
+    let f = 1e5;
+    let (r, t) = scalar(f, 1., &line);
+    // Refer the waves to the source (1 ohm), with load reflection 1/3.
+    let expected = t * 2. / (C::new(3., 0.) - r);
+    let mut b = CircuitBuilder::new();
+    let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
+    let sin = AnalyticWaveform::parse("sin", &[0., 1., f], 5e-9, 1e-4)?;
+    b.named_voltage("drive", src, GROUND, Source::Analytic(sin), C::new(1., 0.))?;
+    b.resistor(src, tx, 1.);
+    b.resistor(rx, GROUND, 2.);
+    line.transient_model(None)?
+        .stamp(&mut b, &[(tx, GROUND), (rx, GROUND)])?;
+    let c = b.build()?;
+    c.map_ac_frequencies(&[f], None, 1, &Backend::Auto, |point| {
+        assert!((point.x[rx.0] - expected).abs() < 1e-10);
+    })?;
+    let run = |osdi_workers| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                initial_step: 1e-9,
+                max_step: 1e-9,
+                adaptive: false,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let mut actual = C::default();
+        for i in 0..100 {
+            sim.advance(f64::from(900 + i) * 1e-7)?;
+            let phase = TAU * f64::from(i) / 100.;
+            actual += C::new(phase.sin(), phase.cos()) * (sim.voltage(rx) / 50.);
+        }
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{actual:?} vs {expected:?}"
+        );
+        Ok((
+            actual.re.to_bits(),
+            actual.im.to_bits(),
+            sim.trajectory_hash,
+        ))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn pulse_third_harmonic_avoids_segment_bragg_reflection() -> Result<()> {
+    let c = parse_netlist(
+        "V1 src 0 PULSE(0 1 0 75p 75p 75p 300p)
+Rs src a 50
+O1 a 0 b 0 cable
+Rl b 0 50
+.model cable LTRA(len=1.28 r=40 l=250n c=100p)",
+    )?;
+    let src = c.node("src").unwrap();
+    let a = c.node("a").unwrap();
+    let line = RlgcLine::single(1.28, 40., 250e-9, 0., 100e-12);
+    let expected = scalar(10e9, 50., &line).0;
+    let run = |osdi_workers| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                initial_step: 5e-12,
+                max_step: 5e-12,
+                adaptive: false,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let mut incident = C::default();
+        let mut reflected = C::default();
+        for i in 0..60 {
+            sim.advance(f64::from(6000 + i) * 5e-12)?;
+            let phase = -TAU * f64::from(i) / 20.;
+            let z = C::new(phase.cos(), phase.sin());
+            let launch = 0.5 * sim.voltage(src);
+            incident += z * launch;
+            reflected += z * (sim.voltage(a) - launch);
+        }
+        let s11 = reflected / incident;
+        assert!((s11 - expected).abs() < 1e-4, "{s11:?} vs {expected:?}");
+        Ok((s11.re.to_bits(), s11.im.to_bits(), sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

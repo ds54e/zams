@@ -93,7 +93,7 @@ pub(super) fn verify(dir: Option<&Path>) -> Result<()> {
         )?;
         fs::write(&path, deck)?;
         let deck = super::load_deck(&path, &Default::default())?;
-        let cell = BlochCell::load(&deck, T, "x3", "x0")?;
+        let cell = BlochCell::load(&deck, T, "x3", "x0", 1)?;
         let kick = if regenerative { 1e-5 } else { 1e-4 };
         let plus = transient(&binary, &scratch.0, &bundle, regenerative, kick)?;
         let minus = transient(&binary, &scratch.0, &bundle, regenerative, -kick)?;

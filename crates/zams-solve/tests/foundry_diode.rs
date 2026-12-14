@@ -487,3 +487,119 @@ D1 0 out dz
     }
     Ok(())
 }
+
+#[test]
+fn sidewall_diffusion_follows_intrinsic_current_with_or_without_rsw() -> Result<()> {
+    // ngspice at 0.7 V and 10 MHz, TT=10 ns. Only the sidewall conducts.
+    for (rsw, r) in [("", 0.), ("rsw=0", 0.), ("rsw=4", 4.)] {
+        let c = spice(&format!("* diffusion\n.options gmin=0 reltol=1e-10\nV1 a 0 .7 AC 1\nD1 a 0 dm pj=1\n.model dm D(is=0 jsw=1e-14 tt=10n {rsw})"))?;
+        let row = c.branch("v1").unwrap().0;
+        let dc = c.dc(0., &Backend::Sparse)?;
+        let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
+        let g = (1e-14 - dc[row]) / vt;
+        let b = TAU * 1e7 * 1e-8 * g;
+        let denom = (1. + r * g).powi(2) + (r * b).powi(2);
+        let run = |workers| {
+            c.map_ac_frequencies(&[1e7; 20], None, workers, &Backend::Sparse, |p| {
+                [p.x[row].re.to_bits(), p.x[row].im.to_bits()]
+            })
+        };
+        let serial = run(1)?;
+        assert_eq!(serial, run(20)?);
+        let [re, im] = serial[0].map(f64::from_bits);
+        relative(-re, (g + r * (g * g + b * b)) / denom, 1e-9);
+        relative(-im, b / denom, 1e-9);
+        if r == 0. {
+            relative(re, -0.2192, 5e-4);
+            relative(im, -0.1377, 5e-4);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn level_one_and_geometry_preserve_model_card_sensitivities() -> Result<()> {
+    use zams_solve::{DcMismatchAxis, DcMismatchParameter, GROUND};
+    for (level, geometry, area) in [
+        ("level=1", "", 1.),
+        ("", "area=2", 2.),
+        ("", "m=2", 2.),
+        ("level=1", "area=2 m=3", 6.),
+    ] {
+        let c = spice(&format!("* sensitivity\n.options gmin=0\nV1 a 0 .5 AC 1\nD1 a 0 dm {geometry}\n.model dm D({level} is=1p cjo=3p)"))?;
+        let output = (c.branch("v1").unwrap(), GROUND);
+        let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
+        let expected = -area * (0.5_f64 / vt).exp_m1();
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let table = c.dc_sensitivity(output, &Backend::Sparse)?;
+            let i = table
+                .parameters
+                .iter()
+                .position(|(name, _)| name == "d1.is")
+                .unwrap();
+            assert_eq!(table.parameters[i].1, 1e-12);
+            let derivative = table.points[0].derivatives[i].re;
+            relative(derivative, expected, 1e-12);
+            let axis = DcMismatchAxis {
+                parameter: DcMismatchParameter::Primitive("d1.is".into()),
+                sigma: 1e-14,
+            };
+            let result = c.dc_mismatch(output, &[axis], None, &Backend::Sparse)?;
+            assert_eq!(result.axes[0].nominal, 1e-12);
+            relative(result.axes[0].derivative, expected, 1e-12);
+            let ac = c.ac_sensitivity(&[1e6], output, &Backend::Sparse)?;
+            let j = ac
+                .parameters
+                .iter()
+                .position(|(name, _)| name == "d1.cjo")
+                .unwrap();
+            assert_eq!(ac.parameters[j].1, 3e-12);
+            let slope = ac.points[0].derivatives[j].im;
+            relative(slope, -TAU * 1e6 * area * 2_f64.sqrt(), 1e-12);
+            Ok([derivative, result.axes[0].derivative, slope].map(f64::to_bits))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn multiplied_reverse_leakage_includes_series_and_bias_derivatives() -> Result<()> {
+    let build = |rs| {
+        spice(&format!(
+            "* reverse continuation
+.options gmin=0 reltol=1e-12 abstol=1e-18
+V1 a 0 -.12 AC 1
+D1 a 0 dm area=2 m=3
+.model dm D(level=1 is=1u rs={rs})"
+        ))
+    };
+    let c = build(12000.)?;
+    let branch = c.branch("v1").unwrap();
+    let output = (branch, zams_solve::GROUND);
+    let dc = c.dc_sensitivity(output, &Backend::Sparse)?;
+    let ac = c.ac_sensitivity(&[1e3], output, &Backend::Sparse)?;
+    let sample = |rs| -> Result<_> {
+        let c = build(rs)?;
+        let i = c.dc(0., &Backend::Sparse)?[branch.0];
+        let y = c.map_ac_frequencies(&[1e3], None, 1, &Backend::Sparse, |p| p.x[branch.0].re)?[0];
+        Ok([i, y])
+    };
+    let hi = sample(12001.)?;
+    let lo = sample(11999.)?;
+    for (i, table) in [dc, ac].iter().enumerate() {
+        let j = table
+            .parameters
+            .iter()
+            .position(|(name, _)| name == "d1.rs")
+            .unwrap();
+        assert_eq!(table.parameters[j].1, 12000.);
+        relative(
+            table.points[0].derivatives[j].re,
+            (hi[i] - lo[i]) / 2.,
+            1e-6,
+        );
+    }
+    Ok(())
+}

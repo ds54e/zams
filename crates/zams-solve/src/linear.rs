@@ -190,6 +190,13 @@ pub(crate) fn rank_threshold(n: usize) -> f64 {
     64. * n as f64 * f64::EPSILON
 }
 
+// A Schur pivot can lose half its significant bits to cancellation
+// even above the numerical rank threshold. Verify throughout that
+// range and retain the dimension-dependent guard for large systems.
+pub(crate) fn schur_warning_threshold(n: usize) -> f64 {
+    (2. * rank_threshold(n)).max(f64::EPSILON.sqrt())
+}
+
 pub(crate) const RELATIVE_LIMIT: f64 = 1e-2;
 pub(crate) const BACKWARD_LIMIT: f64 = 1e-10;
 
@@ -251,10 +258,214 @@ fn live_matrix(a: &Matrix, value: impl Fn(usize, f64) -> f64) -> Matrix {
     live
 }
 
+// Screen every shunt that reference restoration can recover.
+fn weak_shunt_limit(peak: f64) -> f64 {
+    f64::EPSILON.sqrt() * peak
+}
+
+fn strong_branch(v: f64, di: f64, dj: f64) -> bool {
+    -v > f64::EPSILON.sqrt() * di.max(dj)
+}
+
+// Screen A * 1 in original units, using the same strong paths as
+// restore_reference. An unrelated shunt or MNA constraint cannot ground
+// this component. The live verification checks reciprocity exactly.
+pub(crate) fn weak_reference_warning<R>(
+    row: impl Fn(usize) -> R,
+    diagonal: &mut [f64],
+    queue: &mut [f64],
+) -> bool
+where
+    R: Iterator<Item = (usize, f64)>,
+{
+    visit_weak_islands(row, diagonal, queue, |_| true)
+}
+
+// The two numeric work arrays are also available on the allocation-free
+// sparse refinement path. Keep unvisited positive diagonals in the first
+// and the current island's row indices in the second.
+fn visit_weak_islands<R>(
+    row: impl Fn(usize) -> R,
+    diagonal: &mut [f64],
+    queue: &mut [f64],
+    mut visit: impl FnMut(&[f64]) -> bool,
+) -> bool
+where
+    R: Iterator<Item = (usize, f64)>,
+{
+    for (i, d) in diagonal.iter_mut().enumerate() {
+        *d = row(i).find(|&(j, _)| i == j).map_or(0., |(_, v)| v);
+    }
+    for root in 0..diagonal.len() {
+        if diagonal[root] <= 0. {
+            continue;
+        }
+        queue[0] = root as f64;
+        diagonal[root] = -diagonal[root];
+        let mut len = 1;
+        let mut peak = 0_f64;
+        let mut shunt = 0_f64;
+        let mut next = 0;
+        while next < len {
+            let i = queue[next] as usize;
+            next += 1;
+            let d = -diagonal[i];
+            let mut branches = 0.;
+            for (j, v) in row(i) {
+                if i == j {
+                    continue;
+                }
+                if v > 0. {
+                    shunt = f64::INFINITY;
+                }
+                branches -= v;
+                if diagonal[j] > 0. && strong_branch(v, d, diagonal[j]) {
+                    diagonal[j] = -diagonal[j];
+                    queue[len] = j as f64;
+                    len += 1;
+                }
+            }
+            peak = peak.max(d);
+            shunt = shunt.max((d - branches).abs());
+        }
+        if len > 1 && shunt <= weak_shunt_limit(peak) && visit(&queue[..len]) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Reference {
+    Ordinary,
+    Restored,
+    // Root of the strong component, shared by all nodes on this side of the cut.
+    WeakTie(usize),
+}
+
+// Summing all KCL rows of a reciprocal network cancels every internal
+// current. A rounded Schur pivot can leave a large common voltage offset
+// with almost no residual. Recover the offset from the total current and
+// the resolved shunts, then recheck every original row.
+fn restore_reference(a: &Matrix, b: &[f64], x: &mut [f64]) -> Vec<Reference> {
+    // Independent islands have independent reference voltages. Mark both
+    // ends of asymmetric couplings so a one-way load cannot be disturbed.
+    let mut eligible = vec![true; a.dim()];
+    for (i, row) in a.rows().enumerate() {
+        for &(j, v) in row {
+            if i != j && (v > 0. || a.get(j, i) != v) {
+                eligible[i] = false;
+                eligible[j] = false;
+            }
+        }
+    }
+    let mut referenced = vec![Reference::Ordinary; a.dim()];
+    let mut island = Vec::new();
+    let mut component = vec![usize::MAX; a.dim()];
+    visit_weak_islands(
+        |i| a.row(i).iter().copied(),
+        &mut vec![0.; a.dim()],
+        &mut vec![0.; a.dim()],
+        |rows| {
+            // Test eligibility on the whole component. Skipping a loaded
+            // node during traversal could turn a strong edge into a cut.
+            if rows.iter().any(|&i| !eligible[i as usize]) {
+                return false;
+            }
+            island.clear();
+            island.extend(rows.iter().map(|&i| i as usize));
+            for &i in &island {
+                component[i] = island[0];
+            }
+            // A single common shift cannot repair a second near-null mode
+            // across a weak tie. A strong parallel path keeps both ends in
+            // the same component and allows normal reference restoration.
+            let cut = island
+                .iter()
+                .any(|&i| a.row(i).iter().any(|&(j, _)| component[j] != component[i]));
+            let status = if cut {
+                Reference::WeakTie(island[0])
+            } else if restore_island(a, b, x, &island) {
+                Reference::Restored
+            } else {
+                Reference::Ordinary
+            };
+            for &i in &island {
+                referenced[i] = status;
+            }
+            false
+        },
+    );
+    referenced
+}
+
+// A resolved shunt makes this reciprocal, diagonally dominant island
+// nonsingular. Certify its reference even when no shift is needed.
+fn restore_island(a: &Matrix, b: &[f64], x: &mut [f64], island: &[usize]) -> bool {
+    let peak = island.iter().map(|&i| a.get(i, i)).fold(0., f64::max);
+    let mut reference = None;
+    let mut conductance = 0.;
+    let mut total = 0.;
+    let mut tail = 0.;
+    for &i in island {
+        let diagonal = a.get(i, i);
+        let mut branches = 0.;
+        for &(j, v) in a.row(i) {
+            if i != j {
+                let (sum, low) = two_sum(branches, -v);
+                // Use this identity only when the shunts are known exactly.
+                if low != 0. {
+                    return false;
+                }
+                branches = sum;
+            }
+        }
+        // A shunt can be weak on the island scale even at the end of a
+        // much smaller branch. Still require its recovery to be exact.
+        let (shunt, low) = two_sum(diagonal, -branches);
+        if diagonal <= 0. || low != 0. || shunt < 0. || shunt > weak_shunt_limit(peak) {
+            return false;
+        }
+        let (sum, low) = two_sum(total, b[i]);
+        total = sum;
+        tail += low;
+        if shunt > 0. {
+            conductance += shunt;
+            let dv = x[i] - *reference.get_or_insert(x[i]);
+            let (sum, low) = two_sum(total, -shunt * dv);
+            total = sum;
+            tail += low;
+        }
+    }
+    let Some(offset) = reference else {
+        return false;
+    };
+    let voltage = (total + tail) / conductance;
+    if !voltage.is_finite() || !conductance.is_finite() {
+        return false;
+    }
+    if voltage != offset {
+        for &i in island {
+            x[i] = (x[i] - offset) + voltage;
+        }
+    }
+    true
+}
+
 #[cold]
-fn verify_live(live: &Matrix, b: &[f64], x: &[f64]) -> Result<()> {
-    let mut r = vec![0.; x.len()];
-    let check = live.residual_check(x, b, Some(&mut r), |_, v| v);
+fn verify_live(live: &Matrix, b: &[f64], x: &mut [f64]) -> Result<()> {
+    verify_live_into(live, b, x, &mut vec![0.; live.dim()]).map(|_| ())
+}
+
+#[cold]
+pub(crate) fn verify_live_into(
+    live: &Matrix,
+    b: &[f64],
+    x: &mut [f64],
+    r: &mut [f64],
+) -> Result<f64> {
+    let referenced = restore_reference(live, b, x);
+    let check = live.residual_check(x, b, Some(r), |_, v| v);
     if !check.eta.is_finite() || x.iter().any(|v| !v.is_finite()) {
         return Err(error("non-finite linear solution"));
     }
@@ -282,7 +493,8 @@ fn verify_live(live: &Matrix, b: &[f64], x: &[f64]) -> Result<()> {
             }
         }
     }
-    crate::sparse_lu::verify_blocks(live, b, x, &r)
+    crate::sparse_lu::verify_blocks(live, b, x, r, &referenced)?;
+    Ok(check.eta)
 }
 
 fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Result<Vec<f64>> {
@@ -309,8 +521,9 @@ fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Resu
         Ok(y)
     };
     let mut x = solve(&rhs)?;
-    refine_solution::<true>(
+    refine_solution(
         &mut x,
+        true,
         |x, r| a.residual_check(x, &rhs, Some(r), &value),
         solve,
     )?;
@@ -319,24 +532,25 @@ fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Resu
     }
     // Undoing the lift can lose significant bits. Validate the actual
     // correction that the caller will add, including subnormal rounding.
-    verify_live(&live, b, &x)?;
+    verify_live(&live, b, &mut x)?;
     Ok(x)
 }
 
 const REFINEMENT_GATE: f64 = 1e-13;
 
-// A fresh solve after a rank warning may already have a tiny backward
+// A fresh solve or a weak reference can already have a tiny backward
 // error. Give it one correction to recover an exact solution. Ordinary
 // solves retain their original compensated-residual gate.
-fn refine_solution<const FRESH: bool>(
+fn refine_solution(
     x: &mut Vec<f64>,
+    force_first: bool,
     measure: impl Fn(&[f64], &mut [f64]) -> ResidualCheck,
     mut solve: impl FnMut(&[f64]) -> Result<Vec<f64>>,
 ) -> Result<ResidualCheck> {
     let mut residual = vec![0.; x.len()];
     let mut best = measure(x, &mut residual);
     for step in 0..2 {
-        let retry = FRESH && step == 0 && best.eta > 0.;
+        let retry = force_first && step == 0 && best.eta > 0.;
         if !best.eta.is_finite() || !(retry || best.refine()) {
             break;
         }
@@ -415,7 +629,7 @@ enum DenseOrder {
 }
 
 struct Dense {
-    rank_warning: bool,
+    rcond: f64,
     repivoted: bool,
     n: usize,
     lu: Vec<f64>,
@@ -500,7 +714,7 @@ impl Dense {
             }
         }
         let mut factors = Self {
-            rank_warning: false,
+            rcond: 0.,
             repivoted,
             n,
             lu,
@@ -514,10 +728,10 @@ impl Dense {
             crate::sparse_lu::inverse_norm_1(&mut [0.; DENSE_MAX][..n], |probe, transpose| {
                 factors.solve_scaled(probe, transpose)
             });
-        if n != 0 && (norm * inverse).recip() <= n as f64 * f64::EPSILON {
+        factors.rcond = (norm * inverse).recip();
+        if n != 0 && factors.rcond <= n as f64 * f64::EPSILON {
             return Err(error("ill-conditioned dense matrix"));
         }
-        factors.rank_warning = (norm * inverse).recip() <= rank_threshold(n);
         Ok(factors)
     }
     fn solve(&self, b: &[f64]) -> Vec<f64> {
@@ -747,7 +961,13 @@ impl SparseFactor {
         b: &[f64],
         workers: usize,
     ) -> Result<Vec<f64>> {
-        let mut x = b.to_vec();
+        let mut x = vec![0.; b.len()];
+        let warning = self.backend.rank_warning(a.dim())
+            || self
+                .slots
+                .pattern
+                .weak_reference_warning(csc, &mut self.work, &mut x);
+        x.copy_from_slice(b);
         self.backend
             .solve_activity(&mut x, &mut self.work, &mut self.reach);
         let flat = a.flat.as_ref().unwrap();
@@ -798,26 +1018,24 @@ impl SparseFactor {
             .iter()
             .copied()
             .fold(ResidualCheck::default(), ResidualCheck::merge);
-        let warning = self.backend.rank_warning();
         if check.refine() || warning {
             let map = &self.slots.csr_to_csc;
             let value = |s: usize, _| csc[map[s]];
-            if check.refine() {
-                let refined = refine_solution::<false>(
-                    &mut x,
-                    |x, r| a.residual_check(x, b, Some(r), value),
-                    |r| {
-                        let mut d = r.to_vec();
-                        self.backend
-                            .solve_activity(&mut d, &mut self.work, &mut self.reach);
-                        Ok(d)
-                    },
-                )?;
-                if !warning && refined.score() <= 1. {
-                    return Ok(x);
-                }
+            let refined = refine_solution(
+                &mut x,
+                warning,
+                |x, r| a.residual_check(x, b, Some(r), value),
+                |r| {
+                    let mut d = r.to_vec();
+                    self.backend
+                        .solve_activity(&mut d, &mut self.work, &mut self.reach);
+                    Ok(d)
+                },
+            )?;
+            if !warning && refined.score() <= 1. {
+                return Ok(x);
             }
-            if let Err(e) = verify_live(&live_matrix(a, value), b, &x) {
+            if let Err(e) = verify_live(&live_matrix(a, value), b, &mut x) {
                 return fresh_solve(a, b, value).map_err(|_| e);
             }
         }
@@ -848,7 +1066,7 @@ impl SparseFactor {
 struct DirectStar {
     rail: usize,
     pivot: f64,
-    max_rail: f64,
+    rail_scale: f64,
     leaves: Vec<(f64, f64, f64)>, // diagonal, L[rail,i], U[i,rail]
 }
 
@@ -860,7 +1078,7 @@ impl DirectStar {
         }
         let rail = a.rows().position(|row| row.len() == n)?;
         let mut pivot = a.get(rail, rail);
-        let mut max_rail = pivot.abs();
+        let mut rail_scale = pivot.abs();
         let mut leaves = Vec::with_capacity(n);
         for (i, row) in a.rows().enumerate() {
             if i == rail {
@@ -884,14 +1102,14 @@ impl DirectStar {
             }
             let multiplier = lower / diag;
             let term = multiplier * upper;
-            max_rail = max_rail.max(term.abs());
+            rail_scale += term.abs();
             pivot -= term;
             leaves.push((diag, multiplier, upper));
         }
         (pivot != 0. && pivot.is_finite()).then_some(Self {
             rail,
             pivot,
-            max_rail,
+            rail_scale,
             leaves,
         })
     }
@@ -921,11 +1139,25 @@ enum Lu {
     Star(DirectStar),
 }
 impl Lu {
-    fn rank_warning(&self) -> bool {
+    fn rank_warning(&self, n: usize) -> bool {
         match self {
-            Self::Dense(f) => f.rank_warning,
-            Self::Sparse(f) => f.backend.rank_warning(),
-            Self::Star(f) => f.pivot.abs() <= rank_threshold(f.leaves.len()) * f.max_rail,
+            Self::Dense(f) => f.rcond <= rank_threshold(n),
+            Self::Sparse(f) => f.backend.rank_warning(n),
+            Self::Star(f) => f.pivot.abs() <= schur_warning_threshold(n) * f.rail_scale,
+        }
+    }
+
+    fn schur_warning(&self, full_dim: usize) -> bool {
+        let threshold = schur_warning_threshold(full_dim);
+        match self {
+            Self::Dense(f) => f.rcond <= threshold,
+            // The norm estimator gives a lower bound on the condition
+            // number, so it cannot rule out a cancelled sparse pivot.
+            Self::Sparse(f) => {
+                f.backend.rank_warning(full_dim)
+                    || f.backend.estimate_kappa_1(&f.values).recip() <= threshold
+            }
+            Self::Star(f) => f.pivot.abs() <= threshold * f.rail_scale,
         }
     }
 
@@ -1178,6 +1410,7 @@ pub(crate) fn parallel_batches<T: Send>(
 
 struct PortRow {
     index: usize,
+    response_scale: f64,
     value: f64, // Norton admittance during factorization, then current for each RHS
     edges: usize,
 }
@@ -1188,7 +1421,7 @@ struct Star {
     local: Vec<(f64, f64)>, // diagonal and local response to border voltage
     coupling: Vec<(usize, f64)>,
     pivot: f64,
-    max_rail: f64,
+    rail_scale: f64,
 }
 struct Block {
     ids: Vec<usize>,
@@ -1340,6 +1573,7 @@ impl Factorization {
                 .filter(|&i| i != rail && !leaf[i])
                 .map(|index| PortRow {
                     index,
+                    response_scale: 0.,
                     value: 0.,
                     edges: 0,
                 })
@@ -1364,13 +1598,17 @@ impl Factorization {
                 m.worker_wait += parallel(&mut aggregates, workers, 16, |_, port| {
                     let i = port.index;
                     let mut response = a.get(i, rail);
+                    let mut scale = response.abs();
                     for &(j, c) in a.row(i) {
                         if j != rail && j != i && c != 0. {
                             port.edges += 1;
-                            response -= c * local[j].1;
+                            let term = c * local[j].1;
+                            scale += term.abs();
+                            response -= term;
                         }
                     }
                     port.value = response / local[i].0;
+                    port.response_scale = scale / local[i].0.abs();
                     Ok(())
                 })?;
                 for port in &aggregates {
@@ -1384,11 +1622,19 @@ impl Factorization {
                     .filter(|&(i, v)| i != rail && v != 0.)
                     .collect();
                 let mut d = a.get(rail, rail);
-                let mut max_rail = d.abs();
+                let mut rail_scale = d.abs();
                 for &(i, c) in &coupling {
                     let term = c * local[i].1;
-                    max_rail = max_rail.max(term.abs());
+                    rail_scale += term.abs();
                     d -= term;
+                }
+                // Include cancellation inside a multi-leaf port even if its
+                // computed Norton admittance is exactly zero.
+                for port in &aggregates {
+                    let c = a.get(rail, port.index);
+                    if c != 0. {
+                        rail_scale += c.abs() * (port.response_scale - port.value.abs()).max(0.);
+                    }
                 }
                 pivot(d)?;
                 m.factor_nnz =
@@ -1408,7 +1654,7 @@ impl Factorization {
                     local,
                     coupling,
                     pivot: d,
-                    max_rail,
+                    rail_scale,
                     sparse_lower_bound: a.dim() + connected,
                 }));
             }
@@ -1506,11 +1752,16 @@ impl Factorization {
         })?;
         let mut blocks: Vec<_> = blocks.into_iter().flatten().collect();
         let mut interface = Matrix::new(border.len());
-        let mut max_interface = vec![0_f64; border.len()];
+        // Accumulate absolute contributions before cancellation, in the same
+        // order as the Schur updates. An intact column can hide a lost row
+        // and vice versa, so compare each axis against its own scale.
+        let mut row_scale = vec![0_f64; border.len()];
+        let mut col_scale = vec![0_f64; border.len()];
         for (k, &i) in border.iter().enumerate() {
             for &(j, c) in a.row(i) {
                 if let Some(l) = boundary[j] {
-                    max_interface[k] = max_interface[k].max(c.abs());
+                    row_scale[k] += c.abs();
+                    col_scale[l] += c.abs();
                     interface.add(k, l, c);
                 } else {
                     let (p, l) = loc[j].unwrap();
@@ -1521,8 +1772,10 @@ impl Factorization {
         // Check cancellation while forming the Schur complement. A scalar
         // interface LU alone has condition number one even after rank loss.
         let mut rank_warning = false;
+        // A weak interior tie can disappear behind a well-grounded border.
+        // Screen each factor against the rank budget of the original system.
         for block in &blocks {
-            rank_warning |= block.lu.rank_warning();
+            rank_warning |= block.lu.schur_warning(a.dim());
             m.factor_nnz += block.lu.nnz()
                 + block.coupling.len()
                 + block
@@ -1534,17 +1787,28 @@ impl Factorization {
             for &(k, l, c) in &block.coupling {
                 for (&j, w) in &block.response {
                     let term = c * w[l];
-                    max_interface[k] = max_interface[k].max(term.abs());
+                    row_scale[k] += term.abs();
+                    col_scale[j] += term.abs();
                     interface.add(k, j, -term);
                 }
             }
         }
-        rank_warning |= interface.rows().zip(max_interface).any(|(row, maximum)| {
-            row.iter()
-                .all(|&(_, v)| v.abs() <= rank_threshold(a.dim()) * maximum)
-        });
+        let threshold = schur_warning_threshold(a.dim());
+        let mut max_col_interface = vec![0_f64; border.len()];
+        for (row, scale) in interface.rows().zip(row_scale) {
+            let mut maximum = 0_f64;
+            for &(j, v) in row {
+                maximum = maximum.max(v.abs());
+                max_col_interface[j] = max_col_interface[j].max(v.abs());
+            }
+            rank_warning |= maximum <= threshold * scale;
+        }
+        rank_warning |= max_col_interface
+            .into_iter()
+            .zip(col_scale)
+            .any(|(maximum, scale)| maximum <= threshold * scale);
         let interface = Lu::new(&interface, false)?;
-        rank_warning |= interface.rank_warning();
+        rank_warning |= interface.schur_warning(a.dim());
         m.factor_nnz += interface.nnz();
         Ok(Factors::Bordered(Bordered {
             border: border.to_vec(),
@@ -1672,20 +1936,38 @@ impl Factorization {
         let mut scratch = [0.; DENSE_MAX];
         let mut residual =
             a.residual_check(&x, b, self.is_dense().then_some(&mut scratch), |_, v| v);
-        if residual.refine() {
-            residual = refine_solution::<false>(
+        let warning = match &self.factors {
+            Factors::Direct(f) => f.rank_warning(a.dim()),
+            Factors::Star(f) => f.pivot.abs() <= schur_warning_threshold(a.dim()) * f.rail_scale,
+            Factors::Bordered(f) => f.rank_warning,
+        };
+        let weak_reference = !warning && {
+            let n = a.dim();
+            let row = |i| a.row(i).iter().copied();
+            if n <= DENSE_MAX {
+                weak_reference_warning(row, &mut scratch[..n], &mut [0.; DENSE_MAX])
+            } else {
+                weak_reference_warning(row, &mut vec![0.; n], &mut vec![0.; n])
+            }
+        };
+        // Schur cancellation can leave a small backward error but a
+        // resolvable voltage offset. Try a compensated correction first.
+        let refine = weak_reference
+            || (warning
+                && matches!(
+                    self.factors,
+                    Factors::Bordered(_) | Factors::Star(_) | Factors::Direct(Lu::Star(_))
+                ));
+        if residual.refine() || refine {
+            residual = refine_solution(
                 &mut x,
+                refine,
                 |x, r| a.residual_check(x, b, Some(r), |_, v| v),
                 |r| self.apply(a, r),
             )?;
         }
-        let warning = match &self.factors {
-            Factors::Direct(f) => f.rank_warning(),
-            Factors::Star(f) => f.pivot.abs() <= rank_threshold(a.dim()) * f.max_rail,
-            Factors::Bordered(f) => f.rank_warning,
-        };
-        if residual.score() > 1. || warning || x.iter().any(|v| !v.is_finite()) {
-            if let Err(e) = verify_live(&live_matrix(a, |_, v| v), b, &x) {
+        if residual.score() > 1. || warning || weak_reference || x.iter().any(|v| !v.is_finite()) {
+            if let Err(e) = verify_live(&live_matrix(a, |_, v| v), b, &mut x) {
                 if self.sparse_numeric().is_some() {
                     if let Ok(y) = fresh_solve(a, b, |_, v| v) {
                         let mut metrics = self.metrics;
@@ -1714,8 +1996,19 @@ pub fn solve(a: &Matrix, b: &[f64], backend: &Backend) -> Result<(Vec<f64>, Metr
 /// State columns precede derivative columns. Derivative gauges can be free;
 /// a free state or an incompatible constraint is an initialization error.
 pub(crate) fn constrained_state(
-    mut equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
     n: usize,
+    verify: bool,
+) -> Result<Vec<f64>> {
+    constrained_solution(equations, 2 * n, 0..n, verify)
+}
+
+// The transposed startup projection also has free gauges. Only the
+// requested multipliers need to be unique in that system.
+pub(crate) fn constrained_solution(
+    mut equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    columns: usize,
+    required: std::ops::Range<usize>,
     verify: bool,
 ) -> Result<Vec<f64>> {
     // Structural zeros must not hide one-variable equations.
@@ -1726,7 +2019,7 @@ pub(crate) fn constrained_state(
     // Newton tangents can intersect different right-hand sides.
     let original = verify.then(|| equations.clone());
     let mut pivots = vec![];
-    for j in 0..2 * n {
+    for j in 0..columns {
         let start = pivots.len();
         let p = equations[start..]
             .iter()
@@ -1760,14 +2053,14 @@ pub(crate) fn constrained_state(
         }
         pivots.push(j);
     }
-    let mut x = vec![0.; 2 * n];
-    let mut free = vec![true; 2 * n];
+    let mut x = vec![0.; columns];
+    let mut free = vec![true; columns];
     for (i, &j) in pivots.iter().enumerate().rev() {
         let (r, b, _) = &equations[i];
         free[j] = r.range(j + 1..).any(|(&k, &v)| v != 0. && free[k]);
         x[j] = (b - r.range(j + 1..).map(|(&k, v)| x[k] * v).sum::<f64>()) / r[&j];
     }
-    if free[..n].iter().any(|&f| f) {
+    if free[required.clone()].iter().any(|&f| f) {
         return Err(error("underdetermined jump state"));
     }
     for (r, b, absolute_floor) in original.into_iter().flatten() {
@@ -1777,7 +2070,8 @@ pub(crate) fn constrained_state(
             return Err(error("incompatible charge and algebraic constraints"));
         }
     }
-    x.truncate(n);
+    x.copy_within(required.clone(), 0);
+    x.truncate(required.len());
     Ok(x)
 }
 
@@ -1826,6 +2120,647 @@ mod worker_tests {
                 .unwrap_err();
             assert!(err.to_string().contains("singular"), "{err}");
         }
+    }
+
+    #[test]
+    fn many_opposite_leaf_updates_trigger_both_star_checks() -> Result<()> {
+        let mut a = Matrix::new(33);
+        let tiny = 2_f64.powi(-39);
+        a.add(0, 0, tiny);
+        for i in 1..33 {
+            a.add(i, i, 1.);
+            a.add(0, i, 1.);
+            a.add(i, 0, if i <= 16 { 1. } else { -1. });
+        }
+        assert!(tiny > rank_threshold(a.dim()));
+        let direct = Lu::new(&a, true)?;
+        assert!(matches!(direct, Lu::Star(_)) && direct.rank_warning(a.dim()));
+        for num_workers in [1, 20] {
+            let f = Factorization::new(
+                &a,
+                &Backend::Schur {
+                    border: vec![0],
+                    num_workers,
+                },
+            )?;
+            let Factors::Star(star) = f.factors else {
+                panic!("expected a Schur star")
+            };
+            assert!(star.pivot.abs() <= rank_threshold(a.dim()) * star.rail_scale);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn star_tracks_cancellation_inside_a_port() -> Result<()> {
+        let mut a = Matrix::new(3);
+        a.add(0, 0, f64::EPSILON);
+        a.add(0, 1, 1.);
+        for j in 0..3 {
+            a.add(1, j, 1.);
+        }
+        a.add(2, 0, 1.);
+        a.add(2, 2, 1.);
+        let f = Factorization::new(
+            &a,
+            &Backend::Schur {
+                border: vec![0],
+                num_workers: 20,
+            },
+        )?;
+        let Factors::Star(star) = f.factors else {
+            panic!("expected a Schur star");
+        };
+        assert_eq!(star.aggregates[0].value, 0.);
+        assert!(star.rail_scale >= 2.);
+        Ok(())
+    }
+
+    #[test]
+    fn bordered_detects_cancelled_column_with_intact_rows() -> Result<()> {
+        // Eliminating node 2 leaves [[tiny, 1], [0, 2]]. Both rows and
+        // the small interface LU clear their individual rank screens.
+        let mut a = Matrix::new(64);
+        let tiny = 2_f64.powi(-41);
+        a.add(0, 0, 1. + tiny);
+        a.add(0, 1, 1.);
+        a.add(1, 0, 1.);
+        a.add(1, 1, 2.);
+        a.add(0, 2, 1.);
+        a.add(1, 2, 1.);
+        a.add(2, 0, 1.);
+        for i in 2..a.dim() {
+            a.add(i, i, 1.);
+        }
+        for num_workers in [1, 20] {
+            let f = Factorization::new(
+                &a,
+                &Backend::Schur {
+                    border: vec![0, 1],
+                    num_workers,
+                },
+            )?;
+            let Factors::Bordered(f) = f.factors else {
+                panic!("expected a bordered factor")
+            };
+            assert!(!f.interface.rank_warning(f.border.len()));
+            assert!(f.rank_warning);
+        }
+        Ok(())
+    }
+
+    fn weakly_grounded_pair_with_load() -> Matrix {
+        let mut a = Matrix::new(3);
+        a.add(0, 0, 3.);
+        a.add(0, 1, -3.);
+        a.add(1, 0, -3.);
+        a.add(1, 1, 3. + 2_f64.powi(-51));
+        a.add(2, 0, -1.);
+        a.add(2, 2, 1.);
+        a.freeze();
+        a
+    }
+
+    #[test]
+    fn one_way_load_prevents_weak_reference_exemption() -> Result<()> {
+        let a = weakly_grounded_pair_with_load();
+        let b = [1., -1., 0.];
+        // A common shift can satisfy the load and still pass the residual check.
+        let mut shifted = [0.5, 1. / 6., 0.5];
+        assert!(a.backward_error(&shifted, &b) <= f64::EPSILON);
+        let err = verify_live(&a, &b, &mut shifted).unwrap_err();
+        assert!(err.to_string().contains("singular"), "{err}");
+
+        let run = |workers| -> Result<_> {
+            let mut errors = Vec::new();
+            let schur = (0..a.dim()).map(|i| Backend::Schur {
+                border: vec![i],
+                num_workers: workers,
+            });
+            for backend in [Backend::Auto, Backend::Sparse].into_iter().chain(schur) {
+                let mut f = Factorization::with_workers(&a, &backend, workers)?;
+                let err = f.solve(&a, &b).unwrap_err();
+                assert!(err.to_string().contains("singular"), "{backend:?}: {err}");
+                errors.push(err.to_string());
+            }
+            Ok(errors)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn reference_restoration_tracks_live_csc_couplings() -> Result<()> {
+        let a = weakly_grounded_pair_with_load();
+        let b = [1., -1., 0.];
+        let run = |workers| -> Result<_> {
+            let mut f = SparseFactor::analyze(&a)?;
+            let mut values = Csc::from(&a).values;
+            let load = f.csr_to_csc()[a.slot(2, 0)];
+            values[load] = 0.;
+            f.factor_csc(&values)?;
+            let isolated = f.solve_csc(&a, &values, &b, workers)?;
+            assert!((isolated[0] - 1. / 3.).abs() <= f64::EPSILON);
+            assert_eq!(isolated[1..], [0., 0.]);
+
+            values[load] = -1.;
+            f.refactor_csc(&values)?;
+            let err = f.solve_csc(&a, &values, &b, workers).unwrap_err();
+            assert!(err.to_string().contains("singular"), "{err}");
+
+            // With a strong shunt the same load needs no rank exemption.
+            values[f.csr_to_csc()[a.slot(1, 1)]] = 4.;
+            f.refactor_csc(&values)?;
+            let loaded = f.solve_csc(&a, &values, &b, workers)?;
+            for (&v, expected) in loaded.iter().zip([1. / 3., 0., 1. / 3.]) {
+                assert!((v - expected).abs() <= f64::EPSILON, "{loaded:?}");
+            }
+            Ok(isolated
+                .into_iter()
+                .chain(loaded)
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    fn weak_pair_with_padding(n: usize, connect: bool) -> (Matrix, Vec<f64>) {
+        let mut a = Matrix::new(n);
+        let mut b = vec![1.; n];
+        b[..3].copy_from_slice(&[0.7, -0.7, 0.3]);
+        let t = 1e-9;
+        a.add(0, 0, 3. + t);
+        a.add(0, 1, -3.);
+        a.add(1, 0, -3.);
+        a.add(1, 1, 3.);
+        a.add(0, 2, -t);
+        a.add(2, 0, -t);
+        a.add(2, 2, 1. + t);
+        for i in 3..n {
+            a.add(i, i, 1.);
+            if connect {
+                // Keep the 1 V loads in the same BTF block at fixed bias.
+                a.add(i, i, 0.125);
+                a.add(i, 2, -0.125);
+                a.add(2, i, -0.125);
+                a.add(2, 2, 0.125);
+                b[i] += 0.125 * 0.7;
+                b[2] -= 0.125 * 0.7;
+            }
+        }
+        a.freeze();
+        (a, b)
+    }
+
+    #[test]
+    fn weak_tie_rank_is_independent_of_disconnected_padding() -> Result<()> {
+        let (a, b) = weak_pair_with_padding(4096, false);
+        let run = |workers| -> Result<_> {
+            let mut f = Factorization::with_workers(&a, &Backend::Sparse, workers)?;
+            let x = f.solve_checked(&a, &b)?.0;
+            for (&v, expected) in x.iter().zip([0.3, 1. / 15., 0.3]) {
+                assert!((v - expected).abs() < 1e-7, "{v}");
+            }
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn weak_tie_drift_is_local_to_the_island() -> Result<()> {
+        let (a, b) = weak_pair_with_padding(64, true);
+        let mut x = vec![1.; a.dim()];
+        x[..3].copy_from_slice(&[0.3, 1. / 15., 0.3]);
+        verify_live(&a, &b, &mut x)?;
+        x[0] += 0.01;
+        x[1] += 0.01;
+        assert!(a.backward_error(&x, &b) < BACKWARD_LIMIT);
+        assert!(verify_live(&a, &b, &mut x).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_resistor_ties_survive_schur_warning() -> Result<()> {
+        for t in [1e-7, 1e-8, 1e-9] {
+            let mut a = Matrix::new(3);
+            for (i, row) in [[3. + t, -3., -t], [-3., 3., 0.], [-t, 0., 1. + t]]
+                .iter()
+                .enumerate()
+            {
+                for (j, &v) in row.iter().enumerate() {
+                    a.add(i, j, v);
+                }
+            }
+            a.freeze();
+            let b = [0.7, -0.7, 0.3];
+            let run = |num_workers| -> Result<_> {
+                let mut results = Vec::new();
+                for backend in [
+                    Backend::Auto,
+                    Backend::Sparse,
+                    Backend::Schur {
+                        border: vec![2],
+                        num_workers,
+                    },
+                ] {
+                    let mut f = Factorization::with_workers(&a, &backend, num_workers)?;
+                    results.push(f.solve_checked(&a, &b)?.0);
+                }
+                let mut sparse = SparseFactor::analyze(&a)?;
+                let values = Csc::from(&a).values;
+                sparse.factor_csc(&values)?;
+                results.push(sparse.solve_csc(&a, &values, &b, num_workers)?);
+                for x in &results {
+                    for (&v, expected) in x.iter().zip([0.3, 1. / 15., 0.3]) {
+                        assert!((v - expected).abs() < (1e-16 / t).max(2e-9), "{t:e} {x:?}");
+                    }
+                }
+                Ok(results
+                    .into_iter()
+                    .flatten()
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+            if t == 1e-9 {
+                // Backward error alone misses a 10 mV common offset.
+                let mut drifted = [0.31, 1. / 15. + 0.01, 0.3];
+                assert!(a.backward_error(&drifted, &b) < BACKWARD_LIMIT);
+                assert!(verify_live(&a, &b, &mut drifted).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn weak_tie_between_resistor_pairs_cannot_hide_local_offset() -> Result<()> {
+        for power in [-47, -41, -40, -39] {
+            let t = 2_f64.powi(power);
+            check_weak_tie(t, t, 1.)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grounded_border_cannot_hide_a_weak_interior_reference() -> Result<()> {
+        check_weak_tie(2_f64.powi(-41), 1., 1000.)?;
+        check_weak_tie(2_f64.powi(-40), 1., 1000.)
+    }
+
+    #[test]
+    fn sparse_schur_interface_checks_condition_above_pivot_cutoff() -> Result<()> {
+        let n = DENSE_MAX + 2;
+        let mut a = Matrix::new(n);
+        // A well-grounded interior and a border containing a weak pair.
+        // Neither interface row loses scale when forming the complement.
+        for i in 0..n - 2 {
+            a.add(i, i, 1.);
+        }
+        a.add(n - 2, n - 2, 3. + 2_f64.powi(-30));
+        a.add(n - 2, n - 1, -3.);
+        a.add(n - 1, n - 2, -3.);
+        a.add(n - 1, n - 1, 3.);
+        let mut b = vec![1.; n];
+        b[n - 1] = -1.;
+        let run = |num_workers| -> Result<_> {
+            let backend = Backend::Schur {
+                border: (1..n).collect(),
+                num_workers,
+            };
+            let mut f = Factorization::new(&a, &backend)?;
+            let Factors::Bordered(border) = &f.factors else {
+                panic!("expected a Schur interface");
+            };
+            assert!(matches!(border.interface, Lu::Sparse(_)));
+            assert!(!border.interface.rank_warning(n));
+            assert!(border.rank_warning);
+            let (x, _) = f.solve_checked(&a, &b)?;
+            assert_eq!(x[n - 2], 0.);
+            assert!((x[n - 1] + 1. / 3.).abs() < 1e-14);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    fn check_weak_tie(t: f64, shunt: f64, drive: f64) -> Result<()> {
+        let mut a = Matrix::new(4);
+        for (i, j, g) in [(0, 1, 3.), (2, 3, 3.), (0, 2, t)] {
+            a.add(i, i, g);
+            a.add(j, j, g);
+            a.add(i, j, -g);
+            a.add(j, i, -g);
+        }
+        a.add(2, 2, shunt);
+        a.freeze();
+        let run = |num_workers| -> Result<_> {
+            let mut errors = vec![];
+            for border in [vec![2], vec![0, 1]] {
+                let backend = Backend::Schur {
+                    border,
+                    num_workers,
+                };
+                let mut f = Factorization::with_workers(&a, &backend, num_workers)?;
+                // The weak pair can be either an interior block or the interface.
+                assert!(matches!(&f.factors, Factors::Bordered(b) if b.rank_warning));
+                let err = f.solve(&a, &[drive, -drive, 1., -1.]).unwrap_err();
+                assert!(err.to_string().contains("singular"), "{err}");
+                errors.push(err.to_string());
+            }
+            Ok(errors)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn grounded_resistor_at_binary64_frontier() -> Result<()> {
+        for power in [-45, -51] {
+            check_grounded_resistor(1, power)?;
+        }
+        assert_inconsistent([[3., -3.], [-3., 3.]], [1., -1. + f64::EPSILON]);
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_shunt_above_rank_threshold_in_either_node_order() -> Result<()> {
+        for ground in [0, 1] {
+            check_grounded_resistor(ground, -43)?;
+            check_grounded_resistor(ground, -42)?;
+            check_grounded_resistor(ground, -41)?;
+            check_grounded_resistor(ground, -30)?;
+        }
+        Ok(())
+    }
+
+    fn check_grounded_resistor(ground: usize, power: i32) -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 3.);
+        a.add(0, 1, -3.);
+        a.add(1, 0, -3.);
+        a.add(1, 1, 3.);
+        a.add(ground, ground, 2_f64.powi(power));
+        a.freeze();
+        let rhs = [1., -1.];
+        let run = |workers| -> Result<_> {
+            let mut results = vec![];
+            for backend in [
+                Backend::Auto,
+                Backend::Sparse,
+                Backend::Schur {
+                    border: vec![0],
+                    num_workers: workers,
+                },
+                Backend::Schur {
+                    border: vec![1],
+                    num_workers: workers,
+                },
+            ] {
+                let mut f = Factorization::with_workers(&a, &backend, workers)?;
+                // A fallback pivot order can hide a false rank rejection.
+                results.push(f.solve_checked(&a, &rhs)?.0);
+                results.push(f.solve(&a, &rhs)?.0);
+            }
+            let mut f = SparseFactor::analyze(&a)?;
+            let csc = Csc::from(&a);
+            f.factor_csc(&csc.values)?;
+            results.push(f.solve_csc(&a, &csc.values, &rhs, workers)?);
+            use crate::sparse_lu::{GpLu, SparseLuBackend};
+            let pattern = CscPattern::from_matrix(&a)?.pattern;
+            let mut gp = GpLu::analyze(&pattern)?;
+            gp.factor(&csc.values)?;
+            let mut x = vec![0.; 2];
+            let eta = gp.solve_with_refinement(
+                &pattern,
+                &csc.values,
+                &rhs,
+                &mut x,
+                &mut [0.; 2],
+                &mut [0.; 2],
+            );
+            assert!(eta <= f64::EPSILON);
+            results.push(x);
+            for x in &results {
+                assert!(
+                    (x[0] - x[1] - 1. / 3.).abs() < 1e-12 && x[ground].abs() < 1e-12,
+                    "{ground} {power} {x:?}"
+                );
+            }
+            Ok(results
+                .into_iter()
+                .flatten()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn strong_path_to_a_voltage_constraint_is_not_a_weak_tie() {
+        let mut a = Matrix::new(4);
+        for i in 0..2 {
+            a.add(i, i, 3.);
+            a.add(i, i + 1, -3.);
+            a.add(i + 1, i, -3.);
+            a.add(i + 1, i + 1, 3.);
+        }
+        a.add(2, 3, 1.);
+        a.add(3, 2, 1.);
+        let referenced = restore_reference(&a, &[0.; 4], &mut [0.; 4]);
+        assert!(referenced.iter().all(|&r| r == Reference::Ordinary));
+    }
+
+    #[test]
+    fn unrelated_shunt_or_mna_row_does_not_hide_weak_reference() -> Result<()> {
+        use crate::sparse_lu::{GpLu, SparseLuBackend};
+        for mna in [false, true] {
+            let mut a = Matrix::new(if mna { 4 } else { 3 });
+            a.add(0, 0, 3. + 1e-12);
+            a.add(0, 1, -3.);
+            a.add(1, 0, -3.);
+            a.add(1, 1, 3.);
+            a.add(2, 2, 1.);
+            if mna {
+                a.add(2, 3, 1.);
+                a.add(3, 2, 1.);
+            }
+            a.freeze();
+            let b = &[1., -1., 2., 3.][..a.dim()];
+            let run = |workers| -> Result<_> {
+                let mut results = vec![];
+                for backend in [Backend::Auto, Backend::Sparse] {
+                    let mut f = Factorization::with_workers(&a, &backend, workers)?;
+                    results.push(f.solve_checked(&a, b)?.0);
+                }
+                let mut f = SparseFactor::analyze(&a)?;
+                let values = Csc::from(&a).values;
+                assert!(f
+                    .slots
+                    .pattern
+                    .weak_reference_warning(&values, &mut f.work, &mut [0.; 4]));
+                f.factor_csc(&values)?;
+                results.push(f.solve_csc(&a, &values, b, workers)?);
+                let pattern = &f.slots.pattern;
+                let mut gp = GpLu::analyze(pattern)?;
+                gp.factor(&values)?;
+                let mut x = vec![0.; a.dim()];
+                let eta = gp.solve_with_refinement(
+                    pattern,
+                    &values,
+                    b,
+                    &mut x,
+                    &mut f.work,
+                    &mut vec![0.; a.dim()],
+                );
+                assert!(eta <= f64::EPSILON);
+                results.push(x);
+                for x in &results {
+                    assert_eq!(x[0], 0., "{x:?}");
+                    assert!((x[1] + 1. / 3.).abs() < 1e-14, "{x:?}");
+                    assert_eq!(x[2], if mna { 3. } else { 2. });
+                }
+                Ok(results
+                    .into_iter()
+                    .flatten()
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_weak_shunts_have_separate_references() -> Result<()> {
+        let mut a = Matrix::new(5);
+        for (i, g) in [(0, 3.), (2, 7.)] {
+            a.add(i, i, g);
+            a.add(i, i + 1, -g);
+            a.add(i + 1, i, -g);
+            a.add(i + 1, i + 1, g + 2_f64.powi(-45));
+        }
+        a.add(4, 4, 1.);
+        for num_workers in [1, 20] {
+            let backend = Backend::Schur {
+                border: vec![0, 2],
+                num_workers,
+            };
+            let (x, _) = solve(&a, &[1., -1., 1., -1., 42.], &backend)?;
+            for (&v, target) in x.iter().zip([1. / 3., 0., 1. / 7., 0., 42.]) {
+                assert!((v - target).abs() < 1e-12, "{x:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_current_splits_between_equal_weak_shunts() -> Result<()> {
+        for power in [-45, -43] {
+            let mut a = Matrix::new(2);
+            for i in 0..2 {
+                a.add(i, i, 3. + 2_f64.powi(power));
+                a.add(i, 1 - i, -3.);
+            }
+            for backend in [Backend::Auto, Backend::Sparse] {
+                let (x, _) = solve(&a, &[1., -1.], &backend)?;
+                let expected = 1. / (6. + 2_f64.powi(power));
+                assert!((x[0] - expected).abs() < 1e-14, "{backend:?} {x:?}");
+                assert_eq!(x[0], -x[1]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn weakly_grounded_chain_keeps_the_reference_voltage() -> Result<()> {
+        let mut a = Matrix::new(3);
+        for (i, g) in [(0, 3.), (1, 5.)] {
+            a.add(i, i, g);
+            a.add(i + 1, i + 1, g);
+            a.add(i, i + 1, -g);
+            a.add(i + 1, i, -g);
+        }
+        let rhs = [1., 0., -1.];
+        for (ground, shunt) in [(2, 2_f64.powi(-45)), (1, 2_f64.powi(-49))] {
+            let mut a = a.clone();
+            a.add(ground, ground, shunt);
+            for backend in [
+                Backend::Auto,
+                Backend::Sparse,
+                Backend::Schur {
+                    border: vec![1],
+                    num_workers: 20,
+                },
+                Backend::Schur {
+                    border: vec![0, 2],
+                    num_workers: 20,
+                },
+            ] {
+                let (x, _) = solve(&a, &rhs, &backend)
+                    .map_err(|e| error(format!("{ground} {backend:?}: {e}")))?;
+                let expected = [1. / 3. + 0.2, 0.2, 0.];
+                for (&v, expected) in x.iter().zip(expected.map(|v| v - expected[ground])) {
+                    assert!((v - expected).abs() < 1e-12, "{backend:?}: {x:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grounded_chain_with_unequal_branches() -> Result<()> {
+        let mut a = Matrix::new(3);
+        let g = 2_f64.powi(-20);
+        for (i, j, v) in [(0, 1, 3.), (1, 2, g)] {
+            a.add(i, i, v);
+            a.add(j, j, v);
+            a.add(i, j, -v);
+            a.add(j, i, -v);
+        }
+        a.add(2, 2, 2_f64.powi(-43));
+        a.freeze();
+        let run = |num_workers| -> Result<_> {
+            let mut bits = vec![];
+            for backend in [
+                Backend::Auto,
+                Backend::Sparse,
+                Backend::Schur {
+                    border: vec![0],
+                    num_workers,
+                },
+                Backend::Schur {
+                    border: vec![1],
+                    num_workers,
+                },
+                Backend::Schur {
+                    border: vec![2],
+                    num_workers,
+                },
+            ] {
+                for (rhs, expected) in [
+                    ([1., -1., 0.], [1. / 3., 0., 0.]),
+                    ([1., 0., -1.], [1. / g + 1. / 3., 1. / g, 0.]),
+                ] {
+                    let mut f = Factorization::with_workers(&a, &backend, num_workers)?;
+                    let (x, _) = f
+                        .solve(&a, &rhs)
+                        .map_err(|e| error(format!("{backend:?} {rhs:?}: {e}")))?;
+                    for (&v, target) in x.iter().zip(expected) {
+                        assert!(
+                            (v - target).abs() < 1e-12 * target.abs().max(1.),
+                            "{backend:?} {x:?}"
+                        );
+                        bits.push(v.to_bits());
+                    }
+                }
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
     }
 
     #[test]

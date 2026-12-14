@@ -1,6 +1,6 @@
-# Five circuits to try with Zams
+# Zams circuit examples
 
-Run these commands from this directory with `zams` on your path. All five use built-in analog devices. The SAR also uses Icarus Verilog (`iverilog` and `vvp`). Choose fresh recording paths when repeating the waveform and co-simulation examples.
+Run these commands from this directory with `zams` on your path. The first five circuits use built-in analog devices. The SAR also uses Icarus Verilog (`iverilog` and `vvp`). Choose fresh recording paths when repeating the waveform and co-simulation examples.
 
 ## RC ring stability
 
@@ -43,3 +43,14 @@ zams cosim --netlist sar_cosim.sp --sv sar_cosim.sv --top sar --connect sar_cosi
 ```
 
 The SystemVerilog controller tries one DAC bit at a time and reads the analog comparator after each trial. A 0.68 V input on a 1 V reference gives `SAR code 101`. The command also writes `cosim.xwf2` and `cosim.events`.
+
+## Sweeps, measurements and model setup
+
+| Example | Command | What to look for |
+| --- | --- | --- |
+| [DC list sweep](spice-front.md#dc-list-sweeps) | `zams dc --netlist divider.sp --probe 'v(out)'` | Five rows with two consecutive visits to 2 V. |
+| [Transient measurements](spice-front.md#find-when-and-deriv-measurements) | `zams sim --netlist divider.sp --json-out -` | The last 250 mV crossing occurs at 3.5 ns. |
+| [ngspice comparison](spice-front.md#transient-verification-with-ngspice) | `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` | Each sample agrees with ngspice within tolerance. Requires ngspice. |
+| [Hierarchical SPEF](spice-front.md#ieee-1481-spef-hierarchical-pins) | `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` | The extra 1 kΩ in series reduces the current magnitude to 0.5 mA. |
+| [Spectre statistics](spice-front.md#spectre-monte-carlo) | `zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42` | The midpoint varies around 0.5 V. Try `--variation process` to hold it fixed. |
+| [Verilog-AMS connectrules](cosim.md#verilog-ams-connectrules-and-cycle-checks) | `zams compile pad.vams --top top` | The manifest lists one logic-to-electrical boundary. Requires OpenVAF. |

@@ -1,13 +1,13 @@
-# Phase 1 Host Toolchain, PDK & OSDI ABI Manifest (D1–D3)
+# Host toolchain, PDK and OSDI ABI manifest
 
 - **Host OS**: Ubuntu 24.04.5 LTS (`noble`, `x86_64`, WSL2 Linux, `libLLVM.so.18.1` system runtime)
 - **Bundle Root**: `third_party/osdi/` (`156 MB` total, portable inputs pinned in `scripts/osdi-inputs.sha256`)
 - **Shared Production ABI**: **OSDI `0.4`** (`OSDI_DESCRIPTOR_SIZE = 360`, backwards-compatible prefix `0..232` with OSDI `0.3` `sizeof = 240`)
-- **Status**: **D1–D3 COMPLETE & VERIFIED** — `openvaf-r v24.0.2mob`, `ngspice-47` (`--enable-osdi --enable-klu --enable-xspice`), IHP Open-PDK `SG13G2` `PSP103` (`psp103.osdi` + `psp103_nqs.osdi`), C `sizeof`/`offsetof` probe, and bit-exact flattened `mos_tt` model deck all verified end-to-end.
+- **Verified components** include `openvaf-r v24.0.2mob`, `ngspice-47` (`--enable-osdi --enable-klu --enable-xspice`), IHP Open-PDK `SG13G2` `PSP103` (`psp103.osdi` + `psp103_nqs.osdi`), C `sizeof`/`offsetof` probe and the flattened `mos_tt` model deck.
 
 ---
 
-## 1. Pinned Toolchain & PDK Inventory (D1)
+## 1. Pinned Toolchain & PDK Inventory
 
 | Component | Version / Commit | Path (Pinned + System Symlink) | License | SHA-256 (Key Artifact) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -21,9 +21,9 @@
 
 ---
 
-## 2. D2 ABI Verification, Dynamic Symbols & Landmines
+## 2. ABI verification and dynamic symbols
 
-### Critical Loader Landmines Caught Live
+### Loader requirements
 1. **Zero `DT_NEEDED` on `openvaf-r` `.osdi` binaries (`libm.so.6` requirement)**:
    `readelf -d psp103.osdi` has **0 `DT_NEEDED` entries** and leaves `exp`, `exp2`, `floor`, `log`, `pow`, `malloc`, `realloc`, `snprintf` undefined (`nm -D -u`). On Linux, `dlopen("psp103.osdi", RTLD_NOW)` fails with `undefined symbol: log` unless the host first opens `libm.so.6` with `RTLD_LAZY | RTLD_GLOBAL` (e.g., via `libloading::os::unix::Library::open(Some("libm.so.6"), RTLD_LAZY | RTLD_GLOBAL)`).
 2. **OSDI `0.3` vs `0.4` Descriptor Stride**:
@@ -66,7 +66,7 @@ Full dumps are saved in `third_party/osdi/abi/layout_0_3.txt` and `layout_0_4.tx
 
 ---
 
-## 3. `ngspice-47` Smoke Tests & Flattened IHP `SG13G2` Deck Extraction (D2–D3)
+## 3. `ngspice-47` Smoke Tests & Flattened IHP `SG13G2` Deck Extraction
 
 1. **Minimal Resistor OSDI 0.4 Smoke (`decks/res_smoke.sp`)**:
    - `N1 in out va_res_mod r=1k`, `C1 out 0 1p`, `V1 PULSE(0 1.0 0 100p 100p 1n 2n)`.
@@ -80,14 +80,16 @@ Full dumps are saved in `third_party/osdi/abi/layout_0_3.txt` and `layout_0_4.tx
 3. **Flattened Model Card Extraction (`decks/ihp_sg13g2_lv_flat.mod` + `decks/ihp_inv_flat.sp`)**:
    - **Extraction Catch**: Both `ngspice` `listing expand` (truncates `.model` lines at 4096 chars) and `showmod` (truncates parameter names > 11 chars and rounds to 6 digits) are lossy! Evaluating `cornerMOSlv.lib (mos_tt)` + `sg13g2_moslv_{stat,mod,parm}.lib` in full IEEE-754 `float64` precision (371 explicit parameters per model) produced `decks/ihp_sg13g2_lv_flat.mod` and `decks/ihp_inv_flat.sp` (zero `.lib`/`.param`/`.subckt`).
    - **Verification**: `ngspice -b decks/ihp_inv_flat.sp` runs with **ZERO warnings / ZERO errors** and matches `ihp_inv_smoke.sp` **bit-for-bit across every OP, DC sweep, and transient measurement** (`diff -u` empty: `BIT_EXACT_MATCH_ORIG_VS_FLAT`).
-   - **Note for W5 `KT-4a` / W9 `KT-4`**: In `sg13g2_moslv_parm.lib`, a handful of `.model` parameters reference subcircuit geometry (`w`, `l`, `ng`, `m`, `pre_layout=1`), so flattened model cards are exact per `(W, L)` cell type (here nominal `NMOS 0.5µm/0.13µm` and `PMOS 1.0µm/0.13µm`).
+   - **Geometry dependence.** In `sg13g2_moslv_parm.lib`, a handful of `.model` parameters reference subcircuit geometry (`w`, `l`, `ng`, `m`, `pre_layout=1`), so flattened model cards are exact per `(W, L)` cell type (here nominal `NMOS 0.5µm/0.13µm` and `PMOS 1.0µm/0.13µm`).
 
 ---
 
-## 4. Reproducibility & Verification Commands
+## 4. Reproducing the checks
+
+The ABI probe and smoke decks below require the archived bundle. For a new installation, follow the [base toolchain setup](provenance.md#base-toolchain).
 
 ```bash
-# Verify the portable toolchain inputs against the repository pins
+# Verify the portable toolchain inputs against the published checksums
 (cd third_party/osdi && sha256sum -c ../../scripts/osdi-inputs.sha256)
 
 # Re-run C ABI layout + live .osdi descriptor probe

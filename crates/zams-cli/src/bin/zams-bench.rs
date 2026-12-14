@@ -25,13 +25,15 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const HELP: &str = "zams-bench [--out DIR] [--format json|markdown] [--tier-b] [--verify]
-  --warmup N    Discard N initial runs (default 0, release seal 1)
-  --repeats M   Measure M runs (default 1, release seal 3)
-  Run alongside the zams executable. Write status.md, status.json, timings.json
+const HELP: &str = "zams-bench [--out DIR] [--format json|csv|markdown] [--tier-b] [--verify]
+  --warmup N    Discard N initial timings (default 0, release seal 1)
+  --repeats M   Measure M runs, M > 0 (default 1, release seal 3)
+  --format      Print JSON, CSV case results or Markdown (default) to stdout
+  Run Zams using the sibling zams executable. Write status.md, status.json, timings.json
   and status.sha256 in DIR (default docs). --verify checks an existing seal.
-  ZAMS_OSDI_DIR selects the trusted open-PDK bundle. NGSPICE and VACASK
-  can select executable paths. --tier-b separately runs first-party
+  ZAMS_OSDI_DIR selects the trusted open-PDK bundle. NGSPICE selects required
+  ngspice-47 KLU and VACASK selects optional VACASK 0.3.4. Explicit paths
+  must work. --tier-b separately runs first-party
   zero-silicon predictive checks in DIR/tier-b (non-gating).";
 
 struct Work {
@@ -78,7 +80,9 @@ impl Work {
 
 fn run(cmd: &mut Command) -> Result<(Output, u128)> {
     let start = Instant::now();
-    let output = cmd.output()?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("starting {}: {e}", Path::new(cmd.get_program()).display()))?;
     let ns = start.elapsed().as_nanos();
     if ns == 0 {
         return Err("zero elapsed time".into());
@@ -109,6 +113,10 @@ fn csv(data: &str, header: &str) -> Result<Vec<Vec<f64>>> {
     if !lines.any(|s| s == header) {
         return Err(format!("missing CSV header {header}").into());
     }
+    let mut lines = lines.peekable();
+    if lines.peek().is_none() {
+        return Err("empty CSV table".into());
+    }
     let width = header.split(',').count();
     lines
         .map(|line| {
@@ -121,27 +129,54 @@ fn csv(data: &str, header: &str) -> Result<Vec<Vec<f64>>> {
         .collect()
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match benchmark() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("zams-bench: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn benchmark() -> Result<()> {
     let mut out = PathBuf::from("docs");
     let mut format = String::from("markdown");
     let mut warmup = 0usize;
     let mut repeats = 1usize;
     let mut tier_b = false;
     let mut verify = false;
-    let mut args = env::args().skip(1);
+    let mut args = zams_cli::env_compat::arguments()?.into_iter();
+    let mut seen = std::collections::BTreeSet::new();
     while let Some(arg) = args.next() {
+        if !seen.insert(arg.clone()) {
+            return Err(format!("repeated option {arg}").into());
+        }
         match arg.as_str() {
-            "--help" | "-h" => {
+            "--help" | "-h" if args.len() == 0 && seen.len() == 1 => {
                 println!("{HELP}");
                 return Ok(());
             }
-            "--out" => out = args.next().ok_or("expected directory")?.into(),
-            "--format" => format = args.next().ok_or("expected format")?,
-            "--warmup" => warmup = args.next().ok_or("expected warmup count")?.parse()?,
-            "--repeats" => {
-                repeats = args.next().ok_or("expected repeat count")?.parse()?;
-                if repeats == 0 {
+            "--out" => {
+                out = args
+                    .next()
+                    .filter(|path| !path.starts_with('-'))
+                    .ok_or("expected directory after --out")?
+                    .into();
+            }
+            "--format" => format = args.next().ok_or("expected value after --format")?,
+            "--warmup" | "--repeats" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("expected count after {arg}"))?;
+                let count = zams_cli::numeric::integer(&value)
+                    .map_err(|_| format!("invalid count for {arg}: {value:?}"))?;
+                if arg == "--warmup" {
+                    warmup = count;
+                } else if count == 0 {
                     return Err("--repeats must be positive".into());
+                } else {
+                    repeats = count;
                 }
             }
             "--tier-b" => tier_b = true,
@@ -149,9 +184,12 @@ fn main() -> Result<()> {
             _ => return Err(format!("unknown argument {arg}\n{HELP}").into()),
         }
     }
-    if !matches!(format.as_str(), "json" | "markdown") {
-        return Err("expected json or markdown".into());
+    if !matches!(format.as_str(), "json" | "csv" | "markdown") {
+        return Err("expected json, csv or markdown after --format".into());
     }
+    warmup
+        .checked_add(repeats)
+        .ok_or("--warmup + --repeats overflow")?;
     if verify {
         report::verify(&out)?;
         println!("Verified status.sha256");
@@ -167,7 +205,12 @@ fn main() -> Result<()> {
     drop(work);
     let faults = report::self_check();
     let (json, md) = report.publish(&out, faults)?;
-    print!("{}", if format == "json" { json } else { md });
+    let summary = match format.as_str() {
+        "json" => json,
+        "csv" => report.csv(),
+        _ => md,
+    };
+    print!("{summary}");
     if tier_b {
         if let Err(e) = predictive::benchmark(&out.join("tier-b")) {
             eprintln!("Tier-B predictive check failed (non-gating): {e}");
@@ -177,4 +220,22 @@ fn main() -> Result<()> {
         return Err("benchmark gate failed".into());
     }
     Ok(())
+}
+
+#[test]
+fn csv_requires_a_complete_finite_table_after_setup() {
+    let header = "source_value,v(out)";
+    let table = format!("setup\n{header}\n0,0\n1,0.5\n");
+    assert_eq!(csv(&table, header).unwrap(), [[0., 0.], [1., 0.5]]);
+    for bad in [
+        table.replace("setup", "OSDI: Fatal: bad model"),
+        table.replace(header, "source_value,v(in)"),
+        table.replace("1,0.5", "1"),
+        table.replace("1,0.5", "1,0.5,0"),
+        table.replace("0.5", "NaN"),
+        table.replace("0.5", "inf"),
+        format!("{header}\n"),
+    ] {
+        assert!(csv(&bad, header).is_err(), "{bad}");
+    }
 }

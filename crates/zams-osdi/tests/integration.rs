@@ -1524,6 +1524,25 @@ fn setup_evals(mut arena: OsdiArena) -> u64 {
 }
 
 #[test]
+fn cached_arenas_keep_distinct_snapshot_owners() {
+    let lib = open("certificate_faults").unwrap();
+    let cache = zams_osdi::QualificationCache::default();
+    let build = || {
+        lib.instance("mos4")
+            .unwrap()
+            .setup_cached(300., &[0, 1, GROUND, GROUND], 2, 300.15, 1e-12, &cache)
+            .unwrap()
+    };
+    let mut first = build();
+    let mut cached = build();
+    let mut image = first.snapshot();
+    assert!(cached.restore(&image).is_err());
+    cached.snapshot_states_into(&mut image);
+    cached.restore(&image).unwrap();
+    assert!(first.restore(&image).is_err());
+}
+
+#[test]
 fn every_cache_hit_witnesses_transient_stamp_and_rejects_faults() {
     let lib = open("certificate_faults").unwrap();
     let cache = zams_osdi::QualificationCache::default();

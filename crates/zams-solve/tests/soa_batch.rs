@@ -290,3 +290,38 @@ fn soa_retains_accepted_peak_missed_by_opaque_replay() -> Result<()> {
     assert_eq!(run(1)?, run(20)?);
     Ok(())
 }
+
+#[test]
+fn soa_diode_clamp_resolves_the_drive_peak_between_samples() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let vt = 0.02585;
+        let isat = 1e-14;
+        let current = 2.316e-3_f64;
+        let amplitude = vt * (current / isat).ln_1p();
+        let wave = AnalyticWaveform::parse("sin", &[0., amplitude, 1e6], 30e-9, 1e-6)?;
+        let src = b.voltage(input, GROUND, Source::Analytic(wave));
+        b.diode(input, GROUND, isat, vt);
+        let cfg = Config {
+            initial_step: 0.3e-9,
+            max_step: 500e-9,
+            method: Method::SpiceTrap,
+            osdi_workers: workers,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        let mark = sim.snapshot()?;
+        let peak = sim.peak_soa(src, GROUND, 1e-6)?;
+        assert!(peak.time_resolved && peak.value.abs() > 2e-3, "{peak:?}");
+        assert!((peak.value + current).abs() < 1e-12, "{peak:?}");
+        assert!((peak.time - 250e-9).abs() < 1e-15, "{peak:?}");
+        let hash = sim.trajectory_hash;
+        sim.restore(&mark)?;
+        sim.advance(1e-6)?;
+        assert_eq!(hash, sim.trajectory_hash);
+        Ok((bits(peak), hash))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

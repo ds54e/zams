@@ -51,6 +51,12 @@ pub(super) struct Artifact {
 }
 
 pub(super) fn build(flags: &BTreeMap<String, String>) -> Result<Artifact> {
+    build_cached(flags, false)
+}
+
+// Only an explicit compile may replace a corrupt artifact. Simulation must
+// still report a failed integrity check before loading any native code.
+fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifact> {
     let src = flags.get("--vams").ok_or("missing .vams input")?;
     let text = fs::read_to_string(src).map_err(|e| format!("{src}: {e}"))?;
     let opts = ElaborateOptions {
@@ -81,43 +87,96 @@ pub(super) fn build(flags: &BTreeMap<String, String>) -> Result<Artifact> {
     let cache = cache_dir(flags)?;
     fs::create_dir_all(&cache)?;
     let dir = cache.canonicalize()?.join(format!("{hash:016x}"));
-    if !dir.exists() {
-        // Publish the model, metadata and digest at once. Concurrent corner runs may compile the same source.
-        let stage = Scratch::in_dir(&cache)?;
-        fs::write(stage.0.join("model.va"), &va)?;
-        fs::write(stage.0.join("ams.toml"), &out.ams_toml)?;
-        let run = Command::new(&bin)
-            .current_dir(&stage.0)
-            .args(["--target_cpu", "generic", "model.va", "-o", "model.osdi"])
-            .output()
-            .map_err(|e| format!("running {}: {e}", bin.display()))?;
-        if !run.status.success() {
-            return Err(format!(
-                "openvaf-r failed ({}): {}",
-                run.status,
-                String::from_utf8_lossy(&run.stderr)
-            )
-            .into());
+    let artifact = Artifact {
+        path: dir.join("model.osdi"),
+        model: out.analog_ir.module_name,
+    };
+    let exists = || -> Result<bool> {
+        match dir.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
         }
-        let digest = osdi_sha256(&stage.0.join("model.osdi"))?;
-        fs::write(stage.0.join("model.osdi.sha256"), digest)?;
-        if let Err(e) = fs::rename(&stage.0, &dir) {
-            if !dir.is_dir() {
-                return Err(e.into());
+    };
+    let validate = |dir: &Path| -> Result<()> {
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(format!("invalid compile cache directory {}", dir.display()).into());
+        }
+        for name in ["model.osdi", "model.osdi.sha256", "model.va", "ams.toml"] {
+            let path = dir.join(name);
+            if !path
+                .symlink_metadata()
+                .map_err(|e| format!("cannot verify {}: {e}", path.display()))?
+                .is_file()
+            {
+                return Err(format!("invalid compile cache file {}", path.display()).into());
             }
         }
+        verify_osdi_digest(&dir.join("model.osdi"), true)?;
+        if fs::read_to_string(dir.join("model.va"))? != va
+            || fs::read_to_string(dir.join("ams.toml"))? != out.ams_toml
+        {
+            return Err(format!("inconsistent compile cache entry {}", dir.display()).into());
+        }
+        Ok(())
+    };
+    let hit = || -> Result<bool> {
+        if !exists()? {
+            return Ok(false);
+        }
+        match validate(&dir) {
+            Ok(()) => Ok(true),
+            Err(_) if repair => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    if hit()? {
+        return Ok(artifact);
     }
-    let path = dir.join("model.osdi");
-    verify_osdi_digest(&path, true)?;
-    if fs::read_to_string(dir.join("model.va"))? != va
-        || fs::read_to_string(dir.join("ams.toml"))? != out.ams_toml
-    {
-        return Err(format!("inconsistent compile cache entry {}", dir.display()).into());
+    // Serialize publishers for this key, then recheck in case a concurrent
+    // compile has already installed a good entry.
+    let lock = fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.with_extension("lock"))?;
+    lock.lock()?;
+    if hit()? {
+        return Ok(artifact);
     }
-    Ok(Artifact {
-        path,
-        model: out.analog_ir.module_name,
-    })
+    let stage = Scratch::in_dir(&cache)?;
+    fs::write(stage.0.join("model.va"), &va)?;
+    fs::write(stage.0.join("ams.toml"), &out.ams_toml)?;
+    let run = Command::new(&bin)
+        .current_dir(&stage.0)
+        .args(["--target_cpu", "generic", "model.va", "-o", "model.osdi"])
+        .output()
+        .map_err(|e| format!("running {}: {e}", bin.display()))?;
+    if !run.status.success() {
+        return Err(format!(
+            "openvaf-r failed ({}): {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        )
+        .into());
+    }
+    let digest = osdi_sha256(&stage.0.join("model.osdi"))?;
+    fs::write(stage.0.join("model.osdi.sha256"), digest)?;
+    // A successful compiler exit alone does not guarantee an intact
+    // generation. Check the staged sources and output before retiring anything.
+    validate(&stage.0)?;
+    if exists()? {
+        let retired = Scratch::in_dir(&cache)?;
+        let old = retired.0.join("old");
+        fs::rename(&dir, &old)?;
+        if let Err(e) = fs::rename(&stage.0, &dir) {
+            fs::rename(old, &dir)?;
+            return Err(e.into());
+        }
+    } else {
+        fs::rename(&stage.0, &dir)?;
+    }
+    Ok(artifact)
 }
 
 // A compile-cache hit always needs its sidecar. Standalone deck libraries
@@ -149,12 +208,21 @@ pub(super) fn osdi_sha256(path: &Path) -> Result<String> {
     )?))?)
 }
 
-pub(super) fn run(mut args: Vec<String>) -> Result<()> {
-    if args.first().is_some_and(|s| !s.starts_with('-')) {
-        args.insert(0, "--vams".into());
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    // Consume each flag with its value, even when the value ends in .vams.
+    // Normalize every positional input so duplicates use the --vams diagnostic.
+    let mut normalized = Vec::with_capacity(args.len() + 1);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg.starts_with('-') {
+            normalized.push(arg);
+            normalized.extend(args.next());
+        } else {
+            normalized.extend(["--vams".into(), arg]);
+        }
     }
     let Some(flags) = crate::parse_flags(
-        args,
+        normalized,
         &[
             "--vams",
             "--top",
@@ -167,6 +235,6 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
-    println!("{}", build(&flags)?.path.display());
+    println!("{}", build_cached(&flags, true)?.path.display());
     Ok(())
 }

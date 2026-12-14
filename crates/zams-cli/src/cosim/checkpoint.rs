@@ -38,10 +38,7 @@ pub(super) fn save_option(args: &mut Vec<String>) -> Result<Option<Save>> {
         .get(i + 1..i + 3)
         .filter(|v| v.iter().all(|s| !s.is_empty() && !s.starts_with('-')))
         .ok_or("--save-at requires a target in ps and a checkpoint file")?;
-    let target = operands[0]
-        .strip_suffix("ps")
-        .unwrap_or(&operands[0])
-        .parse::<u64>()?;
+    let target = zams_cli::numeric::whole_ps(&operands[0])?;
     let path = new_output("--save-at", &operands[1])?;
     args.drain(i..i + 3);
     Ok(Some(Save {

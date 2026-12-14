@@ -143,7 +143,7 @@ pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> 
     let fund = fundamental(deck, flags)?;
     let k = flags
         .get("--harmonics")
-        .map(|s| s.parse::<usize>())
+        .map(|s| crate::integer::<usize>(s))
         .transpose()?
         .unwrap_or_else(|| {
             deck.rf
@@ -176,12 +176,12 @@ pub(super) fn qp_lattice(deck: &LoadedDeck, flags: &Flags) -> Result<zams_solve:
     };
     if let Some((a, b)) = harmonics.split_once(',') {
         Ok(QpLattice::Box {
-            k1_max: a.trim().parse()?,
-            k2_max: b.trim().parse()?,
+            k1_max: crate::integer(a.trim())?,
+            k2_max: crate::integer(b.trim())?,
         })
     } else {
         Ok(QpLattice::Diamond {
-            order: harmonics.parse()?,
+            order: crate::integer(harmonics)?,
         })
     }
 }

@@ -103,28 +103,16 @@ fn engineering_literals_scale_before_rounding_and_reject_nonfinite_results() {
 }
 
 fn engineering_literal(s: &str) -> Option<f64> {
-    let i = s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
-    let suffix = s[i..].to_ascii_lowercase();
-    let power = if suffix.starts_with("mil") {
-        // One thousandth of an inch. Apply the exponent before rounding
-        // so even a large mantissa such as 1e310mil can be represented.
-        return Some(scale_decimal(&s[..i], -5).ok()? * 2.54);
-    } else if suffix.starts_with("meg") {
-        6
-    } else {
-        match suffix.as_bytes().first() {
-            Some(b't') => 12,
-            Some(b'g') => 9,
-            Some(b'k') => 3,
-            Some(b'm') => -3,
-            Some(b'u') => -6,
-            Some(b'n') => -9,
-            Some(b'p') => -12,
-            Some(b'f') => -15,
-            _ => return None,
-        }
-    };
-    scale_decimal(&s[..i], power).ok()
+    let (number, power, multiplier) = zams_cli::numeric::scale(s)?;
+    if power == 0 {
+        return None;
+    }
+    if multiplier == 1 {
+        return scale_decimal(number, power as i32).ok();
+    }
+    let (sign, raw) = s.split_at(usize::from(s.starts_with(['+', '-'])));
+    let (digits, exponent) = zams_cli::numeric::decimal(raw)?;
+    format!("{sign}{digits}e{exponent}").parse().ok()
 }
 
 #[cfg(test)]

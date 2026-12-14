@@ -10,6 +10,7 @@ pub(crate) struct RowAxis {
     pub origin: SourceLine,
     // Spectre device rows replace this source's DC value during lowering.
     pub dc_source: Option<String>,
+    pub dc_operating_points: bool,
     pub swept_analyses: BTreeSet<String>,
 }
 
@@ -40,6 +41,7 @@ impl RowAxis {
             rows: vec![],
             origin: origin.clone(),
             dc_source: None,
+            dc_operating_points: false,
             swept_analyses: BTreeSet::new(),
         })
     }

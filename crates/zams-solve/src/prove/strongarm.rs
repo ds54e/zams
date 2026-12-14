@@ -1,8 +1,43 @@
 //! Clocked StrongARM comparator driven by the Rust SAR controller.
-use super::{prove, Outcome, ProveConfig, ProveReport};
+use super::{run_experiment, Outcome, ProveConfig, ProveReport};
 use crate::sar_zoom::{SarZoomBoundary, SarZoomConfig, SarZoomController};
 use crate::vams::TransitionId;
 use crate::{error, Node, Result, Simulator, GROUND};
+
+impl ProveConfig {
+    /// Build an unshifted StrongARM proposal after replaying a zero-offset
+    /// failure. Both voltages must be from the same strobe and signed toward
+    /// the expected bit. Two unresolved voltages can still disagree in polarity.
+    pub fn for_nominal_failure(
+        seed: u64,
+        population: usize,
+        sar: SarZoomConfig,
+        resolution_v: f64,
+        solver_signed_v: f64,
+        oracle_signed_v: f64,
+    ) -> Result<Self> {
+        sar.validate()?;
+        if !resolution_v.is_finite()
+            || resolution_v < 0.
+            || ![solver_signed_v, oracle_signed_v]
+                .iter()
+                .all(|v| v.is_finite() && *v <= resolution_v)
+        {
+            return Err(error("nominal failure did not reproduce at the strobe"));
+        }
+        if solver_signed_v.partial_cmp(&0.) != oracle_signed_v.partial_cmp(&0.) {
+            return Err(error("nominal failure polarity mismatch"));
+        }
+        // The witness ends at the first failure. Noisy paths may pass that
+        // strobe, so keep both apertures of every bit for every proposal.
+        let bits = usize::from(sar.n_bits);
+        Ok(Self {
+            seed,
+            population,
+            shifts: vec![vec![0.; 2 * bits]; bits],
+        })
+    }
+}
 
 /// The supplied circuit starts in reset. Its clock repeats every `period_s`
 /// for the full conversion (extend the deck transient horizon accordingly).
@@ -65,7 +100,9 @@ impl StrongArmSar {
         sar_config.always_zoom_lsb_bits = sar_config.n_bits;
         let sar = SarZoomController::new(sar_config, input_v)?;
         let start = sim.time;
-        prove(sim, &sar, config, |sim, sar, stage, z| {
+        let deterministic = self.input_sigma_v == [0., 0.]
+            && (sim.config.white_noise_seed.is_none() || sim.config.noise_scale == 0.);
+        run_experiment(sim, &sar, config, deterministic, &|sim, sar, stage, z| {
             let (bit, _, differential) = sar
                 .pending_trial()?
                 .ok_or_else(|| error("completed SAR at prove stage"))?;

@@ -1,8 +1,12 @@
 //! Serialize the solver's elaborated primitives. A mismatch coordinate belongs
 //! to one physical instance, even when many instances share a subcircuit card.
 use super::{AxisRequest, Settings};
-use crate::Result;
-use std::{fmt::Write, sync::Arc};
+use crate::{spice_spelling, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    sync::Arc,
+};
 use zams_osdi::{abi, OsdiError, OsdiLibrary, ParamScope};
 use zams_solve::{adjoint::ScopedParam, ModelCard, SpiceDeck, SpiceElement};
 
@@ -160,11 +164,17 @@ impl WitnessDeck {
                 writeln!(w.text, ".option {key}={val}")?;
             }
         }
+        let mut model_names = BTreeSet::new();
         for (name, model) in &deck.models {
-            w.model(name, model, vec![])?;
+            let flat = spice_spelling(name);
+            if !model_names.insert(flat.clone()) {
+                return Err(format!("ambiguous flattened model {flat}").into());
+            }
+            w.model(&flat, model, vec![])?;
         }
         for (node, val) in &deck.ic {
-            writeln!(w.text, ".ic v({node})={val:e}")?;
+            let canonical = crate::probe_name(deck, node)?;
+            writeln!(w.text, ".ic v({})={val:e}", spice_spelling(canonical))?;
         }
         // As in the simulator, the deck's pre_osdi paths name trusted native code.
         let libs = deck
@@ -176,7 +186,27 @@ impl WitnessDeck {
         let mut matched = vec![false; mismatch.requests.len()];
         let mut instance = 0;
         let mut private_id = 0;
+        // A flattened terminal is one SPICE identifier. Decode each path
+        // component once, without shorting distinct paths that print alike.
+        let mut terminals = BTreeMap::new();
+        let mut devices = BTreeSet::new();
         for e in deck.elements() {
+            let mut nodes = Vec::with_capacity(e.nodes.len());
+            for node in &e.nodes {
+                let flat = spice_spelling(node);
+                let original = *terminals.entry(flat.clone()).or_insert(node);
+                if original != node {
+                    return Err(
+                        format!("ambiguous flattened terminals {original} and {node}").into(),
+                    );
+                }
+                nodes.push(flat);
+            }
+            let nodes = nodes.join(" ");
+            let device = spice_spelling(&e.name);
+            if !devices.insert(device.clone()) {
+                return Err(format!("ambiguous flattened device {device}").into());
+            }
             if matches!(e.kind, 'n' | 'm') {
                 let (model, params) = e.args.split_first().ok_or("missing OSDI model")?;
                 let card = deck
@@ -193,12 +223,12 @@ impl WitnessDeck {
                     .into_iter()
                     .partition(|axis| axis.spec.scope == ParamScope::Model);
                 let name = if model_shifts.is_empty() {
-                    model.clone()
+                    spice_spelling(model)
                 } else {
                     let private = loop {
                         let candidate = format!("margin_model_{private_id}");
                         private_id += 1;
-                        if !deck.models.contains_key(&candidate) {
+                        if !model_names.contains(&candidate) {
                             break candidate;
                         }
                     };
@@ -210,7 +240,7 @@ impl WitnessDeck {
                 } else {
                     'n'
                 };
-                write!(w.text, "{prefix}.{} {} {name}", e.name, e.nodes.join(" "))?;
+                write!(w.text, "{prefix}.{device} {nodes} {name}")?;
                 for [key, val] in params.as_chunks::<2>().0 {
                     if !instance_shifts.iter().any(|axis| axis.spec.name == *key) {
                         write!(w.text, " {key}={val}")?;
@@ -222,7 +252,7 @@ impl WitnessDeck {
                 }
                 instance += 1;
             } else {
-                write!(w.text, "{}.{} {}", e.kind, e.name, e.nodes.join(" "))?;
+                write!(w.text, "{}.{device} {nodes}", e.kind)?;
                 match (e.kind, e.args.as_slice()) {
                     ('v' | 'i', [wave, offset, amplitude, rest @ ..]) if wave == "sin" => {
                         // ngspice defaults a zero or omitted frequency to 1/TSTOP.
@@ -243,7 +273,38 @@ impl WitnessDeck {
                     ('c', [value]) if cap_scale != 1. => {
                         write!(w.text, " {:e}", crate::expr::scalar(value)? * cap_scale)?
                     }
-                    ('s' | 'd', [_]) | ('r' | 'c' | 'l' | 'v' | 'i', _) => {
+                    ('d', [model, params @ ..]) if deck.models.contains_key(model) => {
+                        write!(w.text, " {}", spice_spelling(model))?;
+                        let (pairs, rest) = params.as_chunks::<2>();
+                        if !rest.is_empty() {
+                            return Err(format!("incomplete diode parameter on {}", e.name).into());
+                        }
+                        let mut seen = BTreeSet::new();
+                        for [key, value] in pairs {
+                            // Validate before omitting OFF=0, which would
+                            // otherwise hide duplicate flags on replay.
+                            if !seen.insert(key) {
+                                return Err(format!(
+                                    "duplicate diode parameter {key} on {}",
+                                    e.name
+                                )
+                                .into());
+                            }
+                            // The solver normalizes bare OFF to a numeric pair.
+                            // ngspice accepts it only as a flag.
+                            if key == "off" {
+                                match crate::expr::scalar(value)? {
+                                    0. => (),
+                                    1. => w.text.push_str(" off"),
+                                    _ => return Err("diode OFF must be zero or one".into()),
+                                }
+                            } else {
+                                write!(w.text, " {key}={value}")?;
+                            }
+                        }
+                    }
+                    ('s', [model]) => write!(w.text, " {}", spice_spelling(model))?,
+                    ('d', [] | [_, _]) | ('r' | 'c' | 'l' | 'v' | 'i', _) => {
                         write!(w.text, " {}", e.args.join(" "))?
                     }
                     _ => {

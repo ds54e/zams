@@ -438,6 +438,44 @@ fn sg13g2_psp103_mixer_vs_shooting_time_average(
 }
 
 #[test]
+fn standalone_matched_nport_pnoise_includes_thermal_emission() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    let r = 50.;
+    b.resistor(out, GROUND, r);
+    b.current(GROUND, out, tone(0., 1e-3, 0.)?);
+    let matched = crate::passive::PassiveModel::from_modes(vec![0.], vec![0.], vec![])?;
+    b.passive_nport(&[(out, GROUND, r)], matched.into())?;
+    let sim = Simulator::new(b.build()?, Config::default(), vec![], true)?;
+    let config = Shooting {
+        period: T,
+        max_newton: 3,
+        atol: 1e-9,
+        rtol: 1e-7,
+    };
+    let run = |workers| -> Result<_> {
+        sim.circuit.set_osdi_workers(workers);
+        let orbit = ForcedOrbit::shoot(&sim, config)?;
+        let samples: Vec<_> = orbit.samples().collect();
+        assert_eq!(samples[0].1, samples.last().unwrap().1);
+        assert_eq!(samples.last().unwrap().0, T);
+        let hz = F0 / 4.;
+        let pt = orbit.pnoise(hz, out, NoiseReadout::TimeAverage, |_, _| Ok(vec![]))?;
+        assert!(orbit
+            .pnoise(hz, out, NoiseReadout::Sampled, |_, _| Ok(vec![]))
+            .is_err());
+        // The load is noiseless in this callback. The matched port alone
+        // contributes kT of available noise power into it.
+        close(pt, KB * TEMP * r, 1e-10);
+        let total = orbit.pnoise_devices(hz, out, NoiseReadout::TimeAverage)?;
+        close(total, 2. * KB * TEMP * r, 1e-10);
+        Ok([pt.to_bits(), total.to_bits()])
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn matched_nport_and_rlgc_fold_signed_bosma_covariance() -> Result<()> {
     use crate::passive::{PassiveModel, RlgcLine};
     use std::sync::Arc;

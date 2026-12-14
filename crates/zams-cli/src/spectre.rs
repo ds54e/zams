@@ -5,6 +5,7 @@ mod dcmatch;
 pub(crate) use dcmatch::MatchCard;
 mod front;
 mod input;
+pub(crate) use input::spice_alter_header;
 mod laplace;
 mod mos;
 mod mtline;
@@ -199,8 +200,11 @@ pub struct Template {
     variants: Vec<Template>,
     pub(super) statistics: Option<std::sync::Arc<statistics::Statistics>>,
     pub(super) rows: Option<crate::rows::RowAxis>,
+    pub(super) dc_values: Option<std::sync::Arc<crate::rows::RowAxis>>,
     pub(super) mismatch: MatchCard,
     pub(super) sampling: Option<sampling::Layout>,
+    pub(super) dc_list: Option<(String, String, SourceLine)>,
+    pub(super) measurements: Vec<(String, SourceLine)>,
     sp: Option<SpAnalysis>,
     dc_grids: Vec<DcGrid>,
     envlp_tags: Vec<String>,
@@ -237,6 +241,14 @@ fn compile_solver(text: &str, dir: &Path, origins: &[Option<SourceLine>]) -> Res
 }
 
 impl Template {
+    // Only a standalone DC analysis can continue between these rows. MC,
+    // mismatch and nested sweeps still need independently elaborated corners.
+    pub(super) fn continue_dc_source(&mut self) {
+        if self.variants.is_empty() && self.rows.as_ref().is_some_and(|r| r.dc_operating_points) {
+            self.dc_values = self.rows.take().map(std::sync::Arc::new);
+        }
+    }
+
     pub fn read(
         src: &str,
         path: &Path,
@@ -246,7 +258,7 @@ impl Template {
         if !input::detected(src, path) {
             return Ok(false);
         }
-        let flat = input::read(src, path, dir, &mut cards.inputs)?;
+        let mut flat = input::read(src, path, dir, &mut cards.inputs)?;
         let analysis = cards.analysis.clone();
         // Older decks use DC sweep blocks to select mismatch bias points.
         let wanted = match analysis.as_deref() {
@@ -257,6 +269,18 @@ impl Template {
             }
             other => other,
         };
+        let runs =
+            crate::cards::take_control_runs(&mut flat.lines, &flat.control_blocks, |l| &l.text);
+        if wanted == Some("tran") && !runs.is_empty() {
+            cards.has_control_output = runs.iter().any(|run| run.len() > 1);
+            for (ordinal, run) in runs.into_iter().enumerate() {
+                let mut lines = flat.lines.clone();
+                lines.extend(run);
+                Self::read_lines(lines, dir, None, Some(ordinal), wanted, cards)?;
+            }
+            return Ok(true);
+        }
+        flat.lines.extend(runs.into_iter().flatten());
         if !flat.conditions.path.is_empty() {
             structural::compile(src, path, dir, wanted, flat, cards)?;
         } else if flat.lines.iter().any(alter::is_alter) {
@@ -293,10 +317,16 @@ impl Template {
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         let (mismatch, has_match) = dcmatch::take(&mut lines, wanted)?;
         changed |= has_match;
-        // A Spectre statistics file can drive an otherwise SPICE foundry
-        // library. Keep the CLI's native bin and OSDI routing in that case.
+        let spice_list = rows.is_none()
+            && lines.iter().any(|line| {
+                let (cmd, args) = split(&line.text);
+                line.spice && crate::front::dc_list_args(cmd, args).is_some()
+            });
+        // Keep SPICE-only list sweeps on the same path as ordinary SPICE
+        // decks, including behavioral sources and resistances. Spectre
+        // statistics can likewise drive a SPICE foundry library.
         if epoch.is_none()
-            && (cards.statistics.is_some() || has_match)
+            && (cards.statistics.is_some() || has_match || spice_list)
             && lines.iter().any(|l| l.spice)
             && lines
                 .iter()
@@ -413,9 +443,35 @@ impl Template {
         let mut names = BTreeMap::new();
         let mut bindings = BTreeMap::new();
         let mut files = pwl::Files::default();
+        let mut dc_list = None;
+        let mut measurements = Vec::new();
         let shadowed_dc = declarations.shadowed_dc(lines)?;
         for (index, line) in lines.iter().enumerate() {
             if shadowed_dc.contains(&index) {
+                changed = true;
+                continue;
+            }
+            let (name, args) = split(&line.text);
+            if let Some((source, fields)) = crate::front::dc_list_args(name, args) {
+                // The solver accepts stepped .dc cards only. Bind list expressions
+                // alongside .meas once the parameters for this point are known.
+                if !declarations.top_level(index) {
+                    return Err(format!("{}: expected a top-level {name}", line.origin).into());
+                }
+                if dc_list.is_some() {
+                    return Err(format!("{}: multiple .dc analysis cards", line.origin).into());
+                }
+                dc_list = Some((source.to_owned(), fields.to_owned(), line.origin.clone()));
+                changed = true;
+                continue;
+            }
+            if name.eq_ignore_ascii_case(".meas") || name.eq_ignore_ascii_case(".measure") {
+                // Measurements are CLI observers. Bind them after the solver
+                // resolves the parameters for this sweep point.
+                if !declarations.top_level(index) {
+                    return Err(format!("{}: expected a top-level {name}", line.origin).into());
+                }
+                measurements.push((args.to_owned(), line.origin.clone()));
                 changed = true;
                 continue;
             }
@@ -427,7 +483,6 @@ impl Template {
                 crate::front::normalize_mils(&mut card);
                 changed |= card.text != line.text;
                 changed |= crate::cards::normalize_dc_voltage_unit(&mut card.text);
-                let (name, args) = split(&line.text);
                 if name.eq_ignore_ascii_case(".trannoise") {
                     card.text = crate::sim::noise::spice_options(args, |_, raw| Ok(raw.to_owned()))
                         .map_err(|e| located(Some(&line.origin), e))?;
@@ -565,12 +620,15 @@ impl Template {
             variants: vec![],
             statistics: None,
             rows: None,
+            dc_values: None,
             row_text: rows.then(|| RowText {
                 inner: text,
                 devices: device_text,
                 dir: dir.into(),
             }),
             sampling: None,
+            dc_list,
+            measurements,
             mismatch: MatchCard::default(),
             inner,
             sp: declarations.sp,
@@ -1038,7 +1096,14 @@ impl Template {
         match self.names.get(&line)? {
             InstanceName::Inline => Some(name.rsplit_once('.')?.0.to_owned()),
             InstanceName::Renamed(internal, external) => {
-                Some(format!("{}{external}", name.strip_suffix(internal)?))
+                // The solver escapes each component during expansion. Replace
+                // only the lowered leaf, preserving the instance path verbatim.
+                let internal = zams_solve::escape_spice_name(internal);
+                let external = zams_solve::escape_spice_name(external);
+                Some(format!(
+                    "{}{external}",
+                    name.strip_suffix(internal.as_ref())?
+                ))
             }
         }
     }

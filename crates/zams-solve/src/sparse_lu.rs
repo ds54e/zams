@@ -51,6 +51,21 @@ impl CscPattern {
         self.col_ptr[j]..self.col_ptr[j + 1]
     }
 
+    // For a reciprocal island the columns are also its KCL rows.
+    // Use the current numeric stamp, including after a refactor.
+    pub(crate) fn weak_reference_warning(
+        &self,
+        values: &[f64],
+        diagonal: &mut [f64],
+        queue: &mut [f64],
+    ) -> bool {
+        crate::linear::weak_reference_warning(
+            |j| self.column(j).map(|s| (self.row_idx[s], values[s])),
+            diagonal,
+            queue,
+        )
+    }
+
     /// CSR columns may be unsorted. Each coordinate must have one declared slot.
     pub fn from_csr(n: usize, row_ptr: &[usize], col_idx: &[usize]) -> Result<PatternMap> {
         check_offsets(n, row_ptr, col_idx.len())?;
@@ -258,7 +273,13 @@ pub(crate) fn dc_blocks(matrix: &Matrix) -> Result<Vec<Vec<(usize, usize)>>> {
 // Use the live nonzeros, not a union of all possible Newton stamps. In
 // particular a zero coupling must not merge two unrelated RHS norms.
 #[cold]
-pub(crate) fn verify_blocks(a: &Matrix, b: &[f64], x: &[f64], residual: &[f64]) -> Result<()> {
+pub(crate) fn verify_blocks(
+    a: &Matrix,
+    b: &[f64],
+    x: &[f64],
+    residual: &[f64],
+    referenced: &[crate::linear::Reference],
+) -> Result<()> {
     let mut local = vec![NONE; a.dim()];
     for pairs in dc_blocks(a)? {
         let n = pairs.len();
@@ -307,9 +328,13 @@ pub(crate) fn verify_blocks(a: &Matrix, b: &[f64], x: &[f64], residual: &[f64]) 
             rmax = rmax.max(residual[i].abs() * d);
             bmax = bmax.max(rhs[k].abs() * d);
         }
-        // An exact solution is a consistency certificate even at numerical
-        // rank loss. A scaled residual that rounded to zero is not.
-        if rmax == 0. && pairs.iter().all(|&(i, _)| residual[i] == 0.) {
+        use crate::linear::Reference;
+        let weak_tie = pairs
+            .iter()
+            .any(|&(i, _)| matches!(referenced[i], Reference::WeakTie(_)));
+        // Away from weak cuts an exact solution certifies consistency
+        // even at numerical rank loss. Check before scaling can underflow.
+        if !weak_tie && rmax == 0. && pairs.iter().all(|&(i, _)| residual[i] == 0.) {
             continue;
         }
         let relative = rmax / bmax;
@@ -339,10 +364,37 @@ pub(crate) fn verify_blocks(a: &Matrix, b: &[f64], x: &[f64], residual: &[f64]) 
             });
             (norm * inv).recip()
         };
+        // A one-way load outside this block can prevent restoring its
+        // common voltage. Only exempt nodes verified on the full stamp.
+        let grounded = pairs.iter().all(|&(i, j)| {
+            referenced[i] == Reference::Restored && referenced[j] == Reference::Restored
+        });
+        // The Schur warning triggers refinement, even for resolvable
+        // resistor ties. Estimate worst-case drift across an unrestored
+        // cut in equilibrated units. The inverse bound covers the block,
+        // but each weak island has its own voltage scale, even when several
+        // islands share the same irreducible block.
+        let unresolved_cut = weak_tie && {
+            let mut residual_norm = 0.;
+            let mut scales_by_island = std::collections::BTreeMap::new();
+            for (k, &(i, j)) in pairs.iter().enumerate() {
+                residual_norm += residual[i].abs() * scales.row_scale[k];
+                if let Reference::WeakTie(root) = referenced[j] {
+                    *scales_by_island.entry(root).or_insert(0.) += x[j].abs() / scales.col_scale[k];
+                }
+            }
+            let drift = residual_norm / (norm * rcond);
+            rcond <= 2. * crate::linear::rank_threshold(n)
+                || !drift.is_finite()
+                || scales_by_island
+                    .values()
+                    .any(|&scale| drift > crate::linear::RELATIVE_LIMIT * scale)
+        };
         // At numerical rank loss even a small incompatibility can drive a
         // huge null-space component. Away from rank loss a small backward
         // error is sufficient unless both conditioning and RHS residual fail.
-        if rcond <= crate::linear::rank_threshold(n)
+        if unresolved_cut
+            || (!grounded && rcond <= crate::linear::rank_threshold(n))
             || (rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT)
         {
             return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
@@ -611,6 +663,10 @@ impl GpLu {
 
 impl<T: Scalar> GilbertPeierls<T> {
     fn factor_loaded(&mut self) -> Result<()> {
+        self.factor_with_pivots::<false>()
+    }
+
+    fn factor_with_pivots<const REQUIRE_MAX: bool>(&mut self) -> Result<()> {
         let _stage = crate::profiling::Stage::Factor.enter();
         self.valid = false;
         self.check_pivot.fill(false);
@@ -623,7 +679,7 @@ impl<T: Scalar> GilbertPeierls<T> {
         self.x.fill(T::default());
         let mut ratio = 1_f64;
         for k in 0..self.ordered.n {
-            match self.factor_column(k) {
+            match self.factor_column::<REQUIRE_MAX>(k) {
                 Ok(r) => {
                     self.pivot_ratio[k] = r;
                     ratio = ratio.min(r);
@@ -724,7 +780,10 @@ impl<T: Scalar> GilbertPeierls<T> {
         }
     }
 
-    fn factor_column(&mut self, k: usize) -> std::result::Result<f64, &'static str> {
+    fn factor_column<const REQUIRE_MAX: bool>(
+        &mut self,
+        k: usize,
+    ) -> std::result::Result<f64, &'static str> {
         self.dfs_reach(k);
         self.scatter_column(k);
         let mut best = NONE;
@@ -750,7 +809,10 @@ impl<T: Scalar> GilbertPeierls<T> {
         if max == 0. {
             return Err("singular sparse pivot");
         }
-        let pivot = if self.inv_row_perm[k] == NONE && healthy(self.x[k], max) {
+        let pivot = if self.inv_row_perm[k] == NONE
+            && healthy(self.x[k], max)
+            && (!REQUIRE_MAX || self.x[k].abs() == max)
+        {
             k
         } else {
             best
@@ -824,14 +886,58 @@ impl<T: Scalar> GilbertPeierls<T> {
     }
 }
 
+impl ComplexGpLu {
+    // The matched diagonal may be a locally acceptable pivot through an
+    // entire gain loop while the last U column grows exponentially. Check
+    // growth against each original column (MNA columns have different units)
+    // before using the factors for any forward or transpose sweep readout.
+    pub(crate) fn factor_frequency(&mut self, values: &[crate::Complex64]) -> Result<()> {
+        let result = if self.valid {
+            self.refactor(values).map(|_| ())
+        } else {
+            self.factor(values)
+        };
+        if result.is_err() {
+            // Growth may already have overflowed. Revalidate the input
+            // before retrying in case the failure was in load itself.
+            self.load(values)?;
+        } else if self.stats.min_pivot_ratio == 1. || !self.excessive_growth() {
+            return Ok(());
+        }
+        self.factor_with_pivots::<true>()?;
+        self.stats.repivots += 1;
+        Ok(())
+    }
+
+    fn excessive_growth(&self) -> bool {
+        (0..self.ordered.n).any(|k| {
+            let scale = self.values[self.ordered.column(k)]
+                .iter()
+                .fold(0_f64, |m, a| m.max(a.abs()));
+            // Repivot before growth can amplify roundoff past the
+            // backward-error budget. Leave well-scaled factors unchanged.
+            let limit = scale * (crate::linear::BACKWARD_LIMIT / f64::EPSILON);
+            self.u_diag[k].abs() > limit || self.u.column(k).iter().any(|&(_, u)| u.abs() > limit)
+        })
+    }
+}
+
+// For a weakly grounded resistor pair with branch g and shunt t, the
+// final pivot is about t while rcond is about t/(4g). Let the block
+// check decide rank throughout that gap, regardless of the pivot order.
+fn pivot_warning_threshold(n: usize) -> f64 {
+    4. * crate::linear::rank_threshold(n)
+}
+
 impl GpLu {
     // A pivot may be healthy relative to the *remaining* column even
     // when elimination cancelled every significant bit of that column.
-    fn rank_warning(&self) -> bool {
+    fn rank_warning(&self, n: usize) -> bool {
         self.u_diag.iter().enumerate().any(|(k, p)| {
-            self.u.column(k).iter().any(|&(_, u)| {
-                p.abs() <= crate::linear::rank_threshold(self.u_diag.len()) * u.abs()
-            })
+            self.u
+                .column(k)
+                .iter()
+                .any(|&(_, u)| p.abs() <= pivot_warning_threshold(n) * u.abs())
         })
     }
 
@@ -851,6 +957,8 @@ impl GpLu {
         assert_eq!(orig_pattern.n, self.ordered.n);
         assert_eq!(orig_values.len(), orig_pattern.row_idx.len());
         assert_eq!(residual.len(), self.ordered.n);
+        let warning = self.rank_warning(orig_pattern.n)
+            || orig_pattern.weak_reference_warning(orig_values, work, residual);
         x.copy_from_slice(rhs);
         self.solve(x, work);
         for step in 0..=2 {
@@ -899,17 +1007,19 @@ impl GpLu {
                     eta = eta.max(r.abs() / scale);
                 }
             }
-            if step == 2 || (eta <= 1e-13 && !excessive) {
-                if excessive || self.rank_warning() {
+            let retry = warning && step == 0 && eta > 0.;
+            if step == 2 || (!retry && eta <= 1e-13 && !excessive) {
+                if excessive || warning {
                     let mut live = Matrix::new(orig_pattern.n);
                     for j in 0..orig_pattern.n {
                         for s in orig_pattern.column(j) {
                             live.add(orig_pattern.row_idx[s], j, orig_values[s]);
                         }
                     }
-                    if verify_blocks(&live, rhs, x, residual).is_err() {
-                        return f64::INFINITY;
-                    }
+                    // A weak reference may require a common voltage
+                    // correction. Return the error of the corrected solution.
+                    return crate::linear::verify_live_into(&live, rhs, x, residual)
+                        .unwrap_or(f64::INFINITY);
                 }
                 return eta;
             }
@@ -1094,6 +1204,29 @@ mod tests {
         assert!(lu.refactor(&[Z::default(); 4]).is_err());
         a[0].im = f64::NAN;
         assert!(lu.factor(&a).is_err());
+    }
+
+    #[test]
+    fn frequency_refactor_repivots_only_on_excessive_growth() -> Result<()> {
+        use crate::Complex64 as Z;
+        // A cyclic chain whose gain increases with frequency. Every
+        // diagonal remains above the local pivot threshold at both points.
+        let n = 51;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).map(|i| 2 * i).collect(),
+            row_idx: (0..n).flat_map(|i| [i, (i + 1) % n]).collect(),
+        };
+        let mut lu = ComplexGpLu::analyze(&pattern)?;
+        for (gain, repivots) in [(1.1, 0), (3., 1)] {
+            let a = [Z::new(1., 0.), Z::new(0., gain)].repeat(n);
+            lu.factor_frequency(&a)?;
+            assert_eq!(lu.stats().repivots, repivots);
+            let mut x = vec![Z::new(1., gain); n];
+            lu.solve(&mut x, &mut vec![Z::default(); n]);
+            assert!(x.iter().all(|&z| (z - Z::new(1., 0.)).abs() < 1e-12));
+        }
+        Ok(())
     }
 
     fn bits(factor: &Columns) -> Vec<(usize, u64)> {

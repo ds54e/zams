@@ -36,8 +36,14 @@ fn trace(deck: &SpiceDeck, seed: Option<u64>) -> Result<[f64; 4]> {
     let mut builder = unsafe { deck.circuit_builder()? };
     builder.current(GROUND, GROUND, Source::Pwl(marks));
     let mut sim = Simulator::new(builder.build()?, config, vec![], true)?;
-    let p = sim.circuit.node("xafe.xcomp.qp").ok_or("missing KT5 qp")?;
-    let n = sim.circuit.node("xafe.xcomp.qn").ok_or("missing KT5 qn")?;
+    let p = sim
+        .circuit
+        .node("xafe.xcomp.qp")
+        .ok_or("missing comparator node xafe.xcomp.qp")?;
+    let n = sim
+        .circuit
+        .node("xafe.xcomp.qn")
+        .ok_or("missing comparator node xafe.xcomp.qn")?;
     let mut values = [0.; 4];
     for (out, time) in values.iter_mut().zip(STROBES) {
         sim.advance(time)
@@ -55,7 +61,7 @@ pub(super) fn input_sigma(template: &WitnessDeck, workers: usize) -> Result<f64>
     if nominal.lines().filter(|l| l.starts_with(card)).count() != 1
         || nominal.contains("dbeta_input_drive")
     {
-        return Err("expected a unique KT5 input source on vin_ext".into());
+        return Err("expected a unique input source on vin_ext".into());
     }
     let shifted = nominal.replace(
         card,

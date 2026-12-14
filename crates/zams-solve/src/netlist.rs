@@ -1,5 +1,6 @@
 //! Line-oriented SPICE subset. S accepts Ron Roff Vt Vh inline or a SW
-//! model. D accepts IS and thermal voltage inline or a named junction model
+//! model. W senses a branch current with a CSW model.
+//! D accepts IS and thermal voltage inline or a named junction model
 //! with area and sidewall geometry. A named semiconductor C model combines
 //! area and perimeter capacitance at the deck temperature.
 //! T accepts four differential terminals and Z0 with TD or F and optional NL.
@@ -90,7 +91,21 @@ fn parse_number(
 }
 const SOURCE_KEYWORDS: &[&str] = &["dc", "pwl", "pulse", "sin", "exp", "sffm", "am"];
 
-fn source(w: &[&str], (step, stop): (f64, f64)) -> Result<Source> {
+fn is_waveform(s: &str) -> bool {
+    SOURCE_KEYWORDS[1..]
+        .iter()
+        .any(|w| s.eq_ignore_ascii_case(w))
+}
+
+fn source(builder: &mut CircuitBuilder, w: &[&str], (step, stop): (f64, f64)) -> Result<Source> {
+    let bias = w.strip_prefix(&["dc"]).unwrap_or(w);
+    let w = match bias {
+        [v, wave, ..] if is_waveform(wave) => {
+            builder.set_next_source_bias(number(v)?)?;
+            &bias[1..]
+        }
+        _ => w,
+    };
     match w {
         [v] | ["dc", v] => Ok(Source::Dc(number(v)?)),
         [name @ ("sin" | "exp" | "sffm" | "am"), args @ ..] => {
@@ -156,13 +171,41 @@ fn branch_switch_option(value: &str) -> Result<bool> {
     }
 }
 
-fn add_switch(b: &mut CircuitBuilder, name: &str, branch: bool, s: Switch) {
+fn add_switch(b: &mut CircuitBuilder, name: &str, branch: bool, s: Switch) -> usize {
     if branch {
-        let (_, row) = b.branch_switch(s);
+        let (index, row) = b.branch_switch(s);
         b.branches.insert(name.to_owned(), row);
+        index
     } else {
-        b.switch(s);
+        b.switch(s)
     }
+}
+
+fn current_switch(
+    model: Option<&ModelCard>,
+    p: crate::Node,
+    n: crate::Node,
+    state: &[&str],
+) -> Result<Switch> {
+    let card = model
+        .filter(|c| c.model_type == "csw")
+        .ok_or_else(|| error("expected CSW model"))?;
+    let on = match state {
+        [] => false,
+        [s] if s.eq_ignore_ascii_case("off") => false,
+        [s] if s.eq_ignore_ascii_case("on") => true,
+        _ => return Err(error("expected W switch ON or OFF")),
+    };
+    Ok(Switch {
+        p,
+        n,
+        ron: card.get("ron", 1.),
+        roff: card.get("roff", 1e12),
+        threshold: card.get("it", 0.),
+        hysteresis: card.get("ih", 0.),
+        on,
+        control: None,
+    })
 }
 
 /// Select SPICE cards in lexical order. Predicates in disabled branches are lazy.
@@ -404,7 +447,7 @@ fn stamp_diode<'a>(
             let tnom = get("tnom", temperatures.map_or(27., |t| t.1));
             let vt = get("n", 1.) * K_OVER_Q * (tnom + 273.15);
             let mut model = diode_model(get("is", 1e-14), vt, |k| card.value(k))?;
-            model.foundry = Some(crate::FoundryDiodeModel {
+            let process = crate::FoundryDiodeModel {
                 area: pget("area", get("area", 1.)),
                 pj: pget("pj", get("pj", 0.)),
                 multiplier: pget("m", 1.),
@@ -433,7 +476,35 @@ fn stamp_diode<'a>(
                 tphp: get("tphp", 0.),
                 trs: get("trs", 0.),
                 trs2: get("trs2", 0.),
-            });
+            };
+            model.foundry = Some(process);
+            // LEVEL=1 and positive geometry alone still describe one
+            // Shockley junction. Retain model-card units for sensitivities.
+            let area = process.area * process.multiplier;
+            if process.level == 1
+                && process.area > 0.
+                && process.multiplier > 0.
+                && area.is_finite()
+                && area > 0.
+                && model.isat > 0.
+                && model.breakdown.is_none()
+                && !instance.contains_key("pj")
+                && card.numeric.iter().all(|(k, _)| {
+                    BASIC_DIODE_PARAMETERS.contains(&k.as_str())
+                        || matches!(k.as_str(), "level" | "area")
+                })
+            {
+                let nominal = tnom + 273.15;
+                let kelvin = temperatures.map_or(27., |t| t.0) + 273.15;
+                if nominal <= 0. || kelvin <= 0. || vt <= 0. {
+                    return Err(error("invalid diode temperature scaling"));
+                }
+                let log_scale =
+                    process.log_saturation_scale(kelvin, nominal, vt / (K_OVER_Q * nominal));
+                builder.temperature_scaled_diode(p, n, model, (kelvin, nominal), log_scale)?;
+                builder.record_sens_diode(name, model.capacitance);
+                return Ok(());
+            }
             return builder.diode_model(p, n, model);
         }
     } else if !matches!(params, [] | [_, _]) {
@@ -446,12 +517,11 @@ fn stamp_diode<'a>(
     let kelvin = temp + 273.15;
     let (nominal_is, vt_nom) = match params {
         [isat, vt] => (number(isat)?, number(vt)?),
-        [] => (1e-14, 0.02585),
         _ => {
             // Preserve the legacy compact Shockley default. The avalanche
             // slope needs the full thermal voltage even at the default 27 C.
             let thermal_voltage = if temperatures.is_none()
-                && card.is_some_and(|c| c.value("tnom").is_none() && c.value("bv").is_none())
+                && card.is_none_or(|c| c.value("tnom").is_none() && c.value("bv").is_none())
             {
                 0.02585
             } else {
@@ -529,6 +599,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
     let mut ic = vec![];
     let grouped_cards = ['q', 't', 'o', 'd', 'c', 'l'];
+    let mut control = false;
     let lines: Vec<_> = input
         .lines()
         .map(|s| {
@@ -539,7 +610,19 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 .to_ascii_lowercase()
         })
         .map(|s| {
-            if s.starts_with(grouped_cards)
+            // This reader builds only a circuit. Preserve physical line
+            // numbers while omitting the control block from both passes.
+            match s.split_whitespace().next() {
+                Some(".control") => control = true,
+                Some(".endc") => {
+                    control = false;
+                    return String::new();
+                }
+                _ => (),
+            }
+            if control {
+                String::new()
+            } else if s.starts_with(grouped_cards)
                 || matches!(s.split_whitespace().next(), Some(".param" | ".model"))
             {
                 s
@@ -556,6 +639,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut branch_switch = false;
     let mut params = expr::Definitions::new();
     let mut gmin = 1e-12;
+    let mut abstol = 1e-12;
     let mut temp = None;
     let mut tnom = None;
     for s in &lines {
@@ -574,7 +658,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         if matches!(w.first(), Some(&".option" | &".options")) {
             let mut options = &w[1..];
             while let [key, tail @ ..] = options {
-                let needs_value = matches!(*key, "switch" | "temp" | "tnom" | "scale" | "gmin");
+                let needs_value = matches!(
+                    *key,
+                    "switch" | "temp" | "tnom" | "scale" | "gmin" | "abstol"
+                );
                 let (value, rest) = match tail {
                     ["=", value, rest @ ..] if *key != "=" && *value != "=" => (value, rest),
                     [value, rest @ ..] if needs_value && *value != "=" => (value, rest),
@@ -590,6 +677,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     "switch" => branch_switch = branch_switch_option(value)?,
                     "temp" => temp = Some(number(value)?),
                     "gmin" => gmin = number(value)?,
+                    "abstol" => abstol = number(value)?,
                     "tnom" => tnom = Some(number(value)?),
                     "scale" => geometry_scale = number(value)?,
                     _ => (),
@@ -618,7 +706,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             let name = card.numeric_parameter(&key)?;
             let val = if matches!(
                 card.model_type.as_str(),
-                "ltra" | "mtl" | "c" | "d" | "npn" | "pnp"
+                "ltra" | "mtl" | "c" | "d" | "npn" | "pnp" | "csw" | "sw"
             ) {
                 expr::definition_value(&value, &params)?
             } else {
@@ -643,6 +731,8 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     }
     b.temp_c = Some(temp);
     b.set_netlist_gmin(gmin)?;
+    b.set_newton_tolerances(1e-4, abstol, 1e-6)?;
+    let mut current_switches = Vec::new();
     for (line, s) in lines.iter().enumerate() {
         let mut grouped = None;
         let w: Vec<_> = if s.starts_with(grouped_cards) {
@@ -752,10 +842,11 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         })
                         .transpose()?;
                     let ac = polar.map(ac_phasor).unwrap_or_default();
+                    let s = source(&mut b, &bias, (1e-12, 1.))?;
                     if kind == b'v' {
-                        b.named_voltage(w[0], p, n, source(&bias, (1e-12, 1.))?, ac)?;
+                        b.named_voltage(w[0], p, n, s, ac)?;
                     } else {
-                        b.named_current(w[0], p, n, source(&bias, (1e-12, 1.))?, ac)?;
+                        b.named_current(w[0], p, n, s, ac)?;
                     }
                 }
                 (k @ (b'g' | b'e'), [cp, cn, g]) => {
@@ -796,6 +887,11 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 }
                 (b'd', args) => {
                     stamp_diode(&mut b, (p, n), w[0], args, |k| models.get(k), temperatures)?;
+                }
+                (b'w', [control, model, state @ ..]) => {
+                    let switch = current_switch(models.get(model), p, n, state)?;
+                    let index = add_switch(&mut b, w[0], branch_switch, switch);
+                    current_switches.push((index, *control, location.clone()));
                 }
                 (b's', [cp, cn, params @ ..]) => {
                     let (ron, roff, threshold, hysteresis) = match params {
@@ -847,6 +943,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         let mut parse = parse;
         parse().map_err(|e| error(format!("line {}: {e}", line + 1)))?;
     }
+    for (index, control, loc) in current_switches {
+        b.bind_switch_current(index, control)
+            .map_err(|e| located(Some(&loc), e))?;
+    }
     for (kind, name, v) in ic {
         let n = match kind {
             "v" => b.node(name),
@@ -874,6 +974,7 @@ fn located(source: Option<&SourceLine>, e: crate::api::AmsError) -> crate::api::
 
 mod expr;
 mod hierarchy;
+mod mos1;
 mod spectre;
 pub use hierarchy::SpiceTemplate;
 
@@ -911,6 +1012,10 @@ fn model_assignments(
 }
 
 impl ModelCard {
+    fn is_mos1(&self) -> bool {
+        matches!(self.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")
+    }
+
     fn numeric_parameter<'a>(&self, key: &'a str) -> Result<&'a str> {
         let (kind, key) = match self.model_type.as_str() {
             "d" => ("diode", diode_parameter(key)?),
@@ -924,6 +1029,12 @@ impl ModelCard {
                     )));
                 }
                 ("capacitor", key)
+            }
+            "csw" => {
+                if !matches!(key, "ron" | "roff" | "it" | "ih") {
+                    return Err(error(format!("unknown CSW model parameter {key}")));
+                }
+                ("CSW", key)
             }
             "sw" => {
                 if !matches!(key, "ron" | "roff" | "vt" | "vh") {
@@ -1075,6 +1186,9 @@ pub struct SpiceDeck {
     // legacy checkpoints. A caller may replace the public tran interval.
     tran_seed: Option<(f64, f64)>,
     pub dc: Option<DcSweep>,
+    /// Explicit biases that cannot be represented by `dc`, in declaration
+    /// order for [`Circuit::dc_sweep_values`].
+    pub dc_list: Option<(String, Vec<f64>)>,
     /// Outer axis of a nested .dc. The first axis (`dc`) varies fastest.
     pub dc2: Option<DcSweep>,
     pub tf: Option<TfAnalysis>,
@@ -1385,7 +1499,11 @@ impl SpiceDeck {
         if !val.is_finite() {
             return Err(error("invalid source"));
         }
-        e.args = vec![val.to_string()];
+        if let Some(i) = e.args.iter().position(|v| is_waveform(v)) {
+            e.args.splice(..i, ["dc".into(), val.to_string()]);
+        } else {
+            e.args = vec![val.to_string()];
+        }
         Ok(())
     }
     fn option(&self, k: &str, default: f64) -> Result<f64> {
@@ -1452,6 +1570,9 @@ impl SpiceDeck {
             .get("switch")
             .map_or(Ok(false), |v| branch_switch_option(v))?;
         let temp = self.option("temp", 27.)?;
+        // Both dialects use the same drawn dimensions, including when the
+        // SPICE option follows the Spectre instances.
+        let geometry_scale = self.option("scale", 1.)?;
         if !temp.is_finite() || temp <= -273.15 {
             return Err(error("temperature must exceed absolute zero"));
         }
@@ -1469,6 +1590,7 @@ impl SpiceDeck {
             unsafe { cache.attach(&mut b, lib)? };
         }
         let mut ordinal = 0;
+        let mut current_switches = Vec::new();
         self.expansion
             .visit(&self.elements, |element: hierarchy::ElementView| {
                 let polar = self.ac_polar(ordinal);
@@ -1520,7 +1642,7 @@ impl SpiceDeck {
                             args,
                             temp,
                             tnom,
-                            self.option("scale", 1.)?,
+                            geometry_scale,
                         )
                         .map_err(|e| located(loc, e))?;
                         b.semiconductor_capacitor(p, n, c);
@@ -1529,7 +1651,7 @@ impl SpiceDeck {
                     ('l', args) => stamp_inductor(&mut b, (p, n), name, args, number)
                         .map_err(|e| located(loc, e))?,
                     (kind @ ('v' | 'i'), args) => {
-                        let s = source(args, self.tran.unwrap_or((1e-12, 1.)))
+                        let s = source(&mut b, args, self.tran.unwrap_or((1e-12, 1.)))
                             .map_err(|e| located(loc, e))?;
                         if kind == 'v' {
                             b.named_voltage(name, p, n, s, element.ac.unwrap_or_default())?;
@@ -1565,6 +1687,12 @@ impl SpiceDeck {
                             Some((temp, tnom)),
                         )
                         .map_err(|e| located(loc, e))?;
+                    }
+                    ('w', [model, control, state @ ..]) => {
+                        let switch = current_switch(self.models.get(*model), p, n, state)
+                            .map_err(|e| located(loc, e))?;
+                        let index = add_switch(&mut b, name, branch_switch, switch);
+                        current_switches.push((index, control.to_string(), loc.cloned()));
                     }
                     ('s', params) => {
                         let (ron, roff, threshold, hysteresis) = match params {
@@ -1614,6 +1742,13 @@ impl SpiceDeck {
                             .iter()
                             .map(|node| b.node_at(node, loc))
                             .collect();
+                        if element.kind == 'm' && card.is_mos1() {
+                            let mos = card
+                                .mos1(&terms, params, self.option("gmin", 1e-12)?, geometry_scale)
+                                .map_err(|e| located(loc, e))?;
+                            b.named_mos1(name, mos);
+                            return Ok(());
+                        }
                         let ip = pairs(params)?
                             .map(|(k, v)| Ok((k.into(), number(v)?)))
                             .collect::<Result<Vec<_>>>()?;
@@ -1634,6 +1769,11 @@ impl SpiceDeck {
                 }
                 Ok(())
             })?;
+        // Allocate switches in card order even for forward branch references.
+        for (index, control, loc) in current_switches {
+            b.bind_switch_current(index, &control)
+                .map_err(|e| located(loc.as_ref(), e))?;
+        }
         for (n, &v) in &self.ic {
             b.initial_conditions
                 .push((n.clone(), v, self.ic_lines.get(n).cloned()));

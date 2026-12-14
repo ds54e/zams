@@ -128,7 +128,7 @@ impl Circuit {
                     // Include both windings in dM/dL for coupled inductors.
                     let devices = self.core.sens_devices.iter().filter(|(n, d)| match d {
                         Device::Inductor(_) | Device::Mutual { .. } => true,
-                        Device::Resistor(_) | Device::Capacitor(_) | Device::DiodeSeries(_) => {
+                        Device::Resistor(_) | Device::Capacitor(_) | Device::DiodeSeries(..) => {
                             *n == key
                         }
                         _ => false,

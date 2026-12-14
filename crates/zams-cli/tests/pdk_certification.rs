@@ -58,6 +58,14 @@ static ECL_INSTALLED: OnceLock<bool> = OnceLock::new();
 
 struct Bench(PathBuf);
 
+// Both CLI processes read the same immutable deck and write to separate pipes.
+fn thread_pair<T: Send>(run: impl Fn(&'static str) -> T + Sync) -> (T, T) {
+    std::thread::scope(|scope| {
+        let parallel = scope.spawn(|| run("20"));
+        (run("1"), parallel.join().unwrap())
+    })
+}
+
 impl Drop for Bench {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -121,6 +129,34 @@ impl Bench {
         Some(bench)
     }
 
+    // Each case writes fixed filenames in its own directory. Join in input
+    // order so comparisons and diagnostics never depend on completion order.
+    fn parallel_cases<R: Send>(
+        &self,
+        count: usize,
+        run: impl Fn(&Bench, usize) -> R + Sync,
+    ) -> Vec<R> {
+        const WORKERS: usize = 4;
+        let mut results = Vec::with_capacity(count);
+        for start in (0..count).step_by(WORKERS) {
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                for i in start..count.min(start + WORKERS) {
+                    let run = &run;
+                    jobs.push(scope.spawn(move || {
+                        let dir = self.0.join(format!("case-{i}"));
+                        fs::create_dir(&dir).unwrap();
+                        let bench = Bench(dir);
+                        std::os::unix::fs::symlink(root(), bench.0.join("bundle")).unwrap();
+                        run(&bench, i)
+                    }));
+                }
+                results.extend(jobs.into_iter().map(|job| job.join().unwrap()));
+            });
+        }
+        results
+    }
+
     fn bsim4(&self) -> PathBuf {
         if *ECL_INSTALLED.get().unwrap() {
             return library("bsim4_ecl");
@@ -174,9 +210,8 @@ impl Bench {
     }
 
     fn replay(&self, action: &str, lib: &Path, probe: &str) -> Output {
-        let run = |threads| self.cli_with(action, lib, probe, &["--threads", threads]);
-        let one = run("1");
-        let many = run("20");
+        let (one, many) =
+            thread_pair(|threads| self.cli_with(action, lib, probe, &["--threads", threads]));
         assert!(
             many.status.success(),
             "{}",
@@ -283,7 +318,7 @@ impl Bench {
         self.compare_wave(lib, &wave);
     }
 
-    fn passive(&self, body: &str, lib: Option<&str>, dc_open: bool) {
+    fn passive(&self, body: &str, lib: Option<&str>, dc_open: bool) -> String {
         let simulate = |body: &str, cards: &str, controls: &str| {
             self.reference(body, lib, controls);
             fs::write(self.0.join("dut.sp"), format!("{body}\n{cards}\n.end\n")).unwrap();
@@ -357,7 +392,7 @@ impl Bench {
             tran_max = tran_max.max(error);
         }
         let title = body.lines().next().unwrap();
-        eprintln!("{title} DC error {dc_error:e} S (reference {dc_ref:e} S), max relative AC error {ac_max:e}, max transient error {tran_max:e} V");
+        format!("{title} DC error {dc_error:e} S (reference {dc_ref:e} S), max relative AC error {ac_max:e}, max transient error {tran_max:e} V")
     }
 
     fn data(&self, file: &str, columns: usize) -> Vec<Vec<f64>> {
@@ -928,6 +963,7 @@ Rfeed in out 1k
         ] {
             verify_ihp_file(file, hash);
         }
+        let mut cases = Vec::new();
         for corner in ["typ", "bcs", "wcs"] {
             for cell in ["rppd", "rhigh", "cap_cmim"] {
                 let cap = cell == "cap_cmim";
@@ -943,9 +979,16 @@ Rfeed in out 1k
                 };
                 for geometry in geometries {
                     let body = format!("{cell} {corner} {geometry}\n.lib bundle/{IHP}/{lib} {section}_{corner}\nX1 {pins} {cell} {geometry}\n.options temp=27 tnom=27 method=trap reltol=1e-6");
-                    b.passive(&body, osdi, cap);
+                    cases.push((body, osdi, cap));
                 }
             }
+        }
+        let reports = b.parallel_cases(cases.len(), |bench, i| {
+            let (body, osdi, cap) = &cases[i];
+            bench.passive(body, *osdi, *cap)
+        });
+        for report in reports {
+            eprintln!("{report}");
         }
     }
 
@@ -1078,7 +1121,7 @@ Vother other 0 -1
         );
         // Drive the well against the two gates for AC and sidewall charge.
         let body = format!("svaricap well\n.lib bundle/{IHP}/cornerMOShv.lib mos_tt\nXvar 0 out 0 sub sg13_hv_svaricap l=600n w=5u Nx=2 trise=10\nVsub sub 0 1.4\n.options temp=27 tnom=27 gmin=1e-16 method=trap reltol=1e-6");
-        b.passive(&body, Some("mosvar"), false);
+        eprintln!("{}", b.passive(&body, Some("mosvar"), false));
     }
 
     #[test]
@@ -1090,7 +1133,7 @@ Vother other 0 -1
         );
         for (cell, bias) in [("dantenna", -12.), ("dpantenna", -12.5)] {
             let body = format!("{cell}\n.include bundle/{IHP}/diodes.lib\nX1 out 0 {cell} l=1u w=2u\n.options temp=27 tnom=27 method=trap reltol=1e-6");
-            b.passive(&body, None, false);
+            eprintln!("{}", b.passive(&body, None, false));
 
             // The reverse knee exercises the Level-3 scaling of IBV by area.
             let reverse = format!("{body}\nVbias src 0 {bias}\nRfeed src out 10k");
@@ -1338,17 +1381,20 @@ Cload out 0 20f",
         assert!(trials
             .windows(2)
             .any(|w| (w[0][1] - w[1][1]).abs() > VOLTAGE_LIMIT));
-        for (i, (row, sampled)) in trials.iter().zip(draws).enumerate() {
-            assert_eq!((row[0], sampled[0]), (i as f64, i as f64));
-            b.reference(
-                &format!("{body}\n.param {draw}={:.17e}", sampled[1]),
+        let references = b.parallel_cases(draws.len(), |bench, i| {
+            bench.reference(
+                &format!("{body}\n.param {draw}={:.17e}", draws[i][1]),
                 None,
                 "dc Vin 1.4 1.4 1\nwrdata dc.dat v(out)",
             );
-            let reference = b.data("dc.dat", 2);
+            let reference = bench.data("dc.dat", 2);
             assert_eq!(reference.len(), 1);
+            reference[0][1]
+        });
+        for (i, (row, sampled)) in trials.iter().zip(draws).enumerate() {
+            assert_eq!((row[0], sampled[0]), (i as f64, i as f64));
             let v = row[1];
-            let ng = reference[0][1];
+            let ng = references[i];
             assert!(midrail(v) && midrail(ng), "MC trial {i}: {v} vs {ng}");
             assert!((v - ng).abs() <= VOLTAGE_LIMIT, "MC trial {i}: {v} vs {ng}");
         }
@@ -1451,8 +1497,8 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
                 &["--threads", workers, "--format", "json"],
             ))
         };
-        let serial = run("1");
-        assert_eq!(serial, run("20"));
+        let (serial, parallel) = thread_pair(run);
+        assert_eq!(serial, parallel);
         let report = json::parse(&serial);
         let wave = b.data("wave.dat", 2);
         assert_eq!(wave.len(), 3001);
@@ -1696,14 +1742,14 @@ fn mc_tran_replay(
 ) {
     let realized =
         |value: &str| format!("{body}\n.param {parameter}={value}\nVdraw draw 0 {{{parameter}}}");
-    let write = |body| {
+    let write = |bench: &Bench, body: &str| {
         fs::write(
-            b.0.join("dut.sp"),
+            bench.0.join("dut.sp"),
             format!("{body}\n.tran 2p 500p 0 1p\n.meas tran sample find v(out) at=400p\n.end"),
         )
         .unwrap()
     };
-    write(realized(&format!("agauss(0,{sigma},1)")));
+    write(b, &realized(&format!("agauss(0,{sigma},1)")));
     let run = |threads| {
         success(b.cli_with(
             "mc",
@@ -1721,47 +1767,49 @@ fn mc_tran_replay(
             ],
         ))
     };
-    let serial = run("1");
-    let parallel = run("20");
+    let (serial, parallel) = thread_pair(run);
     let header = "run,status,v(draw),sample\n";
     assert_eq!(serial, parallel);
     let records = serial.strip_prefix(header).unwrap();
-    let mut values = Vec::new();
-    let mut worst = 0_f64;
+    let mut draws = Vec::new();
     for (i, line) in records.lines().enumerate() {
         let fields: Vec<_> = line.split(',').collect();
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[0], i.to_string());
         assert_eq!(fields[1], "ok");
         let sample: f64 = fields[3].parse().unwrap();
-        values.push(sample);
-        let frozen = realized(fields[2]);
-        write(frozen.clone());
-        success(b.cli_with("sim", lib, "v(draw)", &["--json-out", "sim.json"]));
-        let report = fs::read_to_string(b.0.join("sim.json")).unwrap();
+        draws.push((fields[2], sample));
+    }
+    assert_eq!(draws.len(), 20);
+    let replays = b.parallel_cases(draws.len(), |bench, i| {
+        let frozen = realized(draws[i].0);
+        write(bench, &frozen);
+        success(bench.cli_with("sim", lib, "v(draw)", &["--json-out", "sim.json"]));
+        let report = fs::read_to_string(bench.0.join("sim.json")).unwrap();
         let sim = json::parse(&report)["measurements"]["sample"].number();
-        assert_eq!(
-            sample.to_bits(),
-            sim.to_bits(),
-            "run {i}, {parameter}={}",
-            fields[2]
-        );
-        b.reference(
+        bench.reference(
             &frozen,
             ng_lib,
             "tran 2p 500p 0 0.5p\nmeas tran sample find v(out) at=400p\nwrdata dc.dat sample",
         );
-        let ng = b.data("dc.dat", 2)[0][1];
+        (sim, bench.data("dc.dat", 2)[0][1])
+    });
+    let mut worst = 0_f64;
+    for (i, (sim, ng)) in replays.into_iter().enumerate() {
+        let (draw, sample) = draws[i];
+        assert_eq!(
+            sample.to_bits(),
+            sim.to_bits(),
+            "run {i}, {parameter}={draw}"
+        );
         let error = (sample - ng).abs() / ng.abs();
         assert!(
             error <= 0.01,
-            "run {i}, {parameter}={}: {sample} vs {ng}",
-            fields[2]
+            "run {i}, {parameter}={draw}: {sample} vs {ng}"
         );
         worst = worst.max(error);
     }
-    assert_eq!(values.len(), 20);
-    assert!(values.windows(2).any(|v| (v[1] - v[0]).abs() > 1e-4));
+    assert!(draws.windows(2).any(|v| (v[1].1 - v[0].1).abs() > 1e-4));
     eprintln!("{parameter}: 20 frozen replays, sim 0 ULP, max ngspice relative error {worst:.3e}");
 }
 
@@ -1831,17 +1879,14 @@ Ediff out 0 a b 1
         let process = run("process", "1");
         assert_eq!(process.len(), 20);
         assert!(process.iter().all(|x| x.abs() < 1e-8), "{process:?}");
-        let offsets = run("mismatch", "1");
+        let (offsets, parallel) = thread_pair(|threads| run("mismatch", threads));
         assert_eq!(
             offsets
                 .iter()
                 .copied()
                 .map(f64::to_bits)
                 .collect::<Vec<_>>(),
-            run("mismatch", "20")
-                .into_iter()
-                .map(f64::to_bits)
-                .collect::<Vec<_>>()
+            parallel.into_iter().map(f64::to_bits).collect::<Vec<_>>()
         );
         assert!(
             offsets.iter().any(|x| *x > 1e-4) && offsets.iter().any(|x| *x < -1e-4),
@@ -1994,8 +2039,7 @@ Wtx a b 0 c d 0 RLGCMODEL=pair n=2 l=0.04
             "time_s,v(b),v(d),v(out)",
         )
     };
-    let dut = run("1");
-    let parallel = run("20");
+    let (dut, parallel) = thread_pair(run);
     assert!(dut
         .iter()
         .flatten()
@@ -2064,7 +2108,7 @@ fn qphb_sg13g2_lna_vs_ngspice47_transient_fft() {
                 .unwrap(),
         )
     };
-    let reference = |p1: f64, p2: Option<f64>| {
+    let reference = |bench: &Bench, p1: f64, p2: Option<f64>| {
         let peak = |p: f64| 0.4_f64.sqrt() * 10_f64.powf(p / 20.);
         let drives = format!(
             "V1 v1 0 SIN(0.8 {} 1g)\nV2 v2 v1 SIN(0 {} 1.025g)\nR1 v2 in 50",
@@ -2080,12 +2124,12 @@ fn qphb_sg13g2_lna_vs_ngspice47_transient_fft() {
         // Exactly 40 and 41 carrier cycles in a rectangular, unpadded FFT.
         let dt = 40e-9 / 16384.;
         let controls = format!("tran {dt} {} 80n {}\nlinearize v(out)\nset specwindow=none\nfft v(out)\nwrdata wave.dat v(out)", 120e-9-dt, dt/2.);
-        b.reference(
+        bench.reference(
             &(body + ".option reltol=1e-7 abstol=1e-14 vntol=1e-10 method=trap"),
             Some("psp103"),
             &controls,
         );
-        let fft = b.data("wave.dat", 3);
+        let fft = bench.data("wave.dat", 3);
         assert_eq!(fft.len(), 8193);
         [40, 41, 39, 42, 38, 43].map(|k| {
             let row = &fft[k];
@@ -2110,8 +2154,8 @@ fn qphb_sg13g2_lna_vs_ngspice47_transient_fft() {
         "--step-db",
         "6",
     ];
-    let equal = rf("1", &sweep);
-    assert_eq!(equal, rf("20", &sweep));
+    let (equal, parallel) = thread_pair(|threads| rf(threads, &sweep));
+    assert_eq!(equal, parallel);
     let row = |csv: &str, n: usize| {
         csv.lines()
             .nth(n + 1)
@@ -2122,13 +2166,17 @@ fn qphb_sg13g2_lna_vs_ngspice47_transient_fft() {
     };
     let weak = row(&equal, 1);
     let strong = row(&equal, 3);
-    let fft = reference(-30., Some(-30.));
+    let spectra = b.parallel_cases(2, |bench, i| {
+        let power = [-30., -18.][i];
+        reference(bench, power, Some(power))
+    });
+    let fft = spectra[0];
     for (side, i) in [(0, 10), (1, 12)] {
         let iip3 = -30. + (fft[side] - fft[side + 2]) / 2.;
         compare("IIP3", weak[i].unwrap(), iip3);
         compare("OIP3", weak[i + 1].unwrap(), iip3 + fft[side] + 30.);
     }
-    let fft = reference(-18., Some(-18.));
+    let fft = spectra[1];
     for (i, label) in [
         "F1",
         "F2",
@@ -2160,9 +2208,12 @@ fn qphb_sg13g2_lna_vs_ngspice47_transient_fft() {
             "-50",
         ],
     );
-    let baseline = reference(-50., None)[0];
-    for (n, p) in [-12., -8.].into_iter().enumerate() {
-        let wanted = reference(-50., Some(p))[0];
+    let powers = [None, Some(-12.), Some(-8.)];
+    let levels = b.parallel_cases(powers.len(), |bench, i| {
+        reference(bench, -50., powers[i])[0]
+    });
+    let baseline = levels[0];
+    for (n, &wanted) in levels[1..].iter().enumerate() {
         compare("blocker gain", row(&blocked, n)[6].unwrap(), wanted + 50.);
         compare(
             "blocker compression",
@@ -2305,8 +2356,8 @@ N1 out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u nf=1 mult=1";
     fs::write(b.0.join("dut.sp"), deck).unwrap();
     let run =
         |threads| success(b.cli_with("dc", &library("psp103"), "v(out)", &["--threads", threads]));
-    let parallel = run("20");
-    assert_eq!(parallel, run("1"));
+    let (serial, parallel) = thread_pair(run);
+    assert_eq!(parallel, serial);
     let (_, body) = device.split_once('\n').unwrap();
     let mut spectre = format!(
         "simulator lang=spice\n{body}\nsimulator lang=spectre\nparameters supply=1.2 bias=0.45\ncorners paramset {{\nsupply bias temp\n"
@@ -2395,8 +2446,8 @@ simulator lang=spectre";
     write_deck(&grouped);
     let rows = probes.map(|(cmd, probe, header)| {
         let run = |threads| success(b.cli_with(cmd, &lib, probe, &["--threads", threads]));
-        let serial = run("1");
-        assert_eq!(serial, run("20"));
+        let (serial, parallel) = thread_pair(run);
+        assert_eq!(serial, parallel);
         let mut lines = serial.lines();
         assert_eq!(lines.next().unwrap(), format!("alter,{header}"));
         let rows: Vec<_> = lines.map(str::to_owned).collect();

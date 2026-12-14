@@ -7,8 +7,33 @@ use crate::{
     front::header,
     Result,
 };
-use std::collections::BTreeMap;
-use zams_solve::SpiceLine;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use zams_solve::{escape_spice_name, SpiceLine};
+
+// Prefer the declared divider over literal dots or slashes within a
+// component. Also accept legacy slash paths and already qualified names.
+fn path_divider(name: &str, divider: char) -> Option<char> {
+    if name.contains(divider) {
+        Some(divider)
+    } else {
+        name.contains('/').then_some('/')
+    }
+}
+
+fn hierarchy_path(name: &str, divider: char) -> Cow<'_, str> {
+    let Some(separator) = path_divider(name, divider) else {
+        return name.into();
+    };
+    let mut path = String::with_capacity(name.len());
+    for (i, part) in name.split(separator).enumerate() {
+        if i != 0 {
+            path.push('.');
+        }
+        path.push_str(&escape_spice_name(part));
+    }
+    path.into()
+}
 
 pub(super) struct Pin {
     pub node: u32,
@@ -17,9 +42,28 @@ pub(super) struct Pin {
     pub net: String,
 }
 
+impl Pin {
+    // A net inside the instance hierarchy already names a solver node.
+    // In particular a lumped SPEF pin can alias that node directly.
+    pub(super) fn internal_net(&self, divider: char) -> bool {
+        fn root(name: &str, divider: char) -> Option<&str> {
+            let separator = path_divider(name, divider).unwrap_or('.');
+            name.split_once(separator).map(|(root, _)| root)
+        }
+        root(&self.net, divider)
+            .is_some_and(|net| net.starts_with('x') && root(&self.instance, divider) == Some(net))
+    }
+}
+
 pub(crate) struct PinBindings<'a> {
     names: Vec<&'a str>,
-    pins: BTreeMap<&'a str, Vec<&'a Pin>>,
+    pins: BTreeMap<String, Vec<&'a Pin>>,
+    taps: BTreeMap<String, BTreeMap<u32, String>>,
+    global_names: BTreeSet<String>,
+    pub(crate) has_bjt: bool,
+    pending_globals: BTreeMap<String, String>,
+    dspf_ground: Option<&'a str>,
+    divider: char,
 }
 
 impl Network {
@@ -52,24 +96,55 @@ impl Network {
     }
 
     pub(super) fn map_pin_names(&mut self) -> Result<()> {
-        if self.pins.is_empty() {
-            return Ok(());
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mapping {
+            Raw,
+            Hierarchical,
+            Bound,
         }
-        let mut bound = vec![false; self.names.len()];
+        let divider = self.divider.unwrap_or('/');
+        let mut mapping = vec![Mapping::Raw; self.names.len()];
         for pin in &self.pins {
-            bound[pin.node as usize] = true;
-        }
-        // Escaping is injective among bound pins. A collision can only
-        // involve an unrelated, already qualified extraction identifier.
-        for (raw, &id) in &self.names {
-            if !bound[id as usize] {
-                continue;
+            if pin.internal_net(divider) {
+                if let Some(&id) = self.names.get(&pin.net) {
+                    if mapping[id as usize] != Mapping::Bound {
+                        mapping[id as usize] = Mapping::Hierarchical;
+                    }
+                    if id == pin.node {
+                        continue;
+                    }
+                }
             }
-            if let std::borrow::Cow::Owned(name) = zams_solve::escape_spice_name(raw) {
-                if self.names.get(&name).is_some_and(|&i| !bound[i as usize]) {
+            mapping[pin.node as usize] = Mapping::Bound;
+        }
+        // SPEF ports (also retained as formals in reduced DSPF) can name
+        // internal nodes without an *I card. Otherwise the entire port
+        // spelling is one literal SPICE name, including dots and percent signs.
+        let classify = |raw: &str, id: u32| match mapping[id as usize] {
+            Mapping::Raw if self.divider.is_some() && self.ports.contains(&id) => {
+                if raw.starts_with('x') && raw.contains(divider) {
+                    Mapping::Hierarchical
+                } else {
+                    Mapping::Bound
+                }
+            }
+            kind => kind,
+        };
+        for (raw, &id) in &self.names {
+            let name = match classify(raw, id) {
+                Mapping::Bound => escape_spice_name(raw),
+                Mapping::Hierarchical => hierarchy_path(raw, divider),
+                Mapping::Raw => continue,
+            };
+            if let Cow::Owned(name) = name {
+                if self
+                    .names
+                    .get(&name)
+                    .is_some_and(|&i| i != id && classify(&name, i) != Mapping::Bound)
+                {
                     return Err(format!("ambiguous extraction nodes {raw} and {name}").into());
                 }
-                self.escaped_pins.insert(id, name);
+                self.circuit_aliases.insert(id, name);
             }
         }
         Ok(())
@@ -79,35 +154,123 @@ impl Network {
         !self.pins.is_empty()
     }
 
-    pub(crate) fn has_bjt_pins(&self) -> bool {
-        self.pins.iter().any(|p| p.instance.starts_with('q'))
-    }
-
     pub(crate) fn pin_bindings(&self) -> PinBindings<'_> {
-        let mut pins = BTreeMap::<&str, Vec<&Pin>>::new();
+        let divider = self.divider.unwrap_or('/');
+        let mut pins = BTreeMap::<String, Vec<&Pin>>::new();
+        let mut taps = BTreeMap::<String, BTreeMap<u32, String>>::new();
+        let mut has_bjt = false;
         for pin in &self.pins {
-            pins.entry(&pin.instance).or_default().push(pin);
+            let path = hierarchy_path(&pin.instance, divider).into_owned();
+            if !pin.internal_net(divider) || self.names.get(&pin.net) != Some(&pin.node) {
+                let mut parent = path.as_str();
+                while let Some((scope, _)) = parent.rsplit_once('.') {
+                    taps.entry(scope.into())
+                        .or_default()
+                        .entry(pin.node)
+                        .or_insert_with(|| format!("__zams_pex_pin_{}", pin.node));
+                    parent = scope;
+                }
+            }
+            has_bjt |= path
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.starts_with('q'));
+            pins.entry(path).or_default().push(pin);
         }
         PinBindings {
             names: self.ordered_names(),
             pins,
+            taps,
+            global_names: BTreeSet::new(),
+            has_bjt,
+            pending_globals: BTreeMap::new(),
+            dspf_ground: self.dspf_ground.as_deref(),
+            divider,
         }
     }
 }
 
 impl PinBindings<'_> {
+    // Allocate in the local namespace after expanding deferred includes. Scan
+    // identifiers so grouped terminals and references in expressions count too.
+    pub(crate) fn allocate_ports(
+        &mut self,
+        path: &str,
+        ports: &mut BTreeMap<String, String>,
+        lines: &[&SpiceLine],
+        globals: &BTreeSet<String>,
+    ) {
+        let Some(taps) = self.taps.get_mut(path) else {
+            return;
+        };
+        let reserved: BTreeSet<_> = lines
+            .iter()
+            .flat_map(|l| {
+                l.text
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            })
+            .filter(|word| word.starts_with("__"))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        for (&node, port) in taps {
+            while ports.contains_key(port)
+                || reserved.contains(port)
+                || globals.contains(port)
+                || self.global_names.contains(port)
+            {
+                port.push('_');
+            }
+            let tap = self.names[node as usize];
+            ports.insert(port.clone(), escape_spice_name(tap).into_owned());
+        }
+    }
+
+    pub(crate) fn declare_globals(&mut self, args: &str) {
+        self.global_names
+            .extend(args.split_whitespace().map(str::to_ascii_lowercase));
+    }
+
+    // Forward the same extraction node through independently named private
+    // ports. Only the top-level call connects directly to the flat tap.
+    pub(crate) fn tap_ports<'a>(
+        &'a self,
+        path: &str,
+        parent: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.taps
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(move |(&node, port)| {
+                let actual = if parent.is_empty() {
+                    self.names[node as usize]
+                } else {
+                    &self.taps[parent][&node]
+                };
+                (port.as_str(), actual)
+            })
+    }
+
     pub(crate) fn bind<'a>(
         &mut self,
         line: &SpiceLine,
+        path: &str,
+        resolve: impl Fn(&str) -> String,
         ports: impl FnOnce(&str) -> Option<&'a [String]>,
+        mos_terminals: impl FnOnce(&str) -> Result<usize>,
         model_and_area: impl FnOnce(&str, &str) -> bool,
     ) -> Result<Option<SpiceLine>> {
         let (cmd, args) = split(&line.text);
-        let instance = cmd.to_ascii_lowercase();
+        let local = cmd.to_ascii_lowercase();
+        let instance = if path.is_empty() {
+            local
+        } else {
+            format!("{path}.{}", escape_spice_name(&local))
+        };
         let Some(bindings) = self.pins.remove(instance.as_str()) else {
             return Ok(None);
         };
-        let kind = instance.as_bytes()[0];
+        let kind = cmd.as_bytes()[0].to_ascii_lowercase();
         let formals = if kind == b'x' {
             let (pos, _) = header(args)?;
             let sub = pos.last().ok_or("missing subcircuit name")?;
@@ -121,17 +284,13 @@ impl PinBindings<'_> {
         };
         // Keep byte ranges into the original card so parameter expressions,
         // waveform arguments and comments after the terminals survive intact.
-        let mut words = args
-            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','))
-            .filter(|s| !s.is_empty());
+        let mut words = crate::front::comma_fields(args)?
+            .into_iter()
+            .flat_map(crate::front::terminal_fields);
         let count = match kind {
             b'x' => formals.unwrap().len(),
             b'y' => crate::touchstone::spice_args(args)?.0.len(),
-            b'm' | b'n' => header(args)?
-                .0
-                .len()
-                .checked_sub(1)
-                .ok_or("missing device model")?,
+            b'm' | b'n' => mos_terminals(args)?,
             b'q' => {
                 let mut fields = crate::front::grouped_fields(args, true)?;
                 if let Some(group) = fields
@@ -195,6 +354,7 @@ impl PinBindings<'_> {
                 terminals.extend(card.control_pins());
             }
         }
+        let divider = self.divider;
         let mut replacements = BTreeMap::new();
         for pin in bindings {
             let term = pin.terminal.as_str();
@@ -221,30 +381,62 @@ impl PinBindings<'_> {
             .ok_or_else(|| format!("unknown extraction pin {instance}:{term}"))?;
             let actual = terminals.get(index).ok_or("missing deck terminal")?;
             let new = self.names[pin.node as usize];
-            let ground = |s: &str| s == "0" || s.eq_ignore_ascii_case("gnd");
-            if !(actual.eq_ignore_ascii_case(&pin.net)
-                || actual.eq_ignore_ascii_case(new)
-                || (ground(actual) && ground(&pin.net)))
+            let ground = |s: &str| {
+                s == "0"
+                    || s.eq_ignore_ascii_case("gnd")
+                    || self.dspf_ground.is_some_and(|g| s.eq_ignore_ascii_case(g))
+            };
+            let connected = resolve(actual);
+            if !(connected == hierarchy_path(&pin.net, divider)
+                || connected == escape_spice_name(&pin.net)
+                || connected == escape_spice_name(new)
+                || (ground(&connected) && ground(&pin.net)))
             {
-                return Err(format!(
-                    "extraction pin {instance}:{term} belongs to {}, deck connects {actual}",
+                let error = format!(
+                    "extraction pin {instance}:{term} belongs to {}, deck connects {connected}",
                     pin.net
-                )
-                .into());
+                );
+                // A selected .global can follow the call that uses it.
+                if path.is_empty() || !actual.eq_ignore_ascii_case(&pin.net) {
+                    return Err(error.into());
+                }
+                self.pending_globals.insert(pin.net.clone(), error);
             }
             let start = actual.as_ptr() as usize - line.text.as_ptr() as usize;
-            if replacements.insert(start, (actual.len(), new)).is_some() {
+            let replacement = if pin.internal_net(divider) && new == pin.net {
+                actual.to_string()
+            } else if path.is_empty() {
+                new.to_owned()
+            } else {
+                self.taps[path][&pin.node].clone()
+            };
+            if replacements
+                .insert(start, (actual.len(), replacement))
+                .is_some()
+            {
                 return Err(format!("duplicate extraction pin {instance}:{term}").into());
             }
         }
         let mut line = line.clone();
         for (start, (len, new)) in replacements.into_iter().rev() {
-            line.text.replace_range(start..start + len, new);
+            line.text.replace_range(start..start + len, &new);
         }
         Ok(Some(line))
     }
 
+    pub(crate) fn conflicts(&self, globals: &BTreeSet<String>) -> bool {
+        self.taps
+            .values()
+            .flat_map(|taps| taps.values())
+            .any(|port| globals.contains(port))
+    }
+
     pub(crate) fn finish(self) -> Result<()> {
+        for (name, error) in self.pending_globals {
+            if !self.global_names.contains(&name) {
+                return Err(error.into());
+            }
+        }
         if let Some(instance) = self.pins.keys().next() {
             return Err(format!("unresolved extraction instance {instance}").into());
         }
@@ -303,7 +495,14 @@ mod tests {
                 };
                 let mut bindings = network.pin_bindings();
                 let bound = bindings
-                    .bind(&line, |_| None, |_, _| false)
+                    .bind(
+                        &line,
+                        "",
+                        str::to_owned,
+                        |_| None,
+                        |_| unreachable!(),
+                        |_, _| false,
+                    )
                     .unwrap()
                     .unwrap();
                 assert_eq!(bound.text, card(&taps));

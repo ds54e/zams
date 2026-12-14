@@ -1,6 +1,10 @@
 //! Offline command/report checks and a real two-strobe PSP103 replay.
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[cfg(unix)]
+#[path = "support/executable.rs"]
+mod executable;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -27,6 +31,14 @@ impl Fixture {
     }
 
     fn linear(&self) -> Command {
+        self.linear_at_resolution("0")
+    }
+
+    fn linear_at_resolution(&self, resolution: &str) -> Command {
+        self.linear_with_expected(resolution, "1")
+    }
+
+    fn linear_with_expected(&self, resolution: &str, expected: &str) -> Command {
         let mut cmd = self.command();
         cmd.args([
             "--netlist",
@@ -34,9 +46,9 @@ impl Fixture {
             "--bits",
             "1",
             "--resolution",
-            "0",
+            resolution,
             "--expected",
-            "1",
+            expected,
             "--population",
             "4",
             "--out-witness",
@@ -51,10 +63,8 @@ impl Fixture {
 
     #[cfg(unix)]
     fn oracle(&self, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.0.join("local/bin/ngspice");
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        executable::write(&path, &format!("#!/bin/sh\n{script}\n")).unwrap();
     }
 }
 
@@ -183,4 +193,241 @@ fn kt5_prove_replays_the_failing_low_bit_after_the_passing_prefix() {
         .parse()
         .unwrap();
     assert!(result < -1., "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn library_replay_drives_dotted_pins_and_reads_the_selected_instance() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("pair.lib"),
+        ".lib unused\nVwrong missing 0 7\n.endl\n.lib tt
+.subckt pair a b
+Rp a o.p 1
+Rn b o.n 1
+Cp o.p 0 5f
+Cn o.n 0 5f
+.ends
+.endl tt",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("input.sp"),
+        "Differential\n.lib pair.lib tt
+V.inp i.p 0 1
+V.inn i.n 0 0
+X.1 i.p i.n pair
+.tran 10p 2n
+.end",
+    )
+    .unwrap();
+    f.oracle(
+        r#"if [ "$1" = --version ]; then echo ngspice-47; exit; fi
+awk '/^V_prove_/ {gsub(/\)/, "", $NF); if ($1 == "V_prove_0") p=$NF; else n=$NF}
+     END {print "prove_signed_v = " p-n}' "$2""#,
+    );
+    let run = |pair| {
+        f.linear()
+            .args([
+                "--sources",
+                "V.inp,V.inn",
+                "--vdiff",
+                pair,
+                "--input",
+                "601m",
+            ])
+            .output()
+            .unwrap()
+    };
+    let mut previous = None;
+    for pair in ["x.1.o.p,x.1.o.n", "x%2e1.o%2ep,x%2e1.o%2en"] {
+        let out = run(pair);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let witness = fs::read_to_string(f.0.join("witness.sp")).unwrap();
+        assert!(witness.contains("R_prove_0 prove_drive_p i.p 1e3"));
+        assert!(witness.contains(r#"let prove_diff = v("x.1.o.p") - v("x.1.o.n")"#));
+        for leaked in [".lib", "Vwrong", "V.inp", "%2e"] {
+            assert!(!witness.contains(leaked), "{witness}");
+        }
+        if let Some(ref expected) = previous {
+            assert_eq!(&witness, expected);
+        }
+        previous = Some(witness);
+    }
+    let bad = run("x.1.o.p,x%2e1.o%2ep");
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("distinct comparator outputs"));
+    assert_eq!(
+        fs::read_to_string(f.0.join("witness.sp")).unwrap(),
+        previous.unwrap()
+    );
+}
+
+#[cfg(unix)]
+fn settled_readout() -> Fixture {
+    let f = Fixture::new();
+    // The matched, unloaded branches have settled by each strobe. Read the
+    // final PWL levels and apply the witness's own expected-bit polarity.
+    f.oracle(
+        r#"if [ "$1" = --version ]; then echo ngspice-47; exit; fi
+awk '/^V_prove_/ {gsub(/\)/, "", $NF); if ($1 == "V_prove_0") p=$NF; else n=$NF}
+     /^let prove_signed_v/ {sign=$4}
+     END {print "prove_signed_v = " sign*(p-n)}' "$2""#,
+    );
+    f
+}
+
+#[cfg(unix)]
+#[test]
+fn zero_sigma_certifies_only_a_replayed_nominal_failure() {
+    let f = settled_readout();
+    let run = |input| {
+        f.linear()
+            .args(["--sigma", "0", "--input", input])
+            .output()
+            .unwrap()
+    };
+    let out = run("0.599");
+    assert!(out.status.success(), "{out:?}");
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(json.contains(r#""nominal_failure_verified":true"#));
+    assert!(json.contains(r#""beta_bracket":[0e0,0e0]"#));
+    assert!(json.contains(r#""tier":"Verified""#));
+    assert!(json.contains(r#""probability":{"Exact":1}"#));
+    assert!(json.contains(r#""offset_sigma":0e0"#));
+    let witness = fs::read_to_string(f.0.join("witness.sp")).unwrap();
+    let pass = run("0.601");
+    assert!(!pass.status.success() && pass.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&pass.stderr).contains("no counterexample"));
+    f.oracle(
+        r#"if [ "$1" = --version ]; then echo ngspice-47; else echo 'prove_signed_v = 1'; fi"#,
+    );
+    let rejected = run("0.599");
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert_eq!(fs::read_to_string(f.0.join("witness.sp")).unwrap(), witness);
+    assert_eq!(fs::read_to_string(f.0.join("report.json")).unwrap(), json);
+}
+
+#[cfg(unix)]
+#[test]
+fn unresolved_nominal_strobes_must_agree_on_polarity() {
+    let f = Fixture::new();
+    let run = |volts, sigma| {
+        f.oracle(&format!(
+            r#"if [ "$1" = --version ]; then echo ngspice-47; else echo 'prove_signed_v = {volts}'; fi"#
+        ));
+        f.linear_at_resolution("0.06")
+            .args(["--input", "0.65", "--sigma", sigma])
+            .output()
+            .unwrap()
+    };
+    for sigma in ["0", "0.002"] {
+        let rejected = run(-0.04, sigma);
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("polarity"));
+        assert!(!f.0.join("witness.sp").exists() && !f.0.join("report.json").exists());
+    }
+    let accepted = run(0.04, "0");
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(String::from_utf8_lossy(&accepted.stdout).contains(r#""Exact":1"#));
+}
+
+#[cfg(unix)]
+#[test]
+fn expected_low_nominal_tie_must_agree_on_raw_polarity() {
+    let f = Fixture::new();
+    let run = |volts| {
+        f.oracle(&format!(
+            r#"if [ "$1" = --version ]; then echo ngspice-47; else echo 'prove_signed_v = {volts}'; fi"#
+        ));
+        f.linear_with_expected("0.06", "0")
+            .args(["--input", "0.6", "--sigma", "0"])
+            .output()
+            .unwrap()
+    };
+    let rejected = run(-0.04);
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("polarity") && stderr.contains("Zams"),
+        "{stderr}"
+    );
+    assert!(!f.0.join("witness.sp").exists() && !f.0.join("report.json").exists());
+    let accepted = run(0.04);
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(String::from_utf8_lossy(&accepted.stdout).contains(r#""Exact":1"#));
+}
+
+#[cfg(unix)]
+#[test]
+fn nominal_failure_does_not_imply_exact_probability_under_noise() {
+    let f = settled_readout();
+    for args in [
+        &["--input", "0.599"][..],
+        &["--input", "0.5"],
+        &["--input", "0.5", "--sigma", "0", "--white-noise-seed", "42"],
+    ] {
+        let out = f.linear().args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let json = String::from_utf8(out.stdout).unwrap();
+        assert!(json.contains(r#""nominal_failure_verified":true"#));
+        assert!(!json.contains(r#""Exact""#));
+        if args[1] == "0.599" {
+            assert!(json.contains(r#""Qualified""#), "{json}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_bit_proposal_shifts_the_late_aperture_of_the_sensitive_bit() {
+    let f = settled_readout();
+    let out = f
+        .command()
+        .args([
+            "--netlist",
+            "input.sp",
+            "--bits",
+            "4",
+            "--input",
+            "0.751",
+            "--resolution",
+            "0",
+            "--population",
+            "4",
+            "--out-witness",
+            "witness.sp",
+            "--osdi-dir",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json = String::from_utf8(out.stdout).unwrap();
+    // Code 1010, with the third trial just 0.5 sigma above 0.75 V.
+    assert!(json.contains(r#""expected_code":10"#));
+    assert!(json.contains(r#""bit":1,"offset_sigma":-"#));
+    assert!(json.contains(r#""aperture_bit":1,"strobe_s":7.5e-9"#));
+    assert!(json.contains(r#""tier":"Verified""#), "{json}");
+    let witness = fs::read_to_string(f.0.join("witness.sp")).unwrap();
+    assert_eq!(witness.matches("meas tran prove_prefix_").count(), 2);
+    let drive = witness
+        .lines()
+        .find(|line| line.starts_with("V_prove_0 "))
+        .unwrap();
+    let points: Vec<f64> = drive
+        .split_once("PWL(")
+        .unwrap()
+        .1
+        .trim_end_matches(')')
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let last = &points[points.len() - 4..];
+    assert!((last[0] - 6.18e-9).abs() < 1e-22 && (last[2] - 6.19e-9).abs() < 1e-22);
+    assert!(last[1] > 0.6 && last[3] < 0.6);
 }

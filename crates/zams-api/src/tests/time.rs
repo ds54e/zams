@@ -23,6 +23,29 @@ fn round_half_up() {
 }
 
 #[test]
+fn clock_edges_preserve_rational_tick_boundaries() {
+    let edge = |hz| PhysTime::from_clock_edge(1, hz, 100e-15).unwrap();
+    let half = PhysTime::slot_upper_bound(SvTick(12)).unwrap();
+    assert_eq!(edge(800e9), half);
+    assert_eq!(edge(800e9).tick_rn(), Ok(SvTick(13)));
+    assert!(edge(800e9 + 1.) < half);
+    assert!(edge(800e9 - 1.) > half);
+    assert_eq!(edge(39_062.5), PhysTime::at(SvTick(256_000_000)));
+    assert!(PhysTime::from_clock_edge(1, f64::MIN_POSITIVE, 1.).is_err());
+    // Accumulate the cell index before division, including beyond 2^53.
+    assert_eq!(
+        PhysTime::from_clock_edge(3, 6., 1.),
+        Ok(PhysTime(HALF_TICK))
+    );
+    assert_eq!(
+        PhysTime::from_clock_edge(u64::MAX, 2., 1.),
+        Ok(PhysTime(u128::from(u64::MAX) * HALF_TICK))
+    );
+    assert!(PhysTime::from_clock_edge(u64::MAX, 1., 0.5).is_err());
+    assert!(PhysTime::from_clock_edge(1, 0., 1.).is_err());
+}
+
+#[test]
 fn convenience_conversion_validates_its_range() {
     for (sec, tick) in [
         (-1., 1.),

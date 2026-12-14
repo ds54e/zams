@@ -53,7 +53,10 @@ pub(super) fn column(r: &Recording, name: &str) -> Result<usize> {
     }
     let probe = post::canonical_label(name.trim().to_owned());
     if probe.starts_with("v(") || probe.starts_with("i(") {
-        if let Some(index) = labels.iter().position(|s| s.eq_ignore_ascii_case(&probe)) {
+        if let Some(index) = labels
+            .iter()
+            .position(|s| post::canonical_label(s.clone()) == probe)
+        {
             return Ok(index);
         }
     }
@@ -67,7 +70,22 @@ fn columns(r: &Recording, probes: Option<&String>) -> Result<Vec<usize>> {
     if let Ok(index) = column(r, probes) {
         return Ok(vec![index]);
     }
-    probes.split(',').map(|p| column(r, p.trim())).collect()
+    // A recorded differential voltage is a single column, even in a list.
+    let mut depth = 0usize;
+    probes
+        .split(|c| match c {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => c == ',' && depth == 0,
+        })
+        .map(|p| column(r, p.trim()))
+        .collect()
 }
 
 struct Window {
@@ -145,7 +163,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
             .transpose()?,
         end: flags.get("--end").map(|v| number("--end", v)).transpose()?,
     };
-    let run = flags.get("--run").map(|s| s.parse()).transpose()?;
+    let run = flags.get("--run").map(|s| crate::integer(s)).transpose()?;
     if matches!(command.as_str(), "meas" | "four" | "soa" | "eye") {
         return post::run(&command, &flags, path, &window, run);
     }

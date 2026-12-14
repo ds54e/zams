@@ -5,28 +5,29 @@ fn run(options: &[&str]) -> Output {
 }
 
 fn run_sv(sv: &str, options: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_zams"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "forall",
-            "--netlist",
-            "tests/forall/rounding.sp",
-            "--sv",
-            sv,
-            "--rail",
-            "vdd",
-            "--inputs",
-            "pin",
-            "--output",
-            "cmp",
-            "--threshold",
-            "0.75",
-            "--bits",
-            "1",
-        ])
-        .args(options)
-        .output()
-        .unwrap()
+    forall(sv).args(options).output().unwrap()
+}
+
+fn forall(sv: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+    cmd.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+        "forall",
+        "--netlist",
+        "tests/forall/rounding.sp",
+        "--sv",
+        sv,
+        "--rail",
+        "vdd",
+        "--inputs",
+        "pin",
+        "--output",
+        "cmp",
+        "--threshold",
+        "0.75",
+        "--bits",
+        "1",
+    ]);
+    cmd
 }
 
 #[test]
@@ -89,4 +90,133 @@ fn partial_line_before_check_preserves_failures() {
     assert!(out.status.success(), "{log}");
     assert!(log.contains("failing_executions=2"), "{log}");
     assert!(log.contains(" independent=false"), "{log}");
+}
+
+#[test]
+fn por_voltage_node_is_case_insensitive() {
+    let simulate = |node| {
+        let out = run(&["--por", node, "--por-window", "0.4,0.8"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    assert_eq!(simulate("VDD"), simulate("vdd"));
+}
+
+#[test]
+fn a_check_after_the_transient_cannot_certify_independence() {
+    assert_late_check(run_sv("tests/forall/late_check.sv", &[]), 21);
+}
+
+#[test]
+fn default_icarus_rejects_a_late_check_after_result() {
+    let out = forall("tests/forall/late_check.sv")
+        .env_remove("XEZIM_BIN")
+        .env_remove("ZAMS_REQUIRE_XEZIM")
+        .env_remove("ZAMS_SV_BACKEND")
+        .env_remove("ZAMS_SV_BIN")
+        .output()
+        .unwrap();
+    assert_late_check(out, 21);
+}
+
+#[test]
+fn a_check_beyond_the_next_nanosecond_cannot_be_truncated() {
+    assert_late_check(run_sv("tests/forall/delayed_check.sv", &[]), 2000);
+}
+
+fn assert_late_check(out: Output, at: u64) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && !err.contains("independent="),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("pins.check at {at} ps exceeds .tran stop 20 ps")),
+        "{err}"
+    );
+}
+
+#[test]
+fn dotted_boundary_and_por_names_share_the_same_physical_world() {
+    let simulate = |pad, output, por| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "forall",
+                "--netlist",
+                "tests/forall/dotted.sp",
+                "--sv",
+                "tests/forall/rounding.sv",
+                "--rail",
+                "vdd",
+                "--inputs",
+                pad,
+                "--output",
+                output,
+                "--threshold",
+                "0.75",
+                "--bits",
+                "1",
+                "--por",
+                por,
+                "--por-window",
+                "0.4,0.8",
+            ])
+            .output()
+            .unwrap()
+    };
+    let reference = run(&[]);
+    assert!(reference.status.success());
+    for out in [
+        simulate("x.1.p.in", "x.1.c.mp", "x.1.p.or"),
+        simulate("x%2e1.p%2ein", "x%2e1.c%2emp", "x%2e1.p%2eor"),
+    ] {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, reference.stdout);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("analog_worlds=1"));
+    }
+    let bad = simulate("x.1.c.mp", "x%2e1.c%2emp", "x.1.p.or");
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("duplicate boundary"));
+}
+
+#[test]
+fn por_voltage_expressions_sample_a_moving_reference() {
+    let sample = |por| {
+        run_sv(
+            "tests/forall/por.sv",
+            &["--por", por, "--por-window", "0.4,0.8"],
+        )
+    };
+    for (por, expected) in [("V(VDD)", 3), ("v(vdd,0)", 3), ("V(vdd, CMP)", 2)] {
+        let out = sample(por);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let csv = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(csv.lines().count(), 5);
+        for line in csv.lines().skip(1) {
+            assert!(line.ends_with(&format!(",{expected},0")), "{line}");
+        }
+    }
+    for invalid in [
+        "V(vdd,)",
+        "v(vdd,vdd)",
+        "v(vdd,missing)",
+        "v(vdd,cmp,0)",
+        "i(vdd)",
+    ] {
+        let out = sample(invalid);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{invalid}");
+    }
 }

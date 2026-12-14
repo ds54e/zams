@@ -142,6 +142,12 @@ fn time_derivative(x: &[Vec<Z>], omega: f64) -> Spectrum {
         .collect()
 }
 
+impl HarmonicBalance {
+    pub(crate) fn phase_states(&self) -> Vec<Vec<f64>> {
+        synthesize(&self.harmonics, self.fft_size)
+    }
+}
+
 fn synthesize(x: &[Vec<Z>], n: usize) -> Vec<Vec<f64>> {
     synthesize_prefix(x, n, x[0].len())
 }
@@ -764,12 +770,19 @@ impl Config {
 impl Simulator {
     /// Apply HB to the simulator's circuit with its current analysis controls.
     pub fn harmonic_balance(&self, f0: f64, k: usize) -> Result<HarmonicBalance> {
+        self.harmonic_balance_counted(f0, k).map(|v| v.0)
+    }
+
+    pub(crate) fn harmonic_balance_counted(
+        &self,
+        f0: f64,
+        k: usize,
+    ) -> Result<(HarmonicBalance, usize)> {
         if !self.guards.is_empty() {
             return Err(error("harmonic balance does not support guards"));
         }
         self.circuit
             .solve_hb(f0, k, self.config.hb_unsupported_control())
-            .map(|v| v.0)
     }
 }
 

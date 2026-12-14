@@ -213,6 +213,51 @@ fn mid_cell_noise_replays_evicted_mesh_and_restores_clipped_successor() -> Resul
 }
 
 #[test]
+fn ideal_sine_jitter_floor_keeps_the_noise_cell_mesh() -> Result<()> {
+    let c = crate::parse_netlist("* ideal clock\nVclk clk 0 SIN(0 1 100meg)")?;
+    let clk = c.node("clk").unwrap();
+    let run = |noise_scale, osdi_workers| -> Result<_> {
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            initial_step: 1e-12,
+            max_step: 700e-12,
+            white_noise_seed: Some(37),
+            noise_fmax: Some(730e6),
+            noise_scale,
+            osdi_workers,
+            ..Config::default()
+        };
+        let sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+        let mut b = AnalogSolverBridge::new(sim, 1e-12, 8)?;
+        let stop = PhysTime::at(SvTick(103_000));
+        b.stop_at(stop)?;
+        let mut edges = Vec::new();
+        let mut mesh = Vec::new();
+        b.seal_with_dense(stop, 0, |span| {
+            let step = span.step;
+            mesh.push(step.end.to_bits());
+            let p = step.polynomial(clk);
+            for u in p.roots() {
+                if u > 0. && 2. * p.a * u + p.b > 0. {
+                    edges.push(step.time_at(u));
+                }
+            }
+        })?;
+        assert_eq!(edges.len(), 10);
+        let periods: Vec<_> = edges.windows(2).map(|e| (e[1] - e[0]).to_bits()).collect();
+        Ok((periods, mesh))
+    };
+    let reference = run(1., 1)?;
+    for workers in [1, 20] {
+        let floor = run(0., workers)?;
+        assert_eq!(floor.0, reference.0);
+        assert_eq!(floor.1, reference.1);
+    }
+    assert_eq!(run(1., 20)?, reference);
+    Ok(())
+}
+
+#[test]
 fn noiseless_finite_stop_keeps_the_unbounded_natural_mesh() -> Result<()> {
     let stop = at(1.125);
     let mut bounded = AnalogSolverBridge::new(ramp(0, None)?, 1., 2)?;

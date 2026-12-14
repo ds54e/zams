@@ -577,3 +577,125 @@ Rs solo 0 1k
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("diff"));
     assert!(invalid.stdout.is_empty(), "{:?}", invalid.stdout);
 }
+
+#[test]
+fn unqualified_domain_and_rule_rails_resolve_in_their_own_islands() {
+    let b = Bench::new();
+    b.put("core.sp", "core\nVdd vc 0 1\nVout out 0 0.9\n.tran 1p 10p");
+    b.put("io.sp", "io\nVdd vi 0 2\nVout out 0 0.2\n.tran 1p 10p");
+    b.put("dut.sv", "module dut(input a, b); endmodule");
+    let map = r#"{"islands":{"core":"core.sp","io":"io.sp"},
+        "domains":{"logic":{"vdd":"vc","vss":"0"}},
+        "rules":{"pad":{"vdd":"vi","vss":"0"}},
+        "a2d":[{"port":"a","node":"core.out","domain":"logic"},
+               {"port":"b","node":"io.out","rule":"pad"}]}"#;
+    let run = |map: &str| {
+        b.put("map.json", map);
+        b.run(&[
+            "cosim",
+            "--sv",
+            "dut.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "map.json",
+        ])
+    };
+    success(run(map));
+    let mut wave = b.wave("cosim.xwf2");
+    assert_eq!(column(&mut wave, "v(core.vc)")[0], 1.);
+    assert_eq!(column(&mut wave, "v(io.vi)")[0], 2.);
+    let out = run(&map.replace("io.out", "core.out"));
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown analog node"));
+}
+
+#[test]
+fn differential_probes_and_local_supplies_are_isolated_across_threads_and_restore() {
+    let b = Bench::new();
+    b.put(
+        "core.sp",
+        "core\nVdd rail 0 1\nVref ref 0 0.25\nVout out 0 PWL(0 0 12p 1)\n.tran 1p 12p",
+    );
+    b.put(
+        "io.sp",
+        "io\nVdd vdd 0 2\nVref ref 0 1.5\nRout rail 0 1k\n.tran 1p 12p",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps
+module dut(input sense, output reg drive);
+initial begin drive=0; #4 drive=1; #5 drive=0; end
+endmodule",
+    );
+    let map = r#"{"islands":{"Core":"core.sp","IO":"io.sp"},"sample_ps":1,
+        "domains":{"logic":{"vdd":"rail","vss":"0"}},
+        "a2d":[{"port":"sense","node":"Core.out","domain":"logic"}],
+        "d2a":[{"port":"drive","node":"IO.rail"}],
+        "probes":["V(Core.ref)","v(Core.out,ref)"]}"#;
+    b.put("map.json", map);
+    let flags = [
+        "--probe",
+        "V(Core.OUT, ref),v(IO.ref),v(0,IO.ref),V(Core.rail),d(drive)",
+        "--wave-grid",
+        "uniform",
+    ];
+    for (tag, extra) in [
+        ("cold", &["--threads", "1"][..]),
+        ("save", &["--threads", "20", "--save-at", "5", "cut"]),
+        ("resume", &["--threads", "20", "--restore", "cut"]),
+    ] {
+        let log = success(named_run(&b, tag, &[&flags[..], extra].concat()));
+        for (name, expected) in [
+            ("V(Core.OUT, ref)", 0.75),
+            ("v(IO.ref)", 1.5),
+            ("v(0,IO.ref)", -1.5),
+            ("V(Core.rail)", 1.),
+        ] {
+            let value = log
+                .lines()
+                .filter_map(|line| line.split_once(" = "))
+                .find(|(s, _)| *s == name)
+                .unwrap()
+                .1;
+            assert_eq!(value.parse::<f64>().unwrap(), expected);
+        }
+    }
+    same_recordings(&b, "cold", "save");
+    same_recordings(&b, "cold", "resume");
+    let mut wave = b.wave("cold.xwf2");
+    let out = column(&mut wave, "v(Core.out)");
+    let reference = column(&mut wave, "v(Core.ref)");
+    let diff = bits(&mut wave, "v(Core.out,ref)");
+    assert_eq!(diff.len(), 13);
+    assert_eq!(
+        diff,
+        out.iter()
+            .zip(reference)
+            .map(|(p, n)| (p - n).to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert!(column(&mut wave, "v(IO.rail)").iter().any(|x| *x > 1.));
+    for bad in [
+        "V(Core.out,IO.ref)",
+        "v(Core.out,)",
+        "V(Core.out,ref,0)",
+        "V(,Core.out)",
+    ] {
+        let invalid = named_run(&b, "invalid", &["--probe", bad]);
+        assert!(
+            !invalid.status.success() && invalid.stdout.is_empty(),
+            "{bad}"
+        );
+        assert!(!b.0.join("invalid.xwf2").exists());
+    }
+    b.put(
+        "map.json",
+        &map.replace("IO.rail", "Core.rail").replace(
+            "\"node\":\"Core.rail\"",
+            "\"node\":\"Core.rail\",\"domain\":\"logic\"",
+        ),
+    );
+    let bad = named_run(&b, "invalid", &[]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("supply rail"));
+}

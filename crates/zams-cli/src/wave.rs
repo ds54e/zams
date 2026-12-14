@@ -115,7 +115,7 @@ pub(super) fn zoom(args: Vec<String>) -> crate::Result<()> {
     let column = query::column(&reader, get("--probe")?)?;
     let run = flags
         .get("--run")
-        .map(|v| v.parse())
+        .map(|v| crate::integer(v))
         .transpose()?
         .unwrap_or(0);
     let range = reader.time_window(

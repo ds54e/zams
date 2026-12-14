@@ -2,7 +2,7 @@
 //! Spectre binds an instance by its master, which may be declared after use.
 mod input;
 
-use super::hierarchy::{assignments, fields, Card, SpiceTemplate};
+use super::hierarchy::{arglist, assignments, fields, next_expression, Card, SpiceTemplate};
 use super::{error, located, Result, SourceLine};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,11 +26,32 @@ impl SpiceTemplate {
         let mut active = 0;
         let mut statements = Vec::new();
         let mut global_nodes = BTreeSet::new();
-        for line in &lines {
+        let mut input = lines.iter();
+        while let Some(line) = input.next() {
             let at = |e| located(Some(&line.origin), e);
-            let mut words = fields(&line.text).map_err(at)?;
+            let sweep = line
+                .text
+                .strip_suffix('{')
+                .filter(|s| !line.spice && s.split_whitespace().nth(1) == Some("sweep"));
+            let mut words = fields(sweep.unwrap_or(&line.text)).map_err(at)?;
             if words.is_empty() {
                 return Err(at(error("empty netlist statement")));
+            }
+            // A source sweep around a scalar DC analysis is one
+            // continuation, including when the values are nonuniform.
+            if sweep.is_some() {
+                let child = input
+                    .next()
+                    .filter(|l| !l.spice)
+                    .ok_or_else(|| at(error("expected a DC analysis inside sweep")))?;
+                if !matches!(fields(&child.text)?.as_slice(), [_, "dc"])
+                    || !input.next().is_some_and(|l| !l.spice && l.text == "}")
+                {
+                    return Err(at(error(
+                        "expected a single scalar DC analysis inside sweep",
+                    )));
+                }
+                words[1] = "dc";
             }
             if line.spice {
                 for keyword in [".subckt", ".ends", ".model", ".global", ".param"] {
@@ -67,12 +88,23 @@ impl SpiceTemplate {
                 [".model", name, ty, ..] if ty.eq_ignore_ascii_case("d") => {
                     scopes[active].declare(name, Master::Diode).map_err(at)?
                 }
-                ["model", name, ty, ..] => {
+                ["model", name, ty, rest @ ..] => {
                     let master = match *ty {
                         "diode" => Master::Diode,
+                        "mos1" | "nmos" | "pmos" => Master::Mos1,
                         _ => return Err(at(error(format!("unsupported Spectre model type {ty}")))),
                     };
                     scopes[active].declare(name, master).map_err(at)?;
+                    if matches!(master, Master::Mos1) {
+                        if let Some(base) = super::hierarchy::bin_base(name) {
+                            let params = arglist(rest).map_err(at)?;
+                            if params.iter().any(|k| k.eq_ignore_ascii_case("lmin")) {
+                                scopes[active]
+                                    .mos_families
+                                    .insert(base.to_ascii_lowercase());
+                            }
+                        }
+                    }
                 }
                 _ => (),
             }
@@ -174,12 +206,14 @@ impl SpiceTemplate {
 enum Master {
     Subckt,
     Diode,
+    Mos1,
 }
 
 #[derive(Default)]
 struct Namespace<'a> {
     parent: Option<(usize, &'a str, &'a SourceLine)>,
     masters: BTreeMap<String, Master>,
+    mos_families: BTreeSet<String>,
     params: BTreeMap<String, &'a str>,
 }
 
@@ -328,7 +362,7 @@ impl Params {
 
 fn source(p: &mut Params) -> Result<String> {
     let ty = p.0.remove("type").unwrap_or_else(|| "dc".into());
-    Ok(match ty.as_str() {
+    let mut waveform = match ty.as_str() {
         // Keep even a single identifier opaque to SPICE waveform and AC parsing.
         "dc" => format!("{{{}}}", p.optional("dc", "0")?),
         "pwl" => {
@@ -339,14 +373,18 @@ fn source(p: &mut Params) -> Result<String> {
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
                 .ok_or_else(|| error("expected PWL wave=[time value ...]"))?;
-            let points = fields(vector)?;
+            let mut points = Vec::new();
+            for group in vector.split(',') {
+                let words = fields(group)?;
+                let mut rest = words.as_slice();
+                while !rest.is_empty() {
+                    let value = expression(&next_expression(&mut rest)?)?;
+                    points.push(format!("{{{value}}}"));
+                }
+            }
             if points.is_empty() || !points.len().is_multiple_of(2) {
                 return Err(error("expected PWL time/value pairs"));
             }
-            let points = points
-                .iter()
-                .map(|s| expression(s).map(|v| format!("{{{v}}}")))
-                .collect::<Result<Vec<_>>>()?;
             format!("pwl ({})", points.join(" "))
         }
         "pulse" => format!(
@@ -377,7 +415,18 @@ fn source(p: &mut Params) -> Result<String> {
             .join(" ")
         ),
         _ => return Err(error(format!("unsupported Spectre source type {ty}"))),
-    })
+    };
+    if p.0.contains_key("dc") {
+        waveform = format!("dc {{{}}} {waveform}", p.take("dc")?);
+    }
+    if p.0.contains_key("mag") || p.0.contains_key("phase") {
+        waveform.push_str(&format!(
+            " ac {{{}}} {{{}}}",
+            p.optional("mag", "1")?,
+            p.optional("phase", "0")?
+        ));
+    }
+    Ok(waveform)
 }
 
 fn lower(
@@ -417,16 +466,24 @@ fn lower(
             }
             directive(".global", nodes.join(" "))
         }
-        ["model", name, "diode", rest @ ..] => {
-            let params = if let [group] = rest {
-                if let Some(inner) = group.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-                    Params::read(&fields(inner)?)?
-                } else {
-                    Params::read(rest)?
+        ["model", name, ty @ ("mos1" | "nmos" | "pmos"), rest @ ..] => {
+            let mut params = Params::read(&arglist(rest)?)?;
+            if let Some(level) = params.0.remove("level") {
+                if super::number(&level)? != 1. {
+                    return Err(error("expected MOS level 1"));
                 }
-            } else {
-                Params::read(rest)?
+            }
+            let polarity = params.0.remove("type");
+            let default = if *ty == "pmos" { "p" } else { "n" };
+            let kind = match polarity.as_deref().unwrap_or(default) {
+                "p" | "pmos" | "-1" => "__cli_pmos1",
+                "n" | "nmos" | "1" | "+1" => "__cli_nmos1",
+                _ => return Err(error("invalid MOS polarity")),
             };
+            directive(".model", format!("{name} {kind} {}", params.render(None)?))
+        }
+        ["model", name, "diode", rest @ ..] => {
+            let params = Params::read(&arglist(rest)?)?;
             let params = params.render(Some(&[
                 "is", "n", "tnom", "eg", "xti", "cjo", "vj", "m", "fc", "tt",
             ]))?;
@@ -443,6 +500,21 @@ fn lower(
             identifier(&dev)?;
             if p.0.remove("param").is_some_and(|s| s != "dc") {
                 return Err(error("only a source dc parameter sweep is supported"));
+            }
+            if let Some(list) = p.0.remove("values") {
+                p.finish()?;
+                let list = list
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or_else(|| error("expected values=[...]"))?;
+                let biases = fields(list)?
+                    .into_iter()
+                    .map(|s| expression(s).map(|v| format!("{{{v}}}")))
+                    .collect::<Result<Vec<_>>>()?;
+                if biases.is_empty() {
+                    return Err(error("empty DC sweep"));
+                }
+                return directive(".dc", format!("{dev} list {}", biases.join(" ")));
             }
             let args = format!(
                 "{dev} {{{}}} {{{}}} {{{}}}",
@@ -506,6 +578,9 @@ fn lower(
                 if let Some(found) = scopes[scope].masters.get(&key) {
                     break Some(*found);
                 }
+                if scopes[scope].mos_families.contains(&key) {
+                    break Some(Master::Mos1);
+                }
                 let Some((parent, ..)) = scopes[scope].parent else {
                     break None;
                 };
@@ -513,6 +588,16 @@ fn lower(
             };
             let (kind, args) = match declared {
                 Some(Master::Diode) => (b'd', master.to_string()),
+                Some(Master::Mos1) => {
+                    if nodes.len() != 4 {
+                        return Err(error("MOS1 requires four terminals (D G S B)"));
+                    }
+                    return Ok((
+                        name.to_ascii_lowercase(),
+                        Some(b'm'),
+                        format!("{pins} {master} {}", p.render(None)?),
+                    ));
+                }
                 Some(Master::Subckt) => {
                     let params = p.render(None)?;
                     return Ok((

@@ -14,6 +14,54 @@ fn ramps(f: &Fixture, edges: impl IntoIterator<Item = f64>) {
 }
 
 #[test]
+fn pll_width_is_invariant_to_sampling_the_threshold_on_a_ramp() {
+    let f = Fixture::new();
+    let measure = |samples: i32| {
+        let mut w = f.writer("eye", &["time_s", "rail"]);
+        for bit in 0..256 {
+            // An offset on the last acquisition edge leaves a large phase
+            // correction. Only the finer grid samples the ramp midpoint.
+            let start = if bit == 128 { 0.25 } else { 0. };
+            let sign = if bit % 2 == 0 { 1. } else { -1. };
+            for i in 0..samples {
+                let t = f64::from(i) / f64::from(samples);
+                let ramp = (8. * (t - start) - 1.).clamp(-1., 1.);
+                w.row(&[f64::from(bit) + t, sign * ramp]).unwrap();
+            }
+        }
+        w.finish().unwrap();
+        f.post(RECOVER)
+    };
+    let coarse = measure(4);
+    let fine = measure(8);
+    for key in ["crossings", "ui_hat", "jitter_pp", "eye_width"] {
+        assert_eq!(coarse[key].number(), fine[key].number(), "{key}");
+    }
+    assert!(
+        (fine["eye_width"].number() + fine["jitter_pp"].number() - fine["ui_hat"].number()).abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn pll_counts_a_positive_duration_threshold_dwell() {
+    let f = Fixture::new();
+    let mut w = f.writer("eye", &["time_s", "rail"]);
+    for bit in 0..256 {
+        let t = f64::from(bit);
+        let sign = if bit % 2 == 0 { 1. } else { -1. };
+        w.row(&[t - 0.125, -sign]).unwrap();
+        w.row(&[t, 0.]).unwrap();
+        w.row(&[t + 0.125, 0.]).unwrap();
+        w.row(&[t + 0.25, sign]).unwrap();
+    }
+    w.finish().unwrap();
+    let report = f.post(RECOVER);
+    assert_eq!(report["jitter_pp"].number(), 0.);
+    assert_eq!(report["eye_width"].number(), 0.875);
+}
+
+#[test]
 fn recovered_eye_tracks_ppm_and_coasts_through_64_ui() {
     let f = Fixture::new();
     for period in [1.0001, 0.9999] {
@@ -470,5 +518,99 @@ fn fixed_ber_resolves_unequal_modes_with_near_zero_kurtosis() {
     ] {
         let actual = r[key].number() * 1e12;
         assert!((actual - ps).abs() < 0.01, "{key} = {actual} ps");
+    }
+}
+
+#[test]
+fn pll_terminal_dwell_and_threshold_samples_are_grid_invariant() {
+    let f = Fixture::new();
+    let measure = |samples: usize, dwell: f64| {
+        let mut w = f.writer("eye", &["time_s", "rail"]);
+        for bit in 0..=256 {
+            let sign = if bit % 2 == 0 { 1. } else { -1. };
+            for i in 0..samples {
+                let phase = i as f64 / samples as f64;
+                let flat = if bit == 256 { dwell } else { 0. };
+                let ramp = 8. * (phase - 0.125);
+                let rail = ramp.min(0.) + (ramp - 8. * flat).max(0.);
+                let t = f64::from(bit) + phase;
+                w.row(&[t, sign * rail.clamp(-1., 1.)]).unwrap();
+                if phase == 0.125 {
+                    w.row(&[t, 0.]).unwrap();
+                }
+            }
+        }
+        w.finish().unwrap();
+        f.post(&[RECOVER, &["--cdr-lock-ui", ".128k"]].concat())
+    };
+    for dwell in [0., 0.25] {
+        for samples in [4, 8, 16, 64] {
+            // A four-point grid represents the ramp but misses the dwell corners.
+            if dwell > 0. && samples == 4 {
+                continue;
+            }
+            let report = measure(samples, dwell);
+            assert_eq!(report["eye_width"].number(), 1. - dwell);
+            assert_eq!(report["eye_height"].number(), 2.);
+            assert_eq!(report["jitter_pp"].number(), 0.);
+            assert_eq!(report["locked_transitions"].number(), 128.);
+        }
+    }
+}
+
+#[test]
+fn pll_simulated_threshold_boundary_is_bit_identical_across_threads_and_grids() {
+    use std::{fs, process::Command};
+    let f = Fixture::new();
+    let mut baseline = None;
+    for step in ["0.25", "0.125", "0.0625"] {
+        fs::write(
+            f.0.join("clock.sp"),
+            format!(
+                "clock
+V1 rail 0 pulse(-1 1 1 0.25 0.25 0.75 2)
+Rload rail 0 1k
+.tran {step} 256"
+            ),
+        )
+        .unwrap();
+        let mut run = |threads| {
+            let sim = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&f.0)
+                .args([
+                    "sim",
+                    "--netlist",
+                    "clock.sp",
+                    "--probe",
+                    "v(rail)",
+                    "--threads",
+                    threads,
+                    "--wave-out",
+                    threads,
+                ])
+                .output()
+                .unwrap();
+            assert!(sim.status.success(), "{sim:?}");
+            let report = f.success(&[
+                "eye",
+                threads,
+                "--probe",
+                "v(rail)",
+                "--ui",
+                "1000m",
+                "--cdr",
+                "pll",
+                "--threshold",
+                "0",
+            ]);
+            assert_eq!(
+                json::parse(std::str::from_utf8(&report).unwrap())["eye_width"].number(),
+                1.
+            );
+            assert_eq!(baseline.get_or_insert_with(|| report.clone()), &report);
+            fs::read(f.0.join(threads)).unwrap()
+        };
+        assert_eq!(run("1"), run("20"));
+        f.success(&["diff", "1", "20"]);
     }
 }

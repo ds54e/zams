@@ -1,18 +1,9 @@
 use std::collections::BTreeSet;
 use std::process::{Command, Output};
 
-fn zams(arg: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_zams"))
-        .arg(arg)
-        .output()
-        .unwrap()
-}
-
 #[test]
 fn help_groups_the_commands_in_six_domains() {
-    let out = zams("--help");
-    assert!(out.status.success());
-    let help = String::from_utf8(out.stdout).unwrap();
+    let help = success(&["--help"]);
     let groups: Vec<_> = help
         .split("\n\n")
         .skip(1)
@@ -35,7 +26,20 @@ fn help_groups_the_commands_in_six_domains() {
         }
     }
     assert!(seen.contains("symbolic-x") && seen.contains("synthesize"));
-    assert_eq!(help.as_bytes(), zams("-h").stdout);
+    assert_eq!(help, success(&["-h"]));
+}
+
+#[test]
+fn sar_help_describes_the_public_demos_and_integration_methods() {
+    for command in ["dbeta", "synthesize", "multiverse", "prove"] {
+        let help = success(&[command, "--help"]);
+        for internal in ["KT5", "KT-5", "Xezim"] {
+            assert!(!help.contains(internal), "{command}: {help}");
+        }
+        if command == "prove" {
+            assert!(help.contains("backward Euler") && help.contains("SpiceTrap"));
+        }
+    }
 }
 
 #[test]
@@ -47,9 +51,7 @@ fn unknown_commands_suggest_only_within_two_edits() {
         ("fløquet", Some("floquet")),
         ("floquetxxx", None),
     ] {
-        let out = zams(typo);
-        assert!(!out.status.success() && out.stdout.is_empty());
-        let error = String::from_utf8(out.stderr).unwrap();
+        let error = failure(&[typo]);
         assert!(error.contains(&format!("unknown subcommand {typo:?}")));
         if let Some(name) = expected {
             assert!(
@@ -60,4 +62,178 @@ fn unknown_commands_suggest_only_within_two_edits() {
             assert!(!error.contains("Did you mean"), "{error}");
         }
     }
+}
+
+fn invoke(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zams"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn success(args: &[&str]) -> String {
+    let out = invoke(args);
+    assert_eq!(out.status.code(), Some(0), "{args:?} {out:?}");
+    assert!(out.stderr.is_empty(), "{args:?} {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn failure(args: &[&str]) -> String {
+    let out = invoke(args);
+    assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+    assert!(out.stdout.is_empty(), "{args:?} {out:?}");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        error.starts_with("zams: ") && error.ends_with('\n'),
+        "{args:?} {error:?}"
+    );
+    error
+}
+
+#[test]
+fn release_identity_and_global_switches_are_exact() {
+    for flag in ["-V", "--version"] {
+        assert_eq!(
+            success(&[flag]),
+            concat!("zams ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+        failure(&[flag, "sim"]);
+        failure(&[flag, flag]);
+    }
+    let help = success(&["--help"]);
+    assert!(help.starts_with("Usage: zams COMMAND [OPTIONS]\n"));
+    assert!(help.contains("Zams") && help.contains("-V, --version"));
+    assert_eq!(failure(&[]), "zams: missing subcommand (see --help)\n");
+    for args in [["--help", "--bad"], ["-h", "--version"], ["sim", "-V"]] {
+        failure(&args);
+    }
+}
+
+#[test]
+fn every_advertised_command_handles_help_and_invalid_arguments() {
+    let help = success(&["--help"]);
+    for line in help.lines().filter(|line| line.starts_with("  ")) {
+        let name = line.split_whitespace().next().unwrap();
+        if name.starts_with('-') {
+            continue;
+        }
+        let usage = success(&[name, "--help"]);
+        assert_eq!(usage, success(&[name, "-h"]), "{name}");
+        let canonical = match name {
+            "synthesize" => "dbeta",
+            "symbolic-x" => "forall",
+            _ => name,
+        };
+        assert!(
+            usage.starts_with(&format!("Usage: zams {canonical} ")),
+            "{name}: {usage}"
+        );
+        if name != canonical {
+            assert_eq!(usage, success(&[canonical, "--help"]));
+        }
+        failure(&[name, "--unknown-option"]);
+        failure(&[name, "--netlist"]);
+        failure(&[name, "--version"]);
+        failure(&[name, "-V"]);
+        failure(&[name, "--help", "--unknown-option"]);
+        failure(&[name, "--unknown-option", "-h"]);
+    }
+}
+
+#[test]
+fn help_cannot_mask_an_invalid_mode_or_missing_operand() {
+    for cmd in [
+        &["pvt", "sim"][..],
+        &["wave", "diff"],
+        &["floquet", "ring"],
+        &["floquet", "--demo"],
+        &["rescue", "--demo"],
+        &["prove", "--demo"],
+        &["multiverse", "--demo"],
+        &["pdk", "doctor"],
+        &["hb", "--envelope"],
+        &["rf", "--engine", "envlp"],
+    ] {
+        assert!(success(&[cmd, &["--help"]].concat()).starts_with("Usage: zams "));
+    }
+    for args in [
+        &["pdk"][..],
+        &["pvt", "unknown", "--help"],
+        &["pdk", "unknown", "-h"],
+        &["floquet", "unknown", "--help"],
+        &["wave", "unknown", "-h"],
+        &["sim", "--netlist", "--help"],
+        &["sim", "--netlist", "   "],
+        &["cosim", "--save-at", "1", "state", "--help"],
+        &["rerun", "--threshold", "--help"],
+        &["rescue", "--out-rtl", "--help"],
+        &["rescue", "--out-rtl", "--unknown", "-h"],
+        &["rescue", "--unknown", "rescue.sv", "--help"],
+        &["rescue", "--out-rtl", "rescue.sv", "--help", "--demo"],
+        &["compile", "--cache-dir", "-V"],
+        &["compile", "bad.vams", "--help"],
+        &["__bench-vacask", "--help"],
+        &["__bench-vacask", "deck", "model", "extra"],
+    ] {
+        failure(args);
+    }
+    assert!(failure(&["rerun", "--verify-cold", "--verify-cold"]).contains("duplicate"));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_is_a_cli_error() {
+    use std::os::unix::ffi::OsStrExt;
+    for args in [&[][..], &["sim", "--netlist"], &["--version"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(args)
+            .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, b"zams: arguments must be valid UTF-8\n");
+    }
+}
+
+#[test]
+fn benchmark_switches_cannot_be_swallowed_as_a_destination() {
+    for args in [
+        &["--out", "--verify"][..],
+        &["--out", ""],
+        &["--verify", "--verify"],
+        &["--help", "extra"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams-bench"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.starts_with(b"zams-bench: "));
+    }
+}
+
+#[test]
+fn malformed_corner_diagnostics_are_identical_at_both_thread_budgets() {
+    let run = |workers| {
+        failure(&[
+            "pvt",
+            "sim",
+            "--corner",
+            "cold=unused.sp",
+            "--corner",
+            "hot=unused.sp",
+            "--jobs",
+            "2",
+            "--threads",
+            workers,
+            "--unknown-option",
+            "value",
+        ])
+    };
+    let expected = "zams: [cold] unknown option --unknown-option\n\
+                    zams: [hot] unknown option --unknown-option\n\
+                    zams: failed corners: cold, hot\n";
+    assert_eq!(run("1"), expected);
+    assert_eq!(run("20"), expected);
 }

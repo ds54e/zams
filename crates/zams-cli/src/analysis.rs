@@ -44,7 +44,9 @@ const COMMON_HELP: &str =
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
   --source NAME --start X --stop Y --step D   Override the deck sweep.
   --probe EXPR          v(node) or i(branch). Omit for a device table on a .op or .dc deck.
-Sweep values are volts or amperes. The last point lies on the step grid.
+Sweep values are volts or amperes. Stepped sweeps stop on the step grid.
+For .dc SRC LIST VALUE ..., points run in the order given, including repeats.
+DC AVG, RMS and INTEG weight each segment by the absolute change in source value.
 For .dc SRC1 START STOP STEP SRC2 START STOP STEP, SRC1 varies fastest.
 Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs the full grid.";
 const TF_HELP: &str = "Solve .tf V(out[,ref]) input or .tf I(Vsource) input at the deck's DC bias.
@@ -101,7 +103,7 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
 An absent measurement or crossing gives unresolved; solver errors give failed. Missing scalars
 are empty in CSV and null in JSON.
-Cosim requires --sv FILE --top MODULE --connect MAP. Select v(node), d(port), r(port) with
+Cosim requires --sv FILE --top MODULE --connect MAP. Select v(node[,ref]), d(port), r(port) with
 --probe. Each row includes .meas tran values, optional connect-map adc_spectrum and jitter metrics,
 and the committed trajectory and event log hashes.
 Use --sv-backend, --sv-bin, --mode, --tick, --max-step and --errpreset as in cosim.
@@ -404,7 +406,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     {
         return Err("MC transient noise flags require --analysis tran".into());
     }
-    let (cards, parasitics) = crate::deck::load_inputs(
+    let (mut cards, parasitics) = crate::deck::load_inputs(
         Path::new(required(&flags, "--netlist")?),
         &flags,
         possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k")),
@@ -419,6 +421,11 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             _ => None,
         },
     )?;
+    if matches!(command, "dc" | "gm-id") && !flags.contains_key("--source") {
+        for template in &mut cards.spectre {
+            template.continue_dc_source();
+        }
+    }
     let grid = mismatch(command).then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref())?;
     let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s == "shooting");
@@ -543,7 +550,7 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
     let mut config = deck.noise_config(&circuit, flags, stop)?;
     let harmonics = flags
         .get("--harmonics")
-        .map(|v| v.parse::<usize>())
+        .map(|v| crate::integer::<usize>(v))
         .transpose()?
         .unwrap_or(crate::four::DEFAULT_HARMONICS);
     let override_request;
@@ -552,7 +559,7 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
             scalar(flags, "--fundamental")?,
             required(flags, "--probe")?,
             str::to_owned,
-            |b| deck.name(b).to_owned(),
+            str::to_owned,
         )?;
         std::slice::from_ref(&override_request)
     } else {
@@ -563,17 +570,7 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
     }
     let mut readings = requests
         .iter()
-        .map(|r| {
-            crate::four::Reading::start(
-                r,
-                harmonics,
-                fft,
-                deck.tran_start,
-                stop,
-                &circuit,
-                &mut config,
-            )
-        })
+        .map(|r| crate::four::Reading::start(r, harmonics, fft, &deck, stop, &circuit, &mut config))
         .collect::<Result<Vec<_>>>()?;
     let resistances = deck.resistances(&circuit)?;
     let mut sim = resistances.start(circuit, config, vec![])?;
@@ -631,8 +628,7 @@ fn scalar(flags: &Flags, key: &str) -> Result<f64> {
 }
 
 fn count(flags: &Flags, key: &str) -> Result<u64> {
-    required(flags, key)?
-        .parse::<u64>()
+    crate::integer::<u64>(required(flags, key)?)
         .ok()
         .filter(|&n| n > 0 && n <= 1 << 53)
         .ok_or_else(|| {
@@ -744,11 +740,70 @@ impl Table {
     }
 }
 
+// With no DC return path, KCL forces the voltage source current to zero.
+// Prove this from connectivity before interpreting a tiny LU residual as a
+// conductance. A magnitude cutoff would erase real high-impedance loads.
+fn open_dc_port(deck: &LoadedDeck, c: &Circuit, source: &str) -> Option<bool> {
+    if !deck.typed.is_empty()
+        || !deck.nports.is_empty()
+        || !deck.rf.lines.is_empty()
+        || !deck.rf.ports.is_empty()
+        || !deck.extra.is_empty()
+    {
+        return None;
+    }
+    let mut graph = BTreeMap::<_, Vec<_>>::new();
+    let mut connect = |a, b| {
+        graph.entry(a).or_default().push(b);
+        graph.entry(b).or_default().push(a);
+    };
+    let mut port = None;
+    for e in deck.elements() {
+        match e.kind {
+            'c' | 'i' => continue,
+            'r' | 'l' | 'v' => {
+                let a = c.node(&e.nodes[0])?;
+                let b = c.node(&e.nodes[1])?;
+                if e.kind == 'v' && e.name.eq_ignore_ascii_case(source) {
+                    port = Some((a, b));
+                } else {
+                    connect(a, b);
+                }
+            }
+            _ => return None,
+        }
+    }
+    if let Some(rc) = &deck.parasitics {
+        for (a, b, _) in rc.resistances() {
+            connect(c.node(a)?, c.node(b)?);
+        }
+    }
+    let (start, end) = port?;
+    let mut pending = vec![start];
+    while let Some(node) = pending.pop() {
+        if node == end {
+            return Some(false);
+        }
+        if let Some(neighbors) = graph.remove(&node) {
+            pending.extend(neighbors);
+        }
+    }
+    Some(true)
+}
+
 fn transfer_function(deck: &LoadedDeck, table: &mut Table) -> Result<()> {
     let tf = deck.tf.as_ref().ok_or("tf requires a .tf card")?;
     let c = circuit(deck)?;
     deck.resistances(&c)?.check_implicit_dc(&c)?;
-    let result = c.dc_transfer_function(&tf.output, &tf.input, &Backend::Auto)?;
+    let mut result = c.dc_transfer_function(&tf.output, &tf.input, &Backend::Auto)?;
+    if c.branch(&tf.input).is_some() && open_dc_port(deck, &c, &tf.input) == Some(true) {
+        result.r_in = f64::INFINITY;
+        if matches!(&tf.output, zams_solve::SensOutput::Current(name) if name.eq_ignore_ascii_case(&tf.input))
+        {
+            result.gain = 0.;
+            result.r_out = f64::INFINITY;
+        }
+    }
     table.columns(["gain", "rin", "rout"].map(String::from))?;
     let resistance = |r: f64| {
         if table.json && r.is_infinite() {
@@ -766,18 +821,35 @@ fn transfer_function(deck: &LoadedDeck, table: &mut Table) -> Result<()> {
     Ok(())
 }
 
-struct SourceSweep {
-    inner: DcSweep,
-    outer: Option<DcSweep>,
+enum SourceSweep {
+    Single {
+        source: String,
+        label: String,
+        values: Vec<f64>,
+    },
+    Nested {
+        inner: DcSweep,
+        outer: DcSweep,
+    },
 }
 
 impl SourceSweep {
+    fn stepped(axis: &DcSweep) -> Result<Self> {
+        Ok(Self::Single {
+            source: axis.source.clone(),
+            label: "source_value".into(),
+            values: axis.values()?,
+        })
+    }
+
     fn set_start(&self, deck: &mut LoadedDeck) -> Result<()> {
-        deck.set_dc_source(&self.inner.source, self.inner.start)?;
-        if let Some(outer) = &self.outer {
-            deck.set_dc_source(&outer.source, outer.start)?;
+        match self {
+            Self::Single { source, values, .. } => deck.set_dc_source(source, values[0]),
+            Self::Nested { inner, outer } => {
+                deck.set_dc_source(&inner.source, inner.start)?;
+                deck.set_dc_source(&outer.source, outer.start)
+            }
         }
-        Ok(())
     }
 }
 
@@ -788,20 +860,37 @@ fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
         .iter()
         .any(|k| flags.contains_key(*k))
     {
-        return Ok(Some(SourceSweep {
-            inner: DcSweep {
-                source: deck.name(required(flags, "--source")?).into(),
-                start: scalar(flags, "--start")?,
-                stop: scalar(flags, "--stop")?,
-                step: scalar(flags, "--step")?,
-            },
-            outer: None,
+        return SourceSweep::stepped(&DcSweep {
+            source: deck.element_name(required(flags, "--source")?)?.into(),
+            start: scalar(flags, "--start")?,
+            stop: scalar(flags, "--stop")?,
+            step: scalar(flags, "--step")?,
+        })
+        .map(Some);
+    }
+    if let Some(axis) = &deck.dc_values {
+        let source = axis.dc_source.as_deref().ok_or("missing DC source")?;
+        return Ok(Some(SourceSweep::Single {
+            source: deck.element_name(source)?.into(),
+            label: axis.columns[0].clone(),
+            values: axis.rows.iter().map(|row| row[0]).collect(),
         }));
     }
-    Ok(deck.dc.clone().map(|inner| SourceSweep {
-        inner,
-        outer: deck.dc2.clone(),
-    }))
+    if let Some(axis) = &deck.dc_list {
+        return Ok(Some(SourceSweep::Single {
+            source: axis.source.clone(),
+            label: "source_value".into(),
+            values: axis.values.clone(),
+        }));
+    }
+    match (&deck.dc, &deck.dc2) {
+        (Some(inner), Some(outer)) => Ok(Some(SourceSweep::Nested {
+            inner: inner.clone(),
+            outer: outer.clone(),
+        })),
+        (Some(inner), None) => SourceSweep::stepped(inner).map(Some),
+        (None, _) => Ok(None),
+    }
 }
 
 fn dc_prediction_damping(circuit: &Circuit) -> f64 {
@@ -933,69 +1022,85 @@ fn dc(
         return table.numeric([probe.to_string()], &[[voltage(&x, node)]]);
     };
     sweep.set_start(&mut deck)?;
-    if let Some(outer) = sweep.outer {
-        let c = circuit(&deck)?;
-        let node = deck.resolve(probe, &c)?;
-        table.columns(
-            NESTED_COLUMNS
-                .map(String::from)
-                .into_iter()
-                .chain([probe.to_string()]),
-        )?;
-        return nested_dc(
-            &deck,
-            &c,
-            &deck.measures,
-            &sweep.inner,
-            &outer,
-            table,
-            |table, point| {
-                let value = voltage(&point.x, node);
-                if !value.is_finite() {
-                    return Err("non-finite analysis result".into());
-                }
-                table.row(&format!("{},{},{value}", point.outer, point.inner));
-                Ok(())
-            },
-        );
-    }
-    let sweep = sweep.inner;
-    let values = sweep.values()?;
-    let source = sweep.source;
-    let mut rows: Vec<[f64; 2]> = Vec::new();
-    let mut history = DcHistory::default();
     let mut c = circuit(&deck)?;
-    let damping = dc_prediction_damping(&c);
     let node = deck.resolve(probe, &c)?;
+    let (source, label, values) = match sweep {
+        SourceSweep::Single {
+            source,
+            label,
+            values,
+        } => (source, label, values),
+        SourceSweep::Nested { inner, outer } => {
+            table.columns(
+                NESTED_COLUMNS
+                    .map(String::from)
+                    .into_iter()
+                    .chain([probe.to_string()]),
+            )?;
+            return nested_dc(
+                &deck,
+                &c,
+                &deck.measures,
+                &inner,
+                &outer,
+                table,
+                |table, point| {
+                    let value = voltage(&point.x, node);
+                    if !value.is_finite() {
+                        return Err("non-finite analysis result".into());
+                    }
+                    table.row(&format!("{},{},{value}", point.outer, point.inner));
+                    Ok(())
+                },
+            );
+        }
+    };
+    let mut rows = Vec::with_capacity(values.len());
     let mut measurements = crate::measure::start(&deck.measures, "dc", &c)?;
     let resistances = deck.resistances(&c)?;
-    for value in values {
+    single_dc(&deck, &mut c, &resistances, &source, &values, |value, x| {
+        rows.push([value, voltage(x, node)]);
+        for m in &mut measurements {
+            m.sample(value, |n| voltage(x, n));
+        }
+    })?;
+    crate::measure::report(&measurements, &mut table.diagnostics)?;
+    table.numeric([label, probe.to_string()], &rows)
+}
+
+pub(super) fn single_dc(
+    deck: &LoadedDeck,
+    c: &mut Circuit,
+    resistances: &crate::devices::resistance::Resistances,
+    source: &str,
+    values: &[f64],
+    mut observe: impl FnMut(f64, &[f64]),
+) -> Result<()> {
+    let mut history = DcHistory::default();
+    let damping = dc_prediction_damping(c);
+    for &value in values {
         let x = history
             .step(value, damping, |guess, speculative| {
                 if speculative {
                     let trial =
-                        c.try_dc_prediction(guess.unwrap(), (&source, value), &Backend::Auto)?;
+                        c.try_dc_prediction(guess.unwrap(), (source, value), &Backend::Auto)?;
                     if let Some(x) = &trial {
                         resistances.check(0., x)?;
                     }
                     return Ok(trial);
                 }
                 resistances
-                    .operating_point(&mut c, 0., guess, Some((&source, value)))
+                    .operating_point(c, 0., guess, Some((source, value)))
                     .map(Some)
             })
             .map_err(|e| format!("DC solve at {source}={value}: {e}"))?;
-        deck.check_swept_bias(&c, x)?;
-        rows.push([value, voltage(x, node)]);
-        for m in &mut measurements {
-            m.sample(value, |n| voltage(x, n));
-        }
+        deck.check_swept_bias(c, x)?;
+        observe(value, x);
     }
-    crate::measure::report(&measurements, &mut table.diagnostics)?;
-    table.numeric(["source_value".into(), probe.to_string()], &rows)
+    Ok(())
 }
 
-const SPLITMIX_GAMMA: u64 = 0x9e3779b97f4a7c15;
+pub(crate) const SPLITMIX_GAMMA: u64 = 0x9e3779b97f4a7c15;
 
 // SplitMix64 finalizer.
 pub(crate) fn splitmix64(mut z: u64) -> u64 {
@@ -1023,7 +1128,7 @@ pub(super) fn normal_at(key: u64, counter: u64) -> f64 {
 
 pub(super) fn threads(flags: &Flags) -> Result<usize> {
     Ok(flags.get("--threads").map_or(Ok(20), |s| {
-        s.parse::<usize>()
+        crate::integer::<usize>(s)
             .ok()
             .filter(|n| (1..=20).contains(n))
             .ok_or("--threads requires an integer from 1 through 20")

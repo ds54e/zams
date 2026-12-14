@@ -1,7 +1,7 @@
 //! Replay the expected SAR prefix as SPICE PWL sources. Up to the first failing
 //! strobe the expected and observed SAR decisions must agree in both engines.
 use super::{Boundary, Settings};
-use crate::{bracket, difference, inline_cards, simulator, Result};
+use crate::{bracket, difference, ng_voltage, replay_cards, simulator, terminal, Result};
 use std::{collections::BTreeSet, fmt::Write as _, path::Path};
 use zams_solve::{
     parse_spice_str,
@@ -14,6 +14,7 @@ const DRIVE: [&str; 2] = ["prove_drive_p", "prove_drive_n"];
 
 pub(super) struct Experiment<'a> {
     settings: &'a Settings,
+    outputs: [String; 2],
     body: String,
     control: String,
     step: f64,
@@ -24,13 +25,12 @@ pub(super) struct Experiment<'a> {
 
 impl<'a> Experiment<'a> {
     pub fn load(path: &Path, s: &'a Settings, witness: &Path, json: Option<&Path>) -> Result<Self> {
-        let deck = crate::front::parse_spice_file(path)?;
+        let mut cards = String::new();
+        let mut files = BTreeSet::new();
+        let deck = replay_cards(path, &mut files, &mut cards)?;
         crate::sim::noise::reject_unsupported(&deck, "prove")?;
         let step = deck.tran.ok_or("prove requires a transient deck")?.0;
         let max_step = deck.transient_config()?.max_step;
-        let mut cards = String::new();
-        let mut files = BTreeSet::new();
-        inline_cards(path, &mut files, &mut cards)?;
         let mut control = String::from(".control\n");
         for lib in &deck.libraries {
             let lib = lib.canonicalize()?;
@@ -43,11 +43,16 @@ impl<'a> Experiment<'a> {
             }
         }
         let mut pins = vec![];
+        let mut sources = Vec::new();
         for src in &s.sources {
-            let e = deck
-                .elements()
-                .iter()
-                .find(|e| e.name == *src && e.kind == 'v')
+            let top_level = || {
+                deck.elements()
+                    .iter()
+                    .filter(|e| e.kind == 'v' && !e.name.contains('.'))
+            };
+            let name = crate::spice_name(top_level().map(|e| &e.name), src)?;
+            let e = top_level()
+                .find(|e| Some(e.name.as_str()) == name)
                 .ok_or_else(|| format!("missing input voltage source {src}"))?;
             if e.nodes[1] != "0" || e.nodes[0] == "0" {
                 return Err(format!(
@@ -55,16 +60,19 @@ impl<'a> Experiment<'a> {
                 )
                 .into());
             }
+            sources.push(crate::spice_spelling(&e.name));
             pins.push(&e.nodes[0]);
         }
-        if pins[0] == pins[1]
-            || s.outputs.iter().any(|n| {
-                n == "0" || n == "gnd" || !deck.elements().iter().any(|e| e.nodes.contains(n))
-            })
-        {
+        let output = |name: &str| -> Result<String> {
+            Ok(terminal(&deck, name)?
+                .filter(|&n| n != "0")
+                .ok_or_else(|| format!("missing or grounded comparator output {name}"))?
+                .to_owned())
+        };
+        let outputs = [output(&s.outputs[0])?, output(&s.outputs[1])?];
+        if pins[0] == pins[1] || outputs[0] == outputs[1] {
             return Err(
-                "require two distinct input pins and two existing non-ground comparator outputs"
-                    .into(),
+                "require two distinct input pins and two distinct comparator outputs".into(),
             );
         }
         if deck.elements().iter().any(|e| {
@@ -89,7 +97,7 @@ impl<'a> Experiment<'a> {
             skipping = false;
             if i > 0 {
                 if depth == 0 {
-                    if let Some(k) = s.sources.iter().position(|source| *source == cmd) {
+                    if let Some(k) = sources.iter().position(|source| *source == cmd) {
                         removed[k] += 1;
                         skipping = true;
                         continue;
@@ -107,6 +115,7 @@ impl<'a> Experiment<'a> {
             return Err("--sources must identify unique top-level cards".into());
         }
         for (k, pin) in pins.into_iter().enumerate() {
+            let pin = crate::spice_spelling(pin);
             writeln!(
                 body,
                 "R_prove_{k} {} {pin} {:e}",
@@ -125,20 +134,13 @@ impl<'a> Experiment<'a> {
         }
         Ok(Self {
             settings: s,
+            outputs,
             body,
             control,
             step,
             max_step,
             trials,
         })
-    }
-
-    pub fn offset(&self, cycle: usize, magnitude: f64) -> f64 {
-        if self.settings.high(cycle) {
-            -magnitude
-        } else {
-            magnitude
-        }
     }
 
     fn analysis(&self, cycle: usize) -> String {
@@ -151,7 +153,7 @@ impl<'a> Experiment<'a> {
         )
     }
 
-    pub fn render(&self, cycle: usize, magnitude: f64) -> Result<String> {
+    pub fn render(&self, aperture: usize, offset_sigma: f64, cycle: usize) -> Result<String> {
         let s = self.settings;
         let mut text = self.body.clone();
         for (k, drive) in DRIVE.iter().enumerate() {
@@ -159,8 +161,8 @@ impl<'a> Experiment<'a> {
             write!(text, "V_prove_{k} {drive} 0 PWL(0 {last:e}")?;
             for (i, nominal) in self.trials[..=cycle].iter().enumerate() {
                 let start = i as f64 * s.period;
-                let offset = if i == cycle {
-                    self.offset(i, magnitude) * s.sigma
+                let offset = if i == aperture {
+                    offset_sigma * s.sigma
                 } else {
                     0.
                 };
@@ -185,10 +187,11 @@ impl<'a> Experiment<'a> {
         }
         writeln!(
             text,
-            "* zams prove: expected code {}, bit {}, adverse offset {:e} sigma",
+            "* zams prove: expected code {}, bit {}, adverse offset {:e} sigma at bit {}",
             s.expected,
             usize::from(s.sar.n_bits) - 1 - cycle,
-            self.offset(cycle, magnitude)
+            offset_sigma,
+            usize::from(s.sar.n_bits) - 1 - aperture
         )?;
         writeln!(
             text,
@@ -205,8 +208,9 @@ impl<'a> Experiment<'a> {
         )?;
         writeln!(
             text,
-            "let prove_diff = v({}) - v({})",
-            s.outputs[0], s.outputs[1]
+            "let prove_diff = {} - {}",
+            ng_voltage(&self.outputs[0]),
+            ng_voltage(&self.outputs[1])
         )?;
         for i in 0..cycle {
             writeln!(
@@ -214,10 +218,10 @@ impl<'a> Experiment<'a> {
                 "meas tran prove_prefix_{i} find prove_diff at={:e}",
                 s.time(i)
             )?;
-            let sign = if s.high(i) { 1 } else { -1 };
+            let sign = s.sign(i);
             writeln!(text, "if ({sign} * prove_prefix_{i}) > {:e}", s.resolution)?;
         }
-        let sign = if s.high(cycle) { 1 } else { -1 };
+        let sign = s.sign(cycle);
         writeln!(
             text,
             "let prove_signed_v = {sign} * prove_diff[length(time)-1]\nprint prove_signed_v"
@@ -240,11 +244,13 @@ impl<'a> Experiment<'a> {
         })
     }
 
-    pub fn sample(&self, text: &str, cycle: usize) -> Result<f64> {
+    // Stop at the first failing strobe, while the expected SAR prefix is valid.
+    pub fn sample(&self, aperture: usize, offset_sigma: f64, cycle: usize) -> Result<(usize, f64)> {
         let s = self.settings;
-        let deck = parse_spice_str(text, None)?;
+        let text = self.render(aperture, offset_sigma, cycle)?;
+        let deck = parse_spice_str(&text, None)?;
         let mut sim = simulator(&deck, self.config(&deck)?, None)?;
-        let [p, n] = &s.outputs;
+        let [p, n] = &self.outputs;
         let nodes = (
             sim.circuit.node(p).ok_or("missing positive output")?,
             sim.circuit.node(n).ok_or("missing negative output")?,
@@ -256,12 +262,9 @@ impl<'a> Experiment<'a> {
             }
             sim.advance(start + s.split)?;
             sim.advance(s.time(i))?;
-            let signed = difference(&sim, nodes)? * if s.high(i) { 1. } else { -1. };
-            if i == cycle {
-                return Ok(signed);
-            }
-            if signed <= s.resolution {
-                return Err(format!("Xezim counterexample prefix diverged at cycle {i}").into());
+            let signed = difference(&sim, nodes)? * f64::from(s.sign(i));
+            if signed <= s.resolution || i == cycle {
+                return Ok((i, signed));
             }
         }
         unreachable!()
@@ -271,34 +274,69 @@ impl<'a> Experiment<'a> {
         let s = self.settings;
         let mut best: Option<Boundary> = None;
         let mut shifts = Vec::new();
-        for (cycle, diff) in self.trials.iter().enumerate() {
-            let fails = |z| -> Result<bool> {
-                Ok(self.sample(&self.render(cycle, z)?, cycle)? <= s.resolution)
+        let last = self.trials.len() - 1;
+        let (cycle, nominal) = self.sample(0, 0., last)?;
+        if nominal <= s.resolution {
+            shifts.push(vec![0.; 2 * self.trials.len()]);
+            return Ok((
+                Boundary {
+                    aperture: cycle,
+                    direction: 1.,
+                    cycle,
+                    pass: 0.,
+                    fail: 0.,
+                },
+                shifts,
+            ));
+        }
+        if s.sigma == 0. {
+            return Err("nominal SAR conversion passes, no counterexample at --sigma 0".into());
+        }
+        for (aperture, diff) in self.trials.iter().enumerate() {
+            // Check both polarities. Stored charge can affect a later bit,
+            // and even the final readout may have inverted polarity.
+            let adverse = if s.high(aperture) { -1. } else { 1. };
+            let failure = |z: f64| -> Result<Option<(usize, f64)>> {
+                if z == 0. {
+                    return Ok(None);
+                }
+                for direction in [adverse, -adverse] {
+                    let (cycle, signed) = self.sample(aperture, direction * z, last)?;
+                    if signed <= s.resolution {
+                        return Ok(Some((cycle, direction)));
+                    }
+                }
+                Ok(None)
             };
+            let (pass, fail) = bracket(1. + diff.abs() / s.sigma, |z| Ok(failure(z)?.is_some()))?;
+            let (cycle, direction) = failure(fail)?.ok_or("lost failing SAR strobe")?;
             let mut shift = vec![0.; 2 * self.trials.len()];
-            if fails(0.)? {
-                shifts.push(shift);
-                return Ok((
-                    Boundary {
-                        cycle,
-                        pass: 0.,
-                        fail: 0.,
-                    },
-                    shifts,
-                ));
-            }
-            let (pass, fail) = bracket(1. + diff.abs() / s.sigma, fails)?;
-            shift[2 * cycle + 1] = self.offset(cycle, fail);
+            shift[2 * aperture + 1] = direction * fail;
             shifts.push(shift);
             if best.as_ref().is_none_or(|b| fail < b.fail) {
-                best = Some(Boundary { cycle, pass, fail });
+                best = Some(Boundary {
+                    aperture,
+                    direction,
+                    cycle,
+                    pass,
+                    fail,
+                });
             }
         }
         Ok((best.ok_or("missing SAR bits")?, shifts))
     }
 
-    pub fn probability(&self, cfg: &ProveConfig) -> Result<ProveReport> {
+    pub fn probability(&self, mut cfg: ProveConfig) -> Result<ProveReport> {
         let s = self.settings;
+        // A well-resolved higher bit can put a proposal hundreds of sigma
+        // away. Don't spend equal draws on such shifts or square them in
+        // the likelihood. Beyond 8 sigma the one-sided mass is < 7e-16.
+        // All bits still participate in every nominal conversion.
+        cfg.shifts
+            .retain(|shift| shift.iter().all(|z| z.abs() <= 8.));
+        if cfg.shifts.is_empty() {
+            cfg.shifts.push(vec![0.; 2 * self.trials.len()]);
+        }
         let text = format!(
             "{}{}quit\n.endc\n.end\n",
             self.body,
@@ -318,7 +356,7 @@ impl<'a> Experiment<'a> {
         };
         let comparator = StrongArmSar {
             inputs: [input(DRIVE[0])?, input(DRIVE[1])?],
-            outputs: [b.node(&s.outputs[0]), b.node(&s.outputs[1])],
+            outputs: [b.node(&self.outputs[0]), b.node(&self.outputs[1])],
             period_s: s.period,
             split_s: s.split,
             strobe_s: s.strobe,
@@ -327,6 +365,94 @@ impl<'a> Experiment<'a> {
             split_margin_v: 0.,
         };
         let sim = Simulator::new(b.build()?, config, vec![], true)?;
-        Ok(comparator.prove(&sim, s.sar, s.input, s.expected, cfg)?)
+        Ok(comparator.prove(&sim, s.sar, s.input, s.expected, &cfg)?)
     }
+}
+
+#[test]
+fn earlier_aperture_can_fail_only_the_lsb_on_an_rc_sampler() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("rc.sp");
+    std::fs::write(
+        &path,
+        "RC sampler\nVvip p 0 0\nVvin n 0 0\nCp p 0 2p\nCn n 0 2p\n.tran 10p 5n\n.end\n",
+    )?;
+    for input in ["0.91", "0.73"] {
+        let s = Settings::parse(&std::collections::BTreeMap::from([
+            ("--input".into(), input.into()),
+            ("--vdiff".into(), "p,n".into()),
+            ("--resolution".into(), "0".into()),
+            ("--split".into(), "0.5n".into()),
+            ("--strobe".into(), "1n".into()),
+        ]))?;
+        let ex = Experiment::load(&path, &s, &dir.0.join("witness.sp"), None)?;
+        let (b, shifts) = ex.boundaries()?;
+        assert_eq!((b.aperture, b.cycle), (0, 1), "{input}");
+        assert_eq!(b.direction, if s.high(1) { -1. } else { 1. });
+        assert_eq!(shifts[0], [0., b.direction * b.fail, 0., 0.]);
+        assert!(b.fail < shifts[1][3].abs());
+        assert!(ex.sample(0, b.direction * b.pass, 1)?.1 > 0.);
+        assert!(ex.sample(0, b.direction * b.fail, 0)?.1 > 0.);
+        assert!(ex.sample(0, b.direction * b.fail, 1)?.1 <= 0.);
+        let witness = ex.render(0, b.direction * b.fail, 1)?;
+        assert!(witness.contains("meas tran prove_prefix_0"));
+    }
+    Ok(())
+}
+
+#[test]
+fn middle_offset_survives_two_passing_strobes_and_reverses_last_bit() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("rc.sp");
+    std::fs::write(
+        &path,
+        "RC\nVvip p 0 0\nVvin n 0 0\nCp p 0 2p\nCn n 0 2p\n.tran 10p 8n\n.end",
+    )?;
+    for (input, direction) in [("910m", 1.), ("1.05", -1.)] {
+        let s = Settings::parse(&std::collections::BTreeMap::from([
+            ("--bits".into(), "3".into()),
+            ("--input".into(), input.into()),
+            ("--vdiff".into(), "p,n".into()),
+            ("--resolution".into(), "0".into()),
+            ("--split".into(), "0.5n".into()),
+            ("--strobe".into(), "1n".into()),
+        ]))?;
+        let ex = Experiment::load(&path, &s, &dir.0.join("witness.sp"), None)?;
+        let (b, shifts) = ex.boundaries()?;
+        assert_eq!((b.aperture, b.cycle, b.direction), (1, 2, direction));
+        assert_eq!(shifts.len(), 3);
+        for (i, shift) in shifts.iter().enumerate() {
+            let offset = shift[2 * i + 1];
+            assert_eq!(shift.iter().filter(|&&x| x != 0.).count(), 1);
+            assert!(offset.abs() >= b.fail);
+            assert!(ex.sample(i, offset, 2)?.1 <= 0.);
+        }
+        assert!(ex.sample(1, direction * b.pass, 2)?.1 > 0.);
+        let witness = ex.render(1, direction * b.fail, 2)?;
+        assert_eq!(witness.matches("meas tran prove_prefix_").count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn inverted_last_readout_checks_the_other_offset_polarity() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("inverted.sp");
+    std::fs::write(
+        &path,
+        "Inverted\nVvip p 0 0\nVvin n 0 0\n.tran 10p 2n\n.end",
+    )?;
+    let s = Settings::parse(&std::collections::BTreeMap::from([
+        ("--bits".into(), "1".into()),
+        ("--input".into(), "601m".into()),
+        ("--expected".into(), "0".into()),
+        ("--vdiff".into(), "n,p".into()),
+        ("--resolution".into(), "0".into()),
+    ]))?;
+    let ex = Experiment::load(&path, &s, &dir.0.join("witness.sp"), None)?;
+    let (b, shifts) = ex.boundaries()?;
+    assert_eq!((b.aperture, b.cycle, b.direction), (0, 0, -1.));
+    assert!(b.pass <= 0.5 && b.fail >= 0.5);
+    assert_eq!(shifts[0], [0., -b.fail]);
+    Ok(())
 }

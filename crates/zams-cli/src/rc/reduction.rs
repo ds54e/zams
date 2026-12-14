@@ -82,7 +82,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .unwrap_or(0.01);
     let threads = flags
         .get("--threads")
-        .map(|s| s.parse())
+        .map(|s| crate::integer(s))
         .transpose()?
         .unwrap_or(20);
     let mut n = Network::load_for_reduction(path)?;
@@ -116,11 +116,40 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     for (i, j, c) in std::mem::take(&mut n.capacitors) {
         edges.push((i, j, Branch { g: 0., c }));
     }
+    // TICER can return its input unchanged when no approximation passes
+    // the port checks. Give that exact fallback the same undirected edges
+    // as a successful reduction. Stable sorting preserves summation order.
+    edges.retain(|&(i, j, b)| i != j && b != Branch::default());
+    for (i, j, _) in &mut edges {
+        if i > j {
+            std::mem::swap(i, j);
+        }
+    }
+    edges.sort_by_key(|&(i, j, _)| (i, j));
+    edges.dedup_by(|(i, j, b), (p, q, sum)| {
+        if i != p || j != q {
+            return false;
+        }
+        sum.g += b.g;
+        sum.c += b.c;
+        true
+    });
     let ports: Vec<_> = n.ports.iter().copied().collect();
+    // A hierarchical owner can also connect to a device left in the host
+    // deck. Fix that node during elimination without exporting an extra port.
+    let divider = n.divider.unwrap_or('/');
+    for pin in &n.pins {
+        if pin.internal_net(divider) {
+            if let Some(&id) = n.names.get(&pin.net) {
+                n.ports.insert(id);
+            }
+        }
+    }
+    let fixed: Vec<_> = std::mem::take(&mut n.ports).into_iter().collect();
     let reduced = reduce(
         n.names.len(),
         &edges,
-        &ports,
+        &fixed,
         n.names.get("0").copied(),
         fmax,
         rtol,
@@ -147,8 +176,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     writeln!(out)?;
-    if let Some(id) = n.formal_ground {
-        writeln!(out, "*|GROUND_NET {}", names[id as usize])?;
+    // Keep extracted port spellings intact, including hierarchical pin names.
+    if let Some(divider) = n.divider {
+        writeln!(out, "*|DIVIDER {}", escape(&divider.to_string()))?;
+    }
+    // Pin owners retain the declared name even when RC endpoints map to 0.
+    if let Some(ground) = &n.dspf_ground {
+        writeln!(out, "*|GROUND_NET {}", escape(ground))?;
     }
     for pin in &n.pins {
         writeln!(

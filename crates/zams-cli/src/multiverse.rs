@@ -12,7 +12,7 @@ use std::{
 };
 use zams_solve::{
     api::{AmsError, Coupling},
-    BranchPool, Logic, SpiceDeck, SsL2e, GROUND,
+    BranchPool, Logic, Simulator, SsL2e, GROUND,
 };
 
 const HELP: &str = "\
@@ -25,10 +25,11 @@ Run the prefix once, then ramp a load to ground for each (load, onset) pair.
 Load k (starting at 1) reaches k * max-load / loads. Phase j starts at
 fork + j * phase-step. The load starts at 1 pS. Read voltages at the strobe within the deck's transient interval.
 Defaults: 16 loads, 32 phases, up to 20 available workers. Times are seconds.
+Decks with delay history replay branches serially from a shared snapshot.
 stdout is CSV in completion order. Branch ID = zero-based load index * phases + j.
 --verify-ngspice checks up to 16 evenly spaced IDs against cold ngspice-47 runs
 (decision sign and absolute load-node and differential voltage errors <= 0.5 mV).
---demo runs and verifies the 512-branch KT-5 LDO/SAR sweep using ZAMS_OSDI_DIR.";
+--demo runs and verifies the 512-branch LDO/SAR sweep using ZAMS_OSDI_DIR.";
 
 const DEMO: &str = include_str!("../examples/multiverse_ldo_sar.sp");
 const OPEN_G: f64 = 1e-12;
@@ -74,7 +75,7 @@ impl Sweep {
             if s.is_empty()
                 || !s
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_.$:#-".contains(c))
+                    .all(|c| c.is_ascii_alphanumeric() || "_.$:#-%".contains(c))
             {
                 return Err(format!("invalid node name {s:?}").into());
             }
@@ -126,7 +127,7 @@ impl Sweep {
 
 fn count(flags: &BTreeMap<String, String>, key: &str, default: usize) -> Result<usize> {
     flags.get(key).map_or(Ok(default), |s| {
-        s.parse::<usize>()
+        crate::integer::<usize>(s)
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| format!("{key} requires a positive integer").into())
@@ -143,7 +144,7 @@ fn branch_sweep(
     deck: &crate::deck::LoadedDeck,
     sweep: &Sweep,
     workers: usize,
-    emit: impl FnMut(usize, Reading) -> zams_solve::Result<()>,
+    mut emit: impl FnMut(usize, Reading) -> zams_solve::Result<()>,
 ) -> Result<()> {
     let cfg = deck.transient_config()?;
     if sweep.strobe > deck.tran.ok_or("missing .tran")?.1 {
@@ -151,52 +152,59 @@ fn branch_sweep(
     }
     // As for sim, load_deck resolves the user-supplied native model libraries.
     let mut builder = deck.builder()?;
-    let rail = builder
-        .probe_node(&sweep.load)
-        .ok_or_else(|| format!("unknown load node {}", sweep.load))?;
+    let node = |name: &str, role: &str| -> Result<zams_solve::Node> {
+        builder
+            .probe_node(deck.node_name(name)?)
+            .ok_or_else(|| format!("unknown {role} node {name}").into())
+    };
+    let rail = node(&sweep.load, "load")?;
+    let (p, n) = (node(&sweep.p, "--vdiff")?, node(&sweep.n, "--vdiff")?);
+    if p == n {
+        return Err("--vdiff requires two distinct nodes".into());
+    }
     let mut shunt = SsL2e::new(GROUND, rail, GROUND, 1., Coupling::Pin4);
     shunt.rz = OPEN_G.recip();
     shunt.transition = sweep.rise;
     let driver = builder.l2e(shunt);
     let circuit = deck.finish_circuit(builder)?;
-    let node = |s: &str| {
-        circuit
-            .probe_node(s)
-            .ok_or_else(|| format!("unknown --vdiff node {s}"))
-    };
-    let (p, n) = (node(&sweep.p)?, node(&sweep.n)?);
     let resistances = deck.resistances(&circuit)?;
     let mut template = resistances.start(circuit, cfg, vec![])?;
     resistances
         .advance(&mut template, sweep.fork)
         .map_err(|e| format!("shared prefix at {:e} s: {e}", template.time))?;
-    let root = template.checkpoint(&[])?;
     let branches = sweep.loads * sweep.phases;
-    let mut pool = BranchPool::new(&template, &root, workers.min(branches))?;
-    pool.run(
-        &root,
-        0..branches,
-        |sim, id| {
-            let (g, onset) = sweep.stimulus(id);
-            let load = sim.circuit.driver_mut(driver);
-            load.resistance = g.recip();
-            load.drive(onset, Logic::Low, 6, 6);
-            resistances.advance(sim, sweep.strobe).map_err(|e| {
-                AmsError::ProtocolViolation(format!("branch {id} at {:e} s: {e}", sim.time))
-            })?;
-            let value = Reading {
-                rail: sim.voltage(rail),
-                diff: sim.voltage(p) - sim.voltage(n),
-            };
-            if !value.rail.is_finite() || !value.diff.is_finite() {
-                return Err(AmsError::ProtocolViolation(format!(
-                    "non-finite voltage on branch {id}"
-                )));
-            }
-            Ok(value)
-        },
-        emit,
-    )?;
+    let branch = |sim: &mut Simulator, id| {
+        let (g, onset) = sweep.stimulus(id);
+        let load = sim.circuit.driver_mut(driver);
+        load.resistance = g.recip();
+        load.drive(onset, Logic::Low, 6, 6);
+        resistances.advance(sim, sweep.strobe).map_err(|e| {
+            AmsError::ProtocolViolation(format!("branch {id} at {:e} s: {e}", sim.time))
+        })?;
+        let value = Reading {
+            rail: sim.voltage(rail),
+            diff: sim.voltage(p) - sim.voltage(n),
+        };
+        if !value.rail.is_finite() || !value.diff.is_finite() {
+            return Err(AmsError::ProtocolViolation(format!(
+                "non-finite voltage on branch {id}"
+            )));
+        }
+        Ok(value)
+    };
+    if template.circuit.has_delay_history() {
+        // Portable checkpoints omit the accepted delay samples. A snapshot
+        // preserves them and must be restored on its originating simulator.
+        let root = template.snapshot()?;
+        for id in 0..branches {
+            template.restore(&root)?;
+            emit(id, branch(&mut template, id)?)?;
+        }
+    } else {
+        let root = template.checkpoint(&[])?;
+        let mut pool = BranchPool::new(&template, &root, workers.min(branches))?;
+        pool.run(&root, 0..branches, branch, emit)?;
+    }
     Ok(())
 }
 
@@ -208,10 +216,41 @@ fn sample_ids(branches: usize) -> Vec<usize> {
         .collect()
 }
 
+#[test]
+fn cold_replay_freezes_supply_and_load_draws() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let path = scratch.0.join("sample.sp");
+    fs::write(
+        &path,
+        "Sampled supply
+.param supply=agauss(1,0.1,1)
+V1 in 0 {supply}
+R1 in out {Gauss(1k,0.05,1)}
+.tran 10p 3n
+.end",
+    )?;
+    let deck = load_deck(&path, &BTreeMap::new())?;
+    let mut body = String::new();
+    inline_cards(&path, &mut BTreeSet::new(), &mut body)?;
+    assert!(!body.to_ascii_lowercase().contains("gauss"), "{body}");
+    let cold = scratch.0.join("cold.sp");
+    fs::write(&cold, format!("{body}.end\n"))?;
+    let replay = load_deck(&cold, &BTreeMap::new())?;
+    assert_eq!(replay.elements().len(), deck.elements().len());
+    for (original, frozen) in deck.elements().iter().zip(replay.elements()) {
+        assert_eq!(original.name, frozen.name);
+        assert_eq!(
+            original.args[0].parse::<f64>()?,
+            frozen.args[0].parse::<f64>()?
+        );
+    }
+    Ok(())
+}
+
 fn cold_replays(
     binary: &Path,
     netlist: &Path,
-    deck: &SpiceDeck,
+    deck: &crate::deck::LoadedDeck,
     sweep: &Sweep,
     samples: &BTreeMap<usize, Reading>,
     scratch: &Scratch,
@@ -235,7 +274,7 @@ fn cold_replays(
         if n == "0" {
             "0".into()
         } else {
-            format!("v({n})[{endpoint}]")
+            format!("{}[{endpoint}]", crate::ng_voltage(n))
         }
     };
     writeln!(control, "set numdgt=17\ntran {dt:e} {stop:e} 0 {max_dt:e}")?;
@@ -247,11 +286,12 @@ fn cold_replays(
     writeln!(
         control,
         "let x5_diff = {} - {}\nlet x5_rail = {}",
-        voltage(&sweep.p),
-        voltage(&sweep.n),
-        voltage(&sweep.load)
+        voltage(deck.node_name(&sweep.p)?),
+        voltage(deck.node_name(&sweep.n)?),
+        voltage(deck.node_name(&sweep.load)?)
     )?;
     control.push_str("print x5_diff\nprint x5_rail\nend\nquit\n.endc\n.end\n");
+    let load = crate::spice_spelling(deck.node_name(&sweep.load)?);
     let path = scratch.0.join("cold.sp");
     let mut max_errors = [0.0_f64; 2];
     let mut high = 0;
@@ -262,7 +302,7 @@ fn cold_replays(
         } else {
             format!("0 {OPEN_G:e} ")
         };
-        let text = format!("{body}Vx5_load x5_load_g 0 PWL({prefix}{onset:e} {OPEN_G:e} {:e} {g:e})\nBx5_load {} 0 I=v(x5_load_g)*v({})\n{control}", onset + sweep.rise, sweep.load, sweep.load);
+        let text = format!("{body}Vx5_load x5_load_g 0 PWL({prefix}{onset:e} {OPEN_G:e} {:e} {g:e})\nBx5_load {load} 0 I=v(x5_load_g)*v({load})\n{control}", onset + sweep.rise);
         fs::write(&path, text)?;
         let [rail, diff] = ng_readouts(binary, &scratch.0, &path, ["x5_rail", "x5_diff"])
             .map_err(|e| format!("cold branch {id}: {e}"))?;
@@ -281,6 +321,29 @@ fn cold_replays(
     }
     eprintln!("cold ngspice-47 matched {}/{} sampled branches (high={high}, low={}), max errors: load={:.6e} V, vdiff={:.6e} V", samples.len(), samples.len(), samples.len()-high, max_errors[0], max_errors[1]);
     Ok(())
+}
+
+fn validate_demo(deck: &zams_solve::SpiceDeck) -> Result<()> {
+    let count = deck
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'm' | 'n'))
+        .count();
+    if count != 61 {
+        return Err(
+            format!("demo requires 61 MOS devices in the SAR front end, found {count}").into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn demo_diagnostic_identifies_the_required_front_end() {
+    let deck = zams_solve::parse_spice_str("empty front end\nR1 out 0 1k\n.end", None).unwrap();
+    assert_eq!(
+        validate_demo(&deck).unwrap_err().to_string(),
+        "demo requires 61 MOS devices in the SAR front end, found 0"
+    );
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
@@ -344,15 +407,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         )
     };
     let deck = load_deck(&netlist, &flags)?;
-    if demo
-        && deck
-            .elements()
-            .iter()
-            .filter(|e| matches!(e.kind, 'm' | 'n'))
-            .count()
-            != 61
-    {
-        return Err("demo requires the 61-MOS KT-5 front end".into());
+    if demo {
+        validate_demo(&deck)?;
     }
     let verify = demo || flags.contains_key("--verify-ngspice");
     if verify && flags.contains_key("--typed-vams") {
@@ -389,6 +445,84 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             return Err("missing sampled branch".into());
         }
         cold_replays(&binary, &netlist, &deck, &sweep, &samples, &scratch)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn dotted_branches_match_uninterrupted_transients_at_every_strobe() -> Result<()> {
+    let dir = Scratch::new()?;
+    let path = dir.0.join("supply.sp");
+    fs::write(
+        &path,
+        "Dotted load with a dynamic delayed supply
+Vref in 0 PWL(0 0 0.9n 1 1.4n 0.8 2n 1)
+Rin in out 300
+Cout out 0 1p
+.subckt supply pin
+Rout pin load.q 1k
+Cload load.q 0 1p
+.ends
+X.1 out supply
+.tran 20p 3n",
+    )?;
+    let law = dir.0.join("load.vams");
+    fs::write(
+        &law,
+        include_str!("../tests/analysis/multiverse_delay.vams"),
+    )?;
+    let sweep = Sweep {
+        load: "x.1.load.q".into(),
+        p: "x%2e1.load%2eq".into(),
+        n: "out".into(),
+        fork: 1e-9,
+        strobe: 3e-9,
+        step: 2e-10,
+        rise: 1e-10,
+        max_load: 0.005,
+        loads: 4,
+        phases: 5,
+    };
+    let mut flags = BTreeMap::new();
+    for delayed in [false, true] {
+        if delayed {
+            flags.insert("--typed-vams".into(), law.to_string_lossy().into_owned());
+        }
+        let deck = load_deck(&path, &flags)?;
+        // Independently integrate each branch through the same fork endpoint
+        // without capturing, restoring or cloning any accepted state.
+        let mut expected = BTreeMap::new();
+        for id in 0..sweep.loads * sweep.phases {
+            let mut b = deck.builder()?;
+            let rail = b.probe_node("x%2e1.load%2eq").unwrap();
+            let out = b.probe_node("out").unwrap();
+            let mut shunt = SsL2e::new(GROUND, rail, GROUND, 1., Coupling::Pin4);
+            shunt.rz = OPEN_G.recip();
+            shunt.transition = sweep.rise;
+            let driver = b.l2e(shunt);
+            let circuit = deck.finish_circuit(b)?;
+            assert_eq!(circuit.has_delay_history(), delayed);
+            let mut sim = Simulator::new(circuit, deck.transient_config()?, vec![], true)?;
+            sim.advance(sweep.fork)?;
+            let (g, onset) = sweep.stimulus(id);
+            let load = sim.circuit.driver_mut(driver);
+            load.resistance = g.recip();
+            load.drive(onset, Logic::Low, 6, 6);
+            sim.advance(sweep.strobe)?;
+            let v = sim.voltage(rail);
+            expected.insert(id, [v.to_bits(), (v - sim.voltage(out)).to_bits()]);
+        }
+        assert_ne!(expected[&0], expected[&19]);
+        for workers in [1, 20] {
+            let mut actual = BTreeMap::new();
+            branch_sweep(&deck, &sweep, workers, |id, reading| {
+                assert!(actual
+                    .insert(id, [reading.rail.to_bits(), reading.diff.to_bits()])
+                    .is_none());
+                Ok(())
+            })?;
+            assert_eq!(actual, expected, "delayed={delayed}, workers={workers}");
+        }
     }
     Ok(())
 }

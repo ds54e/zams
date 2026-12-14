@@ -1,5 +1,6 @@
 use super::{
-    csv, env, finite, fs, run, stdout, vacask, Command, Path, PathBuf, Report, Row, State, Work,
+    csv, env, finite, fs, run, stdout, vacask, Command, Output, Path, PathBuf, Report, Row, State,
+    Work,
 };
 use std::fmt::Write as _;
 
@@ -34,34 +35,44 @@ pub(super) fn executable(key: &str, names: &[&str]) -> Option<PathBuf> {
     })
 }
 
-pub fn benchmark(work: &Work, report: &mut Report) -> super::Result<()> {
-    let bundle = zams_cli::env_compat::osdi_dir(None)?;
+fn ngspice(work: &Work, bundle: &Path) -> super::Result<Option<PathBuf>> {
     let bundled = bundle.join("local/bin/ngspice");
-    let ng = if env::var_os("NGSPICE").is_none() && bundled.is_file() {
+    let ng = if env::var_os("NGSPICE").is_none_or(|v| v.is_empty()) && bundled.is_file() {
         Some(bundled)
     } else {
         executable("NGSPICE", &["ngspice-47", "ngspice"])
     };
-    let ng = match ng.as_deref() {
-        Some(p) => match work
-            .command(p)
-            .arg("--version")
-            .output()
-            .map_err(Into::into)
-            .and_then(stdout)
-        {
-            Ok(version) if version.split_whitespace().any(|s| s == "ngspice-47") => Some(p),
-            _ => {
-                eprintln!("Expected ngspice-47");
-                None
-            }
-        },
-        None => None,
+    let Some(path) = ng else {
+        return Ok(None);
     };
+    let out = work
+        .command(&path)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("starting ngspice at {}: {e}", path.display()))?;
+    let banner = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !banner.split_whitespace().any(|s| s == "ngspice-47") {
+        return Err(format!(
+            "expected ngspice-47 at {}, --version returned {}: {banner}\n{}",
+            path.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(Some(path))
+}
+
+pub fn benchmark(work: &Work, report: &mut Report) -> super::Result<()> {
+    let bundle = zams_cli::env_compat::osdi_dir(None)?;
     let vacask = vacask::executable(work)?;
     report.vacask_absent = vacask.is_none();
+    if report.vacask_absent {
+        eprintln!("VACASK executable not found, skipping VACASK comparisons");
+    }
+    let ng = ngspice(work, &bundle)?;
     let engines = Engines {
-        ng,
+        ng: ng.as_deref(),
         vacask: vacask.as_deref(),
     };
     comparison(work, report, engines);
@@ -135,6 +146,17 @@ fn install(work: &Work, bundle: &Path, kit: &Kit) -> super::Result<Installed> {
     })
 }
 
+// Only the one-thread run is timed. Check the complete process result before
+// parsing CSV or allowing the nonconvergence budget to apply.
+fn deterministic(mut command: impl FnMut(&str) -> Command) -> super::Result<(Output, u128)> {
+    let (one, ns) = run(&mut command("1"))?;
+    let many = command("20").output()?;
+    if one.status != many.status || one.stdout != many.stdout || one.stderr != many.stderr {
+        return Err("Zams 1/20 thread mismatch".into());
+    }
+    Ok((one, ns))
+}
+
 impl Case {
     fn measure(
         &self,
@@ -165,11 +187,7 @@ impl Case {
             }
             cmd
         };
-        let (one, ns) = run(&mut command("1"))?;
-        let many = command("20").output()?;
-        if one.status != many.status || one.stdout != many.stdout || one.stderr != many.stderr {
-            return Err("1/20 thread mismatch".into());
-        }
+        let (one, ns) = deterministic(command)?;
         let err = String::from_utf8_lossy(&one.stderr);
         if one.status.code() == Some(1)
             && (err.contains("DC portfolio exhausted without a clean operating point")
@@ -229,33 +247,47 @@ fn reference(
     fs::write(&wave, "")?;
     let (out, t) = run(work.command(ng).args(["-n", "-b", "ref.sp"]))?;
     let log = format!(
-        "{}{}",
+        "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let lower = log.to_ascii_lowercase();
     if !out.status.success()
-        || !log.contains("Using KLU as Direct Linear Solver")
-        || log.to_lowercase().contains("error")
-        || log.contains("aborted")
+        || [
+            "error",
+            "abort",
+            "fatal",
+            "analysis failed",
+            "simulation failed",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
     {
-        return Err(format!("ngspice KLU failed: {log}").into());
+        return Err(format!("ngspice KLU failed ({}): {log}", out.status).into());
+    }
+    if !log.contains("Using KLU as Direct Linear Solver") {
+        return Err(format!("ngspice did not confirm KLU: {log}").into());
     }
     let mut rows = Vec::new();
     for line in fs::read_to_string(wave)?.lines() {
         let pair = line
             .split_whitespace()
             .map(finite)
-            .collect::<super::Result<Vec<_>>>()?;
+            .collect::<super::Result<Vec<_>>>()
+            .map_err(|e| format!("invalid ngspice wrdata: {e}"))?;
         if pair.len() != 2 {
-            return Err("invalid wrdata".into());
+            return Err("invalid ngspice wrdata width".into());
         }
         rows.push(pair);
     }
     if tran {
         if rows.first().is_none_or(|r| r[0] != 0.) {
-            return Err("missing time zero".into());
+            return Err("ngspice wrdata missing time zero".into());
         }
         rows.remove(0);
+    }
+    if rows.is_empty() {
+        return Err("empty ngspice wrdata".into());
     }
     Ok((rows, t))
 }
@@ -329,15 +361,17 @@ fn comparison(work: &Work, report: &mut Report, engines: Engines) {
     base.input(&deck);
     let zams = || -> super::Result<_> {
         fs::write(work.dir.join("dut.sp"), deck)?;
-        let (out, ns) = run(&mut work.cli(&[
-            "dc",
-            "--netlist",
-            "dut.sp",
-            "--threads",
-            "1",
-            "--probe",
-            "v(out)",
-        ]))?;
+        let (out, ns) = deterministic(|threads| {
+            work.cli(&[
+                "dc",
+                "--netlist",
+                "dut.sp",
+                "--threads",
+                threads,
+                "--probe",
+                "v(out)",
+            ])
+        })?;
         let rows = csv(&stdout(out)?, "source_value,v(out)")?;
         check_grid(&rows, &grid)?;
         if rows.iter().any(|r| (r[1] - r[0] / 2.).abs() > 1e-9) {
@@ -349,7 +383,7 @@ fn comparison(work: &Work, report: &mut Report, engines: Engines) {
     match &actual {
         Ok(_) => base.metrics.push(("points", grid.len() as f64)),
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("DC divider Zams: {e}");
             base.state = State::Fail;
         }
     }
@@ -357,8 +391,10 @@ fn comparison(work: &Work, report: &mut Report, engines: Engines) {
     let mut row = Row::new("DC divider", NG);
     row.input(&format!("{DIVIDER}{SWEEP}"));
     let result = (|| -> super::Result<f64> {
-        let ng = engines.ng.ok_or("requires ngspice-47 with KLU")?;
-        let (rows, ns) = actual.as_ref().map_err(|_| "missing zams comparison")?;
+        let ng = engines
+            .ng
+            .ok_or("ngspice executable not found, set NGSPICE to ngspice-47 with KLU")?;
+        let (rows, ns) = actual.as_ref().map_err(|_| "missing Zams comparison")?;
         let (reference, t) = reference(work, ng, DIVIDER, SWEEP, None)?;
         let worst = compare(rows, &reference, &grid)?;
         row.metrics.push(("max_error_v", worst));
@@ -389,4 +425,18 @@ fn vacask_sweep_checks_real_voltage_vector_and_length() {
     assert_eq!(vacask::raw(&rawfile, "bias").unwrap()[500], [0.5, 0.25]);
     rawfile.pop();
     assert!(vacask::raw(&rawfile, "bias").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn thread_check_rejects_any_difference_before_parsing() {
+    for difference in ["echo -0", "echo warning >&2; echo 0", "echo 0; exit 1"] {
+        let error = deterministic(|threads| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", if threads == "1" { "echo 0" } else { difference }]);
+            cmd
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("1/20 thread mismatch"));
+    }
 }

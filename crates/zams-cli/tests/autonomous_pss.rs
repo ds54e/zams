@@ -3,9 +3,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::Mutex,
+    thread,
 };
 
 const CORNERS: [&str; 3] = ["TT", "SS", "FF"];
+const DV: f64 = 0.002;
 
 struct Bench(PathBuf);
 
@@ -38,7 +41,6 @@ fn reference(dir: &Path, deck: &str, v: f64, mesh: (f64, f64)) -> (f64, f64) {
         "set numdgt=16\ntran {h:e} {stop:e} {:e} {h:e}\nwrdata wave.dat v(x)\nquit",
         stop / 2.
     );
-    fs::write(dir.join("wave.dat"), "").unwrap();
     fs::write(
         dir.join("ref.sp"),
         deck.replace("@CONTROL@", &controls)
@@ -82,6 +84,42 @@ fn reference(dir: &Path, deck: &str, v: f64, mesh: (f64, f64)) -> (f64, f64) {
         "ngspice reference still settling"
     );
     (16. / (early + late), high - low)
+}
+
+fn references(
+    root: &Path,
+    decks: &[String],
+    volts: [f64; 3],
+    mesh: (f64, f64),
+) -> Vec<[(f64, f64); 3]> {
+    // Reserve each row's center and narrow derivative stencil in CLI order.
+    // Workers take one simulation at a time and write directly to its slot.
+    let mut results = vec![[(0., 0.); 3]; decks.len() * volts.len()];
+    let mut jobs = Vec::new();
+    for (deck, rows) in decks.iter().zip(results.chunks_mut(volts.len())) {
+        for (v, row) in volts.into_iter().zip(rows) {
+            for (bias, slot) in [v, v + DV, v - DV].into_iter().zip(row) {
+                jobs.push((deck, bias, slot));
+            }
+        }
+    }
+    let queue = Mutex::new(jobs.into_iter().enumerate());
+    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    thread::scope(|scope| {
+        for _ in 0..(cpus / 2).clamp(1, 9) {
+            scope.spawn(|| loop {
+                let job = queue.lock().unwrap().next();
+                let Some((id, (deck, bias, slot))) = job else {
+                    break;
+                };
+                let dir = root.join(format!("ref-{id}"));
+                fs::create_dir(&dir).unwrap();
+                std::os::unix::fs::symlink("../bundle", dir.join("bundle")).unwrap();
+                *slot = reference(&dir, deck, bias, mesh);
+            });
+        }
+    });
+    results
 }
 
 fn gate(template: &str, name: &str, volts: [f64; 3], source: &str, mesh: (f64, f64)) {
@@ -147,20 +185,16 @@ fn gate(template: &str, name: &str, volts: [f64; 3], source: &str, mesh: (f64, f
         rows.next(),
         Some("corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v")
     );
-    for (corner, deck) in CORNERS.iter().zip(&decks) {
+    let mut refs = references(&dir.0, &decks, volts, mesh).into_iter();
+    for corner in &CORNERS {
         for v in volts {
             let mut row = rows.next().unwrap().split(',');
             assert_eq!(row.next(), Some(*corner));
             let fields = row.map(|s| s.parse::<f64>().unwrap()).collect::<Vec<_>>();
             let [bias, hz, swing, amplitude, gain]: [f64; 5] = fields.try_into().unwrap();
             assert_eq!(bias, v);
-            let (ref_hz, ref_swing) = reference(&dir.0, deck, v, mesh);
-            // Differentiate the reference at each individual bias with an
-            // independent, much narrower stencil than the CLI voltage grid.
-            let dv = 0.002;
-            let hi = reference(&dir.0, deck, v + dv, mesh).0;
-            let lo = reference(&dir.0, deck, v - dv, mesh).0;
-            let ref_gain = (hi - lo) / (2. * dv);
+            let [(ref_hz, ref_swing), (hi, _), (lo, _)] = refs.next().unwrap();
+            let ref_gain = (hi - lo) / (2. * DV);
             let freq_err = (hz / ref_hz - 1.).abs();
             let gain_err = (gain / ref_gain - 1.).abs();
             eprintln!("{name} {corner} {v} V: f0={hz:.9e} Hz ref={ref_hz:.9e}, K_VCO={gain:.9e} Hz/V ref={ref_gain:.9e}, relative_errors={freq_err:.5e},{gain_err:.5e}");

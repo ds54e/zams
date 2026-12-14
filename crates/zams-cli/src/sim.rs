@@ -5,7 +5,7 @@ use crate::{ngspice_binary, number, output_path, Result, Scratch};
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ Run the deck's .tran and write samples at each print interval and tstop.
 independent runs. Use .step LIN, DEC or OCT to select a grid.
 .alter [title] starts another case based on the original circuit (alter=0).
 Sweep axes precede time in waveform columns and label each JSON run.
+.meas FIND probe accepts AT=time or WHEN probe=value (first crossing by default).
 .meas DERIV uses the slope between accepted samples bracketing AT or WHEN.
 .four FREQ PROBE ... reports harmonics 0 through 9 and THD over the final period.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
@@ -219,7 +220,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         dest(json)?;
     }
     let checkpoint = flags.get("--save-state").map(|s| dest(s)).transpose()?;
-    let mut recording = if let Some(output) = flags.get("--wave-out") {
+    let mut destination = if let Some(output) = flags.get("--wave-out") {
         let path = dest(output)?;
         let stage = Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
         let file = fs::File::create(stage.0.join("wave"))?;
@@ -227,15 +228,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .get("--wave-format")
             .map(String::as_str)
             .unwrap_or("xwf2");
-        Some((
-            crate::wave::Recording::new(file, &labels, format)?,
-            stage,
-            path,
-        ))
+        Some((file, format, stage, path))
     } else {
         None
     };
-    let mut csv = (json != Some("-") && recording.is_none() && !probes.is_empty())
+    let mut recording = None;
+    let mut csv = (json != Some("-") && destination.is_none() && !probes.is_empty())
         .then(|| io::BufWriter::new(io::stdout().lock()));
     let mut reports = Vec::new();
     let cache = crate::deck::ModelCache::default();
@@ -243,6 +241,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let deck = plan.point(point, &cache)?;
         if let Some(p) = destinations.iter().find(|p| deck.inputs.contains(*p)) {
             return Err(format!("output would overwrite input {}", p.display()).into());
+        }
+        if let Some((file, format, stage, path)) = destination.take() {
+            // XWF2 has no deck alias table. Persist the same public branch
+            // names that online .four reports, while the mapping is available.
+            if format == "xwf2" {
+                for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
+                    if let Probe::Current(name) = probe {
+                        *label = format!("i({})", deck.display_name(deck.element_name(name)?));
+                    }
+                }
+            }
+            recording = Some((
+                crate::wave::Recording::new(file, &labels, format)?,
+                stage,
+                path,
+            ));
         }
         let coords: Vec<_> = axes
             .iter()
@@ -259,7 +273,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             eprintln!("sweep {point} {{{coordinate_json}}}");
         }
         if probes.is_empty()
-            && ((!deck.measures.iter().any(|m| m.analysis == "tran")
+            && ((!cards.has_control_output
+                && !deck.measures.iter().any(|m| m.analysis == "tran")
                 && deck.four.is_empty()
                 && checkpoint.is_none()
                 && !flags.contains_key("--restart"))
@@ -272,7 +287,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if !stop.is_finite() || !dt.is_finite() {
             return Err("expected a finite .tran interval and stop time".into());
         }
-        let circuit = deck.circuit()?;
+        let mut drives = std::collections::BTreeMap::new();
+        let circuit = deck.circuit_with_drives(&mut drives)?;
         let (mut config, mut four) = measurement_config(&deck, &circuit, &flags, stop)?;
         let flicker = deck.flicker_enabled(&flags)?;
         if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -339,29 +355,55 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             stop,
         )?;
         pending.save(&sim, &measurements)?;
-        let mut reference = if let Some(lines) = reference_lines {
-            let expressions = probes
-                .iter()
-                .zip(&nodes)
-                .map(|(p, &n)| p.ngspice_expression(&deck, n))
-                .collect::<Vec<_>>();
-            Some(ng_waveform(
-                &deck,
-                &sim.circuit,
-                &cards,
-                &lines,
-                &expressions,
-                flags.get("--osdi-dir").map(Path::new),
-            )?)
-        } else {
-            None
+        let run_reference =
+            |sim: &Simulator, lines: &[zams_solve::SpiceLine], times: &[(f64, bool)]| {
+                let expressions = probes
+                    .iter()
+                    .zip(&nodes)
+                    .map(|(p, &n)| p.ngspice_expression(&deck, n))
+                    .collect::<Result<Vec<_>>>()?;
+                ng_waveform(
+                    &deck,
+                    sim,
+                    &cards,
+                    lines,
+                    &expressions,
+                    flags.get("--osdi-dir").map(Path::new),
+                    times,
+                )
+            };
+        let compare = |time: f64, values: &[f64], expected: &[f64]| -> Result<()> {
+            for (i, (&value, &expected)) in values.iter().zip(expected).enumerate() {
+                if !expected.is_finite()
+                    || (value - expected).abs() > atols[i] + rtol * expected.abs()
+                {
+                    let probe = &probes[i];
+                    return Err(format!("ngspice mismatch at {time:e} s: {probe} solver={value:e} ngspice={expected:e}").into());
+                }
+            }
+            Ok(())
         };
+        // Adaptive endpoints are known only after the run. Keep their times for
+        // ngspice breakpoints and spool the (potentially wide) rows beside the
+        // staged recording. Print-grid verification can still stream directly.
+        let mut times = Vec::new();
+        let mut staged = None;
+        let mut reference = None;
+        if let Some(lines) = &reference_lines {
+            if accepted_grid {
+                let (_, stage, _) = recording.as_ref().unwrap();
+                let path = stage.0.join("accepted");
+                staged = Some((io::BufWriter::new(fs::File::create(&path)?), path));
+            } else {
+                reference = Some(run_reference(&sim, lines, &[])?);
+            }
+        }
         if point == 0 {
             if let Some(csv) = &mut csv {
                 writeln!(csv, "{}", labels.join(","))?;
             }
         }
-        let drives = print_drives(&deck, &sim.circuit);
+        let mut drive_inputs = Vec::new();
         let laws: Vec<_> = nodes.iter().map(|node| drives.get(node)).collect();
         let mut row = vec![0.; labels.len()];
         row[..coords.len()].copy_from_slice(&coords);
@@ -371,22 +413,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let recording_wave = recording.is_some();
         let mut emit = |row: &[f64], incoming: bool| -> Result<()> {
             let time = row[coords.len()];
-            let expected = reference
-                .as_mut()
-                .map(|r| r.sample_side(time, incoming))
-                .transpose()?;
-            for (i, &value) in row[coords.len() + 1..].iter().enumerate() {
-                let probe = &probes[i];
+            let values = &row[coords.len() + 1..];
+            for (probe, value) in probes.iter().zip(values) {
                 if !value.is_finite() {
                     return Err(format!("non-finite {probe} at {time:e} s").into());
                 }
-                if let Some(values) = expected {
-                    let expected = values[i];
-                    if !expected.is_finite()
-                        || (value - expected).abs() > atols[i] + rtol * expected.abs()
-                    {
-                        return Err(format!("ngspice mismatch at {time:e} s: {probe} solver={value:e} ngspice={expected:e}").into());
-                    }
+            }
+            if let Some(r) = &mut reference {
+                compare(time, values, r.sample_side(time, incoming)?)?;
+            } else if let Some((file, _)) = &mut staged {
+                times.push((time, incoming));
+                for value in values {
+                    file.write_all(&value.to_le_bytes())?;
                 }
             }
             if let Some(csv) = &mut csv {
@@ -528,10 +566,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                             row[coords.len() + 1..].iter_mut().zip(&nodes).zip(&laws)
                         {
                             *value = match law {
-                                Some((expr, sign)) => sign * expr.eval(&[], time, usize::MAX).0,
-                                None if landing == Landing::ModulationJump && time == step.end => {
+                                _ if landing == Landing::ModulationJump && time == step.end => {
                                     voltage(&sim.x, node)
                                 }
+                                Some(drive) => drive.sample(step, u, time, &mut drive_inputs),
                                 None => step.node_at(node, u),
                             };
                         }
@@ -568,6 +606,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let t_last = verify_endpoint(last_sample, stop)?;
 
+        if let (Some((mut file, path)), Some(lines)) = (staged, &reference_lines) {
+            file.flush()?;
+            drop(file);
+            let mut reader = io::BufReader::new(fs::File::open(path)?);
+            let mut reference = run_reference(&sim, lines, &times)?;
+            let values = &mut row[coords.len() + 1..];
+            for (time, incoming) in times {
+                for value in &mut *values {
+                    let mut bytes = [0; 8];
+                    reader.read_exact(&mut bytes)?;
+                    *value = f64::from_le_bytes(bytes);
+                }
+                compare(time, values, reference.sample_side(time, incoming)?)?;
+            }
+        }
         let stats = sim.tral_stats();
         let tral_enabled = sim.config.tral.is_some();
         let latent_hits = stats.latent_hits;
@@ -667,41 +720,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-// A grounded ideal voltage law fixes its node exactly. Re-evaluate it on
-// the print grid so a dense polynomial cannot round off a kink. Delayed and
-// state-dependent expressions still need the solver's accepted trajectory.
-fn print_drives<'a>(
-    deck: &'a LoadedDeck,
-    circuit: &zams_solve::Circuit,
-) -> std::collections::BTreeMap<zams_solve::Node, (&'a crate::expr::Expr, f64)> {
-    use crate::devices::{BehaviorKind, Extra};
-    use zams_solve::GROUND;
-    let mut drives = std::collections::BTreeMap::new();
-    for (extra, _) in &deck.extra {
-        let Extra::Behavior {
-            kind: BehaviorKind::Voltage,
-            p,
-            n,
-            expr,
-            td: None,
-            ..
-        } = extra
-        else {
-            continue;
-        };
-        if !expr.uses_time() || !expr.independent(true) {
-            continue;
-        }
-        let (node, sign) = match (circuit.node(p), circuit.node(n)) {
-            (Some(node), Some(GROUND)) => (node, 1.),
-            (Some(GROUND), Some(node)) => (node, -1.),
-            _ => continue,
-        };
-        drives.insert(node, (expr, sign));
-    }
-    drives
-}
-
 pub(super) fn limit_measurement_step(
     config: &mut zams_solve::Config,
     circuit: &zams_solve::Circuit,
@@ -729,7 +747,7 @@ pub(super) fn measurement_config(
                 r,
                 crate::four::DEFAULT_HARMONICS,
                 false,
-                deck.tran_start,
+                deck,
                 stop,
                 circuit,
                 &mut config,
@@ -760,6 +778,13 @@ pub(super) fn advance(
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let jumps = crate::measure::modulation_jumps(deck)?;
+    // The initial measurement and accepted-grid row retain the clamped DC
+    // bias. Release at fixed charge and flux before constructing the first
+    // dense step, so both its stage and its left endpoint describe t=0+.
+    if sim.time == 0. && !deck.ic.is_empty() {
+        sim.jump()?;
+        resistances.check(sim.time, &sim.x)?;
+    }
     while sim.time < stop {
         let (step, jump) =
             crate::measure::transient_step(sim, stop, &jumps, readings, |sim, part, readings| {
@@ -829,22 +854,24 @@ fn verify_endpoint(last_sample: Option<f64>, stop: f64) -> Result<f64> {
 
 fn ng_waveform(
     deck: &crate::deck::LoadedDeck,
-    circuit: &zams_solve::Circuit,
+    sim: &Simulator,
     cards: &crate::cards::Cards,
     lines: &[zams_solve::SpiceLine],
     probes: &[String],
     osdi_dir: Option<&Path>,
+    accepted: &[(f64, bool)],
 ) -> Result<Reference<io::BufReader<fs::File>>> {
     let probe = probes.join(" ");
     let scratch = Scratch::new()?;
     let mut body = String::new();
     writeln!(body, "{}", cards.title)?;
     for line in lines {
-        let (cmd, _) = crate::cards::split(&line.text);
+        let (cmd, args) = crate::cards::split(&line.text);
         let cmd = cmd.to_ascii_lowercase();
         if matches!(
             cmd.as_str(),
             ".step"
+                | ".temp"
                 | ".tran"
                 | ".dc"
                 | ".tf"
@@ -857,29 +884,50 @@ fn ng_waveform(
                 | ".meas"
                 | ".measure"
                 | "pre_osdi"
-        ) || (cmd == ".temp" && deck.coordinates.contains_key("temp"))
-        {
+        ) {
             continue;
         }
+        if matches!(cmd.as_str(), ".option" | ".options") {
+            // The selected point supplies one global operating temperature,
+            // including overrides from .step, .temp and nested options.
+            let (selected, rest) = crate::front::take_options(args, &["method", "temp"])?;
+            if !selected.is_empty() {
+                if !rest.is_empty() {
+                    writeln!(body, "{cmd} {rest}")?;
+                }
+                continue;
+            }
+        }
         writeln!(body, "{}", cards.waves.render_reference(line)?)?;
+    }
+    // Emit the effective method once. ngspice spells backward Euler as
+    // first-order Gear and silently falls back to trap for method=be.
+    if let Some(method) = deck.options.get("method") {
+        if method.eq_ignore_ascii_case("be") {
+            writeln!(body, ".options method=gear maxord=1")?;
+        } else {
+            writeln!(body, ".options method={method}")?;
+        }
+    }
+    // A scalar .temp may depend on parameters at this sweep point.
+    if let Some(temp) = deck.options.get("temp") {
+        writeln!(body, ".temp {temp}")?;
     }
     for (name, v) in &deck.coordinates {
         if cards.rows.as_ref().and_then(|r| r.name.as_ref()) == Some(name) {
             continue;
         }
         if name == "alter"
-            && cards.lines.iter().any(|l| {
-                crate::cards::split(&l.text)
-                    .0
-                    .eq_ignore_ascii_case(".alter")
-            })
+            && (!cards.control_runs.is_empty()
+                || cards.lines.iter().any(|l| {
+                    crate::cards::split(&l.text)
+                        .0
+                        .eq_ignore_ascii_case(".alter")
+                }))
         {
             continue;
         }
         writeln!(body, ".param {name}={v:e}")?;
-        if name == "temp" {
-            writeln!(body, ".temp {v:e}")?;
-        }
     }
     if let Some(rc) = &deck.parasitics {
         let mut file = io::BufWriter::new(fs::File::create(scratch.0.join("parasitics.inc"))?);
@@ -888,20 +936,13 @@ fn ng_waveform(
         body.push_str(".include parasitics.inc\n");
     }
     let (dt, mut stop) = deck.tran.ok_or("missing .tran")?;
-    let mut config = deck.transient_config()?;
+    // Include the effective .meas and .four limits as well as explicit TMAX.
+    let mut config = sim.config.clone();
     let jumps = crate::measure::modulation_jumps(deck)?;
     let mut edges = Vec::new();
     if !jumps.is_empty() {
-        limit_measurement_step(&mut config, circuit);
+        limit_measurement_step(&mut config, &sim.circuit);
         // ngspice can step across TD and reports the left limit at TD itself.
-        // Schedule independent samples on both sides with a zero-current PWL
-        // between ground terminals. No circuit node or drive is changed.
-        let mut name = "i__zams_breaks".to_owned();
-        let lower = body.to_ascii_lowercase();
-        while lower.contains(&name) {
-            name.push('_');
-        }
-        write!(body, "{name} 0 0 PWL(0 0")?;
         let gap = (dt.min(config.max_step) * 1e-6).max(128. * f64::EPSILON * stop);
         let mut prev = 0.;
         for (i, &td) in jumps.iter().enumerate() {
@@ -909,12 +950,51 @@ fn ng_waveform(
             let delta = gap.min((td - prev).min(next - td) * 0.25);
             let left = td - delta;
             let right = td + delta;
-            write!(body, " {left:e} 0 {right:e} 0")?;
             edges.push((left, td, right));
             stop = stop.max(right);
             prev = td;
         }
-        body.push_str(")\n");
+    }
+    // A zero-current PWL between ground terminals asks ngspice to solve at
+    // each accepted endpoint instead of interpolating a chord across it.
+    // At a jump schedule only the two limits used by sample_side.
+    let mut breaks = edges
+        .iter()
+        .flat_map(|&(l, _, r)| [l, r])
+        .collect::<Vec<_>>();
+    for &(time, _) in accepted {
+        let i = edges.partition_point(|&(_, _, right)| right < time);
+        if time > 0. && time < stop && edges.get(i).is_none_or(|&(left, _, _)| time < left) {
+            breaks.push(time);
+        }
+    }
+    // Linear interpolation of ngspice's adaptive output can miss curved
+    // behavioral waveforms even when both simulators agree at every step.
+    // A repeating zero PWL marks the print grid in constant space.
+    let print_grid = accepted.is_empty() && edges.is_empty() && deck.extra.iter().any(|(device, _)| {
+        matches!(device, crate::devices::Extra::Behavior { expr, .. } if !expr.independent(false))
+    });
+    if print_grid || !breaks.is_empty() {
+        let mut name = "i__zams_breaks".to_owned();
+        let lower = body.to_ascii_lowercase();
+        while lower.contains(&name) {
+            name.push('_');
+        }
+        if print_grid {
+            writeln!(
+                body,
+                "{name} 0 0 PWL(0 0 {dt:e} 0) r=0 td={:e}",
+                deck.tran_start
+            )?;
+        } else {
+            breaks.sort_by(f64::total_cmp);
+            breaks.dedup();
+            write!(body, "{name} 0 0 PWL(0 0")?;
+            for time in breaks {
+                write!(body, " {time:e} 0")?;
+            }
+            body.push_str(")\n");
+        }
     }
     body.push_str(".control\n");
     for (i, lib) in deck.libraries.iter().enumerate() {
@@ -995,7 +1075,8 @@ impl<R: BufRead> Reference<R> {
             std::mem::swap(&mut self.previous, &mut self.next);
             self.next.clear();
             for field in self.line.split_whitespace() {
-                self.next.push(number("ngspice sample", field)?);
+                self.next
+                    .push(crate::sample_number("ngspice sample", field)?);
             }
             if self.next.len() != self.values.len() + 1
                 || self.previous.first().is_some_and(|&t| self.next[0] <= t)

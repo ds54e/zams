@@ -76,7 +76,13 @@ pub(super) fn compare(
     let probes = flags.get("--probe");
     let mut cols = columns(left, probes)?;
     if probes.is_none() {
-        if left.labels() != right.labels() {
+        if left.labels().len() != right.labels().len()
+            || left.labels().iter().zip(right.labels()).any(|(a, b)| {
+                a != b
+                    && super::post::canonical_label(a.clone())
+                        != super::post::canonical_label(b.clone())
+            })
+        {
             return Err("waveform schemas differ (select a common --probe)".into());
         }
         cols.retain(|&c| c != times[0]);

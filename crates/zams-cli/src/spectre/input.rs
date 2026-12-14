@@ -50,6 +50,35 @@ fn uncomment(raw: &str) -> &str {
     raw.trim()
 }
 
+// A SPICE-only deck can use the language header in place of its title.
+// Leave .alter guards and includes to the per-case SPICE expander. A later
+// language switch still needs the mixed-language reader.
+pub(crate) fn spice_alter_header(src: &str) -> Option<usize> {
+    let mut lines = src.trim_start_matches('\u{feff}').lines().enumerate();
+    let (index, header) = lines
+        .by_ref()
+        .map(|(i, line)| (i, uncomment(line)))
+        .find(|(_, line)| !line.is_empty() && !line.starts_with('*'))?;
+    let ("simulator", args) = super::split(header) else {
+        return None;
+    };
+    if fields(args).ok()?.as_slice() != ["lang", "=", "spice"] {
+        return None;
+    }
+    let mut alter = false;
+    for (_, line) in lines {
+        let cmd = super::split(line).0;
+        if cmd == "simulator" {
+            return None;
+        }
+        if cmd.eq_ignore_ascii_case(".end") {
+            break;
+        }
+        alter |= cmd.eq_ignore_ascii_case(".alter");
+    }
+    alter.then_some(index)
+}
+
 pub(super) fn detected(src: &str, path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("scs"))
@@ -129,6 +158,7 @@ pub(super) struct Section {
 #[derive(Default)]
 pub(super) struct Flat {
     pub lines: Vec<Line>,
+    pub control_blocks: Vec<std::ops::Range<usize>>,
     pub sections: Vec<Section>,
     pub translated: bool,
     pub conditions: super::structural::Conditions,
@@ -173,7 +203,8 @@ impl Reader<'_> {
             } else {
                 uncomment(raw)
             };
-            if text.is_empty() || text.starts_with('*') {
+            // After a Spectre backslash, a leading '*' is multiplication.
+            if text.is_empty() || (text.starts_with('*') && (spice || pending.is_none())) {
                 continue;
             }
             let line = pending.get_or_insert_with(|| Line {
@@ -191,6 +222,7 @@ impl Reader<'_> {
                 line.text.push(' ');
             }
             if let Some(part) = text.strip_suffix('\\') {
+                self.flat.translated |= !spice;
                 line.text.push_str(part);
                 continue;
             }
@@ -203,9 +235,10 @@ impl Reader<'_> {
             let args = args.trim();
             let at = |e| located(Some(&line.origin), e);
             let directive = cmd.to_ascii_lowercase();
-            if control.is_some() && !cmd.starts_with('+') {
+            if let Some((_, start)) = control.as_ref().filter(|_| !cmd.starts_with('+')) {
                 previous = None;
                 if directive == ".endc" && args.is_empty() {
+                    self.flat.control_blocks.push(*start..self.flat.lines.len());
                     control = None;
                 } else if let Some(text) =
                     crate::cards::control_card(&directive, args, dir).map_err(at)?
@@ -299,7 +332,7 @@ impl Reader<'_> {
                 _ if spice && cmd.eq_ignore_ascii_case(".end") => break,
                 _ if spice && directive == ".control" && args.is_empty() => {
                     self.flat.translated = true;
-                    control = Some(line.origin);
+                    control = Some((line.origin, self.flat.lines.len()));
                     previous = None;
                 }
                 _ if spice && matches!(directive.as_str(), ".control" | ".endc") => {
@@ -328,7 +361,7 @@ impl Reader<'_> {
             }
         }
         branches.finish(&mut self.flat.lines)?;
-        if let Some(origin) = control {
+        if let Some((origin, _)) = control {
             return Err(error(format!("{origin}: unclosed .control")));
         }
         conditions

@@ -810,3 +810,130 @@ fn failed_outgoing_step_accepts_a_drive_at_the_exact_source_corner() -> Result<(
     assert!(b.simulator().voltage(pad) > 0.9);
     Ok(())
 }
+
+#[test]
+fn capacitor_current_spectrum_is_independent_of_plateau_knots() -> Result<()> {
+    let run = |wave: &str, osdi_workers, method| -> Result<_> {
+        let c = parse_netlist(&format!("V1 p 0 {wave}\nC1 p 0 1n"))?;
+        let branch = c.branch("v1").unwrap();
+        let period = 1e-3;
+        let cfg = Config {
+            method,
+            osdi_workers,
+            initial_step: 1e-8,
+            max_step: period / (9. * 256.),
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, cfg, vec![], true)?;
+        let mut bins = [Complex64::default(); 3];
+        while sim.time < period {
+            let s = sim.step(period)?.0;
+            // Simpson integration of the dense output over the Fourier window.
+            for (k, z) in bins.iter_mut().enumerate() {
+                for (u, weight) in [(0., 1.), (0.5, 4.), (1., 1.)] {
+                    let phase = -std::f64::consts::TAU * k as f64 * s.time_at(u) / period;
+                    *z += Complex64::new(phase.cos(), phase.sin())
+                        * (s.node_at(branch, u) * weight * (s.end - s.start) / (6. * period));
+                }
+            }
+        }
+        let spectrum = [bins[0].re, 2. * bins[1].abs(), 2. * bins[2].abs()];
+        for (actual, expected) in spectrum.into_iter().zip([0., 4e-6, 0.]) {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "{method:?} {wave}: {spectrum:?}"
+            );
+        }
+        Ok((sim.trajectory_hash, spectrum.map(f64::to_bits)))
+    };
+    for method in [Method::SpiceTrap, Method::Gear2] {
+        for wave in [
+            "PWL(0 0 100u 0 100.01u 1 100.011u 1 600u 1 600.01u 0 1m 0)",
+            "PWL(0 0 100u 0 100.01u 1 300u 1 600u 1 600.01u 0 1m 0)",
+            "PULSE(0 1 100u 10n 10n 499.99u 1m)",
+        ] {
+            assert_eq!(run(wave, 1, method)?, run(wave, 20, method)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_event_preserves_behavioral_voltage_ramp_current() -> Result<()> {
+    struct Ramp([Node; 2]);
+    impl DeviceEval for Ramp {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = 0.5 * p.time / 1e-6;
+            s.f[1] = -s.f[0];
+            EvalFlags::default()
+        }
+    }
+    let run = |osdi_workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        let branch = b.dependent_voltage("b1", p, GROUND)?;
+        b.device(Box::new(Ramp([GROUND, branch])));
+        // The capacitor sees 1 V/us minus the behavioral 0.5 V/us.
+        // Omitting the latter from the jump solve doubles the sensed current.
+        let top = b.node("top");
+        b.voltage(top, GROUND, Source::Pwl(vec![(0., 0.), (1e-6, 1.)]));
+        b.capacitor(top, p, 1e-9);
+        let ctrl = b.node("ctrl");
+        b.voltage(ctrl, GROUND, Source::Pwl(vec![(0., 0.), (1e-6, 1.)]));
+        for (name, control, threshold, hysteresis) in [
+            ("other", (ctrl, GROUND), 0.5, 0.),
+            ("latch", (branch, GROUND), 0.55e-3, 0.2e-3),
+        ] {
+            let out = b.node(name);
+            b.current(GROUND, out, Source::Dc(1e-6));
+            b.switch(Switch {
+                p: out,
+                n: GROUND,
+                control: Some(control),
+                ron: 10.,
+                roff: 1e6,
+                threshold,
+                hysteresis,
+                on: false,
+            });
+        }
+        let mut sim = Simulator::new(
+            b.build()?,
+            Config {
+                method: Method::SpiceTrap,
+                osdi_workers,
+                initial_step: 1e-8,
+                max_step: 1e-8,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let mut peak = 0.0_f64;
+        while sim.time < 1e-6 {
+            let step = sim.step(1e-6)?.0;
+            peak = peak.max(sim.voltage(branch)).max(step.last[branch.0]);
+            assert!(
+                (sim.voltage(branch) - 0.5e-3).abs() < 1e-12,
+                "{} {:?}",
+                sim.time,
+                sim.x
+            );
+        }
+        assert!((peak - 0.5e-3).abs() < 1e-12);
+        assert!(sim.voltage(sim.circuit.node("other").unwrap()) < 1e-4);
+        assert!(sim.voltage(sim.circuit.node("latch").unwrap()) > 0.9);
+        Ok(sim.trajectory_hash)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

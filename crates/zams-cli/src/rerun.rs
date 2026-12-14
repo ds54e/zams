@@ -1,6 +1,8 @@
 use crate::{
     deck::load_deck,
-    digital::{drive_changes, open_sample, BoundaryRun, DigitalBackend, PreparedSv, SV_FLAGS},
+    digital::{
+        drive_changes, open_sample, BoundaryRun, DigitalBackend, PinProtocol, PreparedSv, SV_FLAGS,
+    },
     number, Result, Scratch, PS,
 };
 use std::{
@@ -157,7 +159,7 @@ impl Experiment {
         let mut used = BTreeSet::new();
         let mut boundary = |builder: &zams_solve::CircuitBuilder, name: &str| -> Result<_> {
             let node = builder
-                .probe_node(name)
+                .probe_node(self.deck.node_name(name)?)
                 .filter(|&node| node != GROUND)
                 .ok_or_else(|| format!("unknown or ground boundary node {name}"))?;
             if !used.insert(node) {
@@ -178,19 +180,33 @@ impl Experiment {
         let mut guards = Vec::new();
         for &(name, threshold) in thresholds {
             let slot = self.inputs.len() + guards.len();
-            let pad = if name == self.output {
+            let (p, n) = crate::deck::voltage_terminals(name)?;
+            let resolve = |node: &str| -> Result<_> {
+                b.probe_node(self.deck.node_name(node)?)
+                    .ok_or_else(|| format!("unknown POR node {node}").into())
+            };
+            let pad = if p == self.output {
                 output
             } else {
-                b.probe_node(name)
-                    .filter(|&node| node != GROUND)
-                    .ok_or("unknown POR node")?
+                resolve(p)?
+            };
+            let reference = n.map(resolve).transpose()?.unwrap_or(GROUND);
+            if pad == reference {
+                return Err("POR requires distinct voltage terminals".into());
+            }
+            let (low, high) = (threshold, threshold);
+            let level = if reference == GROUND {
+                Threshold::Absolute { low, high }
+            } else {
+                Threshold::Differential {
+                    reference,
+                    low,
+                    high,
+                }
             };
             guards.push(above(
                 pad,
-                Threshold::Absolute {
-                    low: threshold,
-                    high: threshold,
-                },
+                level,
                 0,
                 slot as u32,
                 AmsDriverHandle {
@@ -220,10 +236,17 @@ pub(super) fn pin_tick(femtoseconds: &str) -> Result<SvTick> {
 }
 
 impl Experiment {
-    pub(super) fn prepare(&self, source: &Path, pins: &str) -> Result<PreparedSv> {
+    pub(super) fn prepare(&self, source: &Path, protocol: PinProtocol) -> Result<PreparedSv> {
         let dir = Scratch::new()?;
         let harness = dir.0.join("pins.sv");
-        fs::write(&harness, [pins, include_str!("rerun/deadline.sv")].concat())?;
+        let pins = match protocol {
+            PinProtocol::Rerun => concat!(
+                include_str!("rerun/pins.sv"),
+                include_str!("rerun/deadline.sv")
+            ),
+            PinProtocol::Forall => include_str!("forall/pins.sv"),
+        };
+        fs::write(&harness, pins)?;
         self.backend.prepare(
             dir,
             "top",
@@ -231,6 +254,7 @@ impl Experiment {
             Some(BoundaryRun::DutDriven {
                 width: self.inputs.len(),
                 stop: self.stop,
+                protocol,
             }),
         )
     }
@@ -277,6 +301,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--verify-cold" if verify => return Err("duplicate --verify-cold".into()),
             "--verify-cold" => verify = true,
             key if SV_FLAGS.contains(&key)
                 || matches!(
@@ -318,7 +343,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mut bridge = experiment.bridge()?;
     let start = Instant::now();
     let (_, endpoint) = {
-        let baseline = experiment.prepare(Path::new(&sources[0]), include_str!("rerun/pins.sv"))?;
+        let baseline = experiment.prepare(Path::new(&sources[0]), PinProtocol::Rerun)?;
         execute(&baseline, &experiment, &mut bridge, true)?
     };
     eprintln!(
@@ -345,7 +370,7 @@ fn edited(
     source: &str,
     verify: bool,
 ) -> Result<()> {
-    let prepared = experiment.prepare(Path::new(source), include_str!("rerun/pins.sv"))?;
+    let prepared = experiment.prepare(Path::new(source), PinProtocol::Rerun)?;
     let start = Instant::now();
     bridge.begin_rerun()?;
     let actual = execute(&prepared, experiment, bridge, true)?;

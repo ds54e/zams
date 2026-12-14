@@ -10,7 +10,7 @@ const LABELS: [&str; 8] = [
 ];
 
 pub(super) fn measurements(template: &mut WitnessDeck, deck: &SpiceDeck) -> Result<()> {
-    let (step, _) = deck.tran.ok_or("missing KT5 transient")?;
+    let (step, _) = deck.tran.ok_or("sizing requires a transient analysis")?;
     let max_step = deck.transient_config()?.max_step;
     let mut analysis = format!("set numdgt=17\ntran {step:e} {STOP:e} 0 {max_step:e}\nif abs(time[length(time)-1] - {STOP:e}) < 1e-19\nlet latch = v(xafe.xcomp.qp) - v(xafe.xcomp.qn)\nlet output_diff = v(cmp_out) - v(cmp_outn)\n");
     for (i, at) in STROBES.into_iter().enumerate() {

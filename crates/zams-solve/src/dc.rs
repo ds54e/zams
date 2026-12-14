@@ -121,17 +121,60 @@ pub(super) fn check_stop(stop: &AtomicBool) -> Result<()> {
 }
 
 impl Circuit {
-    fn dc_row_balanced(&self, i: usize, residual: f64, scale: f64) -> bool {
+    // These intermediate solves only produce Newton seeds. Requiring the
+    // final ABSTOL on every continuation step can stall a path before it
+    // reaches full bias. Every candidate must still pass dc_converged.
+    fn search_row_balanced(&self, i: usize, residual: f64, scale: f64) -> bool {
         residual.is_finite()
             && scale.is_finite()
             && residual.abs() <= self.residual_atol(i, 1e-12) + 1e-10 * scale
     }
 
-    pub(super) fn balanced(&self, r: &[f64], scale: &[f64]) -> bool {
+    fn search_balanced(&self, r: &[f64], scale: &[f64]) -> bool {
         r.iter()
             .zip(scale)
             .enumerate()
-            .all(|(i, (&r, &s))| self.dc_row_balanced(i, r, s))
+            .all(|(i, (&r, &s))| self.search_row_balanced(i, r, s))
+    }
+
+    pub(super) fn dc_balanced(&self, t: f64, x: &[f64], terms: DcTerms) -> Result<bool> {
+        // A recovery candidate may come from a different workspace. Rebuild
+        // its unlimited tangent before checking the caller's equations.
+        let mut w = self.workspace.lock().unwrap();
+        w.mode = DC_MODE;
+        w.stamp(self, t, x, Equation::Dc(terms));
+        if let Some(e) = w.native_error.take() {
+            return Err(e);
+        }
+        Ok(self.dc_converged(t, x, terms, &w))
+    }
+
+    pub(super) fn dc_converged(&self, t: f64, x: &[f64], terms: DcTerms, w: &Workspace) -> bool {
+        let (r, scale, _) = self.physical_flow(t, x, terms, false, w.native.as_ref(), None);
+        r.iter().zip(scale).enumerate().all(|(i, (&r, s))| {
+            if !r.is_finite() || !s.is_finite() {
+                return false;
+            }
+            // Voltage-source branch equations test KVL in volts.
+            let atol = if self.source_branch(i) {
+                self.core.tolerances[2].min(1e-12)
+            } else {
+                self.flow_atol(i)
+            };
+            let tol = atol + 1e-10 * s;
+            if r.abs() <= tol {
+                return true;
+            }
+            // Never let roundoff justify a residual that would fail even
+            // the intermediate search criterion.
+            if !self.search_row_balanced(i, r, s) {
+                return false;
+            }
+            // A series drop may be only a few ulps of the two potentials.
+            // Bound the current uncertainty by |J| |x| on this row alone.
+            let magnitude: f64 = w.matrix.row(i).iter().map(|&(k, g)| (g * x[k]).abs()).sum();
+            magnitude.is_finite() && r.abs() <= tol + 8. * f64::EPSILON * magnitude
+        })
     }
 
     pub(super) fn excursion(&self, d: &[f64]) -> f64 {
@@ -199,7 +242,9 @@ impl Circuit {
                         }
                     };
                     let actual = norm(&next);
-                    if actual < initial || (actual <= initial && self.balanced(&next, &scale)) {
+                    if actual < initial
+                        || (actual <= initial && self.search_balanced(&next, &scale))
+                    {
                         let predicted = r
                             .iter()
                             .zip(&prediction)
@@ -249,6 +294,51 @@ impl Circuit {
             .map_err(|e| e.cause)
     }
 
+    // The assembled diagonal can round a sum of branch conductances
+    // by an ulp. That fictitious shunt can even yield an exact Ax=b.
+    // Check the physical DC connections before accepting a passive OP.
+    fn check_dc_reference(&self, terms: DcTerms) -> Result<()> {
+        let core = &self.core;
+        if !core.passive_rlc || terms.g != 0. || core.resistors.is_empty() {
+            return Ok(());
+        }
+        let ground = core.init.len();
+        let mut sets = circuit_components::Components::new(ground + 1);
+        // Each static law senses a voltage difference. A voltage source
+        // or inductor joins its pins through its KVL row. Capacitors and
+        // independent current sources impose no voltage constraint.
+        for &(_, _, p, n, g) in &core.linear_branches {
+            if g != 0. {
+                sets.join(p.0.min(ground), n.0.min(ground));
+            }
+        }
+        for &(p, n) in &core.shorts {
+            sets.join(p.0.min(ground), n.0.min(ground));
+        }
+        for s in self.switches.iter() {
+            if s.resistance().is_finite() {
+                sets.join(s.p.0.min(ground), s.n.0.min(ground));
+            }
+        }
+        if terms.clamp_ic {
+            for &node in &core.ic_nodes {
+                sets.join(node.0, ground);
+            }
+        }
+        let reference = sets.root(ground);
+        for &(p, n, _) in &core.resistors {
+            for node in [p, n] {
+                if node != GROUND && sets.root(node.0) != reference {
+                    return Err(error(format!(
+                        "singular matrix: no DC path to ground at {}",
+                        self.diagnostic_row_name(node.0)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn dc_op_with_terms(
         &self,
         t: f64,
@@ -295,6 +385,7 @@ impl Circuit {
         }
         let direct = self.dc_newton(t, seed.as_deref().unwrap_or(guess), backend, terms, &stop);
         if direct.is_ok() {
+            self.check_dc_reference(terms)?;
             return direct;
         }
         self.native_restore(history)?;
@@ -690,7 +781,7 @@ impl<'a> DcSearch<'a> {
         let (mut r, mut scale) = self.sample(&x)?;
         for _ in 0..160 {
             check_stop(self.stop)?;
-            if self.circuit.balanced(&r, &scale) {
+            if self.circuit.search_balanced(&r, &scale) {
                 return Ok(x);
             }
             let step = self.rosenbrock_step(&x, &r, h);
@@ -757,7 +848,7 @@ impl<'a> DcSearch<'a> {
                 check_stop(self.stop)?;
                 if block
                     .iter()
-                    .all(|&(i, _)| self.circuit.dc_row_balanced(i, r[i], s[i]))
+                    .all(|&(i, _)| self.circuit.search_row_balanced(i, r[i], s[i]))
                 {
                     break;
                 }
@@ -816,7 +907,7 @@ impl<'a> DcSearch<'a> {
         mut accepted: impl FnMut(f64),
     ) -> Result<Vec<f64>> {
         let (anchor, scale) = self.sample(seed)?;
-        if self.circuit.balanced(&anchor, &scale) {
+        if self.circuit.search_balanced(&anchor, &scale) {
             return self.newton(seed, self.terms);
         }
         let mut x = seed.to_vec();
@@ -857,7 +948,7 @@ impl<'a> DcSearch<'a> {
                     .sum::<f64>()
                     + (param - lambda) * dl
                     - ds;
-                if self.circuit.balanced(&h, &scale) && plane.abs() < 1e-11 {
+                if self.circuit.search_balanced(&h, &scale) && plane.abs() < 1e-11 {
                     converged = true;
                     break;
                 }

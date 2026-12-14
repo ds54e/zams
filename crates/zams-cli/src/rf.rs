@@ -117,6 +117,18 @@ impl Deck {
         let mut numbers = BTreeSet::new();
         let mut names = BTreeSet::new();
         for port in &self.ports {
+            // Validate the card before an RF sweep replaces either termination.
+            if !port.z0.is_finite()
+                || port.z0 <= 0.
+                || !port.z0.recip().is_finite()
+                || !(port.dc / port.z0).is_finite()
+            {
+                return Err(format!(
+                    "{}: invalid RF reference impedance or DC voltage",
+                    port.name
+                )
+                .into());
+            }
             if !names.insert(port.name.as_str()) {
                 return Err(format!("duplicate RF port {}", port.name).into());
             }
@@ -177,17 +189,6 @@ impl Deck {
                     return Err(
                         format!("{}: RF port requires distinct terminals", port.name).into(),
                     );
-                }
-                if !port.z0.is_finite()
-                    || port.z0 <= 0.
-                    || !port.z0.recip().is_finite()
-                    || !current.is_finite()
-                {
-                    return Err(format!(
-                        "{}: invalid RF reference impedance or DC voltage",
-                        port.name
-                    )
-                    .into());
                 }
                 builder.resistor(p, n, port.z0);
                 builder.current(n, p, zams_solve::Source::Dc(current));

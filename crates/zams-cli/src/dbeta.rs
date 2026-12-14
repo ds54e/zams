@@ -1,4 +1,4 @@
-//! Worst-decision sizing of the archived four-conversion KT5 SAR.
+//! Worst-decision sizing of the archived four-conversion SAR.
 mod noise;
 mod verify;
 
@@ -16,16 +16,16 @@ use zams_solve::{
 };
 
 const HELP: &str = "Usage: zams dbeta | synthesize [OPTIONS]
-KT5 SAR sizing demo. Size the four-conversion 61-MOS SAR for worst signed FORM beta >= 4.
+Size the four-conversion 61-MOS SAR for worst signed FORM beta >= 4.
 Scale MOS widths, diffusion geometry and capacitances together. Evaluate
 independent DELVTO/FACTUO mismatch and guard input-referred thermal noise.
-  --netlist FILE     KT5 61-MOS deck (default: archived KT5 in the OSDI bundle)
+  --netlist FILE     61-MOS SAR deck (defaults to the example in the OSDI bundle)
   --out-netlist FILE Save the frozen, runnable nominal design
   --max-steps N      SQP trial budget, including rejected trials (default 50, max 50)
   --workers N        Parallel gradient and ngspice workers (default up to 16)
   --mc-2000          Blind-check all four decisions on 2,000 fresh ngspice-47 dies
   --mc-seed N        Reproduce a holdout run (default: generated after sizing)
-  --osdi-dir DIR     KT5 model and ngspice-47 toolchain bundle
+  --osdi-dir DIR     PSP103 model and ngspice-47 toolchain bundle
   -h, --help         Show this help";
 
 // The later, higher common-mode conversions regenerate faster. Observe the
@@ -79,7 +79,10 @@ impl Bench {
             .iter()
             .filter(|e| matches!(e.kind, 'm' | 'n'))
         {
-            let model = deck.models.get(&e.args[0]).ok_or("missing KT5 MOS model")?;
+            let model = deck
+                .models
+                .get(&e.args[0])
+                .ok_or_else(|| format!("missing MOS model {} for {}", e.args[0], e.name))?;
             if !model.model_type.starts_with("psp103") {
                 return Err(format!("expected PSP103 instance at {}", e.name).into());
             }
@@ -93,7 +96,7 @@ impl Bench {
                 )
             };
             if field("nf")? != 1. {
-                return Err("KT5 sizing requires single-finger devices".into());
+                return Err(format!("sizing requires a single finger on {}", e.name).into());
             }
             let width = field("w")?;
             let geometry = MosSizing {
@@ -104,17 +107,13 @@ impl Bench {
             };
             for (key, value, ..) in geometry.parameters()? {
                 if (field(key)? - value).abs() > value * 1e-9 {
-                    return Err(
-                        format!("{} does not have KT5 rectangular diffusion", e.name).into(),
-                    );
+                    return Err(format!("{} does not have rectangular diffusion", e.name).into());
                 }
             }
             devices.push((e.name.clone(), geometry));
         }
         if devices.len() != 61 {
-            return Err(
-                format!("expected 61 KT5 PSP103 instances, found {}", devices.len()).into(),
-            );
+            return Err(format!("expected 61 PSP103 instances, found {}", devices.len()).into());
         }
         Ok(Self {
             deck,
@@ -233,12 +232,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let workers = flags
         .get("--workers")
-        .map(|s| s.parse::<usize>())
+        .map(|s| crate::integer::<usize>(s))
         .transpose()?
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(16)));
     let steps = flags
         .get("--max-steps")
-        .map(|s| s.parse::<usize>())
+        .map(|s| crate::integer::<usize>(s))
         .transpose()?
         .unwrap_or(50);
     if workers == 0 || !(1..=50).contains(&steps) {
@@ -247,7 +246,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mc = flags.contains_key("--mc-2000");
     let seed = flags
         .get("--mc-seed")
-        .map(|s| s.parse::<u64>())
+        .map(|s| crate::integer::<u64>(s))
         .transpose()?;
     if seed.is_some() && !mc {
         return Err("--mc-seed requires --mc-2000".into());

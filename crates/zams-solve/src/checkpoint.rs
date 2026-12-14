@@ -134,6 +134,7 @@ impl PortableCheckpoint {
         circuit.norton_drives = self.norton_drives.clone();
         let accepted = Accepted {
             initial_dc: self.initial_dc,
+            startup_dc: None,
             bound_step: self.bound_step,
             native: None,
             tral,
@@ -216,6 +217,9 @@ fn key(
     }
     if let Some(fmax) = config.noise_fmax {
         params.words(&[u64::from_le_bytes(*b"NOISECLK"), fmax.to_bits()]);
+        if config.noise_scale == 0. && config.noise_seed().is_some() {
+            params.word(u64::from_le_bytes(*b"QUIETCLK"));
+        }
     }
     match &config.backend {
         Backend::Auto => params.word(0),

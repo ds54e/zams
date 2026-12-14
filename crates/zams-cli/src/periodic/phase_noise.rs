@@ -28,7 +28,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     if offsets.iter().any(|f| !f.is_finite() || *f < 0.) {
         return Err("phase noise offsets must be nonnegative and finite".into());
     }
-    let k: usize = flags.get("--top-k").map_or(Ok(5), |s| s.parse())?;
+    let k: usize = flags.get("--top-k").map_or(Ok(5), |s| crate::integer(s))?;
     let flicker = noise::flicker(&deck, flags, "pnoise")?;
     let mut table = crate::analysis::Table::for_flags(flags)?;
     if flicker {

@@ -1,6 +1,6 @@
 //! Map named drives and SPICE input ports to the solver's unit XF excitations.
 use super::{Flags, LoadedDeck, Result, Table};
-use crate::{devices::Extra, front::tokens, rf::voltage_nodes};
+use crate::{front::tokens, rf::voltage_nodes};
 use zams_solve::{voltage, Circuit, PoleZero, SensOutput, Source, XfSource, GROUND};
 
 pub(super) const HELP: &str =
@@ -82,25 +82,12 @@ impl Card {
     }
 }
 
-fn sources(deck: &LoadedDeck) -> impl Iterator<Item = (&str, bool, &[String])> {
-    deck.elements()
-        .iter()
-        .filter(|e| matches!(e.kind, 'v' | 'i'))
-        .map(|e| (e.name.as_str(), e.kind == 'v', e.nodes.as_slice()))
-        .chain(deck.extra.iter().filter_map(|(extra, _)| match extra {
-            Extra::FileSource {
-                name,
-                voltage,
-                pins,
-                ..
-            } => Some((name.as_str(), *voltage, pins.as_slice())),
-            _ => None,
-        }))
-}
-
 fn named(deck: &LoadedDeck, label: &str) -> Result<XfSource> {
     let name = deck.name(label);
-    if let Some((id, volts, _)) = sources(deck).find(|(s, _, _)| s.eq_ignore_ascii_case(name)) {
+    if let Some((id, volts, _)) = deck
+        .independent_sources()
+        .find(|(s, _, _)| s.eq_ignore_ascii_case(name))
+    {
         return Ok(if volts {
             XfSource::Voltage(id.into())
         } else {
@@ -152,7 +139,7 @@ impl Input {
             b.named_current(id, n, p, Source::Dc(0.), Default::default())?;
             return Ok((deck.finish_circuit(b)?, XfSource::Current(id.into()), 1.));
         }
-        for (name, volts, terminals) in sources(deck) {
+        for (name, volts, terminals) in deck.independent_sources() {
             if volts {
                 let pair = [node(&terminals[0])?, node(&terminals[1])?];
                 if pair == [p, n] || pair == [n, p] {

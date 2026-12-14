@@ -1,0 +1,146 @@
+//! Bind a SPICE M card to a level-one model lowered by the Spectre reader.
+use super::{error, instance_values, ModelCard, Result};
+use crate::{Mos1, MosType, Node};
+
+impl ModelCard {
+    pub(super) fn mos1(
+        &self,
+        terminals: &[Node],
+        args: &[&str],
+        gmin: f64,
+        scale: f64,
+    ) -> Result<Mos1> {
+        let &[d, g, s, b] = terminals else {
+            return Err(error("MOS1 requires four terminals (D G S B)"));
+        };
+        let kind = if self.model_type == "__cli_pmos1" {
+            MosType::Pmos
+        } else {
+            MosType::Nmos
+        };
+        let mut m = Mos1::new(kind, d, g, s, b);
+        m.gmin = gmin;
+        if let Some((key, _)) = self.strings.first() {
+            return Err(error(format!("invalid MOS1 parameter {key}")));
+        }
+        let mut threshold = None;
+        for (key, v) in &self.numeric {
+            let (key, v) = (key.as_str(), *v);
+            match key {
+                "vto" | "vt0" | "vth" => {
+                    if threshold.replace(key).is_some() {
+                        return Err(error("conflicting MOS1 threshold parameters"));
+                    }
+                    // VTO is signed, VTH is already polarity normalized.
+                    m.vth = if kind == MosType::Pmos && key != "vth" {
+                        -v
+                    } else {
+                        v
+                    };
+                }
+                "kp" => m.kp = v,
+                "tnom" => m.tnom = Some(v),
+                "phi" => m.phi = v,
+                "gamma" => m.gamma = v,
+                "is" => m.isat = v,
+                "js" => m.js = v,
+                "tox" if v > 0. && self.value("cox").is_none() => m.cox = 3.9 * 8.854214871e-12 / v,
+                "tox" => {
+                    return Err(error(
+                        "MOS1 tox must be positive and cannot be combined with cox",
+                    ))
+                }
+                "lambda" => m.lambda = v,
+                "cox" => m.cox = v,
+                "cgso" => m.cgso = v,
+                "cgdo" => m.cgdo = v,
+                "cgbo" => m.cgbo = v,
+                "cj" => m.cj = v,
+                "mj" => m.mj = v,
+                "pb" => m.pb = v,
+                "gmin" => m.gmin = v,
+                _ => return Err(error(format!("unsupported MOS1 model parameter {key}"))),
+            }
+        }
+        let params = instance_values(args, &["w", "l", "ad", "as", "m", "$mfactor"])?;
+        if params.contains_key("m") && params.contains_key("$mfactor") {
+            return Err(error("duplicate MOS1 instance multiplier"));
+        }
+        let copies = params
+            .get("m")
+            .or_else(|| params.get("$mfactor"))
+            .copied()
+            .unwrap_or(1.);
+        if copies <= 0. || !scale.is_finite() || scale <= 0. {
+            return Err(error("invalid MOS1 scale or multiplier"));
+        }
+        if let Some(w) = params.get("w") {
+            m.w = w * scale;
+        }
+        if let Some(l) = params.get("l") {
+            m.l = l * scale;
+        }
+        m.ad = params.get("ad").copied().unwrap_or(0.) * scale * scale;
+        m.asrc = params.get("as").copied().unwrap_or(0.) * scale * scale;
+        // Parallel copies add channel current, charge and leakage.
+        for value in [
+            &mut m.kp,
+            &mut m.isat,
+            &mut m.js,
+            &mut m.cox,
+            &mut m.cgso,
+            &mut m.cgdo,
+            &mut m.cgbo,
+            &mut m.cj,
+            &mut m.gmin,
+        ] {
+            *value *= copies;
+        }
+        if [m.w, m.l, m.pb, m.phi]
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.)
+            || m.tnom.is_some_and(|t| t <= -273.15)
+            || [
+                m.gamma, m.isat, m.js, m.ad, m.asrc, m.kp, m.cox, m.cgso, m.cgdo, m.cgbo, m.cj,
+                m.gmin,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err(error("invalid MOS1 parameters"));
+        }
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{linear::Backend, parse_netlist, Result};
+
+    #[test]
+    fn spice_m_uses_spectre_mos1_in_both_polarities() -> Result<()> {
+        for (polarity, sign) in [("n", 1.), ("p", -1.)] {
+            let text = format!(
+                "simulator lang=spectre
+model local mos1 type={polarity} vto={} kp=100u lambda=0 is=0 gmin=0
+simulator lang=spice
+Vd d 0 {sign}
+Vg g 0 {sign}
+M1 d g 0 0 local W=2u L=1u m=3
+.end",
+                sign * 0.5
+            );
+            let run = |workers| -> Result<_> {
+                let c = parse_netlist(&text)?;
+                assert!(!c.traits().osdi);
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &Backend::Auto)?;
+                let current = x[c.branch("vd").unwrap().0];
+                assert!((current + sign * 75e-6).abs() < 1e-14, "{current}");
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
+    }
+}

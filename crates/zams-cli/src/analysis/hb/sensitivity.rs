@@ -13,7 +13,7 @@ pub(super) fn order_hint(needed: usize) -> String {
 pub(in crate::analysis) fn harmonics(flag: &str, list: &str, k: usize) -> Result<Vec<usize>> {
     let harmonics = list
         .split(',')
-        .map(|s| s.trim().parse::<usize>())
+        .map(|s| crate::integer::<usize>(s.trim()))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| format!("{flag} expects comma-separated nonnegative integers"))?;
     if let Some(&highest) = harmonics.iter().max().filter(|&&h| h > k) {

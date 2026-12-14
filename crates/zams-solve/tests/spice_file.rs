@@ -1032,3 +1032,67 @@ fn scalar_temperature_tracks_the_last_assignment_at_each_point() -> zams_solve::
     }
     Ok(())
 }
+
+#[test]
+fn mixed_dc_ac_and_transient_sources_keep_independent_values() -> zams_solve::Result<()> {
+    let text = "* mixed sources
+V1 in 0 DC 3 AC 2 SIN(1 2 1meg)
+I1 0 out 4m PULSE(1m 2m 10n 10n 10n 300n 500n) AC 3m
+R1 out 0 1k
+.tran 1n 1u";
+    let mut deck = parse_spice_str(text, None)?;
+    for mut c in [
+        zams_solve::parse_netlist(text.split(".tran").next().unwrap())?,
+        unsafe { deck.build_circuit()? },
+    ] {
+        let [a, b] = ["in", "out"].map(|n| c.node(n).unwrap());
+        let dc = c.dc(0., &Backend::Auto)?;
+        assert_eq!([dc[a.0], dc[b.0]], [3., 4.]);
+        let ac = c.map_ac_frequencies(&[1e6], None, 1, &Backend::Auto, |p| {
+            [p.x[a.0].re, p.x[b.0].re]
+        })?;
+        assert_eq!(ac[0], [2., 3.]);
+        let swept = c.operating_point(None, Some(("v1", -1.)), &Backend::Auto)?;
+        assert_eq!([swept[a.0], swept[b.0]], [-1., 4.]);
+        let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+        assert_eq!([sim.voltage(a), sim.voltage(b)], [1., 1.]);
+        sim.advance(250e-9)?;
+        assert_eq!([sim.voltage(a), sim.voltage(b)], [3., 2.]);
+    }
+    deck.set_dc_source("v1", 9.)?;
+    let c = unsafe { deck.build_circuit()? };
+    let a = c.node("in").unwrap();
+    assert_eq!(c.dc(0., &Backend::Auto)?[a.0], 9.);
+    assert_eq!(
+        Simulator::new(c, deck.transient_config()?, vec![], true)?.voltage(a),
+        1.
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_bias_sin_and_pulse_start_from_the_waveform() -> zams_solve::Result<()> {
+    let text = "* zero bias
+V1 a 0 DC 0 SIN(1 2 1meg)
+V2 b 0 0 PULSE(2 4 10n 10n 10n 300n 500n)
+.tran 1n 1u";
+    let deck = parse_spice_str(text, None)?;
+    let mut reference = None;
+    for workers in [1, 20] {
+        let c = unsafe { deck.build_circuit()? };
+        let [a, b] = ["a", "b"].map(|n| c.node(n).unwrap());
+        let dc = c.dc(0., &Backend::Auto)?;
+        assert_eq!([dc[a.0], dc[b.0]], [0., 0.]);
+        let mut config = deck.transient_config()?;
+        config.osdi_workers = workers;
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        assert_eq!([sim.voltage(a), sim.voltage(b)], [1., 2.]);
+        sim.advance(250e-9)?;
+        assert_eq!([sim.voltage(a), sim.voltage(b)], [3., 4.]);
+        assert_eq!(
+            sim.trajectory_hash,
+            *reference.get_or_insert(sim.trajectory_hash)
+        );
+    }
+    Ok(())
+}

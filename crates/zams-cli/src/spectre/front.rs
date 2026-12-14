@@ -234,6 +234,23 @@ impl Params {
         }
         Ok(Self(p))
     }
+    pub(super) fn analysis(fields: &[&str]) -> Result<Self> {
+        let mut params = Self::read(fields)?;
+        // Probe strings are names or expressions to parse again. Keep quoted
+        // model parameters and other string-valued assignments opaque.
+        for key in ["output", "input", "probe", "iprobe", "oprobe", "oscprobe"] {
+            let Some(value) = params.0.get_mut(key) else {
+                continue;
+            };
+            if let Some(inner) = ['"', '\'']
+                .into_iter()
+                .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+            {
+                *value = inner.to_owned();
+            }
+        }
+        Ok(params)
+    }
     pub(super) fn contains(&self, key: &str) -> bool {
         self.0.contains_key(key)
     }
@@ -244,6 +261,27 @@ impl Params {
     }
     fn expr(&mut self, key: &str) -> Result<String> {
         Ok(format!("{{{}}}", expression(&self.raw(key)?)?))
+    }
+    pub(super) fn vector(&mut self, key: &str) -> Result<Vec<String>> {
+        let raw = self.raw(key)?;
+        let list = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| format!("expected {key}=[values]"))?;
+        let mut values = Vec::new();
+        for entry in crate::front::comma_list(list)? {
+            // Spaces can separate values or surround an operator.
+            // A signed literal like -2 starts a new value.
+            let words = crate::front::tokens(entry)?;
+            for parts in words.chunk_by(|&a, &b| {
+                a.ends_with(['+', '-', '*', '/'])
+                    || b.starts_with(['*', '/'])
+                    || matches!(b, "+" | "-")
+            }) {
+                values.push(format!("{{{}}}", expression(&parts.join(" "))?));
+            }
+        }
+        Ok(values)
     }
     // Preserve each vector component as a separate scoped model expression.
     pub(super) fn hb_operand(&mut self, keys: &[&str]) -> Result<(String, Option<String>)> {
@@ -714,6 +752,10 @@ impl Declarations {
         }
         Ok(declarations)
     }
+    pub(super) fn top_level(&self, index: usize) -> bool {
+        self.scope_at[index] == 0
+    }
+
     pub(super) fn declared(&self, index: usize, name: &str) -> bool {
         self.master(self.scope_at[index], name).is_some()
     }
@@ -1104,18 +1146,17 @@ impl Declarations {
                 spice(model)
             }
             [_, "hb", rest @ ..] => {
-                let mut p = Params::read(rest)?;
+                let mut p = Params::analysis(rest)?;
                 let (fund, fund2) = p.hb_operand(&["fund", "fundfreqs"])?;
                 let (k, k2) = p.hb_operand(&["harmonics", "harms", "maxharms"])?;
                 if fund2.is_none() && k2.is_some() {
                     return Err("two harmonic orders require two HB tones".into());
                 }
                 let pins = if let Some(probe) = p.0.remove("oscprobe") {
-                    let probe = probe.trim_matches('"');
                     let nodes = probe
                         .strip_prefix('[')
                         .and_then(|s| s.strip_suffix(']'))
-                        .unwrap_or(probe);
+                        .unwrap_or(&probe);
                     Some(p.voltage_output(Some(nodes))?)
                 } else {
                     None
@@ -1138,18 +1179,18 @@ impl Declarations {
                 }
                 spice(model)
             }
-            [_, "tf", rest @ ..] if Params::read(rest).is_ok() => {
-                spice(Params::read(rest)?.transfer(None)?)
+            [_, "tf", rest @ ..] if let Ok(params) = Params::analysis(rest) => {
+                spice(params.transfer(None)?)
             }
             [_, group, "tf", rest @ ..] if group.starts_with('(') => {
-                spice(Params::read(rest)?.transfer(Some(group))?)
+                spice(Params::analysis(rest)?.transfer(Some(group))?)
             }
             words if let Some(i) = frequency_analysis(words) => {
                 let analysis = &words[i];
                 let rest = &words[i + 1..];
                 let terminals = &words[1..i];
                 let pins = (!terminals.is_empty()).then(|| terminals.join(" "));
-                let mut p = Params::read(rest)?;
+                let mut p = Params::analysis(rest)?;
                 if *analysis == "pz" {
                     let nodes = p.voltage_output(pins.as_deref())?;
                     let source = p.0.remove("iprobe").or_else(|| p.0.remove("input"));
@@ -1391,7 +1432,7 @@ impl Declarations {
                         Some("sine" | "pulse" | "pwl" | "pwlfile")
                     );
                 if !combined
-                    && !["mag", "phase", "file", "pacmag", "pacphase"]
+                    && !["mag", "phase", "file", "wave", "pacmag", "pacphase"]
                         .iter()
                         .any(|k| p.0.contains_key(*k))
                 {
@@ -1420,15 +1461,10 @@ impl Declarations {
                         "1".into()
                     }
                     "pwl" => {
-                        let wave = p.raw("wave")?;
-                        let s = wave
-                            .strip_prefix('[')
-                            .and_then(|s| s.strip_suffix(']'))
-                            .ok_or("expected PWL wave vector")?;
-                        let v = s
-                            .split_whitespace()
-                            .map(|x| expression(x).map(|x| format!("{{{x}}}")))
-                            .collect::<Result<Vec<_>>>()?;
+                        let v = p.vector("wave")?;
+                        if v.is_empty() || !v.len().is_multiple_of(2) {
+                            return Err("expected PWL time/value pairs".into());
+                        }
                         format!("PWL({})", v.join(" "))
                     }
                     "pulse" => format!(

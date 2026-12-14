@@ -67,16 +67,23 @@ pub struct ConflictTerm {
 pub struct IdealConflict {
     pub terms: Vec<ConflictTerm>,
     /// Weighted sum of the original right-hand sides. The left side cancels exactly.
+    /// Zero denotes a redundant DC transmission-line voltage law.
     pub contradiction: f64,
 }
 
+const LINE_LOOP: &str = "Tline DC short in parallel ideal voltage-source loop";
+
 impl fmt::Display for IdealConflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "ideal constraint conflict (0 = {}): ",
-            self.contradiction
-        )?;
+        if self.contradiction == 0. {
+            write!(f, "{LINE_LOOP} (dependent rows) ")?;
+        } else {
+            write!(
+                f,
+                "ideal constraint conflict (0 = {}): ",
+                self.contradiction
+            )?;
+        }
         for (i, term) in self.terms.iter().enumerate() {
             if i != 0 {
                 write!(f, ", ")?;
@@ -109,7 +116,6 @@ impl Circuit {
                 clamp_ic: analysis == ConstraintAnalysis::InitialDc,
                 ..DcTerms::CLEAN
             },
-            false,
         )
     }
 
@@ -151,7 +157,7 @@ impl Circuit {
         let crate::api::AmsError::ProtocolViolation(mut message) = cause else {
             return cause;
         };
-        if let Some(conflict) = self.constraint_conflict(t, analysis, terms, true) {
+        if let Some(conflict) = self.constraint_conflict(t, analysis, terms) {
             if conflict.terms.iter().any(|term| {
                 self.core
                     .tlines
@@ -164,9 +170,7 @@ impl Circuit {
                     .map(|term| term.origin.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                message.push_str(&format!(
-                    "; Tline DC short in parallel ideal voltage-source loop ({names})"
-                ));
+                message.push_str(&format!("; {LINE_LOOP} ({names})"));
             }
             if conflict.contradiction != 0. {
                 message.push_str(&format!("; {conflict} at t={t}"));
@@ -288,7 +292,6 @@ impl Circuit {
         t: f64,
         analysis: ConstraintAnalysis,
         terms: DcTerms,
-        report_line_loops: bool,
     ) -> Option<IdealConflict> {
         #[cfg(test)]
         ANALYSES.with(|count| count.set(count.get() + 1));
@@ -365,9 +368,9 @@ impl Circuit {
                 coefficients.extend([(p, gain), (n, -gain)]);
             }
             coefficients.retain(|&(n, _)| n != GROUND);
-            let mut rhs = k
-                .source
-                .map_or(0., |i| terms.source_value(i, &core.sources[i].2, t));
+            let mut rhs = k.source.map_or(0., |i| {
+                terms.source_value(i, core, t, analysis != ConstraintAnalysis::Dc)
+            });
             let transition = self.transitions.iter().position(|tr| tr.branch == k.row);
             if let Some(i) = transition {
                 rhs += terms.alpha * self.transitions[i].value(t);
@@ -414,7 +417,6 @@ impl Circuit {
                 });
             }
         }
-        let mut line_rows = BTreeSet::new();
         if matches!(
             analysis,
             ConstraintAnalysis::Dc | ConstraintAnalysis::InitialDc
@@ -445,9 +447,6 @@ impl Circuit {
                     rhs: 0.,
                     weight: 1.,
                 });
-                if report_line_loops {
-                    line_rows.insert(row);
-                }
             }
         }
         for row in clamped {
@@ -461,7 +460,7 @@ impl Circuit {
                 weight: 1.,
             });
         }
-        find_conflict(&rows, &line_rows)
+        find_conflict(&rows, &line_voltage_rows)
     }
 }
 

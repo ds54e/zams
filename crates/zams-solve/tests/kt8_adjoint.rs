@@ -90,6 +90,39 @@ fn latch(case: usize, method: Method, strike: Option<(Node, Pulse)>) -> Simulato
 }
 
 #[test]
+fn last_legal_twenty_ps_pulse_changes_the_leading_node() -> Result<()> {
+    // The faster node overtakes the slower one only in the last legal step.
+    let mut b = CircuitBuilder::new();
+    let fast = b.node("fast");
+    let slow = b.node("slow");
+    b.capacitor(fast, GROUND, 1e-15);
+    b.resistor(fast, GROUND, 5e3);
+    b.capacitor(slow, GROUND, 7e-15);
+    b.resistor(slow, GROUND, 100e-12 / 7e-15);
+    let circuit = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let mut cfg = fixed(Method::BackwardEuler, PS);
+        cfg.osdi_workers = osdi_workers;
+        let mut sim = Simulator::new(circuit.clone(), cfg, vec![], true)?;
+        let strobe = 1.5e-9;
+        let width = 20. * PS;
+        let tape = AdjointTape::record(&mut sim, strobe)?;
+        let heat = tape.backward(&objective(&sim, fast, slow))?;
+        let nodes = [slow, fast];
+        let peaks = heat.top_node_peaks(&nodes, width, 2)?;
+        assert_eq!(peaks[0].node, fast);
+        assert_eq!(peaks[0].t_inj, strobe - width / 2.);
+        assert_eq!(heat.top_node_peaks(&nodes, width + PS, 1)?[0].node, slow);
+        let triangles = heat.top_candidates(&nodes, width, 1)?;
+        assert_eq!(triangles[0].t_inj, strobe - width / 2.);
+        Ok([peaks[0], peaks[1], triangles[0]]
+            .map(|p| (p.node, p.t_inj.to_bits(), p.signed_lambda.to_bits())))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn nonlinear_charge_gradient_matches_finite_slew_pulses() {
     let mut worst: f64 = 0.;
     for method in [

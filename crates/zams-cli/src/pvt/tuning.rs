@@ -5,12 +5,13 @@ use crate::{
     periodic::autonomous,
     Result,
 };
-use std::{path::Path, thread};
+use std::{collections::BTreeMap, fmt::Write, path::Path, thread};
 
 pub(super) fn run(args: &[String], corners: &[(String, String)], jobs: usize) -> Result<()> {
     let flags = parse_flags(
         args.iter().cloned(),
         &[
+            "--threads",
             "--probe",
             "--start",
             "--period",
@@ -24,7 +25,40 @@ pub(super) fn run(args: &[String], corners: &[(String, String)], jobs: usize) ->
             "--autonomous",
         ],
     )?
-    .expect("PVT help handled before dispatch");
+    .ok_or("unexpected PVT help option")?;
+    let mut curves = Vec::with_capacity(corners.len());
+    for batch in corners.chunks(jobs) {
+        thread::scope(|scope| -> Result<()> {
+            let runs: Vec<_> = batch
+                .iter()
+                .map(|(name, file)| {
+                    let flags = &flags;
+                    scope.spawn(move || {
+                        curve(flags, name, file).map_err(|e| format!("corner {name}: {e}"))
+                    })
+                })
+                .collect();
+            for run in runs {
+                curves.push(run.join().map_err(|_| "corner worker panicked")??);
+            }
+            Ok(())
+        })?;
+    }
+
+    println!("corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v");
+    for rows in curves {
+        print!("{rows}");
+    }
+    Ok(())
+}
+
+fn curve(templates: &BTreeMap<String, String>, name: &str, file: &str) -> Result<String> {
+    // Expand values before parsing so the probe, source, voltage grid and
+    // startup settings refer to the same corner as the model inputs.
+    let flags = templates
+        .iter()
+        .map(|(k, v)| (k.clone(), v.replace("{corner}", name)))
+        .collect();
     let options = autonomous::Options::parse(&flags)?;
     if !matches!(options.probe, Probe::Voltage(_)) {
         return Err("pvt pss requires a voltage probe".into());
@@ -41,58 +75,43 @@ pub(super) fn run(args: &[String], corners: &[(String, String)], jobs: usize) ->
         return Err("--vctrl requires at least two strictly monotone voltages".into());
     }
     let source = flags.get("--source").map_or("Vctrl", String::as_str);
-    let curve = |file: &str| -> Result<Vec<(f64, f64)>> {
-        let mut deck = load_analysis_deck(Path::new(file), &flags, false)?;
-        let source = deck.name(source).to_owned();
-        if !deck
-            .elements()
-            .iter()
-            .any(|e| e.kind == 'v' && e.name.eq_ignore_ascii_case(&source))
-        {
-            return Err(
-                format!("expected an independent voltage source for Vctrl: {source}").into(),
-            );
-        }
-        volts
-            .iter()
-            .map(|&v| {
-                deck.set_dc_source(&source, v)?;
-                let (orbit, probe) = options
-                    .shoot(&deck)
-                    .map_err(|e| format!("Vctrl={v} V: {e}"))?;
-                Ok((orbit.period.recip(), autonomous::swing(&orbit, probe)))
-            })
-            .collect()
-    };
-
-    let mut curves = Vec::with_capacity(corners.len());
-    for batch in corners.chunks(jobs) {
-        thread::scope(|scope| -> Result<()> {
-            let runs: Vec<_> = batch
-                .iter()
-                .map(|(name, file)| {
-                    scope.spawn(move || curve(file).map_err(|e| format!("corner {name}: {e}")))
-                })
-                .collect();
-            for run in runs {
-                curves.push(run.join().map_err(|_| "corner worker panicked")??);
-            }
-            Ok(())
-        })?;
+    let mut deck = load_analysis_deck(Path::new(&file.replace("{corner}", name)), &flags, false)?;
+    let source = deck.name(source).to_owned();
+    if !deck.elements().iter().any(|e| {
+        e.kind == 'v'
+            && e.name.eq_ignore_ascii_case(&source)
+            && crate::deck::dc_source_value(&e.args).is_some()
+    }) {
+        return Err(format!(
+            "expected an independent voltage source with a DC value for Vctrl: {source}"
+        )
+        .into());
     }
+    let points = volts
+        .iter()
+        .map(|&v| -> Result<_> {
+            deck.set_dc_source(&source, v)?;
+            let (orbit, probe) = options
+                .shoot(&deck)
+                .map_err(|e| format!("Vctrl={v} V: {e}"))?;
+            Ok((orbit.period.recip(), autonomous::swing(&orbit, probe)))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-    println!("corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v");
-    for ((name, _), points) in corners.iter().zip(curves) {
-        for (i, &(hz, swing)) in points.iter().enumerate() {
-            let slope = derivative(&volts, &points, i);
-            println!(
-                "{name},{:.15e},{hz:.15e},{swing:.15e},{:.15e},{slope:.15e}",
-                volts[i],
-                swing / 2.
-            );
+    let mut rows = String::new();
+    for (i, &(hz, swing)) in points.iter().enumerate() {
+        let slope = derivative(&volts, &points, i);
+        if !hz.is_finite() || !swing.is_finite() || !slope.is_finite() {
+            return Err(format!("non-finite tuning result at Vctrl={} V", volts[i]).into());
         }
+        writeln!(
+            rows,
+            "{name},{:.15e},{hz:.15e},{swing:.15e},{:.15e},{slope:.15e}",
+            volts[i],
+            swing / 2.
+        )?;
     }
-    Ok(())
+    Ok(rows)
 }
 
 // Derivative of the local quadratic interpolant, also one-sided at the ends.

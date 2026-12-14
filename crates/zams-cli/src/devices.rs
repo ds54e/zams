@@ -388,11 +388,29 @@ fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
     Some(n)
 }
 
+// At a print time inside a step, a grounded ideal source fixes its node
+// exactly. Sample the bound controls, not a polynomial fit to the output.
+pub(crate) struct VoltageDrive {
+    expr: Expr,
+    nodes: Vec<Node>,
+    sign: f64,
+    delay: f64,
+}
+
+impl VoltageDrive {
+    pub fn sample(&self, step: &zams_solve::DenseStep, u: f64, time: f64, x: &mut Vec<f64>) -> f64 {
+        x.clear();
+        x.extend(self.nodes.iter().map(|&n| step.node_at(n, u)));
+        self.sign * self.expr.eval(x, (time - self.delay).max(0.), usize::MAX).0
+    }
+}
+
 pub fn stamp(
     inductances: &BTreeMap<String, f64>,
     extra: &[LocatedExtra],
     branch_switch: bool,
     b: &mut CircuitBuilder,
+    mut drives: Option<&mut BTreeMap<Node, VoltageDrive>>,
 ) -> Result<()> {
     let mut contact_nodes = BTreeMap::new();
     for (e, location) in extra {
@@ -560,7 +578,9 @@ pub fn stamp(
                 } else {
                     vec![b.node_at(p, loc), b.node_at(n, loc)]
                 };
-                if let Some(td) = td.filter(|td| *td > 0.) {
+                let delay = td.filter(|td| *td > 0.);
+                // A law without electrical inputs still needs its own history.
+                if let Some(td) = delay.filter(|_| expr.independent(true)) {
                     let tap = b.delay_tap(td)?;
                     if voltage {
                         b.add_voltage_control(nodes[1], tap.y, GROUND, 1.)?;
@@ -570,6 +590,7 @@ pub fn stamp(
                     nodes = vec![GROUND, tap.a];
                 }
                 let mut expr = expr.clone();
+                let mut delayed = BTreeMap::new();
                 expr.bind(&mut |e| {
                     let mut input = |id| {
                         let i = nodes.iter().position(|&n| n == id).unwrap_or_else(|| {
@@ -578,14 +599,28 @@ pub fn stamp(
                         });
                         Expr::Input(i)
                     };
-                    match e {
-                        Expr::Voltage(p, n) => Ok(Expr::Op(
-                            "-".into(),
-                            Box::new(input(b.node_at(p, loc))),
-                            Box::new(input(b.node_at(n, loc))),
-                        )),
-                        Expr::Current(n) => Ok(input(b.lookup_branch(n)?)),
-                        _ => Err("unresolved source expression".into()),
+                    let (p, n) = match e {
+                        Expr::Voltage(p, n) => (b.node_at(p, loc), b.node_at(n, loc)),
+                        Expr::Current(n) => (b.lookup_branch(n)?, GROUND),
+                        _ => return Err("unresolved source expression".into()),
+                    };
+                    if let Some(td) = delay {
+                        // Interpolate the controls at t-TD, then evaluate the
+                        // law. Interpolating f(u) instead loses curvature even
+                        // when the original waveform u is exactly linear.
+                        let y = match delayed.entry((p, n)) {
+                            std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                let tap = b.delay_tap(td)?;
+                                b.vccs(tap.a, GROUND, p, n, -1.);
+                                *e.insert(tap.y)
+                            }
+                        };
+                        Ok(input(y))
+                    } else if matches!(e, Expr::Current(_)) {
+                        Ok(input(p))
+                    } else {
+                        Ok(Expr::Op("-".into(), Box::new(input(p)), Box::new(input(n))))
                     }
                 })?;
                 let mut fingerprint =
@@ -610,8 +645,28 @@ pub fn stamp(
                 };
                 let mut tones = Vec::new();
                 let periodic = expr.forcing_tones(&mut tones);
+                if voltage
+                    && (!delayed.is_empty()
+                        || (td.is_none() && expr.uses_time() && expr.independent(true)))
+                {
+                    if let Some(drives) = drives.as_deref_mut() {
+                        let (a, z) = (b.node(p), b.node(n));
+                        if a == GROUND || z == GROUND {
+                            drives.insert(
+                                if a == GROUND { z } else { a },
+                                VoltageDrive {
+                                    expr: expr.clone(),
+                                    nodes: nodes.clone(),
+                                    sign: if a == GROUND { -1. } else { 1. },
+                                    delay: delay.unwrap_or(0.),
+                                },
+                            );
+                        }
+                    }
+                }
                 b.device(Box::new(Behavior {
                     resistor,
+                    time_delay: delay.filter(|_| !delayed.is_empty() && expr.uses_time()),
                     periodic,
                     tones,
                     nodes,
@@ -682,6 +737,7 @@ struct PhysicalResistor {
 }
 struct Behavior {
     resistor: Option<PhysicalResistor>,
+    time_delay: Option<f64>,
     tones: Vec<f64>,
     periodic: bool,
     nodes: Vec<Node>,
@@ -738,8 +794,12 @@ impl DeviceEval for Behavior {
     }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         let m = self.nodes.len();
+        let time = match self.time_delay {
+            Some(td) if p.tran => (p.time - td).max(0.),
+            _ => p.time,
+        };
         for j in 0..m {
-            let (v, d) = self.expr.eval(p.x, p.time, j);
+            let (v, d) = self.expr.eval(p.x, time, j);
             let (v, d) = if let Some(resistor) = &self.resistor {
                 if let Some(row) = resistor.resistance_row {
                     // Zero also marks a nonfinite trial R for the noise validator.
@@ -821,6 +881,7 @@ mod tests {
         assert_eq!(Mutual(pins, 0.5).noise_capability(), WhiteOnly);
         let device = Behavior {
             resistor: None,
+            time_delay: None,
             tones: vec![],
             periodic: true,
             nodes: pins.to_vec(),

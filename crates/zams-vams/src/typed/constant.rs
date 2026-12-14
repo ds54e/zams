@@ -10,6 +10,36 @@ pub(crate) struct Number {
 
 pub(crate) type Parameters = BTreeMap<String, Number>;
 
+impl Number {
+    pub(crate) fn declared(
+        mut self,
+        ty: Option<&str>,
+        name: &str,
+        span: Span,
+    ) -> Result<Self, crate::Diagnostic> {
+        self.kind = match ty {
+            Some("integer") => {
+                if self.value.fract() != 0.
+                    || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&self.value)
+                {
+                    return Err(crate::Diagnostic::error(
+                        "VAMS-ELAB007",
+                        span,
+                        format!(
+                            "integer parameter '{name}' requires an exact 32-bit integer, got {}",
+                            self.value
+                        ),
+                    ));
+                }
+                NumericKind::Integer
+            }
+            Some("real") => NumericKind::Real,
+            _ => self.kind,
+        };
+        Ok(self)
+    }
+}
+
 impl From<f64> for Number {
     fn from(value: f64) -> Self {
         Self {

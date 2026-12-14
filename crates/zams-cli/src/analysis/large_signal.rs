@@ -95,6 +95,7 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
   --samples N     Steps per carrier period (default 64). Recheck at 2N steps.
 IP3 requires two successive small-signal points with a 3.0 +/- 0.1 dB/dB IM3 slope
 and extrapolated intercepts within 0.05 dB of each other.
+Shooting IP3 requires 2 F2 / F1 to be non-integral to avoid PAC sideband aliasing.
 HB IP3 requires at least two harmonics and non-overlapping PAC sidebands.
 Both analyses may be requested together. F2 must be positive and distinct from F1
 and 2 F1. A .tran or .sp analysis card is optional.";
@@ -141,6 +142,7 @@ impl Tone {
         &self,
         period: f64,
         steps: usize,
+        workers: usize,
         peak_current: f64,
         f2: Option<f64>,
         strobe: &mut Option<Arc<[f64]>>,
@@ -148,6 +150,7 @@ impl Tone {
         let h = period / steps as f64;
         let config = Config {
             adaptive: false,
+            osdi_workers: workers,
             max_step: h,
             initial_step: h,
             ..Default::default()
@@ -249,8 +252,17 @@ impl Sweep<'_> {
         Ok(gain)
     }
 
-    fn measure(&mut self, pin: f64, f2: Option<f64>) -> Result<(f64, Option<f64>)> {
+    fn drive_peak(&self, pin: f64) -> Result<f64> {
         let peak = (8e-3 * self.rs).sqrt() * 10f64.powf(pin / 20.);
+        let current = peak / self.rs;
+        if !peak.is_finite() || !current.is_finite() || current <= 0. {
+            return Err(format!("unrepresentable RF drive at {pin} dBm").into());
+        }
+        Ok(peak)
+    }
+
+    fn measure(&mut self, pin: f64, f2: Option<f64>) -> Result<(f64, Option<f64>)> {
+        let peak = self.drive_peak(pin)?;
         let tone = self.tone(peak, None)?;
         // Both engines return two-sided coefficients. Vpeak = 2 |C|, P = 2 |C|² / RL.
         let dbm = |v: f64| 20. * v.log10() + 10. * (2000f64.log10() - self.rl.log10());
@@ -273,9 +285,22 @@ impl Sweep<'_> {
         } else {
             let period = self.f1.recip();
             let current = peak / self.rs;
-            let coarse = tone.harmonics(period, self.samples, current, f2, &mut self.strobes[0])?;
-            let fine =
-                tone.harmonics(period, 2 * self.samples, current, f2, &mut self.strobes[1])?;
+            let coarse = tone.harmonics(
+                period,
+                self.samples,
+                self.workers,
+                current,
+                f2,
+                &mut self.strobes[0],
+            )?;
+            let fine = tone.harmonics(
+                period,
+                2 * self.samples,
+                self.workers,
+                current,
+                f2,
+                &mut self.strobes[1],
+            )?;
             check_mesh("fundamental", coarse.fundamental, fine.fundamental)?;
             let carrier = fine.fundamental.abs();
             // A numerically cancelled linear response must not become a finite IP3.
@@ -295,8 +320,42 @@ impl Sweep<'_> {
     }
 }
 
-fn cubic_slope(step_db: f64, im3_delta: f64) -> bool {
-    let slope_error = im3_delta / step_db - 3.;
+fn power_sweep(start: f64, stop: f64, step: f64) -> impl Iterator<Item = Result<f64>> {
+    // Index from the origin to avoid accumulating error. Near zero, cancellation
+    // makes the scale of the endpoints more relevant than the last point's ULP.
+    let tolerance = 8. * f64::EPSILON * start.abs().max(stop.abs());
+    let mut pin = start;
+    let mut index = 0_u64;
+    std::iter::from_fn(move || {
+        if index != 0 {
+            if pin == stop {
+                return None;
+            }
+            let next = step.mul_add(index as f64, start);
+            if next <= pin {
+                pin = stop;
+                return Some(Err("power sweep step too small to advance".into()));
+            }
+            pin = if stop - next <= tolerance { stop } else { next };
+        }
+        index += 1;
+        Some(Ok(pin))
+    })
+}
+
+fn cubic_slope(pin: f64, last_pin: f64, im3: f64, last_im3: f64) -> bool {
+    let step_db = pin - last_pin;
+    // A few rounding units in either dBm difference cannot establish a slope.
+    let scale = pin
+        .abs()
+        .max(last_pin.abs())
+        .max(im3.abs())
+        .max(last_im3.abs())
+        .max(1.);
+    if step_db <= 64. * f64::EPSILON * scale {
+        return false;
+    }
+    let slope_error = (im3 - last_im3) / step_db - 3.;
     slope_error.abs() <= 0.1 && (0.5 * slope_error * step_db).abs() <= 0.05
 }
 
@@ -479,20 +538,29 @@ pub(super) fn run(
     if f2.is_some_and(|v| v == f1 || v == 2. * f1) {
         return Err("F2 must be distinct from F1 and 2 F1".into());
     }
+    if let Some(f2) = f2.filter(|_| !qphb && hb_harmonics.is_none()) {
+        // Shooting PAC has no harmonic truncation. The conjugate sideband
+        // grids coincide whenever 2 F2 is a harmonic of the pump.
+        let ratio = 2. * (f2 / f1);
+        let harmonic = ratio.round();
+        if !ratio.is_finite() || (ratio - harmonic).abs() <= 16. * f64::EPSILON * harmonic.max(1.) {
+            return Err("shooting PAC half-integer aliasing: 2 F2 is a multiple of F1".into());
+        }
+    }
     let opt = |k, default| flags.get(k).map_or(Ok(default), |s| crate::number(k, s));
     let start = opt("--start-dbm", -50.)?;
     let stop = opt("--stop-dbm", if qphb { -20. } else { 20. })?;
     let step = opt("--step-db", 3.)?;
     let samples = flags
         .get("--samples")
-        .map_or(Ok(64), |s| s.parse::<usize>())?;
+        .map_or(Ok(64), |s| crate::integer::<usize>(s))?;
     if stop <= start || step <= 0. || start + step <= start || !(20..=65536).contains(&samples) {
         return Err("require increasing dBm limits, positive step and 20..65536 samples".into());
     }
     if deck
         .elements()
         .iter()
-        .any(|e| matches!(e.kind, 'i' | 'v') && e.args.len() > 1 && e.args[0] != "dc")
+        .any(|e| matches!(e.kind, 'i' | 'v') && crate::deck::dc_source_value(&e.args).is_none())
         || deck.extra.iter().any(|(e, _)| match e {
             Extra::FileSource { .. } => true,
             Extra::Behavior { expr, .. } => expr.uses_time(),
@@ -527,16 +595,17 @@ pub(super) fn run(
     if load_pull {
         return load_pull::run(&sweep, flags, table);
     }
+    let powers = power_sweep(start, stop, step);
     if qphb {
-        return qp::run(&sweep, flags, table, f2, start..=stop, step);
+        return qp::run(&sweep, flags, table, f2, powers);
     }
     let gain = sweep.reference_gain(f1)?;
     let mut p1db = None;
     let mut iip3 = None;
     let mut previous_im3: Option<(f64, f64)> = None;
     let mut previous_pin: Option<f64> = None;
-    let mut pin = start;
-    loop {
+    for pin in powers {
+        let pin = pin?;
         let pac = f2.filter(|_| iip3.is_none());
         let (pout, im3) = sweep
             .measure(pin, pac)
@@ -544,8 +613,7 @@ pub(super) fn run(
         let linear = gain + pin;
         if let Some(im3) = im3.filter(|_| (pout - linear).abs() <= 0.05) {
             if let Some((last_pin, last_im3)) = previous_im3 {
-                let step_db = pin - last_pin;
-                if cubic_slope(step_db, im3 - last_im3) {
+                if cubic_slope(pin, last_pin, im3, last_im3) {
                     iip3 = Some(pin + 0.5 * (linear - im3));
                 }
             }
@@ -579,11 +647,6 @@ pub(super) fn run(
             return Err("power sweep did not bracket 1 dB compression".into());
         }
         previous_pin = Some(pin);
-        let next = (pin + step).min(stop);
-        if next <= pin {
-            return Err("power sweep step too small to advance".into());
-        }
-        pin = next;
     }
     let mut columns = vec!["f1_hz", "gain_db"];
     let mut values = vec![f1, gain];
@@ -603,5 +666,24 @@ pub(super) fn run(
             .collect::<Vec<_>>()
             .join(","),
     );
+    Ok(())
+}
+
+#[test]
+fn power_sweep_includes_one_endpoint_and_rejects_roundoff_slopes() -> Result<()> {
+    let points = power_sweep(-13., -1., 0.6).collect::<Result<Vec<_>>>()?;
+    assert_eq!(points.len(), 21);
+    assert_eq!(points.last(), Some(&-1.));
+    assert_eq!(
+        power_sweep(-2., 1., 2.).collect::<Result<Vec<_>>>()?,
+        [-2., 0., 1.]
+    );
+    assert!(!cubic_slope(
+        -1.,
+        -1.0000000000000049,
+        -43.,
+        -43.000000000000014
+    ));
+    assert!(cubic_slope(-1., -1.6, -43., -44.8));
     Ok(())
 }

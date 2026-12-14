@@ -53,7 +53,7 @@ struct Settings {
 impl Settings {
     fn parse(flags: &BTreeMap<String, String>) -> Result<Self> {
         let integer = |key: &str, default| -> Result<u8> {
-            Ok(flags.get(key).map_or(Ok(default), |v| v.parse())?)
+            Ok(flags.get(key).map_or(Ok(default), |v| crate::integer(v))?)
         };
         let scalar = |key: &str, default| flags.get(key).map_or(Ok(default), |v| number(key, v));
         let bits = integer("--bits", 4)?;
@@ -69,8 +69,8 @@ impl Settings {
             budget: integer("--max-extra-ticks", 2)?,
             tick: scalar("--tick", 1e-9)?,
             vref: scalar("--vref", 1.)?,
-            pos: pos.to_ascii_lowercase(),
-            neg: neg.to_ascii_lowercase(),
+            pos: pos.trim().to_ascii_lowercase(),
+            neg: neg.trim().to_ascii_lowercase(),
         };
         if !(1..=16).contains(&s.bits)
             || !(1..=3.min(s.bits)).contains(&s.window)
@@ -89,7 +89,7 @@ impl Settings {
                 n.is_empty()
                     || !n
                         .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_.".contains(c))
+                        .all(|c| c.is_ascii_alphanumeric() || "_.%".contains(c))
             })
         {
             return Err("--vdiff requires two distinct node names".into());
@@ -105,8 +105,7 @@ impl Settings {
         self.vref * (f64::from(code) / f64::from(1u32 << self.bits))
     }
     fn ideal(&self, input: f64) -> u16 {
-        ((input / self.vref * f64::from(1u32 << self.bits)).floor() as u32)
-            .min((1u32 << self.bits) - 1) as u16
+        crate::ideal_sar_code(input, self.vref, self.bits)
     }
 }
 
@@ -254,5 +253,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         proof.max_error,
         proof.worst_ticks
     );
+    Ok(())
+}
+
+#[test]
+fn rescue_ideal_preserves_decimal_code_edges() -> Result<()> {
+    let s = Settings::parse(&BTreeMap::from([("--vref".into(), "1.6".into())]))?;
+    assert_eq!(s.ideal(0.3), 3);
+    assert_eq!(s.ideal(0.3_f64.next_down()), 2);
+    assert_eq!(s.ideal(1.6), 15);
+    assert_eq!(s.ideal(0.), 0);
     Ok(())
 }

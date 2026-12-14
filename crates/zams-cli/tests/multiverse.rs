@@ -136,3 +136,80 @@ fn ldo_sar_512_branches_match_16_cold_replays() {
         "sampled decisions must exercise both outcomes"
     );
 }
+
+#[test]
+fn delayed_law_replays_the_same_history_for_each_load() {
+    let mut args = RC_SWEEP.to_vec();
+    args.extend([
+        "--typed-vams",
+        "tests/analysis/multiverse_delay.vams",
+        "--workers",
+        "3",
+    ]);
+    let sweep = rows(&run(&args));
+    assert_eq!(sweep.len(), 12);
+    // An isolated branch must match the same load after earlier branches
+    // have advanced the simulator and changed the delayed voltage history.
+    let loads = args.iter().position(|s| *s == "--loads").unwrap();
+    args[loads + 1] = "1";
+    let isolated = rows(&run(&args));
+    assert_eq!(sweep[&9], isolated[&0]);
+    assert!(sweep[&0][2] > sweep[&9][2]);
+    assert!(sweep[&0][2] < rows(&run(RC_SWEEP))[&0][2]);
+}
+
+#[test]
+fn dotted_load_and_readout_accept_literal_and_escaped_spellings() {
+    let expected = rows(&run(RC_SWEEP));
+    for (load, pair) in [
+        ("x.1.out.q", "x.1.out.q,threshold"),
+        ("x%2e1.out%2eq", "x%2e1.out%2eq,threshold"),
+    ] {
+        let mut args = RC_SWEEP.to_vec();
+        args[1] = "tests/analysis/multiverse_dotted.sp";
+        args[3] = load;
+        args[5] = pair;
+        assert_eq!(rows(&run(&args)), expected);
+    }
+}
+
+#[test]
+fn one_and_twenty_workers_produce_identical_branch_bits() {
+    for delayed in [false, true] {
+        let sweep = |workers| {
+            let mut args = RC_SWEEP.to_vec();
+            let i = args.iter().position(|&s| s == "--loads").unwrap();
+            args[i + 1] = "8";
+            args.extend(["--workers", workers]);
+            if delayed {
+                args.extend(["--typed-vams", "tests/analysis/multiverse_delay.vams"]);
+            } else {
+                args[1] = "tests/analysis/multiverse_dotted.sp";
+                args[3] = "x.1.out.q";
+                args[5] = "x%2e1.out%2eq,threshold";
+            }
+            // Rows stream in completion order. Compare every bit by branch ID.
+            let data = rows(&run(&args));
+            assert_eq!(data.len(), 24);
+            data.into_iter()
+                .map(|(id, row)| (id, row.into_iter().map(f64::to_bits).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sweep("1"), sweep("20"));
+    }
+}
+
+#[test]
+fn typed_delay_cannot_be_silently_omitted_from_cold_replay() {
+    let out = run(&[
+        RC_SWEEP,
+        &[
+            "--typed-vams",
+            "tests/analysis/multiverse_delay.vams",
+            "--verify-ngspice",
+        ],
+    ]
+    .concat());
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("self-contained SPICE deck"));
+}

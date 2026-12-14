@@ -111,6 +111,48 @@ fn step_roots(p: Quadratic, middle: f64, right: f64) -> Result<Vec<f64>> {
 }
 
 #[test]
+fn inductive_feed_inherits_bias_at_first_step_trigger() -> Result<()> {
+    use crate::{parse_netlist, Config, Simulator};
+    let c = parse_netlist(
+        "* forced current with a biased return
+Iin 0 feed PWL(0 0 10n -1m)
+L1 feed out 1u
+R1 out bias 1k
+Vbias bias 0 0.1
+Vramp ramp 0 PWL(0 0 20n 1)",
+    )?;
+    let feed = c.node("feed").unwrap();
+    let trigger = CrossingSpec::new(feed, -0.0016, CrossingDirection::Falling);
+    let mut target = CrossingSpec::new(c.node("ramp").unwrap(), 0.3, CrossingDirection::Rising);
+    target.terms.push((c.node("bias").unwrap(), -1.));
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            method: Method::TrBdf2,
+            adaptive: false,
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+        assert!((sim.voltage(feed) - 0.1).abs() < 1e-12);
+        sim.jump()?;
+        assert!(sim.voltage(feed).abs() < 1e-12);
+        let tape = AdjointTape::record(&mut sim, 9e-9)?;
+        let params = [TransientParameter::Primitive("vbias".into())];
+        let delay = tape.delay_gradient(&trigger, &target, &params, osdi_workers)?;
+        // Vfeed = Vbias + L I' + R I. The target moves by 20 ns/V
+        // and the falling feed crosses 10 ns/V later.
+        assert!((delay.time - (8e-9 - 16e-12)).abs() < 1e-18);
+        let bias = delay.parameters[0].derivative;
+        assert!((bias - 10e-9).abs() < 1e-18, "{bias:e}");
+        Ok([delay.time, bias].map(f64::to_bits))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn sign_change_survives_root_rounding_above_one() {
     let p = Quadratic::through(-1., -0.71, 1e-18, GAMMA);
     assert_eq!(step_roots(p, -0.71, 1e-18).unwrap(), [1.]);

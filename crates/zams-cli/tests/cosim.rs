@@ -2,9 +2,11 @@ use std::{
     fs::{self, File},
     path::PathBuf,
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use zams_cli::xwf2::Reader;
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
 
 #[path = "support/xezim.rs"]
 mod xezim;
@@ -12,13 +14,7 @@ mod xezim;
 struct Bench(PathBuf);
 impl Bench {
     fn new() -> Self {
-        let ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("zams cosim {}-{ns}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
+        Self(test_dir::create("zams cosim"))
     }
     fn put(&self, name: &str, text: &str) {
         fs::write(self.0.join(name), text).unwrap()

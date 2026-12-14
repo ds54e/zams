@@ -57,15 +57,20 @@ pub struct SensitivityPoint {
 #[derive(Clone, Debug)]
 pub(super) enum Device {
     Resistor(usize),
-    DiodeSeries(usize),
+    DiodeSeries(usize, f64),
     Capacitor(usize),
     Inductor(usize),
-    Source(usize, Option<(f64, f64)>),
+    Source {
+        index: usize,
+        polar: Option<(f64, f64)>,
+        include_dc: bool,
+    },
     Diode {
         index: usize,
         cap: DiodeCapacitance,
     },
     Switch(usize),
+    Mos1(std::sync::Arc<crate::Mos1>),
     Osdi(usize),
     Gain {
         rows: Pair,
@@ -82,7 +87,8 @@ pub(super) enum Device {
 
 impl CircuitBuilder {
     /// Register a named source supplied by a front end. Preserve the declared
-    /// phase in degrees even when the magnitude is zero.
+    /// phase in degrees even when the magnitude is zero. PWL samples passed
+    /// through this interface represent external data with no DC parameter.
     pub fn record_sens_source(&mut self, name: &str, polar: Option<(f64, f64)>) -> Result<()> {
         let source = self
             .named_sources
@@ -91,8 +97,16 @@ impl CircuitBuilder {
         if polar.is_some_and(|(mag, phase)| !mag.is_finite() || !phase.is_finite()) {
             return Err(error("invalid AC source sensitivity"));
         }
-        self.sens_devices
-            .push((name.into(), Device::Source(source.index, polar)));
+        let index = source.index;
+        let include_dc = !matches!(self.sources[index].2, Source::Pwl(_));
+        self.sens_devices.push((
+            name.into(),
+            Device::Source {
+                index,
+                polar,
+                include_dc,
+            },
+        ));
         Ok(())
     }
 
@@ -115,18 +129,25 @@ impl CircuitBuilder {
             'r' => Device::Resistor(self.resistors.len() - 1),
             'c' => Device::Capacitor(self.capacitors.len() - 1),
             'l' => Device::Inductor(self.inductors.len() - 1),
-            's' => Device::Switch(self.switches.len() - 1),
+            's' | 'w' => Device::Switch(self.switches.len() - 1),
             'm' | 'n' => Device::Osdi(self.arenas.len() - 1),
-            'v' | 'i' => Device::Source(self.sources.len() - 1, polar),
+            'v' | 'i' => Device::Source {
+                index: self.sources.len() - 1,
+                polar,
+                include_dc: true,
+            },
             _ => return,
         };
         self.sens_devices.push((name.into(), device));
     }
 
     pub(crate) fn record_sens_diode(&mut self, name: &str, cap: DiodeCapacitance) {
-        if let Some(i) = self.diodes.last().and_then(|d| d.series_resistor) {
-            self.sens_devices
-                .push((format!("{name}.rs"), Device::DiodeSeries(i)));
+        let d = self.diodes.last().unwrap();
+        if let Some(i) = d.series_resistor {
+            self.sens_devices.push((
+                format!("{name}.rs"),
+                Device::DiodeSeries(i, d.level_one_area.unwrap_or(1.)),
+            ));
         }
         self.sens_devices.push((
             name.into(),
@@ -276,10 +297,23 @@ pub(super) fn diode_partials(
     cap: DiodeCapacitance,
 ) -> impl Iterator<Item = (&'static str, f64, DiodePartial)> {
     let tt = cap.tt;
-    let (v0, i0, g) = crate::device::diode_tangent(dv, d.isat, d.vt);
+    let area = d.level_one_area.unwrap_or(1.);
+    let reverse = d.level_one_area.is_some() && dv < -3. * d.vt;
+    let (v0, i0, g) = if reverse {
+        d.tangent(dv)
+    } else {
+        crate::device::diode_tangent(dv, d.isat, d.vt)
+    };
     let current = i0 + g * (dv - v0);
     let limit = crate::device::diode_limit(d.isat);
-    let z = if dv / d.vt < limit { dv / d.vt } else { 0. };
+    // In the reverse continuation g is proportional to VT^3 / V^4.
+    let z = if reverse {
+        -4.
+    } else if dv / d.vt < limit {
+        dv / d.vt
+    } else {
+        0.
+    };
     let dg_dis = g / d.nominal_is;
     // VT(T) scales with nominal VT. The exponent in IS(T)
     // also varies inversely with that same nominal parameter.
@@ -331,15 +365,15 @@ pub(super) fn diode_partials(
         cap.nominal_partials(dv, d.cap_scale.as_deref())
             .into_iter()
             .flatten()
-            .map(|(name, value, q, c)| {
+            .map(move |(name, value, q, c)| {
                 (
                     name,
                     value,
                     DiodePartial {
                         rhs: 0.,
                         g: 0.,
-                        q,
-                        c,
+                        q: q * area,
+                        c: c * area,
                     },
                 )
             }),
@@ -586,7 +620,12 @@ impl Circuit {
         &self,
         devices: impl Iterator<Item = &'a (String, Device)>,
     ) -> Result<Partials> {
-        let devices = devices.filter(|(_, d)| !matches!(d, Device::Diode { .. } | Device::Osdi(_)));
+        let devices = devices.filter(|(_, d)| match d {
+            Device::Diode { .. } | Device::Osdi(_) | Device::Mos1(_) => false,
+            // HB drives a SIN with its offset, independently of the OP bias.
+            Device::Source { index, .. } => matches!(self.core.sources[*index].2, Source::Dc(_)),
+            _ => true,
+        });
         self.collect_partials(&vec![0.; self.core.init.len()], false, devices)
     }
 
@@ -603,13 +642,53 @@ impl Circuit {
         let v = |p, n| voltage(bias, p) - voltage(bias, n);
         for (name, device) in devices {
             match *device {
+                Device::Mos1(ref mos) => {
+                    let mut local = Vec::new();
+                    let mut stamp = crate::LocalStamp::default();
+                    let mode = EvalMode {
+                        analysis: super::Analysis::Dc,
+                        ..EvalMode::SAMPLE
+                    };
+                    for (axis, nominal, partial) in mos.geometry_partials() {
+                        let j = parts.label(&format!("{name}.{axis}"), nominal);
+                        super::evaluate(&partial, 0., bias, mode, &mut local, &mut stamp);
+                        for (r, row) in mos.terminals.into_iter().enumerate() {
+                            if row == GROUND {
+                                continue;
+                            }
+                            if stamp.f[r] != 0. {
+                                parts.stamp(j, (row, GROUND), ground, -stamp.f[r], 0., 0.);
+                            }
+                            if ac {
+                                for (k, col) in mos.terminals.into_iter().enumerate() {
+                                    let i = r * 4 + k;
+                                    let (g, c) = (stamp.jf[i], stamp.jq[i]);
+                                    if col != GROUND && (g != 0. || c != 0.) {
+                                        parts.stamp(j, (row, GROUND), (col, GROUND), 0., g, c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Device::Osdi(i) => {
                     self.osdi_partials(i, self.geometry_stencils(i, name)?, bias, ac, &mut parts)?
                 }
-                Device::Resistor(i) | Device::DiodeSeries(i) => {
+                Device::Resistor(i) | Device::DiodeSeries(i, _) => {
                     let (p, n, r) = self.core.resistors[i];
-                    let j = parts.label(name, r);
-                    parts.stamp(j, (p, n), (p, n), v(p, n) / r / r, -1. / r / r, 0.);
+                    let area = match *device {
+                        Device::DiodeSeries(_, area) => area,
+                        _ => 1.,
+                    };
+                    let j = parts.label(name, r * area);
+                    parts.stamp(
+                        j,
+                        (p, n),
+                        (p, n),
+                        v(p, n) / r / r / area,
+                        -1. / r / r / area,
+                        0.,
+                    );
                 }
                 Device::Capacitor(i) => {
                     let (p, n, c) = self.core.capacitors[i];
@@ -622,9 +701,14 @@ impl Circuit {
                     inductors.insert(b, j);
                     parts.stamp(j, (b, GROUND), (b, GROUND), 0., 0., -1.);
                 }
-                Device::Source(i, polar) => {
-                    let (p, n, ref src) = self.core.sources[i];
-                    if let Source::Dc(dc) = *src {
+                Device::Source {
+                    index,
+                    polar,
+                    include_dc,
+                } => {
+                    let (p, n, _) = self.core.sources[index];
+                    if include_dc {
+                        let dc = DcTerms::CLEAN.source_value(index, &self.core, 0., false);
                         let j = parts.label(&format!("{name}.dc"), dc);
                         parts.stamp(j, (p, n), ground, 1., 0., 0.);
                     }
@@ -796,7 +880,10 @@ impl Circuit {
     }
 
     /// Derivatives of named SPICE element values at the settled DC operating
-    /// point for a voltage pair or a branch-current row paired with ground. Linear circuits share one LU for primal and adjoint.
+    /// point for a voltage pair or a branch-current row paired with ground.
+    /// Inline sources expose the explicit DC bias or, when omitted, the
+    /// waveform value at time zero. MOS1 geometry is in meters.
+    /// Linear circuits share one LU for primal and adjoint.
     pub fn dc_sensitivity(&self, output: Pair, backend: &Backend) -> Result<SensitivityTable> {
         self.with_sweep_state(|c| {
             let (x, h) = c.dc_adjoint(output, backend)?;
@@ -816,6 +903,8 @@ impl Circuit {
 
     /// Derivatives of the complex phasor per named SPICE element unit at each
     /// frequency. Primal and plain-transpose adjoint use the same complex LU.
+    /// Source DC columns differentiate the operating point with the AC
+    /// phasor held fixed. MOS1 geometry is in meters.
     /// Built-in diodes with nonzero CJO expose cjo, vj and m columns.
     /// Stateless frequency sweeps use up to 20 workers from
     /// [`Circuit::set_osdi_workers`].
@@ -956,7 +1045,9 @@ impl Circuit {
         let mut gradient = vec![Z::default(); bias.len()];
         for d in &self.core.diodes {
             let v = voltage(bias, d.p) - voltage(bias, d.n);
-            let mut curvature = if v / d.vt < crate::device::diode_limit(d.isat) {
+            let mut curvature = if d.level_one_area.is_some() && v < -3. * d.vt {
+                -4. * d.tangent(v).2 / v
+            } else if v / d.vt < crate::device::diode_limit(d.isat) {
                 crate::device::diode_tangent(v, d.isat, d.vt).2 / d.vt
             } else {
                 0.

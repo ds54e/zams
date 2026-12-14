@@ -784,6 +784,31 @@ fn flicker_replays_at_mid_cell_and_outgoing_edges() -> Result<()> {
 }
 
 #[test]
+fn quiet_clock_restarts_without_sampling_device_noise() -> Result<()> {
+    let samples = Arc::new(Mutex::new(vec![]));
+    let mut config = clock(Method::Gear2, 3. * H);
+    config.noise_scale = 0.;
+    config.keep_noise_clock = true;
+    let (mut sim, v) = cap(config.clone(), &samples)?;
+    sim.advance(0.5 * H)?;
+    let mut image = Vec::new();
+    sim.save_analog(&mut image)?;
+    let (mut restored, _) = cap(config.clone(), &samples)?;
+    restored.restart_analog(&image[..])?;
+    for s in [&mut sim, &mut restored] {
+        for i in 1..=3 {
+            assert_eq!(s.step(4. * H)?.0.end, i as f64 * H);
+            assert_eq!(s.voltage(v), 0.);
+        }
+    }
+    assert_eq!(restored.trajectory_hash, sim.trajectory_hash);
+    config.keep_noise_clock = false;
+    assert!(cap(config, &samples)?.0.restart_analog(&image[..]).is_err());
+    assert!(samples.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
 fn zero_scale_bypasses_hooks_and_noise_mesh() -> Result<()> {
     let samples = Arc::new(Mutex::new(vec![]));
     let mut config = clock(Method::Gear2, 3. * H);

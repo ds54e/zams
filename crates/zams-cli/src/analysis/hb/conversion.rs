@@ -69,9 +69,9 @@ impl Orbit {
                 let (a, b) = value
                     .split_once(',')
                     .ok_or("two-tone --sideband requires K1,K2")?;
-                (a.trim().parse()?, b.trim().parse()?)
+                (crate::integer(a.trim())?, crate::integer(b.trim())?)
             } else {
-                (value.parse()?, 0)
+                (crate::integer(value)?, 0)
             })
         } else {
             card.and_then(|c| Some((c.reference?, c.reference2.unwrap_or(0))))

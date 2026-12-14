@@ -394,3 +394,55 @@ fn spectre_combined_source_follows_the_active_analysis() {
         assert!(!initial.contains("ideal constraint conflict"), "{initial}");
     }
 }
+
+#[test]
+fn library_temperature_sweep_checks_both_axis_orders_and_locates_hot_failure() {
+    let f = Fixture::new("temperature");
+    f.write("test.sp", "DC sweep\n.lib cells.lib tt\n.end");
+    let live = ["why", "--live", "--analysis", "dc"];
+    for sweep in [
+        "temp list -20 25 85",
+        "temp 25 85 30 V1 0 1 1",
+        "V1 0 1 1 TEMP 85 25 -30",
+    ] {
+        f.write(
+            "cells.lib",
+            &format!(
+                ".lib tt
+V1 in 0 1
+R1 in 0 1k
+.if temper > 80
+Vhot in 0 2
+.endif
+.dc {sweep}
+.endl tt"
+            ),
+        );
+        let error = f.run(&live, false);
+        for label in ["temp=85", "ideal constraint conflict", "cells.lib:5"] {
+            assert!(error.contains(label), "{error}");
+        }
+        assert!(!error.contains("solve completed"));
+        assert!(f
+            .run(&[&live[..], &["--time", "0"]].concat(), true)
+            .contains("Live Dc solve completed"));
+    }
+    f.write(
+        "cells.lib",
+        ".lib tt\nV1 in 0 1\nR1 in 0 1k\n.dc temp 0 85 0\n.endl tt",
+    );
+    let error = f.run(&live, false);
+    assert!(
+        error.contains("cells.lib:4") && error.contains("invalid DC sweep"),
+        "{error}"
+    );
+    f.write(
+        "cells.lib",
+        ".lib tt\nV1 in 0 1\nR1 in 0 1k\n.dc temp 0 85 5 TEMP 0 25 5\n.endl tt",
+    );
+    let error = f.run(&live, false);
+    assert!(
+        error.contains("cells.lib:4") && error.contains("duplicate .dc temperature axis"),
+        "{error}"
+    );
+}

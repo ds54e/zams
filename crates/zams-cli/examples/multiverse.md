@@ -1,6 +1,6 @@
 # LDO load steps measured by a 61-MOS SAR front end
 
-Run from the workspace root with the KT-5 OSDI bundle installed under
+Run from the workspace root with the archived SG13G2 OSDI bundle installed under
 `third_party/osdi`, or set `ZAMS_OSDI_DIR` to the bundle's absolute path.
 
 ```sh

@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 const MAGIC: &[u8; 8] = b"XAMSCKP2";
 // Indices are bounded by 1e7. Leave white-only images byte compatible.
 const HAS_BANKS: u64 = 1 << 63;
+const HAS_PARENT_DRAW: u64 = 1 << 62;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
 
 impl Encoder {
@@ -109,7 +110,14 @@ impl Simulator {
             w.flag(c.noise_cell.is_some());
             if let Some(cell) = &c.noise_cell {
                 let colored = !cell.banks.is_empty();
-                w.word(cell.index | if colored { HAS_BANKS } else { 0 });
+                let mut tag = cell.index | if colored { HAS_BANKS } else { 0 };
+                if cell.draw_seed != cell.seed {
+                    tag |= HAS_PARENT_DRAW;
+                }
+                w.word(tag);
+                if tag & HAS_PARENT_DRAW != 0 {
+                    w.word(cell.draw_seed);
+                }
                 w.float(cell.max_c2);
                 w.floats(&cell.current);
                 if colored {
@@ -307,15 +315,21 @@ impl Simulator {
             }
             if r.flag()? {
                 let tagged = r.word()?;
-                let index = tagged & !HAS_BANKS;
+                let index = tagged & !(HAS_BANKS | HAS_PARENT_DRAW);
+                let seed = self.config.noise_seed().ok_or_else(invalid)?;
+                let draw_seed = if tagged & HAS_PARENT_DRAW != 0 {
+                    r.word()?
+                } else {
+                    seed
+                };
                 let max_c2 = r.nonnegative()?;
                 let current = r.floats(n)?;
                 let width = 0.5 / fmax;
                 let active = NoiseCell::index_at(cp.time, width);
                 // The saved index distinguishes outgoing and already-settled
                 // cells at the same mesh time without changing the disk format.
-                c.freeze_next_cell =
-                    index.checked_add(1) == Some(active) && cp.time == active as f64 * width;
+                c.freeze_next_cell = index.checked_add(1) == Some(active)
+                    && NoiseCell::edge_index(cp.time, width) == Some(active);
                 if (index != active && !c.freeze_next_cell)
                     || current.iter().any(|v| !v.is_finite())
                 {
@@ -323,7 +337,8 @@ impl Simulator {
                 }
                 c.noise_cell = Some(NoiseCell {
                     index,
-                    seed: self.config.noise_seed().ok_or_else(invalid)?,
+                    seed,
+                    draw_seed,
                     banks: if tagged & HAS_BANKS != 0 {
                         crate::noise::Bank::decode(&mut r, fmax)?
                     } else {

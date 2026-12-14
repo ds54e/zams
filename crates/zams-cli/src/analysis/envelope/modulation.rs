@@ -131,7 +131,7 @@ impl Drive {
     pub(super) fn samples(self, flags: &Flags, dt: f64, limit: usize) -> Result<Vec<Z>> {
         let points = flags
             .get("--points")
-            .map(|s| s.parse::<usize>())
+            .map(|s| crate::integer::<usize>(s))
             .transpose()?;
         let n = match &self {
             Self::Iq(iq) if points.is_some_and(|n| n != iq.len()) => {

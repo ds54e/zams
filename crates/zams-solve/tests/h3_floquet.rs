@@ -565,3 +565,45 @@ fn clocked_floating_seam_matches_unrolled_ring() {
     };
     assert_eq!(run(1), run(20));
 }
+
+#[test]
+fn damped_lc_ring_exceeds_initial_arnoldi_basis() {
+    let mut b = CircuitBuilder::new();
+    let nodes: Vec<_> = (0..22).map(|i| b.node(&format!("v{i}"))).collect();
+    // Each spatial mode sees the same parallel R and L, with capacitance
+    // C + 4 Cc sin²(pi k/N). The alternating mode decays slowest.
+    for (j, &p) in nodes.iter().enumerate() {
+        b.inductor(p, GROUND, 100e-9);
+        b.resistor(p, GROUND, 5e3);
+        b.capacitor(p, GROUND, 1.1e-12);
+        b.capacitor(p, nodes[(j + 1) % nodes.len()], 0.5e-12);
+    }
+    let c = b.build().unwrap();
+    let period = 1e-9;
+    let run = |osdi_workers| {
+        let cfg = Config {
+            osdi_workers,
+            ..fixed(period / 128.)
+        };
+        let mut sim = Simulator::new(c.clone(), cfg, vec![], true).unwrap();
+        let orbit = PeriodicOrbit::settle(&mut sim, warm(period, 1)).unwrap();
+        let map = orbit.monodromy(Boundary::Periodic).unwrap();
+        let mu = map.top_multipliers(32).unwrap();
+        // The k and N-k modes have equal decay rates. Each contributes
+        // two conjugate multipliers, including the single k=N/2 mode.
+        assert_eq!(mu.len(), 8);
+        for (value, k) in mu.iter().zip([11., 11., 10., 10., 10., 10., 9., 9.]) {
+            let cap = 1.1e-12 + 2e-12 * (TAU * k / 44.).sin().powi(2);
+            let exact = -1. / (2. * 5e3 * cap);
+            let rate = value.abs().ln() / period;
+            assert!(
+                (rate - exact).abs() < 1e-3 * exact.abs(),
+                "{rate:e} vs {exact:e} for k={k}"
+            );
+        }
+        mu.iter()
+            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(1), run(20));
+}

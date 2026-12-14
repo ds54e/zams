@@ -65,7 +65,7 @@ impl Reading {
         request: &Request,
         harmonics: usize,
         fft: bool,
-        available: f64,
+        deck: &crate::deck::LoadedDeck,
         stop: f64,
         circuit: &Circuit,
         config: &mut Config,
@@ -73,6 +73,7 @@ impl Reading {
         if !(1..=1024).contains(&harmonics) {
             return Err("--harmonics requires an integer from 1 through 1024".into());
         }
+        let available = deck.tran_start;
         let period = request.hz.recip();
         if !covers_period(available, stop, period) {
             return Err(
@@ -110,13 +111,15 @@ impl Reading {
         } else {
             Projection::Hermite(vec![Z::default(); harmonics + 1])
         };
+        let mut signal = request.signal.clone();
+        signal.bind_names(deck)?;
         Ok(Self {
-            label: request.signal.label(),
+            label: signal.display_label(deck),
             hz: request.hz,
             start,
             period: stop - start,
             harmonics,
-            nodes: request.signal.nodes(circuit)?,
+            nodes: signal.nodes(circuit)?,
             offset: None,
             excursion: 0.,
             projection,

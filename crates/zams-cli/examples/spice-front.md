@@ -24,7 +24,7 @@ In SPICE mode the case-insensitive suffix `mil` means one thousandth of an inch.
 For example, `1mil` and `25.4u` both give `25.4e-6`, while `1m` gives `1e-3`.
 Spectre uses its own case-sensitive scale factors. Write `25.4um` in Spectre.
 
-In xschem netlists, a `tran` command inside `.control` and `.endc` supplies the same analysis as a `.tran` card. Use CLI probes and output flags to select the results. Zams skips `save`, `write`, `wrdata`, `plot`, `print`, `let` and `quit` without executing them. Unsupported commands, including `alter`, `reset`, `option`, `set temp`, loops and conditionals, stop the run with the file and line number.
+In xschem netlists, a `tran` command inside `.control` and `.endc` supplies the same analysis as a `.tran` card. Put `meas tran` or `measure tran` after the `tran` it measures. Each run has its own measurement names. Use CLI probes and output flags to select the results. Zams skips `save`, `write`, `wrdata`, `plot`, `print` and `quit` without executing them. Unsupported commands, including `alterparam`, `alter`, `let`, `reset`, `option`, `set temp`, loops such as `foreach` and conditionals, stop the run with the file and line number.
 
 Every CLI JSON report includes `"schema_version": 1`. Tables use `--format json` and contain `columns` and `rows`, including `pss`, `pac` and `pnoise`. A transient sweep carries one version for the entire `runs` array. For multiple monitors, `zams soa` keeps the ordered array and versions each monitor object.
 
@@ -73,11 +73,126 @@ Use `TD=duration` on a linear, VALUE, POLY or TABLE E/G card to delay its output
 
 With `--typed-vams`, each positive-duration `absdelay(u, td)` call has its own solver history. Both forms preserve in-flight samples in analog disk checkpoints. Smooth typed current and charge laws also support restart when the duration is zero. Restart requires the same law and tap durations.
 
-Measurements support `FIND ... AT`, `MIN`, `MAX`, `AVG`, `RMS`, `INTEG`, `WHEN` and `TRIG ... TARG`. Windows accept `FROM` and `TO`. For transient measurements, omitting `FROM` starts the window at the `.tran` output start time. Use `FROM=0` to include startup. Crossings accept `RISE`, `FALL`, `CROSS` and `TD`. The transient implementation interpolates between accepted solver endpoints. DC and AC use sweep points. Results appear on stderr and transient JSON includes a `measurements` object.
+## DC list sweeps
 
-`zams dc` evaluates `.meas dc` in both probe and device-table output. Each outer bias or data row starts a fresh set of measurements. With no inner source sweep, the row supplies a single sample at `AT=0`. A crossing that never occurs makes the command fail.
+Use `.dc SRC LIST value ...` to sweep one independent voltage or current
+source in volts or amperes. Supply at least one finite value. SPICE suffixes
+and braced parameter expressions work, including `.dc Iload LIST 0 1m {imax / 2}`.
+Names and keywords are case-insensitive. Zams evaluates the list for each
+corner and follows it in order, including repeats and reversals. A switch
+can retain its previous state on the return leg.
+
+Run the [divider](divider.sp) from the examples directory.
+
+```sh
+zams dc --netlist divider.sp --probe 'v(out)'
+```
+
+The card `.dc Vin LIST 0 {peak} {peak} {peak / 2} 0` with `peak=2` produces
+five rows on stdout. Both visits to 2 V appear in the table.
+
+```csv
+source_value,v(out)
+0,0
+2,1
+2,1
+1,0.5
+0,0
+```
+
+Use `--source Vin --start 2 --stop 0 --step -0.5` together to override
+the deck sweep with a descending grid. This keeps the falling crossings
+required by the divider measurements. For two stepped sources, use
+`.dc SRC1 START1 STOP1 STEP1 SRC2 START2 STOP2 STEP2`. The first source
+varies fastest. For combinations of parameters, see [corner rows](#correlated-corner-rows).
+
+## FIND, WHEN and DERIV measurements
+
+Start a card with `.meas` or `.measure`, the analysis (`tran`, `dc` or `ac`)
+and a result name. The coordinate is time in seconds, the swept source
+value or frequency in hertz, respectively. Use `V(node)`, `V(p,n)` or
+`I(branch)` for a signal. A crossing can use a different signal from the
+one being measured.
+
+```spice
+.meas dc first FIND V(out) AT=1
+.meas dc back WHEN V(out)=750m FALL=1
+.meas dc gain DERIV V(out) WHEN V(in)=1 FALL=1
+.meas tran sample FIND V(out) WHEN V(in)=1 RISE=1
+.meas tran last_edge WHEN V(out)=250m CROSS=LAST
+.meas tran slew DERIV V(out) AT=3n
+```
+
+| Operation | Result in [divider.sp](divider.sp) |
+| --- | --- |
+| `FIND signal AT=x` | `first` is 0.5 V on the first pass through a 1 V input. |
+| `WHEN trigger=level` | `back` is the input bias, 1.5 V, where the output falls to 0.75 V. |
+| `DERIV signal WHEN trigger=level` | `gain` is +0.5 V/V. Both voltages decrease on the return leg. |
+| `FIND signal WHEN trigger=level` | `sample` is 0.5 V on the rising ramp. |
+| `WHEN trigger=level CROSS=LAST` | `last_edge` is 3.5 ns on the falling ramp. |
+| `DERIV signal AT=x` | `slew` is −5 × 10⁸ V/s at 3 ns. |
+
+`WHEN` defaults to `CROSS=1`. Choose `RISE=N`, `FALL=N` or `CROSS=N` for
+a positive one-based count or use `LAST`. Direction follows the trigger
+in sample order. Reaching the threshold from one side counts once, even
+if the signal stays there. `TD=x` excludes crossings below coordinate `x`
+before counting. For example, `WHEN V(out)=250m TD=2n` skips the early
+rising edge in the transient.
+
+For these probes, `zams sim` interpolates linearly between accepted
+solver endpoints. DC and AC use adjacent sweep points. `DERIV` returns
+the local slope with respect to the analysis coordinate. At a shared
+endpoint the incoming segment takes precedence. A jump can trigger a crossing, but a derivative across a
+zero-width jump is unresolved. A missing crossing fails an ordinary
+analysis. In `zams mc --analysis dc` the trial is marked `unresolved`.
+
+Read the named values on stderr. To get just the transient report on
+stdout, run `zams sim --netlist divider.sp --json-out -` and read
+`measurements`. A deck with `.meas tran` can run without a CLI probe.
+See also [measurements on recordings](#offline-measurements-fourier-harmonics-and-soa).
+
+`zams dc` evaluates measurements in both probe and device-table output.
+Each outer bias or data row starts fresh. Without an inner source sweep,
+the row provides a single sample at `AT=0`. For `AVG`, `RMS` and `INTEG`,
+each traversal contributes its absolute change in source value inside
+the window. A return leg adds length and a repeated bias adds none.
+
+`MIN`, `MAX`, `AVG`, `RMS` and `INTEG` accept `FROM` and `TO`. Transient
+windows start at the `.tran` output start time by default. Use `FROM=0` to
+include startup. For delay between two events, use `TRIG ... TARG`.
 
 For AC `vdb` and `idb` crossings and `FIND` values, an interval with a zero-magnitude endpoint uses linear magnitude interpolation. Intervals with two finite dB values use linear interpolation in dB.
+
+## Transient verification with ngspice
+
+Run this example with ngspice installed and [divider.sp](divider.sp) in
+the current directory.
+
+```sh
+zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice \
+  --atol 1e-6 --rtol 1e-3 --json-out -
+```
+
+`--verify-ngspice` requires a `.tran` analysis and at least one `--probe`.
+Zams compares every emitted sample of each requested voltage or current
+against ngspice at the same time, for every sweep point. The default grid
+uses print times and the stop time. Add `--wave-out run.xwf2 --wave-grid accepted`
+to check the initial bias and accepted endpoints of a fresh run.
+
+A sample passes when `abs(value - reference) <= atol + rtol * abs(reference)`,
+where `reference` is the ngspice value. The default `--atol` is `2e-3` V
+for voltage and `1e-9` A for current. An explicit value applies to all
+probes. `--rtol` defaults to `1e-3`. Both options require verification and
+finite, nonnegative numbers. Set `--rtol 0` for an absolute limit alone.
+A mismatch exits with an error giving the time, probe and both values.
+
+Use `--osdi-dir DIR` or set `ZAMS_OSDI_DIR` to an absolute bundle path
+to select `DIR/local/bin/ngspice`. With no explicit bundle, Zams checks
+the default bundle and then absolute directories on `PATH`. For OSDI
+models, use a compatible build such as the [ngspice-47 toolchain](../../../docs/provenance.md#base-toolchain).
+Verification requires deterministic transients. Disable transient noise
+and use a deck that ngspice can run. In-process `--typed-vams` devices
+and E/G sources with explicit `TD` are unsupported.
 
 ## Fourier analysis
 
@@ -99,7 +214,7 @@ For transient `four` and `fft`, the AC excursion is the largest observed absolut
 ## Spectre input
 
 Pass an unencrypted `.scs` file to `--netlist`, or start the deck with
-`simulator lang=spectre`. For example, this circuit produces 1 V at `out`.
+`simulator lang=spectre`. Save this example as `ratio.scs`. It produces 1 V at `out`.
 
 ```spectre
 simulator lang=spectre
@@ -115,7 +230,7 @@ run tran step=1n stop=10n
 ```
 
 ```sh
-zams sim --netlist divider.scs --probe 'v(out),i(supply)'
+zams sim --netlist ratio.scs --probe 'v(out),i(supply)'
 ```
 
 The reader accepts R/C/L primitives, diode models, and independent voltage
@@ -179,56 +294,73 @@ declared top-level Spectre design parameter, use a header such as `sw sweep para
 
 ### Spectre Monte Carlo
 
+The [statistical divider](divider.scs) uses two instances of a 1 kΩ leg
+across a 1 V supply. Its `statistics` block combines a shared shift with
+correlated local variations.
+
 ```spectre
-simulator lang=spectre
 parameters r=1k
 statistics {
     process { vary r dist=gauss std=5 percent=yes }
-    mismatch { vary r dist=gauss std=1 percent=yes }
+    mismatch {
+        vary r dist=gauss std=1 percent=yes
+        correlate dev=[upper lower] param=[r] cc=0.8
+    }
     truncate tr=3
 }
-subckt leg (p n)
-    load (p n) resistor r=r
-ends leg
-bias (top 0) vsource dc=1
-upper (top out) leg
-lower (out 0) leg
 ```
 
-Save the deck as `divider.scs` and run
-`zams mc --netlist divider.scs --probe 'v(out)' --runs 1024 --seed 42 --variation all`.
-With `--variation process`, the legs share a draw each trial and the midpoint
-stays at 0.5 V. With `mismatch`, each leg draws independently around its nominal
-resistance. The default `all` applies mismatch around the process sample.
+```sh
+zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 1024 --seed 42 --variation all
+```
 
-A parameter alias such as `unit=r` carries the process draw through a call such as `upper (top out) leg r=unit`. Each leg still draws its own mismatch. A literal or arithmetic argument such as `r=2k` or `r=unit+0` supplies a fresh nominal value for the leg's process variation. When a child parameter has no variation law, an expression such as `ohms=2*r` uses the caller's sampled `r`, including mismatch.
+| `--variation` | Draws in each trial |
+| --- | --- |
+| `process` | Both legs share the same resistance. The midpoint stays at 0.5 V. |
+| `mismatch` | Each leg varies around 1 kΩ. The two draws have the specified correlation before truncation. Remove `correlate` for independent draws. |
+| `all` (default) | Apply process first, then center each leg's mismatch on the process sample. The shared scale cancels in this divider's voltage ratio. |
 
-Use `std` for Gaussian or lognormal variation and `N` for the half-width of a
-uniform distribution. For `dist=lnorm`, the Gaussian draw is in natural-log
-space and the nominal parameter must be positive. The default cutoff is four
-standard deviations for the Gaussian draw. A group can override the enclosing
-`truncate tr` limit. A negative limit disables truncation.
+A parameter alias such as `unit=r` carries the process draw through a call such as `upper (top out) leg r=unit`. Each leg still draws its own mismatch. A literal or arithmetic argument such as `r=2k` or `r=unit+0` supplies a fresh nominal value for the leg's process variation. An expression such as `ohms=2*r` uses the caller's sampled `r`, including mismatch, before applying any variation on `ohms`. A nested subcircuit reading a process-only parameter such as `bias=1+dv` inherits the enclosing instance's value, including its mismatch on `dv`.
 
-To correlate process parameters, add `correlate param=[p q] cc=0.8` to the
-statistics block containing their Gaussian or lognormal laws. Inside a
-`mismatch` block, the same statement correlates the parameters separately
-within each instance. For the divider above,
-`correlate dev=[upper lower] param=[r] cc=0.8` correlates the two legs’
-resistance mismatch. Omitting `param` selects all mismatch parameters. Use
-dotted paths for nested instances.
+Specify one `vary` per parameter per group. Widths must be nonnegative.
+With `percent=no` (default), `dist=gauss std=10` gives an additive standard
+deviation of 10 and `dist=unif N=10` gives a uniform half-width of 10.
+With `percent=yes`, both widths scale by the absolute center divided by
+100. For `dist=lnorm`, the center must be positive and `std` is the
+standard deviation in natural-log space. `std=5 percent=yes` gives a log
+width of 0.05 regardless of the center.
+
+### Correlation and truncation
+
+- `correlate param=[p q] cc=0.8` inside `process` or directly inside
+  `statistics` correlates two process parameters. Inside `mismatch` it
+  correlates two parameters within each instance, as in [acmatch.scs](acmatch.scs).
+- `correlate dev=[upper lower] param=[r] cc=0.8` inside `mismatch` or
+  directly inside `statistics` correlates the same parameter across
+  instances. Omit `param` to select all mismatch parameters. Use dotted
+  instance paths for nested calls. The `process` group rejects `dev`.
+- Use at least two distinct names in the list being correlated. Only
+  Gaussian and lognormal laws support correlation. `cc` must be in
+  `[-1, 1]` and may depend on a top-level parameter or sweep value.
 
 Each statement sets the coefficient for every pair in its list. Overlapping
 lists build one matrix, with zero for unspecified pairs. The matrix must be
-positive semidefinite. A coefficient can use a top-level parameter or sweep
-value. For lognormal laws, the coefficient applies in natural-log space.
+positive semidefinite. For lognormal laws the coefficient applies in
+natural-log space.
+
+`truncate tr=3` bounds the underlying Gaussian draws at ±3 standard
+deviations. The default is 4. A group limit overrides the surrounding
+`statistics` limit. Use `truncate tr=-1` to disable truncation. Zero is
+invalid. Uniform draws already have bounded support.
 Finite truncation redraws the whole correlated vector whenever a member
 exceeds its limit, so tight cutoffs can change the observed correlation.
 If a vector exhausts one million candidates, the CLI reports a truncation error.
 
 ### DC mismatch
 
-Add `offset (out 0) dcmatch` to the divider above and run
-`zams dcmatch --netlist divider.scs`. For a branch current, use
+Run `zams dcmatch --netlist divider.scs`. Its `offset (out 0) dcmatch`
+card gives a nominal 0.5 V and a projected standard deviation of about
+1.58 mV. For a branch current, replace the card with
 `supply dcmatch oprobe=bias porti=1`. The CLI accepts a single named
 readout at each sweep point. `--probe 'v(out,ref)'` or `--probe 'i(bias)'`
 overrides it.
@@ -276,9 +408,12 @@ A zero denominator fails the sweep. For a nonzero ratio, `iq_gain_db` and
 
 Run `zams tranmatch --netlist chain.sp --probe 'v(out)' --threshold .6 --direction rising`
 for the first rising crossing. Append `--trigger 'v(mid)' --trigger-direction falling`
-for the signed propagation delay. Both crossings use the same fixed TR-BDF2
-trajectory from zero through the `.tran` stop time, with the maximum step
-from the deck. Each occurrence count starts at one. The DC mismatch table
+for the signed propagation delay. Both crossings use a fixed TR-BDF2 mesh
+from zero through the `.tran` stop time, with the maximum step from the deck.
+If only one probe voltage jumps at inductive startup, the CLI records that
+crossing from the outgoing state and the other from the DC operating point
+to preserve its bias sensitivity. Otherwise the crossings share one recording.
+Each occurrence count starts at one. The DC mismatch table
 layout applies with time in seconds and variance in squared seconds.
 
 Run `zams stbmatch --netlist loop.sp` with a card such as
@@ -668,7 +803,7 @@ For a numbered MOS model family such as `nfet.0`, `nfet.1`, and `nfet.2`, elabor
 
 The `sky130_288_bin_elaborated_size` test exercises the Sky130 01v8 TT geometry grid offline. Set `ZAMS_SKY130_MODELS` to a SkyWater `sky130-models` checkout to measure the full NMOS and PMOS cards in the same test.
 
-For live PDK certification, set `ZAMS_OSDI_DIR` to the bundle containing `pdk_manifest.json` and run `cargo test --offline -p zams-cli --test pdk_certification`. Gate 1 checks 14 stock DSOs and Berkeley BSIM4. Certification verifies the manifest hash of `bsim4_ecl.osdi` or builds it offline from pinned sources for older bundles.
+For live PDK certification, set `ZAMS_OSDI_DIR` to the bundle containing `pdk_manifest.json` and run `cargo test --offline -p zams-cli --test pdk_certification`. The check covers 14 stock shared libraries and Berkeley BSIM4. It verifies the manifest hash of `bsim4_ecl.osdi` or builds it offline from pinned sources for older bundles.
 
 For level 54 or 14 MOS cards, including `.lib "sky130.lib.spice" tt`, use the ECL-2.0 descriptor. From the workspace root run
 
@@ -683,13 +818,13 @@ with the r3_cmc OSDI library and cap_cmim with the SPICE capacitor model at
 the typical, best and worst corners. Each geometry is checked against
 ngspice-47 for DC and complex AC admittance and transient voltage.
 
-Gate 2 also exercises the SHA-256-pinned `sg13_hv_svaricap` wrapper and
+The SG13G2 checks also exercise the SHA-256-pinned `sg13_hv_svaricap` wrapper and
 `diodes.lib` directly. The wrapper's voltage-dependent well resistance uses
 the scoped terminal voltage divided by the resistance expression. Both native
-MOSVAR instances receive `dta=trise`. The X4 diode stamp handles the well's
+MOSVAR instances receive `dta=trise`. The diode model handles the well's
 sidewall geometry and the Level-3 models in `dantenna` and `dpantenna`.
 
-Gate 3 selects TT, SS and FF from a corner index restricted to the two supplied SKY130 01v8 families. It checks 180 NFET and 108 PFET bins at two biases per corner (1,728 comparisons), a three-stage TT ring oscillator within 0.5% of ngspice-47, and TT NFET transient and mismatch results.
+The SKY130 check selects TT, SS and FF from a corner index restricted to the two supplied SKY130 01v8 families. It checks 180 NFET and 108 PFET bins at two biases per corner (1,728 comparisons), a three-stage TT ring oscillator within 0.5% of ngspice-47, and TT NFET transient and mismatch results.
 
 To check adjoining geometry bins, use a single-point SPICE deck whose top-level parameters `l` and `w` drive its normal model selection and instance geometry. This command elaborates it at 130 nm ± 1 pm, keeping width at 1 µm. It probes the selected instance at the same descriptor-node voltages on both sides. Unspecified bias nodes default to zero. Select intrinsic drain and gate rows for devices with access resistances.
 
@@ -703,7 +838,7 @@ A discontinuity beyond `--gm-atol` (siemens) or `--charge-atol` (coulombs) plus 
 
 ## DC and AC sensitivities
 
-Add `.sens V(out)` to a deck for the DC operating point. Use `.sens V(out,ref) AC DEC 10 1 1meg` for a differential phasor, or `.sens I(Vin)` to read a branch current. Run the analysis with:
+Add `.sens V(out)` to a deck for the DC operating point. Use `.sens V(out,ref) AC DEC 10 1 1meg` for a differential phasor, or `.sens I(Vin)` to read a branch current. For example, run the following command.
 
 ```sh
 zams sens --netlist filter.sp --format csv
@@ -722,9 +857,59 @@ zams rc --netlist chip.spef
 zams sim --netlist driver.sp --parasitics chip.spef --probe 'v(out)'
 ```
 
-The `rc` command reports the number of nodes, resistors and capacitors loaded. `--parasitics` connects a flat extraction to the deck by node name. DSPF uses SPICE R/C values and its declared ground net. SPEF import expands the name map, scales resistance and capacitance units, reads grounded and coupling capacitors, and selects the typical value in a min:typ:max triplet.
+The `rc` command reports the number of nodes, resistors and capacitors loaded. `--parasitics` connects extracted nodes and instance pins to the circuit. DSPF uses SPICE R/C values and its declared ground net. SPEF import expands the name map, scales resistance and capacitance units, reads grounded and coupling capacitors, and selects the typical value in a min:typ:max triplet.
 
-Use `rc --reduce reduced.dspf --fmax 1g --rtol 0.01` with an input extraction to reduce internal nodes. TICER keeps a pivot when elimination would produce a negative capacitance. It checks the worst row-relative admittance error at four frequencies and halves the elimination time-constant cutoff if a check exceeds tolerance. After 16 unsuccessful attempts it exports the original branches. DSPF output retains the declared positional port order. If the declared ground is a named subcircuit port, reduction preserves that return separately from global node `0`. Flat `--parasitics` imports ground the declared net.
+Use `zams rc --netlist chip.spef --reduce reduced.dspf --fmax 1g --rtol 0.01` to reduce internal nodes. TICER keeps a pivot when elimination would produce a negative capacitance. It checks the worst row-relative admittance error at four frequencies and halves the elimination time-constant cutoff if a check exceeds tolerance. After 16 unsuccessful attempts it exports the original branches. DSPF output retains the declared positional port order. If the declared ground is a named subcircuit port, reduction preserves that return separately from global node `0`. Flat `--parasitics` imports ground the declared net.
+
+### IEEE 1481 SPEF hierarchical pins
+
+Set `*DIVIDER` between hierarchy components (default `/`) and
+`*DELIMITER` before the terminal (default `:`). Each takes one character.
+The [route extraction](route.spef) connects the top-level port `in` to
+one nested pin in [route.sp](route.sp).
+
+```text
+*SPEF "IEEE 1481-1998"
+*DIVIDER |
+*DELIMITER :
+*R_UNIT 1 KOHM
+*NAME_MAP
+*1 Xbank
+*2 Xlane
+*3 din
+*D_NET in 0
+*CONN
+*P in I
+*I *1|*2:*3 I
+*RES
+1 in *1|*2:*3 1
+*END
+```
+
+Under `*CONN`, `*P` names a port and `*I` names an instance pin.
+Zams expands each `*NAME_MAP` reference separately. Splitting
+`Xbank|Xlane:din` at the last `:` gives the instance path `Xbank|Xlane`
+and the terminal `din`. Following `|` through the subcircuit calls selects
+`Xlane` inside `Xbank`. The extracted resistor goes in series with that
+pin's 1 kΩ load. Other instances of the same cell keep their connections.
+
+```sh
+zams rc --netlist route.spef
+zams dc --netlist route.sp --probe 'i(vsrc)'
+zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'
+```
+
+Expect one extracted resistor. The source current changes from −1 mA
+to −0.5 mA. For a hierarchical port or net such as `Xbank|tap`, use the
+divider even when there are no `*I` entries.
+
+With `*BUS_DELIMITER [ ]`, `*1|*2:*3[4]` selects `din[4]` on the same
+instance path in a deck with that bus. Match the deck's bus spelling.
+Escaped and plain brackets from `*BUS_DELIMITER` refer to the same bit.
+For example, `din\[4\]` and `din[4]` match. An undefined map reference,
+an empty pin name or a multicharacter hierarchy divider causes an error.
+
+Reduction preserves expanded pin names and records the hierarchy divider in DSPF. It keeps private hierarchical nodes that connect to the deck without adding them to the subcircuit's public port list. The `*DEFINE`, `*POWER_NETS` and `*GROUND_NETS` sections are metadata. Declare electrical ports in `*PORTS` or `*CONN` and supply the subcircuit definitions in the deck.
 
 In a SPEF `*D_NET` without resistor records, instance pins share the net's node. This also applies to capacitors that refer to those pins from other nets. A net with resistor records retains its individual pin connections.
 

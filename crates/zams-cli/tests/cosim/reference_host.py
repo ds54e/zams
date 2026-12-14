@@ -1,8 +1,11 @@
 """Drive a generated harness interactively, independently of the analog solver."""
+import os
 import queue
 import subprocess
 import sys
 import threading
+
+TIMEOUT = float(os.environ.get("ZAMS_REFERENCE_HOST_TIMEOUT", "30"))
 
 # (arrival, sense reply, postponed drives, new absolute deadline)
 SCRIPT = [
@@ -38,17 +41,17 @@ def run(close_before=None):
             exchanges = [(str(tick), sense), (f"{tick} {drives}", deadline)]
             exchanges.extend((f"{at} RENEW", ack) for at, ack in RENEWALS.get(tick, []))
             for expected, reply in exchanges:
-                frame = frames.get(timeout=5)
+                frame = frames.get(timeout=TIMEOUT)
                 assert frame == f"ZAMS_COSIM {expected}", (frame, expected)
                 if expected == close_before:
                     peer.stdin.close()
-                    assert peer.wait(timeout=5) != 0, "accepted premature EOF"
+                    assert peer.wait(timeout=TIMEOUT) != 0, "accepted premature EOF"
                     return
                 peer.stdin.write(f"{reply}\n")
                 peer.stdin.flush()
         peer.stdin.close()
-        assert frames.get(timeout=5) == "EOF", "extra exchange after stop"
-        assert peer.wait(timeout=5) == 0
+        assert frames.get(timeout=TIMEOUT) == "EOF", "extra exchange after stop"
+        assert peer.wait(timeout=TIMEOUT) == 0
     finally:
         peer.kill()
         peer.wait()

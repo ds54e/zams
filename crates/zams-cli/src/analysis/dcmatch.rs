@@ -441,6 +441,7 @@ pub(super) fn run(
                 }
                 if deck.dc.as_ref().map(axis) != shifted.dc.as_ref().map(axis)
                     || deck.dc2.as_ref().map(axis) != shifted.dc2.as_ref().map(axis)
+                    || deck.dc_list != shifted.dc_list
                 {
                     return Err("draw changes DC sweep grid".into());
                 }
@@ -560,8 +561,8 @@ pub(super) fn run(
         return acmatch::report(&c, output, &grid, draws, ratio, workers, table);
     }
     let axes: &[&str] = match &dc {
-        Some(grid) if grid.outer.is_some() => &NESTED_COLUMNS,
-        Some(_) => &["source_value"],
+        Some(SourceSweep::Nested { .. }) => &NESTED_COLUMNS,
+        Some(SourceSweep::Single { label, .. }) => &[label],
         None => &[],
     };
     table.columns(
@@ -578,17 +579,23 @@ pub(super) fn run(
             .map(String::from),
     )?;
     if let Some(grid) = dc {
-        let inner = grid.inner.values()?;
-        let outer = grid.outer.as_ref().map(DcSweep::values).transpose()?;
+        let (source, inner, outer) = match grid {
+            SourceSweep::Single { source, values, .. } => (source, values, None),
+            SourceSweep::Nested { inner, outer } => {
+                let values = inner.values()?;
+                (inner.source, values, Some(outer))
+            }
+        };
+        let rows = outer.as_ref().map(DcSweep::values).transpose()?;
         // The first circuit was assembled at the start of both axes.
         let mut first = Some(c);
         let prefix = table.prefix.len();
-        for &y in outer.as_deref().unwrap_or(&[0.]) {
-            if let Some(axis) = &grid.outer {
+        for &y in rows.as_deref().unwrap_or(&[0.]) {
+            if let Some(axis) = &outer {
                 deck.set_dc_source(&axis.source, y)?;
             }
             for &x in &inner {
-                deck.set_dc_source(&grid.inner.source, x)?;
+                deck.set_dc_source(&source, x)?;
                 table.prefix.truncate(prefix);
                 if outer.is_some() {
                     table.prefix.push_str(&format!("{y},"));

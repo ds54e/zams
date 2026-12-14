@@ -19,17 +19,31 @@ pub(crate) fn check_columns<'a>(columns: impl IntoIterator<Item = &'a String>) -
     Ok(())
 }
 
+// A differential voltage has a comma inside its terminal list. Keep the
+// original spelling for both the table schema and the final readings.
+fn probe_labels(selected: Option<&String>) -> impl Iterator<Item = &str> {
+    selected.into_iter().flat_map(|list| {
+        let mut inside = false;
+        list.split(move |ch| {
+            match ch {
+                '(' => inside = true,
+                ')' => inside = false,
+                _ => (),
+            }
+            ch == ',' && !inside
+        })
+        .map(str::trim)
+    })
+}
+
 impl Session {
     pub(crate) fn scalar_labels(
         &self,
         decks: &[(String, LoadedDeck)],
         flags: &Flags,
     ) -> Vec<String> {
-        let probes = flags
-            .get("--probe")
-            .into_iter()
-            .flat_map(|s| s.split(',').map(|v| v.trim().to_owned()));
-        probes
+        probe_labels(flags.get("--probe"))
+            .map(str::to_owned)
             .chain(decks.iter().flat_map(|(name, deck)| {
                 deck.measures
                     .iter()
@@ -66,7 +80,7 @@ pub(super) struct ScalarSink<'a> {
 }
 
 pub(super) enum Probe {
-    Voltage(usize, Node),
+    Voltage(usize, [Node; 2]),
     Digital(usize),
     Real(usize),
 }
@@ -78,18 +92,16 @@ pub(super) fn bind(
     rnm: &Rnm,
 ) -> Result<Vec<(String, Probe)>> {
     let mut probes = Vec::new();
-    for label in selected
-        .into_iter()
-        .flat_map(|s| s.split(',').map(str::trim))
-    {
+    for label in probe_labels(selected) {
         let (kind, name) = label
             .strip_suffix(')')
             .and_then(|s| s.split_once('('))
             .ok_or_else(|| format!("invalid cosim probe {label:?}"))?;
         let probe = match kind {
-            "v" => {
-                let (group, node) = islands::probe(groups, name, None)?;
-                Probe::Voltage(group, node)
+            "v" | "V" => {
+                let (group, pair) =
+                    islands::voltage_pair(groups, label, crate::deck::voltage_terminals(label)?)?;
+                Probe::Voltage(group, pair)
             }
             "d" => Probe::Digital(
                 labels
@@ -102,7 +114,11 @@ pub(super) fn bind(
                     .position(|s| s == label)
                     .ok_or_else(|| format!("unknown cosim probe {label}"))?,
             ),
-            _ => return Err(format!("expected v(node), d(port) or r(port), got {label:?}").into()),
+            _ => {
+                return Err(
+                    format!("expected v(node[,ref]), d(port) or r(port), got {label:?}").into(),
+                )
+            }
         };
         probes.push((label.to_string(), probe));
     }
@@ -168,11 +184,10 @@ impl ScalarSink<'_> {
         let mut values = Vec::new();
         for (label, probe) in std::mem::take(&mut circuit.scalars.probes) {
             let value = match probe {
-                Probe::Voltage(i, n) => {
-                    circuit
-                        .bridge
-                        .solver()
-                        .group_voltage_at(i, PhysTime::at(circuit.sealed), n)?
+                Probe::Voltage(i, [p, n]) => {
+                    let solver = circuit.bridge.solver();
+                    let at = PhysTime::at(circuit.sealed);
+                    solver.group_voltage_at(i, at, p)? - solver.group_voltage_at(i, at, n)?
                 }
                 Probe::Digital(i) if i < circuit.drives.len() => {
                     logic_number(circuit.drives[i].unwrap())

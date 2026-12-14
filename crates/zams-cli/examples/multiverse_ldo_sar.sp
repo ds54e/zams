@@ -1,8 +1,8 @@
-* X5 load-step experiment on the KT-5 61-MOS PSP103 SAR front end
+* Load-step experiment on the 61-MOS PSP103 SAR front end
 .include @OSDI_DIR@/oracle/kt5/kt5_psp103_afe_lib.sp
 .option temp=27 tnom=27 reltol=1e-4 abstol=1e-12 vntol=1e-6 method=trap
 
-* LDO output impedance and decoupling (KT-2 small-signal model).
+* LDO output impedance and decoupling.
 Vref ref 0 PWL(0 0.5 1n 1.2)
 Rldo ref rail 10
 Cldo rail 0 100p

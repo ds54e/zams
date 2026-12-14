@@ -1,24 +1,18 @@
 # Changelog
 
-## 0.4.0
+## Unreleased
 
-The six Zams crates and the CLI ship as 0.4.0.
+### v0.3.0 (draft)
 
-- **Open-PDK throughput and 3-way verification.** All 20 SG13G2 circuits (> 1.16×) and all 20 SKY130 circuits (≥ 1.30×, including `ring_vco` and `ldo`) now outperform `ngspice-47` KLU at 1 thread while preserving `≤ 0.0182 mV` peak voltage accuracy and `60/60` bit-exact `1T`/`20T` determinism (`0 ULP`). Added live 3-way comparison against `VACASK 0.3.4` (`41/41` passed, `0` skipped, `≤ 0.0308 mV` peak difference).
-- **Reproducible multi-run benchmark sealing.** `zams-bench` now natively supports `--warmup` and `--repeats`, serializing per-run timings (`runs_ns`), median speedups, promotion gates, and tolerance disclosures directly into `docs/status.md`, `docs/status.json`, `docs/timings.json`, and `docs/status.sha256` with zero manual editing.
-- **Linear solver soundness.** Hardened dense, sparse, star, and bordered factorizations with per-block two-sided MC64-equilibrated condition estimates, exhaustive rank-deficiency propagation, and accurate off-state MOSFET DC convergence.
-- **Parser, Verilog-AMS, measurements, and co-simulation.** Resolved over a hundred reported edge cases across SPICE/Spectre netlist parsing, combined independent sources, `.meas` discontinuity handling, harmonic balance noise/load-pull, Verilog-AMS elaboration and connectmodule parameter typing, and multi-island co-simulation.
-- **Branding.** Unified human-facing documentation, benchmark reports, GitHub Action metadata, and release titles to `Zams` while keeping CLI commands, crate names, JSON keys, and binary headers lowercase `zams`.
+The workspace and CLI still report 0.2.0. These highlights describe the release in preparation.
 
-## 0.3.0
+- **Circuit analysis.** Use `zams pz` to extract poles and zeros and `hbmatch` to estimate the spread of a selected harmonic. Periodic and transient noise analyses can include flicker noise. Spectre input supports conditional model selection.
+- **Compact models.** Install SG13G2 and SKY130 from a trusted local bundle with `zams pdk install`. Check the installation with `zams pdk doctor`. SKY130 uses Berkeley BSIM4 4.8.3 with an offline build from pinned ECL-2.0 sources.
+- **Automation and compatibility.** CLI JSON reports carry `schema_version` 1. [Compatibility tests](crates/zams-cli/tests/compat_v020.rs) replay earlier analysis outputs and the three-bit SAR with both legacy and versioned pin maps.
+- **Accuracy and performance.** The [public benchmark](docs/status.md) covers 60 open-PDK circuits, checks repeatability at 1 and 20 threads and compares five mismatch projections with seeded Monte Carlo. Run `./scripts/zams-bench.sh --verify` to check the published files offline.
+- **Distribution.** The [release workflow](.github/workflows/release.yml) packages the Linux x86_64 and aarch64 CLI with `SHA256SUMS`. The [setup-zams action](.github/actions/setup-zams/action.yml) verifies the requested release before installation.
 
-The six Zams crates and the CLI shipped as 0.3.0.
-
-- **Circuit analysis.** Added `zams pz` pole-zero extraction, `hbmatch` harmonic mismatch projection, periodic and transient flicker noise, and conditional Spectre model selection.
-- **Compact models.** Added `zams pdk install` and `zams pdk doctor` for SG13G2 and SKY130, migrating SKY130 BSIM4 4.8.3 to pure ECL-2.0 Berkeley sources with zero non-commercial dependencies.
-- **Automation and compatibility.** Standardized `schema_version: 1` across CLI JSON outputs and added `v0.2.0` compatibility replay tests.
-- **Accuracy and performance.** Added the 60-circuit unmodified Open-PDK certification corpus and SHA-256-sealed `zams-bench` public benchmark runner.
-- **Distribution.** Added automated Linux `x86_64` and `aarch64` release packaging (`SHA256SUMS`), `setup-zams` GitHub Action, REUSE licensing metadata, and trust documentation.
+**Release freeze.** Once the first release candidate freezes the feature set, only fixes, verification, documentation and packaging changes belong in the final release. New features wait for the next release.
 
 ## 0.2.0
 
@@ -31,3 +25,12 @@ The six Zams crates and the CLI shipped as 0.2.0. The standalone Icarus solver b
 - **Measurements.** Added ADC spectra and energy metrics, clock jitter, power rail measurements and setup and hold checks.
 
 See the [analysis examples](crates/zams-cli/examples/spice-front.md) and the [co-simulation guide](crates/zams-cli/examples/cosim.md) for inputs, commands and limits.
+
+## [0.4.1] - 2026-12-14
+
+### Fixed
+- **Solver accuracy & linear algebra**: Hardened dense, sparse, and Schur/grounded-block rank verification; stabilized passive n-port transient discretization; improved floating-capacitor compensated KCL summation, startup LTE control, Q-table knee landing, Floquet Arnoldi breakdown restarts, QPHB DC-blocking invariance, and adjoint startup derivatives.
+- **Transient, device & periodic fidelity**: Fixed built-in MOS1/BJT/diode temperature and channel-length modulation edge cases, `.ic` post-release interpolation, transmission-line (W/LTRA/T-line) transient parity, and `.options abstol` DC convergence.
+- **CLI, SPICE/Spectre & Verilog-AMS**: Added full `.dc list` (uniform and reversing) sweep and `.meas` support, isolated `.step` source vs `.param` namespaces under deferred `.if`/`.include`, fixed IEEE 1481 SPEF `*DIVIDER` and dotted-pin extraction, hardened high-Q LTI phase unwrapping, fixed public Icarus `forall` post-transient check validation, improved Verilog-AMS `connectrules`/`connectmodule` elaboration, and unified human-facing `Zams` branding.
+- **Test & release pipeline**: Added `[profile.dev]` `opt-level = 1`, parallelized `autonomous_pss` and `pdk_certification`, and split Public CI into parallel `lint`, `test`, and `release` jobs.
+

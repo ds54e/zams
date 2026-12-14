@@ -3,8 +3,7 @@
 use crate::ast::*;
 use crate::connect::{canonical_discipline, LogicConnectModule};
 use crate::ir::{
-    eval_with_params, format_expr, lower_analog_block, map_node, path_component, qualified,
-    AnalogIr,
+    eval_with_params, lower_stmt, map_node, path_component, qualified, AnalogIr, EmitScope,
 };
 use crate::lint::{lint_source, LintConfig};
 use crate::typed::constant::{fold_constant, Number, Parameters};
@@ -66,12 +65,13 @@ pub struct ElaborationOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SignalDomain {
     Electrical,
     Logic,
     Norton,
     Wreal,
+    #[default]
     Unknown,
 }
 
@@ -137,10 +137,11 @@ pub(crate) fn elaborate_inner(
             TopItem::ConnectRules(cr) => {
                 // Visit declarations in source order. An explicit selector
                 // takes precedence over the first-declared default.
-                if opts
-                    .connectrules
-                    .as_ref()
-                    .map_or(active_rules.is_none(), |name| name == &cr.name)
+                if active_rules.is_none()
+                    && opts
+                        .connectrules
+                        .as_ref()
+                        .is_none_or(|name| name == &cr.name)
                 {
                     active_rules = Some(cr);
                 }
@@ -155,6 +156,16 @@ pub(crate) fn elaborate_inner(
             TopItem::Nature(n) => {
                 nature_tolerances.insert(n.name.clone(), n.abstol);
             }
+        }
+    }
+
+    if let Some(name) = &opts.connectrules {
+        if active_rules.is_none() {
+            return Err(vec![Diagnostic::error(
+                "VAMS-ELAB010",
+                Span::default(),
+                format!("connectrules '{name}' not found"),
+            )]);
         }
     }
 
@@ -177,6 +188,11 @@ pub(crate) fn elaborate_inner(
         )]);
     };
 
+    if let Err(cycle) = check_instance_cycles(top_mod, &modules) {
+        diagnostics.push(cycle);
+        return Err(diagnostics);
+    }
+
     // Collect net domains & connected port endpoints in the top module (and recursively).
     let mut boundaries: Vec<Boundary> = Vec::new();
     let mut inserted_connectmodules: Vec<InsertedConnectModule> = Vec::new();
@@ -186,7 +202,6 @@ pub(crate) fn elaborate_inner(
         module_name: format!("{top_name}_analog"),
         ..Default::default()
     };
-    let mut next_partition: u32 = 0;
 
     let mut ctx = ElabContext {
         typed,
@@ -196,16 +211,14 @@ pub(crate) fn elaborate_inner(
         active_rules,
         connect_modules: &connect_modules,
         opts,
-        boundaries: &mut boundaries,
-        inserted: &mut inserted_connectmodules,
         ir_nodes: &mut ir_nodes,
         boundary_nodes: &mut boundary_nodes,
         analog_ir: &mut analog_ir,
-        next_partition: &mut next_partition,
         diagnostics: &mut diagnostics,
     };
 
     if let Some(ir) = &mut ctx.typed {
+        ir.top_span = top_mod.span;
         ir.top_ports = top_mod.ports.iter().map(|p| p.name.clone()).collect();
     }
     let top_net_map: BTreeMap<String, String> = top_mod
@@ -225,7 +238,26 @@ pub(crate) fn elaborate_inner(
     {
         prefix.push('$');
     }
-    ctx.elaborate_module(top_mod, &top_name, &prefix, top_net_map, &BTreeMap::new());
+    let mut pending = vec![ElabStep::Visit(Instance {
+        module: top_mod,
+        hier_prefix: top_name.clone(),
+        flat_prefix: prefix,
+        port_map: top_net_map,
+        nets: BTreeMap::new(),
+        overrides: BTreeMap::new(),
+    })];
+    while let Some(step) = pending.pop() {
+        match step {
+            ElabStep::Visit(instance) => ctx.elaborate_module(instance, &mut pending),
+            ElabStep::Connections(pairs) => {
+                for (mut boundary, cm) in pairs {
+                    boundary.partition = boundaries.len() as u32;
+                    boundaries.push(boundary);
+                    inserted_connectmodules.push(cm);
+                }
+            }
+        }
+    }
 
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(diagnostics);
@@ -273,6 +305,22 @@ pub(crate) fn elaborate_inner(
     })
 }
 
+pub(crate) type NodeResolver<'a> = dyn Fn(&str, Span) -> Result<String, Diagnostic> + 'a;
+
+impl BranchAccess {
+    pub(crate) fn resolved_nodes(
+        &self,
+        resolve: &NodeResolver<'_>,
+    ) -> Result<(String, String), Diagnostic> {
+        let p = resolve(&self.p, self.span)?;
+        let n = match &self.n {
+            Some(n) => resolve(n, self.span)?,
+            None => "0".into(),
+        };
+        Ok((p, n))
+    }
+}
+
 // Once aliases and port connections are resolved, V(a,a) is identically
 // zero. Only a provably zero voltage contribution is safe to discard.
 pub(crate) fn check_shorted_branch(
@@ -290,10 +338,32 @@ pub(crate) fn check_shorted_branch(
     Ok(())
 }
 
-struct NetEndpoint {
+#[derive(Clone, Copy, Default)]
+struct NetType<'a> {
+    discipline: Option<&'a str>,
     domain: SignalDomain,
-    dir: PortDir,
     bit_range: Option<BitRange>,
+}
+
+struct NetEndpoint<'a> {
+    net: NetType<'a>,
+    dir: PortDir,
+}
+
+struct Instance<'a> {
+    module: &'a ModuleDecl,
+    hier_prefix: String,
+    flat_prefix: String,
+    port_map: BTreeMap<String, String>,
+    nets: BTreeMap<String, NetType<'a>>,
+    overrides: BTreeMap<String, (Number, String, Span)>,
+}
+
+// Parameters and analog contributions follow preorder. Publish the local
+// boundaries after all children so their partition numbers retain postorder.
+enum ElabStep<'a> {
+    Visit(Instance<'a>),
+    Connections(Vec<(Boundary, InsertedConnectModule)>),
 }
 
 struct ElabContext<'a> {
@@ -304,24 +374,23 @@ struct ElabContext<'a> {
     active_rules: Option<&'a ConnectRulesDecl>,
     connect_modules: &'a BTreeMap<String, &'a ConnectModuleDecl>,
     opts: &'a ElaborateOptions,
-    boundaries: &'a mut Vec<Boundary>,
-    inserted: &'a mut Vec<InsertedConnectModule>,
     ir_nodes: &'a mut BTreeSet<String>,
     boundary_nodes: &'a mut BTreeSet<String>,
     analog_ir: &'a mut AnalogIr,
-    next_partition: &'a mut u32,
     diagnostics: &'a mut Vec<Diagnostic>,
 }
 
 impl<'a> ElabContext<'a> {
-    fn elaborate_module(
-        &mut self,
-        m: &ModuleDecl,
-        hier_prefix: &str,
-        flat_prefix: &str,
-        mut port_map: BTreeMap<String, String>,
-        overrides: &BTreeMap<String, (Number, String)>,
-    ) {
+    fn elaborate_module(&mut self, instance: Instance<'a>, pending: &mut Vec<ElabStep<'a>>) {
+        let Instance {
+            module: m,
+            hier_prefix,
+            flat_prefix,
+            mut port_map,
+            mut nets,
+            overrides,
+        } = instance;
+        let flat_prefix = flat_prefix.as_str();
         let top = hier_prefix == m.name;
         let local_prefix = if top { "" } else { flat_prefix };
         // Preserve explicit port connections, including a formal called gnd.
@@ -339,110 +408,157 @@ impl<'a> ElabContext<'a> {
         let parent_port_map = &port_map;
         // Resolve module parameters
         let mut mod_params = Parameters::new();
+        let nature_tolerances = self.nature_tolerances;
         for p in &m.params {
-            let resolved = overrides
-                .get(&p.name)
-                .map(|(number, _)| *number)
-                .or_else(|| fold_constant(&p.default, &mod_params).ok());
-            if p.ty.as_deref() == Some("integer")
-                && resolved.is_none_or(|n| {
-                    n.value.fract() != 0.
-                        || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n.value)
-                })
-            {
-                let detail = resolved.map_or_else(String::new, |n| format!(", got {}", n.value));
-                self.diagnostics.push(Diagnostic::error(
-                    "VAMS-ELAB007",
-                    p.span,
-                    format!(
-                        "integer parameter '{}' requires an exact 32-bit integer{detail}",
-                        p.name
-                    ),
-                ));
-                continue;
-            }
-            if let Some(mut number) = resolved {
-                number.kind = match p.ty.as_deref() {
-                    Some("integer") => NumericKind::Integer,
-                    Some("real") => NumericKind::Real,
-                    _ => number.kind,
-                };
-                if self.typed.is_none() {
-                    let name = if top {
-                        p.name.clone()
-                    } else {
-                        qualified(flat_prefix, &p.name)
-                    };
-                    self.analog_ir.params.insert(name.clone(), number.value);
-                    let keyword = if top && !p.local {
-                        "parameter"
-                    } else {
-                        "localparam"
-                    };
-                    let ty = match number.kind {
-                        NumericKind::Integer => "integer",
-                        NumericKind::Real => "real",
-                    };
-                    // Instance overrides refer to the caller's parameters,
-                    // while defaults refer to earlier declarations here.
-                    let default = match overrides.get(&p.name) {
-                        Some((_, expr)) => Ok(expr.clone()),
-                        None => {
-                            format_expr(&p.default, &mut str::to_owned, local_prefix, &mod_params)
-                        }
-                    };
-                    match default {
-                        Ok(expr) => self
-                            .analog_ir
-                            .parameter_declarations
-                            .push(format!("{keyword} {ty} {name} = {expr};")),
-                        Err(d) => self.diagnostics.push(d),
+            let (number, span) = match overrides.get(&p.name) {
+                Some((value, _, span)) => (*value, *span),
+                None => match fold_constant(&p.default, &mod_params) {
+                    Ok(value) => (value, p.default.span()),
+                    Err(span) if p.ty.as_deref() == Some("integer") => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "VAMS-ELAB007",
+                            span,
+                            format!(
+                                "integer parameter '{}' requires an exact 32-bit integer",
+                                p.name
+                            ),
+                        ));
+                        continue;
                     }
+                    Err(span) => {
+                        self.diagnostics.push(Diagnostic::error(
+                            if self.typed.is_some() {
+                                "VAMS-TYPE001"
+                            } else {
+                                "VAMS-ELAB007"
+                            },
+                            span,
+                            format!("cannot resolve default for parameter '{}'", p.name),
+                        ));
+                        continue;
+                    }
+                },
+            };
+            let number = match number.declared(p.ty.as_deref(), &p.name, span) {
+                Ok(value) => value,
+                Err(d) => {
+                    self.diagnostics.push(d);
+                    continue;
                 }
-                mod_params.insert(p.name.clone(), number);
-            } else {
-                // Dropping the declaration would leave dangling identifiers
-                // in the emitted expressions and hide a public model parameter.
-                self.diagnostics.push(Diagnostic::error(
-                    if self.typed.is_some() {
-                        "VAMS-TYPE001"
-                    } else {
-                        "VAMS-ELAB007"
-                    },
-                    p.default.span(),
-                    format!("cannot resolve default for parameter '{}'", p.name),
-                ));
+            };
+            if self.typed.is_none() {
+                let name = if top {
+                    p.name.clone()
+                } else {
+                    qualified(flat_prefix, &p.name)
+                };
+                self.analog_ir.params.insert(name.clone(), number.value);
+                let keyword = if top && !p.local {
+                    "parameter"
+                } else {
+                    "localparam"
+                };
+                let ty = match number.kind {
+                    NumericKind::Integer => "integer",
+                    NumericKind::Real => "real",
+                };
+                // Instance overrides refer to the caller's parameters,
+                // while defaults refer to earlier declarations here.
+                let default = match overrides.get(&p.name) {
+                    Some((_, expr, _)) => Ok(expr.clone()),
+                    None => EmitScope {
+                        prefix: local_prefix,
+                        params: &mod_params,
+                        nature_tolerances,
+                    }
+                    .constant(&p.default),
+                };
+                match default {
+                    Ok(expr) => self
+                        .analog_ir
+                        .parameter_declarations
+                        .push(format!("{keyword} {ty} {name} = {expr};")),
+                    Err(d) => self.diagnostics.push(d),
+                }
+            }
+            mod_params.insert(p.name.clone(), number);
+        }
+
+        // Each instance inherits its actuals' types through untyped formals.
+        // Local declarations take precedence, including at a crossing.
+        for port in &m.ports {
+            let net = nets.entry(port.name.clone()).or_default();
+            if let Some(disc) = &port.discipline {
+                net.discipline = Some(disc);
+                net.domain = SignalDomain::from_discipline(disc, self.custom_domains);
+            }
+            net.bit_range = port.bit_range.or(net.bit_range);
+        }
+        for n in &m.nets {
+            let domain = SignalDomain::from_discipline(&n.discipline, self.custom_domains);
+            for name in &n.names {
+                let net = nets.entry(name.clone()).or_default();
+                net.discipline = Some(&n.discipline);
+                net.domain = domain;
+                net.bit_range = n.bit_range.or(net.bit_range);
             }
         }
 
-        // A connected formal takes its parent's binding. Otherwise 0 and gnd
-        // denote the reference, and only explicitly declared local nets exist.
-        let typed_node = |name: &str| {
-            if let Some(bound) = parent_port_map.get(name) {
-                return Some(if bound.eq_ignore_ascii_case("gnd") {
-                    "0".into()
-                } else {
-                    bound.clone()
-                });
+        let emit_scope = EmitScope {
+            prefix: local_prefix,
+            params: &mod_params,
+            nature_tolerances,
+        };
+        let typed = self.typed.is_some();
+        let code = if typed {
+            "VAMS-TYPE001"
+        } else {
+            "VAMS-ELAB007"
+        };
+        let resolve = |name: &str, span: Span| {
+            // Check formals before ground aliases. An omitted child port
+            // called gnd is still unconnected.
+            if !parent_port_map.contains_key(name)
+                && (m.ports.iter().any(|p| p.name == name)
+                    || (!nets.contains_key(name)
+                        && name != "0"
+                        && !name.eq_ignore_ascii_case("gnd")))
+            {
+                return Err(Diagnostic::error(
+                    code,
+                    span,
+                    format!("undeclared or unconnected terminal '{name}'"),
+                ));
             }
-            if name == "0" || name.eq_ignore_ascii_case("gnd") {
-                return Some("0".into());
+            let node = map_node(name, parent_port_map, local_prefix);
+            Ok(if typed && node.eq_ignore_ascii_case("gnd") {
+                "0".into()
+            } else {
+                node
+            })
+        };
+        let analog_node = |name: &str, span: Span| {
+            let node = resolve(name, span)?;
+            if nets.get(name).is_some_and(|net| {
+                net.discipline.is_some() && net.domain != SignalDomain::Electrical
+            }) {
+                return Err(Diagnostic::error(
+                    code,
+                    span,
+                    format!("analog branch requires an electrical terminal, got '{name}'"),
+                ));
             }
-            (!m.ports.iter().any(|port| port.name == name)
-                && m.nets.iter().any(|net| net.names.iter().any(|n| n == name)))
-            .then(|| map_node(name, parent_port_map, flat_prefix))
+            Ok(node)
         };
 
-        // Lower any analog blocks in this module
         for ab in &m.analog_blocks {
             let result = if let Some(ir) = &mut self.typed {
-                ir.lower_stmt(&ab.body, &typed_node, &mod_params, self.nature_tolerances)
+                ir.lower_stmt(&ab.body, &analog_node, &mod_params, self.nature_tolerances)
             } else {
-                lower_analog_block(
-                    local_prefix,
-                    ab,
-                    parent_port_map,
-                    &mod_params,
+                lower_stmt(
+                    emit_scope,
+                    &ab.body,
+                    &analog_node,
                     self.ir_nodes,
                     &mut self.analog_ir.elements,
                 )
@@ -452,34 +568,24 @@ impl<'a> ElabContext<'a> {
             }
         }
 
-        // Track declared net disciplines and bit ranges in this module
-        let mut net_domains: BTreeMap<String, SignalDomain> = BTreeMap::new();
-        let mut net_ranges: BTreeMap<String, BitRange> = BTreeMap::new();
-
-        for p in &m.ports {
-            if let Some(disc) = &p.discipline {
-                net_domains.insert(
-                    p.name.clone(),
-                    SignalDomain::from_discipline(disc, self.custom_domains),
-                );
-            }
-            if let Some(br) = p.bit_range {
-                net_ranges.insert(p.name.clone(), br);
-            }
-        }
-        for n in &m.nets {
-            let dom = SignalDomain::from_discipline(&n.discipline, self.custom_domains);
-            for name in &n.names {
-                net_domains.insert(name.clone(), dom);
-                if let Some(br) = n.bit_range {
-                    net_ranges.insert(name.clone(), br);
-                }
-            }
-        }
-
         // Collect all endpoints connected to each net in this module
         let mut net_endpoints: BTreeMap<String, Vec<NetEndpoint>> = BTreeMap::new();
+        // Viewed from inside this module, an input drives the local net
+        // and an output receives it. Child directions already face the net.
+        for port in &m.ports {
+            let net = nets[&port.name];
+            let dir = match port.dir.unwrap_or(PortDir::Inout) {
+                PortDir::Input => PortDir::Output,
+                PortDir::Output => PortDir::Input,
+                PortDir::Inout => PortDir::Inout,
+            };
+            net_endpoints
+                .entry(port.name.clone())
+                .or_default()
+                .push(NetEndpoint { net, dir });
+        }
 
+        let child_start = pending.len();
         for inst in &m.instances {
             let Some(child) = self.modules.get(&inst.module_name).copied() else {
                 self.diagnostics.push(Diagnostic::error(
@@ -495,6 +601,7 @@ impl<'a> ElabContext<'a> {
 
             let child_hier = format!("{hier_prefix}.{}", inst.instance_name);
             let mut child_port_map = BTreeMap::new();
+            let mut inherited = BTreeMap::new();
             for (idx, conn) in inst.connections.iter().enumerate() {
                 let (pd, net_name, span) = match conn {
                     PortConnection::Named { port, net, span } => {
@@ -528,32 +635,24 @@ impl<'a> ElabContext<'a> {
                     ));
                     continue;
                 }
-                let dom = pd
-                    .discipline
-                    .as_deref()
-                    .map(|d| SignalDomain::from_discipline(d, self.custom_domains))
-                    .unwrap_or(SignalDomain::Unknown);
+                let mut net = nets.get(net_name).copied().unwrap_or_default();
+                if let Some(disc) = &pd.discipline {
+                    net.domain = SignalDomain::from_discipline(disc, self.custom_domains);
+                    net.discipline = Some(disc);
+                }
+                net.bit_range = pd.bit_range.or(net.bit_range);
+                inherited.insert(pd.name.clone(), net);
                 let dir = pd.dir.unwrap_or(PortDir::Inout);
                 net_endpoints
                     .entry(net_name.to_string())
                     .or_default()
-                    .push(NetEndpoint {
-                        domain: dom,
-                        dir,
-                        bit_range: pd.bit_range,
-                    });
-                let mapped_net = if self.typed.is_some() {
-                    let Some(node) = typed_node(net_name) else {
-                        self.diagnostics.push(Diagnostic::error(
-                            "VAMS-TYPE001",
-                            span,
-                            format!("undeclared or unconnected terminal '{net_name}'"),
-                        ));
+                    .push(NetEndpoint { net, dir });
+                let mapped_net = match resolve(net_name, span) {
+                    Ok(node) => node,
+                    Err(d) => {
+                        self.diagnostics.push(d);
                         continue;
-                    };
-                    node
-                } else {
-                    map_node(net_name, parent_port_map, flat_prefix)
+                    }
                 };
                 child_port_map.insert(pd.name.clone(), mapped_net);
             }
@@ -574,50 +673,58 @@ impl<'a> ElabContext<'a> {
                         expr.span(),
                         format!("cannot override localparam {name} on {child_hier}"),
                     ));
-                } else if let Ok(v) = fold_constant(expr, &mod_params) {
-                    let rendered =
-                        match format_expr(expr, &mut str::to_owned, local_prefix, &mod_params) {
-                            Ok(expr) => expr,
-                            Err(d) => {
-                                self.diagnostics.push(d);
-                                continue;
-                            }
-                        };
-                    if overrides.insert(name.clone(), (v, rendered)).is_some() {
+                    continue;
+                }
+                let v = match fold_constant(expr, &mod_params) {
+                    Ok(v) => v,
+                    Err(span) => {
                         self.diagnostics.push(Diagnostic::error(
                             "VAMS-ELAB007",
-                            expr.span(),
-                            format!("duplicate parameter override {name} on {child_hier}"),
+                            span,
+                            format!("parameter override {name} must be constant"),
                         ));
+                        continue;
                     }
-                } else {
+                };
+                let rendered = match emit_scope.constant(expr) {
+                    Ok(expr) => expr,
+                    Err(d) => {
+                        self.diagnostics.push(d);
+                        continue;
+                    }
+                };
+                if overrides
+                    .insert(name.clone(), (v, rendered, expr.span()))
+                    .is_some()
+                {
                     self.diagnostics.push(Diagnostic::error(
                         "VAMS-ELAB007",
                         expr.span(),
-                        format!("parameter override {name} must be constant"),
+                        format!("duplicate parameter override {name} on {child_hier}"),
                     ));
                 }
             }
-            self.elaborate_module(
-                child,
-                &child_hier,
-                &qualified(flat_prefix, &inst.instance_name),
-                child_port_map,
-                &overrides,
-            );
+            pending.push(ElabStep::Visit(Instance {
+                module: child,
+                hier_prefix: child_hier,
+                flat_prefix: qualified(flat_prefix, &inst.instance_name),
+                port_map: child_port_map,
+                nets: inherited,
+                overrides,
+            }));
         }
 
+        let mut connections = Vec::new();
         // Inspect each net for mixed-signal boundaries and auto-insert connectmodules
         for (net_name, endpoints) in &net_endpoints {
-            let declared_dom = net_domains
-                .get(net_name)
-                .copied()
-                .unwrap_or(SignalDomain::Unknown);
-            let has_electrical = declared_dom == SignalDomain::Electrical
-                || endpoints
-                    .iter()
-                    .any(|e| e.domain == SignalDomain::Electrical);
-            if !has_electrical {
+            let declared = nets.get(net_name);
+            let declared_dom = declared.map_or(SignalDomain::Unknown, |net| net.domain);
+            let mut electrical = endpoints
+                .iter()
+                .filter(|e| e.net.domain == SignalDomain::Electrical);
+            let electrical_driver = electrical.clone().any(|e| e.dir != PortDir::Input);
+            let electrical_load = electrical.any(|e| e.dir != PortDir::Output);
+            if declared_dom != SignalDomain::Electrical && !electrical_driver && !electrical_load {
                 continue;
             }
 
@@ -625,24 +732,29 @@ impl<'a> ElabContext<'a> {
                 .iter()
                 .filter(|e| {
                     matches!(
-                        e.domain,
+                        e.net.domain,
                         SignalDomain::Logic | SignalDomain::Norton | SignalDomain::Wreal
                     )
                 })
                 .collect();
 
-            if discrete_eps.is_empty() {
+            let (discrete_dom, has_driver, has_receiver) = if let Some(first) = discrete_eps.first()
+            {
+                (
+                    first.net.domain,
+                    discrete_eps.iter().any(|e| e.dir != PortDir::Input),
+                    discrete_eps.iter().any(|e| e.dir != PortDir::Output),
+                )
+            } else if matches!(
+                declared_dom,
+                SignalDomain::Logic | SignalDomain::Norton | SignalDomain::Wreal
+            ) {
+                // An internal discrete net has no formal direction. Infer the
+                // bridge direction from the electrical loads and drivers.
+                (declared_dom, electrical_load, electrical_driver)
+            } else {
                 continue;
-            }
-
-            // Determine boundary domain kind (Logic, Norton, or Wreal)
-            let discrete_dom = discrete_eps[0].domain;
-            let has_driver = discrete_eps
-                .iter()
-                .any(|e| matches!(e.dir, PortDir::Output | PortDir::Inout));
-            let has_receiver = discrete_eps
-                .iter()
-                .any(|e| matches!(e.dir, PortDir::Input | PortDir::Inout));
+            };
 
             let (direction, from_disc, to_disc) = match discrete_dom {
                 SignalDomain::Wreal => (Direction::RealSense, "wreal", "electrical"),
@@ -656,7 +768,12 @@ impl<'a> ElabContext<'a> {
                     }
                 }
                 SignalDomain::Logic => {
-                    if has_driver && has_receiver {
+                    // A logic input (including an untyped tap) can read the
+                    // local driver. It needs a return path only if the
+                    // electrical side can drive. Honor explicit inout ports.
+                    let can_return =
+                        electrical_driver || discrete_eps.iter().any(|e| e.dir == PortDir::Inout);
+                    if has_driver && has_receiver && can_return {
                         (Direction::Bidir, "logic", "electrical")
                     } else if has_driver {
                         (Direction::L2e, "logic", "electrical")
@@ -667,8 +784,25 @@ impl<'a> ElabContext<'a> {
                 _ => continue,
             };
 
+            // A custom discipline qualifies only its own crossings. Generic
+            // rules still match the corresponding domain in declaration order.
+            let matches_discipline = |rule: &str, domain: &str| {
+                if canonical_discipline(rule) == domain {
+                    return true;
+                }
+                let expected = if domain == "electrical" {
+                    SignalDomain::Electrical
+                } else {
+                    discrete_dom
+                };
+                declared
+                    .into_iter()
+                    .chain(endpoints.iter().map(|e| &e.net))
+                    .any(|net| net.domain == expected && net.discipline == Some(rule))
+            };
             let (cm_name, cm_params) =
-                match self.resolve_connectmodule(direction, from_disc, to_disc) {
+                match self.resolve_connectmodule(direction, from_disc, to_disc, matches_discipline)
+                {
                     Ok(resolved) => resolved,
                     Err(d) => {
                         self.diagnostics.push(d);
@@ -692,10 +826,9 @@ impl<'a> ElabContext<'a> {
                 _ => self.opts.default_coupling,
             };
 
-            let bit_range = net_ranges
-                .get(net_name)
-                .copied()
-                .or_else(|| discrete_eps.iter().find_map(|e| e.bit_range))
+            let bit_range = declared
+                .and_then(|net| net.bit_range)
+                .or_else(|| discrete_eps.iter().find_map(|e| e.net.bit_range))
                 .map(|br| (br.msb, br.lsb));
 
             // The reference can be sensed at a boundary, but it is implicit
@@ -706,21 +839,18 @@ impl<'a> ElabContext<'a> {
             }
             let hier_path = format!("{hier_prefix}.{net_name}");
             let bnd_name = format!("auto_{}", qualified(flat_prefix, net_name));
-            let partition = *self.next_partition;
-            *self.next_partition += 1;
-
-            self.boundaries.push(Boundary {
+            let boundary = Boundary {
                 name: bnd_name.clone(),
                 hier_path: hier_path.clone(),
                 direction,
-                partition,
+                partition: 0,
                 domain: self.opts.default_domain.clone(),
                 coupling,
                 bit_range,
                 strength: None,
-            });
+            };
 
-            self.inserted.push(InsertedConnectModule {
+            let inserted = InsertedConnectModule {
                 instance_name: format!("__cm_{net_name}"),
                 connectmodule: cm_name,
                 logic_model,
@@ -730,8 +860,15 @@ impl<'a> ElabContext<'a> {
                 to_discipline: to_disc.to_string(),
                 coupling,
                 params: cm_params,
-            });
+            };
+            connections.push((boundary, inserted));
         }
+        if !connections.is_empty() {
+            pending.push(ElabStep::Connections(connections));
+        }
+        // The stack pops the first child first, then its siblings, then the
+        // current instance's connections. No Rust frame per hierarchy level.
+        pending[child_start..].reverse();
     }
 
     fn resolve_connectmodule(
@@ -739,6 +876,7 @@ impl<'a> ElabContext<'a> {
         direction: Direction,
         from_disc: &str,
         to_disc: &str,
+        matches_discipline: impl Fn(&str, &str) -> bool,
     ) -> Result<(String, BTreeMap<String, f64>), Diagnostic> {
         // Check active connectrules first
         if let Some(cr) = self.active_rules {
@@ -751,14 +889,16 @@ impl<'a> ElabContext<'a> {
                     ..
                 } = rule
                 {
-                    let from_discipline = canonical_discipline(from_discipline);
-                    let to_discipline = canonical_discipline(to_discipline);
-                    let forward = from_discipline == from_disc && to_discipline == to_disc;
-                    let reverse = from_discipline == to_disc && to_discipline == from_disc;
+                    let forward = matches_discipline(from_discipline, from_disc)
+                        && matches_discipline(to_discipline, to_disc);
+                    let reverse = matches_discipline(from_discipline, to_disc)
+                        && matches_discipline(to_discipline, from_disc);
                     let cm = self.connect_modules.get(module_name);
                     // A discipline pair alone cannot distinguish a driver
                     // from an inout bridge. Either order is valid for inout.
-                    let bidirectional = cm.is_some_and(|cm| cm.bidirectional(from_disc, to_disc));
+                    let bidirectional = cm.is_some_and(|cm| {
+                        cm.bidirectional_by(from_disc, to_disc, &matches_discipline)
+                    });
                     let matches = match direction {
                         Direction::Bidir => (forward || reverse) && bidirectional,
                         Direction::RealSense => forward,
@@ -793,6 +933,43 @@ impl<'a> ElabContext<'a> {
         defaults.insert("rz".into(), 1e9);
         Ok((default_name.to_string(), defaults))
     }
+}
+
+// Walk only the selected hierarchy, before expanding any instances. Use an
+// explicit stack so even a long cycle cannot exhaust the elaborator's stack.
+fn check_instance_cycles(
+    top: &ModuleDecl,
+    modules: &BTreeMap<String, &ModuleDecl>,
+) -> Result<(), Diagnostic> {
+    let mut visited = BTreeSet::from([top.name.as_str()]);
+    let mut stack = vec![(top.name.as_str(), top.instances.iter())];
+    while let Some((_, instances)) = stack.last_mut() {
+        let Some(inst) = instances.next() else {
+            stack.pop();
+            continue;
+        };
+        let Some(child) = modules.get(&inst.module_name) else {
+            // Elaboration diagnoses unknown modules at the instance site.
+            continue;
+        };
+        let name = child.name.as_str();
+        if visited.insert(name) {
+            stack.push((name, child.instances.iter()));
+        } else if let Some(start) = stack.iter().position(|&(ancestor, _)| ancestor == name) {
+            let mut cycle: Vec<_> = stack[start..].iter().map(|&(name, _)| name).collect();
+            cycle.push(name);
+            return Err(Diagnostic::error(
+                "VAMS-ELAB009",
+                inst.span,
+                format!(
+                    "recursive module instantiation cycle at '{}': {}",
+                    inst.instance_name,
+                    cycle.join(" -> ")
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn infer_top_module(modules: &BTreeMap<String, &ModuleDecl>, order: &[String]) -> Option<String> {

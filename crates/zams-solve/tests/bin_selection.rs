@@ -191,3 +191,21 @@ fn automatic_bins_stamp_the_same_currents_as_explicit_members() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn outer_edges_follow_the_active_length_and_width_ranges() -> Result<()> {
+    let t = template(
+        ".model nch.1 native lmin=0 lmax=1 wmin=0 wmax=3
+        .model nch.2 native lmin=1 lmax=3 wmin=0 wmax=1
+        .model nch.3 native lmin=1 lmax=2 wmin=1 wmax=2
+        Mshort d 0 nch l=1 w=2.5
+        Mwide d 0 nch l=2.5 w=1
+        Mshared d 0 nch l=1 w=1
+        Mcorner d 0 nch l=2 w=2",
+    )?;
+    for deck in [t.point(0)?, t.point_flat(0)?] {
+        let names: Vec<_> = deck.elements().iter().map(|e| e.args[0].as_str()).collect();
+        assert_eq!(names, ["nch%2e1", "nch%2e2", "nch%2e3", "nch%2e3"]);
+    }
+    Ok(())
+}

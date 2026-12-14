@@ -148,7 +148,11 @@ impl<'a> ScalarRequest<'a> {
                     previous = Some(x);
                     Ok(())
                 };
-                if let Some(sweep) = &deck.dc {
+                if let Some(list) = &deck.dc_list {
+                    for &v in &list.values {
+                        observe(v, Some((&list.source, v)))?;
+                    }
+                } else if let Some(sweep) = &deck.dc {
                     for v in sweep.values()? {
                         observe(v, Some((&sweep.source, v)))?;
                     }

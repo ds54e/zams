@@ -32,23 +32,38 @@ impl Parser<'_> {
                 "dev" | "param" => {
                     self.expect("[")?;
                     let mut list = BTreeSet::new();
+                    let mut members = Vec::new();
                     while self.peek() != Some("]") {
-                        let name = self.word()?;
-                        if matches!(name, "[" | "=" | "{" | "}")
-                            || !list.insert(name.to_ascii_lowercase())
-                        {
+                        if matches!(self.peek(), None | Some("{" | "}" | "[" | "=")) {
                             return Err(error(format!(
-                                "{origin}: invalid or duplicate correlate {option} member {name}"
+                                "{origin}: expected ] in correlate {option} list"
                             )));
                         }
+                        members.push(self.word()?);
                     }
                     self.expect("]")?;
+                    // Commas separate list members, but also occur inside
+                    // expressions elsewhere in the statistics block.
+                    for group in members.join(" ").split(',') {
+                        if group.trim().is_empty() {
+                            return Err(error(format!(
+                                "{origin}: empty correlate {option} member"
+                            )));
+                        }
+                        for name in group.split_whitespace() {
+                            if !list.insert(name.to_ascii_lowercase()) {
+                                return Err(error(format!(
+                                    "{origin}: invalid or duplicate correlate {option} member {name}"
+                                )));
+                            }
+                        }
+                    }
                     let slot = if option == "dev" {
                         &mut devices
                     } else {
                         &mut params
                     };
-                    if list.is_empty() || slot.replace(list.into_iter().collect()).is_some() {
+                    if slot.replace(list.into_iter().collect()).is_some() {
                         return Err(error(format!(
                             "{origin}: empty or duplicate correlate {option}"
                         )));
@@ -58,7 +73,12 @@ impl Parser<'_> {
                     let expr = expression(&self.value()?).map_err(|e| located(Some(&origin), e))?;
                     cc = Some(match expr.parse::<f64>() {
                         Ok(value) => Coefficient::Constant(value),
-                        Err(_) => Coefficient::Expression(expr),
+                        Err(_) => {
+                            crate::expr::Expr::parse(&expr).map_err(|e| {
+                                error(format!("{origin}: invalid correlate cc: {e}"))
+                            })?;
+                            Coefficient::Expression(expr)
+                        }
                     });
                 }
                 _ => {

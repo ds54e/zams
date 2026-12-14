@@ -50,9 +50,7 @@ impl Batch<'_> {
             |i, local| decks[i].1.has_dc_source(local),
         )
         .map_err(|e| format!("--source: {e}"))?;
-        let deck = &mut decks[i].1;
-        let name = deck.name(local).to_owned();
-        deck.set_dc_source(&name, value)
+        decks[i].1.set_dc_source(local, value)
     }
 
     fn use_session(&mut self, session: Session) -> Result<()> {
@@ -85,6 +83,13 @@ impl Batch<'_> {
         columns.extend_from_slice(scalars);
         columns.extend(["committed_trajectory_hash".into(), "event_log_hash".into()]);
         boundary::check_columns(self.axes.iter().chain(&columns))?;
+        if !table.json {
+            for label in &mut columns {
+                if label.contains([',', '"', '\n', '\r']) {
+                    *label = format!("\"{}\"", label.replace('"', "\"\""));
+                }
+            }
+        }
         table.columns(columns)
     }
 

@@ -81,6 +81,36 @@ impl PhaseGrid {
         }
     }
 
+    // Periodic integration by parts gives -lambda_dot^T dq/dp.
+    fn add_terminal(&self, sum: &mut [Projection], i: usize, row: Node, df: f64, dq: f64) {
+        for (acc, pair) in sum.iter_mut().zip(&self.duals) {
+            acc.add(
+                quadratures(pair, |d| voltage(&d.lambda[i], row) * df),
+                quadratures(pair, |d| -voltage(&d.rate[i], row) * dq),
+            );
+        }
+    }
+
+    fn mos1_projections(&self, partial: &crate::Mos1, rows: [Node; 4]) -> Vec<Projection> {
+        let mut sum = vec![Projection::default(); self.duals.len()];
+        let mut local = Vec::new();
+        let mut stamp = crate::LocalStamp::default();
+        for (i, x) in self.states.iter().enumerate() {
+            crate::circuit::evaluate(
+                partial,
+                0.,
+                x,
+                crate::circuit::EvalMode::SAMPLE,
+                &mut local,
+                &mut stamp,
+            );
+            for (j, row) in rows.into_iter().enumerate() {
+                self.add_terminal(&mut sum, i, row, stamp.f[j], stamp.q[j]);
+            }
+        }
+        sum
+    }
+
     fn diode_projections(
         &self,
         d: &crate::circuit::Diode,
@@ -222,7 +252,7 @@ impl Circuit {
     ///
     /// Columns cover named R, C, L, mutual couplings, controlled gains, DC and
     /// SIN source levels, diode IS/VT and active depletion parameters CJO/VJ/M,
-    /// and supported OSDI instance W/L in meters.
+    /// and MOS1 and supported OSDI instance W/L in meters.
     /// SIN phase derivatives are per degree. All columns share the adjoint for
     /// each quadrature, including device-local flow and charge partials.
     pub fn hb_sensitivity(
@@ -281,11 +311,14 @@ impl Circuit {
         let mut sampled = false;
         let mut columns = 0usize;
         for (_, device) in &self.core.sens_devices {
-            sampled |= matches!(device, Device::Diode { .. } | Device::Osdi(_));
+            sampled |= matches!(
+                device,
+                Device::Diode { .. } | Device::Osdi(_) | Device::Mos1(_)
+            );
             columns = columns.saturating_add(match device {
                 Device::Diode { .. } => 5,
-                Device::Source(..) => 3,
-                Device::Osdi(_) | Device::Switch(_) => 2,
+                Device::Source { .. } => 3,
+                Device::Osdi(_) | Device::Mos1(_) | Device::Switch(_) => 2,
                 _ => 1,
             });
         }
@@ -342,13 +375,20 @@ impl Circuit {
         if columns.axes.is_some() {
             let mut recorded = vec![false; self.core.sources.len()];
             for (_, d) in &self.core.sens_devices {
-                if let Device::Source(i, _) = *d {
+                if let Device::Source { index: i, .. } = *d {
                     recorded[i] = true;
                 }
             }
             for (name, source) in &self.core.named_sources {
                 if !recorded[source.index] {
-                    extra.push((name.clone(), Device::Source(source.index, None)));
+                    extra.push((
+                        name.clone(),
+                        Device::Source {
+                            index: source.index,
+                            polar: None,
+                            include_dc: true,
+                        },
+                    ));
                 }
             }
         }
@@ -378,7 +418,7 @@ impl Circuit {
         });
         for (name, device) in devices {
             match *device {
-                Device::Source(i, _) => {
+                Device::Source { index: i, .. } => {
                     let (p, q, ref src) = self.core.sources[i];
                     if let Source::Analytic(w) = src {
                         let sin = w
@@ -434,6 +474,20 @@ impl Circuit {
                                 )?;
                             }
                         }
+                    }
+                }
+                Device::Mos1(ref mos) if columns.axes.is_none() => {
+                    let rows = mos.terminals.map(|n| self.residual_row(n));
+                    for (axis, nominal, partial) in mos.geometry_partials() {
+                        let label = format!("{name}.{axis}");
+                        let [base, check] =
+                            grids.each_ref().map(|g| g.mos1_projections(&partial, rows));
+                        for (i, row) in derivatives.iter_mut().enumerate() {
+                            row.push(Projection::checked_mean(
+                                &base[i], &check[i], &grids, &label, unique[i], k,
+                            )?);
+                        }
+                        columns.labels.push((label, nominal));
                     }
                 }
                 Device::Osdi(index) if columns.axes.is_none() => {
@@ -519,13 +573,7 @@ impl Circuit {
                     for (j, &row) in dest.iter().enumerate() {
                         let df = (p.f[j] - m.f[j]) / pair.span;
                         let dq = (p.q[j] - m.q[j]) / pair.span;
-                        // Periodic integration by parts gives -lambda_dot^T dq/dp.
-                        for (acc, pair) in sum.iter_mut().zip(&grid.duals) {
-                            acc.add(
-                                quadratures(pair, |d| voltage(&d.lambda[i], row) * df),
-                                quadratures(pair, |d| -voltage(&d.rate[i], row) * dq),
-                            );
-                        }
+                        grid.add_terminal(&mut sum, i, row, df, dq);
                     }
                 }
                 Ok(sum)

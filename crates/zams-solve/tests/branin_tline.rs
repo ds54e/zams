@@ -400,3 +400,190 @@ fn line_rejects_dc_and_ac_sensitivity_in_a_mixed_deck() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn matched_line_checkpoint_preserves_delayed_ramps_and_measurements() -> Result<()> {
+    // The 2 ns ramp and flight time coincide. Rounding the step down to
+    // respect TD can leave only one ulp of motion at the last launch.
+    let deck = parse_spice_str(
+        "matched
+V1 src 0 PULSE(0 -1 98n 2n 2n 5n 50n)
+Rs src a 50
+T1 a 0 b 0 Z0=50 TD=2n
+Rl b 0 50
+.tran 25n 124n",
+        None,
+    )?;
+    let build = || unsafe { deck.build_circuit() };
+    let config = |workers| -> Result<_> {
+        Ok(Config {
+            osdi_workers: workers,
+            ..deck.transient_config()?
+        })
+    };
+    let measure = |mut sim: Simulator| -> Result<_> {
+        let out = sim.circuit.node("b").unwrap();
+        let mut peak = f64::NEG_INFINITY;
+        let mut integral = 0.;
+        while sim.time < 124e-9 {
+            let (s, _) = sim.step(124e-9)?;
+            let samples = [0., 0.5, 1.].map(|u| {
+                let ns = s.time_at(u) * 1e9;
+                let expected = -0.25 * (ns - 100.).min(109. - ns).clamp(0., 2.);
+                let v = s.node_at(out, u);
+                assert!((v - expected).abs() < 1e-12, "{ns} ns: {v} vs {expected}");
+                peak = peak.max(v);
+                v
+            });
+            integral += (s.end - s.start) * (samples[0] + 4. * samples[1] + samples[2]) / 6.;
+        }
+        assert_eq!(peak, 0.);
+        assert!((integral + 3.5e-9).abs() < 1e-20);
+        assert!((integral / 124e-9 + 3.5 / 124.).abs() < 1e-12);
+        Ok((peak.to_bits(), integral.to_bits(), sim.trajectory_hash))
+    };
+    let direct = measure(Simulator::new(build()?, config(1)?, vec![], true)?)?;
+    for workers in [1, 20] {
+        let mut prefix = Simulator::new(build()?, config(workers)?, vec![], true)?;
+        prefix.advance(100e-9)?;
+        let mut image = Vec::new();
+        prefix.save_analog(&mut image)?;
+        let (resumed, _) =
+            Simulator::from_analog_checkpoint(build()?, config(workers)?, true, image.as_slice())?;
+        assert_eq!(measure(resumed)?, direct);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_corners_do_not_propagate_on_idle_lines() -> Result<()> {
+    // A shared time grid can include several unrelated propagation delays.
+    // Scheduling every source corner on every mode creates spurious arrivals.
+    let c = parse_netlist("V1 in 0 PWL(0 0 1 0 2 1)\nR1 a 0 50\nT1 a 0 b 0 Z0=50 TD=3\nR2 b 0 50")?;
+    let mut sim = Simulator::new(
+        c,
+        Config {
+            adaptive: false,
+            initial_step: 0.5,
+            max_step: 0.5,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    sim.advance(2.)?;
+    assert_eq!(sim.circuit.next_break(2.), None);
+    Ok(())
+}
+
+#[test]
+fn matched_line_repeated_pulse_across_checkpoint() -> Result<()> {
+    let deck = parse_spice_str(
+        "matched periodic
+V1 src 0 PULSE(0 -1 0 1n 1n 5n 20n)
+Rs src a 50
+T1 a 0 b 0 Z0=50 TD=1n
+Rl b 0 50
+.tran 10n 124n",
+        None,
+    )?;
+    let build = || unsafe { deck.build_circuit() };
+    let config = deck.transient_config()?;
+    for restart in [false, true] {
+        let mut sim = Simulator::new(build()?, config.clone(), vec![], true)?;
+        let out = sim.circuit.node("b").unwrap();
+        if restart {
+            sim.advance(100e-9)?;
+            let mut image = Vec::new();
+            sim.save_analog(&mut image)?;
+            (sim, _) = Simulator::from_analog_checkpoint(
+                build()?,
+                config.clone(),
+                true,
+                image.as_slice(),
+            )?;
+        }
+        while sim.time < 124e-9 {
+            let (s, _) = sim.step(124e-9)?;
+            for u in [0., 0.5, 1.] {
+                let ns = s.time_at(u) * 1e9;
+                let phase = ns % 20.;
+                let expected = -0.5 * (phase - 1.).min(8. - phase).clamp(0., 1.);
+                let v = s.node_at(out, u);
+                assert!((v - expected).abs() < 1e-12, "{ns} ns: {v} vs {expected}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn static_dc_diagnosis_includes_redundant_line_short() -> Result<()> {
+    use zams_solve::ConstraintAnalysis::*;
+    let c = parse_netlist("Va a 0 0\nVb b 0 0\nTshort a 0 b 0 Z0=50 TD=1n")?;
+    for analysis in [Dc, InitialDc] {
+        let witness = c.ideal_constraint_conflict(0., analysis).unwrap();
+        assert_eq!(witness.contradiction, 0.);
+        assert_eq!(witness.terms.len(), 3);
+        let message = witness.to_string();
+        for label in ["Tline DC short", "va", "vb", "tshort"] {
+            assert!(message.contains(label), "{message}");
+        }
+        assert!(!message.contains("0 = 0"));
+    }
+    for analysis in [Transient, Jump] {
+        assert!(c.ideal_constraint_conflict(0., analysis).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn open_line_periodic_reflections_cancel_at_ten_ns() -> Result<()> {
+    for line in ["TD=1n", "F=350meg NL=0.35"] {
+        let deck = parse_spice_str(
+            &format!(
+                "open line
+V1 src 0 PULSE(0 1.5 0 300p 300p 700p 3n)
+T1 src 0 far 0 Z0=50 {line}
+.tran 10p 10n"
+            ),
+            None,
+        )?;
+        let run = |osdi_workers| -> Result<_> {
+            let mut sim = Simulator::new(
+                unsafe { deck.build_circuit()? },
+                Config {
+                    osdi_workers,
+                    ..deck.transient_config()?
+                },
+                vec![],
+                true,
+            )?;
+            let far = sim.circuit.node("far").unwrap();
+            let mut worst = 0f64;
+            while sim.time < 10e-9 {
+                let (step, _) = sim.step(10e-9)?;
+                // The open end doubles the launch, and every round trip
+                // reverses its sign at the ideal voltage source.
+                for u in [0.5, 1.] {
+                    let ns = step.time_at(u) * 1e9;
+                    let mut expected = 0.;
+                    for k in 0..5 {
+                        let phase = (ns - (2 * k + 1) as f64).max(0.) % 3.;
+                        let pulse = (phase.min(1.3 - phase) / 0.3).clamp(0., 1.);
+                        expected += 3. * (-1f64).powi(k) * pulse;
+                    }
+                    worst = worst.max((step.node_at(far, u) - expected).abs());
+                }
+            }
+            let end = sim.voltage(far);
+            assert!(
+                end.abs() < 1e-11 && worst < 1e-11,
+                "{line}: end={end}, worst={worst}"
+            );
+            Ok((sim.trajectory_hash, end.to_bits()))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}

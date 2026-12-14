@@ -13,28 +13,33 @@ use zams_cli::{
 };
 
 pub(crate) fn pulse_limit(s: &str, quantum: Tick) -> Result<PhysTime> {
-    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
-    if whole.is_empty() && frac.is_empty()
-        || !whole
-            .bytes()
-            .chain(frac.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return Err("--min-pulse-ps expects a nonnegative decimal width in ps".into());
+    let (mut digits, power) = zams_cli::numeric::picoseconds(s)
+        .ok_or("--min-pulse-ps expects a nonnegative decimal width in ps")?;
+    // Shift from ps to ticks before rounding to Q64.64. Values smaller
+    // than one quantum still round up to one fractional tick.
+    let point = power
+        .saturating_add(digits.len() as i64)
+        .saturating_add(i64::from(quantum.per_ps().ilog10()));
+    if point > 20 {
+        return Err("--min-pulse-ps exceeds the Q64.64 range".into());
     }
-    // Shift the decimal point from ps to ticks before rounding to Q64.64.
-    let mut whole: u64 = if whole.is_empty() { 0 } else { whole.parse()? };
-    let mut digits = frac.trim_end_matches('0').bytes();
-    for _ in 0..quantum.per_ps().ilog10() {
-        let digit = digits.next().unwrap_or(b'0') - b'0';
-        whole = whole
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(digit.into()))
-            .ok_or("--min-pulse-ps exceeds the Q64.64 range")?;
+    if point < -20 {
+        return Ok(PhysTime(1));
     }
+    let point = if point <= 0 {
+        digits.insert_str(0, &"0".repeat((1 - point) as usize));
+        1
+    } else {
+        point as usize
+    };
+    if point > digits.len() {
+        digits.push_str(&"0".repeat(point - digits.len()));
+    }
+    let (whole, frac) = digits.split_at(point);
+    let whole: u64 = whole.parse()?;
     // Convert the decimal fraction by long division in base two. Round UP:
     // a representable width is below the decimal limit iff it is below this integer.
-    let mut decimal: Vec<_> = digits.map(|b| b - b'0').collect();
+    let mut decimal: Vec<_> = frac.bytes().map(|b| b - b'0').collect();
     let mut q = u128::from(whole);
     for _ in 0..64 {
         let mut carry = 0;
@@ -634,6 +639,20 @@ pub(crate) fn export(
 mod tests {
     use super::*;
     use crate::PS;
+
+    #[test]
+    fn scaled_pulse_widths_preserve_directed_rounding() -> Result<()> {
+        for literal in ["1", "1000m", "1ps", ".001ns", "1e3fs"] {
+            assert_eq!(pulse_limit(literal, Tick::Fs10)?.0, 100 * ONE_TICK);
+        }
+        assert_eq!(
+            pulse_limit("1000.0000000000000000001m", Tick::Ps)?.0,
+            ONE_TICK + 1
+        );
+        assert_eq!(pulse_limit("1e-500", Tick::Ps)?.0, 1);
+        assert!(pulse_limit("1e500", Tick::Ps).is_err());
+        Ok(())
+    }
 
     #[test]
     fn sampled_seconds_must_identify_a_unique_tick() {

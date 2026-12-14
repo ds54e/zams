@@ -5,6 +5,10 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zams_solve::{fnv1a, FNV_OFFSET};
 
+#[cfg(unix)]
+#[path = "support/executable.rs"]
+mod executable;
+
 const MODEL: &str = "module load(inout electrical a, inout electrical b);
   analog begin I(a,b) <+ 1e-3 * V(a,b); end
 endmodule";
@@ -62,6 +66,40 @@ fn log_field<'a>(log: &'a str, prefix: &str) -> &'a str {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn recursive_vams_instances_report_the_cycle_in_both_cli_paths() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "cycle\nVbias rail 0 1\n.tran 1n 2n\n.end",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "module a; b child(); endmodule
+module b; a back(); endmodule
+module top; a root(); endmodule",
+    )
+    .unwrap();
+    for args in [
+        vec!["compile", "load.vams"],
+        [SIM, &["--typed-vams", "load.vams", "--top", "a"]].concat(),
+    ] {
+        let run = f.run(&args);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && run.status.code().is_some(),
+            "{err}"
+        );
+        assert!(run.stdout.is_empty());
+        assert!(
+            err.contains("load.vams:2:") && err.contains("VAMS-ELAB009"),
+            "{err}"
+        );
+        assert!(err.contains("a -> b -> a") && err.contains("back"), "{err}");
     }
 }
 
@@ -537,10 +575,26 @@ fn pvt_matches_each_sim_and_propagates_corner_failure() {
     let hot = f.success(&["sim", "--netlist", "hot.sp", "--probe", "i(vbias)"]);
     assert_ne!(cold, hot);
     assert_eq!(f.success(&sweep), format!("[cold]\n{cold}[hot]\n{hot}"));
+    let compare = || {
+        let run = |threads| f.run(&[&sweep[..], &["--threads", threads]].concat());
+        let serial = run("1");
+        let parallel = run("20");
+        assert_eq!(serial.status, parallel.status);
+        assert_eq!(serial.stdout, parallel.stdout);
+        assert_eq!(serial.stderr, parallel.stderr);
+        serial
+    };
+    let run = compare();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, format!("[cold]\n{cold}[hot]\n{hot}").as_bytes());
     fs::remove_file(f.0.join("hot.sp")).unwrap();
-    let run = f.run(&sweep);
-    assert!(!run.status.success());
-    assert!(String::from_utf8_lossy(&run.stderr).contains("failed corners: hot"));
+    let run = compare();
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(run.stdout, format!("[cold]\n{cold}").as_bytes());
+    assert!(String::from_utf8_lossy(&run.stderr)
+        .lines()
+        .any(|line| line.starts_with("zams: [hot] hot.sp: ")));
+    assert!(run.stderr.ends_with(b"zams: failed corners: hot\n"));
 }
 
 #[path = "../../zams-solve/tests/support/archived_deck.rs"]
@@ -594,12 +648,184 @@ fn sim_samples_delayed_print_window_and_final_partial_interval() {
     }
 }
 
-#[test]
-fn ngspice_verifies_mixed_hierarchical_and_escaped_probes() {
+fn ngspice_available() -> bool {
     if !osdi_dir::osdi_dir().join("local/bin/ngspice").is_file()
         && Command::new("ngspice").arg("--version").output().is_err()
     {
         eprintln!("ngspice unavailable");
+        return false;
+    }
+    true
+}
+
+const FOLLOWER: &str = "unity gain
+Vin in 0 SIN(0 1 1meg)
+Efollow out 0 in 0 1
+Rload out 0 1k
+.tran 100n 2u";
+
+#[test]
+fn ngspice_measurement_uses_the_solver_step_limit() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        format!("{FOLLOWER}\n.meas tran peak MAX v(out)"),
+    )
+    .unwrap();
+    let args = ["sim", "--netlist", "bench.sp", "--probe", "v(out)"];
+    let csv = f.success(&[&args[..], &["--verify-ngspice"]].concat());
+    assert_eq!(csv, f.success(&args));
+    assert_eq!(csv.lines().count(), 21);
+}
+
+#[test]
+fn ngspice_samples_the_accepted_follower_endpoints() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(f.0.join("bench.sp"), FOLLOWER).unwrap();
+    let args = [
+        "sim",
+        "--netlist",
+        "bench.sp",
+        "--probe",
+        "v(out)",
+        "--wave-grid",
+        "accepted",
+        "--wave-out",
+        "trace.xwf",
+    ];
+    f.success(&args);
+    let trace = fs::read(f.0.join("trace.xwf")).unwrap();
+    f.success(
+        &[
+            &args[..],
+            &["--verify-ngspice", "--atol", "1e-12", "--rtol", "0"],
+        ]
+        .concat(),
+    );
+    assert_eq!(fs::read(f.0.join("trace.xwf")).unwrap(), trace);
+}
+
+#[test]
+fn ngspice_nested_resistor_uses_inherited_nominal_temperature() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "nested divider
+.temp 77 127
+.subckt leaf p n
+Rtop p n 1k tc1=0.04
+.ends
+.subckt pair p out
+.options tnom=77
+Xtop p out leaf
+Rbottom out 0 1k
+.ends
+Vin in 0 1
+X1 in out pair
+.tran 1n 2n",
+    )
+    .unwrap();
+    let csv = f.success(&[
+        "sim",
+        "--netlist",
+        "bench.sp",
+        "--probe",
+        "v(out)",
+        "--verify-ngspice",
+    ]);
+    let values: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .map(|line| line.rsplit_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(values, [0.5, 0.5, 0.25, 0.25]);
+}
+
+#[test]
+fn ngspice_behavioral_resistor_uses_subcircuit_tnom() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "local nominal temperature
+.options temp=127 tnom=27
+.subckt cell p n
+.options tnom=77
+Rtop p n R={1k*v(p)} tc1=0.01
+.ends
+Vin in 0 1
+X1 in out cell
+Rbottom out 0 1k tc1=0.005
+.tran 1n 2n",
+    )
+    .unwrap();
+    let csv = f.success(&[
+        "sim",
+        "--netlist",
+        "bench.sp",
+        "--probe",
+        "v(out)",
+        "--verify-ngspice",
+    ]);
+    let (_, value) = csv.lines().last().unwrap().split_once(',').unwrap();
+    assert!((value.parse::<f64>().unwrap() - 0.5).abs() < 1e-12);
+}
+
+#[test]
+fn ngspice_signed_power_in_gain_and_behavioral_sources() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "odd power
+.subckt amp a e b c params: av=2 stages=3
+Eamp e 0 a 0 {av^stages}
+Bdc b 0 V={av^stages}
+Bsig c 0 V={av^stages*v(a)}
+.ends
+Vin in 0 PWL(0 0 2n 1)
+X1 in e b c amp av=-2
+.tran 1n 2n",
+    )
+    .unwrap();
+    let csv = f.success(&[
+        "sim",
+        "--netlist",
+        "bench.sp",
+        "--probe",
+        "v(e),v(b),v(c)",
+        "--verify-ngspice",
+    ]);
+    assert_eq!(csv.lines().count(), 3);
+    for (line, v) in csv.lines().skip(1).zip([-4., -8.]) {
+        let values: Vec<f64> = line
+            .split(',')
+            .skip(1)
+            .map(|x| x.parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), 3);
+        for (actual, expected) in values.iter().zip([v, -8., v]) {
+            assert!((actual - expected).abs() < 1e-12, "{line}");
+        }
+    }
+}
+
+#[test]
+fn ngspice_verifies_mixed_hierarchical_and_escaped_probes() {
+    if !ngspice_available() {
         return;
     }
     let f = Fixture::new();
@@ -637,7 +863,6 @@ Vin in 0 2
 #[cfg(unix)]
 #[test]
 fn ngspice_verification_rejects_an_interior_mismatch() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     fs::write(
         f.0.join("bench.sp"),
@@ -647,12 +872,11 @@ fn ngspice_verification_rejects_an_interior_mismatch() {
     let bin = f.0.join("local/bin");
     fs::create_dir_all(&bin).unwrap();
     let ng = bin.join("ngspice");
-    fs::write(
+    executable::write(
         &ng,
         "#!/bin/sh\nprintf '1e-9 1\\n2e-9 0\\n3e-9 1\\n' > wave.dat\n",
     )
     .unwrap();
-    fs::set_permissions(&ng, fs::Permissions::from_mode(0o700)).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&f.0)
         .env("ZAMS_OSDI_DIR", &f.0)
@@ -818,11 +1042,9 @@ fn compile_rejects_unsupported_directives_before_compiler_lookup() {
 #[cfg(unix)]
 #[test]
 fn compile_verifies_cached_model_digest_before_reuse() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let compiler = f.0.join("compiler");
-    fs::write(&compiler, "#!/bin/sh\nprintf abc > model.osdi\n").unwrap();
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    executable::write(&compiler, "#!/bin/sh\nprintf abc > model.osdi\n").unwrap();
     fs::write(
         f.0.join("load.vams"),
         format!("`include \"disciplines.vams\" // standard\n`timescale 1ns/1ps\n{MODEL}"),
@@ -854,14 +1076,12 @@ fn compile_verifies_cached_model_digest_before_reuse() {
 #[cfg(unix)]
 #[test]
 fn compile_prefers_zams_compiler_and_cache_then_falls_back_to_legacy() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
     cmd.current_dir(&f.0).args(["compile", "load.vams"]);
     let cache = f.0.join("ZAMS cache");
     let compiler = f.0.join("ZAMS compiler");
-    fs::write(&compiler, "#!/bin/sh\necho ZAMS > model.osdi\n").unwrap();
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    executable::write(&compiler, "#!/bin/sh\necho ZAMS > model.osdi\n").unwrap();
     cmd.env("PATH", &f.0)
         .env("HOME", &f.0)
         .env("ZAMS_OSDI_DIR", f.0.join("missing-bundle"))
@@ -887,13 +1107,11 @@ fn compile_prefers_zams_compiler_and_cache_then_falls_back_to_legacy() {
 #[cfg(unix)]
 #[test]
 fn compiler_discovery_ignores_cwd_bundle_and_relative_path_entries() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let bin = f.0.join("third_party/osdi/bin");
     fs::create_dir_all(&bin).unwrap();
     let compiler = bin.join("openvaf-r");
-    fs::write(&compiler, "#!/bin/sh\necho cwd-compiler >&2\nexit 1\n").unwrap();
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    executable::write(&compiler, "#!/bin/sh\necho cwd-compiler >&2\nexit 1\n").unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&f.0)
         .env_remove("ZAMS_OSDI_DIR")
@@ -1182,6 +1400,42 @@ Vbias a 0 0 AC 1
 }
 
 #[test]
+fn typed_soa_resolves_a_narrow_peak_between_ramp_samples() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "ramp\nVin in 0 PWL(0 0 1 1)\nRout out 0 1k\n.tran 1 1\n.end",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "module peak(inout electrical in,out);
+         analog I(out) <+ -0.006 / (1 + 1e6*(V(in)-0.5)*(V(in)-0.5));
+         endmodule",
+    )
+    .unwrap();
+    let check = |limit| {
+        f.success(&[
+            "soa",
+            "--netlist",
+            "bench.sp",
+            "--typed-vams",
+            "load.vams",
+            "--probe",
+            "v(out)",
+            "--limit",
+            limit,
+        ])
+    };
+    let report = check("1");
+    let peak = json::parse(&report);
+    assert!(matches!(peak["violated"], json::Json::True), "{report}");
+    assert!((peak["peak_abs"].number() - 6.).abs() < 1e-5, "{report}");
+    assert!((peak["time_s"].number() - 0.5).abs() < 1e-6);
+    assert!(check("7").contains("\"violated\":null"));
+}
+
+#[test]
 fn bound_integrator_checks_cover_periodic_monitor_and_replay_commands() {
     let f = Fixture::new();
     for (drive, law) in [("Vbias a 0 0", "idt(V(a))"), ("Rbias a 0 50", "idt(V(b))")] {
@@ -1385,15 +1639,23 @@ fn periodic_time_options_require_finite_values() {
 
 #[test]
 fn why_live_dc_checks_idt_at_the_requested_time() {
+    check_why_dc_idt_time(true);
+}
+
+#[test]
+fn why_static_dc_checks_idt_at_the_requested_time() {
+    check_why_dc_idt_time(false);
+}
+
+fn check_why_dc_idt_time(live: bool) {
     let f = Fixture::new();
     fs::write(
         f.0.join("load.vams"),
         "module m(inout electrical a,ctrl);\nanalog I(a) <+ V(ctrl) * idt(V(a)); endmodule",
     )
     .unwrap();
-    let args = [
+    let mut args = vec![
         "why",
-        "--live",
         "--analysis",
         "dc",
         "--netlist",
@@ -1403,6 +1665,9 @@ fn why_live_dc_checks_idt_at_the_requested_time() {
         "--time",
         "1",
     ];
+    if live {
+        args.push("--live");
+    }
     for (initial, final_gain) in [(0, 1), (1, 0)] {
         fs::write(
             f.0.join("bench.sp"),
@@ -1423,11 +1688,9 @@ fn why_live_dc_checks_idt_at_the_requested_time() {
 #[cfg(unix)]
 #[test]
 fn empty_xdg_cache_home_uses_home_cache() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let compiler = f.0.join("openvaf-r");
-    fs::write(&compiler, "#!/bin/sh\necho compiled > model.osdi\n").unwrap();
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    executable::write(&compiler, "#!/bin/sh\necho compiled > model.osdi\n").unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&f.0)
         .args(["compile", "load.vams", "--openvaf-bin"])
@@ -1597,11 +1860,10 @@ fn setup_zams_requires_a_release_and_verifies_before_extraction() {
 #[cfg(unix)]
 #[test]
 fn release_checks_verify_the_selected_osdi_bundle() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
     let cargo = f.0.join("cargo");
-    fs::write(
+    executable::write(
         &cargo,
         r#"#!/bin/sh
 set -eu
@@ -1613,7 +1875,6 @@ esac
 "#,
     )
     .unwrap();
-    fs::set_permissions(cargo, fs::Permissions::from_mode(0o700)).unwrap();
     let preferred = f.0.join("preferred");
     fs::create_dir(&preferred).unwrap();
 
@@ -2315,11 +2576,9 @@ fn pvt_sim_forwards_profile_and_keeps_json_stdout_parseable() {
 #[cfg(unix)]
 #[test]
 fn compile_keeps_symbolic_model_parameters_and_implicit_ground() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let compiler = f.0.join("compiler");
-    fs::write(&compiler, "#!/bin/sh\nprintf abc > model.osdi\n").unwrap();
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    executable::write(&compiler, "#!/bin/sh\nprintf abc > model.osdi\n").unwrap();
     fs::write(
         f.0.join("load.vams"),
         "module monitor(input logic d); endmodule
@@ -2389,4 +2648,646 @@ fn typed_vams_power_chain_drives_the_left_associative_current() {
     let trace = f.success(&[SIM, &["--typed-vams", "load.vams"]].concat());
     let (_, current) = trace.lines().nth(1).unwrap().split_once(',').unwrap();
     assert_eq!(current.parse::<f64>().unwrap(), -64.);
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_repairs_corrupt_entries_and_accepts_input_among_flags() {
+    let f = Fixture::new();
+    executable::write(
+        &f.0.join("compiler"),
+        "#!/bin/sh\nprintf abc > model.osdi\n",
+    )
+    .unwrap();
+    let args = [
+        "compile",
+        "--openvaf-bin",
+        "compiler",
+        "load.vams",
+        "--top",
+        "load",
+    ];
+    let built = f.success(&args);
+    let path = PathBuf::from(built.trim());
+    for file in ["model.osdi", "model.osdi.sha256", "model.va", "ams.toml"] {
+        let entry = path.with_file_name(file);
+        let original = fs::read(&entry).unwrap();
+        fs::write(&entry, "broken").unwrap();
+        assert_eq!(f.success(&args), built);
+        assert_eq!(fs::read(entry).unwrap(), original);
+    }
+    fs::remove_file(path.with_added_extension("sha256")).unwrap();
+    assert_eq!(
+        f.success(&[
+            "compile",
+            "--top",
+            "load",
+            "--openvaf-bin",
+            "compiler",
+            "load.vams"
+        ]),
+        built
+    );
+    assert!(path.with_added_extension("sha256").is_file());
+    assert!(!f
+        .run(&[&args[..], &["--vams", "load.vams"]].concat())
+        .status
+        .success());
+}
+
+#[test]
+fn why_live_dc_solves_each_temperature_with_fresh_parameters() {
+    let f = Fixture::new();
+    let args = ["why", "--live", "--netlist", "bench.sp"];
+    let write = |sweep: &str| {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!("temperature sweep\nV1 in 0 1\nR1 in 0 1k\n.if temper > 80\nV2 in 0 2\n.endif\n.dc {sweep}\n.end"),
+        ).unwrap();
+    };
+    for sweep in [
+        "TeMp -40 60 50",
+        "temp list 60 10 -40",
+        "V1 0 1 1 temp 25 55 30",
+    ] {
+        write(sweep);
+        assert!(f.success(&args).contains("Live Dc solve completed"));
+    }
+    write("temp 25 85 30");
+    let out = f.run(&args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && err.contains("ideal constraint conflict")
+            && err.contains("bench.sp:5"),
+        "{out:?}"
+    );
+    f.success(&[&args[..], &["--time", "0"]].concat());
+}
+
+#[test]
+fn pvt_pss_expands_corner_in_model_and_parasitic_paths() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "oscillator\nVctrl a 0 1\nR1 b 0 1k\n.tran 1n 10n\n.end",
+    )
+    .unwrap();
+    fs::write(f.0.join("SS.vams"), MODEL).unwrap();
+    fs::write(
+        f.0.join("SS.spef"),
+        "*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*D_NET b 1\n*CAP\n1 b 1\n*END\n",
+    )
+    .unwrap();
+    let args = [
+        "pvt",
+        "pss",
+        "--corner",
+        "SS=bench.sp",
+        "--probe",
+        "v(b)",
+        "--vctrl",
+        "1,2",
+        "--parasitics",
+        "{corner}.spef",
+        "--typed-vams",
+        "{corner}.vams",
+    ];
+    let out = f.run(&args);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("no resolved periodic"),
+        "{out:?}"
+    );
+    let out = f.run(&[&args[..], &["--osdi", "{corner}.osdi"]].concat());
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("OSDI library SS.osdi"),
+        "{out:?}"
+    );
+}
+
+#[cfg(unix)]
+fn verification_deck(directives: &str, pvt: bool) -> String {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        format!("reference\nV1 x 0 1\n{directives}\n.tran 1n 2n\n.end"),
+    )
+    .unwrap();
+    let bin = f.0.join("local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    executable::write(
+        &bin.join("ngspice"),
+        r#"#!/bin/sh
+cp verify.sp "$(dirname "$0")/reference.sp"
+printf '0 1\n1e-9 1\n2e-9 1\n' > wave.dat
+"#,
+    )
+    .unwrap();
+    let mut args = if pvt {
+        vec!["pvt", "sim", "--corner", "TT=bench.sp"]
+    } else {
+        vec!["sim", "--netlist", "bench.sp"]
+    };
+    args.extend(["--probe", "v(x)", "--osdi-dir", ".", "--verify-ngspice"]);
+    f.success(&args);
+    fs::read_to_string(bin.join("reference.sp")).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn ngspice_verification_maps_be_to_first_order_gear() {
+    for card in [
+        ".options method=be reltol=1e-5",
+        ".OPTION reltol=1e-5 METHOD = BE",
+    ] {
+        let deck = verification_deck(card, false)
+            .to_ascii_lowercase()
+            .replace(' ', "");
+        assert!(
+            deck.contains("method=gear")
+                && deck.contains("maxord=1")
+                && deck.contains("reltol=1e-5")
+                && !deck.contains("method=be"),
+            "{deck}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ngspice_verification_resolves_scalar_temperature_in_sim_and_pvt() {
+    for pvt in [false, true] {
+        let deck = verification_deck(".param hot=85\n.temp hot", pvt);
+        let temps = deck
+            .lines()
+            .filter_map(|line| line.strip_prefix(".temp "))
+            .collect::<Vec<_>>();
+        assert_eq!(temps.len(), 1, "{deck}");
+        assert_eq!(temps[0].parse::<f64>().unwrap(), 85., "{deck}");
+    }
+}
+
+#[test]
+fn control_tran_measurements_use_the_preceding_run() {
+    for header in ["two transients", "simulator lang=spice"] {
+        let f = Fixture::new();
+        for second in ["measure tran late MAX v(x)", ""] {
+            let deck = format!(
+                "{header}
+V1 x 0 PWL(0 0 4n 4)
+.control
+tran 1n 2n
+meas tran early MAX v(x)
+TrAn 1n 4n
+{second}
+.endc
+.end"
+            );
+            fs::write(f.0.join("bench.sp"), deck).unwrap();
+            let report = f.success(&["sim", "--netlist", "bench.sp", "--json-out", "-"]);
+            let (early, late) = report.split_once(r#""tstop":4e-9"#).unwrap();
+            assert!(
+                early.contains(r#""tstop":2e-9"#)
+                    && early.contains(r#""measurements":{"early":2e0}"#),
+                "{report}"
+            );
+            assert!(!late.contains(r#""early""#), "{report}");
+            assert_eq!(
+                late.contains(r#""measurements":{"late":4e0}"#),
+                !second.is_empty(),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_rejects_damaged_staging_and_repairs_once_for_concurrent_callers() {
+    let f = Fixture::new();
+    executable::write(
+        &f.0.join("compiler.vams"),
+        r#"#!/bin/sh
+set -e
+printf x >> ../calls
+cat model.va ams.toml > model.osdi
+if test -f ../damage; then printf bad > model.va; fi
+"#,
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "
+        module leaf(inout electrical p);
+            parameter real gain=2;
+            analog I(p) <+ gain*V(p) + 1p*ddt(V(p));
+        endmodule
+        module load(inout electrical a, input logic d);
+            leaf #(.gain(3.5)) cell(a);
+            leaf other(d);
+        endmodule",
+    )
+    .unwrap();
+
+    let build = |cache: &str, position: usize| {
+        let mut args = vec![
+            "compile",
+            "--cache-dir",
+            cache,
+            "--openvaf-bin",
+            "compiler.vams",
+            "--top",
+            "load",
+        ];
+        args.insert(position, "load.vams");
+        PathBuf::from(f.success(&args).trim())
+    };
+    let cache = "cache dir.vams";
+    let first = build(cache, 7);
+    let read = |p: &std::path::Path| {
+        ["model.va", "ams.toml", "model.osdi", "model.osdi.sha256"]
+            .map(|file| fs::read(p.with_file_name(file)).unwrap())
+    };
+    let expected = read(&first);
+    assert_eq!(expected[2], [&expected[0][..], &expected[1]].concat());
+    assert!(String::from_utf8_lossy(&expected[1]).contains("[[boundary]]"));
+    let root = f.0.join(cache);
+    fs::write(&first, "corrupt").unwrap();
+    fs::write(root.join("damage"), "").unwrap();
+    let failed = f.run(&[
+        "compile",
+        "--openvaf-bin",
+        "compiler.vams",
+        "--cache-dir",
+        cache,
+        "load.vams",
+    ]);
+    assert!(
+        !failed.status.success() && failed.stdout.is_empty(),
+        "{failed:?}"
+    );
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("inconsistent compile cache"));
+    assert_eq!(fs::read(&first).unwrap(), b"corrupt");
+    assert_eq!(
+        fs::read(first.with_file_name("model.va")).unwrap(),
+        expected[0]
+    );
+    fs::remove_file(root.join("damage")).unwrap();
+
+    std::thread::scope(|s| {
+        let workers: Vec<_> = [1, 3, 5, 7]
+            .into_iter()
+            .map(|pos| {
+                let build = &build;
+                s.spawn(move || build(cache, pos))
+            })
+            .collect();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), first);
+        }
+    });
+    assert_eq!(fs::read(root.join("calls")).unwrap(), b"xxx");
+    assert_eq!(read(&first), expected);
+    // A fresh cache exercises independent compilation rather than a cache hit.
+    let fresh = build("second cache", 5);
+    assert_eq!(
+        first.parent().unwrap().file_name(),
+        fresh.parent().unwrap().file_name()
+    );
+    assert_eq!(read(&fresh), expected);
+    let duplicate = f.run(&[
+        "compile",
+        "--top",
+        "load",
+        "load.vams",
+        "--cache-dir",
+        cache,
+        "another.vams",
+    ]);
+    assert!(!duplicate.status.success() && duplicate.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("repeated option --vams"));
+}
+
+#[test]
+fn typed_vams_reports_operator_and_contribution_errors_before_deck_binding() {
+    let f = Fixture::new();
+    fs::write(f.0.join("bench.sp"), "ports\nVbias rail 0 1\n.tran 1n 1n").unwrap();
+    for (body, token, reason) in [
+        ("I(p) <+ laplace_nd(V(p), {1}, {0});", "{0}", "denominator"),
+        ("I(p) <+ absdelay(V(p), 1+sqrt(-2));", "sqrt", "absdelay"),
+        ("I(p) <+ 1 / ddt(V(p));", "/", "ddt"),
+        ("I(p) <+ idt(0);", "idt", "DC-singular"),
+        ("V(p) <+ absdelay(V(p),1n);", "V(p)", "I(p,n) contribution"),
+        ("I(p) <+ V(typo);", "V(typo)", "undeclared"),
+    ] {
+        let src = format!(
+            "module leaf(inout electrical p);\nanalog begin\n  {body}\nend endmodule
+            module load(inout electrical missing); leaf n(missing); endmodule"
+        );
+        fs::write(f.0.join("load.vams"), src).unwrap();
+        let run = f.run(&[SIM, &["--typed-vams", "load.vams", "--top", "load"]].concat());
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+        let col = body.find(token).unwrap() + 3;
+        assert!(
+            err.contains(&format!("load.vams:3:{col}:")) && err.contains(reason),
+            "{err}"
+        );
+    }
+    fs::write(
+        f.0.join("load.vams"),
+        "module spare; endmodule\n  module load; endmodule",
+    )
+    .unwrap();
+    let run = f.run(&[SIM, &["--typed-vams", "load.vams"]].concat());
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success() && run.stdout.is_empty());
+    assert!(
+        err.contains("load.vams:2:3: expected a current contribution"),
+        "{err}"
+    );
+}
+
+#[test]
+fn typed_vams_nested_aliases_and_stateful_operators_are_thread_independent() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "nested\nVbias rail 0 2\n.tran 1n 5n\n.end",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "
+        module leaf #(parameter integer n=1)(inout electrical p,q);
+            localparam real gain=(n/2)*1m;
+            analog begin
+                V(p,q) <+ 0;
+                I(p) <+ laplace_nd(absdelay(V(q),1n), {gain}, {1}) + 1p*ddt(V(p));
+            end
+        endmodule
+        module wrap #(parameter integer count=2)(inout a);
+            leaf #(.n(count+1)) u(.p(a), .q(a));
+        endmodule
+        module load(inout electrical rail); wrap #(.count(4)) w(rail); endmodule
+        module unused; endmodule",
+    )
+    .unwrap();
+    let run = |threads| {
+        f.success(
+            &[
+                SIM,
+                &[
+                    "--typed-vams",
+                    "load.vams",
+                    "--top",
+                    "load",
+                    "--threads",
+                    threads,
+                ],
+            ]
+            .concat(),
+        )
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    assert_eq!(serial.lines().count(), 6);
+    for row in serial.lines().skip(1) {
+        let current: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+        assert!((current + 0.004).abs() < 1e-10, "{row}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ngspice_reference_has_one_effective_temperature_and_method() {
+    for pvt in [false, true] {
+        let deck = verification_deck(
+            ".options temp=25 method=trap
+.param hot=85
+.temp {hot+5}
+.option METHOD = BE reltol=1e-6 tnom=25
+.subckt load p params: nominal=30
+.options tnom={nominal}
+Rtop p 0 1k tc1=.01
+.ends
+Xload x load nominal=50",
+            pvt,
+        );
+        let compact = deck.to_ascii_lowercase().replace(' ', "");
+        assert_eq!(compact.matches("method=").count(), 1, "{deck}");
+        assert!(compact.contains("method=gearmaxord=1"), "{deck}");
+        assert!(compact.contains("reltol=1e-6"), "{deck}");
+        assert_eq!(compact.matches("tnom=").count(), 1, "{deck}");
+        assert!(
+            !compact.contains("optionstemp=") && !compact.contains("optiontemp="),
+            "{deck}"
+        );
+        let temperatures: Vec<f64> = deck
+            .lines()
+            .filter_map(|l| l.strip_prefix(".temp "))
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(temperatures, [90.], "{deck}");
+    }
+}
+
+#[test]
+fn ngspice_scoped_divider_and_conditional_sources_match_sim_and_pvt() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "scoped divider
+.param hot=85
+.step param hot list 75 85
+.temp {hot+5}
+.options METHOD = BE reltol=1e-6 tnom=25
+.subckt amp a r e b params: gain=1
+Eread e 0 VALUE={if(v(r)>0,gain^3*v(r),0)}
+Bcopy b 0 V={if(temper>50,if(v(a)>0,gain^3*v(r),0),sqrt(-1))}
+.ends
+.subckt leg p q params: nominal=30
+.options tnom={nominal}
+Rtop p q 1k tc1=.01
+.ends
+Xleg x y leg nominal=50
+V1 x 0 1
+Rbot y 0 1k tc1=.01
+Xamp x y e b amp gain=-2
+.tran 1n 2n",
+    )
+    .unwrap();
+    let probes = ["--probe", "v(y),v(e),v(b),i(v1)"];
+    let sim = ["sim", "--netlist", "bench.sp"];
+    let plain = f.success(&[&sim[..], &probes].concat());
+    let rows: Vec<_> = plain.lines().skip(1).collect();
+    assert_eq!(rows.len(), 4);
+    for (row, hot) in rows.iter().zip([75., 75., 85., 85.]) {
+        let values: Vec<f64> = row.split(',').map(|s| s.parse().unwrap()).collect();
+        assert_eq!(values[0], hot);
+        let rtop = 1000. * (1. + 0.01 * (hot + 5. - 50.));
+        let rbot = 1000. * (1. + 0.01 * (hot + 5. - 25.));
+        let v = rbot / (rtop + rbot);
+        for (got, expected) in values[2..]
+            .iter()
+            .zip([v, -8. * v, -8. * v, -1. / (rtop + rbot)])
+        {
+            assert!((got - expected).abs() < 1e-12, "{row}");
+        }
+    }
+    for threads in ["1", "20"] {
+        let verify = [
+            "--threads",
+            threads,
+            "--verify-ngspice",
+            "--atol",
+            "1e-12",
+            "--rtol",
+            "0",
+        ];
+        assert_eq!(f.success(&[&sim[..], &probes, &verify].concat()), plain);
+        let pvt = ["pvt", "sim", "--corner", "TT=bench.sp"];
+        assert_eq!(
+            f.success(&[&pvt[..], &probes, &verify].concat()),
+            format!("[TT]\n{plain}")
+        );
+    }
+}
+
+#[test]
+fn ngspice_evaluates_nonlinear_sources_at_each_print_time() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "curved response
+.options method=be
+Vin in 0 PWL(0 0 4n 1)
+Eread e 0 VALUE={if(v(in)>0,(-v(in))^3,0)}
+Bcopy b 0 V={pow(-v(in),3)}
+.tran 1n 4n",
+    )
+    .unwrap();
+    let args = ["sim", "--netlist", "bench.sp", "--probe", "v(e),v(b)"];
+    let csv = f.success(&args);
+    for threads in ["1", "20"] {
+        assert_eq!(
+            f.success(&[&args[..], &["--verify-ngspice", "--threads", threads]].concat()),
+            csv
+        );
+    }
+    assert_eq!(csv.lines().count(), 5);
+    for row in csv.lines().skip(1) {
+        let values: Vec<f64> = row.split(',').map(|s| s.parse().unwrap()).collect();
+        let expected = -(values[0] / 4e-9).powi(3);
+        for value in &values[1..] {
+            assert!((value - expected).abs() < 1e-6, "{row}");
+        }
+    }
+}
+
+#[test]
+fn chained_delay_checkpoints_match_uninterrupted_samples_across_thread_counts() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "Delay and dotted hierarchy
+.subckt tap in
+R1 in t.ap 120
+C1 t.ap 0 200f
+.ends
+X.1 out tap
+Vin in 0 PWL(0 0 0.3n 1 0.6n -1 1n 0.75)
+Rload out 0 1
+.tran 7p 1n 0 9p
+.meas tran area integ v(x.1.t.ap)",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "module m(inout electrical in,out);
+analog I(out) <+ -2*absdelay(V(in),73p);
+endmodule",
+    )
+    .unwrap();
+    let run = |threads, extra: &[&str]| {
+        let out = f.run(
+            &[
+                &[
+                    "sim",
+                    "--netlist",
+                    "bench.sp",
+                    "--typed-vams",
+                    "load.vams",
+                    "--probe",
+                    "v(x.1.t.ap),v(out),i(vin)",
+                    "--profile",
+                    "--threads",
+                    threads,
+                ][..],
+                extra,
+            ]
+            .concat(),
+        );
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{log}");
+        let bits = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.split(',')
+                    .map(|x| x.parse::<f64>().unwrap().to_bits())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let cut = log
+            .split_once("saved analog checkpoint at ")
+            .map(|(_, s)| s.split_whitespace().next().unwrap().parse::<f64>().unwrap());
+        (
+            bits,
+            log_field(&log, "trajectory_hash=").to_owned(),
+            log_field(&log, "area = ").to_owned(),
+            cut,
+        )
+    };
+    let (cold, hash, area, _) = run("1", &[]);
+    assert!(cold.len() > 100 && cold.windows(2).any(|w| w[0][1] != w[1][1]));
+    let mut start = 0.;
+    for (threads, options) in [
+        (
+            "20",
+            &["--save-state", "first", "--save-at", "2.915e-10"][..],
+        ),
+        (
+            "1",
+            &[
+                "--restart",
+                "first",
+                "--save-state",
+                "second",
+                "--save-at",
+                "6.115e-10",
+            ],
+        ),
+        ("20", &["--restart", "second", "--save-state", "last"]),
+        ("1", &["--restart", "last"]),
+    ] {
+        let (rows, digest, integral, cut) = run(threads, options);
+        let i = cold.partition_point(|row| f64::from_bits(row[0]) <= start);
+        assert_eq!(rows, cold[i..]);
+        assert_eq!(digest, hash);
+        assert_eq!(integral, area);
+        if let Some(t) = cut {
+            assert!(t > start);
+            start = t;
+        }
+    }
 }

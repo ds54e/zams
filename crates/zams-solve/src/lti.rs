@@ -252,12 +252,8 @@ impl FrozenMatrix {
                 }
                 scattering.push(s);
             }
-            if i == 0 {
-                lu.factor(&values)
-            } else {
-                lu.refactor(&values).map(|_| ())
-            }
-            .map_err(|e| error(format!("AC at {hz} Hz: {e}")))?;
+            lu.factor_frequency(&values)
+                .map_err(|e| error(format!("AC at {hz} Hz: {e}")))?;
             let point = sample(i, hz, &lu, &mut work, &scattering)?;
             i += 1;
             Ok(point)
@@ -356,13 +352,32 @@ impl Circuit {
         })
     }
 
-    fn drive_rows(&self, source: &str) -> Result<(Node, Node)> {
-        let source = self
-            .core
+    fn named_drive(&self, source: &str) -> Result<(&str, usize)> {
+        self.core
             .named_sources
-            .get(&source.to_ascii_lowercase())
-            .ok_or_else(|| error(format!("unknown independent source {source}")))?;
-        Ok(self.source_rows(source.index))
+            .get_key_value(&source.to_ascii_lowercase())
+            .map(|(name, drive)| (name.as_str(), drive.index))
+            .ok_or_else(|| error(format!("unknown independent source {source}")))
+    }
+
+    fn drive_rows(&self, source: &str) -> Result<(Node, Node)> {
+        let (_, index) = self.named_drive(source)?;
+        Ok(self.source_rows(index))
+    }
+
+    /// Resolve a unit transfer or mismatch drive from the assembled circuit.
+    /// Includes sources added by a front end after parsing the SPICE deck.
+    pub fn xf_source(&self, name: &str) -> Result<XfSource> {
+        let (name, _) = self.named_drive(name)?;
+        Ok(self.source_kind(name))
+    }
+
+    fn source_kind(&self, name: &str) -> XfSource {
+        if self.core.branches.contains_key(name) {
+            XfSource::Voltage(name.to_owned())
+        } else {
+            XfSource::Current(name.to_owned())
+        }
     }
 
     pub(super) fn source_rows(&self, index: usize) -> (Node, Node) {
@@ -509,11 +524,7 @@ impl Circuit {
         let mut sources = Vec::new();
         let mut drives = Vec::new();
         for (name, source) in &self.core.named_sources {
-            sources.push(if self.core.branches.contains_key(name) {
-                XfSource::Voltage(name.clone())
-            } else {
-                XfSource::Current(name.clone())
-            });
+            sources.push(self.source_kind(name));
             drives.push(XfDrive {
                 rows: self.source_rows(source.index),
                 scale: 1.,
@@ -860,7 +871,7 @@ impl Circuit {
             for (name, device) in &self.core.sens_devices {
                 use super::sens::Device;
                 let index = match *device {
-                    Device::Resistor(i) | Device::DiodeSeries(i) => i,
+                    Device::Resistor(i) | Device::DiodeSeries(i, _) => i,
                     Device::Switch(i) => self.core.resistors.len() + i,
                     Device::Diode { index, .. } => {
                         self.core.resistors.len() + self.switches.len() + index

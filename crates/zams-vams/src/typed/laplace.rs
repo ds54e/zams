@@ -33,32 +33,96 @@ pub enum LaplaceTolerance {
     Nature(String),
 }
 
-fn tolerance(expr: &Expr, scope: Scope<'_>) -> Result<LaplaceTolerance, Diagnostic> {
+pub(crate) fn resolve_tolerance(
+    operator: &str,
+    expr: &Expr,
+    params: &Parameters,
+    nature_tolerances: &BTreeMap<String, Option<f64>>,
+) -> Result<LaplaceTolerance, Diagnostic> {
     let value = match expr {
-        Expr::Ident(name, _) if !scope.params.contains_key(name) => {
-            match scope.nature_tolerances.get(name) {
-                Some(Some(v)) => *v,
-                None if crate::lint::STANDARD_NATURES.contains(&name.as_str()) => {
-                    return Ok(LaplaceTolerance::Nature(name.clone()));
-                }
-                _ => {
-                    return Err(error(
-                        expr.span(),
-                        "unresolved Laplace tolerance or nature abstol",
-                    ))
-                }
+        Expr::Ident(name, _) if !params.contains_key(name) => match nature_tolerances.get(name) {
+            Some(Some(v)) => *v,
+            None if crate::lint::STANDARD_NATURES.contains(&name.as_str()) => {
+                return Ok(LaplaceTolerance::Nature(name.clone()));
             }
+            _ => {
+                return Err(error(
+                    expr.span(),
+                    format!("unresolved {operator} tolerance or nature abstol"),
+                ))
+            }
+        },
+        _ => {
+            fold_constant(expr, params)
+                .map_err(|span| {
+                    error(
+                        span,
+                        format!("expected a finite {operator} constant or parameter expression"),
+                    )
+                })?
+                .value
         }
-        _ => constant(expr, scope.params)?,
     };
     if value > 0. {
         Ok(LaplaceTolerance::Absolute(value))
     } else {
-        Err(error(expr.span(), "Laplace abstol must be positive"))
+        Err(error(
+            expr.span(),
+            format!("{operator} abstol must be positive"),
+        ))
     }
 }
 
 impl TypedAnalogIr {
+    /// Collect constant gains at the transfer before allocating solver
+    /// states. A Laplace call has a unique expression parent (it cannot
+    /// occur in ddx or a conditional). Keep explicit output tolerances on
+    /// the original side of any external multiplier.
+    pub fn fold_laplace_gains(&mut self) {
+        if self.laplace_bound || self.laplace_sites.is_empty() {
+            return;
+        }
+        let scale = |site: &mut LaplaceSite, k: f64| {
+            if k == 0.
+                || !site.numerator.iter().all(|&x| {
+                    let y = x * k;
+                    y.is_finite() && (x == 0. || y != 0.)
+                })
+            {
+                return false;
+            }
+            for x in &mut site.numerator {
+                *x *= k;
+            }
+            true
+        };
+        let mut scaled = self.scaled_operands();
+        for (slot, factor) in scaled.iter_mut().enumerate() {
+            let Some((k, arg)) = *factor else {
+                continue;
+            };
+            let Op::Laplace(index) = self.ops[arg].0 else {
+                continue;
+            };
+            let site = &mut self.laplace_sites[index];
+            if site.tolerance.is_none() && scale(site, k) {
+                self.ops[arg].0 = Op::Constant(0.);
+                self.ops[slot].0 = Op::Laplace(index);
+                site.output = slot;
+                // A surrounding filter can read this slot as its input.
+                *factor = None;
+            }
+        }
+        for site in &mut self.laplace_sites {
+            while let Some((k, arg)) = scaled[site.input] {
+                if !scale(site, k) {
+                    break;
+                }
+                site.input = arg;
+            }
+        }
+    }
+
     /// Bind a Laplace partition to solver unknowns. Supply one terminal per typed
     /// node. In site order, `allocate` supplies a launch and then an output for
     /// each transfer function. The IR stamps -input on the launch row and reads
@@ -170,48 +234,12 @@ impl TypedAnalogIr {
         scope: Scope<'_>,
         span: Span,
     ) -> Result<Parts, Diagnostic> {
-        let (input, num, den, tol) = match args {
-            [u, n, d] => (u, n, d, None),
-            [u, n, d, t] => (u, n, d, Some(t)),
-            _ => {
-                return Err(error(
-                    span,
-                    format!("expected {name}(input, numerator, denominator [, abstol])"),
-                ))
-            }
-        };
-        let mut numerator = polynomial(
-            num,
-            matches!(name, "laplace_zp" | "laplace_zd"),
-            scope.params,
-        )?;
-        let denominator = polynomial(
-            den,
-            matches!(name, "laplace_zp" | "laplace_np"),
-            scope.params,
-        )?;
-        if denominator.last() == Some(&0.) {
-            return Err(error(
-                den.span(),
-                "zero highest Laplace denominator coefficient",
-            ));
-        }
-        while numerator.len() > 1 && numerator.last() == Some(&0.) {
-            numerator.pop();
-        }
-        if numerator.len() > denominator.len() {
-            return Err(error(
-                num.span(),
-                "Laplace numerator degree exceeds denominator degree",
-            ));
-        }
-        if denominator.starts_with(&[0., 0.]) {
-            return Err(error(
-                den.span(),
-                "Laplace supports at most one origin pole",
-            ));
-        }
-        let tolerance = tol.map(|t| tolerance(t, scope)).transpose()?;
+        let LaplaceArgs {
+            input,
+            numerator,
+            denominator,
+            tolerance,
+        } = resolve_laplace(name, args, span, scope.params, scope.nature_tolerances)?;
         let input = self.lower_expr(input, scope)?.scalar_arg(input.span())?;
         let output = self.emit(Op::Laplace(self.laplace_sites.len()), span);
         self.laplace_sites.push(LaplaceSite {
@@ -224,6 +252,65 @@ impl TypedAnalogIr {
         });
         Ok(Parts::scalar(output, false))
     }
+}
+
+pub(crate) struct LaplaceArgs<'a> {
+    input: &'a Expr,
+    numerator: Vec<f64>,
+    denominator: Vec<f64>,
+    pub(crate) tolerance: Option<LaplaceTolerance>,
+}
+
+// Validate at the use site in both lowerings, after instance overrides.
+pub(crate) fn resolve_laplace<'a>(
+    name: &str,
+    args: &'a [Expr],
+    span: Span,
+    params: &Parameters,
+    nature_tolerances: &BTreeMap<String, Option<f64>>,
+) -> Result<LaplaceArgs<'a>, Diagnostic> {
+    let (input, num, den, tol) = match args {
+        [u, n, d] => (u, n, d, None),
+        [u, n, d, t] => (u, n, d, Some(t)),
+        _ => {
+            return Err(error(
+                span,
+                format!("expected {name}(input, numerator, denominator [, abstol])"),
+            ))
+        }
+    };
+    let mut numerator = polynomial(num, matches!(name, "laplace_zp" | "laplace_zd"), params)?;
+    let denominator = polynomial(den, matches!(name, "laplace_zp" | "laplace_np"), params)?;
+    if denominator.last() == Some(&0.) {
+        return Err(error(
+            den.span(),
+            "zero highest Laplace denominator coefficient",
+        ));
+    }
+    while numerator.len() > 1 && numerator.last() == Some(&0.) {
+        numerator.pop();
+    }
+    if numerator.len() > denominator.len() {
+        return Err(error(
+            num.span(),
+            "Laplace numerator degree exceeds denominator degree",
+        ));
+    }
+    if denominator.starts_with(&[0., 0.]) {
+        return Err(error(
+            den.span(),
+            "Laplace supports at most one origin pole",
+        ));
+    }
+    let tolerance = tol
+        .map(|t| resolve_tolerance("Laplace", t, params, nature_tolerances))
+        .transpose()?;
+    Ok(LaplaceArgs {
+        input,
+        numerator,
+        denominator,
+        tolerance,
+    })
 }
 
 fn constant(expr: &Expr, params: &Parameters) -> Result<f64, Diagnostic> {

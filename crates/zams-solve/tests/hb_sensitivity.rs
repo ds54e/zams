@@ -441,3 +441,85 @@ fn check_constant_tangent(c: Circuit, out: Node, gain: f64) -> Result<()> {
     bitwise(&one.1, &twenty.1);
     Ok(())
 }
+
+#[test]
+fn spectre_mos1_geometry_and_gate_bias_across_analyses() -> Result<()> {
+    use zams_solve::{linear::Backend, parse_netlist};
+    let build = |w: f64, l: f64| {
+        parse_netlist(&format!(
+            "simulator lang=spectre
+model nch mos1 type=n vto=0.5 kp=100u lambda=0 is=0 gmin=0 cgdo=1n
+fet (d g 0 0) nch w={w} l={l} m=2
+simulator lang=spice
+Vd d 0 1
+Vg g 0 SIN(1 0.1 1G) AC 1"
+        ))
+    };
+    let (w, l) = (2e-6, 1e-6);
+    let c = build(w, l)?;
+    let output = (c.branch("vd").unwrap(), GROUND);
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        Ok([
+            c.dc_sensitivity(output, &Backend::Auto)?,
+            c.ac_sensitivity(&[1e9, 2e9], output, &Backend::Auto)?,
+            c.hb_sensitivities(&c.harmonic_balance(1e9, 4)?, &[0, 1], output)?,
+        ])
+    };
+    let tables = run(1)?;
+    for (a, b) in tables.iter().zip(run(20)?) {
+        bitwise(a, &b);
+    }
+    let [dc, ac, hb] = &tables;
+    check(dc, "vg.dc", 1., Z::new(-2e-4, 0.));
+    check(ac, "vg.dc", 1., Z::new(-4e-4, 0.));
+    for (name, value, dw, dl) in [("fet.w", w, w * 1e-5, 0.), ("fet.l", l, 0., l * 1e-5)] {
+        let solve = |sign: f64| -> Result<_> {
+            let c = build(w + sign * dw, l + sign * dl)?;
+            let i = c.branch("vd").unwrap().0;
+            let bias = c.dc(0., &Backend::Auto)?[i];
+            let phasor = c.map_ac_frequencies(&[1e9], None, 1, &Backend::Auto, |p| p.x[i])?[0];
+            let orbit = c.harmonic_balance(1e9, 4)?;
+            Ok([
+                Z::new(bias, 0.),
+                phasor,
+                orbit.harmonics[0][i],
+                orbit.harmonics[1][i],
+            ])
+        };
+        let (hi, lo) = (solve(1.)?, solve(-1.)?);
+        for (i, (table, point)) in [(dc, 0), (ac, 0), (hb, 0), (hb, 1)].into_iter().enumerate() {
+            check_point(
+                table,
+                point,
+                name,
+                value,
+                (hi[i] - lo[i]) * (0.5 / (dw + dl)),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn front_end_mos1_without_a_name_uses_its_device_index() -> Result<()> {
+    use zams_solve::{linear::Backend, Mos1, MosType};
+    let deck = parse_spice_str("front end devices\nVd d 0 1\nVg g 0 SIN(1 0.1 1meg)", None)?;
+    let mut b = unsafe { deck.circuit_builder()? };
+    let mut mos = Mos1::new(MosType::Nmos, b.node("d"), b.node("g"), GROUND, GROUND);
+    mos.vth = 0.5;
+    mos.lambda = 0.;
+    let first = b.mos1(mos.clone());
+    mos.w *= 2.;
+    let second = b.mos1(mos);
+    let c = b.build()?;
+    let output = (c.branch("vd").unwrap(), GROUND);
+    let dc = c.dc_sensitivity(output, &Backend::Auto)?;
+    let hb = c.hb_sensitivity(&c.harmonic_balance(1e6, 4)?, 0, output)?;
+    for (i, w) in [(first, 10e-6), (second, 20e-6)] {
+        let label = format!("mos1[{i}].w");
+        check(&dc, &label, w, Z::new(-12.5, 0.));
+        check(&hb, &label, w, Z::new(-12.75, 0.));
+    }
+    Ok(())
+}

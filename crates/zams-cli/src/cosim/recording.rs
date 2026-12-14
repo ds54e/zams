@@ -76,11 +76,12 @@ impl Circuit<'_> {
             let fill = |at, values: &mut [f64]| {
                 let settled = segment.right_limit.filter(|_| at == segment.end);
                 let u = segment.fraction(at);
-                for &(col, node) in &columns[group] {
-                    values[col] = match settled {
-                        Some(x) => zams_solve::voltage(x, node),
-                        None => segment.step.node_at(node, u),
-                    };
+                let voltage = |node| match settled {
+                    Some(x) => zams_solve::voltage(x, node),
+                    None => segment.step.node_at(node, u),
+                };
+                for &(col, [p, n]) in &columns[group] {
+                    values[col] = voltage(p) - voltage(n);
                 }
             };
             // Segments arrive in end-time order. All pending observations fit

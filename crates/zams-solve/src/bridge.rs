@@ -233,7 +233,15 @@ struct Timeline {
     rollbacks: u64,
 }
 impl Timeline {
-    fn new(sim: Simulator, tick_sec: f64, capacity: usize, origin: PhysTime) -> Result<Self> {
+    fn new(mut sim: Simulator, tick_sec: f64, capacity: usize, origin: PhysTime) -> Result<Self> {
+        // A zero-gain floor must see the same cell cuts and history restarts
+        // as the noisy run, including during replay of evicted dense steps.
+        if sim.config.noise_scale == 0.
+            && sim.config.white_noise_seed.is_some()
+            && sim.config.noise_fmax.is_some()
+        {
+            sim.config.keep_noise_clock = true;
+        }
         sim.config.check_norton_slope(&sim.circuit)?;
         if !(tick_sec.is_finite() && tick_sec > 0.) || capacity < 2 || sim.time != 0. {
             return Err(error(
@@ -345,8 +353,7 @@ impl Timeline {
     }
 
     fn noise_stop(&self) -> Option<PhysTime> {
-        self.stop
-            .filter(|_| self.sim.config.noise_scale != 0. && self.sim.config.noise_fmax.is_some())
+        self.stop.filter(|_| self.sim.config.noise_clock_enabled())
     }
 
     fn physical(&self, t: f64) -> Result<PhysTime> {
@@ -367,7 +374,19 @@ impl Timeline {
         if let Some(stop) = stop.filter(|&s| t == self.seconds(s)) {
             return Ok(stop);
         }
-        let offset = if receiver {
+        // Project clock edges by cell number. Converting the rounded
+        // product in seconds back to ticks can miss even an exact half tick.
+        let clock = self
+            .sim
+            .config
+            .noise_fmax
+            .filter(|_| !receiver && self.sim.config.noise_clock_enabled());
+        let edge = clock.and_then(|fmax| {
+            crate::noise::NoiseCell::edge_index(t, 0.5 / fmax).map(|i| (i, 2. * fmax))
+        });
+        let offset = if let Some((index, hz)) = edge {
+            PhysTime::from_clock_edge(index, hz, self.tick_sec)?
+        } else if receiver {
             PhysTime::receiver_offset(t, self.tick_sec)?
         } else {
             PhysTime::from_sec(t, self.tick_sec)?
@@ -2429,6 +2448,82 @@ impl AmsBridge for AnalogSolverBridge {
 mod invalidation_tests {
     use super::*;
     use crate::{parse_netlist, Config, Node};
+
+    #[test]
+    fn quiet_noise_cells_land_on_exact_half_ticks() -> Result<()> {
+        let run = |osdi_workers| -> Result<_> {
+            let circuit = parse_netlist("V1 in 0 1\nR1 in out 1\nC1 out 0 1p")?;
+            let config = Config {
+                adaptive: false,
+                initial_step: 1e-11,
+                max_step: 1e-11,
+                white_noise_seed: Some(37),
+                noise_scale: 0.,
+                noise_fmax: Some(400e9),
+                osdi_workers,
+                ..Default::default()
+            };
+            let sim = Simulator::new(circuit, config, vec![], true)?;
+            let mut bridge = AnalogSolverBridge::new(sim, 100e-15, 4)?;
+            let stop = PhysTime::at(SvTick(100));
+            bridge.stop_at(stop)?;
+            let mut mesh = vec![];
+            bridge.seal_with_dense(stop, 0, |s| mesh.push(s.end))?;
+            assert_eq!(mesh.len(), 8);
+            assert_eq!(mesh[0].tick_rn()?, SvTick(13));
+            for (i, &at) in mesh.iter().enumerate() {
+                assert_eq!(at, PhysTime((i + 1) as u128 * 25 * HALF_TICK));
+            }
+            Ok((mesh, bridge.committed_trajectory_hash()))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_clock_and_fractional_corners_share_one_mesh_mark() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let mut builder = CircuitBuilder::new();
+        let n = builder.node("n");
+        let tick = 1e-12;
+        let corner = 28e-12 + 0.5e-12;
+        assert_ne!(corner, 57. * (0.5 / 1e12));
+        builder.voltage(
+            n,
+            GROUND,
+            Source::Pwl(vec![
+                (0., 0.),
+                ((11.5_f64 * tick).next_down(), 1.),
+                (corner, 0.),
+            ]),
+        );
+        let circuit = builder.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                adaptive: false,
+                initial_step: tick,
+                max_step: tick,
+                white_noise_seed: Some(37),
+                noise_scale: 0.,
+                noise_fmax: Some(1e12),
+                osdi_workers,
+                ..Default::default()
+            };
+            let sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+            let mut bridge = AnalogSolverBridge::new(sim, tick, 4)?;
+            let stop = PhysTime::at(SvTick(32));
+            bridge.stop_at(stop)?;
+            let mut mesh = vec![];
+            bridge.seal_with_dense(stop, 0, |s| mesh.push((s.end, s.step.last[n.0].to_bits())))?;
+            assert_eq!(mesh.len(), 64);
+            for (i, &(at, _)) in mesh.iter().enumerate() {
+                assert_eq!(at, PhysTime((i + 1) as u128 * HALF_TICK));
+            }
+            Ok((mesh, bridge.committed_trajectory_hash()))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
 
     #[test]
     fn interior_seal_survives_successor_invalidation() -> Result<()> {

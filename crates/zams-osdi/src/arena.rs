@@ -330,7 +330,9 @@ pub struct OsdiArena {
     combined: bool,
     chord: Option<(f64, f64, f64)>,
     junctions: Option<Box<bsim4::Junctions>>,
-    owner: Arc<()>,
+    // A cache hit uses private witness buffers. Allocate a snapshot identity
+    // only when an image can actually escape this arena.
+    owner: std::cell::OnceCell<Arc<()>>,
     epoch: u64,
     last_issued_epoch: u64,
     string_fixups: Vec<(usize, *mut c_char)>,
@@ -461,7 +463,7 @@ impl InstanceBuilder {
             combined: false,
             chord: None,
             junctions: None,
-            owner: Arc::new(()),
+            owner: Default::default(),
             epoch: 0,
             last_issued_epoch: 0,
             string_fixups: vec![],
@@ -1209,7 +1211,7 @@ impl OsdiArena {
         let mut image = StateImage::default();
         self.capture(&mut image);
         OsdiStateSnapshot {
-            owner: self.owner.clone(),
+            owner: self.owner.get_or_init(Default::default).clone(),
             image: Arc::new(image),
         }
     }
@@ -1221,14 +1223,14 @@ impl OsdiArena {
         let mut image = StateImage::default();
         self.capture_states(&mut image);
         OsdiStateSnapshot {
-            owner: self.owner.clone(),
+            owner: self.owner.get_or_init(Default::default).clone(),
             image: Arc::new(image),
         }
     }
 
     /// Refresh a replay image, reusing its buffers when no clone holds them.
     pub fn snapshot_states_into(&self, dest: &mut OsdiStateSnapshot) {
-        if Arc::ptr_eq(&self.owner, &dest.owner)
+        if self.owns(dest)
             && let Some(image) = Arc::get_mut(&mut dest.image)
         {
             self.capture_states(image);
@@ -1276,8 +1278,13 @@ impl OsdiArena {
             }
         }
     }
+    fn owns(&self, image: &OsdiStateSnapshot) -> bool {
+        self.owner
+            .get()
+            .is_some_and(|id| Arc::ptr_eq(id, &image.owner))
+    }
     pub fn restore(&mut self, image: &OsdiStateSnapshot) -> Result<()> {
-        if !Arc::ptr_eq(&self.owner, &image.owner) {
+        if !self.owns(image) {
             return Err(OsdiError::LayoutMismatch(
                 "snapshot belongs to another arena".into(),
             ));

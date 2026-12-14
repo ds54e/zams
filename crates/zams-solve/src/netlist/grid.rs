@@ -4,6 +4,7 @@ use crate::{error, Result};
 
 pub struct SweepGrid {
     axes: Vec<(String, Vec<f64>)>,
+    pub(super) source_steps: Vec<String>,
     points: usize,
     scalar_temperature: Option<String>,
 }
@@ -11,6 +12,7 @@ impl Default for SweepGrid {
     fn default() -> Self {
         Self {
             axes: Vec::new(),
+            source_steps: Vec::new(),
             points: 1,
             scalar_temperature: None,
         }
@@ -47,21 +49,23 @@ impl SweepGrid {
             self.scalar_temperature = Some(args.to_owned());
             return Ok(false);
         }
-        let (name, values) = if temp {
+        let (name, values, bare) = if temp {
             (
                 "temp",
                 words
                     .iter()
                     .map(|s| number(s))
                     .collect::<Result<Vec<_>>>()?,
+                false,
             )
         } else {
             let (scale, words) = match words.as_slice() {
                 [scale @ ("dec" | "oct" | "lin"), rest @ ..] => (*scale, rest),
                 words => ("", words),
             };
-            let words = words.strip_prefix(&["param"]).unwrap_or(words);
-            let (name, grid) = words
+            let param = words.strip_prefix(&["param"]);
+            let (name, grid) = param
+                .unwrap_or(words)
                 .split_first()
                 .ok_or_else(|| error("missing .step parameter"))?;
             let values = match grid {
@@ -101,7 +105,7 @@ impl SweepGrid {
                     ))
                 }
             };
-            (*name, values)
+            (*name, values, param.is_none())
         };
         if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -121,6 +125,9 @@ impl SweepGrid {
             .points
             .checked_mul(values.len())
             .ok_or_else(|| error("sweep size overflow"))?;
+        if bare && name.starts_with(['v', 'i']) {
+            self.source_steps.push(name.into());
+        }
         self.axes.push((name.into(), values));
         Ok(true)
     }

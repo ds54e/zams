@@ -90,6 +90,9 @@ struct Guard {
 }
 
 struct Step {
+    // A prescribed slope change can project the algebraic current at fixed
+    // charge. The preceding window must retain its incoming endpoint.
+    outgoing: Option<Point>,
     older: Option<Point>,
     moving_older: bool,
     interpolation: Option<Point>,
@@ -290,7 +293,9 @@ impl CellTape {
         });
         let (s, edges) = sim.step(end)?;
         let index = self.path.events.len();
-        if !Arc::ptr_eq(&s.first, &segment.last().x) {
+        let source_corner = ledger && c.capacitive_source_corner(s.start);
+        let projected = !Arc::ptr_eq(&s.first, &segment.last().x);
+        if projected && !(source_corner && sim.circuit.same_devices(c)) {
             // A left-endpoint cascade has no isolated root on this step.
             return Err(CellError::PathChanged(index));
         }
@@ -311,16 +316,40 @@ impl CellTape {
             start,
             end: t,
             method,
-            stage,
+            mut stage,
             middle,
             last,
-            ..
+            first,
         } = s;
+        let outgoing = if projected {
+            Some(Point { t: start, x: first })
+        } else if source_corner
+            && !sim.config.adaptive
+            && method == Method::BackwardEuler
+            && !c.traits().nl_charge
+        {
+            // Fixed Euler restarts only need charge for the solve. Rebuild
+            // the chord from the right-hand current for quadrature as well.
+            let x = c.solve_consistent_ic_at_jump(start, &first, &sim.config.backend)?;
+            for ((mid, a), b) in stage.iter_mut().zip(&x).zip(last.iter()) {
+                *mid = 0.5 * (a + b);
+            }
+            Some(Point {
+                t: start,
+                x: x.into(),
+            })
+        } else {
+            None
+        };
         let moving_older = segment.steps.last().is_some_and(|s| s.moving_start);
         // Multistep dense output may be linear or slope-limited. Reconstruct
         // from its true previous endpoint when evaluating a smooth defect.
         let interpolation = if ledger && matches!(method, Method::Gear2 | Method::SpiceTrap) {
-            previous.clone()
+            segment
+                .steps
+                .last()
+                .and_then(|s| s.outgoing.clone())
+                .or_else(|| previous.clone())
         } else {
             None
         }
@@ -331,6 +360,7 @@ impl CellTape {
             })
         });
         segment.steps.push(Step {
+            outgoing,
             older: previous.filter(|_| method == Method::Gear2),
             moving_older,
             method,
@@ -563,7 +593,7 @@ impl CellTape {
                 };
                 let older = reverse_step(
                     segment,
-                    start,
+                    step.outgoing.as_ref().unwrap_or(start),
                     step,
                     &mut rhs,
                     &mut time_bar,

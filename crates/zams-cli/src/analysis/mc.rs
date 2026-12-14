@@ -140,7 +140,7 @@ impl Distribution {
         };
         let seed = flags
             .get("--seed")
-            .map(|s| s.parse::<u64>())
+            .map(|s| crate::integer::<u64>(s))
             .transpose()
             .map_err(|_| "--seed requires an unsigned 64-bit integer")?
             .unwrap_or(0);
@@ -182,7 +182,8 @@ pub(super) fn run(
     let source = distribution
         .source
         .as_ref()
-        .map(|(s, _, _)| deck.name(s).to_owned());
+        .map(|(s, _, _)| deck.element_name(s).map(str::to_owned))
+        .transpose()?;
     // A device row is already bound before the trial, even for probe-only
     // MC. Compare resolved source identities, not synthesized column names.
     if let Some(name) = &source {
@@ -214,7 +215,9 @@ pub(super) fn run(
                     .dc
                     .iter()
                     .chain(&die.dc2)
-                    .any(|dc| name.eq_ignore_ascii_case(&dc.source))
+                    .map(|dc| &dc.source)
+                    .chain(die.dc_list.iter().map(|list| &list.source))
+                    .any(|axis| name.eq_ignore_ascii_case(axis))
             {
                 return Err(format!("MC --source {name} is also the .dc sweep axis").into());
             }
@@ -234,9 +237,7 @@ pub(super) fn run(
                         set_sample(&mut die, name, value)?;
                     }
                     if analysis == "dc" {
-                        if let Some(sweep) = die.dc.clone() {
-                            die.set_dc_source(&sweep.source, sweep.start)?;
-                        }
+                        die.set_dc_start()?;
                     }
                     let c = die.circuit()?;
                     Ok((die, c))

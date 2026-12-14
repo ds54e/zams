@@ -24,23 +24,16 @@ pub(super) fn run(
     let mut terminals = [[GROUND; 2]; 2]; // [return/drive][leg]
     let mut branches = [GROUND; 2];
     for (leg, &name) in probes.iter().enumerate() {
-        let element = deck
-            .elements()
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name) && e.kind == 'v')
+        let (_, _, pins) = deck
+            .independent_sources()
+            .find(|(id, voltage, _)| *voltage && id.eq_ignore_ascii_case(name))
             .ok_or_else(|| format!("unknown independent voltage probe {name}"))?;
-        let dc = match element.args.as_slice() {
-            [v] => Some(v),
-            [dc, v] if dc.eq_ignore_ascii_case("dc") => Some(v),
-            _ => None,
+        let [p, n] = pins else {
+            return Err(format!("voltage probe {name} requires two terminals").into());
         };
-        if dc.and_then(|v| crate::expr::scalar(v).ok()) != Some(0.) {
-            return Err(format!("STB probe {name} must be a zero-volt source").into());
-        }
         branches[leg] = builder.lookup_branch(name)?;
-        for (side, nodes) in terminals.iter_mut().enumerate() {
-            nodes[leg] = builder.node(&element.nodes[side]);
-        }
+        terminals[0][leg] = builder.node(p);
+        terminals[1][leg] = builder.node(n);
     }
     let ports = terminals.concat();
     if ports
@@ -61,17 +54,63 @@ pub(super) fn run(
     }
     let circuit = deck.finish_circuit(builder)?;
     deck.resistances(&circuit)?.check_implicit_dc(&circuit)?;
+    // An empty sweep runs the solver's STB probe checks (including the
+    // waveform at t=0 and branch users) without requiring a single-leg gain.
+    for probe in probes {
+        circuit.stb_sweep_with_workers(&[], probe, workers, &Backend::Auto)?;
+    }
 
     // Only retain return voltage, drive voltage and branch current per leg.
-    let sweep = |source: &str| {
-        circuit.map_ac_frequencies(frequencies, Some(source), workers, &Backend::Auto, |ac| {
-            [terminals[0], terminals[1], branches].map(|nodes| nodes.map(|n| ac.x[n.0]))
-        })
+    let solve = |frequencies: &[f64]| {
+        let sweep = |source: &str| {
+            circuit.map_ac_frequencies(frequencies, Some(source), workers, &Backend::Auto, |ac| {
+                [terminals[0], terminals[1], branches].map(|nodes| nodes.map(|n| ac.x[n.0]))
+            })
+        };
+        let excite = |[plus, minus]: [&str; 2]| -> Result<_> { Ok([sweep(plus)?, sweep(minus)?]) };
+        let voltage = excite(probes)?;
+        let return_current = excite(currents[0])?;
+        let drive_current = excite(currents[1])?;
+        let mut points = Vec::with_capacity(frequencies.len());
+        for (i, &hz) in frequencies.iter().enumerate() {
+            let mut gains = [Z::default(); 2];
+            let mut conversion = [0.; 2];
+            for (mode, sign) in [-1., 1.].into_iter().enumerate() {
+                // One 1/sqrt(2) from each orthonormal transform, on the input
+                // and the readout. Superposition never opens the opposite probe.
+                let project = |[plus, minus]: &[Vec<[[Z; 2]; 3]>; 2], output_sign: f64| -> [Z; 3] {
+                    let read = |v: [Z; 2]| v[0] + v[1] * output_sign;
+                    std::array::from_fn(|field| {
+                        (read(plus[i][field]) + read(minus[i][field]) * sign) * 0.5
+                    })
+                };
+                let [vr, vd, iv] = project(&voltage, sign);
+                let [_, _, ir] = project(&return_current, sign);
+                let [_, shorted_voltage, id] = project(&drive_current, sign);
+                // Tian's three experiments on the effective two-port. The
+                // determinant term is det(Y)/sum(Y)^2, with ports shorted for
+                // the two current injections. Read both branch responses to
+                // avoid recovering a small current by subtracting it from one.
+                let twice_det = iv * shorted_voltage * -2.;
+                let diagonal = id * vd + ir * vr + twice_det;
+                let cross = (vr * id + vd * ir) * -1. - twice_det;
+                gains[mode] = cross / diagonal;
+                if !gains[mode].is_finite() {
+                    return Err(format!("non-finite STB gain at {hz} Hz").into());
+                }
+                conversion[mode] = project(&voltage, -sign)[1].abs();
+                if !conversion[mode].is_finite() {
+                    return Err(format!("non-finite mode conversion at {hz} Hz").into());
+                }
+            }
+            points.push(PhasePoint {
+                frequency_hz: hz,
+                gains,
+                extra: conversion,
+            });
+        }
+        Ok(points)
     };
-    let excite = |[plus, minus]: [&str; 2]| -> Result<_> { Ok([sweep(plus)?, sweep(minus)?]) };
-    let voltage = excite(probes)?;
-    let return_current = excite(currents[0])?;
-    let drive_current = excite(currents[1])?;
     let mut columns = vec!["frequency_hz".to_owned()];
     for mode in ["dm", "cm"] {
         columns.extend(STB_COLUMNS.map(|c| format!("{mode}_{c}")));
@@ -80,41 +119,27 @@ pub(super) fn run(
     table.columns(columns)?;
     let mut traces = [StabilityTrace::default(), StabilityTrace::default()];
     let mut worst = (0., 0., "");
-    for (i, &hz) in frequencies.iter().enumerate() {
-        let mut row = hz.to_string();
-        let mut conversion = [0.; 2];
-        for (mode, sign) in [-1., 1.].into_iter().enumerate() {
-            // One 1/sqrt(2) from each orthonormal transform, on the input
-            // and the readout. Superposition never opens the opposite probe.
-            let project = |[plus, minus]: &[Vec<[[Z; 2]; 3]>; 2], output_sign: f64| -> [Z; 3] {
-                let read = |v: [Z; 2]| v[0] + v[1] * output_sign;
-                std::array::from_fn(|field| {
-                    (read(plus[i][field]) + read(minus[i][field]) * sign) * 0.5
-                })
-            };
-            let [vr, vd, iv] = project(&voltage, sign);
-            let [_, _, ir] = project(&return_current, sign);
-            let [_, shorted_voltage, id] = project(&drive_current, sign);
-            // Tian's three experiments on the effective two-port. The
-            // determinant term is det(Y)/sum(Y)^2, with ports shorted for
-            // the two current injections. Read both branch responses to
-            // avoid recovering a small current by subtracting it from one.
-            let twice_det = iv * shorted_voltage * -2.;
-            let diagonal = id * vd + ir * vr + twice_det;
-            let cross = (vr * id + vd * ir) * -1. - twice_det;
-            let fields = traces[mode].fields(hz, cross / diagonal, table.json)?;
-            write!(row, ",{fields}")?;
-            conversion[mode] = project(&voltage, -sign)[1].abs();
-            if !conversion[mode].is_finite() {
-                return Err(format!("non-finite mode conversion at {hz} Hz").into());
+    phase_batch(frequencies, None, solve, |point, requested| {
+        if !requested {
+            for (trace, gain) in traces.iter_mut().zip(point.gains) {
+                trace.unwrap_phase(gain);
             }
+            return Ok(());
+        }
+        let hz = point.frequency_hz;
+        let conversion = point.extra;
+        let mut row = hz.to_string();
+        for (mode, trace) in traces.iter_mut().enumerate() {
+            let fields = trace.fields(hz, point.gains[mode], table.json)?;
+            write!(row, ",{fields}")?;
             if conversion[mode] > worst.0 {
                 worst = (conversion[mode], hz, ["DM to CM", "CM to DM"][mode]);
             }
         }
         write!(row, ",{},{}", conversion[0], conversion[1])?;
         table.row(&row);
-    }
+        Ok(())
+    })?;
     if worst.0 > 0.1 {
         writeln!(
             table.diagnostics,

@@ -793,6 +793,50 @@ fn hb_pac_cli_reports_zero_conversion_and_rejects_a_late_alias_atomically() {
 }
 
 #[test]
+fn hb_ip3_decimal_sweep_cannot_infer_cubic_slope_from_roundoff() {
+    let bench = Bench::new();
+    let deck = "Cubic and fifth-order amplifier
+P1 in 0 port=1
+Rin in 0 50
+P2 out 0 port=2
+Bamp internal 0 V=v(in)+0.001*v(in)*v(in)*v(in)+v(in)*v(in)*v(in)*v(in)*v(in)
+Rout internal out 50
+.end";
+    let run = |start| {
+        bench.analysis(
+            "rf",
+            "mix.sp",
+            deck,
+            &[
+                "--engine",
+                "hb",
+                "--rs",
+                "50",
+                "--rl",
+                "50",
+                "--f1",
+                "1meg",
+                "--ip3",
+                "1.25meg",
+                "--start-dbm",
+                start,
+                "--stop-dbm",
+                "-1",
+                "--step-db",
+                "0.6",
+            ],
+        )
+    };
+    // The fifth-order term dominates throughout this range.
+    let out = run("-13");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no resolved small-signal cubic"));
+    // At low drive, 3/4 * 0.001 * Vpeak² = 1 at the extrapolated intercept.
+    let iip3 = csv(&success(run("-50")))[0][3];
+    assert!((iip3 - 41.25).abs() < 0.05, "{iip3}");
+}
+
+#[test]
 fn hb_ip3_accounts_for_the_output_network_at_the_im3_frequency() {
     let bench = Bench::new();
     let f1 = 16_777_216.;

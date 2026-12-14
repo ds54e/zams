@@ -168,6 +168,47 @@ fn run_zero_matches_standalone_and_batch_bytes_match_across_backends() {
 }
 
 #[test]
+fn default_noise_draws_distinguish_trial_and_cell() {
+    let b = bench();
+    // A resistor to ground has no memory. Sample the middle of each 10 ps
+    // noise cell so the voltage directly measures that cell's held current.
+    b.put(
+        "dut.sp",
+        "noise matrix
+Rnoise out 0 1k
+Cpad pad 0 10f
+Vdd vdd 0 1
+Vdie die 0 1
+.tran 1p 40p
+.meas tran c0 find v(out) at=5p
+.meas tran c1 find v(out) at=15p
+.meas tran c2 find v(out) at=25p
+.meas tran c3 find v(out) at=35p
+.end",
+    );
+    let flags = ["--noise-fmax", "50g", "--probe", "v(out)"];
+    let csv = success(mc(&b, "4", "2", &flags));
+    let draws: Vec<Vec<f64>> = csv
+        .lines()
+        .skip(1)
+        .map(|row| {
+            row.split(',')
+                .skip(3)
+                .take(4)
+                .map(|v| v.parse().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(draws.len(), 4);
+    for i in 1..4 {
+        for j in 0..i {
+            assert_ne!(draws[i][j], draws[j][i], "{csv}");
+            assert_ne!(draws[i][i], draws[j][j], "{csv}");
+        }
+    }
+}
+
+#[test]
 fn deck_noise_stream_is_independent_of_parameter_draws() {
     let b = bench();
     b.put(
@@ -571,4 +612,33 @@ fn qualified_source_checks_hierarchical_and_island_owners() {
     b.put("die.sp", "second die\nVdd vdd 0 1");
     let csv = success(mc(&b, "1", "1", &flags));
     assert!(csv.contains("0,0.75,ok,0.75,"), "{csv}");
+}
+
+#[test]
+fn final_voltage_probes_preserve_case_and_differential_columns() {
+    let b = bench();
+    let flags = [
+        "--sv-backend",
+        "icarus",
+        "--probe",
+        "V(VDD),v(die),v(VDD,die),d(drive)",
+    ];
+    let output = success(b.run(&[&["cosim"][..], INPUT, &flags].concat()));
+    let value = |label| {
+        output
+            .lines()
+            .filter_map(|s| s.split_once(" = "))
+            .find(|(name, _)| *name == label)
+            .unwrap()
+            .1
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert_eq!(value("V(VDD)"), 1.);
+    assert_eq!(value("v(VDD,die)"), 1. - value("v(die)"));
+    let csv = success(mc(&b, "1", "1", &flags));
+    assert!(
+        csv.starts_with("run,status,V(VDD),v(die),\"v(VDD,die)\",d(drive),peak,"),
+        "{csv}"
+    );
 }

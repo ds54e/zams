@@ -10,7 +10,9 @@
 //! [`WaveState::advance`] integrates with the actual interval length. At fixed
 //! port count each midpoint update is linear in the pole count. Delayed input
 //! edges subdivide the interval; the output is its mean power wave.
-//! [`crate::CircuitBuilder::passive_nport`] connects the same law to MNA.
+//! [`crate::CircuitBuilder::passive_nport`] connects the model to MNA.
+//! For undelayed resonant nports, MNA uses trapezoidal endpoint waves
+//! with a common bilinear map, prewarped for a lone conjugate pole pair.
 //! In noise and RF port sweeps the model emits correlated power waves with
 //! one-sided covariance `k_B T (I - S S^H)` at the circuit temperature.
 //! Simulator snapshots share delay cells. Each branch prunes its history at
@@ -109,7 +111,7 @@ impl PassiveModel {
             rlgc: None,
         };
         if let Some(line) = through {
-            model.check_delayed_passivity(line.td)?;
+            model.enforce_delayed(line.td)?;
         } else {
             model.enforce()?;
             // Collapse the two reference planes only when neither can
@@ -125,7 +127,9 @@ impl PassiveModel {
     }
 
     /// Common-pole vector fit. Supply calibrated reference-plane flight times,
-    /// or extract them from the high-frequency unwrapped phase increments.
+    /// or estimate them from high-frequency unwrapped phase increments.
+    /// Automatic fitting also tries zero delays for unresolved reflections
+    /// and keeps the smaller peak sample error after passivity enforcement.
     /// Extraction assumes the tail resolves the asymptotic group delay and
     /// adjacent phase increments are less than pi. A through-only pair
     /// identifies a total delay, split equally between its reference planes.

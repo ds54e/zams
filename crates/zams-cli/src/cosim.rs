@@ -67,7 +67,7 @@ const HELP: &str =
   --restore FILE                 Replay the saved SV prefix and resume analog simulation
   --max-step SEC                 Override the analog transient maximum step (e.g. 20n)
   --errpreset PRESET             Override the deck LTE budget: liberal, moderate or conservative
-  --probe LIST                   Final v(node), d(port), r(port) scalars, followed by .meas tran
+  --probe LIST                   Final v(node[,ref]), d(port), r(port) scalars, followed by .meas tran
   --islands [report]             Report structural components, DC rail cuts and vetoes per deck
   --profile                      Print exclusive wall times in milliseconds
   --noise-fmax HZ                Noise bandwidth (cell width = 1/(2*fmax))
@@ -84,6 +84,7 @@ Use vams entries with island, typed and top, or island, driver and module.
 Qualify nodes as island.node. The decks share a transient stop. The JSON map binds DUT ports, e.g.
   {\"vdd\":\"dd\",\"d2a\":[{\"port\":\"dac\",\"nodes\":[\"b0\",\"b1\"]}],
    \"a2d\":[{\"port\":\"cmp\",\"node\":\"out\"}],\"sample_ps\":1}
+Use probes to record nodes or V(node,ref) differences within one island.
 Use io entries with out, oe, in and node for a bidirectional pad.
 Use d2a_real, a2d_real and split io_real entries for packed [63:0] IEEE-754 ports.
 Use io_udn with port and node (scalar) or nodes (EEnet [0:N-1], N <= 256) under xezim.
@@ -349,6 +350,57 @@ impl TrialCircuitError {
     }
 }
 
+// Zero scale disables the solver's noise clock. Preserve the same cell
+// boundaries for explicit quiet runs and the jitter companion. A pulse
+// works unless the deck has its own corners near a cell boundary.
+fn quiet_clock(
+    deck: &LoadedDeck,
+    cell: f64,
+    stop: SvTick,
+    quantum: Tick,
+) -> Result<zams_solve::Source> {
+    use zams_solve::{PulseWaveform, Source};
+
+    let end = stop.0 as f64 * quantum.seconds();
+    let circuit = deck.base_builder(&deck.base, None)?.build()?;
+    // A pulse and a clock edge can differ by a few ulps yet project to
+    // one bridge timestamp. Let the real source own such corners. Only
+    // materialize the cell grid if we actually have to omit an edge.
+    let resolution = quantum.seconds() / ONE_TICK as f64;
+    let cells = (end / cell).ceil() as u64;
+    let mark = |index: u64| (index as f64 * cell, 0.);
+    let mut marks = Vec::new();
+    let mut start = 0;
+    let mut corner = circuit.next_break(0.);
+    for index in 1..=cells {
+        if corner.is_none() {
+            break;
+        }
+        let time = mark(index).0;
+        let tolerance = (8. * f64::EPSILON * time).max(resolution);
+        if corner.is_some_and(|t| t < time - tolerance) {
+            corner = circuit.next_break(time - tolerance);
+        }
+        if corner.is_some_and(|t| t <= time + tolerance) {
+            marks.extend((start..index).map(mark));
+            start = index + 1;
+        }
+    }
+    if start > 0 {
+        marks.extend((start..=cells).map(mark));
+        return Ok(Source::Pwl(marks));
+    }
+    Ok(Source::Pulse(PulseWaveform {
+        lo: 0.,
+        hi: 0.,
+        delay: 0.,
+        rise: cell,
+        width: 0.,
+        fall: cell,
+        period: 2. * cell,
+    }))
+}
+
 struct Circuit<'a> {
     island_report: Vec<u8>,
     scalars: ScalarSink<'a>,
@@ -362,7 +414,7 @@ struct Circuit<'a> {
     slot_groups: Vec<usize>,
     cross_island_rollbacks: u64,
     noisy: bool,
-    voltages: Vec<(String, (usize, Node))>,
+    voltages: Vec<(String, (usize, [Node; 2]))>,
     labels: Vec<String>,
     drives: Vec<Option<Logic>>,
     senses: Vec<Logic>,
@@ -430,8 +482,16 @@ impl<'a> Circuit<'a> {
                 format!("{}[{bit}]", port.name)
             });
         }
-        for name in &map.probes {
-            islands::observe(&mut groups, name, None)?;
+        let mut voltages = Vec::new();
+        for label in &map.probes {
+            let (p, n) = crate::deck::voltage_terminals(label)?;
+            if let Some(n) = n {
+                let (group, pair) = islands::voltage_pair(&groups, label, (p, Some(n)))?;
+                groups[group].couplings.push(pair);
+                voltages.push((format!("{p},{n}"), (group, pair)));
+            } else {
+                islands::observe(&mut groups, p, None)?;
+            }
         }
         let (rnm, real_ports) = Rnm::build(map, &mut groups, labels.len())?;
         for ((group, pad), (dd, ss, load)) in loads {
@@ -550,7 +610,6 @@ impl<'a> Circuit<'a> {
             probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
             groups: Vec::new(),
         };
-        let mut voltages = Vec::new();
         let mut resistances = Vec::new();
         let mut senses = vec![Logic::X; pads.len() - n];
         let mut solver: Option<AnalogSolverBridge> = None;
@@ -561,6 +620,16 @@ impl<'a> Circuit<'a> {
                 .contains_key("--islands")
                 .then(|| group.probes().collect::<Vec<_>>());
             voltages.extend(group.columns(i));
+            if let Some(fmax) = config.noise_fmax.filter(|_| config.noise_scale == 0.) {
+                let cell = 0.5 / fmax;
+                if cell < stop.0 as f64 * quantum.seconds() {
+                    group.builder.current(
+                        zams_solve::GROUND,
+                        zams_solve::GROUND,
+                        quiet_clock(deck, cell, stop, quantum)?,
+                    );
+                }
+            }
             let mut circuit = group
                 .builder
                 .build()
@@ -586,14 +655,14 @@ impl<'a> Circuit<'a> {
             // A real port's initial Norton stamp may close the only DC path.
             deck.validate_feedback_dc(&mut circuit, 0.)
                 .map_err(|e| TrialCircuitError(e.to_string()))?;
-            if let Some(mut rows) = report_rows {
-                rows.extend(scalars.probes.iter().filter_map(|(_, probe)| match probe {
-                    scalar::Probe::Voltage(owner, row) if *owner == i => Some(*row),
-                    _ => None,
-                }));
+            if let Some(rows) = report_rows {
                 let pairs: Vec<_> = scalars.groups[i]
                     .iter()
                     .flat_map(crate::measure::Reading::probe_pairs)
+                    .chain(scalars.probes.iter().filter_map(|(_, probe)| match probe {
+                        scalar::Probe::Voltage(owner, pair) if *owner == i => Some(*pair),
+                        _ => None,
+                    }))
                     .chain(group.couplings)
                     .chain(scalars.timing.iter().filter_map(|check| check.pair(i)))
                     .chain(
@@ -1053,8 +1122,11 @@ impl<'a> Circuit<'a> {
             Mode::Sampled => tick.0 as f64 * self.quantum.seconds(),
         };
         let mut row = vec![time];
-        for &(_, (group, node)) in &self.voltages {
-            row.push(self.bridge.solver().group_voltage_at(group, at, node)?);
+        for &(_, (group, [p, n])) in &self.voltages {
+            let solver = self.bridge.solver();
+            row.push(
+                solver.group_voltage_at(group, at, p)? - solver.group_voltage_at(group, at, n)?,
+            );
         }
         row.extend(
             self.drives
@@ -1198,11 +1270,13 @@ fn send_reply(pipe: &mut impl Write, value: &str, tick: u64, quantum: Tick) -> R
     }
 }
 
-// Translate the keyed SplitMix64 permutation so run zero maps to the base
-// seed. The permutation gives every other run a distinct full-width key.
+// The solver XORs the seed with splitmix64(cell). Advance the trial counter
+// by SplitMix's odd stride so it cannot cancel the cell counter at base zero.
+// Translation preserves the standalone stream for run zero.
 fn mix64(base: u64, run: u64) -> u64 {
-    use crate::analysis::splitmix64;
-    base ^ splitmix64(base) ^ splitmix64(base ^ run)
+    use crate::analysis::{splitmix64, SPLITMIX_GAMMA};
+    let state = base.wrapping_add(run.wrapping_mul(SPLITMIX_GAMMA));
+    base ^ splitmix64(base) ^ splitmix64(state)
 }
 
 fn configure(
@@ -1862,6 +1936,7 @@ impl Session {
         {
             let mut quiet = inputs.clone();
             for (_, _, config) in &mut quiet {
+                // The bridge keeps the noise clock and its history restarts at zero gain.
                 config.noise_scale = 0.;
             }
             Some(Circuit::new(

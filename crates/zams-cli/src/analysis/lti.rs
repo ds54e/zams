@@ -1,6 +1,6 @@
 mod diff_stb;
 use super::*;
-use zams_solve::{AcSweep, Complex64, Node, StabilityPoint, GROUND};
+use zams_solve::{AcSweep, Complex64, Node, GROUND};
 
 pub(super) fn sweep_override(flags: &Flags) -> bool {
     ["--start", "--stop", "--points", "--scale"]
@@ -458,20 +458,216 @@ pub(super) struct StabilityTrace {
     // Frequency, linear magnitude and unwrapped phase on the requested grid.
     previous: Option<(f64, f64, f64)>,
     phase: Option<f64>,
-    last_point: Option<StabilityPoint>,
+    last_point: Option<PhasePoint<1, ()>>,
 }
 
-fn needs_refinement(a: Complex64, b: Complex64) -> bool {
-    let (x, y) = (a.abs(), b.abs());
-    // At a zero the phase is undefined and unwrap_phase starts a new trace.
-    x > 0.
-        && y > 0.
-        // The directed numerator subtracts two injection responses.
-        // In reciprocal networks both gains can be just roundoff.
-        && x.max(y) > 8. * f64::EPSILON
-        && (x > 2. * y
-            || y > 2. * x
-            || (a.im.atan2(a.re) - b.im.atan2(b.re)).cos() < 15_f64.to_radians().cos())
+fn needs_refinement(
+    left: Complex64,
+    quarter: Complex64,
+    mid: Complex64,
+    right: Complex64,
+    nearby: Complex64,
+    fraction: f64,
+) -> bool {
+    let [x, y, z] = [left, mid, right].map(|gain| gain.abs());
+    let [a, b, c] = [left, mid, right].map(|gain| gain.im.atan2(gain.re));
+    let wrapped = |d: f64| d - TAU * (d / TAU).round();
+    let (first, second) = (wrapped(b - a), wrapped(c - b));
+    // Phase resets at zero. In reciprocal networks the difference of
+    // the two injection responses can also be just roundoff.
+    const NOISE: f64 = 8. * f64::EPSILON;
+    const MAX_PHASE: f64 = 15_f64.to_radians();
+    const SLOPE_TOLERANCE: f64 = 0.1_f64.to_radians();
+    let steep = |p: f64, q: f64, step: f64| {
+        p > 0. && q > 0. && p.max(q) > NOISE && (p > 2. * q || q > 2. * p || step.abs() > MAX_PHASE)
+    };
+    if steep(x, y, first) || steep(y, z, second) {
+        return true;
+    }
+    let min_gain = x.min(y).min(z);
+    if min_gain <= NOISE {
+        return false;
+    }
+    let resolution = f64::EPSILON.sqrt().max(NOISE / min_gain);
+    // Neighboring resonances can cancel the curvature at the midpoint:
+    // both half-steps and even the local derivative then look linear.
+    // Check the first half's secant at an independent, off-center point.
+    if quarter.abs() > NOISE {
+        let step = wrapped(quarter.im.atan2(quarter.re) - a);
+        if (step - first / 2.).abs() > SLOPE_TOLERANCE.max(resolution) {
+            return true;
+        }
+    }
+    // A narrow turn on a sloping background can alias both half-intervals
+    // in the same direction. Compare the secant with a local derivative at
+    // the midpoint, using arg(H(f+df)/H(f)) over a much shorter baseline.
+    // Compare in units of the small phase increment to avoid amplifying noise.
+    if fraction > 0. && nearby.abs() > NOISE {
+        let local = wrapped(nearby.im.atan2(nearby.re) - b);
+        let predicted = (first + second) * fraction;
+        if (local - predicted).abs() > resolution.max(SLOPE_TOLERANCE * fraction) {
+            return true;
+        }
+    }
+    // A narrow all-pass turn can look like a small step in the opposite
+    // direction. Adjacent resonances can also make the midpoint derivative
+    // match the full secant. Check the two half-intervals independently
+    // with the same angular tolerance, even if their slopes differ by <2x.
+    let change = (first - second).abs();
+    let curved = change > 0.5 * first.abs().max(second.abs()) || change > SLOPE_TOLERANCE;
+    // A smooth background slope can mask both the ratio and the midpoint
+    // deviation. Fit a quadratic to the three phases on [0, 1]. Its endpoint
+    // slopes are (first + second) +/- 2*(second - first). Limit the phase
+    // advance at the steepest slope over the whole interval so the quarter
+    // points can expose a narrow turn hidden in either half.
+    let peak_slope = (first + second).abs() + 2. * change;
+    peak_slope > MAX_PHASE.max(resolution) || (curved && change > resolution)
+}
+
+// Refine once for all modes. Only requested samples contribute to margin
+// brackets or diagnostics. Extra data (mode conversion) travels with the gain.
+#[derive(Clone, Copy)]
+struct PhasePoint<const N: usize, T> {
+    frequency_hz: f64,
+    gains: [Complex64; N],
+    extra: T,
+}
+
+fn phase_batch<const N: usize, T: Copy>(
+    hz: &[f64],
+    last_point: Option<PhasePoint<N, T>>,
+    solve: impl Fn(&[f64]) -> Result<Vec<PhasePoint<N, T>>>,
+    mut visit: impl FnMut(PhasePoint<N, T>, bool) -> Result<()>,
+) -> Result<()> {
+    // Seed adaptive midpoint probing across sparse intervals and the
+    // approach from DC, including resonances below the requested band.
+    const PER_DECADE: usize = 16;
+    let mut grid = Vec::new();
+    let implicit_dc = last_point.is_none() && hz.first().is_some_and(|&f| f > 0.);
+    if implicit_dc {
+        grid.push(0.);
+    }
+    let mut lo = last_point.map_or(0., |p| p.frequency_hz);
+    for &hi in hz {
+        if lo == 0. && hi > 0. {
+            grid.extend(
+                (1..=12 * PER_DECADE)
+                    .rev()
+                    .map(|i| hi * 10_f64.powf(-(i as f64) / PER_DECADE as f64))
+                    .filter(|&f| f > 0. && f < hi),
+            );
+        } else if lo > 0. {
+            // Space the extra points evenly. Anchoring a fixed ratio
+            // at one end can leave a one-ULP sliver at the other.
+            let span = hi.log10() - lo.log10();
+            let n = (span * PER_DECADE as f64).ceil() as usize;
+            for i in 1..n {
+                grid.push(10_f64.powf(lo.log10() + span * (i as f64 / n as f64)));
+            }
+        }
+        grid.push(hi);
+        lo = hi;
+    }
+    let mut points = match solve(&grid) {
+        // A loop with a pole at the origin can have no finite DC gain.
+        Err(_) if implicit_dc => solve(&grid[1..])?,
+        result => result?,
+    };
+    // In a chunked sweep the first interval starts in the previous batch.
+    let mut intervals = Vec::with_capacity(points.len());
+    if let (Some(left), Some(&right)) = (last_point, points.first()) {
+        intervals.push((left, right));
+    }
+    intervals.extend(points.windows(2).map(|w| (w[0], w[1])));
+    // Keep all hidden points together so the reciprocal-bridge
+    // roundoff fallback discards the logarithmic samples too.
+    let mut requested = hz.iter().copied().peekable();
+    let mut history = Vec::new();
+    points.retain(|point| {
+        if requested.next_if_eq(&point.frequency_hz).is_some() {
+            true
+        } else {
+            history.push(*point);
+            false
+        }
+    });
+    // Probe every midpoint: even similar endpoint gains can hide
+    // a full turn. Batch the recursive bisections by depth so each
+    // level shares one linearization across all active intervals.
+    const MAX_DEPTH: usize = 24;
+    // Always allow the initial midpoint on every sweep interval.
+    let mut budget = intervals.len() + 8192;
+    for depth in 0..=MAX_DEPTH {
+        if intervals.is_empty() {
+            break;
+        }
+        // Subtracting the two injections in a reciprocal bridge can
+        // amplify roundoff. If refinement fails and even the largest
+        // sampled gain is negligible, don't unwrap turns from that noise.
+        if (depth == MAX_DEPTH || intervals.len() > budget)
+            && last_point
+                .iter()
+                .chain(&points)
+                .chain(&history)
+                .all(|p| p.gains.iter().all(|gain| gain.abs() <= f64::EPSILON.sqrt()))
+        {
+            history.clear();
+            break;
+        }
+        let mut probes = Vec::with_capacity(3 * intervals.len());
+        for (left, right) in &intervals {
+            let (lo, hi) = (left.frequency_hz, right.frequency_hz);
+            let mid = lo + (hi - lo) / 2.;
+            if depth == MAX_DEPTH || budget == 0 || !(lo < mid && mid < hi) {
+                return Err(format!(
+                    "unresolved STB phase between {lo} and {hi} Hz: refinement limit"
+                )
+                .into());
+            }
+            budget -= 1;
+            // Keep the local step below the linewidth even at Q=10,000
+            // on the initial logarithmic grid. It may round to zero at depth.
+            probes.extend([lo + (hi - lo) / 4., mid, mid + (hi - lo) / 8192.]);
+        }
+        let mut next = Vec::new();
+        let samples = solve(&probes)?;
+        debug_assert_eq!(samples.len(), probes.len());
+        let (triples, _) = samples.as_chunks::<3>();
+        for ((left, right), &[quarter, mid, nearby]) in intervals.into_iter().zip(triples) {
+            let fraction =
+                (nearby.frequency_hz - mid.frequency_hz) / (right.frequency_hz - left.frequency_hz);
+            history.push(mid);
+            // A steep flank can be adjacent to a nearly symmetric
+            // interval spanning the peak. Probe both children again.
+            if (0..N).any(|i| {
+                needs_refinement(
+                    left.gains[i],
+                    quarter.gains[i],
+                    mid.gains[i],
+                    right.gains[i],
+                    nearby.gains[i],
+                    fraction,
+                )
+            }) {
+                if left.gains.iter().any(|gain| gain.abs() > 0.) {
+                    next.push((left, mid));
+                }
+                if right.gains.iter().any(|gain| gain.abs() > 0.) {
+                    next.push((mid, right));
+                }
+            }
+        }
+        intervals = next;
+    }
+    history.sort_by(|a, b| a.frequency_hz.total_cmp(&b.frequency_hz));
+    let mut history = history.into_iter().peekable();
+    for point in points {
+        while let Some(mid) = history.next_if(|p| p.frequency_hz < point.frequency_hz) {
+            visit(mid, false)?;
+        }
+        visit(point, true)?;
+    }
+    Ok(())
 }
 
 impl StabilityTrace {
@@ -483,134 +679,27 @@ impl StabilityTrace {
         workers: usize,
         mut emit: impl FnMut(f64, [Option<f64>; 8]),
     ) -> Result<()> {
-        // Cover sparse intervals as well as the approach from DC. A
-        // second-order all-pass has constant magnitude. With 16 intervals
-        // per decade and the mandatory midpoint, the largest log gap is
-        // 0.075. Even a centered Q=100 turn then leaves ~30 degrees of
-        // wrapped phase change, above the 15 degree refinement threshold.
-        const PER_DECADE: usize = 16;
-        let mut grid = Vec::new();
-        let implicit_dc = self.last_point.is_none() && hz.first().is_some_and(|&f| f > 0.);
-        if implicit_dc {
-            grid.push(0.);
-        }
-        let mut lo = self.last_point.map_or(0., |p| p.frequency_hz);
-        for &hi in hz {
-            if lo == 0. && hi > 0. {
-                grid.extend(
-                    (1..=12 * PER_DECADE)
-                        .rev()
-                        .map(|i| hi * 10_f64.powf(-(i as f64) / PER_DECADE as f64))
-                        .filter(|&f| f > 0. && f < hi),
-                );
-            } else if lo > 0. {
-                // Space the extra points evenly. Anchoring a fixed ratio
-                // at one end can leave a one-ULP sliver at the other.
-                let span = hi.log10() - lo.log10();
-                let n = (span * PER_DECADE as f64).ceil() as usize;
-                for i in 1..n {
-                    grid.push(10_f64.powf(lo.log10() + span * (i as f64 / n as f64)));
-                }
-            }
-            grid.push(hi);
-            lo = hi;
-        }
         let solve = |grid: &[f64]| {
-            circuit.directed_stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)
+            Ok(circuit
+                .directed_stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)?
+                .into_iter()
+                .map(|p| PhasePoint {
+                    frequency_hz: p.frequency_hz,
+                    gains: [p.return_ratio],
+                    extra: (),
+                })
+                .collect())
         };
-        let mut points = match solve(&grid) {
-            // A loop with a pole at the origin can have no finite DC gain.
-            Err(_) if implicit_dc => solve(&grid[1..])?,
-            result => result?,
-        };
-        // In a chunked sweep the first interval starts in the previous batch.
-        let mut intervals = Vec::with_capacity(points.len());
-        if let (Some(left), Some(&right)) = (self.last_point, points.first()) {
-            intervals.push((left, right));
-        }
-        intervals.extend(points.windows(2).map(|w| (w[0], w[1])));
-        // Keep all hidden points together so the reciprocal-bridge
-        // roundoff fallback discards the logarithmic samples too.
-        let mut requested = hz.iter().copied().peekable();
-        let mut history = Vec::new();
-        points.retain(|point| {
-            if requested.next_if_eq(&point.frequency_hz).is_some() {
-                true
+        phase_batch(hz, self.last_point, solve, |point, requested| {
+            let gain = point.gains[0];
+            if requested {
+                emit(point.frequency_hz, self.sample(point.frequency_hz, gain)?);
+                self.last_point = Some(point);
             } else {
-                history.push(*point);
-                false
+                self.unwrap_phase(gain);
             }
-        });
-        // Probe every midpoint: even similar endpoint gains can hide
-        // a full turn. Batch the recursive bisections by depth so each
-        // level shares one linearization across all active intervals.
-        const MAX_DEPTH: usize = 24;
-        // Always allow the initial midpoint on every sweep interval.
-        let mut budget = intervals.len() + 8192;
-        for depth in 0..=MAX_DEPTH {
-            if intervals.is_empty() {
-                break;
-            }
-            // Subtracting the two injections in a reciprocal bridge can
-            // amplify roundoff. If refinement fails and even the largest
-            // sampled gain is negligible, don't unwrap turns from that noise.
-            if (depth == MAX_DEPTH || intervals.len() > budget)
-                && self
-                    .last_point
-                    .iter()
-                    .chain(&points)
-                    .chain(&history)
-                    .all(|p| p.return_ratio.abs() <= f64::EPSILON.sqrt())
-            {
-                history.clear();
-                break;
-            }
-            let mut midpoints = Vec::with_capacity(intervals.len());
-            for (left, right) in &intervals {
-                let (lo, hi) = (left.frequency_hz, right.frequency_hz);
-                let mid = lo + (hi - lo) / 2.;
-                if depth == MAX_DEPTH || budget == 0 || !(lo < mid && mid < hi) {
-                    return Err(format!(
-                        "unresolved STB phase between {lo} and {hi} Hz: refinement limit"
-                    )
-                    .into());
-                }
-                budget -= 1;
-                midpoints.push(mid);
-            }
-            let mut next = Vec::new();
-            for ((left, right), mid) in intervals.into_iter().zip(solve(&midpoints)?) {
-                history.push(mid);
-                // A steep flank can be adjacent to a nearly symmetric
-                // interval spanning the peak. Probe both children again.
-                if needs_refinement(left.return_ratio, mid.return_ratio)
-                    || needs_refinement(mid.return_ratio, right.return_ratio)
-                {
-                    if left.return_ratio.abs() > 0. {
-                        next.push((left, mid));
-                    }
-                    if right.return_ratio.abs() > 0. {
-                        next.push((mid, right));
-                    }
-                }
-            }
-            intervals = next;
-        }
-        history.sort_by(|a, b| a.frequency_hz.total_cmp(&b.frequency_hz));
-        // Merge in frequency order. Hidden samples guide phase only, so the
-        // requested grid still determines both rows and margin brackets.
-        let mut history = history.into_iter().peekable();
-        for point in points {
-            while let Some(mid) = history.next_if(|p| p.frequency_hz < point.frequency_hz) {
-                self.unwrap_phase(mid.return_ratio);
-            }
-            emit(
-                point.frequency_hz,
-                self.sample(point.frequency_hz, point.return_ratio)?,
-            );
-            self.last_point = Some(point);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn unwrap_phase(&mut self, gain: Complex64) -> f64 {

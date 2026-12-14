@@ -39,7 +39,7 @@ pub(super) fn run(
         .map(String::as_str)
         .unwrap_or("1,-1")
         .split(',')
-        .map(|s| s.trim().parse::<i32>())
+        .map(|s| crate::integer::<i32>(s.trim()))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| "--sidebands requires comma-separated signed integers")?;
     let ports = deck.rf.analyzed_ports();

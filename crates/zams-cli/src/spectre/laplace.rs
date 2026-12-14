@@ -1,5 +1,5 @@
 //! Carry scalar operands through native Spectre parameter and hierarchy binding.
-use super::front::{expression, Params};
+use super::front::Params;
 use crate::{
     devices::{
         laplace::{Gain, Transfer},
@@ -20,29 +20,8 @@ pub(super) struct Filter {
 
 impl Filter {
     pub(super) fn read(voltage: bool, mut params: Params) -> Result<(Self, String)> {
-        let mut vector = |key: &str| -> Result<Vec<String>> {
-            let raw = params.raw(key)?;
-            let list = raw
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .ok_or_else(|| format!("expected {key}=[coefficients]"))?;
-            let mut values = Vec::new();
-            for entry in crate::front::comma_list(list)? {
-                // Spaces can separate coefficients or surround an operator.
-                // A signed literal like -2 starts a new coefficient.
-                let words = crate::front::tokens(entry)?;
-                for parts in words.chunk_by(|&a, &b| {
-                    a.ends_with(['+', '-', '*', '/'])
-                        || b.starts_with(['*', '/'])
-                        || matches!(b, "+" | "-")
-                }) {
-                    values.push(format!("{{{}}}", expression(&parts.join(" "))?));
-                }
-            }
-            Ok(values)
-        };
-        let numer = vector("numer")?;
-        let denom = vector("denom")?;
+        let numer = params.vector("numer")?;
+        let denom = params.vector("denom")?;
         let dc_gain = !params.contains("gainfactor");
         if !dc_gain && params.contains("gain") {
             return Err("gain and gainfactor are mutually exclusive".into());

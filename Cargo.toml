@@ -12,3 +12,6 @@ exclude = ["xezim", "xezim-core-patch"]
 
 [workspace.package]
 repository = "https://github.com/ds54e/zams"
+[profile.dev]
+opt-level = 1
+debug = 0

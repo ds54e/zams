@@ -83,7 +83,7 @@ pub(super) fn candidate(line: &Line) -> Option<&str> {
 }
 
 fn output(words: &[&str], i: usize) -> Result<MatchCard> {
-    let mut params = Params::read(&words[i + 1..])?;
+    let mut params = Params::analysis(&words[i + 1..])?;
     let probe = if i > 1 {
         Some(crate::rf::voltage_label(
             params.voltage_output(Some(&words[1..i].join(" ")))?,

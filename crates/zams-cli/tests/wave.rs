@@ -349,6 +349,25 @@ impl Fixture {
 }
 
 #[test]
+fn find_when_defaults_to_the_first_crossing_online_and_in_replay() {
+    let f = Fixture::new();
+    let card = ".meas tran captured FIND V(out) WHEN V(clk)=500m";
+    let deck = format!(
+        "capture
+Vclk clk 0 PWL(0 1 1u 0 2u 1)
+Vout out 0 PWL(0 2 2u 10)
+.tran 0.3u 2u
+{card}
+.end"
+    );
+    let online = f.record_accepted(&deck, "v(out),v(clk)");
+    let replay = f.post(&["meas", "a.xwf2", "--meas", card]);
+    for report in [online, replay] {
+        assert!((report["measurements"]["captured"].number() - 4.).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn offline_matches_online_measurements_on_accepted_endpoints() {
     let f = Fixture::new();
     let cards = [
@@ -785,6 +804,9 @@ fn four_checks_only_the_part_of_a_segment_inside_the_period() {
     let f = Fixture::new();
     let mut w = f.writer("wave", &["time_s", "x"]);
     w.row(&[0., 0.]).unwrap();
+    // The long gap ends before the window. The next, adequately sampled
+    // interval straddles the boundary and contributes only its second half.
+    w.row(&[15. / 16., 15. / 16.]).unwrap();
     for i in 17..=32 {
         let t = f64::from(i) / 16.;
         w.row(&[t, t]).unwrap();
@@ -801,6 +823,32 @@ fn four_checks_only_the_part_of_a_segment_inside_the_period() {
         "2",
     ]);
     assert!((report["harmonics"].array()[0]["amplitude"].number() - 1.5).abs() < 1e-14);
+}
+
+#[test]
+fn four_rejects_sparse_interval_straddling_the_final_period() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "x"]);
+    // Only 0.12 us of the first 1.72 us gap lies in the final microsecond.
+    for t in [0., 1.72, 1.9, 2.1, 2.3, 2.6] {
+        w.row(&[t * 1e-6, t]).unwrap();
+    }
+    w.finish().unwrap();
+    let args = [
+        "four",
+        "wave",
+        "--probe",
+        "x",
+        "--fundamental",
+        "1e6",
+        "--harmonics",
+        "1",
+    ];
+    for extra in [&[][..], &["--no-prune"]] {
+        let output = f.run(&[&args[..], extra].concat());
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("samples per period"));
+    }
 }
 
 #[test]
@@ -1226,4 +1274,117 @@ fn raw_sweep_names_reserve_time_and_ngspice_voltage_aliases() {
     ]);
     assert!(!err.status.success() && err.stdout.is_empty());
     assert!(String::from_utf8_lossy(&err.stderr).contains("ambiguous RAW"));
+}
+
+#[test]
+fn four_validates_gaps_even_one_fractional_ulp_inside_the_period() {
+    let f = Fixture::new();
+    let args = [
+        "four",
+        "wave",
+        "--probe",
+        "x",
+        "--fundamental",
+        "1000m",
+        "--harmonics",
+        "1",
+    ];
+    for end in [0., 2_f64.powi(-56)] {
+        let mut w = f.writer("wave", &["time_s", "x"]);
+        for t in [-1., end, 0.25, 0.5, 0.75, 1.] {
+            w.row(&[t, t]).unwrap();
+        }
+        w.finish().unwrap();
+        if end == 0. {
+            f.post(&args);
+        } else {
+            for extra in [&[][..], &["--no-prune"]] {
+                let out = f.run(&[&args[..], extra].concat());
+                assert!(!out.status.success() && out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).contains("samples per period"));
+            }
+        }
+    }
+}
+
+#[test]
+fn four_records_the_public_spectre_source_and_replays_identically_across_threads() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("alias.scs"),
+        "simulator lang=spectre
+supply (out 0) vsource type=sine ampl=1 freq=1k mag=1
+load (out 0) resistor r=1k
+simulator lang=spice
+.tran 10u 2m
+.four 1k I(supply)
+.meas tran branch find I(supply) at=250u
+.meas tran hit when I(supply)=-500u fall=1
+.meas tran voltage find v(out) when I(supply)=-500u fall=1
+.meas tran slope deriv I(supply) when v(out)=0.5 rise=1",
+    )
+    .unwrap();
+    let run = |threads, probe| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args([
+                "sim",
+                "--netlist",
+                "alias.scs",
+                "--threads",
+                threads,
+                "--wave-out",
+                threads,
+                "--probe",
+                probe,
+                "--json-out",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(report["four"].array()[0]["probe"].string(), "i(supply)");
+        assert!((report["measurements"]["branch"].number() + 0.001).abs() < 1e-8);
+        assert!((report["measurements"]["voltage"].number() - 0.5).abs() < 1e-10);
+        let spectrum = f.post(&[
+            "four",
+            threads,
+            "--probe",
+            "I(SuPpLy)",
+            "--fundamental",
+            "1kHz",
+            "--harmonics",
+            "1000m",
+        ]);
+        assert_eq!(spectrum["probe"].string(), "i(supply)");
+        assert!((spectrum["harmonics"].array()[1]["amplitude"].number() - 0.001).abs() < 1e-6);
+        (out.stdout, out.stderr, fs::read(f.0.join(threads)).unwrap())
+    };
+    assert_eq!(run("1", "i(v__supply)"), run("20", "i(supply)"));
+    f.success(&["diff", "1", "20"]);
+}
+
+#[test]
+fn diff_keeps_differential_columns_together_and_validates_scaled_tolerances() {
+    let f = Fixture::new();
+    for (name, voltage, branch, y) in [
+        ("a", "V(P, N)", "i(V1)", 0.),
+        ("b", "v(p,n)", "I(v1)", 0.001),
+    ] {
+        let mut w = f.writer(name, &["time_s", voltage, branch]);
+        for t in [0., 1e-9, 1e-9, 2e-9] {
+            w.row(&[t, 1., y]).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let base = ["diff", "a", "b", "--start", "1000p", "--end", "1ns"];
+    let expected = f.success(&[&base[..], &["--atol", "1m"]].concat());
+    let args = [&base[..], &["--probe", "V(P,N),I(V1)", "--atol"]].concat();
+    assert_eq!(expected, f.success(&[&args[..], &["0.001"]].concat()));
+    assert_eq!(String::from_utf8(expected).unwrap(),
+        "probe,samples,mismatches,max_abs,rms,time_s\n\"V(P, N)\",2,0,0,0,\ni(V1),2,0,0.001,0.001,0.000000001\n");
+    for bad in ["999u", "-1n", "1e308k", "NaN"] {
+        assert!(!f.run(&[&args[..], &[bad]].concat()).status.success());
+    }
 }

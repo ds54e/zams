@@ -238,7 +238,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if name.is_empty()
             || !name
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_.$:#-".contains(c))
+                .all(|c| c.is_ascii_alphanumeric() || "_.$:#-%".contains(c))
         {
             return Err("invalid --vdiff node name".into());
         }
@@ -271,7 +271,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             psp_only: false,
         }
     };
-    let settings = Settings {
+    let mut settings = Settings {
         p: normalize(pair.0)?,
         n: normalize(pair.1)?,
         strobe: number("--strobe", required("--strobe")?)?,
@@ -279,7 +279,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         mismatch,
         workers: flags
             .get("--workers")
-            .map_or(Ok(1), |s| s.parse::<usize>())?,
+            .map_or(Ok(1), |s| crate::integer::<usize>(s))?,
     };
     if settings.p == settings.n || settings.strobe <= 0. || settings.workers == 0 {
         return Err("require distinct nodes, positive strobe and workers".into());
@@ -296,6 +296,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if !deck.extra.is_empty() || !deck.rf.ports.is_empty() || !deck.rf.lines.is_empty() {
         return Err("cannot export additional device stamps in a standalone margin witness".into());
     }
+    // Resolve on the original hierarchy before moving to flat witness names.
+    for name in [&mut settings.p, &mut settings.n] {
+        let canonical =
+            crate::terminal(&deck, name)?.ok_or_else(|| format!("unknown --vdiff node {name}"))?;
+        *name = crate::spice_spelling(canonical);
+    }
+    if settings.p == settings.n {
+        return Err("--vdiff requires two distinct nodes".into());
+    }
     let template = WitnessDeck::new(&deck, &settings)?;
     let point = search(template.axes.len(), |z| {
         settings.evaluate(&template.render(z, 1.), &template, true)
@@ -310,7 +319,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let fail_margin = settings.evaluate(&witness, &template, false)?.0;
     verify::bracket(nominal_sign, pass_margin, fail_margin)?;
     println!("parameters={} hl_rf_iterations={} nominal_margin_v={:e} sigma_v={:e} beta_hl_rf={:e} beta_pass={:e} beta_fail={:e}", template.axes.len(), point.iterations, point.nominal, point.sigma, norm(&point.z), 0.95*norm(&witness_z), norm(&witness_z));
-    println!("zams 0.95x pass {pass_margin:e} V, 1.00x fail {fail_margin:e} V");
+    println!("Zams 0.95x pass {pass_margin:e} V, 1.00x fail {fail_margin:e} V");
     let mc = flags.contains_key("--mc-2000");
     if mc || flags.contains_key("--verify-ngspice") {
         let binary = crate::ngspice47(flags.get("--osdi-dir").map(Path::new))?;
@@ -465,6 +474,92 @@ mod tests {
                 (actual - expected).abs() < 1e-12,
                 "{args}: {actual} vs {expected}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn witness_decodes_dotted_local_terminals_and_initial_conditions_once() -> Result<()> {
+        let source = "dotted terminal
+.subckt cell rail
+R1 rail q.n 1k
+C1 q.n 0 1p
+.ic v(q.n)=.2
+.ends
+V1 rail 0 1
+Xcmp rail cell
+.tran 1p 1n
+.end";
+        let settings = Settings {
+            p: "xcmp.q.n".into(),
+            n: "0".into(),
+            strobe: 250e-12,
+            threshold: 0.,
+            mismatch: Mismatch::psp103(0., 0.),
+            workers: 1,
+        };
+        let deck = parse_spice_str(source, None)?;
+        let template = WitnessDeck::new(&deck, &settings)?;
+        let text = template.render(&[], 1.);
+        assert!(
+            text.contains("rail xcmp.q.n ") && text.contains(".ic v(xcmp.q.n)"),
+            "{text}"
+        );
+        assert!(!text.contains("%2e"), "{text}");
+        let original = settings.evaluate(source, &template, false)?.0;
+        let replay = settings.evaluate(&text, &template, false)?.0;
+        assert!((original - replay).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn witness_round_trips_diode_instance_parameters() -> Result<()> {
+        let source = "diode
+.param a=2
+.model junction D is=1e-13
+V1 rail 0 .5
+R1 rail p 1k
+D1 p 0 junction area={a} pj=2u m=3 off
+.tran 1p 20p
+.end";
+        let settings = Settings {
+            p: "p".into(),
+            n: "0".into(),
+            strobe: 10e-12,
+            threshold: 0.,
+            mismatch: Mismatch::psp103(0., 0.),
+            workers: 1,
+        };
+        let deck = parse_spice_str(source, None)?;
+        let template = WitnessDeck::new(&deck, &settings)?;
+        let text = template.render(&[], 1.);
+        let replay = parse_spice_str(&text, None)?;
+        assert!(text.contains(" m=3 off\n"), "{text}");
+        assert_eq!(replay.elements()[2].args, deck.elements()[2].args);
+        let expected = settings.evaluate(source, &template, false)?.0;
+        let actual = settings.evaluate(&text, &template, false)?.0;
+        assert!((expected - actual).abs() < 1e-12);
+        Ok(())
+    }
+    #[test]
+    fn witness_rejects_flattening_collisions_and_duplicate_diode_flags() -> Result<()> {
+        let settings = Settings {
+            p: "p".into(),
+            n: "0".into(),
+            strobe: 10e-12,
+            threshold: 0.,
+            mismatch: Mismatch::psp103(0., 0.),
+            workers: 1,
+        };
+        for (body, diagnostic) in [
+            (".model j d\nD1 p 0 j off=0 off", "duplicate diode parameter off"),
+            (".model x.j d\n.subckt cell a\n.model j d\nD1 a 0 j\n.ends\nX p cell", "ambiguous flattened model x.j"),
+            (".subckt cell a\nR1 a b 1k\n.ends\nX p cell\nR2 x.b 0 1k", "ambiguous flattened terminals"),
+            (".subckt cell a\nR1 a 0 1k\n.ends\n.subckt outer a\nX2 a cell\n.ends\nX1 p outer\nX1.X2 p cell", "ambiguous flattened device x1.x2.r1"),
+        ] {
+            let deck = parse_spice_str(&format!("collision\n{body}\n.tran 1p 20p\n.end"), None)?;
+            let error = WitnessDeck::new(&deck, &settings).err().expect("unsafe witness").to_string();
+            assert!(error.contains(diagnostic), "{error}");
         }
         Ok(())
     }

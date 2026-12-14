@@ -147,18 +147,18 @@ impl Circuit {
             .filter(|(name, device)| {
                 let name = name.to_ascii_lowercase();
                 match device {
-                    Device::Source(i, _) => {
+                    Device::Source { index: i, .. } => {
                         recorded.insert(*i);
                         source_requested(&name)
                     }
                     Device::Resistor(_)
-                    | Device::DiodeSeries(_)
+                    | Device::DiodeSeries(..)
                     | Device::Mutual { .. }
                     | Device::Capacitor(_)
                     | Device::Inductor(_)
                     | Device::Gain { .. } => names.contains(&name),
                     Device::Diode { .. } | Device::Switch(_) => owners.contains(name.as_str()),
-                    Device::Osdi(_) => false,
+                    Device::Mos1(_) | Device::Osdi(_) => false,
                 }
             })
             .collect::<Vec<_>>();
@@ -171,7 +171,14 @@ impl Circuit {
             .map(|(name, source)| {
                 let z = source.ac;
                 let polar = Some((z.abs(), z.im.atan2(z.re).to_degrees()));
-                (name.clone(), Device::Source(source.index, polar))
+                (
+                    name.clone(),
+                    Device::Source {
+                        index: source.index,
+                        polar,
+                        include_dc: true,
+                    },
+                )
             })
             .collect();
         // Each K stamp needs both windings, and each winding derivative

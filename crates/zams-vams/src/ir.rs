@@ -134,7 +134,7 @@ impl AnalogIr {
 // a branch negates both reads and contributions, including voltage sources.
 fn branch_terminals(p: &str, n: &str) -> Option<(String, bool)> {
     match (p, n) {
-        ("0", "0") => None,
+        _ if p == n => None,
         ("0", _) => Some((n.to_owned(), true)),
         (_, "0") => Some((p.to_owned(), false)),
         _ => Some((format!("{p}, {n}"), false)),
@@ -220,16 +220,11 @@ fn emit_event(out: &mut String, indent: &str, name: &str, expr: &str, arguments:
     out.push_str(")) ;\n");
 }
 
-/// Lowers an analog block of a module instance into [`AnalogIr`] elements.
-pub(crate) fn lower_analog_block(
-    inst_prefix: &str,
-    block: &AnalogBlock,
-    port_map: &BTreeMap<String, String>,
-    params: &Parameters,
-    nodes: &mut BTreeSet<String>,
-    elements: &mut Vec<AnalogElement>,
-) -> Result<(), Diagnostic> {
-    lower_stmt(inst_prefix, &block.body, port_map, params, nodes, elements)
+#[derive(Clone, Copy)]
+pub(crate) struct EmitScope<'a> {
+    pub prefix: &'a str,
+    pub params: &'a Parameters,
+    pub nature_tolerances: &'a BTreeMap<String, Option<f64>>,
 }
 
 // An underscore separates path components. Both escape characters are encoded
@@ -258,32 +253,36 @@ pub(crate) fn map_node(
     }
 }
 
-fn lower_stmt(
-    inst_prefix: &str,
+pub(crate) fn lower_stmt(
+    scope: EmitScope<'_>,
     stmt: &AnalogStmt,
-    port_map: &BTreeMap<String, String>,
-    params: &Parameters,
+    resolve: &crate::elab::NodeResolver<'_>,
     nodes: &mut BTreeSet<String>,
     elements: &mut Vec<AnalogElement>,
 ) -> Result<(), Diagnostic> {
-    let mut node = |name: &str| {
-        let name = map_node(name, port_map, inst_prefix);
-        if name != "0" {
-            nodes.insert(name.clone());
+    let (inst_prefix, params) = (scope.prefix, scope.params);
+    let mut node = |branch: &BranchAccess| {
+        let (p, n) = branch.resolved_nodes(resolve)?;
+        if p != n {
+            for name in [&p, &n] {
+                if name != "0" {
+                    nodes.insert(name.clone());
+                }
+            }
         }
-        name
+        Ok((p, n))
     };
     match stmt {
         AnalogStmt::Block { stmts, .. } => {
             for s in stmts {
-                lower_stmt(inst_prefix, s, port_map, params, nodes, elements)?;
+                lower_stmt(scope, s, resolve, nodes, elements)?;
             }
         }
         AnalogStmt::Event { event, body, .. } => {
             let arguments = |args: &[Option<&Expr>]| {
                 args.iter()
                     .flatten()
-                    .map(|e| format_expr(e, &mut str::to_owned, inst_prefix, params))
+                    .map(|e| scope.constant(e))
                     .collect::<Result<Vec<_>, _>>()
             };
             let element = match event {
@@ -297,7 +296,7 @@ fn lower_stmt(
                     check_event_body(body, *span)?;
                     AnalogElement::CrossEvent {
                         instance: inst_prefix.to_string(),
-                        expr: format_expr(expr, &mut node, inst_prefix, params)?,
+                        expr: format_expr(expr, &mut node, scope)?,
                         dir: resolve_direction(dir.as_deref(), params)?,
                         arguments: arguments(&[
                             dir.as_deref(),
@@ -318,7 +317,7 @@ fn lower_stmt(
                     AnalogElement::AboveEvent {
                         arguments: arguments(&[time_tol.as_ref(), expr_tol.as_ref()])?,
                         instance: inst_prefix.to_string(),
-                        expr: format_expr(expr, &mut node, inst_prefix, params)?,
+                        expr: format_expr(expr, &mut node, scope)?,
                         time_tol: constant_arg(time_tol.as_ref(), params, "time_tol")?,
                         expr_tol: constant_arg(expr_tol.as_ref(), params, "expr_tol")?,
                     }
@@ -337,12 +336,12 @@ fn lower_stmt(
             else_branch,
             ..
         } => {
-            let condition = format_expr(cond, &mut node, inst_prefix, params)?;
+            let condition = format_expr(cond, &mut node, scope)?;
             let mut yes = Vec::new();
             let mut no = Vec::new();
-            lower_stmt(inst_prefix, then_branch, port_map, params, nodes, &mut yes)?;
+            lower_stmt(scope, then_branch, resolve, nodes, &mut yes)?;
             if let Some(branch) = else_branch {
-                lower_stmt(inst_prefix, branch, port_map, params, nodes, &mut no)?;
+                lower_stmt(scope, branch, resolve, nodes, &mut no)?;
             }
             elements.push(AnalogElement::Conditional {
                 condition,
@@ -351,17 +350,14 @@ fn lower_stmt(
             });
         }
         AnalogStmt::Contribute { lhs, rhs, .. } => {
-            let p = node(&lhs.p);
-            let n = lhs
-                .n
-                .as_deref()
-                .map(&mut node)
-                .unwrap_or_else(|| "0".into());
-
+            let (p, n) = node(lhs)?;
             if p == n {
                 crate::elab::check_shorted_branch(lhs, rhs, params)?;
+                if lhs.kind == AccessKind::Voltage {
+                    return Ok(());
+                }
             }
-            let rendered = format_expr(rhs, &mut node, inst_prefix, params)?;
+            let rendered = format_expr(rhs, &mut node, scope)?;
             if let Expr::Call { name, args, span } = rhs {
                 if name == "transition" && lhs.kind == AccessKind::Voltage {
                     let (delay, tr, tf) = transition_timing(args, *span, params)?;
@@ -370,7 +366,7 @@ fn lower_stmt(
                         p,
                         n,
                         rhs: rendered,
-                        target: format_expr(&args[0], &mut node, inst_prefix, params)?,
+                        target: format_expr(&args[0], &mut node, scope)?,
                         delay,
                         tr,
                         tf,
@@ -499,7 +495,7 @@ fn try_lower_primitive(
     (p, n): (&str, &str),
     rhs: &Expr,
     rendered: &str,
-    node: &mut impl FnMut(&str) -> String,
+    node: &mut impl FnMut(&BranchAccess) -> Result<(String, String), Diagnostic>,
     params: &Parameters,
 ) -> Option<AnalogElement> {
     // Constant voltage / current source
@@ -533,11 +529,7 @@ fn try_lower_primitive(
         {
             if let (Expr::Branch(b), Some(r)) = (num.as_ref(), eval_with_params(den, params)) {
                 if b.kind == AccessKind::Voltage && r > 0.0 {
-                    let bp = node(&b.p);
-                    let bn =
-                        b.n.as_deref()
-                            .map(&mut *node)
-                            .unwrap_or_else(|| "0".to_string());
+                    let (bp, bn) = node(b).ok()?;
                     if bp == p && bn == n {
                         return Some(AnalogElement::Resistor {
                             instance: inst.to_string(),
@@ -570,11 +562,7 @@ fn try_lower_primitive(
                 if name == "ddt" && args.len() == 1 {
                     if let Expr::Branch(b) = &args[0] {
                         if b.kind == AccessKind::Voltage {
-                            let bp = node(&b.p);
-                            let bn =
-                                b.n.as_deref()
-                                    .map(&mut *node)
-                                    .unwrap_or_else(|| "0".to_string());
+                            let (bp, bn) = node(b).ok()?;
                             if bp == p && bn == n {
                                 return Some(AnalogElement::Capacitor {
                                     instance: inst.to_string(),
@@ -610,17 +598,107 @@ pub(crate) fn eval_with_params<T: Copy + Into<Number>>(
     fold_constant(expr, params).ok().map(|n| n.value)
 }
 
-pub(crate) fn format_expr(
+impl EmitScope<'_> {
+    fn validate_call(
+        self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<crate::LaplaceTolerance>, Diagnostic> {
+        let params = self.params;
+        let mut tolerance = None;
+        match (name, args) {
+            ("transition", _) => {
+                transition_timing(args, span, params)?;
+            }
+            ("absdelay", _) => match args {
+                [_, td] => {
+                    crate::typed::delay_duration(td, params)?;
+                }
+                [_, td, max] => {
+                    let limit = crate::typed::delay_duration(max, params)?;
+                    // The three-argument form also permits a varying delay.
+                    if eval_with_params(td, params).is_some_and(|v| v < 0. || v > limit) {
+                        return Err(Diagnostic::error(
+                            "VAMS-ELAB007",
+                            td.span(),
+                            "absdelay td must be between zero and maxdelay",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "VAMS-ELAB007",
+                        span,
+                        "expected absdelay(input, td [, maxdelay])",
+                    ))
+                }
+            },
+            // Verilog-A also accepts tolerance, initial condition and reset
+            // arguments that the native scalar evaluator cannot bind.
+            ("ddt", _) if !(1..=2).contains(&args.len()) => {
+                return Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    span,
+                    "expected ddt(input [, abstol])",
+                ))
+            }
+            ("idt", _) if !(1..=4).contains(&args.len()) => {
+                return Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    span,
+                    "expected idt(input [, initial_condition [, assert [, abstol]]])",
+                ))
+            }
+            ("ddt", [_, tol]) | ("idt", [_, _, _, tol]) => {
+                tolerance = Some(crate::typed::resolve_tolerance(
+                    name,
+                    tol,
+                    params,
+                    self.nature_tolerances,
+                )?);
+            }
+            _ if crate::typed::is_laplace(name) => {
+                tolerance = crate::typed::resolve_laplace(
+                    name,
+                    args,
+                    span,
+                    params,
+                    self.nature_tolerances,
+                )?
+                .tolerance;
+            }
+            _ => {}
+        }
+        Ok(tolerance)
+    }
+
+    pub fn constant(self, expr: &Expr) -> Result<String, Diagnostic> {
+        format_expr(
+            expr,
+            &mut |branch| {
+                Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    branch.span,
+                    "branch access in constant expression",
+                ))
+            },
+            self,
+        )
+    }
+}
+
+fn format_expr(
     expr: &Expr,
-    node: &mut impl FnMut(&str) -> String,
-    inst: &str,
-    params: &Parameters,
+    node: &mut impl FnMut(&BranchAccess) -> Result<(String, String), Diagnostic>,
+    scope: EmitScope<'_>,
 ) -> Result<String, Diagnostic> {
+    let (inst, params) = (scope.prefix, scope.params);
     Ok(match expr {
         Expr::Array(values, _) => {
             let elements: Vec<_> = values
                 .iter()
-                .map(|e| format_expr(e, node, inst, params))
+                .map(|e| format_expr(e, node, scope))
                 .collect::<Result<_, _>>()?;
             format!("'{{{}}}", elements.join(", "))
         }
@@ -628,11 +706,17 @@ pub(crate) fn format_expr(
         Expr::Number(n, _) => format!("{n:e}"),
         Expr::StringLit(s, _) => format!("\"{s}\""),
         Expr::Ident(s, _) if !inst.is_empty() && params.contains_key(s) => qualified(inst, s),
-        Expr::Ident(s, _) => s.clone(),
+        Expr::Ident(s, _) if params.contains_key(s) || s.starts_with('$') => s.clone(),
+        Expr::Ident(s, span) => {
+            return Err(Diagnostic::error(
+                "VAMS-ELAB007",
+                *span,
+                format!("unresolved parameter '{s}'"),
+            ))
+        }
         Expr::Branch(b) => {
             let acc = access(b.kind);
-            let p = node(&b.p);
-            let n = b.n.as_deref().map(&mut *node).unwrap_or_else(|| "0".into());
+            let (p, n) = node(b)?;
             match branch_terminals(&p, &n) {
                 Some((terminals, true)) => format!("(-{acc}({terminals}))"),
                 Some((terminals, false)) => format!("{acc}({terminals})"),
@@ -640,20 +724,30 @@ pub(crate) fn format_expr(
             }
         }
         Expr::Call { name, args, span } => {
-            if name == "transition" {
-                transition_timing(args, *span, params)?;
-            }
+            let tolerance = scope.validate_call(name, args, *span)?;
             let rendered: Vec<String> = args
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
+                    // Only standard natures exist in the emitted include.
+                    if i + 1 == args.len()
+                        && matches!(a, Expr::Ident(id, _) if !params.contains_key(id))
+                    {
+                        match &tolerance {
+                            Some(crate::LaplaceTolerance::Absolute(v)) => {
+                                return Ok(format!("{v:e}"))
+                            }
+                            Some(crate::LaplaceTolerance::Nature(n)) => return Ok(n.clone()),
+                            None => {}
+                        }
+                    }
                     if i == 1
                         && matches!(name.as_str(), "laplace_zp" | "laplace_zd")
                         && matches!(a, Expr::Array(zeros, _) if zeros.is_empty())
                     {
                         Ok(String::new()) // LRM null zeros argument.
                     } else {
-                        format_expr(a, node, inst, params)
+                        format_expr(a, node, scope)
                     }
                 })
                 .collect::<Result<_, _>>()?;
@@ -665,7 +759,7 @@ pub(crate) fn format_expr(
                 UnaryOp::Pos => "+",
                 UnaryOp::Not => "!",
             };
-            format!("({sym}{})", format_expr(expr, node, inst, params)?)
+            format!("({sym}{})", format_expr(expr, node, scope)?)
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             let sym = match op {
@@ -685,8 +779,8 @@ pub(crate) fn format_expr(
             };
             format!(
                 "({} {sym} {})",
-                format_expr(lhs, node, inst, params)?,
-                format_expr(rhs, node, inst, params)?
+                format_expr(lhs, node, scope)?,
+                format_expr(rhs, node, scope)?
             )
         }
         Expr::Ternary {
@@ -696,9 +790,9 @@ pub(crate) fn format_expr(
             ..
         } => format!(
             "({} ? {} : {})",
-            format_expr(cond, node, inst, params)?,
-            format_expr(then_expr, node, inst, params)?,
-            format_expr(else_expr, node, inst, params)?
+            format_expr(cond, node, scope)?,
+            format_expr(then_expr, node, scope)?,
+            format_expr(else_expr, node, scope)?
         ),
     })
 }

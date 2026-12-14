@@ -8,14 +8,19 @@ use crate::{
     expr::scalar,
     parse_flags, Result,
 };
-use std::{collections::BTreeMap, f64::consts::TAU, path::Path};
+use std::{
+    collections::BTreeMap,
+    f64::consts::TAU,
+    io::{self, Write},
+    path::Path,
+};
 use zams_solve::{
     floquet::{BlochEntry, Boundary, PeriodicOrbit, WarmStart},
     Complex64, Method, GROUND,
 };
 
 const HELP: &str =
-    "Usage: zams floquet --netlist CELL.sp --period SEC --seam LAST,FIRST [--cells N] [--typed-vams FILE [--top MODULE]]
+    "Usage: zams floquet --netlist CELL.sp --period SEC --seam LAST,FIRST [--cells N] [--threads 1..20] [--osdi FILE] [--parasitics FILE] [--typed-vams FILE [--top MODULE]]
        zams floquet ring [--osdi-dir DIR]
        zams floquet cp-pll|dll [--current-range LOW,HIGH]
        zams floquet --demo [--osdi-dir DIR]
@@ -24,7 +29,7 @@ const HELP: &str =
 All cross-stamps at these two matrix entries must belong to that link.
 --cells is the number of cell repetitions around the ring (default 4).
 Supply periodic forcing and a .tran step. Floquet uses fixed-step TR-BDF2.
-Each sector reports up to eight leading multipliers using at most 32 Arnoldi vectors.
+Each sector reports up to eight leading multipliers using at most 96 Arnoldi vectors.
 Rates are ln(|multiplier|)/period in 1/s, k is in radians per cell.
 
 ring checks four PSP103 tiles against a sixteen-tile ngspice-47 transient.
@@ -43,13 +48,47 @@ struct BlochCell {
 }
 
 impl BlochCell {
-    fn load(deck: &crate::deck::LoadedDeck, period: f64, last: &str, first: &str) -> Result<Self> {
+    fn load(
+        deck: &crate::deck::LoadedDeck,
+        period: f64,
+        last: &str,
+        first: &str,
+        workers: usize,
+    ) -> Result<Self> {
         let mut config = deck.transient_config()?;
         config.method = Method::TrBdf2;
         config.adaptive = false;
+        config.osdi_workers = workers;
         config.max_step = config.max_step.min(period / 32.);
         config.initial_step = config.max_step;
-        let circuit = deck.circuit()?;
+        let mut builder = deck.builder()?;
+        if crate::periodic::independent_tank(deck) {
+            // Balance the voltage and current coordinates before Arnoldi.
+            // With j = Z i, KCL uses j/Z and the winding law becomes
+            // L dj/dt = Z (Vp - Vn). Add only the change to each stamp.
+            let cap = deck
+                .elements()
+                .iter()
+                .filter(|e| e.kind == 'c')
+                .filter_map(|e| scalar(e.args.first()?).ok())
+                .fold(0., f64::max);
+            if cap > 0. {
+                for e in deck.elements().iter().filter(|e| e.kind == 'l') {
+                    let Ok(l) = scalar(&e.args[0]) else { continue };
+                    // Powers of two keep both adjusted unit stamps exact.
+                    let z =
+                        2_f64.powi(((l.log2() - cap.log2()) * 0.5).round().clamp(-24., 24.) as i32);
+                    if z != 1. {
+                        let j = builder.lookup_branch(&e.name)?;
+                        let p = builder.node(&e.nodes[0]);
+                        let n = builder.node(&e.nodes[1]);
+                        builder.vccs(p, n, j, GROUND, z.recip() - 1.);
+                        builder.vccs(j, GROUND, p, n, z - 1.);
+                    }
+                }
+            }
+        }
+        let circuit = deck.finish_circuit(builder)?;
         let resistances = deck.resistances(&circuit)?;
         let mut sim = resistances.start(circuit, config, vec![])?;
         let node = |name: &str| {
@@ -113,7 +152,10 @@ impl BlochCell {
         })?;
         Ok(Sector {
             k,
-            multipliers: map.top_multipliers(32)?,
+            // Use the complete projection for modest cells. A truncated
+            // projection of mixed voltage/current coordinates can put Ritz
+            // values outside the unit circle even for a passive LC ring.
+            multipliers: map.top_multipliers(96)?,
         })
     }
 }
@@ -124,27 +166,38 @@ fn deck_spectrum(flags: &BTreeMap<String, String>) -> Result<()> {
     let (last, first) = get("--seam")?
         .split_once(',')
         .ok_or("--seam requires LAST,FIRST")?;
-    let cells = flags.get("--cells").map_or(Ok(4), |v| v.parse::<usize>())?;
+    let cells = flags
+        .get("--cells")
+        .map_or(Ok(4), |v| crate::integer::<usize>(v))?;
     if cells == 0 || !period.is_finite() || period <= 0. {
         return Err("period and number of cells must be positive".into());
     }
+    let workers = crate::periodic::shooting_workers(flags)?;
     let deck = load_deck(Path::new(get("--netlist")?), flags)?;
-    let cell = BlochCell::load(&deck, period, last, first)?;
-    println!("sector,k_rad_per_cell,rank,mu_re,mu_im,growth_per_s");
+    let cell = BlochCell::load(&deck, period, last, first, workers)?;
+    // A later sector can fail even after the periodic sector has solved.
+    // Publish a spectrum only once all Bloch factorizations have succeeded.
+    let mut sectors = Vec::new();
+    sectors.try_reserve_exact(cells)?;
     for j in 0..cells {
-        let s = cell.sector(j, cells)?;
+        sectors.push(cell.sector(j, cells)?);
+    }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    writeln!(out, "sector,k_rad_per_cell,rank,mu_re,mu_im,growth_per_s")?;
+    for (j, s) in sectors.iter().enumerate() {
         for (i, mu) in s.multipliers.iter().enumerate() {
-            println!(
+            writeln!(
+                out,
                 "{j},{:.12e},{},{:.12e},{:.12e},{:.12e}",
                 s.k,
                 i + 1,
                 mu.re,
                 mu.im,
                 mu.abs().ln() / period
-            );
+            )?;
         }
     }
-    Ok(())
+    Ok(out.flush()?)
 }
 
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {
@@ -161,6 +214,9 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
             "--period",
             "--seam",
             "--cells",
+            "--threads",
+            "--osdi",
+            "--parasitics",
             "--typed-vams",
             "--top",
         ],

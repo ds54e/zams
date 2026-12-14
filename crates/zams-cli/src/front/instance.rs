@@ -15,10 +15,7 @@ pub(super) fn device_header(args: &str) -> Result<(Vec<String>, OrderedParams)> 
         .unwrap_or(fields.len());
     let (pins, params) = fields.split_at(end);
     let (&first, tail) = pins.split_first().ok_or("missing device terminals")?;
-    let pos = first
-        .trim_matches(['(', ')'])
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|p| !p.is_empty())
+    let pos = super::terminal_fields(first)
         .chain(tail.iter().copied())
         .map(str::to_ascii_lowercase)
         .collect();
@@ -30,30 +27,52 @@ pub(super) fn mos_header(
     args: &str,
     frames: &[Frame<'_, '_>],
 ) -> Result<(Vec<String>, OrderedParams)> {
-    let (mut pos, mut defs) = device_header(args)?;
-    if !defs.is_empty() {
-        return Ok((pos, defs));
-    }
-    let model = (2..pos.len()).rev().find(|&i| {
-        frames.iter().rev().any(|f| {
-            f.models.contains_key(&pos[i])
-                || f.models.keys().any(|name| {
-                    name.rsplit_once('.').is_some_and(|(base, suffix)| {
-                        base == pos[i]
-                            && !suffix.is_empty()
-                            && suffix.bytes().all(|b| b.is_ascii_digit())
-                    })
-                })
-        })
-    });
-    if let Some(i) = model {
-        let params = pos.split_off(i + 1);
-        let (pairs, remainder) = params.as_chunks::<2>();
-        if !remainder.is_empty() {
-            return Err("expected device parameter and value".into());
+    let fields = tokens(args)?;
+    let first = *fields.first().ok_or("missing device terminals")?;
+    // A grouped terminal list fixes the model position unambiguously.
+    // Otherwise match the lexical model before counting alternating pairs,
+    // including when a later parameter uses '='.
+    let i = if first.starts_with('(') {
+        if fields.len() < 2 {
+            return Err("missing device model".into());
         }
-        defs.extend(pairs.iter().cloned().map(|[key, value]| (key, value)));
-    }
+        1
+    } else {
+        let positional = fields
+            .windows(2)
+            .position(|w| w[1] == "=")
+            .unwrap_or(fields.len());
+        let model = (2..positional).rev().find(|&i| {
+            // A key like W can itself be a model name. Its numeric value
+            // cannot begin the parameter list of a model.
+            if fields
+                .get(i + 1)
+                .is_some_and(|s| !super::parameter_name_start(s))
+            {
+                return false;
+            }
+            let candidate = fields[i].to_ascii_lowercase();
+            frames.iter().rev().any(|f| {
+                f.models.contains_key(&candidate)
+                    || f.models
+                        .keys()
+                        .any(|name| super::mos_family(name) == Some(candidate.as_str()))
+            })
+        });
+        let Some(i) = model else {
+            return device_header(args);
+        };
+        i
+    };
+    let pos = super::terminal_fields(first)
+        .chain(fields[1..=i].iter().copied())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut defs = Vec::new();
+    super::visit_param_fields(&fields[i + 1..], |key, value| {
+        defs.push((key.to_ascii_lowercase(), value.join(" ")));
+        Ok(())
+    })?;
     Ok((pos, defs))
 }
 

@@ -1,5 +1,5 @@
 //! Event-driven type-II clock recovery. Times internal to the loop are in nominal UIs.
-use super::{bathtub, interpolate, scalar, Clock, Eye, Flags, Fold, Opening, Result};
+use super::{bathtub, interpolate, number, Clock, Eye, Flags, Fold, Opening, Result};
 
 // Allow the oscillator to wander by ±1000 ppm while coasting between edges.
 const COAST_TOLERANCE: f64 = 1e-3;
@@ -75,6 +75,7 @@ struct Track {
     post: f64, // observed minus corrected phase at last transition
     acquisition: Option<Acquisition>,
     first_interval: bool,
+    measured: bool,             // the last arrival contributed to the locked eye
     residual_range: (f64, f64), // locked phase errors in recovered UIs
 }
 
@@ -85,6 +86,7 @@ impl Track {
             period: 1.,
             post: 0.,
             first_interval: true,
+            measured: false,
             residual_range: (0., 0.),
             acquisition: acquire.then(|| Acquisition::new(first)),
         }
@@ -119,7 +121,7 @@ impl Track {
             y
         };
         opening.center_rails(self.period, fa, fb, end - left, x, v);
-        if x == opening.threshold && y == opening.threshold {
+        if left < end && x == opening.threshold && y == opening.threshold {
             opening.occupy(fa.tie * ui);
             opening.occupy(fb.tie * ui);
         }
@@ -145,7 +147,7 @@ pub(super) struct Timing {
 
 impl Timing {
     pub(super) fn new(flags: &Flags, ui: f64, threshold: f64) -> Result<Option<Self>> {
-        let value = |key: &str| flags.get(key).map(|s| scalar(s)).transpose();
+        let value = |key: &str| flags.get(key).map(|s| number(key, s)).transpose();
         let target = value("--target-ber")?;
         if target.is_some_and(|p| p <= 0. || p >= 0.5) {
             return Err("--target-ber must be between 0 and 0.5 (exclusive)".into());
@@ -156,7 +158,7 @@ impl Timing {
                 let damping = value("--cdr-damping")?.unwrap_or(std::f64::consts::FRAC_1_SQRT_2);
                 let lock_ui = flags
                     .get("--cdr-lock-ui")
-                    .map(|s| s.parse())
+                    .map(|s| crate::integer(s))
                     .transpose()?
                     .unwrap_or(128);
                 // Continuous closed-loop phase transfer H(s) = (2*z*s+1)/(s²+2*z*s+1)
@@ -263,6 +265,7 @@ impl Timing {
             return;
         }
 
+        track.measured = true;
         let period = track.period;
         let phase_error = error / period;
         track.residual_range = (low.min(phase_error), high.max(phase_error));
@@ -309,14 +312,26 @@ impl Timing {
         let threshold = eye.opening.threshold;
         if let Some(track) = &self.track {
             let (end, value) = c.map_or((b, y), |c| (c, threshold));
-            track.rails(&mut self.pending, ui, a, end, x, value)?;
+            // A real plateau extends the preceding arrival, even if it is
+            // the last locked transition of this run. Keep other rail data
+            // pending until the next crossing validates the interval.
+            let opening = if track.measured && x == threshold && y == threshold {
+                &mut eye.opening
+            } else {
+                &mut self.pending
+            };
+            track.rails(opening, ui, a, end, x, value)?;
         }
         if let Some(c) = c {
             self.advance(pll, eye, c);
-            self.track
-                .as_ref()
-                .unwrap()
-                .rails(&mut self.pending, ui, c, b, threshold, y)?;
+            // At an exact threshold sample the incoming chord owns the
+            // arrival. There is no outgoing piece at the updated phase.
+            if y != threshold {
+                self.track
+                    .as_ref()
+                    .unwrap()
+                    .rails(&mut self.pending, ui, c, b, threshold, y)?;
+            }
         }
         Ok(true)
     }

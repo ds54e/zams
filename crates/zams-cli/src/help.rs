@@ -195,7 +195,13 @@ const DOMAINS: &[Domain] = &[
 ];
 
 pub fn usage() -> String {
-    let mut text = String::from("Usage: zams COMMAND [OPTIONS]\n");
+    let mut text = String::from(
+        "Usage: zams COMMAND [OPTIONS]
+Zams circuit and mixed-signal simulator
+  -h, --help     Show this help
+  -V, --version  Print the Zams version
+",
+    );
     for domain in DOMAINS {
         writeln!(text, "\n{}:", domain.name).unwrap();
         for (name, description) in domain.commands {
@@ -204,6 +210,47 @@ pub fn usage() -> String {
     }
     text.push_str("\nRun zams COMMAND --help for arguments.");
     text
+}
+
+// Check these switches before any command can consume one as a filename,
+// discard trailing arguments, or start work on a partial invocation.
+pub fn validate(args: &[String]) -> crate::Result<()> {
+    if args.len() > 1
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--version" | "-V"))
+    {
+        return Err("--version must be used alone".into());
+    }
+    let Some(index) = args
+        .iter()
+        .position(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    else {
+        return Ok(());
+    };
+    let valid = match &args[..index] {
+        [] | [_] => true,
+        [cmd, mode] => match cmd.as_str() {
+            // The command parser validates the requested subcommand.
+            "wave" | "pdk" | "pvt" => !mode.starts_with('-'),
+            "floquet" => !mode.starts_with('-') || mode == "--demo",
+            "rescue" | "prove" | "multiverse" => mode == "--demo",
+            "hb" => mode == "--envelope",
+            _ => false,
+        },
+        [cmd, flag, value] => match (cmd.as_str(), flag.as_str()) {
+            ("rf", "--engine") => value == "envlp",
+            // Rescue callers can supply the required output path before
+            // requesting help. Never interpret another switch as that path.
+            ("rescue", "--out-rtl") => !value.starts_with('-'),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !valid || index + 1 != args.len() {
+        return Err("use --help alone or after a command".into());
+    }
+    Ok(())
 }
 
 // All command names are ASCII. Count edits in the user's spelling by character.

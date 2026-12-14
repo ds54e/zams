@@ -53,7 +53,9 @@ impl Options {
             period,
             start,
             workers: super::shooting_workers(flags)?,
-            max_newton: flags.get("--max-newton").map_or(Ok(12), |s| s.parse())?,
+            max_newton: flags
+                .get("--max-newton")
+                .map_or(Ok(12), |s| crate::integer(s))?,
         })
     }
 

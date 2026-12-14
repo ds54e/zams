@@ -270,3 +270,66 @@ Istep out 0 PWL(0 0 2u 0 2.05u 100u 6u 100u)
     eprintln!("PSP103 LDO maximum disagreement {db:e} dB, {degrees:e} degrees, {peak:e} V");
     assert!(peak <= 0.001);
 }
+
+#[test]
+fn constant_gain_placement_preserves_the_transient_response() {
+    let b = Bench::new("typed-gain");
+    let deck = "small input, unit final voltage
+Vin inp 0 PWL(0 0 1n 1p)
+Rout out 0 1k
+.tran 1u 4u";
+    let response = |expr: &str| {
+        law(&b, "inp,out", &format!("V(out) <+ {expr};"));
+        b.cli(deck, "sim", &[&TYPED[..], &["--probe", "v(out)"]].concat())
+    };
+    let reference = response("laplace_nd(1e12*V(inp), {1}, {1,1u})");
+    assert_eq!(reference.len(), 4);
+    for row in &reference {
+        let expected = 1. - (-row[0] / 1e-6).exp() * 1e-3f64.exp_m1() / 1e-3;
+        assert!((row[1] - expected).abs() < 0.01, "{row:?}");
+    }
+    for expr in [
+        "laplace_nd(V(inp), {1e12}, {1,1u})",
+        "1e12*laplace_nd(V(inp), {1}, {1,1u})",
+        "(-1e6*1e6)*laplace_nd(V(inp), {-1}, {1,1u})",
+    ] {
+        let actual = response(expr);
+        assert_eq!(actual.len(), reference.len());
+        for (row, expected) in actual.iter().zip(&reference) {
+            assert!(
+                (row[1] - expected[1]).abs() < 1e-9,
+                "{expr}: {row:?} vs {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn backward_euler_is_unchanged_by_an_idle_typed_capacitor() {
+    let b = Bench::new("typed-idle");
+    let deck = "small charge
+Vin in 0 PWL(0 0 1n 1)
+R1 in x 1meg
+C1 x 0 1f
+Ri idle 0 1meg
+.options method=be
+.tran 500p 5n";
+    let probe = ["--probe", "v(x)"];
+    let reference = b.cli(deck, "sim", &probe);
+    law(&b, "idle", "I(idle) <+ 1p*ddt(V(idle));");
+    let args = [&TYPED[..], &probe].concat();
+    let idle = b.cli(deck, "sim", &args);
+    // Verify that the extracted charge still participates in integration
+    // when the typed capacitor replaces the driven one.
+    law(&b, "x", "I(x) <+ ddt(1f*V(x));");
+    let driven = b.cli(&deck.replace("C1 x 0 1f", ""), "sim", &args);
+    for actual in [idle, driven] {
+        assert_eq!(actual.len(), reference.len());
+        for (row, expected) in actual.iter().zip(&reference) {
+            assert!(
+                (row[1] - expected[1]).abs() < 1e-10,
+                "{row:?} vs {expected:?}"
+            );
+        }
+    }
+}

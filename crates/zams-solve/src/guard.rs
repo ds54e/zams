@@ -52,7 +52,7 @@ impl Quadratic {
 /// Safeguarded inverse quadratic interpolation with bisection (Brent-Dekker).
 pub fn brent(mut a: f64, mut b: f64, tol: f64, f: impl Fn(f64) -> f64) -> Result<f64> {
     let (mut fa, mut fb) = (f(a), f(b));
-    if !(tol > 0. && fa.is_finite() && fb.is_finite()) || fa * fb > 0. {
+    if !(tol > 0. && [a, b, tol, fa, fb].iter().all(|x| x.is_finite())) {
         return Err(error("invalid root bracket"));
     }
     if fa == 0. {
@@ -61,13 +61,21 @@ pub fn brent(mut a: f64, mut b: f64, tol: f64, f: impl Fn(f64) -> f64) -> Result
     if fb == 0. {
         return Ok(b);
     }
+    if fa.is_sign_positive() == fb.is_sign_positive() {
+        return Err(error("invalid root bracket"));
+    }
     if fa.abs() < fb.abs() {
         std::mem::swap(&mut a, &mut b);
         std::mem::swap(&mut fa, &mut fb)
     }
     let (mut c, mut fc, mut d, mut bisect) = (a, fa, a, true);
-    for _ in 0..150 {
-        if (b - a).abs() <= tol || fb == 0. {
+    // A flat root can require many interpolations. Force a bisection if
+    // the last interpolation failed to halve the bracket. Every probe is
+    // strictly interior until the endpoints are adjacent floats.
+    let mut force_bisection = false;
+    loop {
+        let width = (b - a).abs();
+        if width <= tol || fb == 0. || a.min(b).next_up() >= a.max(b) {
             return Ok(b);
         }
         let mut s = if fa != fc && fb != fc {
@@ -79,13 +87,16 @@ pub fn brent(mut a: f64, mut b: f64, tol: f64, f: impl Fn(f64) -> f64) -> Result
         };
         let bound = (3. * a + b) / 4.;
         let span = if bisect { (b - c).abs() } else { (c - d).abs() };
-        bisect = !s.is_finite()
+        bisect = force_bisection
+            || !s.is_finite()
+            || s <= a.min(b)
+            || s >= a.max(b)
             || s < bound.min(b)
             || s > bound.max(b)
             || (s - b).abs() >= span / 2.
             || span < tol;
         if bisect {
-            s = a + (b - a) * 0.5
+            s = a.midpoint(b)
         }
         let fs = f(s);
         if !fs.is_finite() {
@@ -105,8 +116,8 @@ pub fn brent(mut a: f64, mut b: f64, tol: f64, f: impl Fn(f64) -> f64) -> Result
             std::mem::swap(&mut a, &mut b);
             std::mem::swap(&mut fa, &mut fb)
         }
+        force_bisection = !bisect && (b - a).abs() > width * 0.5;
     }
-    Err(error("root iteration limit"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -712,23 +723,46 @@ impl SsE2l {
                     if !fa.is_finite() || !fb.is_finite() {
                         return Err(error("non-finite nonlinear guard"));
                     }
-                    let mut split = None;
-                    if fa.signum() == fb.signum() {
-                        let p = Quadratic::through(fa, f((a + b) * 0.5), fb, 0.5);
+                    // An exact grid root can share a bracket with a return
+                    // crossing. Probe just inside the open interval so Brent
+                    // cannot return the known endpoint for the second root.
+                    const TOL: f64 = 4. * f64::EPSILON;
+                    let inset = TOL.min(0.5 * (b - a));
+                    let probe = if fa == 0. && fb != 0. {
+                        Some(a + inset)
+                    } else if fb == 0. && fa != 0. {
+                        Some(b - inset)
+                    } else {
+                        None
+                    };
+                    // A rounded measurement may still be zero at the probe.
+                    // In that case use the same vertex search as for a dip.
+                    let mut split = probe.map(|u| (u, f(u))).filter(|&(_, y)| y != 0.);
+                    if split.is_none() && (fa == 0. || fb == 0. || fa.signum() == fb.signum()) {
+                        let mid = f((a + b) * 0.5);
+                        if !mid.is_finite() {
+                            return Err(error("non-finite nonlinear guard"));
+                        }
+                        let p = Quadratic::through(fa, mid, fb, 0.5);
                         let u = -p.b / (2. * p.a);
                         if (0. ..1.).contains(&u) {
-                            split = Some(a + (b - a) * u);
+                            let t = a + (b - a) * u;
+                            split = Some((t, f(t)));
                         }
                     }
                     let mut left = a;
                     let mut fleft = fa;
-                    for right in split.into_iter().chain(std::iter::once(b)) {
-                        let fright = if right == b { fb } else { f(right) };
+                    for (right, fright) in split.into_iter().chain(std::iter::once((b, fb))) {
+                        if !fright.is_finite() {
+                            return Err(error("non-finite nonlinear guard"));
+                        }
                         if fleft == 0. {
                             cuts.push(left);
                         }
-                        if fright == 0. || fleft.signum() != fright.signum() {
-                            cuts.push(brent(left, right, 4. * f64::EPSILON, f)?);
+                        if fright == 0. {
+                            cuts.push(right);
+                        } else if fleft != 0. && fleft.signum() != fright.signum() {
+                            cuts.push(brent(left, right, TOL, f)?);
                         }
                         left = right;
                         fleft = fright;
@@ -974,6 +1008,51 @@ mod tests {
         .roots()
         .is_empty());
     }
+    #[test]
+    fn nonlinear_grid_root_does_not_hide_the_return_crossing() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.threshold = Threshold::Nonlinear {
+            measure: |v| (v(Node(0)) - 0.5) * (0.515625 - v(Node(0))),
+            low: 0.,
+            high: 0.,
+            brackets: 16,
+        };
+        // Reverse the ramp to put the grid root at the other end of the bracket.
+        for (first, last, rise, fall) in [(0., 1., 0.5, 0.515625), (1., 0., 0.484375, 0.5)] {
+            let step = DenseStep {
+                start: 0.,
+                end: 1.,
+                middle: 0.5,
+                method: crate::Method::TrBdf2,
+                first: vec![first].into(),
+                stage: vec![0.5],
+                last: vec![last].into(),
+            };
+            g.initialize(&step.first);
+            let edges = g.observe(&step)?;
+            assert_eq!(edges.len(), 2);
+            for (edge, (time, value)) in edges.iter().zip([(rise, Logic::High), (fall, Logic::Low)])
+            {
+                assert_eq!(edge.value, value);
+                assert!((edge.time - time).abs() <= 4. * f64::EPSILON);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn brent_progresses_on_flat_roots_and_adjacent_floats() -> Result<()> {
+        let root = brent(0., 1., 1e-15, |x| (x - 0.3).powi(9))?;
+        assert!((root - 0.3).abs() <= 1e-15);
+        let tiny = brent(0., 1., 1e-92, |x| x.powi(3) - 1e-240)?;
+        assert!((tiny - 1e-80).abs() <= 1e-92);
+        let a = 1.0_f64;
+        let b = a.next_up();
+        assert_eq!(brent(a, b, 1e-30, |x| if x == a { -2. } else { 1. })?, b);
+        assert!(brent(0., 1., 1e-9, |x| (1. + x) * 1e-300).is_err());
+        Ok(())
+    }
+
     #[test]
     fn brent_handles_endpoints_bad_brackets_and_flat_derivatives() {
         let f = |x: f64| (x - 0.3125).powi(3);

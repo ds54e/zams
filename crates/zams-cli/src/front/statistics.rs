@@ -32,30 +32,70 @@ impl Binding {
 // process-only nominal. Report that error only if a call uses the alias.
 pub(super) type ProcessValues = BTreeMap<String, std::result::Result<Binding, String>>;
 
-impl Scope {
-    pub(super) fn call_argument(&self, rhs: &str, key: DrawKey, varied: bool) -> Result<Binding> {
-        // A varied formal supplies its own mismatch. A pure alias forwards
-        // the process binding even through a renamed intermediate formal.
-        if varied {
-            return Binding::expression(rhs, key, |k| match self.process_values.get(k) {
-                Some(value) => Ok(value.clone()?),
-                None => lookup(&self.env, k).map(Binding::nominal),
-            });
+pub(super) struct Arguments<'a> {
+    caller: &'a Scope,
+    defs: &'a Defs,
+    key: DrawKey<'a>,
+    values: BTreeMap<String, Binding>,
+    active: BTreeSet<String>,
+}
+
+impl<'a> Arguments<'a> {
+    pub(super) fn new(caller: &'a Scope, defs: &'a Defs, key: DrawKey<'a>) -> Self {
+        Self {
+            caller,
+            defs,
+            key,
+            values: BTreeMap::new(),
+            active: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn get(&mut self, name: &str) -> Result<Binding> {
+        if let Some(binding) = self.values.get(name) {
+            return Ok(binding.clone());
+        }
+        if !self.active.insert(name.into()) {
+            return Err(format!("circular .param dependency at {name}").into());
+        }
+        let arg = self.evaluate(name, &self.defs[name], self.key.named(name));
+        self.active.remove(name);
+        let arg = arg?;
+        self.values.insert(name.into(), arg.clone());
+        Ok(arg)
+    }
+
+    // As in native SPICE expansion, explicit caller bindings take precedence.
+    // Otherwise a sibling override (even a forward reference) shadows builtins.
+    fn lookup(&mut self, name: &str) -> Result<Binding> {
+        if !self.caller.env.contains_key(name) && self.defs.contains_key(name) {
+            return self.get(name);
+        }
+        lookup(&self.caller.env, name).map(Binding::nominal)
+    }
+
+    fn evaluate(&mut self, formal: &str, rhs: &str, key: DrawKey) -> Result<Binding> {
         let expr = Expr::parse_with_seed(rhs, Some(key))?;
-        if let Expr::Name(name) = &expr {
-            if let Some(Ok(
-                binding @ Binding {
-                    process: Some(_), ..
-                },
-            )) = self.process_values.get(name)
-            {
-                return Ok(binding.clone());
-            }
+        // A pure alias forwards the process binding through renamed formals.
+        if let Expr::Name(name) = expr {
+            return match self.caller.process_values.get(&name) {
+                Some(Ok(binding)) if binding.process.is_some() => Ok(binding.clone()),
+                _ => self.lookup(&name),
+            };
         }
-        // An ordinary expression is a value computed at the call site,
-        // including mismatch in the caller and in its derived parameters.
-        eval_constant(expr, rhs, &mut |k| lookup(&self.env, k)).map(Binding::nominal)
+        // Arithmetic uses the caller's sample, even if the destination has
+        // a law of its own. For r=r+... only the child supplies r's mismatch.
+        eval_constant(
+            expr,
+            rhs,
+            &mut |k| match self.caller.process_values.get(k) {
+                Some(Ok(binding)) if binding.process.as_deref() == Some(formal) => {
+                    Ok(binding.value)
+                }
+                _ => Ok(self.lookup(k)?.value),
+            },
+        )
+        .map(Binding::nominal)
     }
 }
 
@@ -213,10 +253,19 @@ impl Expansion<'_> {
                 None => None,
             }
         });
+        // An inherited process-only parameter already contains the sampled
+        // dependencies of its defining scope. Only mismatch needs a new site.
         let targets = trial
             .stats
             .names()
-            .filter(|k| defines(k) || scope.process_values.contains_key(*k))
+            .filter(|k| {
+                defines(k)
+                    || (scope.process_values.contains_key(*k)
+                        && trial
+                            .stats
+                            .laws(k)
+                            .is_some_and(|laws| laws.mismatch.is_some()))
+            })
             .collect::<Vec<_>>();
         if trial.required().contains_key(&scope.path) {
             self.bound_devices
@@ -248,7 +297,7 @@ impl Expansion<'_> {
             }
         };
         // Devices and ordinary expressions see mismatch. Keep a separate
-        // process-only environment for forwarded aliases and varied formals.
+        // process-only environment for aliases and per-instance mismatch.
         let mut devices = binder(
             scope
                 .env
@@ -267,7 +316,14 @@ impl Expansion<'_> {
         let mut process = binder(scope.process_values.clone(), false);
         let mut sampled = Env::new();
         for name in &targets {
-            sampled.insert((*name).clone(), devices.get(name)?.value);
+            let binding = devices.get(name)?;
+            sampled.insert((*name).clone(), binding.value);
+            // A process-only target has no mismatch of its own to strip.
+            // Recomputing it with nominal dependencies would lose the
+            // defining instance's sample when a child forwards an alias.
+            if trial.stats.laws(name).unwrap().mismatch.is_none() {
+                process.env.insert((*name).clone(), Ok(binding));
+            }
             self.bound_statistics.insert((*name).clone());
         }
         for name in targets

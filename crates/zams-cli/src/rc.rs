@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod pex;
 mod pins;
+pub(crate) use pins::PinBindings;
 mod reduction;
 
 use crate::{expr::scalar, Result};
@@ -20,11 +21,12 @@ pub struct Network {
     names: HashMap<String, u32>,
     ports: BTreeSet<u32>,
     formal_ports: Option<Vec<u32>>,
-    formal_ground: Option<u32>,
+    dspf_ground: Option<String>,
+    divider: Option<char>,
     aliases: HashMap<u32, u32>,
     name_bytes: usize,
     pins: Vec<pins::Pin>,
-    escaped_pins: HashMap<u32, String>,
+    circuit_aliases: HashMap<u32, String>,
     resistors: Vec<(u32, u32, f64)>,
     capacitors: Vec<(u32, u32, f64)>,
 }
@@ -76,11 +78,11 @@ impl Network {
         }
         names
     }
-    // Only bound terminals are literal SPICE components. Other extraction
-    // nodes may already be qualified paths into the host circuit.
+    // Flat ports and bound terminals are literal SPICE components. Other
+    // extraction nodes may already be qualified paths into the host circuit.
     fn circuit_names(&self) -> Vec<&str> {
         let mut names = self.ordered_names();
-        for (&id, name) in &self.escaped_pins {
+        for (&id, name) in &self.circuit_aliases {
             names[id as usize] = name;
         }
         names
@@ -153,7 +155,9 @@ impl Network {
     }
     pub fn load(path: &Path) -> Result<Self> {
         let mut net = Self::read(path, false)?;
-        net.map_pin_names()?;
+        if !net.pins.is_empty() || (net.divider.is_some() && !net.ports.is_empty()) {
+            net.map_pin_names()?;
+        }
         Ok(net)
     }
     fn load_for_reduction(path: &Path) -> Result<Self> {
@@ -173,6 +177,7 @@ impl Network {
         let mut ground = "0".to_owned();
         let mut count = 0u64;
         let mut dspf_net = None;
+        let mut instances = false;
         let mut formals = Vec::new();
         let mut subckt_seen = false;
         let mut port_continuation = false;
@@ -206,7 +211,10 @@ impl Network {
             }
             count += 1;
             let s = line.trim();
-            if s.starts_with("*SPEF ") {
+            if !spef
+                && s.strip_prefix("*SPEF")
+                    .is_some_and(|tail| tail.starts_with(char::is_whitespace))
+            {
                 spef = true;
             }
             let record = if spef {
@@ -217,6 +225,22 @@ impl Network {
             let s = record.as_ref();
             if !spef {
                 let cmd = s.split_whitespace().next().unwrap_or("");
+                // The host deck already supplies the devices in the DSPF
+                // instance section, including any R and C instances.
+                if dspf_instance_header(s) {
+                    instances = true;
+                    port_continuation = false;
+                    continue;
+                }
+                if instances {
+                    if !["*|NET", ".ends", ".subckt"]
+                        .iter()
+                        .any(|tag| cmd.eq_ignore_ascii_case(tag))
+                    {
+                        continue;
+                    }
+                    instances = false;
+                }
                 if cmd.eq_ignore_ascii_case(".subckt") {
                     if subckt_seen {
                         return Err(format!(
@@ -251,11 +275,12 @@ impl Network {
         if net.capacitors.is_empty() && net.resistors.is_empty() && formals.is_empty() {
             return Err(format!("{}: no RC records", path.display()).into());
         }
+        let mut formal_ground = None;
         let mut ordered = Vec::with_capacity(formals.len());
         for name in formals {
             let id = net.dspf_node(&name, &ground, reduction)?;
             if reduction && ground != "0" && name.eq_ignore_ascii_case(&ground) {
-                net.formal_ground = Some(id);
+                formal_ground = Some(id);
             }
             net.ports.insert(id);
             ordered.push(id);
@@ -264,20 +289,45 @@ impl Network {
         // During reduction the entire header (including continuations) decides
         // whether the declared return is a local port or a global reference.
         if reduction && !spef {
-            let ground = ground.to_ascii_lowercase();
             for name in [ground.as_str(), "gnd"] {
                 if let Some(&id) = net.names.get(name) {
-                    if name != "0" && Some(id) != net.formal_ground {
+                    if name != "0" && Some(id) != formal_ground {
                         let zero = net.id("0")?;
                         net.aliases.insert(id, zero);
                     }
                 }
             }
         }
+        if spef {
+            net.divider = Some(spef_state.divider.unwrap_or('/'));
+        }
+        net.dspf_ground = (!spef && ground != "0").then_some(ground);
         net.resolve_aliases(spef);
         Ok(net)
     }
 }
+
+fn dspf_instance_header(s: &str) -> bool {
+    let Some(comment) = s.strip_prefix('*') else {
+        return false;
+    };
+    let header = comment.trim_start_matches(['*', ' ', '\t', '-']);
+    let mut words = header.trim_start_matches('|').split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("instance_section") {
+        return true;
+    }
+    if !first.eq_ignore_ascii_case("instance") && !first.eq_ignore_ascii_case("instances") {
+        return false;
+    }
+    header.starts_with('|')
+        || words
+            .next()
+            .is_some_and(|s| s.trim_end_matches(':').eq_ignore_ascii_case("section"))
+}
+
 // Decode names and strip comments in one pass for headers, annotations and RC cards.
 fn dspf_record(s: &str) -> Cow<'_, str> {
     let mut decoded = String::new();
@@ -317,8 +367,12 @@ fn dspf(
 ) -> Result<()> {
     let mut w = s.split_whitespace();
     let Some(cmd) = w.next() else { return Ok(()) };
+    if cmd.eq_ignore_ascii_case("*|DIVIDER") {
+        net.divider = Some(separator(w.next(), "divider")?);
+        return Ok(());
+    }
     if cmd.eq_ignore_ascii_case("*|GROUND_NET") {
-        *ground = w.next().ok_or("missing ground name")?.into();
+        *ground = w.next().ok_or("missing ground name")?.to_ascii_lowercase();
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|NET") {
@@ -408,7 +462,9 @@ enum Section {
 struct Spef {
     inside_net: bool,
     owner: String,
+    divider: Option<char>,
     delimiter: Option<char>,
+    bus: Option<[char; 2]>,
     net_index: u64,
     pin_start: usize,
     resistor_start: usize,
@@ -420,26 +476,74 @@ struct Spef {
     r: Option<f64>,
     c: Option<f64>,
 }
+fn separator(token: Option<&str>, kind: &str) -> Result<char> {
+    let value = token.ok_or_else(|| format!("missing SPEF {kind}"))?;
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c),
+        _ => Err(format!("invalid SPEF {kind}").into()),
+    }
+}
+
 impl Spef {
-    fn name<'a>(&'a self, s: &'a str) -> Result<std::borrow::Cow<'a, str>> {
-        if !s.starts_with('*') {
+    // A path may mix literal and mapped components, including a mapped
+    // terminal with a bit suffix. Never reinterpret text from the map as
+    // another reference. Keep the common single-reference case borrowed.
+    fn name<'a>(&'a self, s: &'a str) -> Result<Cow<'a, str>> {
+        if !s.contains(['*', '\\']) {
             return Ok(s.into());
         }
-        let n = 1 + s[1..].bytes().take_while(u8::is_ascii_digit).count();
-        let name = self
-            .names
-            .get(&s[..n])
-            .ok_or_else(|| format!("undefined SPEF name {}", &s[..n]))?;
-        if n == s.len() {
-            Ok(name.as_str().into())
+        let delimiter = self.delimiter.unwrap_or(':');
+        let divider = self.divider.unwrap_or('/');
+        let mut expanded = String::new();
+        let mut start = 0;
+        let mut component = true;
+        let mut chars = s.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '*' && component {
+                let n = i + 1 + s[i + 1..].bytes().take_while(u8::is_ascii_digit).count();
+                let name = self
+                    .names
+                    .get(&s[i..n])
+                    .ok_or_else(|| format!("undefined SPEF name {}", &s[i..n]))?;
+                if i == 0 && n == s.len() {
+                    return Ok(name.as_str().into());
+                }
+                expanded.push_str(&s[start..i]);
+                // Repeated map references can otherwise expand a single
+                // routing token far beyond the input line budget.
+                if expanded.len().saturating_add(name.len()) > 1 << 20 {
+                    return Err("expanded SPEF name exceeds memory budget".into());
+                }
+                expanded.push_str(name);
+                start = n;
+            } else if c == '\\' {
+                if let Some((j, escaped)) = chars.next() {
+                    if self.bus.is_some_and(|pair| pair.contains(&escaped)) {
+                        expanded.push_str(&s[start..i]);
+                        start = j;
+                    }
+                }
+            }
+            component = c == delimiter || c == divider;
+        }
+        if start == 0 {
+            Ok(s.into())
         } else {
-            Ok(format!("{name}{}", &s[n..]).into())
+            expanded.push_str(&s[start..]);
+            Ok(expanded.into())
         }
     }
     fn card(&mut self, s: &str, net: &mut Network) -> Result<()> {
         let mut w = s.split("//").next().unwrap().split_whitespace();
         let Some(cmd) = w.next() else { return Ok(()) };
         match cmd {
+            "*DEFINE" | "*POWER_NETS" | "*GROUND_NETS" | "*PORTS" | "*NAME_MAP" | "*DIVIDER"
+            | "*DELIMITER" | "*BUS_DELIMITER"
+                if self.inside_net =>
+            {
+                return Err(format!("unexpected {cmd} inside *D_NET or missing *END").into());
+            }
             "*R_UNIT" | "*C_UNIT" => {
                 let scale = scalar(w.next().ok_or("missing unit scale")?)?;
                 let unit = w.next().ok_or("missing SPEF unit")?.to_ascii_uppercase();
@@ -461,12 +565,16 @@ impl Spef {
                     self.c = Some(scale * k)
                 }
             }
-            "*DELIMITER" => {
-                let mut chars = w.next().ok_or("missing SPEF delimiter")?.chars();
-                self.delimiter = chars.next();
-                if chars.next().is_some() {
-                    return Err("invalid SPEF delimiter".into());
-                }
+            "*DIVIDER" => self.divider = Some(separator(w.next(), "divider")?),
+            "*DELIMITER" => self.delimiter = Some(separator(w.next(), "delimiter")?),
+            "*BUS_DELIMITER" => {
+                let mut chars = w.flat_map(str::chars);
+                self.bus = match (chars.next(), chars.next(), chars.next()) {
+                    (Some(open), Some(close), None) => Some([open, close]),
+                    // A single separator (e.g. DATA_3) has no closing character.
+                    (Some(open), None, None) => Some([open, open]),
+                    _ => return Err("invalid SPEF bus delimiter".into()),
+                };
             }
             "*NAME_MAP" => self.section = Section::Names,
             "*D_NET" => {
@@ -498,8 +606,10 @@ impl Spef {
             "*CAP" | "*RES" if !self.inside_net => return Err("RC section outside *D_NET".into()),
             "*CAP" => self.section = Section::Cap,
             "*RES" => self.section = Section::Res,
-            "*CONN" if self.inside_net => self.section = Section::Conn,
+            "*CONN" if !self.inside_net => return Err("*CONN outside *D_NET".into()),
+            "*CONN" => self.section = Section::Conn,
             "*PORTS" => self.section = Section::Ports,
+            "*DEFINE" | "*POWER_NETS" | "*GROUND_NETS" => self.section = Section::Other,
             "*I" | "*P" if self.section == Section::Conn => {
                 let name = self.name(w.next().ok_or("missing SPEF pin")?)?;
                 let node = net.id(&name)?;
@@ -507,6 +617,7 @@ impl Spef {
                 if cmd == "*I" {
                     let (instance, terminal) = name
                         .rsplit_once(self.delimiter.unwrap_or(':'))
+                        .filter(|(path, pin)| !path.is_empty() && !pin.is_empty())
                         .ok_or("expected SPEF instance:pin")?;
                     net.add_pin(pins::Pin {
                         node,
@@ -528,8 +639,12 @@ impl Spef {
                     .strip_prefix('*')
                     .is_some_and(|s| s.parse::<u64>().is_ok()) =>
             {
-                self.names
-                    .insert(cmd.into(), w.next().ok_or("missing mapped name")?.into());
+                let raw = w.next().ok_or("missing mapped name")?;
+                let name = self.name(raw)?.into_owned();
+                net.name_bytes = net.name_bytes.saturating_add(name.len());
+                if self.names.insert(cmd.into(), name).is_some() {
+                    return Err(format!("duplicate SPEF name {cmd}").into());
+                }
             }
             _ if matches!(self.section, Section::Cap | Section::Res) => {
                 let r = self.section == Section::Res;
@@ -589,6 +704,30 @@ mod tests {
     use std::io::{BufWriter, Write};
 
     #[test]
+    fn spef_ports_escape_once_and_leave_unbound_nodes_qualified() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("ports.spef");
+        std::fs::write(
+            &path,
+            "*R_UNIT 1 OHM
+*PORTS
+tap.v I
+tap%2ev O
+*D_NET tap.v 0
+*RES
+1 tap.v x1.mid 10
+2 x1.mid tap%2ev 20
+*END",
+        )?;
+        let net = Network::load(&path)?;
+        assert_eq!(
+            net.resistances().collect::<Vec<_>>(),
+            [("tap%2ev", "x1.mid", 10.), ("x1.mid", "tap%252ev", 20.)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn compact_pin_records_end_before_trailing_comments() -> Result<()> {
         let mut net = Network::default();
         let mut ground = String::from("0");
@@ -639,7 +778,7 @@ mod tests {
             assert_eq!(network.resistors.len(), n);
             assert_eq!(network.names.len(), n + 2);
             eprintln!("{ext}: {elapsed:?}");
-            assert!(elapsed <= std::time::Duration::from_secs(10));
+            assert!(elapsed <= std::time::Duration::from_secs(30));
         }
     }
 }

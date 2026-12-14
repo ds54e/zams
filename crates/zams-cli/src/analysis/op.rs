@@ -24,8 +24,8 @@ pub(super) fn table(
     }
     let axes: &[&str] = match &sweep {
         None => &[],
-        Some(s) if s.outer.is_some() => &NESTED_COLUMNS,
-        Some(_) => &["source_value"],
+        Some(SourceSweep::Nested { .. }) => &NESTED_COLUMNS,
+        Some(SourceSweep::Single { label, .. }) => &[label],
     };
     let columns = [
         "instance",
@@ -77,24 +77,21 @@ pub(super) fn table(
         Ok(())
     };
     match sweep {
-        Some(SourceSweep {
-            inner,
-            outer: Some(outer),
-        }) => {
+        Some(SourceSweep::Nested { inner, outer }) => {
             super::nested_dc(deck, &c, specs, &inner, &outer, table, |table, p| {
                 emit(table, &c, &p.x, &format!("{},{},", p.outer, p.inner))
             })?;
         }
-        Some(SourceSweep { inner, outer: None }) => {
+        Some(SourceSweep::Single { source, values, .. }) => {
             let resistances = deck.resistances(&c)?;
             let mut measures = crate::measure::start(specs, "dc", &c)?;
             let mut previous = None;
-            for value in inner.values()? {
+            for value in values {
                 let x = resistances.operating_point(
                     &mut c,
                     0.,
                     previous.as_deref(),
-                    Some((&inner.source, value)),
+                    Some((&source, value)),
                 )?;
                 deck.check_swept_bias(&c, &x)?;
                 emit(table, &c, &x, &format!("{value},"))?;

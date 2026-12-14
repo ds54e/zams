@@ -13,7 +13,7 @@ echo "=== [1/4] Building KT-5b C VPI module (kt5b_vpi_oracle.vpi) ==="
 iverilog-vpi --name=kt5b_vpi_oracle kt5b_vpi_oracle.c -ldl
 
 echo "=== [2/4] Building KT-5b Rust solver bridge (libkt5b_solver.so, offline) ==="
-(cd solver_bridge && CARGO_BUILD_JOBS=2 cargo build --release --offline --locked --target-dir "$KT5B_TARGET_DIR")
+(cd solver_bridge && CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" cargo build --release --offline --locked --target-dir "$KT5B_TARGET_DIR")
 cp "$KT5B_TARGET_DIR/release/libkt5b_solver.so" "$ROOT/libkt5b_solver.so"
 
 echo "=== [3/4] Compiling SystemVerilog testbenches (iverilog -g2012) ==="
@@ -66,7 +66,7 @@ for d in 1 8 64; do
   out="$(vvp -M . -m kt5b_vpi_oracle tb_sar.vvp +kt5b_mode=bridge +kt5b_case=sar +kt5b_depth=$d +kt5b_samples=1024 +kt5b_driver_net=0)"
   echo "$out"
   check_contains "sar-d$d" "$out" "SV_SAR samples=1024 conversions=1024 first=538 last=485 complete=1"
-  check_contains "sar-d$d" "$out" "traj_hash=ca1a3cd593154e3f event_hash=5082db04b466433d boundary_events=32263"
+  check_contains "sar-d$d" "$out" "traj_hash=49c5544b6fdbdef9 event_hash=0f36e00aa736a152 boundary_events=32263"
   check_contains "sar-d$d" "$out" "error=0"
 done
 

@@ -2,7 +2,7 @@
 //! Binary-weighted pin conductances slew together over 1% of a tick.
 //! ngspice independently integrates the full RTL-driven voltage history.
 use super::Settings;
-use crate::{difference, inline_cards, ng_readout, Result};
+use crate::{difference, ng_readout, ng_voltage, replay_cards, terminal, Result};
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
@@ -15,6 +15,7 @@ use zams_vams::connect::{LogicConnectModule, RailDrive};
 
 pub(super) struct Plant {
     deck: SpiceDeck,
+    outputs: [String; 2],
     body: String,
     control: String,
     pub files: BTreeSet<PathBuf>,
@@ -22,7 +23,10 @@ pub(super) struct Plant {
 
 impl Plant {
     pub fn load(path: &Path, s: &Settings) -> Result<Self> {
-        let deck = crate::front::parse_spice_file(path)?;
+        let mut body = String::new();
+        let mut files = BTreeSet::new();
+        let deck = replay_cards(path, &mut files, &mut body)?;
+        crate::sim::noise::reject_unsupported(&deck, "rescue")?;
         let cfg = deck.transient_config()?;
         if s.rise() < cfg.min_step {
             return Err("DAC slew (1% of a tick) is below the simulator minimum step".into());
@@ -30,18 +34,16 @@ impl Plant {
         if deck.tran.unwrap().1 < f64::from(s.bits + s.window) * s.tick {
             return Err("transient deck must cover the longest candidate conversion".into());
         }
-        let mut body = String::new();
-        let mut files = BTreeSet::new();
-        inline_cards(path, &mut files, &mut body)?;
-        for pin in ["vin", "dac", &s.pos, &s.neg] {
-            if pin != "0"
-                && !deck
-                    .elements()
-                    .iter()
-                    .any(|e| e.nodes.iter().any(|n| n == pin))
-            {
-                return Err(format!("missing rescue pin {pin}").into());
-            }
+        let pin = |name: &str| -> Result<String> {
+            Ok(terminal(&deck, name)?
+                .ok_or_else(|| format!("missing rescue pin {name}"))?
+                .to_owned())
+        };
+        pin("vin")?;
+        pin("dac")?;
+        let outputs = [pin(&s.pos)?, pin(&s.neg)?];
+        if outputs[0] == outputs[1] {
+            return Err("--vdiff requires two distinct nodes".into());
         }
         if deck.elements().iter().any(|e| {
             e.name.starts_with("vx7_")
@@ -58,6 +60,7 @@ impl Plant {
         }
         Ok(Self {
             deck,
+            outputs,
             body,
             control,
             files,
@@ -70,7 +73,7 @@ impl Plant {
         let vin = b.node("vin");
         let dac = b.node("dac");
         let supply = b.node("x7_drive");
-        let nodes = (b.node(&s.pos), b.node(&s.neg));
+        let nodes = (b.node(&self.outputs[0]), b.node(&self.outputs[1]));
         b.voltage(vin, GROUND, Source::Dc(input));
         b.voltage(supply, GROUND, Source::Dc(s.vref));
         // Binary weights plus the dummy LSB sum to a constant 1 mS.
@@ -133,10 +136,10 @@ impl Plant {
             if node == "0" {
                 "0".into()
             } else {
-                format!("v({node})[length(time)-1]")
+                format!("{}[length(time)-1]", ng_voltage(node))
             }
         };
-        writeln!(text, "tran {dt:e} {stop:e} 0 {max_dt:e}\nif abs(time[length(time)-1]-{stop:e}) <= {:e}\nlet rescue_diff = {} - {}\nprint rescue_diff\nend\nquit\n.endc\n.end", stop*1e-12, voltage(&s.pos), voltage(&s.neg))?;
+        writeln!(text, "tran {dt:e} {stop:e} 0 {max_dt:e}\nif abs(time[length(time)-1]-{stop:e}) <= {:e}\nlet rescue_diff = {} - {}\nprint rescue_diff\nend\nquit\n.endc\n.end", stop*1e-12, voltage(&self.outputs[0]), voltage(&self.outputs[1]))?;
         let path = dir.join("trial.sp");
         fs::write(&path, text)?;
         Ok(ng_readout(binary, dir, &path, "rescue_diff")? > 0.)

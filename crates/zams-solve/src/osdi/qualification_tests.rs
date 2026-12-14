@@ -80,12 +80,36 @@ fn pelgrom_certificate_build_speedup() -> Result<()> {
     measure_pelgrom_builds(builder.build()?, |_| 0, 15)
 }
 
+// Building a worker is single-threaded. On a busy runner one scheduling
+// delay can exceed the entire cached build, even for the median sample.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn build_clock() -> Duration {
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    }
+    let mut time = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: time is writable and matches the 64-bit Linux timespec ABI.
+    let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(rc, 0, "clock_gettime: {}", std::io::Error::last_os_error());
+    Duration::new(time.sec as u64, time.nsec as u32)
+}
+
 fn measure_pelgrom_builds(
     nominal: Circuit,
     draw: impl Fn(u64) -> u64,
     cached_builds: u32,
 ) -> Result<()> {
-    use std::time::Instant;
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    let build_clock = {
+        let epoch = std::time::Instant::now();
+        move || epoch.elapsed()
+    };
     let count = nominal.core.recipes.len();
     let specs: Vec<_> = (0..count)
         .map(|instance| PelgromParameter {
@@ -109,14 +133,12 @@ fn measure_pelgrom_builds(
         }
         let plan = PelgromMismatch::new(&template, &specs)?;
         let builds = if cached { cached_builds } else { 1 };
-        // A descheduled worker can skew the mean of the whole short batch
-        // when the suite runs in parallel. Use the median build time within
-        // each batch, retaining all five paired trials and the same workload.
+        // Take the median within each batch and across all five paired trials.
         let mut elapsed = Vec::with_capacity(builds as usize);
         for _ in 0..builds {
-            let start = Instant::now();
+            let start = build_clock();
             let worker = plan.worker(2718, draw(trial))?;
-            elapsed.push(start.elapsed());
+            elapsed.push(build_clock() - start);
             std::hint::black_box(worker);
         }
         elapsed.sort_unstable();

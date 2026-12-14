@@ -25,8 +25,24 @@ pub struct Shooting {
     pub rtol: f64,
 }
 
-/// A discrete periodic solution and the factored variational equations on its mesh.
-pub struct ForcedOrbit {
+/// A driven periodic solution, represented on a shooting mesh or, for
+/// scattering channels with history, by its harmonic balance spectrum.
+pub struct ForcedOrbit(ForcedSolution);
+
+enum ForcedSolution {
+    Mesh(Box<ShootingMesh>),
+    Channels(Box<ChannelOrbit>),
+}
+
+struct ChannelOrbit {
+    circuit: crate::Circuit,
+    spectrum: crate::HarmonicBalance,
+    states: Vec<Vec<f64>>,
+    period: f64,
+    iterations: usize,
+}
+
+struct ShootingMesh {
     circuit: crate::Circuit,
     pnoise_stability: std::sync::OnceLock<Result<()>>,
     pnoise_validation: std::sync::OnceLock<Result<()>>,
@@ -296,7 +312,10 @@ fn with_native_entry<T>(sim: &Simulator, shoot: impl FnOnce() -> Result<T>) -> R
 impl ForcedOrbit {
     /// Shoot from the current strobe, replaying each Newton trial from the same
     /// time and controller state. Factor the accepted fixed-step BE/TR-BDF2 mesh.
-    /// The caller retains its original simulator state.
+    /// The caller retains its original simulator state. For passive
+    /// scattering channels, solve at the source time origin using nine
+    /// harmonics and HB convergence checks instead of shooting tolerances.
+    /// That representation supports samples and time-average PNoise.
     pub fn shoot(sim: &Simulator, config: Shooting) -> Result<Self> {
         let end = sim.time + config.period;
         if !end.is_finite()
@@ -311,6 +330,36 @@ impl ForcedOrbit {
                 "invalid shooting period, dimension or closure tolerance",
             ));
         }
+        if !sim.circuit.channels.is_empty() {
+            // A strobe state alone cannot carry a channel's delay history.
+            // Retain the spectrum for the signed-sideband noise fold, which
+            // also accounts for the channel's correlated thermal emission.
+            if sim.time != 0. {
+                return Err(error("nport harmonic balance requires a zero start time"));
+            }
+            let (spectrum, iterations) = sim.harmonic_balance_counted(config.period.recip(), 9)?;
+            let states = spectrum.phase_states();
+            return Ok(Self(ForcedSolution::Channels(Box::new(ChannelOrbit {
+                circuit: sim.circuit.clone(),
+                spectrum,
+                states,
+                period: config.period,
+                iterations,
+            }))));
+        }
+        ShootingMesh::shoot(sim, config, end).map(|mesh| Self(ForcedSolution::Mesh(Box::new(mesh))))
+    }
+
+    fn mesh(&self) -> Result<&ShootingMesh> {
+        match &self.0 {
+            ForcedSolution::Mesh(mesh) => Ok(mesh),
+            ForcedSolution::Channels(_) => Err(error("this analysis requires a shooting mesh")),
+        }
+    }
+}
+
+impl ShootingMesh {
+    fn shoot(sim: &Simulator, config: Shooting, end: f64) -> Result<Self> {
         if !matches!(sim.config.method, Method::BackwardEuler | Method::TrBdf2)
             || !sim.circuit.periodic_memoryless()
             || !sim.circuit.norton_drives.is_empty()
@@ -441,7 +490,21 @@ impl ForcedOrbit {
             // Slow modes have arbitrarily small endpoint drift far from the
             // fixed point. Check the scaled state correction on every trial.
             if orbit.closure_error <= 1. && dx.iter().all(|v| v.abs() <= 1.) {
-                return Ok(orbit);
+                // Near a zero crossing a small correction to a DC-biased
+                // inductor current can become the entire voltage swing a
+                // quarter cycle later. Test the propagated correction at
+                // each output sample in that sample's own units.
+                let mut delta: Vec<_> = dx.iter().zip(&scale).map(|(d, s)| d * s).collect();
+                let mut work = vec![0.; delta.len()];
+                if orbit.steps.iter().all(|step| {
+                    delta = step.forward(&delta, &mut work, |_, _| {});
+                    delta
+                        .iter()
+                        .zip(step.state.iter())
+                        .all(|(d, x)| d.abs() <= config.atol + config.rtol * x.abs())
+                }) {
+                    return Ok(orbit);
+                }
             }
             if orbit.newton_iterations == config.max_newton {
                 return Err(error(format!("forced shooting did not close after {} Newton iterations (scaled residual {:e})",
@@ -535,19 +598,6 @@ impl ForcedOrbit {
         Ok(())
     }
 
-    /// Sum over the successfully closed drive stages.
-    pub fn newton_iterations(&self) -> usize {
-        self.newton_iterations
-    }
-    pub fn closure_error(&self) -> f64 {
-        self.closure_error
-    }
-    /// Absolute time and MNA state from the initial strobe through the endpoint.
-    pub fn samples(&self) -> impl Iterator<Item = (f64, &[f64])> {
-        std::iter::once((self.start, &*self.initial))
-            .chain(self.steps.iter().map(|s| (s.end, &*s.state)))
-    }
-
     fn product(&self, v: &[f64], transpose: bool) -> Vec<f64> {
         let mut work = vec![0.; v.len()];
         let mut x = v.to_vec();
@@ -568,7 +618,13 @@ impl ForcedOrbit {
     // The transposed variant uses a bilinear complex output functional.
     fn boundary(&self, hz: f64, rhs: &[f64], transpose: bool) -> Result<Vec<f64>> {
         let z = phase(hz, self.period);
-        gmres(rhs, 0., |v| {
+        // A slow mode loses digits in z*x - Phi*x, as in shooting Newton.
+        let roundoff = if transpose {
+            0.
+        } else {
+            8. * f64::EPSILON * self.steps.len() as f64
+        };
+        gmres(rhs, roundoff, |v| {
             let (r, i) = v.split_at(self.initial.len());
             let mut real = self.product(r, transpose);
             let mut imag = self.product(i, transpose);
@@ -1179,11 +1235,48 @@ pub struct PacPoint {
 }
 
 impl ForcedOrbit {
-    /// The phasor of the additive MNA RHS is referenced to the initial strobe.
-    pub fn pac(&self, hz: f64, rhs: &[Complex64], probe: Node, sideband: i32) -> Result<PacPoint> {
-        Ok(self.pac_readouts(hz, rhs, &[probe], sideband)?.remove(0))
+    /// Number of linear corrections across the drive stages.
+    pub fn newton_iterations(&self) -> usize {
+        match &self.0 {
+            ForcedSolution::Mesh(m) => m.newton_iterations,
+            ForcedSolution::Channels(h) => h.iterations,
+        }
     }
 
+    /// Scaled endpoint mismatch. Fourier synthesis is periodic by construction.
+    pub fn closure_error(&self) -> f64 {
+        match &self.0 {
+            ForcedSolution::Mesh(m) => m.closure_error,
+            ForcedSolution::Channels(_) => 0.,
+        }
+    }
+
+    /// Absolute time and MNA state from the initial strobe through the endpoint.
+    pub fn samples(&self) -> impl Iterator<Item = (f64, &[f64])> {
+        let intervals = match &self.0 {
+            ForcedSolution::Mesh(m) => m.steps.len(),
+            ForcedSolution::Channels(h) => h.states.len(),
+        };
+        (0..=intervals).map(move |i| match &self.0 {
+            ForcedSolution::Mesh(m) if i == 0 => (m.start, &*m.initial),
+            ForcedSolution::Mesh(m) => (m.steps[i - 1].end, &*m.steps[i - 1].state),
+            ForcedSolution::Channels(h) => (
+                h.period * (i as f64 / intervals as f64),
+                h.states[i % intervals].as_slice(),
+            ),
+        })
+    }
+
+    /// The phasor of the additive MNA RHS is referenced to the initial strobe.
+    pub fn pac(&self, hz: f64, rhs: &[Complex64], probe: Node, sideband: i32) -> Result<PacPoint> {
+        Ok(self
+            .mesh()?
+            .pac_readouts(hz, rhs, &[probe], sideband)?
+            .remove(0))
+    }
+}
+
+impl ShootingMesh {
     // Each readout sees the same driven trajectory and boundary solve.
     fn pac_readouts(
         &self,
@@ -1252,7 +1345,20 @@ impl ForcedOrbit {
         let zero = vec![0.; n];
         let mut forcing = sweep(&zero, false, &mut |_, _| {});
         forcing.extend(sweep(&zero, true, &mut |_, _| {}));
-        let x0 = self.boundary(hz, &forcing, false)?;
+        // Split off the direct endpoint response b/z. An algebraic unit
+        // drive can dwarf a slow mode's per-period increment, so a residual
+        // relative to all of b may discard the entire converted signal.
+        // Solve (z I - Phi) delta = Phi (b/z) on the carried state instead.
+        let z = phase(hz, self.period);
+        let (real, imag) = forcing.split_at_mut(n);
+        for (r, i) in real.iter_mut().zip(imag.iter_mut()) {
+            let direct = Complex64::new(*r, *i) / z;
+            (*r, *i) = (direct.re, direct.im);
+        }
+        let mut carried = self.product(real, false);
+        carried.extend(self.product(imag, false));
+        let mut x0 = self.boundary(hz, &carried, false)?;
+        axpy(&mut x0, 1., &forcing);
         let mut points: Vec<_> = probes
             .iter()
             .map(|p| PacPoint {
@@ -1391,7 +1497,7 @@ impl MonodromyColumns {
     }
 }
 
-impl ForcedOrbit {
+impl ShootingMesh {
     fn monodromy_columns(&self) -> Result<MonodromyColumns> {
         // Removing zero columns and the corresponding rows only drops zero
         // eigenvalues (algebraic unknowns can outnumber dynamic ones).
@@ -1496,8 +1602,12 @@ impl ForcedOrbit {
         re.extend(im);
         Ok(re)
     }
+}
 
-    /// One-sided output PSD per Hz on a stable orbit. The callback supplies independent source
+impl ForcedOrbit {
+    /// One-sided output PSD per Hz on a stable orbit. Scattering channels
+    /// use the harmonic balance callback grid and time-average readout.
+    /// On a shooting mesh the callback supplies independent source
     /// densities at each interval's intermediate time and orbit bias. A white
     /// interval-average drive has two-sided variance S/(2h). All implicit
     /// stages see that same drive. Flicker sources are also sampled at the
@@ -1513,16 +1623,55 @@ impl ForcedOrbit {
         readout: NoiseReadout,
         sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<f64> {
-        self.project_noise(hz, probe, readout, false, sources)
+        match &self.0 {
+            ForcedSolution::Mesh(m) => m.project_noise(hz, probe, readout, false, sources),
+            ForcedSolution::Channels(h) => h.noise(probe, readout, |pair| {
+                h.circuit
+                    .hb_pnoise_cross(&h.spectrum, hz, pair, pair, sources)
+            }),
+        }
     }
 
     /// Include circuit white and flicker sources using the same hooks as HB.
     pub fn pnoise_devices(&self, hz: f64, probe: Node, readout: NoiseReadout) -> Result<f64> {
-        self.project_noise(hz, probe, readout, true, |t, x| {
-            self.circuit.periodic_device_noise(t, x)
-        })
+        match &self.0 {
+            ForcedSolution::Mesh(m) => m.project_noise(hz, probe, readout, true, |t, x| {
+                m.circuit.periodic_device_noise(t, x)
+            }),
+            ForcedSolution::Channels(h) => h.noise(probe, readout, |pair| {
+                h.circuit.hb_pnoise_devices(&h.spectrum, hz, [pair; 2])
+            }),
+        }
     }
+}
 
+impl ChannelOrbit {
+    fn noise(
+        &self,
+        probe: Node,
+        readout: NoiseReadout,
+        evaluate: impl FnOnce((Node, Node)) -> Result<crate::HbCrossNoisePoint>,
+    ) -> Result<f64> {
+        if readout != NoiseReadout::TimeAverage {
+            return Err(error("nport PNoise requires time-average readout"));
+        }
+        if probe.0 >= self.states[0].len() {
+            return Err(error("invalid PNoise probe"));
+        }
+        let point = evaluate((probe, GROUND))?;
+        // Match the default HB readout's full versus half-band check.
+        let full = point.output_psd[0][0].re;
+        let half = point.half_band_psd[0][0].re;
+        if (full - half).abs() > 0.01 * full {
+            return Err(error(
+                "nport PNoise sideband truncation exceeds 1%. Increase the HB harmonic order",
+            ));
+        }
+        Ok(full)
+    }
+}
+
+impl ShootingMesh {
     fn project_noise(
         &self,
         hz: f64,

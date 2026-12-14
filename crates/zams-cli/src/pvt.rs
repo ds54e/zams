@@ -9,8 +9,10 @@ use std::{env, thread};
 const HELP: &str = "Usage: zams pvt sim|upset --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
        zams pvt pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
-           [--start SEC] [--max-newton N] [--jobs N] [--osdi FILE] [--parasitics FILE]
+           [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
            [--typed-vams FILE [--top MODULE]]
+For pvt pss, {corner} in flag values and deck paths expands to the corner name.
+--threads (1..20) controls solver workers per job.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source
 (default Vctrl). Supply distinct, monotone voltages in volts. The output CSV
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
@@ -23,7 +25,7 @@ corners print a JSON object keyed by corner name, with null for failed runs.
 For multi-corner upset output files, include {corner} in each output pathname.";
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
-    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!("{HELP}");
         return Ok(());
     }
@@ -32,6 +34,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .next()
         .filter(|s| matches!(s.as_str(), "sim" | "upset" | "pss"))
         .ok_or("pvt requires sim, upset or pss")?;
+    if matches!(
+        args.as_slice().first().map(String::as_str),
+        Some("--help" | "-h")
+    ) {
+        println!("{HELP}");
+        return Ok(());
+    }
     let mut jobs = None;
     let mut corners = Vec::new();
     let mut names = BTreeSet::new();
@@ -58,7 +67,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--jobs" if jobs.is_none() => {
                 jobs = Some(
                     args.next()
-                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|s| crate::integer::<usize>(&s).ok())
                         .filter(|&n| n > 0)
                         .ok_or("--jobs requires a positive integer")?,
                 );
@@ -110,7 +119,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 if grouped {
                     let separator = if name == &corners[0].0 { "" } else { "," };
                     print!("{separator}{}:", crate::quoted(name));
-                } else if !json {
+                } else if !json && (output.status.success() || !output.stdout.is_empty()) {
                     println!("[{name}]");
                 }
                 if grouped && !output.status.success() {
@@ -119,7 +128,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     io::stdout().write_all(&output.stdout)?;
                 }
                 if !output.stderr.is_empty() {
-                    eprintln!("[{name}] {}", String::from_utf8_lossy(&output.stderr));
+                    let message = String::from_utf8_lossy(&output.stderr);
+                    if output.status.success() {
+                        eprintln!("[{name}] {message}");
+                    } else {
+                        let detail = message.strip_prefix("zams: ").unwrap_or(&message);
+                        eprintln!("zams: [{name}] {}", detail.trim_end());
+                    }
                 }
                 if !output.status.success() {
                     failed.push(name.clone());
@@ -174,7 +189,7 @@ fn check_output_paths(analysis: &str, args: &[String], corners: &[(String, Strin
             let seed = args
                 .windows(2)
                 .find(|p| p[0] == "--param-seed")
-                .map(|p| p[1].replace("{corner}", name).parse())
+                .map(|p| crate::integer(&p[1].replace("{corner}", name)))
                 .transpose()?
                 .unwrap_or(0);
             let template = crate::front::Template::new(&cards, seed)?;

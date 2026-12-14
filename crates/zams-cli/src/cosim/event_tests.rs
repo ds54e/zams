@@ -1,8 +1,10 @@
 use super::*;
 use crate::deck::load_deck;
 use crate::PS;
-use std::{os::unix::fs::PermissionsExt, process::Command};
+use std::process::Command;
 
+#[path = "../../tests/support/executable.rs"]
+mod executable;
 #[path = "../../tests/support/xezim.rs"]
 mod xezim;
 
@@ -46,11 +48,10 @@ fn scripted_host_icarus_and_cmd() -> Result<()> {
     scripted_host(DigitalBackend::Icarus("iverilog".into()))?;
     let dir = Scratch::new()?;
     let wrapper = dir.0.join("cmd");
-    fs::write(
+    executable::write(
         &wrapper,
         "#!/bin/sh\nset -eu\niverilog -g2012 -o \"$0.vvp\" \"$@\"\nexec vvp -n \"$0.vvp\"\n",
     )?;
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
     scripted_host(DigitalBackend::Cmd(wrapper))
 }
 
@@ -102,7 +103,13 @@ fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
         ]
         .into_iter();
         let mut banner = false;
-        runner.exchange_lines(|line, reply| {
+        // Keep simulator stdout out of libtest's result line. VPI frames
+        // arrive separately over the private socket.
+        runner.exchange_wire_lines(true, false, 1024 * 1024, |output, reply| {
+            let PeerOutput::Line(raw) = output else {
+                return Err("SV output line exceeds 1 MiB".into());
+            };
+            let line = crate::digital::line_body(raw);
             if !banner {
                 assert_eq!(line, "ZAMS_COSIM_RENEW_V1");
                 banner = true;

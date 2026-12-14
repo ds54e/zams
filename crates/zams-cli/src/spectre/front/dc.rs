@@ -4,7 +4,7 @@ use crate::Result;
 use std::collections::BTreeSet;
 
 impl Params {
-    pub(super) fn dc_params(fields: &[&str]) -> Result<Self> {
+    pub(in crate::spectre) fn dc_params(fields: &[&str]) -> Result<Self> {
         let mut params = Self::read(fields)?;
         params.annotate()?;
         Ok(params)

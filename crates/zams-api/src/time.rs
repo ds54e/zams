@@ -10,6 +10,11 @@ pub struct PhysTime(pub u128);
 pub const HALF_TICK: u128 = 1u128 << 63;
 pub const ONE_TICK: u128 = 1u128 << 64;
 
+fn integral_hz(period: f64) -> Option<f64> {
+    let hz = period.recip().round();
+    (hz.is_finite() && hz > 0. && hz.recip() == period).then_some(hz)
+}
+
 impl PhysTime {
     pub const fn at(k: SvTick) -> Self {
         Self::from_tick_and_frac(k.0, 0)
@@ -23,6 +28,43 @@ impl PhysTime {
     /// times beyond the precision of a floating-point timestamp.
     pub fn from_sec(sec: f64, tick_sec: f64) -> Result<Self, AmsError> {
         Self::scaled_time(sec, tick_sec, false)
+    }
+
+    /// Project a periodic clock edge without rounding its period to seconds.
+    /// With an integral tick frequency and both rates below 2^64 Hz,
+    /// truncate only below 64.64 precision.
+    pub fn from_clock_edge(index: u64, clock_hz: f64, tick_sec: f64) -> Result<Self, AmsError> {
+        if !(clock_hz.is_finite() && clock_hz > 0. && tick_sec.is_finite() && tick_sec > 0.) {
+            return Err(AmsError::InvalidTime(
+                "expected positive finite clock rate and tick period",
+            ));
+        }
+        if index == 0 {
+            return Ok(Self(0));
+        }
+        if let Some(hz) =
+            integral_hz(tick_sec).filter(|&hz| hz < ONE_TICK as f64 && clock_hz < ONE_TICK as f64)
+        {
+            let overflow = || AmsError::InvalidTime("time exceeds the 64-bit tick range");
+            let mut numerator = u128::from(index) * hz as u128;
+            // A fractional binary64 rate becomes integral after exact
+            // doublings, with at most 53 significant bits. If the numerator
+            // overflows here the quotient cannot fit in the 64-bit tick field.
+            let mut rate = clock_hz;
+            while rate.fract() != 0. {
+                numerator = numerator.checked_mul(2).ok_or_else(overflow)?;
+                rate *= 2.;
+            }
+            let denominator = rate as u128;
+            let whole = numerator / denominator;
+            if whole >= ONE_TICK {
+                return Err(overflow());
+            }
+            // Split before shifting so both products fit even at u64::MAX.
+            let fraction = (numerator % denominator) * ONE_TICK / denominator;
+            return Ok(Self(whole * ONE_TICK + fraction));
+        }
+        Self::from_sec(index as f64 * (clock_hz.recip() / tick_sec), 1.)
     }
 
     /// Convert a receiver offset, recovering whole ticks that round-trip
@@ -39,9 +81,8 @@ impl PhysTime {
         }
         // Use an integral frequency when it exactly describes the supplied
         // tick period. E.g. 5.5e-9 * 1 GHz lands exactly on the half tick.
-        let hz = tick_sec.recip().round();
-        let integral_hz = hz.is_finite() && hz.recip() == tick_sec;
-        let ticks = if integral_hz {
+        let frequency = integral_hz(tick_sec);
+        let ticks = if let Some(hz) = frequency {
             sec * hz
         } else {
             sec / tick_sec
@@ -52,7 +93,7 @@ impl PhysTime {
         // At coarse binary64 spacing a decimal tick can scale back to a
         // quarter or even half tick past its slot. Require an exact inverse
         // conversion before choosing either adjacent integer in that case.
-        if receiver && integral_hz && ticks.fract() != 0. {
+        if let Some(hz) = frequency.filter(|_| receiver && ticks.fract() != 0.) {
             for whole in [ticks.floor(), ticks.ceil()] {
                 if whole / hz == sec {
                     return Ok(Self::at(SvTick(whole as u64)));

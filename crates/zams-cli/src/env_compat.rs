@@ -5,6 +5,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Reject malformed arguments before either binary can act on a partial command.
+pub fn arguments() -> Result<Vec<String>, &'static str> {
+    env::args_os()
+        .skip(1)
+        .map(|arg| {
+            let value = arg
+                .into_string()
+                .map_err(|_| "arguments must be valid UTF-8")?;
+            if value.trim().is_empty() {
+                return Err("empty argument");
+            }
+            Ok(value)
+        })
+        .collect()
+}
+
 pub struct Setting(&'static [&'static str]);
 
 pub const OSDI_DIR: Setting = Setting(&["ZAMS_OSDI_DIR"]);

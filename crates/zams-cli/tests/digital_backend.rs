@@ -3,11 +3,14 @@
 
 use std::{
     fs,
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[path = "support/executable.rs"]
+mod executable;
 
 struct Fixture(PathBuf);
 
@@ -24,8 +27,7 @@ impl Fixture {
 
     fn executable(&self, name: &str, script: &str) -> PathBuf {
         let path = self.0.join(name);
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        executable::write(&path, script).unwrap();
         path
     }
 }

@@ -266,3 +266,96 @@ fn deck_temperature_and_forward_bulk_current_reach_the_mna_branches() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn saturation_gate_current_and_charge_slope_are_two_thirds_cox_wl() -> Result<()> {
+    use zams_solve::linear::Backend;
+    let omega = std::f64::consts::TAU * 1e6;
+    for (kind, sign) in [(MosType::Nmos, 1.), (MosType::Pmos, -1.)] {
+        for reversed in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let g = b.node("g");
+            let d = b.node("d");
+            b.named_voltage(
+                "vg",
+                g,
+                GROUND,
+                Source::Dc(sign * 1.2),
+                Complex64::new(1., 0.),
+            )?;
+            b.voltage(d, GROUND, Source::Dc(sign * 0.8));
+            let mut m = model(kind);
+            m.w = 100e-6;
+            m.l = 10e-6;
+            m.terminals = [d, g, GROUND, GROUND];
+            if reversed {
+                m.terminals.swap(0, 2);
+            }
+            let expected = 2. * m.cox * m.w * m.l / 3.;
+            close(expected, 2.30209586646e-12);
+            b.mos1(m);
+            let c = b.build()?;
+            let branch = c.branch("vg").unwrap().0;
+            let run = |workers| {
+                c.map_ac_frequencies(&[1e6; 20], None, workers, &Backend::Sparse, |p| {
+                    p.x[branch].im.to_bits()
+                })
+            };
+            let serial = run(1)?;
+            assert_eq!(serial, run(20)?);
+            close(-f64::from_bits(serial[0]) / omega, expected);
+            let mut x = c.dc(0., &Backend::Sparse)?;
+            let (_, cap) = c.transient_jacobians(0., &x)?;
+            close(cap.get(g.0, g.0), expected);
+            let h = 1e-5;
+            x[g.0] += h;
+            let plus = c.charges(&x)?[g.0];
+            x[g.0] -= 2. * h;
+            let minus = c.charges(&x)?[g.0];
+            assert!(((plus - minus) / (2. * h * expected) - 1.).abs() < 1e-9);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spectre_switch_third_harmonic_at_quarter_millivolt() -> Result<()> {
+    use std::f64::consts::TAU;
+    let c = parse_netlist(
+        "simulator lang=spectre
+model sw mos1 type=n vto=0.5 kp=1m lambda=1 is=0 gmin=0 cox=0 cgso=0 cgdo=0 cgbo=0 cj=0
+simulator lang=spice
+Vd d 0 SIN(0 250u 1meg)
+Vg g 0 1
+M1 d g 0 0 sw W=1u L=1u
+.end",
+    )?;
+    let drain = c.branch("vd").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let h = 1e-6 / 256.;
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let mut third = 0.;
+        for k in 1..=256 {
+            sim.advance(f64::from(k) * h)?;
+            third -= sim.x[drain.0] * (3. * TAU * f64::from(k) / 256.).sin() / 128.;
+        }
+        // Id = beta Vds (Vgt - Vds/2)(1 + lambda |Vds|) in both directions.
+        // The third sine coefficient of sin(x)|sin(x)| is -8/(15 pi).
+        let expected = -1e-3 * 0.5 * 250e-6_f64.powi(2) * 16. / (15. * TAU);
+        assert!((third / expected - 1.).abs() < 1e-5, "{third:e}");
+        Ok((third.to_bits(), sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

@@ -177,7 +177,10 @@ impl Bank {
 #[derive(Clone, Debug)]
 pub(crate) struct NoiseCell {
     pub index: u64,
+    // A branch can change the continuation seed while the current cell
+    // still belongs to its parent. Bias changes must reuse the parent's draw.
     pub seed: u64,
+    pub draw_seed: u64,
     pub fmax: f64,
     pub scale: f64,
     pub current: std::sync::Arc<[f64]>,
@@ -186,7 +189,17 @@ pub(crate) struct NoiseCell {
 }
 
 impl NoiseCell {
+    // A circuit corner (e.g. delay + rise) and m*delta can round to
+    // adjacent seconds even when they denote the same clock edge.
+    pub(crate) fn edge_index(time: f64, delta: f64) -> Option<u64> {
+        let m = (time / delta).round();
+        ((time - m * delta).abs() <= 4. * f64::EPSILON * time).then_some(m as u64)
+    }
+
     pub fn index_at(time: f64, delta: f64) -> u64 {
+        if let Some(index) = Self::edge_index(time, delta) {
+            return index;
+        }
         // Division and the rounded product m*delta need not round in opposite
         // directions. Compare to the actual mesh endpoint on either side.
         let index = (time / delta) as u64;
@@ -209,7 +222,25 @@ impl NoiseCell {
         held: Option<&Self>,
     ) -> crate::Result<Self> {
         let index = Self::index_at(time, 0.5 / fmax);
-        let key = mix(seed ^ mix(index));
+        // Keep the ordinary cell projection and integration history for a
+        // quiet reference without evaluating device PSDs or drawing noise.
+        if scale == 0. {
+            return Ok(Self {
+                index,
+                seed,
+                draw_seed: seed,
+                fmax,
+                scale,
+                current: vec![0.; x.len()].into(),
+                banks: Default::default(),
+                max_c2: 0.,
+            });
+        }
+        let held = held.filter(|cell| cell.seed == seed && cell.fmax == fmax);
+        let draw_seed = held
+            .filter(|cell| cell.index == index)
+            .map_or(seed, |cell| cell.draw_seed);
+        let key = mix(draw_seed ^ mix(index));
         let mut laws = Vec::new();
         let sources = circuit.transient_device_noise(x, Some(&mut laws))?;
         let mut current = vec![0.; x.len()];
@@ -223,7 +254,6 @@ impl NoiseCell {
             &mut current,
             |source, psd| (psd.sqrt() * amplitude) * normal(mix(key ^ mix(source))) * scale,
         )?;
-        let held = held.filter(|cell| cell.seed == seed && cell.fmax == fmax);
         if held.is_some_and(|cell| {
             cell.banks.len() != laws.len() || !(cell.index..=cell.index + 1).contains(&index)
         }) {
@@ -246,7 +276,7 @@ impl NoiseCell {
             };
             // Separate namespace from white draws. Keep zero-power and
             // shorted descriptors in the stream order across bias changes.
-            let stream = mix(mix(seed ^ 0x464c_4943_4b45_5231) ^ mix(i as u64));
+            let stream = mix(mix(draw_seed ^ 0x464c_4943_4b45_5231) ^ mix(i as u64));
             let value =
                 bank.sample(stream, index, held.map(|cell| cell.index)) * law.pwr.sqrt() * scale;
             banks.push(bank);
@@ -266,6 +296,7 @@ impl NoiseCell {
         Ok(Self {
             index,
             seed,
+            draw_seed,
             fmax,
             scale,
             current: current.into(),
@@ -274,8 +305,15 @@ impl NoiseCell {
         })
     }
 
-    pub fn end(&self) -> f64 {
-        (self.index + 1) as f64 * (0.5 / self.fmax)
+    pub fn end_at(&self, cap: f64) -> f64 {
+        let delta = 0.5 / self.fmax;
+        // Land on the actual circuit corner. The next freeze still
+        // advances the counter exactly once, on the original grid.
+        if Self::edge_index(cap, delta) == Some(self.index + 1) {
+            cap
+        } else {
+            (self.index + 1) as f64 * delta
+        }
     }
 }
 

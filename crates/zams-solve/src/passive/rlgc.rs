@@ -164,7 +164,19 @@ impl RlgcLine {
     fn automatic_scalar(&self, ds: Option<&DjordjevicSarkar>) -> Result<RlgcModel> {
         let (z0, td) = self.scalar_impedance_delay();
         let band = 2. / td;
-        let hz: Vec<_> = (0..=96).map(|k| band * (f64::from(k) / 96.)).collect();
+        let mut hz: Vec<_> = (0..=96).map(|k| band * (f64::from(k) / 96.)).collect();
+        if self.rs.as_ref().is_some_and(|v| v[0] > 0.) {
+            // The sqrt(f) skin term is nonanalytic at DC. Resolve the first
+            // linear interval in octaves, retaining the flight-phase grid.
+            let first = hz[1];
+            hz.splice(1..1, (1..=16).rev().map(|k| first * 2_f64.powi(-k)));
+            // Allow one additional real pole per octave for the low-frequency
+            // tail. Retain the same DC, holdout and passivity checks.
+            // Weak dispersion can leave the higher orders ill-conditioned.
+            // Retry smaller fits on the same refined grid in that case.
+            let orders = (28..=32).chain((12..28).rev());
+            return self.synthesize_scalar(z0, &hz, orders, ds);
+        }
         self.synthesize_scalar(z0, &hz, 12..=20, ds)
     }
 
@@ -672,25 +684,36 @@ impl PassiveModel {
         Ok(None)
     }
 
-    pub(super) fn refine_band(&self, band: f64) -> Result<Option<Arc<Self>>> {
+    pub(super) fn refine_band(&self, hz: f64, pulse_band: f64) -> Result<Option<Arc<Self>>> {
         let Some(line) = self.segmented() else {
             return Ok(None);
         };
+        let band = hz.max(pulse_band);
         if band <= line.band_hz {
             return Ok(None);
         }
-        // Resolve the distributed flight phase between verification samples.
-        let cycles = band * line.td;
-        if 4. * cycles <= MAX_SECTIONS as f64 {
+        // Four sections per wavelength prevent a Bragg reflection, but
+        // still bias weak echoes near the band edge. Aim for eight at the
+        // pulse's third harmonic when the section and tap budgets permit.
+        let limit = (MAX_SECTIONS as f64 / (4. * line.td)).next_down();
+        let preferred = (2. * pulse_band).min(limit);
+        for target in [preferred, band] {
+            let cycles = target * line.td;
+            if target < band || 4. * cycles > MAX_SECTIONS as f64 {
+                continue;
+            }
             let intervals = (4. * cycles).ceil().max(96.) as usize;
             let grid: Vec<_> = (0..=intervals)
-                .map(|i| band * (i as f64 / intervals as f64))
+                .map(|i| target * (i as f64 / intervals as f64))
                 .collect();
             let physical = self.rlgc.as_ref().unwrap();
             if let Some(RlgcModel::Fitted { model, .. }) =
                 physical.line.scalar_model(physical.reference, &grid)?
             {
                 return Ok(Some(model));
+            }
+            if target == band {
+                break;
             }
         }
         Err(error(format!("out-of-band RLGC transient: cannot verify segmented line through source bandwidth {band:e} Hz within the section budget")))
@@ -824,7 +847,7 @@ impl RlgcLine {
         &self,
         z0: f64,
         hz: &[f64],
-        orders: RangeInclusive<usize>,
+        orders: impl Iterator<Item = usize>,
         ds: Option<&DjordjevicSarkar>,
     ) -> Result<RlgcModel> {
         if ds.is_none_or(|d| d.delta_c[0] == 0.) {

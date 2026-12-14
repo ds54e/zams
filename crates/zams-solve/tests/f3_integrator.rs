@@ -70,7 +70,12 @@ fn coupled_rc_rejects_the_first_trap_undershoot_after_restart() -> Result<()> {
         false,
     )?;
     sim.jump()?;
+    // Prescribe the coarse Euler step that sets up the undershoot. Allow
+    // refinement again for the Trap step whose ringing we want to detect.
+    let min_step = sim.config.min_step;
+    sim.config.min_step = sim.config.max_step;
     let restart = sim.step(3.)?.0;
+    sim.config.min_step = min_step;
     assert_eq!(restart.method, Method::BackwardEuler);
     assert!((sim.voltage(n) - 0.25).abs() < 1e-10);
     // On this mesh Trap multiplies the voltage by -1/5, while two
@@ -450,5 +455,46 @@ fn inductor_flux_error_uses_abstol_for_branch_current() -> Result<()> {
     let exact = 1e6 * (1e-8 + 1e-3 * (-1e-5_f64).exp_m1());
     let current = f64::from_bits(tight.0);
     assert!((current - exact).abs() < 0.001 * exact, "{current:e}");
+    Ok(())
+}
+
+#[test]
+fn trap_peak_detector_resolves_conduction_on_a_coarse_mesh() -> Result<()> {
+    let deck = parse_spice_str(
+        "Peak detector
+V1 in 0 SIN(0 6 300k)
+D1 in out 1e-14 0.02585
+C1 out 0 150p
+.options method=trap
+.tran 10n 3u 0 500n",
+        None,
+    )?;
+    // y = exp(Vout/Vt) gives y' = a (exp(Vin/Vt) - y).
+    // Integrate the exact integrating-factor solution independently.
+    let vt = 0.02585;
+    let a = 1e-14 / (150e-12 * vt);
+    let stop = 3e-6_f64;
+    let dt = stop / 4096.;
+    let integral = (0..4096)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * dt;
+            let input = 6. * (TAU * 300e3 * t).sin();
+            (input / vt + a * t).exp()
+        })
+        .sum::<f64>()
+        * dt;
+    let exact = vt * ((a * integral).ln_1p() - a * stop);
+    let run = |workers| -> Result<_> {
+        let mut cfg = deck.transient_config()?;
+        cfg.osdi_workers = workers;
+        let c = unsafe { deck.build_circuit()? };
+        let out = c.node("out").unwrap();
+        let mut sim = Simulator::new(c, cfg, vec![], true)?;
+        sim.advance(stop)?;
+        let held = sim.voltage(out);
+        assert!((held - exact).abs() < 1e-4, "{held} vs {exact}");
+        Ok((held.to_bits(), sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(20)?);
     Ok(())
 }

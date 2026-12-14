@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 mod bins;
+pub(super) use bins::base_name as bin_base;
 mod expansion;
 use bins::{Bin, BinFamily};
 use expansion::{Compiler, Paths};
@@ -17,6 +18,7 @@ pub(super) use expansion::{ElementView, Expansion};
 struct Block {
     formal_m: bool,
     local_tnom: Option<(String, Option<SourceLine>)>,
+    geometry_scale: Option<(String, Option<SourceLine>)>,
     ports: Vec<String>,
     params: Definitions,
     origins: BTreeMap<String, SourceLine>,
@@ -123,7 +125,6 @@ fn read(
                 )?;
                 stack.pop();
             }
-            "set" | "wrdata" | "quit" | "rusage" => (),
             _ => cards.push(Card {
                 kind: None,
                 cmd,
@@ -146,6 +147,9 @@ pub(super) fn fields(s: &str) -> Result<Vec<&str>> {
             closes.pop();
         } else if matches!(closes.last(), Some('\'' | '"')) {
             continue;
+        } else if c == '[' && i == start && out.last() == Some(&"=") && closes.is_empty() {
+            // Preserve separators inside Spectre vector assignments.
+            closes.push(']');
         } else if matches!(c, '{' | '(' | '\'' | '"') {
             if c == '('
                 && closes.is_empty()
@@ -288,18 +292,20 @@ fn block(
                 }
             }
             ".global" => globals.extend(args.split_whitespace().map(str::to_ascii_lowercase)),
-            ".option" | ".options" if name.is_some() => {
-                // A local TNOM applies even to models preceding this card. Keep
-                // its expression until the instance parameters are available.
-                let fields = fields(args)?;
+            ".option" | ".options" => {
+                // Local TNOM and the deck's geometry scale also apply to
+                // models and bin selections preceding the option card.
+                let at = |e| super::located(card.source.as_ref(), e);
+                let fields = fields(args).map_err(at)?;
                 let mut rest = fields.as_slice();
-                while let Some((key, value)) = next_option(&mut rest)? {
-                    if key == "tnom" {
-                        let expr = value.ok_or_else(|| {
-                            super::located(card.source.as_ref(), error("missing tnom value"))
-                        })?;
-                        body.local_tnom = Some((expr, card.source.clone()));
-                    }
+                while let Some((key, value)) = next_option(&mut rest).map_err(at)? {
+                    let slot = match key.as_str() {
+                        "tnom" if name.is_some() => &mut body.local_tnom,
+                        "scale" if name.is_none() => &mut body.geometry_scale,
+                        _ => continue,
+                    };
+                    let expr = value.ok_or_else(|| at(error(format!("missing {key} value"))))?;
+                    *slot = Some((expr, card.source.clone()));
                 }
                 body.cards.push(card);
             }
@@ -334,6 +340,7 @@ enum MosModel<'a> {
 }
 #[derive(Default)]
 struct Scope<'a> {
+    source_steps: Definitions,
     multiplier: f64,
     local_tnom: Option<f64>,
     prefix: u32,
@@ -484,6 +491,13 @@ impl SpiceTemplate {
                 root.origins.insert("temp".into(), source);
             }
         }
+        // A bare axis such as "vth" can also be a parameter when no
+        // top-level independent source has that name.
+        grid.source_steps.retain(|name| {
+            ordinary
+                .iter()
+                .any(|card| card.cmd == *name && matches!(card.kind, None | Some(b'v' | b'i')))
+        });
         root.cards = ordinary;
         Ok(Self {
             root,
@@ -508,11 +522,10 @@ impl SpiceTemplate {
 
     fn elaborate(&self, index: usize, compact: bool) -> Result<SpiceDeck> {
         let coordinates = self.grid.coordinates(index)?;
-        let overrides = coordinates
-            .iter()
-            .map(|(k, v)| (k.clone(), v.to_string()))
-            .collect();
+        let (source_steps, overrides) =
+            super::expr::sweep_bindings(&coordinates, &self.grid.source_steps);
         let scope = Scope {
+            source_steps,
             multiplier: 1.,
             values: resolve(
                 &Values::new(),
@@ -528,6 +541,13 @@ impl SpiceTemplate {
             ..Default::default()
         };
         let mut expansion = Elaborator {
+            geometry_scale: self
+                .root
+                .geometry_scale
+                .as_ref()
+                .map_or(Ok(1.), |(expr, loc)| {
+                    scope.num(expr).map_err(|e| super::located(loc.as_ref(), e))
+                })?,
             compact,
             globals: &self.globals,
             compiler: Compiler::default(),
@@ -545,6 +565,7 @@ impl SpiceTemplate {
 }
 
 struct Elaborator<'a> {
+    geometry_scale: f64,
     compact: bool,
     globals: &'a BTreeSet<String>,
     compiler: Compiler,
@@ -592,7 +613,7 @@ impl<'a> Elaborator<'a> {
                 let mut params = model_params(rest)?;
                 let native = !matches!(
                     card.model_type.as_str(),
-                    "d" | "c" | "sw" | "npn" | "pnp" | "ltra" | "mtl"
+                    "d" | "c" | "sw" | "csw" | "npn" | "pnp" | "ltra" | "mtl"
                 );
                 let bin = if native {
                     Bin::take(name, &qualified, &mut params, &scope)
@@ -645,6 +666,9 @@ impl<'a> Elaborator<'a> {
                     let family = families
                         .entry(base.to_owned())
                         .or_insert_with(|| parent.cloned().unwrap_or_default());
+                    if bin.is_some() && deck.models[&qualified].is_mos1() {
+                        family.mos1_scale = Some(self.geometry_scale);
+                    }
                     family.replace(&name, bin, scope.lexical.len());
                 }
             }
@@ -742,6 +766,7 @@ impl<'a> Elaborator<'a> {
                     }
                 }
                 let child = Scope {
+                    source_steps: Definitions::new(),
                     multiplier,
                     local_tnom: scope.local_tnom,
                     prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
@@ -843,7 +868,7 @@ pub(super) fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
 }
 /// Collect one positional expression. A signed literal can start the next
 /// positional value (e.g. PWL(0 -1)), whereas a standalone operator joins fields.
-fn next_expression(fields: &mut &[&str]) -> Result<String> {
+pub(super) fn next_expression(fields: &mut &[&str]) -> Result<String> {
     let Some(first) = fields.first() else {
         return Err(error("missing expression"));
     };
@@ -1092,7 +1117,32 @@ fn card(
                 return Err(error("duplicate .tf analysis"));
             }
         }
+        (".dc" | "dc", [name, "list", values @ ..]) if !values.is_empty() => {
+            let name = scope.probe(name, &deck.expansion.paths);
+            let values = values
+                .iter()
+                .map(|s| number(s))
+                .collect::<Result<Vec<_>>>()?;
+            // Keep existing DC consumers on the regular continuation path
+            // only if it reproduces every declared bias bit for bit.
+            let axis = DcSweep {
+                source: name.clone(),
+                start: values[0],
+                stop: values[values.len() - 1],
+                step: values.get(1).map_or(1., |v| v - values[0]),
+            };
+            let regular = axis.intervals().is_ok_and(|(n, _)| n == values.len() - 1)
+                && axis.values().is_ok_and(|grid| {
+                    grid.iter()
+                        .zip(&values)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                });
+            deck.dc = regular.then_some(axis);
+            deck.dc_list = (!regular).then_some((name, values));
+            deck.dc2 = None;
+        }
         (".dc" | "dc", fields) => {
+            deck.dc_list = None;
             let mut fields = fields;
             let axis = |fields: &mut &[&str]| {
                 let Some((&name, tail)) = fields.split_first() else {
@@ -1315,13 +1365,41 @@ fn primitive(
     };
     let mut e = Vec::new();
     let mut args = &w[count..];
-    let bias;
+    let mut bias;
     let mut excitation = None;
 
     if matches!(kind, b'v' | b'i') {
         let (source, fields) = split_ac(args);
         bias = source;
+        // Use the sweep coordinate as the DC expression before applying
+        // current multiplicity. Leave AC and transient clauses intact.
+        if let Some(dc) = scope.source_steps.get(cmd) {
+            let end = bias
+                .iter()
+                .position(|v| super::is_waveform(v))
+                .unwrap_or(bias.len());
+            bias.splice(..end, [dc.as_str()]);
+        }
         args = &bias;
+        // Evaluate the bias separately so waveform positions (and current
+        // amplitude scaling) remain relative to the waveform keyword.
+        if let Some(i) = args
+            .iter()
+            .position(|s| super::is_waveform(s))
+            .filter(|&i| i > 0)
+        {
+            let first = usize::from(args[0].eq_ignore_ascii_case("dc"));
+            let value = args[first..i].join(" ");
+            e.extend([
+                "dc".into(),
+                if kind == b'i' {
+                    scaled_text(&value)?
+                } else {
+                    numeric_text(&value, scope)?
+                },
+            ]);
+            args = &args[i..];
+        }
         if let Some(fields) = fields {
             let polar = ac_polar(&positional_values(fields, scope)?)?;
             excitation = Some(if kind == b'i' {
@@ -1355,6 +1433,13 @@ fn primitive(
                     .join(" ");
                 e.push(format!("({text})"));
             }
+        }
+        (b'w', [control, model, state @ ..]) => {
+            // W stays outside compact primitive runs because the branch
+            // reference belongs to this particular instance path.
+            let (paths, _) = flat.ok_or_else(|| error("missing W instance path"))?;
+            e.extend([scope.model(model)?.into(), scope.qualify(control, paths)]);
+            e.extend(state.iter().map(|s| s.to_ascii_lowercase()));
         }
         (b't', params) => {
             for (key, value) in assignments(params)? {
@@ -1415,6 +1500,7 @@ fn primitive(
         (b'v' | b'i', [wave, rest @ ..])
             if super::SOURCE_KEYWORDS.contains(&wave.to_ascii_lowercase().as_str()) =>
         {
+            let start = e.len();
             e.push(wave.to_ascii_lowercase());
             let mut list = arglist(rest)?;
             if wave.eq_ignore_ascii_case("pwl") && list.iter().all(|s| s.starts_with('(')) {
@@ -1432,10 +1518,11 @@ fn primitive(
                 let value = next_expression(&mut args)?;
                 // Only current amplitudes scale. Keep all time, frequency
                 // and phase arguments unchanged.
-                let amplitude = match e[0].as_str() {
-                    "pwl" => e.len() % 2 == 0,
-                    "am" => e.len() <= 3,
-                    _ => e.len() <= 2,
+                let position = e.len() - start;
+                let amplitude = match e[start].as_str() {
+                    "pwl" => position % 2 == 0,
+                    "am" => position <= 3,
+                    _ => position <= 2,
                 };
                 e.push(if kind == b'i' && amplitude {
                     scaled_text(&value)?
@@ -1443,7 +1530,7 @@ fn primitive(
                     numeric_text(&value, scope)?
                 });
             }
-            if kind == b'i' && m != 1. && e[0] == "am" && e.len() == 3 {
+            if kind == b'i' && m != 1. && e[start] == "am" && e.len() == start + 3 {
                 e.push(m.to_string()); // implicit unit modulation amplitude
             }
         }
@@ -1485,4 +1572,107 @@ fn primitive(
         },
         excitation,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{linear::Backend, parse_spice_str, Result};
+
+    #[test]
+    fn source_step_leaves_same_named_parameter_in_scope() -> Result<()> {
+        let text = ".param V2=1000 copy={V2}
+V2 out 0 9
+R1 aux 0 {V2}
+.step V2 list 1 2";
+        let template = super::SpiceTemplate::from_lines(
+            text.lines()
+                .map(|line| super::SpiceLine {
+                    text: line.into(),
+                    source: None,
+                })
+                .collect(),
+        )?;
+        for (index, value) in ["1", "2"].into_iter().enumerate() {
+            for deck in [template.point(index)?, template.point_flat(index)?] {
+                assert_eq!(deck.parameters["v2"], 1000.);
+                assert_eq!(deck.parameters["copy"], 1000.);
+                assert_eq!(deck.elements()[0].args, [value]);
+                assert_eq!(deck.elements()[1].args, ["1000"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrdata_binds_a_later_control_in_both_readers() -> Result<()> {
+        let text = "* current-controlled switch
+.options switch=branch
+.param trip=0.5m
+.model wm csw(ron=100 roff=1g it={trip} ih=0.1m)
+Wrdata out 0 Vsense wm OFF
+.control
+wrdata results.dat v(out)
+quit
+.endc
+Rusage in out 900
+V1 in 0 1
+Vsense src 0 0
+I1 0 src 1m";
+        let deck = parse_spice_str(text, None)?;
+        let run = |mut c: crate::Circuit| -> Result<_> {
+            let branch = c.branch("wrdata").unwrap().0;
+            let x = c.operating_point(None, None, &Backend::Auto)?;
+            assert!((x[branch] - 1e-3).abs() < 1e-15);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            run(crate::parse_netlist(text)?)?,
+            run(unsafe { deck.build_circuit()? })?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn control_words_are_element_names_outside_control() -> Result<()> {
+        let deck = parse_spice_str(
+            "* command names
+V1 in 0 1
+Rusage in mid 1k
+Set mid 0 in 0 sm
+Quit in 0 0 qm
+Wrdata out 0 Vsense wm
+R2 in out 1k
+Vsense src 0 0
+I1 0 src 1m
+.model sm sw(ron=1k roff=1g vt=0.5)
+.model wm csw(ron=1k roff=1g it=0.5m)
+.model qm npn
+.control
+set numdgt=17
+op
+wrdata wave.dat v(mid)
+rusage
+quit
+.endc
+.end",
+            None,
+        )?;
+        assert!(deck.op);
+        let names: Vec<_> = deck.elements().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["v1", "rusage", "set", "quit", "wrdata", "r2", "vsense", "i1"]
+        );
+        let run = |workers| -> Result<_> {
+            let mut c = unsafe { deck.build_circuit()? };
+            c.set_osdi_workers(workers);
+            let x = c.operating_point(None, None, &Backend::Auto)?;
+            for node in ["mid", "out"] {
+                assert!((x[c.node(node).unwrap().0] - 0.5).abs() < 1e-12);
+            }
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
 }

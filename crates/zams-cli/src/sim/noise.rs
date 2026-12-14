@@ -134,7 +134,7 @@ impl LoadedDeck {
         let mut config = self.base.transient_config()?;
         let options = &self.options;
         let fmax = setting(flags, options, "fmax", scalar)?;
-        let seed = setting(flags, options, "seed", |v| Ok(v.parse::<u64>()?))?;
+        let seed = setting(flags, options, "seed", |v| Ok(crate::integer::<u64>(v)?))?;
         let scale = setting(flags, options, "scale", scalar)?;
         let Some(fmax) = fmax else {
             if seed.is_some()

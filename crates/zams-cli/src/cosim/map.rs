@@ -444,7 +444,7 @@ pub(crate) struct Map {
     pub(super) probes: Vec<String>,
     pub(super) jitter: Option<super::jitter::Request>,
     pub(super) adc: Option<super::adc::Request>,
-    power_rails: Vec<PowerRail>,
+    pub(super) power_rails: Vec<PowerRail>,
     pub(super) timing: Vec<super::timing::Request>,
     pub(super) d2a: Vec<Port>,
     pub(super) a2d: Vec<Port>,
@@ -452,15 +452,26 @@ pub(crate) struct Map {
     pub(super) io: Vec<IoModel>,
 }
 
-struct PowerRail {
+pub(super) struct PowerRail {
     name: String,
-    node: String,
-    reference: String,
+    pub(super) node: String,
+    pub(super) reference: String,
     branch: String,
     island: Option<String>,
 }
 
 impl PowerRail {
+    pub(super) fn owner<'a>(
+        &self,
+        mut names: impl ExactSizeIterator<Item = &'a str>,
+    ) -> Result<usize> {
+        match &self.island {
+            Some(name) => names.position(|n| n == name),
+            None => (names.len() == 1 || names.next() == Some("")).then_some(0),
+        }
+        .ok_or_else(|| format!("unknown or ambiguous island for power rail {:?}", self.name).into())
+    }
+
     fn parse(j: &mut Json<'_>) -> Result<Self> {
         let (mut name, mut node, mut branch, mut island) = (None, None, None, None);
         let mut reference = "0".to_string();
@@ -523,21 +534,15 @@ impl Map {
         decks: &mut [(String, super::LoadedDeck)],
     ) -> Result<()> {
         for rail in &self.power_rails {
-            let owner = match &rail.island {
-                Some(name) => decks.iter().position(|(n, _)| n == name),
-                None => {
-                    (decks.len() == 1 || decks.first().is_some_and(|d| d.0.is_empty())).then_some(0)
-                }
-            }
-            .ok_or_else(|| format!("unknown or ambiguous island for power rail {:?}", rail.name))?;
+            let owner = rail.owner(decks.iter().map(|(name, _)| name.as_str()))?;
             let deck = &mut decks[owner].1;
             // Spectre instance aliases apply only to the branch, even when
             // a rail or reference node shares the source's name.
             for m in crate::measure::Measure::rail(
                 &rail.name,
-                &rail.node,
-                &rail.reference,
-                deck.name(&rail.branch),
+                deck.node_name(&rail.node)?,
+                deck.node_name(&rail.reference)?,
+                deck.element_name(&rail.branch)?,
             ) {
                 if deck
                     .measures
@@ -663,13 +668,30 @@ impl Map {
             .map(|d| d.load(&map, dir))
             .collect::<Result<_>>()?;
         let base = defaults.apply(Electrical::default(), &domains)?;
-        map.declared_rails.push([defaults.vdd, defaults.vss]);
+        // An override inherits the other declared rail, including its island
+        // qualifier. Implicit vdd/0 defaults only apply to actual pins.
+        let declared = if defaults.domain.is_some() {
+            base.rails.clone().map(Some)
+        } else {
+            [defaults.vdd, defaults.vss]
+        };
+        map.declared_rails.push(declared.clone());
         map.declared_rails
             .extend(domains.values().cloned().map(|pair| pair.map(Some)));
         let mut resolved = BTreeMap::new();
         for (name, settings) in rules {
             let rule = settings.apply(base.clone(), &domains)?;
-            map.declared_rails.push([settings.vdd, settings.vss]);
+            if settings.vdd.is_some() || settings.vss.is_some() {
+                let pair = if settings.domain.is_some() {
+                    rule.rails.clone().map(Some)
+                } else {
+                    [
+                        settings.vdd.or_else(|| declared[0].clone()),
+                        settings.vss.or_else(|| declared[1].clone()),
+                    ]
+                };
+                map.declared_rails.push(pair);
+            }
             resolved.insert(name, rule);
         }
         // Both harnesses and checkpoint replay consume the same directional lists.

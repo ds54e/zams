@@ -377,12 +377,11 @@ impl ReplayBridge {
         Ok(local)
     }
 
-    // Certification may have delivered only a subset of the producers at
-    // this time. A settle returns the remaining coincident publications once,
-    // followed by the response to the input for each affected slot.
-    fn coincident(&self, at: PhysTime) -> Vec<PhysicalPublication> {
+    // Certification may have advanced past another producer's publication.
+    // Drain the entire pending prefix before replacing the flight.
+    fn pending_through(&self, at: PhysTime) -> Vec<PhysicalPublication> {
         self.pending()
-            .filter(|(_, e)| e.at == at)
+            .filter(|(_, e)| e.at <= at)
             .map(|(_, e)| e.clone())
             .collect()
     }
@@ -423,7 +422,7 @@ impl ReplayBridge {
             self.splice(at.min(self.frontier()))?;
         }
         let result = self.advance(at).and_then(|()| {
-            let mut events = self.coincident(at);
+            let mut events = self.pending_through(at);
             events.extend(self.apply_input(at, key, drives)?);
             self.flight.clear();
             Ok(events)
@@ -517,7 +516,7 @@ impl ReplayBridge {
         peek: bool,
     ) -> Result<Certification> {
         let through = PhysTime(upper.0.saturating_sub(1)).min(self.stop);
-        loop {
+        while lower < upper && !producers.is_empty() {
             {
                 let mut eligible = self
                     .pending()
@@ -541,18 +540,19 @@ impl ReplayBridge {
                 self.step()?;
                 continue;
             }
-            return Ok(Certification::Clear(
-                producers
-                    .iter()
-                    .map(|&p| Proof {
-                        producer: p,
-                        generation: self.generation,
-                        through: upper,
-                        published_seq: *self.sequences.get(&p).unwrap_or(&0),
-                    })
-                    .collect(),
-            ));
+            break;
         }
+        Ok(Certification::Clear(
+            producers
+                .iter()
+                .map(|&p| Proof {
+                    producer: p,
+                    generation: self.generation,
+                    through: upper,
+                    published_seq: *self.sequences.get(&p).unwrap_or(&0),
+                })
+                .collect(),
+        ))
     }
 
     /// Seal the experiment endpoint, including the analog tail after the last SV drive.
@@ -631,7 +631,7 @@ impl AmsBridge for ReplayBridge {
             self.phi = at;
             let indices = self
                 .pending()
-                .filter(|(_, e)| e.at == at)
+                .filter(|(_, e)| e.at <= at)
                 .map(|(i, _)| i)
                 .collect();
             return self.take(indices, true);
@@ -644,14 +644,14 @@ impl AmsBridge for ReplayBridge {
                 .get(self.index + 1)
                 .is_some_and(|s| s.input == key);
         let mut events = if matching {
-            let mut events = self.coincident(at);
+            let mut events = self.pending_through(at);
             self.index += 1;
             events.extend_from_slice(&self.segments[self.index].local);
             events
         } else {
             self.live_settle(at, key, changes)?
         };
-        events.sort_by_key(|e| (e.part, e.slot));
+        events.sort_by_key(|e| (e.at, e.part, e.slot));
         self.generation(generation)?;
         self.consumed.clear();
         self.phi = at;
@@ -686,10 +686,22 @@ impl AmsBridge for ReplayBridge {
         Ok(())
     }
     fn negotiate(&mut self, digital: Option<SvTick>, g: u64) -> Result<Certification> {
+        self.validate_time(self.phi)?;
         self.generation(g)?;
         let upper = digital
             .map(PhysTime::slot_lower_bound)
             .unwrap_or(PhysTime(u128::MAX));
-        self.query(self.phi, upper, &self.producers.clone(), true)
+        // Looking past a recorded drive assumes the current inputs hold.
+        // That trial may find a crossing, but only the next committed input
+        // (or advancing past it) can establish divergence from the recording.
+        let cached = self.replaying;
+        let result = self.query(self.phi, upper, &self.producers.clone(), true);
+        if cached && !self.replaying {
+            self.replaying = true;
+            self.divergence = None;
+            self.left = None;
+            self.flight.clear();
+        }
+        result
     }
 }

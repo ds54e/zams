@@ -47,6 +47,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use zams_cli::env_compat::{self, osdi_dir};
+use zams_cli::numeric::integer;
+use zams_cli::quote_json as quoted;
 use zams_solve::adjoint::AdjointTape;
 use zams_solve::{parse_spice_str, Config, Method, Node, Simulator, Source, SpiceDeck, GROUND};
 
@@ -62,7 +64,7 @@ Rank internal nodes by peak adjoint sensitivity and bracket a decision flip.
   --strobe SEC            Decision evaluation time
   --vdiff NODE_P,NODE_N   Measure v(NODE_P) - v(NODE_N)
   --tstop SEC             Simulation stop time (default: decision strobe)
-  --adjoint-strobe SEC    Sensitivity evaluation time (default: automatic)
+  --adjoint-strobe SEC    Sensitivity evaluation time (default: decision strobe)
   --pulse-width SEC       Full triangular pulse width (default: 20e-12)
   --top-k N               Number of distinct nodes to report (default: 5)
   --threshold VOLTS       Bit is 1 when vdiff exceeds this value (default: 0)
@@ -90,11 +92,45 @@ struct Options {
 }
 
 fn number(flag: &str, value: &str) -> Result<f64> {
+    expr::scalar(value)
+        .map_err(|_| format!("{flag} requires a finite number, got {value:?}").into())
+}
+
+// Quantize the round-trip decimal voltages with integer division. A binary
+// quotient can land on either side of a code edge, and adding an epsilon
+// would promote genuine inputs just below the edge.
+fn ideal_sar_code(input: f64, vref: f64, bits: u8) -> u16 {
+    let levels = 1u32 << bits;
+    if input <= 0. {
+        return 0;
+    }
+    if input >= vref {
+        return (levels - 1) as u16;
+    }
+    fn decimal(value: f64) -> (u128, i32) {
+        let text = format!("{value:e}");
+        let (mantissa, exponent) = text.split_once('e').unwrap();
+        let digits = mantissa.replace('.', "");
+        // The shortest binary64 round trip has at most 17 significant digits.
+        let significand = digits.parse::<u128>().unwrap() * 10u128.pow(17 - digits.len() as u32);
+        (significand, exponent.parse().unwrap())
+    }
+    let (vin, input_exp) = decimal(input);
+    let (reference, ref_exp) = decimal(vref);
+    let gap = (ref_exp - input_exp) as u32;
+    if gap > 5 {
+        return 0; // Below one LSB even at 16 bits.
+    }
+    ((vin << bits) / (reference * 10u128.pow(gap))) as u16
+}
+
+// Simulator output uses plain decimal fields, without SPICE scale suffixes.
+fn sample_number(field: &str, value: &str) -> Result<f64> {
     value
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite())
-        .ok_or_else(|| format!("{flag} requires a finite number, got {value:?}").into())
+        .ok_or_else(|| format!("{field} requires a finite number, got {value:?}").into())
 }
 
 fn parse_flags(
@@ -196,7 +232,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
     let width = optional_num("--pulse-width")?.unwrap_or(20. * PS);
     let k = flags
         .get("--top-k")
-        .map(|s| s.parse::<usize>())
+        .map(|s| crate::integer::<usize>(s))
         .transpose()
         .map_err(|_| "--top-k requires a positive integer")?
         .unwrap_or(5);
@@ -252,6 +288,19 @@ fn inline_cards(path: &Path, inputs: &mut BTreeSet<PathBuf>, body: &mut String) 
     Ok(())
 }
 
+// Parse and replay the same selected library sections, including nested
+// includes. The solver's file reader alone does not select .lib sections.
+fn replay_cards(
+    path: &Path,
+    inputs: &mut BTreeSet<PathBuf>,
+    body: &mut String,
+) -> Result<SpiceDeck> {
+    let cards = cards::Cards::load(path)?;
+    let deck = front::parse_spice_cards(&cards)?;
+    render_cards(&cards, inputs, body, None, None)?;
+    Ok(deck)
+}
+
 // Resolve SIN's omitted or zero frequency before replacing the transient
 // control. Keep the surrounding source card (including AC and phase) intact.
 fn bind_sine_frequency(line: &mut String, hz: f64) -> Result<()> {
@@ -295,7 +344,13 @@ fn render_cards(
     let mut definition = String::new();
     inputs.extend(cards.inputs.iter().cloned());
     writeln!(body, "{}", cards.title)?;
-    let lines = if scope.is_some() || cards.has_deferred_cards() || sine_hz.is_some() {
+    // Resolve statistical expressions with the same trial-zero keys as
+    // load_deck before ngspice can draw fresh values for each cold replay.
+    let lines = if scope.is_some()
+        || cards.has_deferred_cards()
+        || sine_hz.is_some()
+        || cards.has_spice_draws()
+    {
         front::Template::new(cards, 0)?.reference_at(
             0,
             cards,
@@ -364,6 +419,66 @@ fn spice_spelling(name: &str) -> String {
     name.replace("%2e", ".").replace("%25", "%")
 }
 
+// A literal dot can occur in any component, including an instance name.
+// Never guess between two paths that have the same printed spelling.
+fn spice_name<'a>(
+    names: impl Iterator<Item = &'a String>,
+    requested: &str,
+) -> Result<Option<&'a str>> {
+    let requested = requested.to_ascii_lowercase();
+    let mut found = None;
+    for name in names {
+        if name != &requested {
+            if !name.contains('%') {
+                continue;
+            }
+            // A card inside a subcircuit has a canonical parent prefix
+            // followed by a relative path. Any component of that path can
+            // still use its literal spelling, including instance names.
+            let suffix = name
+                .split_inclusive('.')
+                .try_fold(requested.as_str(), |rest, part| {
+                    rest.strip_prefix(part)
+                        .or_else(|| rest.strip_prefix(&spice_spelling(part)))
+                });
+            if suffix != Some("") {
+                continue;
+            }
+        }
+        if found.is_some_and(|other| other != name.as_str()) {
+            return Err(format!("ambiguous SPICE name {requested}, escape literal dots with %2e and percent with %25").into());
+        }
+        found = Some(name.as_str());
+    }
+    Ok(found)
+}
+
+fn terminal<'a>(deck: &'a SpiceDeck, requested: &str) -> Result<Option<&'a str>> {
+    if requested == "0" || requested.eq_ignore_ascii_case("gnd") {
+        return Ok(Some("0"));
+    }
+    spice_name(deck.elements().iter().flat_map(|e| &e.nodes), requested)
+}
+
+// Extra stamps can add terminals that are absent from the primitive cards.
+fn probe_name<'a>(deck: &'a SpiceDeck, name: &'a str) -> Result<&'a str> {
+    if name.contains(['.', '%']) {
+        Ok(terminal(deck, name)?.unwrap_or(name))
+    } else {
+        Ok(name)
+    }
+}
+
+fn ng_voltage(name: &str) -> String {
+    if name == "0" {
+        "0".into()
+    } else if name.contains('%') {
+        format!(r#"v("{}")"#, spice_spelling(name))
+    } else {
+        format!("v({name})")
+    }
+}
+
 struct Deck {
     body: String,
     control: String,
@@ -373,7 +488,7 @@ struct Deck {
 
 impl Deck {
     fn load(opts: &Options, cards: &cards::Cards) -> Result<Self> {
-        let original = crate::front::parse_spice_file(&opts.netlist)?;
+        let original = crate::front::parse_spice_cards(cards)?;
         crate::sim::noise::reject_unsupported(&original, "upset")?;
         if original
             .elements()
@@ -440,20 +555,11 @@ impl Deck {
 
     fn add_readout(&mut self, opts: &Options) -> Result<()> {
         let control = &mut self.control;
-        let voltage = |s: &str| {
-            if s == "0" {
-                "0".into()
-            } else if s.contains('%') {
-                format!(r#"v("{}")"#, spice_spelling(s))
-            } else {
-                format!("v({s})")
-            }
-        };
         writeln!(
             control,
             "let upset_diff = {} - {}",
-            voltage(&opts.p),
-            voltage(&opts.n)
+            ng_voltage(&opts.p),
+            ng_voltage(&opts.n)
         )?;
         // ngspice FIND can exclude the final sample by a rounding unit.
         writeln!(
@@ -522,20 +628,12 @@ fn simulator(deck: &SpiceDeck, config: Config, mesh_point: Option<f64>) -> Resul
 // voltage unknowns. Keep the resolved SPICE names for replays and ngspice.
 fn resolve_vdiff(sim: &Simulator, deck: &SpiceDeck, opts: &mut Options) -> Result<(Node, Node)> {
     let resolve = |name: &mut String| -> Result<Node> {
-        let node = sim
-            .circuit
-            .probe_node(name)
-            .ok_or_else(|| format!("unknown --vdiff node {name}"))?;
-        if sim.circuit.node(name) != Some(node) {
-            *name = deck
-                .elements()
-                .iter()
-                .flat_map(|e| &e.nodes)
-                .find(|s| sim.circuit.node(s) == Some(node))
-                .cloned()
-                .ok_or_else(|| format!("no terminal for --vdiff node {name}"))?;
-        }
-        Ok(node)
+        *name = terminal(deck, name)?
+            .ok_or_else(|| format!("unknown --vdiff node {name}"))?
+            .to_owned();
+        sim.circuit
+            .node(name)
+            .ok_or_else(|| format!("unknown --vdiff node {name}").into())
     };
     let pair = (resolve(&mut opts.p)?, resolve(&mut opts.n)?);
     if pair.0 == pair.1 {
@@ -576,49 +674,6 @@ fn sample_decision(sim: &mut Simulator, opts: &Options, nodes: (Node, Node)) -> 
     Ok(v)
 }
 
-// If the clean output has settled, take the last crossing of 10% of
-// its initial-to-decision swing. A stationary or still-slewing output
-// keeps the requested decision time.
-fn clean_trace(mut sim: Simulator, nodes: (Node, Node), opts: &Options) -> Result<(f64, f64)> {
-    if let Some(at) = opts.adjoint {
-        return Ok((sample_decision(&mut sim, opts, nodes)?, at));
-    }
-    let mut trace = vec![(0., difference(&sim, nodes)?)];
-    while sim.time < opts.strobe {
-        sim.step(opts.strobe)?;
-        trace.push((sim.time, difference(&sim, nodes)?));
-    }
-    let clean = trace.last().unwrap().1;
-    let start = trace[0].1;
-    let swing = clean - start;
-    let mut at = opts.strobe;
-    if swing.abs() > sim.config.atol
-        && trace
-            .iter()
-            .rev()
-            .take_while(|(t, _)| *t >= opts.strobe - opts.width)
-            .all(|(_, v)| (clean - v).abs() <= 0.01 * swing.abs())
-    {
-        let target = start + 0.1 * swing;
-        if let Some(pair) = trace
-            .windows(2)
-            .rev()
-            .find(|w| (w[0].1 - target) * swing <= 0. && (w[1].1 - target) * swing > 0.)
-        {
-            let (t, v) = pair[0];
-            let (t1, v1) = pair[1];
-            let cross = t + (t1 - t) * (target - v) / (v1 - v);
-            if cross >= opts.width {
-                at = cross;
-            }
-        }
-    }
-    if opts.stop > opts.strobe {
-        sim.advance(opts.stop)?;
-    }
-    Ok((clean, at))
-}
-
 #[derive(Debug)]
 struct Peak {
     name: String,
@@ -627,18 +682,24 @@ struct Peak {
     est_fc: f64,
 }
 
-fn profile(deck: &SpiceDeck, opts: &Options, at: f64) -> Result<Vec<Peak>> {
+fn profile(deck: &SpiceDeck, opts: &Options, at: f64, margin: f64) -> Result<Vec<Peak>> {
     let mut config = deck.transient_config()?;
-    // A fixed mesh avoids artificial impulse peaks at adaptive step changes.
     // Use equal-sized nominal steps to the sensitivity evaluation time.
+    // Source breakpoints can still shorten individual steps.
     let half_steps = (at * 0.5 / config.max_step).ceil();
     let dt = at * 0.5 / half_steps;
     config.method = Method::BackwardEuler;
     config.adaptive = false;
     config.initial_step = dt;
     config.max_step = dt;
-    let mesh_point = (at - opts.width <= dt).then_some(at * 0.5);
-    let mut sim = simulator(deck, config, mesh_point)?;
+    // The last admissible center need not lie on the nominal grid. Ensure
+    // adding the half-width back also passes the tape's endpoint check.
+    let half = 0.5 * opts.width;
+    let (mut last, remainder) = crate::measure::difference(at, half);
+    if remainder < 0. {
+        last = last.next_down();
+    }
+    let mut sim = simulator(deck, config, Some(last))?;
     let (p, n) = output_nodes(&sim, opts)?;
     let mut objective = vec![0.; sim.x.len()];
     if p != GROUND {
@@ -654,8 +715,21 @@ fn profile(deck: &SpiceDeck, opts: &Options, at: f64) -> Result<Vec<Peak>> {
         .filter_map(|s| sim.circuit.node(s).map(|node| (node, s)))
         .collect();
     let tape = AdjointTape::record(&mut sim, at)?;
-    let heat = tape.backward(&objective)?;
-    let margin = difference(&sim, (p, n))? - opts.threshold;
+    let mut heat = tape.backward(&objective)?;
+    // backward reports V/C for a PWL hat spanning both adjacent intervals.
+    // Backward Euler samples current only at the right endpoint, so its
+    // injected charge is I * h for the step ending here. Convert before
+    // ranking, or a short following step inflates the preceding peak.
+    for step in &heat.steps {
+        debug_assert_eq!(step.method, Method::BackwardEuler);
+        let i = step.endpoint;
+        let left = heat.samples[i - 1].time;
+        let right = heat.samples[(i + 1).min(heat.samples.len() - 1)].time;
+        let scale = 0.5 * (right - left) / step.h;
+        for lambda in &mut heat.samples[i].lambda {
+            *lambda *= scale;
+        }
+    }
     let mut peaks = Vec::new();
     for candidate in heat.top_node_peaks(
         &names.keys().copied().collect::<Vec<_>>(),
@@ -844,26 +918,9 @@ fn verify(opts: &Options, clean: &str, witness: &str, clean_bit: bool) -> Result
         u8::from(bits.1)
     );
     if bits != (clean_bit, !clean_bit) {
-        return Err("ngspice clean/witness polarity disagrees with zams".into());
+        return Err("ngspice clean/witness polarity disagrees with Zams".into());
     }
     Ok(())
-}
-
-fn quoted(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 struct Report {
@@ -920,13 +977,16 @@ fn upset(mut opts: Options) -> Result<()> {
     let cards = cards::Cards::load(&opts.netlist)?;
     let mut deck = Deck::load(&opts, &cards)?;
     let parsed = parse_spice_str(&deck.render(""), None)?;
-    let sim = simulator(&parsed, parsed.transient_config()?, None)?;
+    let mut sim = simulator(&parsed, parsed.transient_config()?, None)?;
     let nodes = resolve_vdiff(&sim, &parsed, &mut opts)?;
     deck.add_readout(&opts)?;
     let clean_deck = deck.render("");
-    let (clean, at) = clean_trace(sim, nodes, &opts)?;
+    let clean = sample_decision(&mut sim, &opts, nodes)?;
+    let at = opts.adjoint.unwrap_or(opts.strobe);
     let clean_bit = clean > opts.threshold;
-    let peaks = profile(&parsed, &opts, at)?;
+    // Even when the sensitivity is sampled earlier, the charge must
+    // overcome the clean margin at the decision strobe.
+    let peaks = profile(&parsed, &opts, at, clean - opts.threshold)?;
     println!(
         "Decision {:.6} ps   adjoint {:.6} ps   clean vdiff {clean:.9e} V",
         opts.strobe / PS,
@@ -959,7 +1019,7 @@ fn upset(mut opts: Options) -> Result<()> {
     }
     println!("Q_miss {miss:.12} fC   Q_hit {hit:.12} fC   Q_witness {witness:.12} fC");
     println!(
-        "zams bit {} -> {}   vdiff {clean:.9e} -> {v:.9e} V",
+        "Zams bit {} -> {}   vdiff {clean:.9e} -> {v:.9e} V",
         u8::from(clean_bit),
         u8::from(!clean_bit)
     );
@@ -983,10 +1043,18 @@ fn upset(mut opts: Options) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let mut args = env::args().skip(1);
+    let args = env_compat::arguments()?;
+    help::validate(&args)?;
+    let mut args = args.into_iter();
     match args.next().as_deref() {
         // Private subprocess interface for the sibling zams-bench binary.
         Some("__bench-vacask") => {
+            if args.as_slice().iter().any(|arg| arg.starts_with('-')) {
+                return Err("expected benchmark deck and optional model paths".into());
+            }
+            if args.len() > 2 {
+                return Err("unexpected argument after benchmark model".into());
+            }
             vacask_deck::emit(&args.next().ok_or("missing deck")?, args.next())
         }
         Some("check-bin") => check_bin::run(args.collect()),
@@ -1059,6 +1127,30 @@ mod tests {
         ];
         Ok(parse(args.iter().chain(extra).map(|s| s.to_string()))?.unwrap())
     }
+    #[test]
+    fn sar_decimal_edges_distinguish_adjacent_floats_at_every_width() {
+        for bits in 1..=16 {
+            let levels = 1u32 << bits;
+            // Vref = levels * 100 uV. Decimal division can round down at
+            // the boundary, but an epsilon would also promote next_down().
+            let reference = f64::from(levels) / 10000.;
+            for code in [1, levels / 2, levels - 1] {
+                let edge = f64::from(code) / 10000.;
+                assert_eq!(
+                    ideal_sar_code(edge.next_down(), reference, bits),
+                    (code - 1) as u16
+                );
+                assert_eq!(ideal_sar_code(edge, reference, bits), code as u16);
+                assert_eq!(ideal_sar_code(edge.next_up(), reference, bits), code as u16);
+            }
+            assert_eq!(
+                ideal_sar_code(reference, reference, bits),
+                (levels - 1) as u16
+            );
+            assert_eq!(ideal_sar_code(f64::MIN_POSITIVE, reference, bits), 0);
+        }
+    }
+
     #[test]
     fn flags_and_defaults() {
         let o = options(&[]).unwrap();

@@ -1,0 +1,15 @@
+*SPEF "IEEE 1481-1998"
+*DIVIDER |
+*DELIMITER :
+*R_UNIT 1 KOHM
+*NAME_MAP
+*1 Xbank
+*2 Xlane
+*3 din
+*D_NET in 0
+*CONN
+*P in I
+*I *1|*2:*3 I
+*RES
+1 in *1|*2:*3 1
+*END

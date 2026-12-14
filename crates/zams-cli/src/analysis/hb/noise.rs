@@ -343,14 +343,14 @@ pub(super) fn run(
         .or_else(|| card.and_then(|c| c.source.as_ref()));
     let top = flags
         .get("--top-k")
-        .map(|v| v.parse::<usize>())
+        .map(|v| crate::integer::<usize>(v))
         .transpose()?;
     let mut references = ["--sideband", "--ref-sideband", "--reference-sideband"]
         .into_iter()
         .filter_map(|key| flags.get(key));
     let h = references
         .next()
-        .map(|v| v.parse::<i32>())
+        .map(|v| crate::integer::<i32>(v))
         .transpose()?
         .or(card.and_then(|c| c.reference));
     if references.next().is_some() {

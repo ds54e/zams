@@ -287,3 +287,55 @@ fn all_sixteen_port_flight_fronts_are_causal() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn automatic_delays_allow_prompt_mismatched_reflections() -> Result<()> {
+    // A 75 ohm line measured at 50 ohms reflects immediately at both ports.
+    let line = passive::RlgcLine::single(0.2, 0., 375e-9, 0., 1e-9 / 15.);
+    let hz: Vec<_> = (0..=100).map(|i| i as f64 * 1e7).collect();
+    let mut data = Vec::new();
+    for &f in &hz {
+        data.extend(line.scattering(f, 50.)?);
+    }
+    let model = PassiveModel::fit(2, &hz, &data, 8, None)?;
+    let mut worst = 0f64;
+    for i in 0..100 {
+        let f = (i as f64 + 0.5) * 1e7;
+        for (fit, exact) in model
+            .scattering(f)
+            .into_iter()
+            .zip(line.scattering(f, 50.)?)
+        {
+            worst = worst.max((fit - exact).abs());
+        }
+    }
+    assert!(worst < 1e-3, "off-grid error {worst}");
+    Ok(())
+}
+
+#[test]
+fn small_scattering_amplitudes_retain_the_measured_pole() -> Result<()> {
+    let hz: Vec<_> = (0..=100).map(|i| i as f64 * 1e7).collect();
+    let response = |f| C::new(1e-15, 0.) / C::new(1., f / 2.3e8);
+    let samples: Vec<_> = hz.iter().copied().map(response).collect();
+    for delays in [Some(&[0.][..]), None] {
+        let fit = PassiveModel::fit(1, &hz, &samples, 1, delays)?;
+        for f in [1.3e7, 2.31e8, 9.89e8] {
+            let error = (fit.scattering(f)[0] - response(f)).abs();
+            assert!(error < 1e-24, "{f}: {error}");
+        }
+    }
+
+    // The phase increments of a weak, pure delay must also survive scaling.
+    let delay = 0.3e-9;
+    let samples: Vec<_> = hz
+        .iter()
+        .map(|&f| {
+            let (sin, cos) = (-TAU * f * 2. * delay).sin_cos();
+            C::new(cos, sin) * 1e-15
+        })
+        .collect();
+    let model = PassiveModel::fit(1, &hz, &samples, 0, None)?;
+    assert!((model.delays()[0] - delay).abs() < 1e-21);
+    Ok(())
+}

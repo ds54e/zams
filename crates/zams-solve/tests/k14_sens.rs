@@ -154,6 +154,14 @@ fn file_source_phasor_and_current_switch_derivatives() -> zams_solve::Result<()>
         let wave = Source::Pwl(vec![(0., 2.), (1., 3.)]);
         b.named_voltage("v1", input, GROUND, wave, Z::new(0., 2.))?;
         b.record_sens_source("v1", Some((2., 450.)))?;
+        b.named_current(
+            "i2",
+            GROUND,
+            output,
+            Source::Pwl(vec![(0., 0.), (1., 0.)]),
+            Z::default(),
+        )?;
+        b.record_sens_source("i2", None)?;
         b.resistor(input, output, 4.);
         let control = b.voltage(sense, GROUND, Source::Dc(0.));
         b.current(GROUND, sense, Source::Dc(if on { 1. } else { 0. }));
@@ -176,6 +184,13 @@ fn file_source_phasor_and_current_switch_derivatives() -> zams_solve::Result<()>
         let c = b.build()?;
         c.set_osdi_workers(workers);
         let ac = c.ac_sensitivity(&[1e3], (output, GROUND), &Backend::Auto)?;
+        let dc = c.dc_sensitivity((output, GROUND), &Backend::Auto)?;
+        for table in [&ac, &dc] {
+            assert!(!table
+                .parameters
+                .iter()
+                .any(|(name, _)| name == "v1.dc" || name.starts_with("i2.")));
+        }
         let r: f64 = if on { 4. } else { 12. };
         let gain = r / (4. + r);
         let dr = 8. / (4. + r).powi(2);
@@ -200,6 +215,33 @@ fn file_source_phasor_and_current_switch_derivatives() -> zams_solve::Result<()>
     for on in [false, true] {
         for branch in [false, true] {
             assert_eq!(run(1, on, branch)?, run(20, on, branch)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn waveform_bias_uses_explicit_dc_or_the_time_zero_value() -> zams_solve::Result<()> {
+    let c = circuit(
+        "waveform bias
+V1 a 0 SIN(1 0.5 1meg 0 0 90) AC 1
+I1 b 0 PWL(0 2m 1n 3m)
+V2 c 0 DC 0 PULSE(4 5 1n 1n 1n 2n 10n)
+R1 a b 1000
+R2 b c 1000",
+    );
+    let output = (c.node("b").unwrap(), GROUND);
+    let dc = c.dc_sensitivity(output, &Backend::Auto)?;
+    let ac = c.ac_sensitivity(&[1000.], output, &Backend::Auto)?;
+    for (name, nominal, gain) in [
+        ("v1.dc", 1.5, 0.5),
+        ("i1.dc", 0.002, -500.),
+        ("v2.dc", 0., 0.5),
+    ] {
+        for (table, derivative) in [(&dc, gain), (&ac, 0.)] {
+            let i = table.parameters.iter().position(|p| p.0 == name).unwrap();
+            assert_eq!(table.parameters[i].1, nominal);
+            assert_eq!(table.points[0].derivatives[i], Z::new(derivative, 0.));
         }
     }
     Ok(())

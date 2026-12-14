@@ -1,5 +1,5 @@
 //! Probe-based periodic stability on the accepted shooting mesh.
-use super::{ForcedOrbit, PacPoint};
+use super::{ForcedOrbit, PacPoint, ShootingMesh};
 use crate::{
     error,
     linear::{parallel, Matrix},
@@ -98,6 +98,17 @@ impl ForcedOrbit {
 
     /// Evaluate independent frequency points with 1 through 20 workers.
     pub fn pstb_with_workers(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        workers: usize,
+    ) -> Result<PstbReport> {
+        self.mesh()?.pstb_with_workers(frequencies, probe, workers)
+    }
+}
+
+impl ShootingMesh {
+    fn pstb_with_workers(
         &self,
         frequencies: &[f64],
         probe: &str,

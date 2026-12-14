@@ -76,7 +76,12 @@ fn rc_score(input: f64, policy: u8) -> (u16, u8) {
 fn rescue_documents_the_cold_start_reference_and_requires_icarus() {
     let f = Fixture::new();
     let help = f.run(&["--help"]);
-    assert!(help.status.success());
+    assert!(help.status.success(), "{help:?}");
+    assert!(help.stderr.is_empty());
+    let short = f.run(&["-h"]);
+    assert!(short.status.success() && short.stderr.is_empty());
+    assert_eq!(short.stdout, help.stdout);
+    assert!(!f.0.join("rescue.sv").exists());
     let help = String::from_utf8(help.stdout).unwrap();
     for text in [help.as_str(), include_str!("../examples/rescue.md")] {
         assert!(text.contains("ngspice-47") && text.contains("Icarus"));
@@ -193,4 +198,60 @@ fn full_demo_rescues_the_held_out_grid() {
     let json = report(f.run(&["--demo"]));
     assert!(json.contains(r#""cold_start_conversions":2048"#));
     assert!(json.contains(r#""inputs":216,"baseline_max_error_lsb":2,"baseline_worst_ticks":4,"max_error_lsb":1,"worst_ticks":6"#),"{json}");
+}
+
+#[test]
+fn library_plant_scores_decimal_boundaries_and_rejects_aliased_outputs() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("cell.lib"),
+        ".lib tt\n.subckt cell dac\nR1 dac q.n 1k\nC1 q.n 0 10f\n.ends\n.endl tt",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("plant.sp"),
+        "RC\n.lib cell.lib tt\nRvin vin 0 1g\nX.1 dac cell\n.tran 10p 10n\n.end",
+    )
+    .unwrap();
+    fs::write(f.0.join("rescue.sv"), "untouched").unwrap();
+    let run = |pair, input| {
+        f.run(&[
+            "--netlist",
+            "plant.sp",
+            "--vdiff",
+            pair,
+            "--vref",
+            "1.6",
+            "--window",
+            "1",
+            "--inputs",
+            input,
+        ])
+    };
+    // The grounded positive input makes every decision low. The reported
+    // error is exactly the ideal code and no policy can meet the bound.
+    for (input, code) in [
+        ("0.29999999999999993", 2),
+        ("300m", 3),
+        ("0.30000000000000004", 3),
+        ("1.6", 15),
+    ] {
+        for pair in ["0,x.1.q.n", "gnd,x%2e1.q%2en"] {
+            let json = report(run(pair, input));
+            assert!(
+                json.contains(&format!(
+                    r#""policy_scores_error_lsb_and_ticks":[[{code},4],[{code},5]]"#
+                )),
+                "{json}"
+            );
+            assert!(json.contains("no_policy_on_grid"));
+        }
+    }
+    let bad = run("x.1.q.n,x%2e1.q%2en", "300m");
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("two distinct nodes"));
+    assert_eq!(
+        fs::read_to_string(f.0.join("rescue.sv")).unwrap(),
+        "untouched"
+    );
 }

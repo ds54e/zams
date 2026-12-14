@@ -1,6 +1,6 @@
 //! Exhaustive two-state SV executions at the AMS sampling boundary.
 use crate::{
-    digital::{PreparedSv, SV_FLAGS},
+    digital::{PinProtocol, PreparedSv, SV_FLAGS},
     number, parse_flags,
     rerun::{pin_tick, Experiment},
     Result,
@@ -9,6 +9,8 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     path::Path,
+    sync::mpsc::{sync_channel, RecvTimeoutError},
+    time::Duration,
 };
 use zams_api::{A2dTick, SvTick};
 use zams_cli::replay::quotient::{World, WorldTree};
@@ -18,6 +20,7 @@ const HELP: &str = "Usage: zams forall --sv TOP.sv --bits N --netlist DECK --inp
   --rail NODE --output CMP --threshold VOLTS [--initial BITS] [--sv-backend icarus|xezim|cmd] [--sv-bin PATH]
   [--independent-mask HEX] [--a2d-tick both|nearest|floor] [--window LOW,HIGH]
   [--por NODE --por-window LOW,HIGH] [--max-worlds N] [--max-forks N]
+The POR input accepts a bare node, V(node) or V(node,ref).
 Explore all assignments of 0..16 configuration bits. Each ambiguous sample in
 a voltage window forks into concrete 0 and 1. Both tick policies run by default.
 Compare the timed drives and pins.result(value) while varying the mask (default all).
@@ -42,12 +45,31 @@ impl PreparedSv {
         guards: &[(usize, usize)],
     ) -> Result<Observation> {
         let (_dir, mut child) = self.spawn(false)?;
+        // A simulation-time cutoff can hide a check after pins.result. Wait
+        // for EOF instead, bounding only the wait for SV, never analog work.
+        let stdout = child.stdout.take().unwrap();
+        let (send, lines) = sync_channel(1);
+        let reader = std::thread::spawn(move || -> std::io::Result<()> {
+            for line in BufReader::new(stdout).lines() {
+                let line = line?;
+                if line.trim_start().starts_with("AMS_") && send.send(line).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
         let mut checks = Vec::new();
         let run = (|| -> Result<u64> {
             let mut reply = child.stdin.take().unwrap();
             let mut result = None;
-            for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-                let line = line?;
+            loop {
+                let line = match lines.recv_timeout(Duration::from_secs(5)) {
+                    Ok(line) => line,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        return Err("inconclusive: timed out waiting for SV completion".into());
+                    }
+                };
                 let mut fields = line.split_whitespace();
                 match fields.next() {
                     Some("AMS_CFG") => writeln!(reply, "{cfg}")?,
@@ -81,6 +103,13 @@ impl PreparedSv {
                     }
                     Some("AMS_CHECK") => {
                         let tick = pin_tick(fields.next().ok_or("missing check time")?)?;
+                        if tick > stop {
+                            return Err(format!(
+                                "pins.check at {} ps exceeds .tran stop {} ps",
+                                tick.0, stop.0
+                            )
+                            .into());
+                        }
                         let ok = match fields.next() {
                             Some("1") => true,
                             Some("0") => false,
@@ -111,10 +140,12 @@ impl PreparedSv {
             }
             result.ok_or_else(|| "SV exited without pins.result".into())
         })();
+        drop(lines);
         if run.is_err() {
             let _ = child.kill();
         }
         let status = child.wait()?;
+        reader.join().map_err(|_| "SV reader panicked")??;
         let result = run?;
         if !status.success() {
             return Err(format!("SV config {cfg:#x} exited with {status}").into());
@@ -188,7 +219,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     let get = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
-    let bits: u32 = get("--bits")?.parse()?;
+    let bits: u32 = crate::integer(get("--bits")?)?;
     if bits > 16 {
         return Err("--bits exceeds 16".into());
     }
@@ -213,7 +244,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let limit = |key: &str, default: usize| -> Result<usize> {
         Ok(flags
             .get(key)
-            .map(|s| s.parse())
+            .map(|s| crate::integer(s))
             .transpose()?
             .unwrap_or(default))
     };
@@ -246,7 +277,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         guards.push((first, thresholds.len() - 1));
     }
     let mut tree = WorldTree::new(exp.bridge_with(&thresholds)?)?;
-    let runner = exp.prepare(Path::new(get("--sv")?), include_str!("forall/pins.sv"))?;
+    let runner = exp.prepare(Path::new(get("--sv")?), PinProtocol::Forall)?;
     let mut witness = None;
     let mut runs = 0;
     let mut failing_runs = 0;

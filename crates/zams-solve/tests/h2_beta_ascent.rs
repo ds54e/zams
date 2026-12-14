@@ -207,3 +207,27 @@ fn resizing_deck_updates_all_four_junctions_and_preserves_other_cards() -> Resul
     assert_eq!(deck.elements()[1].args, other);
     Ok(())
 }
+
+#[test]
+fn opposing_steep_gradients_meet_at_three_surface_optimum() -> Result<()> {
+    // The first two planes form a narrow ridge. The third caps it at
+    // (x0, y0). A wide box magnifies cancellation of the scaled gradients.
+    for (half_width, x0, y0) in [(1., 0., 0.05), (10., 0.001, 0.)] {
+        let result = ascend(&[0., 0.], &[[-half_width, half_width]; 2], 1., 10, |d| {
+            let x = d[0] - x0;
+            let y = d[1] - y0;
+            Ok(Evaluation {
+                surfaces: vec![
+                    plane(3. + 100. * x + y, &[100., 1.]),
+                    plane(3. - 100. * x + y, &[-100., 1.]),
+                    plane(3. - y, &[0., -1.]),
+                ],
+                sigma_n: 0.,
+            })
+        })?;
+        assert!((result.design[0] - x0).abs() < 1e-10);
+        assert!((result.design[1] - y0).abs() < 1e-10);
+        assert!((result.evaluation.worst_beta() - 3.).abs() < 1e-10);
+    }
+    Ok(())
+}

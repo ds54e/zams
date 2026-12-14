@@ -3,9 +3,8 @@
 //! omits the internal stages used for online quadratic interpolation.
 use super::{column, Flags, Recording, Window};
 use crate::{
-    expr::scalar,
     measure::{Measure, Sample},
-    quoted, Result,
+    number, quoted, Result,
 };
 use std::{fs::File, io, ops::Range, path::Path};
 use zams_cli::xwf2::TreeSpan;
@@ -195,10 +194,10 @@ pub(super) fn run(
             quoted(name)
         );
     } else if command == "four" {
-        let hz = scalar(get("--fundamental")?)?;
+        let hz = number("--fundamental", get("--fundamental")?)?;
         let harmonics = flags
             .get("--harmonics")
-            .map(|s| s.parse())
+            .map(|s| crate::integer(s))
             .transpose()?
             .unwrap_or(crate::four::DEFAULT_HARMONICS);
         four::report(
@@ -211,7 +210,7 @@ pub(super) fn run(
             prune,
         )?;
     } else {
-        let limit = scalar(get("--limit")?)?;
+        let limit = number("--limit", get("--limit")?)?;
         if limit < 0. {
             return Err("SOA limit must be nonnegative".into());
         }

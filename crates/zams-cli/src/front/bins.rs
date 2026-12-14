@@ -105,6 +105,16 @@ pub(super) struct Bins {
     declarations: BTreeMap<String, Declarations>,
 }
 
+// A scaled dimension and the same decimal bound can round differently.
+// Treat a few rounding units as equality on both sides of a shared edge.
+fn at(x: f64, edge: f64) -> bool {
+    (x - edge).abs() <= 4. * f64::EPSILON * edge.abs()
+}
+
+fn covers(x: f64, lo: f64, hi: f64) -> bool {
+    (x >= lo || at(x, lo)) && (x <= hi || at(x, hi))
+}
+
 impl Bins {
     pub fn read(
         &mut self,
@@ -220,20 +230,29 @@ impl Bins {
                 * scale)
         };
         let (l, w) = (dimension("l")?, dimension("w")?);
-        let (lmax, wmax) = members.values().fold(
-            (f64::NEG_INFINITY, f64::NEG_INFINITY),
-            |(l, w), (_, _, b)| (l.max(b.bounds[1]), w.max(b.bounds[3])),
-        );
+        // The outer edge can depend on the other dimension. Resolve width
+        // first so a longer bin ending at this width cannot mask the final
+        // length of the bin that starts here.
+        let wmax = members
+            .values()
+            .filter(|(_, _, b)| covers(l, b.bounds[0], b.bounds[1]))
+            .map(|(_, _, b)| b.bounds[3])
+            .fold(f64::NEG_INFINITY, f64::max);
         let mut matches: Vec<_> = members
             .into_iter()
             .filter(|(_, (_, _, bin))| {
-                let [lo, hi, narrow, wide] = bin.bounds;
-                lo <= l
-                    && (l < hi || l == hi && hi == lmax)
-                    && narrow <= w
-                    && (w < wide || w == wide && wide == wmax)
+                let [_, _, narrow, wide] = bin.bounds;
+                covers(w, narrow, wide) && (!at(w, wide) || wide == wmax)
             })
             .collect();
+        let lmax = matches
+            .iter()
+            .map(|(_, (_, _, b))| b.bounds[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        matches.retain(|(_, (_, _, bin))| {
+            let [lo, hi, _, _] = bin.bounds;
+            covers(l, lo, hi) && (!at(l, hi) || hi == lmax)
+        });
         let depth = matches.iter().map(|(_, (depth, ..))| *depth).max();
         matches.retain(|(_, (d, ..))| Some(*d) == depth);
         match matches.as_slice() {

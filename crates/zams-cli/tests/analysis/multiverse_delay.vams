@@ -1,0 +1,3 @@
+module delayed_load(inout electrical out);
+  analog I(out) <+ 1m * absdelay(V(out), 50p);
+endmodule

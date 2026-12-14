@@ -3,6 +3,7 @@ use crate::pnjlim;
 
 // ngspice-47 physical constants for MOS1 thermal voltage.
 const K_OVER_Q: f64 = 1.38064852e-23 / 1.6021766208e-19;
+const MEYER_MIN_VDSAT: f64 = 0.025;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MosType {
@@ -65,6 +66,30 @@ impl Mos1 {
             pb: 0.8,
             gmin: 1e-12,
         }
+    }
+
+    // At fixed terminal voltages the channel scales as W/L, intrinsic
+    // charge as W*L, and overlap as W or L. Evaluate the same device law
+    // with differentiated coefficients for both Meyer and transient charge.
+    // Junction areas are independent instance parameters.
+    pub(crate) fn geometry_partials(&self) -> [(&'static str, f64, Self); 2] {
+        let mut dw = self.clone();
+        dw.isat = 0.;
+        dw.js = 0.;
+        dw.gmin = 0.;
+        dw.cj = 0.;
+        let mut dl = dw.clone();
+        dw.kp /= self.w;
+        dw.cox /= self.w;
+        dw.cgso /= self.w;
+        dw.cgdo /= self.w;
+        dw.cgbo = 0.;
+        dl.kp /= -self.l;
+        dl.cox /= self.l;
+        dl.cgso = 0.;
+        dl.cgdo = 0.;
+        dl.cgbo /= self.l;
+        [("w", self.w, dw), ("l", self.l, dl)]
     }
 
     fn sign(&self) -> f64 {
@@ -140,7 +165,7 @@ impl Mos1 {
         let gb = c * depletion;
         let channel = (2. / 3.) * c * (1. - 2. * depletion).max(0.);
         // DEVqmeyer's 25 mV floor applies only to capacitive partitioning.
-        let sat = overdrive.max(0.025);
+        let sat = overdrive.max(MEYER_MIN_VDSAT);
         if vds >= sat {
             [0., channel, gb]
         } else {
@@ -169,23 +194,51 @@ impl Mos1 {
             let slope = (1. + 2. * u / self.phi).clamp(0., 1.);
             (u.max(0.) + 0.25 * self.phi * slope * slope, slope)
         };
-        let (d, dd) = ramp(overdrive(0));
-        let (s, ds) = ramp(overdrive(2));
-        let sum = d + s;
-        if sum == 0. {
+        let (drain, source) = if overdrive(0) < overdrive(2) {
+            (0, 2)
+        } else {
+            (2, 0)
+        };
+        let u = overdrive(source);
+        let v = overdrive(drain);
+        let (s, ds) = ramp(u);
+        if s == 0. {
             return;
         }
+        // The integrated inversion ramp has a constant phi/4 offset.
+        // Taper that offset to zero at drain pinch-off. A quadratic in
+        // Vds preserves the symmetric first derivative at Vds=0.
+        let sat = u.max(MEYER_MIN_VDSAT);
+        let ratio = ((u - v) / sat).min(1.);
+        let (end, slope) = ramp(v);
+        let d = (end - 0.25 * self.phi * ratio * ratio).max(0.);
+        // Derivatives of the drain endpoint with respect to v and u.
+        let (dd, cross) = if d == 0. {
+            (0., 0.)
+        } else {
+            let k = 0.5 * self.phi * ratio / sat;
+            (
+                slope + k,
+                -k * if u > MEYER_MIN_VDSAT { 1. - ratio } else { 1. },
+            )
+        };
+        let sum = d + s;
         // Split the homogeneous integral by each endpoint's contribution.
-        for (i, j, a, da, b, db) in [(0, 2, d, dd, s, ds), (2, 0, s, ds, d, dd)] {
+        for (i, a, b, da, db) in [
+            (drain, d, s, [dd, cross], [0., ds]),
+            (source, s, d, [0., ds], [dd, cross]),
+        ] {
             let weight = 1. - (b / sum).powi(2);
             let scale = (2. / 3.) * c;
             let q = sign * scale * a * weight;
             out.q[1] += q;
             out.q[i] -= q;
-            let cross = 2. * (a / sum) * (b / sum);
-            let ci = scale * da * (weight + cross * (b / sum));
-            let cj = -scale * db * cross * (a / sum);
-            for (col, value) in [(i, ci), (j, cj), (1, -ci - cj)] {
+            let product = 2. * (a / sum) * (b / sum);
+            let qa = scale * (weight + product * (b / sum));
+            let qb = -scale * product * (a / sum);
+            let ci = qa * da[0] + qb * db[0];
+            let cj = qa * da[1] + qb * db[1];
+            for (col, value) in [(drain, ci), (source, cj), (1, -ci - cj)] {
                 out.jq[4 * i + col] += value;
                 out.jq[4 + col] -= value;
             }
@@ -207,6 +260,9 @@ impl DeviceEval for Mos1 {
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"Mos1");
+        if self.cox != 0. {
+            h.bytes(b"pinch-off charge");
+        }
         h.word(self.kind as u64);
         h.numbers(&[
             self.vth,

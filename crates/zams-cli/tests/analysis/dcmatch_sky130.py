@@ -1,12 +1,15 @@
 """Check source-coordinate derivatives of the SKY130 TT NFET using native ngspice BSIM4."""
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import io
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 cli, bundle, library = (Path(s).resolve() for s in sys.argv[1:])
 ng = bundle / "local/bin/ngspice"
@@ -18,16 +21,18 @@ wrapper = f"{cell}__tt.pm3.spice"
 params = [f"{cell}__{field}_slope_spectre" for field in ("vth0", "toxe", "voff")]
 width = .1
 
-def run(*args):
-    result = subprocess.run(args, text=True, capture_output=True)
+def run(*args, cwd=None):
+    env = dict(os.environ, TMPDIR=str(cwd)) if cwd else None
+    result = subprocess.run(args, cwd=cwd, env=env, capture_output=True)
     assert result.returncode == 0, (args, result.stderr[-4000:])
     return result.stdout
 
 def both(cmd, *opts):
     args = [cli, cmd, "--netlist", "dut.scs", "--osdi", library, *opts]
-    serial = run(*args, "--threads", "1")
-    assert serial == run(*args, "--threads", "20"), cmd
-    return serial
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        serial, parallel = pool.map(lambda n: run(*args, "--threads", n), ("1", "20"))
+    assert serial == parallel, cmd
+    return serial.decode()
 
 def spice(models):
     return f""".options scale=1u temp=27 tnom=27 reltol=1e-9
@@ -61,8 +66,9 @@ simulator lang=spice
 
 # Give ngspice a separate formal parameter for each instance draw. Keep
 # all 180 original geometry bins, their bounds and their mismatch equations.
-Path(corner).write_text((model_dir / corner).read_text())
-source = (model_dir / wrapper).read_text()
+corner_text = (model_dir / corner).read_text()
+original = (model_dir / wrapper).read_text()
+source = original
 header = f".subckt  {cell} d g s b"
 assert source.count(header) == 1
 source = source.replace(header, header + " " + " ".join(f"local_{i}=0" for i in range(3)))
@@ -70,7 +76,6 @@ for i, p in enumerate(params):
     start = source.index(header)
     assert p in source[start:]
     source = source[:start] + source[start:].replace(p, f"local_{i}")
-Path(wrapper).write_text(source)
 
 def oracle(site, z):
     body = spice(".")
@@ -81,10 +86,10 @@ def oracle(site, z):
         body = body.replace(row, row + " " + " ".join(fields))
     # The unqualified (top-level) toxe draw also varies the load resistor.
     body += f".param {params[1]}={width*z if site == label('', params[1]) else 0}\n"
-    return ng_op(body, "v(out)")
+    return ng_op(body, "v(out)", source)
 
-def ng_op(body, probe):
-    Path("ng.sp").write_text("frozen SKY130\n" + body + f"""
+def ng_op(body, probe, model):
+    deck = "frozen SKY130\n" + body + f"""
 .control
 set numdgt=17
 op
@@ -92,10 +97,16 @@ wrdata op.dat {probe}
 quit
 .endc
 .end
-""")
-    Path("op.dat").unlink(missing_ok=True)
-    run(ng, "-b", "ng.sp")
-    return float(Path("op.dat").read_text().split()[-1])
+"""
+    # The corner includes the wrapper by relative path. Isolate both along
+    # with the deck and result, including for opposite signs of a single draw.
+    with TemporaryDirectory(dir=Path.cwd()) as scratch:
+        work = Path(scratch)
+        (work / corner).write_text(corner_text)
+        (work / wrapper).write_text(model)
+        (work / "ng.sp").write_text(deck)
+        run(ng, "-b", "ng.sp", cwd=work)
+        return float((work / "op.dat").read_text().split()[-1])
 
 
 def report():
@@ -126,11 +137,15 @@ rows = report()
 nominal = oracle(None, 0.)
 assert abs(next(iter(rows.values()))["nominal"] - nominal) < 1e-9
 worst = 0.
-for half_step in (.02, .01):
-    slopes = {}
+steps = (.02, .01)
+for half_step in steps:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pairs = {site: (pool.submit(oracle, site, half_step),
+                        pool.submit(oracle, site, -half_step)) for site in rows}
+        slopes = {site: (plus.result() - minus.result()) / (2*half_step)
+                  for site, (plus, minus) in pairs.items()}
     for site, r in rows.items():
-        slope = (oracle(site, half_step) - oracle(site, -half_step)) / (2*half_step)
-        slopes[site] = slope
+        slope = slopes[site]
         if site in (label("", params[0]), label("", params[2])):
             assert abs(slope) < 1e-12 and r["sensitivity"] == 0.
         else:
@@ -161,16 +176,19 @@ assert row["draw"] == "z.[0]"
 # Replace the original top-level default exactly once. Both foundry
 # instances and the resistor now inherit that one frozen global value.
 def shared_current(z):
-    original = (model_dir / wrapper).read_text()
     binding = f".param {params[1]} = 0.0"
     assert original.count(binding) == 1
-    Path(wrapper).write_text(original.replace(binding, f".param {params[1]} = {z}"))
-    return ng_op(spice("."), "i(vdd)")
+    model = original.replace(binding, f".param {params[1]} = {z}")
+    return ng_op(spice("."), "i(vdd)", model)
 
-current = shared_current(0)
+with ThreadPoolExecutor(max_workers=4) as pool:
+    nominal_current = pool.submit(shared_current, 0)
+    pairs = {step: (pool.submit(shared_current, width*step),
+                    pool.submit(shared_current, -width*step)) for step in steps}
+    current = nominal_current.result()
 assert math.isclose(current, row["nominal"], rel_tol=.001)
-for step in (.02, .01):
-    slope = (shared_current(width*step) - shared_current(-width*step)) / (2*step)
+for step, (plus, minus) in pairs.items():
+    slope = (plus.result() - minus.result()) / (2*step)
     assert math.isclose(row["sensitivity"], slope, rel_tol=.001), (row, slope)
 print(f"Shared toxe and load: supply current slope {row['sensitivity']:.9g} A")
 

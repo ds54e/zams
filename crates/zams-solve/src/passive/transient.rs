@@ -129,9 +129,17 @@ impl Affine {
             .collect()
     }
 }
+#[derive(Clone, Copy, Debug)]
+enum WaveRule {
+    Held,
+    Linear,
+    Trapezoidal { energy_step: f64 },
+}
+
 #[derive(Debug)]
 struct Trial {
     end: f64,
+    rule: WaveRule,
     output: Affine,
     subcells: Vec<(f64, Affine)>,
     states: Vec<C>,
@@ -151,6 +159,12 @@ impl Through {
 }
 
 impl PassiveModel {
+    fn local_resonator(&self) -> bool {
+        self.rlgc.is_none()
+            && self.delays.iter().all(|&t| t == 0.)
+            && self.modes.iter().any(|m| m.pole.im != 0.)
+    }
+
     fn delay_window(&self) -> Option<(f64, f64)> {
         self.through.map(|line| (line.td, line.td)).or_else(|| {
             self.transport_taps()
@@ -300,6 +314,11 @@ impl WaveState {
         }
         Trial {
             end,
+            rule: if endpoints {
+                WaveRule::Linear
+            } else {
+                WaveRule::Held
+            },
             output,
             subcells: vec![],
             states: vec![],
@@ -366,6 +385,7 @@ impl WaveState {
         }
         Trial {
             end,
+            rule: WaveRule::Held,
             output,
             subcells: vec![(end, launch)],
             states,
@@ -373,7 +393,75 @@ impl WaveState {
         }
     }
 
+    // Correct the bilinear frequency shift at this pair's oscillation
+    // frequency. Above pi/4, join tan(a) to the unwarped angle at pi/2
+    // with a monotone cubic, matching both values and slopes. This never
+    // evaluates tan near its singularity.
+    fn resonant_step(pole: C, h: f64) -> f64 {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+        let a = pole.im * (0.5 * h);
+        if a == 0. || a >= FRAC_PI_2 {
+            return h;
+        }
+        if a <= FRAC_PI_4 {
+            return h * (a.tan() / a);
+        }
+        // At pi/4 the excess tan(a) - a is 1 - pi/4 with slope 1.
+        // Its double zero at pi/2 restores the ordinary step smoothly.
+        let u = (a - FRAC_PI_4) / FRAC_PI_4;
+        let excess = (1. - FRAC_PI_4 + (2. - FRAC_PI_4) * u) * (1. - u).powi(2);
+        h * (1. + excess / a)
+    }
+
+    // Apply the same positive modal step to the state and incident wave:
+    // (1 - p k)x1 = (1 + p k)x0 - Re(p) k (u0 + u1), k = step/2.
+    // For Re(p) < 0 the propagation factor stays inside the unit disk.
+    fn resonant_trial(&self, end: f64) -> Trial {
+        let h = end - self.time;
+        // Bounded realness applies to the sum of residues evaluated at
+        // one s = (2/step) (z-1)/(z+1). Warping individual terms can
+        // destroy their cancellation. A lone pair can still align its notch.
+        let energy_step = match self.model.modes.as_slice() {
+            [m] => Self::resonant_step(m.pole, h),
+            _ => h,
+        };
+        let n = self.model.ports();
+        let mut output = Affine::zero(n);
+        output.gain.copy_from_slice(&self.model.direct);
+        let mut states = Vec::with_capacity(self.states.len());
+        let mut slopes = Vec::with_capacity(self.states.len());
+        for (m, x) in self.model.modes.iter().zip(self.states.chunks_exact(n)) {
+            let z = m.pole * (0.5 * energy_step);
+            let one = C::new(1., 0.);
+            let inv = one / (one - z);
+            let propagate = inv * 2. - one;
+            let force = inv * -z.re;
+            let mult = if m.pole.im == 0. { 1. } else { 2. };
+            for (j, &state) in x.iter().enumerate() {
+                let base = propagate * state + force * self.last_input[j];
+                states.push(base);
+                slopes.push(force);
+                for i in 0..n {
+                    let k = i * n + j;
+                    output.bias[i] += mult * (m.residue[k] * base).re;
+                    output.gain[k] += mult * (m.residue[k] * force).re;
+                }
+            }
+        }
+        Trial {
+            end,
+            rule: WaveRule::Trapezoidal { energy_step },
+            output,
+            subcells: vec![],
+            states,
+            slopes,
+        }
+    }
+
     fn trial(&self, end: f64, endpoints: bool) -> Trial {
+        if endpoints && self.model.local_resonator() {
+            return self.resonant_trial(end);
+        }
         if let Some(line) = self.model.through {
             return self.dispersive_trial(line, end);
         }
@@ -480,6 +568,7 @@ impl WaveState {
         }
         Trial {
             end,
+            rule: WaveRule::Held,
             output,
             subcells,
             states,
@@ -502,13 +591,28 @@ impl WaveState {
             .iter()
             .map(|(t, law)| (*t, law.eval(incident)))
             .collect();
-        let power: f64 = u
-            .iter()
-            .zip(self.initial_input.iter())
-            .zip(y.iter().zip(self.initial_output.iter()))
-            .map(|((&a, &a0), (&b, &b0))| (a - a0).powi(2) - (b - b0).powi(2))
+        // The trapezoidal state increment is driven by the mean wave.
+        // Delayed ramps integrate the square of the linear launch segment.
+        let mean_square = |left: f64, right: f64, initial: f64| {
+            let a = left - initial;
+            let b = right - initial;
+            match trial.rule {
+                WaveRule::Held => b * b,
+                WaveRule::Linear => (a * a + a * b + b * b) / 3.,
+                WaveRule::Trapezoidal { .. } => (0.5 * (a + b)).powi(2),
+            }
+        };
+        let power: f64 = (0..u.len())
+            .map(|i| {
+                mean_square(self.last_input[i], u[i], self.initial_input[i])
+                    - mean_square(self.last_output[i], y[i], self.initial_output[i])
+            })
             .sum();
-        let energy = self.supplied_energy + (trial.end - self.time) * power;
+        let dt = match trial.rule {
+            WaveRule::Trapezoidal { energy_step } => energy_step,
+            _ => trial.end - self.time,
+        };
+        let energy = self.supplied_energy + dt * power;
         if !energy.is_finite()
             || states.iter().any(|v| !v.is_finite())
             || y.iter()
@@ -535,7 +639,7 @@ impl WaveState {
             while cells.len() > 3 && cells[2].end + delay < trial.end {
                 cells.pop_front();
             }
-        } else {
+        } else if !matches!(trial.rule, WaveRule::Trapezoidal { .. }) {
             self.input.push(self.time, trial.end, u.to_vec());
             let max_delay = self.model.delays.iter().copied().fold(0., f64::max);
             let cutoff = trial.end - max_delay;
@@ -627,8 +731,8 @@ impl Channel {
     pub(crate) fn fit_band_hz(&self) -> Option<f64> {
         self.state.model.fit_band_hz()
     }
-    pub(crate) fn prepare_band(&mut self, hz: f64) -> Result<()> {
-        if let Some(model) = self.original_model.refine_band(hz)? {
+    pub(crate) fn prepare_band(&mut self, hz: f64, pulse_band: f64) -> Result<()> {
+        if let Some(model) = self.original_model.refine_band(hz, pulse_band)? {
             self.state = WaveState::new(model);
         } else if let Some(band) = self.fit_band_hz().filter(|&band| hz > band) {
             return Err(error(format!("out-of-band RLGC transient: source bandwidth {hz:e} Hz exceeds rational fit bandwidth of {band:e} Hz (automatic LTRA band is 2/td)")));
@@ -645,9 +749,10 @@ impl Channel {
             {
                 self.launch_corner(self.state.time, line.td);
             }
-        } else if self.flight_time().is_some() {
+        } else if self.flight_time().is_some() || self.state.model.local_resonator() {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
-            if u.as_slice() != self.state.last_input.as_ref()
+            if !self.state.model.local_resonator()
+                && u.as_slice() != self.state.last_input.as_ref()
                 && self.jumps.back() != Some(&self.state.time)
             {
                 Arc::make_mut(&mut self.jumps).push_back(self.state.time);
@@ -811,6 +916,135 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_pair_prewarps_its_own_frequency_and_real_poles_keep_mesh_time() -> Result<()> {
+        let poles = [C::new(-0.1, 6.), C::new(-0.2, 2.), C::new(-3., 0.)];
+        // Each single-mode realization can prewarp independently.
+        let h = 0.2;
+        for p in poles {
+            let model = PassiveModel::from_modes(
+                vec![0.],
+                vec![0.],
+                vec![crate::passive::Mode {
+                    pole: p,
+                    residue: vec![C::new(0.1, 0.)],
+                }],
+            )?;
+            let mut waves = WaveState::new(Arc::new(model));
+            let trial = waves.resonant_trial(h);
+            waves.commit(&trial, &[1.])?;
+            let state = waves.states[0];
+            let k = if p.im == 0. {
+                h / 2.
+            } else {
+                (p.im * h / 2.).tan() / p.im
+            };
+            let expected = C::new(-p.re * k, 0.) / (C::new(1., 0.) - p * k);
+            assert!((state - expected).abs() < 1e-15, "{p:?} {state:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_poles_share_a_passive_bilinear_map() -> Result<()> {
+        use crate::passive::Mode;
+        // An attenuated all-pass. Its real and conjugate terms are
+        // individually large, so their relative phase matters.
+        let model = Arc::new(PassiveModel::from_modes(
+            vec![0.],
+            vec![0.99],
+            vec![
+                Mode {
+                    pole: C::new(-1., 0.),
+                    residue: vec![C::new(-9.9, 0.)],
+                },
+                Mode {
+                    pole: C::new(-1., 1.),
+                    residue: vec![C::new(1.98, -5.94)],
+                },
+            ],
+        )?);
+        let mut waves = WaveState::new(model.clone());
+        // Fourier transform the endpoint impulse response on the unit circle.
+        let mut response = [C::default(); 65];
+        for k in 0..128 {
+            let trial = waves.trial((k + 1) as f64, true);
+            waves.commit(&trial, &[f64::from(k == 0)])?;
+            assert!(waves.supplied_energy() >= -1e-13);
+            for (i, s) in response.iter_mut().enumerate() {
+                let phase = -std::f64::consts::PI * (i * k) as f64 / 64.;
+                *s += C::new(phase.cos(), phase.sin()) * waves.last_output[0];
+            }
+        }
+        for s in response {
+            assert!(
+                s.abs() <= 1. && (s.abs() - model.direct[0]).abs() < 1e-12,
+                "{s:?}"
+            );
+        }
+        // The old per-pair warp produced gain above 1.4 here.
+        let mut waves = WaveState::new(model);
+        for k in 1..=100 {
+            let trial = waves.trial(k as f64, true);
+            waves.commit(&trial, &[(0.8 * k as f64).sin()])?;
+            assert!(waves.supplied_energy() >= -1e-13);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prewarp_is_continuous_and_stable_across_resolution_limit() {
+        let p = C::new(-0.1, 4.);
+        let h = std::f64::consts::FRAC_PI_2 / p.im;
+        let one = C::new(1., 0.);
+        let propagate = |dt| {
+            let z = p * (0.5 * WaveState::resonant_step(p, dt));
+            (one + z) / (one - z)
+        };
+        for boundary in [h, 2. * h] {
+            let left = propagate(boundary * (1. - 1e-10));
+            let right = propagate(boundary * (1. + 1e-10));
+            assert!((left - right).abs() < 1e-9);
+        }
+        let mut previous = 0.;
+        for k in 1..=256 {
+            let dt = h * k as f64 / 32.;
+            let step = WaveState::resonant_step(p, dt);
+            assert!(step > previous && propagate(dt).abs() < 1.);
+            previous = step;
+        }
+    }
+
+    #[test]
+    fn resonant_endpoints_balance_storage_on_nonuniform_steps() -> Result<()> {
+        // q'' + 2q' + 17q = u, y = d (u - 4q'). The all-pass part stores
+        // 4 (q'² + 17q²), and the attenuator dissipates (1 - d²) u²
+        // ahead of it. Exercise both prewarped and unresolved steps.
+        let d = 0.99;
+        let model = PassiveModel::from_modes(
+            vec![0.],
+            vec![d],
+            vec![crate::passive::Mode {
+                pole: C::new(-1., 4.),
+                residue: vec![C::new(-2., -0.5) * d],
+            }],
+        )?;
+        let mut waves = WaveState::new(Arc::new(model));
+        let mut loss = 0.;
+        for (h, u) in [(0.25, 1.), (0.01, -0.3), (1., 0.5), (0.125, 0.), (10., 0.)] {
+            let trial = waves.trial(waves.time + h, true);
+            let mean = 0.5 * (waves.last_input[0] + u);
+            loss +=
+                WaveState::resonant_step(waves.model.modes[0].pole, h) * (1. - d * d) * mean * mean;
+            waves.commit(&trial, &[u])?;
+            let x = waves.states[0];
+            let q = x.im / 4.;
+            let stored = 4. * d * d * ((x.re - q).powi(2) + 17. * q * q);
+            assert!((waves.supplied_energy() - loss - stored).abs() < 1e-14);
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_static_matched_pair_uses_the_enforced_through_gain() -> Result<()> {

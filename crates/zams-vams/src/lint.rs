@@ -43,10 +43,15 @@ pub fn lint_source(file: &SourceFile, cfg: LintConfig) -> Vec<Diagnostic> {
         "integer".to_string(),
     ]);
 
+    // Discipline bindings can refer to natures declared later in the file.
+    for item in &file.items {
+        if let TopItem::Nature(n) = item {
+            known_natures.insert(n.name.clone());
+        }
+    }
     for item in &file.items {
         match item {
             TopItem::Nature(n) => {
-                known_natures.insert(n.name.clone());
                 lint_nature(n, &mut diags);
             }
             TopItem::Discipline(d) => {
@@ -148,6 +153,7 @@ fn lint_connectmodule(
     cfg: LintConfig,
     diags: &mut Vec<Diagnostic>,
 ) {
+    check_parameters(&cm.params, diags);
     match crate::connect::parameters(&cm.params, &[]) {
         Ok(values) => lint_connectmodule_parameters(cm, &values, diags),
         Err(error) => diags.push(error),
@@ -337,12 +343,36 @@ fn lint_connectrules(
     }
 }
 
+fn check_parameters(params: &[ParamDecl], diags: &mut Vec<Diagnostic>) {
+    let mut names = BTreeSet::new();
+    for p in params {
+        if !names.insert(&p.name) {
+            diags.push(Diagnostic::error(
+                "VAMS-ELAB007",
+                p.span,
+                format!("duplicate parameter declaration '{}'", p.name),
+            ));
+        }
+    }
+}
+
 fn lint_module(
     m: &ModuleDecl,
     known_disciplines: &BTreeSet<String>,
     cfg: LintConfig,
     diags: &mut Vec<Diagnostic>,
 ) {
+    check_parameters(&m.params, diags);
+    let mut instances = BTreeSet::new();
+    for inst in &m.instances {
+        if !instances.insert(&inst.instance_name) {
+            diags.push(Diagnostic::error(
+                "VAMS-ELAB007",
+                inst.span,
+                format!("duplicate instance name '{}'", inst.instance_name),
+            ));
+        }
+    }
     for port in &m.ports {
         if let Some(d) = &port.discipline {
             if !known_disciplines.contains(d) {

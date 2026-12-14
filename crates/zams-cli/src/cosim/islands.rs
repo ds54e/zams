@@ -56,6 +56,7 @@ pub(super) fn noise_seed(base: u64, name: &str) -> u64 {
 
 pub(super) struct Island<'a> {
     pub name: &'a str,
+    deck: &'a LoadedDeck,
     pub builder: CircuitBuilder,
     pub rails: BTreeSet<Node>,
     pub guards: Vec<SsE2l>,
@@ -64,7 +65,7 @@ pub(super) struct Island<'a> {
 }
 
 impl<'a> Island<'a> {
-    pub fn new(name: &'a str, deck: &LoadedDeck, map: &Map, part: u32) -> Result<Self> {
+    pub fn new(name: &'a str, deck: &'a LoadedDeck, map: &Map, part: u32) -> Result<Self> {
         let mut builder = deck
             .base_builder(&deck.base, None)
             .map_err(|e| super::TrialCircuitError(e.to_string()))?;
@@ -73,6 +74,7 @@ impl<'a> Island<'a> {
             .map_err(|e| super::TrialCircuitError(e.to_string()))?;
         Ok(Self {
             name,
+            deck,
             builder,
             guards: events.guards,
             couplings: events.couplings,
@@ -81,14 +83,17 @@ impl<'a> Island<'a> {
         })
     }
 
+    fn node(&self, name: &str) -> Result<Option<Node>> {
+        Ok(self.builder.probe_node(self.deck.node_name(name)?))
+    }
+
     pub fn observe(&mut self, name: &str) -> Result<Node> {
         self.column(name, true)
     }
 
     fn column(&mut self, name: &str, probe: bool) -> Result<Node> {
         let node = self
-            .builder
-            .probe_node(name)
+            .node(name)?
             .ok_or_else(|| format!("unknown analog node {name:?} in island {:?}", self.name))?;
         let (_, observed) = self.voltages.entry(node).or_insert_with(|| {
             let label = if self.name.is_empty() {
@@ -108,10 +113,10 @@ impl<'a> Island<'a> {
             .filter_map(|(&row, (_, probe))| probe.then_some(row))
     }
 
-    pub fn columns(&mut self, group: usize) -> impl Iterator<Item = (String, (usize, Node))> {
+    pub fn columns(&mut self, group: usize) -> impl Iterator<Item = (String, (usize, [Node; 2]))> {
         std::mem::take(&mut self.voltages)
             .into_iter()
-            .map(move |(node, (name, _))| (name, (group, node)))
+            .map(move |(node, (name, _))| (name, (group, [node, GROUND])))
     }
 }
 
@@ -127,13 +132,16 @@ pub(crate) fn address<'a, 'g>(
     names: impl ExactSizeIterator<Item = &'g str> + Clone,
     name: &'a str,
     context: Option<usize>,
-    exists: impl Fn(usize, &str) -> bool,
+    exists: impl Fn(usize, &str) -> Result<bool>,
 ) -> Result<(usize, &'a str)> {
     let default =
         context.or_else(|| (names.len() == 1 || names.clone().next() == Some("")).then_some(0));
     if let Some((i, local)) = qualified(names, name) {
-        if let Some(g) = default.filter(|&g| exists(g, name)) {
-            if exists(i, local) {
+        if let Some(g) = default {
+            if !exists(g, name)? {
+                return Ok((i, local));
+            }
+            if exists(i, local)? {
                 return Err(format!("ambiguous analog node {name:?}: both an island-qualified and a hierarchical node").into());
             }
             return Ok((g, name));
@@ -157,9 +165,7 @@ fn mapped_address<'a>(
             .ok_or_else(|| format!("unknown island {owner:?}"))?;
         return Ok((i, name));
     }
-    address(names, name, None, |i, n| {
-        groups[i].builder.probe_node(n).is_some()
-    })
+    address(names, name, None, |i, n| Ok(groups[i].node(n)?.is_some()))
 }
 
 /// A measurement can read any circuit row without adding a waveform column.
@@ -169,13 +175,29 @@ pub(super) fn probe(
     context: Option<usize>,
 ) -> Result<(usize, Node)> {
     let (i, local) = address(groups.iter().map(|g| g.name), name, context, |i, n| {
-        groups[i].builder.probe_node(n).is_some()
+        Ok(groups[i].node(n)?.is_some())
     })?;
     let node = groups[i]
-        .builder
-        .probe_node(local)
+        .node(local)?
         .ok_or_else(|| format!("unknown cosim probe v({name})"))?;
     Ok((i, node))
+}
+
+pub(super) fn voltage_pair(
+    groups: &[Island<'_>],
+    label: &str,
+    (p, n): (&str, Option<&str>),
+) -> Result<(usize, [Node; 2])> {
+    if let Some(n) = n.filter(|_| p == "0" || p.eq_ignore_ascii_case("gnd")) {
+        let (group, negative) = probe(groups, n, None)?;
+        return Ok((group, [GROUND, negative]));
+    }
+    let (group, positive) = probe(groups, p, None)?;
+    let (owner, negative) = probe(groups, n.unwrap_or("0"), Some(group))?;
+    if owner != group {
+        return Err(format!("cosim probe {label} must use nodes on the same island").into());
+    }
+    Ok((group, [positive, negative]))
 }
 
 pub(super) fn observe(
@@ -194,7 +216,7 @@ pub(super) fn local_node(groups: &mut [Island<'_>], group: usize, name: &str) ->
 
 fn local_name<'a>(groups: &[Island<'_>], group: usize, name: &'a str) -> Result<&'a str> {
     let (i, local) = address(groups.iter().map(|g| g.name), name, Some(group), |i, n| {
-        groups[i].builder.probe_node(n).is_some()
+        Ok(groups[i].node(n)?.is_some())
     })?;
     if i != group {
         return Err(format!(
@@ -227,6 +249,27 @@ fn rails(
 }
 
 fn declared_rails(groups: &mut [Island<'_>], map: &Map) -> Result<()> {
+    // Meter terminals are local to the measured branch's deck. Protect
+    // both without adding waveform columns for measurement-only nodes.
+    for rail in &map.power_rails {
+        let i = rail.owner(groups.iter().map(|g| g.name))?;
+        let group = &mut groups[i];
+        let resolve = |name: &str| -> Result<Node> {
+            group.node(name)?.ok_or_else(|| {
+                format!(
+                    "unknown power rail node {name:?} in island {:?}",
+                    group.name
+                )
+                .into()
+            })
+        };
+        let dd = resolve(&rail.node)?;
+        let ss = resolve(&rail.reference)?;
+        if dd == ss {
+            return Err("supply rails must be distinct".into());
+        }
+        group.rails.extend([dd, ss]);
+    }
     for pair in &map.declared_rails {
         let pair = pair.each_ref().map(Option::as_ref);
         let mut owner = None;
@@ -238,9 +281,42 @@ fn declared_rails(groups: &mut [Island<'_>], map: &Map) -> Result<()> {
         }
         if let Some(i) = owner {
             rails(groups, i, pair)?;
+        } else if groups.len() > 1
+            && map.d2a.iter().chain(&map.a2d).any(|port| {
+                pair.iter()
+                    .zip(&port.electrical.rails)
+                    .all(|(declared, actual)| {
+                        declared.is_none_or(|name| name.eq_ignore_ascii_case(actual))
+                    })
+            })
+        {
+            // The effective pins below establish ownership. A same-named
+            // signal in an unrelated island must remain available to drive.
+            continue;
         } else {
+            // Keep validating unused declarations and single-deck maps.
+            let mut found = false;
             for i in 0..groups.len() {
-                rails(groups, i, pair)?;
+                let mut present = true;
+                for name in pair.iter().flatten() {
+                    present &= groups[i].node(name)?.is_some();
+                }
+                if groups.len() == 1 || present {
+                    rails(groups, i, pair)?;
+                    found = true;
+                }
+            }
+            if !found {
+                let names = pair
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                return Err(format!(
+                    "no island contains the declared supply rails {}",
+                    names.join(", ")
+                )
+                .into());
             }
         }
     }

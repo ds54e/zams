@@ -935,21 +935,130 @@ fn stb_warmup_reports_unresolved_turn_at_refinement_limit() {
     assert!(error.contains("unresolved STB phase"), "{error}");
 }
 
-#[test]
-fn q100_all_pass_turn_survives_sparse_stb_sampling() {
-    let bench = Bench::new("q100-all-pass");
-    // Subtract twice the series resistor drop from the input. Magnitude
-    // stays constant even as the phase turns through -360 degrees.
-    let deck = "all-pass loop
+// Subtract twice the series resistor drop from the input. Magnitude
+// stays constant even as the phase turns through -360 degrees.
+fn all_pass_loop(r: &str) -> String {
+    format!(
+        "all-pass loop
 Rp p 0 1k
 Rn n 0 1k
 E1 a 0 n 0 1
-R1 a a1 1
+R1 a a1 {r}
 L1 a1 b 10m
 C1 b 0 1u
 E2 d a a a1 -2
 Gforward p 0 d 0 8m
-Vprobe p n 0";
+Vprobe p n 0"
+    )
+}
+
+#[test]
+fn q1000_all_pass_turn_between_coarse_stb_samples() {
+    let bench = Bench::new("q1000-all-pass");
+    let deck = all_pass_loop("0.1");
+    // Even the largest wrapped step on the initial probe grid is under 4 degrees.
+    let rows = bench.cli(&format!("{deck}\n.stb Vprobe lin 2 1000 4000"), "stb", &[]);
+    assert_eq!(rows.len(), 2);
+    for (row, hz) in rows.iter().zip([1000., 4000.]) {
+        assert_eq!(row[0], hz);
+        let w = TAU * hz;
+        let expected = -2. * (w * 1e-7).atan2(1. - w * w * 1e-8).to_degrees();
+        assert!((row[4] - expected).abs() < 1e-7, "{row:?} vs {expected}");
+    }
+    assert!(rows[0][7].is_nan() && rows[1][7].is_finite());
+}
+
+#[test]
+fn high_q_second_order_all_pass_stages_preserve_all_three_turns() {
+    check_second_order_cascade(4450., 4450.);
+}
+
+#[test]
+fn unequal_high_q_all_pass_stages_preserve_all_three_turns() {
+    check_second_order_cascade(3580., 6040.);
+}
+
+fn check_second_order_cascade(q1: f64, q2: f64) {
+    let bench = Bench::new(&format!("second-order-cascade-{q1}-{q2}"));
+    let mut cascade = String::new();
+    let mut input = "d".to_owned();
+    for (i, (hz, q)) in [(1500., q1), (1760., q2)].into_iter().enumerate() {
+        let w = TAU * hz;
+        let a = 1. / (q * w);
+        let b = 1. / (w * w);
+        cascade.push_str(&format!(
+            "Eap{i} ap{i} 0 LAPLACE {input} 0 1,-{a},{b} / 1,{a},{b}\n"
+        ));
+        input = format!("ap{i}");
+    }
+    cascade.push_str(&format!("Gforward p 0 {input} 0 8m"));
+    let deck = all_pass_loop("0.01").replace("Gforward p 0 d 0 8m", &cascade);
+    let rows = bench.cli(&format!("{deck}\n.stb Vprobe lin 2 1000 4000"), "stb", &[]);
+    assert_eq!(rows.len(), 2);
+    for (row, hz) in rows.iter().zip([1000., 4000.]) {
+        let phase = |center: f64, q: f64| {
+            let ratio: f64 = hz / center;
+            -2. * (ratio / q).atan2(1. - ratio * ratio).to_degrees()
+        };
+        let expected = phase(1e4 / TAU, 1e4) + phase(1500., q1) + phase(1760., q2);
+        assert_eq!(row[0], hz);
+        assert!((row[4] - expected).abs() < 1e-7, "{row:?} vs {expected}");
+    }
+}
+
+#[test]
+fn q1000_turn_survives_a_sloping_all_pass_background() {
+    check_all_pass_cascade(1000., 3, 100);
+}
+
+#[test]
+fn high_q_turn_survives_a_sloping_all_pass_background() {
+    for q in [2000., 3000.] {
+        check_all_pass_cascade(q, 3, 100);
+    }
+}
+
+#[test]
+fn q10000_turn_survives_varied_all_pass_cascades() {
+    for stages in [1, 3, 4] {
+        for us in [20, 100, 500] {
+            check_all_pass_cascade(10000., stages, us);
+        }
+    }
+}
+
+fn check_all_pass_cascade(q: f64, stages: usize, us: usize) {
+    let bench = Bench::new(&format!("q{q}-cascade-{stages}-{us}"));
+    let resistance = 100. / q;
+    let mut cascade = String::new();
+    let mut input = "d".to_owned();
+    for i in 0..stages {
+        cascade.push_str(&format!(
+            "Eap{i} ap{i} 0 LAPLACE {input} 0 1,-{us}u / 1,{us}u\n"
+        ));
+        input = format!("ap{i}");
+    }
+    cascade.push_str(&format!("Gforward p 0 {input} 0 8m"));
+    let deck = all_pass_loop(&resistance.to_string()).replace("Gforward p 0 d 0 8m", &cascade);
+    let rows = bench.cli(&format!("{deck}\n.stb Vprobe lin 2 1000 4000"), "stb", &[]);
+    assert_eq!(rows.len(), 2);
+    for (row, hz) in rows.iter().zip([1000., 4000.]) {
+        assert_eq!(row[0], hz);
+        let w = TAU * hz;
+        let resonator = -2. * (w * resistance * 1e-6).atan2(1. - w * w * 1e-8);
+        let expected =
+            (resonator - 2. * stages as f64 * (w * us as f64 * 1e-6).atan()).to_degrees();
+        assert!(
+            (row[4] - expected).abs() < 1e-7,
+            "{stages} stages, {us} us: {row:?} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn q100_all_pass_turn_survives_sparse_stb_sampling() {
+    let bench = Bench::new("q100-all-pass");
+    let deck = all_pass_loop("1");
     for (sweep, count) in [
         ("lin 2 1000 4000", 2),
         ("lin 2 1750 2000", 2),

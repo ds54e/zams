@@ -1,0 +1,20 @@
+connectmodule drive(input logic d, output electrical a);
+    parameter real vsup=1.8, rout=50, rhi=rout, rlo=rout;
+endconnectmodule
+
+connectrules nominal;
+    connect drive merged #(.rout(25)) (logic, electrical);
+endconnectrules
+connectrules alternate;
+    connect drive merged #(.rout(40)) (logic, electrical);
+endconnectrules
+
+module driver(output logic y);
+endmodule
+
+module top(inout electrical pad, inout electrical gnd);
+    driver u(pad);
+    analog begin
+        I(pad,gnd) <+ 1e-3 * V(pad,gnd);
+    end
+endmodule

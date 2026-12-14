@@ -280,3 +280,126 @@ fn switched_matched_through_preserves_the_flight_front() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mismatched_resonant_one_port_stays_passive_on_coarse_steps() -> Result<()> {
+    // S = d (s² - 2s + 2)/(s² + 2s + 2) has constant magnitude d.
+    // With 100 ohms in series, Vport/Vsrc = (1 + S)/(101 - 99 S).
+    // Its poles are -0.010050505 and -198.994975, so the fast mode
+    // is far outside the resolution of a 125 ms step.
+    let model = PassiveModel::from_modes(
+        vec![0.],
+        vec![0.9999],
+        vec![passive::Mode {
+            pole: C::new(-1., 1.),
+            residue: vec![C::new(-1.9998, -1.9998)],
+        }],
+    )?;
+    let mut b = CircuitBuilder::new();
+    let [src, port] = ["src", "port"].map(|name| b.node(name));
+    let sin = AnalyticWaveform::parse("sin", &[0., 1., 0.25], 0.125, 4.)?;
+    b.voltage(src, GROUND, Source::Analytic(sin));
+    b.resistor(src, port, 100.);
+    let id = b.passive_nport(&[(port, GROUND, 1.)], Arc::new(model))?;
+    let circuit = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            initial_step: 0.125,
+            max_step: 0.125,
+            adaptive: false,
+            osdi_workers,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+        let mut trace = Vec::new();
+        while sim.time < 4. {
+            sim.step(4.)?;
+            let v = sim.voltage(port);
+            let energy = sim.passive_channel_energy(id);
+            assert!(
+                v.abs() < 0.02 && energy >= -1e-18,
+                "t={} v={v} energy={energy}",
+                sim.time
+            );
+            trace.push((v.to_bits(), energy.to_bits()));
+        }
+        assert_eq!(trace.len(), 32);
+        let v = sim.voltage(port);
+        // Inverse Laplace transform for a unit sine at pi/2 rad/s.
+        assert!((v - 0.007603789223605438).abs() < 4e-5, "{v}");
+        Ok((sim.trajectory_hash, trace))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn fitted_notch_transient_preserves_depth_and_phase() -> Result<()> {
+    use std::f64::consts::TAU;
+    // Touchstone samples of a series RLC shunt between 50 ohm ports.
+    // At resonance its one ohm loss gives S21 = 1/26, loaded Q = 100.
+    let hz: Vec<_> = (0..=200).map(|i| f64::from(i) * 1e6).collect();
+    let data: Vec<_> = hz
+        .iter()
+        .flat_map(|&f| {
+            let r = if f == 0. {
+                C::default()
+            } else {
+                let u = f / 1e8;
+                C::new(-25., 0.) / C::new(26., 2600. * (u - u.recip()))
+            };
+            let t = C::new(1., 0.) + r;
+            [r, t, t, r]
+        })
+        .collect();
+    let model = PassiveModel::fit(2, &hz, &data, 2, None)?;
+    let target = C::new(1. / 52., 0.);
+    assert!((model.scattering(1e8)[2] * 0.5 - target).abs() < 1e-5);
+    let mut b = CircuitBuilder::new();
+    b.set_newton_tolerances(1e-8, 1e-16, 1e-10)?;
+    let [src, tx, rx] = ["src", "tx", "rx"].map(|n| b.node(n));
+    let sin = AnalyticWaveform::parse("sin", &[0., 1., 1e8], 1e-10, 5e-6)?;
+    b.voltage(src, GROUND, Source::Analytic(sin));
+    b.resistor(src, tx, 50.);
+    b.resistor(rx, GROUND, 50.);
+    b.passive_nport(&[(tx, GROUND, 50.), (rx, GROUND, 50.)], Arc::new(model))?;
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                initial_step: 1e-10,
+                max_step: 1e-10,
+                adaptive: false,
+                rtol: 1e-8,
+                atol: 1e-10,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        // Settle for fourteen decay times. A restart must preserve the
+        // incident-wave history as well as the complex pole states.
+        sim.advance(4.49e-6)?;
+        if osdi_workers == 20 {
+            let mut image = vec![];
+            sim.save_analog(&mut image)?;
+            sim.restart_analog(image.as_slice())?;
+        }
+        let mut phasor = C::default();
+        for i in 0..100 {
+            sim.advance(f64::from(45000 + i) * 1e-10)?;
+            let phase = TAU * f64::from(i) / 100.;
+            phasor += C::new(phase.sin(), phase.cos()) * (sim.voltage(rx) / 50.);
+        }
+        assert!((phasor - target).abs() < 2e-5, "{phasor:?}");
+        Ok((
+            phasor.re.to_bits(),
+            phasor.im.to_bits(),
+            sim.trajectory_hash,
+        ))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

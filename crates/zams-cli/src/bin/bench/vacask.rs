@@ -33,7 +33,14 @@ pub fn executable(work: &Work) -> Result<Option<PathBuf>> {
         || !(pinned(&String::from_utf8_lossy(&out.stdout))
             || pinned(&String::from_utf8_lossy(&out.stderr)))
     {
-        return Err(format!("expected {NAME}, banner probe returned {}", out.status).into());
+        return Err(format!(
+            "expected {NAME} at {}, banner probe returned {}: {}\n{}",
+            path.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
     }
     Ok(Some(path))
 }

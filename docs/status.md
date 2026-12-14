@@ -4,7 +4,7 @@ Benchmark **PASS** · 68 passed · 0 failed · 0 skipped
 
 **Promotion passed.** The benchmark verdict excludes foundry speed. Promotion also requires complete coverage and no VACASK skips.
 
-Run `./scripts/zams-bench.sh --verify` from the repository root to check the SHA-256 hashes of this report, the [case results and input hashes](status.json) and the [host-dependent timings](timings.json). Verification requires no model downloads. To repeat the simulations, follow the [reproduction steps](provenance.md#published-evidence).
+Run `./scripts/zams-bench.sh --verify` from the workspace root to check the SHA-256 hashes of this report, the [case results and input hashes](status.json) and the [host-dependent timings](timings.json). Verification requires no model downloads. To repeat the simulations, follow the [reproduction steps](provenance.md#published-evidence).
 
 ## Promotion gates
 
@@ -31,7 +31,7 @@ The DC sweep checks 1,001 divider voltages at a gain of 0.5.
 
 | Engine | Result |
 | --- | --- |
-| zams | pass |
+| Zams | pass |
 | ngspice-47 KLU | pass |
 | VACASK | pass |
 
@@ -115,4 +115,4 @@ AC and noise use five-point gain and power spectral density checks.
 
 SHA-256 of `status.json` is `4667dd64b07f7b466e00ca4b6ba8b5d47c86576fa9269835886a55879864fc04`.
 
-<!-- sha256: dc05dfaa36ac98ca0a1065987102f0fee376a4a9b7435b693aec24124662942d -->
+<!-- sha256: 015c6d185cf83a422a96e0271bfea6d99d2cd5e5fcfc3f49dfe3c4bae4d3eb63 -->

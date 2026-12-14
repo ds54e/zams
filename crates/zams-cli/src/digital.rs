@@ -79,9 +79,19 @@ pub(super) enum DigitalBackend {
     Cmd(PathBuf),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PinProtocol {
+    Rerun,
+    Forall,
+}
+
 pub(super) enum BoundaryRun {
-    /// The DUT initiates exchanges. An independent root limits its runtime.
-    DutDriven { width: usize, stop: SvTick },
+    /// The DUT initiates exchanges.
+    DutDriven {
+        width: usize,
+        stop: SvTick,
+        protocol: PinProtocol,
+    },
     /// The generated cosim harness owns exchanges and calls $finish after its last reply.
     Harness {
         stop_fs: u64,
@@ -179,7 +189,12 @@ impl DigitalBackend {
         match (self, boundary.as_ref()) {
             (Self::Xezim(_), Some(run)) => {
                 let max_ns = match run {
-                    BoundaryRun::DutDriven { stop, .. } => stop.0.div_ceil(1000),
+                    BoundaryRun::DutDriven { stop, protocol, .. } => match protocol {
+                        PinProtocol::Rerun => stop.0.div_ceil(1000),
+                        // Xezim exits successfully at --max-time even with pending checks.
+                        // Cover the entire 64-bit femtosecond clock for forall.
+                        PinProtocol::Forall => u64::MAX.div_ceil(1_000_000),
+                    },
                     // Include the final NBA updates and the harness's 1 fs exit delay.
                     BoundaryRun::Harness {
                         stop_fs,
@@ -205,7 +220,7 @@ impl DigitalBackend {
                     args.extend(["-D".into(), format!("AMS_WIDTH={width}").into()]);
                 }
             }
-            (_, Some(BoundaryRun::DutDriven { width, stop })) => {
+            (_, Some(BoundaryRun::DutDriven { width, stop, .. })) => {
                 args.extend([
                     "-s".into(),
                     "ams_deadline".into(),

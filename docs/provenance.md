@@ -4,9 +4,8 @@ Record the source revision, `zams --version`, `rustc --version`, host,
 command line and thread count with each run. The [workspace lockfile](../Cargo.lock)
 and [standalone bridge lockfile](../tests_icarus_vpi/solver_bridge/Cargo.lock)
 pin Rust dependencies. [Public CI](../.github/workflows/public-ci.yml) uses
-Rust 1.100.0 on Ubuntu 24.04. Its Icarus and Verilator packages come from
-the runner's package repositories, so record their versions for timing or
-waveform comparisons.
+Rust 1.100.0 on Ubuntu 24.04. Record the versions of Icarus and
+Verilator installed by Ubuntu when comparing timings or waveforms.
 
 ## Base toolchain
 
@@ -58,7 +57,7 @@ Choose the inputs for the check you want to run.
 
 Use an absolute `ZAMS_OSDI_DIR` pointing to a trusted certification bundle.
 Keep the pinned `osdi.h` and `tarballs/ngspice-47.tar.gz` for the independent
-Berkeley build. Include the KT4 oracle decks, models and OSDI libraries for
+Berkeley build. Include the reference decks, models and OSDI libraries for
 MOS1, PSP103, ring11 and the limiting diode, plus the 1k MOS chain deck and
 `oracle/golden/psp103_1kmos_bench.json`. Use a separate clean copy if the
 original installation contains `osdi/bsim4.osdi` or its legacy Verilog-A

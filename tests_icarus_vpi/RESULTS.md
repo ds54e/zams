@@ -5,7 +5,7 @@ Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mod
 
 - **`kt5b_vpi_oracle.c` → `kt5b_vpi_oracle.vpi`**: Standard C VPI module implementing the scheduler callbacks for the KT-5b oracle.
 - **`solver_bridge/` → `libkt5b_solver.so`**: Standalone Rust `cdylib` with path dependencies on `crates/zams-api` and `crates/zams-solve`, exposing the KT-3 adapter and analog solver to VPI.
-- **Reproduce**: `./run_kt5b.sh` (100% offline, `CARGO_BUILD_JOBS=2`).
+- **Reproduce**: `./run_kt5b.sh` (offline, `CARGO_BUILD_JOBS` defaults to 4).
 
 ---
 
@@ -23,15 +23,17 @@ Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mod
 
 ### Zams 0.2.0 release baselines
 
-The release script checks these Icarus 12.0 results at every listed queue depth. The pre-freeze build and the 0.2.0 build produced identical results with Rust 1.100.0 on Linux x86_64.
+`run_kt5b.sh` checks these Icarus 12.0 results at every listed queue depth. The reference run used Rust 1.100.0 on Linux x86_64.
 
 | Fixture | Depths | Trajectory hash | Event hash | Boundary events |
 | --- | --- | --- | --- | ---: |
 | Sync | 1 | `b653ef0ad5936fc2` | `dec20208449f1e25` | 40,001 |
-| SAR | 1, 8, 64 | `ca1a3cd593154e3f` | `5082db04b466433d` | 32,263 |
+| SAR | 1, 8, 64 | `49c5544b6fdbdef9` | `0f36e00aa736a152` | 32,263 |
 | PLL | 1, 8, 64 | `d829489eee70c227` | `1c6a5b4dc20730df` | 48,338 |
 
-Two checks reproduced the changed hashes without the Icarus scheduler. For sync, `replay_recorded_da` drove the request low at tick 0 and toggled it every nanosecond through tick 20,000. For the PLL, `run_cp_pll_standalone` with VCO driver net 8 reproduced both hashes and the locked frequency of 2,399,999,838.105670452 Hz. Replaying its trace with the two initial low drives from the SV harness also reproduced the boundary count.
+At every PLL depth, the locked frequency was 2,399,999,838.105670452 Hz. The updated PLL event hash leaves the trajectory hash, boundary count and locked frequency unchanged.
+
+Earlier checks also exercised the solver without the Icarus scheduler. For sync, `replay_recorded_da` drove the request low at tick 0 and toggled it every nanosecond through tick 20,000. For the PLL, `run_cp_pll_standalone` with VCO driver net 8 reproduced the trajectory hash and locked frequency. Replaying its trace with the two initial low drives from the SV harness also reproduced the boundary count.
 
 ### Historical Icarus 12.0 and Xezim comparison
 

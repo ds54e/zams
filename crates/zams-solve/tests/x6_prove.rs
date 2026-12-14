@@ -126,6 +126,81 @@ fn split_restores_prefix_and_preserves_stratum_mass() -> Result<()> {
 }
 
 #[test]
+fn nominal_failure_requires_matching_strobe_polarity() -> Result<()> {
+    let sar = SarZoomConfig {
+        n_bits: 3,
+        ..Default::default()
+    };
+    let certify = |a, b| ProveConfig::for_nominal_failure(739, 16, sar, 0.06, a, b);
+    for (a, b) in [(0.05, -0.04), (-1., 0.05), (0.05, 0.07), (0., f64::NAN)] {
+        assert!(certify(a, b).is_err());
+        assert!(certify(b, a).is_err());
+    }
+    for (a, b) in [(0., -0.), (-1., -0.9), (0.05, 0.06)] {
+        assert_eq!(certify(a, b)?.shifts, vec![vec![0.; 6]; 3]);
+    }
+    Ok(())
+}
+
+#[test]
+fn unshifted_all_failure_paths_publish_unit_probability() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    let n = b.node("n");
+    let comparator = StrongArmSar {
+        inputs: [
+            b.transition_voltage(p, GROUND, 0.6, 0., 1e-12, 1e-12)?,
+            b.transition_voltage(n, GROUND, 0.6, 0., 1e-12, 1e-12)?,
+        ],
+        outputs: [p, n],
+        period_s: 30e-12,
+        split_s: 10e-12,
+        strobe_s: 20e-12,
+        input_sigma_v: [0., 0.],
+        resolution_v: 0.06,
+        split_margin_v: 0.,
+    };
+    let circuit = b.build()?;
+    let sar = SarZoomConfig {
+        n_bits: 3,
+        ..Default::default()
+    };
+    // The first two bits resolve (+0.20, -0.10 V). Only the last strobe
+    // fails (+0.05 V), so the experiment needs all six coordinates.
+    let run = |population, osdi_workers| -> Result<_> {
+        let sim = Simulator::new(
+            circuit.clone(),
+            Config {
+                method: Method::BackwardEuler,
+                adaptive: false,
+                initial_step: 10e-12,
+                max_step: 10e-12,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let cfg = ProveConfig::for_nominal_failure(739, population, sar, 0.06, 0.05, 0.05)?;
+        let report = comparator.prove(&sim, sar, 0.8, 5, &cfg)?;
+        let Probability::Qualified { mixture, splitting } = report.probability() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(report.tier(), Tier::Verified);
+        assert_eq!(report.ess_fraction(), 1.);
+        for e in [mixture, splitting] {
+            assert_eq!(e.probability(), 1.);
+            assert_eq!(e.ci95(), Some([1., 1.]));
+        }
+        Ok(report)
+    };
+    for population in [7, 16] {
+        assert_eq!(run(population, 1)?, run(population, 20)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_hits_and_incomplete_paths_do_not_publish() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let n = b.node("v");
@@ -249,5 +324,126 @@ fn white_noise_continuations_draw_fresh_replayable_seeds() -> Result<()> {
     let a = run()?;
     assert_eq!(a, run()?);
     assert_eq!(sim.config.white_noise_seed, Some(42));
+    Ok(())
+}
+
+#[test]
+fn band_limited_noise_is_held_across_five_prove_stages() -> Result<()> {
+    use std::cell::RefCell;
+    let mut b = CircuitBuilder::new();
+    let n = b.node("out");
+    b.resistor(n, GROUND, 1000.);
+    let c = b.build()?;
+    let sar = SarZoomController::new(SarZoomConfig::default(), 0.6)?;
+    let cfg = ProveConfig {
+        population: 8,
+        seed: 117,
+        shifts: vec![vec![0.; 5]],
+    };
+    let run = |osdi_workers| -> Result<_> {
+        let sim = Simulator::new(
+            c.clone(),
+            Config {
+                method: Method::BackwardEuler,
+                noise_fmax: Some(500e6),
+                white_noise_seed: Some(42),
+                adaptive: false,
+                initial_step: 2e-10,
+                max_step: 2e-10,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let samples = RefCell::new(Vec::new());
+        let report = prove(&sim, &sar, &cfg, |s, _, stage, _| {
+            let held = s.voltage(n).to_bits();
+            if stage == 2 {
+                // A bias refreeze must use the original draw, even after restart.
+                let mut image = Vec::new();
+                s.save_analog(&mut image)?;
+                s.restart_analog(&image[..])?;
+                s.jump()?;
+            }
+            s.advance((stage + 1) as f64 * 2e-10)?;
+            let sample = s.voltage(n).to_bits();
+            if stage > 0 {
+                assert_eq!(sample, held, "redraw at stage {stage}");
+            }
+            samples.borrow_mut().push(sample);
+            Ok(if stage < 4 {
+                Outcome::Continue { promising: false }
+            } else if s.voltage(n) > 0. {
+                Outcome::Failed
+            } else {
+                Outcome::Safe
+            })
+        })?;
+        assert!(samples.borrow().windows(2).any(|w| w[0] != w[1]));
+        Ok((report, samples.into_inner()))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn splitting_one_noise_cell_preserves_the_rc_tail_probability() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let n = b.node("rc");
+    let (r, c, h) = (1000., 1e-12, 2e-10);
+    b.resistor(n, GROUND, r);
+    b.capacitor(n, GROUND, c);
+    let fmax = 0.5 / (5. * h);
+    let sim = Simulator::new(
+        b.build()?,
+        Config {
+            method: Method::BackwardEuler,
+            noise_fmax: Some(fmax),
+            white_noise_seed: Some(42),
+            adaptive: false,
+            initial_step: h,
+            max_step: h,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    // Five BE steps integrate one Gaussian current over the entire cell.
+    let decay = r * c / (r * c + h);
+    let sigma = (4. * 1.380649e-23 * 300.15 * r * fmax).sqrt() * (1. - decay.powi(5));
+    let sar = SarZoomController::new(SarZoomConfig::default(), 0.6)?;
+    for stages in [1, 5] {
+        let cfg = ProveConfig {
+            population: 512,
+            seed: 117,
+            shifts: vec![vec![0.; stages]],
+        };
+        let report = prove(&sim, &sar, &cfg, |s, _, stage, _| {
+            s.advance(((stage + 1) * (5 / stages)) as f64 * h)?;
+            Ok(if stage + 1 < stages {
+                Outcome::Continue { promising: false }
+            } else if s.voltage(n) > 0.5 * sigma {
+                Outcome::Failed
+            } else {
+                Outcome::Safe
+            })
+        })?;
+        let Probability::Qualified { mixture, splitting } = report.probability() else {
+            panic!("{report:?}");
+        };
+        eprintln!(
+            "{stages} stage(s), mixture = {}, splitting = {}",
+            mixture.probability(),
+            splitting.probability()
+        );
+        for estimate in [mixture, splitting] {
+            // P(Z > 0.5) = 0.30854. Five independent redraws give about 0.14.
+            assert!(
+                (estimate.probability() - 0.30854).abs() < 0.02,
+                "{stages}: {report:?}"
+            );
+        }
+    }
     Ok(())
 }

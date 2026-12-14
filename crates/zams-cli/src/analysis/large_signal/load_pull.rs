@@ -1,13 +1,14 @@
 //! Fundamental power at the DUT reference planes on a harmonically terminated orbit.
 use super::super::hb::differential;
-use super::{scalar, Circuit, Flags, LoadedDeck, Node, Result, Sweep, Table, Z};
+use super::{Circuit, Flags, LoadedDeck, Node, Result, Sweep, Table, Z};
+use crate::expr::scalar;
 use std::collections::BTreeMap;
 use zams_solve::GROUND;
 
 pub(super) fn reflection(value: &str) -> Result<Z> {
     let value = value.trim();
     let z = if let Some((re, im)) = value.split_once(',') {
-        Z::new(re.trim().parse()?, im.trim().parse()?)
+        Z::new(scalar(re.trim())?, scalar(im.trim())?)
     } else if let Some(imag) = value.strip_suffix('j') {
         // Exponent signs belong to the component, e.g. -1e-2+3e-3j.
         let split = imag
@@ -16,15 +17,15 @@ pub(super) fn reflection(value: &str) -> Result<Z> {
             .position(|w| matches!(w[1], b'+' | b'-') && !matches!(w[0], b'e' | b'E'));
         let (re, im) = split.map_or(("0", imag), |i| imag.split_at(i + 1));
         Z::new(
-            re.parse()?,
+            scalar(re)?,
             match im {
                 "" | "+" => 1.,
                 "-" => -1.,
-                _ => im.parse()?,
+                _ => scalar(im)?,
             },
         )
     } else {
-        Z::new(value.parse()?, 0.)
+        Z::new(scalar(value)?, 0.)
     };
     if !z.on_closed_unit_disk() {
         return Err(format!("Gamma {value} must be finite and on the closed unit disk").into());
@@ -37,7 +38,7 @@ fn harmonic_loads(flags: &Flags, k: usize) -> Result<BTreeMap<usize, Z>> {
     if let Some(list) = flags.get("--harmonic-loads") {
         for entry in list.split(';') {
             let (h, value) = entry.split_once(':').ok_or("expected harmonic:Gamma")?;
-            let h: usize = h.trim().parse()?;
+            let h: usize = crate::integer(h.trim())?;
             if !(2..=k).contains(&h) {
                 return Err(format!("load harmonic {h} outside 2..={k}").into());
             }
@@ -57,12 +58,8 @@ struct BiasPower {
 }
 
 fn dc_value(name: &str, args: &[String]) -> Result<f64> {
-    let value = match args {
-        [v] => v,
-        [dc, v] if dc.eq_ignore_ascii_case("dc") => v,
-        _ => return Err(format!("load-pull bias source {name} requires a DC value").into()),
-    };
-    scalar(value)
+    crate::deck::dc_source_value(args)
+        .ok_or_else(|| format!("load-pull bias source {name} requires a DC value").into())
 }
 
 impl BiasPower {
@@ -199,6 +196,15 @@ mod tests {
         assert!(reflection(&format!("{x},{}", y.next_down())).is_ok());
         assert!(reflection("1,1e-300").is_err());
         assert!(reflection("-1").is_ok());
+    }
+
+    #[test]
+    fn reflection_components_use_spice_scales() {
+        for value in ["250m,-50m", ".25-50Mj", "25e-5k-5e4uj"] {
+            assert_eq!(reflection(value).unwrap(), Z::new(0.25, -0.05));
+        }
+        assert_eq!(reflection("500m").unwrap(), Z::new(0.5, 0.));
+        assert!(reflection("1e308k,0").is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ Benchmark **{verdict}** · {total_pass} passed · {total_fail} failed · {total_
 
 **Promotion {promotion}.** The benchmark verdict excludes foundry speed. Promotion also requires complete coverage and no VACASK skips.
 
-Run `./scripts/zams-bench.sh --verify` from the repository root to check the SHA-256 hashes of this report, the [case results and input hashes](status.json) and the [host-dependent timings](timings.json). Verification requires no model downloads. To repeat the simulations, follow the [reproduction steps](provenance.md#published-evidence).
+Run `./scripts/zams-bench.sh --verify` from the workspace root to check the SHA-256 hashes of this report, the [case results and input hashes](status.json) and the [host-dependent timings](timings.json). Verification requires no model downloads. To repeat the simulations, follow the [reproduction steps](provenance.md#published-evidence).
 
 ## Promotion gates
 

@@ -161,6 +161,15 @@ impl DeviceEval for TabulatedPassive {
                 .enumerate()
                 .all(|(i, slope)| (-slope).mul_add(self.voltage[i], self.values[i]) >= 0.)
     }
+    fn charge_corners(&self, corners: &mut Vec<(Node, Node, f64)>) {
+        let [p, n] = self.nodes;
+        // Extrapolation continues the end slopes, so only interior knots matter.
+        for (i, slopes) in self.slopes.windows(2).enumerate() {
+            if slopes[0] != slopes[1] {
+                corners.push((p, n, self.voltage[i + 1]));
+            }
+        }
+    }
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         knots.extend_from_slice(&self.voltage);
         Some(self.nodes)

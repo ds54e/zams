@@ -46,7 +46,12 @@ module clock_loop;
                 // Sample the PI filter. Hold the tuned frequency from one
                 // feedback edge to the next. VCO gain is f_ref per volt.
                 control_v = voltage + ZERO_OHM * charge_c / (PERIOD_FS * 1.0e-15);
-                if (1.0 + control_v <= 0.0) $fatal(1, "VCO frequency out of range");
+                // A nonpositive frequency is an escaped perturbation. There
+                // is no next edge at which to sample the return map.
+                if (1.0 + control_v <= 0.0) begin
+                    $display("VCO_ESCAPE");
+                    $finish;
+                end
                 phase = phase + 1.0 / (1.0 + control_v) - 1.0;
             end else begin
                 phase = -voltage;

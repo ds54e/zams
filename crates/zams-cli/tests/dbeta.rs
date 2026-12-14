@@ -6,6 +6,23 @@ fn cli() -> Command {
 }
 
 #[test]
+fn sizing_diagnostic_identifies_the_required_devices() {
+    let run = cli()
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "dbeta",
+            "--osdi-dir",
+            ".",
+            "--netlist",
+            "tests/analysis/multiverse_rc.sp",
+        ])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("expected 61 PSP103 instances, found 0"));
+}
+
+#[test]
 fn commands_share_help_and_enforce_the_sqp_budget() {
     for name in ["dbeta", "synthesize"] {
         let help = cli().args([name, "--help"]).output().unwrap();

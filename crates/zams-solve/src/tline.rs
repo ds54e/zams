@@ -184,6 +184,9 @@ struct Corners {
 }
 
 impl LineHistory {
+    // Treat rounded times within this distance as a single smooth corner.
+    const CORNER_ULPS: u64 = 4;
+
     fn bracket(&self, before: impl Fn(&Endpoint) -> bool) -> (Option<Endpoint>, Option<Endpoint>) {
         if self.last.as_ref().is_some_and(&before) {
             return (self.last, None);
@@ -226,8 +229,9 @@ impl LineHistory {
         // Each accept schedules last.time + td before t + td. Launch times
         // never decrease, including repeated accepts at a resolved jump.
         if self.breaks.read(|b| {
-            b.last()
-                .is_none_or(|&last| t > last && (jump || t.to_bits() - last.to_bits() > 4))
+            b.last().is_none_or(|&last| {
+                t > last && (jump || t.to_bits() - last.to_bits() > Self::CORNER_ULPS)
+            })
         }) {
             self.breaks.push(t);
         }
@@ -257,12 +261,37 @@ impl LineHistory {
             }
             let last = *last;
             let h = t - last.time;
-            let (prev, older) = self.samples.read(|s| {
+            let (prev, older, short_tail) = self.samples.read(|s| {
                 let mut it = s.iter().rev().copied();
-                (it.next(), it.next())
+                // A source corner and a returning reflection can round to
+                // adjacent times. Their tiny secant cannot resolve a slope.
+                // Look back to the incoming segment, stopping at any jump.
+                let mut short_tail = false;
+                let mut prev = it.next();
+                while last.left == last.right
+                    && prev.is_some_and(|p| {
+                        p.left == p.right
+                            && last.time.to_bits().abs_diff(p.time.to_bits()) <= Self::CORNER_ULPS
+                    })
+                {
+                    short_tail = true;
+                    prev = it.next();
+                }
+                (prev, it.next(), short_tail)
             });
             let mut kink = false;
             let mut moving = false;
+            // A TD-limited step may land a few ulps before a corner.
+            // The tiny tail alone cannot establish motion or a reliable
+            // slope. Include the preceding secant for that endpoint.
+            let motion_start = if corners.current
+                && t.to_bits().abs_diff(last.time.to_bits()) <= Self::CORNER_ULPS
+                && last.left == last.right
+            {
+                prev.unwrap_or(last).right
+            } else {
+                last.right
+            };
             for (k, w) in wave.into_iter().enumerate() {
                 let delta = w - last.right[k];
                 let slope = delta / h;
@@ -275,7 +304,7 @@ impl LineHistory {
                     * w.abs()
                         .max(last.right[k].abs())
                         .max(prev.map_or(0., |p| p.right[k].abs()));
-                let slope_tol = if corners.previous_strict {
+                let slope_tol = if corners.previous_strict || short_tail {
                     0.
                 } else {
                     abs / h.min(span) + rel * slope.abs().max(old.abs())
@@ -295,7 +324,8 @@ impl LineHistory {
                 // changes in a nonzero secant on an otherwise smooth signal.
                 kink |=
                     ((old == 0.) != (slope == 0.)) && delta.abs().max(old.abs() * span) > rounding;
-                moving |= delta.abs() > rounding + abs + rel * w.abs().max(last.right[k].abs());
+                let start = motion_start[k];
+                moving |= (w - start).abs() > rounding + abs + rel * w.abs().max(start.abs());
             }
             // Two consecutive secants locate the change at their shared endpoint.
             // At a known corner we can also propagate the end of a ramp immediately.

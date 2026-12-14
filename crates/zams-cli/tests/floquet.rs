@@ -126,3 +126,38 @@ fn full_ring_transient_resolves_decay_and_growth() {
         }
     }
 }
+
+#[test]
+fn pll_escape_at_high_current_still_brackets_lock_loss() {
+    // At 2 mA the second feedback period escapes. At 1 A even
+    // the one-period finite difference can lose the feedback edge.
+    for range in ["60,2000", "60,1000000"] {
+        let text = report(cli(&["cp-pll", "--current-range", range]));
+        assert!(text.contains("floquet_threshold_uA=133."), "{text}");
+        assert!(text.contains("transient_threshold_uA="));
+    }
+}
+
+#[test]
+fn wide_current_brackets_converge_within_the_trial_limit() {
+    // A linear bisection from this upper bound would still be above
+    // 1e60 uA after 64 trials. The physical thresholds remain unchanged.
+    for (mode, threshold) in [("cp-pll", 400. / 3.), ("dll", 200.)] {
+        let text = report(cli(&[mode, "--current-range", "60,1e80"]));
+        for field in ["floquet_threshold_uA=", "transient_threshold_uA="] {
+            let value: f64 = text
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix(field))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((value / threshold - 1.).abs() < 0.005, "{text}");
+        }
+        for range in ["1e6,1e80", "60,1e999", "60,NaN"] {
+            let out = cli(&[mode, "--current-range", range]);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("current"));
+        }
+    }
+}

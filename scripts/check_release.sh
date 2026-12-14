@@ -1,9 +1,67 @@
 #!/usr/bin/env bash
 # Run from a checkout with a populated Cargo cache and the pinned OSDI bundle.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+unset CDPATH
+if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
+  export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
+fi
 
-version=0.4.0
+version=0.4.1
+
+# The public export checks the same pinned version without a live bundle.
+release_target() {
+  cargo metadata --offline --locked --format-version 1 --no-deps |
+    python3 -c '
+import json, os, sys
+try:
+    data = json.load(sys.stdin)
+    members = data["workspace_members"]
+    packages = data["packages"]
+    target = data["target_directory"]
+    if not isinstance(members, list) or not members or not isinstance(packages, list):
+        raise ValueError("expected workspace members and packages")
+    if not all(isinstance(i, str) and i for i in members) or len(set(members)) != len(members):
+        raise ValueError("invalid workspace member IDs")
+    by_id = {p["id"]: p for p in packages}
+    if len(by_id) != len(packages):
+        raise ValueError("duplicate package ID")
+    names = set()
+    for member in members:
+        package = by_id[member]
+        name = package["name"]
+        if not isinstance(name, str) or not name or name in names:
+            raise ValueError("invalid workspace package name")
+        names.add(name)
+        if package["version"] != sys.argv[1]:
+            sys.exit(f"Release version mismatch in {name} (expected {sys.argv[1]})")
+    if "zams-cli" not in names:
+        raise ValueError("missing zams-cli workspace member")
+    if not isinstance(target, str) or not os.path.isabs(target) or any(c in target for c in "\0\r\n"):
+        raise ValueError("invalid target_directory")
+    requested = os.environ.get("CARGO_TARGET_DIR")
+    if requested and os.path.realpath(target) != os.path.realpath(requested):
+        raise ValueError("target_directory differs from CARGO_TARGET_DIR")
+except (KeyError, TypeError, ValueError) as error:
+    sys.exit(f"Invalid Cargo metadata: {error}")
+print(target)
+' "$version"
+}
+
+if [[ $# == 2 && $1 == --metadata-only ]]; then
+  cd -- "$2"
+  # Compare all assignments so an obsolete pin cannot hide a later override.
+  if [[ $(grep -E '^[[:blank:]]*version=' scripts/check_release.sh) != "version=$version" ]]; then
+    echo "Release version mismatch in exported scripts/check_release.sh (expected $version)" >&2
+    exit 1
+  fi
+  release_target
+  exit 0
+elif (( $# )); then
+  echo "Usage: scripts/check_release.sh [--metadata-only CHECKOUT]" >&2
+  exit 2
+fi
+
+cd "$(dirname "$0")/.."
 bundle=${ZAMS_OSDI_DIR:-third_party/osdi}
 if [[ ! -d "$bundle" ]]; then
   echo "Missing release bundle directory: $bundle. Set ZAMS_OSDI_DIR to a complete release bundle." >&2
@@ -29,29 +87,28 @@ fi
 
 # Keep the ordinary workspace run independent of the live model bundle.
 unset ZAMS_OSDI_DIR
-cargo metadata --offline --locked --format-version 1 --no-deps |
-  python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-for package in data["packages"]:
-    if package["id"] in data["workspace_members"] and package["version"] != sys.argv[1]:
-        sys.exit("Release version mismatch in {}".format(package["name"]))
-' "$version"
+target_dir=$(release_target)
 
 cargo fmt --all -- --check
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
-cargo test --offline --locked --workspace
+RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked --workspace
 cargo build --offline --locked --workspace --release
-actual=$(cargo run --offline --locked --quiet --release -p zams-cli --bin zams -- --version)
-if [[ "$actual" != "zams $version" ]]; then
-  echo "Release CLI version mismatch ($actual)" >&2
-  exit 1
-fi
+# Compare the complete byte stream. Command substitution strips trailing newlines.
+python3 - "$target_dir/release/zams" "$version" <<'PY'
+import subprocess, sys
+try:
+    result = subprocess.run([sys.argv[1], "--version"], capture_output=True)
+except OSError as error:
+    sys.exit(f"Cannot run release CLI: {error}")
+if result.returncode or result.stderr or result.stdout != f"zams {sys.argv[2]}\n".encode():
+    sys.exit(f"Release CLI version mismatch (exit {result.returncode}, "
+             f"stdout {result.stdout!r}, stderr {result.stderr!r})")
+PY
 
 export ZAMS_OSDI_DIR="$bundle"
 cargo test --offline --locked --release -p zams-cli \
   --test workflow --test silicon_corpus -- --ignored --test-threads=2
-cargo test --offline --locked --release -p zams-cli --test pdk_certification -- --test-threads=2
+cargo test --offline --locked --release -p zams-cli --test pdk_certification -- --test-threads=4
 ./scripts/zams-bench.sh --verify
 
 echo "v$version release gate passed"

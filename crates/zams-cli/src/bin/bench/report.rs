@@ -1,5 +1,6 @@
 use super::*;
 use std::fmt::Write as _;
+use zams_cli::quote_json;
 
 pub fn hash(s: &str) -> String {
     sha256::digest(s.as_bytes()).unwrap()
@@ -44,20 +45,34 @@ impl Row {
             .map(|(_, v)| *v)
     }
 
-    fn json(&self) -> String {
-        let state = match self.state {
+    fn state_name(&self) -> &'static str {
+        match self.state {
             State::Pass => "pass",
             State::Fail => "fail",
             State::Skip => "skip",
             State::Nonconverged => "nonconverged",
-        };
+        }
+    }
+
+    fn display_name(&self) -> &str {
+        if self.group == "DC divider" && self.name == "zams" {
+            "Zams"
+        } else {
+            &self.name
+        }
+    }
+
+    fn json(&self) -> String {
+        let state = self.state_name();
         // Labels are from the compiled inventory. No process diagnostics or host paths.
         let mut s = format!(
-            r#"{{"group":{:?},"name":{:?},"state":"{state}","input_sha256":"{}""#,
-            self.group, self.name, self.input
+            r#"{{"group":{},"name":{},"state":"{state}","input_sha256":"{}""#,
+            quote_json(&self.group),
+            quote_json(&self.name),
+            self.input
         );
         for (name, value) in &self.metrics {
-            write!(s, ",\"{name}\":{value}").unwrap();
+            write!(s, ",{}:{value}", quote_json(name)).unwrap();
         }
         s.push('}');
         s
@@ -93,8 +108,12 @@ impl Timing {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"case":{:?},"reference":{:?},"zams_ns":{},"reference_ns":{},"speedup":{},"runs_ns":[{runs}]}}"#,
-            self.name, self.reference, self.zams_ns, self.reference_ns, self.speedup
+            r#"{{"case":{},"reference":{},"zams_ns":{},"reference_ns":{},"speedup":{},"runs_ns":[{runs}]}}"#,
+            quote_json(&self.name),
+            quote_json(&self.reference),
+            self.zams_ns,
+            self.reference_ns,
+            self.speedup
         )
     }
 }
@@ -135,7 +154,7 @@ impl Report {
     pub fn record(&mut self, mut row: Row, result: Result<()>) {
         if let Err(e) = result {
             row.state = State::Fail;
-            eprintln!("{} {}: {e}", row.group, row.name);
+            eprintln!("{} {}: {e}", row.group, row.display_name());
         }
         self.rows.push(row);
     }
@@ -160,9 +179,15 @@ impl Report {
         repeats: usize,
         mut run: impl FnMut(&mut Self) -> Result<()>,
     ) -> Result<Self> {
-        let rounds = warmup.checked_add(repeats).ok_or("too many runs")?;
+        if repeats == 0 {
+            return Err("--repeats must be positive".into());
+        }
+        let rounds = warmup
+            .checked_add(repeats)
+            .ok_or("--warmup + --repeats overflow")?;
         let mut previous = Self::default();
         for i in 0..rounds {
+            let series = previous.timings.len();
             let mut round = Self {
                 warmup,
                 repeats,
@@ -170,16 +195,41 @@ impl Report {
                 ..Self::default()
             };
             run(&mut round)?;
-            if i > 0 && (round.rows != previous.rows || round.comparisons != previous.comparisons) {
+            for row in round.rows.iter().chain(&round.comparisons) {
+                if let Some((key, _)) = row.metrics.iter().find(|(_, value)| !value.is_finite()) {
+                    return Err(format!("non-finite {key} for {}", row.display_name()).into());
+                }
+            }
+            if i > 0
+                && (round.rows != previous.rows
+                    || round.comparisons != previous.comparisons
+                    || round.vacask_absent != previous.vacask_absent)
+            {
                 return Err(format!("non-repeatable benchmark results in round {}", i + 1).into());
             }
-            if i < warmup {
-                round.timings.clear();
+            // Keep the keys across warm-ups. A duplicate pair in one round
+            // must not compensate for a missing pair in another.
+            if i > 0 && round.timings.len() != series {
+                return Err(format!("unexpected timing series in round {}", i + 1).into());
+            }
+            for t in &mut round.timings {
+                if t.runs.len() != i.saturating_sub(warmup) + 1 {
+                    return Err(format!(
+                        "expected one timing for {} vs {} in round {}",
+                        t.name,
+                        t.reference,
+                        i + 1
+                    )
+                    .into());
+                }
+                if t.runs.last().unwrap().contains(&0) {
+                    return Err(format!("zero timing for {} vs {}", t.name, t.reference).into());
+                }
+                if i < warmup {
+                    t.runs.clear();
+                }
             }
             previous = round;
-        }
-        if previous.timings.iter().any(|t| t.runs.len() != repeats) {
-            return Err("incomplete timing series".into());
         }
         // The speed gate applies once to the two medians. A warm-up or a
         // single slow repeat must never decide the outcome.
@@ -220,6 +270,9 @@ impl Report {
             }
         };
         timing.runs.push([ns, other]);
+        if timing.runs.len() < self.repeats {
+            return;
+        }
         let median = |column: usize| {
             let mut values: Vec<_> = timing.runs.iter().map(|pair| pair[column]).collect();
             values.sort_unstable();
@@ -352,7 +405,7 @@ impl Report {
         let mut worst = 0f64;
         let mut worst_case = "—".to_owned();
         for row in &self.rows {
-            let name = &row.name;
+            let name = row.display_name();
             let state = match row.state {
                 State::Pass => "pass",
                 State::Skip => "skipped (unavailable)",
@@ -369,7 +422,7 @@ impl Report {
                     let speed = self
                         .timings
                         .iter()
-                        .find(|t| t.reference == "naive MC" && t.name == *name)
+                        .find(|t| t.reference == "naive MC" && t.name == name)
                         .map_or_else(|| "—".into(), |t| format!("{:.6}×", t.speedup));
                     if let (Some(n), Some(a), Some(b)) =
                         (metric("runs"), metric("sigma"), metric("mc_sigma"))
@@ -528,6 +581,76 @@ impl Report {
         (json, md)
     }
 
+    /// One record per status.json case. Timed rows include the corresponding
+    /// medians from timings.json. Unavailable measurements stay empty.
+    pub fn csv(&self) -> String {
+        const METRICS: [&str; 7] = [
+            "points",
+            "max_error_v",
+            "ngspice_max_error_v",
+            "vacask_max_error_v",
+            "runs",
+            "sigma",
+            "mc_sigma",
+        ];
+        let field = |s: &str| {
+            if s.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_owned()
+            }
+        };
+        let mut out = format!(
+            "section,group,name,state,input_sha256,{},reference,zams_ns,reference_ns,speedup\n",
+            METRICS.join(",")
+        );
+        for (section, rows) in [("cases", &self.rows), ("three_way", &self.comparisons)] {
+            for row in rows {
+                write!(
+                    out,
+                    "{section},{},{},{},{}",
+                    field(&row.group),
+                    field(&row.name),
+                    row.state_name(),
+                    row.input
+                )
+                .unwrap();
+                for key in METRICS {
+                    out.push(',');
+                    if let Some(value) = row.metric(key) {
+                        write!(out, "{value}").unwrap();
+                    }
+                }
+                // The divider VACASK status mirrors its three_way record.
+                // Include each timing series just once.
+                let (case, reference) = match (section, row.group.as_str()) {
+                    ("three_way", _) => (row.name.clone(), vacask::NAME),
+                    (_, "DC divider") => (row.group.clone(), row.name.as_str()),
+                    (_, "*match") => (row.name.clone(), "naive MC"),
+                    _ => (format!("{}/{}", row.group, row.name), corpus::NG),
+                };
+                if let Some(t) = self
+                    .timings
+                    .iter()
+                    .find(|t| t.name == case && t.reference == reference)
+                {
+                    writeln!(
+                        out,
+                        ",{},{},{},{}",
+                        field(&t.reference),
+                        t.zams_ns,
+                        t.reference_ns,
+                        t.speedup
+                    )
+                    .unwrap();
+                } else {
+                    out.push_str(",,,,\n");
+                }
+            }
+        }
+        out
+    }
+
     pub fn publish(&self, out: &Path, faults: usize) -> Result<(String, String)> {
         let (json, md) = self.render(faults);
         let times = format!(
@@ -614,6 +737,16 @@ mod tests {
         assert_eq!(parsed["counts"]["DC divider"]["skip"].number(), 1.);
         assert_eq!(parsed["tier_a"]["threads"].at(1), 20.);
         assert_eq!(parsed["cases"].array()[3]["name"].string(), "dcmatch");
+        let engines = parsed["three_way"]["engines"].array();
+        assert_eq!(
+            engines.iter().map(json::Json::string).collect::<Vec<_>>(),
+            ["zams", "ngspice-47 KLU", "VACASK 0.3.4"]
+        );
+        assert_eq!(parsed["cases"].array()[0]["name"].string(), "zams");
+        assert!(md.starts_with("# Zams public benchmark"));
+        assert!(md.contains("| Zams | pass |"));
+        assert!(md.contains("## 3-way comparison of Zams, ngspice-47 KLU and VACASK 0.3.4"));
+        assert!(!md.contains("| zams |"));
         assert!(md.contains("67 passed · 0 failed · 1 skipped"));
         assert!(md.contains("| SG13G2 | 30 | 0 | 0 |"));
         assert!(md.contains("| `dcmatch` | 1024 | 1.000000e-2 | 1.020000e-2 | — | pass |"));
@@ -630,6 +763,64 @@ mod tests {
         let (same_data, timed) = report.render(6);
         assert_eq!(same_data, data);
         assert!(timed.contains("107.000000× | pass |"));
+    }
+
+    #[test]
+    fn reports_escape_labels_and_keep_unavailable_metrics_empty() {
+        let mut r = Report::default();
+        let mut row = Row::new("DC divider", "zams");
+        row.metrics.push(("points", 1001.));
+        r.record(row, Ok(()));
+        let name = "test,\"quoted\"\r\n";
+        let mut comparison = Row::new("divider", name);
+        comparison.metrics.push(("ngspice_max_error_v", 0.));
+        r.three_way(comparison, Ok(()));
+        r.time(name, vacask::NAME, 12, 30);
+        assert_eq!(r.csv(), concat!(
+            "section,group,name,state,input_sha256,points,max_error_v,ngspice_max_error_v,vacask_max_error_v,runs,sigma,mc_sigma,reference,zams_ns,reference_ns,speedup\n",
+            "cases,DC divider,zams,pass,,1001,,,,,,,,,,\n",
+            "three_way,divider,\"test,\"\"quoted\"\"\r\n\",pass,,,,0,,,,,VACASK 0.3.4,12,30,2.5\n",
+        ));
+        let escaped = r#""test,\"quoted\"\r\n""#;
+        assert!(r.comparisons[0].json().contains(escaped));
+        assert!(r.timings[0].json().contains(escaped));
+        assert!(Row::new("divider", "a\0b").json().contains(r#"a\u0000b"#));
+    }
+
+    #[test]
+    fn invalid_rounds_never_publish_partial_or_duplicate_timings() {
+        for (warmup, repeats) in [(0, 0), (1, 0), (usize::MAX, 1)] {
+            assert!(Report::measure(warmup, repeats, |_| panic!("unexpected run")).is_err());
+        }
+        for counts in [[2, 0], [0, 2], [1, 0], [0, 1]] {
+            let mut pairs = counts.into_iter();
+            assert!(
+                Report::measure(0, 2, |r| {
+                    for _ in 0..pairs.next().unwrap() {
+                        r.time("DC divider", corpus::NG, 1, 2);
+                    }
+                    Ok(())
+                })
+                .is_err(),
+                "{counts:?}"
+            );
+        }
+        for [a, b] in [[0, 1], [1, 0]] {
+            assert!(Report::measure(0, 1, |r| {
+                r.time("DC divider", corpus::NG, a, b);
+                Ok(())
+            })
+            .is_err());
+        }
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(Report::measure(0, 1, |r| {
+                let mut row = Row::new("divider", "DC divider");
+                row.metrics.push(("vacask_max_error_v", bad));
+                r.three_way(row, Ok(()));
+                Ok(())
+            })
+            .is_err());
+        }
     }
 
     #[test]

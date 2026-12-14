@@ -189,6 +189,43 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
 }
 
 #[test]
+fn quiet_subtick_clock_coalesces_coincident_source_edges() {
+    let b = Bench::new();
+    b.put("dut.sv", "module dut(input sense); endmodule");
+    b.put(
+        "map.json",
+        r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}],"probes":["out"]}"#,
+    );
+    b.put(
+        "dut.sp",
+        "quiet clock\nVdd vdd 0 1\nVx out 0 pulse(0 1 0 1p 1p 8p 20p)\nR1 out 0 1k\n.tran 2p 3n",
+    );
+    b.recording(
+        "dut.sp",
+        "dut",
+        "quiet",
+        &[
+            "--noise-fmax",
+            "1t",
+            "--noise-scale",
+            "0",
+            "--tick",
+            "1ps",
+            "--wave-grid",
+            "adaptive",
+        ],
+    );
+    let mut wave = b.wave("quiet.xwf2");
+    let times = column(&mut wave, "time_s");
+    assert!(times.windows(2).all(|w| w[0] < w[1]));
+    for k in 1..6000 {
+        let edge = k as f64 * 0.5e-12;
+        let i = times.partition_point(|t| *t < edge - 1e-23);
+        assert!((times[i] - edge).abs() < 1e-23, "{edge:e}");
+    }
+}
+
+#[test]
 fn noise_scale_multiplies_each_sample_and_flicker_fails_even_at_zero_gain() {
     let b = Bench::new();
     b.put("dut.sv", "module dut(input sense); endmodule");

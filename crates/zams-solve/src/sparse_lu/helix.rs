@@ -561,16 +561,16 @@ impl HelixLu {
             }
         })
     }
-    pub(crate) fn rank_warning(&self) -> bool {
+    pub(crate) fn rank_warning(&self, n: usize) -> bool {
         if self.fallback {
-            return self.pivoted.as_ref().unwrap().0.rank_warning();
+            return self.pivoted.as_ref().unwrap().0.rank_warning(n);
         }
         (0..self.perm.len()).any(|k| {
             let c = self.column(k);
             let p = c.values[c.diagonal].abs();
             c.values[..c.diagonal]
                 .iter()
-                .any(|u| p <= crate::linear::rank_threshold(self.perm.len()) * u.abs())
+                .any(|u| p <= super::pivot_warning_threshold(n) * u.abs())
         })
     }
     pub(super) fn column(&self, k: usize) -> Column<'_> {

@@ -99,7 +99,7 @@ pub(super) fn run(
         }
     }
     if let Some(k) = flags.get("--top-k") {
-        if !pnoise || k.parse::<usize>()? != 0 {
+        if !pnoise || crate::integer::<usize>(k)? != 0 {
             return Err("autonomous HB PNoise supports totals only (--top-k 0)".into());
         }
     }

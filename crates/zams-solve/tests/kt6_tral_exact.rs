@@ -1068,6 +1068,13 @@ fn disk_restart_with_latent_native_anchors() {
     }
 }
 
+fn state_bits(s: &Simulator) -> Vec<u64> {
+    s.x.iter()
+        .chain(s.accepted_charge().iter())
+        .map(|v| v.to_bits())
+        .collect()
+}
+
 #[test]
 fn portable_checkpoint_preserves_a_hundred_four_terminal_anchors() -> Result<()> {
     let so = compile_capacitor(
@@ -1146,16 +1153,10 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s){
             sim.step(8e-9)?;
             replay.step(8e-9)?;
             restart.step(8e-9)?;
-            let bits = |s: &Simulator| {
-                s.x.iter()
-                    .chain(s.accepted_charge().iter())
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(bits(&sim), bits(&replay));
-            assert_eq!(bits(&sim), bits(&restart));
+            assert_eq!(state_bits(&sim), state_bits(&replay));
+            assert_eq!(state_bits(&sim), state_bits(&restart));
             assert_eq!(sim.trajectory_hash, replay.trajectory_hash);
-            trace.push((sim.time.to_bits(), bits(&sim)));
+            trace.push((sim.time.to_bits(), state_bits(&sim)));
         }
         if tral.rho_v > 0.05 {
             assert!(replay.tral_stats().latent_hits > 0 && replay.tral_stats().wake_events > 0);
@@ -1174,5 +1175,59 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s){
         assert_eq!(run(1, tral)?, run(20, tral)?);
     }
     std::fs::remove_file(so).unwrap();
+    Ok(())
+}
+
+#[test]
+fn portable_checkpoint_psp100() -> Result<()> {
+    let root = osdi_dir::osdi_dir();
+    let inputs = [
+        "osdi/psp103.osdi",
+        "oracle/decks/psp103_1kmos_chain.sp",
+        "oracle/models/ihp_sg13g2_lv_flat_tt.mod",
+    ];
+    tier2::check_bundle(&root, &inputs);
+    if !inputs.iter().all(|p| root.join(p).is_file()) {
+        return Ok(());
+    }
+    // Keep the first 50 complementary pairs and the original transient card.
+    let src = source("psp103_1kmos_chain");
+    let (head, tail) = src.split_once("Nmp50 ").unwrap();
+    let (_, control) = tail.split_once(".control").unwrap();
+    let deck = parse_spice_str(
+        &format!("{head}.control{control}"),
+        Some(&root.join("oracle/decks")),
+    )?;
+    assert_eq!(
+        deck.elements().iter().filter(|e| e.kind == 'n').count(),
+        100
+    );
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            osdi_workers,
+            tral: Some(TralConfig::default()),
+            ..deck.transient_config()?
+        };
+        let mut sim = Simulator::new(unsafe { deck.build_circuit()? }, config, vec![], true)?;
+        let mut trace = vec![];
+        for t in [1e-12, 125e-12, 240e-12, 500e-12, 900e-12] {
+            sim.advance(t)?;
+            let cp = sim.checkpoint(&[])?;
+            eprintln!("100 PSP103 devices at {t} s: {} bytes", cp.size_bytes());
+            assert!(cp.size_bytes() < 100 * 1024);
+            let mut replay = sim.worker_clone(&cp)?;
+            for _ in 0..5 {
+                sim.step(1e-9)?;
+                replay.step(1e-9)?;
+                assert_eq!(sim.trajectory_hash, replay.trajectory_hash);
+                let state = state_bits(&sim);
+                assert_eq!(state, state_bits(&replay));
+                trace.extend(state);
+                trace.push(sim.trajectory_hash);
+            }
+        }
+        Ok(trace)
+    };
+    assert_eq!(run(1)?, run(20)?);
     Ok(())
 }

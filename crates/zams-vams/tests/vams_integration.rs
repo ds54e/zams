@@ -759,6 +759,28 @@ fn unknown_child_instance_returns_clean_error() {
 }
 
 #[test]
+fn instance_cycles_are_local_to_the_active_hierarchy() {
+    let src = "module leaf; endmodule
+               module valid; leaf left(); leaf right(); endmodule
+               module recursive; recursive again(); endmodule";
+    let mut opts = ElaborateOptions {
+        top_module: Some("valid".into()),
+        ..Default::default()
+    };
+    compile_vams(src, &opts).unwrap();
+    zams_vams::compile_typed_vams(src, &opts).unwrap();
+
+    opts.top_module = Some("recursive".into());
+    for errors in [
+        compile_vams(src, &opts).unwrap_err(),
+        zams_vams::compile_typed_vams(src, &opts).unwrap_err(),
+    ] {
+        assert_eq!(errors[0].code, "VAMS-ELAB009");
+        assert!(errors[0].message.contains("recursive -> recursive"));
+    }
+}
+
+#[test]
 fn unknown_discipline_on_port_rejected_by_lint() {
     let src = "module bad(input mystery_disc a); endmodule";
     let err = compile_vams(src, &ElaborateOptions::default()).expect_err("unknown discipline");
@@ -1247,4 +1269,480 @@ fn connectrules_match_port_aliases_in_both_directions() {
     assert_eq!(cms[0].params["vsup"], 3.);
     assert_eq!(cms[1].connectmodule, "driver");
     assert_eq!(cms[2].connectmodule, "monitor");
+}
+
+#[test]
+fn default_connectrules_select_first_module_even_when_last_alphabetically() {
+    let src = "connectmodule slow(input logic d, output electrical a); parameter real vsup=1.8; endconnectmodule
+        connectmodule fast(input logic d, output electrical a); parameter real vsup=1.8; endconnectmodule
+        connectrules z; connect slow (logic,electrical); endconnectrules
+        connectrules a; connect fast (logic,electrical); endconnectrules
+        module driver(output logic y); endmodule
+        module top(output electrical pad); driver u(pad); endmodule";
+    for (selector, expected) in [(None, "slow"), (Some("a"), "fast")] {
+        let opts = ElaborateOptions {
+            connectrules: selector.map(str::to_owned),
+            ..Default::default()
+        };
+        let out = compile_vams(src, &opts).unwrap();
+        assert_eq!(out.inserted_connectmodules[0].connectmodule, expected);
+    }
+}
+
+#[test]
+fn parent_logic_ports_face_electrical_children_in_the_local_direction() {
+    let src = "connectmodule drive(input logic d, output electrical a); parameter real vsup=1.8; endconnectmodule
+        connectrules config; connect drive (logic,electrical); endconnectrules
+        module analog_cell(input electrical a, output electrical b, inout electrical c); endmodule
+        module top(input logic din, output logic dout, inout logic pad);
+          analog_cell u(.a(din), .b(dout), .c(pad));
+        endmodule";
+    let out = compile_vams(src, &Default::default()).unwrap();
+    assert_eq!(out.ams_toml.matches("[[boundary]]").count(), 3);
+    assert_eq!(out.analog_ir.nodes, ["din", "dout", "pad"]);
+    assert_eq!(out.inserted_connectmodules.len(), 3);
+    for (net, direction, module) in [
+        ("top.din", Direction::L2e, "drive"),
+        ("top.dout", Direction::E2l, "E2L_default"),
+        ("top.pad", Direction::Bidir, "Bidir_default"),
+    ] {
+        let cm = out
+            .inserted_connectmodules
+            .iter()
+            .find(|cm| cm.net_hier_path == net)
+            .unwrap();
+        assert_eq!(cm.direction, direction);
+        assert_eq!(cm.connectmodule, module);
+        assert!(out
+            .manifest
+            .boundaries
+            .iter()
+            .any(|b| b.hier_path == net && b.direction == direction));
+    }
+}
+
+#[test]
+fn input_taps_do_not_turn_logic_fanout_into_a_bidirectional_bridge() {
+    let src = "connectmodule drive(input logic d, output electrical a); parameter real vsup=1.8; endconnectmodule
+        connectrules config; connect drive (logic,electrical); endconnectrules
+        module load(input electrical x); endmodule
+        module tap(input x); endmodule
+        module top(input logic din);
+          load u(din);
+          tap monitor(din);
+        endmodule";
+    for port in ["input electrical x", "input x", "input logic x"] {
+        let out = compile_vams(&src.replace("input x", port), &Default::default()).unwrap();
+        assert_eq!(out.inserted_connectmodules.len(), 1);
+        let cm = &out.inserted_connectmodules[0];
+        assert_eq!(cm.net_hier_path, "top.din");
+        assert_eq!(cm.direction, Direction::L2e, "{port}");
+        assert_eq!(cm.connectmodule, "drive");
+        assert_eq!(out.manifest.boundaries[0].direction, Direction::L2e);
+    }
+    let driven = src.replace("input electrical x", "inout electrical x");
+    let out = compile_vams(&driven, &Default::default()).unwrap();
+    assert_eq!(out.inserted_connectmodules[0].direction, Direction::Bidir);
+    assert_eq!(
+        out.inserted_connectmodules[0].connectmodule,
+        "Bidir_default"
+    );
+}
+
+#[test]
+fn untyped_wrappers_inherit_each_instances_discipline_and_range() {
+    // Two levels of untyped aliases separate the declared buses from the
+    // crossings. Reusing each wrapper in the leaf's own domain adds no bridge.
+    let src = "
+        discipline sampled; domain discrete; enddiscipline
+        discipline pin; potential Voltage; enddiscipline
+        connectmodule send(input logic d, output electrical a);
+            parameter real vsup=2, rout=40;
+        endconnectmodule
+        connectmodule readback(input electrical a, output logic d);
+            parameter real vsup=2;
+        endconnectmodule
+        connectrules z_first;
+            connect send #(.rout(12)) (logic,electrical);
+            connect send #(.rout(13)) (logic,electrical);
+            connect readback (electrical,logic);
+        endconnectrules
+        connectrules a_last;
+            connect send #(.rout(24)) (logic,electrical);
+        endconnectrules
+        module analog_leaf(input electrical x, output electrical y); endmodule
+        module digital_leaf(input logic x, output logic y); endmodule
+        module analog_stage(x,y);
+            input x; output y;
+            analog_leaf u(.y(y),.x(x));
+        endmodule
+        module digital_stage(input x, output y);
+            digital_leaf u(x,y);
+        endmodule
+        module wrapper(input a, output b, input c, output d);
+            analog_stage ana(a,b);
+            digital_stage dig(.x(c),.y(d));
+        endmodule
+        module top(input sampled [7:0] tx, output sampled rx,
+                   input pin sense, output pin drive);
+            wrapper cross_domain(tx,rx,sense,drive);
+            wrapper same_domain(sense,drive,tx,rx);
+        endmodule";
+    for (selector, resistance, receiver) in [
+        (None, 12_f64, "readback"),
+        (Some("a_last"), 24., "E2L_default"),
+    ] {
+        let opts = ElaborateOptions {
+            connectrules: selector.map(str::to_owned),
+            ..Default::default()
+        };
+        let out = compile_vams(src, &opts).unwrap();
+        assert_eq!(out.analog_ir.nodes, ["tx", "rx", "sense", "drive"]);
+        assert!(out.analog_ir.internal_nodes.is_empty());
+        assert_eq!(out.manifest.boundaries.len(), 4);
+        assert_eq!(out.inserted_connectmodules.len(), 4);
+        for (suffix, direction, range) in [
+            ("ana.x", Direction::L2e, Some((7, 0))),
+            ("ana.y", Direction::E2l, None),
+            ("dig.x", Direction::E2l, None),
+            ("dig.y", Direction::L2e, None),
+        ] {
+            let path = format!("top.cross_domain.{suffix}");
+            let boundary = out
+                .manifest
+                .boundaries
+                .iter()
+                .find(|b| b.hier_path == path)
+                .unwrap();
+            assert_eq!((boundary.direction, boundary.bit_range), (direction, range));
+            let cm = out
+                .inserted_connectmodules
+                .iter()
+                .find(|cm| cm.net_hier_path == path)
+                .unwrap();
+            assert_eq!(cm.direction, direction);
+            if direction == Direction::L2e {
+                assert_eq!(cm.connectmodule, "send");
+                assert_eq!(cm.logic_model.unwrap().rhi.to_bits(), resistance.to_bits());
+            } else {
+                assert_eq!(cm.connectmodule, receiver);
+            }
+        }
+        assert_eq!(AmsManifest::parse(&out.ams_toml).unwrap(), out.manifest);
+        let repeat = compile_vams(src, &opts).unwrap();
+        assert_eq!(repeat.ams_toml, out.ams_toml);
+        assert_eq!(repeat.inserted_connectmodules, out.inserted_connectmodules);
+    }
+    let missing = ElaborateOptions {
+        connectrules: Some("typo".into()),
+        ..Default::default()
+    };
+    let errors = compile_vams(src, &missing).unwrap_err();
+    assert_eq!(errors[0].code, "VAMS-ELAB010");
+    assert!(errors[0].message.contains("connectrules 'typo'"));
+}
+
+#[test]
+fn diamond_expands_both_arms_and_reports_only_active_back_edges() {
+    let src = "module load(input electrical a, output electrical b, inout electrical c); endmodule
+        module shared; logic drive, sense, pad; load u(drive,sense,pad); endmodule
+        module left; shared cell(); endmodule
+        module right; shared cell(); endmodule
+        module diamond; left l(); right r(); endmodule
+        module alpha; beta enter(); endmodule
+        module beta; gamma descend(); endmodule
+        module gamma; alpha again(); endmodule
+        module bad; diamond ok(); alpha cycle(); endmodule";
+    let mut opts = ElaborateOptions {
+        top_module: Some("diamond".into()),
+        ..Default::default()
+    };
+    let out = compile_vams(src, &opts).unwrap();
+    zams_vams::compile_typed_vams(src, &opts).unwrap();
+    assert_eq!(out.manifest.boundaries.len(), 6);
+    for arm in ["l", "r"] {
+        for (net, dir) in [
+            ("drive", Direction::L2e),
+            ("sense", Direction::E2l),
+            ("pad", Direction::Bidir),
+        ] {
+            let path = format!("diamond.{arm}.cell.{net}");
+            assert!(out
+                .manifest
+                .boundaries
+                .iter()
+                .any(|b| b.hier_path == path && b.direction == dir));
+            assert!(out.analog_ir.nodes.contains(&path.replace('.', "_")));
+        }
+    }
+    assert_eq!(AmsManifest::parse(&out.ams_toml).unwrap(), out.manifest);
+    opts.top_module = Some("bad".into());
+    for errors in [
+        compile_vams(src, &opts).unwrap_err(),
+        zams_vams::compile_typed_vams(src, &opts).unwrap_err(),
+    ] {
+        assert_eq!(errors.len(), 1);
+        let d = &errors[0];
+        assert_eq!((d.code, d.severity), ("VAMS-ELAB009", Severity::Error));
+        assert!(
+            d.message
+                .ends_with("'again': alpha -> beta -> gamma -> alpha"),
+            "{d}"
+        );
+        assert_eq!(d.span.start, src.find("alpha again").unwrap());
+    }
+}
+
+#[test]
+fn nested_custom_disciplines_match_only_their_own_rules_in_source_order() {
+    let src = "
+        discipline pad; potential Level; enddiscipline
+        nature Level; units = \"V\"; abstol = 1u; endnature
+        discipline bitstream; domain discrete; enddiscipline
+        discipline other; domain discrete; enddiscipline
+        connectmodule drive(input bitstream d, output pad a);
+            parameter real vsup=2, rout=50, rhi=rout/2, rlo=1;
+            localparam real total=rhi+rlo;
+        endconnectmodule
+        connectrules z;
+            connect drive #(.rout(30),.rlo(rhi+1)) (bitstream,pad);
+            connect drive #(.rout(70)) (bitstream,pad);
+            connect drive #(.rout(90)) (logic,electrical);
+        endconnectrules
+        connectrules a;
+            connect drive #(.rout(60)) (logic,electrical);
+            connect drive #(.rout(80)) (bitstream,pad);
+        endconnectrules
+        module load(input pad a); endmodule
+        module stage(input x); load u(x); endmodule
+        module wrap(input x); stage u(.x(x)); endmodule
+        module top(input bitstream [3:0] tx, input other alt);
+            wrap first(tx); wrap second(alt);
+        endmodule";
+    for (selector, expected) in [(None, [30., 90.]), (Some("a"), [60., 60.])] {
+        let opts = ElaborateOptions {
+            connectrules: selector.map(str::to_owned),
+            ..Default::default()
+        };
+        let out = compile_vams(src, &opts).unwrap();
+        assert_eq!(out.inserted_connectmodules.len(), 2);
+        for (cm, rout) in out.inserted_connectmodules.iter().zip(expected) {
+            assert_eq!(cm.direction, Direction::L2e);
+            assert_eq!(cm.params["rout"], rout);
+            assert_eq!(cm.params["rhi"], rout / 2.);
+        }
+        if selector.is_none() {
+            let p = &out.inserted_connectmodules[0].params;
+            assert_eq!((p["rlo"], p["total"]), (16., 31.));
+        }
+        let first = &out.manifest.boundaries[0];
+        assert_eq!(first.hier_path, "top.first.u.x");
+        assert_eq!(first.bit_range, Some((3, 0)));
+        assert_eq!(AmsManifest::parse(&out.ams_toml).unwrap(), out.manifest);
+    }
+}
+
+#[test]
+fn integer_ranges_and_duplicate_bindings_fail_at_the_offending_declaration() {
+    for (src, token, reason) in [
+        ("module m; parameter real k=2; localparam k=3; endmodule", "localparam", "duplicate parameter"),
+        ("module m; endmodule module top; m u(); m u(); endmodule", "m u", "duplicate instance"),
+        ("module m; parameter integer k=2; endmodule module top; m #(.k(2147483648)) u(); endmodule", "2147483648", "32-bit"),
+        ("connectmodule c; parameter integer k=0.5; endconnectmodule module m; endmodule", "0.5", "32-bit"),
+        ("connectmodule c(input logic d,output electrical a); parameter integer k=1; parameter real vsup=2; endconnectmodule
+          connectrules r; connect c #(.k(2147483648)) (logic,electrical); endconnectrules
+          module load(input electrical a); endmodule module top(input logic d); load u(d); endmodule", "2147483648", "32-bit"),
+        ("module m; localparam real k=1+sqrt(missing); endmodule","missing","cannot resolve"),
+    ] {
+        for ds in [
+            compile_vams(src, &Default::default()).unwrap_err(),
+            zams_vams::compile_typed_vams(src, &Default::default()).unwrap_err(),
+        ] {
+            let d = &ds[0];
+            assert!(d.message.contains(reason), "{d}");
+            assert_eq!(d.span.start, src.rfind(token).unwrap(), "{d}");
+        }
+    }
+}
+
+#[test]
+fn both_lowerings_check_local_terminals_and_inherited_domains_before_flattening() {
+    for (leaf, connection, reason) in [
+        ("I(p) <+ V(typo)", "a", "undeclared"),
+        ("I(typo,p) <+ 1", "a", "undeclared"),
+        ("I(p) <+ V(gnd)", "a", "unconnected"),
+        ("I(p) <+ 1", "d", "electrical"),
+        ("I(gnd) <+ V(p)", "d,a", "electrical"),
+    ] {
+        let src = format!(
+            "discipline bits; domain discrete; enddiscipline
+            module leaf(inout p,gnd); analog {leaf}; endmodule
+            module top(inout electrical a,typo,input bits d); leaf u({connection}); endmodule"
+        );
+        for ds in [
+            compile_vams(&src, &Default::default()).unwrap_err(),
+            zams_vams::compile_typed_vams(&src, &Default::default()).unwrap_err(),
+        ] {
+            assert_eq!(ds[0].span.line, 2);
+            assert!(ds[0].message.contains(reason), "{ds:?}");
+        }
+    }
+}
+
+#[test]
+fn stateful_codegen_checks_nested_calls_at_the_operand() {
+    for (expr, token, reason) in [
+        ("laplace_nd(V(p), {1}, {1,0})", "{1,0}", "denominator"),
+        (
+            "laplace_nd(V(p), {1,missing}, {1,2})",
+            "missing",
+            "constant",
+        ),
+        ("laplace_nd(V(p), {1}, {1}, 0)", "0", "positive"),
+        ("absdelay(V(p), 1+sqrt(-1))", "sqrt", "time-independent"),
+        ("absdelay(V(p), -1p)", "-", "nonnegative"),
+        ("ddt()", "ddt", "ddt"),
+        ("idt()", "idt", "idt"),
+    ] {
+        let src = format!("module m(inout electrical p);\nanalog I(p) <+ 2*({expr}); endmodule");
+        for ds in [
+            compile_vams(&src, &Default::default()).unwrap_err(),
+            zams_vams::compile_typed_vams(&src, &Default::default()).unwrap_err(),
+        ] {
+            let d = &ds[0];
+            assert!(d.message.contains(reason), "{d}");
+            assert_eq!(&src[d.span.start..d.span.end], token, "{d}");
+        }
+    }
+}
+
+#[test]
+fn parallel_nested_lowerings_preserve_parameter_kinds_and_drop_redundant_kvl() {
+    let src = "nature Level; units=\"V\"; abstol=1u; endnature
+        module leaf #(parameter integer n=1)(inout electrical p,q);
+            localparam half=n/2, enabled=(0 && 1/0) || (half==3);
+            localparam real k=enabled ? (half+sqrt(4))/2.0 : 1/0;
+            electrical unused;
+            analog begin
+                V(unused,unused) <+ 0;
+                V(p,q) <+ n-n;
+                I(p) <+ laplace_nd(absdelay(V(q),half*1n), {k}, {1,half}, Level)
+                        + k*ddt(V(p)) + idt(V(p));
+            end
+        endmodule
+        module wrap #(parameter integer count=2)(inout x);
+            leaf #(.n(count+1)) u(x,x);
+        endmodule
+        module top(inout electrical a);
+            localparam integer base=3;
+            wrap #(.count(base*2)) w(a);
+        endmodule";
+    let compile = || {
+        let out = compile_vams(src, &Default::default()).unwrap();
+        let va = out.analog_ir.emit_openvaf_va();
+        assert_eq!(out.analog_ir.params["top_w_u_k"], 2.5);
+        assert!(
+            va.contains("localparam integer top_w_u_n = (top_w_count + 1);"),
+            "{va}"
+        );
+        assert!(
+            va.contains("'{top_w_u_k}, '{1, top_w_u_half}, 1e-6)"),
+            "{va}"
+        );
+        assert!(!va.contains("V(a, a)") && !va.contains("unused"));
+        let ir = zams_vams::compile_typed_vams(src, &Default::default()).unwrap();
+        assert_eq!(ir.contributions().len(), 1);
+        assert_eq!(ir.integrator_sites().len(), 1);
+        assert_eq!(ir.delay_taps()[0].td, 3. * 1e-9);
+        assert_eq!(ir.laplace_sites()[0].numerator, [2.5]);
+        assert_eq!(ir.laplace_sites()[0].denominator, [1., 3.]);
+        let (bound, nodes) = ir.clone().bind_laplace_sites(vec![()], |_| Ok(())).unwrap();
+        assert_eq!(nodes.len(), 3);
+        let (bound, _) = bound.bind_delay_taps(nodes, |_| Ok(((), ()))).unwrap();
+        bound.validate_current_law().unwrap();
+        let row = &bound.evaluate(&[2., 0., 4., 0., 1., 0.5]).unwrap().branches[0];
+        assert_eq!((row.f, row.q, row.dq_dv[0]), (4.5, 5., 2.5));
+        (va, out.ams_toml, ir.fingerprint(), bound.fingerprint())
+    };
+    let serial = compile();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..6).map(|_| scope.spawn(compile)).collect();
+        for worker in workers {
+            assert_eq!(serial, worker.join().unwrap());
+        }
+    });
+}
+
+#[test]
+fn deep_wrapper_expansion_preserves_analog_and_boundary_order() {
+    use std::fmt::Write;
+    let mut src = String::from(
+        "module drive(output logic d); endmodule
+        module w0(inout x);
+            analog I(x) <+ 1;
+            drive d(x);
+        endmodule\n",
+    );
+    for level in 1..=512 {
+        writeln!(
+            src,
+            "module w{level}(inout x); w{} u(x); endmodule",
+            level - 1
+        )
+        .unwrap();
+    }
+    src.push_str(
+        "module top(inout electrical a,b);
+        analog I(b) <+ 2;
+        w512 left(a); w0 right(b); drive d(a);
+        endmodule",
+    );
+    let out = compile_vams(&src, &Default::default()).unwrap();
+    let names = out
+        .inserted_connectmodules
+        .iter()
+        .map(|cm| cm.net_hier_path.as_str())
+        .collect::<Vec<_>>();
+    let deep = format!("top.left{}.x", ".u".repeat(512));
+    assert_eq!(names, [deep.as_str(), "top.right.x", "top.a"]);
+    for boundary in out.manifest.boundaries {
+        assert_eq!(boundary.hier_path, names[boundary.partition as usize]);
+    }
+    let ir = zams_vams::compile_typed_vams(&src, &Default::default()).unwrap();
+    assert_eq!(ir.nodes(), ["b", "a"]);
+    assert_eq!(
+        ir.contributions()
+            .iter()
+            .map(|c| c.positive)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(1), Some(0)]
+    );
+}
+
+#[test]
+fn emitted_operator_tolerances_resolve_natures_and_keep_parameter_references() {
+    let src = "nature Sense; abstol=2p; endnature
+        module leaf(inout electrical p);
+            parameter real tol=3p;
+            analog I(p) <+ ddt(V(p),Sense) + idt(V(p),0,0,tol);
+        endmodule
+        module top(inout electrical a); leaf u(a); endmodule";
+    let va = compile_vams(src, &Default::default())
+        .unwrap()
+        .analog_ir
+        .emit_openvaf_va();
+    assert!(
+        va.contains("ddt(V(a), 2e-12) + idt(V(a), 0, 0, top_u_tol)"),
+        "{va}"
+    );
+    for (expr, reason) in [
+        ("ddt(V(p),0)", "positive"),
+        ("idt(V(p),0,0,bad)", "unresolved"),
+        ("absdelay(V(p),2n,1n)", "maxdelay"),
+        ("V(p)*typo", "unresolved parameter"),
+    ] {
+        let bad = src.replace("ddt(V(p),Sense)", expr);
+        let errors = compile_vams(&bad, &Default::default()).unwrap_err();
+        assert!(errors[0].message.contains(reason), "{errors:?}");
+    }
 }

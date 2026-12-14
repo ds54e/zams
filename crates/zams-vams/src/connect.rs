@@ -6,9 +6,9 @@
 //! | 0 | 0 | s0 / (6 Rlo) |
 //! | X with drive | s1 / (6 Rhi) | s0 / (6 Rlo) |
 //! | Z or undriven X | 0 | 1 / Rz |
-use crate::ast::{ConnectModuleDecl, Diagnostic, Expr, NumericKind, ParamDecl, PortDir};
+use crate::ast::{ConnectModuleDecl, Diagnostic, Expr, ParamDecl, PortDir};
 use crate::typed::constant::{fold_constant, Parameters};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zams_api::AmsValue;
 
 // Use the same built-in domain names for endpoints, rules and bridge ports.
@@ -23,12 +23,24 @@ pub(crate) fn canonical_discipline(name: &str) -> &str {
 
 impl ConnectModuleDecl {
     pub(crate) fn bidirectional(&self, from: &str, to: &str) -> bool {
+        self.bidirectional_by(from, to, |a, b| {
+            canonical_discipline(a) == canonical_discipline(b)
+        })
+    }
+
+    pub(crate) fn bidirectional_by(
+        &self,
+        from: &str,
+        to: &str,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> bool {
         // A bridge can also have input-only supply or enable ports.
         [from, to].into_iter().all(|disc| {
             self.ports.iter().any(|p| {
                 p.dir == Some(PortDir::Inout)
-                    && p.discipline.as_deref().map(canonical_discipline)
-                        == Some(canonical_discipline(disc))
+                    && p.discipline
+                        .as_deref()
+                        .is_some_and(|name| matches(name, disc))
             })
         })
     }
@@ -42,48 +54,43 @@ pub(crate) fn parameters(
 ) -> Result<BTreeMap<String, f64>, Diagnostic> {
     let mut values = Parameters::new();
     let evaluate = |name: &str, ty: Option<&str>, expr: &Expr, values: &Parameters| {
-        let mut number = fold_constant(expr, values).map_err(|span| {
+        let number = fold_constant(expr, values).map_err(|span| {
             Diagnostic::error(
                 "VAMS-L004",
                 span,
                 format!("cannot resolve connectmodule parameter '{name}'"),
             )
         })?;
-        // Only explicit types survive an override. An untyped parameter
-        // inherits the numeric kind of its final expression.
-        number.kind = match ty {
-            Some("integer") => NumericKind::Integer,
-            Some("real") => NumericKind::Real,
-            _ => number.kind,
-        };
-        Ok::<_, Diagnostic>(number)
+        number.declared(ty, name, expr.span())
     };
     for p in declarations {
         let number = evaluate(&p.name, p.ty.as_deref(), &p.default, &values)?;
         values.insert(p.name.clone(), number);
     }
-    for (name, expr) in overrides {
+    let mut explicit = BTreeSet::new();
+    for (index, (name, expr)) in overrides.iter().enumerate() {
         let ty = declarations
             .iter()
             .find(|p| p.name == *name)
             .and_then(|p| p.ty.as_deref());
         let number = evaluate(name, ty, expr, &values)?;
-        if ty == Some("integer") && number.value.fract() != 0. {
-            return Err(Diagnostic::error(
-                "VAMS-ELAB007",
-                expr.span(),
-                format!("override for parameter {name} must be an integer"),
-            ));
-        }
         values.insert(name.clone(), number);
-    }
-    // Overrides can refer to defaults, so apply them before re-evaluating
-    // dependent declarations in source order.
-    if !overrides.is_empty() {
+        explicit.insert(name.as_str());
+        // Later overrides may read a default derived from this one. Refresh
+        // the dependency chain now, preserving all explicit values so far.
         for p in declarations {
-            if !overrides.iter().any(|(name, _)| *name == p.name) {
-                let number = evaluate(&p.name, p.ty.as_deref(), &p.default, &values)?;
-                values.insert(p.name.clone(), number);
+            if explicit.contains(p.name.as_str()) {
+                continue;
+            }
+            match evaluate(&p.name, p.ty.as_deref(), &p.default, &values) {
+                Ok(number) => {
+                    values.insert(p.name.clone(), number);
+                }
+                // A later override can replace or repair an invalid default.
+                Err(_) if index + 1 < overrides.len() => {
+                    values.remove(&p.name);
+                }
+                Err(d) => return Err(d),
             }
         }
     }

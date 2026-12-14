@@ -85,6 +85,34 @@ fn included_diode_accepts_rs_alone_and_locates_unknown_parameters() {
 }
 
 #[test]
+fn four_reports_public_spectre_current_names() {
+    let deck = "simulator lang=spectre
+drive (out 0) vsource type=sine ampl=1 freq=1k mag=1
+load (out 0) resistor r=1k
+simulator lang=spice
+.tran 10u 1m
+.four 1k I(Drive)";
+    for cmd in ["four", "fft"] {
+        let csv = success(run(cmd, deck, &["--harmonics", "1"]));
+        assert!(
+            csv.contains("i(drive)") && !csv.contains("v__drive"),
+            "{csv}"
+        );
+    }
+    let output = run("sim", deck, &["--json-out", "-"]);
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        log.contains(".four i(drive) at") && !log.contains("v__drive"),
+        "{log}"
+    );
+    let json = success(output);
+    assert!(
+        json.contains("i(drive)") && !json.contains("v__drive"),
+        "{json}"
+    );
+}
+
+#[test]
 fn tf_aliases_bind_voltage_and_branch_outputs() {
     let spectre = "simulator lang=spectre
 drive (in 0) vsource dc=1 mag=1
@@ -105,6 +133,31 @@ R2 out 0 3k";
         assert_eq!(
             success(run("tf", &format!("{spectre}\n{card}"), &[])),
             success(run("tf", &format!("{spice}\n.tf {reference} Vdrive"), &[]))
+        );
+    }
+}
+
+#[test]
+fn quoted_analysis_probes_match_bare_names_and_expressions() {
+    let circuit = "simulator lang=spectre
+drive (in 0) vsource dc=1 mag=1
+loop_probe (in mid) iprobe
+load (mid out) resistor r=1k
+bottom (out 0) resistor r=2k";
+    for (cmd, card) in [
+        ("tf", r#"gain tf output="V(out)" input="drive""#),
+        ("tf", r#"gain tf oprobe="loop_probe" iprobe="drive""#),
+        (
+            "noise",
+            r#"n noise output="V(out,0)" iprobe="drive" freq=1k"#,
+        ),
+        ("stb", r#"s stb probe="loop_probe" freq=1k"#),
+    ] {
+        let quoted = format!("{circuit}\n{card}");
+        assert_eq!(
+            success(run(cmd, &quoted, &[])),
+            success(run(cmd, &quoted.replace('"', ""), &[])),
+            "{card}"
         );
     }
 }
@@ -670,6 +723,49 @@ fn correlation_worker_and_declaration_replay() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn correlated_mismatch_constant_cutoff_applies_to_the_whole_vector() {
+    // Only one coordinate is used in each cell. The other coordinate's
+    // constant cutoff must still constrain the joint draw.
+    let deck = "simulator lang=spectre
+statistics {
+  mismatch { vary a dist=gauss std=1 }
+  mismatch { vary b dist=gauss std=1 truncate tr=0.5 correlate param=[a b] cc=1 }
+}
+subckt first (p) a=0
+Va (p 0) vsource dc=a
+ends first
+subckt second (p) b=0
+Vb (p 0) vsource dc=b
+ends second
+A1 (out) first
+B1 (other) second";
+    let literal = mc(deck, "v(out)", "mismatch", "32", "1");
+    assert!(samples(&literal).iter().all(|v| v.abs() <= 0.5));
+    let grouped = deck.replace("tr=0.5", "tr=(0.5)");
+    assert_eq!(literal, mc(&grouped, "v(out)", "mismatch", "32", "1"));
+}
+
+#[test]
+fn correlate_accepts_comma_separated_parameters() {
+    let deck = "simulator lang=spectre
+parameters a=0 b=0
+statistics { process { vary a dist=gauss std=1 vary b dist=gauss std=1 }
+             correlate param=[a b] cc=min(.5,1) }
+V1 (out 0) vsource dc=a+b";
+    let draw = |deck: &str| mc(deck, "v(out)", "process", "8", "1");
+    let expected = draw(deck);
+    for list in ["[a, b]", "[a,b]"] {
+        assert_eq!(draw(&deck.replace("[a b]", list)), expected);
+    }
+    for list in ["[a,,b]", "[a,b,A]"] {
+        let invalid = deck.replace("[a b]", list);
+        let result = run("mc", &invalid, &["--probe", "v(out)", "--runs", "1"]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("correlate param"));
     }
 }
 
@@ -2716,6 +2812,54 @@ g (stage.mid stage%2eb.mid) tf iprobe=drive"
 }
 
 #[test]
+fn mismatch_child_expression_with_process_law_uses_sampled_parent() {
+    let deck = "simulator lang=spectre
+statistics { process { vary ohms dist=gauss std=5 } mismatch { vary r dist=gauss std=10 } }
+subckt load (p) ohms=1k
+readout (p 0) vsource dc=ohms
+ends load
+subckt parent (p q) r=1k
+monitor (p 0) vsource dc=2*r
+child (q) load ohms=2*r
+ends parent
+dut (ref out) parent";
+    let expected = samples(&mc(deck, "v(ref)", "mismatch", "8", "1"));
+    assert!(expected.iter().any(|&v| v != 2000.));
+    let child = |mode| samples(&mc(deck, "v(out)", mode, "8", "2"));
+    assert_eq!(child("mismatch"), expected);
+    // The child's independent, additive process draw still applies exactly once.
+    let process = child("process");
+    assert!(process.iter().any(|&v| v != 2000.));
+    for ((both, p), parent) in child("all").into_iter().zip(process).zip(expected) {
+        assert!((both - parent - (p - 2000.)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn nested_cell_inherits_enclosing_sample_of_process_parameter() {
+    let deck = "simulator lang=spectre
+statistics { process { vary bias dist=gauss std=0.1 } mismatch { vary dv dist=gauss std=0.02 } }
+subckt parent (p q) dv=0
+parameters bias=1+dv
+subckt child (a)
+readout (a 0) vsource dc=bias
+ends child
+monitor (p 0) vsource dc=bias
+inner (q) child
+ends parent
+one (ref out) parent
+two (ref2 out2) parent";
+    for mode in ["mismatch", "all", "process"] {
+        let get = |probe| samples(&mc(deck, probe, mode, "8", "1"));
+        let first = get("v(ref)");
+        let second = get("v(ref2)");
+        assert_eq!(first == second, mode == "process");
+        assert_eq!(get("v(out)"), first, "{mode}");
+        assert_eq!(get("v(out2)"), second, "{mode}");
+    }
+}
+
+#[test]
 fn mismatch_child_expression_uses_the_callers_sample() {
     let deck = "simulator lang=spectre
 statistics { process { vary r dist=gauss std=5 } mismatch { vary r dist=gauss std=10 percent=yes } }
@@ -2820,5 +2964,307 @@ response ac freq=100";
             success(run(command, src, &probe)),
             success(run(command, &literal, &probe))
         );
+    }
+}
+
+#[test]
+fn spice_language_control_measurements_reach_the_dc_sweep() {
+    let deck = "simulator lang=spice
+.param target=0.5
+V1 out 0 0
+.control
+dc V1 0 1 0.5
+meas dc middle find v(out) at={target}
+measure dc peak max v(out)
+.endc";
+    let output = run("dc", deck, &["--probe", "v(out)"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    success(output);
+    for (name, expected) in [("middle", 0.5), ("peak", 1.)] {
+        let value = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name} = ")));
+        assert_eq!(
+            value.and_then(|v| v.parse::<f64>().ok()),
+            Some(expected),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn spice_language_control_transient_binds_measurements_per_corner() {
+    let deck = "simulator lang=spice
+.step param bias list 1 2
+V1 out 0 {bias}
+.control
+tran 1n 4n
+MEAS tran high max V(out)
+measure tran sample find v(out) at=2n
+.endc";
+    let output = run("sim", deck, &["--json-out", "-"]);
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    success(output);
+    for name in ["high", "sample"] {
+        let values: Vec<f64> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{name} = ")))
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(values, [1., 2.], "{log}");
+    }
+}
+
+#[test]
+fn spice_language_control_four_and_sp_match_direct_cards() {
+    for (command, circuit, card) in [
+        ("four", "V1 a 0 sin(0 1 1k)\n.tran 10u 1m", "four 1k v(a)"),
+        ("sp", "P1 a 0\nR1 a 0 50", "sp lin 2 1k 2k"),
+    ] {
+        let base = format!("simulator lang=spice\n{circuit}");
+        let control = format!("{base}\n.control\n{card}\n.endc");
+        let direct = format!("{base}\n.{card}");
+        let result = success(run(command, &control, &[]));
+        assert!(result.lines().count() > 1);
+        assert_eq!(result, success(run(command, &direct, &[])));
+    }
+}
+
+#[test]
+fn dcmatch_positional_subcircuit_keeps_instance_draws() {
+    let deck = "simulator lang=spectre
+statistics { mismatch { vary r dist=gauss std=10 } }
+subckt leg (p n) r=1k
+R1 (p n) resistor r=r
+ends leg
+bias (in 0) vsource dc=1
+x1 in out leg
+x2 out 0 leg
+spread (out 0) dcmatch";
+    let grouped = deck
+        .replace("x1 in out", "x1 (in out)")
+        .replace("x2 out 0", "x2 (out 0)");
+    let output = success(run("dcmatch", deck, &[]));
+    assert!(output.contains("x1") && output.contains("x2"), "{output}");
+    assert_eq!(output, success(run("dcmatch", &grouped, &[])));
+}
+
+#[test]
+fn dc_source_values_keep_switch_hysteresis_in_list_order() {
+    let sweep = |axis: &str| {
+        let deck = format!(
+            "simulator lang=spectre
+gate (ctrl 0) vsource dc=0
+simulator lang=spice
+Vrail rail 0 1
+Sload rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+Rload out 0 1k
+simulator lang=spectre
+s sweep dev=gate param=dc {axis} {{
+  operating dc
+}}"
+        );
+        let output = success(run("dc", &deck, &["--probe", "v(out)", "--threads", "3"]));
+        output
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let (x, y) = line.split_once(',').unwrap();
+                (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let descending = sweep("start=1 stop=0 step=-0.25");
+    assert!(descending[2].1 > 0.99);
+    assert_eq!(sweep("values=[1 0.75 0.5 0.25 0]"), descending);
+    let looped = sweep("values=[1 0.5 0.5 0 0.5]");
+    assert_eq!(
+        looped,
+        [
+            descending[0],
+            descending[2],
+            descending[2],
+            descending[4],
+            (0.5, descending[4].1)
+        ]
+    );
+}
+
+#[test]
+fn statistics_compact_and_multiline_syntax_have_identical_draws() {
+    let circuit = "subckt cell (x y)
+vp (x 0) vsource dc=p
+vq (y 0) vsource dc=q
+ends
+unit (out other) cell";
+    let source = |stats: &str| {
+        format!("simulator lang=spectre\nparameters p=0 q=0 lim=0.5\n{stats}\n{circuit}")
+    };
+    let canonical = source(
+        "statistics {
+        process { vary p dist=gauss std=1 vary q dist=gauss std=1 }
+        correlate param=[p q] cc=1
+        mismatch { vary p dist=gauss std=1 vary q dist=gauss std=1
+                   correlate param=[p q] cc=-1 truncate tr=lim }
+        truncate tr=1
+    }",
+    );
+    // Selectors can precede laws. A group cutoff overrides the block cutoff
+    // regardless of its position. Commas in expressions are not list separators.
+    let compact = source(
+        "statistics{correlate cc=min(1, 2) param=[Q,p]} statistics{
+        truncate 1
+        mismatch{
+            truncate tr = (1 / 2)
+            correlate cc = -1 param = [ q,
+                                       P ]
+            vary q std = 1 dist = gauss vary p dist=gauss std=1}
+        process{vary q dist=gauss std=1 vary p dist=gauss std=1}}",
+    );
+    let mut draws = Vec::new();
+    for mode in ["process", "mismatch", "all"] {
+        let serial = mc(&canonical, "v(out)", mode, "32", "1");
+        assert_eq!(serial, mc(&compact, "v(out)", mode, "32", "4"));
+        let p = samples(&serial);
+        let q = samples(&mc(&compact, "v(other)", mode, "32", "1"));
+        assert_eq!(p.len(), 32);
+        assert_eq!(q.len(), 32);
+        assert!(p.windows(2).any(|w| w[0] != w[1]));
+        for (&x, &y) in p.iter().zip(&q) {
+            if mode == "process" {
+                assert_eq!(x.to_bits(), y.to_bits());
+                assert!(x.abs() <= 1.);
+            } else if mode == "mismatch" {
+                assert_eq!(x.to_bits(), (-y).to_bits());
+                assert!(x.abs() <= 0.5);
+            }
+        }
+        draws.push(p);
+    }
+    for i in 0..32 {
+        assert_eq!(draws[2][i].to_bits(), (draws[0][i] + draws[1][i]).to_bits());
+    }
+}
+
+#[test]
+fn malformed_statistics_report_the_statement_and_no_samples() {
+    for (bad, detail) in [
+        (
+            "process { vary dist=gauss std=1 }",
+            "expected vary parameter name",
+        ),
+        (
+            "process { vary = dist=gauss std=1 }",
+            "expected vary parameter name",
+        ),
+        (
+            "process { vary P dist=gauss std=1 }",
+            "duplicate process vary p",
+        ),
+        (
+            "mismatch { vary q dist=gauss std=1 STD=2 }",
+            "duplicate vary option",
+        ),
+        (
+            "mismatch { vary q dist=gauss std=1 junk }",
+            "invalid vary std",
+        ),
+        (
+            "mismatch { vary q dist=unif N=1 std=1 }",
+            "unsupported vary option std",
+        ),
+        ("process { correlate dev=[a b] cc=.1 }", "requires mismatch"),
+        (
+            "correlate param=[p q cc=.5",
+            "expected ] in correlate param",
+        ),
+        ("correlate dev=[a b", "expected ] in correlate dev"),
+        ("correlate param=[p,Q,q] cc=.5", "duplicate correlate param"),
+        ("correlate dev=[a,] cc=.5", "empty correlate dev"),
+        ("correlate param=[p q]", "correlate requires cc"),
+        (
+            "correlate param=[p q] cc=.5 cc=.4",
+            "duplicate correlate option cc",
+        ),
+        ("correlate param=[p q] cc=.5 junk", "invalid correlate cc"),
+        ("correlate param=[p q] cc=1.01", "outside [-1, 1]"),
+        ("truncate tr=", "expected statistics option value"),
+        ("truncate tr=1 truncate 2", "duplicate truncation"),
+        ("truncate tr=(1-1)", "zero truncation"),
+        ("truncate tr=1/0", "non-finite truncation"),
+        ("truncate tr=1 extra", "invalid truncation"),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+parameters p=0 q=0
+statistics {{
+process {{ vary p dist=gauss std=1 vary q dist=gauss std=1 }}
+{bad}
+}}
+src (out 0) vsource dc=p"
+        );
+        let result = run("mc", &deck, &["--probe", "v(out)", "--runs", "2"]);
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{bad}: {err}"
+        );
+        assert!(
+            err.contains(":5:") && err.contains(detail) && !err.contains("panicked"),
+            "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn nested_statistics_forward_sampled_dependencies_through_child_arguments() {
+    let deck = "simulator lang=spectre
+parameters rho=-1
+statistics {
+  process { vary bias dist=gauss std=1 vary offset dist=gauss std=1
+            correlate param=[bias offset] cc=rho truncate tr=.75 }
+  mismatch { vary dv dist=gauss std=1 truncate tr=limit }
+  correlate dev=[left right] param=[dv] cc=rho
+}
+subckt pair (monitor direct derived) dv=0 limit=1
+parameters bias=2*dv offset=0 alias=bias
+subckt leaf (a b) forwarded=0 computed=0
+first (a 0) vsource dc=forwarded
+second (b 0) vsource dc=computed
+ends leaf
+probe (monitor 0) vsource dc=bias
+inner (direct derived) leaf forwarded=alias computed=2*dv+offset
+ends pair
+left (l ld le) pair limit=2
+right (r rd re) pair limit=.25";
+    let reverse = deck.replace(
+        "left (l ld le) pair limit=2\nright (r rd re) pair limit=.25",
+        "right (r rd re) pair limit=.25\nleft (l ld le) pair limit=2",
+    );
+    for mode in ["process", "mismatch", "all"] {
+        let get = |probe| {
+            let trace = mc(deck, probe, mode, "32", "1");
+            assert_eq!(trace, mc(deck, probe, mode, "32", "20"));
+            assert_eq!(trace, mc(&reverse, probe, mode, "32", "20"));
+            samples(&trace)
+        };
+        let left = get("v(l)");
+        let right = get("v(r)");
+        assert_eq!(left, get("v(ld)"));
+        assert_eq!(right, get("v(rd)"));
+        let derived = get("v(le)");
+        assert!(left.windows(2).any(|w| w[0] != w[1]));
+        for ((a, b), c) in left.into_iter().zip(right).zip(derived) {
+            // a = process + 2*dv, b = process - 2*dv, c = 2*dv - process.
+            assert_eq!(b, -c);
+            assert!((a - b).abs() <= 1.);
+            assert!((a + b).abs() <= 1.5);
+            match mode {
+                "process" => assert_eq!(a, b),
+                "mismatch" => assert_eq!(a, -b),
+                _ => (),
+            }
+        }
     }
 }

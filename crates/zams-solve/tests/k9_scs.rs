@@ -297,3 +297,102 @@ load (i 0) resistor r=2"
         assert_eq!(ac[0], Default::default(), "{name}");
     }
 }
+
+#[test]
+fn bare_diode_uses_the_nominal_thermal_voltage() {
+    let current = |master: &str, temp: i32, tnom: i32| {
+        let c = zams_solve::parse_netlist(&format!(
+            "simulator lang=spectre\nopts options temp={temp} tnom={tnom}\nvs (a 0) vsource dc=0.5\nd1 (a 0) {master}\nmodel md diode"
+        )).unwrap();
+        let read = |workers| {
+            c.set_osdi_workers(workers);
+            -c.dc(0., &Backend::Auto).unwrap()[c.branch("vs").unwrap().0]
+        };
+        let serial = read(1);
+        assert_eq!(serial.to_bits(), read(20).to_bits());
+        serial
+    };
+    for (temp, tnom) in [(125, 125), (75, 27), (27, 27)] {
+        assert_eq!(current("diode", temp, tnom), current("md", temp, tnom));
+    }
+    assert!((current("diode", 125, 125) - 21.3e-9).abs() < 0.1e-9);
+}
+
+#[test]
+fn continued_product_is_part_of_the_spectre_parameter() {
+    let deck = parse_spice_str(
+        r"simulator lang=spectre
+* ordinary comment
+parameters base=2k total=base \
+    * 3
+* another comment
+load (p 0) resistor r=total",
+        None,
+    )
+    .unwrap();
+    assert_eq!(deck.elements()[0].args, ["6000"]);
+}
+
+#[test]
+fn pwl_vector_preserves_spaced_expressions_and_ac_excitation() {
+    for source in [
+        "drive (out 0) vsource type=pwl wave=[0,0,dt + dt, peak * 2, 3 * dt, - 1] mag=peak + 1 phase=90",
+        "drive (out 0) vsource mag=2.5 phase=90 type=pwl wave=[0 0 (dt + dt) (peak * 2) 3 * dt -1]",
+        // Mixed-language front ends can lower AC and wrap each vector fragment.
+        "simulator lang=spice\nVdrive out 0 PWL({0,0,} {(dt} {+} {dt),} {peak} {*} {2,3} {*} {dt,-1}) AC 2.5 90",
+    ] {
+        let deck = parse_spice_str(
+            &format!("simulator lang=spectre
+parameters dt=1n peak=1.5
+{source}
+simulator lang=spectre
+load (out 0) resistor r=1k"),
+            None,
+        ).unwrap();
+        assert_eq!(deck.ac_polar(0), Some((2.5, 90.)));
+        // Only a voltage source and resistor.
+        let c = unsafe { deck.build_circuit() }.unwrap();
+        let out = c.node("out").unwrap();
+        let mut sim = Simulator::new(c, Default::default(), vec![], true).unwrap();
+        for (time, value) in [(1e-9, 1.5), (2e-9, 3.), (2.5e-9, 1.)] {
+            sim.advance(time).unwrap();
+            assert!((sim.voltage(out) - value).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn mixed_spice_scale_sets_mos_overlap_and_capacitor_area() {
+    let text = "simulator lang=spectre
+model nch mos1 cox=0 cgso=1m cgdo=0 cgbo=2m
+fet (d g 0 0) nch w=10 l=1
+simulator lang=spice
+.options scale=1u
+.model plate c cj=1
+Cref a 0 plate w=10 l=1";
+    let c = zams_solve::parse_netlist(text).unwrap();
+    let (_, cap) = c.ac_jacobians(0., &c.initial()).unwrap();
+    let diag = |name| {
+        let i = c.node(name).unwrap().0;
+        cap.get(i, i)
+    };
+    assert!((diag("a") / 10e-12 - 1.).abs() < 1e-14);
+    assert!((diag("g") / 12e-9 - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn mixed_spice_scale_selects_mos1_bin_before_stamping() {
+    let text = "simulator lang=spectre
+subckt cell (d g) width=10
+fet (d g 0 0) nch w=width l=1
+ends cell
+top (d g) cell
+model nch.1 mos1 lmin=0 lmax=2u wmin=0 wmax=5u cox=0 cgso=1m cgdo=0 cgbo=0
+model nch.2 mos1 lmin=0 lmax=2u wmin=5u wmax=11u cox=0 cgso=2m cgdo=0 cgbo=0
+simulator lang=spice
+.options scale=1u";
+    let c = zams_solve::parse_netlist(text).unwrap();
+    let (_, cap) = c.ac_jacobians(0., &c.initial()).unwrap();
+    let g = c.node("g").unwrap().0;
+    assert!((cap.get(g, g) / 20e-9 - 1.).abs() < 1e-14);
+}

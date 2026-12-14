@@ -78,6 +78,55 @@ pub(super) struct PacDrive {
     pub reference_magnitude: f64,
 }
 
+// An independent inductor current can be translated or rescaled without
+// changing other device laws. Exclude coupled windings, current controls
+// and initial conditions, which would need the same transformation.
+pub(super) fn independent_tank(deck: &LoadedDeck) -> bool {
+    deck.extra.is_empty()
+        && deck.typed.is_empty()
+        && deck.ic.is_empty()
+        && deck.elements().iter().all(|e| match e.kind {
+            'r' | 'c' | 'i' | 'v' => true,
+            'l' => e.args.len() == 1,
+            _ => false,
+        })
+}
+
+fn center_currents(deck: &LoadedDeck, sim: &mut Simulator, output: Node) -> Result<f64> {
+    if !independent_tank(deck) {
+        return Ok(0.);
+    }
+    let mut offset = 0.;
+    let mut centered = None;
+    for e in deck.elements().iter().filter(|e| e.kind == 'l') {
+        let branch = sim
+            .circuit
+            .branch(&e.name)
+            .ok_or("missing inductor branch")?;
+        let bias = sim.x[branch.0];
+        if bias == 0. {
+            continue;
+        }
+        // Solve for ripple current. L di/dt is unchanged, and the parallel
+        // DC source restores the bias in KCL without differencing large
+        // fluxes on every shooting step.
+        if centered.is_none() {
+            centered = Some(deck.builder()?);
+        }
+        let b = centered.as_mut().unwrap();
+        let p = b.node(&e.nodes[0]);
+        let n = b.node(&e.nodes[1]);
+        b.current(p, n, zams_solve::Source::Dc(bias));
+        if output == branch {
+            offset = bias;
+        }
+    }
+    if let Some(b) = centered {
+        *sim = Simulator::new(deck.finish_circuit(b)?, sim.config.clone(), vec![], true)?;
+    }
+    Ok(offset)
+}
+
 pub(super) fn drive(
     analysis: &str,
     deck: &LoadedDeck,
@@ -208,7 +257,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         ]);
     }
     let Some(mut flags) = parse_flags(args, &allowed)? else {
-        println!("{HELP}");
+        println!("Usage: zams {cmd} --netlist FILE [OPTIONS]\n\n{HELP}");
         return Ok(());
     };
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
@@ -303,7 +352,6 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     };
     let resistances = deck.resistances(&circuit)?;
     let mut sim = resistances.start(circuit, config, vec![])?;
-    resistances.advance(&mut sim, start)?;
     let probe = Probe::parse(
         flags
             .get("--probe")
@@ -317,6 +365,12 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     if output == GROUND {
         return Err("periodic analysis requires a non-ground probe".into());
     }
+    let offset = if cmd == "pss" {
+        center_currents(&deck, &mut sim, output)?
+    } else {
+        0.
+    };
+    resistances.advance(&mut sim, start)?;
     let orbit = shoot(&sim, period, &flags, &resistances)?;
     eprintln!(
         "newton_iterations={} scaled_closure={:.8e}",
@@ -327,7 +381,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         return write_pss(
             &flags,
             probe.to_string(),
-            orbit.samples().map(|(t, x)| (t, x[output.0])),
+            orbit.samples().map(|(t, x)| (t, x[output.0] + offset)),
         );
     }
     let mut table = crate::analysis::Table::for_flags(&flags)?;
@@ -335,7 +389,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         let hz = scalar(get("--frequency")?)?;
         let k = flags
             .get("--sideband")
-            .map_or(Ok(0), |s| s.parse::<i32>())?;
+            .map_or(Ok(0), |s| crate::integer::<i32>(s))?;
         let drive = drive(
             "PAC",
             &deck,
@@ -412,7 +466,7 @@ pub(crate) fn write_pss(
     table.write(std::io::stdout().lock())
 }
 
-fn shooting_workers(flags: &BTreeMap<String, String>) -> Result<usize> {
+pub(super) fn shooting_workers(flags: &BTreeMap<String, String>) -> Result<usize> {
     if flags.contains_key("--threads") {
         crate::analysis::threads(flags)
     } else {
@@ -467,7 +521,9 @@ pub(super) fn shoot(
         sim,
         Shooting {
             period,
-            max_newton: flags.get("--max-newton").map_or(Ok(10), |s| s.parse())?,
+            max_newton: flags
+                .get("--max-newton")
+                .map_or(Ok(10), |s| crate::integer(s))?,
             atol: 1e-9,
             rtol: 1e-7,
         },

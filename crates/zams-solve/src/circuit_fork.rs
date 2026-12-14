@@ -284,6 +284,9 @@ impl Core {
         layout.word(self.diodes.len() as u64);
         for d in &self.diodes {
             layout.nodes(&[d.p, d.n]);
+            if d.level_one_area.is_some() {
+                params.bytes(b"level one reverse leakage");
+            }
             if d.kf != 0. {
                 params.numbers(&[d.kf, d.af]);
             }
@@ -338,6 +341,12 @@ impl Core {
                         params.numbers(&[t, v]);
                     }
                 }
+            }
+        }
+        for (i, bias) in self.source_bias.iter().enumerate() {
+            if let Some(v) = bias {
+                params.bytes(b"source DC bias");
+                params.words(&[i as u64, v.to_bits()]);
             }
         }
         layout.word(self.named_sources.len() as u64);
