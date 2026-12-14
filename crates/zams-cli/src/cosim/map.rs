@@ -589,7 +589,7 @@ impl Map {
         let mut split = Vec::new();
         let mut real_pairs = Vec::new();
         let mut udn_pairs = Vec::new();
-        let mut json = Json(src);
+        let mut json = Json(src.strip_prefix('\u{feff}').unwrap_or(src));
         json.object(|key, j| {
             match key {
                 // v0.2.0 maps omitted this field. Match the integer token
@@ -1049,7 +1049,9 @@ impl Split {
             out,
             oe,
             input,
-            node: node.ok_or("io requires node")?,
+            node: node
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("io requires node")?,
             model,
             binding,
         })

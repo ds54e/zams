@@ -150,6 +150,7 @@ pub(super) fn drive(
             ac
         } else {
             deck.rf.pac_sources.get(name).copied().unwrap_or_default()
+                * deck.current_multiplier(name).unwrap_or(1.)
         };
         if amplitude == Complex64::default() {
             return Ok(());

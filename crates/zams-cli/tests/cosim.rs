@@ -499,6 +499,62 @@ endmodule"#,
 }
 
 #[test]
+fn cosim_resolves_source_relative_and_explicit_sv_includes() {
+    let b = Bench::new();
+    inverter(&b);
+    for dir in ["rtl", "shared headers", "common"] {
+        fs::create_dir(b.0.join(dir)).unwrap();
+    }
+    b.put("rtl/top.sv", "`include \"defs.svh\"\n");
+    b.put(
+        "defs.svh",
+        "// A same-named file in the caller's directory must not shadow rtl/defs.svh.\n",
+    );
+    fs::copy(b.0.join("dut.sv"), b.0.join("rtl/defs.svh")).unwrap();
+    let args = [
+        "cosim",
+        "--netlist",
+        "inverter.cir",
+        "--sv",
+        "rtl/top.sv",
+        "--top",
+        "sar",
+        "--connect",
+        "map.json",
+    ];
+    success(b.run(&[&args[..], &["--wave-grid", "uniform"]].concat()));
+    assert_eq!(
+        column(&mut b.wave("cosim.xwf2"), "d(drv)"),
+        [1., 1., 0., 0.]
+    );
+
+    b.put("rtl/defs.svh", "`include \"ports.svh\"\n");
+    b.put("shared headers/ports.svh", "`include \"body.svh\"\n");
+    fs::copy(b.0.join("dut.sv"), b.0.join("common/body.svh")).unwrap();
+    let sweep = |extra: &[&str]| {
+        let output =
+            success(b.run(&[&args[..], &["--sweep", "--probe", "d(drv)"], extra].concat()));
+        assert!(
+            output.lines().nth(1).unwrap().starts_with("0,0,"),
+            "{output}"
+        );
+    };
+    sweep(&["--sv-include", "shared headers", "--sv-include", "common"]);
+    if let Some(bin) = xezim::binary() {
+        sweep(&[
+            "-I",
+            "shared headers",
+            "--include-dir",
+            "common",
+            "--sv-backend",
+            "xezim",
+            "--sv-bin",
+            bin.to_str().unwrap(),
+        ]);
+    }
+}
+
+#[test]
 fn included_headers_survive_either_output_path() {
     let b = Bench::new();
     inverter(&b);

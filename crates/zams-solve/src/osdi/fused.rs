@@ -9,6 +9,8 @@ pub(in crate::circuit) struct Fused {
     conductance: Vec<(usize, usize, usize, usize)>,
     capacitance: Vec<(usize, usize, usize, f64)>,
     diodes: Vec<[Option<usize>; 4]>,
+    // (JQ source, JR destination) in CSC order, after device reduction.
+    reactive: Vec<(usize, usize)>,
     devices: Vec<DeviceSlots>,
     pub(in crate::circuit) values: Vec<f64>,
 }
@@ -29,6 +31,7 @@ impl Fused {
         charge: &[(usize, f64)],
         diodes: &[Slots],
         prepared: &mut [PreparedDevice],
+        native: Option<&Native>,
     ) -> Self {
         let conductance = linear.iter().map(|&(i, j, s)| (i, j, s, map[s])).collect();
         let capacitance = (0..core.q.lin.dim())
@@ -71,7 +74,15 @@ impl Fused {
                 }
             })
             .collect();
+        let reactive = native.map_or_else(Vec::new, |n| {
+            n.charge_at_resist
+                .iter()
+                .enumerate()
+                .filter_map(|(dst, &src)| (src < n.jq.nnz()).then_some((src, dst)))
+                .collect()
+        });
         Self {
+            reactive,
             conductance,
             capacitance,
             diodes,
@@ -181,8 +192,8 @@ impl Workspace {
             }
             if let Some(n) = &mut self.native {
                 if !n.combined_jacobian {
-                    for (&(_, _, s, _), &q) in n.jq_slots.iter().zip(&n.charge_csc) {
-                        n.jr[n.resist_csc[s]] += k * n.jq_csc[q];
+                    for &(src, dst) in &plan.reactive {
+                        n.jr[dst] += k * n.jq_csc[src];
                     }
                 }
             }

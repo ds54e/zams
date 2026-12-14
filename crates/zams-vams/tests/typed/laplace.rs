@@ -265,6 +265,34 @@ fn bound_nested_current_reads_outputs_and_stamps_negative_inputs() {
 }
 
 #[test]
+fn voltage_branches_are_local_to_each_filter_instance() {
+    let src = "module filter(inout electrical out, a);
+        analog V(out) <+ laplace_nd(V(a), {1}, {1,1});
+        analog V(out) <+ 1;
+        endmodule
+        module top(inout electrical out, a, b);
+        filter first(out, a);
+        filter second(out, b);
+        endmodule";
+    let ir = bind(compile_typed_vams_for_circuit(src, &Default::default()).unwrap());
+    // Three terminals, two launch/output pairs and two independent KVL rows.
+    assert_eq!(ir.nodes().len(), 9);
+    let values = ir.evaluate(&[10., 1., 2., 0., 3., 0., 4., 5., 6.]).unwrap();
+    let mut residual = [0.; 9];
+    for (row, value) in ir.contributions().iter().zip(values.branches) {
+        if let Some(p) = row.positive {
+            residual[p] += value.f;
+        }
+        if let Some(n) = row.negative {
+            residual[n] -= value.f;
+        }
+    }
+    assert_eq!(residual[0], 11.);
+    // Each instance adds its own offset to its own filter output.
+    assert_eq!(&residual[7..], &[6., 5.]);
+}
+
+#[test]
 fn voltage_contributions_share_one_oriented_kvl_equation() {
     let ir = bind(compile(
         "V(a,b) <+ laplace_nd(V(c), {1}, {1,1});

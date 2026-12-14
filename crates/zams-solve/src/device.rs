@@ -201,6 +201,11 @@ pub trait DeviceEval: Send + Sync {
     fn nodes(&self) -> &[Node];
     fn has_nonlinear_resist(&self) -> bool;
     fn has_nonlinear_charge(&self) -> bool;
+    /// Whether the AC capacitance matrix is the derivative of terminal
+    /// charges, so mixed bias derivatives commute in the AC adjoint.
+    fn ac_charge_integrable(&self) -> bool {
+        true
+    }
     /// Append branch voltages at which the differential capacitance jumps.
     fn charge_corners(&self, _corners: &mut Vec<(Node, Node, f64)>) {}
     /// For an HB tangent controlled by a branch voltage, append the voltage

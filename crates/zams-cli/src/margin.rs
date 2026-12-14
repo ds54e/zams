@@ -513,6 +513,35 @@ Xcmp rail cell
     }
 
     #[test]
+    fn witness_round_trips_model_capacitor_geometry() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("cap.scs");
+        fs::write(
+            &path,
+            "simulator lang=spectre
+drive (outp 0) vsource dc=1
+simulator lang=spice
+.model cmod C(cj=1)
+C1 outp 0 cmod w=2u l=3u m=4
+.tran 1p 20p",
+        )?;
+        let deck = crate::deck::load_deck(&path, &Default::default())?;
+        let settings = Settings {
+            p: "outp".into(),
+            n: "0".into(),
+            strobe: 10e-12,
+            threshold: 0.,
+            mismatch: Mismatch::psp103(0., 0.),
+            workers: 1,
+        };
+        let text = WitnessDeck::new(&deck, &settings)?.render(&[], 1.);
+        let replay = parse_spice_str(&text, None)?;
+        assert_eq!(replay.elements()[1].args, deck.elements()[1].args);
+        assert!(text.contains("cmod w=") && text.contains(" l="), "{text}");
+        Ok(())
+    }
+
+    #[test]
     fn witness_round_trips_diode_instance_parameters() -> Result<()> {
         let source = "diode
 .param a=2

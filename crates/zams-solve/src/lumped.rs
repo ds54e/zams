@@ -42,7 +42,7 @@ impl PartitionPort {
         drivers: &'a [SsL2e],
         states: [&'a [f64]; 3],
         weights: [f64; 2],
-        atol: f64,
+        [atol, current_atol]: [f64; 2],
         rtol: f64,
     ) -> impl Iterator<Item = (usize, f64)> + Clone + 'a {
         self.currents
@@ -61,7 +61,11 @@ impl PartitionPort {
                 // The common h cancels between the charge defect and its tolerance.
                 // Each terminal contributes voltage atol to the drop. Charge
                 // increments get a looser relative tolerance than state variables.
-                let scale = 2. * atol * g + rtol.sqrt() * start.abs().max(mid.abs()).max(end.abs());
+                // A released leg has zero conductance. Preserve the current
+                // tolerance so residual roundoff at the corner cannot force
+                // repeated reductions of the following step.
+                let scale = (2. * atol * g).max(current_atol)
+                    + rtol.sqrt() * start.abs().max(mid.abs()).max(end.abs());
                 if scale > 0. {
                     let defect = weights[0] * (start - mid) + weights[1] * (end - mid);
                     Some((branch.0, defect.abs() / scale))

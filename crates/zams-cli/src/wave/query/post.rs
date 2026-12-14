@@ -18,16 +18,21 @@ struct Probe {
     label: String,
     terminals: Option<[String; 2]>,
 }
-// SPICE access functions are case-insensitive. Keep arbitrary XWF2 column
-// names such as sweep axes in their original case.
+// A cosim island is a case-sensitive map key. Only the local SPICE
+// name after the first dot is case-insensitive.
+fn terminal_name(name: &str) -> String {
+    match name.split_once('.') {
+        Some((island, local)) => format!("{island}.{}", local.to_ascii_lowercase()),
+        None => name.to_ascii_lowercase(),
+    }
+}
+
+// Keep arbitrary XWF2 column names such as sweep axes in their original case.
 pub(super) fn canonical_label(label: String) -> String {
-    let lower = label.to_ascii_lowercase();
-    if lower.starts_with("v(") || lower.starts_with("i(") {
-        if let Ok(signal) =
-            crate::measure::Signal::parse(&lower, "tran", &str::to_owned, &str::to_owned)
-        {
-            return signal.label();
-        }
+    if let Ok(signal) =
+        crate::measure::Signal::parse(&label, "tran", &terminal_name, &terminal_name)
+    {
+        return signal.label();
     }
     label
 }
@@ -110,6 +115,32 @@ impl Input {
     }
 }
 
+fn selected_run(count: u64, run: Option<u64>) -> Result<u64> {
+    match run {
+        None if count > 1 => Err("multi-run waveform requires an explicit --run".into()),
+        _ => Ok(run.unwrap_or(0)),
+    }
+}
+
+// Measurement operands must be bound before we know the probe projection.
+// Only a temp coordinate preceding time_s supplies an operating temperature.
+fn run_temperature(file: &mut File, run: Option<u64>) -> Result<Option<f64>> {
+    let mut axes = zams_cli::xwf2::Reader::open_projected(file, &["temp".into(), "time_s".into()])?;
+    let run = selected_run(axes.run_count(), run)?;
+    let Some(col) = axes.labels()[..axes.time_column()?]
+        .iter()
+        .position(|l| l == "temp")
+    else {
+        return Ok(None);
+    };
+    let rows = axes.run_rows(run)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let temp = axes.samples(col, rows.start..rows.start + 1)?[0];
+    Ok(temp.is_finite().then_some(temp))
+}
+
 pub(super) fn run(
     command: &str,
     flags: &Flags,
@@ -126,18 +157,25 @@ pub(super) fn run(
             .map(String::as_str)
             .ok_or_else(|| format!("missing {key}"))
     };
+    let mut file = File::open(path)?;
     let measure = if command == "meas" {
-        let card = get("--meas")?.trim().to_ascii_lowercase();
+        let card = get("--meas")?.trim();
         let body = card
             .split_once(char::is_whitespace)
-            .filter(|(op, _)| matches!(*op, ".meas" | ".measure"))
-            .map_or(card.as_str(), |(_, s)| s);
-        let spec = Measure::parse(
-            body,
-            str::to_owned,
-            str::to_owned,
-            crate::front::standalone_value,
-        )?;
+            .filter(|(op, _)| {
+                op.eq_ignore_ascii_case(".meas") || op.eq_ignore_ascii_case(".measure")
+            })
+            .map_or(card, |(_, s)| s);
+        let mut env = std::collections::BTreeMap::new();
+        if body.to_ascii_lowercase().contains("temp") {
+            if let Some(temp) = run_temperature(&mut file, run)? {
+                env.insert("temp".into(), temp);
+                env.insert("temper".into(), temp);
+            }
+        }
+        let spec = Measure::parse(body, terminal_name, terminal_name, |s| {
+            crate::front::bound_value(s, &env)
+        })?;
         if spec.analysis != "tran" {
             return Err("wave meas requires a transient measurement".into());
         }
@@ -158,11 +196,9 @@ pub(super) fn run(
             wanted.extend_from_slice(pair);
         }
     }
-    let mut r = Recording::open_projected_by(File::open(path)?, &wanted, canonical_label)?;
-    if run.is_none() && r.run_count() > 1 {
-        return Err("multi-run waveform requires an explicit --run".into());
-    }
-    let rows = window.rows(&mut r, run.unwrap_or(0))?;
+    let mut r = Recording::open_projected_by(file, &wanted, canonical_label)?;
+    let run = selected_run(r.run_count(), run)?;
+    let rows = window.rows(&mut r, run)?;
     if rows.is_empty() {
         return Err("empty waveform window".into());
     }

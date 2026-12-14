@@ -27,7 +27,7 @@ fn scripted_host(backend: DigitalBackend) -> Result<()> {
         Some(BoundaryRun::Harness {
             stop_fs: stop.0 * 1000,
             check_timescales: Vec::new(),
-            include_dir: None,
+            include_args: Vec::new(),
             vpi: None,
         }),
     )?;
@@ -79,8 +79,8 @@ fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
         let map = Map::parse(
             r#"{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}"#,
         )?;
-        let runner =
-            Session::new(&flags, map, 16. * PS, Clock::from_flags(&flags)?)?.prepare_sv(&flags)?;
+        let runner = Session::new(&flags, map, 16. * PS, Clock::from_flags(&flags)?)?
+            .prepare_sv(&flags, &[])?;
         // At 3 and 5 ps the private deadline and a DUT NBA coincide.
         // Only the quiet slots may produce RENEW, with no public OPEN.
         let mut script = [
@@ -314,7 +314,7 @@ initial begin
     q=0; #2 q=1; #2 q=0;
 end endmodule",
         )?;
-        let runner = session.prepare_sv(&flags)?;
+        let runner = session.prepare_sv(&flags, &[])?;
         fs::remove_file(&source)?;
         let run = || -> std::result::Result<_, String> {
             let deck = load_deck(&netlist, &BTreeMap::new()).map_err(|e| e.to_string())?;

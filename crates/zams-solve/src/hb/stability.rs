@@ -665,11 +665,30 @@ fn orbit_driven_blocks(
             mark(d.n, d.p);
         }
     }
+    // The behavioral voltage-source adapter binds [ground, KVL branch,
+    // controls...]. The controls are read-only, even when the adapter
+    // reserves a dense terminal stencil. Keep all possible control columns
+    // in the branch equation so real feedback paths still form a block.
+    let voltage_laws: std::collections::BTreeSet<_> = c
+        .core
+        .branches
+        .iter()
+        .filter_map(|(name, &row)| {
+            let i = c.core.kvl.binary_search_by_key(&row, |k| k.row).ok()?;
+            (c.core.kvl[i].source.is_some() && !c.core.named_sources.contains_key(name))
+                .then_some(row)
+        })
+        .collect();
     for d in &c.core.devices {
         let d = &*d.0;
         let nodes = d.nodes();
         if nodes.iter().copied().any(driven) {
+            let voltage_law = !d.has_nonlinear_charge()
+                && matches!(nodes, [GROUND, branch, ..] if voltage_laws.contains(branch));
             for (i, &row) in nodes.iter().enumerate() {
+                if voltage_law && i >= 2 {
+                    continue;
+                }
                 for (j, &col) in nodes.iter().enumerate() {
                     if d.has_nonlinear_resist() && d.resist_entry(i, j)
                         || d.has_nonlinear_charge() && d.charge_entry(i, j)

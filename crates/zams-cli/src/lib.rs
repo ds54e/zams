@@ -3,6 +3,7 @@ pub mod connect;
 pub mod env_compat;
 pub mod fst;
 pub mod numeric;
+pub mod phase_counters;
 pub mod replay;
 pub mod vams;
 pub mod xwf2;

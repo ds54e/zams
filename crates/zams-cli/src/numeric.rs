@@ -78,7 +78,11 @@ pub fn integer<T: FromStr<Err = std::num::ParseIntError>>(
 pub fn picoseconds(s: &str) -> Option<(String, i64)> {
     let (digits, power) = decimal(s.strip_prefix('+').unwrap_or(s))?;
     let unit = &s[s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len()..];
-    let explicit = unit.len() == 2 && unit.ends_with(['s', 'S']);
+    let explicit = unit.get(1..).is_some_and(|suffix| {
+        ["s", "sec", "second", "seconds"]
+            .iter()
+            .any(|name| suffix.eq_ignore_ascii_case(name))
+    });
     Some((digits, power.saturating_add(if explicit { 12 } else { 0 })))
 }
 
@@ -103,7 +107,16 @@ mod tests {
 
     #[test]
     fn whole_picoseconds_accept_explicit_time_units() {
-        for s in ["1000", "1000ps", "1k", "1ns", "1e6fs"] {
+        for s in [
+            "1000",
+            "1000ps",
+            "1k",
+            "1ns",
+            "1e6fs",
+            "1000psec",
+            "1NSEC",
+            "1e6fseconds",
+        ] {
             assert_eq!(whole_ps(s), Ok(1000));
         }
         assert!(whole_ps("999fs").is_err());

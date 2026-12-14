@@ -295,12 +295,7 @@ pub(super) fn ac_readings(
         .collect()
 }
 
-pub(super) fn xf(
-    mut deck: LoadedDeck,
-    flags: &Flags,
-    table: &mut Table,
-    workers: usize,
-) -> Result<()> {
+pub(super) fn xf(deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
     let card = deck.rf.xf.as_ref();
     let [p, n] = if let Some(probe) = flags.get("--probe") {
         crate::rf::voltage_nodes(probe)?
@@ -310,11 +305,6 @@ pub(super) fn xf(
             .clone()
     };
     let freqs = prepare_sweep(&deck, "xf", flags)?;
-    // XF excites every port, even when an SP card selects a subset.
-    if !deck.rf.selection.is_empty() {
-        deck.rf.selection.clear();
-        deck.rf.order_ports()?;
-    }
     let c = circuit(&deck)?;
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     let output = zams_solve::SensOutput::Voltage(p, n).resolve(&c)?;
@@ -465,6 +455,7 @@ fn needs_refinement(
     left: Complex64,
     quarter: Complex64,
     mid: Complex64,
+    three_quarters: Complex64,
     right: Complex64,
     nearby: Complex64,
     fraction: f64,
@@ -488,13 +479,20 @@ fn needs_refinement(
     if min_gain <= NOISE {
         return false;
     }
-    let resolution = f64::EPSILON.sqrt().max(NOISE / min_gain);
+    // Cancellation in the injection ratio can affect either the numerator
+    // (small gain) or the denominator (large gain near a pole at DC).
+    let resolution = f64::EPSILON
+        .sqrt()
+        .max(NOISE / min_gain)
+        .max(NOISE * x.max(y).max(z));
     // Neighboring resonances can cancel the curvature at the midpoint:
     // both half-steps and even the local derivative then look linear.
-    // Check the first half's secant at an independent, off-center point.
-    if quarter.abs() > NOISE {
-        let step = wrapped(quarter.im.atan2(quarter.re) - a);
-        if (step - first / 2.).abs() > SLOPE_TOLERANCE.max(resolution) {
+    // Check each half's secant at its own midpoint.
+    for (probe, start, step) in [(quarter, a, first), (three_quarters, b, second)] {
+        if probe.abs() > NOISE
+            && (wrapped(probe.im.atan2(probe.re) - start) - step / 2.).abs()
+                > SLOPE_TOLERANCE.max(resolution)
+        {
             return true;
         }
     }
@@ -614,7 +612,7 @@ fn phase_batch<const N: usize, T: Copy>(
             history.clear();
             break;
         }
-        let mut probes = Vec::with_capacity(3 * intervals.len());
+        let mut probes = Vec::with_capacity(4 * intervals.len());
         for (left, right) in &intervals {
             let (lo, hi) = (left.frequency_hz, right.frequency_hz);
             let mid = lo + (hi - lo) / 2.;
@@ -627,13 +625,16 @@ fn phase_batch<const N: usize, T: Copy>(
             budget -= 1;
             // Keep the local step below the linewidth even at Q=10,000
             // on the initial logarithmic grid. It may round to zero at depth.
-            probes.extend([lo + (hi - lo) / 4., mid, mid + (hi - lo) / 8192.]);
+            let quarter = (hi - lo) / 4.;
+            probes.extend([lo + quarter, mid, mid + (hi - lo) / 8192., hi - quarter]);
         }
         let mut next = Vec::new();
         let samples = solve(&probes)?;
         debug_assert_eq!(samples.len(), probes.len());
-        let (triples, _) = samples.as_chunks::<3>();
-        for ((left, right), &[quarter, mid, nearby]) in intervals.into_iter().zip(triples) {
+        let (groups, _) = samples.as_chunks::<4>();
+        for ((left, right), &[quarter, mid, nearby, three_quarters]) in
+            intervals.into_iter().zip(groups)
+        {
             let fraction =
                 (nearby.frequency_hz - mid.frequency_hz) / (right.frequency_hz - left.frequency_hz);
             history.push(mid);
@@ -644,6 +645,7 @@ fn phase_batch<const N: usize, T: Copy>(
                     left.gains[i],
                     quarter.gains[i],
                     mid.gains[i],
+                    three_quarters.gains[i],
                     right.gains[i],
                     nearby.gains[i],
                     fraction,
@@ -756,7 +758,15 @@ impl StabilityTrace {
                 margins[0] = Some(frequency(u));
                 margins[1] = Some(180. + last_phase + u * (phase - last_phase));
             }
-            let target = 180. + 360. * ((phase.max(last_phase) - 180.) / 360.).floor();
+            // Select the odd half-turn nearest the arrival from within
+            // the interval. The departure can itself be a crossing.
+            let turns = (phase - 180.) / 360.;
+            let turn = if phase < last_phase {
+                turns.ceil()
+            } else {
+                turns.floor()
+            };
+            let target = 180. + 360. * turn;
             if let Some(u) = fraction(last_phase, phase, target) {
                 margins[2] = Some(frequency(u));
                 margins[3] = Some(-(last_db + u * (db - last_db)));
@@ -791,6 +801,63 @@ impl StabilityTrace {
 
 fn phasor_row(hz: f64, z: Complex64) -> [f64; 5] {
     [hz, z.re, z.im, z.abs(), z.im.atan2(z.re).to_degrees()]
+}
+
+#[cfg(test)]
+#[test]
+fn mirrored_high_q_turns_are_unwrapped_on_both_halves_of_an_interval() -> Result<()> {
+    for center in [1025., 1075.] {
+        // A delay masks the tiny wrapped phase steps of this narrow all-pass.
+        let phase = |hz: f64| {
+            let r = hz / center;
+            -0.0005 * hz - 2. * (r / 250_000.).atan2(1. - r * r)
+        };
+        let point = |frequency_hz| {
+            let (im, re) = phase(frequency_hz).sin_cos();
+            PhasePoint {
+                frequency_hz,
+                gains: [Complex64::new(re, im)],
+                extra: (),
+            }
+        };
+        let mut trace = StabilityTrace::default();
+        let left = point(1000.);
+        trace.unwrap_phase(left.gains[0]);
+        phase_batch(
+            &[1100.],
+            Some(left),
+            |grid| Ok(grid.iter().copied().map(point).collect()),
+            |p, _| {
+                trace.unwrap_phase(p.gains[0]);
+                Ok(())
+            },
+        )?;
+        assert!(
+            (trace.phase.unwrap() - phase(1100.).to_degrees()).abs() < 1e-9,
+            "{center}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn consecutive_full_turns_report_each_exact_phase_crossing() -> Result<()> {
+    let mut trace = StabilityTrace::default();
+    for i in 0..4 {
+        if i > 0 {
+            // Adaptive probes unwrap the phase between requested rows.
+            for (re, im) in [(0., 1.), (1., 0.), (0., -1.)] {
+                trace.unwrap_phase(Complex64::new(re, im));
+            }
+        }
+        let hz = 1. + 2. * i as f64;
+        let row = trace.sample(hz, Complex64::new(-hz, 0.))?;
+        assert_eq!(row[3], Some(-180. * hz));
+        assert_eq!(row[6], Some(hz));
+        assert_eq!(row[7], Some(-20. * hz.log10()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -160,7 +160,7 @@ corners sweep param=rho values=[-1 0 1] {
         assert report() == report("--probe", "v(out)")
 
     # A transistor with a fixed MOS1 model contributes to the nominal DC
-    # Jacobian. A draw that changes its unsupported model must fail closed.
+    # Jacobian. Moving gate and threshold together cancels the overdrive change.
     mos = """simulator lang=spectre
 parameters bias=.8
 statistics { mismatch { vary bias dist=gauss std=.01 } }
@@ -179,9 +179,17 @@ offset out dcmatch
         data = run(cli, "dc", "--netlist", "frozen.scs", "--probe", "v(out)")
         return float(data.splitlines()[-1].split(",")[-1])
     assert math.isclose(result["sensitivity"], (frozen(h) - frozen(-h))/(2*h), rel_tol=1e-6)
-    Path("named.scs").write_text(mos.replace("vto=.45", "vto=bias"))
+    Path("named.scs").write_text(mos.replace("vto=.45", "vto=bias-.35"))
+    shared, = report()
+    assert abs(shared["sensitivity"]) < 1e-10 and shared["sigma"] < 1e-10, shared
+
+    # Crossing a model bin still changes the selected device.
+    bins = """model nch.1 nmos vto=.45 wmin=0 wmax=1u lmin=0 lmax=2u
+model nch.2 nmos vto=.46 wmin=1u wmax=2u lmin=0 lmax=2u"""
+    Path("named.scs").write_text(mos.replace("model nch nmos vto=.45 kp=.0001", bins)
+                               .replace("w=2u", "w=bias*1.25u"))
     bad = subprocess.run([cli, "dcmatch", "--netlist", "named.scs"], capture_output=True, text=True)
-    assert bad.returncode and not bad.stdout and "auxiliary device" in bad.stderr
+    assert bad.returncode and not bad.stdout and "auxiliary device" in bad.stderr, bad
 
 
 def diode_model():

@@ -104,6 +104,11 @@ impl Network {
         }
         let divider = self.divider.unwrap_or('/');
         let mut mapping = vec![Mapping::Raw; self.names.len()];
+        for owner in &self.hierarchical_owners {
+            if let Some(&id) = self.names.get(owner) {
+                mapping[id as usize] = Mapping::Hierarchical;
+            }
+        }
         for pin in &self.pins {
             if pin.internal_net(divider) {
                 if let Some(&id) = self.names.get(&pin.net) {
@@ -236,7 +241,7 @@ impl PinBindings<'_> {
         &'a self,
         path: &str,
         parent: &'a str,
-    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+    ) -> impl Iterator<Item = Result<(&'a str, &'a str)>> {
         self.taps
             .get(path)
             .into_iter()
@@ -245,10 +250,18 @@ impl PinBindings<'_> {
                 let actual = if parent.is_empty() {
                     self.names[node as usize]
                 } else {
-                    &self.taps[parent][&node]
+                    self.tap(parent, node)?
                 };
-                (port.as_str(), actual)
+                Ok((port.as_str(), actual))
             })
+    }
+
+    fn tap(&self, scope: &str, node: u32) -> Result<&str> {
+        self.taps
+            .get(scope)
+            .and_then(|ports| ports.get(&node))
+            .map(String::as_str)
+            .ok_or_else(|| format!("missing extraction tap in {scope} for node {node}").into())
     }
 
     pub(crate) fn bind<'a>(
@@ -270,7 +283,11 @@ impl PinBindings<'_> {
         let Some(bindings) = self.pins.remove(instance.as_str()) else {
             return Ok(None);
         };
-        let kind = cmd.as_bytes()[0].to_ascii_lowercase();
+        let kind = cmd
+            .as_bytes()
+            .first()
+            .ok_or("missing extraction instance")?
+            .to_ascii_lowercase();
         let formals = if kind == b'x' {
             let (pos, _) = header(args)?;
             let sub = pos.last().ok_or("missing subcircuit name")?;
@@ -288,7 +305,7 @@ impl PinBindings<'_> {
             .into_iter()
             .flat_map(crate::front::terminal_fields);
         let count = match kind {
-            b'x' => formals.unwrap().len(),
+            b'x' => formals.ok_or("missing extraction cell ports")?.len(),
             b'y' => crate::touchstone::spice_args(args)?.0.len(),
             b'm' | b'n' => mos_terminals(args)?,
             b'q' => {
@@ -359,7 +376,12 @@ impl PinBindings<'_> {
         for pin in bindings {
             let term = pin.terminal.as_str();
             let index = if let Some(formal) = formals {
-                formal.iter().position(|n| n == term)
+                let mut matches = formal.iter().enumerate().filter(|(_, n)| *n == term);
+                let first = matches.next().map(|(i, _)| i);
+                if matches.next().is_some() {
+                    return Err(format!("ambiguous extraction pin {instance}:{term}").into());
+                }
+                first
             } else {
                 let labels: &[&str] = match kind {
                     b'm' | b'n' => &["d", "g", "s", "b"],
@@ -402,13 +424,20 @@ impl PinBindings<'_> {
                 }
                 self.pending_globals.insert(pin.net.clone(), error);
             }
-            let start = actual.as_ptr() as usize - line.text.as_ptr() as usize;
+            let start = (actual.as_ptr() as usize)
+                .checked_sub(line.text.as_ptr() as usize)
+                .filter(|&i| {
+                    line.text
+                        .get(i..)
+                        .is_some_and(|s| !actual.is_empty() && s.starts_with(*actual))
+                })
+                .ok_or_else(|| format!("invalid deck terminal for {instance}:{term}"))?;
             let replacement = if pin.internal_net(divider) && new == pin.net {
                 actual.to_string()
             } else if path.is_empty() {
                 new.to_owned()
             } else {
-                self.taps[path][&pin.node].clone()
+                self.tap(path, pin.node)?.to_owned()
             };
             if replacements
                 .insert(start, (actual.len(), replacement))
@@ -418,8 +447,13 @@ impl PinBindings<'_> {
             }
         }
         let mut line = line.clone();
+        let mut end = line.text.len();
         for (start, (len, new)) in replacements.into_iter().rev() {
+            if start + len > end {
+                return Err(format!("overlapping extraction terminals on {instance}").into());
+            }
             line.text.replace_range(start..start + len, &new);
+            end = start;
         }
         Ok(Some(line))
     }
@@ -447,6 +481,31 @@ impl PinBindings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ngspice_parasitics_use_the_host_hierarchy_and_literal_pin_spelling() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("tap.spef");
+        std::fs::write(
+            &path,
+            "*DIVIDER |
+*R_UNIT 1 KOHM
+*D_NET X1|tap 0
+*CONN
+*P load.%2e O
+*RES
+1 X1|tap load.%2e 3
+*END",
+        )?;
+        let net = Network::load(&path)?;
+        let mut deck = Vec::new();
+        net.write_spice(&mut deck)?;
+        assert_eq!(
+            String::from_utf8(deck)?,
+            "R__zams_parasitic_0 x1.tap load.%2e 3e3\n"
+        );
+        Ok(())
+    }
 
     #[test]
     fn stamp_and_noise_share_pin_identity_and_preserve_qualified_nodes() -> Result<()> {

@@ -127,6 +127,10 @@ fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
     })
 }
 
+fn is_four(line: &Line) -> bool {
+    line.spice && split(&line.text).0.eq_ignore_ascii_case(".four")
+}
+
 #[derive(Default)]
 struct EpochScope {
     depth: ScopeDepth,
@@ -143,7 +147,7 @@ impl EpochScope {
                 && split(split(&line.text).1).0 == "sweep"
                 && line.text.ends_with('{'));
         self.in_sweep = sweep && !self.depth.is_top();
-        sweep || (top && analysis(line, &self.cells).is_some())
+        sweep || (top && (is_four(line) || analysis(line, &self.cells).is_some()))
     }
 }
 
@@ -276,10 +280,14 @@ pub(super) fn epochs(
                 .or_insert(Some(index));
         }
     }
-    let scheduled = steps.iter().skip(1).any(|step| !step.analyses.is_empty());
+    // A .four request consumes a transient, but does not schedule one.
+    let scheduled = steps
+        .iter()
+        .skip(1)
+        .flat_map(|step| &step.analyses)
+        .any(|line| !is_four(line));
     let base_analyses = steps[0].analyses.clone();
-    let mut compiled = false;
-    // Keep just the parameter overlays for structural re-selection. Copying
+    // Keep parameter and options overlays for structural re-selection. Copying
     // the entire environment would leak defaults from the original branch.
     let mut overrides = Vec::new();
     for (index, step) in steps.into_iter().enumerate() {
@@ -307,12 +315,24 @@ pub(super) fn epochs(
         if only.is_some_and(|target| index != target) {
             continue;
         }
-        let analyses = if scheduled {
-            &step.analyses
+        let analyses = if scheduled || index == 0 {
+            step.analyses
+        } else if step.analyses.is_empty() {
+            base_analyses.clone()
         } else {
-            &base_analyses
+            // Keep the inherited transient and replace its Fourier requests.
+            base_analyses
+                .iter()
+                .filter(|line| !is_four(line))
+                .cloned()
+                .chain(step.analyses)
+                .collect()
         };
+        // A parameter or temperature change can enable an analysis absent
+        // from the nominal path. Filter that epoch on the bound replay.
+        let reselect = structural && only.is_none() && !overrides.is_empty();
         if scheduled
+            && !reselect
             && !analyses.iter().any(|l| {
                 wanted.is_none_or(|w| {
                     let kind = analysis(l, &scope.cells);
@@ -325,14 +345,10 @@ pub(super) fn epochs(
         let lines = state
             .iter()
             .flat_map(|c| &c.lines)
-            .chain(analyses)
             .cloned()
+            .chain(analyses)
             .collect();
         compile(index, lines, &overrides)?;
-        compiled = true;
-    }
-    if !compiled {
-        return Err("no matching analysis in Spectre alter epochs".into());
     }
     Ok(())
 }
@@ -459,10 +475,10 @@ fn update(
     for line in top_lines(state) {
         let (first, rest) = split(&line.text);
         let candidate = match target {
-            Target::Model(..) => {
-                (first == "model" || (line.spice && first.eq_ignore_ascii_case(".model")))
-                    && split(rest).0 == name
+            Target::Model(..) if line.spice => {
+                first.eq_ignore_ascii_case(".model") && split(rest).0.eq_ignore_ascii_case(name)
             }
+            Target::Model(..) => first == "model" && split(rest).0 == name,
             Target::Device(..) => !line.spice && first.split('(').next() == Some(name),
         };
         if !candidate {
@@ -680,6 +696,9 @@ fn apply(
             _ => return Err("altergroup cannot redefine subckts, topology or analyses".into()),
         }
     }
+    // Only options reach here. top_defaults extracts their operating
+    // temperature when replaying the structural predicates.
+    overrides.push(card.clone());
     state.push(Chunk::card(card));
     Ok(())
 }

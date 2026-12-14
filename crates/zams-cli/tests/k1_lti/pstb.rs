@@ -76,6 +76,32 @@ fn lti_parity_including_both_margin_crossings() {
 }
 
 #[test]
+fn periodic_stb_keeps_sine_after_explicit_dc_bias() {
+    let bench = Bench::new("pstb-dc-sine");
+    let deck = "modulated feedback
+Vctrl ctrl 0 DC 0 SIN(0 1 1k)
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+Cp p 0 1u
+Bfb p 0 I=-6m*v(ctrl)*v(ctrl)*v(n)
+.tran 5u 1m";
+    let flags = ["--probe", "Vprobe", "--start", "100", "--period", "1m"];
+    let csv = periodic_report(&bench, deck, &flags);
+    // Average conductance is 2 mS - 6 mS / 2, so the multiplier is exp(1).
+    let radius = records(&csv, MODE).next().unwrap()[3];
+    assert!((radius - 1_f64.exp()).abs() < 1e-4, "{radius}");
+    assert_eq!(
+        csv,
+        periodic_report(&bench, &deck.replace("DC 0 ", ""), &flags)
+    );
+    // Ordinary STB must still linearize at the explicit bias.
+    let dc = |src: &str| success(bench.output(src, "stb", &flags[..4]));
+    let biased = deck.replace("DC 0", "DC 1");
+    assert_eq!(dc(&biased), dc(&biased.replace(" SIN(0 1 1k)", "")));
+}
+
+#[test]
 fn positive_margins_with_a_growing_closed_loop_mode() {
     // Direct feedforward gives T = 4/(1+s*1ms)^3 - 0.1, with a resolved
     // phase even in the stopband. The extra state grows independently of T.

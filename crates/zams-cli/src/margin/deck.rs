@@ -270,14 +270,12 @@ impl WitnessDeck {
                     ('v' | 'i', [wave, rest @ ..]) if matches!(wave.as_str(), "pwl" | "pulse") => {
                         write!(w.text, " {wave}({})", rest.join(" "))?
                     }
-                    ('c', [value]) if cap_scale != 1. => {
-                        write!(w.text, " {:e}", crate::expr::scalar(value)? * cap_scale)?
-                    }
-                    ('d', [model, params @ ..]) if deck.models.contains_key(model) => {
+                    ('c' | 'd', [model, params @ ..]) if deck.models.contains_key(model) => {
+                        let kind = if e.kind == 'c' { "capacitor" } else { "diode" };
                         write!(w.text, " {}", spice_spelling(model))?;
                         let (pairs, rest) = params.as_chunks::<2>();
                         if !rest.is_empty() {
-                            return Err(format!("incomplete diode parameter on {}", e.name).into());
+                            return Err(format!("incomplete {kind} parameter on {}", e.name).into());
                         }
                         let mut seen = BTreeSet::new();
                         for [key, value] in pairs {
@@ -285,14 +283,14 @@ impl WitnessDeck {
                             // otherwise hide duplicate flags on replay.
                             if !seen.insert(key) {
                                 return Err(format!(
-                                    "duplicate diode parameter {key} on {}",
+                                    "duplicate {kind} parameter {key} on {}",
                                     e.name
                                 )
                                 .into());
                             }
                             // The solver normalizes bare OFF to a numeric pair.
                             // ngspice accepts it only as a flag.
-                            if key == "off" {
+                            if e.kind == 'd' && key == "off" {
                                 match crate::expr::scalar(value)? {
                                     0. => (),
                                     1. => w.text.push_str(" off"),
@@ -302,6 +300,9 @@ impl WitnessDeck {
                                 write!(w.text, " {key}={value}")?;
                             }
                         }
+                    }
+                    ('c', [value]) if cap_scale != 1. => {
+                        write!(w.text, " {:e}", crate::expr::scalar(value)? * cap_scale)?
                     }
                     ('s', [model]) => write!(w.text, " {}", spice_spelling(model))?,
                     ('d', [] | [_, _]) | ('r' | 'c' | 'l' | 'v' | 'i', _) => {

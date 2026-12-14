@@ -268,6 +268,62 @@ fn deck_temperature_and_forward_bulk_current_reach_the_mna_branches() -> Result<
 }
 
 #[test]
+fn body_biased_transient_gate_charge_and_terminal_jacobian() -> Result<()> {
+    for (kind, sign) in [("n", 1.), ("p", -1.)] {
+        let c = parse_netlist(&format!(
+            "simulator lang=spectre
+             model dut mos1 type={kind} gamma=0.5 phi=0.6 cox=3m cgso=0 cgdo=0 cgbo=0 cj=0
+             M1 (d g s b) dut w=100u l=1u"
+        ))?;
+        let pins = ["d", "g", "s", "b"].map(|name| c.node(name).unwrap().0);
+        let gate = pins[1];
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let mut bits = Vec::new();
+            for (vd, vg) in [(1., 0.), (0.15, 1.2), (1., 0.6), (0., 0.), (0., 1.2)] {
+                for reversed in [false, true] {
+                    let mut x = c.initial();
+                    for (i, v) in pins.into_iter().zip([vd, vg, 0., -1.]) {
+                        x[i] = sign * v;
+                    }
+                    if reversed {
+                        x.swap(pins[0], pins[2]);
+                    }
+                    let (_, cap) = c.transient_jacobians(0., &x)?;
+                    if vg == 0. {
+                        // With Vbs = -1 V, Von exceeds phi and Cgg = Cox W L.
+                        close(c.ac_jacobians(0., &x)?.1.get(gate, gate), 300e-15);
+                        close(cap.get(gate, gate), 300e-15);
+                    }
+                    bits.extend(c.charges(&x)?.into_iter().map(f64::to_bits));
+                    for j in pins {
+                        let at = |step: f64| {
+                            let mut y = x.clone();
+                            y[j] += step;
+                            c.charges(&y)
+                        };
+                        // Cancel the linear truncation error when the source
+                        // changes sides across a centered difference at Vds=0.
+                        let h = 1e-6;
+                        let (hi, lo) = (at(h)?, at(-h)?);
+                        let (half_hi, half_lo) = (at(h / 2.)?, at(-h / 2.)?);
+                        for i in pins {
+                            let fd = (2. * (half_hi[i] - half_lo[i]) - 0.5 * (hi[i] - lo[i])) / h;
+                            let got = cap.get(i, j);
+                            assert!((got - fd).abs() < 2e-21, "({i},{j}) {got:e} vs {fd:e}");
+                            bits.push(got.to_bits());
+                        }
+                    }
+                }
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn saturation_gate_current_and_charge_slope_are_two_thirds_cox_wl() -> Result<()> {
     use zams_solve::linear::Backend;
     let omega = std::f64::consts::TAU * 1e6;

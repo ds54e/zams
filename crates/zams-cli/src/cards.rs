@@ -11,6 +11,7 @@ use zams_solve::{SourceLine, SpiceLine};
 pub struct Cards {
     pub rows: Option<crate::rows::RowAxis>,
     pub analysis: Option<String>,
+    pub periodic_stb: bool,
     pub mismatch: crate::spectre::MatchCard,
     pub meter_native_lines: bool,
     pub waves: crate::spectre::pwl::Files,
@@ -69,10 +70,50 @@ fn file_arg(s: &str) -> Result<(&str, &str)> {
         let (file, tail) = s[1..]
             .split_once(q)
             .ok_or("unterminated quoted file path")?;
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return Err("expected whitespace after quoted file argument".into());
+        }
         Ok((file, tail.trim()))
     } else {
         Ok(split(s))
     }
+}
+
+// Foundry decks often annotate the corner selector and its .endl. Strip
+// comments before classifying a .lib as a definition or an inclusion.
+fn physical_card(raw: &str) -> &str {
+    let raw = raw.trim();
+    if !raw.contains([';', '$']) {
+        return raw;
+    }
+    let cmd = split(raw).0;
+    let file_card = is_include(cmd) || cmd.eq_ignore_ascii_case(".endl");
+    let mut quote = None;
+    for (i, c) in raw.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == ';'
+            || c == '$'
+                && (i == 0 || raw[..i].ends_with(char::is_whitespace))
+                // Preserve device parameters such as $mfactor and node names.
+                && (file_card || raw[i + 1..].starts_with(char::is_whitespace) || i + 1 == raw.len())
+        {
+            return raw[..i].trim_end();
+        }
+    }
+    raw
+}
+
+fn section_name(s: &str) -> Result<&str> {
+    let (name, rest) = file_arg(s)?;
+    if name.is_empty() || !rest.is_empty() {
+        return Err(format!("invalid .lib section {s}").into());
+    }
+    Ok(name)
 }
 pub fn split(s: &str) -> (&str, &str) {
     let s = s.trim();
@@ -206,9 +247,12 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
     } else {
         (args, "")
     };
-    let section = if cmd == ".lib" && tail.split_whitespace().count() == 1 {
-        Some(tail)
-    } else if cmd != ".lib" && tail.is_empty() {
+    if file.is_empty() {
+        return Err("empty include path".into());
+    }
+    let section = if cmd == ".lib" {
+        Some(section_name(tail)?)
+    } else if tail.is_empty() {
         None
     } else {
         return Err(format!("invalid {raw}").into());
@@ -239,6 +283,16 @@ pub(super) fn normalize_dc_voltage_unit(card: &mut String) -> bool {
 }
 
 impl Cards {
+    // Periodic STB selects the same cards and sweep rows as ordinary STB,
+    // but shooting needs the transient drive rather than the DC bias.
+    pub fn use_waveform(&self) -> bool {
+        self.periodic_stb
+            || matches!(
+                self.analysis.as_deref(),
+                None | Some("tran" | "hb" | "hbmatch" | "envlp")
+            )
+    }
+
     pub fn row_analysis(analysis: Option<&str>) -> Option<&str> {
         analysis.filter(|k| {
             matches!(
@@ -276,15 +330,17 @@ impl Cards {
         Ok(&self.lines)
     }
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_with_line_meters(path, false, None)
+        Self::load_with_line_meters(path, false, None, false)
     }
     pub fn load_with_line_meters(
         path: &Path,
         meter_native_lines: bool,
         analysis: Option<&str>,
+        periodic_stb: bool,
     ) -> Result<Self> {
         let mut cards = Self {
             analysis: analysis.map(str::to_owned),
+            periodic_stb,
             meter_native_lines,
             ..Self::default()
         };
@@ -382,14 +438,18 @@ impl Cards {
         if stack.contains(&key) {
             return Err(format!("cyclic include or .lib at {}", path.display()).into());
         }
+        if stack.len() >= 128 {
+            return Err(format!("include depth exceeds 128 at {}", path.display()).into());
+        }
         let root = stack.is_empty();
         self.inputs.insert(path.to_owned());
         stack.push(key);
         // Some foundry libraries use Latin-1 in their comments.
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let src = match std::str::from_utf8(&bytes) {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let src = match std::str::from_utf8(bytes) {
             Ok(utf8) => std::borrow::Cow::Borrowed(utf8),
-            Err(_) => std::borrow::Cow::Owned(bytes.into_iter().map(char::from).collect()),
+            Err(_) => std::borrow::Cow::Owned(bytes.iter().copied().map(char::from).collect()),
         };
         let mut lines = src.lines().enumerate();
         if root {
@@ -419,7 +479,7 @@ impl Cards {
                     line: i + 1,
                 }),
             };
-            let raw = raw.split(';').next().unwrap().trim();
+            let raw = physical_card(raw);
             if raw.is_empty() || raw.starts_with('*') {
                 continue;
             }
@@ -461,15 +521,23 @@ impl Cards {
                 continue;
             }
             if cmd == ".lib" && conditional_depth == 0 {
-                let (file, tail) = file_arg(args)?;
+                let (file, tail) =
+                    file_arg(args).map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
                 if tail.is_empty() {
                     if active.is_some() || file.is_empty() {
-                        return Err(format!("invalid .lib section in {}", path.display()).into());
+                        return Err(
+                            format!("{}:{}: invalid .lib section", path.display(), i + 1).into(),
+                        );
                     }
                     active = Some(file.into());
                     if section.is_some_and(|s| s.eq_ignore_ascii_case(file)) {
                         if found {
-                            return Err(format!("duplicate .lib section {file}").into());
+                            return Err(format!(
+                                "{}:{}: duplicate .lib section {file}",
+                                path.display(),
+                                i + 1
+                            )
+                            .into());
                         }
                         found = true;
                     }
@@ -478,9 +546,16 @@ impl Cards {
                 }
             }
             if cmd == ".endl" {
-                let name = active.take().ok_or("unmatched .endl")?;
-                if !args.is_empty() && !args.eq_ignore_ascii_case(&name) {
-                    return Err(format!(".endl {args} does not match {name}").into());
+                let origin = format!("{}:{}", path.display(), i + 1);
+                let name = active
+                    .take()
+                    .ok_or_else(|| format!("{origin}: unmatched .endl"))?;
+                if !args.is_empty()
+                    && !section_name(args)
+                        .map_err(|e| format!("{origin}: {e}"))?
+                        .eq_ignore_ascii_case(&name)
+                {
+                    return Err(format!("{origin}: .endl {args} does not match {name}").into());
                 }
                 previous = None;
                 continue;

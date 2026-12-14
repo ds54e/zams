@@ -21,7 +21,7 @@ Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mod
 
 ## 3. Live closed-loop KT-3 benchmarks
 
-### Zams 0.2.0 release baselines
+### Zams 0.4.1 release baselines
 
 `run_kt5b.sh` checks these Icarus 12.0 results at every listed queue depth. The reference run used Rust 1.100.0 on Linux x86_64.
 
@@ -31,13 +31,15 @@ Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mod
 | SAR | 1, 8, 64 | `49c5544b6fdbdef9` | `0f36e00aa736a152` | 32,263 |
 | PLL | 1, 8, 64 | `d829489eee70c227` | `1c6a5b4dc20730df` | 48,338 |
 
+At all three SAR depths, 1,024 of 1,024 conversions completed (first code 538, last code 485).
+
 At every PLL depth, the locked frequency was 2,399,999,838.105670452 Hz. The updated PLL event hash leaves the trajectory hash, boundary count and locked frequency unchanged.
 
 Earlier checks also exercised the solver without the Icarus scheduler. For sync, `replay_recorded_da` drove the request low at tick 0 and toggled it every nanosecond through tick 20,000. For the PLL, `run_cp_pll_standalone` with VCO driver net 8 reproduced the trajectory hash and locked frequency. Replaying its trace with the two initial low drives from the SV harness also reproduced the boundary count.
 
 ### Historical Icarus 12.0 and Xezim comparison
 
-The following measurements record the original cross-simulator comparison. The sync trajectory and PLL results have since changed. Cross-simulator parity for those new hashes remains unverified.
+The following measurements record the original cross-simulator comparison. The sync trajectory, SAR hashes and PLL results have since changed. Cross-simulator parity for those new hashes remains unverified.
 
 All three KT-3 benchmarks were compiled from the SystemVerilog testbenches in this directory via `iverilog -g2012` and driven live in closed loop under Icarus `vvp` against `zams-solve` (`AnalogSolverBridge` + `VpiSolverAdapter`).
 

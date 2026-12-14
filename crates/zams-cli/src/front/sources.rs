@@ -86,7 +86,7 @@ pub(super) fn step_source(args: &str) -> Option<&str> {
 }
 
 impl Sources {
-    pub(crate) fn new<'a>(lines: impl Iterator<Item = &'a str>, analysis: Option<&str>) -> Self {
+    pub(crate) fn new<'a>(lines: impl Iterator<Item = &'a str>, use_waveform: bool) -> Self {
         let mut steps = BTreeMap::new();
         for line in lines {
             let (cmd, args) = split(line);
@@ -99,7 +99,7 @@ impl Sources {
         }
         Self {
             steps,
-            use_waveform: matches!(analysis, None | Some("tran" | "hb" | "hbmatch" | "envlp")),
+            use_waveform,
         }
     }
 
@@ -165,6 +165,39 @@ impl Sources {
         !self.steps.is_empty()
     }
 
+    // File-backed sources are extracted before lower() sees the rendered deck.
+    // Select their bias in the same scope, leaving the samples active in tran.
+    pub(super) fn file_bias(
+        &self,
+        name: &str,
+        fields: &[&str],
+        scope: &Scope,
+        key: DrawKey,
+    ) -> Result<Option<f64>> {
+        if scope.path.is_empty() && !self.use_waveform {
+            if let Some(bias) = self.steps.get(name) {
+                return Ok(Some(super::value(bias, &scope.env, key)?));
+            }
+        }
+        let fields = match fields {
+            [dc, rest @ ..] if dc.eq_ignore_ascii_case("dc") => rest,
+            [] => return Ok(None),
+            other => other,
+        };
+        if fields.is_empty() {
+            return Err("missing DC source value".into());
+        }
+        let bias = match fields {
+            [v] if name.starts_with('v') => voltage_literal(v).unwrap_or(v).to_owned(),
+            _ => fields.join(" "),
+        };
+        if self.use_waveform {
+            Expr::parse(&bias)?;
+            return Ok(None);
+        }
+        Ok(Some(super::value(&bias, &scope.env, key)?))
+    }
+
     pub(crate) fn lower(&self, text: &str, top_level: bool) -> Result<Option<String>> {
         let (name, args) = split(text);
         if !name.starts_with(['v', 'V', 'i', 'I']) {
@@ -189,11 +222,11 @@ impl Sources {
                 .iter()
                 .any(|k| keyword.eq_ignore_ascii_case(k))
         };
-        // Grouped expressions stay intact. A top-level assignment starts
-        // the trailing instance options, independent of the selected clause.
+        // FILE= belongs to the PWL clause in mixed-language decks. Other
+        // top-level assignments start the trailing instance options.
         let options = rhs
             .windows(2)
-            .position(|w| w[1] == "=")
+            .position(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("file"))
             .unwrap_or(rhs.len());
         let (rhs, modifiers) = rhs.split_at(options);
         let mut components = rhs.to_vec();

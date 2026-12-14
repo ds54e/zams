@@ -102,6 +102,12 @@ impl TypedAnalogIr {
                         .zip(partials[b].value)
                         .map(|(a, b)| super::integer_div(a, b)),
                 ),
+                Op::IntegerPow(a, b) => Partial::constant(
+                    partials[a]
+                        .value
+                        .zip(partials[b].value)
+                        .map(|(a, b)| super::integer_pow(a, b)),
+                ),
                 Op::Binary(op, a, b) => partials[a].binary(op, partials[b]),
                 Op::PowSlope(partial, a, b) => Partial {
                     value: partials[a]
@@ -146,8 +152,8 @@ impl TypedAnalogIr {
         let mut stamps = Vec::new();
         for branch in &self.contributions {
             if branch.kind == AccessKind::Voltage {
-                let (p, n) = branch.canonical_pair();
-                let row = *voltage_rows.entry((p, n)).or_insert_with(|| {
+                let key @ (_, (p, n)) = branch.voltage_branch();
+                let row = *voltage_rows.entry(key).or_insert_with(|| {
                     let r = rows.len();
                     rows.push(Row::new());
                     for (endpoint, sign) in [(p, 1.), (n, -1.)] {

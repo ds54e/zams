@@ -16,6 +16,7 @@ struct Batch<'a> {
     session: Session,
     runner: PreparedSv,
     flags: &'a Flags,
+    include_dirs: &'a [PathBuf],
 }
 
 fn load_point(
@@ -55,7 +56,7 @@ impl Batch<'_> {
 
     fn use_session(&mut self, session: Session) -> Result<()> {
         if self.session.end != session.end && !self.runner.retime_harness(session.stop_fs()) {
-            self.runner = session.prepare_sv(self.flags)?;
+            self.runner = session.prepare_sv(self.flags, self.include_dirs)?;
         }
         self.session = session;
         Ok(())
@@ -69,7 +70,7 @@ impl Batch<'_> {
         for ((_, deck), (_, plan)) in decks.iter().zip(self.plans) {
             table
                 .prefix
-                .push_str(&table.coordinate_prefix(&plan.template.axes(), deck));
+                .push_str(&table.coordinate_prefix(&plan.template.axes(), &deck.coordinates));
         }
         table
     }
@@ -210,6 +211,7 @@ fn prepare_corner(
 fn grid(
     flags: &Flags,
     json: bool,
+    include_dirs: &[PathBuf],
     mc: Option<(u64, &Distribution)>,
     mut evaluate: impl FnMut(&Batch, usize, Decks, Table) -> Result<Table>,
 ) -> Result<()> {
@@ -261,7 +263,8 @@ fn grid(
         let mut batch = Batch {
             plans: &plans,
             axes: &axes,
-            runner: first.1.prepare_sv(flags)?,
+            runner: first.1.prepare_sv(flags, include_dirs)?,
+            include_dirs,
             session: first.1.clone(),
             flags,
         };
@@ -288,34 +291,47 @@ pub(in crate::analysis) fn run(flags: &Flags, json: bool) -> Result<()> {
     grid(
         &flags,
         json,
+        &[],
         Some((runs, &distribution)),
         |batch, point, decks, table| batch.trials(point, decks, table, &spool, &distribution, runs),
     )
 }
 
 /// A standalone sweep evaluates the same die as ordinary cosim at every corner.
-pub(in crate::analysis) fn scalar_sweep(flags: &Flags, json: bool) -> Result<()> {
-    grid(flags, json, None, |batch, point, decks, mut table| {
-        batch.columns(
-            &mut table,
-            vec!["point".into()],
-            &batch.session.scalar_labels(&decks, flags),
-        )?;
-        let trial = batch.session.bind(&decks, flags, false, 0)?;
-        let result = batch.session.run(&batch.runner, trial, None)?;
-        let mut fields = vec![point.to_string()];
-        for (_, value) in result.values {
-            fields.push(match value {
-                Some(v) if v.is_finite() => v.to_string(),
-                Some(_) => return Err(format!("non-finite scalar in sweep point {point}").into()),
-                None => table.missing().to_owned(),
-            });
-        }
-        for hash in [result.trajectory_hash, result.event_hash] {
-            let hex = format!("{hash:016x}");
-            fields.push(if json { crate::quoted(&hex) } else { hex });
-        }
-        table.row(&fields.join(","));
-        Ok(table)
-    })
+pub(in crate::analysis) fn scalar_sweep(
+    flags: &Flags,
+    json: bool,
+    include_dirs: &[PathBuf],
+) -> Result<()> {
+    grid(
+        flags,
+        json,
+        include_dirs,
+        None,
+        |batch, point, decks, mut table| {
+            batch.columns(
+                &mut table,
+                vec!["point".into()],
+                &batch.session.scalar_labels(&decks, flags),
+            )?;
+            let trial = batch.session.bind(&decks, flags, false, 0)?;
+            let result = batch.session.run(&batch.runner, trial, None)?;
+            let mut fields = vec![point.to_string()];
+            for (_, value) in result.values {
+                fields.push(match value {
+                    Some(v) if v.is_finite() => v.to_string(),
+                    Some(_) => {
+                        return Err(format!("non-finite scalar in sweep point {point}").into())
+                    }
+                    None => table.missing().to_owned(),
+                });
+            }
+            for hash in [result.trajectory_hash, result.event_hash] {
+                let hex = format!("{hash:016x}");
+                fields.push(if json { crate::quoted(&hex) } else { hex });
+            }
+            table.row(&fields.join(","));
+            Ok(table)
+        },
+    )
 }

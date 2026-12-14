@@ -6,6 +6,37 @@ const RC: &str = "thermal RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 0.1n 8n 0 0.1n";
 const SEED: &str = "18446744073709551615";
 
 #[test]
+fn mixed_spice_noise_seeds_accept_integral_scales_and_exponents() {
+    let bench = Bench::new("trannoise-scaled-seed");
+    let run = |body: &str| success(bench.output(body, "sim", PROBE));
+    let mixed = RC.replace(
+        "thermal RC\nR1 out 0 1k",
+        "simulator lang=spectre\nR1 (out 0) resistor r=1k\nsimulator lang=spice",
+    );
+    for (literal, seed) in [
+        ("1k", "1000"),
+        ("1e3", "1000"),
+        ("18446744073709551.615k", SEED),
+    ] {
+        let reference = run(&format!("{RC}\n.trannoise fmax=500meg seed={seed}"));
+        for card in [
+            format!(".trannoise fmax=500meg seed={literal}"),
+            format!(".options trannoise_fmax=500meg trannoise_seed={literal}"),
+        ] {
+            for body in [RC, &mixed] {
+                assert_eq!(run(&format!("{body}\n{card}")), reference);
+            }
+        }
+    }
+    for body in [RC, &mixed] {
+        let deck = format!("{body}\n.trannoise fmax=500meg seed=1.000000000000000001k");
+        let out = bench.output(&deck, "sim", PROBE);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsigned integer"));
+    }
+}
+
+#[test]
 fn settings_and_mid_cell_resume_are_bit_exact() {
     let bench = Bench::new("trannoise-replay");
     let run = |deck: &str, args: &[&str]| bench.output(deck, "sim", &[PROBE, args].concat());

@@ -367,8 +367,8 @@ pub(super) fn hb_pnoise(mut flags: Flags) -> Result<()> {
     run_flags("hb", flags, true)
 }
 
-pub(super) fn cosim_sweep(flags: &Flags) -> Result<()> {
-    mc::cosim::scalar_sweep(flags, json_format(flags)?)
+pub(super) fn cosim_sweep(flags: &Flags, include_dirs: &[std::path::PathBuf]) -> Result<()> {
+    mc::cosim::scalar_sweep(flags, json_format(flags)?, include_dirs)
 }
 
 fn json_format(flags: &Flags) -> Result<bool> {
@@ -421,7 +421,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             _ => None,
         },
     )?;
-    if matches!(command, "dc" | "gm-id") && !flags.contains_key("--source") {
+    if matches!(command, "dc" | "gm-id") {
+        // A standalone source list is the deck's DC sweep. Let dc_sweep
+        // choose between it and a CLI override before iterating any values.
         for template in &mut cards.spectre {
             template.continue_dc_source();
         }
@@ -574,15 +576,23 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
         .collect::<Result<Vec<_>>>()?;
     let resistances = deck.resistances(&circuit)?;
     let mut sim = resistances.start(circuit, config, vec![])?;
+    let jumps = crate::sim::prepare_transient(&mut sim, &deck, &resistances)?;
     let initial = sim.snapshot()?;
     // Integrate up to the incoming limit at a delayed carrier edge, then
     // start the next interval from the settled value, just as sim does.
-    crate::sim::advance(&mut sim, &deck, &resistances, &mut [], |_, step, _, _| {
-        for r in &mut readings {
-            r.observe(step);
-        }
-        Ok(())
-    })?;
+    crate::sim::advance(
+        &mut sim,
+        stop,
+        &jumps,
+        &resistances,
+        &mut [],
+        |_, step, _, _| {
+            for r in &mut readings {
+                r.observe(step);
+            }
+            Ok(())
+        },
+    )?;
     for r in readings {
         spectrum_table(r.finish(&mut sim, &initial)?, table)?;
     }

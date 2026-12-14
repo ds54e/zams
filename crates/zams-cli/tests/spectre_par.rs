@@ -31,6 +31,162 @@ fn success(output: Output) -> String {
 }
 
 #[test]
+fn sampled_hierarchy_respects_local_model_shadowing_outer_cell() {
+    let deck = "simulator lang=spectre
+subckt load (a b)
+r (a b) resistor r=1k
+ends
+subckt stage (p)
+d1 (p 0) load
+model load diode is=1p
+ends
+bias (out 0) vsource dc=max(0.45,0)
+dut (out) stage";
+    let current = |text| success(run("dc", text, &["--probe", "i(bias)"]));
+    let reference = deck.replace("max(0.45,0)", "0.45");
+    assert_eq!(current(deck), current(&reference));
+    assert_eq!(
+        current(deck),
+        current(&deck.replace("subckt load", "subckt unused"))
+    );
+}
+
+#[test]
+fn sampled_hierarchy_selects_local_model_or_outer_cell_per_instance() {
+    let deck = "simulator lang=spectre
+subckt load (a b)
+r (a b) resistor r=1k
+ends
+subckt stage (p) flag=1
+d1 (p 0) load
+if (flag) { model load diode is=1p }
+ends
+bias (out 0) vsource dc=0.45
+dut (out) stage flag=0
+other (aux 0) vsource dc=0.45
+active (aux) stage";
+    let current = |text: &str, probe| {
+        let csv = success(run("dc", text, &["--probe", probe]));
+        csv.lines().nth(1).unwrap().parse::<f64>().unwrap()
+    };
+    let bias = current(deck, "i(bias)");
+    assert!((bias + 0.45 / 1000.).abs() < 1e-12, "{bias}");
+    let reference = deck.replace(
+        "if (flag) { model load diode is=1p }",
+        "model load diode is=1p",
+    );
+    assert_eq!(current(deck, "i(other)"), current(&reference, "i(other)"));
+}
+
+#[test]
+fn mismatch_width_follows_parallel_instance_count() {
+    let deck = "simulator lang=spectre
+statistics { mismatch { vary dr dist=gauss std=10 } }
+subckt cell (p) dr=0
+r (p 0) resistor r=1000+dr
+ends
+dut (out) cell m=4
+drive (0 out) isource dc=4m";
+    let csv = success(run("dcmatch", deck, &["--probe", "v(out)"]));
+    let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(row[0], "\"mismatch.dut.dr\"");
+    assert!((row[1].parse::<f64>().unwrap() - 1.).abs() < 1e-9, "{csv}");
+    assert!(
+        (row[3].parse::<f64>().unwrap() - 0.005).abs() < 1e-10,
+        "{csv}"
+    );
+    let single = deck.replace("m=4", "m=1").replace("dc=4m", "dc=1m");
+    for (mode, scale) in [("mismatch", 0.5), ("process", 1.)] {
+        let values = |text: &str| {
+            samples(&mc(
+                &text.replace("mismatch", mode),
+                "v(out)",
+                mode,
+                "8",
+                "1",
+            ))
+        };
+        for (one, four) in values(&single).into_iter().zip(values(deck)) {
+            assert!(((four - 1.) - scale * (one - 1.)).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn mos1_threshold_mismatch_reaches_dc_ac_and_transient_readouts() {
+    let deck = "simulator lang=spectre
+parameters vt=.45
+statistics { mismatch { vary vt dist=gauss std=.01 } }
+source (gate 0) vsource dc=.8 mag=1
+supply (rail 0) vsource dc=1
+load (rail out) resistor r=2k
+model nch nmos vto=vt kp=.0001 lambda=0
+device (out gate 0 0) nch w=2u l=1u
+resp ac freq=1k";
+    let check = |command, text, args: &[&str], expected: f64| {
+        let csv = success(run(
+            command,
+            text,
+            &[&["--probe", "v(out)"][..], args].concat(),
+        ));
+        let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        let value = |i: usize| row[i].parse::<f64>().unwrap();
+        assert!((value(4) / expected - 1.).abs() < 1e-4, "{csv}");
+        let sigma = if command == "acmatch" { 10 } else { 3 };
+        assert!((value(sigma) / expected.abs() - 1.).abs() < 1e-4, "{csv}");
+    };
+    // Saturation gives Vout = 1 - 0.2 (Vg - Vt)^2. AC gain is its gate slope.
+    check("dcmatch", deck, &[], 0.0014);
+    check("acmatch", deck, &[], 0.004);
+    // The gate draw has a solver axis. Perfect correlation with the
+    // threshold draw should cancel both sensitivities in the total spread.
+    let correlated = deck
+        .replace("parameters vt=.45", "parameters vt=.45 vg=.8")
+        .replace("dc=.8", "dc=vg")
+        .replace(
+            "std=.01 }",
+            "std=.01 vary vg dist=gauss std=.01 correlate param=[vg vt] cc=1 }",
+        );
+    for (cmd, sigma) in [("dcmatch", 3), ("acmatch", 10)] {
+        let report = deterministic(cmd, &correlated, &["--probe", "v(out)"]);
+        assert_eq!(report.lines().count(), 3);
+        for line in report.lines().skip(1) {
+            let row: Vec<_> = line.split(',').collect();
+            assert!(row[4].parse::<f64>().unwrap().abs() > 0.001, "{report}");
+            assert!(row[sigma].parse::<f64>().unwrap() < 1e-8, "{report}");
+        }
+    }
+    // With a 0.1 V/ns ramp, a +10 mV threshold shift delays the edge by 100 ps.
+    let ramp = deck
+        .replace("dc=.8 mag=1", "type=pwl wave=[0 0 10n 1]")
+        .replace("resp ac freq=1k", "time tran stop=10n maxstep=50p");
+    check("tranmatch", &ramp, &["--threshold", ".9755"], 1e-10);
+}
+
+#[test]
+fn mismatch_shared_by_filter_and_mixed_language_resistor_follows_dc_sweep() {
+    let deck = "simulator lang=spectre
+parameters k=2
+statistics { mismatch { vary k dist=gauss std=.01 } }
+drive (in 0) vsource dc=1
+amp (out 0 in 0) svcvs numer=[1] denom=[1 1u] gain=k
+scan dc dev=drive start=1 stop=2 step=1
+simulator lang=spice
+R1 out 0 R={1000+k}";
+    let csv = deterministic("dcmatch", deck, &["--probe", "i(amp)"]);
+    assert_eq!(csv.lines().count(), 3);
+    for line in csv.lines().skip(1) {
+        let row: Vec<_> = line.split(',').collect();
+        let value = |i: usize| row[i].parse::<f64>().unwrap();
+        // I = -Vin * k / (1000 + k).
+        assert!(
+            (value(5) + value(0) * 10. / 1002_f64.powi(2)).abs() < 1e-12,
+            "{csv}"
+        );
+    }
+}
+
+#[test]
 fn diode_model_matches_native_breakdown_and_charge() {
     let spectre = "simulator lang=spectre
 parameters r=25Ohm
@@ -179,6 +335,22 @@ path (in out) resistor r=2";
         let deck = format!("{spectre}\n{card}\nends dc");
         assert_eq!(success(run("dc", &deck, &["--probe", "v(out)"])), expected);
     }
+}
+
+#[test]
+fn dc_override_replaces_spectre_device_values_once() {
+    let deck = "simulator lang=spectre
+vin (out 0) vsource dc=0
+s sweep dev=vin param=dc values=[0 2 1] {
+  op1 dc
+}";
+    let args = [
+        "--probe", "v(out)", "--source", "vin", "--start", "3", "--stop", "4", "--step", "1",
+    ];
+    assert_eq!(
+        success(run("dc", deck, &args)),
+        "source_value,v(out)\n3,3\n4,4\n"
+    );
 }
 
 #[test]
@@ -1438,6 +1610,28 @@ fn local_tables_must_close_before_the_enclosing_scope() {
 }
 
 #[test]
+fn mixed_spice_model_alter_matches_case_insensitively() {
+    let deck = "simulator lang=spectre
+simulator lang=spice
+V1 a 0 .7
+D1 a 0 dmod
+.MODEL DMOD D(IS=1p RS=1)
+simulator lang=spectre
+op1 dc
+raise alter mod=dmod param=rs value=100";
+    let current = |src: &str| success(run("dc", src, &["--probe", "i(v1)"]));
+    let expected = current(&deck.replace(".MODEL DMOD", ".model dmod"));
+    let values: Vec<_> = expected
+        .lines()
+        .skip(1)
+        .map(|l| l.split_once(',').unwrap().1)
+        .collect();
+    assert_eq!(values.len(), 2);
+    assert_ne!(values[0], values[1]);
+    assert_eq!(current(deck), expected);
+}
+
+#[test]
 fn spectre_alter_keeps_spice_model_and_patch_units_distinct() {
     let deck = "simulator lang=spectre
 simulator lang=spice
@@ -1620,6 +1814,59 @@ scan dc dev=drive start=v stop=v+1 lin=2";
     let ac = success(run("ac", deck, &["--probe", "v(out)"]));
     assert_eq!(ac.lines().count(), 2);
     assert!(ac.lines().nth(1).unwrap().starts_with("1,2000,2,"), "{ac}");
+}
+
+#[test]
+fn alter_reselects_conditional_analyses_before_filtering() {
+    let deck = "simulator lang=spectre
+parameters load=1k
+drive (out 0) vsource dc=1 mag=1
+r (out 0) resistor r=load
+first ac freq=1k
+change alter param=load value=3k
+bias dc
+if (load > 2k) { second ac freq=2k }";
+    let ac = success(run("ac", deck, &["--probe", "v(out)"]));
+    let rows: Vec<_> = ac.lines().skip(1).collect();
+    assert_eq!(rows.len(), 2, "{ac}");
+    assert!(rows[0].starts_with("0,1000,1,"), "{ac}");
+    assert!(rows[1].starts_with("1,2000,1,"), "{ac}");
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "alter,v(out)\n1,1\n"
+    );
+    let disabled = deck.replace("load > 2k", "load < 2k");
+    let ac = success(run("ac", &disabled, &["--probe", "v(out)"]));
+    assert_eq!(ac.lines().skip(1).collect::<Vec<_>>(), &rows[..1]);
+    let missing = disabled.replace("first ac freq=1k", "");
+    let result = run("ac", &missing, &["--probe", "v(out)"]);
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no matching analysis"));
+}
+
+#[test]
+fn alter_schedules_spice_four_with_its_transient() {
+    let deck = "simulator lang=spectre
+parameters f=1k
+drive (out 0) vsource type=sine ampl=1 freq=f
+first tran stop=2m maxstep=1u
+simulator lang=spice
+.four 1k v(out)
+simulator lang=spectre
+change alter param=f value=2k
+second tran stop=1m maxstep=1u
+simulator lang=spice
+.FOUR 2k v(out)";
+    let inherited = deck.replace("second tran stop=1m maxstep=1u", "");
+    for source in [deck, &inherited] {
+        let json = success(run("sim", source, &["--json-out", "-"]));
+        let frequencies: Vec<_> = json
+            .split(r#""fundamental_hz":"#)
+            .skip(1)
+            .map(|s| s.split(',').next().unwrap())
+            .collect();
+        assert_eq!(frequencies, ["1000", "2000"], "{json}");
+    }
 }
 
 #[test]
@@ -1987,6 +2234,30 @@ acm d acmatch freq=1k";
 }
 
 #[test]
+fn native_pz_resolves_hierarchical_outputs_relative_to_card_scope() {
+    let stage = "simulator lang=spectre
+subckt stage (in)
+  r (in mid) resistor r=1k
+  c (mid 0) capacitor c=1u
+ends";
+    let body = "excite (in 0) vsource dc=1
+i1 (in) stage";
+    let card = "roots (i1.mid 0) pz iprobe=excite";
+    let reference = deterministic(
+        "pz",
+        &format!("{stage}\n{body}"),
+        &["--source", "excite", "--probe", "v(i1.mid)"],
+    );
+    for deck in [
+        format!("{stage}\n{body}\n{card}"),
+        format!("{stage}\n{body}\nload (i1.mid 0) resistor r=1k\n{card}"),
+        format!("{stage}\nsubckt wrap (in)\n{body}\n{card}\nends\nx (a) wrap"),
+    ] {
+        assert_eq!(deterministic("pz", &deck, &[]), reference);
+    }
+}
+
+#[test]
 fn native_pz_uses_scoped_terminals_and_source() {
     let base = "simulator lang=spectre
 subckt stage (pin)
@@ -2146,6 +2417,30 @@ upper (rail out) leg
 lower (out 0) resistor r=1k";
 
 #[test]
+fn statistics_width_uses_operating_temperature() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+setup options temp=85
+statistics { process { vary bias dist=gauss std=temper*1m } }
+drive (out 0) vsource dc=bias";
+    let draws = |src: &str| mc(src, "v(out)", "process", "8", "2");
+    assert_eq!(draws(deck), draws(&deck.replace("temper*1m", "85m")));
+    let swept = format!("{deck}\ncorners sweep param=temp values=[45 65] {{\n op1 dc\n}}");
+    let reference = |t| draws(&deck.replace("temper*1m", &format!("{t}m")));
+    let expected = [45, 65]
+        .into_iter()
+        .flat_map(|t| {
+            reference(t)
+                .lines()
+                .skip(1)
+                .map(|line| format!("{t},{line}"))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(draws(&swept).lines().skip(1).collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn sampled_temperature_supersedes_options_without_losing_tnom() {
     let circuit = MATCH_DIVIDER.replace(
         "lower (out 0) resistor r=1k",
@@ -2180,6 +2475,53 @@ corners sweep param=temp values=[-10 85] {{
             "{command}"
         );
     }
+}
+
+#[test]
+fn dcmatch_skips_spice_mos1_in_osdi_instance_order() {
+    let library = zams_cli::env_compat::osdi_dir(None)
+        .unwrap()
+        .join("osdi/psp103.osdi");
+    if !library.is_file() {
+        return;
+    }
+    let deck = "simulator lang=spectre
+model simple mos1 type=n
+model nch psp103
+statistics { mismatch { vary dw dist=gauss std=1n } }
+subckt cell (d g) dw=0
+  device (d g 0 0) nch w=1u+dw l=1u
+ends cell
+vg (g 0) vsource dc=1
+vd (d 0) vsource dc=1
+simulator lang=spice
+Mfixed g g 0 0 simple w=1u l=1u
+simulator lang=spectre
+x (d g) cell
+other (g g 0 0) nch w=1u l=1u";
+    let report = |deck: &str| {
+        success(run(
+            "dcmatch",
+            deck,
+            &["--probe", "i(vd)", "--osdi", library.to_str().unwrap()],
+        ))
+    };
+    let reference = report(&deck.replace("Mfixed g g 0 0 simple w=1u l=1u", ""));
+    let sensitivity: f64 = reference
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(4)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(sensitivity.abs() > 0., "{reference}");
+    assert_eq!(report(deck), reference);
+    assert_eq!(
+        report(&deck.replace("mos1 type=n", "mos1 type=p")),
+        reference
+    );
 }
 
 #[test]
@@ -2246,6 +2588,137 @@ s sweep dev=bias param=dc values=[3 1] {
             assert_eq!(row.rsplit(',').next(), Some(expected));
         }
     }
+}
+
+#[test]
+fn mixed_spice_params_refreshes_structural_if_defaults() {
+    let deck = "simulator lang=spectre
+parameters gate=1
+if (gate) { load (out 0) resistor r=1k }
+simulator lang=spice
+.PARAMS pick=1
+simulator lang=spectre
+if (pick) { drive (out 0) vsource dc=5 } else { drive (out 0) vsource dc=2 }
+op1 dc";
+    let voltage = |src: &str| success(run("dc", src, &["--probe", "v(out)"]));
+    assert_eq!(voltage(deck), "v(out)\n5\n");
+    assert_eq!(
+        voltage(&deck.replace(".PARAMS pick=1", ".params pick=0")),
+        "v(out)\n2\n"
+    );
+}
+
+#[test]
+fn structural_calls_on_one_line_keep_the_selected_terminals() {
+    let deck = "simulator lang=spectre
+subckt leg (a b)
+ r (a b) resistor r=1k
+ends
+subckt sw (p q) sel=0
+ if (sel) { arm (p q) leg } else { arm (q 0) leg }
+ends
+bias (in 0) vsource dc=2
+a (in hi) sw sel=1
+b (in lo) sw sel=0
+load (hi 0) resistor r=1k
+pull (in lo) resistor r=3k
+op1 dc";
+    let dc = |probe| success(run("dc", deck, &["--probe", probe]));
+    assert_eq!(dc("v(hi)"), "v(hi)\n1\n");
+    assert_eq!(dc("v(lo)"), "v(lo)\n0.5\n");
+}
+
+#[test]
+fn structural_calls_reject_unknown_overrides() {
+    let deck = "simulator lang=spectre
+subckt cell (p)
+ parameters ratio=1
+ if (ratio > 1) { src (p 0) vsource dc=2 } else { src (p 0) vsource dc=1 }
+ends
+dut (out) cell rato=2
+op1 dc";
+    let probe = ["--probe", "v(out)"];
+    assert_dc_error(deck, 6, "unknown parameter rato on cell");
+    assert_eq!(
+        success(run("dc", &deck.replace("rato", "ratio"), &probe)),
+        "v(out)\n2\n"
+    );
+}
+
+#[test]
+fn structural_if_uses_the_same_process_draw_as_devices() {
+    let deck = "simulator lang=spectre
+parameters x=0 choice=2*x
+statistics { process { vary x dist=gauss std=1 } }
+observe (draw 0) vsource dc=x
+if (choice > 0) { drive (out 0) vsource dc=1 } else { drive (out 0) vsource dc=-1 }
+op1 dc";
+    let draws = samples(&mc(deck, "v(draw)", "process", "32", "1"));
+    let expected: Vec<_> = draws.iter().map(|x| x.signum()).collect();
+    assert!(expected.contains(&1.) && expected.contains(&-1.));
+    for mode in ["process", "all"] {
+        assert_eq!(samples(&mc(deck, "v(out)", mode, "32", "4")), expected);
+    }
+    assert_eq!(
+        samples(&mc(deck, "v(out)", "mismatch", "2", "1")),
+        [-1., -1.]
+    );
+
+    // Both rows take the same nominal arm, but the draw reverses its
+    // effect on the predicate when the sweep changes the polarity.
+    let swept = deck
+        .replace("choice=2*x", "polarity=1 choice=polarity*x")
+        .replace(
+            "op1 dc",
+            "s sweep param=polarity values=[1 -1] {\nop1 dc\n}",
+        );
+    let csv = mc(&swept, "v(out)", "process", "32", "2");
+    let outputs: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .map(|line| line.rsplit_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(
+        outputs,
+        expected
+            .iter()
+            .copied()
+            .chain(expected.iter().map(|x| -x))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn structural_if_tracks_operating_temperature() {
+    let branch = "if (temper > 100) { drive (out 0) vsource dc=5 }
+else { drive (out 0) vsource dc=2 }";
+    let probe = ["--probe", "v(out)"];
+    let dc = |body: &str| deterministic("dc", &format!("simulator lang=spectre\n{body}"), &probe);
+    assert_eq!(
+        dc(&format!(
+            "setup options temp=125\n{branch}
+s sweep param=temp values=[27 125 100] {{
+ op1 dc
+}}"
+        )),
+        "temp,v(out)\n27,2\n125,5\n100,2\n"
+    );
+    assert_eq!(
+        dc(&format!(
+            "{branch}\nop1 dc
+hot alter param=temp value=125
+cold alter param=temp value=27"
+        )),
+        "alter,v(out)\n0,2\n1,5\n2,2\n"
+    );
+    assert_eq!(
+        dc(&format!(
+            "if (temper < 30) {{ load (out 0) resistor r=1k }}
+setup options temp=125
+{branch}\nop1 dc"
+        )),
+        "v(out)\n5\n"
+    );
 }
 
 #[test]
@@ -2965,6 +3438,39 @@ response ac freq=100";
             success(run(command, &literal, &probe))
         );
     }
+}
+
+#[test]
+fn measurements_follow_the_active_language_for_scale_factors() {
+    let deck = "simulator lang=spectre
+parameters divisor=2
+vin (in 0) vsource mag=1
+load (in out) resistor r=1k
+cap (out 0) capacitor c=1n
+scan ac start=1m stop=1MHz dec=1
+.meas ac upper find vm(out) at=1M
+.MEASURE AC expr FIND VM(OUT) AT={2MHz/divisor}
+.measure ac lower find vm(out) at=1m
+simulator lang=spice
+.meas ac spice find vm(out) at=1M";
+    let output = run("ac", deck, &["--probe", "v(out)"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    success(output);
+    let value = |name: &str| {
+        stderr
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name} = ")))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(
+        (value("upper") - 1. / 1f64.hypot(std::f64::consts::TAU)).abs() < 1e-12,
+        "{stderr}"
+    );
+    assert_eq!(value("expr"), value("upper"));
+    assert_eq!(value("lower"), 1.);
+    assert_eq!(value("spice"), value("lower"));
 }
 
 #[test]

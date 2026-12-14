@@ -179,6 +179,40 @@ fn typed_floating_three_terminal_vccs_matches_builtin_exactly() {
 }
 
 #[test]
+fn typed_child_ground_formal_requires_a_connection() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "bias\nVbias rail 0 1\n.tran 1n 2n\n.end",
+    )
+    .unwrap();
+    let args = [SIM, &["--typed-vams", "load.vams"]].concat();
+    for name in ["gnd", "GND", "refnode"] {
+        let source = format!(
+            "module leaf(inout electrical p,{name});
+            analog I(p,{name}) <+ V(p,{name})/1000;
+            endmodule
+            module top(inout electrical rail); leaf u(.p(rail)); endmodule"
+        );
+        for omitted in [
+            source.clone(),
+            source.replace("analog", &format!("ground {name}; analog")),
+        ] {
+            fs::write(f.0.join("load.vams"), omitted).unwrap();
+            let run = f.run(&args);
+            let err = String::from_utf8(run.stderr).unwrap();
+            assert!(
+                !run.status.success() && err.contains("VAMS-TYPE001") && err.contains(name),
+                "{err}"
+            );
+        }
+        let connected = source.replace(".p(rail)", &format!(".p(rail),.{name}(gnd)"));
+        fs::write(f.0.join("load.vams"), connected).unwrap();
+        f.success(&args);
+    }
+}
+
+#[test]
 fn typed_sim_reports_unsupported_operator_at_its_source_line() {
     let f = Fixture::new();
     for (op, args, col) in [
@@ -712,6 +746,44 @@ fn ngspice_samples_the_accepted_follower_endpoints() {
 }
 
 #[test]
+fn ngspice_verifies_both_sides_of_an_accepted_switch_jump() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    for stop in [1, 2] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "switch
+V1 rail 0 1
+V2 gate 0 pwl(0 0 2 2)
+S1 rail out gate 0 sw1
+.model sw1 sw(ron=1k roff=1meg vt=0.75 vh=0.25)
+R1 out 0 1k
+.tran 0.125 {stop}"
+            ),
+        )
+        .unwrap();
+        let args = [
+            "sim",
+            "--netlist",
+            "bench.sp",
+            "--probe",
+            "v(out)",
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "trace.xwf2",
+        ];
+        f.success(&args);
+        let trace = fs::read(f.0.join("trace.xwf2")).unwrap();
+        f.success(&[&args[..], &["--verify-ngspice"]].concat());
+        assert_eq!(fs::read(f.0.join("trace.xwf2")).unwrap(), trace);
+    }
+}
+
+#[test]
 fn ngspice_nested_resistor_uses_inherited_nominal_temperature() {
     if !ngspice_available() {
         return;
@@ -952,9 +1024,7 @@ fn sim_rejects_invalid_tral_value() {
     assert!(String::from_utf8_lossy(&run.stderr).contains("--tral requires on or off"));
 }
 
-#[test]
-fn tral_modes_report_solver_work_and_exact_endpoint() {
-    let f = Fixture::new();
+fn build_mock_resistor(f: &Fixture) {
     let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
     assert!(Command::new("cc")
@@ -966,6 +1036,93 @@ fn tral_modes_report_solver_work_and_exact_endpoint() {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+fn phase_counters_match_profile_and_preserve_waveform() {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
+    let mut deck = String::from(
+        "Loaded transient\nVbias rail 0 PULSE(0 1 1n 10p 10p 1n 2n)\n.model load resistor\n",
+    );
+    for i in 0..36 {
+        deck.push_str(&format!(
+            "R{i} rail n{i} 1k\nN{i} n{i} 0 load\nC{i} n{i} 0 1p\n"
+        ));
+    }
+    deck.push_str(".tran 50p 4n\n.end\n");
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let base = [SIM, &["--osdi", "resistor.osdi"]].concat();
+    let csv = f.success(&base);
+    let args = [&base[..], &["--phase-counters"]].concat();
+    let report = f.success(&[&args[..], &["--threads", "1", "--json-out", "-"]].concat());
+    let profiled = f.run(
+        &[
+            &args[..],
+            &["--profile", "--threads", "20", "--json-out", "stats.json"],
+        ]
+        .concat(),
+    );
+    let log = String::from_utf8(profiled.stderr).unwrap();
+    assert!(profiled.status.success(), "{log}");
+    assert_eq!(csv.as_bytes(), profiled.stdout);
+    assert_eq!(report, fs::read_to_string(f.0.join("stats.json")).unwrap());
+    let doc = json::parse(&report);
+    let c = &doc["phase_counters"];
+    for (key, label) in [
+        ("newton_iterations", "newton_iterations="),
+        ("lu_factorizations", "sparse_factors="),
+        ("lu_refactorizations", "sparse_refactors="),
+    ] {
+        assert_eq!(
+            c[key].number(),
+            log_field(&log, label).parse::<f64>().unwrap()
+        );
+    }
+    assert!(c["newton_iterations"].number() > 0.);
+    assert!(c["lu_factorizations"].number() + c["lu_refactorizations"].number() > 0.);
+    assert!(c["lte_rejections"].number() <= log_field(&log, "rejected=").parse::<f64>().unwrap());
+    assert_eq!(
+        c["fill_in"].number(),
+        (c["factor_nnz"].number() - c["structural_nnz"].number()).max(0.)
+    );
+    let benchmark = f.run(&args);
+    assert!(benchmark.status.success());
+    assert_eq!(csv.as_bytes(), benchmark.stdout);
+    let counters = zams_cli::phase_counters::PhaseCounters::from_stderr(
+        &String::from_utf8(benchmark.stderr).unwrap(),
+    )
+    .unwrap();
+    assert!(report.contains(&counters.json()));
+}
+
+#[test]
+fn phase_counters_are_local_to_each_sweep_point() {
+    let f = Fixture::new();
+    let deck = "RC\nVbias rail 0 PULSE(0 1 1n 10p 10p 1n 2n)\nR1 rail out {r}\nC1 out 0 1p\n.tran 50p 4n\n.end";
+    let run = |params: &str| {
+        fs::write(
+            f.0.join("bench.sp"),
+            deck.replace("Vbias", &format!("{params}\nVbias")),
+        )
+        .unwrap();
+        f.success(&[SIM, &["--phase-counters", "--json-out", "-"]].concat())
+    };
+    let sweep = json::parse(&run(".step param r list 1000 5000"));
+    let points = sweep["runs"].array();
+    assert_eq!(points.len(), 2);
+    for (point, r) in points.iter().zip([1000, 5000]) {
+        let single = json::parse(&run(&format!(".param r={r}")));
+        let expected = single["phase_counters"]["lte_rejections"].number();
+        assert!(expected > 0.);
+        assert_eq!(point["phase_counters"]["lte_rejections"].number(), expected);
+    }
+}
+
+#[test]
+fn tral_modes_report_solver_work_and_exact_endpoint() {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
     fs::write(
         f.0.join("bench.sp"),
         DECK.replace("load_analog", "resistor"),
@@ -2536,6 +2693,110 @@ fn laplace_rejects_bad_laws_at_the_card_and_preserves_uic_diagnostic() {
 mod json;
 
 #[test]
+fn pvt_sim_forwards_noise_flicker_without_an_operand() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("corner.sp"),
+        "corner\nV1 x 0 1\nR1 x 0 1k\n.tran 1n 4n",
+    )
+    .unwrap();
+    let options = ["--noise-flicker", "--noise-fmax", "1g", "--probe", "v(x)"];
+    let direct = f.success(&[&["sim", "--netlist", "corner.sp"][..], &options].concat());
+    let sweep = f.success(&[&["pvt", "sim", "--corner", "TT=corner.sp"][..], &options].concat());
+    assert_eq!(sweep, format!("[TT]\n{direct}"));
+    let missing_fmax = f.run(&[
+        "pvt",
+        "sim",
+        "--corner",
+        "TT=corner.sp",
+        "--probe",
+        "v(x)",
+        "--noise-flicker",
+    ]);
+    assert!(!missing_fmax.status.success());
+    assert!(String::from_utf8_lossy(&missing_fmax.stderr).contains("require a noise fmax"));
+}
+
+#[test]
+fn pvt_sim_checks_outputs_with_only_the_transient_sweep_selected() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("corner.scs"),
+        "simulator lang=spectre
+parameters bias=1
+drive (out 0) vsource dc=bias
+scan sweep param=bias values=[1 2] {
+ op1 dc
+}
+timing sweep param=bias values=[3 4] {
+ t tran stop=10n step=1n
+}",
+    )
+    .unwrap();
+    let report = f.success(&[
+        "sim",
+        "--netlist",
+        "corner.scs",
+        "--probe",
+        "v(out)",
+        "--json-out",
+        "-",
+    ]);
+    f.success(&[
+        "pvt",
+        "sim",
+        "--corner",
+        "TT=corner.scs",
+        "--corner",
+        "SS=corner.scs",
+        "--probe",
+        "v(out)",
+        "--json-out",
+        "{corner}.json",
+    ]);
+    for file in ["TT.json", "SS.json"] {
+        assert_eq!(
+            fs::read_to_string(f.0.join(file)).unwrap().trim(),
+            report.trim()
+        );
+    }
+}
+
+#[test]
+fn pvt_sim_protects_pre_osdi_in_another_spectre_corner_before_launch() {
+    let f = Fixture::new();
+    fs::write(f.0.join("first.sp"), "first\nV1 x 0 1\n.tran 1n 4n").unwrap();
+    fs::write(
+        f.0.join("second.scs"),
+        "simulator lang=spice\npre_osdi \"TT.osdi\"\nV1 x 0 2\n.tran 1n 4n",
+    )
+    .unwrap();
+    let input = f.0.join("TT.osdi");
+    fs::write(&input, b"library").unwrap();
+    let run = f.run(&[
+        "pvt",
+        "sim",
+        "--corner",
+        "TT=first.sp",
+        "--corner",
+        "SS=second.scs",
+        "--jobs",
+        "1",
+        "--probe",
+        "v(x)",
+        "--json-out",
+        "{corner}.osdi",
+    ]);
+    assert!(!run.status.success());
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("PVT output would overwrite input"),
+        "{run:?}"
+    );
+    assert!(run.stdout.is_empty());
+    assert_eq!(fs::read(input).unwrap(), b"library");
+}
+
+#[test]
 fn pvt_sim_forwards_profile_and_keeps_json_stdout_parseable() {
     let f = Fixture::new();
     fs::write(f.0.join("corner.sp"), "corner\nV1 x 0 1\n.tran 1n 4n").unwrap();
@@ -2628,6 +2889,27 @@ fn compile_reports_an_unresolved_parameter_before_invoking_openvaf() {
         err.contains("cannot resolve default for parameter 'r_load'"),
         "{err}"
     );
+}
+
+#[test]
+fn typed_vams_negative_integer_power_matches_its_integer_quotient() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "integer power\nVbias rail 0 1\n.tran 1n 2n\n.end",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("load.vams"),
+        "module load(inout electrical rail);
+            localparam integer k = 2 ** -1;
+            analog I(rail) <+ k + (2 ** -1) + (2 ** -1) / 1;
+        endmodule",
+    )
+    .unwrap();
+    let trace = f.success(&[SIM, &["--typed-vams", "load.vams"]].concat());
+    let (_, current) = trace.lines().nth(1).unwrap().split_once(',').unwrap();
+    assert_eq!(current.parse::<f64>().unwrap(), 0.);
 }
 
 #[test]
@@ -2793,6 +3075,31 @@ printf '0 1\n1e-9 1\n2e-9 1\n' > wave.dat
     args.extend(["--probe", "v(x)", "--osdi-dir", ".", "--verify-ngspice"]);
     f.success(&args);
     fs::read_to_string(bin.join("reference.sp")).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn ngspice_verification_keeps_source_steps_out_of_parameters() {
+    let deck = verification_deck(
+        ".param vdd=9\nVdd rail 0 7\nVcopy copy 0 {vdd}\n.step Vdd list 1 2",
+        false,
+    )
+    .to_ascii_lowercase();
+    let params: Vec<_> = deck
+        .lines()
+        .filter(|l| l.starts_with(".param vdd="))
+        .collect();
+    assert_eq!(params, [".param vdd=9e0"], "{deck}");
+    assert!(
+        deck.lines()
+            .any(|l| l.starts_with("vdd rail 0 ") && l.contains("2e0")),
+        "{deck}"
+    );
+    let explicit = verification_deck(
+        ".param vdd=9\nVdd rail 0 7\nVcopy copy 0 {vdd}\n.step param vdd list 1 2",
+        false,
+    );
+    assert!(explicit.contains(".param vdd=2e0"), "{explicit}");
 }
 
 #[cfg(unix)]

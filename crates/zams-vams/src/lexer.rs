@@ -120,7 +120,8 @@ impl<'a> Lexer<'a> {
         Self {
             src,
             bytes: src.as_bytes(),
-            pos: 0,
+            // Skip a UTF-8 signature but retain byte offsets into the source.
+            pos: if src.starts_with('\u{feff}') { 3 } else { 0 },
             line: 1,
             col: 1,
             errors: Vec::new(),

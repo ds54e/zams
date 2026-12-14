@@ -433,6 +433,55 @@ fn opposite_terminal_motion_wakes_at_the_branch_voltage_radius() {
 }
 
 #[test]
+fn gear_lte_retry_refreshes_affine_charge() -> Result<()> {
+    let so = quadratic_capacitor("gear_retry");
+    let run = |osdi_workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(&so)? };
+        let gate = b.node("gate");
+        let h = 1e-9;
+        let dv = 1e-8;
+        b.voltage(
+            gate,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (256. * h, 256. * dv)]),
+        );
+        b.add_osdi_instance("capacitor", &[], &[], &[], &[gate, GROUND], 27.)?;
+        // A separate current ramp forces the fourth step to retry while
+        // the quadratic capacitor is still inside its affine trust region.
+        let pad = b.node("pad");
+        b.resistor(pad, GROUND, 1e3);
+        b.capacitor(pad, GROUND, 1e-12);
+        b.smooth_current(GROUND, pad, move |t| {
+            let u = (t / h - 3.).max(0.);
+            (1e-3 * u * u, 2e-3 * u / h)
+        });
+        let config = Config {
+            method: Method::Gear2,
+            initial_step: h,
+            max_step: h,
+            tral: Some(TralConfig::default()),
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        for _ in 0..3 {
+            sim.step(10. * h)?;
+        }
+        assert!(sim.tral_stats().latent_hits > 0);
+        assert_eq!(sim.stats.rejected, 0);
+        sim.step(10. * h)?;
+        assert!(sim.stats.lte_rejected > 0);
+        let v = sim.voltage(gate);
+        assert_eq!(sim.accepted_charge()[gate.0], 2f64.powi(-12) * v * v);
+        Ok((sim.trajectory_hash, sim.stats.lte_rejected))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    std::fs::remove_file(so).unwrap();
+    Ok(())
+}
+
+#[test]
 fn affine_charge_wakes_at_age_radius_and_final_sync() {
     let so = quadratic_capacitor("grounded");
     let dv = 2f64.powi(-13);

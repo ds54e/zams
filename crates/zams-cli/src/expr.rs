@@ -4,6 +4,8 @@ pub(crate) mod knots;
 use crate::{front::DrawKey, Result};
 pub(crate) use bounds::Bounds;
 
+pub(super) type NumberParser = fn(&str) -> Result<f64>;
+
 pub fn scalar(s: &str) -> Result<f64> {
     let x = if let Ok(x) = s.parse::<f64>() {
         x
@@ -142,11 +144,40 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     Table(std::sync::Arc<crate::devices::table::Table>, Box<Expr>),
 }
+
+#[derive(Clone, Copy)]
+enum EvalMode {
+    Literal,
+    // Zero lets the first tied guard choose the direction.
+    Derivative(f64),
+    Probe(f64),
+}
+
+impl EvalMode {
+    fn input(self, value: f64, slope: f64) -> (f64, f64) {
+        match self {
+            Self::Literal => (value, 0.),
+            Self::Derivative(_) => (value, slope),
+            Self::Probe(side) => {
+                let eps = f64::EPSILON.sqrt() * value.abs().max(1.);
+                (value + side * eps * slope, 0.)
+            }
+        }
+    }
+}
+
 impl Expr {
     pub fn parse(s: &str) -> Result<Self> {
         Self::parse_with_seed(s, None)
     }
     pub fn parse_with_seed(s: &str, seed: Option<DrawKey>) -> Result<Self> {
+        Self::parse_with_numbers(s, seed, scalar)
+    }
+    pub(super) fn parse_with_numbers(
+        s: &str,
+        seed: Option<DrawKey>,
+        number: NumberParser,
+    ) -> Result<Self> {
         let s = s.trim();
         let s = s
             .strip_prefix('\'')
@@ -155,6 +186,7 @@ impl Expr {
         let mut p = Parser {
             rest: s.trim(),
             seed,
+            number,
             draw: 0,
         };
         let e = p.expression(0)?;
@@ -314,8 +346,16 @@ impl Expr {
         }
         Ok(())
     }
-    // Evaluate the value and one column of its exact Jacobian (forward mode).
+    /// Evaluate comparisons literally, even at a discontinuity.
+    pub fn value(&self, x: &[f64], time: f64) -> f64 {
+        self.eval_side(x, time, 0., &|_| 0., EvalMode::Literal).0
+    }
+
+    // The value accompanying a derivative is local to its selected branch.
     pub fn eval(&self, x: &[f64], time: f64, col: usize) -> (f64, f64) {
+        if col == usize::MAX {
+            return (self.value(x, time), 0.);
+        }
         self.eval_path(x, time, 0., &|i| f64::from(i == col))
     }
 
@@ -326,22 +366,96 @@ impl Expr {
         dt: f64,
         seed: &impl Fn(usize) -> f64,
     ) -> (f64, f64) {
+        self.eval_side(x, time, dt, seed, EvalMode::Derivative(0.))
+    }
+
+    // With no enclosing direction, prefer a side that preserves the literal
+    // truth value. If neither does (an isolated equality), take the right limit.
+    fn guard(
+        &self,
+        x: &[f64],
+        time: f64,
+        dt: f64,
+        seed: &impl Fn(usize) -> f64,
+        side: f64,
+    ) -> (bool, f64) {
+        let eval = |e: &Self| e.eval_side(x, time, dt, seed, EvalMode::Derivative(side));
+        let probe = |direction| {
+            self.eval_side(x, time, dt, seed, EvalMode::Probe(direction))
+                .0
+                != 0.
+        };
+        // Probe only the predicate. Differentiate the chosen arm at the bias.
+        let probe_guard = || {
+            if side != 0. {
+                return (probe(side), side);
+            }
+            let literal = self.value(x, time) != 0.;
+            let (forward, backward) = (probe(1.), probe(-1.));
+            if forward == backward && forward == literal {
+                (literal, 0.)
+            } else if forward != literal && backward == literal {
+                (backward, -1.)
+            } else {
+                (forward, 1.)
+            }
+        };
+        let numeric = || (eval(self).0 != 0. || (side != 0. && probe(side)), side);
+        let Self::Op(op, lhs, rhs) = self else {
+            return numeric();
+        };
+        if matches!(op.as_str(), "&&" | "||") {
+            // Evaluate the entire predicate at one perturbed input per side.
+            return probe_guard();
+        }
+        if !matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=") {
+            return numeric();
+        }
+        let (a, da) = eval(lhs);
+        let (b, db) = eval(rhs);
+        let literal = compare(op, a, b);
+        if a != b {
+            return (literal, side);
+        }
+        if da == db {
+            // First-order data cannot distinguish x*x from zero at x=0.
+            return probe_guard();
+        }
+        if side != 0. {
+            return (compare(op, side * da, side * db), side);
+        }
+        if matches!(op.as_str(), "==" | "!=") {
+            return (!literal, 1.);
+        }
+        let forward = compare(op, da, db) == literal;
+        (literal, if forward { 1. } else { -1. })
+    }
+
+    fn eval_side(
+        &self,
+        x: &[f64],
+        time: f64,
+        dt: f64,
+        seed: &impl Fn(usize) -> f64,
+        mode: EvalMode,
+    ) -> (f64, f64) {
+        let eval = |e: &Self| e.eval_side(x, time, dt, seed, mode);
         match self {
             Self::Number(v) => (*v, 0.),
             Self::Table(table, input) => {
-                let (u, du) = input.eval_path(x, time, dt, seed);
+                let (u, du) = eval(input);
                 let (y, slope) = table.eval(u);
                 (y, slope * du)
             }
-            Self::Time => (time, dt),
-            Self::Input(i) => (x[*i], seed(*i)),
+            Self::Time => mode.input(time, dt),
+            Self::Input(i) => mode.input(x[*i], seed(*i)),
             Self::Neg(a) => {
-                let (v, d) = a.eval_path(x, time, dt, seed);
+                let (v, d) = eval(a);
                 (-v, -d)
             }
             Self::Op(op, a, b) => {
-                let (a, da) = a.eval_path(x, time, dt, seed);
-                let (b, db) = b.eval_path(x, time, dt, seed);
+                let (a, da) = eval(a);
+                let (b, db) = eval(b);
                 match op.as_str() {
                     "+" => (a + b, da + db),
                     "-" => (a - b, da - db),
@@ -365,35 +479,55 @@ impl Expr {
                     }
                     "&&" => (f64::from(a != 0. && b != 0.), 0.),
                     "||" => (f64::from(a != 0. || b != 0.), 0.),
-                    "==" => (f64::from(a == b), 0.),
-                    "!=" => (f64::from(a != b), 0.),
-                    "<" => (f64::from(a < b), 0.),
-                    ">" => (f64::from(a > b), 0.),
-                    "<=" => (f64::from(a <= b), 0.),
-                    ">=" => (f64::from(a >= b), 0.),
+                    "<" | ">" | "<=" | ">=" | "==" | "!=" => (f64::from(compare(op, a, b)), 0.),
                     _ => unreachable!(),
                 }
             }
+            Self::Call(name, args) if name == "if" => {
+                let (selected, branch) = match mode {
+                    EvalMode::Literal | EvalMode::Probe(_) => (eval(&args[0]).0 != 0., mode),
+                    EvalMode::Derivative(direction) => {
+                        let (selected, side) = args[0].guard(x, time, dt, seed, direction);
+                        (selected, EvalMode::Derivative(side))
+                    }
+                };
+                let arm = |test| &args[if test { 1 } else { 2 }];
+                let result = arm(selected).eval_side(x, time, dt, seed, branch);
+                // A tie can select an arm that is undefined at the bias.
+                // Fall back only when the literal predicate chose another arm.
+                if matches!(mode, EvalMode::Derivative(_))
+                    && (!result.0.is_finite() || !result.1.is_finite())
+                    && selected != (args[0].value(x, time) != 0.)
+                {
+                    return eval(arm(!selected));
+                }
+                result
+            }
             Self::Call(name, args) => {
-                let (a, d) = args[0].eval_path(x, time, dt, seed);
+                let (a, d) = eval(&args[0]);
                 match name.as_str() {
-                    "if" => args[if a != 0. { 1 } else { 2 }].eval_path(x, time, dt, seed),
                     "gauss" | "agauss" => {
-                        let (variation, dv) = args[1].eval_path(x, time, dt, seed);
-                        let (sigma, ds) = args[2].eval_path(x, time, dt, seed);
+                        let (variation, dv) = eval(&args[1]);
+                        let (sigma, ds) = eval(&args[2]);
                         if sigma <= 0. || variation <= 0. {
                             return (a, d);
                         }
                         // The draw is fixed at parse time. Only the relative
                         // spread in gauss scales with the nominal value.
-                        let draw = args[3].eval_path(x, time, dt, seed).0;
+                        let draw = eval(&args[3]).0;
                         let (scale, dscale) = if name == "gauss" { (a, d) } else { (1., 0.) };
                         let spread = scale * variation / sigma;
                         let dspread = (dscale * variation + scale * dv - spread * ds) / sigma;
                         (a + spread * draw, d + dspread * draw)
                     }
                     "max" | "min" => {
-                        let b = args[1].eval_path(x, time, dt, seed);
+                        let b = eval(&args[1]);
+                        if let (true, EvalMode::Derivative(side)) = (b.0 == a, mode) {
+                            let delta = side * (b.1 - d);
+                            if (name == "max" && delta > 0.) || (name == "min" && delta < 0.) {
+                                return (a, b.1);
+                            }
+                        }
                         if b.0.is_nan() || (name == "max" && b.0 > a) || (name == "min" && b.0 < a)
                         {
                             b
@@ -421,9 +555,23 @@ impl Expr {
         }
     }
 }
+
+fn compare(op: &str, a: f64, b: f64) -> bool {
+    match op {
+        "<" => a < b,
+        ">" => a > b,
+        "<=" => a <= b,
+        ">=" => a >= b,
+        "==" => a == b,
+        "!=" => a != b,
+        _ => unreachable!(),
+    }
+}
+
 struct Parser<'a> {
     rest: &'a str,
     seed: Option<DrawKey<'a>>,
+    number: NumberParser,
     draw: u64,
 }
 impl Parser<'_> {
@@ -501,7 +649,7 @@ impl Parser<'_> {
         if s.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
             let n = numeric_token_len(s);
             self.rest = &s[n..];
-            return Ok(Expr::Number(scalar(&s[..n])?));
+            return Ok(Expr::Number((self.number)(&s[..n])?));
         }
         let n = s
             .bytes()
@@ -634,6 +782,45 @@ fn extrema_propagate_domain_errors_in_either_operand() -> Result<()> {
             assert!(expr.eval(&[], 0., 0).0.is_nan(), "{func}({operands})");
             assert!(expr.constant_value().is_err());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_equal_slope_ties_probe_only_the_guard() -> Result<()> {
+    for op in [">", "<=", "<", ">=", "==", "!="] {
+        let selected = compare(op, 1., 0.);
+        let arms = if selected {
+            "time+time*time : 0"
+        } else {
+            "0 : time+time*time"
+        };
+        let formula = format!("time<=0 ? (time*time{op}0 ? {arms}) : time");
+        let expr = Expr::parse(&formula)?;
+        assert_eq!(expr.eval_path(&[], 0., 1., &|_| 0.), (0., 1.), "{formula}");
+    }
+    Ok(())
+}
+
+#[test]
+fn equality_fallback_checks_the_value_even_when_the_slope_is_finite() -> Result<()> {
+    // sqrt(-1) has a nonfinite value but a zero derivative with respect to time.
+    let expr = Expr::parse("time==0 ? 1+2*time : sqrt(-1)")?;
+    assert_eq!(expr.eval_path(&[], 0., 1., &|_| 0.), (1., 2.));
+    // Away from a tie the invalid arm is genuinely active.
+    assert!(expr.eval_path(&[], 1., 1., &|_| 0.).0.is_nan());
+    Ok(())
+}
+
+#[test]
+fn equality_ties_choose_the_branch_away_from_the_boundary() -> Result<()> {
+    for formula in [
+        "time==0 ? 0 : max(0,time)",
+        "time!=0 ? max(0,time) : 0",
+        "time<=0 ? (time!=0 ? min(0,time) : 0) : time",
+    ] {
+        let expr = Expr::parse(formula)?;
+        assert_eq!(expr.eval_path(&[], 0., 1., &|_| 0.), (0., 1.), "{formula}");
     }
     Ok(())
 }

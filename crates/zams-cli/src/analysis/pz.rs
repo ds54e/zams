@@ -184,6 +184,8 @@ pub(super) fn run(
         .or_else(|| card.and_then(|c| c.input.as_ref()));
     let mode = if flags.contains_key("--poles-only") || input.is_none() {
         Mode::Poles
+    } else if source.is_some() || flags.contains_key("--probe") {
+        Mode::Both
     } else {
         card.map_or(Mode::Both, |c| c.mode)
     };

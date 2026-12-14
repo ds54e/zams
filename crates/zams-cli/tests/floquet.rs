@@ -83,6 +83,15 @@ fn rejects_invalid_cells_seams_and_sweeps() {
 }
 
 #[test]
+fn options_can_precede_the_floquet_mode() {
+    let output = report(cli(&["--current-range", "50,250", "dll"]));
+    assert!(output.contains("floquet_threshold_uA="), "{output}");
+    // A mode spelling used as an option value is still an operand.
+    let deck = cli(&["--netlist", "ring"]);
+    assert!(String::from_utf8_lossy(&deck.stderr).contains("missing --period"));
+}
+
+#[test]
 fn sv_loop_thresholds_match_transient_and_sampled_filter_theory() {
     // With g = I*T/C in V and normalized tuning slopes, the DLL multiplier
     // is 1-g. The PLL's characteristic polynomial at -1 is 4-3g.

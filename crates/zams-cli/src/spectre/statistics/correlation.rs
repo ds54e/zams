@@ -303,7 +303,9 @@ impl Groups {
             }
             members.sort();
             let origin = graph[first].values().next().unwrap().1;
-            let lower = cholesky(&members, &graph).ok_or_else(|| {
+            let lower = cholesky(members.len(), |i, j| {
+                graph[&members[i]].get(&members[j]).map_or(0., |e| e.0)
+            }).ok_or_else(|| {
                 let names = members.iter().map(|(path, name)| if path.is_empty() {
                     name.clone()
                 } else {
@@ -343,28 +345,22 @@ impl Groups {
     }
 }
 
-fn cholesky(members: &[Member], graph: &Graph<'_>) -> Option<Vec<Vec<f64>>> {
-    let tol = 8. * f64::EPSILON * members.len() as f64;
-    let mut lower: Vec<Vec<f64>> = Vec::with_capacity(members.len());
-    for (i, member) in members.iter().enumerate() {
+pub(crate) fn cholesky(
+    n: usize,
+    off_diagonal: impl Fn(usize, usize) -> f64,
+) -> Option<Vec<Vec<f64>>> {
+    let corr = |i, j| if i == j { 1. } else { off_diagonal(i, j) };
+    let tol = 8. * f64::EPSILON * n as f64;
+    let mut lower: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for i in 0..n {
         // Perfectly correlated coordinates must share the same draw exactly.
         // Factoring the second row independently can leave a spurious pivot
         // of order sqrt(epsilon), even for identical correlation rows.
-        if let Some((j, sign)) = members[..i].iter().enumerate().find_map(|(j, m)| {
-            let cc = graph[member].get(m)?.0;
+        if let Some((j, sign)) = (0..i).find_map(|j| {
+            let cc = corr(i, j);
             (cc.abs() == 1.).then_some((j, cc))
         }) {
-            let corr = |a: &Member, b: &Member| {
-                if a == b {
-                    1.
-                } else {
-                    graph[a].get(b).map_or(0., |e| e.0)
-                }
-            };
-            if members
-                .iter()
-                .any(|m| (corr(member, m) - sign * corr(&members[j], m)).abs() > 1e-14)
-            {
+            if (0..n).any(|k| (corr(i, k) - sign * corr(j, k)).abs() > 1e-14) {
                 return None;
             }
             let mut row: Vec<_> = lower[j].iter().map(|v| sign * v).collect();
@@ -373,31 +369,26 @@ fn cholesky(members: &[Member], graph: &Graph<'_>) -> Option<Vec<Vec<f64>>> {
             continue;
         }
         let mut row = Vec::with_capacity(i + 1);
-        for j in 0..=i {
-            let mut residual = if i == j {
-                1.
-            } else {
-                graph[member].get(&members[j]).map_or(0., |e| e.0)
-            };
-            let other = if i == j { &row } else { &lower[j] };
+        for (j, other) in lower.iter().enumerate() {
+            let mut residual = corr(i, j);
             for (&a, &b) in row.iter().zip(other) {
                 residual -= a * b;
             }
-            let value = if i == j {
-                if residual < -tol {
-                    return None;
-                }
-                residual.max(0.).sqrt()
-            } else if lower[j][j] == 0. {
+            let value = if other[j] == 0. {
                 if residual.abs() > tol {
                     return None;
                 }
                 0.
             } else {
-                residual / lower[j][j]
+                residual / other[j]
             };
             row.push(value);
         }
+        let pivot = row.iter().fold(1., |r, v| r - v * v);
+        if pivot < -tol {
+            return None;
+        }
+        row.push(pivot.max(0.).sqrt());
         lower.push(row);
     }
     Some(lower)
@@ -547,7 +538,7 @@ impl<'a> Trial<'a> {
     pub(crate) fn draw(
         &self,
         name: &str,
-        path: Option<&str>,
+        instance: Option<(&str, f64)>,
         law: &Vary,
         nominal: f64,
         seed: DrawKey,
@@ -556,6 +547,7 @@ impl<'a> Trial<'a> {
         if self.rejected.get() {
             return Err("retry correlated vector".into());
         }
+        let (path, multiplier) = instance.map_or((None, 1.), |(p, m)| (Some(p), m));
         let (groups, base) = match path {
             Some(_) => (&self.plans().mismatch, seed.named("mismatch")),
             None => (&self.plans().process, seed.named("process")),
@@ -576,10 +568,10 @@ impl<'a> Trial<'a> {
                     scalar.correlate(peer, *cc);
                 }
             }
-            return law.draw(nominal, scalar, eval, |_| Ok(z));
+            return law.draw(nominal, multiplier, scalar, eval, |_| Ok(z));
         }
         let Some((vector, row)) = coordinate else {
-            return law.draw(nominal, scalar, eval, |limit| {
+            return law.draw(nominal, multiplier, scalar, eval, |limit| {
                 Ok(normal::truncated(scalar.uniform(), limit))
             });
         };
@@ -592,7 +584,7 @@ impl<'a> Trial<'a> {
             }
             .named(n)
         };
-        law.draw(nominal, scalar, eval, |limit| {
+        law.draw(nominal, multiplier, scalar, eval, |limit| {
             let mut draws = self.draws.borrow_mut();
             let draw = draws.entry(key(&vector.members[0]).0).or_default();
             if draw.values.is_empty() {

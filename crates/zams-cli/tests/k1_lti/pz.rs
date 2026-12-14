@@ -85,6 +85,27 @@ G3 0 y out 0 1";
 }
 
 #[test]
+fn readout_flags_override_port_card_root_selection() {
+    let bench = Bench::new("pz-readout");
+    let body = "all-pass\nVin in 0 1\nR1 in a 1k\nC1 a 0 1n\nE1 out in a in 2";
+    let both = replay(&bench, body, DRIVE);
+    assert!(both.contains("\"pole\"") && both.contains("\"zero\""));
+    for mode in ["pol", "zer"] {
+        let deck = format!("{body}\n.pz in 0 out 0 vol {mode}");
+        let selected = replay(&bench, &deck, &[]);
+        assert_eq!(selected.contains("\"pole\""), mode == "pol");
+        assert_eq!(selected.contains("\"zero\""), mode == "zer");
+        for flags in [&DRIVE[..2], &DRIVE[2..], DRIVE] {
+            assert_eq!(replay(&bench, &deck, flags), both);
+        }
+        assert_eq!(
+            replay(&bench, &deck, &[DRIVE, &["--poles-only"]].concat()),
+            replay(&bench, body, &["--poles-only"])
+        );
+    }
+}
+
+#[test]
 fn all_pass_and_miller_rhp_zeros() {
     let bench = Bench::new("pz-rhp");
     let filter = "R1 in a 1k\nC1 a 0 1n\nE1 out in a in 2";

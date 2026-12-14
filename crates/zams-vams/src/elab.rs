@@ -150,8 +150,17 @@ pub(crate) fn elaborate_inner(
                 connect_modules.insert(cm.name.clone(), cm);
             }
             TopItem::Module(m) => {
+                if let Some(first) = modules.insert(m.name.clone(), m) {
+                    return Err(vec![Diagnostic::error(
+                        "VAMS-ELAB011",
+                        m.span,
+                        format!(
+                            "duplicate module '{}' (first defined at line {})",
+                            m.name, first.span.line
+                        ),
+                    )]);
+                }
                 module_order.push(m.name.clone());
-                modules.insert(m.name.clone(), m);
             }
             TopItem::Nature(n) => {
                 nature_tolerances.insert(n.name.clone(), n.abstol);
@@ -343,6 +352,14 @@ struct NetType<'a> {
     discipline: Option<&'a str>,
     domain: SignalDomain,
     bit_range: Option<BitRange>,
+    port_dir: Option<PortDir>,
+}
+
+// A bare wrapper formal forwards its actual's type and direction. A
+// discipline declaration without a direction retains the inout default.
+fn endpoint_dir(port: &PortDecl) -> Option<PortDir> {
+    port.dir
+        .or_else(|| port.discipline.as_ref().map(|_| PortDir::Inout))
 }
 
 struct NetEndpoint<'a> {
@@ -393,13 +410,12 @@ impl<'a> ElabContext<'a> {
         let flat_prefix = flat_prefix.as_str();
         let top = hier_prefix == m.name;
         let local_prefix = if top { "" } else { flat_prefix };
-        // Preserve explicit port connections, including a formal called gnd.
-        // A local gnd and explicitly grounded nets are reference aliases.
+        // A child formal must follow its actual, even when declared ground.
+        // At the top level an explicit ground declaration defines the reference.
         for net in &m.nets {
             for name in &net.names {
-                if net.ground
-                    || (name.eq_ignore_ascii_case("gnd")
-                        && !m.ports.iter().any(|p| p.name == *name))
+                if (net.ground || name.eq_ignore_ascii_case("gnd"))
+                    && ((top && net.ground) || !m.ports.iter().any(|p| p.name == *name))
                 {
                     port_map.insert(name.clone(), "0".into());
                 }
@@ -488,6 +504,7 @@ impl<'a> ElabContext<'a> {
         // Local declarations take precedence, including at a crossing.
         for port in &m.ports {
             let net = nets.entry(port.name.clone()).or_default();
+            net.port_dir = endpoint_dir(port).or(net.port_dir);
             if let Some(disc) = &port.discipline {
                 net.discipline = Some(disc);
                 net.domain = SignalDomain::from_discipline(disc, self.custom_domains);
@@ -551,9 +568,18 @@ impl<'a> ElabContext<'a> {
             Ok(node)
         };
 
+        // All blocks of an instance append their contributions contiguously.
+        // Their starting offset identifies the instance even for repeated cells.
+        let instance = self.typed.as_ref().map_or(0, |ir| ir.contributions().len());
         for ab in &m.analog_blocks {
             let result = if let Some(ir) = &mut self.typed {
-                ir.lower_stmt(&ab.body, &analog_node, &mod_params, self.nature_tolerances)
+                ir.lower_stmt(
+                    &ab.body,
+                    instance,
+                    &analog_node,
+                    &mod_params,
+                    self.nature_tolerances,
+                )
             } else {
                 lower_stmt(
                     emit_scope,
@@ -574,7 +600,10 @@ impl<'a> ElabContext<'a> {
         // and an output receives it. Child directions already face the net.
         for port in &m.ports {
             let net = nets[&port.name];
-            let dir = match port.dir.unwrap_or(PortDir::Inout) {
+            let Some(dir) = net.port_dir else {
+                continue;
+            };
+            let dir = match dir {
                 PortDir::Input => PortDir::Output,
                 PortDir::Output => PortDir::Input,
                 PortDir::Inout => PortDir::Inout,
@@ -642,11 +671,13 @@ impl<'a> ElabContext<'a> {
                 }
                 net.bit_range = pd.bit_range.or(net.bit_range);
                 inherited.insert(pd.name.clone(), net);
-                let dir = pd.dir.unwrap_or(PortDir::Inout);
-                net_endpoints
-                    .entry(net_name.to_string())
-                    .or_default()
-                    .push(NetEndpoint { net, dir });
+                // Passing a net through an alias adds no local driver or load.
+                if let Some(dir) = endpoint_dir(pd) {
+                    net_endpoints
+                        .entry(net_name.to_string())
+                        .or_default()
+                        .push(NetEndpoint { net, dir });
+                }
                 let mapped_net = match resolve(net_name, span) {
                     Ok(node) => node,
                     Err(d) => {

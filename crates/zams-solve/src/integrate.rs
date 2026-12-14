@@ -1447,13 +1447,31 @@ impl Simulator {
             // BDF2 can cross zero near the tail of a decay even when both
             // samples are below VNTOL. Check a simultaneous rate reversal
             // against refinement before accepting that sign change.
+            // Device terminals can also chatter around ground at roundoff.
+            // Skip the probe only when state, charge and both rates are
+            // already below their respective absolute or LTE tolerances.
             if self.config.method == Method::Gear2 {
                 return opposed(self.x[i], end.x[i])
                     && c.differential(i)
-                    && rate_reverses(i, self.accepted.qdot[i], end.qdot[i]);
+                    && rate_reverses(i, self.accepted.qdot[i], end.qdot[i])
+                    && (!c.device_storage(i)
+                        || (end.x[i] - self.x[i]).abs()
+                            > c.storage_state_atol(i, self.config.atol)
+                        || (end.q[i] - self.accepted.q[i]).abs()
+                            > self.storage_tolerance(
+                                i,
+                                end.q[i].abs().max(self.accepted.q[i].abs()),
+                            )
+                        || self.accepted.qdot[i].abs().max(end.qdot[i].abs()) > c.flow_atol(i));
             }
             let delta = end.x[i] - self.x[i];
             let prior = self.x[i] - old.x[i];
+            // Both the coupled-charge test and the scalar test require
+            // either a state increment reversal or a rate reversal.
+            let (d0, d1) = (self.accepted.qdot[i], end.qdot[i]);
+            if !opposed(delta, prior) && !opposed(d0, d1) {
+                return false;
+            }
             let floor = c.storage_state_atol(i, self.config.atol)
                 + 64. * f64::EPSILON * self.x[i].abs().max(end.x[i].abs());
             if delta.abs() <= floor || !c.differential(i) {
@@ -1475,7 +1493,6 @@ impl Simulator {
                 // Diffusion charge can collapse to the reverse leakage floor.
                 // A stiff junction can then alternate large endpoint currents
                 // with negligible net charge. Confirm by refinement below.
-                let (d0, d1) = (self.accepted.qdot[i], end.qdot[i]);
                 if c.diffusion_row(i)
                     && delta.abs() > state_tol
                     && opposed(d0, d1)
@@ -1507,8 +1524,6 @@ impl Simulator {
             let chi = (delta - prior).abs() / (delta.abs() + prior.abs() + floor);
             // Opposing endpoint charge rates anticipate the first sawtooth after
             // a restart, before two alternating increments are available.
-            let d0 = self.accepted.qdot[i];
-            let d1 = end.qdot[i];
             let rate_floor = charge_roundoff(i) / h;
             let rate_chi = (d0 - d1).abs() / (d0.abs() + d1.abs() + rate_floor);
             let rate_reversal = rate_reverses(i, d0, d1);
@@ -1866,6 +1881,18 @@ impl Simulator {
         let with_history = charge_control
             && self.controller.charge_history.len() == 2
             && sample.truncation.is_some();
+        // A linear conductance ramp into a resistive load produces a curved
+        // pad voltage even with no stored charge. Trap/Gear use a chord on
+        // restart, so probe its midpoint before solving the full step.
+        let ramp_pads = c.drivers.iter().filter_map(|d| {
+            let i = d.pad.0;
+            if d.pad == crate::GROUND || c.differential(i) {
+                return None;
+            }
+            let [up, down] = d.slopes(t);
+            (up + down != 0.).then_some(i)
+        });
+        let mut ramp_mid = None;
         let mut middle_flow = None;
         let mut dense_rate = None;
         let (m, mut mid, last, report) = match method {
@@ -1902,6 +1929,14 @@ impl Simulator {
                 (GAMMA, mid, last, report)
             }
             Method::SpiceTrap | Method::Gear2 => {
+                if restart
+                    && self.config.adaptive
+                    && self.config.noise_seed().is_none()
+                    && ramp_pads.clone().next().is_some()
+                {
+                    ramp_mid = Some(tr(0.5)?.0);
+                    c.native_restore(&sample.native)?;
+                }
                 let (k, history): (f64, Vec<f64>) =
                     if let Some(old) = previous.filter(|_| method == Method::Gear2) {
                         let (k, back) = gear_coefficients(h, t - old.time);
@@ -2132,7 +2167,20 @@ impl Simulator {
                         (2. / 3.) * (h / self.config.max_step) * bend / tol,
                     )
                 });
-            let ports = ports.chain(launches).chain(junctions).chain(outputs);
+            // Bound interpolation error directly: a guard can cross inside
+            // one step, irrespective of the integrated charge error.
+            let pads = ramp_pads.map(|i| {
+                let sample = ramp_mid.as_ref().unwrap_or(&mid)[i];
+                let chord = first[i] + m * (last[i] - first[i]);
+                let tol = c.state_atol(i, self.config.atol)
+                    + self.config.rtol * first[i].abs().max(last[i].abs());
+                (LteKind::Algebraic, i, (sample - chord).abs() / tol)
+            });
+            let ports = ports
+                .chain(launches)
+                .chain(junctions)
+                .chain(outputs)
+                .chain(pads);
 
             if matches!(method, Method::SpiceTrap | Method::Gear2) || with_history {
                 // DD3 estimates Q'''/6 on this nonuniform charge history.
@@ -2716,6 +2764,7 @@ impl Simulator {
         if cap - end <= snap_tol {
             end = cap;
         }
+        let mut sync_tral = false;
         let mut force_restart = false;
         let mut predict = true;
         let mut bracket = None::<(f64, f64)>;
@@ -2754,7 +2803,8 @@ impl Simulator {
                     && image
                         .is_none_or(|im| im.anchors.iter().flatten().all(|a| a.step == im.step));
                 if !moving {
-                    self.circuit.begin_tral(image, end, end == limit);
+                    self.circuit
+                        .begin_tral(image, end, sync_tral || end == limit);
                 }
             }
             let trial = self.trial(end, method, force_restart, predict, &device_noise);
@@ -2897,6 +2947,10 @@ impl Simulator {
                 }
                 end = retry_end;
                 self.stats.rejected += 1;
+                // Shrinking the step cannot resolve a change from affine
+                // to exact charge. Wake dormant models and repair their
+                // history on the retry before testing the Gear stencil.
+                sync_tral = method == Method::Gear2;
                 self.stats.lte_rejected += 1;
                 self.stats.rejection_reasons.lte += 1;
                 bracket = None;

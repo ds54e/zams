@@ -26,6 +26,9 @@ fn constant(expr: &Expr, values: &Values) -> Result<f64> {
         Expr::Ident(s, _) => *values
             .get(s)
             .ok_or_else(|| error(format!("unknown constant {s}")))?,
+        Expr::Call { name, args, .. } if name == "sqrt" && args.len() == 1 => {
+            constant(&args[0], values)?.sqrt()
+        }
         Expr::Unary { op, expr, .. } => {
             let v = constant(expr, values)?;
             match op {
@@ -91,13 +94,30 @@ fn voltage_guard<'a>(expr: &'a Expr, params: &Values) -> Result<(&'a str, &'a st
             Ok((n, p, -level))
         }
         Expr::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (guard, value) = if let Ok(value) = constant(lhs, params) {
+                (rhs, value)
+            } else {
+                (lhs, constant(rhs, params)?)
+            };
+            let (p, n, offset) = voltage_guard(guard, params)?;
+            Ok((p, n, offset - value))
+        }
+        Expr::Binary {
             op: BinaryOp::Sub,
             lhs,
             rhs,
             ..
         } => {
             if let (Expr::Branch(a), Expr::Branch(b)) = (lhs.as_ref(), rhs.as_ref()) {
-                if a.kind == AccessKind::Voltage && b.kind == AccessKind::Voltage && a.n == b.n {
+                if a.kind == AccessKind::Voltage
+                    && b.kind == AccessKind::Voltage
+                    && a.n.as_deref().unwrap_or("0") == b.n.as_deref().unwrap_or("0")
+                {
                     return Ok((&a.p, &b.p, 0.));
                 }
             }
@@ -248,11 +268,13 @@ pub fn bind_parsed_driver(
     let mut locals = BTreeMap::new();
     for net in nets.iter().filter(|net| net.discipline == "electrical") {
         for name in &net.names {
-            if !ports.iter().any(|port| port.name == *name)
+            if net.ground {
+                locals.insert(name.as_str(), Some(GROUND));
+            } else if !ports.iter().any(|port| port.name == *name)
                 && name != "0"
                 && !name.eq_ignore_ascii_case("gnd")
             {
-                locals.insert(name.as_str(), None);
+                locals.entry(name.as_str()).or_insert(None);
             }
         }
     }

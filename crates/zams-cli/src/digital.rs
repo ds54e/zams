@@ -98,8 +98,7 @@ pub(super) enum BoundaryRun {
         /// Xezim preprocessing can strip effective time units. Check these modules
         /// against the diagnostics from compiling the shared harness image.
         check_timescales: Vec<String>,
-        // Original include root when the DUT was lowered into scratch.
-        include_dir: Option<PathBuf>,
+        include_args: Vec<OsString>,
         vpi: Option<PathBuf>,
     },
 }
@@ -167,6 +166,28 @@ impl DigitalBackend {
         })
     }
 
+    /// Share the original source directory and search order across port
+    /// validation and compilation, even for a DUT rewritten into scratch.
+    pub(super) fn include_args(&self, source: &Path, dirs: &[PathBuf]) -> Result<Vec<OsString>> {
+        let mut args = Vec::new();
+        match self {
+            // Without relative includes, a header in the caller's working
+            // directory can shadow a sibling of the including file.
+            Self::Icarus(_) => args.push("-grelative-include".into()),
+            Self::Xezim(_) => (),
+            Self::Cmd(_) if dirs.is_empty() => return Ok(args),
+            Self::Cmd(_) => return Err("--sv-include requires the icarus or xezim backend".into()),
+        }
+        for dir in source
+            .parent()
+            .into_iter()
+            .chain(dirs.iter().map(PathBuf::as_path))
+        {
+            args.extend(["-I".into(), dir.as_os_str().to_owned()]);
+        }
+        Ok(args)
+    }
+
     pub(super) fn prepare(
         &self,
         dir: Scratch,
@@ -176,7 +197,12 @@ impl DigitalBackend {
     ) -> Result<PreparedSv> {
         let mut args: Vec<OsString> = vec!["-s".into(), top.into()];
         let vpi = match &boundary {
-            Some(BoundaryRun::Harness { vpi, .. }) => vpi.as_ref(),
+            Some(BoundaryRun::Harness {
+                vpi, include_args, ..
+            }) => {
+                args.extend_from_slice(include_args);
+                vpi.as_ref()
+            }
             _ => None,
         };
         let mut harness_modules = None;
@@ -199,12 +225,8 @@ impl DigitalBackend {
                     BoundaryRun::Harness {
                         stop_fs,
                         check_timescales,
-                        include_dir,
                         ..
                     } => {
-                        if let Some(dir) = include_dir {
-                            args.extend(["-I".into(), dir.as_os_str().to_owned()]);
-                        }
                         harness_modules = Some(check_timescales);
                         stop_fs / 1_000_000 + 1
                     }

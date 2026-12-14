@@ -9,6 +9,10 @@ fn run_sv(sv: &str, options: &[&str]) -> Output {
 }
 
 fn forall(sv: &str) -> Command {
+    with_inputs(sv, "pin")
+}
+
+fn with_inputs(sv: &str, inputs: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
     cmd.current_dir(env!("CARGO_MANIFEST_DIR")).args([
         "forall",
@@ -19,7 +23,7 @@ fn forall(sv: &str) -> Command {
         "--rail",
         "vdd",
         "--inputs",
-        "pin",
+        inputs,
         "--output",
         "cmp",
         "--threshold",
@@ -93,6 +97,53 @@ fn partial_line_before_check_preserves_failures() {
 }
 
 #[test]
+fn input_list_trims_whitespace_around_each_node() {
+    let simulate = |inputs| {
+        let out = with_inputs("tests/forall/rounding.sv", inputs)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    assert_eq!(simulate(" pin , aux "), simulate("pin,aux"));
+}
+
+#[test]
+fn independent_mask_accepts_one_optional_hex_prefix() {
+    let expected = run(&["--independent-mask", "1"]);
+    assert!(expected.status.success());
+    for mask in ["0X1", "0x1"] {
+        let out = run(&["--independent-mask", mask]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, expected.stdout);
+    }
+    for mask in ["0x0x1", "0X0x1", "0x0X1"] {
+        let out = run(&["--independent-mask", mask]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{mask}");
+    }
+}
+
+#[test]
+fn por_cannot_reuse_an_input_output_or_rail() {
+    for node in ["pin", "CMP", "VDD", "v(PIN)", "V(cmp,0)", "V(vdd,por)"] {
+        let out = run(&["--por", node, "--por-window", "0.4,0.8"]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{node}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("duplicate boundary"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
 fn por_voltage_node_is_case_insensitive() {
     let simulate = |node| {
         let out = run(&["--por", node, "--por-window", "0.4,0.8"]);
@@ -103,7 +154,7 @@ fn por_voltage_node_is_case_insensitive() {
         );
         out.stdout
     };
-    assert_eq!(simulate("VDD"), simulate("vdd"));
+    assert_eq!(simulate("POR"), simulate("por"));
 }
 
 #[test]
@@ -186,6 +237,9 @@ fn dotted_boundary_and_por_names_share_the_same_physical_world() {
     let bad = simulate("x.1.c.mp", "x%2e1.c%2emp", "x.1.p.or");
     assert!(!bad.status.success() && bad.stdout.is_empty());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("duplicate boundary"));
+    let bad = simulate("x.1.p.in", "x.1.c.mp", "x%2e1.p%2ein");
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("duplicate boundary"));
 }
 
 #[test]
@@ -196,7 +250,7 @@ fn por_voltage_expressions_sample_a_moving_reference() {
             &["--por", por, "--por-window", "0.4,0.8"],
         )
     };
-    for (por, expected) in [("V(VDD)", 3), ("v(vdd,0)", 3), ("V(vdd, CMP)", 2)] {
+    for (por, expected) in [("V(POR)", 3), ("v(por,0)", 3), ("V(por, CMP)", 2)] {
         let out = sample(por);
         assert!(
             out.status.success(),
@@ -210,11 +264,11 @@ fn por_voltage_expressions_sample_a_moving_reference() {
         }
     }
     for invalid in [
-        "V(vdd,)",
-        "v(vdd,vdd)",
-        "v(vdd,missing)",
-        "v(vdd,cmp,0)",
-        "i(vdd)",
+        "V(por,)",
+        "v(por,por)",
+        "v(por,missing)",
+        "v(por,cmp,0)",
+        "i(por)",
     ] {
         let out = sample(invalid);
         assert!(!out.status.success() && out.stdout.is_empty(), "{invalid}");

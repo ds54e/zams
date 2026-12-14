@@ -848,6 +848,43 @@ fn limiter_history_changes_a_after_b_and_replays_from_snapshot() {
 }
 
 #[test]
+fn mapped_transient_matches_local_bias_and_replays_limiter_bits() {
+    let mut a = builder("diode").setup(300., &[0, 1], 2).unwrap();
+    let start = a.snapshot();
+    let mut run = |mapped| {
+        a.restore(&start).unwrap();
+        let mut trace = Vec::new();
+        for (i, voltage) in [0.9, 0.5, -0., 0.75, 0.8].into_iter().enumerate() {
+            let flags = ANALYSIS_TRAN | if i == 2 { 0 } else { ENABLE_LIM };
+            let time = i as f64 * 1e-12;
+            let jac = i % 2 == 0;
+            let out = if mapped {
+                a.eval_dae_mapped(&[0., 1., voltage], &[2, 0], time, flags, 1e-12, jac)
+            } else {
+                a.eval_dae_with_gmin(&[voltage, 0.], time, flags, 1e-12, jac)
+            };
+            trace.extend(fingerprint(out.unwrap()));
+            let image = a.snapshot();
+            trace.extend(
+                image
+                    .state_values()
+                    .iter()
+                    .chain(image.prev_solve())
+                    .map(|v| v.to_bits()),
+            );
+        }
+        trace
+    };
+    assert_eq!(run(false), run(true));
+    for rows in [&[0][..], &[0, 2]] {
+        assert!(
+            a.eval_dae_mapped(&[0.; 2], rows, 0., ANALYSIS_TRAN, 0., true)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn alternating_stateful_timelines_replay_bit_exactly() {
     let mut a = mos(5., 1, &[0, 1, 2, 3]);
     assert!(matches!(a.purity_report().purity, Purity::Stateful { .. }));

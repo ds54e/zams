@@ -112,7 +112,7 @@ struct Bindings<'a> {
     path: &'a str,
     trial: &'a Trial<'a>,
     draw_process: bool,
-    draw_mismatch: bool,
+    mismatch_multiplier: Option<f64>,
     active: BTreeSet<String>,
 }
 impl Bindings<'_> {
@@ -150,7 +150,7 @@ impl Bindings<'_> {
             let path = self.path;
             let trial = self.trial;
             let draw_process = self.draw_process && binding.process.as_deref() != Some(name);
-            let draw_mismatch = self.draw_mismatch;
+            let multiplier = self.mismatch_multiplier;
             let mut width = |rhs: &str| constant(rhs, None, &mut |k| Ok(self.get(k)?.value));
             if let Some(law) = laws.process.as_ref().filter(|_| draw_process) {
                 binding.value = trial.draw(name, None, law, binding.value, key, &mut width)?;
@@ -159,9 +159,9 @@ impl Bindings<'_> {
             if laws.process.is_some() || binding.process.is_none() {
                 binding.process = Some(name.to_owned());
             }
-            if let Some(law) = laws.mismatch.as_ref().filter(|_| draw_mismatch) {
+            if let (Some(law), Some(m)) = (&laws.mismatch, multiplier) {
                 binding.value =
-                    trial.draw(name, Some(path), law, binding.value, key, &mut width)?;
+                    trial.draw(name, Some((path, m)), law, binding.value, key, &mut width)?;
             }
         }
         Ok(binding)
@@ -273,7 +273,7 @@ impl Expansion<'_> {
                 .or_default()
                 .extend(targets.iter().map(|n| (*n).clone()));
         }
-        let binder = |mut env: ProcessValues, draw_mismatch| {
+        let binder = |mut env: ProcessValues, draw_mismatch: bool| {
             for name in targets
                 .iter()
                 .copied()
@@ -292,7 +292,7 @@ impl Expansion<'_> {
                 path: &scope.path,
                 trial,
                 draw_process: trial.variation != Variation::Mismatch,
-                draw_mismatch,
+                mismatch_multiplier: draw_mismatch.then_some(scope.multiplier),
                 active: Default::default(),
             }
         };
@@ -340,13 +340,31 @@ impl Expansion<'_> {
     }
 }
 
+// Structural selection happens before hierarchy expansion. Use the same
+// trial and draw identities as render(), but expose only coordinates and
+// varied bindings so derived parameters follow the selected declarations.
+pub(crate) fn sampled_overrides(
+    defaults: &Defs,
+    coordinates: &Env,
+    seed: DrawKey,
+    trial: &Trial,
+) -> Result<Env> {
+    let mut scope = Scope::point(coordinates.clone());
+    let mut expansion = Expansion {
+        seed,
+        ..Default::default()
+    };
+    expansion.bind_statistics(&mut scope, defaults, trial, None)?;
+    Ok(scope.overrides)
+}
+
 pub(crate) fn sample_hierarchy(
-    layout: &crate::spectre::sampling::Layout,
+    layout: &crate::spectre::sampling::Hierarchy,
     coordinates: Env,
     key: DrawKey,
     trial: Option<&Trial>,
 ) -> Result<Vec<SpiceLine>> {
-    let root = Block::read(&mut layout.hierarchy.iter(), None)?;
+    let root = Block::read(&mut layout.lines.iter(), None)?;
     let mut expansion = Expansion {
         seed: key,
         statistics: trial,

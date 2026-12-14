@@ -51,6 +51,9 @@ A .meas tran or .four deck can run without --probe. Results also appear in --jso
   --tral on|off        Enable transient device latency (default on)
   --threads N          Analog solver worker budget, 1..20 (default 1)
   --profile            Report initialization and transient stage times and trajectory hash on stderr
+  --phase-counters     Include transient phase_counters per run in JSON, or on stderr without
+                       --json-out. Counts OSDI Newton iterations, cached sparse LU factors and refactors,
+                       last-step fill-in (extra factor nonzeros) and LTE rejections.
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load an already compiled model alongside deck libraries
   --verify-ngspice     Compare every emitted sample with ngspice
@@ -88,6 +91,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--tral",
             "--threads",
             "--profile",
+            "--phase-counters",
             "--json-out",
             "--verify-ngspice",
             "--atol",
@@ -347,7 +351,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 m.sample(0., |n| sim.voltage(n));
             }
         }
-        let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
         let mut pending = checkpoint::Pending::new(
             checkpoint.as_deref(),
             flags.get("--save-at").map(String::as_str),
@@ -422,6 +425,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             if let Some(r) = &mut reference {
                 compare(time, values, r.sample_side(time, incoming)?)?;
             } else if let Some((file, _)) = &mut staged {
+                // Accepted rows at a discontinuity are emitted in order:
+                // incoming first, then the settled value at the same time.
+                if let Some((previous, side)) = times.last_mut() {
+                    if *previous == time && time > 0. {
+                        *side = true;
+                    }
+                }
                 times.push((time, incoming));
                 for value in values {
                     file.write_all(&value.to_le_bytes())?;
@@ -463,13 +473,26 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             last_sample = Some(sim.time);
         }
+        let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
+        let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
         // Sample the solver's accepted trajectory without forcing a Newton step at
         // each print time (which can fall just before a source breakpoint).
         // Equivalent decimal and computed print intervals can differ by an
         // ulp. Use the closing cell's value consistently, including on replay.
         let print_time = |index: u64, sim: &Simulator| {
-            sim.config
-                .noise_sample_time(deck.tran_start + dt * index as f64)
+            let time = sim
+                .config
+                .noise_sample_time(deck.tran_start + dt * index as f64);
+            // A decimal TD and the product index * dt can round to adjacent
+            // floats. Select the edge before deciding which step owns the row.
+            let i = jumps.partition_point(|&td| td < time);
+            if let Some(&td) = jumps.get(i).filter(|&&td| td <= time.next_up()) {
+                td
+            } else if i > 0 && jumps[i - 1] == time.next_down() {
+                jumps[i - 1]
+            } else {
+                time
+            }
         };
         // A rounded tstop just past a cell boundary can leave a one-ulp
         // final step. Keep the requested label and sample the closing cell.
@@ -494,18 +517,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             index = lo;
         }
-        let initial_counts = profile.then(|| {
+        let export_counters = flags.contains_key("--phase-counters");
+        let initial_counts = (profile || export_counters).then(|| {
             (
                 sim.circuit.newton_timing(),
                 sim.circuit.sparse_calls(),
                 sim.stats.accepted,
                 sim.stats.rejected,
+                sim.stats.lte_rejected,
             )
         });
         let ((), transient) = timed(profile, "transient", || {
             advance(
                 &mut sim,
-                &deck,
+                stop,
+                &jumps,
                 &resistances,
                 &mut measurements,
                 |sim, step, measurements, landing| {
@@ -584,25 +610,43 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 },
             )
         })?;
-        if let Some(elapsed) = transient {
-            let (init, (f0, r0), accepted, rejected) = initial_counts.unwrap();
+        let mut counters = String::new();
+        if let Some((init, (f0, r0), accepted, rejected, lte)) = initial_counts {
             let stats = sim.circuit.newton_timing();
             let (f, r) = sim.circuit.sparse_calls();
-            eprintln!(
-                "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
-                sim.stats.accepted - accepted,
-                sim.stats.rejected - rejected,
-                stats.newton_iters_total() - init.newton_iters_total(),
-                stats.osdi_residual_evals - init.osdi_residual_evals,
-                stats.chord_solves - init.chord_solves,
-                f - f0,
-                r - r0,
-            );
-            eprintln!(
-                "sim threads={workers} transient_s={:.9} trajectory_hash={:016x}",
-                elapsed.as_secs_f64(),
-                sim.trajectory_hash
-            );
+            let linear = sim.stats.last_linear;
+            let counts = zams_cli::phase_counters::PhaseCounters {
+                newton_iterations: stats.newton_iters_total() - init.newton_iters_total(),
+                lu_factorizations: f - f0,
+                lu_refactorizations: r - r0,
+                structural_nnz: linear.structural_nnz,
+                factor_nnz: linear.factor_nnz,
+                lte_rejections: sim.stats.lte_rejected - lte,
+            };
+            if export_counters {
+                if json.is_some() {
+                    write!(counters, r#","phase_counters":{}"#, counts.json())?;
+                } else {
+                    eprintln!("phase_counters={}", counts.json());
+                }
+            }
+            if let Some(elapsed) = transient {
+                eprintln!(
+                    "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
+                    sim.stats.accepted - accepted,
+                    sim.stats.rejected - rejected,
+                    counts.newton_iterations,
+                    stats.osdi_residual_evals - init.osdi_residual_evals,
+                    stats.chord_solves - init.chord_solves,
+                    counts.lu_factorizations,
+                    counts.lu_refactorizations,
+                );
+                eprintln!(
+                    "sim threads={workers} transient_s={:.9} trajectory_hash={:016x}",
+                    elapsed.as_secs_f64(),
+                    sim.trajectory_hash
+                );
+            }
         }
         let t_last = verify_endpoint(last_sample, stop)?;
 
@@ -685,7 +729,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 ""
             };
             reports.push(format!(
-                "{{{schema}\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{measures}{four}}}"
+                "{{{schema}\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{counters}{measures}{four}}}"
             ));
         }
         eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
@@ -764,9 +808,25 @@ pub(super) enum Landing {
     ModulationJump,
 }
 
-pub(super) fn advance(
+pub(super) fn prepare_transient(
     sim: &mut Simulator,
     deck: &LoadedDeck,
+    resistances: &crate::devices::resistance::Resistances,
+) -> Result<Vec<f64>> {
+    // The initial measurement and accepted-grid row retain the clamped DC
+    // bias. Release at fixed charge and flux before constructing the first
+    // dense step or taking the Fourier replay snapshot at t=0+.
+    if sim.time == 0. && !deck.ic.is_empty() {
+        sim.jump()?;
+        resistances.check(sim.time, &sim.x)?;
+    }
+    crate::measure::modulation_jumps(deck)
+}
+
+pub(super) fn advance(
+    sim: &mut Simulator,
+    stop: f64,
+    jumps: &[f64],
     resistances: &crate::devices::resistance::Resistances,
     readings: &mut [crate::measure::Reading],
     mut observe: impl FnMut(
@@ -776,18 +836,9 @@ pub(super) fn advance(
         Landing,
     ) -> Result<()>,
 ) -> Result<()> {
-    let (_, stop) = deck.tran.ok_or("missing .tran")?;
-    let jumps = crate::measure::modulation_jumps(deck)?;
-    // The initial measurement and accepted-grid row retain the clamped DC
-    // bias. Release at fixed charge and flux before constructing the first
-    // dense step, so both its stage and its left endpoint describe t=0+.
-    if sim.time == 0. && !deck.ic.is_empty() {
-        sim.jump()?;
-        resistances.check(sim.time, &sim.x)?;
-    }
     while sim.time < stop {
         let (step, jump) =
-            crate::measure::transient_step(sim, stop, &jumps, readings, |sim, part, readings| {
+            crate::measure::transient_step(sim, stop, jumps, readings, |sim, part, readings| {
                 observe(sim, part, readings, Landing::Replay)
             })?;
         resistances.check_endpoint(sim, &step)?;
@@ -913,22 +964,6 @@ fn ng_waveform(
     if let Some(temp) = deck.options.get("temp") {
         writeln!(body, ".temp {temp}")?;
     }
-    for (name, v) in &deck.coordinates {
-        if cards.rows.as_ref().and_then(|r| r.name.as_ref()) == Some(name) {
-            continue;
-        }
-        if name == "alter"
-            && (!cards.control_runs.is_empty()
-                || cards.lines.iter().any(|l| {
-                    crate::cards::split(&l.text)
-                        .0
-                        .eq_ignore_ascii_case(".alter")
-                }))
-        {
-            continue;
-        }
-        writeln!(body, ".param {name}={v:e}")?;
-    }
     if let Some(rc) = &deck.parasitics {
         let mut file = io::BufWriter::new(fs::File::create(scratch.0.join("parasitics.inc"))?);
         rc.write_spice(&mut file)?;
@@ -938,7 +973,15 @@ fn ng_waveform(
     let (dt, mut stop) = deck.tran.ok_or("missing .tran")?;
     // Include the effective .meas and .four limits as well as explicit TMAX.
     let mut config = sim.config.clone();
-    let jumps = crate::measure::modulation_jumps(deck)?;
+    let mut jumps = crate::measure::modulation_jumps(deck)?;
+    // Switches and line arrivals are known only after the accepted run.
+    jumps.extend(
+        accepted
+            .iter()
+            .filter_map(|&(t, incoming)| incoming.then_some(t)),
+    );
+    jumps.sort_by(f64::total_cmp);
+    jumps.dedup();
     let mut edges = Vec::new();
     if !jumps.is_empty() {
         limit_measurement_step(&mut config, &sim.circuit);

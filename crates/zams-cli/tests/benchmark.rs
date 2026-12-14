@@ -90,6 +90,47 @@ fn published_benchmark_instructions_match_template_and_verify() {
 }
 
 #[test]
+fn predictive_phase_counters_follow_the_benchmark_flag() {
+    let bench = Bench::new();
+    bench.script(
+        "zams",
+        r#"case "$1" in
+            dc|sim) exec "$REAL_ZAMS" "$@" ;;
+            *) exit 1 ;;
+        esac"#,
+    );
+    for enabled in [false, true] {
+        let mut command = bench.command();
+        if enabled {
+            command.arg("--phase-counters");
+        }
+        let out = command
+            .args(["--tier-b", "--format", "json"])
+            .output()
+            .unwrap();
+        // The missing references still fail the public gate.
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, bench.read("status.json").as_bytes());
+        let results = bench.read("tier-b/predictive.json");
+        assert_eq!(results.contains("\"phase_counters\""), enabled);
+        let report = json::parse(&results);
+        let cases = report["cases"].array();
+        assert_eq!(cases.len(), 2);
+        for case in cases {
+            assert_eq!(
+                case["state"].string(),
+                "pass",
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if enabled {
+                assert!(case["phase_counters"]["factor_nnz"].number() > 0.);
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_measurement_options_fail_before_running_engines() {
     let bench = Bench::new();
     let max = usize::MAX.to_string();

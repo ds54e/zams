@@ -9,6 +9,12 @@ zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
   --connect crates/zams-cli/tests/cosim/map.json
 ```
 
+Icarus and Xezim search the directory containing the `--sv` file for included
+headers during port validation and compilation. Add more directories with
+`--sv-include DIR` or `-I DIR`, for example `-I rtl/common -I vendor/headers`.
+Relative paths use the caller's working directory. The source directory comes
+before these additional directories, which follow command-line order.
+
 Connect maps accept an optional top-level `"schema_version": 1`. Omitting it
 preserves the v0.2.0 format. Any other version or type is an error.
 

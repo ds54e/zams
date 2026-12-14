@@ -118,6 +118,36 @@ mod tests {
     use crate::{linear::Backend, parse_netlist, Result};
 
     #[test]
+    fn spectre_mos1_local_tnom_defaults_only_the_declared_model() -> Result<()> {
+        let c = parse_netlist(
+            "simulator lang=spectre
+             opts options temp=60 tnom=27
+             subckt cell (d)
+             model local mos1 vto=0.5 kp=100u lambda=0 is=0 gmin=0
+             model fixed mos1 vto=0.5 kp=100u lambda=0 is=0 gmin=0 tnom=27
+             M1 (d d 0 0) local w=2u l=1u
+             M2 (d d 0 0) fixed w=2u l=1u
+             corner options tnom=60
+             ends cell
+             X1 (p) cell
+             model outer mos1 vto=0.5 kp=100u lambda=0 is=0 gmin=0
+             M3 (q q 0 0) outer w=2u l=1u
+             Vp (p 0) vsource dc=1
+             Vq (q 0) vsource dc=1",
+        )?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            let local = x[c.branch("vp").unwrap().0] - x[c.branch("vq").unwrap().0];
+            // At TEMP = TNOM, Id = (KP/2) (W/L) (Vgs - Vto)^2.
+            assert!((local + 25e-6).abs() < 1e-14, "{local}");
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn spice_m_uses_spectre_mos1_in_both_polarities() -> Result<()> {
         for (polarity, sign) in [("n", 1.), ("p", -1.)] {
             let text = format!(

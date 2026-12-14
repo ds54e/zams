@@ -33,7 +33,7 @@ use crate::ast::{
     AccessKind, AnalogStmt, BinaryOp as Binary, BranchAccess, Diagnostic, Expr, NumericKind, Span,
     UnaryOp,
 };
-use constant::{fold_constant, integer_div, Parameters};
+use constant::{fold_constant, integer_div, integer_pow, Parameters};
 use std::collections::BTreeMap;
 
 /// Features of a compiled program. Bits describe the local evaluator's contract.
@@ -73,6 +73,7 @@ impl Capabilities {
 /// One oriented contribution. An absent endpoint denotes the reference potential.
 #[derive(Clone, Debug)]
 pub struct Contribution {
+    instance: usize,
     // A conditional term may add to a voltage source guaranteed by a sibling statement.
     always_present: bool,
     pub kind: AccessKind,
@@ -86,6 +87,10 @@ pub struct Contribution {
 type Terminals = (Option<usize>, Option<usize>);
 
 impl Contribution {
+    fn voltage_branch(&self) -> (usize, Terminals) {
+        (self.instance, self.canonical_pair())
+    }
+
     fn canonical_pair(&self) -> Terminals {
         (
             self.positive.max(self.negative),
@@ -161,6 +166,7 @@ enum Op {
     Unary(Unary, usize),
     Binary(Binary, usize, usize),
     IntegerDiv(usize, usize),
+    IntegerPow(usize, usize),
     /// Domain-aware scalar partials used by the symbolic power rule.
     PowSlope(PowPartial, usize, usize),
     LimExp {
@@ -204,6 +210,7 @@ impl Parts {
 
 #[derive(Clone, Copy)]
 struct Scope<'a> {
+    instance: usize,
     map: &'a crate::elab::NodeResolver<'a>,
     params: &'a Parameters,
     nature_tolerances: &'a BTreeMap<String, Option<f64>>,
@@ -472,6 +479,7 @@ impl TypedAnalogIr {
                 .extend([format!("@absdelay[{i}].a"), format!("@absdelay[{i}].y")]);
             self.ops[site.output].0 = Op::Voltage(Some(launch + 1), None);
             self.contributions.push(Contribution {
+                instance: 0,
                 always_present: true,
                 kind: AccessKind::Current,
                 positive: Some(launch),
@@ -628,6 +636,9 @@ impl TypedAnalogIr {
                 Op::IntegerDiv(a, b) => constants[a]
                     .zip(constants[b])
                     .map(|(x, y)| integer_div(x, y)),
+                Op::IntegerPow(a, b) => constants[a]
+                    .zip(constants[b])
+                    .map(|(x, y)| integer_pow(x, y)),
                 Op::Binary(f, a, b) => constants[a].zip(constants[b]).map(|(x, y)| f.value(x, y)),
                 _ => None,
             }
@@ -692,9 +703,10 @@ impl TypedAnalogIr {
                         col == Some(self.nodes.len() + self.integrators.len() + site)
                     }
                     Op::Unary(_, arg) | Op::LimExp { arg, .. } => depends[arg],
-                    Op::Binary(_, a, b) | Op::IntegerDiv(a, b) | Op::PowSlope(_, a, b) => {
-                        depends[a] || depends[b]
-                    }
+                    Op::Binary(_, a, b)
+                    | Op::IntegerDiv(a, b)
+                    | Op::IntegerPow(a, b)
+                    | Op::PowSlope(_, a, b) => depends[a] || depends[b],
                 };
             }
             for (cols, row) in inputs.iter_mut().zip(&self.contributions) {
@@ -743,6 +755,7 @@ impl TypedAnalogIr {
     pub(crate) fn lower_stmt(
         &mut self,
         stmt: &AnalogStmt,
+        instance: usize,
         map: &crate::elab::NodeResolver<'_>,
         params: &Parameters,
         nature_tolerances: &BTreeMap<String, Option<f64>>,
@@ -750,6 +763,7 @@ impl TypedAnalogIr {
         self.statement(
             stmt,
             Scope {
+                instance,
                 map,
                 params,
                 nature_tolerances,
@@ -781,6 +795,7 @@ impl TypedAnalogIr {
                     .then_some((positive, negative));
                 let parts = self.expression(rhs, scope, branch)?;
                 self.contributions.push(Contribution {
+                    instance: scope.instance,
                     always_present: true,
                     kind: lhs.kind,
                     span: lhs.span,
@@ -917,10 +932,10 @@ impl TypedAnalogIr {
         let fixed: std::collections::BTreeSet<_> = voltages
             .clone()
             .filter(|r| r.always_present)
-            .map(Contribution::canonical_pair)
+            .map(Contribution::voltage_branch)
             .collect();
         for row in voltages {
-            if !fixed.contains(&row.canonical_pair()) {
+            if !fixed.contains(&row.voltage_branch()) {
                 return Err(error(
                     row.span,
                     "path-dependent voltage source activation is unsupported",
@@ -1221,9 +1236,8 @@ impl TypedAnalogIr {
             };
             let a = self.lower_expr(a, scope)?;
             let b = self.lower_expr(b, scope)?;
-            return Ok(self
-                .binary(Binary::Pow, a, b, span)?
-                .with_kind(NumericKind::Real));
+            // The math function pow() always uses real arithmetic.
+            return self.binary(Binary::Pow, a.with_kind(NumericKind::Real), b, span);
         }
         let unary_arg = |ir: &mut Self| {
             let [arg] = args else {
@@ -1344,6 +1358,7 @@ impl TypedAnalogIr {
             };
             let folded = match op {
                 Op::IntegerDiv(a, b) => literal(a).zip(literal(b)).map(|(x, y)| integer_div(x, y)),
+                Op::IntegerPow(a, b) => literal(a).zip(literal(b)).map(|(x, y)| integer_pow(x, y)),
                 Op::Unary(f, a) if !matches!(f, Unary::Not) => literal(a).map(|x| f.value(x)),
                 Op::Binary(
                     f @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Pow),
@@ -1359,7 +1374,11 @@ impl TypedAnalogIr {
             }
             let d = |r| if r == 0 { 0 } else { derivatives[r - start] };
             let derivative = match op {
-                Op::Constant(_) | Op::Temperature | Op::ThermalVoltage | Op::IntegerDiv(..) => 0,
+                Op::Constant(_)
+                | Op::Temperature
+                | Op::ThermalVoltage
+                | Op::IntegerDiv(..)
+                | Op::IntegerPow(..) => 0,
                 Op::Voltage(p, n) if p == n => 0,
                 Op::Voltage(p, _) if p == Some(node) => one,
                 Op::Voltage(_, n) if n == Some(node) => self.emit(Op::Constant(-1.), loc),
@@ -1456,9 +1475,10 @@ impl TypedAnalogIr {
                 match self.ops[i].0 {
                     Op::Constant(_) | Op::ThermalVoltage | Op::Temperature => (),
                     Op::Unary(_, a) => pending.push(a),
-                    Op::Binary(_, a, b) | Op::IntegerDiv(a, b) | Op::PowSlope(_, a, b) => {
-                        pending.extend([a, b])
-                    }
+                    Op::Binary(_, a, b)
+                    | Op::IntegerDiv(a, b)
+                    | Op::IntegerPow(a, b)
+                    | Op::PowSlope(_, a, b) => pending.extend([a, b]),
                     _ => return false,
                 }
             }
@@ -1497,8 +1517,13 @@ impl TypedAnalogIr {
         if op == Binary::Add && a.f == 0 && a.q.is_none() {
             return Ok(b.with_kind(kind));
         }
-        if op == Binary::Div && kind == NumericKind::Integer {
-            let f = self.emit(Op::IntegerDiv(a.f, b.f), span);
+        if kind == NumericKind::Integer && matches!(op, Binary::Div | Binary::Pow) {
+            let integer_op = if op == Binary::Div {
+                Op::IntegerDiv
+            } else {
+                Op::IntegerPow
+            };
+            let f = self.emit(integer_op(a.f, b.f), span);
             return Ok(Parts::scalar(f, a.constant && b.constant).with_kind(kind));
         }
         let mut emit = |left, right| self.emit(Op::Binary(op, left, right), span);

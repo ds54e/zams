@@ -288,7 +288,7 @@ fn visit_weak_islands<R>(
     row: impl Fn(usize) -> R,
     diagonal: &mut [f64],
     queue: &mut [f64],
-    mut visit: impl FnMut(&[f64]) -> bool,
+    visit: impl FnMut(&[f64]) -> bool,
 ) -> bool
 where
     R: Iterator<Item = (usize, f64)>,
@@ -296,6 +296,18 @@ where
     for (i, d) in diagonal.iter_mut().enumerate() {
         *d = row(i).find(|&(j, _)| i == j).map_or(0., |(_, v)| v);
     }
+    visit_components(row, diagonal, queue, visit)
+}
+
+fn visit_components<R>(
+    row: impl Fn(usize) -> R,
+    diagonal: &mut [f64],
+    queue: &mut [f64],
+    mut visit: impl FnMut(&[f64]) -> bool,
+) -> bool
+where
+    R: Iterator<Item = (usize, f64)>,
+{
     for root in 0..diagonal.len() {
         if diagonal[root] <= 0. {
             continue;
@@ -457,6 +469,26 @@ fn verify_live(live: &Matrix, b: &[f64], x: &mut [f64]) -> Result<()> {
     verify_live_into(live, b, x, &mut vec![0.; live.dim()]).map(|_| ())
 }
 
+// A forced correction can fix the common voltage while losing the
+// backward-error tie break on an active row. Keep the original rounding
+// if it passes, and require the same live checks for the alternate.
+#[cold]
+fn verify_refined(
+    live: &Matrix,
+    b: &[f64],
+    x: &mut Vec<f64>,
+    alternate: Option<Vec<f64>>,
+) -> Result<()> {
+    verify_live(live, b, x).or_else(|err| {
+        let Some(mut candidate) = alternate else {
+            return Err(err);
+        };
+        verify_live(live, b, &mut candidate).map_err(|_| err)?;
+        *x = candidate;
+        Ok(())
+    })
+}
+
 #[cold]
 pub(crate) fn verify_live_into(
     live: &Matrix,
@@ -521,18 +553,18 @@ fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Resu
         Ok(y)
     };
     let mut x = solve(&rhs)?;
-    refine_solution(
+    let (_, mut alternate) = refine_solution(
         &mut x,
         true,
         |x, r| a.residual_check(x, &rhs, Some(r), &value),
         solve,
     )?;
-    for v in &mut x {
+    for v in x.iter_mut().chain(alternate.iter_mut().flatten()) {
         *v /= lift;
     }
     // Undoing the lift can lose significant bits. Validate the actual
     // correction that the caller will add, including subnormal rounding.
-    verify_live(&live, b, &mut x)?;
+    verify_refined(&live, b, &mut x, alternate)?;
     Ok(x)
 }
 
@@ -546,7 +578,7 @@ fn refine_solution(
     force_first: bool,
     measure: impl Fn(&[f64], &mut [f64]) -> ResidualCheck,
     mut solve: impl FnMut(&[f64]) -> Result<Vec<f64>>,
-) -> Result<ResidualCheck> {
+) -> Result<(ResidualCheck, Option<Vec<f64>>)> {
     let mut residual = vec![0.; x.len()];
     let mut best = measure(x, &mut residual);
     for step in 0..2 {
@@ -560,12 +592,12 @@ fn refine_solution(
         }
         let next = measure(&candidate, &mut residual);
         if next.score() >= best.score() || !next.eta.is_finite() {
-            break;
+            return Ok((best, (retry && next.score() <= 1.).then_some(candidate)));
         }
         *x = candidate;
         best = next;
     }
-    Ok(best)
+    Ok((best, None))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -835,6 +867,9 @@ impl From<&Matrix> for Csc {
 /// refactor on later iterations. Matrix slots may cross through numeric zero.
 pub struct SparseFactor {
     backend: HelixLu,
+    // Only matrix-dependent checks can be reused by the chord RHS.
+    csc_warning: Option<bool>,
+    diagonal_slots: Vec<usize>,
     reach: crate::sparse_lu::Reach,
     work: Vec<f64>,
     chunk_errors: Vec<ResidualCheck>,
@@ -843,6 +878,42 @@ pub struct SparseFactor {
     long_rows: Vec<(usize, std::ops::Range<usize>)>,
     residual_segments: Vec<(std::ops::Range<usize>, [f64; 3])>,
     values: Vec<f64>,
+}
+
+// Keep the per-row dot product in the solver loop, even when that loop
+// also supports segmented reductions of long supply rails.
+#[inline(always)]
+fn csc_row_sum(
+    slots: &[usize],
+    row: &[(usize, f64)],
+    values: &[f64],
+    x: &[f64],
+    mut scale: f64,
+) -> [f64; 3] {
+    let mut ax = 0.;
+    // Nonnegative finite binary64 values have the same integer ordering.
+    // Non-finite terms fail the residual check below.
+    let mut max = 0_u64;
+    for (&s, &(j, _)) in slots.iter().zip(row) {
+        let a = values[s];
+        max = max.max(a.abs().to_bits());
+        let term = a * x[j];
+        ax += term;
+        scale += term.abs();
+    }
+    [ax, scale, f64::from_bits(max)]
+}
+
+fn project_homogeneous(flat: &FlatRows, map: &[usize], csc: &[f64], b: &[f64], x: &mut [f64]) {
+    for (row, &rhs) in flat.offsets.windows(2).zip(b) {
+        if rhs == 0. {
+            let mut terms =
+                (row[0]..row[1]).filter(|&s| csc[map[s]] != 0. && x[flat.entries[s].0] != 0.);
+            if let (Some(s), None) = (terms.next(), terms.next()) {
+                x[flat.entries[s].0] = 0.;
+            }
+        }
+    }
 }
 
 impl SparseFactor {
@@ -879,6 +950,15 @@ impl SparseFactor {
             offset = end;
         }
         Ok(Self {
+            csc_warning: None,
+            diagonal_slots: (0..a.dim())
+                .map(|j| {
+                    let p = &slots.pattern;
+                    (p.col_ptr[j]..p.col_ptr[j + 1])
+                        .find(|&s| p.row_idx[s] == j)
+                        .unwrap_or(usize::MAX)
+                })
+                .collect(),
             reach: crate::sparse_lu::Reach::new(a.dim()),
             work: vec![0.; a.dim()],
             chunk_errors: vec![ResidualCheck::default(); a.dim().div_ceil(512)],
@@ -904,6 +984,7 @@ impl SparseFactor {
     }
 
     fn load(&mut self, a: &Matrix) -> Result<()> {
+        self.csc_warning = None;
         let pattern = &self.slots.pattern;
         if a.dim() != pattern.n || a.nnz() != self.values.len() {
             return Err(error("sparse matrix structure changed"));
@@ -924,6 +1005,17 @@ impl SparseFactor {
         Ok(())
     }
 
+    // Linear transient solves use numeric matching. The same frozen
+    // pattern can have different optimal matches at different step sizes.
+    pub(crate) fn update_linear(&mut self, a: &Matrix) -> Result<bool> {
+        self.load(a)?;
+        if !self.backend.refresh_scales(&self.values) {
+            return Ok(false);
+        }
+        self.backend.update(0, None, |s| self.values[s])?;
+        Ok(true)
+    }
+
     pub fn factor(&mut self, a: &Matrix) -> Result<()> {
         self.load(a)?;
         self.backend.factor(&self.values)
@@ -937,6 +1029,7 @@ impl SparseFactor {
         iter: usize,
         columns: Option<&[usize]>,
     ) -> Result<()> {
+        self.csc_warning = None;
         if let Some(v) = csc {
             return self.backend.update(iter, columns, |s| v[s]);
         }
@@ -946,9 +1039,11 @@ impl SparseFactor {
     }
 
     pub(crate) fn factor_csc(&mut self, v: &[f64]) -> Result<()> {
+        self.csc_warning = None;
         self.backend.factor(v)
     }
     pub(crate) fn refactor_csc(&mut self, v: &[f64]) -> Result<RefactorStatus> {
+        self.csc_warning = None;
         self.backend.refactor(v)
     }
 
@@ -962,32 +1057,103 @@ impl SparseFactor {
         workers: usize,
     ) -> Result<Vec<f64>> {
         let mut x = vec![0.; b.len()];
-        let warning = self.backend.rank_warning(a.dim())
-            || self
-                .slots
-                .pattern
-                .weak_reference_warning(csc, &mut self.work, &mut x);
+        // The caller keeps the CSC stamp fixed until the next numeric
+        // update. In particular an unlimited residual pass changes only b.
+        let warning = *self.csc_warning.get_or_insert_with(|| {
+            let p = &self.slots.pattern;
+            for (d, &s) in self.work.iter_mut().zip(&self.diagonal_slots) {
+                *d = csc.get(s).copied().unwrap_or(0.);
+            }
+            self.backend.rank_warning(a.dim())
+                || visit_components(
+                    |j| (p.col_ptr[j]..p.col_ptr[j + 1]).map(|s| (p.row_idx[s], csc[s])),
+                    &mut self.work,
+                    &mut x,
+                    |_| true,
+                )
+        });
         x.copy_from_slice(b);
         self.backend
             .solve_activity(&mut x, &mut self.work, &mut self.reach);
         let flat = a.flat.as_ref().unwrap();
-        let sum = |slots: std::ops::Range<usize>, mut scale: f64| {
-            let mut ax = 0.;
-            let mut max = 0_f64;
-            for s in slots {
-                let a = csc[self.slots.csr_to_csc[s]];
-                max = max.max(a.abs());
-                let term = a * x[flat.entries[s].0];
-                ax += term;
-                scale += term.abs();
-            }
-            [ax, scale, max]
+        let map = &self.slots.csr_to_csc;
+        let sum = |slots: std::ops::Range<usize>, scale: f64| {
+            csc_row_sum(&map[slots.clone()], &flat.entries[slots], csc, &x, scale)
         };
-        parallel(&mut self.residual_segments, workers, 2, |_, (range, v)| {
+        let check = if b.len() <= 64 {
+            let mut check = ResidualCheck::default();
+            for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
+                let row = offsets[0]..offsets[1];
+                let len = row.len();
+                let [ax, scale, max] = sum(row, rhs.abs());
+                check.row(rhs, rhs - ax, scale, max, len + 1);
+            }
+            if !check.eta.is_finite() {
+                return Err(error("non-finite CSC residual"));
+            }
+            check
+        } else {
+            Self::segmented_check(
+                flat,
+                b,
+                workers,
+                sum,
+                &mut self.residual_segments,
+                &mut self.chunk_errors,
+                &self.long_rows,
+            )?
+        };
+        if check.refine() || warning {
+            let map = &self.slots.csr_to_csc;
+            let value = |s: usize, _| csc[map[s]];
+            // A homogeneous constraint may have just one nonzero term
+            // after pivoting through a driven row. Its componentwise error
+            // is then one, no matter how small the spurious correction.
+            // Try exact zeros first, retaining the original solve if another
+            // equation needs the correction or the rank screen fired.
+            if !warning && check.eta == 1. {
+                self.work.copy_from_slice(&x);
+                project_homogeneous(flat, map, csc, b, &mut self.work);
+                if !a.residual_check(&self.work, b, None, value).refine() {
+                    x.copy_from_slice(&self.work);
+                    return Ok(x);
+                }
+            }
+            let (refined, alternate) = refine_solution(
+                &mut x,
+                warning,
+                |x, r| a.residual_check(x, b, Some(r), value),
+                |r| {
+                    let mut d = r.to_vec();
+                    self.backend
+                        .solve_activity(&mut d, &mut self.work, &mut self.reach);
+                    Ok(d)
+                },
+            )?;
+            if !warning && refined.score() <= 1. {
+                return Ok(x);
+            }
+            if let Err(e) = verify_refined(&live_matrix(a, value), b, &mut x, alternate) {
+                return fresh_solve(a, b, value).map_err(|_| e);
+            }
+        }
+        Ok(x)
+    }
+
+    fn segmented_check(
+        flat: &FlatRows,
+        b: &[f64],
+        workers: usize,
+        sum: impl Fn(std::ops::Range<usize>, f64) -> [f64; 3] + Sync,
+        segments: &mut [(std::ops::Range<usize>, [f64; 3])],
+        errors: &mut [ResidualCheck],
+        long_rows: &[(usize, std::ops::Range<usize>)],
+    ) -> Result<ResidualCheck> {
+        parallel(segments, workers, 2, |_, (range, v)| {
             *v = sum(range.clone(), 0.);
             Ok(())
         })?;
-        parallel(&mut self.chunk_errors, workers, 2, |chunk, err| {
+        parallel(errors, workers, 2, |chunk, err| {
             *err = ResidualCheck::default();
             let start = chunk * 512;
             for (offset, &rhs) in b[start..b.len().min(start + 512)].iter().enumerate() {
@@ -997,8 +1163,8 @@ impl SparseFactor {
                 let [ax, scale, max] = if len < 2048 {
                     sum(row, rhs.abs())
                 } else {
-                    let k = self.long_rows.binary_search_by_key(&i, |r| r.0).unwrap();
-                    let parts = &self.residual_segments[self.long_rows[k].1.clone()];
+                    let k = long_rows.binary_search_by_key(&i, |r| r.0).unwrap();
+                    let parts = &segments[long_rows[k].1.clone()];
                     parts
                         .iter()
                         .fold([0., rhs.abs(), 0_f64], |[ax, scale, max], (_, v)| {
@@ -1013,33 +1179,10 @@ impl SparseFactor {
             }
             Ok(())
         })?;
-        let check = self
-            .chunk_errors
+        Ok(errors
             .iter()
             .copied()
-            .fold(ResidualCheck::default(), ResidualCheck::merge);
-        if check.refine() || warning {
-            let map = &self.slots.csr_to_csc;
-            let value = |s: usize, _| csc[map[s]];
-            let refined = refine_solution(
-                &mut x,
-                warning,
-                |x, r| a.residual_check(x, b, Some(r), value),
-                |r| {
-                    let mut d = r.to_vec();
-                    self.backend
-                        .solve_activity(&mut d, &mut self.work, &mut self.reach);
-                    Ok(d)
-                },
-            )?;
-            if !warning && refined.score() <= 1. {
-                return Ok(x);
-            }
-            if let Err(e) = verify_live(&live_matrix(a, value), b, &mut x) {
-                return fresh_solve(a, b, value).map_err(|_| e);
-            }
-        }
-        Ok(x)
+            .fold(ResidualCheck::default(), ResidualCheck::merge))
     }
 
     pub fn refactor(&mut self, a: &Matrix) -> Result<RefactorStatus> {
@@ -1958,8 +2101,9 @@ impl Factorization {
                     self.factors,
                     Factors::Bordered(_) | Factors::Star(_) | Factors::Direct(Lu::Star(_))
                 ));
+        let mut alternate = None;
         if residual.refine() || refine {
-            residual = refine_solution(
+            (residual, alternate) = refine_solution(
                 &mut x,
                 refine,
                 |x, r| a.residual_check(x, b, Some(r), |_, v| v),
@@ -1967,7 +2111,7 @@ impl Factorization {
             )?;
         }
         if residual.score() > 1. || warning || weak_reference || x.iter().any(|v| !v.is_finite()) {
-            if let Err(e) = verify_live(&live_matrix(a, |_, v| v), b, &mut x) {
+            if let Err(e) = verify_refined(&live_matrix(a, |_, v| v), b, &mut x, alternate) {
                 if self.sparse_numeric().is_some() {
                     if let Ok(y) = fresh_solve(a, b, |_, v| v) {
                         let mut metrics = self.metrics;
@@ -2329,6 +2473,137 @@ mod worker_tests {
     }
 
     #[test]
+    fn weak_tie_follows_active_pair() -> Result<()> {
+        let t = 2_f64.powi(-30);
+        let s = 2_f64.powi(-23);
+        let a = weak_tie_matrix(t, s);
+        let net = 2_f64.powi(-43);
+        // Summing KCL leaves s*x[2] = net. No current crosses the tie.
+        let target = net / s;
+        let b = [0., 0., -1024. + net, 1024.];
+        let wrong = target * (4. / 3.);
+        let mut x = [wrong, wrong, wrong, wrong + b[3] / 3.];
+        let mut r = [0.; 4];
+        assert!(a.residual_check(&x, &b, Some(&mut r), |_, v| v).eta < REFINEMENT_GATE);
+        assert_eq!(&r[..2], &[0., 0.]);
+        assert_ne!(r[2] + r[3], 0.);
+        assert!(verify_live(&a, &b, &mut x).is_err());
+
+        use crate::sparse_lu::{GpLu, SparseLuBackend};
+        let pattern = CscPattern::from_matrix(&a)?.pattern;
+        let values = Csc::from(&a).values;
+        let mut gp = GpLu::analyze(&pattern)?;
+        gp.factor(&values)?;
+        let run = |workers| -> Result<_> {
+            let mut bits = Vec::new();
+            // Moving the small net current between the two driven rows
+            // changes whether refinement improves the backward error.
+            for b in [
+                b,
+                [0., 0., 1024., -1024. + net],
+                [0., 0., 1000., -1000. + net],
+            ] {
+                let mut check = |x: Vec<f64>| {
+                    for v in &x[..3] {
+                        assert!((v - target).abs() < 1e-6 * target, "{b:?} {x:?}");
+                    }
+                    bits.extend(x.into_iter().map(f64::to_bits));
+                };
+                for backend in [
+                    Backend::Auto,
+                    Backend::Sparse,
+                    Backend::Schur {
+                        border: vec![2],
+                        num_workers: workers,
+                    },
+                ] {
+                    let mut f = Factorization::with_workers(&a, &backend, workers)?;
+                    check(f.solve_checked(&a, &b)?.0);
+                }
+                let mut lu = SparseFactor::analyze(&a)?;
+                lu.factor_csc(&values)?;
+                check(lu.solve_csc(&a, &values, &b, workers)?);
+                let mut x = vec![0.; 4];
+                let eta = gp.solve_with_refinement(
+                    &pattern,
+                    &values,
+                    &b,
+                    &mut x,
+                    &mut [0.; 4],
+                    &mut [0.; 4],
+                );
+                assert!(eta <= BACKWARD_LIMIT);
+                check(x);
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn weak_tie_distinguishes_net_current_from_active_pair_roundoff() -> Result<()> {
+        // Two islands follow opposite ends of a driven resistor. The
+        // 256 V island must not set the relative tolerance of the 0 V one.
+        let t = 2_f64.powi(-30);
+        let s = 2_f64.powi(-23);
+        let mut a = Matrix::new(6);
+        for (i, j, g) in [(0, 1, 3.), (0, 2, t), (2, 3, 3.), (3, 4, t), (4, 5, 3.)] {
+            a.add(i, i, g);
+            a.add(j, j, g);
+            a.add(i, j, -g);
+            a.add(j, i, -g);
+        }
+        a.add(2, 2, s);
+        a.freeze();
+        let mut x = [0., 0., 0., 256., 256., 256.];
+        let ulp = 2_f64.powi(-43);
+        // Equal and opposite residuals change only the resistor drop.
+        let mut b = [0., 0., -768. - ulp, 768. + ulp, 0., 0.];
+        verify_live(&a, &b, &mut x)?;
+        // Leaving only row 3 in error shifts both references by ulp/s.
+        // Neither the small island nor its immediate neighbor has a residual.
+        b[2] = -768.;
+        let mut residual = [0.; 6];
+        a.residual_check(&x, &b, Some(&mut residual), |_, v| v);
+        assert_eq!(residual, [0., 0., 0., ulp, 0., 0.]);
+        assert!(verify_live(&a, &b, &mut x).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn weak_tie_at_virtual_ground_survives_active_block_roundoff() -> Result<()> {
+        let a = weak_tie_matrix(1e-9, 1.);
+        let b = [0., 0., 0.7, -0.7];
+        let expected = [0., 0., 0., -0.7 / 3.];
+        let run = |num_workers| -> Result<_> {
+            let mut bits = Vec::new();
+            for backend in [
+                Backend::Auto,
+                Backend::Sparse,
+                Backend::Schur {
+                    border: vec![2],
+                    num_workers,
+                },
+            ] {
+                let mut f = Factorization::with_workers(&a, &backend, num_workers)?;
+                let x = f.solve_checked(&a, &b)?.0;
+                for (&v, target) in x.iter().zip(expected) {
+                    assert!((v - target).abs() < 1e-14, "{x:?}");
+                }
+                bits.extend(x.into_iter().map(f64::to_bits));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        // A tiny reference offset needs an absolute drift floor even
+        // when propagating roundoff through the active pair.
+        let mut near_zero = [1e-13, 1e-13, 1.2e-13, expected[3]];
+        verify_live(&a, &b, &mut near_zero)?;
+        Ok(())
+    }
+
+    #[test]
     fn weak_tie_drift_is_local_to_the_island() -> Result<()> {
         let (a, b) = weak_pair_with_padding(64, true);
         let mut x = vec![1.; a.dim()];
@@ -2445,7 +2720,7 @@ mod worker_tests {
         Ok(())
     }
 
-    fn check_weak_tie(t: f64, shunt: f64, drive: f64) -> Result<()> {
+    fn weak_tie_matrix(t: f64, shunt: f64) -> Matrix {
         let mut a = Matrix::new(4);
         for (i, j, g) in [(0, 1, 3.), (2, 3, 3.), (0, 2, t)] {
             a.add(i, i, g);
@@ -2455,6 +2730,11 @@ mod worker_tests {
         }
         a.add(2, 2, shunt);
         a.freeze();
+        a
+    }
+
+    fn check_weak_tie(t: f64, shunt: f64, drive: f64) -> Result<()> {
+        let a = weak_tie_matrix(t, shunt);
         let run = |num_workers| -> Result<_> {
             let mut errors = vec![];
             for border in [vec![2], vec![0, 1]] {
@@ -3112,6 +3392,42 @@ mod worker_tests {
         for x in [[1., 2., 1.], [-2., 0.5, -1.]] {
             assert_eq!(f.solve(&a.product(&x)), x);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn homogeneous_newton_correction_uses_live_terms_and_preserves_cancellation() -> Result<()> {
+        // The frozen pattern includes an inactive coupling to a driven
+        // terminal. The next numeric stamp turns it back on.
+        let mut a = Matrix::new(3);
+        for (i, j, v) in [(0, 0, 1.), (0, 2, -1.), (1, 1, 1.), (1, 2, -1.), (2, 2, 1.)] {
+            a.add(i, j, v);
+        }
+        a.freeze();
+        let rhs = [0., 0., 1.];
+        let run = |workers| -> Result<_> {
+            let mut f = SparseFactor::analyze(&a)?;
+            f.set_workers(workers);
+            let map = f.csr_to_csc().to_vec();
+            let mut values = Csc::from(&a).values;
+            values[map[1]] = 0.;
+            let mut trial = [1e-29, 1., 1.];
+            let value = |s: usize, _| values[map[s]];
+            assert_eq!(a.residual_check(&trial, &rhs, None, value).eta, 1.);
+            project_homogeneous(a.flat.as_ref().unwrap(), &map, &values, &rhs, &mut trial);
+            assert_eq!(trial, [0., 1., 1.]);
+            assert_eq!(a.residual_check(&trial, &rhs, None, value).eta, 0.);
+            f.factor_csc(&values)?;
+            let mut x = f.solve_csc(&a, &values, &rhs, workers)?;
+            assert_eq!(x, trial);
+            values[map[1]] = -1.;
+            f.refactor_csc(&values)?;
+            let next = f.solve_csc(&a, &values, &rhs, workers)?;
+            assert_eq!(next, [1.; 3]);
+            x.extend(next);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 

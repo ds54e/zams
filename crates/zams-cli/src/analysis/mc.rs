@@ -208,6 +208,12 @@ pub(super) fn run(
         columns.push("status".into());
         let labels = request.labels(&deck);
         columns.extend_from_slice(&labels);
+        let mut seen = std::collections::BTreeSet::new();
+        for name in axes.iter().chain(&columns) {
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(format!("duplicate MC output column {name:?}").into());
+            }
+        }
         table.columns(columns)?;
         let set_sample = |die: &mut LoadedDeck, name: &str, value| -> Result<()> {
             if analysis == "dc"
@@ -231,8 +237,16 @@ pub(super) fn run(
             for i in trials {
                 let draw = sampled(i);
                 let mut build = || -> Result<_> {
-                    let mut die = plan.point_for_run(point, i, &cache)?;
-                    batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die));
+                    let mut die = plan.point_for_run(point, i, &cache).inspect_err(|_| {
+                        if !axes.is_empty() {
+                            batch.trial_prefix = plan
+                                .template
+                                .trial_coordinates(point, i)
+                                .ok()
+                                .map(|coords| table.coordinate_prefix(&axes, &coords));
+                        }
+                    })?;
+                    batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die.coordinates));
                     if let Some((name, value)) = draw {
                         set_sample(&mut die, name, value)?;
                     }
@@ -299,7 +313,7 @@ pub(super) fn run(
                 None => {
                     let mut build = || -> Result<_> {
                         let mut die = plan.point_for_run(point, i, &cache)?;
-                        batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die));
+                        batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die.coordinates));
                         if let Some((name, _)) = sampled {
                             die.set_dc_source(name, 0.)?;
                         }
@@ -392,8 +406,8 @@ mod tests {
                 let coordinates = [
                     ("p", None, p, 0.),
                     ("q", None, q.process.as_ref().unwrap(), 1.),
-                    ("q", Some("a"), device, 1.),
-                    ("q", Some("b"), device, 1.),
+                    ("q", Some(("a", 1.)), device, 1.),
+                    ("q", Some(("b", 1.)), device, 1.),
                 ];
                 let order = if reversed { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
                 let batches = trial_batches(N, workers, |runs| {

@@ -91,7 +91,10 @@ enum Device {
         scale: String,
         paths: [Option<String>; 2],
     },
-    Pz(Option<String>),
+    Pz {
+        source: Option<String>,
+        paths: [Option<String>; 2],
+    },
     OscProbe,
     HbOutput {
         voltage: bool,
@@ -204,7 +207,8 @@ pub struct Template {
     pub(super) mismatch: MatchCard,
     pub(super) sampling: Option<sampling::Layout>,
     pub(super) dc_list: Option<(String, String, SourceLine)>,
-    pub(super) measurements: Vec<(String, SourceLine)>,
+    pub(super) measurements: Vec<(String, SourceLine, crate::expr::NumberParser)>,
+    pub(super) spice_devices: Option<sampling::Hierarchy>,
     sp: Option<SpAnalysis>,
     dc_grids: Vec<DcGrid>,
     envlp_tags: Vec<String>,
@@ -276,16 +280,17 @@ impl Template {
             for (ordinal, run) in runs.into_iter().enumerate() {
                 let mut lines = flat.lines.clone();
                 lines.extend(run);
-                Self::read_lines(lines, dir, None, Some(ordinal), wanted, cards)?;
+                Self::read_lines(lines, dir, None, Some(ordinal), wanted, false, cards)?;
             }
             return Ok(true);
         }
         flat.lines.extend(runs.into_iter().flatten());
+        let has_alters = flat.lines.iter().any(alter::is_alter);
         if !flat.conditions.path.is_empty() {
             structural::compile(src, path, dir, wanted, flat, cards)?;
-        } else if flat.lines.iter().any(alter::is_alter) {
+        } else if has_alters {
             alter::epochs(flat, wanted, None, |ordinal, lines, _| {
-                Self::read_lines(lines, dir, None, Some(ordinal), wanted, cards)
+                Self::read_lines(lines, dir, None, Some(ordinal), wanted, false, cards)
             })?;
         } else {
             Self::read_lines(
@@ -294,8 +299,12 @@ impl Template {
                 (!flat.translated).then_some((src, path)),
                 None,
                 wanted,
+                false,
                 cards,
             )?;
+        }
+        if has_alters && cards.spectre.is_empty() {
+            return Err("no matching analysis in Spectre alter epochs".into());
         }
         Ok(true)
     }
@@ -306,6 +315,7 @@ impl Template {
         original: Option<(&str, &Path)>,
         epoch: Option<usize>,
         wanted: Option<&str>,
+        structural: bool,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
         let row_analysis = if epoch.is_some() || wanted == Some("pz") {
@@ -317,16 +327,23 @@ impl Template {
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         let (mismatch, has_match) = dcmatch::take(&mut lines, wanted)?;
         changed |= has_match;
-        let spice_list = rows.is_none()
+        // Use the ordinary SPICE elaborator when the circuit is entirely SPICE.
+        // Spectre parameters and statistics can still drive that circuit.
+        let spice_extension = rows.is_none()
             && lines.iter().any(|line| {
                 let (cmd, args) = split(&line.text);
-                line.spice && crate::front::dc_list_args(cmd, args).is_some()
+                line.spice
+                    && (crate::front::dc_list_args(cmd, args).is_some()
+                        || cmd.starts_with(['e', 'E', 'g', 'G', 'b', 'B'])
+                        || (cmd.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
+                        || cmd.eq_ignore_ascii_case(".meas")
+                        || cmd.eq_ignore_ascii_case(".measure"))
             });
-        // Keep SPICE-only list sweeps on the same path as ordinary SPICE
-        // decks, including behavioral sources and resistances. Spectre
-        // statistics can likewise drive a SPICE foundry library.
+        // A structural arm can leave just parameters and SPICE cards. Keep
+        // its Spectre layout so a process draw can select a different arm.
         if epoch.is_none()
-            && (cards.statistics.is_some() || has_match || spice_list)
+            && !(structural && cards.statistics.is_some())
+            && (cards.statistics.is_some() || has_match || spice_extension)
             && lines.iter().any(|l| l.spice)
             && lines
                 .iter()
@@ -355,7 +372,7 @@ impl Template {
                 .iter()
                 .filter(|line| line.spice)
                 .map(|line| line.text.as_str()),
-            wanted,
+            cards.use_waveform(),
         );
         let mut scope = sweep::ScopeDepth::default();
         let mut scoped_global = false;
@@ -445,6 +462,8 @@ impl Template {
         let mut files = pwl::Files::default();
         let mut dc_list = None;
         let mut measurements = Vec::new();
+        let mut spice_devices = BTreeSet::new();
+        let mut device_lines = std::borrow::Cow::Borrowed(lines);
         let shadowed_dc = declarations.shadowed_dc(lines)?;
         for (index, line) in lines.iter().enumerate() {
             if shadowed_dc.contains(&index) {
@@ -468,10 +487,18 @@ impl Template {
             if name.eq_ignore_ascii_case(".meas") || name.eq_ignore_ascii_case(".measure") {
                 // Measurements are CLI observers. Bind them after the solver
                 // resolves the parameters for this sweep point.
-                if !declarations.top_level(index) {
+                if declarations.top_level(index) {
+                    let parse_number = if line.spice {
+                        crate::expr::scalar
+                    } else {
+                        number
+                    };
+                    measurements.push((args.to_owned(), line.origin.clone(), parse_number));
+                } else if line.spice {
+                    spice_devices.insert(index);
+                } else {
                     return Err(format!("{}: expected a top-level {name}", line.origin).into());
                 }
-                measurements.push((args.to_owned(), line.origin.clone()));
                 changed = true;
                 continue;
             }
@@ -517,14 +544,22 @@ impl Template {
                     declarations.grid_card = Some(format!(".model {tag} grid"));
                     card.text = declarations.xf_instance(index, &pins, sweep, &tag)?;
                     changed = true;
+                } else if name.starts_with(['b', 'B'])
+                    || (name.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
+                {
+                    spice_devices.insert(index);
+                    changed = true;
+                    continue;
                 } else if name.starts_with(['e', 'E', 'g', 'G']) {
-                    if let Some(text) = declarations
+                    changed = true;
+                    let Some(text) = declarations
                         .spice_laplace(name, args)
                         .map_err(|e| located(Some(&line.origin), e))?
-                    {
-                        card.text = text;
-                        changed = true;
-                    }
+                    else {
+                        spice_devices.insert(index);
+                        continue;
+                    };
+                    card.text = text;
                 } else if name.starts_with(['y', 'Y']) {
                     let (pins, file) = crate::touchstone::spice_args(args)
                         .map_err(|e| located(Some(&line.origin), e))?;
@@ -534,7 +569,12 @@ impl Template {
                 files.bind(&mut card, inputs)?;
                 if let Some((_, points)) = files.source(&card, inputs)? {
                     // Match the unit metadata source used by native PWL files.
-                    card.text.push_str(" DC 1");
+                    // M is a trailing instance option, after both DC and AC.
+                    let (source, m) = crate::cards::take_scalar_option(&card.text, "m")?;
+                    card.text = match m {
+                        Some(m) => format!("{source} DC 1 m={m}"),
+                        None => format!("{source} DC 1"),
+                    };
                     declarations.device = Some(Device::File(points));
                     changed = true;
                 }
@@ -549,6 +589,20 @@ impl Template {
             } else {
                 false
             };
+            // Retain the full instance multiplier for PAC and swept mismatch,
+            // even when the solver scales replacement DC biases itself.
+            if lang
+                && declarations.device.is_none()
+                && card.text.starts_with(['i', 'I'])
+                && (!declarations.top_level(index)
+                    || crate::cards::scalar_option(&card.text, "m")?.is_some())
+            {
+                if !line.spice {
+                    device_lines.to_mut()[index] =
+                        input::Line::directive(card.text.clone(), line.origin.clone());
+                }
+                spice_devices.insert(index);
+            }
             if lang != spice {
                 text.push_str(if lang {
                     "simulator lang=spice\n"
@@ -629,6 +683,9 @@ impl Template {
             sampling: None,
             dc_list,
             measurements,
+            spice_devices: (!spice_devices.is_empty())
+                .then(|| sampling::Hierarchy::new(&device_lines, Some(&spice_devices)))
+                .transpose()?,
             mismatch: MatchCard::default(),
             inner,
             sp: declarations.sp,
@@ -693,6 +750,19 @@ impl Template {
                     continue;
                 };
                 let origin = self.origins[line - 1].clone();
+                let scoped = |name: &String| match element.name.rsplit_once('.') {
+                    Some((path, _)) => format!("{path}.{name}"),
+                    None => name.clone(),
+                };
+                let probe_pins = |paths: &[Option<String>; 2]| -> Result<[String; 2]> {
+                    let [p, n] = element.nodes.as_slice() else {
+                        return Err("expected two output terminals".into());
+                    };
+                    let pin = |node: &String, path: &Option<String>| {
+                        path.as_ref().map_or_else(|| node.clone(), scoped)
+                    };
+                    Ok([pin(p, &paths[0]), pin(n, &paths[1])])
+                };
                 let stamp = match device {
                     Device::Laplace(filter) => filter
                         .bind(
@@ -761,17 +831,9 @@ impl Template {
                         }
                         continue;
                     }
-                    Device::Pz(source) => {
-                        let scope = element.name.rsplit_once('.').map(|(path, _)| path);
-                        let input = source.as_ref().map(|name| match scope {
-                            Some(path) => format!("{path}.{name}"),
-                            None => name.clone(),
-                        });
-                        let output = element
-                            .nodes
-                            .clone()
-                            .try_into()
-                            .map_err(|_| "expected two PZ terminals")?;
+                    Device::Pz { source, paths } => {
+                        let input = source.as_ref().map(scoped);
+                        let output = probe_pins(paths)?;
                         let card = crate::analysis::pz::Card::named(output, input);
                         if rf.pz.replace(card).is_some() {
                             return Err(located(
@@ -792,20 +854,8 @@ impl Template {
                                 .ok_or_else(|| format!("missing XF {key}"))?;
                             crate::expr::scalar(&pair[1])
                         };
-                        let mut pins: [String; 2] = element
-                            .nodes
-                            .clone()
-                            .try_into()
-                            .map_err(|_| "expected two XF terminals")?;
-                        let prefix = element.name.rsplit_once('.').map(|(path, _)| path);
-                        for (pin, path) in pins.iter_mut().zip(paths) {
-                            if let Some(path) = path {
-                                *pin =
-                                    prefix.map_or_else(|| path.clone(), |p| format!("{p}.{path}"));
-                            }
-                        }
                         rf.set_xf(
-                            pins,
+                            probe_pins(paths)?,
                             crate::rf::sweep(scale, get("count")?, get("start")?, get("stop")?)?,
                         )?;
                         continue;
@@ -853,12 +903,8 @@ impl Template {
                             .clone()
                             .try_into()
                             .map_err(|_| "expected two source terminals")?,
-                        points: pwl::scaled(
-                            points.clone(),
-                            crate::expr::scalar(
-                                element.args.last().ok_or("missing PWL source value")?,
-                            )?,
-                        )?,
+                        points: points.clone(),
+                        multiplier: zams_solve::SourceMultiplier::new(element.multiplier)?,
                         ac: element.ac.unwrap_or_default(),
                         polar: metadata.ac_polar(ordinal),
                         dc: None,
@@ -890,7 +936,8 @@ impl Template {
                 }
             }
         }
-        // Model records carry the evaluated PAC phasor in each source's instance scope.
+        // These are per-copy phasors. The periodic drive applies the full
+        // current multiplier after hierarchy and file-source binding.
         if !self.pac_sources.is_empty() {
             for (key, record) in deck.models.extract_if(.., |key, _| {
                 self.pac_sources

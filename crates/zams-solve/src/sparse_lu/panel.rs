@@ -36,6 +36,10 @@ impl Panel {
     pub fn len(&self) -> usize {
         self.cols.len()
     }
+    pub fn sources(&self, p: usize) -> &[usize] {
+        let c = &self.cols[p];
+        &self.sources[c.start..c.end]
+    }
     pub fn column(&self, p: usize) -> Column<'_> {
         let c = &self.cols[p];
         Column {

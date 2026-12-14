@@ -16,7 +16,7 @@
 //! e.g. L11, L12, L22, C11, C12, C22. Omitted entries are zero. R and G
 //! follow the same convention. C denotes C_inf. For wideband dielectric
 //! loss specify FLO, FHI (Hz) and DCij = Cij(0) - Cij(infinity).
-//! Q accepts C B E [S] model [area | area=value] for a level-1 NPN or PNP.
+//! Q accepts C B E [S] model [area | area=value] [m=value] for a level-1 NPN or PNP.
 //! L accepts an optional IC=current, positive from the first pin to the second.
 use crate::{
     error, AcScale, AcSweep, Bjt, BjtModel, BjtType, Circuit, CircuitBuilder, Complex64,
@@ -182,6 +182,7 @@ fn add_switch(b: &mut CircuitBuilder, name: &str, branch: bool, s: Switch) -> us
 }
 
 fn current_switch(
+    b: &CircuitBuilder,
     model: Option<&ModelCard>,
     p: crate::Node,
     n: crate::Node,
@@ -200,7 +201,7 @@ fn current_switch(
         p,
         n,
         ron: card.get("ron", 1.),
-        roff: card.get("roff", 1e12),
+        roff: b.switch_roff(card.value("roff")),
         threshold: card.get("it", 0.),
         hysteresis: card.get("ih", 0.),
         on,
@@ -545,6 +546,24 @@ fn stamp_diode<'a>(
     Ok(())
 }
 
+// Strip M before resolving the optional substrate and positional AREA.
+fn bjt_fields<'a>(
+    fields: &[&'a str],
+    inherited: f64,
+    scalar: impl Fn(&str) -> Result<f64>,
+) -> Result<(Vec<&'a str>, f64)> {
+    let mut fields = fields.to_vec();
+    let mut m = inherited;
+    if let Some(i) = fields
+        .windows(3)
+        .position(|w| w[0].eq_ignore_ascii_case("m") && w[1] == "=")
+    {
+        m = hierarchy::combined_multiplier(m, scalar(fields[i + 2])?)?;
+        fields.drain(i..i + 3);
+    }
+    Ok((fields, m))
+}
+
 fn bjt_pin_count(
     fields: &[&str],
     grouped: Option<usize>,
@@ -638,7 +657,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut geometry_scale = 1.;
     let mut branch_switch = false;
     let mut params = expr::Definitions::new();
-    let mut gmin = 1e-12;
+    let mut explicit_gmin = None;
     let mut abstol = 1e-12;
     let mut temp = None;
     let mut tnom = None;
@@ -676,7 +695,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 match *key {
                     "switch" => branch_switch = branch_switch_option(value)?,
                     "temp" => temp = Some(number(value)?),
-                    "gmin" => gmin = number(value)?,
+                    "gmin" => explicit_gmin = Some(number(value)?),
                     "abstol" => abstol = number(value)?,
                     "tnom" => tnom = Some(number(value)?),
                     "scale" => geometry_scale = number(value)?,
@@ -730,6 +749,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         return Err(error("temperature must exceed absolute zero"));
     }
     b.temp_c = Some(temp);
+    let gmin = explicit_gmin.unwrap_or(1e-12);
     b.set_netlist_gmin(gmin)?;
     b.set_newton_tolerances(1e-4, abstol, 1e-6)?;
     let mut current_switches = Vec::new();
@@ -830,6 +850,25 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, |s| {
                     expr::definition_value(s, &params)
                 })?,
+                (b'i', [.., "m", copies]) => {
+                    let multiplier = hierarchy::combined_multiplier(
+                        1.,
+                        expr::definition_value(copies, &params)?,
+                    )?;
+                    let (element, excitation) =
+                        hierarchy::multiplied_current(&w[..w.len() - 2], multiplier)?;
+                    polar = excitation;
+                    let args = element.args.iter().map(String::as_str).collect::<Vec<_>>();
+                    let s = source(&mut b, &args, (1e-12, 1.))?;
+                    b.named_current_scaled(
+                        w[0],
+                        p,
+                        n,
+                        s,
+                        element.ac.unwrap_or_default(),
+                        multiplier,
+                    )?;
+                }
                 (kind @ (b'v' | b'i'), args) => {
                     let (bias, ac) = split_ac(args);
                     polar = ac
@@ -863,10 +902,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     }
                 }
                 (b'q', _) => {
-                    let fields = &w[1..];
                     let scalar = |s: &str| expr::definition_value(s, &params);
+                    let (fields, multiplier) = bjt_fields(&w[1..], 1., scalar)?;
                     let pins = bjt_pin_count(
-                        fields,
+                        &fields,
                         grouped,
                         |s| models.contains_key(s),
                         |s| scalar(s).is_ok(),
@@ -883,13 +922,13 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         .get(model)
                         .ok_or_else(|| error(format!("unknown BJT model {model}")))?;
                     let device = card.bjt(&mut b, [p, n, e, sub], temp + 273.15, tnom, area)?;
-                    b.bjt(device);
+                    b.netlist_bjt(device, multiplier, explicit_gmin.unwrap_or(0.));
                 }
                 (b'd', args) => {
                     stamp_diode(&mut b, (p, n), w[0], args, |k| models.get(k), temperatures)?;
                 }
                 (b'w', [control, model, state @ ..]) => {
-                    let switch = current_switch(models.get(model), p, n, state)?;
+                    let switch = current_switch(&b, models.get(model), p, n, state)?;
                     let index = add_switch(&mut b, w[0], branch_switch, switch);
                     current_switches.push((index, *control, location.clone()));
                 }
@@ -905,7 +944,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                             }
                             (
                                 card.get("ron", 1.),
-                                card.get("roff", 1e12),
+                                b.switch_roff(card.value("roff")),
                                 card.get("vt", 0.),
                                 card.get("vh", 0.),
                             )
@@ -1116,6 +1155,9 @@ pub struct SpiceElement {
     pub name: String,
     pub nodes: Vec<String>,
     pub args: Vec<String>,
+    /// Parallel copies for Q and I. Current arguments already include this
+    /// factor, but replacement DC biases are expressed per copy.
+    pub multiplier: f64,
     /// Small-signal excitation of an independent voltage or current source.
     pub ac: Option<Complex64>,
 }
@@ -1177,6 +1219,8 @@ pub struct SpiceDeck {
     pub parameters: BTreeMap<String, f64>,
     pub options: BTreeMap<String, String>,
     pub models: BTreeMap<String, ModelCard>,
+    // Local simulator TNOM in Celsius, keyed by qualified OSDI model name.
+    osdi_tnom: BTreeMap<String, f64>,
     pub libraries: Vec<PathBuf>,
     pub tran: Option<(f64, f64)>,
     /// Earliest requested transient output time, in seconds.
@@ -1496,9 +1540,7 @@ impl SpiceDeck {
             .iter_mut()
             .find(|e| e.name.eq_ignore_ascii_case(name) && matches!(e.kind, 'v' | 'i'))
             .ok_or_else(|| error("unknown independent source"))?;
-        if !val.is_finite() {
-            return Err(error("invalid source"));
-        }
+        let val = crate::circuit::SourceMultiplier::new(e.multiplier)?.apply(val)?;
         if let Some(i) = e.args.iter().position(|v| is_waveform(v)) {
             e.args.splice(..i, ["dc".into(), val.to_string()]);
         } else {
@@ -1576,7 +1618,9 @@ impl SpiceDeck {
         if !temp.is_finite() || temp <= -273.15 {
             return Err(error("temperature must exceed absolute zero"));
         }
-        b.set_netlist_gmin(self.option("gmin", 1e-12)?)?;
+        let explicit_gmin = self.options.get("gmin").map(|s| number(s)).transpose()?;
+        let gmin = explicit_gmin.unwrap_or(1e-12);
+        b.set_netlist_gmin(gmin)?;
         b.temp_c = Some(temp);
         // Only an explicit option overrides native model defaults.
         b.tnom = self.options.get("tnom").map(|s| number(s)).transpose()?;
@@ -1656,7 +1700,14 @@ impl SpiceDeck {
                         if kind == 'v' {
                             b.named_voltage(name, p, n, s, element.ac.unwrap_or_default())?;
                         } else {
-                            b.named_current(name, p, n, s, element.ac.unwrap_or_default())?;
+                            b.named_current_scaled(
+                                name,
+                                p,
+                                n,
+                                s,
+                                element.ac.unwrap_or_default(),
+                                element.multiplier,
+                            )?;
                         }
                     }
                     ('q', [model, args @ ..]) if args.len() <= 1 => {
@@ -1675,7 +1726,7 @@ impl SpiceDeck {
                                 args.first().map_or(Ok(1.), |v| number(v))?,
                             )
                             .map_err(|e| located(loc, e))?;
-                        b.bjt(device);
+                        b.netlist_bjt(device, element.multiplier, explicit_gmin.unwrap_or(0.));
                     }
                     ('d', params) => {
                         stamp_diode(
@@ -1689,14 +1740,23 @@ impl SpiceDeck {
                         .map_err(|e| located(loc, e))?;
                     }
                     ('w', [model, control, state @ ..]) => {
-                        let switch = current_switch(self.models.get(*model), p, n, state)
+                        let switch = current_switch(&b, self.models.get(*model), p, n, state)
                             .map_err(|e| located(loc, e))?;
                         let index = add_switch(&mut b, name, branch_switch, switch);
                         current_switches.push((index, control.to_string(), loc.cloned()));
                     }
                     ('s', params) => {
                         let (ron, roff, threshold, hysteresis) = match params {
-                            [a, b, c, d] => (number(a)?, number(b)?, number(c)?, number(d)?),
+                            [a, off, c, d] => (
+                                number(a)?,
+                                if off.is_empty() {
+                                    b.switch_roff(None)
+                                } else {
+                                    number(off)?
+                                },
+                                number(c)?,
+                                number(d)?,
+                            ),
                             [model] => {
                                 let card = self
                                     .models
@@ -1705,7 +1765,7 @@ impl SpiceDeck {
                                     .ok_or_else(|| error("unknown switch model"))?;
                                 (
                                     card.get("ron", 1.),
-                                    card.get("roff", 1e12),
+                                    b.switch_roff(card.value("roff")),
                                     card.get("vt", 0.),
                                     card.get("vh", 0.),
                                 )
@@ -1744,7 +1804,7 @@ impl SpiceDeck {
                             .collect();
                         if element.kind == 'm' && card.is_mos1() {
                             let mos = card
-                                .mos1(&terms, params, self.option("gmin", 1e-12)?, geometry_scale)
+                                .mos1(&terms, params, gmin, geometry_scale)
                                 .map_err(|e| located(loc, e))?;
                             b.named_mos1(name, mos);
                             return Ok(());
@@ -1752,13 +1812,14 @@ impl SpiceDeck {
                         let ip = pairs(params)?
                             .map(|(k, v)| Ok((k.into(), number(v)?)))
                             .collect::<Result<Vec<_>>>()?;
-                        b.add_osdi_instance(
+                        let nominal = self.osdi_tnom.get(*model).copied().or(b.tnom);
+                        b.add_osdi_instance_at(
                             &card.model_type,
                             &card.numeric,
                             &card.strings,
                             &ip,
                             &terms,
-                            temp,
+                            (temp, nominal),
                         )?;
                     }
                     _ => return Err(error(format!("unsupported element {name}"))),

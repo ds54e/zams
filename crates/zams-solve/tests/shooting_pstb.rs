@@ -46,6 +46,26 @@ fn compare_workers(a: &PstbReport, b: &PstbReport) {
 }
 
 #[test]
+fn zero_gmin_default_off_switch_is_supported_by_pstb() -> Result<()> {
+    let mut circuit = zams_solve::parse_netlist(
+        ".options gmin=0
+Vprobe p n 0
+R1 p 0 1
+R2 n 0 1
+S1 p 0 n 0 sm
+.model sm sw(vt=1)",
+    )?;
+    // Forced shooting requires a fixed switch state.
+    circuit.switch_mut(0).control = None;
+    let orbit = shoot(&circuit, Method::TrBdf2, 1., 8)?;
+    let grid = [0., 0.25, 1.];
+    let report = orbit.pstb(&grid, "vprobe")?;
+    compare_workers(&report, &orbit.pstb_with_workers(&grid, "vprobe", 20)?);
+    assert!(report.points.iter().all(|p| p.return_ratio.is_finite()));
+    Ok(())
+}
+
+#[test]
 fn bilateral_lti_parity_for_both_orientations_and_integrators() -> Result<()> {
     // Both directions contribute. A capacitor across the probe carries a
     // current only in the voltage experiment. The shunt adds a separate pole.

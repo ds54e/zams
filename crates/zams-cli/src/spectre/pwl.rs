@@ -13,18 +13,6 @@ use zams_solve::{SourceLine, SpiceLine};
 
 pub(crate) type Points = Arc<[(f64, f64)]>;
 
-pub(crate) fn scaled(mut points: Points, m: f64) -> Result<Points> {
-    if m != 1. {
-        for (_, value) in Arc::make_mut(&mut points) {
-            *value *= m;
-            if !value.is_finite() {
-                return Err("non-finite multiplied PWL current".into());
-            }
-        }
-    }
-    Ok(points)
-}
-
 #[derive(Default)]
 pub(crate) struct Files {
     data: Mutex<BTreeMap<(PathBuf, bool), Points>>,
@@ -139,7 +127,7 @@ impl Files {
         inputs.insert(path);
         Ok(Some((text, points)))
     }
-    /// Keep the source name, terminals and AC fields available for hierarchy
+    /// Keep the source name, terminals and DC/AC fields available for hierarchy
     /// and parasitic pin binding. Associate the samples with the physical card.
     pub fn bind(&mut self, line: &mut SpiceLine, inputs: &mut BTreeSet<PathBuf>) -> Result<()> {
         let Some((path, text)) = Self::file_card(line)? else {

@@ -44,6 +44,20 @@ fn design_parameter(key: &str, defs: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn operating_temperature(line: &Line) -> Result<Option<String>> {
+    let (cmd, args) = split(&line.text);
+    if line.spice {
+        return crate::front::operating_temperature(cmd, args);
+    }
+    let (kind, params) = split(args);
+    if kind == "options" {
+        if let Some(temp) = Params::read(&fields(params)?)?.0.remove("temp") {
+            return Ok(Some(super::front::expression(&temp)?));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
     let mut defs = BTreeMap::new();
     let mut scope = ScopeDepth::default();
@@ -59,18 +73,11 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
                 defs.extend(crate::front::param_defs(&params)?);
             }
             ".param" if line.spice => defs.extend(crate::front::param_defs(args)?),
-            _ if line.spice => {
-                if let Some(temp) = crate::front::operating_temperature(cmd, args)? {
+            _ => {
+                if let Some(temp) = operating_temperature(line)? {
                     defs.insert("temper".into(), temp);
                 }
             }
-            _ if split(args).0 == "options" => {
-                let mut options = Params::read(&fields(split(args).1)?)?;
-                if let Some(temp) = options.0.remove("temp") {
-                    defs.insert("temper".into(), super::front::expression(&temp)?);
-                }
-            }
-            _ => (),
         }
     }
     Ok(defs)

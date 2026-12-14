@@ -68,6 +68,7 @@ struct Parameters {
     template: u32,
     args: Vec<Vec<String>>,
     ac: Vec<Option<Complex64>>,
+    multipliers: Vec<f64>,
     polar: Vec<(usize, (f64, f64))>,
 }
 
@@ -189,12 +190,14 @@ impl Compiler {
                     .enumerate()
                     .filter_map(|(i, (_, p))| p.map(|v| (i, v)))
                     .collect();
+                let multipliers = elements.iter().map(|(e, _)| e.multiplier).collect();
                 let (args, ac) = elements.into_iter().map(|(e, _)| (e.args, e.ac)).unzip();
                 plan.parameters.push(Parameters {
                     template,
                     args,
                     ac,
                     polar,
+                    multipliers,
                 });
                 *e.insert(id)
             }
@@ -235,6 +238,7 @@ pub(in crate::netlist) struct ElementView<'a> {
     pub args: &'a [&'a str],
     pub location: Option<&'a SourceLine>,
     pub ac: Option<Complex64>,
+    pub multiplier: f64,
 }
 
 impl ElementView<'_> {
@@ -246,6 +250,7 @@ impl ElementView<'_> {
             nodes: self.nodes.iter().map(|&s| s.into()).collect(),
             args: self.args.iter().map(|&s| s.into()).collect(),
             ac: self.ac,
+            multiplier: self.multiplier,
         }
     }
 }
@@ -322,6 +327,7 @@ impl Expansion {
                     args: &args,
                     location: e.location.as_ref(),
                     ac: e.ac,
+                    multiplier: e.multiplier,
                 })?;
             }
             Ok(())
@@ -371,6 +377,7 @@ impl Expansion {
                     args: &args,
                     location: t.locations[i].as_ref(),
                     ac: params.ac[i],
+                    multiplier: params.multipliers[i],
                 })?;
             }
         }

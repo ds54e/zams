@@ -234,11 +234,11 @@ fn retryable_prediction_error(msg: &str) -> bool {
 }
 
 impl Circuit {
-    fn source_index(&self, name: &str) -> Result<usize> {
+    pub(super) fn sweep_source(&self, name: &str) -> Result<super::NamedSource> {
         self.core
             .named_sources
             .get(&name.to_ascii_lowercase())
-            .map(|s| s.index)
+            .copied()
             .ok_or_else(|| {
                 if self.branch(name).is_some() {
                     error(format!(
@@ -284,7 +284,7 @@ impl Circuit {
             return Err(error("invalid DC prediction"));
         }
         let terms = DcTerms {
-            swept: Some((self.source_index(source)?, value)),
+            swept: Some(self.sweep_source(source)?.swept(value)?),
             ..DcTerms::CLEAN
         };
         if !self.can_predict_dc() {
@@ -379,7 +379,7 @@ impl Circuit {
         values: &[f64],
         backend: &Backend,
     ) -> Result<Vec<DcPoint>> {
-        let source = self.source_index(name)?;
+        let source = self.sweep_source(name)?;
         if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
             return Err(error("expected a nonempty list of finite DC biases"));
         }
@@ -396,7 +396,7 @@ impl Circuit {
                     _ => None,
                 };
                 let terms = DcTerms {
-                    swept: Some((source, value)),
+                    swept: Some(source.swept(value)?),
                     cold_init: points.is_empty(),
                     ..DcTerms::CLEAN
                 };
@@ -417,9 +417,9 @@ impl Circuit {
         outer: &DcSweep,
         backend: &Backend,
     ) -> Result<Vec<NestedDcPoint>> {
-        let inner_source = self.source_index(&inner.source)?;
-        let outer_source = self.source_index(&outer.source)?;
-        if inner_source == outer_source {
+        let inner_source = self.sweep_source(&inner.source)?;
+        let outer_source = self.sweep_source(&outer.source)?;
+        if inner_source.index == outer_source.index {
             return Err(error("nested DC sweep requires distinct sources"));
         }
         let count = (inner.intervals()?.0 + 1)
@@ -444,8 +444,8 @@ impl Circuit {
                     let guess = previous
                         .map_or(self.core.init.as_slice(), |i: usize| points[i].x.as_slice());
                     let terms = DcTerms {
-                        swept: Some((inner_source, x)),
-                        swept2: Some((outer_source, y)),
+                        swept: Some(inner_source.swept(x)?),
+                        swept2: Some(outer_source.swept(y)?),
                         cold_init: previous.is_none(),
                         ..DcTerms::CLEAN
                     };
@@ -486,10 +486,10 @@ impl Circuit {
         input: &str,
         backend: &Backend,
     ) -> Result<TransferFunction> {
-        let (drive_p, drive_n, _) = self.core.sources[self.source_index(input)?];
+        let (drive_p, drive_n, _) = self.core.sources[self.sweep_source(input)?.index];
         let current_output = matches!(output, SensOutput::Current(_));
         if let SensOutput::Current(name) = output {
-            self.source_index(name)
+            self.sweep_source(name)
                 .map_err(|_| error(".tf current output requires an independent voltage source"))?;
         }
         let (out_p, out_n) = output.resolve(self)?;

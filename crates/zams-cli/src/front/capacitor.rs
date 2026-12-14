@@ -92,7 +92,8 @@ impl Capacitors {
                 value(&expr, &scope.env, instance_key.named(&field))?,
             );
         }
-        let temp = lookup(&scope.env, "temper")? - model.get("tnom").copied().unwrap_or(scope.tnom);
+        let temp = lookup(&frames[0].scope.env, "temper")?
+            - model.get("tnom").copied().unwrap_or(scope.tnom);
         let tc = |k| {
             instance
                 .get(k)

@@ -92,12 +92,15 @@ impl<'a> CoSim<'a> {
     }
 }
 
+type Window = (f64, f64);
+type GuardIndices = Vec<(usize, usize)>;
+
 pub(super) struct Experiment {
     deck: crate::deck::LoadedDeck,
     pub(super) inputs: Vec<String>,
     initial: Vec<Logic>,
     rail: String,
-    pub(super) output: String,
+    output: String,
     pub(super) threshold: f64,
     pub(super) stop: SvTick,
     backend: DigitalBackend,
@@ -109,6 +112,7 @@ impl Experiment {
         let deck = load_deck(Path::new(required("--netlist")?), flags)?;
         let inputs = required("--inputs")?
             .split(',')
+            .map(str::trim)
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let initial = if let Some(bits) = flags.get("--initial") {
@@ -149,10 +153,14 @@ impl Experiment {
     }
 
     fn bridge(&self) -> Result<ReplayBridge> {
-        self.bridge_with(&[(&self.output, self.threshold)])
+        Ok(self.bridge_with((self.threshold, self.threshold), None)?.0)
     }
 
-    pub(super) fn bridge_with(&self, thresholds: &[(&str, f64)]) -> Result<ReplayBridge> {
+    pub(super) fn bridge_with(
+        &self,
+        output_window: Window,
+        por: Option<(&str, Window)>,
+    ) -> Result<(ReplayBridge, GuardIndices)> {
         let mut b = self.deck.builder()?;
         // Resolve against all stamped devices, including Spectre primitives.
         // Use node identity so alternate spellings cannot bypass uniqueness.
@@ -177,52 +185,60 @@ impl Experiment {
             d.drive(-1., initial, 6, 6);
             drivers.push(b.l2e(d));
         }
-        let mut guards = Vec::new();
-        for &(name, threshold) in thresholds {
-            let slot = self.inputs.len() + guards.len();
+        // Resolve each channel once. The two guards of a window share a pad.
+        let mut channels = vec![(output, GROUND, output_window)];
+        if let Some((name, window)) = por {
             let (p, n) = crate::deck::voltage_terminals(name)?;
-            let resolve = |node: &str| -> Result<_> {
-                b.probe_node(self.deck.node_name(node)?)
-                    .ok_or_else(|| format!("unknown POR node {node}").into())
+            let pad = boundary(&b, p)?;
+            let reference = match n {
+                Some(node) => b
+                    .probe_node(self.deck.node_name(node)?)
+                    .ok_or_else(|| format!("unknown POR node {node}"))?,
+                None => GROUND,
             };
-            let pad = if p == self.output {
-                output
-            } else {
-                resolve(p)?
-            };
-            let reference = n.map(resolve).transpose()?.unwrap_or(GROUND);
             if pad == reference {
                 return Err("POR requires distinct voltage terminals".into());
             }
-            let (low, high) = (threshold, threshold);
-            let level = if reference == GROUND {
-                Threshold::Absolute { low, high }
-            } else {
-                Threshold::Differential {
-                    reference,
-                    low,
-                    high,
-                }
-            };
-            guards.push(above(
-                pad,
-                level,
-                0,
-                slot as u32,
-                AmsDriverHandle {
-                    net: AmsSignalId(slot),
-                    ordinal: 0,
-                },
-            ));
+            channels.push((pad, reference, window));
         }
-        Ok(ReplayBridge::from_circuit(
+        let mut guards = Vec::new();
+        let mut indices = Vec::new();
+        for (pad, reference, (lo, hi)) in channels {
+            let first = guards.len();
+            for threshold in std::iter::once(lo).chain((hi != lo).then_some(hi)) {
+                let slot = self.inputs.len() + guards.len();
+                let (low, high) = (threshold, threshold);
+                let level = if reference == GROUND {
+                    Threshold::Absolute { low, high }
+                } else {
+                    Threshold::Differential {
+                        reference,
+                        low,
+                        high,
+                    }
+                };
+                guards.push(above(
+                    pad,
+                    level,
+                    0,
+                    slot as u32,
+                    AmsDriverHandle {
+                        net: AmsSignalId(slot),
+                        ordinal: 0,
+                    },
+                ));
+            }
+            indices.push((first, guards.len() - 1));
+        }
+        let bridge = ReplayBridge::from_circuit(
             self.deck.finish_circuit(b)?,
             self.deck.transient_config()?,
             drivers,
             guards,
             PS,
             self.stop,
-        )?)
+        )?;
+        Ok((bridge, indices))
     }
 }
 

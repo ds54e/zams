@@ -188,6 +188,102 @@ fn rosenbrock_step_uses_off_diagonal_osdi_charge() -> Result<()> {
 }
 
 #[test]
+fn gear_ignores_unresolved_native_charge_noise_but_rejects_resolved_reversal() -> Result<()> {
+    use crate::{Config, Method, Simulator};
+    let run = |osdi_workers, initial| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("gate");
+        unsafe { b.load_osdi_library(control_probe::library(false))? };
+        b.add_osdi_instance(
+            "control_probe",
+            &[],
+            &[],
+            &[("size".into(), 1.)],
+            &[p, GROUND],
+            27.,
+        )?;
+        // With 2 fF and 10 mS, h = 5 tau. After one Euler step
+        // BDF2 overshoots zero while the two half Trap steps do not.
+        b.resistor(p, GROUND, 1. / 0.009);
+        b.ic(p, initial);
+        let config = Config {
+            method: Method::Gear2,
+            max_step: 1e-12,
+            initial_step: 1e-12,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut s = Simulator::new(b.build()?, config, vec![], false)?;
+        s.advance(2e-12)?;
+        assert_eq!(s.stats.accepted, 2);
+        Ok((s.stats.rejection_reasons.ringing, s.trajectory_hash))
+    };
+    for (bias, expected) in [(1e-13, 0), (1e-8, 1)] {
+        let result = run(1, bias)?;
+        assert_eq!(result.0, expected, "initial voltage {bias:e}");
+        assert_eq!(result, run(20, bias)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_dc_weak_node_requires_both_voltage_and_current_convergence() -> Result<()> {
+    // The limiter saturates on either side of zero. Newton then alternates
+    // between +/- 0.2 nV on this high-impedance input, even though the
+    // physical current imbalance is only about 4 aA.
+    let run = |workers, vntol, abstol, size| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-6, abstol, vntol)?;
+        let p = b.node("sense");
+        unsafe { b.load_osdi_library(control_probe::library(false))? };
+        b.add_osdi_instance(
+            "control_probe",
+            &[],
+            &[],
+            &[("size".into(), size)],
+            &[p, GROUND],
+            27.,
+        )?;
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |v| {
+                let t = (v / 5e-12).tanh();
+                (2e-18 * t, 4e-7 * (1. - t * t))
+            },
+        }));
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        // Isolate the undamped Newton path used during gmin stepping.
+        let stop = AtomicBool::new(false);
+        let terms = DcTerms {
+            watchdog: false,
+            ..DcTerms::CLEAN
+        };
+        let result = search(&c, &stop).newton(&[2e-10], terms);
+        match result {
+            Ok(x) => {
+                let r = c.dc_residual(0., &x)?[p.0];
+                assert!(r.abs() <= abstol);
+                assert!(x[p.0].abs() <= vntol);
+                Ok(Some(x[p.0].to_bits()))
+            }
+            Err(e) => {
+                assert_eq!(e, error("Newton iteration limit"));
+                Ok(None)
+            }
+        }
+    };
+    let bias = run(1, 1e-9, 1e-14, 0.003)?;
+    assert!(bias.is_some());
+    assert_eq!(bias, run(20, 1e-9, 1e-14, 0.003)?);
+    assert_eq!(run(1, 1e-10, 1e-14, 0.003)?, None);
+    assert_eq!(run(1, 1e-9, 1e-19, 0.003)?, None);
+    // Even with a loose VNTOL, a weaker shunt gives a multi-nV swing.
+    assert_eq!(run(1, 1e-6, 1e-14, 0.001)?, None);
+    Ok(())
+}
+
+#[test]
 fn cold_native_sweep_recovers_in_place_and_removes_the_shunt() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let root = b.node("root");

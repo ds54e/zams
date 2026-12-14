@@ -285,6 +285,26 @@ fn directed_gain_accounts_for_reverse_capacitive_feedthrough() {
 }
 
 #[test]
+fn stb_ideal_integrator_tracks_phase_from_a_pole_at_dc() {
+    let bench = Bench::new("stb-integrator");
+    let rows = bench.cli(
+        "gm-C integrator
+G1 out 0 in 0 1m
+C1 out 0 100p
+Vprobe out in 0
+.stb Vprobe lin 2 1meg 2meg",
+        "stb",
+        &[],
+    );
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert!((row[4] + 90.).abs() < 1e-9, "{row:?}");
+    }
+    assert!((rows[1][5] - 1e7 / TAU).abs() < 1e-6);
+    assert!((rows[1][6] - 90.).abs() < 1e-9);
+}
+
+#[test]
 fn directed_gain_resolves_high_gain_and_reciprocal_bridge() {
     let bench = Bench::new("stb-extremes");
     let high =

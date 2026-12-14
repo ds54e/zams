@@ -354,6 +354,10 @@ impl Core {
             layout.bytes(name.as_bytes());
             layout.word(src.index as u64);
             params.numbers(&[src.ac.re, src.ac.im]);
+            if src.multiplier != super::SourceMultiplier::ONE {
+                params.bytes(b"source multiplier");
+                params.numbers(&[src.multiplier.0]);
+            }
         }
         layout.word(self.devices.len() as u64);
         for d in &self.devices {

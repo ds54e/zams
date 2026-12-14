@@ -3,7 +3,7 @@ use super::*;
 use crate::{deck::LoadedDeck, expr::scalar, front::DrawLedger};
 use std::sync::Arc;
 use zams_osdi::{abi, OsdiLibrary, ParamScope};
-use zams_solve::{adjoint::ScopedParam, DcMismatchParameter, GROUND};
+use zams_solve::{adjoint::ScopedParam, Complex64, DcMismatchParameter, GROUND};
 
 pub(super) const HELP: &str = "Estimate first-order DC mismatch at zero statistical draw.
   --probe EXPR          v(node), v(positive,negative), or i(branch). Overrides the deck output.
@@ -15,8 +15,22 @@ signed shares of variance in the declared mismatch coordinates.
 Each draw row reports the nominal output, total variance and sigma, signed sensitivity,
 and variance contribution. Reused draws move all dependent device parameters together.
 Physical axes include resistances, independent DC sources, diode Is/Vt (including model Is/N), and real
-OSDI instance and model parameters. Both perturbations must preserve the selected bins,
-connectivity, and native node topology.";
+OSDI instance and model parameters. Draws affecting Spectre MOS1 parameters use paired solves.
+Both perturbations must preserve the selected bins, connectivity, and native node topology.";
+
+// The solver stamps SPICE M cards bound to Spectre MOS1 models directly.
+// They consume no OSDI slot, even in a mixed-language deck.
+fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
+    match e.kind {
+        'n' => true,
+        'm' => !e
+            .args
+            .first()
+            .and_then(|name| deck.models.get(name))
+            .is_some_and(|card| matches!(card.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")),
+        _ => false,
+    }
+}
 
 // OSDI's insertion order is the flattened deck order. Model perturbations
 // apply to each consuming instance, even when they share a model card.
@@ -81,18 +95,21 @@ impl Axis {
 
 #[derive(Default)]
 pub(super) struct Changes {
+    paired: bool,
     pub axes: BTreeMap<Axis, (f64, f64)>,
     pub drives: BTreeMap<String, f64>,
 }
 
-// Fixed devices stamped by the CLI participate in the nominal Jacobian. Check
-// their complete configuration on each side before accepting a zero loading.
+// Compare topology separately from numeric parameters. For MOS1 the
+// flattened instance and selected model bin must also stay fixed.
 #[derive(PartialEq)]
 enum FixedDevice<'a> {
     Linear(&'a str, &'a str, &'a str, bool, &'a crate::devices::Control),
     Nodeset(&'a str, f64),
     Mutual(&'a str, &'a str, &'a str),
-    Mos1(&'a [String; 4], &'a zams_solve::Mos1),
+    Mos1(&'a [String; 4], zams_solve::MosType, &'a str, &'a str),
+    Resistor(&'a [String; 2]),
+    Laplace(&'a str, &'a str, &'a str, bool, &'a [String; 2], usize),
 }
 
 fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
@@ -108,7 +125,16 @@ fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
         } => FixedDevice::Linear(name, p, n, *voltage, control),
         Extra::Nodeset(node, v) => FixedDevice::Nodeset(node, *v),
         Extra::Mutual(name, a, b, _) => FixedDevice::Mutual(name, a, b),
-        Extra::Mos1(pins, m) => FixedDevice::Mos1(pins, m),
+        Extra::Mos1(pins, m, name, model) => FixedDevice::Mos1(pins, m.kind, name, model),
+        Extra::Resistor(pins, _) => FixedDevice::Resistor(pins),
+        Extra::Laplace {
+            name,
+            p,
+            n,
+            voltage,
+            input,
+            transfer,
+        } => FixedDevice::Laplace(name, p, n, *voltage, input, transfer.order()),
         _ => return None,
     })
 }
@@ -143,7 +169,22 @@ fn changes(
             let at = loc.as_ref().map(|l| format!(" at {l}")).unwrap_or_default();
             return Err(format!("changed or unsupported mismatch auxiliary device{at}").into());
         }
-        use crate::devices::Extra::{Linear, Mutual};
+        use crate::devices::Extra::{Laplace, Linear, Mos1, Mutual, Resistor};
+        let changed = match (a, b) {
+            (Mos1(_, a, ..), Mos1(_, b, ..)) => a != b,
+            (Resistor(_, a), Resistor(_, b)) => a != b,
+            (Laplace { transfer: a, .. }, Laplace { transfer: b, .. }) => a != b,
+            _ => false,
+        };
+        if changed {
+            if !matches!(command, "dcmatch" | "acmatch" | "tranmatch") {
+                return Err(format!(
+                    "unsupported mismatch auxiliary device variation for {command}"
+                )
+                .into());
+            }
+            changes.paired = true;
+        }
         let (name, value, shifted, supported) = match (a, b) {
             (Linear { name, gain, .. }, Linear { gain: shifted, .. }) => (
                 name,
@@ -188,7 +229,7 @@ fn changes(
             drives.extend(["acmag", "acphase"].map(|k| format!("{}.{k}", e.name)));
         }
         let args = &e.args;
-        if matches!(e.kind, 'm' | 'n') {
+        if osdi_instance(center, e) {
             if args.is_empty() || args[0] != f.args[0] || args.len().is_multiple_of(2) {
                 return Err(topology().into());
             }
@@ -349,10 +390,32 @@ pub(super) struct Readout<'a> {
 }
 
 pub(super) struct Projection {
+    // Whole-draw differences for devices without a solver parameter axis.
+    pub paired: Vec<(usize, Vec<Complex64>)>,
+    pub lower: Option<Vec<Vec<f64>>>,
     pub parameters: Vec<DcMismatchParameter>,
     pub columns: Vec<Vec<(usize, f64)>>,
     pub labels: Vec<String>,
     pub correlation: Option<Vec<Vec<f64>>>,
+}
+
+// A draw vector s has variance ||L^T s||² for correlation R = L L^T.
+// Transform after merging the paired and analytic columns to preserve
+// cancellations even for perfectly correlated draws.
+pub(super) fn components<T>(s: &[T], lower: Option<&[Vec<f64>]>) -> Vec<T>
+where
+    T: Copy + Default + std::ops::AddAssign + std::ops::Mul<f64, Output = T>,
+{
+    let Some(lower) = lower else {
+        return s.to_vec();
+    };
+    let mut out = vec![T::default(); s.len()];
+    for (&value, row) in s.iter().zip(lower) {
+        for (y, &weight) in out.iter_mut().zip(row) {
+            *y += value * weight;
+        }
+    }
+    out
 }
 
 pub(super) fn pair(
@@ -432,7 +495,7 @@ pub(super) fn run(
         .collect::<zams_osdi::Result<Vec<_>>>()?;
     let sides = |i: u64| {
         let (key, label) = ordered[i as usize];
-        let perturb = |delta| -> Result<Changes> {
+        let perturb = |delta| -> Result<(Changes, LoadedDeck)> {
             let side = DrawLedger::shifted(*key, delta);
             let mut shifted = elaborate(&side)?;
             if let Some(grid) = &dc {
@@ -479,10 +542,60 @@ pub(super) fn run(
             {
                 return Err("draw changes transient mesh or initial conditions".into());
             }
-            changes(deck, &shifted, &libs, command, drive_hz)
+            let mut delta = changes(deck, &shifted, &libs, command, drive_hz)?;
+            if let Some(grid) = &dc {
+                // A sweep replaces the card bias but retains M. A zero
+                // start hides multiplier changes in the clamped source.
+                let varied = |source: &str| {
+                    deck.current_multiplier(source) != shifted.current_multiplier(source)
+                };
+                delta.paired |= match grid {
+                    SourceSweep::Single { source, .. } => varied(source),
+                    SourceSweep::Nested { inner, outer } => {
+                        varied(&inner.source) || varied(&outer.source)
+                    }
+                };
+            }
+            Ok((delta, shifted))
         };
         let context = |e| format!("mismatch draw {label}: {e}");
-        Ok((perturb(-h).map_err(context)?, perturb(h).map_err(context)?))
+        let (minus, lo) = perturb(-h).map_err(context)?;
+        let (plus, hi) = perturb(h).map_err(context)?;
+        if !minus.paired && !plus.paired {
+            return Ok(((minus, plus), None));
+        }
+        // Solve the complete draw on both sides, including any shared
+        // primitive changes, then leave its analytic column empty.
+        let solve = |mut shifted: LoadedDeck| -> Result<Vec<Complex64>> {
+            if let Some(grid) = &frequencies {
+                let c = shifted.circuit()?;
+                let output = pair(&shifted, &c, readout.probe)?;
+                return acmatch::outputs(&c, output, grid, ratio.as_ref());
+            }
+            let mut values = Vec::new();
+            scalar_points(&mut shifted, dc.as_ref(), |d, _, _| {
+                let c = d.circuit()?;
+                let value = if command == "tranmatch" {
+                    tranmatch::measure(d, c, readout, &[], 1)?.time
+                } else {
+                    operating_value(d, c, readout.probe)?
+                };
+                values.push(Complex64::new(value, 0.));
+                Ok(())
+            })?;
+            Ok(values)
+        };
+        let lo = solve(lo).map_err(context)?;
+        let hi = solve(hi).map_err(context)?;
+        let diff = hi
+            .into_iter()
+            .zip(lo)
+            .map(|(a, b)| (a - b) * (0.5 / h))
+            .collect();
+        Ok((
+            (Changes::default(), Changes::default()),
+            Some((i as usize, diff)),
+        ))
     };
     let batches = mc::trial_batches(ordered.len() as u64, workers, |range| {
         range
@@ -492,10 +605,10 @@ pub(super) fn run(
     let native: Vec<_> = deck
         .elements()
         .iter()
-        .filter(|e| matches!(e.kind, 'm' | 'n'))
+        .filter(|e| osdi_instance(deck, e))
         .collect();
     let c = deck.circuit()?;
-    let mut sides: Vec<_> = batches.into_iter().flatten().collect();
+    let (mut sides, paired): (Vec<_>, Vec<_>) = batches.into_iter().flatten().unzip();
     if let Some(hz) = drive_hz {
         acmatch::resolve_drives(&c, hz, &mut sides)?;
     }
@@ -542,7 +655,17 @@ pub(super) fn run(
             }
         })
         .collect::<Vec<_>>();
+    let paired: Vec<_> = paired.into_iter().flatten().collect();
+    let lower = match &correlation {
+        Some(r) if !paired.is_empty() => Some(
+            crate::spectre::statistics::cholesky(r.len(), |i, j| r[i][j])
+                .ok_or("invalid mismatch correlation matrix")?,
+        ),
+        _ => None,
+    };
     let draws = Projection {
+        paired,
+        lower,
         parameters,
         columns,
         labels,
@@ -578,87 +701,130 @@ pub(super) fn run(
             ])
             .map(String::from),
     )?;
-    if let Some(grid) = dc {
-        let (source, inner, outer) = match grid {
-            SourceSweep::Single { source, values, .. } => (source, values, None),
-            SourceSweep::Nested { inner, outer } => {
-                let values = inner.values()?;
-                (inner.source, values, Some(outer))
-            }
+    let mut first = Some(c);
+    let prefix = table.prefix.len();
+    let mut point = 0;
+    scalar_points(deck, dc.as_ref(), |d, y, x| {
+        table.prefix.truncate(prefix);
+        for value in [y, x].into_iter().flatten() {
+            table.prefix.push_str(&format!("{value},"));
+        }
+        let circuit = match first.take() {
+            Some(c) => c,
+            None => d.circuit()?,
         };
-        let rows = outer.as_ref().map(DcSweep::values).transpose()?;
-        // The first circuit was assembled at the start of both axes.
-        let mut first = Some(c);
-        let prefix = table.prefix.len();
-        for &y in rows.as_deref().unwrap_or(&[0.]) {
-            if let Some(axis) = &outer {
-                deck.set_dc_source(&axis.source, y)?;
-            }
-            for &x in &inner {
-                deck.set_dc_source(&source, x)?;
-                table.prefix.truncate(prefix);
-                if outer.is_some() {
-                    table.prefix.push_str(&format!("{y},"));
-                }
-                table.prefix.push_str(&format!("{x},"));
-                let circuit = match first.take() {
-                    Some(c) => c,
-                    None => deck.circuit()?,
-                };
-                scalar_report(deck, circuit, readout, &draws, workers, table)?;
+        scalar_report(d, circuit, readout, &draws, workers, table, point)?;
+        point += 1;
+        Ok(())
+    })?;
+    table.prefix.truncate(prefix);
+    Ok(())
+}
+
+fn scalar_points(
+    deck: &mut LoadedDeck,
+    grid: Option<&SourceSweep>,
+    mut visit: impl FnMut(&LoadedDeck, Option<f64>, Option<f64>) -> Result<()>,
+) -> Result<()> {
+    match grid {
+        None => visit(deck, None, None)?,
+        Some(SourceSweep::Single { source, values, .. }) => {
+            for &x in values {
+                deck.set_dc_source(source, x)?;
+                visit(deck, None, Some(x))?;
             }
         }
-        table.prefix.truncate(prefix);
-        return Ok(());
+        Some(SourceSweep::Nested { inner, outer }) => {
+            let values = inner.values()?;
+            for y in outer.values()? {
+                deck.set_dc_source(&outer.source, y)?;
+                for &x in &values {
+                    deck.set_dc_source(&inner.source, x)?;
+                    visit(deck, Some(y), Some(x))?;
+                }
+            }
+        }
     }
-    scalar_report(deck, c, readout, &draws, workers, table)
+    Ok(())
+}
+
+fn operating_value(deck: &LoadedDeck, mut c: Circuit, probe: &str) -> Result<f64> {
+    let (p, n) = pair(deck, &c, probe)?;
+    let x = c.operating_point(None, None, &Backend::Auto)?;
+    Ok(voltage(&x, p) - voltage(&x, n))
 }
 
 fn scalar_report(
     deck: &LoadedDeck,
-    mut c: Circuit,
+    c: Circuit,
     readout: Readout<'_>,
     draws: &Projection,
     workers: usize,
     table: &mut Table,
+    point: usize,
 ) -> Result<()> {
-    let result = if readout.command == "tranmatch" {
-        let t = tranmatch::measure(deck, c, readout, draws, workers)?;
-        if draws.parameters.is_empty() {
+    let correlation = draws.correlation.as_deref();
+    let (output, result) = if readout.command == "tranmatch" {
+        let t = tranmatch::measure(deck, c, readout, &draws.parameters, workers)?;
+        (
+            t.time,
+            (!draws.parameters.is_empty())
+                .then(|| t.project(&draws.columns, correlation))
+                .transpose()?,
+        )
+    } else if draws.parameters.is_empty() {
+        (operating_value(deck, c, readout.probe)?, None)
+    } else {
+        let result = c.dc_mismatch_projected(
+            pair(deck, &c, readout.probe)?,
+            &draws.parameters,
+            &draws.columns,
+            correlation,
+            &Backend::Auto,
+        )?;
+        (result.output, Some(result))
+    };
+    if draws.paired.is_empty() {
+        if let Some(r) = result {
             return scalar_rows(
                 table,
                 &draws.labels,
-                t.time,
-                0.,
-                std::iter::repeat((0., 0.)),
+                output,
+                r.variance,
+                r.factors
+                    .into_iter()
+                    .map(|f| (f.sensitivity, f.contribution)),
             );
         }
-        t.project(&draws.columns, draws.correlation.as_deref())?
-    } else {
-        let pair = pair(deck, &c, readout.probe)?;
-        if draws.parameters.is_empty() {
-            let x = c.operating_point(None, None, &Backend::Auto)?;
-            let v = voltage(&x, pair.0) - voltage(&x, pair.1);
-            return scalar_rows(table, &draws.labels, v, 0., std::iter::repeat((0., 0.)));
+        return scalar_rows(
+            table,
+            &draws.labels,
+            output,
+            0.,
+            std::iter::repeat((0., 0.)),
+        );
+    }
+    let mut sensitivities = vec![0.; draws.labels.len()];
+    if let Some(r) = result {
+        for (s, factor) in sensitivities.iter_mut().zip(r.factors) {
+            *s = factor.sensitivity;
         }
-        c.dc_mismatch_projected(
-            pair,
-            &draws.parameters,
-            &draws.columns,
-            draws.correlation.as_deref(),
-            &Backend::Auto,
-        )?
-    };
-    scalar_rows(
-        table,
-        &draws.labels,
-        result.output,
-        result.variance,
-        result
-            .factors
-            .into_iter()
-            .map(|f| (f.sensitivity, f.contribution)),
-    )
+    }
+    for (i, values) in &draws.paired {
+        sensitivities[*i] = values[point].re;
+    }
+    let factors = sensitivities
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, acmatch::contribution(&sensitivities, correlation, i)));
+    let variance: f64 = components(&sensitivities, draws.lower.as_deref())
+        .into_iter()
+        .map(|s| s * s)
+        .sum();
+    if !variance.is_finite() {
+        return Err("non-finite mismatch variance".into());
+    }
+    scalar_rows(table, &draws.labels, output, variance, factors)
 }
 
 fn scalar_rows(
@@ -673,6 +839,48 @@ fn scalar_rows(
         table.row(&format!(
             "{label},{nominal},{variance},{sigma},{s},{contribution}"
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn swept_current_multiplier_sigma_tracks_bias() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("copies.sp");
+    std::fs::write(
+        &path,
+        "swept copies
+.param copies=agauss(2,0.1,1)
+I1 0 out 0 m={copies}
+R1 out 0 1k
+.dc I1 0 1m 1m
+.end",
+    )?;
+    let flags = Flags::new();
+    let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some("dcmatch"))?;
+    let plan = DeckPlan::new(&cards, &flags, None)?;
+    let cache = crate::deck::ModelCache::default();
+    let elaborate = |side: &DrawLedger| plan.frozen_point(0, side, &cache);
+    let ledger = DrawLedger::default();
+    let mut deck = elaborate(&ledger)?;
+    let mut table = Table::default();
+    run(
+        &mut deck,
+        ledger,
+        Readout {
+            command: "dcmatch",
+            probe: "v(out)",
+            flags: &flags,
+        },
+        &mut table,
+        1,
+        elaborate,
+    )?;
+    let sigma = table.columns.iter().position(|k| k == "sigma").unwrap();
+    assert_eq!(table.rows.lines().count(), 2);
+    for (row, expected) in table.rows.lines().zip([0., 0.1]) {
+        let value: f64 = row.split(',').nth(sigma).unwrap().parse()?;
+        assert!((value - expected).abs() < 1e-10, "{row}");
     }
     Ok(())
 }

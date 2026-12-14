@@ -377,7 +377,9 @@ fn fst_events_match_vcd_bits_and_only_anchor_before_a_voltage_slope() {
     let path = f.0.join("a.fst");
     let bytes = fs::read(&path).unwrap();
     assert_eq!((word(&bytes, 9), word(&bytes, 17)), (5, 45));
-    assert!(!export(&[]).status.success());
+    fs::write(&path, b"previous export").unwrap();
+    let replaced = export(&[]);
+    assert!(replaced.status.success(), "{replaced:?}");
     assert_eq!(bytes, fs::read(&path).unwrap());
     for (exe, gtk) in [(gtk(), true), (inspect(), false)] {
         let Some(exe) = exe else { continue };

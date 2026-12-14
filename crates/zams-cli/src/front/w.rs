@@ -58,30 +58,22 @@ pub(super) fn bind(
         if !kind.eq_ignore_ascii_case("csw") {
             return Err("positional W requires a current-controlled switch (.model CSW)".into());
         }
-        let mut switch = zams_solve::Switch {
-            p: zams_solve::GROUND,
-            n: zams_solve::GROUND,
-            control: None,
-            ron: 1.,
-            roff: 1e12,
-            threshold: 0.,
-            hysteresis: 0.,
-            on: false,
+        let (mut ron, mut roff) = (1., None);
+        let (mut threshold, mut hysteresis) = (0., 0.);
+        let on = match pins.get(4) {
+            Some(state) if state.eq_ignore_ascii_case("on") => true,
+            Some(state) if !state.eq_ignore_ascii_case("off") => {
+                return Err("expected W switch ON or OFF".into())
+            }
+            _ => false,
         };
-        if let Some(state) = pins.get(4) {
-            switch.on = match state.to_ascii_lowercase().as_str() {
-                "on" => true,
-                "off" => false,
-                _ => return Err("expected W switch ON or OFF".into()),
-            };
-        }
         visit_model_params(raw, |k, expr| {
             let x = model_value(&expr.join(" "), k)?;
             match k.to_ascii_lowercase().as_str() {
-                "it" => switch.threshold = x,
-                "ih" => switch.hysteresis = x,
-                "ron" => switch.ron = x,
-                "roff" => switch.roff = x,
+                "it" => threshold = x,
+                "ih" => hysteresis = x,
+                "ron" => ron = x,
+                "roff" => roff = Some(x),
                 _ => return Err(format!("unsupported CSW parameter {k}").into()),
             }
             Ok(())
@@ -91,7 +83,11 @@ pub(super) fn bind(
                 name: scope.name(name),
                 pins: [pins[0], pins[1]].map(|n| scope.node(n, &data.globals)),
                 control: scope.name(pins[2]),
-                switch,
+                ron,
+                roff,
+                threshold,
+                hysteresis,
+                on,
             },
             line.source.clone(),
         ));

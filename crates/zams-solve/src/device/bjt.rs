@@ -215,6 +215,7 @@ pub struct Bjt {
     external: [usize; 3],
     kelvin: f64,
     isat_bc: f64,
+    multiplier: f64,
     kind: BjtType,
     model: BjtModel,
     vt: f64,
@@ -348,10 +349,16 @@ impl Bjt {
             external,
             kelvin,
             isat_bc,
+            multiplier: 1.,
             kind,
             model,
             vt,
         })
+    }
+
+    pub(crate) fn parallel(mut self, multiplier: f64) -> Self {
+        self.multiplier = multiplier;
+        self
     }
 
     fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
@@ -481,6 +488,9 @@ impl Bjt {
                 ));
             }
         }
+        for (_, _, density) in &mut sources {
+            *density *= self.multiplier;
+        }
         sources
     }
 
@@ -594,6 +604,10 @@ impl DeviceEval for Bjt {
             m.isc,
             m.nc,
         ]);
+        if self.multiplier != 1. {
+            h.bytes(b"parallel");
+            h.numbers(&[self.multiplier]);
+        }
         if self.isat_bc != m.isat {
             h.numbers(&[self.isat_bc]);
         }
@@ -689,6 +703,19 @@ impl DeviceEval for Bjt {
                     j[1] -= factor * (dr_be + dr_bc);
                     j[2] += factor * dr_be;
                 }
+            }
+        }
+        // Identical copies share the same prime-node voltages. Sum the
+        // complete stamps, including series branches, after evaluating one.
+        if self.multiplier != 1. {
+            for v in out
+                .f
+                .iter_mut()
+                .chain(&mut out.jf)
+                .chain(&mut out.q)
+                .chain(&mut out.jq)
+            {
+                *v *= self.multiplier;
             }
         }
         EvalFlags::default()

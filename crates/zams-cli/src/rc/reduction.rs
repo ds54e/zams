@@ -145,6 +145,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         }
     }
+    // Owners without a pin or public port still connect to the host. Keep
+    // their net declarations in the DSPF so reloading recovers the path.
+    let mut private_owners = Vec::new();
+    for owner in &n.hierarchical_owners {
+        if let Some(&id) = n.names.get(owner) {
+            if n.ports.insert(id) {
+                private_owners.push(id);
+            }
+        }
+    }
     let fixed: Vec<_> = std::mem::take(&mut n.ports).into_iter().collect();
     let reduced = reduce(
         n.names.len(),
@@ -183,6 +193,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     // Pin owners retain the declared name even when RC endpoints map to 0.
     if let Some(ground) = &n.dspf_ground {
         writeln!(out, "*|GROUND_NET {}", escape(ground))?;
+    }
+    for id in private_owners {
+        writeln!(out, "*|NET {} 0", names[id as usize])?;
     }
     for pin in &n.pins {
         writeln!(

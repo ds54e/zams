@@ -308,11 +308,7 @@ fn export(
         } else {
             write(&mut file)?;
         }
-        if is_fst && events.is_some() {
-            fs::hard_link(temp, dest)?;
-        } else {
-            fs::rename(temp, dest)?;
-        }
+        fs::rename(temp, dest)?;
     } else {
         write(out)?;
     }

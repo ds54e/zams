@@ -25,11 +25,11 @@ impl Table {
     pub(super) fn coordinate_prefix(
         &self,
         axes: &[String],
-        deck: &crate::deck::LoadedDeck,
+        coordinates: &BTreeMap<String, f64>,
     ) -> String {
         let mut prefix = String::new();
         for axis in axes {
-            if let Some(value) = deck.coordinates.get(axis) {
+            if let Some(value) = coordinates.get(axis) {
                 write!(prefix, "{value}").unwrap();
             } else if self.json {
                 prefix.push_str("null");
@@ -216,7 +216,7 @@ pub(super) fn run(
             plan.point(i, cache)
         };
         let result = deck.and_then(|mut deck| {
-            table.prefix = table.coordinate_prefix(&axes, &deck);
+            table.prefix = table.coordinate_prefix(&axes, &deck.coordinates);
             if !axes.is_empty() {
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }

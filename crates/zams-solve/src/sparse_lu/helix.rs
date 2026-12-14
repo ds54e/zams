@@ -10,6 +10,7 @@ use crate::{error, linear::parallel_batches, Result};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use super::compact::Compact;
 use super::panel::{Column, Panel, WIDTH};
 
 pub struct HelixLu {
@@ -22,6 +23,7 @@ pub struct HelixLu {
     position: Vec<(usize, usize)>,
     successors: Vec<Vec<usize>>,
     dirty: BinaryHeap<Reverse<usize>>,
+    compact: Option<Box<Compact>>,
     solve_plan: super::solve_plan::SolvePlan,
     block_ends: Vec<usize>,
     pub(super) off_block: Vec<Vec<(usize, usize)>>,
@@ -219,7 +221,15 @@ impl HelixLu {
             let (l, p) = position[k];
             levels[l][p / WIDTH].column(p % WIDTH)
         });
+        let compact = Compact::new(&perm, a.row_idx.len(), |k| {
+            let (l, p) = position[k];
+            let panel = &levels[l][p / WIDTH];
+            (panel.column(p % WIDTH), panel.sources(p % WIDTH))
+        })
+        .filter(|_| scale.iter().all(|v| v.is_normal()))
+        .map(Box::new);
         Ok(Self {
+            compact,
             scale,
             bad_input: Default::default(),
             ratios: vec![1.; 2 * leaf],
@@ -249,8 +259,85 @@ impl HelixLu {
         })
     }
 
+    // On many RC stamps the cached permutation still picks a column
+    // maximum in every row. Then all initial assignment costs on the
+    // match are zero and weighted() needs no augmenting path. Respect
+    // its diagonal preference and defer ambiguous off-diagonal log ties.
+    fn match_column_maxima(&mut self, values: &[f64]) -> bool {
+        for (j, &k) in self.col_order.iter().enumerate() {
+            let row = self.row_perm[k];
+            let mut matched = 0.;
+            let mut other = 0_f64;
+            for s in self.pattern.column(j) {
+                let x = values[s].abs();
+                if self.pattern.row_idx[s] == row {
+                    matched = x;
+                } else {
+                    other = other.max(x);
+                }
+            }
+            if matched == 0. || matched < other {
+                return false;
+            }
+            let log = matched.ln();
+            if row != j && other.ln() >= log {
+                return false;
+            }
+            let col = ordering::dual_scale(-log);
+            self.col_scale[j] = col;
+            // All row duals are zero. Fill contiguous CSC slots while
+            // the column is hot, without another gather by row index.
+            self.scale[self.pattern.column(j)].fill(col);
+        }
+        self.row_scale.fill(1.);
+        true
+    }
+
+    // The elimination graph and solve plan depend on the matched rows,
+    // not their weights. Recompute the same equilibration as fresh analysis
+    // when G + kC changes. The caller must discard a mismatched plan and
+    // run a numeric update before solving with the new scales.
+    pub(crate) fn refresh_scales(&mut self, values: &[f64]) -> bool {
+        if !values.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        if !self.match_column_maxima(values) {
+            let Some(m) = ordering::weighted(&self.pattern, values) else {
+                return false;
+            };
+            if self
+                .perm
+                .iter()
+                .zip(&self.row_perm)
+                .any(|(&j, &i)| m.rows[j] != i)
+            {
+                return false;
+            }
+            self.row_scale = m.row_scale;
+            self.col_scale = m.col_scale;
+            for (j, &col) in self.col_scale.iter().enumerate() {
+                for s in self.pattern.column(j) {
+                    self.scale[s] = self.row_scale[self.pattern.row_idx[s]] * col;
+                }
+            }
+        }
+        self.compact.is_none() || self.scale.iter().all(|v| v.is_normal())
+    }
+
     pub fn set_workers(&mut self, workers: usize) {
         self.workers = workers.max(1);
+    }
+
+    fn panel_workers(&self) -> usize {
+        // On small sparse stamps a barrier per elimination level costs
+        // more than the column updates. Keep the input chunk local, but
+        // retain parallelism for substantial fill even at small dimension.
+        let (l, u) = self.static_sizes;
+        if self.perm.len() < 512 && l + u - self.perm.len() <= crate::linear::CHUNK_CSC {
+            1
+        } else {
+            self.workers
+        }
     }
 
     fn numeric(
@@ -294,7 +381,36 @@ impl HelixLu {
             changed
         };
         let mut sparse_update = columns.is_some();
-        if let Some(cols) = columns {
+        let mut ok = true;
+        let mut updated = 0;
+        let leaf = self.ratios.len() / 2;
+        let mut dirty = if partial { 0 } else { u64::MAX };
+        if self.compact.is_some() {
+            // Compact plans require normal scales. Accumulate invalid input
+            // locally, including loss of a nonzero entry to underflow.
+            let mut bad = false;
+            let mut refresh = |j: usize| {
+                let mut changed = false;
+                for s in ptr[j]..ptr[j + 1] {
+                    let x = value(s);
+                    let scaled = x * self.scale[s];
+                    bad |= !scaled.is_finite() | ((scaled == 0.) & (x != 0.));
+                    changed |= self.input[s].to_bits() != scaled.to_bits();
+                    self.input[s] = scaled;
+                }
+                dirty |= u64::from(changed) << j;
+            };
+            if let Some(cols) = columns {
+                for &j in cols {
+                    refresh(j);
+                }
+            } else {
+                for j in 0..n {
+                    refresh(j);
+                }
+            }
+            ok = !bad;
+        } else if let Some(cols) = columns {
             for &j in cols {
                 if load(j, &mut self.input[ptr[j]..ptr[j + 1]]) {
                     let k = self.col_order[j];
@@ -348,10 +464,10 @@ impl HelixLu {
                 }
             }
         }
-        let mut ok = true;
-        let mut updated = 0;
-        let leaf = self.ratios.len() / 2;
-        if sparse_update {
+        if let Some(plan) = &mut self.compact {
+            (self.ratios[1], updated) = plan.numeric(&self.input, dirty);
+            ok &= self.ratios[1] != 0.;
+        } else if sparse_update {
             // Sparse update: visit only the changed columns and their reached
             // ancestors, in the same dependency order as the level schedule.
             while let Some(Reverse(k)) = self.dirty.pop() {
@@ -384,9 +500,10 @@ impl HelixLu {
                 }
             }
         } else {
+            let workers = self.panel_workers();
             for l in 0..self.levels.len() {
                 let (prev, cur) = self.levels.split_at_mut(l);
-                parallel_batches(&mut cur[0], self.workers, |panel| {
+                parallel_batches(&mut cur[0], workers, |panel| {
                     panel.update(
                         prev,
                         &self.position,
@@ -407,7 +524,7 @@ impl HelixLu {
             }
         }
         if ok && !self.bad_input.load(std::sync::atomic::Ordering::Relaxed) {
-            if !sparse_update {
+            if self.compact.is_none() && !sparse_update {
                 for i in (1..leaf).rev() {
                     self.ratios[i] = self.ratios[2 * i].min(self.ratios[2 * i + 1]);
                 }
@@ -492,7 +609,11 @@ impl HelixLu {
             self.pivoted.as_ref().unwrap().0.solve(rhs, work);
             return;
         }
-        self.solve_plan.dense(self, rhs, work);
+        if let Some(plan) = &self.compact {
+            plan.solve(self, &self.block_ends, rhs, work);
+        } else {
+            self.solve_plan.dense(self, rhs, work);
+        }
     }
     /// Solve Aᵀ x = b in the original coordinates using the current factors.
     pub fn solve_transpose(&self, rhs: &mut [f64], work: &mut [f64]) {
@@ -565,6 +686,9 @@ impl HelixLu {
         if self.fallback {
             return self.pivoted.as_ref().unwrap().0.rank_warning(n);
         }
+        if let Some(plan) = &self.compact {
+            return plan.rank_warning(n);
+        }
         (0..self.perm.len()).any(|k| {
             let c = self.column(k);
             let p = c.values[c.diagonal].abs();
@@ -574,6 +698,9 @@ impl HelixLu {
         })
     }
     pub(super) fn column(&self, k: usize) -> Column<'_> {
+        if let Some(plan) = &self.compact {
+            return plan.column(k);
+        }
         let (l, p) = self.position[k];
         self.levels[l][p / WIDTH].column(p % WIDTH)
     }
@@ -604,6 +731,119 @@ mod tests {
             .flatten()
             .flat_map(|c| c.values.iter().map(|v| v.to_bits()))
             .collect()
+    }
+
+    #[test]
+    fn refreshed_matching_agrees_with_fresh_scaling() -> Result<()> {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        // A diagonal tie, competing maxima, and an off-diagonal match.
+        // The last pair has distinct magnitudes but equal rounded logs.
+        let large = 2_f64.powi(80);
+        let inputs = [
+            [2., -2., -1., 3.],
+            [8., -1., -4., 2.],
+            [1., -2., -3., 1.],
+            [large, -large.next_up(), -large, large],
+        ];
+        for initial in inputs {
+            for values in inputs {
+                let mut lu = HelixLu::analyze(&pattern, &initial, 1)?;
+                let fresh = HelixLu::analyze(&pattern, &values, 1)?;
+                let same = lu.row_perm == fresh.row_perm && lu.perm == fresh.perm;
+                assert_eq!(lu.refresh_scales(&values), same);
+                if same {
+                    assert_eq!(lu.row_scale, fresh.row_scale);
+                    assert_eq!(lu.col_scale, fresh.col_scale);
+                    assert_eq!(lu.scale, fresh.scale);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_refactors_and_solves_match_panels_bit_for_bit() {
+        // Two irreducible blocks with cross-block couplings, fill, signed
+        // zero RHS entries and a changing column at the mask boundary.
+        for n in [8, 35, 64] {
+            let mut pattern = CscPattern {
+                n,
+                col_ptr: vec![0],
+                row_idx: Vec::new(),
+            };
+            let mut a = Vec::new();
+            for j in 0..n {
+                let first = if j < n / 2 { 0 } else { n / 2 };
+                let end = if j < n / 2 { n / 2 } else { n };
+                for i in 0..end {
+                    if i == j
+                        || (i >= first && (i.abs_diff(j) == 1 || i.abs_diff(j) == 3))
+                        || (i == j % 3 && first != 0)
+                    {
+                        pattern.row_idx.push(i);
+                        a.push(if i == j {
+                            7. + (i % 5) as f64
+                        } else {
+                            -0.013 * (i + j + 1) as f64
+                        });
+                    }
+                }
+                pattern.col_ptr.push(a.len());
+            }
+            let mut compact = HelixLu::analyze(&pattern, &a, 1).unwrap();
+            let mut panels = HelixLu::analyze(&pattern, &a, 20).unwrap();
+            assert!(compact.compact.is_some());
+            panels.compact = None;
+            for step in 0..12 {
+                let j = if step == 2 { n - 1 } else { 7 * step % n };
+                let s = if step % 3 == 0 {
+                    pattern.col_ptr[j]
+                } else {
+                    pattern
+                        .column(j)
+                        .find(|&s| pattern.row_idx[s] == j)
+                        .unwrap()
+                };
+                a[s] += 0.003;
+                let cols = [j];
+                let subset = (step % 2 == 0).then_some(cols.as_slice());
+                for f in [&mut compact, &mut panels] {
+                    f.update(step % 5, subset, |s| a[s]).unwrap();
+                    assert!(!f.fallback);
+                }
+                let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                for k in 0..n {
+                    assert_eq!(
+                        bits(compact.column(k).values),
+                        bits(panels.column(k).values)
+                    );
+                }
+                assert_eq!(
+                    compact.stats().min_pivot_ratio,
+                    panels.stats().min_pivot_ratio
+                );
+                assert_eq!(compact.rank_warning(n), panels.rank_warning(n));
+                for transpose in [false, true] {
+                    let solve = |f: &HelixLu| {
+                        let mut rhs: Vec<_> = (0..n)
+                            .map(|i| if i % 5 == 0 { -0. } else { (i + step) as f64 })
+                            .collect();
+                        let mut work = vec![0.; n];
+                        if transpose {
+                            f.solve_transpose(&mut rhs, &mut work);
+                        } else {
+                            f.solve(&mut rhs, &mut work);
+                        }
+                        bits(&rhs)
+                    };
+                    assert_eq!(solve(&compact), solve(&panels));
+                }
+            }
+        }
     }
 
     #[test]
@@ -661,6 +901,33 @@ mod tests {
     }
 
     #[test]
+    fn small_panel_refactor_keeps_the_worker_budget_and_solution_bits() {
+        // Independent two-node loads span several panels above the
+        // compact mask limit. A full refactor updates both levels.
+        let n = 384;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).map(|j| 2 * j).collect(),
+            row_idx: (0..n).flat_map(|j| [j & !1, j | 1]).collect(),
+        };
+        let values = [2., -0.5, -0.5, 1.].repeat(n / 2);
+        let run = |workers| {
+            let mut lu = HelixLu::analyze(&pattern, &values, workers).unwrap();
+            assert!(lu.levels[0].len() > 1);
+            assert_eq!(lu.panel_workers(), 1);
+            assert_eq!(lu.workers, workers);
+            lu.factor(&values).unwrap();
+            let next = [3., -1., -1., 2.].repeat(n / 2);
+            lu.refactor(&next).unwrap();
+            let mut x = [1., 3.].repeat(n / 2);
+            lu.solve(&mut x, &mut vec![0.; n]);
+            assert_eq!(x, [1., 2.].repeat(n / 2));
+            factors(&lu)
+        };
+        assert_eq!(run(1), run(20));
+    }
+
+    #[test]
     fn parallel_levels_partial_reach_and_btf_rhs_agree_bit_for_bit() {
         // Independent leaves inside an irreducible arrowhead block and a
         // second diagonal block with a one-way coupling.
@@ -692,6 +959,7 @@ mod tests {
         }
         let mut serial = HelixLu::analyze(&a, &v, 1).unwrap();
         let mut parallel = HelixLu::analyze(&a, &v, 20).unwrap();
+        assert_eq!(parallel.panel_workers(), 20);
         assert!(parallel.levels[0].len() * WIDTH >= 320);
         for step in 0..3 {
             if step == 0 {

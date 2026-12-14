@@ -1600,6 +1600,32 @@ impl OsdiArena {
         self.eval_mode(v, abstime, flags, gmin, mode)
     }
 
+    /// Evaluate a DAE stamp directly from the solver vector. The binding
+    /// lists one global index per active local node, in compact node order.
+    pub fn eval_dae_mapped(
+        &mut self,
+        x: &[f64],
+        rows: &[usize],
+        time: f64,
+        flags: u32,
+        gmin: f64,
+        load_jacobians: bool,
+    ) -> Result<InstanceEvalOutput<'_>> {
+        if rows.len() != self.active_nodes() {
+            return Err(OsdiError::LayoutMismatch(
+                "wrong voltage binding size".into(),
+            ));
+        }
+        let v = self.layout.v;
+        // SAFETY: v is this instance's exclusive input scratch, with space
+        // for all active nodes and the ground sentinel.
+        let solve = unsafe { std::slice::from_raw_parts_mut(self.storage.ptr(v.off), v.len) };
+        for (dst, &i) in solve.iter_mut().zip(rows) {
+            *dst = *x.get(i).ok_or_else(|| invalid("invalid voltage binding"))?;
+        }
+        self.eval_prepared(time, flags, gmin, self.dae_mode(flags, load_jacobians))
+    }
+
     /// Transient Newton stamp. For the pinned additive PSP103 loaders,
     /// return JR + k*JQ in jr and an empty jq. Other models return both.
     pub fn eval_transient_stamp(
@@ -1689,6 +1715,19 @@ impl OsdiArena {
                 v.len()
             )));
         }
+        // SAFETY: the active node count was checked above.
+        unsafe { ptr::copy_nonoverlapping(v.as_ptr(), self.storage.ptr(self.layout.v.off), n) };
+        self.eval_prepared(abstime, flags, gmin, mode)
+    }
+
+    fn eval_prepared(
+        &mut self,
+        abstime: f64,
+        flags: u32,
+        gmin: f64,
+        mode: EvalMode,
+    ) -> Result<InstanceEvalOutput<'_>> {
+        let n = self.active_nodes();
         let (inst, model) = self.data();
         let l = &mut self.layout;
         let m = &self.lib.models[self.id];
@@ -1708,7 +1747,6 @@ impl OsdiArena {
         let ret;
         unsafe {
             let solve = self.storage.ptr::<f64>(l.v.off);
-            ptr::copy_nonoverlapping(v.as_ptr(), solve, n);
             // Collapsed nodes and the ground sentinel must still read zero.
             solve.add(n).write_bytes(0, l.v.len - n);
             ret = with_paras(gmin, self.tnom, |paras| {
@@ -1738,9 +1776,9 @@ impl OsdiArena {
         std::mem::swap(&mut l.v, &mut l.prev_solve);
         self.load_stamp(flags, mode);
         let l = &mut self.layout;
-        if l.state.len != 0 {
-            self.storage.copy(l.next, l.state);
-        }
+        // Commit only successful evaluations. The old state is scratch
+        // now and will be seeded from the committed state on the next call.
+        std::mem::swap(&mut l.state, &mut l.next);
         if let EvalMode::Combined(k) = mode
             && l.state.len == 0
             && flags == mode.native_flags(ANALYSIS_TRAN | ENABLE_LIM)

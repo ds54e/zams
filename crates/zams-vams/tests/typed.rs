@@ -34,6 +34,16 @@ fn check_fd(ir: &TypedAnalogIr, bias: &[f64]) {
 }
 
 #[test]
+fn duplicate_module_reports_the_second_definition() {
+    let src = "module load(inout electrical p); analog I(p) <+ V(p); endmodule
+module load(inout electrical p); analog I(p) <+ 2*V(p); endmodule";
+    let errors = zams_vams::compile_typed_vams_for_circuit(src, &Default::default()).unwrap_err();
+    assert_eq!(errors[0].code, "VAMS-ELAB011");
+    assert_eq!(errors[0].span.line, 2);
+    assert!(errors[0].message.contains("duplicate module 'load'"));
+}
+
+#[test]
 fn hierarchy_binds_parameters_terminals_and_both_jacobians() {
     let src = "module leaf(inout electrical p,n,g);
       parameter real k=1;
@@ -286,6 +296,17 @@ fn integer_parameters_and_child_override_names_are_checked() {
 }
 
 #[test]
+fn explicit_ground_on_a_top_port_remains_the_reference() {
+    let src = "module top(inout electrical p, vss);
+        ground vss;
+        analog I(p, vss) <+ V(p, vss);
+        endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    assert_eq!(ir.nodes(), ["p"]);
+    assert_eq!(ir.contributions()[0].negative, None);
+}
+
+#[test]
 fn branch_terminals_are_checked_in_the_declaring_module() {
     for stmt in [
         "I(typo,p) <+ 1",
@@ -470,11 +491,22 @@ fn thermal_voltage_and_newton_limiter_use_the_same_operating_temperature() {
 }
 
 #[test]
+fn scaled_temperature_gain_meets_zero_at_voltage_threshold() {
+    let ir = compile("I(a) <+ (V(a) > 0.0) ? (2.0 * $temperature * V(a)) : 0.0;");
+    ir.validate_current_law().unwrap();
+    for v in [-0.01_f64, 0., 0.01] {
+        let row = &ir.evaluate_at_temperature(&[v], 300.).unwrap().branches[0];
+        close(row.f, 600. * v.max(0.), 1e-12);
+    }
+}
+
+#[test]
 fn discontinuous_currents_require_a_crossing_diagnostic() {
     for stmt in [
         "if (V(a) > 1 && V(a) < 1.01) I(b) <+ 1;",
         "if (V(a) > 1) I(b) <+ V(a); else I(b) <+ 0;",
         "I(b) <+ V(a) > 0 ? V(b) : 0;",
+        "I(b) <+ V(a) > 1 ? 2.0 * $temperature * V(a) : 0;",
         "I(b) <+ (V(a) > 0);",
         "I(b) <+ ddt(V(a) > 0 ? 1 : 0);",
         "I(b) <+ V(a) > 0 ? V(a) * (1 / ($vt - $vt)) : 0;",
@@ -1018,6 +1050,41 @@ fn division_uses_operand_kinds_and_truncates_toward_zero() {
         assert_eq!(row.f.to_bits(), (expected * 1e-4_f64).to_bits(), "{expr}");
         assert_eq!(row.df_dv, [0.], "{expr}");
     }
+}
+
+#[test]
+fn integer_power_agrees_in_parameters_and_analog_expressions() {
+    for (expr, expected) in [
+        ("2 ** -1", 0.),
+        ("(-2) ** -3", 0.),
+        ("(-1) ** -3", -1.),
+        ("(-1) ** -2", 1.),
+        ("1 ** -5", 1.),
+        ("0 ** 0", 1.),
+        ("(-2) ** 3", -8.),
+        ("2.0 ** -1", 0.5),
+        ("2 ** -1.0", 0.5),
+        ("pow(2,-1)", 0.5),
+    ] {
+        let src = format!(
+            "module load(inout electrical a);
+            localparam k = {expr};
+            analog begin
+                I(a) <+ k;
+                I(a) <+ {expr};
+                I(a) <+ ({expr}) / 1;
+            end
+            endmodule"
+        );
+        let ir = compile_typed_vams(&src, &Default::default()).unwrap();
+        for row in ir.evaluate(&[1.]).unwrap().branches {
+            assert_eq!(row.f, expected, "{expr}");
+        }
+    }
+    let ir = compile("I(a) <+ ddx(V(a)**(2 ** -1), V(a));");
+    assert_eq!(ir.evaluate(&[-2.]).unwrap().branches[0].f, 0.);
+    let ir = compile("I(a) <+ 0 ** -1;");
+    assert_eq!(ir.evaluate(&[1.]).unwrap_err().code, "VAMS-EVAL002");
 }
 
 #[test]

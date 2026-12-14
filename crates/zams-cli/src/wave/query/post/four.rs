@@ -39,7 +39,8 @@ pub(super) fn report(
     let overlap = |t: f64| (t - start) - low;
     let mut bins = vec![Z::default(); harmonics + 1];
     let mut offset = None;
-    let mut excursion = 0_f64;
+    let (mut minimum, mut maximum) = (0_f64, 0_f64);
+    let mut compensation = Z::default();
     let mut segments = Segments::new(rows, inputs);
     while let Some(block) = segments.next_block(r, |r, span| {
         if !prune {
@@ -71,7 +72,8 @@ pub(super) fn report(
             let bias = *offset.get_or_insert(a);
             let (a, b) = (a - bias, y[0] - bias);
             let mid = left.max(0.) / period + 0.5 * width;
-            excursion = excursion.max(a.abs()).max(b.abs());
+            minimum = minimum.min(a).min(b);
+            maximum = maximum.max(a).max(b);
             for (k, bin) in bins.iter_mut().enumerate() {
                 // Exact integral of a line times exp(-i*w*t), centered at its
                 // midpoint. Use the series near zero to avoid cancellation.
@@ -89,7 +91,16 @@ pub(super) fn report(
                 };
                 let (s, c) = (-2. * PI * k as f64 * mid).sin_cos();
                 let integral = Z::new((0.5 * a + 0.5 * b) * sinc, (0.5 * b - 0.5 * a) * deriv);
-                *bin += Z::new(c, s) * integral * width;
+                let term = Z::new(c, s) * integral * width;
+                if k == 1 {
+                    // THD divides by this bin. Preserve cancellation over long windows.
+                    let corrected = term - compensation;
+                    let next = *bin + corrected;
+                    compensation = (next - *bin) - corrected;
+                    *bin = next;
+                } else {
+                    *bin += term;
+                }
             }
         }
     }
@@ -97,7 +108,14 @@ pub(super) fn report(
     for bin in &mut bins[1..] {
         *bin = *bin * 2.;
     }
-    let spectrum = Spectrum::from_bins(label.to_owned(), hz, bins, excursion)?;
+    // Use the full AC swing for the resolution floor, independent of
+    // the phase at which the recorded window happens to start.
+    let spectrum = Spectrum::from_bins(
+        label.to_owned(),
+        hz,
+        bins,
+        (maximum - minimum).min(f64::MAX),
+    )?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     write!(
         out,

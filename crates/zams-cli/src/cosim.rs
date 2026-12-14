@@ -23,7 +23,7 @@ use crate::{
     digital::{
         drive_changes, open_sample, BoundaryRun, DigitalBackend, PeerOutput, PreparedSv, SV_FLAGS,
     },
-    output_path, parse_flags, Result, Scratch,
+    output_path, parse_flags_with, Result, Scratch,
 };
 use io::{PadActivity, Participant};
 pub(crate) use map::Map;
@@ -56,6 +56,8 @@ const HELP: &str =
   --tick 1ps|100fs|10fs|1fs       Exchange quantum (default 1ps, 1fs requires VPI)
   --sv-backend icarus|xezim|cmd   Digital simulator (default icarus)
   --sv-bin PATH                  Simulator executable, required for cmd
+  --sv-include DIR, -I DIR       Add an SV include directory after the --sv file's directory
+                                 Repeat in search order (Icarus and Xezim). Alias --include-dir
   --wave-out FILE, --wave FILE   Unified XWF2 recording (default cosim.xwf2)
   --wave-grid uniform|adaptive   Event mode defaults to adaptive mesh and exchange rows
                                  Sampled mode uses uniform sample_ps rows (10,000,000 max on any uniform grid)
@@ -1344,6 +1346,7 @@ fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
 }
 
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+    const INCLUDE_FLAGS: &[&str] = &["--sv-include", "--include-dir", "-I"];
     let mut options = vec![
         "--sweep",
         "--format",
@@ -1374,8 +1377,17 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     ];
     options.extend(DECK_FLAGS);
     options.extend(SV_FLAGS);
+    options.extend(INCLUDE_FLAGS);
     let save = checkpoint::save_option(&mut args)?;
-    let Some(mut flags) = parse_flags(args, &options)? else {
+    let mut include_dirs = Vec::new();
+    let Some(mut flags) = parse_flags_with(args, &options, |flag, value| {
+        if INCLUDE_FLAGS.contains(&flag) {
+            include_dirs.push(PathBuf::from(value));
+            return true;
+        }
+        false
+    })?
+    else {
         println!("{HELP}");
         return Ok(());
     };
@@ -1403,7 +1415,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                 return Err(format!("{key} is incompatible with scalar-only --sweep").into());
             }
         }
-        return crate::analysis::cosim_sweep(&flags);
+        return crate::analysis::cosim_sweep(&flags, &include_dirs);
     }
     if flags.contains_key("--format") {
         return Err("--format requires --sweep".into());
@@ -1424,7 +1436,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     session.check_wave_grid()?;
     let trial = session.bind(&decks, &flags, save.is_some(), 0)?;
     let recording = CliRecording::new(&flags, save, profile, &session)?;
-    let runner = session.prepare_sv(&flags)?;
+    let runner = session.prepare_sv(&flags, &include_dirs)?;
     let scalars = session.run(&runner, trial, Some(recording))?;
     let mut stdout = std::io::stdout().lock();
     for (label, value) in scalars.values {
@@ -1603,7 +1615,7 @@ impl Session {
         self.stop.0 * self.quantum.fs()
     }
 
-    pub(crate) fn prepare_sv(&self, flags: &Flags) -> Result<PreparedSv> {
+    pub(crate) fn prepare_sv(&self, flags: &Flags, include_dirs: &[PathBuf]) -> Result<PreparedSv> {
         let Self {
             ref map,
             stop,
@@ -1617,7 +1629,9 @@ impl Session {
         let top = required("--top")?;
         map::identifier(top)?;
         let source = Path::new(required("--sv")?).canonicalize()?;
-        let (check_timescales, lowered) = ports::validate(&source, top, map, &backend)?;
+        let include_args = backend.include_args(&source, include_dirs)?;
+        let (check_timescales, lowered) =
+            ports::validate(&source, top, map, &backend, &include_args)?;
         let mut sv = harness(map, top, stop, mode, quantum, period);
         let (dir, vpi) = if self.vpi {
             #[cfg(unix)]
@@ -1673,7 +1687,7 @@ impl Session {
             Some(BoundaryRun::Harness {
                 stop_fs: self.stop_fs(),
                 check_timescales,
-                include_dir: lowered.and_then(|_| source.parent().map(Path::to_owned)),
+                include_args,
                 vpi,
             }),
         )

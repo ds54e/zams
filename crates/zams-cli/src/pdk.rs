@@ -18,6 +18,16 @@ Use .lib sg13g2 mos_tt or .lib sky130 tt when the bundle includes model cards.
 Explicit --osdi and pre_osdi libraries take precedence.";
 
 const KITS: [&str; 3] = ["sg13g2", "sky130", "bsim4-ecl"];
+const STAGE: &str = include_str!("../pdk/stage.py");
+const SKY_INDEX: &str = "models/sky130.lib.spice";
+
+fn card_index(kit: &str) -> &'static str {
+    if kit == "sg13g2" {
+        "cornerMOSlv.lib"
+    } else {
+        SKY_INDEX
+    }
+}
 
 fn model(kit: &str) -> (&'static str, &'static str) {
     if kit == "sg13g2" {
@@ -49,15 +59,10 @@ fn installed(base: &Path, kit: &str) -> Result<Option<Installed>> {
         .split_once(' ')
         .filter(|(d, c)| valid(d) && (*c == "-" || valid(c)))
         .ok_or_else(|| format!("invalid PDK receipt {}", file.display()))?;
-    let index = if kit == "sg13g2" {
-        "cornerMOSlv.lib"
-    } else {
-        "models/sky130.lib.spice"
-    };
     Ok(Some(Installed {
         path: base.join(digest).join(model(kit).0),
         digest: digest.into(),
-        cards: (cards != "-").then(|| base.join(cards).join(index)),
+        cards: (cards != "-").then(|| base.join(cards)),
     }))
 }
 
@@ -74,7 +79,7 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
         )
         .into());
     }
-    Ok(cards)
+    Ok(cards.map(|dir| dir.join(card_index(kit))))
 }
 
 fn checked_digest(path: &Path) -> Result<String> {
@@ -94,7 +99,11 @@ fn verify(path: &Path, digest: &str) -> Result<()> {
 }
 
 // Resolve after the active corner, hierarchy and geometry bins have been selected.
-pub(super) fn bind(deck: &mut SpiceDeck, verified: &mut BTreeSet<PathBuf>) -> Result<()> {
+pub(super) fn bind(
+    deck: &mut SpiceDeck,
+    verified: &mut BTreeSet<PathBuf>,
+    explicit: &[std::sync::Arc<zams_osdi::OsdiLibrary>],
+) -> Result<()> {
     let mut needed = BTreeSet::new();
     for e in deck
         .elements()
@@ -110,6 +119,13 @@ pub(super) fn bind(deck: &mut SpiceDeck, verified: &mut BTreeSet<PathBuf>) -> Re
         }
     }
     for kit in needed {
+        // An explicit provider takes precedence only for its own descriptors.
+        if explicit.iter().any(|lib| {
+            lib.model_names()
+                .any(|name| name.eq_ignore_ascii_case(model(kit).1))
+        }) {
+            continue;
+        }
         let base = cache()?;
         let mut entry = installed(&base, kit)?;
         if kit == "bsim4-ecl" && entry.is_none() {
@@ -120,7 +136,7 @@ pub(super) fn bind(deck: &mut SpiceDeck, verified: &mut BTreeSet<PathBuf>) -> Re
                 verify(&entry.path, &entry.digest)?;
                 verified.insert(entry.path.clone());
             }
-            deck.libraries.push(entry.path);
+            deck.libraries.push(entry.path.canonicalize()?);
         }
     }
     Ok(())
@@ -193,7 +209,11 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
     let mut command = Command::new("python3");
     // A standalone SKY130 model tree can use the installed Berkeley engine.
     if kit == "sky130"
-        && root.join("models/sky130.lib.spice").is_file()
+        && (root.join(SKY_INDEX).is_file()
+            || root
+                .join("pdk_models/sky130-models")
+                .join(SKY_INDEX)
+                .is_file())
         && !root.join("tarballs/ngspice-47.tar.gz").exists()
         && !root.join(name).exists()
         && !root.join("osdi").join(name).exists()
@@ -208,7 +228,7 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
         )?;
     }
     let output = command
-        .args(["-I", "-c", include_str!("../pdk/stage.py")])
+        .args(["-I", "-c", STAGE])
         .args([&root, &base, stage])
         .args([kit, name])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../zams-osdi/pdk"))
@@ -324,9 +344,22 @@ fn doctor(json: bool) -> Result<()> {
         let result = installed(&base, kit).and_then(|entry| {
             let Some(entry) = entry else { return Ok(false) };
             verify(&entry.path, &entry.digest)?;
-            if let Some(index) = entry.cards {
+            if let Some(cards) = entry.cards {
+                let index = cards.join(card_index(kit));
                 if !index.is_file() {
                     return Err(format!("missing {}", index.display()).into());
+                }
+                // Reuse the installer's exact path ordering and JSON encoding.
+                let check = Command::new("python3")
+                    .args(["-I", "-c", STAGE, "--verify-cards"])
+                    .arg(&cards)
+                    .output()
+                    .map_err(|e| format!("verifying model cards with python3: {e}"))?;
+                if !check.status.success() {
+                    return Err(String::from_utf8_lossy(&check.stderr)
+                        .trim()
+                        .to_owned()
+                        .into());
                 }
                 fields = format!(r#","library":{}"#, quoted(&index.to_string_lossy()));
             }

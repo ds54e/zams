@@ -254,6 +254,9 @@ impl Vm<'_> {
                 Op::IntegerDiv(a, b) => {
                     super::integer_div(registers[a].value, registers[b].value).into()
                 }
+                Op::IntegerPow(a, b) => {
+                    super::integer_pow(registers[a].value, registers[b].value).into()
+                }
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
                 Op::PowSlope(partial, a, b) => partial.eval(registers[a], registers[b]),
                 Op::LimExp { arg, site } => limexp(site, registers[arg]),

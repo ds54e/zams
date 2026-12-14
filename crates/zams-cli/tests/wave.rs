@@ -99,6 +99,27 @@ fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
 }
 
 #[test]
+fn wave_keeps_case_distinct_island_probes_separate() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["time_s", "v(Plant.out)", "v(plant.out)"]);
+    w.start_run();
+    w.row(&[0., 2., 5.]).unwrap();
+    w.row(&[1., 3., 7.]).unwrap();
+    w.finish().unwrap();
+    for (probe, peak) in [("v(plant.out)", 7.), ("V(Plant.OUT)", 3.)] {
+        let report = f.post(&["soa", "a", "--probe", probe, "--limit", "4"]);
+        assert_eq!(report["value"].number(), peak);
+    }
+    let card = ".MEAS tran delta FIND V(plant.out, Plant.out) AT=1";
+    let report = f.post(&["meas", "a", "--meas", card]);
+    assert_eq!(report["measurements"]["delta"].number(), 4.);
+    assert_eq!(
+        f.success(&["slice", "a", "--probe", "V(plant.out),V(Plant.out)"]),
+        b"time_s,v(plant.out),v(Plant.out)\n0,5,2\n1,7,3\n"
+    );
+}
+
+#[test]
 fn slice_and_export_preserve_window_endpoints_and_runs() {
     let f = Fixture::new();
     let mut w = f.writer("a", &["step", "time_s", "v(out)", "x,y"]);
@@ -368,6 +389,42 @@ Vout out 0 PWL(0 2 2u 10)
 }
 
 #[test]
+fn meas_binds_temper_to_the_selected_temperature_run() {
+    let f = Fixture::new();
+    f.record_accepted(
+        "temperature sweep
+V1 out 0 pwl(0 0 1 1)
+R1 out 0 1k
+.temp 25 85
+.tran .01 1",
+        "v(out)",
+    );
+    for (run, expected) in [("0", 0.25), ("1", 0.85)] {
+        let post = f.post(&[
+            "meas",
+            "a.xwf2",
+            "--run",
+            run,
+            "--meas",
+            "tran x find v(out) at={temper/100}",
+        ]);
+        assert!((post["measurements"]["x"].number() - expected).abs() < 1e-12);
+    }
+    // An ordinary data column named temp is not a sweep coordinate.
+    let mut w = f.writer("single", &["time_s", "temp", "v(out)"]);
+    w.row(&[0., 85., 0.]).unwrap();
+    w.row(&[1., 85., 1.]).unwrap();
+    w.finish().unwrap();
+    let post = f.post(&[
+        "meas",
+        "single",
+        "--meas",
+        "tran x find v(out) at={temper/100}",
+    ]);
+    assert_eq!(post["measurements"]["x"].number(), 0.27);
+}
+
+#[test]
 fn offline_matches_online_measurements_on_accepted_endpoints() {
     let f = Fixture::new();
     let cards = [
@@ -504,6 +561,40 @@ fn sampled_peaks_and_edges_across_pruned_subtrees() {
         ])
         .status
         .success());
+}
+
+#[test]
+fn four_rejects_a_missing_fundamental_in_a_recorded_second_harmonic() {
+    let f = Fixture::new();
+    f.record_grid(
+        "second harmonic
+V1 out 0 sin(0 1 2k)
+R1 out 0 1k
+.tran 100n 2m",
+        "v(out)",
+        "print",
+    );
+    let args = ["four", "a.xwf2", "--probe", "v(out)", "--fundamental", "1k"];
+    for extra in [&[][..], &["--no-prune"]] {
+        let run = f.run(&[&args[..], extra].concat());
+        assert!(!run.status.success() && run.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&run.stderr).contains("zero fundamental"));
+    }
+}
+
+#[test]
+fn four_keeps_a_resolved_small_fundamental_beside_a_large_harmonic() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)"]);
+    for i in 0..=1024 {
+        let t = f64::from(i) / 1024.;
+        let phase = std::f64::consts::TAU * t;
+        w.row(&[t, (2. * phase).sin() + 1e-10 * phase.sin()])
+            .unwrap();
+    }
+    w.finish().unwrap();
+    let report = f.post(&["four", "wave", "--probe", "v(out)", "--fundamental", "1"]);
+    assert!((report["thd_percent"].number() / 1e12 - 1.).abs() < 1e-4);
 }
 
 #[test]
@@ -973,6 +1064,33 @@ fn unified_vcd_preserves_sub_fs_event_order_and_checks_q64_edges() {
     fs::write(&events, &log).unwrap();
     assert!(!run(&["--out", "edges"]).status.success());
     assert_eq!(fs::read_to_string(events).unwrap(), log);
+}
+
+#[test]
+fn vcd_pulse_limit_accepts_long_picosecond_units() {
+    let f = Fixture::new();
+    let mut w = f.writer("trace", &["time_s", "d(q)"]);
+    w.row(&[0., 0.]).unwrap();
+    w.row(&[100e-12, 0.]).unwrap();
+    w.finish().unwrap();
+    fs::write(f.0.join("edges"), "0.0000000000000000\ta2d\tq\t0\n10.0000000000000000\ta2d\tq\t1\n20.0000000000000000\ta2d\tq\t0\n").unwrap();
+    let args = [
+        "export",
+        "trace",
+        "--format",
+        "vcd",
+        "--events",
+        "edges",
+        "--min-pulse-ps",
+    ];
+    f.success(&[&args[..], &["10psec"]].concat());
+    for limit in ["50ps", "50psec", "0.05NSEC"] {
+        let run = f.run(&[&args[..], &[limit]].concat());
+        assert!(
+            !run.status.success() && String::from_utf8_lossy(&run.stderr).contains("pulse below"),
+            "{limit}"
+        );
+    }
 }
 
 #[test]

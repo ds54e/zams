@@ -85,6 +85,7 @@ pub(crate) enum Gain {
     Factor(f64),
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Transfer {
     numer: Vec<f64>,
     denom: Vec<f64>,
@@ -101,6 +102,10 @@ fn representable(x: Scaled) -> Result<f64> {
 }
 
 impl Transfer {
+    pub(crate) fn order(&self) -> usize {
+        self.denom.len() - 1
+    }
+
     pub fn new(numer: &[f64], denom: &[f64], gain: Gain) -> Result<Self> {
         Self::with_tolerance(numer, denom, gain, DEFAULT_OUTPUT_ATOL)
     }

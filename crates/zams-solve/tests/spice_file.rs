@@ -825,7 +825,13 @@ fn hierarchical_m_composes_but_formal_m_is_consumed_once() -> zams_solve::Result
     assert_eq!(args("xg.xunit.d1"), &["dm", "m", "12"]);
     assert_eq!(args("xg.xunit.m1"), &["native", "w", "1u", "$mfactor", "6"]);
     assert_eq!(args("xg.xunit.l1")[0].parse::<f64>().unwrap(), 2e-9);
-    assert_eq!(args("xg.xunit.q1"), &["qmod", "12"]);
+    assert_eq!(args("xg.xunit.q1"), &["qmod", "2"]);
+    let q = deck
+        .elements()
+        .iter()
+        .find(|e| e.name == "xg.xunit.q1")
+        .unwrap();
+    assert_eq!(q.multiplier, 6.);
     assert_eq!(args("xw.m1"), &["native", "w", "1u", "m", "4"]);
     assert_eq!(args("xw.d1"), &["dm", "m", "4"]);
     assert_eq!(args("xw.r1"), &["250"]);

@@ -200,7 +200,7 @@ pub(super) fn stability(
     Ok(())
 }
 
-fn contribution(s: &[f64], correlation: Option<&[Vec<f64>]>, i: usize) -> f64 {
+pub(super) fn contribution(s: &[f64], correlation: Option<&[Vec<f64>]>, i: usize) -> f64 {
     s[i] * correlation.map_or(s[i], |r| r[i].iter().zip(s).map(|(rho, v)| rho * v).sum())
 }
 
@@ -240,10 +240,26 @@ pub(super) fn report(
         .map(str::to_owned),
     )?;
     let parameters = ac_parameters(draws.parameters);
+    let mut index = 0;
+    let mut merge = |p: &mut AcMismatchPoint| -> Result<()> {
+        if !draws.paired.is_empty() {
+            for (i, values) in &draws.paired {
+                p.sensitivities[*i] = values[index];
+            }
+            statistics(p, draws.lower.as_deref())?;
+            index += 1;
+        }
+        Ok(())
+    };
     if let Some([num, den]) = ratio {
         if parameters.is_empty() {
             let xf = c.xf_sweep_with_workers(grid, pair, workers, &Backend::Auto)?;
-            return nominal_ratios(table, &draws.labels, xf, [num, den]);
+            return nominal_ratios(xf, &[num, den], |hz, q, floor, iq| {
+                let mut p = nominal(hz, q, draws.labels.len());
+                merge(&mut p)?;
+                ratio_rows(table, &draws.labels, p, floor, iq);
+                Ok(())
+            });
         }
         let paths = [&num, &den].map(|excitation| XfPath {
             excitation,
@@ -257,7 +273,8 @@ pub(super) fn report(
             draws.correlation.as_deref(),
             &Backend::Auto,
         )?;
-        for p in result.points {
+        for mut p in result.points {
+            merge(&mut p.ratio)?;
             ratio_rows(table, &draws.labels, p.ratio, p.rejection_floor, p.iq);
         }
         return Ok(());
@@ -286,7 +303,8 @@ pub(super) fn report(
             )?
             .points
         };
-        for p in points {
+        for mut p in points {
+            merge(&mut p)?;
             rows(table, &draws.labels, p, "");
         }
     }
@@ -309,11 +327,64 @@ fn nominal(frequency_hz: f64, output: Complex64, count: usize) -> AcMismatchPoin
     }
 }
 
+pub(super) fn outputs(
+    c: &Circuit,
+    pair: (Node, Node),
+    grid: &[f64],
+    ratio: Option<&Ratio>,
+) -> Result<Vec<Complex64>> {
+    if let Some(paths) = ratio {
+        let xf = c.xf_sweep_with_workers(grid, pair, 1, &Backend::Auto)?;
+        let mut values = Vec::with_capacity(grid.len());
+        nominal_ratios(xf, paths, |_, q, _, _| {
+            values.push(q);
+            Ok(())
+        })?;
+        return Ok(values);
+    }
+    Ok(c.map_ac_frequencies(grid, None, 1, &Backend::Auto, |p| {
+        lti::ac_value(&p, pair.0) - lti::ac_value(&p, pair.1)
+    })?)
+}
+
+// Include cross terms between the analytic and paired draw sensitivities
+// before taking Cartesian and polar standard deviations.
+fn statistics(p: &mut AcMismatchPoint, lower: Option<&[Vec<f64>]>) -> Result<()> {
+    let magnitude = p.output.abs();
+    let unit = if magnitude > 0. {
+        Complex64::new(p.output.re / magnitude, -p.output.im / magnitude)
+    } else {
+        Complex64::default()
+    };
+    let (mut rr, mut ri, mut ii) = (0., 0., 0.);
+    let (mut radial, mut tangent) = (0_f64, 0_f64);
+    for s in dcmatch::components(&p.sensitivities, lower) {
+        rr += s.re * s.re;
+        ri += s.re * s.im;
+        ii += s.im * s.im;
+        let rotated = s * unit;
+        radial = radial.hypot(rotated.re);
+        tangent = tangent.hypot(rotated.im);
+    }
+    if ![rr, ri, ii, radial, tangent].iter().all(|v| v.is_finite()) {
+        return Err("non-finite AC mismatch variance".into());
+    }
+    p.covariance = [[rr, ri], [ri, ii]];
+    p.rms = rr.sqrt().hypot(ii.sqrt());
+    p.polar = (magnitude > 0.)
+        .then(|| AcMismatchPolar {
+            magnitude: radial,
+            db: radial / magnitude * (20. / std::f64::consts::LN_10),
+            phase_deg: (tangent / magnitude).to_degrees(),
+        })
+        .filter(|v| v.db.is_finite() && v.phase_deg.is_finite());
+    Ok(())
+}
+
 fn nominal_ratios(
-    table: &mut Table,
-    labels: &[String],
     xf: zams_solve::XfTable,
-    [num, den]: Ratio,
+    [num, den]: &Ratio,
+    mut visit: impl FnMut(f64, Complex64, Option<f64>, Option<IqImbalance>) -> Result<()>,
 ) -> Result<()> {
     let weights = |path: &[Drive]| -> Result<Vec<_>> {
         path.iter()
@@ -327,7 +398,7 @@ fn nominal_ratios(
             })
             .collect()
     };
-    let paths = [weights(&num)?, weights(&den)?];
+    let paths = [weights(num)?, weights(den)?];
     for point in xf.points {
         let [a, b] = paths.each_ref().map(|path| {
             path.iter().fold(Complex64::default(), |sum, &(i, w)| {
@@ -354,8 +425,7 @@ fn nominal_ratios(
             gain_db: 20. * (scale.log10() + (q.re / scale).hypot(q.im / scale).log10()),
             phase_error_deg: (q.im.atan2(q.re).to_degrees() + 90.).rem_euclid(360.) - 180.,
         });
-        let ratio = nominal(hz, q, labels.len());
-        ratio_rows(table, labels, ratio, floor, iq);
+        visit(hz, q, floor, iq)?;
     }
     Ok(())
 }

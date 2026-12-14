@@ -28,7 +28,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         ],
     )?
     else {
-        println!("Usage: zams check-bin --netlist FILE --instance NAME --axis l|w --length M --width M --step M --bias NODE=V,... [--drain D --gate G --charges D,G,S,B] [--rtol X --gm-atol S --charge-atol C] [--osdi FILE]\nElaborates the SPICE deck at two top-level l,w parameter values, probing the selected OSDI instance at the supplied descriptor-node bias.");
+        println!("Usage: zams check-bin --netlist FILE --instance NAME --axis l|w --length M --width M --step M --bias NODE=V,... [--drain D --gate G --charges D,G,S,B] [--rtol X --gm-atol S --charge-atol C] [--osdi FILE]\nLength, width and step are in metres. Elaborates the SPICE deck at two top-level l,w parameter values in deck units, probing the selected OSDI instance at the supplied descriptor-node bias.");
         return Ok(());
     };
     let required = |key| {
@@ -87,17 +87,33 @@ pub fn run(args: Vec<String>) -> Result<()> {
         text: String::new(),
         source: None,
     });
+    // Only M instances use .options scale. N instances take SI parameters.
+    let mos = instance.rsplit('.').next().unwrap().starts_with(['m', 'M']);
     let mut temperature = None;
-    let mut sample = |l, w| -> Result<BinSample> {
-        cards.lines[geometry].text = format!(".param l={l:e} w={w:e}");
-        let plan = DeckPlan::new(&cards, &flags, None)?;
-        if plan.template.point_count() != 1 {
-            return Err("bin probe requires a single deck point per geometry".into());
-        }
-        let deck = plan.point(0, &Default::default())?;
-        if deck.parameters.get("l") != Some(&l) || deck.parameters.get("w") != Some(&w) {
-            return Err("deck sweep overrides bin probe geometry".into());
-        }
+    let mut sample = |l: f64, w: f64| -> Result<BinSample> {
+        let mut scale = 1.;
+        let deck = loop {
+            let (drawn_l, drawn_w) = (l / scale, w / scale);
+            cards.lines[geometry].text = format!(".param l={drawn_l:e} w={drawn_w:e}");
+            let plan = DeckPlan::new(&cards, &flags, None)?;
+            if plan.template.point_count() != 1 {
+                return Err("bin probe requires a single deck point per geometry".into());
+            }
+            if mos && scale == 1. {
+                scale = plan.template.bin_probe_scale()?;
+                if scale != 1. {
+                    // Rebind the whole deck so guards and model expressions see drawn L/W.
+                    continue;
+                }
+            }
+            let deck = plan.point(0, &Default::default())?;
+            if deck.parameters.get("l") != Some(&drawn_l)
+                || deck.parameters.get("w") != Some(&drawn_w)
+            {
+                return Err("deck sweep overrides bin probe geometry".into());
+            }
+            break deck;
+        };
         let temp = deck.options.get("temp").map_or(Ok(27.), |s| scalar(s))?;
         if temperature.replace(temp).is_some_and(|old| old != temp) {
             return Err("bin probe requires the same temperature on both sides".into());

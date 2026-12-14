@@ -113,7 +113,7 @@ impl Deck {
         Ok(())
     }
 
-    pub fn order_ports(&mut self) -> Result<()> {
+    pub fn order_ports(&mut self, use_sp_ports: bool) -> Result<()> {
         let mut numbers = BTreeSet::new();
         let mut names = BTreeSet::new();
         for port in &self.ports {
@@ -160,11 +160,13 @@ impl Deck {
                 p.number = unused.next();
             }
         }
-        if !selected.is_empty() {
+        if use_sp_ports && !selected.is_empty() {
             // Unselected ports still terminate the circuit at their reference impedance.
             self.ports
                 .sort_by_key(|p| selected.get(p.name.as_str()).copied().unwrap_or(usize::MAX));
         } else {
+            // Other analyses drive and observe every port in number order.
+            self.selection.clear();
             self.ports.sort_by_key(|p| p.number);
         }
         Ok(())

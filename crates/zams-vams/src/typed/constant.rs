@@ -79,6 +79,16 @@ pub(super) fn integer_div(a: f64, b: f64) -> f64 {
     }
 }
 
+pub(super) fn integer_pow(base: f64, exponent: f64) -> f64 {
+    // Only ±1 have nonzero integral reciprocals. Leave 0 ** -n
+    // non-finite for the same active-domain check as integer division.
+    if exponent < 0. && base.abs() > 1. {
+        0.
+    } else {
+        base.powf(exponent)
+    }
+}
+
 pub(crate) fn fold_constant<T: Copy + Into<Number>>(
     expr: &Expr,
     params: &BTreeMap<String, T>,
@@ -120,10 +130,10 @@ fn fold<T: Copy + Into<Number>>(
                 (*op == Binary::And && a.value == 0.) || (*op == Binary::Or && a.value != 0.);
             let b = fold(rhs, params, active && !skip)?;
             let kind = a.kind.binary(*op, b.kind);
-            let value = if *op == Binary::Div && kind == NumericKind::Integer {
-                integer_div(a.value, b.value)
-            } else {
-                op.value(a.value, b.value)
+            let value = match (op, kind) {
+                (Binary::Div, NumericKind::Integer) => integer_div(a.value, b.value),
+                (Binary::Pow, NumericKind::Integer) => integer_pow(a.value, b.value),
+                _ => op.value(a.value, b.value),
             };
             Number { value, kind }
         }

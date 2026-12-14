@@ -41,6 +41,53 @@ def replay(deck, path):
         assert run(*args, "--threads", n) == reference
 
 
+def check_sky130_cards(engine):
+    bundle = work / "cards-only"
+    tree = bundle / "pdk_models/sky130-models"
+    models = tree / "models"
+    (models / "parameters").mkdir(parents=True)
+    (models / "parameters/lod.spice").write_text("* parameters\n")
+    includes = ""
+    for cell in ("nfet_01v8", "pfet_01v8"):
+        folder = tree / "cells" / cell
+        folder.mkdir(parents=True)
+        for suffix in ("tt.corner", "tt.pm3", "mismatch.corner"):
+            (folder / f"sky130_fd_pr__{cell}__{suffix}.spice").write_text("* cell\n")
+        includes += f'.include "../cells/{cell}/sky130_fd_pr__{cell}__tt.corner.spice"\n'
+    index = models / "sky130.lib.spice"
+    for root, header in [(tree, ".LIB tt"), (bundle, "  .lib tt ; comment")]:
+        index.write_text(f"{header}\n{includes}.ENDL tt\n")
+        assert install("sky130", "--from", root) == engine
+        entry = doctor()["sky130"]
+        assert entry["installed"]
+        assert Path(entry["library"]).read_text() == f".lib tt\n.include lod.spice\n{includes}.endl tt\n"
+    index.write_text("* no supported corners\n")
+    run("pdk", "install", "sky130", "--from", bundle, error=b"no supported")
+    assert doctor()["sky130"]["installed"]
+
+
+def check_sg13g2_card_digest():
+    root = work / "sg"
+    root.mkdir()
+    model = root / "psp103.osdi"
+    subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-I", "../../../zams-osdi/tests/osdi_mock",
+                    '-DMODEL_NAME="PSP103VA"', "router_model.c", "-o", model], check=True)
+    model.with_suffix(".osdi.sha256").write_text(hashlib.sha256(model.read_bytes()).hexdigest())
+    (root / "cornerMOSlv.lib").write_text(".lib mos_tt\n.include devices.lib\n.endl mos_tt\n")
+    (root / "devices.lib").write_text("* original\n")
+    args = ("sg13g2", "--from", root)
+    install(*args)
+    entry = doctor()["sg13g2"]
+    assert entry["installed"]
+    card = Path(entry["library"]).with_name("devices.lib")
+    card.write_text("* modified\n")
+    damaged = doctor()["sg13g2"]
+    assert not damaged["installed"] and "SHA-256" in damaged["status"], damaged
+    assert card.read_text() == "* modified\n"
+    install(*args)
+    assert doctor()["sg13g2"]["installed"] and card.read_text() == "* original\n"
+
+
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     cache = work / 'cache "dir"'
@@ -109,6 +156,16 @@ with tempfile.TemporaryDirectory() as tmp:
     run("pdk", "install", *args, error=b"SHA-256")
     assert doctor()["bsim4-ecl"]["installed"]
     dc = ["dc", "--netlist", "dut.sp", "--probe", "v(out)"]
+    other = work / "other.osdi"
+    subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-I", "../../../zams-osdi/tests/osdi_mock",
+                    '-DMODEL_NAME="other"', "router_model.c", "-o", other], check=True)
+    expected = run(*dc)
+    assert run(*dc, "--osdi", other) == expected
+    dut = work / "dut.sp"
+    original = dut.read_text()
+    dut.write_text(original.replace(".op", "pre_osdi other.osdi\n.op"))
+    assert run(*dc) == expected
+    dut.write_text(original)
     installed_sum = path.with_suffix(".osdi.sha256")
     installed_sum.unlink()
     run(*dc, error=b"SHA-256")
@@ -121,6 +178,8 @@ with tempfile.TemporaryDirectory() as tmp:
     manifest.unlink()
     assert install(*args) == path
     assert doctor()["bsim4-ecl"]["installed"]
+    check_sky130_cards(path)
+    check_sg13g2_card_digest()
 
     bundle = Path(sys.argv[2])
     if bundle.is_dir():

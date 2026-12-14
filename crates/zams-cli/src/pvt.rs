@@ -74,7 +74,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in pvt").into()),
             "--autonomous" if analysis == "pss" => common.push(arg),
-            "--profile" if analysis == "sim" => common.push(arg),
+            "--profile" | "--phase-counters" | "--noise-flicker" if analysis == "sim" => {
+                common.push(arg)
+            }
             "--verify-ngspice" => common.push(arg),
             _ => {
                 let val = args
@@ -183,9 +185,14 @@ fn check_output_paths(analysis: &str, args: &[String], corners: &[(String, Strin
                 .into());
             }
         }
-        let cards = crate::cards::Cards::load(Path::new(file))?;
+        // Inspect the same sweeps as the child. Other Spectre analyses
+        // can have independent axes in the same corner file.
+        let selected = (analysis == "sim").then_some("tran");
+        let cards =
+            crate::cards::Cards::load_with_line_meters(Path::new(file), false, selected, false)?;
         inputs.extend(cards.inputs.iter().cloned());
-        if cards.has_deferred_cards() {
+        // Spectre keeps embedded SPICE cards in its templates, outside cards.lines.
+        if cards.has_deferred_cards() || !cards.spectre.is_empty() {
             let seed = args
                 .windows(2)
                 .find(|p| p[0] == "--param-seed")

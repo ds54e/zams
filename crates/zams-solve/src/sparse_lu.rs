@@ -5,6 +5,7 @@
 //! Later Newton iterations can refactor in the locked elimination order.
 
 use crate::{error, linear::Matrix, Result};
+mod compact;
 mod helix;
 mod ordering;
 mod panel;
@@ -126,12 +127,13 @@ pub fn scatter_csr_values<T: Copy>(csr_values: &[T], csr_to_csc: &[usize], csc_v
     }
 }
 
-/// Sparse LU policy for nonlinear transient stages.
+/// Sparse LU policy for transient stages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SparseLuMode {
     /// Start each stage with a full pivot search.
     FullFactorPerStage,
     /// Reuse columns with unchanged inputs and certify the first-iteration pivots.
+    /// Linear stages can also reuse the entire factor for an identical stamp.
     #[default]
     CrossStageRefactor,
 }
@@ -351,10 +353,10 @@ pub(crate) fn verify_blocks(
             norm = norm.max(sum);
         }
         let mut lu = GpLu::analyze(&pattern)?;
+        let mut work = vec![0.; n];
         let rcond = if lu.factor(&v).is_err() {
             0.
         } else {
-            let mut work = vec![0.; n];
             let inv = inverse_norm_1(&mut vec![0.; n], |z, transpose| {
                 if transpose {
                     lu.solve_transpose(z, &mut work)
@@ -369,26 +371,52 @@ pub(crate) fn verify_blocks(
         let grounded = pairs.iter().all(|&(i, j)| {
             referenced[i] == Reference::Restored && referenced[j] == Reference::Restored
         });
-        // The Schur warning triggers refinement, even for resolvable
-        // resistor ties. Estimate worst-case drift across an unrestored
-        // cut in equilibrated units. The inverse bound covers the block,
-        // but each weak island has its own voltage scale, even when several
-        // islands share the same irreducible block.
-        let unresolved_cut = weak_tie && {
-            let mut residual_norm = 0.;
-            let mut scales_by_island = std::collections::BTreeMap::new();
+        // A weakly tied island can follow an erroneous active voltage
+        // exactly, leaving no residual on the island itself. Propagate the
+        // signed residual of the whole block through the equilibrated LU.
+        // Projecting the correction onto each island accounts for the actual
+        // coupling without amplifying unrelated roundoff by the worst mode.
+        let unresolved_cut = if !weak_tie {
+            false
+        } else if rcond <= 2. * crate::linear::rank_threshold(n) {
+            true
+        } else {
+            #[derive(Default)]
+            struct Island {
+                residual_norm: f64,
+                correction: f64,
+                scale: f64,
+            }
+            for (k, &(i, _)) in pairs.iter().enumerate() {
+                rhs[k] = residual[i] * scales.row_scale[k];
+            }
+            lu.solve(&mut rhs, &mut work);
+            let mut block_max_scale = 0_f64;
+            let mut islands = std::collections::BTreeMap::<_, Island>::new();
             for (k, &(i, j)) in pairs.iter().enumerate() {
-                residual_norm += residual[i].abs() * scales.row_scale[k];
+                let scale = x[j].abs() / scales.col_scale[k];
+                block_max_scale = block_max_scale.max(scale);
+                if let Reference::WeakTie(root) = referenced[i] {
+                    islands.entry(root).or_default().residual_norm +=
+                        residual[i].abs() * scales.row_scale[k];
+                }
                 if let Reference::WeakTie(root) = referenced[j] {
-                    *scales_by_island.entry(root).or_insert(0.) += x[j].abs() / scales.col_scale[k];
+                    let island = islands.entry(root).or_default();
+                    island.scale += scale;
+                    island.correction += rhs[k].abs();
                 }
             }
-            let drift = residual_norm / (norm * rcond);
-            rcond <= 2. * crate::linear::rank_threshold(n)
-                || !drift.is_finite()
-                || scales_by_island
-                    .values()
-                    .any(|&scale| drift > crate::linear::RELATIVE_LIMIT * scale)
+            let floor = crate::linear::BACKWARD_LIMIT * block_max_scale;
+            islands.values().any(|island| {
+                // Retain the conservative local bound even if signed
+                // residuals cancel in the computed correction.
+                let drift = island.residual_norm / (norm * rcond);
+                let limit = (crate::linear::RELATIVE_LIMIT * island.scale).max(floor);
+                !drift.is_finite()
+                    || !island.correction.is_finite()
+                    || drift > limit
+                    || island.correction > limit
+            })
         };
         // At numerical rank loss even a small incompatibility can drive a
         // huge null-space component. Away from rank loss a small backward

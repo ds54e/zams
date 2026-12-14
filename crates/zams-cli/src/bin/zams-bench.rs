@@ -22,10 +22,12 @@ use std::{
     process::{Command, Output},
     time::Instant,
 };
+use zams_cli::phase_counters::PhaseCounters;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const HELP: &str = "zams-bench [--out DIR] [--format json|csv|markdown] [--tier-b] [--verify]
+  --phase-counters   Include sim phase counters in transient case JSON
   --warmup N    Discard N initial timings (default 0, release seal 1)
   --repeats M   Measure M runs, M > 0 (default 1, release seal 3)
   --format      Print JSON, CSV case results or Markdown (default) to stdout
@@ -39,6 +41,7 @@ const HELP: &str = "zams-bench [--out DIR] [--format json|csv|markdown] [--tier-
 struct Work {
     dir: PathBuf,
     zams: PathBuf,
+    phase_counters: bool,
 }
 
 impl Drop for Work {
@@ -48,7 +51,7 @@ impl Drop for Work {
 }
 
 impl Work {
-    fn new() -> Result<Self> {
+    fn new(phase_counters: bool) -> Result<Self> {
         let zams = env::current_exe()?.with_file_name("zams");
         if !zams.is_file() {
             return Err("missing sibling zams executable, build with scripts/zams-bench.sh".into());
@@ -57,7 +60,11 @@ impl Work {
             .canonicalize()?
             .join(format!("zams-bench-{}", std::process::id()));
         fs::create_dir(&dir)?;
-        Ok(Self { dir, zams })
+        Ok(Self {
+            dir,
+            zams,
+            phase_counters,
+        })
     }
 
     fn command(&self, exe: &Path) -> Command {
@@ -74,7 +81,19 @@ impl Work {
     fn cli(&self, args: &[&str]) -> Command {
         let mut cmd = self.command(&self.zams);
         cmd.args(args);
+        if self.phase_counters && args.first() == Some(&"sim") {
+            cmd.arg("--phase-counters");
+        }
         cmd
+    }
+
+    fn sim_counters(&self, out: &Output) -> Result<Option<PhaseCounters>> {
+        if self.phase_counters && out.status.success() {
+            return Ok(Some(PhaseCounters::from_stderr(&String::from_utf8_lossy(
+                &out.stderr,
+            ))?));
+        }
+        Ok(None)
     }
 }
 
@@ -145,6 +164,7 @@ fn benchmark() -> Result<()> {
     let mut warmup = 0usize;
     let mut repeats = 1usize;
     let mut tier_b = false;
+    let mut phase_counters = false;
     let mut verify = false;
     let mut args = zams_cli::env_compat::arguments()?.into_iter();
     let mut seen = std::collections::BTreeSet::new();
@@ -180,6 +200,7 @@ fn benchmark() -> Result<()> {
                 }
             }
             "--tier-b" => tier_b = true,
+            "--phase-counters" => phase_counters = true,
             "--verify" => verify = true,
             _ => return Err(format!("unknown argument {arg}\n{HELP}").into()),
         }
@@ -196,7 +217,7 @@ fn benchmark() -> Result<()> {
         return Ok(());
     }
 
-    let work = Work::new()?;
+    let work = Work::new(phase_counters)?;
     let report = Report::measure(warmup, repeats, |report| {
         corpus::benchmark(&work, report)?;
         mismatch::benchmark(&work, report);
@@ -212,7 +233,7 @@ fn benchmark() -> Result<()> {
     };
     print!("{summary}");
     if tier_b {
-        if let Err(e) = predictive::benchmark(&out.join("tier-b")) {
+        if let Err(e) = predictive::benchmark(&out.join("tier-b"), phase_counters) {
             eprintln!("Tier-B predictive check failed (non-gating): {e}");
         }
     }

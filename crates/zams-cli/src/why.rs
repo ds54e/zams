@@ -94,7 +94,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             cards.analysis = Some("dc".into());
         } else {
             // Embedded SPICE sources were lowered when the templates were read.
-            cards = crate::cards::Cards::load_with_line_meters(path, false, Some("dc"))?;
+            cards = crate::cards::Cards::load_with_line_meters(path, false, Some("dc"), false)?;
         }
     };
     let analysis = match requested {

@@ -225,6 +225,19 @@ fn lint_connectmodule_parameters(
         _ => {}
     }
 
+    if let Some(rail) = vsup.filter(|v| *v > vss) {
+        for name in ["vtlo", "vthi"] {
+            if let Some(&threshold) = param_map.get(name) {
+                if !(vss..=rail).contains(&threshold) {
+                    diags.push(Diagnostic::error(
+                        "VAMS-L004",
+                        cm.span,
+                        format!("connectmodule '{}' threshold {name} ({threshold}) is outside [{vss}, {rail}]", cm.name),
+                    ));
+                }
+            }
+        }
+    }
     if let (Some(&vthi), Some(&vtlo)) = (param_map.get("vthi"), param_map.get("vtlo")) {
         if vthi <= vtlo {
             diags.push(Diagnostic::error(

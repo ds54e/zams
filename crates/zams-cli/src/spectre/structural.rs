@@ -2,10 +2,15 @@
 use super::{
     alter, front,
     input::{self, Line},
+    statistics::Trial,
     sweep, Template,
 };
-use crate::Result;
-use std::{collections::BTreeMap, path::Path};
+use crate::{cards::Cards, front::DrawKey, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use zams_solve::{SourceLine, SpiceConditions};
 
 #[derive(Default)]
@@ -17,15 +22,102 @@ pub(super) struct Conditions {
     pub path: Vec<bool>,
 }
 
+// A sweep selects a nominal path per row. A trial can select another
+// path, including a different set of declarations and file-relative includes.
+pub(super) struct Replay {
+    src: Arc<str>,
+    file: PathBuf,
+    wanted: Option<String>,
+    meter_native_lines: bool,
+    periodic_stb: bool,
+    nominal: Vec<bool>,
+    defaults: BTreeMap<String, String>,
+}
+
+impl Replay {
+    pub(super) fn expand_selected(
+        &self,
+        dir: &Path,
+        coordinates: &BTreeMap<String, f64>,
+        key: DrawKey,
+        trial: &Trial,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<Option<Vec<Line>>> {
+        let select = |defaults, trial: &Trial, inputs: &mut _| {
+            let values = crate::front::sampled_overrides(defaults, coordinates, key, trial)?;
+            let mut bindings = BTreeMap::new();
+            bind_coordinates(&mut bindings, values.iter().map(|(k, &v)| (k, v)));
+            input::read_bound(&self.src, &self.file, dir, inputs, bindings)
+        };
+        let flat = select(&self.defaults, trial, inputs)?;
+        if flat.conditions.path == self.nominal {
+            return Ok(None);
+        }
+        if flat.lines.iter().any(alter::is_alter) {
+            return Err("structural condition changes the alter schedule".into());
+        }
+        let mut branch = Cards {
+            analysis: self.wanted.clone(),
+            meter_native_lines: self.meter_native_lines,
+            periodic_stb: self.periodic_stb,
+            ..Default::default()
+        };
+        Template::read_lines(
+            flat.lines,
+            dir,
+            None,
+            None,
+            self.wanted.as_deref(),
+            true,
+            &mut branch,
+        )?;
+        inputs.append(&mut branch.inputs);
+        let (layout, stats) = branch
+            .spectre
+            .pop()
+            .and_then(|t| t.sampling.zip(t.statistics))
+            .ok_or("structural condition changes the statistical analysis")?;
+        // Reuse the draw identities, but bind widths, correlations and
+        // truncation to the selected declarations. A changed law can make
+        // the branch contradict its own guard.
+        let defaults = layout.top_defaults()?;
+        let selected = Trial::new(&stats, trial.variation);
+        selected.replay(|| {
+            if select(&defaults, &selected, inputs)?.conditions.path != flat.conditions.path {
+                return Err("selected statistics change the structural condition".into());
+            }
+            layout
+                .expand(coordinates.clone(), key, Some(&selected))
+                .map(Some)
+        })
+    }
+}
+
+fn bind_coordinates<'a>(
+    bindings: &mut BTreeMap<String, String>,
+    values: impl IntoIterator<Item = (&'a String, f64)>,
+) {
+    for (key, value) in values {
+        let value = format!("{value:e}");
+        if key == "temp" {
+            // The sweep coordinate overrides the operating temperature,
+            // including any options supplied by the current alter.
+            bindings.insert("temper".into(), value.clone());
+        }
+        bindings.insert(key.clone(), value);
+    }
+}
+
 pub(super) fn compile(
     src: &str,
     path: &Path,
     dir: &Path,
     wanted: Option<&str>,
     flat: input::Flat,
-    cards: &mut crate::cards::Cards,
+    cards: &mut Cards,
 ) -> Result<()> {
     let source = Source {
+        nominal: flat.conditions.path.clone(),
         src,
         path,
         dir,
@@ -50,6 +142,7 @@ fn schedule(lines: &[Line]) -> Vec<(SourceLine, String)> {
 }
 
 struct Source<'a> {
+    nominal: Vec<bool>,
     src: &'a str,
     path: &'a Path,
     dir: &'a Path,
@@ -63,7 +156,7 @@ impl Source<'_> {
         epoch: Option<usize>,
         lines: Vec<Line>,
         overrides: &[Line],
-        cards: &mut crate::cards::Cards,
+        cards: &mut Cards,
     ) -> Result<()> {
         let (dir, wanted) = (self.dir, self.wanted);
         let defaults = sweep::top_defaults(overrides)?;
@@ -74,7 +167,7 @@ impl Source<'_> {
             }
             let path = flat.conditions.path.clone();
             let Some(index) = epoch else {
-                return Ok((path, flat.lines));
+                return Ok((path, Some(flat.lines)));
             };
             // Apply the same overlays to the newly selected declarations.
             let mut selected = None;
@@ -85,23 +178,47 @@ impl Source<'_> {
                 selected = Some(lines);
                 Ok(())
             })?;
-            Ok((
-                path,
-                selected.ok_or("structural condition changes the alter analyses")?,
-            ))
+            Ok((path, selected))
         };
-        let lines = if defaults.is_empty() {
+        let lines = if overrides.is_empty() {
             lines
         } else {
-            select(defaults.clone(), &mut cards.inputs)?.1
+            let Some(selected) = select(defaults.clone(), &mut cards.inputs)?.1 else {
+                // The bound epoch has no analysis of the requested kind.
+                return Ok(());
+            };
+            selected
         };
         let analysis = if epoch.is_some() || wanted == Some("pz") {
             wanted
         } else {
-            crate::cards::Cards::row_analysis(wanted)
+            Cards::row_analysis(wanted)
+        };
+        let mut src: Option<Arc<str>> = None;
+        let mut compile = |lines, nominal, cards: &mut Cards| -> Result<()> {
+            Template::read_lines(lines, dir, None, epoch, wanted, true, cards)?;
+            let Some(template) = cards.spectre.last_mut() else {
+                return Ok(());
+            };
+            let (Some(stats), Some(layout)) = (&template.statistics, &mut template.sampling) else {
+                return Ok(());
+            };
+            let defaults = layout.top_defaults()?;
+            if stats.names().any(|k| defaults.contains_key(k)) {
+                layout.replay = Some(Box::new(Replay {
+                    src: src.get_or_insert_with(|| Arc::from(self.src)).clone(),
+                    file: self.path.into(),
+                    wanted: wanted.map(str::to_owned),
+                    meter_native_lines: cards.meter_native_lines,
+                    periodic_stb: cards.periodic_stb,
+                    nominal,
+                    defaults,
+                }));
+            }
+            Ok(())
         };
         let Some(rows) = sweep::take(&mut lines.clone(), analysis)?.0 else {
-            return Template::read_lines(lines, dir, None, epoch, wanted, cards);
+            return compile(lines, self.nominal.clone(), cards);
         };
         // Re-select before declaration lookup so each row sees only
         // its active models, includes and instances. Share compiled
@@ -111,15 +228,18 @@ impl Source<'_> {
         let mut indices = Vec::new();
         for i in 0..rows.rows.len() {
             let mut bindings = defaults.clone();
-            bindings.extend(rows.bindings(i).map(|(k, v)| (k.clone(), format!("{v:e}"))));
+            bind_coordinates(&mut bindings, rows.bindings(i));
             let (path, lines) = select(bindings, &mut cards.inputs)?;
-            let index = *paths.entry(path).or_insert(variants.len());
+            let lines = lines.ok_or("structural condition changes the alter analyses")?;
+            let index = *paths.entry(path.clone()).or_insert(variants.len());
             if index == variants.len() {
-                let mut branch = crate::cards::Cards {
+                let mut branch = Cards {
                     meter_native_lines: cards.meter_native_lines,
+                    analysis: cards.analysis.clone(),
+                    periodic_stb: cards.periodic_stb,
                     ..Default::default()
                 };
-                Template::read_lines(lines, dir, None, epoch, wanted, &mut branch)?;
+                compile(lines, path, &mut branch)?;
                 let template = branch
                     .spectre
                     .pop()

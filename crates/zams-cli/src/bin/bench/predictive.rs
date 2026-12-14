@@ -1,9 +1,14 @@
 //! Opt-in first-party checks. No foundry inputs, public Report or shared gate.
-use super::{csv, fs, report::hash, stdout, Path, Result, Work};
+use super::{csv, fs, report::hash, stdout, Path, PhaseCounters, Result, Work};
 
 const MANIFEST: &str = include_str!("tier-b/manifest.csv");
 
-fn case(work: &Work, deck: &str, first: &str, last: &str) -> Result<(f64, f64)> {
+fn case(
+    work: &Work,
+    deck: &str,
+    first: &str,
+    last: &str,
+) -> Result<(f64, f64, Option<PhaseCounters>)> {
     fs::write(work.dir.join("predictive.sp"), deck)?;
     let out = work
         .cli(&[
@@ -16,6 +21,7 @@ fn case(work: &Work, deck: &str, first: &str, last: &str) -> Result<(f64, f64)> 
             "v(out)",
         ])
         .output()?;
+    let counters = work.sim_counters(&out)?;
     let data = csv(&stdout(out)?, "time_s,v(out)")?;
     if data.len() != 200
         || data
@@ -36,11 +42,11 @@ fn case(work: &Work, deck: &str, first: &str, last: &str) -> Result<(f64, f64)> 
             return Err(format!("{v} V, expected {expected}").into());
         }
     }
-    Ok(levels)
+    Ok((levels.0, levels.1, counters))
 }
 
-pub fn benchmark(out: &Path) -> Result<()> {
-    let work = Work::new()?;
+pub fn benchmark(out: &Path, phase_counters: bool) -> Result<()> {
+    let work = Work::new(phase_counters)?;
     let mut cases = Vec::new();
     for line in MANIFEST.lines().filter(|l| !l.starts_with('#')).skip(1) {
         let fields: Vec<_> = line.split(',').collect();
@@ -53,7 +59,12 @@ pub fn benchmark(out: &Path) -> Result<()> {
             _ => return Err("unknown predictive deck".into()),
         };
         let result = match case(&work, deck, first, last) {
-            Ok((a, b)) => format!(r#""state":"pass","v_800ps":{a},"v_2000ps":{b}"#),
+            Ok((a, b, counters)) => {
+                let extra = counters
+                    .map(|c| format!(r#","phase_counters":{}"#, c.json()))
+                    .unwrap_or_default();
+                format!(r#""state":"pass","v_800ps":{a},"v_2000ps":{b}{extra}"#)
+            }
             Err(e) => {
                 eprintln!("Tier-B {name}: {e}");
                 r#""state":"fail""#.into()

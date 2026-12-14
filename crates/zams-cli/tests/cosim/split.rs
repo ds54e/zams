@@ -253,7 +253,8 @@ fn directive_validation_uses_the_selected_backend() {
         "xezim",
         r#"#!/bin/sh
 [ "$1" = "--preprocess" ] && [ "$2 $3 $4 $5" = "-D AMS_XEZIM=1 -D AMS_STDIN_FOPEN=1" ] || exit 2
-[ -f "$6" ] && [ "$#" = 6 ] || exit 2
+[ "$6" = "-I" ] && [ "$7" = "$(dirname "$8")" ] || exit 2
+[ -f "$8" ] && [ "$#" = 8 ] || exit 2
 touch preprocessed
 echo 'module sar(inout p); endmodule'
 "#,
@@ -803,5 +804,169 @@ Rr ret 0 1k
             &format!("v(b.{node})"),
         );
         assert!(!v.is_empty() && v.iter().all(|&x| (x - 1000. / 1050.).abs() < 1e-8));
+    }
+}
+
+#[test]
+fn routed_dq_uses_the_selected_corner_and_the_extracted_subcircuit_pin() {
+    let b = Bench::new();
+    // Synthetic corner library. Only the nominal section is usable. The
+    // 700 ohm pull-up and the extracted 300 ohms give a 20 ps release.
+    fs::create_dir(b.0.join("kit models")).unwrap();
+    b.put(
+        "link.sp",
+        "synthetic pad\r\n.LiB 'kit models/cornerMOSlv.lib' MOS_tt $ nominal\r\n\
+         Vdd vdd 0 1\r\nXbank (dq, vdd) bank\r\n.tran 0.25p 220p\r\n.end",
+    );
+    fs::write(
+        b.0.join("kit models/cornerMOSlv.lib"),
+        b"\xef\xbb\xbf.LIB mos_ss\r\n.include missing.inc\r\n.ENDL mos_ss\r\n\
+        .LIB mos_tt $typical\r\n* 25\xb0 C\r\n.inc \"cells; nominal.inc\" $ wrappers\r\n.ENDL MOS_TT $ end",
+    ).unwrap();
+    b.put(
+        "kit models/cells; nominal.inc",
+        ".subckt bank signal power
+Xlane (signal, power) termination
++ params: rp=700 $ local override
+.ends bank
+.subckt termination (pin[2], vdd_in) params: rp=1k
+Rpull pin[2] vdd_in {rp}
+.ends termination",
+    );
+    b.put(
+        "route.pex",
+        &concat!(
+            "\u{feff}",
+            r#"// extracted link
+*spef "IEEE 1481-1998"
+*DIVIDER |
+*DELIMITER :
+*BUS_DELIMITER []
+*R_UNIT 1 kohm
+*C_UNIT 1 fF
+*NAME_MAP
+*1 DQ
+*2 Xbank
+*3 Xlane
+*4 PIN
+*5 VDD
+*6 VSS
+*PORTS
+*1 B *C 40 2
+*DEFINE *2 "bank"
+*2|*3 "termination"
+*power_nets *5
+*ground_nets
+*6
+*d_net *1 19:20:21
+*CONN
+*P *1 B
+*I *2|*3:*4\[2\] I *C 3 7 *D termination
+*CAP
+1 *1 1.9e1:20:21
+*RES
+1 *1 *2|*3:pin[2] 0.2:0.3:0.4 // extracted metal
+*END"#
+        )
+        .replace('\n', "\r\n"),
+    );
+    b.put(
+        "map.json",
+        "\u{feff}{\"io\":[{\"oe\":\"dq_oe\",\"in\":\"dq_i\",\"node\":\"dq\",\"out\":\"dq_o\"}]}",
+    );
+    let mut reference = None;
+    for (style, header) in [
+        "module sar #(parameter W=1)(output reg dq_o, /* separate OE */ dq_oe, input wire [W-1:0] dq_i);",
+        "module sar(dq_i, dq_oe, dq_o); input dq_i; output reg dq_o, dq_oe;",
+    ].into_iter().enumerate() {
+        b.put("dut.sv", &format!("`timescale 1ps/1fs\n{header}
+        initial begin
+            dq_o = 0; dq_oe = 1;
+            #40 dq_oe <= 0;
+            #10 dq_o <= 1;
+            #100 dq_oe <= 1;
+            #20 dq_o <= 0;
+        end
+        endmodule"));
+        for threads in ["1", "20"] {
+            let id = format!("{style}-{threads}");
+            b.recording("link.sp", "sar", &id, &[
+                "--parasitics", "route.pex", "--mode", "event", "--wave-grid", "uniform",
+                "--threads", threads, "--sv-backend", "icarus",
+            ]);
+            let file = format!("{id}.xwf2");
+            let mut wave = b.wave(&file);
+            let pad = column(&mut wave, "v(dq)");
+            let sense = column(&mut wave, "d(dq_i)");
+            assert_eq!(pad.len(), 221);
+            assert!((pad[35] - 1. / 21.).abs() < 1e-6, "{}", pad[35]);
+            assert!((pad[60] - (1. - 20. / 21. / std::f64::consts::E)).abs() < 5e-4, "{}", pad[60]);
+            assert_eq!([sense[35], sense[140], sense[215]], [0., 1., 0.]);
+            let recording = (b.bytes(&file), b.bytes(&format!("{id}.events")));
+            assert!(!recording.1.is_empty());
+            if let Some(expected) = &reference {
+                assert!(expected == &recording, "{header} at {threads} threads");
+            } else {
+                reference = Some(recording);
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_or_ambiguous_split_declarations_fail_before_peer_launch() {
+    let b = Bench::new();
+    b.put("pad.sp", "pad\nVdd vdd 0 1\nRpull vdd dq 1k\n.tran 1p 5p");
+    b.put(
+        "map.json",
+        r#"{"io":[{"out":"dq_o","oe":"dq_oe","in":"dq_i","node":"dq"}]}"#,
+    );
+    for (ports, expected) in [
+        (
+            "(output dq_o, input dq_i); wire dq_oe;",
+            "missing mapped port sar.dq_oe",
+        ),
+        (
+            "(output dq_o, dq_oe, dq_oe, input dq_i);",
+            "duplicate port sar.dq_oe",
+        ),
+        (
+            "(dq_o, dq_oe, dq_i); output dq_o; input dq_i; task t(output dq_oe); endtask",
+            "missing direction for sar.dq_oe",
+        ),
+        (
+            "(dq_o, .dq_oe({en, other}), dq_i); output dq_o, en; input dq_i;",
+            "missing direction for sar.dq_oe",
+        ),
+        ("(output dq_o, dq_oe, input dq_i;", "expected );"),
+        ("(output dq_o, inout tri dq_oe, input dq_i);", "COSIM-INOUT"),
+        ("(output dq_o, input dq_oe, dq_i);", "sar.dq_oe is input"),
+        (
+            "(output dq_o, output logic [7:0] other, dq_oe, input dq_i);",
+            "sar.dq_oe must be scalar",
+        ),
+        (
+            "(dq_o, dq_oe, dq_i); output dq_o,dq_oe; input [1:0] dq_i;",
+            "sar.dq_i must be scalar",
+        ),
+        (
+            "(dq_o, .dq_oe(), dq_i); output dq_o; input dq_i;",
+            "empty alias sar.dq_oe",
+        ),
+    ] {
+        b.put("dut.sv", &format!("module sar{ports} endmodule"));
+        let out = b.cosim(
+            "pad.sp",
+            &["--sv-backend", "cmd", "--sv-bin", "missing-peer"],
+        );
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && log.contains(expected)
+                && !log.contains("panicked")
+                && !log.contains("starting missing-peer"),
+            "{ports}: {log}"
+        );
+        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
     }
 }

@@ -1270,3 +1270,68 @@ fn shooting_flicker_exact_tr_bdf2_on_unequal_intervals() -> Result<()> {
     assert!(solve(F0 / 4., &|_| f64::NAN).is_err());
     Ok(())
 }
+
+#[test]
+fn ideal_voltage_multiplier_only_senses_upstream_rc() -> Result<()> {
+    // Match the B voltage adapter, including its default dense resist_entry.
+    struct Product([Node; 4]);
+    impl DeviceEval for Product {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn noise_capability(&self) -> crate::NoiseCapability {
+            crate::NoiseCapability::WhiteOnly
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = p.x[2] * p.x[3];
+            s.f[1] = -s.f[0];
+            s.jf[2] = p.x[3];
+            s.jf[3] = p.x[2];
+            s.jf[6] = -p.x[3];
+            s.jf[7] = -p.x[2];
+            EvalFlags::default()
+        }
+    }
+    let run = |workers, unstable| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [lo, input, out] = ["lo", "in", "out"].map(|name| b.node(name));
+        let r = 1000.;
+        let cap = 2e-11;
+        b.voltage(lo, GROUND, tone(0., 1., 90.)?);
+        b.resistor(input, GROUND, r);
+        b.capacitor(input, GROUND, cap);
+        if unstable {
+            b.vccs(input, GROUND, input, GROUND, -2. / r);
+        }
+        let branch = b.dependent_voltage("bmix", out, GROUND)?;
+        b.device(Box::new(Product([GROUND, branch, input, lo])));
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 2)?;
+        let hz = 0.1 * F0;
+        let point = c.hb_pnoise(&orbit, hz, out, |_, _| {
+            assert!(!unstable);
+            Ok(vec![NoiseSource::between(
+                input,
+                GROUND,
+                NoiseSpectrum::White(4. * KB * TEMP / r),
+            )])
+        })?;
+        let psd = |f: f64| 4. * KB * TEMP * r / (1. + (TAU * f * r * cap).powi(2));
+        close(point.output_psd, 0.25 * (psd(hz - F0) + psd(hz + F0)), 1e-8);
+        Ok(point.output_psd.to_bits())
+    };
+    assert_eq!(run(1, false)?, run(20, false)?);
+    let err = run(1, true).unwrap_err();
+    assert!(err.to_string().contains("stable orbit"), "{err}");
+    Ok(())
+}

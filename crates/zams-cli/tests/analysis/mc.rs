@@ -53,6 +53,37 @@ impl Drop for Deck {
 }
 
 #[test]
+fn probe_and_measurement_cannot_share_an_mc_column() {
+    let d = Deck::new();
+    d.write("collision\nV1 out 0 1\n.tran 1n 10n\n.meas tran v(out) avg v(out)\n.end");
+    for format in ["csv", "json"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&d.0)
+            .args([
+                "mc",
+                "--netlist",
+                "dut.sp",
+                "--analysis",
+                "tran",
+                "--runs",
+                "1",
+                "--probe",
+                "V(OUT)",
+                "--format",
+                format,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.contains("duplicate") && err.contains("v(out)"), "{err}");
+    }
+}
+
+#[test]
 fn stepped_rc_frozen_replay() {
     let d = Deck::new();
     let body = |r, c, step| {
@@ -141,6 +172,81 @@ Vdraw draw 0 {{r}}
         eprintln!("max RC ngspice relative error {max_ng:.3e}");
     }
     assert!(draws[..8].windows(2).any(|rs| rs[0] != rs[1]));
+}
+
+#[test]
+fn failed_trials_keep_sampled_step_coordinates() {
+    let d = Deck::new();
+    let deck = "stepped rail
+.param rail=agauss(1,0.1,1)
+.step param vdd list {rail} {rail+0.1}
+V1 out 0 {vdd}
+R1 out 0 {sqrt(rail-0.98)}
+.tran 1n 5n
+.end";
+    let args = ["--probe", "v(out)"];
+    d.write(&deck.replace("{sqrt(rail-0.98)}", "1k"));
+    let reference = d.mc("tran", &args);
+    d.write(deck);
+    let actual = d.mc("tran", &args);
+    assert!(actual.contains(",failed,") && actual.contains(",ok,"));
+    fn coordinates(csv: &str) -> Vec<Vec<&str>> {
+        csv.lines()
+            .skip(1)
+            .map(|row| row.split(',').take(2).collect())
+            .collect()
+    }
+    assert_eq!(coordinates(&actual), coordinates(&reference));
+}
+
+#[test]
+fn zero_duration_average_keeps_other_trial_measurements() {
+    let d = Deck::new();
+    d.write(
+        "end of transient
+Vin in 0 1
+R1 in 0 1k
+.tran 1n 10n
+.meas tran endavg avg v(in) from=10n
+.meas tran peak max v(in)
+.end",
+    );
+    let json = d.mc("tran", &["--format", "json"]);
+    assert_eq!(json.matches("\"unresolved\",null,1]").count(), 8, "{json}");
+}
+
+#[test]
+fn initial_condition_draws_are_independent_and_replay_by_node() {
+    let d = Deck::new();
+    let simulate = |cards| {
+        d.write(&format!(
+            "independent initial voltages
+Ra a 0 1k
+Rb b 0 1k
+Ca a 0 1n
+Cb b 0 1n
+{cards}
+.tran 1n 2n
+.meas tran va find v(a) at=0
+.meas tran vb find v(b) at=0
+.end"
+        ));
+        d.mc("tran", &[])
+    };
+    let a = "V(a)={agauss(1,0.1,1)}";
+    let b = "V(b)={agauss(1,0.1,1)}";
+    let csv = simulate(format!(".ic {a}\n.ic {b}"));
+    assert_eq!(csv, simulate(format!(".ic {b} {a}")));
+    assert_eq!(
+        csv,
+        simulate(".ic v (A) = {agauss(1,0.1,1)} v(b) {agauss(1,0.1,1)}".into())
+    );
+    assert_eq!(csv.lines().count(), 9);
+    for row in csv.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        assert_eq!(fields[1], "ok");
+        assert_ne!(fields[2], fields[3]);
+    }
 }
 
 #[test]

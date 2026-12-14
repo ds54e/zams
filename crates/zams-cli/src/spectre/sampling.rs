@@ -69,26 +69,43 @@ pub(super) fn needs_binding(line: &Line) -> bool {
 
 pub(crate) struct Layout {
     pub(crate) conditional: bool,
-    pub(crate) hierarchy: Vec<SpiceLine>,
-    cards: Vec<Line>,
+    hierarchy: Hierarchy,
+    pub(super) replay: Option<Box<super::structural::Replay>>,
     directory: PathBuf,
     use_waveform: bool,
-    call_pins: BTreeMap<(std::sync::Arc<Path>, usize), String>,
 }
 
-impl Layout {
-    pub(super) fn new(
-        lines: &[Line],
-        dir: &Path,
-        conditional: bool,
-        use_waveform: bool,
-    ) -> Result<Self> {
+pub(crate) struct Hierarchy {
+    pub(crate) lines: Vec<SpiceLine>,
+    cards: Vec<Line>,
+}
+
+impl Hierarchy {
+    // Keep the same calls, parameters and ports for sampling and for SPICE
+    // devices stamped by the CLI. Sampling replays the other cards by index.
+    pub(super) fn new(lines: &[Line], selected: Option<&BTreeSet<usize>>) -> Result<Self> {
         let declarations = Declarations::collect(lines, true)?;
         let mut hierarchy = Vec::new();
-        let mut call_pins = BTreeMap::new();
         for (index, line) in lines.iter().enumerate() {
             let (cmd, args) = split(&line.text);
-            let marker = || format!(".spectre_card {index}");
+            // Options are otherwise opaque markers until after the draws.
+            // Bind their temperature expression alongside the sampled parameters.
+            if selected.is_none() {
+                if let Some(temp) = super::sweep::operating_temperature(line)? {
+                    hierarchy.push(SpiceLine {
+                        text: format!(".param temper={temp}"),
+                        source: Some(line.origin.clone()),
+                    });
+                }
+            }
+            let marker = || match selected {
+                None => format!(".spectre_card {index}"),
+                Some(ids) if ids.contains(&index) => line.text.clone(),
+                Some(_) if cmd == "global" || cmd.eq_ignore_ascii_case(".global") => {
+                    format!(".global {args}")
+                }
+                Some(_) => String::new(),
+            };
             let text = if line.spice {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
@@ -123,14 +140,14 @@ impl Layout {
                         // Preserve the pin spelling when replaying the specialized cell.
                         match super::front::instance_parts(tail) {
                             Some((pins, master, rest)) if declarations.cell(index, master) => {
-                                let group = pins.join(" ");
-                                let pins = group.trim_matches(['(', ')']);
-                                call_pins.insert(
-                                    (line.origin.file.clone(), line.origin.line),
-                                    format!("{name} ({pins})"),
-                                );
+                                let group = match pins {
+                                    [group] if group.starts_with('(') => group.to_string(),
+                                    _ => format!("({})", pins.join(" ")),
+                                };
+                                // Keep the original card in case a selected local
+                                // model shadows this cell for just this instance.
                                 format!(
-                                    "x{name} {pins} {master} {}",
+                                    "x{name} .spectre_call {index} {group} {master} {}",
                                     Params::read(rest)?.render(false)?
                                 )
                             }
@@ -140,11 +157,14 @@ impl Layout {
                     _ => marker(),
                 }
             };
+            if text.is_empty() {
+                continue;
+            }
             hierarchy.push(SpiceLine {
                 text,
                 source: Some(line.origin.clone()),
             });
-            if line.inline.is_some() {
+            if selected.is_none() && line.inline.is_some() {
                 // The expanded header receives a generated master name. Carry
                 // its original inline name into each selected definition.
                 hierarchy.push(SpiceLine {
@@ -154,13 +174,17 @@ impl Layout {
             }
         }
         Ok(Self {
-            conditional,
-            hierarchy,
-            cards: lines.to_vec(),
-            directory: dir.into(),
-            use_waveform,
-            call_pins,
+            lines: hierarchy,
+            cards: if selected.is_none() {
+                lines.to_vec()
+            } else {
+                Vec::new()
+            },
         })
+    }
+
+    pub(crate) fn model_name(&self, index: usize) -> Option<&str> {
+        super::front::model_name(self.cards.get(index)?)
     }
 
     // The native instance reader accepts arithmetic only. Evaluate a whole
@@ -186,20 +210,48 @@ impl Layout {
         }
         Ok(marker)
     }
+}
 
-    pub(crate) fn native_call(&self, origin: &zams_solve::SourceLine) -> bool {
-        self.call_pins
-            .contains_key(&(origin.file.clone(), origin.line))
+impl Layout {
+    pub(super) fn new(
+        lines: &[Line],
+        dir: &Path,
+        conditional: bool,
+        use_waveform: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            conditional,
+            hierarchy: Hierarchy::new(lines, None)?,
+            replay: None,
+            directory: dir.into(),
+            use_waveform,
+        })
+    }
+
+    pub(super) fn top_defaults(&self) -> Result<BTreeMap<String, String>> {
+        super::sweep::top_defaults(&self.hierarchy.cards)
     }
 
     pub(crate) fn sample(
         &self,
-        coordinates: BTreeMap<String, f64>,
+        mut coordinates: BTreeMap<String, f64>,
         key: DrawKey,
         trial: Option<&Trial>,
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Template> {
-        let lines = self.expand(coordinates, key, trial)?;
+        if let Some(&temp) = coordinates.get("temp") {
+            coordinates.insert("temper".into(), temp);
+        }
+        let selected = match (&self.replay, trial) {
+            (Some(replay), Some(trial)) => {
+                replay.expand_selected(&self.directory, &coordinates, key, trial, inputs)?
+            }
+            _ => None,
+        };
+        let lines = match selected {
+            Some(lines) => lines,
+            None => self.expand(coordinates, key, trial)?,
+        };
         Template::compile_lines(
             &lines,
             inputs,
@@ -218,13 +270,13 @@ impl Layout {
     ) -> Result<Vec<Line>> {
         let bound = !coordinates.is_empty();
         let temperature = coordinates.get("temp").copied();
-        let expanded = front::sample_hierarchy(self, coordinates, key, trial)?;
+        let expanded = front::sample_hierarchy(&self.hierarchy, coordinates, key, trial)?;
         let mut lines = Vec::new();
         if let Some(t) = temperature {
             lines.push(Line {
                 spice: true,
                 text: format!(".temp {t:e}"),
-                origin: self.cards[0].origin.clone(),
+                origin: self.hierarchy.cards[0].origin.clone(),
                 inline: None,
                 primary: false,
                 outer: None,
@@ -237,7 +289,7 @@ impl Layout {
                 header = Some(lines.len());
             }
             if cmd == ".spectre_inline" {
-                let original = &self.cards[args.parse::<usize>()?];
+                let original = &self.hierarchy.cards[args.parse::<usize>()?];
                 let index = header.take().ok_or("missing inline subckt header")?;
                 lines[index].inline.clone_from(&original.inline);
                 lines[index].origin.clone_from(&original.origin);
@@ -245,7 +297,7 @@ impl Layout {
             }
             if cmd == ".spectre_card" {
                 let (index, bound_text) = split(args);
-                let mut line = self.cards[index.parse::<usize>()?].clone();
+                let mut line = self.hierarchy.cards[index.parse::<usize>()?].clone();
                 if !bound_text.is_empty() {
                     line.text = bound_text.into();
                 }
@@ -277,22 +329,13 @@ impl Layout {
                 lines.push(line);
                 continue;
             }
-            let origin = card.source.unwrap_or_else(|| self.cards[0].origin.clone());
-            let (spice, text) = if let Some(name) = cmd.strip_prefix('x') {
-                match self.call_pins.get(&(origin.file.clone(), origin.line)) {
-                    Some(prefix) => {
-                        // The generated call has only the specialized master
-                        // and an optional local multiplier after its pins.
-                        let (pos, params) = front::header(args)?;
-                        let master = pos.last().ok_or("missing specialized subcircuit")?;
-                        let mut text = format!("{prefix} {master}");
-                        if let Some(m) = params.get("m") {
-                            text.push_str(&format!(" m={m}"));
-                        }
-                        (false, text)
-                    }
-                    None => (true, format!("{name} {args}")),
-                }
+            let origin = card
+                .source
+                .unwrap_or_else(|| self.hierarchy.cards[0].origin.clone());
+            let (spice, text) = if cmd == ".spectre_call" {
+                (false, args.to_owned())
+            } else if let Some(name) = cmd.strip_prefix('x') {
+                (true, format!("{name} {args}"))
             } else {
                 (true, card.text)
             };
@@ -307,5 +350,35 @@ impl Layout {
         }
         super::input::inline_cells(&mut lines)?;
         Ok(lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_nested_model_leaves_outer_cell_visible() -> Result<()> {
+        let src = "simulator lang=spectre
+subckt load (a b)
+r (a b) resistor r=1k
+ends
+subckt stage (p) flag=0
+if (1) {
+    if (flag) { model load diode is=1p }
+}
+d1 (p 0) load
+ends
+dut (out) stage";
+        let dir = Path::new(".");
+        let lines =
+            super::super::input::read(src, Path::new("test.scs"), dir, &mut BTreeSet::new())?.lines;
+        let layout = Layout::new(&lines, dir, true, false)?;
+        let expanded = layout.expand(BTreeMap::new(), Default::default(), None)?;
+        assert!(expanded
+            .iter()
+            .any(|line| line.text == "r (a b) resistor r=1k"));
+        assert!(!expanded.iter().any(|line| line.text.starts_with("model ")));
+        Ok(())
     }
 }

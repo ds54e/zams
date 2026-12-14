@@ -1350,6 +1350,28 @@ fn input_taps_do_not_turn_logic_fanout_into_a_bidirectional_bridge() {
 }
 
 #[test]
+fn directionless_wrapper_does_not_create_a_return_path() {
+    let src = "module load(input electrical x); endmodule
+        module wrap(p); load u(p); endmodule
+        module top(input logic din); wrap w(din); endmodule";
+    for (direction, port, expected) in [
+        ("input", "p", Direction::L2e),
+        ("inout", "p", Direction::Bidir),
+        ("input", "inout p", Direction::Bidir),
+    ] {
+        let out = compile_vams(
+            &src.replace("wrap(p)", &format!("wrap({port})"))
+                .replace("input logic", &format!("{direction} logic")),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(out.inserted_connectmodules.len(), 1);
+        assert_eq!(out.inserted_connectmodules[0].direction, expected);
+        assert_eq!(out.manifest.boundaries[0].direction, expected);
+    }
+}
+
+#[test]
 fn untyped_wrappers_inherit_each_instances_discipline_and_range() {
     // Two levels of untyped aliases separate the declared buses from the
     // crossings. Reusing each wrapper in the leaf's own domain adds no bridge.

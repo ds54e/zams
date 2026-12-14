@@ -56,7 +56,11 @@ pub(crate) fn parameters(
     let evaluate = |name: &str, ty: Option<&str>, expr: &Expr, values: &Parameters| {
         let number = fold_constant(expr, values).map_err(|span| {
             Diagnostic::error(
-                "VAMS-L004",
+                if ty == Some("integer") {
+                    "VAMS-ELAB007"
+                } else {
+                    "VAMS-L004"
+                },
                 span,
                 format!("cannot resolve connectmodule parameter '{name}'"),
             )
@@ -140,8 +144,8 @@ impl LogicConnectModule {
             || ![model.rhi, model.rlo, model.rz]
                 .into_iter()
                 .all(|r| r.is_finite() && r > 0. && r.recip().is_finite())
-            || !model.low_ratio.is_finite()
-            || !model.high_ratio.is_finite()
+            || !(0.0..=1.0).contains(&model.low_ratio)
+            || !(0.0..=1.0).contains(&model.high_ratio)
             || model.low_ratio >= model.high_ratio
         {
             return None;
@@ -247,6 +251,45 @@ mod tests {
             let result = compile_vams(&src, &Default::default()).unwrap();
             let model = result.inserted_connectmodules[0].logic_model.unwrap();
             assert_eq!((model.rhi, model.rlo), (5., half));
+        }
+    }
+
+    #[test]
+    fn connectmodule_integer_defaults_require_exact_i32_values() {
+        for (expr, token) in [("3.7", "3.7"), ("1e20", "1e20"), ("1/0", "/")] {
+            let src = format!(
+                "connectmodule c; parameter integer k={expr}; endconnectmodule
+                               module top; endmodule"
+            );
+            let errors = compile_vams(&src, &Default::default()).unwrap_err();
+            assert_eq!(errors[0].code, "VAMS-ELAB007");
+            assert_eq!(&src[errors[0].span.start..errors[0].span.end], token);
+        }
+    }
+
+    #[test]
+    fn thresholds_must_be_within_declared_and_overridden_rails() {
+        for supply in ["vsup", "vdd"] {
+            let src = format!(
+                "connectmodule c(input logic d, output electrical a);
+                parameter real vss=1, {supply}=3, vtlo=1, vthi=3;
+                endconnectmodule module top; endmodule"
+            );
+            compile_vams(&src, &Default::default()).unwrap();
+            for bad in [
+                src.replace("vtlo=1", "vtlo=0.9"),
+                src.replace("vthi=3", "vthi=3.1"),
+            ] {
+                let errors = compile_vams(&bad, &Default::default()).unwrap_err();
+                assert_eq!(errors[0].code, "VAMS-L004");
+            }
+        }
+        for bad in [".vthi(3.1)", ".vtlo(-0.1)"] {
+            let src = SOURCE
+                .replace("vthi=0.7*vdd", "vtlo=0, vthi=0.7*vdd")
+                .replace(".rout(20)", bad);
+            let errors = compile_vams(&src, &Default::default()).unwrap_err();
+            assert_eq!(errors[0].code, "VAMS-L004");
         }
     }
 

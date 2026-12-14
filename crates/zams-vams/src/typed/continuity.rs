@@ -10,26 +10,26 @@ struct Signal {
     jump: Option<Span>,
 }
 
-// A thermal gain can be finite for every operating temperature without
-// having one known value at the crossing.
+// Track the coefficient of a temperature-dependent product symbolically.
+// Substituting the largest possible temperature would overflow even for
+// ordinary gains like 2 * $temperature. Only a zero factor makes it exact.
 #[derive(Clone, Copy)]
 enum BoundaryValue {
     Exact(f64),
-    MaxAbs(f64),
+    Thermal(f64),
 }
 
 impl BoundaryValue {
     fn exact(self) -> Option<f64> {
         match self {
             Self::Exact(x) => Some(x),
-            Self::MaxAbs(_) => None,
+            Self::Thermal(_) => None,
         }
     }
 
-    fn magnitude(self) -> f64 {
+    fn coefficient(self) -> f64 {
         match self {
-            Self::Exact(x) => x.abs(),
-            Self::MaxAbs(bound) => bound,
+            Self::Exact(x) | Self::Thermal(x) => x,
         }
     }
 
@@ -37,7 +37,7 @@ impl BoundaryValue {
         match (self, other) {
             (Self::Exact(x), Self::Exact(y)) => Self::Exact(x * y),
             (Self::Exact(0.), _) | (_, Self::Exact(0.)) => Self::Exact(0.),
-            _ => Self::MaxAbs(self.magnitude() * other.magnitude()),
+            _ => Self::Thermal(self.coefficient() * other.coefficient()),
         }
     }
 }
@@ -84,7 +84,7 @@ impl TypedAnalogIr {
                     varying: true,
                     jump: Some(span),
                 },
-                Op::IntegerDiv(a, b) | Op::PowSlope(_, a, b) => Signal {
+                Op::IntegerDiv(a, b) | Op::IntegerPow(a, b) | Op::PowSlope(_, a, b) => Signal {
                     varying: signals[a].varying || signals[b].varying,
                     jump: signals[a].jump.or(signals[b].jump),
                 },
@@ -154,11 +154,11 @@ impl TypedAnalogIr {
             let exact = |i: usize| values[i].and_then(BoundaryValue::exact);
             let value = match op {
                 Op::Constant(v) => Some(BoundaryValue::Exact(v)),
-                Op::Temperature => Some(BoundaryValue::MaxAbs(f64::MAX)),
+                Op::Temperature => Some(BoundaryValue::Thermal(1.)),
                 Op::LimExp { arg, .. } => {
                     exact(arg).map(|v| BoundaryValue::Exact(super::eval::fixed_limexp(v).0))
                 }
-                Op::ThermalVoltage => Some(BoundaryValue::MaxAbs(super::eval::K_OVER_Q * f64::MAX)),
+                Op::ThermalVoltage => Some(BoundaryValue::Thermal(super::eval::K_OVER_Q)),
                 Op::Voltage(a, b) if (a, b) == (p, n) => Some(BoundaryValue::Exact(threshold)),
                 Op::Voltage(a, b) if (b, a) == (p, n) => Some(BoundaryValue::Exact(-threshold)),
                 Op::Unary(op, a) => exact(a).map(|v| BoundaryValue::Exact(op.value(v))),
@@ -178,6 +178,9 @@ impl TypedAnalogIr {
                 Op::IntegerDiv(a, b) => exact(a)
                     .zip(exact(b))
                     .map(|(a, b)| BoundaryValue::Exact(super::integer_div(a, b))),
+                Op::IntegerPow(a, b) => exact(a)
+                    .zip(exact(b))
+                    .map(|(a, b)| BoundaryValue::Exact(super::integer_pow(a, b))),
                 Op::Binary(op, a, b) => exact(a)
                     .zip(exact(b))
                     .map(|(a, b)| BoundaryValue::Exact(op.value(a, b))),
@@ -188,7 +191,7 @@ impl TypedAnalogIr {
                 },
                 _ => None,
             };
-            values[i] = value.filter(|v| v.magnitude().is_finite());
+            values[i] = value.filter(|v| v.coefficient().is_finite());
         }
         let yes_value = values[yes].and_then(BoundaryValue::exact);
         let meet = yes_value.is_some() && yes_value == values[no].and_then(BoundaryValue::exact);

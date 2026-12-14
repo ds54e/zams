@@ -7,7 +7,7 @@ use zams_solve::SourceLine;
 
 mod correlation;
 pub(crate) mod normal;
-pub(crate) use correlation::Trial;
+pub(crate) use correlation::{cholesky, Trial};
 use correlation::{Correlation, Correlations};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -339,17 +339,19 @@ impl Vary {
     fn draw(
         &self,
         nominal: f64,
+        multiplier: f64,
         key: DrawKey,
         eval: &mut impl FnMut(&str) -> Result<f64>,
         normal: impl FnOnce(f64) -> Result<f64>,
     ) -> Result<f64> {
-        self.sample(nominal, key, eval, normal)
+        self.sample(nominal, multiplier, key, eval, normal)
             .map_err(|e| located(Some(&self.origin), e))
     }
 
     fn sample(
         &self,
         nominal: f64,
+        multiplier: f64,
         key: DrawKey,
         eval: &mut impl FnMut(&str) -> Result<f64>,
         normal: impl FnOnce(f64) -> Result<f64>,
@@ -358,6 +360,9 @@ impl Vary {
         if width < 0. {
             return Err("negative statistical width".into());
         }
+        // Parallel copies average independent mismatch. Keep standardized
+        // draws, correlations and truncation unchanged.
+        let width = width / multiplier.sqrt();
         let width = match (self.percent, self.dist) {
             (true, Dist::Lnorm) => width / 100.,
             (true, Dist::Gauss | Dist::Unif) => nominal.abs() * (width / 100.),

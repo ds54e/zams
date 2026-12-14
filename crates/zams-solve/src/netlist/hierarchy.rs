@@ -4,6 +4,7 @@ use super::{
     ac_phasor, ac_polar, error, split_ac, AcScale, AcSweep, BTreeMap, DcSweep, ModelCard, Path,
     PathBuf, Result, SourceLine, SpiceDeck, SpiceElement, SpiceLine,
 };
+use crate::circuit::SourceMultiplier;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -637,7 +638,12 @@ impl<'a> Elaborator<'a> {
                 // Bind the default where the model is declared, even if a
                 // descendant uses it under a different nominal temperature.
                 if let Some(tnom) = scope.local_tnom {
-                    if matches!(card.model_type.as_str(), "d" | "npn" | "pnp" | "c")
+                    if native && !card.is_mos1() {
+                        // A native descriptor need not expose a TNOM parameter.
+                        // Pass the simulator option separately from card inputs.
+                        deck.osdi_tnom.insert(qualified.clone(), tnom);
+                    } else if (card.is_mos1()
+                        || matches!(card.model_type.as_str(), "d" | "npn" | "pnp" | "c"))
                         && card.value("tnom").is_none()
                     {
                         card.numeric.push(("tnom".into(), tnom));
@@ -1251,7 +1257,7 @@ pub(super) fn model_instance_args(
     Ok(())
 }
 
-fn combined_multiplier(inherited: f64, local: f64) -> Result<f64> {
+pub(super) fn combined_multiplier(inherited: f64, local: f64) -> Result<f64> {
     let m = inherited * local;
     if !m.is_finite() || m <= 0. {
         return Err(error("instance multiplier m must be finite and positive"));
@@ -1288,6 +1294,16 @@ fn model_multiplier(args: &mut Vec<String>, m: f64, default_key: &str) -> Result
     Ok(())
 }
 
+// The circuit-only reader has already tokenized the source and resolved
+// its multiplier. Reuse the waveform and AC amplitude rules below.
+pub(super) fn multiplied_current(w: &[&str], multiplier: f64) -> Result<ParsedPrimitive> {
+    let scope = Scope {
+        multiplier,
+        ..Default::default()
+    };
+    primitive(&scope, w[0], b'i', &w[1..], None, None)
+}
+
 fn primitive(
     scope: &Scope,
     cmd: &str,
@@ -1299,9 +1315,13 @@ fn primitive(
     let (expanded, grouped) = ungroup_pins(w)?;
     let mut w = expanded.as_ref();
     let mut m = scope.multiplier;
-    // Scalar passives, current sources and BJTs are lowered to equivalent
-    // values. Model-based C and D instead keep m in their instance arguments.
-    if matches!(kind, b'r' | b'l' | b'i' | b'q')
+    // Keep Q multiplicity separate from its physical junction area.
+    let q_fields;
+    if kind == b'q' {
+        (q_fields, m) = super::bjt_fields(w, m, |v| scope.num(v))?;
+        w = &q_fields;
+    }
+    if matches!(kind, b'r' | b'l' | b'i')
         || (matches!(kind, b'c' | b'd') && w.get(2).is_some_and(|v| scope.model(v).is_err()))
     {
         if let [rest @ .., key, "=", value] = w {
@@ -1363,6 +1383,18 @@ fn primitive(
             Ok(scaled(scope.num(expr)?).to_string())
         }
     };
+    let copies = if kind == b'i' {
+        SourceMultiplier::new(m)?
+    } else {
+        SourceMultiplier::ONE
+    };
+    let amplitude_text = |expr: &str| {
+        if copies == SourceMultiplier::ONE {
+            numeric_text(expr, scope)
+        } else {
+            Ok(copies.apply(scope.num(expr)?)?.to_string())
+        }
+    };
     let mut e = Vec::new();
     let mut args = &w[count..];
     let mut bias;
@@ -1390,23 +1422,12 @@ fn primitive(
         {
             let first = usize::from(args[0].eq_ignore_ascii_case("dc"));
             let value = args[first..i].join(" ");
-            e.extend([
-                "dc".into(),
-                if kind == b'i' {
-                    scaled_text(&value)?
-                } else {
-                    numeric_text(&value, scope)?
-                },
-            ]);
+            e.extend(["dc".into(), amplitude_text(&value)?]);
             args = &args[i..];
         }
         if let Some(fields) = fields {
-            let polar = ac_polar(&positional_values(fields, scope)?)?;
-            excitation = Some(if kind == b'i' {
-                (polar.0 * m, polar.1)
-            } else {
-                polar
-            });
+            let (mag, phase) = ac_polar(&positional_values(fields, scope)?)?;
+            excitation = Some((copies.apply(mag)?, phase));
         }
     }
     match (kind, args) {
@@ -1476,6 +1497,11 @@ fn primitive(
                 &[("is", 1e-14), ("vt", 0.02585)]
             };
             for &(name, default) in defaults {
+                if name == "roff" && !params.contains_key(name) {
+                    // Resolve the default once all .options have been read.
+                    e.push(String::new());
+                    continue;
+                }
                 let value = params.remove(name).unwrap_or_else(|| default.to_string());
                 e.push(if name == "is" {
                     scaled_text(&value)?
@@ -1489,13 +1515,10 @@ fn primitive(
         }
         (b'q', [model, area] | [model, _, "=", area]) => {
             e.push(scope.model(model)?.into());
-            e.push(scaled_text(area)?);
+            e.push(numeric_text(area, scope)?);
         }
         (b's' | b'd' | b'q' | b'o', [model]) => {
             e.push(scope.model(model)?.into());
-            if kind == b'q' && m != 1. {
-                e.push(m.to_string());
-            }
         }
         (b'v' | b'i', [wave, rest @ ..])
             if super::SOURCE_KEYWORDS.contains(&wave.to_ascii_lowercase().as_str()) =>
@@ -1524,14 +1547,14 @@ fn primitive(
                     "am" => position <= 3,
                     _ => position <= 2,
                 };
-                e.push(if kind == b'i' && amplitude {
-                    scaled_text(&value)?
+                e.push(if amplitude {
+                    amplitude_text(&value)?
                 } else {
                     numeric_text(&value, scope)?
                 });
             }
-            if kind == b'i' && m != 1. && e[start] == "am" && e.len() == start + 3 {
-                e.push(m.to_string()); // implicit unit modulation amplitude
+            if copies != SourceMultiplier::ONE && e[start] == "am" && e.len() == start + 3 {
+                e.push(copies.apply(1.)?.to_string()); // implicit unit modulation amplitude
             }
         }
         (b'l', _) => {
@@ -1543,8 +1566,8 @@ fn primitive(
                 e.extend(["ic".into(), current.to_string()]);
             }
         }
-        (b'v', _) => e.push(numeric_text(&args.join(" "), scope)?),
-        (b'r' | b'c' | b'i', _) => e.push(scaled_text(&args.join(" "))?),
+        (b'v' | b'i', _) => e.push(amplitude_text(&args.join(" "))?),
+        (b'r' | b'c', _) => e.push(scaled_text(&args.join(" "))?),
         (b'd', []) if m != 1. => e.extend([(1e-14 * m).to_string(), "0.02585".into()]),
         _ => {
             let mut fields = args;
@@ -1566,6 +1589,7 @@ fn primitive(
                 None => cmd.to_ascii_lowercase(),
             },
             kind: char::from(kind),
+            multiplier: if matches!(kind, b'i' | b'q') { m } else { 1. },
             nodes,
             args: e,
             ac: excitation.map(ac_phasor),

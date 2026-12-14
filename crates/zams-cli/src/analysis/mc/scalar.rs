@@ -127,9 +127,15 @@ impl<'a> ScalarRequest<'a> {
                 for m in &mut measures {
                     m.sample(sim.time, |n| sim.voltage(n));
                 }
-                crate::sim::advance(&mut sim, deck, &resistances, &mut measures, |_, _, _, _| {
-                    Ok(())
-                })?;
+                let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
+                crate::sim::advance(
+                    &mut sim,
+                    stop,
+                    &jumps,
+                    &resistances,
+                    &mut measures,
+                    |_, _, _, _| Ok(()),
+                )?;
                 for (v, &n) in probes.iter_mut().zip(&nodes) {
                     *v = Some(sim.voltage(n));
                 }

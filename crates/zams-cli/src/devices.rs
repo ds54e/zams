@@ -35,18 +35,25 @@ pub enum Extra {
         name: String,
         voltage: bool,
         pins: [String; 2],
+        // Samples and DC are per copy. AC and its polar form are elaborated totals.
         points: crate::spectre::pwl::Points,
+        dc: Option<f64>,
+        multiplier: zams_solve::SourceMultiplier,
         ac: zams_solve::Complex64,
         polar: Option<(f64, f64)>,
-        dc: Option<f64>,
     },
     CurrentSwitch {
         name: String,
         pins: [String; 2],
         control: String,
-        switch: zams_solve::Switch,
+        ron: f64,
+        roff: Option<f64>,
+        threshold: f64,
+        hysteresis: f64,
+        on: bool,
     },
-    Mos1([String; 4], zams_solve::Mos1),
+    Mos1([String; 4], zams_solve::Mos1, String, String),
+    Resistor([String; 2], f64),
     Nodeset(String, f64),
     Linear {
         name: String,
@@ -401,7 +408,7 @@ impl VoltageDrive {
     pub fn sample(&self, step: &zams_solve::DenseStep, u: f64, time: f64, x: &mut Vec<f64>) -> f64 {
         x.clear();
         x.extend(self.nodes.iter().map(|&n| step.node_at(n, u)));
-        self.sign * self.expr.eval(x, (time - self.delay).max(0.), usize::MAX).0
+        self.sign * self.expr.value(x, (time - self.delay).max(0.))
     }
 }
 
@@ -409,6 +416,7 @@ pub fn stamp(
     inductances: &BTreeMap<String, f64>,
     extra: &[LocatedExtra],
     branch_switch: bool,
+    _default_roff: f64,
     b: &mut CircuitBuilder,
     mut drives: Option<&mut BTreeMap<Node, VoltageDrive>>,
 ) -> Result<()> {
@@ -432,20 +440,23 @@ pub fn stamp(
             voltage,
             pins,
             points,
+            multiplier,
             ac,
             polar,
             dc,
+            ..
         } = e
         {
             let [p, n] = pins.each_ref().map(|s| b.node_at(s, location.as_ref()));
-            let wave = dc.map_or_else(|| Source::Pwl(points.to_vec()), Source::Dc);
             if *voltage {
+                let wave = dc.map_or_else(|| Source::Pwl(points.to_vec()), Source::Dc);
                 let id = b.named_voltage(name, p, n, wave, *ac)?;
                 if let Some(loc) = location {
                     b.record_source_line(id, loc.clone())
                 }
             } else {
-                b.named_current(name, p, n, wave, *ac)?;
+                b.named_pwl_current(name, [p, n], points, *dc, *ac, *multiplier)
+                    .map_err(|e| crate::front::located_at(location.as_ref(), e))?;
             }
             b.record_sens_source(name, *polar)?;
         }
@@ -485,7 +496,11 @@ pub fn stamp(
         let loc = location.as_ref();
         match e {
             Extra::FileSource { .. } => (),
-            Extra::Mos1(pins, model) => {
+            Extra::Resistor(pins, resistance) => {
+                let [p, n] = pins.each_ref().map(|pin| b.node_at(pin, loc));
+                b.resistor(p, n, *resistance);
+            }
+            Extra::Mos1(pins, model, ..) => {
                 let mut model = model.clone();
                 model.terminals = pins.each_ref().map(|n| b.node_at(n, loc));
                 b.mos1(model);
@@ -495,11 +510,24 @@ pub fn stamp(
                 name,
                 pins,
                 control,
-                switch,
+                ron,
+                roff,
+                threshold,
+                hysteresis,
+                on,
             } => {
-                let mut s = switch.clone();
-                [s.p, s.n] = pins.each_ref().map(|n| b.node_at(n, loc));
-                s.control = Some((b.lookup_branch(control)?, GROUND));
+                let [p, n] = pins.each_ref().map(|n| b.node_at(n, loc));
+                let branch = b.lookup_branch(control)?;
+                let mut s = zams_solve::Switch {
+                    p,
+                    n,
+                    control: Some((branch, GROUND)),
+                    ron: *ron,
+                    roff: b.switch_roff(*roff),
+                    threshold: *threshold,
+                    hysteresis: *hysteresis,
+                    on: *on,
+                };
                 let index = if let Some(&contact) = contact_nodes.get(name) {
                     s.p = contact;
                     b.branch_switch(s).0
@@ -759,7 +787,7 @@ impl DeviceEval for Behavior {
         };
         let r = match resistor.resistance_row {
             Some(row) => bias[row],
-            None => self.expr.eval(bias, 0., usize::MAX).0, // time-invariant law
+            None => self.expr.value(bias, 0.), // time-invariant law
         };
         Ok(vec![(
             self.nodes[0],
@@ -798,30 +826,42 @@ impl DeviceEval for Behavior {
             Some(td) if p.tran => (p.time - td).max(0.),
             _ => p.time,
         };
+        // A directional derivative can come from a different branch at a tie.
+        // Only the literal law belongs in the residual.
+        let value = self.expr.value(p.x, time);
+        // Use a finite trial conductance at a pole so an independent
+        // control can reach its bias. Check the actual law at acceptance.
+        let trial = |r: f64, dr| {
+            if r.is_finite() && r != 0. {
+                (r, dr)
+            } else {
+                (1., 0.)
+            }
+        };
+        let current = if let Some(resistor) = &self.resistor {
+            if let Some(row) = resistor.resistance_row {
+                // Zero also marks a nonfinite trial R for the noise validator.
+                s.f[row] = p.x[row] - if value.is_finite() { value } else { 0. };
+            }
+            (p.x[0] - p.x[1]) / trial(value, 0.).0
+        } else {
+            value
+        };
+        s.f[0] = current;
+        s.f[1] = -current;
         for j in 0..m {
             let (v, d) = self.expr.eval(p.x, time, j);
-            let (v, d) = if let Some(resistor) = &self.resistor {
+            let d = if let Some(resistor) = &self.resistor {
                 if let Some(row) = resistor.resistance_row {
-                    // Zero also marks a nonfinite trial R for the noise validator.
-                    let (r, dr) = if v.is_finite() { (v, d) } else { (0., 0.) };
-                    s.f[row] = p.x[row] - r;
-                    s.jf[row * m + j] = f64::from(j == row) - dr;
+                    s.jf[row * m + j] = f64::from(j == row) - if v.is_finite() { d } else { 0. };
                 }
-                // Use a finite trial conductance at a pole so an independent
-                // control can reach its bias. Check the actual law at acceptance.
-                let (v, d) = if !v.is_finite() || v == 0. {
-                    (1., 0.)
-                } else {
-                    (v, d)
-                };
-                let current = (p.x[0] - p.x[1]) / v;
+                let (r, dr) = trial(v, d);
+                let branch_current = (p.x[0] - p.x[1]) / r;
                 let dv = f64::from(j == 0) - f64::from(j == 1);
-                (current, (dv - current * d) / v)
+                (dv - branch_current * dr) / r
             } else {
-                (v, d)
+                d
             };
-            s.f[0] = v;
-            s.f[1] = -v;
             s.jf[j] = d;
             s.jf[m + j] = -d;
         }
@@ -832,6 +872,147 @@ impl DeviceEval for Behavior {
 #[cfg(test)]
 mod tests {
     use super::passive_rank;
+
+    #[test]
+    fn conditional_dc_residual_uses_literal_ties() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("tie.sp");
+        for (input, bias, law, expected) in [
+            ("in", 0, "v(in)==0 ? 1 : 2", 1.),
+            ("en", 1, "v(en)==1 ? 1 : 0", 1.),
+            ("en", 0, "v(en)==0 ? 0 : 1", 0.),
+            ("in", 0, "v(in)>=0 ? (v(in)>0 ? 1 : 0) : 0", 0.),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "literal guards
+V1 {input} 0 {bias}
+B1 0 out I=1m*({law})
+R1 out 0 1k
+.end"
+                ),
+            )?;
+            let deck = crate::deck::load_deck(&path, &Default::default())?;
+            let mut circuit = deck.circuit()?;
+            let point = circuit.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+            let out = point[circuit.node("out").unwrap().0];
+            assert!((out - expected).abs() < 1e-12, "{law}: {out}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn singular_guard_arms_preserve_op_and_ac() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("guard.sp");
+        let backend = zams_solve::linear::Backend::Auto;
+        for (law, bias, slope) in [
+            ("v(a)==0 ? 0 : v(b)/v(a)", 0., 0.),
+            ("v(x)==0 ? 1 : sin(v(x))/v(x)", 1., 0.),
+            ("v(a)!=0 ? v(b)/v(a) : 0", 0., 0.),
+            // Finite value but singular slope. Keep the literal derivative.
+            ("v(a)==0 ? 2*v(a) : sqrt(v(a))", 0., 2.),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "singular guard
+Va a 0 0 AC 1
+Vb b 0 2
+Vx x 0 0 AC 1
+B1 0 out I=1m*({law})
+R1 out 0 1k
+.ac lin 1 1k 1k
+.end"
+                ),
+            )?;
+            let deck = crate::deck::load_deck(&path, &Default::default())?;
+            let mut circuit = deck.circuit()?;
+            let out = circuit.node("out").unwrap().0;
+            let point = circuit.operating_point(None, None, &backend)?;
+            assert!((point[out] - bias).abs() < 1e-12, "{law}: {}", point[out]);
+            let ac = circuit.ac_sweep(deck.ac.as_ref().unwrap(), &backend)?;
+            let gain = ac[0].x[out];
+            assert!(
+                (gain.re - slope).abs() < 1e-12 && gain.im.abs() < 1e-12,
+                "{law}: {gain:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_unity_ac_gain(law: &str) -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("nested.sp");
+        std::fs::write(
+            &path,
+            format!(
+                "nested guards
+V1 in 0 0 AC 1
+B1 0 out I=1m*({law})
+R1 out 0 1k
+.ac lin 1 1k 1k
+.end"
+            ),
+        )?;
+        let deck = crate::deck::load_deck(&path, &Default::default())?;
+        let c = deck.circuit()?;
+        let points = c.ac_sweep(
+            deck.ac.as_ref().unwrap(),
+            &zams_solve::linear::Backend::Auto,
+        )?;
+        let gain = points[0].x[c.node("out").unwrap().0];
+        assert!(
+            (gain.re - 1.).abs() < 1e-12 && gain.im.abs() < 1e-12,
+            "{law}: {gain:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_tied_guards_preserve_unity_ac_gain() -> crate::Result<()> {
+        assert_unity_ac_gain("v(in)>=0 ? (v(in)<=0 ? max(v(in),0) : v(in)) : v(in)")
+    }
+
+    #[test]
+    fn standalone_equal_slope_guards_preserve_unity_ac_gain() -> crate::Result<()> {
+        assert_unity_ac_gain("v(in)*v(in)>0 ? v(in) : 0")?;
+        assert_unity_ac_gain("(v(in)>=0 || v(in)<=0) ? (v(in)*v(in)>0 ? v(in) : 0) : v(in)")
+    }
+
+    #[test]
+    fn compound_guards_probe_both_operands_at_the_same_input() -> crate::Result<()> {
+        assert_unity_ac_gain("v(in)<=0 ? ((abs(v(in))>0 && v(in)<0) ? v(in) : 0) : v(in)")?;
+        assert_unity_ac_gain("v(in)<=0 ? ((abs(v(in))<=0 || v(in)>0) ? 0 : v(in)) : v(in)")
+    }
+
+    #[test]
+    fn equal_slope_and_compound_guards_preserve_unity_ac_gain() -> crate::Result<()> {
+        for law in [
+            "v(in)>=0 ? (v(in)*v(in)>0 ? v(in) : 0) : v(in)",
+            "((v(in)>=0 && v(in)<=0) ? 0 : v(in))",
+            "(v(in)>0 || v(in)<0) ? v(in) : 0",
+            "(v(in) && v(in)>=0) ? v(in) : (v(in)<0 ? v(in) : 0)",
+            "v(in)<=0 ? ((v(in)>0 || v(in)==0) ? 0 : v(in)) : v(in)",
+        ] {
+            assert_unity_ac_gain(law)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_ties_follow_the_outer_ac_direction() -> crate::Result<()> {
+        for law in [
+            "v(in)>=0 ? (v(in)<=0 ? 0 : v(in)) : v(in)",
+            "v(in)>=0 ? (v(in)<=0 ? min(v(in),0) : v(in)) : v(in)",
+            "v(in)>0 ? v(in) : (v(in)<0 ? v(in) : 0)",
+            "v(in)>=0 ? (v(in)==0 ? 0 : v(in)) : v(in)",
+        ] {
+            assert_unity_ac_gain(law)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn transient_resistor_noise_matches_a_fixed_resistor_at_the_same_bias() -> crate::Result<()> {

@@ -295,6 +295,25 @@ impl CircuitBuilder {
         terminals: &[Node],
         temp_c: f64,
     ) -> Result<()> {
+        self.add_osdi_instance_at(
+            model,
+            params,
+            strings,
+            instance,
+            terminals,
+            (temp_c, self.tnom),
+        )
+    }
+
+    pub(crate) fn add_osdi_instance_at(
+        &mut self,
+        model: &str,
+        params: &[(String, f64)],
+        strings: &[(String, String)],
+        instance: &[(String, f64)],
+        terminals: &[Node],
+        (temp_c, tnom_c): (f64, Option<f64>),
+    ) -> Result<()> {
         let kind = model.to_ascii_lowercase();
         let mos = matches!(kind.as_str(), "nmos" | "pmos")
             && params
@@ -368,7 +387,7 @@ impl CircuitBuilder {
             library: Arc::as_ptr(lib) as usize,
             descriptor: model.to_ascii_lowercase(),
             inputs,
-            tnom_c: self.tnom.map(f64::to_bits),
+            tnom_c: tnom_c.map(f64::to_bits),
             gmin: self.gmin.unwrap_or(1e-12).to_bits(),
         };
         let (inputs, configured) = self
@@ -390,7 +409,7 @@ impl CircuitBuilder {
             terminals: terms.into(),
             first,
             temp_c: temperature,
-            tnom_c: self.tnom,
+            tnom_c,
             gmin: self.gmin.unwrap_or(1e-12),
         };
         let arena = recipe.build()?;
@@ -1423,6 +1442,19 @@ impl DeviceEvaluation<'_> {
         if self.trial.is_some() {
             return self.evaluate_trial(i, arena, d);
         }
+        if self.combined.is_none() {
+            return arena
+                .eval_dae_mapped(
+                    self.x,
+                    &d.slots.rows,
+                    self.t,
+                    self.flags,
+                    self.gmin,
+                    self.need_jacobian,
+                )
+                .map(Some)
+                .map_err(native_error);
+        }
         // Short terminal vectors live in the worker's reusable stack buffer.
         let local = if d.slots.rows.len() <= scratch.len() {
             &mut scratch[..d.slots.rows.len()]
@@ -2279,28 +2311,53 @@ impl Native {
                 let _scatter = eval
                     .as_ref()
                     .and_then(|_| crate::profiling::Stage::Scatter.enter());
-                local.copy_from_slice(out.q);
                 self.limited |= out.limited;
                 if let Some(h) = out.bound_step {
                     self.bound_step = self.bound_step.min(h);
                 }
 
-                for (k, &i) in d.slots.rows.iter().enumerate() {
-                    self.f[i] += out.f[k];
-                    self.current_scale[i] += out.f[k].abs();
-                    self.lr[i] += out.lim_rhs_resist[k];
-                    let row = d.slots.charge_rows[k];
-                    inject(&mut self.q, row, out.q[k]);
-                    inject(&mut self.lq, row, out.lim_rhs_react[k]);
+                // Limited direct stamps are never endpoint samples. The
+                // unlimited pass supplies the LTE charges and flow scales.
+                if matches!(form, StampForm::TransientDelta(_)) && mode.limit {
+                    for (k, &i) in d.slots.rows.iter().enumerate() {
+                        debug_assert_eq!(d.slots.charge_rows[k], Node(i));
+                        self.f[i] += out.f[k];
+                        self.lr[i] += out.lim_rhs_resist[k];
+                        self.q[i] += out.q[k];
+                        self.lq[i] += out.lim_rhs_react[k];
+                    }
+                } else {
+                    local.copy_from_slice(out.q);
+                    for (k, &i) in d.slots.rows.iter().enumerate() {
+                        self.f[i] += out.f[k];
+                        self.current_scale[i] += out.f[k].abs();
+                        let row = d.slots.charge_rows[k];
+                        inject(&mut self.q, row, out.q[k]);
+                        if mode.limit {
+                            self.lr[i] += out.lim_rhs_resist[k];
+                            inject(&mut self.lq, row, out.lim_rhs_react[k]);
+                        }
+                    }
                 }
                 if !need_jacobian {
                     return;
                 }
-                for &(k, slot) in &d.slots.static_slots {
-                    self.jr[slot] += out.jr[k];
-                }
-                for &(k, slot) in &d.slots.charge_slots {
-                    jq[slot] += out.jq[k];
+                // Reactive slots are a descriptor-ordered subset. When
+                // every entry carries both derivatives, stream them together
+                // while keeping each reduction in its original order.
+                if d.slots.static_slots.len() == d.slots.charge_slots.len() {
+                    for (&(k, r), &(_, q)) in d.slots.static_slots.iter().zip(&d.slots.charge_slots)
+                    {
+                        self.jr[r] += out.jr[k];
+                        jq[q] += out.jq[k];
+                    }
+                } else {
+                    for &(k, slot) in &d.slots.static_slots {
+                        self.jr[slot] += out.jr[k];
+                    }
+                    for &(k, slot) in &d.slots.charge_slots {
+                        jq[slot] += out.jq[k];
+                    }
                 }
             };
             let mut scratch = [0.; 16];
@@ -2765,6 +2822,67 @@ mod tests {
             assert_eq!(bits(&x.stage), bits(&y.stage));
             assert_eq!(bits(&x.last), bits(&y.last));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn local_tnom_follows_native_model_scope_across_workers() -> Result<()> {
+        let mut deck = crate::parse_spice_str(
+            "local native temperatures
+             .options temp=25 tnom=30
+             .model global resistor
+             .subckt cell p ref=50
+             .model local resistor
+             .model fixed resistor(tnom=35)
+             .model plain mos4
+             .subckt leaf a
+             .options tnom=12
+             N1 a 0 local
+             .ends
+             Xleaf p leaf
+             N2 p 0 fixed
+             M1 p 0 0 0 plain rd=0
+             .options tnom={ref}
+             .ends
+             Xhot h cell
+             Xcold c cell ref=10
+             N3 g 0 global
+             Vh h 0 1
+             Vc c 0 1
+             Vg g 0 1",
+            None,
+        )?;
+        deck.libraries.push(mock_fixture::compile_mock("tnom"));
+        deck.libraries.push(mock_mos().into());
+        let builder = unsafe { deck.circuit_builder()? };
+        // Even a descriptor without a TNOM parameter receives the local
+        // simulator option. Explicit model parameters remain independent.
+        let nominal: Vec<_> = builder
+            .libraries
+            .recipes
+            .iter()
+            .map(|(r, _)| r.tnom_c)
+            .collect();
+        assert_eq!(nominal, [50., 50., 50., 10., 10., 10., 30.].map(Some));
+        let c = builder.build()?;
+        let run = |c: Circuit, workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            let current = |tnom: f64| -1e-3 / (1. + 0.004 * (25. - tnom));
+            for (branch, expected) in [
+                ("vh", current(50.) + current(35.)),
+                ("vc", current(10.) + current(35.)),
+                ("vg", current(30.)),
+            ] {
+                let got = x[c.branch(branch).unwrap().0];
+                assert!(
+                    (got - expected).abs() < 1e-14,
+                    "{branch} {got} vs {expected}"
+                );
+            }
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(c.worker_clone()?, 1)?, run(c, 20)?);
         Ok(())
     }
 

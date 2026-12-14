@@ -1031,9 +1031,9 @@ impl Circuit {
         })
     }
 
-    // Hessian symmetry gives (∂G/∂bias[j]) x = (D_x G)[:,j], likewise for C.
-    // Two directional samples per nonzero real/imaginary direction suffice
-    // regardless of parameter count. The real DC LU serves both adjoint RHS.
+    // For Jacobians of currents and charges, Hessian symmetry gives
+    // (∂G/∂bias[j]) x = (D_x G)[:,j], likewise for C. Nonintegrable AC
+    // models instead difference each bias coordinate and contract with x.
     fn sens_bias_dual(
         &self,
         bias: &[f64],
@@ -1076,6 +1076,7 @@ impl Circuit {
         type Jacobians = (Vec<f64>, Vec<f64>);
         let mut accumulate = |nodes: &[Node],
                               entries: &[(usize, usize)],
+                              integrable: bool,
                               relative_step: f64,
                               eval: &mut dyn FnMut(&[f64]) -> Result<Jacobians>|
          -> Result<()> {
@@ -1092,9 +1093,25 @@ impl Circuit {
                 return Ok(());
             }
             let (g0, c0) = eval(&bias)?;
-            for imag in [false, true] {
-                let component = |v: Z| if imag { v.im } else { v.re };
-                let norm = x.iter().map(|&v| component(v).abs()).fold(0., f64::max);
+            for axis in 0..if integrable { 2 } else { nodes.len() } {
+                if !integrable && nodes[axis] == GROUND {
+                    continue;
+                }
+                let imag = integrable && axis == 1;
+                let direction: Vec<_> = x
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if !integrable {
+                            f64::from(i == axis)
+                        } else if imag {
+                            v.im
+                        } else {
+                            v.re
+                        }
+                    })
+                    .collect();
+                let norm = direction.iter().map(|v| v.abs()).fold(0., f64::max);
                 if norm == 0. {
                     continue;
                 }
@@ -1104,13 +1121,13 @@ impl Circuit {
                 let mut verification_step = f64::INFINITY;
                 let mut step = bias
                     .iter()
-                    .zip(&x)
+                    .zip(&direction)
                     .zip(nodes)
-                    .filter(|((_, u), _)| component(**u) != 0.)
+                    .filter(|((_, u), _)| **u != 0.)
                     .map(|((&v, &u), &node)| {
                         let current = self.source_branch(node.0);
                         let reference = if current { 1e-6 } else { 1. };
-                        let scale = v.abs().max(reference) / (component(u).abs() / norm);
+                        let scale = v.abs().max(reference) / (u.abs() / norm);
                         if current && v.abs() < reference {
                             // A symmetric saturated pair can even have the correct
                             // mean. Probe below the centered-difference scale.
@@ -1123,8 +1140,8 @@ impl Circuit {
                 let mut sample = |step: f64| {
                     let at = bias
                         .iter()
-                        .zip(&x)
-                        .map(|(v, &u)| v + step * (component(u) / norm))
+                        .zip(&direction)
+                        .map(|(v, &u)| v + step * (u / norm))
                         .collect::<Vec<_>>();
                     eval(&at)
                 };
@@ -1162,7 +1179,12 @@ impl Circuit {
                         let dg = (gp[k] - gm[k]) / (2. * step);
                         let dc = (cp[k] - cm[k]) / (2. * step);
                         let dy = Z::new(dg, omega * dc);
-                        estimate[col] -= dual[row] * if imag { Z::new(-dy.im, dy.re) } else { dy };
+                        if integrable {
+                            estimate[col] -=
+                                dual[row] * if imag { Z::new(-dy.im, dy.re) } else { dy };
+                        } else {
+                            estimate[axis] -= dual[row] * dy * x[col];
+                        }
                     }
                     let close = |a: &[Z], b: &[Z]| {
                         a.iter()
@@ -1217,24 +1239,30 @@ impl Circuit {
             let nodes = dev.nodes();
             let n = nodes.len();
             let entries: Vec<_> = (0..n).flat_map(|r| (0..n).map(move |c| (r, c))).collect();
-            accumulate(nodes, &entries, f64::EPSILON.cbrt(), &mut |at| {
-                let mut stamp = crate::LocalStamp::default();
-                stamp.clear(n);
-                dev.evaluate(
-                    &crate::EvalPoint {
-                        x: at,
-                        time: 0.,
-                        init_lim: false,
-                        enable_lim: false,
-                        tran: false,
-                    },
-                    &mut stamp,
-                );
-                if !dev.has_nonlinear_charge() {
-                    stamp.jq.fill(0.);
-                }
-                Ok((stamp.jf, stamp.jq))
-            })?;
+            accumulate(
+                nodes,
+                &entries,
+                dev.ac_charge_integrable(),
+                f64::EPSILON.cbrt(),
+                &mut |at| {
+                    let mut stamp = crate::LocalStamp::default();
+                    stamp.clear(n);
+                    dev.evaluate(
+                        &crate::EvalPoint {
+                            x: at,
+                            time: 0.,
+                            init_lim: false,
+                            enable_lim: false,
+                            tran: false,
+                        },
+                        &mut stamp,
+                    );
+                    if !dev.has_nonlinear_charge() {
+                        stamp.jq.fill(0.);
+                    }
+                    Ok((stamp.jf, stamp.jq))
+                },
+            )?;
         }
         if self.traits().osdi {
             let workspace = self.workspace.lock().unwrap();
@@ -1248,15 +1276,16 @@ impl Circuit {
                     .map(|&(r, c)| (r as usize, c as usize))
                     .collect();
                 let history = super::osdi::needs_snapshot(arena).then(|| arena.snapshot());
-                let result = accumulate(&nodes, &entries, f64::EPSILON.powf(0.2), &mut |at| {
-                    if let Some(image) = &history {
-                        arena.restore(image).map_err(super::native_error)?;
-                    }
-                    let stamp = arena
-                        .eval_dae_with_gmin(at, 0., abi::ANALYSIS_AC, self.core.gmin, true)
-                        .map_err(super::native_error)?;
-                    Ok((stamp.jr.to_vec(), stamp.jq.to_vec()))
-                });
+                let result =
+                    accumulate(&nodes, &entries, true, f64::EPSILON.powf(0.2), &mut |at| {
+                        if let Some(image) = &history {
+                            arena.restore(image).map_err(super::native_error)?;
+                        }
+                        let stamp = arena
+                            .eval_dae_with_gmin(at, 0., abi::ANALYSIS_AC, self.core.gmin, true)
+                            .map_err(super::native_error)?;
+                        Ok((stamp.jr.to_vec(), stamp.jq.to_vec()))
+                    });
                 if let Some(image) = &history {
                     arena.restore(image).map_err(super::native_error)?;
                 }

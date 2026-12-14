@@ -290,6 +290,12 @@ impl Reader<'_> {
                     _ => (),
                 }
             }
+            // Normalize the SPICE alias before caching structural defaults
+            // or forwarding declarations to hierarchy and sweep processing.
+            if spice && directive == ".params" {
+                line.text.replace_range(..directive.len(), ".param");
+                self.flat.translated = true;
+            }
             let (cmd, args) = super::split(&line.text);
             if !spice && cmd == "inline" && super::split(args).0 == "subckt" {
                 let words = fields(args).map_err(at)?;
@@ -304,10 +310,12 @@ impl Reader<'_> {
             match cmd.to_ascii_lowercase().as_str() {
                 "subckt" | ".subckt" => self.cells += 1,
                 "ends" | ".ends" => self.cells = self.cells.saturating_sub(1),
-                _ if self.cells == 0
-                    && (super::is_parameters(&line.text)
-                        || cmd.eq_ignore_ascii_case(".param")
-                        || cmd.starts_with('+')) =>
+                keyword
+                    if self.cells == 0
+                        && (super::is_parameters(&line.text)
+                            || matches!(keyword, ".param" | ".temp" | ".option" | ".options")
+                            || (!spice && super::split(args).0 == "options")
+                            || cmd.starts_with('+')) =>
                 {
                     self.flat.conditions.defaults = None
                 }

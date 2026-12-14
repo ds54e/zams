@@ -406,36 +406,48 @@ fn record_port_refs<'a>(
     internal: &mut BTreeMap<&'a str, Vec<&'a str>>,
     name: &'a str,
     port: &[&'a str],
-) {
+) -> bool {
     let [".", _, "(", expression @ .., ")"] = port else {
         internal.entry(name).or_default().push(name);
-        return;
+        return true;
     };
+    let mut found = false;
     let mut expr = expression;
     while let Some((&token, rest)) = expr.split_first() {
         expr = rest;
         if token == "[" {
             expr = rest.get(boundary(rest, &["]"]) + 1..).unwrap_or_default();
         } else if token.starts_with(ident) || token.starts_with('\\') {
+            found = true;
             internal
                 .entry(token.trim_start_matches('\\'))
                 .or_default()
                 .push(name);
         }
     }
+    found
+}
+
+// Catch explicit vector-to-scalar connections even when a command peer
+// skips elaboration. Leave parameter expressions to the harness's $bits.
+fn has_vector_range(kind: &[&str]) -> bool {
+    let [.., "[", left, ":", right, "]"] = kind else {
+        return false;
+    };
+    matches!((left.parse::<u64>(), right.parse::<u64>()), (Ok(a), Ok(b)) if a != b)
 }
 
 fn check<'a>(
     words: &[&'a str],
     top: &str,
-    mapped: &BTreeMap<&str, (&str, &str)>,
+    mapped: &BTreeMap<&str, (&str, &str, usize)>,
     udn: &BTreeMap<String, usize>,
 ) -> Result<Vec<(&'a str, String)>> {
     let mut lower = Vec::new();
     let mut found = BTreeSet::new();
     let mut rest = words;
-    let validate_direction = |name: &str, actual: &str| -> Result<()> {
-        let Some(&(mapping, expected)) = mapped.get(name) else {
+    let validate_direction = |name: &str, actual: &str, vector: bool| -> Result<()> {
+        let Some(&(mapping, expected, width)) = mapped.get(name) else {
             return Ok(());
         };
         if matches!(actual, "inout" | "interconnect") {
@@ -446,6 +458,9 @@ fn check<'a>(
                 "COSIM-DIRECTION: {top}.{name} is {actual}, expected {expected} for {mapping}"
             )
             .into());
+        }
+        if vector && width == 1 {
+            return Err(format!("COSIM-WIDTH: {top}.{name} must be scalar for {mapping}").into());
         }
         Ok(())
     };
@@ -465,10 +480,15 @@ fn check<'a>(
         let parameters = &header[..header.len() - rest.len()];
 
         let mut internal = BTreeMap::new();
+        let mut declared = BTreeSet::new();
+        let mut direct = BTreeSet::new();
         if let Some(header) = rest.strip_prefix(&["("]) {
             let end = boundary(header, &[")"]);
             let mut ports = &header[..end];
-            rest = header.get(end + 1..).unwrap_or_default();
+            rest = header
+                .get(end + 1..)
+                .filter(|tail| tail.first() == Some(&";"))
+                .ok_or_else(|| format!("COSIM-DIRECTION: expected ); after ports of {top}"))?;
             let ansi = ports
                 .iter()
                 .any(|w| matches!(*w, "input" | "output" | "inout" | "ref"))
@@ -491,9 +511,16 @@ fn check<'a>(
                 let port = &ports[..comma];
                 ports = ports.get(comma + 1..).unwrap_or_default();
                 if let Some(name) = declared_name(port) {
+                    if mapped.contains_key(name) && !declared.insert(name) {
+                        return Err(format!("COSIM-DIRECTION: duplicate port {top}.{name}").into());
+                    }
                     if !ansi {
-                        if mapped.contains_key(name) {
-                            record_port_refs(&mut internal, name, port);
+                        if port.len() == 1 {
+                            direct.insert(name);
+                        }
+                        if mapped.contains_key(name) && !record_port_refs(&mut internal, name, port)
+                        {
+                            return Err(format!("COSIM-DIRECTION: empty alias {top}.{name}").into());
                         }
                         continue;
                     }
@@ -545,7 +572,11 @@ fn check<'a>(
                             lowered = true;
                         }
                     } else {
-                        validate_direction(name, if ic { "interconnect" } else { direction })?;
+                        validate_direction(
+                            name,
+                            if ic { "interconnect" } else { direction },
+                            has_vector_range(kind),
+                        )?;
                         if lowered {
                             lower.push((port[0], format!("inout {} {}", kind.join(""), port[0])));
                             lowered = false;
@@ -569,11 +600,15 @@ fn check<'a>(
         if let Some(name) = udn.keys().find(|name| !found.contains(name.as_str())) {
             return Err(format!("COSIM-UDN-PORT: missing ANSI port {top}.{name}").into());
         }
+        if let Some(name) = mapped.keys().find(|name| !declared.contains(**name)) {
+            return Err(format!("COSIM-DIRECTION: missing mapped port {top}.{name}").into());
+        }
         if internal.is_empty() {
             return Ok(lower);
         }
         // Only module-scope port declarations count. Task/function formals
         // may reuse a DUT port's name with a different direction.
+        let mut directions = BTreeSet::new();
         while let Some((&word, tail)) = rest.split_first() {
             rest = tail;
             match word {
@@ -597,22 +632,47 @@ fn check<'a>(
                         .position(|&w| w == end)
                         .map_or(&[][..], |i| &rest[i + 1..]);
                 }
-                "input" | "output" | "inout" | "interconnect" | "ref" => loop {
-                    let i = boundary(rest, &[",", ";"]);
-                    if let Some(name) = declared_name(&rest[..i]) {
-                        if let Some(externals) = internal.get(name) {
-                            for external in externals {
-                                validate_direction(external, word)?;
+                "input" | "output" | "inout" | "interconnect" | "ref" => {
+                    let mut vector = false;
+                    loop {
+                        let i = boundary(rest, &[",", ";"]);
+                        if let Some((_, kind)) = rest[..i].split_last() {
+                            vector |= has_vector_range(kind);
+                        }
+                        if let Some(name) = declared_name(&rest[..i]) {
+                            if let Some(externals) = internal.get(name) {
+                                for &external in externals {
+                                    // An alias may be a bit select from a wider net.
+                                    validate_direction(
+                                        external,
+                                        word,
+                                        vector && direct.contains(external),
+                                    )?;
+                                }
+                                if !directions.insert(name) {
+                                    return Err(format!(
+                                        "COSIM-DIRECTION: duplicate direction for {top}.{name}"
+                                    )
+                                    .into());
+                                }
                             }
                         }
+                        let more = rest.get(i) == Some(&",");
+                        rest = rest.get(i + 1..).unwrap_or_default();
+                        if !more {
+                            break;
+                        }
                     }
-                    let more = rest.get(i) == Some(&",");
-                    rest = rest.get(i + 1..).unwrap_or_default();
-                    if !more {
-                        break;
-                    }
-                },
+                }
                 _ => (),
+            }
+        }
+        for (name, external) in internal {
+            if let Some(port) = external.first().filter(|_| !directions.contains(name)) {
+                return Err(format!(
+                    "COSIM-DIRECTION: missing direction for {top}.{port} ({name})"
+                )
+                .into());
             }
         }
         return Ok(lower);
@@ -747,6 +807,7 @@ pub(super) fn validate(
     top: &str,
     map: &Map,
     backend: &DigitalBackend,
+    include_args: &[std::ffi::OsString],
 ) -> Result<(Vec<String>, Option<String>)> {
     let src = fs::read_to_string(source)?;
     let mut words = tokens(&src);
@@ -791,6 +852,7 @@ pub(super) fn validate(
             }
         };
         let output = cpp
+            .args(include_args)
             .arg(source)
             .output()
             .map_err(|e| format!("preprocessing SV port declarations: {e}"))?;
@@ -807,16 +869,16 @@ pub(super) fn validate(
     // Split io ports have already been expanded into the digital lists.
     let mut mapped = BTreeMap::new();
     for pin in &map.d2a {
-        mapped.insert(pin.name.as_str(), ("d2a", "output"));
+        mapped.insert(pin.name.as_str(), ("d2a", "output", pin.nodes.len()));
     }
     for pin in &map.a2d {
-        mapped.insert(pin.name.as_str(), ("a2d", "input"));
+        mapped.insert(pin.name.as_str(), ("a2d", "input", pin.nodes.len()));
     }
     for name in map.packed_drives() {
-        mapped.insert(name.as_str(), ("d2a_real", "output"));
+        mapped.insert(name.as_str(), ("d2a_real", "output", 64));
     }
     for pin in map.packed_senses() {
-        mapped.insert(pin.port.as_str(), ("a2d_real", "input"));
+        mapped.insert(pin.port.as_str(), ("a2d_real", "input", 64));
     }
     let udn = &map.udn_shapes;
     let lower = check(&words, top, &mapped, udn)?;
@@ -1000,7 +1062,7 @@ mod tests {
 
     #[test]
     fn non_ansi_clocking_and_covergroup_declarations_are_local() {
-        let mapped = BTreeMap::from([("data", ("d2a", "output"))]);
+        let mapped = BTreeMap::from([("data", ("d2a", "output", 1))]);
         let scope = "clocking cb @(posedge clk); inout data; endclocking
                      default clocking cb;
                      covergroup cg with function sample(bit data); endgroup";

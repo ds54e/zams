@@ -320,6 +320,31 @@ V1 a 0 {source}
 }
 
 #[test]
+fn tiny_fundamental_replay_starts_after_ic_release() {
+    let deck = Deck::new(
+        "ic-release",
+        "two tones
+I1 0 out SIN(0 0.5u 1)
+I2 0 out SIN(0 1 2)
+R1 out 0 1
+.ic v(out)=1
+.tran .01 1
+.four 1 v(out)",
+    );
+    for cmd in ["four", "fft"] {
+        let output = deck.run(cmd, &["--format", "json"]).unwrap();
+        let report = json::parse(&output);
+        let fundamental = &report["rows"].array()[1];
+        close(fundamental.at(4), 0.5e-6);
+        close(fundamental.at(5), -90.);
+    }
+    let report = json::parse(&deck.run("sim", &["--json-out", "-"]).unwrap());
+    let fundamental = &report["four"].array()[0]["harmonics"].array()[1];
+    close(fundamental["amplitude"].number(), 0.5e-6);
+    close(fundamental["phase_deg"].number(), -90.);
+}
+
+#[test]
 fn tiny_fundamental_remains_measurable_beside_a_large_harmonic() {
     let deck = Deck::new(
         "tiny",

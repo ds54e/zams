@@ -184,6 +184,11 @@ pub(super) struct Assignment {
     pub col_scale: Vec<f64>,
 }
 
+// Clamp only when the dual itself exceeds the representable scale range.
+pub(super) fn dual_scale(log: f64) -> f64 {
+    log.clamp(f64::MIN_POSITIVE.ln(), f64::MAX.ln()).exp()
+}
+
 /// Maximum-product assignment (MC64 job 5 objective). Column normalization
 /// makes the initial costs nonnegative. Dual feasibility is maintained by
 /// shortest augmenting paths on the alternating graph. Zero entries are
@@ -286,15 +291,13 @@ pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
         }
     }
     // Complementary slackness makes each matched scaled magnitude one.
-    // Clamp only when the dual itself exceeds the representable scale range.
-    let scale = |log: f64| log.clamp(f64::MIN_POSITIVE.ln(), f64::MAX.ln()).exp();
     Some(Assignment {
         rows,
-        row_scale: v.into_iter().map(scale).collect(),
+        row_scale: v.into_iter().map(dual_scale).collect(),
         col_scale: u
             .into_iter()
             .zip(maxima)
-            .map(|(u, m)| scale(u - m))
+            .map(|(u, m)| dual_scale(u - m))
             .collect(),
     })
 }

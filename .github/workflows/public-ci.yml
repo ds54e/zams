@@ -61,7 +61,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.4.1"
+        run: test "$(./target/release/zams --version)" = "zams 0.4.2"
       - name: Verify the published benchmark report
         run: ./target/release/zams-bench --verify
       - name: Check the Floquet RC ring

@@ -180,27 +180,50 @@ impl Mos1 {
     // continuous terminal charges and their exact derivatives. Integrate the
     // depletion and inversion ramps, then use the symmetric charge-sheet
     // integral (2/3) Cox (u² + uv + v²)/(u + v) for the channel.
-    fn gate_charge(&self, x: &[f64], out: &mut LocalStamp) {
+    fn gate_charge(
+        &self,
+        x: &[f64],
+        (drain, source): (usize, usize),
+        von: f64,
+        body: f64,
+        out: &mut LocalStamp,
+    ) {
         let sign = self.sign();
         let c = self.cox * self.w * self.l;
-        let overdrive = |i: usize| sign * (x[1] - x[i]) - self.vth;
-        let u = overdrive(3).min(0.);
-        let depth = (-u / self.phi).min(1.);
-        let qgb = sign * c * (u * depth + 0.5 * self.phi * depth * depth);
+        let overdrive = |i: usize| sign * (x[1] - x[i]) - von;
+        let u = overdrive(source);
+        let v = overdrive(drain);
+        // The active source switches at Vds = 0. Use the mean of the
+        // two one-sided slopes there to preserve drain/source symmetry.
+        let source_partials = |slope: f64| {
+            if x[drain] == x[source] {
+                (0.5 * slope, 0.5 * slope)
+            } else {
+                (0., slope)
+            }
+        };
+        // With body effect the depletion ramp follows the same active
+        // overdrive as Meyer. Keep the two-terminal law for zero gamma.
+        let depletion = if self.gamma == 0. { overdrive(3) } else { u }.min(0.);
+        let depth = (-depletion / self.phi).min(1.);
+        let qgb = sign * c * (depletion * depth + 0.5 * self.phi * depth * depth);
         out.q[1] += qgb;
-        pair(&mut out.jq, 1, 3, c * depth);
+        let cap = c * depth;
+        if self.gamma == 0. {
+            pair(&mut out.jq, 1, 3, cap);
+        } else {
+            // du = sign * (dVgs + body * dVbs).
+            let (cd, cs) = source_partials(-cap * (1. + body));
+            for (col, value) in [(1, cap), (drain, cd), (source, cs), (3, cap * body)] {
+                out.jq[4 + col] += value;
+                out.jq[12 + col] -= value;
+            }
+        }
 
         let ramp = |u: f64| {
             let slope = (1. + 2. * u / self.phi).clamp(0., 1.);
             (u.max(0.) + 0.25 * self.phi * slope * slope, slope)
         };
-        let (drain, source) = if overdrive(0) < overdrive(2) {
-            (0, 2)
-        } else {
-            (2, 0)
-        };
-        let u = overdrive(source);
-        let v = overdrive(drain);
         let (s, ds) = ramp(u);
         if s == 0. {
             return;
@@ -238,7 +261,10 @@ impl Mos1 {
             let qb = -scale * product * (a / sum);
             let ci = qa * da[0] + qb * db[0];
             let cj = qa * da[1] + qb * db[1];
-            for (col, value) in [(drain, ci), (source, cj), (1, -ci - cj)] {
+            // Both endpoint overdrives contain the same -Von(Vbs).
+            let cb = (ci + cj) * body;
+            let (cd, cs) = source_partials(cb);
+            for (col, value) in [(drain, ci + cd), (source, cj + cs), (1, -ci - cj), (3, -cb)] {
                 out.jq[4 * i + col] += value;
                 out.jq[4 + col] -= value;
             }
@@ -262,6 +288,9 @@ impl DeviceEval for Mos1 {
         h.bytes(b"Mos1");
         if self.cox != 0. {
             h.bytes(b"pinch-off charge");
+            if self.gamma != 0. {
+                h.bytes(b"body-biased charge");
+            }
         }
         h.word(self.kind as u64);
         h.numbers(&[
@@ -300,12 +329,16 @@ impl DeviceEval for Mos1 {
     fn has_nonlinear_charge(&self) -> bool {
         self.cox != 0. || self.cj != 0. || self.cgso != 0. || self.cgdo != 0. || self.cgbo != 0.
     }
+    fn ac_charge_integrable(&self) -> bool {
+        // The small-signal Meyer partition is not a charge Jacobian.
+        self.cox == 0.
+    }
     fn resist_entry(&self, row: usize, col: usize) -> bool {
         row != 1 && (row != 3 || col != 1)
     }
     fn charge_entry(&self, row: usize, col: usize) -> bool {
         let pair = |a, b| (row == a || row == b) && (col == a || col == b);
-        (self.cox != 0. && (row < 3 && col < 3 || pair(1, 3)))
+        (self.cox != 0. && (self.gamma != 0. || row < 3 && col < 3 || pair(1, 3)))
             || (self.cj != 0. && (pair(0, 3) || pair(2, 3)))
             || (self.cgdo != 0. && pair(0, 1))
             || (self.cgso != 0. && pair(2, 1))
@@ -353,7 +386,7 @@ impl DeviceEval for Mos1 {
 
         if self.cox != 0. {
             if p.tran {
-                self.gate_charge(x, out);
+                self.gate_charge(x, (d, s), von, body, out);
             } else {
                 for (i, cap) in [d, s, 3].into_iter().zip(self.meyer(u, vds)) {
                     pair(&mut out.jq, 1, i, cap);

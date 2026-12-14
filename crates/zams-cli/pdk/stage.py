@@ -7,14 +7,6 @@ import shutil
 import subprocess
 import sys
 
-root, cache, stage = map(Path, sys.argv[1:4])
-kit, model = sys.argv[4:6]
-# Only legacy bundles without source metadata need checkout timestamps.
-source_dir = (Path(sys.argv[6]) if len(sys.argv) > 6 else
-              Path(__file__).resolve().parents[2] / "zams-osdi/pdk")
-dest = stage / "object" / model
-cards = stage / "cards"
-
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -23,6 +15,26 @@ def sha(path):
 def fingerprint(base, paths):
     rows = [(str(p.relative_to(base)), sha(p)) for p in sorted(paths) if p.is_file()]
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+if sys.argv[1] == "--verify-cards":
+    installed = Path(sys.argv[2])
+    try:
+        digest = fingerprint(installed, installed.rglob("*"))
+    except OSError as error:
+        sys.exit(f"cannot verify model cards in {installed}: {error}")
+    if digest != installed.name:
+        sys.exit(f"PDK model card SHA-256 mismatch for {installed}")
+    sys.exit(0)
+
+
+root, cache, stage = map(Path, sys.argv[1:4])
+kit, model = sys.argv[4:6]
+# Only legacy bundles without source metadata need checkout timestamps.
+source_dir = (Path(sys.argv[6]) if len(sys.argv) > 6 else
+              Path(__file__).resolve().parents[2] / "zams-osdi/pdk")
+dest = stage / "object" / model
+cards = stage / "cards"
 
 
 def unique_fields(pairs):
@@ -154,7 +166,7 @@ def stage_cards():
                 return
     if kit == "sky130":
         src = root / "pdk_models/sky130-models"
-        if not src.is_dir():
+        if not (src / "models/sky130.lib.spice").is_file():
             src = root
         index = src / "models/sky130.lib.spice"
         if not index.is_file():
@@ -168,17 +180,27 @@ def stage_cards():
                 shutil.copyfile(p, cards / folder / p.name)
         (cards / "models").mkdir()
         shutil.copyfile(src / "models/parameters/lod.spice", cards / "models/lod.spice")
-        text = index.read_text()
+        sections = {}
+        active = None
+        for line in index.read_text().splitlines():
+            words = line.partition(";")[0].lower().split()
+            if len(words) == 2 and words[0] == ".lib":
+                active = words[1]
+                sections.setdefault(active, [])
+            elif words[:1] == [".endl"]:
+                active = None
+            elif active and any(f"/{cell}/" in line for cell in cells):
+                sections[active].append(line)
+        corners = ("tt", "ss", "ff", "sf", "fs")
+        if not any(corner in sections for corner in corners):
+            sys.exit(f"{index}: no supported SKY130 .lib corners")
         with (cards / "models/sky130.lib.spice").open("w") as out:
-            for corner in ("tt", "ss", "ff", "sf", "fs"):
-                start = f".lib {corner}\n"
-                if start not in text:
+            for corner in corners:
+                if corner not in sections:
                     continue
-                section = text.split(start, 1)[1].split(".endl", 1)[0]
-                out.write(start + ".include lod.spice\n")
-                for line in section.splitlines():
-                    if any(f"/{cell}/" in line for cell in cells):
-                        out.write(line + "\n")
+                out.write(f".lib {corner}\n.include lod.spice\n")
+                for line in sections[corner]:
+                    out.write(line + "\n")
                 out.write(f".endl {corner}\n")
         for cell in cells:
             for suffix in ("tt.corner", "tt.pm3", "mismatch.corner"):

@@ -115,5 +115,10 @@ pub(super) fn device(
     {
         return Err(format!("invalid MOS1 parameters for {}", e.name).into());
     }
-    Ok(Extra::Mos1(pins.clone(), m))
+    Ok(Extra::Mos1(
+        pins.clone(),
+        m,
+        e.name.clone(),
+        e.args[0].clone(),
+    ))
 }

@@ -302,6 +302,57 @@ Rb (b c) resistor r=100";
 }
 
 #[test]
+fn spectre_sp_port_list_does_not_change_hb_pxf_or_rf_load_pull() {
+    let bench = Bench::new();
+    let network = "simulator lang=spectre
+p2 (out 0) port num=2
+p1 (in 0) port num=1
+rin (in 0) resistor r=50
+rs (in out) resistor r=100";
+    let pxf = |card: &str| {
+        let deck = format!("{network}\npump (in 0) isource type=sine ampl=1m freq=1M\n{card}");
+        success(bench.analysis(
+            "hb",
+            "ports.scs",
+            &deck,
+            &[
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "1",
+                "--pxf",
+                "37123",
+                "--probe",
+                "v(out)",
+                "--sideband",
+                "0",
+            ],
+        ))
+    };
+    let load_pull = |card: &str| {
+        success(bench.analysis(
+            "rf",
+            "ports.scs",
+            &format!("{network}\n{card}"),
+            &[
+                "--engine",
+                "hb",
+                "--f1",
+                "1meg",
+                "--pin-dbm",
+                "-10",
+                "--load-pull",
+                "0.3,-0.2",
+            ],
+        ))
+    };
+    let all = pxf("");
+    assert!(all.contains("\"p1\"") && all.contains("\"p2\""));
+    assert_eq!(pxf("s sp freq=1M ports=[p2]"), all);
+    assert_eq!(load_pull("s sp freq=1M ports=[p2 p1]"), load_pull(""));
+}
+
+#[test]
 fn behavioral_series_resistor_has_the_expected_two_port_noise_figure() {
     let bench = Bench::new();
     let deck = "series resistor\nP1 in 0 port=1\nP2 out 0 port=2\nVbias bias 0 1\nR1 in out r='50*(1+v(bias))'\n.temp 16.85\n.sp lin 1 1k 1k\n.end";

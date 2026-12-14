@@ -198,6 +198,7 @@ pub(super) struct LoadedDeck {
     pub grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
     pub coordinates: BTreeMap<String, f64>,
     pub dc_list: Option<DcList>,
+    current_multipliers: BTreeMap<String, f64>,
     pub dc_values: Option<Arc<crate::rows::RowAxis>>,
 }
 impl std::ops::Deref for LoadedDeck {
@@ -274,7 +275,7 @@ impl LoadedDeck {
                         input: [a, b],
                         ..
                     } => [Some(p), Some(n), Some(a), Some(b)],
-                    Mos1(pins, _) => pins.each_ref().map(Some),
+                    Mos1(pins, ..) => pins.each_ref().map(Some),
                     _ => [None; 4],
                 }
             })
@@ -329,6 +330,17 @@ impl LoadedDeck {
         }
         Ok(())
     }
+
+    pub(super) fn current_multiplier(&self, source: &str) -> Option<f64> {
+        if self.current_multipliers.is_empty() {
+            return None;
+        }
+        self.current_multipliers
+            .get(source)
+            .or_else(|| self.current_multipliers.get(&source.to_ascii_lowercase()))
+            .copied()
+    }
+
     pub fn set_dc_source(&mut self, name: &str, value: f64) -> Result<()> {
         let name = self.element_name(name)?.to_owned();
         for (extra, _) in &mut self.extra {
@@ -537,10 +549,18 @@ impl LoadedDeck {
             .options
             .get("switch")
             .is_some_and(|v| v.eq_ignore_ascii_case("branch"));
+        // This solver's builder accepts a resolved resistance. With GMIN
+        // disabled the SPICE default remains one teraohm.
+        let gmin = base
+            .options
+            .get("gmin")
+            .map_or(Ok(0.), |v| crate::expr::scalar(v))?;
+        let default_roff = if gmin > 0. { 1. / gmin } else { 1e12 };
         crate::devices::stamp(
             &self.coupled_windings,
             &self.extra,
             branch_switch,
+            default_roff,
             &mut b,
             drives,
         )?;
@@ -645,6 +665,7 @@ pub(super) struct DeckPlan<'a> {
     pub template: crate::front::Template<'a>,
     pub resample_params: bool,
     pub line_domain: crate::mtline::Domain,
+    use_sp_ports: bool,
     mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
     variation: crate::spectre::statistics::Variation,
@@ -664,7 +685,9 @@ pub(super) fn load_inputs(
     meters: bool,
     analysis: Option<&str>,
 ) -> Result<Inputs> {
-    let mut cards = crate::cards::Cards::load_with_line_meters(path, meters, analysis)?;
+    let periodic_stb = analysis == Some("stb") && flags.contains_key("--periodic");
+    let mut cards =
+        crate::cards::Cards::load_with_line_meters(path, meters, analysis, periodic_stb)?;
     // Only Spectre readout cards can implicitly select a sideband ranking.
     if cards.spectre.is_empty() {
         cards.meter_native_lines &=
@@ -761,6 +784,8 @@ impl<'a> DeckPlan<'a> {
         Ok(Self {
             template,
             line_domain: crate::mtline::Domain::Transient,
+            use_sp_ports: cards.analysis.as_deref() == Some("sp")
+                || (cards.analysis.as_deref() == Some("hb") && flags.contains_key("--sp")),
             resample_params: cards.statistics.is_some() || spice_draws,
             mismatch: &cards.mismatch,
             statistics: cards.statistics.as_deref(),
@@ -861,7 +886,20 @@ impl<'a> DeckPlan<'a> {
         };
         let (
             sampled,
-            ((mut deck, extra, measures, mut four, soa, router, mut rf, mut dc_list), coordinates),
+            (
+                (
+                    mut deck,
+                    extra,
+                    measures,
+                    mut four,
+                    soa,
+                    router,
+                    mut rf,
+                    mut dc_list,
+                    mut current_multipliers,
+                ),
+                coordinates,
+            ),
             mut inputs,
         ) = match &stats {
             Some(trial) => trial.replay(elaborate)?,
@@ -871,9 +909,6 @@ impl<'a> DeckPlan<'a> {
         let spectre = sampled.as_ref().or(spectre);
         if let Some(lib) = self.flags.get("--osdi") {
             deck.libraries.insert(0, lib.into());
-        }
-        if deck.libraries.is_empty() && self.artifact.is_none() {
-            crate::pdk::bind(&mut deck, &mut self.verified.lock().unwrap())?;
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
@@ -903,6 +938,19 @@ impl<'a> DeckPlan<'a> {
             }
             deck.libraries.retain(|lib| lib != &artifact.path);
             deck.libraries.insert(0, artifact.path.clone());
+        }
+        let load = |paths: &[PathBuf]| {
+            crate::front::ModelRouter::libraries(paths, &self.routing_libraries)
+        };
+        let mut loaded_libraries = load(&deck.libraries)?;
+        if self.artifact.is_none() {
+            let explicit = deck.libraries.len();
+            crate::pdk::bind(
+                &mut deck,
+                &mut self.verified.lock().unwrap(),
+                &loaded_libraries,
+            )?;
+            loaded_libraries.extend(load(&deck.libraries[explicit..])?);
         }
         if deck.libraries.is_empty() {
             if let Some((name, origin)) = spectre.and_then(|s| s.osdi.as_ref()) {
@@ -935,15 +983,27 @@ impl<'a> DeckPlan<'a> {
         if let Some(grid) = mismatch.bind(&mut deck, &mut rf)? {
             grids.insert("ac".into(), grid);
         }
-        rf.order_ports()?;
-        router.bind(&mut deck, &self.routing_libraries)?;
+        rf.order_ports(self.use_sp_ports)?;
+        router.bind(&mut deck, &loaded_libraries)?;
         let nports = rf
             .nports
             .drain(..)
             .map(|instance| self.networks.bind(instance, &mut inputs))
             .collect::<Result<_>>()?;
+        for (device, _) in &extra {
+            if let crate::devices::Extra::FileSource {
+                name, multiplier, ..
+            } = device
+            {
+                let m = multiplier.apply(1.)?;
+                if m != 1. {
+                    current_multipliers.insert(name.clone(), m);
+                }
+            }
+        }
         let mut loaded = LoadedDeck {
             dc_list: None,
+            current_multipliers,
             dc_values,
             line_domain: self.line_domain,
             nports,
@@ -1007,6 +1067,148 @@ impl<'a> DeckPlan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_switch_zero_gmin_matches_explicit_teraohm() -> Result<()> {
+        use zams_solve::{linear::Backend, GROUND};
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("switch.sp");
+        for form in ["conductance", "branch"] {
+            let solve = |roff: &str| -> Result<_> {
+                std::fs::write(
+                    &file,
+                    format!(
+                        "switch leakage
+.options gmin=0 switch={form}
+Vsense ctrl 0 0
+V1 in 0 1
+R1 in out 1T
+W1 out 0 Vsense contact
+.model contact csw(it=1 {roff})
+.end"
+                    ),
+                )?;
+                let mut c = load_deck(&file, &BTreeMap::new())?.circuit()?;
+                let out = c.node("out").unwrap();
+                let x = c.operating_point(None, None, &Backend::Auto)?;
+                assert!((x[out.0] - 0.5).abs() < 1e-12, "{form} {roff}: {x:?}");
+                let sens = c.dc_sensitivity((out, GROUND), &Backend::Auto)?;
+                let i = sens
+                    .parameters
+                    .iter()
+                    .position(|(k, _)| k == "w1.roff")
+                    .unwrap();
+                assert_eq!(sens.parameters[i].1, 1e12);
+                assert!((sens.points[0].derivatives[i].re - 2.5e-13).abs() < 1e-24);
+                Ok(x.len())
+            };
+            assert_eq!(solve("")?, solve("roff=1e12")?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_switch_zero_gmin_fixed_off_pstb_loop_gain() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("loop.sp");
+        std::fs::write(
+            &file,
+            "switch feedback
+.options gmin=0
+Vsense ctrl 0 0
+Vprobe p n 0
+Rp p 0 1T
+W1 n 0 Vsense contact
+.model contact csw(it=1)
+Gfb p 0 n 0 2p
+.tran 10u 1m
+.end",
+        )?;
+        let flags = BTreeMap::new();
+        let deck = load_deck(&file, &flags)?;
+        let mut circuit = deck.circuit()?;
+        // Shooting accepts only fixed contacts. Vsense has no load, so its
+        // current is identically zero and this switch stays off.
+        let contact = circuit.switch_mut(0);
+        assert!(!contact.on);
+        contact.control = None;
+        let resistances = deck.resistances(&circuit)?;
+        let config = crate::periodic::forced_config(&deck, 1e-3, &flags)?;
+        let sim = resistances.start(circuit, config, vec![])?;
+        let orbit = crate::periodic::shoot(&sim, 1e-3, &flags, &resistances)?;
+        let report = orbit.pstb(&[100.], "vprobe")?;
+        // The 2 pS feedback sees two 1 TΩ shunts in parallel.
+        let gain = report.points[0].return_ratio;
+        assert!(
+            (gain.re - 1.).abs() < 1e-10 && gain.im.abs() < 1e-10,
+            "{gain:?}"
+        );
+        Ok(())
+    }
+
+    fn check_process_draws(src: &str, cases: &[(f64, f64)]) -> Result<()> {
+        use crate::front::DrawLedger;
+        use crate::spectre::statistics::Variation;
+
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("test.scs");
+        std::fs::write(&file, src)?;
+        let flags = BTreeMap::new();
+        let (cards, _) = load_inputs(&file, &flags, false, Some("dc"))?;
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let key = plan.template.draw_key(0);
+        let site = key.named("process").named("x");
+        for &(draw, expected) in cases {
+            let ledger = DrawLedger::shifted(site.0, draw);
+            let deck = plan.build_point(
+                0,
+                Some(Variation::Process),
+                key.frozen(&ledger),
+                &ModelCache::default(),
+            )?;
+            assert_eq!(dc_source_value(&deck.elements()[0].args), Some(expected));
+        }
+        Ok(())
+    }
+
+    const BRANCH_LAWS: &str = "simulator lang=spectre
+parameters x=0
+if (x > 0) {
+  statistics { process { vary x dist=gauss std=2 } }
+} else {
+  statistics { process { vary x dist=gauss std=1 } }
+}
+simulator lang=spice
+V1 out 0 {x}";
+
+    #[test]
+    fn mixed_structural_if_uses_selected_process_width() -> Result<()> {
+        check_process_draws(BRANCH_LAWS, &[(0.5, 1.), (-0.5, -0.5)])
+    }
+
+    #[test]
+    fn mixed_structural_if_rejects_self_contradictory_laws() {
+        let src = BRANCH_LAWS.replace("std=2", "std=0");
+        let err = check_process_draws(&src, &[(0.5, 0.)]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("selected statistics change the structural condition"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn mixed_structural_if_reselects_spice_bias_for_process_draw() -> Result<()> {
+        check_process_draws(
+            "simulator lang=spectre
+parameters x=0
+statistics { process { vary x dist=gauss std=1 } }
+if (x > 0) { parameters level=1 } else { parameters level=-1 }
+simulator lang=spice
+V1 out 0 {level+x}",
+            &[(0.5, 1.5), (-0.5, -1.5), (0., -1.)],
+        )
+    }
 
     #[test]
     fn set_dc_source_accepts_public_spectre_names() -> Result<()> {

@@ -79,4 +79,4 @@ for d in 1 8 64; do
   check_contains "pll-d$d" "$out" "error=0"
 done
 
-echo "=== KT-5b ALL CHECKS PASSED (BIT-EXACT MATCH TO ZAMS 0.2.0 REFERENCE HASHES) ==="
+echo "=== KT-5b ALL CHECKS PASSED (BIT-EXACT MATCH TO ZAMS 0.4.1 REFERENCE HASHES) ==="

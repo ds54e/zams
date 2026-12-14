@@ -21,6 +21,7 @@ const HELP: &str = "Usage: zams forall --sv TOP.sv --bits N --netlist DECK --inp
   [--independent-mask HEX] [--a2d-tick both|nearest|floor] [--window LOW,HIGH]
   [--por NODE --por-window LOW,HIGH] [--max-worlds N] [--max-forks N]
 The POR input accepts a bare node, V(node) or V(node,ref).
+The sensed POR node must be distinct from the rail, output and inputs.
 Explore all assignments of 0..16 configuration bits. Each ambiguous sample in
 a voltage window forks into concrete 0 and 1. Both tick policies run by default.
 Compare the timed drives and pins.result(value) while varying the mask (default all).
@@ -225,7 +226,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     let count = 1u32 << bits;
     let mask = match flags.get("--independent-mask") {
-        Some(s) => u16::from_str_radix(s.trim_start_matches("0x"), 16)?,
+        Some(s) => {
+            let digits = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s);
+            u16::from_str_radix(digits, 16)?
+        }
         None => (count - 1) as u16,
     };
     if u32::from(mask) >= count {
@@ -251,32 +258,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let max_worlds = limit("--max-worlds", 1024)?;
     let max_forks = limit("--max-forks", 1023)?;
     let exp = Experiment::parse(&flags)?;
-    let mut channels = vec![(
-        exp.output.as_str(),
-        flags
-            .get("--window")
-            .map(|s| window(s))
-            .transpose()?
-            .unwrap_or((exp.threshold, exp.threshold)),
-    )];
-    match (flags.get("--por"), flags.get("--por-window")) {
-        (Some(node), Some(range)) => {
-            channels.push((node, window(range)?));
-        }
-        (None, None) => {}
+    let output = flags
+        .get("--window")
+        .map(|s| window(s))
+        .transpose()?
+        .unwrap_or((exp.threshold, exp.threshold));
+    let por = match (flags.get("--por"), flags.get("--por-window")) {
+        (Some(node), Some(range)) => Some((node.as_str(), window(range)?)),
+        (None, None) => None,
         _ => return Err("use --por and --por-window together".into()),
-    }
-    let mut thresholds = Vec::new();
-    let mut guards = Vec::new();
-    for (name, (lo, hi)) in channels {
-        let first = thresholds.len();
-        thresholds.push((name, lo));
-        if hi != lo {
-            thresholds.push((name, hi));
-        }
-        guards.push((first, thresholds.len() - 1));
-    }
-    let mut tree = WorldTree::new(exp.bridge_with(&thresholds)?)?;
+    };
+    let (bridge, guards) = exp.bridge_with(output, por)?;
+    let mut tree = WorldTree::new(bridge)?;
     let runner = exp.prepare(Path::new(get("--sv")?), PinProtocol::Forall)?;
     let mut witness = None;
     let mut runs = 0;

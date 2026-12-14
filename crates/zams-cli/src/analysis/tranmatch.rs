@@ -1,6 +1,6 @@
 //! Crossing times and delays on a fixed TR-BDF2 mesh.
 use super::{
-    dcmatch::{pair, Projection, Readout},
+    dcmatch::{pair, Readout},
     *,
 };
 use zams_solve::adjoint::{AdjointTape, CrossingDirection, CrossingSpec, TimingSensitivity};
@@ -32,7 +32,7 @@ pub(super) fn measure(
     deck: &LoadedDeck,
     c: Circuit,
     readout: Readout<'_>,
-    draws: &Projection,
+    parameters: &[zams_solve::DcMismatchParameter],
     workers: usize,
 ) -> Result<TimingSensitivity> {
     use CrossingDirection::*;
@@ -106,11 +106,8 @@ pub(super) fn measure(
             let outgoing = sim.snapshot()?;
             let mut crossing = |spec, jumps| -> Result<TimingSensitivity> {
                 sim.restore(if jumps { &outgoing } else { &dc })?;
-                Ok(AdjointTape::record(&mut sim, stop)?.crossing_gradient(
-                    spec,
-                    &draws.parameters,
-                    workers,
-                )?)
+                Ok(AdjointTape::record(&mut sim, stop)?
+                    .crossing_gradient(spec, parameters, workers)?)
             };
             let mut delay = crossing(&target, target_jumps)?;
             let start = crossing(t, !target_jumps)?;
@@ -127,7 +124,7 @@ pub(super) fn measure(
     }
     let tape = AdjointTape::record(&mut sim, stop)?;
     Ok(match trigger {
-        Some(t) => tape.delay_gradient(&t, &target, &draws.parameters, workers)?,
-        None => tape.crossing_gradient(&target, &draws.parameters, workers)?,
+        Some(t) => tape.delay_gradient(&t, &target, parameters, workers)?,
+        None => tape.crossing_gradient(&target, parameters, workers)?,
     })
 }

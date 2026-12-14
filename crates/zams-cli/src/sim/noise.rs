@@ -20,8 +20,17 @@ pub(crate) fn spice_options(
         let raw = words.join(" ");
         let val = if key == "flicker" {
             u8::from(crate::rf::flicker_switch(&raw)?).to_string()
-        } else if key == "seed" && raw.bytes().all(|b| b.is_ascii_digit()) {
-            raw.parse::<u64>()?.to_string()
+        } else if key == "seed" {
+            // Match .options and --noise-seed without rounding a scaled
+            // integer through the expression evaluator's binary64 values.
+            let magnitude = raw.strip_prefix('+').unwrap_or(&raw);
+            match crate::integer::<u64>(&raw) {
+                Ok(seed) => seed.to_string(),
+                Err(_) if zams_cli::numeric::decimal(magnitude).is_some() => {
+                    return Err("noise seed requires an unsigned integer".into());
+                }
+                Err(_) => bind(key, &raw)?,
+            }
         } else {
             bind(key, &raw)?
         };

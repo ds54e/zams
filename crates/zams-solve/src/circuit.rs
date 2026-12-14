@@ -472,10 +472,45 @@ pub(crate) fn canonical_norton_drive(g: f64, j: f64) -> Result<(f64, f64)> {
     Ok((AmsValue::canonical_f64(g), AmsValue::canonical_f64(j)))
 }
 
+/// Converts one copy's source amplitudes to the total stamped by the solver.
+/// Elaboration applies this to declared values. After registration only
+/// replacement values (DC sweeps and bias overrides) need conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceMultiplier(f64);
+
+impl SourceMultiplier {
+    pub const ONE: Self = Self(1.);
+
+    /// Validate the product of inherited and local instance multipliers.
+    pub fn new(m: f64) -> Result<Self> {
+        if !m.is_finite() || m <= 0. {
+            return Err(error("instance multiplier m must be finite and positive"));
+        }
+        Ok(Self(m))
+    }
+
+    /// Convert a declared amplitude to its total. Pass unscaled coordinates
+    /// to DC sweeps and bias overrides, which perform this conversion internally.
+    pub fn apply(self, value: f64) -> Result<f64> {
+        let total = value * self.0;
+        if !total.is_finite() {
+            return Err(error("non-finite scaled source value"));
+        }
+        Ok(total)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct NamedSource {
     index: usize,
     ac: crate::Complex64,
+    multiplier: SourceMultiplier,
+}
+
+impl NamedSource {
+    fn swept(self, value: f64) -> Result<(usize, f64)> {
+        Ok((self.index, self.multiplier.apply(value)?))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -822,7 +857,12 @@ impl CircuitBuilder {
     }
 
     /// Register an independent source for named DC sweeps and AC excitation.
-    fn name_source(&mut self, name: &str, ac: crate::Complex64) -> Result<()> {
+    fn name_source(
+        &mut self,
+        name: &str,
+        ac: crate::Complex64,
+        multiplier: SourceMultiplier,
+    ) -> Result<()> {
         let key = self.available_source_name(name)?;
         if !ac.is_finite() {
             return Err(error("non-finite AC excitation"));
@@ -832,6 +872,7 @@ impl CircuitBuilder {
             NamedSource {
                 index: self.sources.len(),
                 ac,
+                multiplier,
             },
         );
         Ok(())
@@ -846,8 +887,50 @@ impl CircuitBuilder {
         s: Source,
         ac: crate::Complex64,
     ) -> Result<()> {
-        self.name_source(name, ac)?;
+        self.named_current_scaled(name, p, n, s, ac, 1.)
+    }
+
+    /// Register an elaborated current source with its total waveform and AC
+    /// phasor. DC sweeps and operating-point overrides are always per copy.
+    pub fn named_current_scaled(
+        &mut self,
+        name: &str,
+        p: Node,
+        n: Node,
+        s: Source,
+        ac: crate::Complex64,
+        multiplier: f64,
+    ) -> Result<()> {
+        self.name_source(name, ac, SourceMultiplier::new(multiplier)?)?;
         self.current(p, n, s);
+        Ok(())
+    }
+
+    /// Register a file-backed current using raw samples or a per-copy DC
+    /// replacement. The AC phasor is already a total from elaboration.
+    /// Use the same product of inherited and local `m` for the initial
+    /// waveform and any later named overrides.
+    pub fn named_pwl_current(
+        &mut self,
+        name: &str,
+        [p, n]: [Node; 2],
+        points: &[(f64, f64)],
+        dc: Option<f64>,
+        ac: crate::Complex64,
+        multiplier: SourceMultiplier,
+    ) -> Result<()> {
+        let wave = match dc {
+            Some(value) => Source::Dc(multiplier.apply(value)?),
+            None if multiplier == SourceMultiplier::ONE => Source::Pwl(points.to_vec()),
+            None => Source::Pwl(
+                points
+                    .iter()
+                    .map(|&(t, v)| Ok((t, multiplier.apply(v)?)))
+                    .collect::<Result<_>>()?,
+            ),
+        };
+        self.name_source(name, ac, multiplier)?;
+        self.current(p, n, wave);
         Ok(())
     }
 
@@ -860,7 +943,7 @@ impl CircuitBuilder {
         s: Source,
         ac: crate::Complex64,
     ) -> Result<Node> {
-        self.name_source(name, ac)?;
+        self.name_source(name, ac, SourceMultiplier::ONE)?;
         let b = self.voltage(p, n, s);
         self.branches.insert(name.to_ascii_lowercase(), b);
         Ok(b)
@@ -960,6 +1043,16 @@ impl CircuitBuilder {
         id
     }
 
+    /// Resolve an optional SW or CSW model resistance before calling
+    /// `switch` or `branch_switch`. A zero GMIN uses the SPICE 1 TΩ default.
+    pub fn switch_roff(&self, roff: Option<f64>) -> f64 {
+        roff.unwrap_or_else(|| match self.gmin {
+            Some(gmin) if gmin > 0. => gmin.recip(),
+            _ => 1e12,
+        })
+    }
+
+    /// Register a switch with its off resistance already resolved.
     pub fn switch(&mut self, s: Switch) -> usize {
         self.switches.push(s);
         self.switches.len() - 1
@@ -1259,6 +1352,17 @@ impl CircuitBuilder {
         self.devices.push(Device(bjt.clone()));
         self.bjts.push(bjt);
         self.bjts.len() - 1
+    }
+    pub(crate) fn netlist_bjt(&mut self, bjt: Bjt, multiplier: f64, gmin: f64) {
+        // Noiseless leakage across each intrinsic junction, inside RB/RC/RE.
+        let g = gmin * multiplier;
+        if g != 0. {
+            let pins = bjt.nodes();
+            for other in [pins[0], pins[2]] {
+                self.stamp_vccs(pins[1], other, pins[1], other, g);
+            }
+        }
+        self.bjt(bjt.parallel(multiplier));
     }
     /// Unnamed front-end instances use the returned device index in sensitivity labels.
     pub fn mos1(&mut self, m: Mos1) -> usize {
@@ -2254,6 +2358,19 @@ struct CachedNewtonLu {
     backend: Backend,
 }
 impl CachedNewtonLu {
+    fn record_update(
+        &mut self,
+        before: crate::sparse_lu::LuStats,
+        calls: &mut (u64, u64),
+        n: usize,
+    ) {
+        let after = self.factorization.sparse_numeric().unwrap().stats();
+        calls.0 += after.factor_calls - before.factor_calls;
+        calls.1 += after.refactor_calls - before.refactor_calls;
+        self.factorization.metrics.factor_nnz = after.nnz_l + after.nnz_u + after.nnz_off_block - n;
+        self.factorization.metrics.off_block_nnz = after.nnz_off_block;
+    }
+
     fn prepare(
         cache: &mut Option<Self>,
         matrix: &Matrix,
@@ -2761,6 +2878,7 @@ impl Workspace {
                 &self.charge,
                 &self.diodes,
                 &mut self.prepared,
+                self.native.as_ref(),
             ));
         }
     }
@@ -3317,6 +3435,14 @@ impl Workspace {
                 |native| native.jr.as_slice(),
             )
         });
+        // Positive transient coefficients always use the same frozen
+        // pattern (including the floating-row projection). Keep linear
+        // numeric matching separate from nonlinear symbolic matching.
+        let linear_sparse = !nonlinear
+            && matches!(eq, Equation::Transient(k, _) if k > 0.)
+            && lu_mode == crate::SparseLuMode::CrossStageRefactor
+            && (a.dim() > DENSE_MAX || matches!(plan, Backend::Sparse))
+            && !requires_numeric_dispatch(plan, a);
         let sparse = self.use_cached_sparse(a, plan, nonlinear, jump);
         let cache = &mut self.sparse[usize::from(jump)];
         // On the first iteration re-run dispatch for patterns where the star
@@ -3326,6 +3452,34 @@ impl Workspace {
         if jump && sparse && !requires_numeric_dispatch(plan, a) {
             // Keep singular projection failures on the ordinary jump-repair path.
             CachedNewtonLu::prepare(cache, a, plan, self.workers)?;
+        }
+        if linear_sparse {
+            // Remove the entry until the update succeeds. A failed pivot
+            // search must never leave a false hit on the newly loaded stamp.
+            if let Some(mut cached) = cache.take().filter(|c| &c.backend == plan) {
+                let factor = cached.factorization.sparse_numeric().unwrap();
+                factor.set_workers(self.workers);
+                // A switch change or rollback can change G even at fixed k.
+                let reused = factor.same_values(a);
+                let before = factor.stats();
+                let ready = reused || {
+                    let start = Instant::now();
+                    let _stage = crate::profiling::Stage::Refactor.enter();
+                    let updated = factor.update_linear(a)?;
+                    self.timing.lu_refactor_time += start.elapsed();
+                    updated
+                };
+                if ready {
+                    cached.record_update(before, &mut self.lu_calls, a.dim());
+                    let start = Instant::now();
+                    let _stage = crate::profiling::Stage::Solve.enter();
+                    let (x, mut metrics) = cached.factorization.solve(a, &self.rhs)?;
+                    self.timing.lu_solve_time += start.elapsed();
+                    metrics.reused_factor = reused;
+                    *cache = Some(cached);
+                    return Ok((x, metrics));
+                }
+            }
         }
         if sparse && !dispatch_again {
             if let Some(cached) = cache.as_mut().filter(|c| &c.backend == plan) {
@@ -3364,12 +3518,7 @@ impl Workspace {
                     }
                     self.timing.lu_refactor_time += start.elapsed();
                 }
-                let after = factor.stats();
-                self.lu_calls.0 += after.factor_calls - before.factor_calls;
-                self.lu_calls.1 += after.refactor_calls - before.refactor_calls;
-                cached.factorization.metrics.factor_nnz =
-                    after.nnz_l + after.nnz_u + after.nnz_off_block - a.dim();
-                cached.factorization.metrics.off_block_nnz = after.nnz_off_block;
+                cached.record_update(before, &mut self.lu_calls, a.dim());
                 let start = Instant::now();
                 let _stage = crate::profiling::Stage::Solve.enter();
                 let result = if let Some(csc) = csc {
@@ -3390,7 +3539,8 @@ impl Workspace {
                 return result;
             }
         }
-        if factors.is_none() {
+        let fresh = factors.is_none();
+        if fresh {
             let start = Instant::now();
             let _stage = crate::profiling::Stage::Factor.enter();
             *factors = Some(Factorization::with_pivoting(
@@ -3456,14 +3606,20 @@ impl Workspace {
             self.timing.dense_fallbacks += 1;
             self.dense_promoted[usize::from(jump)] = nonlinear && !driven;
         }
-        if sparse || (nonlinear && dense_retry) {
+        // Include uncached linear stages in the cost of full factorization.
+        // A second TR-BDF2 solve may already have the first stage's factor.
+        if fresh && (nonlinear || matches!(eq, Equation::Transient(..))) {
+            if let Some(num) = fact.sparse_numeric() {
+                self.lu_calls.0 += num.stats().factor_calls;
+            }
+        }
+        if linear_sparse || sparse || (nonlinear && dense_retry) {
             let mut fact = factors.take().unwrap();
             // The fallback belongs to this solve, not to future refactors.
             if dense_retry && !driven {
                 fact.metrics.sparse_fallback = false;
             }
-            *cache = if let Some(num) = fact.sparse_numeric() {
-                self.lu_calls.0 += num.stats().factor_calls;
+            *cache = if fact.sparse_numeric().is_some() {
                 Some(CachedNewtonLu {
                     factorization: fact,
                     backend: plan.clone(),
@@ -4894,20 +5050,9 @@ impl Circuit {
         bias: Option<(&str, f64)>,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
-        let swept = match bias {
-            Some((name, value)) => {
-                if !value.is_finite() {
-                    return Err(error("non-finite DC source value"));
-                }
-                let index = self
-                    .core
-                    .named_sources
-                    .get(&name.to_ascii_lowercase())
-                    .ok_or_else(|| error(format!("unknown independent source {name}")))?;
-                Some((index.index, value))
-            }
-            None => None,
-        };
+        let swept = bias
+            .map(|(name, value)| self.sweep_source(name)?.swept(value))
+            .transpose()?;
         let mut terms = DcTerms {
             swept,
             cold_init: guess.is_none(),
@@ -5510,7 +5655,7 @@ impl Circuit {
                     (Err(e), _) => return Err(w.failed_solve(e, eq, delta, x)),
                 };
                 metrics.assembly = assembly;
-                metrics.reused_factor = reused;
+                metrics.reused_factor |= reused;
                 if metrics.rail_row_nnz == 0 {
                     if let Some(rail) = self.core.report_rail {
                         metrics.rail_row_nnz = w.system(eq).0.row(rail.0).len();
@@ -5541,7 +5686,19 @@ impl Circuit {
                         } else {
                             self.state_atol(i, atol)
                         };
-                        change.abs() <= floor + rtol * value.abs()
+                        if change.abs() <= floor + rtol * value.abs() {
+                            return true;
+                        }
+                        // Leakage through a stack of off devices can leave a
+                        // weakly driven node jittering by sub-nV amounts. Give
+                        // Newton its usual quadratic steps first. Then allow
+                        // VNTOL (at most 1 nV) on voltage corrections only.
+                        // The unlimited DC residual must still pass below.
+                        iter >= 3
+                            && matches!(eq, Equation::Dc(_))
+                            && change.abs() <= vntol.min(1e-9)
+                            && !self.source_branch(i)
+                            && self.core.dc_voltage_rows.binary_search(&i).is_ok()
                     };
                     let converged = x
                         .iter()
@@ -6395,7 +6552,14 @@ impl Circuit {
         // flow(end, last) has stamped the endpoint conductances, but a
         // simulator clone may share the workspace. Read the actual devices.
         self.core.ports.iter().flat_map(move |port| {
-            port.quadrature_errors(time, &self.drivers, states, weights, atol, rtol)
+            port.quadrature_errors(
+                time,
+                &self.drivers,
+                states,
+                weights,
+                [atol, self.current_tolerance()],
+                rtol,
+            )
         })
     }
     /// Rayleigh quotient of the *increment* at each suspect terminal. For a
@@ -6504,6 +6668,155 @@ mod workspace_tests {
     use std::cell::Cell;
 
     #[test]
+    fn zero_gmin_defaults_to_finite_switch_resistance() -> Result<()> {
+        for form in ["conductance", "branch"] {
+            let text = format!(
+                "* off switches
+Vctrl ctrl 0 0
+Vs s 0 1
+S1 s 0 ctrl 0 sm
+W1 s 0 Vctrl wm
+.model sm sw(vt=1)
+.model wm csw(it=1)
+.options gmin=0 switch={form}"
+            );
+            // Only the hierarchical reader accepts inline key/value switches.
+            let inline = format!("{text}\nS2 s 0 ctrl 0 vt=1");
+            let deck = crate::parse_spice_str(&inline, None)?;
+            for (c, count) in [
+                (crate::parse_netlist(&text)?, 2),
+                (unsafe { deck.build_circuit()? }, 3),
+            ] {
+                let run = |workers| -> Result<_> {
+                    c.set_osdi_workers(workers);
+                    let output = (c.branch("vs").unwrap(), GROUND);
+                    let table = c.dc_sensitivity(output, &Backend::Auto)?;
+                    let point = &table.points[0];
+                    let mut bits = vec![point.output.re.to_bits()];
+                    for ((name, value), d) in table.parameters.iter().zip(&point.derivatives) {
+                        if name.ends_with(".roff") {
+                            assert_eq!(*value, 1e12);
+                            assert!((d.re - 1e-24).abs() < 1e-38);
+                            bits.push(d.re.to_bits());
+                        }
+                    }
+                    assert_eq!(bits.len(), count + 1);
+                    Ok(bits)
+                };
+                assert_eq!(run(1)?, run(20)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prebound_switch_preserves_explicit_teraohm() -> Result<()> {
+        for branch in [false, true] {
+            let mut b = CircuitBuilder::new();
+            b.set_netlist_gmin(1e-6)?;
+            let ctrl = b.node("ctrl");
+            let control = b.voltage(ctrl, GROUND, Source::Dc(0.));
+            assert_eq!(b.switch_roff(None), 1e6);
+            let sw = Switch {
+                p: b.node("out"),
+                n: GROUND,
+                control: Some((control, GROUND)),
+                ron: 1.,
+                roff: b.switch_roff(Some(1e12)),
+                threshold: 1.,
+                hysteresis: 0.,
+                on: false,
+            };
+            let i = if branch {
+                b.branch_switch(sw).0
+            } else {
+                b.switch(sw)
+            };
+            assert_eq!(b.switches[i].roff, 1e12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_file_current_matches_inline_waveform_and_overrides() -> Result<()> {
+        use crate::Complex64;
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.resistor(out, GROUND, 1.);
+        // A caller with elaborated totals and one with raw file samples must
+        // produce identical circuits for two instances of three copies.
+        let wave = Source::Pwl(vec![(0., 6.), (2., 18.)]);
+        let ac = Complex64::new(24., 0.);
+        for invalid in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(b
+                .named_current_scaled("x.i", GROUND, out, wave.clone(), ac, invalid)
+                .is_err());
+        }
+        b.named_current_scaled("x.i", GROUND, out, wave, ac, 6.)?;
+        let file = b.build()?;
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.resistor(out, GROUND, 1.);
+        let copies = SourceMultiplier::new(6.)?;
+        let pins = [GROUND, out];
+        let points = [(0., 1.), (2., 3.)];
+        assert!(b
+            .named_pwl_current("x.i", pins, &points, Some(f64::MAX), ac, copies)
+            .is_err());
+        assert!(b
+            .named_pwl_current("x.i", pins, &[(0., f64::MAX)], None, ac, copies)
+            .is_err());
+        b.named_pwl_current("x.i", pins, &points, None, ac, copies)?;
+        let raw = b.build()?;
+        let mut deck = crate::parse_spice_str(
+            "* inline equivalent
+.subckt cell p
+I 0 p PWL(0 1 2 3) AC 4 m=3
+.ends
+X out cell m=2
+R out 0 1",
+            None,
+        )?;
+        let inline = unsafe { deck.build_circuit()? };
+        let run = |mut c: Circuit, workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let out = c.node("out").unwrap().0;
+            let backend = &Backend::Auto;
+            let mut values = vec![c.dc(1., backend)?[out]];
+            for (p, value) in c
+                .dc_sweep_values("X.I", &[1., 2., 3.], backend)?
+                .iter()
+                .zip([1., 2., 3.])
+            {
+                assert_eq!(p.value, value);
+                assert_eq!(p.x[out], value * 6.);
+                values.push(p.x[out]);
+            }
+            values.push(c.operating_point(None, Some(("x.i", -2.)), backend)?[out]);
+            assert!(c.dc_sweep_values("x.i", &[f64::MAX], backend).is_err());
+            values.push(c.dc(0., backend)?[out]);
+            assert_eq!(values, [12., 6., 12., 18., -12., 6.]);
+            let phasors = c.map_ac_frequencies(&[1.; 24], None, workers, backend, |p| p.x[out])?;
+            assert_eq!(phasors, [ac; 24]);
+            for phasor in phasors {
+                values.extend([phasor.re, phasor.im]);
+            }
+            Ok(values.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let expected = run(inline.clone(), 1)?;
+        assert_eq!(expected, run(inline, 20)?);
+        assert_eq!(expected, run(file.clone(), 1)?);
+        assert_eq!(expected, run(file, 20)?);
+        assert_eq!(expected, run(raw.clone(), 1)?);
+        assert_eq!(expected, run(raw, 20)?);
+        assert!(deck.set_dc_source("x.i", f64::MAX).is_err());
+        deck.set_dc_source("x.i", 5.)?;
+        let c = unsafe { deck.build_circuit()? };
+        assert_eq!(c.dc(0., &Backend::Auto)?[c.node("out").unwrap().0], 30.);
+        Ok(())
+    }
+
+    #[test]
     fn floating_kcl_keeps_cancelling_sources_on_one_node() -> Result<()> {
         use crate::{Config, Method, Simulator};
         let mut b = CircuitBuilder::new();
@@ -6540,6 +6853,67 @@ mod workspace_tests {
             Ok(bits)
         };
         assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn linear_sparse_checks_conductance_on_switch_and_replay() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.capacitor(out, GROUND, 0.5);
+        let switch = b.switch(Switch {
+            p: out,
+            n: GROUND,
+            control: None,
+            ron: 0.25,
+            roff: 8.,
+            threshold: 1.,
+            hysteresis: 0.,
+            on: false,
+        });
+        let off = b.build()?;
+        let mut on = off.clone();
+        on.switch_mut(switch).on = true;
+        // Both snapshots share the workspace. Only the RHS changes on
+        // the second call, then only G changes, then we replay the first.
+        for (c, rhs, g, reused) in [
+            (&off, 1., 0.125, false),
+            (&off, 2., 0.125, true),
+            (&on, 2., 4., false),
+            (&off, 1., 0.125, false),
+        ] {
+            let (x, metrics) = c.stage(0., &[0.], 2., &[rhs], &Backend::Sparse)?;
+            assert_eq!(metrics.reused_factor, reused);
+            assert!((x[0] - rhs / (1. + g)).abs() < 1e-15);
+        }
+        assert_eq!(off.sparse_calls(), (1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn linear_sparse_rematches_and_recovers_after_singular_stage() -> Result<()> {
+        // G + kC = [[k, 2], [2, k]]. The maximum product match swaps
+        // rows below k=2. At k=2 the equations become dependent.
+        let mut b = CircuitBuilder::new();
+        let (p, q) = (b.node("p"), b.node("q"));
+        for (i, j) in [(p, q), (q, p)] {
+            b.capacitor(i, GROUND, 1.);
+            b.vccs(i, GROUND, j, GROUND, 2.);
+        }
+        let circuit = b.build()?;
+        let stage = |k| circuit.stage(0., &[0.; 2], k, &[1., 0.], &Backend::Sparse);
+        for (step, k) in [1., 4., 3., 2., 2., 4., 4.].into_iter().enumerate() {
+            if k == 2. {
+                assert!(stage(k).is_err());
+                continue;
+            }
+            let (x, metrics) = stage(k)?;
+            assert_eq!(metrics.reused_factor, step == 6);
+            let denom = k * k - 4.;
+            assert!((x[0] - k / denom).abs() < 1e-15);
+            assert!((x[1] + 2. / denom).abs() < 1e-15);
+        }
+        assert_eq!(circuit.sparse_calls(), (3, 1));
         Ok(())
     }
 

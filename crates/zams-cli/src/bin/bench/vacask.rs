@@ -358,6 +358,7 @@ mod tests {
         let work = Work {
             dir,
             zams: PathBuf::new(),
+            phase_counters: false,
         };
         for failure in [
             "kill -SEGV $$",

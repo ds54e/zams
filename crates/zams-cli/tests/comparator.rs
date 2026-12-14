@@ -28,6 +28,60 @@ fn comparator() -> Result<Simulator> {
 }
 
 #[test]
+fn driver_crossings_accept_signed_offsets_ground_and_constant_sqrt() -> Result<()> {
+    for (parameter, expr, fraction) in [
+        ("parameter real neg_vth = -0.3;", "V(in) + neg_vth", 0.3),
+        ("", "V(in, 0) - V(ref)", 0.6),
+        ("parameter real vth = sqrt(0.81);", "V(in) - vth", 0.9),
+    ] {
+        let mut builder = CircuitBuilder::new();
+        let input = builder.node("in");
+        let reference = builder.node("ref");
+        builder.voltage(input, GROUND, Source::Pwl(vec![(0., 0.), (1e-9, 1.)]));
+        builder.voltage(reference, GROUND, Source::Dc(0.6));
+        let source = format!(
+            "module drive(input electrical in, input electrical ref);
+             {parameter}
+             analog begin
+               @(cross({expr}, +1)) ;
+             end endmodule"
+        );
+        let (builder, guards) = bind_module(builder, &source, "drive", 1)?;
+        let mut sim = Simulator::new(builder.build()?, Config::default(), guards, true)?;
+        let events = sim.advance(1e-9)?;
+        assert_eq!(events.len(), 1, "{expr}");
+        assert!((events[0].time - fraction * 1e-9).abs() < 1e-15, "{expr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn flat_driver_ground_is_the_reference_for_events_and_contributions() -> Result<()> {
+    let mut builder = CircuitBuilder::new();
+    let flag = builder.node("flag");
+    let trig = builder.node("trig");
+    builder.resistor(flag, GROUND, 1e3);
+    builder.voltage(trig, GROUND, Source::Pwl(vec![(0., 0.), (10e-12, 1.)]));
+    let (builder, guards) = bind_module(
+        builder,
+        "module drive(input electrical trig, output electrical flag);
+         ground vref;
+         integer seen;
+         analog begin
+           @(cross(V(trig,vref) - 0.5, +1)) seen = 1;
+           V(flag,vref) <+ transition(seen);
+         end endmodule",
+        "drive",
+        1,
+    )?;
+    let mut sim = Simulator::new(builder.build()?, Config::default(), guards, true)?;
+    assert_eq!(sim.voltage(flag), 0.);
+    sim.advance(20e-12)?;
+    assert!((sim.voltage(flag) - 1.).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
 fn directional_events_and_delayed_asymmetric_ramps_replay() -> Result<()> {
     let mut sim = comparator()?;
     assert_eq!(

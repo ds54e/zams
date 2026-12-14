@@ -694,9 +694,17 @@ impl Parser {
         } else {
             None
         };
-        while let Some((name, _)) = self.expect_ident("port name") {
+        while let Some((name, span)) = self.expect_ident("port name") {
             if let Some(p) = ports.iter_mut().find(|p| p.name == name) {
-                p.dir = Some(dir);
+                if p.dir.is_some() {
+                    self.errors.push(Diagnostic::error(
+                        "VAMS-PAR002",
+                        span,
+                        format!("duplicate port direction for {name}"),
+                    ));
+                } else {
+                    p.dir = Some(dir);
+                }
                 if discipline.is_some() {
                     p.discipline = discipline.clone();
                 }
@@ -1349,6 +1357,34 @@ fn parse_time_literal(raw: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_directions_cannot_be_overwritten_in_the_body() {
+        let src = "\u{feff}module pad(dq_o,dq_oe,dq_i);\r\n output logic dq_o, /* enable */ dq_oe;\r\n input logic dq_i;\r\nendmodule";
+        let ast = parse_vams(src).unwrap();
+        let TopItem::Module(m) = &ast.items[0] else {
+            panic!()
+        };
+        assert_eq!(m.span.start, 3);
+        assert_eq!(
+            m.ports.iter().map(|p| p.dir).collect::<Vec<_>>(),
+            [
+                Some(PortDir::Output),
+                Some(PortDir::Output),
+                Some(PortDir::Input)
+            ]
+        );
+        for invalid in [
+            src.replace("endmodule", "inout dq_oe; endmodule"),
+            "connectmodule pad(output logic dq_oe); input dq_oe; endconnectmodule".into(),
+        ] {
+            let errors = parse_vams(&invalid).unwrap_err();
+            assert!(errors[0]
+                .message
+                .contains("duplicate port direction for dq_oe"));
+            assert!(parse_typed_source(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn parameter_port_lists_require_declarations() {

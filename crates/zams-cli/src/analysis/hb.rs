@@ -489,6 +489,43 @@ fn qp_spectrum(
     Ok(())
 }
 
+#[test]
+fn explicit_pac_magnitude_scales_with_current_multiplier() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("pac.scs");
+    let flags = Flags::from([
+        ("--fund".into(), "1k".into()),
+        ("--harmonics".into(), "1".into()),
+        ("--pac".into(), "10".into()),
+        ("--sideband".into(), "0".into()),
+        ("--probe".into(), "v(out)".into()),
+    ]);
+    for source in [
+        "drive (0 out) isource dc=0 mag=1m pacmag=1m m=3",
+        "subckt cell (p)
+drive (0 p) isource dc=0 mag=7m pacmag=0.5m m=2
+ends cell
+dut (out) cell m=3",
+    ] {
+        std::fs::write(
+            &path,
+            format!(
+                "simulator lang=spectre
+carrier (pump 0) vsource type=sine ampl=1 freq=1k
+{source}
+load (out 0) resistor r=1k"
+            ),
+        )?;
+        let deck = crate::deck::load_deck(&path, &flags)?;
+        let mut table = Table::default();
+        run(&deck, &flags, &mut table, 1)?;
+        let index = table.columns.iter().position(|k| k == "magnitude").unwrap();
+        let magnitude: f64 = table.rows.trim().split(',').nth(index).unwrap().parse()?;
+        assert!((magnitude - 3.).abs() < 1e-12, "{source}: {}", table.rows);
+    }
+    Ok(())
+}
+
 fn pac_table(
     deck: &LoadedDeck,
     flags: &Flags,

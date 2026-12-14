@@ -175,6 +175,7 @@ fn parse_flags_with(
                     | "--sp"
                     | "--spectrum"
                     | "--profile"
+                    | "--phase-counters"
                     | "--islands"
                     | "--envelope"
                     | "--adaptive"

@@ -28,8 +28,9 @@ impl Signal {
             .strip_suffix(')')
             .and_then(|s| s.split_once('('))
             .ok_or("expected measurement probe")?;
-        let (access, component) = match kind {
-            "v" | "i" => (kind, Component::Real),
+        let kind = kind.to_ascii_lowercase();
+        let (access, component) = match kind.as_str() {
+            access @ ("v" | "i") => (access, Component::Real),
             "vm" | "im" | "vdb" | "idb" | "vi" | "ii" | "vp" | "ip" | "vr" | "ir"
                 if analysis == "ac" =>
             {
@@ -261,7 +262,7 @@ impl Edge {
         if !rise && !fall {
             return None;
         }
-        let hit = if let Some((zero, other, db)) = arc.zero_magnitude(self.probe.component) {
+        let mut hit = if let Some((zero, other, db)) = arc.zero_magnitude(self.probe.component) {
             // A zero magnitude is -inf dB. Interpolate the magnitude relative
             // to the finite endpoint instead of taking a difference of infinities.
             interpolate(zero, other, 10_f64.powf((self.level - db) / 20.))
@@ -269,7 +270,12 @@ impl Edge {
             arc.crossing(self.level)
         };
         if hit < self.delay {
-            return None;
+            // TD is inclusive. Allow one rounding step for an interpolated
+            // crossing, without moving a sampled hit or leaving the segment.
+            if y == self.level || hit.next_up() != self.delay || !arc.contains(self.delay) {
+                return None;
+            }
+            hit = self.delay;
         }
         *count += 1;
         self.count.is_none_or(|n| n == *count).then_some(hit)
@@ -293,11 +299,20 @@ impl Measure {
         branch: impl Fn(&str) -> String,
         value: impl Fn(&str) -> Result<f64>,
     ) -> Result<Self> {
-        let lower = s.to_ascii_lowercase();
-        let w: Vec<_> = crate::front::tokens(&lower)?
+        // Fold keywords, leaving numeric suffixes and probe arguments for
+        // the caller's language and name resolution rules.
+        let words: Vec<_> = crate::front::tokens(s)?
             .into_iter()
             .filter(|s| *s != "=")
+            .map(|s| {
+                if s.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    s.to_ascii_lowercase()
+                } else {
+                    s.to_owned()
+                }
+            })
             .collect();
+        let w: Vec<_> = words.iter().map(String::as_str).collect();
         let [analysis @ ("tran" | "dc" | "ac"), name, op, tail @ ..] = w.as_slice() else {
             return Err("expected .meas tran|dc|ac NAME operation".into());
         };
@@ -327,7 +342,11 @@ impl Measure {
                 if from > to {
                     return Err("invalid measurement interval".into());
                 }
-                if let Some(args) = p.strip_prefix("p(").and_then(|s| s.strip_suffix(')')) {
+                if let Some(args) = p
+                    .strip_prefix(['p', 'P'])
+                    .and_then(|s| s.strip_prefix('('))
+                    .and_then(|s| s.strip_suffix(')'))
+                {
                     if *analysis != "tran" || !matches!(op, "integ" | "avg") {
                         return Err("p(...) requires .meas tran integ or avg".into());
                     }
@@ -367,7 +386,7 @@ impl Measure {
             _ => return Err(format!("unsupported .meas {s}").into()),
         };
         Ok(Self {
-            name: name.to_string(),
+            name: name.to_ascii_lowercase(),
             analysis: analysis.to_string(),
             kind,
         })
@@ -589,17 +608,20 @@ impl DcWindow {
         self.area = self.area.add(length.mul(mean));
     }
 
-    fn value(&self, op: &str) -> f64 {
+    fn value(&self, op: &str) -> Option<f64> {
         if op == "integ" {
-            return self.area.value();
+            return Some(self.area.value());
+        }
+        if self.length.mantissa == 0. {
+            return None;
         }
         let mean = self.area.div(self.length);
-        if op == "rms" {
+        Some(if op == "rms" {
             let exponent = mean.exponent.div_euclid(2);
             crate::scaled::scale(mean.relative_to(2 * exponent).sqrt(), exponent)
         } else {
             mean.value()
-        }
+        })
     }
 }
 impl Reading<'_> {
@@ -1298,19 +1320,17 @@ impl Accumulator<'_> {
 
     fn value(&self) -> Option<f64> {
         if let (Some(window), Kind::Window(op, ..)) = (&self.dc_window, &self.spec.kind) {
-            return Some(window.value(op));
+            return window.value(op);
         }
-        let mut v = self.result?;
-        if let Kind::Window(op, ..) = &self.spec.kind {
-            if op == "rms" {
-                v = (v / self.duration).sqrt();
-            } else if op == "avg" {
-                v /= self.duration;
-            }
-        } else if matches!(&self.spec.kind, Kind::Supply(s) if s.average) {
-            v /= self.duration;
+        let v = self.result?;
+        // A point can supply an extremum or zero area, but has no mean.
+        let mean = || (self.duration != 0.).then(|| v / self.duration);
+        match &self.spec.kind {
+            Kind::Window(op, ..) if op == "rms" => mean().map(f64::sqrt),
+            Kind::Window(op, ..) if op == "avg" => mean(),
+            Kind::Supply(s) if s.average => mean(),
+            _ => Some(v),
         }
-        Some(v)
     }
     pub fn finish(&self) -> Result<(&str, f64)> {
         self.value()
@@ -1579,6 +1599,32 @@ mod tests {
             acc.record(20., [end, 0.]);
             assert_eq!(acc.finish()?.1, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_when_includes_interpolated_crossing_at_td() -> Result<()> {
+        let when = Measure::parse(
+            "dc hit when v(out)=0.5 td=0.75",
+            str::to_owned,
+            str::to_owned,
+            crate::expr::scalar,
+        )?;
+        // A 1k/2k divider on a 1.4 V sweep step. The interpolated bias
+        // rounds one representable value below the inclusive delay.
+        let low = (0., 0.);
+        let high = (1.4, 0.9333333333333333);
+        for endpoints in [[low, high], [high, low]] {
+            let mut acc = when.accumulator();
+            for (bias, sample) in endpoints {
+                acc.record(bias, [sample, 0.]);
+            }
+            assert_eq!(acc.finish()?.1, 0.75);
+        }
+        let mut early = when.accumulator();
+        early.record(0., [0., 0.]);
+        early.record(0.75_f64.next_down(), [0.5, 0.]);
+        assert_eq!(early.value(), None);
         Ok(())
     }
 

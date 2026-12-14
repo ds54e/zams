@@ -19,6 +19,7 @@ pub struct Row {
     pub group: String,
     pub name: String,
     pub state: State,
+    pub phase_counters: Option<PhaseCounters>,
     input: String,
     pub metrics: Vec<(&'static str, f64)>,
 }
@@ -29,6 +30,7 @@ impl Row {
             group: group.into(),
             name: name.into(),
             state: State::Pass,
+            phase_counters: None,
             input: String::new(),
             metrics: vec![],
         }
@@ -73,6 +75,9 @@ impl Row {
         );
         for (name, value) in &self.metrics {
             write!(s, ",{}:{value}", quote_json(name)).unwrap();
+        }
+        if let Some(counters) = &self.phase_counters {
+            write!(s, r#","phase_counters":{}"#, counters.json()).unwrap();
         }
         s.push('}');
         s
@@ -726,6 +731,49 @@ mod tests {
             }
         }
         report
+    }
+
+    #[test]
+    fn phase_counters_are_exact_and_part_of_repeatability() {
+        let counts = PhaseCounters {
+            newton_iterations: (1 << 53) + 1,
+            lu_factorizations: 8,
+            lu_refactorizations: 23,
+            structural_nnz: 40,
+            factor_nnz: 59,
+            lte_rejections: 3,
+        };
+        let log = format!("setup\nphase_counters={}\nsim complete\n", counts.json());
+        let read = || PhaseCounters::from_stderr(&log).unwrap();
+        assert_eq!(read(), counts);
+        for bad in [
+            String::new(),
+            log.repeat(2),
+            log.replace(r#""fill_in":19"#, r#""fill_in":20"#),
+            log.replace("lu_factorizations", "extra"),
+            log.replace(":8,", ":NaN,"),
+        ] {
+            assert!(PhaseCounters::from_stderr(&bad).is_err(), "{bad}");
+        }
+        let mut report = fixture();
+        report.rows[8].phase_counters = Some(read());
+        let (data, _) = report.render(6);
+        let doc = json::parse(&data);
+        let c = &doc["cases"].array()[8]["phase_counters"];
+        assert!(data.contains(r#""newton_iterations":9007199254740993"#));
+        assert_eq!(c["fill_in"].number(), 19.);
+        assert_eq!(c["lte_rejections"].number(), 3.);
+        let mut round = 0;
+        let result = Report::measure(0, 2, |r| {
+            let mut row = Row::new("SG13G2", "transient");
+            let mut c = read();
+            c.lte_rejections += round;
+            round += 1;
+            row.phase_counters = Some(c);
+            r.record(row, Ok(()));
+            Ok(())
+        });
+        assert!(result.err().unwrap().to_string().contains("non-repeatable"));
     }
 
     #[test]

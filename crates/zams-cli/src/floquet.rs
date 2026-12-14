@@ -201,13 +201,24 @@ fn deck_spectrum(flags: &BTreeMap<String, String>) -> Result<()> {
 }
 
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {
-    let mode = if args.first().is_some_and(|s| !s.starts_with('-')) {
-        args.remove(0)
-    } else if args.iter().any(|s| s == "--demo") {
-        "demo".to_owned()
-    } else {
-        "deck".to_owned()
-    };
+    // All Floquet options except help and --demo take one operand. Skip
+    // those operands even when a filename happens to be a mode name.
+    let mut mode = "deck".to_owned();
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "-h" | "--help" => break,
+            "--demo" => {
+                mode = "demo".to_owned();
+                break;
+            }
+            flag if flag.starts_with('-') => i += 2,
+            _ => {
+                mode = args.remove(i);
+                break;
+            }
+        }
+    }
     let allowed: &[&str] = match mode.as_str() {
         "deck" => &[
             "--netlist",

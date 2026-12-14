@@ -2,7 +2,7 @@
 //! for a solver-owned transfer stamp. Coefficients are in ascending powers of s.
 use super::{
     error, fold_constant, AccessKind, Contribution, Diagnostic, Expr, Op, Parameters, Parts, Scope,
-    Span, Terminals, TypedAnalogIr, Unary,
+    Span, TypedAnalogIr, Unary,
 };
 use std::collections::BTreeMap;
 
@@ -155,6 +155,7 @@ impl TypedAnalogIr {
             self.ops
                 .push((Op::Unary(Unary::Neg, site.input), site.span));
             self.contributions.push(Contribution {
+                instance: 0,
                 always_present: true,
                 kind: AccessKind::Current,
                 positive: Some(launch),
@@ -174,14 +175,14 @@ impl TypedAnalogIr {
         nodes: &mut Vec<N>,
         mut allocate: impl FnMut(Span) -> Result<N, Diagnostic>,
     ) -> Result<(), Diagnostic> {
-        let mut branches = BTreeMap::<Terminals, usize>::new();
+        let mut branches = BTreeMap::new();
         for i in 0..self.contributions.len() {
             let row = &self.contributions[i];
             if row.kind != AccessKind::Voltage {
                 continue;
             }
             let (p, n, span) = (row.positive, row.negative, row.span);
-            let key = row.canonical_pair();
+            let key @ (instance, pair) = row.voltage_branch();
             let branch = if let Some(&branch) = branches.get(&key) {
                 branch
             } else {
@@ -191,19 +192,21 @@ impl TypedAnalogIr {
                 self.nodes
                     .push(format!("@laplace.branch[{}]", branches.len()));
                 branches.insert(key, branch);
-                let voltage = self.emit(Op::Voltage(key.0, key.1), span);
+                let voltage = self.emit(Op::Voltage(pair.0, pair.1), span);
                 let current = self.emit(Op::Voltage(Some(branch), None), span);
                 self.contributions.extend([
                     Contribution {
+                        instance,
                         always_present: true,
                         kind: AccessKind::Current,
-                        positive: key.0,
-                        negative: key.1,
+                        positive: pair.0,
+                        negative: pair.1,
                         f: current,
                         q: None,
                         span,
                     },
                     Contribution {
+                        instance,
                         always_present: true,
                         kind: AccessKind::Current,
                         positive: Some(branch),
@@ -218,7 +221,7 @@ impl TypedAnalogIr {
             // KVL is V(p,n) - sum(oriented RHS) = 0, including charge terms.
             let row = &mut self.contributions[i];
             row.kind = AccessKind::Current;
-            (row.positive, row.negative) = if (p, n) == key {
+            (row.positive, row.negative) = if (p, n) == pair {
                 (None, Some(branch))
             } else {
                 (Some(branch), None)

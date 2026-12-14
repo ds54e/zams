@@ -196,6 +196,9 @@ impl Case {
             row.state = State::Nonconverged;
             return Ok(());
         }
+        if action == "sim" {
+            row.phase_counters = work.sim_counters(&one)?;
+        }
         let rows = csv(&stdout(one)?, header)?;
         self.validate(&rows, kit)?;
         row.metrics.push(("points", rows.len() as f64));

@@ -496,6 +496,13 @@ struct Scope {
     families: BTreeMap<String, Master>,
     dotted_ports: BTreeSet<String>,
 }
+
+pub(super) fn model_name(line: &Line) -> Option<&str> {
+    let (cmd, args) = split(&line.text);
+    ((!line.spice && cmd == "model") || (line.spice && cmd.eq_ignore_ascii_case(".model")))
+        .then(|| split(args).0)
+}
+
 pub(super) struct Declarations {
     pub(super) use_waveform: bool,
     scopes: Vec<Scope>,
@@ -520,11 +527,12 @@ impl Declarations {
         Self::collect(lines, false)
     }
 
-    // Before per-instance selection only cell declarations and lexical
-    // scopes are needed. Validate models and instances in the selected body.
+    // Only unconditional models can hide an outer cell before instance binding.
+    // Defer guarded models, validation and duplicate checks to the selected body.
     pub(super) fn collect(lines: &[Line], cells_only: bool) -> Result<Self> {
         let mut scopes = vec![Scope::default()];
         let mut current = 0;
+        let mut conditional_depth = 0usize;
         let mut taken = BTreeSet::new();
         let mut scope_at = Vec::with_capacity(lines.len());
         let mut dc_cards = Vec::new();
@@ -545,14 +553,30 @@ impl Declarations {
         let mut spellings = BTreeMap::new();
         for (index, line) in lines.iter().enumerate() {
             scope_at.push(current);
-            let (cmd, _) = split(&line.text);
-            if cells_only
-                && !matches!(
+            let cmd = split(&line.text).0;
+            if cells_only {
+                if line.spice && cmd.eq_ignore_ascii_case(".if") {
+                    conditional_depth += 1;
+                } else if line.spice && cmd.eq_ignore_ascii_case(".endif") {
+                    conditional_depth = conditional_depth.saturating_sub(1);
+                }
+                if conditional_depth > 0 {
+                    continue;
+                }
+                if let Some(name) = model_name(line) {
+                    // Only the distinction between cell and non-cell matters here.
+                    scopes[current]
+                        .masters
+                        .entry(name.to_ascii_lowercase())
+                        .or_insert(Master::Osdi);
+                    continue;
+                }
+                if !matches!(
                     cmd.to_ascii_lowercase().as_str(),
                     "subckt" | ".subckt" | "ends" | ".ends"
-                )
-            {
-                continue;
+                ) {
+                    continue;
+                }
             }
             taken.insert(cmd.to_ascii_lowercase());
             let words = tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
@@ -847,6 +871,19 @@ impl Declarations {
         ))
     }
 
+    fn probe_paths(&self, index: usize, pins: &[String; 2]) -> [Option<String>; 2] {
+        // The metadata instance binds ordinary terminals (including ports
+        // and globals). Qualified probes are paths relative to this scope,
+        // not literal terminal names to be escaped by the instance reader.
+        let scope = &self.scopes[self.scope_at[index]];
+        pins.each_ref().map(|pin| {
+            (pin.contains(['.', '%'])
+                && !scope.dotted_ports.contains(pin)
+                && !self.globals.contains(pin))
+            .then(|| pin.clone())
+        })
+    }
+
     pub(super) fn xf_instance(
         &mut self,
         index: usize,
@@ -858,19 +895,9 @@ impl Declarations {
         let [scale, count, start, stop] = parts[..] else {
             return Err("expected XF sweep scale, count, start and stop".into());
         };
-        // The metadata instance binds ordinary terminals (including ports
-        // and globals). Qualified probes are paths relative to this scope,
-        // not literal terminal names to be escaped by the instance reader.
-        let scope = &self.scopes[self.scope_at[index]];
-        let paths = pins.each_ref().map(|pin| {
-            (pin.contains(['.', '%'])
-                && !scope.dotted_ports.contains(pin)
-                && !self.globals.contains(pin))
-            .then(|| pin.clone())
-        });
         self.device = Some(super::Device::Xf {
             scale: scale.to_owned(),
-            paths,
+            paths: self.probe_paths(index, pins),
         });
         let name = self.unique_name(format!("n{model}"));
         Ok(format!(
@@ -1198,7 +1225,10 @@ impl Declarations {
                     p.finish()?;
                     let tag = self.grid_name("pz");
                     self.grid_card = Some(format!(".model {tag} grid"));
-                    self.device = Some(super::Device::Pz(source));
+                    self.device = Some(super::Device::Pz {
+                        source,
+                        paths: self.probe_paths(index, &nodes),
+                    });
                     let instance = self.unique_name(format!("n{tag}"));
                     return spice(format!("{instance} {} {tag}", nodes.join(" ")));
                 }
@@ -1431,7 +1461,13 @@ impl Declarations {
                         p.0.get("type").map(String::as_str),
                         Some("sine" | "pulse" | "pwl" | "pwlfile")
                     );
+                let multiplier = if *master == "isource" && p.contains("m") {
+                    format!(" m={}", p.expr("m")?)
+                } else {
+                    String::new()
+                };
                 if !combined
+                    && multiplier.is_empty()
                     && !["mag", "phase", "file", "wave", "pacmag", "pacphase"]
                         .iter()
                         .any(|k| p.0.contains_key(*k))
@@ -1456,8 +1492,7 @@ impl Declarations {
                     "pwl" | "pwlfile" if p.0.contains_key("file") => {
                         let points = files.load(&p.raw("file")?, &line.origin, inputs, true)?;
                         self.device = Some(super::Device::File(points));
-                        // The unit source in the metadata deck returns the
-                        // inherited current multiplier after elaboration.
+                        // The metadata deck supplies the inherited multiplier.
                         "1".into()
                     }
                     "pwl" => {
@@ -1510,7 +1545,7 @@ impl Declarations {
                     self.grid_card = Some(format!(".model {tag} grid mag={mag} phase={phase}"));
                 }
                 p.finish()?;
-                spice(format!("{internal} {pins} {wave}{ac}"))
+                spice(format!("{internal} {pins} {wave}{ac}{multiplier}"))
             }
             _ => Ok(None),
         }
