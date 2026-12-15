@@ -52,9 +52,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             return Err("reduction options require --reduce".into());
         }
         let n = Network::load(path)?;
+        // Aliases retain their spelling for lookup, but share an electrical node.
+        let aliases = n.aliases.iter().filter(|(id, target)| id != target).count();
         println!(
             "nodes={} resistors={} capacitors={}",
-            n.names.len(),
+            n.names.len() - aliases,
             n.resistors.len(),
             n.capacitors.len()
         );
@@ -110,9 +112,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     let mut edges = Vec::with_capacity(n.resistors.len() + n.capacitors.len());
+    // A double reciprocal can change even an untouched resistor by one ULP.
+    // Keep only those exceptions for exact export, keyed by undirected edge.
+    let mut original_r = Vec::new();
     for (i, j, r) in std::mem::take(&mut n.resistors) {
-        edges.push((i, j, Branch { g: 1. / r, c: 0. }));
+        let g = r.recip();
+        if rtol == 0. && g.recip() != r {
+            original_r.push(((i.min(j), i.max(j)), r));
+        }
+        edges.push((i, j, Branch { g, c: 0. }));
     }
+    original_r.sort_unstable_by_key(|&(pair, _)| pair);
     for (i, j, c) in std::mem::take(&mut n.capacitors) {
         edges.push((i, j, Branch { g: 0., c }));
     }
@@ -167,7 +177,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     )?;
     for (i, j, b) in reduced.edges {
         if b.g > 0. {
-            n.add(true, i, j, 1. / b.g)?;
+            let r = original_r
+                .binary_search_by_key(&(i, j), |&(pair, _)| pair)
+                .ok()
+                .map(|index| original_r[index].1)
+                .filter(|r| r.recip() == b.g)
+                .unwrap_or_else(|| b.g.recip());
+            n.add(true, i, j, r)?;
         }
         if b.c > 0. {
             n.add(false, i, j, b.c)?;

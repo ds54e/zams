@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::io::Write;
 use std::path::Path;
+use zams_cli::phase_counters::PhaseCounters;
 use zams_solve::linear::Backend;
 use zams_solve::{voltage, Circuit, DcSweep};
 
@@ -39,11 +40,14 @@ const COMMON_HELP: &str =
     "  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
-  --osdi FILE           Load an additional compiled model
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
   --source NAME --start X --stop Y --step D   Override the deck sweep.
-  --probe EXPR          v(node) or i(branch). Omit for a device table on a .op or .dc deck.
+  --probe EXPR          Select v(node) or i(branch).
+  --instance NAME       Select one flattened device for the operating-point table.
+Choose either --probe or --instance. With neither flag, .op and .dc decks default
+to the device table unless .option savecurrents selects named branch currents.
 Sweep values are volts or amperes. Stepped sweeps stop on the step grid.
 For .dc SRC LIST VALUE ..., points run in the order given, including repeats.
 DC AVG, RMS and INTEG weight each segment by the absolute change in source value.
@@ -53,7 +57,9 @@ const TF_HELP: &str = "Solve .tf V(out[,ref]) input or .tf I(Vsource) input at t
 Report signed gain and input and output resistances in ohms. Infinite resistance is inf in CSV
 and null in JSON.";
 const OP_HELP: &str = "Tabulate native operating-point variables at the deck's DC bias.
-  --instance NAME       Select one flattened instance (default all)";
+  --instance NAME       Select one flattened instance.
+Without --instance, show all devices by default or named branch currents
+with .option savecurrents.";
 const GM_ID_HELP: &str = "Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
   --instance NAME       Select one flattened instance (default all)
   --source NAME --start X --stop Y --step D   Override the deck sweep.";
@@ -180,7 +186,14 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         ),
         "dc" => (
             DC_HELP,
-            &["--probe", "--source", "--start", "--stop", "--step"],
+            &[
+                "--probe",
+                "--instance",
+                "--source",
+                "--start",
+                "--stop",
+                "--step",
+            ],
         ),
         "four" | "fft" => (
             crate::four::HELP,
@@ -318,12 +331,23 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
+        if matches!(command, "dc" | "mc") {
+            &["--phase-counters"][..]
+        } else {
+            &[]
+        },
         specific,
         typed_flags,
     ]
     .concat();
     let Some(flags) = parse_flags(args, &allowed)? else {
         println!("Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}");
+        if matches!(command, "dc" | "mc") {
+            println!("  --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
+                       Counts DC iterations, HB corrections, transient OSDI Newton iterations and
+                       cached sparse LU factors/refactors. LTE rejections and peak fill are transient only.
+                       Nested DC exposes only the final bias iteration count for non-OSDI decks.");
+        }
         if !envelope && matches!(command, "hb" | "rf") {
             println!("{}", envelope::HELP);
         }
@@ -342,6 +366,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         return Ok(());
     };
+    if command == "dc" && flags.contains_key("--probe") && flags.contains_key("--instance") {
+        return Err("dc cannot combine --probe and --instance".into());
+    }
     if command == "stb" {
         if flags.contains_key("--periodic") {
             required(&flags, "--period")?;
@@ -523,7 +550,7 @@ fn run_point(
         if command == "gm-id" && sweep.is_none() {
             return Err("gm-id requires a .dc card or source sweep options".into());
         }
-        if command == "dc" && sweep.is_none() && !deck.op {
+        if command == "dc" && sweep.is_none() && !deck.op && !deck.save_currents() {
             return Err(
                 "dc requires --probe or an operating-point analysis card (.op or .dc)".into(),
             );
@@ -533,8 +560,8 @@ fn run_point(
         }
         return op::table(
             &deck,
+            command,
             flags.get("--instance").map(String::as_str),
-            if command == "dc" { &deck.measures } else { &[] },
             sweep,
             table,
         );
@@ -655,6 +682,7 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
 #[derive(Default)]
 pub(crate) struct Table {
     pub(crate) json: bool,
+    counters: Option<PhaseCounters>,
     diagnostics: Vec<u8>,
     // A changed schema fails at the original position among point diagnostics.
     columns_at: usize,
@@ -979,6 +1007,29 @@ fn measure_dc_bias(
     crate::measure::report(&readings, &mut table.diagnostics)
 }
 
+// Wrap exactly one bias solve, including any implicit DC solve in a sweep.
+// DC iterations reset with each solve, whereas sparse calls accumulate
+// across a workspace (including clones reused by a linear MC worker).
+fn counted_dc<T>(
+    c: &mut Circuit,
+    counters: &mut Option<PhaseCounters>,
+    solve: impl FnOnce(&mut Circuit) -> T,
+) -> T {
+    let Some(counts) = counters else {
+        return solve(c);
+    };
+    let (f0, r0) = c.sparse_calls();
+    let result = solve(c);
+    let (f, r) = c.sparse_calls();
+    counts.merge(PhaseCounters {
+        newton_iterations: c.dc_stats().iterations as u64,
+        lu_factorizations: f - f0,
+        lu_refactorizations: r - r0,
+        ..Default::default()
+    });
+    result
+}
+
 // Each outer bias starts a new measurement interval in both output modes.
 fn nested_dc(
     deck: &LoadedDeck,
@@ -990,8 +1041,35 @@ fn nested_dc(
     mut emit: impl FnMut(&mut Table, &zams_solve::NestedDcPoint) -> Result<()>,
 ) -> Result<()> {
     let resistances = deck.resistances(c)?;
-    let result = c.dc_sweep_nested(inner, outer, &Backend::Auto);
-    let points = resistances.sweep_result(result, c)?;
+    let columns = deck.solver_axis(inner);
+    let rows = deck.solver_axis(outer);
+    let result = c.dc_sweep_nested(&columns, &rows, &Backend::Auto);
+    let mut points = resistances.sweep_result(result, c)?;
+    // This fresh circuit runs the whole grid inside one solver call. Only
+    // the OSDI histogram spans all biases in that call.
+    if let Some(counts) = &mut table.counters {
+        (counts.lu_factorizations, counts.lu_refactorizations) = c.sparse_calls();
+        counts.newton_iterations = if c.traits().osdi {
+            c.newton_timing().newton_iters_total()
+        } else {
+            c.dc_stats().iterations as u64
+        };
+    }
+    // Measurements and table coordinates use the original grid. Recreate
+    // it directly to avoid rounding the coordinates by scaling them back.
+    if matches!(columns, std::borrow::Cow::Owned(_)) || matches!(rows, std::borrow::Cow::Owned(_)) {
+        let columns = inner.values()?;
+        let rows = outer.values()?;
+        if columns.len().checked_mul(rows.len()) != Some(points.len()) {
+            return Err("current multiplier changed the nested DC grid size".into());
+        }
+        for (row, y) in points.chunks_mut(columns.len()).zip(rows) {
+            for (point, &x) in row.iter_mut().zip(&columns) {
+                point.outer = y;
+                point.inner = x;
+            }
+        }
+    }
     for row in points.chunk_by(|a, b| a.outer == b.outer) {
         let mut measures = crate::measure::start(specs, "dc", c)?;
         for point in row {
@@ -1024,9 +1102,10 @@ fn dc(
     };
     let Some(sweep) = dc_sweep(&deck, flags)? else {
         let mut c = circuit(&deck)?;
-        let x = deck
-            .resistances(&c)?
-            .operating_point(&mut c, 0., None, None)?;
+        let resistances = deck.resistances(&c)?;
+        let x = counted_dc(&mut c, &mut table.counters, |c| {
+            resistances.operating_point(c, 0., None, None)
+        })?;
         let node = deck.resolve(probe, &c)?;
         measure_dc_bias(&deck.measures, &c, &x, table)?;
         return table.numeric([probe.to_string()], &[[voltage(&x, node)]]);
@@ -1068,12 +1147,20 @@ fn dc(
     let mut rows = Vec::with_capacity(values.len());
     let mut measurements = crate::measure::start(&deck.measures, "dc", &c)?;
     let resistances = deck.resistances(&c)?;
-    single_dc(&deck, &mut c, &resistances, &source, &values, |value, x| {
-        rows.push([value, voltage(x, node)]);
-        for m in &mut measurements {
-            m.sample(value, |n| voltage(x, n));
-        }
-    })?;
+    single_dc(
+        &deck,
+        &mut c,
+        &resistances,
+        &source,
+        &values,
+        &mut table.counters,
+        |value, x| {
+            rows.push([value, voltage(x, node)]);
+            for m in &mut measurements {
+                m.sample(value, |n| voltage(x, n));
+            }
+        },
+    )?;
     crate::measure::report(&measurements, &mut table.diagnostics)?;
     table.numeric([label, probe.to_string()], &rows)
 }
@@ -1084,24 +1171,27 @@ pub(super) fn single_dc(
     resistances: &crate::devices::resistance::Resistances,
     source: &str,
     values: &[f64],
+    counters: &mut Option<PhaseCounters>,
     mut observe: impl FnMut(f64, &[f64]),
 ) -> Result<()> {
     let mut history = DcHistory::default();
     let damping = dc_prediction_damping(c);
     for &value in values {
+        let bias = deck.source_bias(source, value);
         let x = history
             .step(value, damping, |guess, speculative| {
-                if speculative {
-                    let trial =
-                        c.try_dc_prediction(guess.unwrap(), (source, value), &Backend::Auto)?;
-                    if let Some(x) = &trial {
-                        resistances.check(0., x)?;
+                counted_dc(c, counters, |c| {
+                    if speculative {
+                        let trial = c.try_dc_prediction(guess.unwrap(), bias, &Backend::Auto)?;
+                        if let Some(x) = &trial {
+                            resistances.check(0., x)?;
+                        }
+                        return Ok(trial);
                     }
-                    return Ok(trial);
-                }
-                resistances
-                    .operating_point(c, 0., guess, Some((source, value)))
-                    .map(Some)
+                    resistances
+                        .operating_point(c, 0., guess, Some(bias))
+                        .map(Some)
+                })
             })
             .map_err(|e| format!("DC solve at {source}={value}: {e}"))?;
         deck.check_swept_bias(c, x)?;
@@ -1269,6 +1359,35 @@ mod dc_tests {
         let baseline = iterations(0.)?;
         let predicted = iterations(1.)?;
         assert!(predicted < baseline, "{predicted} vs {baseline}");
+        Ok(())
+    }
+
+    #[test]
+    fn phase_counters_cover_every_dc_bias_without_changing_rows() -> Result<()> {
+        let cards = sweep_cards("V1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n.dc V1 LIST 0 1 1 2");
+        let flags = Flags::new();
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let run = |counters| -> Result<Table> {
+            let deck = plan.point(0, &Default::default())?;
+            let mut table = Table {
+                counters,
+                ..Table::default()
+            };
+            dc(deck, &Probe::parse("v(out)")?, &flags, &mut table, 1)?;
+            Ok(table)
+        };
+        let plain = run(None)?;
+        let counted = run(Some(PhaseCounters::default()))?;
+        assert!(plain.counters.is_none());
+        assert_eq!(plain.rows, counted.rows);
+        assert_eq!(counted.rows.lines().count(), 4);
+        assert_eq!(
+            counted.counters.unwrap(),
+            PhaseCounters {
+                newton_iterations: 4,
+                ..PhaseCounters::default()
+            }
+        );
         Ok(())
     }
 

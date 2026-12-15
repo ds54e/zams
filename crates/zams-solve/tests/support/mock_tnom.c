@@ -12,6 +12,10 @@
 #include "../../../zams-osdi/tests/osdi_mock/device.h"
 #undef setup_instance
 
+// This resistor has no storage, even though the common mock descriptor
+// supplies reactive residual slots for all models.
+uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE = 1;
+
 static char *node_names[] = {"p", "n"};
 static OsdiParamOpvar params[] = {
     PARAM("tnom", PARA_KIND_MODEL, PARA_TY_REAL),

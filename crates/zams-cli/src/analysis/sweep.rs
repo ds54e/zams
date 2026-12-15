@@ -1,4 +1,4 @@
-use super::{run_point, DeckPlan, Flags, Result, Table};
+use super::{run_point, DeckPlan, Flags, PhaseCounters, Result, Table};
 use crate::deck::ModelCache;
 use std::{
     collections::BTreeMap,
@@ -16,6 +16,7 @@ struct Point {
 // Keep the formatted rows in their point buffers until all points succeed.
 #[derive(Default)]
 struct Output {
+    counters: Option<PhaseCounters>,
     columns: Vec<String>,
     rows: Vec<String>,
     mc_files: Vec<std::path::PathBuf>,
@@ -71,6 +72,9 @@ impl Output {
                 &mut err,
             )?;
         }
+        if let Some(counts) = table.counters {
+            self.counters.get_or_insert_default().merge(counts);
+        }
         self.mc_files.extend(table.mc_files);
         if !table.rows.is_empty() {
             self.rows.push(table.rows);
@@ -120,30 +124,16 @@ impl Output {
             io::copy(&mut std::fs::File::open(path)?, &mut out)?;
         }
         if json {
-            writeln!(out, "]}}")?;
+            out.write_all(b"]")?;
+            if let Some(counts) = self.counters {
+                write!(out, r#","phase_counters":{}"#, counts.json())?;
+            }
+            writeln!(out, "}}")?;
+        } else if let Some(counts) = self.counters {
+            eprintln!("phase_counters={}", counts.stderr_json());
         }
         Ok(out.flush()?)
     }
-}
-
-// A CLI process runs one command. For structured MC rows, reserve the original
-// stdout for the result writer before any trial can load a native model.
-// OSDI display callbacks (and native stdio at process exit) then go to stderr.
-#[cfg(unix)]
-fn mc_output() -> io::Result<std::fs::File> {
-    use std::os::fd::{AsFd, AsRawFd};
-    unsafe extern "C" {
-        fn dup2(oldfd: i32, newfd: i32) -> i32;
-    }
-    let stdout = io::stdout();
-    stdout.lock().flush()?;
-    let result = stdout.as_fd().try_clone_to_owned()?;
-    // SAFETY: both descriptors are live standard streams. dup2 atomically
-    // replaces fd 1 while the owned duplicate keeps the result stream open.
-    if unsafe { dup2(io::stderr().as_raw_fd(), stdout.as_raw_fd()) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(result.into())
 }
 
 /// Stage scalar tables until every point has validated its schema. Reserve
@@ -153,8 +143,7 @@ pub(super) fn write_mc_tables(
     scalar_sweep: bool,
     build: impl FnOnce(&mut dyn FnMut(Table) -> Result<()>) -> Result<Vec<String>>,
 ) -> Result<()> {
-    #[cfg(unix)]
-    let writer = mc_output()?;
+    let writer = crate::result_output()?;
     let mut output = Output::default();
     // All scalar corners share one spool, so neither rows nor one path per
     // corner accumulate while we wait for the final schema check.
@@ -172,8 +161,6 @@ pub(super) fn write_mc_tables(
     if let Some(mut rows) = spool {
         rows.flush()?;
     }
-    #[cfg(not(unix))]
-    let writer = io::stdout().lock();
     output.finish(axes, json, path.into_iter(), writer)
 }
 
@@ -190,10 +177,7 @@ pub(super) fn run(
     budget: usize,
 ) -> Result<()> {
     let mismatch = super::mismatch(command);
-    #[cfg(unix)]
-    let mc_writer = (mismatch || command == "mc" && flags.contains_key("--analysis"))
-        .then(mc_output)
-        .transpose()?;
+    let writer = crate::result_output()?;
     let count = plan.template.point_count();
     let (outer, inner) = worker_counts(count, budget);
     let spool = (command == "mc")
@@ -205,6 +189,9 @@ pub(super) fn run(
     let point = |i, cache: &ModelCache| {
         let mut table = Table {
             json,
+            counters: flags
+                .contains_key("--phase-counters")
+                .then(PhaseCounters::default),
             ..Default::default()
         };
         let ledger = crate::front::DrawLedger::default();
@@ -269,11 +256,7 @@ pub(super) fn run(
     let envelope_files = envelope_dir
         .iter()
         .flat_map(|dir| (0..count).map(|i| dir.0.join(i.to_string())));
-    #[cfg(unix)]
-    if let Some(writer) = mc_writer {
-        return output.finish(axes, json, envelope_files, writer);
-    }
-    output.finish(axes, json, envelope_files, io::stdout().lock())
+    output.finish(axes, json, envelope_files, writer)
 }
 
 fn run_parallel(

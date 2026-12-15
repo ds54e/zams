@@ -1,10 +1,14 @@
 //! RF deck data after lexical parameter and terminal binding.
-use crate::{front::tokens, Result};
+use crate::{
+    front::{located_at, tokens},
+    Result,
+};
 use std::collections::{BTreeMap, BTreeSet};
-use zams_solve::{AcScale, AcSweep, CircuitBuilder};
+use zams_solve::{AcScale, AcSweep, CircuitBuilder, SourceLine};
 
 pub struct Port {
     pub name: String,
+    pub origin: Option<SourceLine>,
     pub pins: [String; 2],
     pub number: Option<usize>,
     pub z0: f64,
@@ -60,6 +64,8 @@ pub struct Deck {
     pub mixed_mode: bool,
     pub nports: Vec<crate::touchstone::Instance>,
     pub sweep: Option<AcSweep>,
+    pub sweep_origin: Option<SourceLine>,
+    pub noise_origin: Option<SourceLine>,
     pub hb: Option<(f64, usize)>,
     pub envlp: Option<EnvelopeCard>,
     pub match_harmonics: Vec<usize>,
@@ -106,10 +112,19 @@ impl Deck {
         Ok(())
     }
 
-    pub fn set_sweep(&mut self, sweep: AcSweep) -> Result<()> {
-        if self.sweep.replace(sweep).is_some() {
-            return Err("multiple SP analysis cards".into());
+    pub fn set_sweep(&mut self, sweep: AcSweep, origin: Option<SourceLine>) -> Result<()> {
+        if sweep.points as u64 > 1 << 53 {
+            return Err(located_at(
+                origin.as_ref(),
+                "SP sweep count exceeds the exactly representable range",
+            )
+            .into());
         }
+        if self.sweep.is_some() {
+            return Err(located_at(origin.as_ref(), "multiple SP analysis cards").into());
+        }
+        self.sweep = Some(sweep);
+        self.sweep_origin = origin;
         Ok(())
     }
 
@@ -117,42 +132,54 @@ impl Deck {
         let mut numbers = BTreeSet::new();
         let mut names = BTreeSet::new();
         for port in &self.ports {
+            let invalid = |message: String| located_at(port.origin.as_ref(), message);
+            if port.pins[0] == port.pins[1] {
+                return Err(invalid(format!(
+                    "{}: RF port requires distinct terminals",
+                    port.name
+                ))
+                .into());
+            }
             // Validate the card before an RF sweep replaces either termination.
             if !port.z0.is_finite()
                 || port.z0 <= 0.
                 || !port.z0.recip().is_finite()
                 || !(port.dc / port.z0).is_finite()
             {
-                return Err(format!(
+                return Err(invalid(format!(
                     "{}: invalid RF reference impedance or DC voltage",
                     port.name
-                )
+                ))
                 .into());
             }
             if !names.insert(port.name.as_str()) {
-                return Err(format!("duplicate RF port {}", port.name).into());
+                return Err(invalid(format!("duplicate RF port {}", port.name)).into());
             }
             if let Some(n) = port.number {
                 if !numbers.insert(n) || n == 0 || n > self.ports.len() {
-                    return Err(format!(
+                    return Err(invalid(format!(
                         "RF port numbers must be unique and in 1..={} ({} has {n})",
                         self.ports.len(),
                         port.name
-                    )
+                    ))
                     .into());
                 }
             }
         }
-        let selected: std::collections::BTreeMap<_, _> = self
-            .selection
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.as_str(), i))
-            .collect();
-        if selected.len() != self.selection.len()
-            || selected.keys().any(|name| !names.contains(name))
-        {
-            return Err("SP ports list contains a duplicate or unknown port".into());
+        let mut selected = BTreeMap::new();
+        for (i, name) in self.selection.iter().enumerate() {
+            let reason = if !names.contains(name.as_str()) {
+                "unknown"
+            } else if selected.insert(name.as_str(), i).is_some() {
+                "duplicate"
+            } else {
+                continue;
+            };
+            return Err(located_at(
+                self.sweep_origin.as_ref(),
+                format!("SP ports list contains {reason} port {name}"),
+            )
+            .into());
         }
         let mut unused = (1..=self.ports.len()).filter(|i| !numbers.contains(i));
         for p in &mut self.ports {
@@ -207,15 +234,34 @@ pub fn positive_integer(n: f64) -> Result<usize> {
     Ok(n as usize)
 }
 
+fn sweep_scale(scale: &str) -> Result<AcScale> {
+    match scale.to_ascii_lowercase().as_str() {
+        "lin" => Ok(AcScale::Lin),
+        "dec" => Ok(AcScale::Dec),
+        "oct" => Ok(AcScale::Oct),
+        _ => Err(format!("frequency sweep requires LIN, DEC or OCT, got {scale}").into()),
+    }
+}
+
+// Validate the effective sweep before building a grid or choosing a noise solver.
+pub(crate) fn check_frequencies(start: f64, stop: f64, explicit: &[f64]) -> Result<()> {
+    for hz in [start, stop].into_iter().chain(explicit.iter().copied()) {
+        if hz <= 0. || !hz.is_finite() {
+            return Err(format!("expected positive finite frequencies, got {hz} Hz").into());
+        }
+        if !(std::f64::consts::TAU * hz).is_finite() {
+            return Err(format!("angular frequency overflows at {hz:e} Hz").into());
+        }
+    }
+    if stop < start {
+        return Err(format!("stop frequency {stop} Hz is below start frequency {start} Hz").into());
+    }
+    Ok(())
+}
+
 pub fn sweep(scale: &str, count: f64, start: f64, stop: f64) -> Result<AcSweep> {
-    let scale = match scale.to_ascii_lowercase().as_str() {
-        "lin" => AcScale::Lin,
-        "dec" => AcScale::Dec,
-        "oct" => AcScale::Oct,
-        _ => return Err("frequency sweep requires LIN, DEC or OCT".into()),
-    };
     Ok(AcSweep {
-        scale,
+        scale: sweep_scale(scale)?,
         points: positive_integer(count)?,
         start,
         stop,
@@ -223,20 +269,60 @@ pub fn sweep(scale: &str, count: f64, start: f64, stop: f64) -> Result<AcSweep> 
 }
 
 pub fn voltage_nodes(probe: &str) -> Result<[String; 2]> {
-    let probe = probe.to_ascii_lowercase();
-    let nodes = probe
-        .strip_prefix("v(")
-        .and_then(|s| s.strip_suffix(')'))
-        .ok_or("expected V(out[,ref])")?;
-    let (p, n) = nodes.split_once(',').unwrap_or((nodes, "0"));
-    let pins = [p.trim(), n.trim()];
-    if pins
-        .iter()
-        .any(|s| s.is_empty() || s.contains([',', '(', ')']) || s.contains(char::is_whitespace))
-    {
-        return Err("expected V(out[,ref])".into());
+    let probe = probe.trim();
+    if !probe.starts_with("v(") && !probe.starts_with("V(") {
+        return Err(format!("expected V(out[,ref]), got {probe:?}").into());
     }
-    Ok(pins.map(str::to_owned))
+    let (p, n) = crate::deck::voltage_terminals(probe)?;
+    Ok([p, n.unwrap_or("0")].map(str::to_ascii_lowercase))
+}
+
+// Check the original probe before native tokenization discards empty terminals.
+// Leave the card intact for scoped parameter evaluation and path qualification.
+pub fn check_noise_card(args: &str) -> Result<()> {
+    const OUTPUT: &str = "expected .noise output V(out) or V(out,ref)";
+    const INPUT: &str =
+        ".noise: missing input source (expected an independent voltage or current source)";
+    const SWEEP: &str = "expected .noise sweep LIN|DEC|OCT count start stop";
+    let args = args.strip_prefix(['v', 'V']).ok_or(OUTPUT)?.trim_start();
+    let (nodes, tail) = args
+        .strip_prefix('(')
+        .and_then(|s| s.split_once(')'))
+        .ok_or(OUTPUT)?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) && !tail.starts_with(',') {
+        return Err(OUTPUT.into());
+    }
+    crate::deck::probe::arguments(&nodes.replace('\t', " "), false)
+        .map_err(|e| format!("{OUTPUT}: {e}"))?;
+    let fields = crate::front::comma_fields(tail).map_err(|e| format!("{SWEEP}: {e}"))?;
+    let (input, rest) = fields.split_first().ok_or(INPUT)?;
+    if sweep_scale(input).is_ok() && !rest.first().is_some_and(|s| sweep_scale(s).is_ok()) {
+        return Err(INPUT.into());
+    }
+    let [scale, values @ ..] = rest else {
+        return Err(SWEEP.into());
+    };
+    let scale = sweep_scale(scale).map_err(|e| format!(".noise {e}"))?;
+    if values.len() < 3 {
+        return Err(SWEEP.into());
+    }
+    // Give literals field-specific diagnostics. The native reader also accepts
+    // expressions spanning multiple fields, and evaluates them at each point.
+    if let [count, start, stop] = values {
+        let literal = |s: &str| s.parse::<f64>().or_else(|_| crate::expr::scalar(s));
+        if let Ok(n) = literal(count) {
+            let what = match scale {
+                AcScale::Dec => "points per decade",
+                AcScale::Oct => "points per octave",
+                AcScale::Lin => "point count",
+            };
+            positive_integer(n).map_err(|e| format!(".noise {what}: {e}"))?;
+        }
+        if let (Ok(start), Ok(stop)) = (literal(start), literal(stop)) {
+            check_frequencies(start, stop, &[]).map_err(|e| format!(".noise sweep: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub struct HbCard<'a> {
@@ -317,10 +403,11 @@ pub fn noise_selector(value: f64) -> Result<bool> {
 }
 
 pub fn spice_sweep_fields(args: &str) -> Result<SpiceSweep<'_>> {
-    let fields = tokens(args)?;
+    let fields = crate::front::comma_fields(args)?;
     let [scale, count, start, stop, rest @ ..] = fields.as_slice() else {
         return Err("expected .sp LIN|DEC|OCT count start stop".into());
     };
+    sweep_scale(scale).map_err(|e| format!("SP {e}"))?;
     let (rest, mixed) = match rest {
         [flags @ .., mode, "=", value] if mode.eq_ignore_ascii_case("mode") => (
             flags,
@@ -335,7 +422,7 @@ pub fn spice_sweep_fields(args: &str) -> Result<SpiceSweep<'_>> {
     let noise = match rest {
         [] => None,
         [flag] => Some(*flag),
-        _ => return Err("expected .sp scale count start stop [0|1]".into()),
+        _ => return Err("expected .sp scale count start stop [0|1] [mode=ss|mm]".into()),
     };
     Ok(SpiceSweep {
         scale,
@@ -355,11 +442,15 @@ pub fn spice_sweep(
     Ok((
         sweep(
             fields.scale,
-            eval(fields.count)?,
-            eval(fields.start)?,
-            eval(fields.stop)?,
-        )?,
-        fields.noise.map(|s| noise_selector(eval(s)?)).transpose()?,
+            eval(fields.count).map_err(|e| format!("SP count: {e}"))?,
+            eval(fields.start).map_err(|e| format!("SP start: {e}"))?,
+            eval(fields.stop).map_err(|e| format!("SP stop: {e}"))?,
+        )
+        .map_err(|e| format!("SP sweep count: {e}"))?,
+        fields
+            .noise
+            .map(|s| noise_selector(eval(s).map_err(|e| format!("SP noise selector: {e}"))?))
+            .transpose()?,
         fields.mixed,
     ))
 }
@@ -371,11 +462,32 @@ pub struct SpicePort<'a> {
     pub dc: &'a str,
 }
 
+// Fold aliases before duplicate detection in both front ends.
+pub fn port_parameter(key: &str) -> String {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "port" | "portnum" => "num".into(),
+        "z0" => "r".into(),
+        _ => lower,
+    }
+}
+
 pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'a>> {
     let t = crate::front::comma_fields(args)?;
-    let [p, n, fields @ ..] = &t[..] else {
-        return Err(format!("{name} requires two port terminals").into());
+    let (pins, fields) = match t.as_slice() {
+        [group, fields @ ..] if group.starts_with('(') && group.ends_with(')') => {
+            let mut pins = crate::front::terminal_fields(group);
+            let (Some(p), Some(n), None) = (pins.next(), pins.next(), pins.next()) else {
+                return Err(format!("{name} requires two port terminals").into());
+            };
+            ([p, n], fields)
+        }
+        [p, n, fields @ ..] if !p.starts_with('(') && !n.starts_with('(') => ([*p, *n], fields),
+        _ => return Err(format!("{name} requires two port terminals").into()),
     };
+    if pins.iter().any(|pin| pin.contains('=')) || fields.first() == Some(&"=") {
+        return Err(format!("{name} requires two port terminals before parameters").into());
+    }
     let npos = fields
         .iter()
         .enumerate()
@@ -417,10 +529,11 @@ pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'
         };
         let (&expr, tail) = tail
             .split_first()
-            .ok_or("missing RF port parameter value")?;
-        let slot = match key.to_ascii_lowercase().as_str() {
-            "port" | "num" | "portnum" => &mut number,
-            "z0" | "r" => &mut z0,
+            .filter(|(value, rest)| **value != "=" && rest.first() != Some(&"="))
+            .ok_or_else(|| format!("{name}: missing RF port parameter value for {key}"))?;
+        let slot = match port_parameter(key).as_str() {
+            "num" => &mut number,
+            "r" => &mut z0,
             "dc" => &mut dc,
             _ => return Err(format!("{name}: unsupported port parameter {key}").into()),
         };
@@ -430,10 +543,10 @@ pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'
         rest = tail;
     }
     Ok(SpicePort {
-        pins: [p, n],
+        pins,
         number: number.or_else(|| {
             name.strip_prefix(['p', 'P'])
-                .filter(|s| s.parse::<usize>().is_ok())
+                .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
         }),
         z0: z0.unwrap_or("50"),
         dc: dc.unwrap_or("0"),
@@ -448,13 +561,15 @@ pub fn spice_port(
     let fields = spice_port_fields(name, args)?;
     Ok(Port {
         name: name.into(),
+        origin: None,
         pins: fields.pins.map(str::to_owned),
         number: fields
             .number
             .map(|s| positive_integer(eval("num", s)?))
-            .transpose()?,
-        z0: eval("z0", fields.z0)?,
-        dc: eval("dc", fields.dc)?,
+            .transpose()
+            .map_err(|e| format!("{name}: RF port number: {e}"))?,
+        z0: eval("z0", fields.z0).map_err(|e| format!("{name}: RF port z0: {e}"))?,
+        dc: eval("dc", fields.dc).map_err(|e| format!("{name}: RF port dc: {e}"))?,
     })
 }
 

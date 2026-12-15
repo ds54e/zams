@@ -1,15 +1,5 @@
 // Include after the device-specific definitions.
-uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=OSDI_VERSION_MINOR_CURR;
-uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor);
-#ifdef VERSION_04
-#define DESCRIPTOR_COUNT 2
-#else
-#define DESCRIPTOR_COUNT 1
-#endif
-uint32_t OSDI_NUM_DESCRIPTORS=DESCRIPTOR_COUNT;
-OsdiDescriptor OSDI_DESCRIPTORS[DESCRIPTOR_COUNT];
-
-__attribute__((constructor)) static void descriptor_init(void) {
+static OsdiDescriptor make_descriptor(void) {
     for (size_t k=0;k<N;k++) {
         nodes[k]=(OsdiNode){.name=node_names[k],.units="V",.residual_units="A",
             .resist_residual_off=OFF(f)+8*k,.react_residual_off=OFF(q)+8*k,
@@ -58,6 +48,22 @@ __attribute__((constructor)) static void descriptor_init(void) {
 #ifdef NULL_EVAL
     d.eval=NULL;
 #endif
+    return d;
+}
+
+#ifndef CUSTOM_DESCRIPTORS
+uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=OSDI_VERSION_MINOR_CURR;
+uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor);
+#ifdef VERSION_04
+#define DESCRIPTOR_COUNT 2
+#else
+#define DESCRIPTOR_COUNT 1
+#endif
+uint32_t OSDI_NUM_DESCRIPTORS=DESCRIPTOR_COUNT;
+OsdiDescriptor OSDI_DESCRIPTORS[DESCRIPTOR_COUNT];
+
+__attribute__((constructor)) static void descriptor_init(void) {
+    OsdiDescriptor d=make_descriptor();
 #ifdef WRONG_SIZE
     OSDI_DESCRIPTOR_SIZE--;
 #endif
@@ -67,6 +73,7 @@ __attribute__((constructor)) static void descriptor_init(void) {
     OSDI_DESCRIPTORS[1]=d;
 #endif
 }
+#endif
 
 #ifdef REPORT_SNAPSHOT_FIELDS
 int main(void) {

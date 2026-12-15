@@ -4,6 +4,13 @@ use crate::library::invalid;
 use crate::{OsdiArena, OsdiStateSnapshot, Result, SlotClass};
 use std::collections::BTreeMap;
 
+#[derive(Default, Clone)]
+pub(super) struct ChargeRow {
+    electrical: bool,
+    other: bool,
+    charge: f64,
+}
+
 struct FrozenRhs {
     resist: [Vec<f64>; 2],
     charge: Option<[Vec<f64>; 2]>,
@@ -86,12 +93,19 @@ impl OsdiArena {
                     }
                 }
             }
+            let mut charge_rows = Vec::new();
             for bias in biases {
                 self.restore(&start)?;
                 let transfer = self.psp_noise_transfer(&bias)?;
                 for analysis in [ANALYSIS_DC | ANALYSIS_STATIC, ANALYSIS_TRAN] {
                     self.restore(&start)?;
-                    self.check_jacobians(&bias, &start, analysis, transfer.as_ref())?;
+                    self.check_jacobians(
+                        &bias,
+                        &start,
+                        analysis,
+                        transfer.as_ref(),
+                        &mut charge_rows,
+                    )?;
                 }
                 if self.scatter().terminal_columns.len() == n {
                     self.restore(&start)?;
@@ -127,15 +141,15 @@ impl OsdiArena {
     fn residual_with_ground(&self, reactive: bool) -> &[f64] {
         &self
             .storage
-            .values(self.layout.residual[usize::from(reactive)])[..=self.active_nodes()]
+            .values(self.model().layout.residual[usize::from(reactive)])[..=self.active_nodes()]
     }
     // A tied/grounded row can also contain heat or an algebraic constraint.
     // In that case recover just its electrical contributions from the ABI's
     // declared reactive residual slots. Ordinary rows use the loaded residual.
-    pub(super) fn check_total_charge(&self) -> Result<()> {
+    pub(super) fn check_total_charge(&self, rows: &mut Vec<ChargeRow>) -> Result<()> {
         let n = self.active_nodes();
-        let mut electrical = vec![false; n + 1];
-        let mut other = electrical.clone();
+        rows.clear();
+        rows.resize(n + 1, ChargeRow::default());
         for (&node, &is_electrical) in self
             .scatter()
             .node_mapping
@@ -144,16 +158,15 @@ impl OsdiArena {
         {
             let row = if node == GROUND { n } else { node as usize };
             if is_electrical {
-                electrical[row] = true;
+                rows[row].electrical = true;
             } else {
-                other[row] = true;
+                rows[row].other = true;
             }
         }
 
-        let mut q = self.residual_with_ground(true).to_vec();
-        for (row, value) in q.iter_mut().enumerate() {
-            if other[row] {
-                *value = 0.;
+        for (row, &value) in rows.iter_mut().zip(self.residual_with_ground(true)) {
+            if !row.other {
+                row.charge = value;
             }
         }
         let m = self.model();
@@ -164,19 +177,13 @@ impl OsdiArena {
                 slot as usize
             };
             let offset = m.charge_offsets[i];
-            if other[row] && m.electrical[i] && offset != u32::MAX {
+            if rows[row].other && m.electrical[i] && offset != u32::MAX {
                 // Model::read checks the extent and alignment of every offset.
-                q[row] += unsafe {
-                    self.storage
-                        .ptr::<f64>(self.layout.inst + offset as usize)
-                        .read()
-                };
+                rows[row].charge += unsafe { self.storage.ptr::<f64>(offset as usize).read() };
             }
         }
         balance(
-            q.iter()
-                .zip(&electrical)
-                .filter_map(|(&q, &keep)| keep.then_some(q)),
+            rows.iter().filter_map(|r| r.electrical.then_some(r.charge)),
             "charge",
         )
     }
@@ -286,6 +293,7 @@ impl OsdiArena {
         start: &OsdiStateSnapshot,
         analysis: u32,
         psp_transfer: Option<&(usize, Vec<f64>)>,
+        charge_rows: &mut Vec<ChargeRow>,
     ) -> Result<()> {
         let n = bias.len();
         // The last row accumulates current and charge returned to circuit ground.
@@ -311,7 +319,7 @@ impl OsdiArena {
         if nominal.iter().flatten().any(|v| !v.is_finite()) {
             return Err(invalid("nonfinite residual at qualification bias"));
         }
-        self.check_total_charge()?;
+        self.check_total_charge(charge_rows)?;
         let mut trial = bias.to_vec();
         for (col, entries) in columns.iter().enumerate() {
             let mut jac = vec![[0.; 2]; n + 1];

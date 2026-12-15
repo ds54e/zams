@@ -28,8 +28,8 @@ pub struct PurityReport {
     pub max_col_sum: f64,
 }
 
-fn bits(out: &InstanceEvalOutput<'_>) -> Vec<u64> {
-    let mut words = Vec::new();
+fn write_bits(out: &InstanceEvalOutput<'_>, words: &mut Vec<u64>) {
+    words.clear();
     for v in [
         out.f,
         out.q,
@@ -42,7 +42,6 @@ fn bits(out: &InstanceEvalOutput<'_>) -> Vec<u64> {
     }
     words.push(out.limited as u64);
     words.push(out.bound_step.map_or(u64::MAX, f64::to_bits));
-    words
 }
 
 pub(crate) fn conservation(scatter: &ScatterMap, jq: &[f64], rel_tol: f64) -> (bool, f64) {
@@ -124,18 +123,35 @@ impl PurityReport {
             let mut unlimited_pure = false;
             let mut charge_conserved = true;
             let mut max_col_sum = 0.0_f64;
-            let mut sample = |arena: &mut OsdiArena, v: &[f64], time, flags| -> Result<Vec<u64>> {
+            // Full evaluations have four node vectors, two Jacobians and two scalar words.
+            let words = 4 * arena.active_nodes() + 2 * arena.scatter().jacobian.len() + 2;
+            let digest = || Vec::with_capacity(words);
+            let mut sequence = [digest(), digest(), digest()];
+            let mut saved = [digest(), digest(), digest()];
+            let mut reference = digest();
+            let mut scratch = digest();
+            let mut state_a = vec![0.0; num_states];
+            let mut sample = |arena: &mut OsdiArena,
+                              v: &[f64],
+                              time,
+                              flags,
+                              dst: Option<&mut Vec<u64>>|
+             -> Result<()> {
                 let out = arena.eval(v, time, flags)?;
                 let (ok, sum) = conservation(out.scatter, out.jq, rel_tol);
                 charge_conserved &= ok;
                 max_col_sum = max_col_sum.max(sum);
-                Ok(bits(&out))
+                if let Some(dst) = dst {
+                    write_bits(&out, dst);
+                }
+                Ok(())
             };
             for limit in [0, ENABLE_LIM] {
                 let mut repeats = true;
                 let mut independent_of_bias_history = true;
-                let mut independent_of_time = true;
-                let mut first_tran = None;
+                // Declared abstime use may only affect outputs outside the probe window.
+                let mut independent_of_time = !arena.model_uses_abstime();
+                let mut first_tran_time = None;
                 for (mode, time) in [
                     (ANALYSIS_DC, 0.0),
                     (ANALYSIS_TRAN, 1e-9),
@@ -143,9 +159,11 @@ impl PurityReport {
                 ] {
                     let flags = mode | limit;
                     arena.restore(&start)?;
-                    let at_a = sample(arena, a, time, flags)?;
-                    let state_a = arena.state_values().to_vec();
-                    let at_b = sample(arena, b, time, flags)?;
+                    sample(arena, a, time, flags, Some(&mut sequence[0]))?;
+                    if limit != 0 {
+                        state_a.copy_from_slice(arena.state_values());
+                    }
+                    sample(arena, b, time, flags, Some(&mut sequence[1]))?;
                     if limit != 0 {
                         // B can change the next Newton iterate's limiter input
                         // even when this particular return bias needs no clamp.
@@ -154,57 +172,63 @@ impl PurityReport {
                             .zip(arena.state_values())
                             .all(|(a, b)| a.to_bits() == b.to_bits());
                     }
-                    let back_at_a = sample(arena, a, time, flags)?;
-                    independent_of_bias_history &= back_at_a == at_a;
+                    sample(arena, a, time, flags, Some(&mut sequence[2]))?;
+                    independent_of_bias_history &= sequence[2] == sequence[0];
 
-                    let sequence = [at_a, at_b, back_at_a];
                     arena.restore(&start)?;
                     for (bias, expected) in [a, b, a].into_iter().zip(&sequence) {
-                        snapshot_replays &= sample(arena, bias, time, flags)? == *expected;
+                        sample(arena, bias, time, flags, Some(&mut scratch))?;
+                        snapshot_replays &= scratch == *expected;
                     }
                     if limit == 0 {
                         // Newton visits can write private data even if SAMPLE
                         // never writes it and the limited outputs are repeatable.
                         arena.restore(&start)?;
-                        sample(arena, a, time, mode | ENABLE_LIM)?;
-                        sample(arena, b, time, mode | ENABLE_LIM)?;
-                        independent_of_bias_history &= sample(arena, a, time, mode)? == sequence[0];
+                        sample(arena, a, time, mode | ENABLE_LIM, None)?;
+                        sample(arena, b, time, mode | ENABLE_LIM, None)?;
+                        sample(arena, a, time, mode, Some(&mut scratch))?;
+                        independent_of_bias_history &= scratch == sequence[0];
                     }
                     // History may only show up while conducting at B.
                     arena.restore(&start)?;
-                    let first_b = sample(arena, b, time, flags)?;
+                    sample(arena, b, time, flags, Some(&mut reference))?;
                     if limit == 0 {
-                        independent_of_bias_history &= first_b == sequence[1];
+                        independent_of_bias_history &= reference == sequence[1];
                     } else {
                         // Hold limiter inputs fixed to isolate private history.
                         arena.restore_state_values(start.state_values());
                     }
-                    repeats &= sample(arena, b, time, flags)? == first_b;
+                    sample(arena, b, time, flags, Some(&mut scratch))?;
+                    repeats &= scratch == reference;
                     if limit == 0 {
                         arena.restore(&start)?;
-                        sample(arena, b, time, mode | ENABLE_LIM)?;
-                        independent_of_bias_history &= sample(arena, b, time, mode)? == first_b;
+                        sample(arena, b, time, mode | ENABLE_LIM, None)?;
+                        sample(arena, b, time, mode, Some(&mut scratch))?;
+                        independent_of_bias_history &= scratch == reference;
                     }
                     arena.restore(&start)?;
-                    sample(arena, a, time, flags)?;
-                    let repeated_a = sample(arena, a, time, flags)?;
-                    repeats &= repeated_a == sequence[0];
+                    sample(arena, a, time, flags, None)?;
+                    sample(arena, a, time, flags, Some(&mut scratch))?;
+                    repeats &= scratch == sequence[0];
 
                     if mode == ANALYSIS_TRAN {
-                        if let Some((first_time, first)) = &first_tran {
-                            independent_of_time &= *first == sequence;
+                        if let Some(first_time) = first_tran_time {
+                            independent_of_time &= saved == sequence;
                             // Compare two visits to A with and without an advance
                             // in time. A model can update history only on a time step.
-                            let mut step = |arena: &mut OsdiArena| -> Result<_> {
-                                arena.restore(&start)?;
-                                sample(arena, a, *first_time, flags)?;
-                                sample(arena, a, time, flags)
-                            };
-                            let advanced_a = step(arena)?;
-                            independent_of_time &= advanced_a == repeated_a;
-                            snapshot_replays &= step(arena)? == advanced_a;
+                            let mut step =
+                                |arena: &mut OsdiArena, dst: &mut Vec<u64>| -> Result<()> {
+                                    arena.restore(&start)?;
+                                    sample(arena, a, first_time, flags, None)?;
+                                    sample(arena, a, time, flags, Some(dst))
+                                };
+                            step(arena, &mut reference)?;
+                            independent_of_time &= reference == scratch;
+                            step(arena, &mut scratch)?;
+                            snapshot_replays &= scratch == reference;
                         } else {
-                            first_tran = Some((time, sequence));
+                            first_tran_time = Some(time);
+                            std::mem::swap(&mut saved, &mut sequence);
                         }
                     }
                 }
@@ -216,21 +240,16 @@ impl PurityReport {
                 time_independent &= independent_of_time;
             }
             arena.restore(&start)?;
-            let seq = |arena: &mut OsdiArena| -> Result<Vec<Vec<u64>>> {
-                [a, b, a]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        Ok(bits(&arena.eval(
-                            v,
-                            0.0,
-                            ANALYSIS_DC | ENABLE_LIM | if i == 0 { INIT_LIM } else { 0 },
-                        )?))
-                    })
-                    .collect()
+            let seq = |arena: &mut OsdiArena, dst: &mut [Vec<u64>; 3]| -> Result<()> {
+                for (i, v) in [a, b, a].into_iter().enumerate() {
+                    let flags = ANALYSIS_DC | ENABLE_LIM | if i == 0 { INIT_LIM } else { 0 };
+                    write_bits(&arena.eval(v, 0.0, flags)?, &mut dst[i]);
+                }
+                Ok(())
             };
-            let first = seq(arena)?;
-            let limiter_replays = seq(arena)? == first;
+            seq(arena, &mut saved)?;
+            seq(arena, &mut sequence)?;
+            let limiter_replays = sequence == saved;
             let reason = [
                 (time_independent, "transient time dependence"),
                 (repeatable, "repeated bias"),
@@ -263,5 +282,91 @@ impl PurityReport {
         })();
         arena.restore(&start)?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InstanceBuilder, OsdiLibrary, ParamScope, mock};
+
+    fn fixture(source: &str, flags: &[&str], model: &str) -> InstanceBuilder {
+        let dir = mock::build_dir();
+        mock::gcc(&dir, source, "purity", flags, true);
+        // SAFETY: these audited fixtures use scalar state and descriptor-declared pointers.
+        let lib = unsafe { OsdiLibrary::load(dir.join("purity.osdi")) }.unwrap();
+        lib.instance(model).unwrap()
+    }
+
+    const PURE: PurityReport = PurityReport {
+        purity: Purity::Pure,
+        num_states: 0,
+        gauge_slots: Vec::new(),
+        time_independent: true,
+        repeatable: true,
+        bias_independent: true,
+        unlimited_pure: true,
+        snapshot_replays: true,
+        limiter_replays: true,
+        charge_conserved: true,
+        max_col_sum: 0.0,
+    };
+
+    #[test]
+    fn pure_resistor_report() {
+        let mut arena = fixture("mock_resistor.c", &[], "resistor")
+            .setup(300., &[0, 1], 2)
+            .unwrap();
+        let report = PurityReport::probe_at(&mut arena, &[0., 0.], &[1., 0.], 1e-9).unwrap();
+        assert_eq!(report, PURE);
+    }
+
+    #[test]
+    fn stateful_mos_report() {
+        let mut builder = fixture("mock_mos4.c", &[], "mos4");
+        builder
+            .set_int_param(ParamScope::Instance, "stateful_mode", 1)
+            .unwrap();
+        let mut arena = builder.setup(300., &[0, 1, 2, 3], 4).unwrap();
+        let report =
+            PurityReport::probe_at(&mut arena, &[0.; 4], &[0.5, 1., 0., 0.], 1e-9).unwrap();
+        assert_eq!(
+            report,
+            PurityReport {
+                purity: Purity::Stateful {
+                    reason: "repeated bias, A after B, limiter replay".into(),
+                },
+                num_states: 1,
+                repeatable: false,
+                bias_independent: false,
+                unlimited_pure: false,
+                limiter_replays: false,
+                ..PURE
+            }
+        );
+    }
+
+    #[test]
+    fn declared_abstime_outside_probe_window_report() {
+        let mut arena = fixture(
+            "mock_compat.c",
+            &["-DMINOR=4", "-DSTRIDE=352", "-DFLAGS=1"],
+            "resistor_2",
+        )
+        .setup(300., &[0, 1], 2)
+        .unwrap();
+        assert!(arena.model_uses_abstime());
+        let report = PurityReport::probe_at(&mut arena, &[0., 0.], &[1., 0.], 1e-9).unwrap();
+        assert_eq!(
+            report,
+            PurityReport {
+                purity: Purity::Stateful {
+                    reason: "transient time dependence".into(),
+                },
+                time_independent: false,
+                unlimited_pure: false,
+                ..PURE
+            }
+        );
     }
 }

@@ -5,8 +5,8 @@ use super::{
     fields,
     front::{device_header, top_masters, DeviceHeader, Params},
     input::{Flat, Line, Section},
-    located, split,
-    sweep::ScopeDepth,
+    located, parameters, split,
+    sweep::{self, ScopeDepth},
 };
 use crate::Result;
 use std::{
@@ -27,18 +27,20 @@ impl Chunk {
             lines: vec![line],
         }
     }
-    fn origin(&self) -> &SourceLine {
-        self.section
-            .as_ref()
-            .map_or_else(|| &self.lines[0].origin, |s| &s.origin)
-    }
 }
 
-fn chunks(flat: Flat) -> Vec<Chunk> {
+fn chunks(flat: Flat) -> Result<Vec<Chunk>> {
+    let count = flat.lines.len();
     let mut chunks = Vec::new();
     let mut lines = flat.lines.into_iter();
     let mut index = 0;
     for section in flat.sections {
+        if section.span.start < index
+            || section.span.end < section.span.start
+            || section.span.end > count
+        {
+            return Err(format!("{}: invalid alter section range", section.origin).into());
+        }
         chunks.extend(
             lines
                 .by_ref()
@@ -52,12 +54,15 @@ fn chunks(flat: Flat) -> Vec<Chunk> {
         });
     }
     chunks.extend(lines.map(Chunk::card));
-    chunks
+    Ok(chunks)
 }
 
 fn statement(line: &Line) -> (&str, &str) {
     let (name, tail) = split(&line.text);
-    if line.spice || matches!(name, "model" | "subckt" | "ends" | "parameters" | "global") {
+    if line.spice
+        || super::is_parameters(&line.text)
+        || matches!(name, "model" | "subckt" | "ends" | "global")
+    {
         return ("", "");
     }
     let (kind, args) = split(tail);
@@ -68,12 +73,17 @@ fn statement(line: &Line) -> (&str, &str) {
         return ("altergroup", &tail["altergroup".len()..]);
     }
     let arg = tail.split(|c: char| c.is_whitespace() || c == '=').next();
-    if (name == "alter" && matches!(arg, Some("param" | "dev" | "mod" | "value")))
-        || (name == "altergroup" && tail.starts_with('{'))
-        || name == "altergroup{"
+    if (name == "alter"
+        && (tail.is_empty() || matches!(arg, Some("param" | "dev" | "mod" | "value"))))
+        || (name == "altergroup" && (tail.is_empty() || tail.starts_with('{')))
     {
-        let kind = name.trim_end_matches('{');
-        return (kind, line.text[kind.len()..].trim());
+        return (name, tail);
+    }
+    if name == "altergroup{" {
+        return (
+            "altergroup",
+            line.text.trim_start().trim_start_matches("altergroup"),
+        );
     }
     ("", "")
 }
@@ -134,20 +144,31 @@ fn is_four(line: &Line) -> bool {
 #[derive(Default)]
 struct EpochScope {
     depth: ScopeDepth,
-    in_sweep: bool,
+    sweep: Option<(SourceLine, bool)>,
     cells: BTreeSet<String>,
 }
 
 impl EpochScope {
-    fn take_analysis(&mut self, line: &Line) -> bool {
+    fn take_analysis(&mut self, line: &Line) -> Result<bool> {
         let top = self.depth.top_level(line);
-        let sweep = self.in_sweep
-            || (top
-                && !line.spice
-                && split(split(&line.text).1).0 == "sweep"
-                && line.text.ends_with('{'));
-        self.in_sweep = sweep && !self.depth.is_top();
-        sweep || (top && (is_four(line) || analysis(line, &self.cells).is_some()))
+        if let Some((open, saw_card)) = &mut self.sweep {
+            if !line.spice && line.text == "}" {
+                if !*saw_card {
+                    return Err(format!("{open}: empty Spectre sweep block").into());
+                }
+                self.sweep = None;
+            } else {
+                // Check block structure even when this epoch will be filtered.
+                sweep::child_analysis(line)?;
+                *saw_card = true;
+            }
+            return Ok(true);
+        }
+        if top && sweep::header(line).is_some() {
+            self.sweep = Some((line.origin.clone(), false));
+            return Ok(true);
+        }
+        Ok(top && (is_four(line) || analysis(line, &self.cells).is_some()))
     }
 }
 
@@ -159,30 +180,30 @@ pub(super) fn epochs(
 ) -> Result<()> {
     let structural = !flat.conditions.path.is_empty();
     let mut state = Vec::new();
-    let mut steps = vec![Step::default()];
+    let mut steps = Vec::new();
+    let mut step = Step::default();
     let mut group = None::<SourceLine>;
     let mut scope = EpochScope {
         cells: top_masters(&flat.lines)?,
         ..Default::default()
     };
-    if structural {
-        let mut depth = ScopeDepth::default();
-        for line in &flat.lines {
-            // SPICE grid coordinates are bound after structural selection.
-            // Only native sweep rows are available when replaying an epoch.
-            if depth.top_level(line)
-                && line.spice
-                && split(&line.text).0.eq_ignore_ascii_case(".step")
-            {
-                return Err(format!(
-                    "{}: .step with structural if and alter is unsupported, use Spectre sweep",
-                    line.origin
-                )
-                .into());
-            }
+    for line in &flat.lines {
+        if !line.spice || !split(&line.text).0.eq_ignore_ascii_case(".step") {
+            continue;
+        }
+        // Only native sweep rows are available when replaying an epoch.
+        if structural {
+            return Err(format!(
+                "{}: .step with structural if and alter is unsupported, use Spectre sweep",
+                line.origin
+            )
+            .into());
+        }
+        if crate::front::is_alter_step(&line.text) {
+            return Err(format!("{}: the alter sweep axis is already in use", line.origin).into());
         }
     }
-    for mut chunk in chunks(flat) {
+    for mut chunk in chunks(flat)? {
         if let Some(line) = chunk
             .lines
             .iter()
@@ -194,23 +215,24 @@ pub(super) fn epochs(
             )
             .into());
         }
-        if chunk.section.is_some() {
+        if let Some(section) = &chunk.section {
             if let Some(line) = chunk.lines.iter().find(|l| is_alter(l)) {
                 return Err(format!("{}: alter inside a selected section", line.origin).into());
             }
             if group.is_some() {
-                steps.last_mut().unwrap().changes.push(chunk);
-            } else if steps.len() == 1 || scope.in_sweep {
+                step.changes.push(chunk);
+            } else if steps.is_empty() || scope.sweep.is_some() {
                 if !scope.depth.is_top() {
                     chunk.section = None;
                 }
-                let (analyses, declarations) = chunk
-                    .lines
-                    .into_iter()
-                    .partition::<Vec<_>, _>(|line| scope.take_analysis(line));
-                steps.last_mut().unwrap().analyses.extend(analyses);
-                chunk.lines = declarations;
-                if steps.len() == 1 {
+                for line in std::mem::take(&mut chunk.lines) {
+                    if scope.take_analysis(&line)? {
+                        step.analyses.push(line);
+                    } else {
+                        chunk.lines.push(line);
+                    }
+                }
+                if steps.is_empty() {
                     state.push(chunk);
                 } else if let Some(line) = chunk.lines.first() {
                     return Err(format!(
@@ -221,12 +243,12 @@ pub(super) fn epochs(
                 }
             } else {
                 return Err(
-                    format!("{}: section switch requires an altergroup", chunk.origin()).into(),
+                    format!("{}: section switch requires an altergroup", section.origin).into(),
                 );
             }
             continue;
         }
-        let line = &chunk.lines[0];
+        let line = chunk.lines.first().ok_or("missing Spectre alter card")?;
         let (kind, args) = statement(line);
         if matches!(kind, "alter" | "altergroup") {
             if group.is_some() || !scope.depth.is_top() {
@@ -234,7 +256,7 @@ pub(super) fn epochs(
                     format!("{}: nested Spectre {kind} requires top level", line.origin).into(),
                 );
             }
-            let mut step = Step::default();
+            steps.push(std::mem::take(&mut step));
             if kind == "altergroup" {
                 if args != "{" {
                     return Err(format!("{}: expected altergroup {{", line.origin).into());
@@ -243,9 +265,14 @@ pub(super) fn epochs(
             } else {
                 step.changes.push(chunk);
             }
-            steps.push(step);
         } else if let Some(open) = &group {
-            let step = steps.last_mut().unwrap();
+            if sweep::header(line).is_some() {
+                return Err(format!(
+                    "{}: sweep requires the top level, outside altergroup",
+                    line.origin
+                )
+                .into());
+            }
             if !line.spice && line.text == "}" {
                 if step.changes.is_empty() {
                     return Err(format!("{open}: empty Spectre altergroup").into());
@@ -254,10 +281,12 @@ pub(super) fn epochs(
             } else {
                 step.changes.push(chunk);
             }
-        } else if scope.take_analysis(line) {
-            steps.last_mut().unwrap().analyses.append(&mut chunk.lines);
-        } else if steps.len() == 1 {
+        } else if scope.take_analysis(line)? {
+            step.analyses.append(&mut chunk.lines);
+        } else if steps.is_empty() {
             state.push(chunk);
+        } else if line.spice && split(&line.text).0.eq_ignore_ascii_case(".step") {
+            return Err(format!("{}: .step must precede Spectre alter statements, use a sweep block for an individual epoch", line.origin).into());
         } else {
             return Err(format!(
                 "{}: expected analysis or alter after a Spectre overlay",
@@ -269,6 +298,14 @@ pub(super) fn epochs(
     if let Some(open) = group {
         return Err(format!("{open}: unclosed Spectre altergroup").into());
     }
+    if let Some((open, _)) = scope.sweep {
+        return Err(format!("{open}: missing closing brace for sweep").into());
+    }
+    steps.push(step);
+    let base_analyses = steps
+        .first()
+        .map(|s| s.analyses.clone())
+        .unwrap_or_default();
     // Slots stay stable as overlays append declarations or replace a whole chunk.
     // Two base occurrences of the same library make a later switch ambiguous.
     let mut slots = BTreeMap::new();
@@ -286,7 +323,6 @@ pub(super) fn epochs(
         .skip(1)
         .flat_map(|step| &step.analyses)
         .any(|line| !is_four(line));
-    let base_analyses = steps[0].analyses.clone();
     // Keep parameter and options overlays for structural re-selection. Copying
     // the entire environment would leak defaults from the original branch.
     let mut overrides = Vec::new();
@@ -297,17 +333,17 @@ pub(super) fn epochs(
             break;
         }
         for change in step.changes {
-            if change.section.is_some() {
+            if let Some(section) = &change.section {
                 if structural {
                     return Err(format!(
                         "{}: section changes with structural if and alter are unsupported",
-                        change.origin()
+                        section.origin
                     )
                     .into());
                 }
                 replace_section(&mut state, &mut slots, change)?;
             } else {
-                let line = &change.lines[0];
+                let line = change.lines.first().ok_or("missing Spectre alter change")?;
                 apply(&mut state, line, &scope.cells, &mut overrides)
                     .map_err(|e| located(Some(&line.origin), e))?;
             }
@@ -331,6 +367,11 @@ pub(super) fn epochs(
         // A parameter or temperature change can enable an analysis absent
         // from the nominal path. Filter that epoch on the bound replay.
         let reselect = structural && only.is_none() && !overrides.is_empty();
+        // Validate the actual environment before analysis filtering. A later
+        // section switch can remove an invalid declaration entirely.
+        if !reselect {
+            parameters::validate(state.iter().flat_map(|chunk| &chunk.lines))?;
+        }
         if scheduled
             && !reselect
             && !analyses.iter().any(|l| {
@@ -406,7 +447,7 @@ fn replace_section(
     slots: &mut BTreeMap<PathBuf, Option<usize>>,
     new: Chunk,
 ) -> Result<()> {
-    let section = new.section.as_ref().unwrap();
+    let section = new.section.as_ref().ok_or("missing alter section")?;
     let kinds = model_types(&new)?;
     if let Some(slot) = slots.get(&section.path) {
         let i = slot.ok_or_else(|| {
@@ -441,7 +482,7 @@ fn top_lines(state: &mut [Chunk]) -> impl Iterator<Item = &mut Line> {
 }
 
 enum Target<'a> {
-    Model(&'a str, Option<&'a [&'a str]>),
+    Model(&'a str, Option<(&'a str, &'a [&'a str])>),
     Device(&'a str, Option<DeviceHeader<'a, 'a>>),
 }
 
@@ -485,13 +526,13 @@ fn update(
             continue;
         }
         let words = fields(&line.text)?;
-        let (prefix, args, osdi, mtline) = match &target {
+        let (mut prefix, args, osdi, mtline) = match &target {
             Target::Model(_, replacement) => {
                 let [a, b, c, args @ ..] = words.as_slice() else {
                     continue;
                 };
-                if let Some(header) = replacement {
-                    if model_type(c, args)? != model_type(header[2], &header[3..])? {
+                if let Some((kind, params)) = replacement {
+                    if model_type(c, args)? != model_type(kind, params)? {
                         return Err(format!("alter changes model type of {name}").into());
                     }
                     *line = at.clone();
@@ -537,6 +578,15 @@ fn update(
         }
         // Inherited file operands keep resolving relative to their declaring card.
         let inherited_file = params.contains("file") && !patch.contains("file");
+        if matches!(target, Target::Model(..)) && !mtline {
+            // Apply the patch last, even when it uses another spelling of
+            // an inherited OSDI parameter. Keep previous alters in order.
+            params.0.retain(|k, _| !patch.contains(k));
+            for (key, value) in params.in_order(args)? {
+                prefix.push_str(&format!(" {key}={value}"));
+            }
+            params = Params(BTreeMap::new());
+        }
         for (key, value) in patch.0 {
             // Only the patch uses Spectre units. Inherited SPICE literals
             // retain their original meaning (in particular, M is milli).
@@ -573,36 +623,56 @@ fn parameter(
             if !depth.top_level(line) {
                 continue;
             }
-            if line.spice {
-                let (cmd, _) = split(&line.text);
+            let matches = if line.spice {
+                let (cmd, args) = split(&line.text);
                 if !cmd.eq_ignore_ascii_case(".param") && !cmd.eq_ignore_ascii_case(".params") {
                     continue;
                 }
-            } else if !super::is_parameters(&line.text) {
-                continue;
-            }
-            let words = fields(&line.text)?;
-            let args = if line.spice {
-                (&words[1..]).into()
+                crate::front::param_defs(args)
+                    .map_err(|e| located(Some(&line.origin), e))?
+                    .contains_key(&name.to_ascii_lowercase())
+            } else if super::is_parameters(&line.text) {
+                let mut found = false;
+                for (prior, _) in parameters::declaration(&line.text)
+                    .map_err(|e| located(Some(&line.origin), e))?
+                {
+                    if prior.eq_ignore_ascii_case(name) {
+                        if prior != name {
+                            return Err(format!(
+                                "case-distinct Spectre parameters {prior} and {name} (first at {})",
+                                line.origin
+                            )
+                            .into());
+                        }
+                        found = true;
+                    }
+                }
+                found
             } else {
-                super::parameter_fields(&words[1..])?
+                false
             };
-            if args.windows(2).any(|w| {
-                w[1] == "=" && (w[0] == name || (line.spice && w[0].eq_ignore_ascii_case(name)))
-            }) {
+            if matches {
                 slot = Some((i, j));
             }
         }
     }
-    let card = Line {
-        text: format!("parameters {name}={value}"),
-        ..at.clone()
+    if must_exist && slot.is_none() {
+        return Err(format!("unknown top-level alter parameter {name}").into());
+    }
+    // An override of a SPICE declaration must remain case-insensitive on
+    // later alters. Convert its Spectre literal before switching languages.
+    let card = if slot.is_some_and(|(i, j)| state[i].lines[j].spice) {
+        let value = super::front::expression(value)?;
+        Line::directive(format!(".param {name}={value}"), at.origin.clone())
+    } else {
+        Line {
+            text: format!("parameters {name}={value}"),
+            ..at.clone()
+        }
     };
     overrides.push(card.clone());
     if let Some((i, j)) = slot {
         state[i].lines.insert(j + 1, card);
-    } else if must_exist {
-        return Err(format!("unknown top-level alter parameter {name}").into());
     } else {
         state.push(Chunk::card(card));
     }
@@ -623,7 +693,11 @@ fn apply(
     if kind == "alter" {
         let mut p = Params::read(&fields(tail)?)?;
         let key = p.raw("param")?;
+        parameters::check_name(&key)?;
         let value = p.raw("value")?;
+        if p.contains("dev") && p.contains("mod") {
+            return Err("alter cannot specify both dev and mod".into());
+        }
         let target =
             p.0.remove("dev")
                 .map(|n| (false, n))
@@ -651,26 +725,16 @@ fn apply(
     } else {
         let words = fields(&line.text)?;
         match words.as_slice() {
-            ["parameters", args @ ..] if !args.is_empty() => {
-                let args = super::parameter_fields(args)?;
-                if args.is_empty() {
-                    return Err("empty parameters in altergroup".into());
-                }
-                let values = Params::read(&args)?;
-                for pair in args.windows(2).filter(|w| w[1] == "=") {
-                    let name = pair[0];
-                    let value = values
-                        .0
-                        .get(&name.to_ascii_lowercase())
-                        .ok_or_else(|| format!("invalid parameter assignment at {name}"))?;
-                    parameter(state, name, value, line, false, overrides)?;
+            ["parameters", args @ ..] => {
+                for (name, value) in parameters::assignments(args)? {
+                    parameter(state, name, &value, line, false, overrides)?;
                 }
                 return Ok(());
             }
-            ["model", name, _, args @ ..] => {
+            ["model", name, kind, args @ ..] => {
                 return update(
                     state,
-                    Target::Model(name, Some(&words)),
+                    Target::Model(name, Some((kind, args))),
                     cells,
                     Params::read(args)?,
                     line,
@@ -701,4 +765,150 @@ fn apply(
     overrides.push(card.clone());
     state.push(Chunk::card(card));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn plan(src: &str) -> Result<Flat> {
+        super::super::input::read(
+            src,
+            Path::new("plan.scs"),
+            Path::new("."),
+            &mut BTreeSet::new(),
+        )
+    }
+
+    #[test]
+    fn overlays_resolve_only_top_level_declarations_and_keep_ordinals() -> Result<()> {
+        let flat = plan(
+            "parameters(Gain=1)
+subckt cell (a) Gain=10
+parameters Gain=20
+ends
+base dc
+a alter param=Gain value=2
+other ac freq=1k
+b altergroup{
+parameters (Offset=3 Gain=4)
+}
+last dc",
+        )?;
+        let mut runs = Vec::new();
+        epochs(flat, Some("dc"), None, |index, lines, _| {
+            let defs = super::super::sweep::top_defaults(&lines)?;
+            assert!(lines.iter().any(|line| line.text == "parameters Gain=20"));
+            runs.push((
+                index,
+                defs["gain"].parse::<f64>()?,
+                defs.contains_key("offset"),
+            ));
+            Ok(())
+        })?;
+        assert_eq!(runs, [(0, 1., false), (2, 4., true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_spice_parameter_alters_fold_names_but_use_native_units() -> Result<()> {
+        let flat = plan(
+            "simulator lang=spice
+.params Gain=1
+simulator lang=spectre
+a alter param=GAIN value=2M
+b alter param=gain value=3m",
+        )?;
+        let mut values = Vec::new();
+        epochs(flat, None, None, |_, lines, _| {
+            let defs = super::super::sweep::top_defaults(&lines)?;
+            values.push(defs["gain"].parse::<f64>()?);
+            Ok(())
+        })?;
+        assert_eq!(values, [1., 2e6, 3e-3]);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_sweep_in_filtered_epoch_reports_its_opening_line() -> Result<()> {
+        let flat = plan("parameters gain=1\nbase dc\na alter param=gain value=2\ns sweep param=gain values=[1] {\nother ac freq=1k")?;
+        let err = epochs(flat, Some("dc"), None, |_, _, _| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("plan.scs:4: missing closing brace for sweep"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_overlays_fail_even_when_analysis_is_filtered() -> Result<()> {
+        for (change, line, reason) in [
+            (
+                "a alter param=Local value=1",
+                7,
+                "unknown top-level alter parameter Local",
+            ),
+            (
+                "a alter param=gain value=1",
+                7,
+                "case-distinct Spectre parameters Gain and gain",
+            ),
+            (
+                "a altergroup {\nparameters(gain=2)\n}",
+                8,
+                "case-distinct Spectre parameters Gain and gain",
+            ),
+            (
+                "a altergroup {\nparameters(a=1 A=2)\n}",
+                8,
+                "case-distinct Spectre parameters a and A",
+            ),
+            (
+                "a altergroup {\nparameters a = = 1\n}",
+                8,
+                "invalid parameter assignment",
+            ),
+            ("a altergroup {\nparameters()\n}", 8, "empty parameters"),
+            ("a alter param=Gain value=", 7, "parameter"),
+            (
+                "a alter param=Gain value= = 1",
+                7,
+                "invalid parameter assignment",
+            ),
+            (
+                "a alter dev=x mod=y param=dc value=1",
+                7,
+                "both dev and mod",
+            ),
+            ("alter", 7, "missing parameter"),
+            ("altergroup", 7, "expected altergroup"),
+        ] {
+            let flat = plan(&format!("parameters Gain=1\nsubckt cell (p)\nparameters Local=2\nends\nbase dc\nload (p 0) resistor r=1k\n{change}\nother ac freq=1k"))?;
+            let err = epochs(flat, Some("dc"), None, |_, _, _| Ok(()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("plan.scs:{line}:")) && err.contains(reason),
+                "{change}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_epoch_checks_inherited_names_at_the_local_declaration() -> Result<()> {
+        let flat = plan("subckt cell (a) gain=2\nends\nbase dc\nchange altergroup {\nparameters Gain=1\n}\nother ac freq=1k")?;
+        let err = epochs(flat, Some("dc"), None, |_, _, _| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("plan.scs:1: case-distinct Spectre parameters Gain and gain"),
+            "{err}"
+        );
+        assert!(err.contains("plan.scs:5"), "{err}");
+        Ok(())
+    }
 }

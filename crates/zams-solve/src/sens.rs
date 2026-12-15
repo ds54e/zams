@@ -3,8 +3,8 @@ use super::lti::SWEEP_CHUNKS;
 use super::osdi::ArenaRecipe;
 use super::{voltage, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source, GROUND};
 use crate::device::DiodeCapacitance;
-use crate::linear::Backend;
-use crate::sparse_lu::{GpLu, SparseLuBackend};
+use crate::linear::{rank_threshold, row_divisor, Backend, Csc, Matrix};
+use crate::sparse_lu::{inverse_norm_1, CscPattern, GpLu, SparseLuBackend};
 use crate::{adjoint::factor, error, Complex64 as Z, Result};
 use std::f64::consts::TAU;
 use zams_osdi::{abi, OsdiArena, OsdiError, ParamScope};
@@ -27,6 +27,17 @@ pub use stb_mismatch::*;
 mod transient;
 
 type Pair = (Node, Node);
+
+// Keep native fatal-error prefixes and the solver's original diagnostic.
+fn with_context(
+    mut e: crate::api::AmsError,
+    context: std::fmt::Arguments<'_>,
+) -> crate::api::AmsError {
+    if let crate::api::AmsError::ProtocolViolation(message) = &mut e {
+        message.push_str(&format!(" ({context})"));
+    }
+    e
+}
 
 struct AcExperiment {
     output: Pair,
@@ -98,7 +109,10 @@ impl CircuitBuilder {
             return Err(error("invalid AC source sensitivity"));
         }
         let index = source.index;
-        let include_dc = !matches!(self.sources[index].2, Source::Pwl(_));
+        let include_dc = !matches!(
+            self.sources[index].2,
+            Source::Pwl(_) | Source::RepeatingPwl(_)
+        );
         self.sens_devices.push((
             name.into(),
             Device::Source {
@@ -144,10 +158,8 @@ impl CircuitBuilder {
     pub(crate) fn record_sens_diode(&mut self, name: &str, cap: DiodeCapacitance) {
         let d = self.diodes.last().unwrap();
         if let Some(i) = d.series_resistor {
-            self.sens_devices.push((
-                format!("{name}.rs"),
-                Device::DiodeSeries(i, d.level_one_area.unwrap_or(1.)),
-            ));
+            self.sens_devices
+                .push((format!("{name}.rs"), Device::DiodeSeries(i, d.area)));
         }
         self.sens_devices.push((
             name.into(),
@@ -206,8 +218,36 @@ impl CircuitBuilder {
     }
 }
 
-// One local derivative stamp. The DC RHS already includes -∂F/∂p at the
-// operating point. The AC RHS is ∂b/∂p - (∂G/∂p + jω ∂C/∂p) x_ac.
+// Keep the numerator private even to the sensitivity submodules. Resistance
+// stamps defer division by the card value until contraction with the adjoint.
+mod dc_rhs {
+    #[derive(Clone, Copy)]
+    pub(super) struct DcRhs {
+        numerator: f64,
+        divisor: f64,
+    }
+
+    impl DcRhs {
+        pub(super) fn new(numerator: f64, divisor: f64) -> Self {
+            Self { numerator, divisor }
+        }
+
+        pub(super) fn value(self) -> f64 {
+            self.numerator / self.divisor
+        }
+
+        pub(super) fn weighted(self, weight: f64) -> f64 {
+            if self.numerator == 0. {
+                return 0.;
+            }
+            (weight / self.divisor) * self.numerator
+        }
+    }
+}
+use dc_rhs::DcRhs;
+
+// One local derivative stamp. The DC RHS is -∂F/∂p at the operating point.
+// The AC RHS is ∂b/∂p - (∂G/∂p + jω ∂C/∂p) x_ac.
 #[derive(Default)]
 pub(super) struct Partials {
     pub(super) labels: Vec<(String, f64)>,
@@ -217,10 +257,15 @@ pub(super) struct Stamp {
     pub(super) param: usize,
     pub(super) rows: Pair,
     pub(super) control: Pair,
-    pub(super) dc: f64,
+    dc: DcRhs,
     drive: Z,
     pub(super) g: f64,
     pub(super) c: f64,
+}
+impl Stamp {
+    pub(super) fn dc_rhs(&self) -> f64 {
+        self.dc.value()
+    }
 }
 impl Partials {
     fn route_rows(&mut self, circuit: &Circuit) {
@@ -232,12 +277,22 @@ impl Partials {
         }
     }
 
-    fn dc_derivatives(&self, lambda: &[f64]) -> Vec<f64> {
+    fn dc_derivatives(&self, lambda: &[f64]) -> Result<Vec<f64>> {
         let mut derivatives = vec![0.; self.labels.len()];
         for s in &self.stamps {
-            derivatives[s.param] += (voltage(lambda, s.rows.0) - voltage(lambda, s.rows.1)) * s.dc;
+            let weight = voltage(lambda, s.rows.0) - voltage(lambda, s.rows.1);
+            derivatives[s.param] += s.dc.weighted(weight);
         }
-        derivatives
+        for ((label, value), d) in self.labels.iter().zip(&derivatives) {
+            // An ON switch can have an ideal open circuit as its inactive state.
+            let open = *value == f64::INFINITY && label.ends_with(".roff") && *d == 0.;
+            if (!value.is_finite() && !open) || !d.is_finite() {
+                return Err(error(format!(
+                    "non-finite DC sensitivity for {label} (nominal={value:e})"
+                )));
+            }
+        }
+        Ok(derivatives)
     }
 
     fn label(&mut self, name: &str, value: f64) -> usize {
@@ -249,11 +304,39 @@ impl Partials {
             param,
             rows,
             control,
-            dc,
+            dc: DcRhs::new(dc, 1.),
             drive: Z::default(),
             g,
             c,
         });
+    }
+
+    fn resistance(
+        &mut self,
+        param: usize,
+        rows: Pair,
+        terminals: Pair,
+        dv: f64,
+        r: f64,
+    ) -> Result<()> {
+        let (name, nominal) = &self.labels[param];
+        if !(r > 0. && r.is_finite() && *nominal > 0. && nominal.is_finite()) {
+            return Err(error(format!(
+                "invalid sensitivity resistance for {name} (nominal={nominal:e})"
+            )));
+        }
+        // Contract (Δλ / R_card) * (ΔV / R) so a tiny R need not produce
+        // an unrepresentable DC stamp. R_card includes the diode area factor.
+        self.stamps.push(Stamp {
+            param,
+            rows,
+            control: terminals,
+            dc: DcRhs::new(dv / r, *nominal),
+            drive: Z::default(),
+            g: -1. / r / nominal,
+            c: 0.,
+        });
+        Ok(())
     }
 }
 
@@ -272,6 +355,25 @@ pub(super) struct ParameterPair {
     pub(super) plus: OsdiArena,
     pub(super) minus: OsdiArena,
     pub(super) span: f64,
+}
+
+// Richardson extrapolation needs distinct, finite fine and coarse samples.
+// Keep the micron reference at zero for W/L. A relative step alone can
+// round to zero for subnormals. Explicit mismatch steps are never resized.
+fn parameter_step(value: f64) -> f64 {
+    let scale = if value == 0. { 1e-6 } else { value.abs() };
+    (scale * f64::EPSILON.powf(0.2)).max(f64::MIN_POSITIVE)
+}
+
+fn parameter_bounds(label: &str, value: f64, step: f64) -> Result<(f64, f64, f64)> {
+    let (hi, lo) = (value + step, value - step);
+    let span = hi - lo;
+    if !(lo < value && value < hi && span.is_normal()) {
+        return Err(error(format!(
+            "invalid parameter sensitivity step for {label} (nominal={value:e}, step={step:e})"
+        )));
+    }
+    Ok((hi, lo, span))
 }
 
 pub(crate) struct ParameterStencil<const EXTRAPOLATE: bool = true> {
@@ -297,8 +399,8 @@ pub(super) fn diode_partials(
     cap: DiodeCapacitance,
 ) -> impl Iterator<Item = (&'static str, f64, DiodePartial)> {
     let tt = cap.tt;
-    let area = d.level_one_area.unwrap_or(1.);
-    let reverse = d.level_one_area.is_some() && dv < -3. * d.vt;
+    let area = d.area;
+    let reverse = d.level_one && dv < -3. * d.vt;
     let (v0, i0, g) = if reverse {
         d.tangent(dv)
     } else {
@@ -417,7 +519,17 @@ impl<const EXTRAPOLATE: bool> ParameterStencil<EXTRAPOLATE> {
                 recipe.model_axis_value(axis, default)?
             }
         };
-        let shadow = |v| {
+        let step = step.unwrap_or_else(|| parameter_step(value));
+        let fine = parameter_bounds(&label, value, step)?;
+        let coarse = EXTRAPOLATE
+            .then(|| parameter_bounds(&label, value, 2. * step))
+            .transpose()?;
+        if coarse.is_some_and(|(hi, lo, _)| hi <= fine.0 || lo >= fine.1) {
+            return Err(error(format!(
+                "indistinguishable sensitivity steps for {label} (nominal={value:e}, step={step:e})"
+            )));
+        }
+        let build = |v| {
             let arena = match scope {
                 ParamScope::Instance => {
                     let mut side = base.clone();
@@ -441,31 +553,21 @@ impl<const EXTRAPOLATE: bool> ParameterStencil<EXTRAPOLATE> {
             }
             Ok(arena)
         };
-        let centered = |step: f64| -> Result<_> {
-            let (hi, lo) = (value + step, value - step);
-            let span = hi - lo;
-            if !(lo < value && value < hi && span.is_finite()) {
-                return Err(error(format!(
-                    "invalid parameter sensitivity step for {label}"
-                )));
-            }
+        let shadow =
+            |v| build(v).map_err(|e| with_context(e, format_args!("sensitivity {label}={v:e}")));
+        let centered = |(hi, lo, span)| -> Result<_> {
             Ok(ParameterPair {
                 plus: shadow(hi)?,
                 minus: shadow(lo)?,
                 span,
             })
         };
-        // Legacy W/L columns use a relative step with a micron reference at zero.
-        let step = step.unwrap_or_else(|| {
-            let scale = if value == 0. { 1e-6 } else { value.abs() };
-            scale * f64::EPSILON.powf(0.2)
-        });
         Ok(Self {
             gmin,
             center: shadow(value)?,
             reference,
-            fine: centered(step)?,
-            coarse: EXTRAPOLATE.then(|| centered(2. * step)).transpose()?,
+            fine: centered(fine)?,
+            coarse: coarse.map(centered).transpose()?,
             label,
             value,
         })
@@ -498,6 +600,103 @@ impl<const EXTRAPOLATE: bool> ParameterStencil<EXTRAPOLATE> {
         }
         Ok(())
     }
+}
+
+// The perturbations change the residual at fixed bias. Every parameter
+// uses this same Jacobian, even when the nominal RHS is identically zero.
+// Check its rank independently of the RHS after equilibrating the mixed
+// KCL/KVL units. Powers of two keep the scaling exact for normal values.
+fn dc_solve(
+    matrix: &Matrix,
+    rhs: &[f64],
+    bias: Option<Vec<f64>>,
+    mut lambda: Vec<f64>,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let n = matrix.dim();
+    let mut a = Csc::from(matrix);
+    let mut rows = vec![0_f64; n];
+    for (&i, &v) in a.row_indices.iter().zip(&a.values) {
+        if !v.is_finite() {
+            return Err(error(format!("non-finite Jacobian entry at row {i}")));
+        }
+        rows[i] = rows[i].max(v.abs());
+    }
+    for (d, &b) in rows.iter_mut().zip(rhs) {
+        *d = row_divisor(*d);
+        // Rounding the row maximum down to a power of two can overflow
+        // b/d even when b/max fits. Keep the scaled RHS representable.
+        while *d < 1. && b.abs() > f64::MAX * *d {
+            *d *= 2.;
+        }
+    }
+    for (&i, v) in a.row_indices.iter().zip(&mut a.values) {
+        *v /= rows[i];
+    }
+    let mut cols = Vec::with_capacity(n);
+    let mut norm = 0_f64;
+    for range in a.offsets.windows(2) {
+        let column = &mut a.values[range[0]..range[1]];
+        let d = row_divisor(column.iter().map(|v| v.abs()).fold(0., f64::max));
+        cols.push(d);
+        let mut sum = 0.;
+        for v in column {
+            *v /= d;
+            sum += v.abs();
+        }
+        norm = norm.max(sum);
+    }
+    let mut lu = GpLu::analyze(&CscPattern {
+        n,
+        col_ptr: a.offsets,
+        row_idx: a.row_indices,
+    })?;
+    lu.factor(&a.values)?;
+    let mut work = vec![0.; n];
+    let inv = inverse_norm_1(&mut vec![0.; n], |probe, transpose| {
+        if transpose {
+            lu.solve_transpose(probe, &mut work);
+        } else {
+            lu.solve(probe, &mut work);
+        }
+    });
+    let condition = norm * inv;
+    let warning = n > 0 && (!condition.is_finite() || condition * rank_threshold(n) >= 1.);
+    let selector = warning.then(|| lambda.clone());
+
+    // B = R⁻¹ A C⁻¹, so the two solves exchange row and column divisors.
+    let divide = |values: &mut [f64], divisors: &[f64]| {
+        for (v, d) in values.iter_mut().zip(divisors) {
+            *v /= d;
+        }
+    };
+    let linear = bias.is_none();
+    let mut x = bias.unwrap_or_else(|| {
+        let mut x = rhs.to_vec();
+        divide(&mut x, &rows);
+        lu.solve(&mut x, &mut work);
+        divide(&mut x, &cols);
+        x
+    });
+    divide(&mut lambda, &cols);
+    lu.solve_transpose(&mut lambda, &mut work);
+    divide(&mut lambda, &rows);
+    if let Some(selector) = selector {
+        let forward = linear.then_some((rhs, x.as_mut_slice()));
+        crate::linear::verify_dc_adjoint(matrix, forward, &selector, &mut lambda).map_err(|e| {
+            with_context(
+                e,
+                format_args!(
+                    "singular or ill-conditioned Jacobian (size={n}, scaled condition estimate={condition:e})"
+                ),
+            )
+        })?;
+    }
+    for (stage, values) in [("operating point", &x), ("adjoint", &lambda)] {
+        if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+            return Err(error(format!("non-finite {stage} at row {i}")));
+        }
+    }
+    Ok((x, lambda))
 }
 
 impl Circuit {
@@ -577,12 +776,27 @@ impl Circuit {
                 }
                 Ok((rhs, jac))
             };
-            let (rhs, jac) = centered(stencil.fine)?;
-            let (coarse_rhs, coarse_jac) = centered(stencil.coarse.expect("two-scale stencil"))?;
+            let sample = |pair: ParameterPair| {
+                let span = pair.span;
+                centered(pair).map_err(|e| {
+                    with_context(
+                        e,
+                        format_args!("sensitivity {} span={span:e}", stencil.label),
+                    )
+                })
+            };
+            let (rhs, jac) = sample(stencil.fine)?;
+            let (coarse_rhs, coarse_jac) = sample(stencil.coarse.expect("two-scale stencil"))?;
             let extrapolate = |fine, coarse| fine + (fine - coarse) / 3.;
             let param = parts.label(&stencil.label, stencil.value);
             for (i, &row) in rows.iter().enumerate() {
                 let b = extrapolate(rhs[i], coarse_rhs[i]);
+                if !b.is_finite() {
+                    return Err(error(format!(
+                        "non-finite DC sensitivity residual for {} at row {row}",
+                        stencil.label
+                    )));
+                }
                 if b != 0. {
                     parts.stamp(
                         param,
@@ -681,14 +895,7 @@ impl Circuit {
                         _ => 1.,
                     };
                     let j = parts.label(name, r * area);
-                    parts.stamp(
-                        j,
-                        (p, n),
-                        (p, n),
-                        v(p, n) / r / r / area,
-                        -1. / r / r / area,
-                        0.,
-                    );
+                    parts.resistance(j, (p, n), (p, n), v(p, n), r)?;
                 }
                 Device::Capacitor(i) => {
                     let (p, n, c) = self.core.capacitors[i];
@@ -723,7 +930,7 @@ impl Circuit {
                                 param,
                                 rows: (p, n),
                                 control: ground,
-                                dc: 0.,
+                                dc: DcRhs::new(0., 1.),
                                 drive,
                                 g: 0.,
                                 c: 0.,
@@ -766,24 +973,11 @@ impl Circuit {
                                     parts.stamp(j, branch, branch, bias[row.0], -1., 0.);
                                 }
                             } else {
-                                parts.stamp(
-                                    j,
-                                    branch,
-                                    (s.p, s.n),
-                                    v(s.p, s.n) / r / r,
-                                    -1. / r / r,
-                                    0.,
-                                );
+                                parts.resistance(j, branch, (s.p, s.n), v(s.p, s.n), r)?;
                             }
                         } else {
-                            parts.stamp(
-                                j,
-                                (s.p, s.n),
-                                (s.p, s.n),
-                                v(s.p, s.n) / r / r,
-                                -1. / r / r,
-                                0.,
-                            );
+                            let pair = (s.p, s.n);
+                            parts.resistance(j, pair, pair, v(s.p, s.n), r)?;
                         }
                     }
                 }
@@ -848,9 +1042,12 @@ impl Circuit {
     // Factor the unlimited, full-strength DC stamp at the settled switch state.
     // A linear circuit uses these same factors for its forward solve.
     fn dc_adjoint(&mut self, output: Pair, backend: &Backend) -> Result<(Vec<f64>, Vec<f64>)> {
-        let mut lambda = self.sens_selector(output)?;
+        let lambda = self.sens_selector(output)?;
         let bias = if self.traits().nonlinear() || !self.switches.is_empty() {
-            Some(self.operating_point(None, None, backend)?)
+            Some(
+                self.operating_point(None, None, backend)
+                    .map_err(|e| with_context(e, format_args!("DC sensitivity operating point")))?,
+            )
         } else {
             None
         };
@@ -868,15 +1065,26 @@ impl Circuit {
         if let Some(e) = w.native_error.take() {
             return Err(e);
         }
-        let lu = factor(&w.matrix)?;
-        let mut work = vec![0.; lambda.len()];
-        let x = bias.unwrap_or_else(|| {
-            let mut x = w.rhs.clone();
-            lu.solve(&mut x, &mut work);
-            x
-        });
-        lu.solve_transpose(&mut lambda, &mut work);
-        Ok((x, lambda))
+        let result = dc_solve(&w.matrix, &w.rhs, bias, lambda);
+        drop(w);
+        result.map_err(|e| {
+            let cause = self.diagnose_dc_failure(0., DcTerms::CLEAN, e);
+            let name = |node: Node| {
+                if node == GROUND {
+                    "0".into()
+                } else {
+                    self.diagnostic_row_name(node.0)
+                }
+            };
+            with_context(
+                cause,
+                format_args!(
+                    "DC sensitivity solve, output=({}, {})",
+                    name(output.0),
+                    name(output.1)
+                ),
+            )
+        })
     }
 
     /// Derivatives of named SPICE element values at the settled DC operating
@@ -884,12 +1092,14 @@ impl Circuit {
     /// Inline sources expose the explicit DC bias or, when omitted, the
     /// waveform value at time zero. MOS1 geometry is in meters.
     /// Linear circuits share one LU for primal and adjoint.
+    /// Returns an error for a numerically rank-deficient DC Jacobian or
+    /// an unrepresentable derivative, even at a zero-output bias.
     pub fn dc_sensitivity(&self, output: Pair, backend: &Backend) -> Result<SensitivityTable> {
         self.with_sweep_state(|c| {
             let (x, h) = c.dc_adjoint(output, backend)?;
             let parts = c.sens_partials(&x, false)?;
             let derivatives = parts
-                .dc_derivatives(&h)
+                .dc_derivatives(&h)?
                 .into_iter()
                 .map(|d| Z::new(d, 0.))
                 .collect();
@@ -1017,7 +1227,7 @@ impl Circuit {
                                 s.drive - Z::new(s.g, omega * s.c) * difference(&x, s.control);
                             derivatives[s.param] += difference(&h, s.rows) * direct;
                             if let Some(dual) = &bias_dual {
-                                derivatives[s.param] += difference(dual, s.rows) * s.dc;
+                                derivatives[s.param] += difference(dual, s.rows) * s.dc_rhs();
                             }
                         }
                         point(Some(hz), difference(&x, path.output), derivatives)
@@ -1045,7 +1255,7 @@ impl Circuit {
         let mut gradient = vec![Z::default(); bias.len()];
         for d in &self.core.diodes {
             let v = voltage(bias, d.p) - voltage(bias, d.n);
-            let mut curvature = if d.level_one_area.is_some() && v < -3. * d.vt {
+            let mut curvature = if d.level_one && v < -3. * d.vt {
                 -4. * d.tangent(v).2 / v
             } else if v / d.vt < crate::device::diode_limit(d.isat) {
                 crate::device::diode_tangent(v, d.isat, d.vt).2 / d.vt
@@ -1319,10 +1529,196 @@ pub(super) fn point(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+    use crate::{api::AmsError, parse_netlist, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, ThreadId};
+
+    #[test]
+    fn parameter_samples_use_representable_spans() -> Result<()> {
+        for value in [
+            0.,
+            -1e-6,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+        ] {
+            let step = parameter_step(value);
+            let (hi, lo, span) = parameter_bounds("m1.w", value, step)?;
+            let (outer_hi, outer_lo, _) = parameter_bounds("m1.w", value, 2. * step)?;
+            assert!(outer_lo < lo && lo < value && value < hi && hi < outer_hi);
+            assert_eq!((hi - lo) / span, 1.);
+        }
+        for (value, step) in [
+            (0., 0.),
+            (1., f64::EPSILON / 4.),
+            (f64::MAX, parameter_step(f64::MAX)),
+        ] {
+            let e = parameter_bounds("m1.w", value, step).unwrap_err();
+            assert!(
+                matches!(e, AmsError::ProtocolViolation(s) if s.contains("m1.w") && s.contains("step="))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_invalid_resistance_is_rejected_before_sensitivity() {
+        for r in ["0", "-0", "-10", "5e-324"] {
+            let e = parse_netlist(&format!("V1 a 0 0\nR1 a 0 {r}"))
+                .err()
+                .unwrap();
+            assert!(
+                matches!(e, AmsError::ProtocolViolation(s) if s.contains("resistance=") && s.contains("finite positive"))
+            );
+        }
+    }
+
+    #[test]
+    fn dc_zero_and_signed_sources_have_absolute_derivatives() -> Result<()> {
+        for (v, i) in [(0., 0.), (-2., -0.5), (0., -f64::from_bits(1))] {
+            let c = parse_netlist(&format!("V1 a 0 {v:e}\nI1 0 b {i:e}\nR1 a b 4"))?;
+            let t = c.dc_sensitivity((c.node("b").unwrap(), GROUND), &Backend::Auto)?;
+            assert_eq!(
+                t.parameters,
+                [("v1.dc".into(), v), ("i1.dc".into(), i), ("r1".into(), 4.)]
+            );
+            let p = &t.points[0];
+            assert_eq!(p.output, Z::new(v + 4. * i, 0.));
+            assert_eq!(
+                p.derivatives,
+                [Z::new(1., 0.), Z::new(4., 0.), Z::new(i, 0.)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_tiny_resistance_preserves_finite_derivative_and_reports_overflow() -> Result<()> {
+        // dV/dR = I even when I/R exceeds the largest representable stamp.
+        let c = parse_netlist("I1 0 a 4\nR1 a 0 1e-308")?;
+        let t = c.dc_sensitivity((c.node("a").unwrap(), GROUND), &Backend::Sparse)?;
+        let d = &t.points[0].derivatives;
+        assert!((d[0].re / 1e-308 - 1.).abs() < 1e-14);
+        assert!((d[1].re - 4.).abs() < 1e-14);
+
+        // With voltage drive the branch current derivative really is too large.
+        let c = parse_netlist("V1 a 0 1\nR1 a 0 1e-200")?;
+        let e = c
+            .dc_sensitivity((c.branch("v1").unwrap(), GROUND), &Backend::Auto)
+            .unwrap_err();
+        assert!(
+            matches!(e, AmsError::ProtocolViolation(s) if s.contains("non-finite") && s.contains("r1"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dc_extreme_finite_voltage_preserves_resistance_derivative() -> Result<()> {
+        for current in [1.4, -1.4] {
+            let c = parse_netlist(&format!("I1 0 a {current}\nR1 a 0 1e308"))?;
+            let t = c.dc_sensitivity((c.node("a").unwrap(), GROUND), &Backend::Sparse)?;
+            let p = &t.points[0];
+            assert!((p.output.re / 1e308 - current).abs() < 1e-14);
+            assert!((p.derivatives[0].re / 1e308 - 1.).abs() < 1e-14);
+            assert!((p.derivatives[1].re - current).abs() < 1e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_on_switch_with_infinite_roff_keeps_zero_column() -> Result<()> {
+        for form in ["conductance", "branch"] {
+            let c = parse_netlist(&format!(
+                "V1 a 0 1\nS1 a 0 a 0 2 inf 0.5 0\n.option switch={form}"
+            ))?;
+            let t = c.dc_sensitivity((c.branch("v1").unwrap(), GROUND), &Backend::Auto)?;
+            assert_eq!(t.parameters[2], ("s1.roff".into(), f64::INFINITY));
+            assert_eq!(t.points[0].output.re, -0.5);
+            assert_eq!(t.points[0].derivatives[1].re, 0.25);
+            assert_eq!(t.points[0].derivatives[2], Z::default());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_diode_bias_matches_independent_central_differences() -> Result<()> {
+        let build = |[v, i, r]: [f64; 3]| {
+            let deck = crate::parse_spice_str(&format!(
+                "diode bias\nV1 a 0 {v:e}\nI1 out 0 {i:e}\nR1 a out {r:e}\nD1 out 0 1e-13 0.026\n.option reltol=1e-12 vntol=1e-13 abstol=1e-16"
+            ), None)?;
+            // This deck contains only built-in elements.
+            unsafe { deck.build_circuit() }
+        };
+        let nominal = [0.75, 0., 1000.];
+        let c = build(nominal)?;
+        let out = c.node("out").unwrap();
+        let table = c.dc_sensitivity((out, GROUND), &Backend::Sparse)?;
+        let forward = |params| Ok::<_, AmsError>(build(params)?.dc(0., &Backend::Auto)?[out.0]);
+        for (j, step) in [1e-5, 1e-9, 0.01].into_iter().enumerate() {
+            let (mut hi, mut lo) = (nominal, nominal);
+            hi[j] += step;
+            lo[j] -= step;
+            let fd = (forward(hi)? - forward(lo)?) / (hi[j] - lo[j]);
+            let got = table.points[0].derivatives[j].re;
+            assert!(
+                (got - fd).abs() < 1e-6 * fd.abs(),
+                "axis {j}: {got:e} vs {fd:e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_resolved_ground_matches_operating_point() -> Result<()> {
+        // A weak but representable shunt fixes the common voltage. Include an
+        // independent MNA block so the exemption must be local to the pair.
+        for (r, shunt) in [(1., 1e15), (2_f64.powi(-20), 2_f64.powi(28))] {
+            let c = parse_netlist(&format!(
+                "I1 b a 1\nR1 a b {r:e}\nR2 b 0 {shunt:e}\nV1 c 0 1"
+            ))?;
+            let a = c.node("a").unwrap();
+            let run = |workers| -> Result<_> {
+                c.set_osdi_workers(workers);
+                let op = c.dc(0., &Backend::Auto)?;
+                let t = c.dc_sensitivity((a, GROUND), &Backend::Auto)?;
+                let p = &t.points[0];
+                assert_eq!(p.output.re, op[a.0]);
+                assert_eq!(p.output.re, r);
+                assert_eq!(p.derivatives[0].re, r);
+                assert_eq!(p.derivatives[1].re, 1.);
+                assert_eq!(p.derivatives[2].re, 0.);
+                Ok(p.derivatives
+                    .iter()
+                    .map(|z| z.re.to_bits())
+                    .collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_singular_and_nearly_floating_jacobians_report_failure() -> Result<()> {
+        // The all-zero bias satisfies KCL even when the derivative is undefined.
+        for (cards, reason) in [
+            ("I1 a 0 0", "singular"),
+            ("R1 a b 1", "singular"),
+            ("R1 a b 1\nR2 b 0 1e17", "singular"), // shunt rounds away
+            ("R1 a 0 1\nR2 b c 1\nG1 b 0 c 0 1e-15", "ill-conditioned"),
+            ("V1 a 0 0\nV2 a 0 1", "ideal constraint conflict"),
+        ] {
+            let c = parse_netlist(cards)?;
+            let e = c
+                .dc_sensitivity((c.node("a").unwrap(), GROUND), &Backend::Auto)
+                .unwrap_err();
+            assert!(
+                matches!(&e, AmsError::ProtocolViolation(s) if s.contains("DC sensitivity") && s.contains(reason)),
+                "{cards}: {e}"
+            );
+        }
+        Ok(())
+    }
 
     struct Shunt {
         node: Node,

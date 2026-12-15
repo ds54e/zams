@@ -295,3 +295,43 @@ fn twenty_mode_ladder_csv_is_bit_exact_across_workers() {
     }
     assert!(lines.next().is_none());
 }
+
+#[test]
+fn floating_capacitor_chain_has_only_two_finite_poles() {
+    let bench = Bench::new("pz-high-pass");
+    let deck = "high pass
+Vin in 0 0
+R1 in x 1k
+C1 x y 1n
+R2 y 0 1k
+C2 y out 1u
+R3 out 0 1k";
+    let csv = replay(&bench, deck, &["--poles-only"]);
+    let poles: Vec<_> = csv.lines().skip(1).collect();
+    assert_eq!(poles.len(), 2, "{csv}");
+    // det(I+sRC) = 1 + 2R(C1+C2)s + 3R^2 C1 C2 s^2.
+    let sum = 1e-6_f64 + 1e-3;
+    let delta = (sum * sum - 3e-9).sqrt();
+    for (row, expected) in poles
+        .iter()
+        .zip([-(sum + delta) / 3e-9, -1. / (sum + delta)])
+    {
+        let fields: Vec<_> = row.split(',').collect();
+        assert!(
+            (fields[2].parse::<f64>().unwrap() / expected - 1.).abs() < 1e-9,
+            "{row}"
+        );
+        assert_eq!(fields[3].parse::<f64>().unwrap(), 0.);
+    }
+}
+
+#[test]
+fn poles_only_retains_physical_fast_and_unstable_modes() {
+    let bench = Bench::new("pz-fast");
+    for (element, expected) in [("R1 x 0 1", -1e19), ("G1 0 x x 0 1", 1e19)] {
+        let deck = format!("fast pole\n{element}\nC1 x 0 1e-19");
+        let csv = replay(&bench, &deck, &["--poles-only"]);
+        let pole = csv.lines().nth(1).unwrap().split(',').nth(2).unwrap();
+        assert!((pole.parse::<f64>().unwrap() / expected - 1.).abs() < 1e-12);
+    }
+}

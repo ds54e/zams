@@ -54,6 +54,136 @@ fn rc_thermal_noise() -> Result<()> {
 }
 
 #[test]
+fn off_resonance_noise_keeps_the_direct_solve_rounding() -> Result<()> {
+    let deck = parse_spice_str(
+        "Series RLC
+Vdrive in 0 SIN(0 1 1)
+R1 in r 0.01
+L1 r out 0.15915494309189535
+C1 out 0 0.15915494309189535
+.tran 0.001953125 1
+.end",
+        None,
+    )?;
+    // The deck contains only built-in elements.
+    let mut b = unsafe { deck.circuit_builder()? };
+    let [input, r, out] = ["in", "r", "out"].map(|name| b.node(name));
+    // Measure through a unit-gain readout row as in a ranked HB sweep.
+    let probe = b.aux_unknown();
+    b.vccs(probe, GROUND, probe, GROUND, 1.);
+    b.vccs(probe, GROUND, out, GROUND, -1.);
+    b.named_current("probe", r, input, Source::Dc(0.), Z::default())?;
+    let c = b.build()?;
+    let density = crate::device::thermal_noise(TEMP, 0.01);
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(1., 2)?;
+        let point = c.hb_pnoise(&orbit, 0.1, probe, |_, _| {
+            Ok(vec![NoiseSource::between(
+                input,
+                r,
+                NoiseSpectrum::White(density),
+            )])
+        })?;
+        let table = c.hb_noise_transfers(&orbit, 0.1, (probe, GROUND))?;
+        let gain = table.points[2].gains[0];
+        let direct = c.hb_pxf(&orbit, 0.1, (probe, GROUND))?.points[2].gains[0];
+        assert_eq!(gain, direct);
+        assert_eq!(point.output_psd, 1.691261604059175e-22);
+        assert_eq!(point.half_band_psd, point.output_psd);
+        assert_eq!(
+            (gain * density.sqrt()).abs().powi(2),
+            1.6912616040591742e-22
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stiff_reactive_noise_preserves_cross_spectrum_quadratures() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [a, d] = ["a", "d"].map(|name| b.node(name));
+    b.resistor(a, GROUND, 1.);
+    b.resistor(d, GROUND, 1.);
+    b.capacitor(d, GROUND, T);
+    b.capacitor(a, d, 1e8 * T);
+    b.named_current("drive", d, a, Source::Dc(0.), Z::default())?;
+    b.current(GROUND, d, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 2)?;
+        let mut bits = Vec::new();
+        for hz in [F0 / TAU, 0.37 * F0] {
+            let point = c.hb_pnoise_cross(&orbit, hz, (a, GROUND), (d, GROUND), |_, _| {
+                Ok(vec![NoiseSource::between(a, d, NoiseSpectrum::White(1.))])
+            })?;
+            // Unit differential current splits between the bridge and the shunts.
+            let w = TAU * hz * T;
+            let one = Z::new(1., 0.);
+            let z = one / Z::new(1., w);
+            let current = one / (one + (one + z) * Z::new(0., w * 1e8));
+            let cross = current * (z * current * -1.).conj();
+            let transfers = c.hb_noise_transfers(&orbit, hz, (a, GROUND))?;
+            for (i, band) in transfers.points.iter().enumerate() {
+                let gain = band.gains[0];
+                if i == 2 {
+                    close(gain.re, current.re, 1e-11);
+                    close(gain.im, current.im, 1e-11);
+                } else {
+                    assert_eq!(gain, Z::default());
+                }
+                bits.extend([gain.re.to_bits(), gain.im.to_bits()]);
+            }
+            for s in [point.output_psd, point.half_band_psd] {
+                close(s[0][0].re, current.norm2(), 1e-11);
+                close(s[1][1].re, (z * current).norm2(), 1e-11);
+                close(s[0][1].re, cross.re, 1e-11);
+                close(s[0][1].im, cross.im, 1e-11);
+                assert_eq!(s[1][0], s[0][1].conj());
+                for value in s.into_iter().flatten() {
+                    bits.extend([value.re.to_bits(), value.im.to_bits()]);
+                }
+            }
+        }
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn opposing_source_correlations_preserve_a_weak_complex_cross_spectrum() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [a, d] = ["a", "d"].map(|name| b.node(name));
+    b.resistor(a, GROUND, 1.);
+    b.resistor(d, GROUND, 1.);
+    b.capacitor(d, GROUND, 1e5 * T);
+    b.current(GROUND, a, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 2)?;
+        let hz = 0.37 * F0;
+        let point = c.hb_pnoise_cross(&orbit, hz, (a, GROUND), (d, GROUND), |_, _| {
+            let mode = |sign, power| NoiseSource {
+                rows: vec![(a, 1.), (d, sign)],
+                spectrum: NoiseSpectrum::White(power),
+            };
+            Ok(vec![mode(1., 1.), mode(1., 1e-18), mode(-1., 1.)])
+        })?;
+        let expected = Z::new(1e-18, 0.) / Z::new(1., -TAU * hz * 1e5 * T);
+        let cross = point.output_psd[0][1];
+        close(cross.re, expected.re, 1e-11);
+        close(cross.im, expected.im, 1e-11);
+        assert_eq!(cross.conj(), point.output_psd[1][0]);
+        Ok([cross.re.to_bits(), cross.im.to_bits()])
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn eight_k_product_does_not_alias_to_dc() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let out = b.node("out");
@@ -1151,6 +1281,73 @@ fn shoot_noise(c: Circuit, workers: usize, steps: f64) -> Result<ForcedOrbit> {
             rtol: 1e-10,
         },
     )
+}
+
+#[test]
+fn reactive_shooting_white_noise_weights_a_clipped_mesh_above_64_rows() -> Result<()> {
+    // A bank of independent RC filters should give the same answer as a
+    // single one, even above the dimension limit used for periodic stability.
+    let mut b = CircuitBuilder::new();
+    let mut out = GROUND;
+    for i in 0..65 {
+        out = b.node(&format!("out{i}"));
+        b.resistor(out, GROUND, 1.);
+        b.capacitor(out, GROUND, 100. * T);
+    }
+    let circuit = b.build()?;
+    let hz = 0.375 * F0;
+    let run = |workers| {
+        let orbit = shoot_noise(circuit.clone(), workers, 16.125)?;
+        orbit.pnoise(hz, out, NoiseReadout::TimeAverage, |t, _| {
+            // TR-BDF2 integrates a linear density exactly on each interval.
+            Ok(vec![NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::White(1. + t / T),
+            )])
+        })
+    };
+    let psd = run(1)?;
+    close(psd, 1.5 / (1. + (TAU * hz * 100. * T).powi(2)), 1e-11);
+    assert_eq!(psd.to_bits(), run(20)?.to_bits());
+    Ok(())
+}
+
+#[test]
+fn reactive_shooting_flicker_separates_stationary_and_modulated_power() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.capacitor(out, GROUND, 100. * T);
+    let circuit = b.build()?;
+    let run = |workers, steps, hz, modulation| {
+        let orbit = shoot_noise(circuit.clone(), workers, steps)?;
+        orbit.pnoise(hz, out, NoiseReadout::TimeAverage, |t, _| {
+            let amplitude = 1. + modulation * (TAU * F0 * t).cos();
+            Ok(vec![NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::Flicker(PowerLaw {
+                    pwr: amplitude * amplitude,
+                    exp: 1.,
+                }),
+            )])
+        })
+    };
+    // A clipped interval must not leak the constant term into the nearly
+    // singular lower sideband. A real modulation gives two sidebands.
+    for (steps, hz, m) in [(32.125, 0.999999 * F0, 0.), (32., 0.75 * F0, 0.5)] {
+        let input = 1. / hz + 0.25 * m * m * (1. / (F0 - hz) + 1. / (F0 + hz));
+        let expected = input / (1. + (TAU * hz * 100. * T).powi(2));
+        let psd = run(1, steps, hz, m)?;
+        close(psd, expected, 1e-11);
+        assert_eq!(psd.to_bits(), run(20, steps, hz, m)?.to_bits());
+    }
+    assert!(run(1, 32.125, F0, 0.)
+        .unwrap_err()
+        .to_string()
+        .contains("singular"));
+    Ok(())
 }
 
 #[test]

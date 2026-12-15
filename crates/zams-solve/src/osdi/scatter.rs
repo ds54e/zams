@@ -2,10 +2,19 @@
 //! touched by many batches would serialize all devices; give each batch a
 //! private sum for such slots and merge in fixed batch order after the barrier.
 use super::*;
+use std::collections::HashSet;
 use std::marker::PhantomData;
-use zams_osdi::InstanceEvalOutput;
 
-const BATCH: usize = 64;
+// Batch boundaries fix the floating-point reduction tree, even at one worker.
+pub(super) fn batch_size_for_devices(n: usize) -> usize {
+    match n {
+        0..128 => 16,
+        128..512 => 32,
+        _ => 64,
+    }
+}
+
+const MIN_PARALLEL_DEVICES: usize = 24;
 const PRIVATE: u32 = 1 << 31;
 const REACTIVE: u32 = 1 << 31; // source descriptor, independent of destination flags
 const FIRST: u32 = 1 << 30;
@@ -19,11 +28,54 @@ enum Field {
 }
 use Field::*;
 
+// Public indices are strictly below FIRST - 1 and private ones have bit 31 set.
+const NO_CHARGE: u32 = FIRST - 1;
+
+#[derive(Debug)]
+struct RowTargets {
+    flow: u32,
+    charge: u32,
+}
+
+#[derive(Debug)]
+enum JacobianSources {
+    // Consecutive descriptors, either all reactive or all resistive.
+    Contiguous(std::ops::Range<usize>),
+    // Grounded pins can leave holes. REACTIVE marks the ordered subset
+    // that also consumes a JQ destination in a split stamp.
+    Indexed(Arc<[u32]>),
+}
+
+impl JacobianSources {
+    fn new(keys: &[u32], patterns: &mut HashSet<Arc<[u32]>>) -> Self {
+        let first = keys.first().copied().unwrap_or(0);
+        let start = (first & !REACTIVE) as usize;
+        if keys.iter().enumerate().all(|(i, &k)| {
+            k & REACTIVE == first & REACTIVE && (k & !REACTIVE) as usize == start + i
+        }) {
+            return Self::Contiguous(start..start + keys.len());
+        }
+        if let Some(indices) = patterns.get(keys) {
+            return Self::Indexed(indices.clone());
+        }
+        let indices = Arc::<[u32]>::from(keys);
+        patterns.insert(indices.clone());
+        Self::Indexed(indices)
+    }
+}
+
 #[derive(Debug, Default)]
 struct BatchPlan {
     color: usize,
-    ops: [Vec<(u32, u32)>; 4],
-    device_offsets: Vec<[usize; 4]>,
+    // Both streams use compact local order. A private flow destination
+    // still reads the original global voltage, never the private sum index.
+    voltage: Vec<u32>,
+    rows: Vec<RowTargets>,
+    // One source per JR destination.
+    jr: Vec<u32>,
+    jq: Vec<u32>,
+    sources: Vec<JacobianSources>,
+    device_offsets: Vec<[usize; 3]>,
     charge: std::ops::Range<usize>,
     shared: Vec<(Field, usize)>,
 }
@@ -34,11 +86,24 @@ struct Batch {
     limited: bool,
     bound: f64,
 }
+#[derive(Clone, Debug, Default)]
+struct ColorSize {
+    batches: usize,
+    devices: usize,
+}
+
+impl ColorSize {
+    fn parallel(&self, workers: usize) -> bool {
+        workers > 1 && self.batches > 1 && self.devices >= MIN_PARALLEL_DEVICES
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Colors {
+    batch_size: usize,
     batches: Vec<Batch>,
     order: Arc<[usize]>,
-    color_sizes: Arc<[usize]>,
+    color_sizes: Arc<[ColorSize]>,
     clear: Arc<[Vec<usize>; 4]>,
 }
 
@@ -114,6 +179,109 @@ impl Targets<'_> {
     }
 }
 
+// JR destination and value, plus the optional split JQ write.
+type Derivative = (u32, f64, Option<(u32, f64)>);
+
+impl BatchPlan {
+    #[inline]
+    fn scatter_device<F: FnMut(Field, u32, [f64; 3])>(
+        &self,
+        j: usize,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+        local: Option<&mut [f64]>,
+        jac: bool,
+        combined: Option<f64>,
+        add: &mut F,
+    ) {
+        let [start, r, q] = self.device_offsets[j];
+        let [end, r_end, q_end] = self.device_offsets[j + 1];
+        let rows = &self.rows[start..end];
+        let jr = &self.jr[r..r_end];
+        let jq = &self.jq[q..q_end];
+        if !jac {
+            return Self::scatter_streams(rows, out, local, std::iter::empty(), add);
+        }
+        // An empty JQ in combined mode means the native loader already
+        // included the reactive term.
+        let precombined = combined.is_some() && out.jq.is_empty();
+        let keys = match &self.sources[j] {
+            JacobianSources::Contiguous(range) => {
+                let resist = jr.iter().zip(&out.jr[range.clone()]);
+                if jq.is_empty() || precombined {
+                    let entries = resist.map(|(&dst, &v)| (dst, v, None));
+                    return Self::scatter_streams(rows, out, local, entries, add);
+                }
+                let charge = &out.jq[range.clone()];
+                if let Some(c) = combined {
+                    let entries = resist
+                        .zip(charge)
+                        .map(|((&dst, &v), &q)| (dst, v + c * q, None));
+                    return Self::scatter_streams(rows, out, local, entries, add);
+                }
+                let entries = resist
+                    .zip(jq.iter().zip(charge))
+                    .map(|((&dst, &v), (&slot, &q))| (dst, v, Some((slot, q))));
+                return Self::scatter_streams(rows, out, local, entries, add);
+            }
+            JacobianSources::Indexed(keys) => keys,
+        };
+        let mut reactive = jq.iter();
+        let entries = keys.iter().zip(jr).map(|(&key, &dst)| {
+            let k = (key & !REACTIVE) as usize;
+            let mut v = out.jr[k];
+            if key & REACTIVE != 0 && !precombined {
+                if let Some(c) = combined {
+                    v += c * out.jq[k];
+                } else {
+                    return (dst, v, Some((*reactive.next().unwrap(), out.jq[k])));
+                }
+            }
+            (dst, v, None)
+        });
+        Self::scatter_streams(rows, out, local, entries, add);
+        debug_assert!(combined.is_some() || reactive.len() == 0);
+    }
+
+    #[inline]
+    fn scatter_streams<F: FnMut(Field, u32, [f64; 3])>(
+        rows: &[RowTargets],
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+        mut local: Option<&mut [f64]>,
+        mut derivatives: impl Iterator<Item = Derivative>,
+        add: &mut F,
+    ) {
+        let scatter_jac = |(dst, v, charge): Derivative, add: &mut F| {
+            if let Some((slot, q)) = charge {
+                add(ChargeJac, slot, [q, 0., 0.]);
+            }
+            add(ResistJac, dst, [v, 0., 0.]);
+        };
+
+        // Pair independent streams by position only. Rows stay in compact
+        // order and derivatives in descriptor order, even for repeated slots.
+        for (k, row) in rows.iter().enumerate() {
+            let current = out.f[k];
+            add(
+                Flow,
+                row.flow,
+                [current, out.lim_rhs_resist[k], current.abs()],
+            );
+            if let Some(charges) = &mut local {
+                charges[k] = out.q[k];
+            }
+            if row.charge != NO_CHARGE {
+                add(Charge, row.charge, [out.q[k], out.lim_rhs_react[k], 0.]);
+            }
+            if let Some(entry) = derivatives.next() {
+                scatter_jac(entry, add);
+            }
+        }
+        for entry in derivatives {
+            scatter_jac(entry, add);
+        }
+    }
+}
+
 impl Colors {
     pub(super) fn new(
         devices: &[Arc<InstanceSlots>],
@@ -131,6 +299,7 @@ impl Colors {
             return None;
         }
         let base = [0, n, 2 * n, 2 * n + nr];
+        let lengths = [n, n, nr, nq];
         let visits = |dev: &InstanceSlots, op: &mut dyn FnMut(Field, usize, usize)| {
             for (k, (&i, &q)) in dev.rows.iter().zip(&dev.charge_rows).enumerate() {
                 op(Flow, k, i);
@@ -144,15 +313,21 @@ impl Colors {
                 // Descriptor indices carry the reactive flag only in JR ops.
                 op(ResistJac, k | if both { REACTIVE as usize } else { 0 }, s);
             }
+            assert!(reactive.next().is_none(), "JQ must be a subset of JR");
             for &(k, s) in &dev.charge_slots {
                 op(ChargeJac, k, s);
             }
         };
         let mut last = vec![usize::MAX; 2 * n + nr + nq];
         let mut count = vec![0usize; last.len()];
-        for (id, group) in devices.chunks(BATCH).enumerate() {
+        let batch_size = batch_size_for_devices(devices.len());
+        for (id, group) in devices.chunks(batch_size).enumerate() {
             for dev in group {
+                assert_eq!(dev.rows.len(), dev.charge_rows.len());
                 visits(dev, &mut |f, _, s| {
+                    // Check the field before flattening. A JR past its end
+                    // could otherwise alias a valid JQ during coloring.
+                    assert!(s < lengths[f as usize], "{f:?} slot {s} out of range");
                     let k = base[f as usize] + s;
                     if last[k] != id {
                         count[k] += 1;
@@ -169,11 +344,21 @@ impl Colors {
         let mut unavailable = Vec::new();
         let mut private_index = vec![0; last.len()];
         last.fill(usize::MAX);
+        // Intern the actual index sequences: even the same descriptor can
+        // lose different entries to ground or charge-row projection.
+        let mut patterns = HashSet::<Arc<[u32]>>::new();
+        let mut sources = Vec::new();
         let mut offset = 0;
-        for (id, group) in devices.chunks(BATCH).enumerate() {
+        for (id, group) in devices.chunks(batch_size).enumerate() {
             let end = offset + group.iter().map(|d| d.rows.len()).sum::<usize>();
             let mut batch = BatchPlan {
                 charge: offset..end,
+                voltage: Vec::with_capacity(end - offset),
+                rows: Vec::with_capacity(end - offset),
+                jr: Vec::with_capacity(group.iter().map(|d| d.static_slots.len()).sum()),
+                jq: Vec::with_capacity(group.iter().map(|d| d.charge_slots.len()).sum()),
+                sources: Vec::with_capacity(group.len()),
+                device_offsets: Vec::with_capacity(group.len() + 1),
                 ..Default::default()
             };
             offset = end;
@@ -181,9 +366,10 @@ impl Colors {
             unavailable.resize(num_colors, false);
             unavailable.fill(false);
             for dev in group {
+                let start = batch.rows.len();
                 batch
                     .device_offsets
-                    .push(batch.ops.each_ref().map(Vec::len));
+                    .push([start, batch.jr.len(), batch.jq.len()]);
                 visits(dev, &mut |f, source, s| {
                     let k = base[f as usize] + s;
                     if last[k] != id {
@@ -203,12 +389,30 @@ impl Colors {
                     } else {
                         s as u32
                     };
-                    batch.ops[f as usize].push((u32::try_from(source).unwrap(), dst));
+                    match f {
+                        Flow => {
+                            batch.voltage.push(s as u32);
+                            batch.rows.push(RowTargets {
+                                flow: dst,
+                                charge: NO_CHARGE,
+                            });
+                        }
+                        Charge => batch.rows[start + source].charge = dst,
+                        ResistJac => {
+                            sources.push(u32::try_from(source).unwrap());
+                            batch.jr.push(dst);
+                        }
+                        ChargeJac => batch.jq.push(dst),
+                    }
                 });
+                batch
+                    .sources
+                    .push(JacobianSources::new(&sources, &mut patterns));
+                sources.clear();
             }
             batch
                 .device_offsets
-                .push(batch.ops.each_ref().map(Vec::len));
+                .push([batch.rows.len(), batch.jr.len(), batch.jq.len()]);
             batch.color = unavailable.iter().position(|&x| !x).unwrap_or(num_colors);
             num_colors = num_colors.max(batch.color + 1);
             for k in public {
@@ -223,26 +427,38 @@ impl Colors {
         let mut ids: Vec<_> = (0..batches.len()).collect();
         ids.sort_by_key(|&b| batches[b].color);
         for &id in &ids {
-            for (f, ops) in batches[id].ops.iter_mut().enumerate() {
-                for (_, dst) in ops {
-                    if *dst & PRIVATE == 0
-                        && !std::mem::replace(&mut seen[base[f] + *dst as usize], true)
-                    {
-                        *dst |= FIRST;
-                    }
+            let mut mark = |field: Field, dst: &mut u32| {
+                if *dst & PRIVATE == 0
+                    && !std::mem::replace(&mut seen[base[field as usize] + *dst as usize], true)
+                {
+                    *dst |= FIRST;
+                }
+            };
+            let batch = &mut batches[id];
+            for row in &mut batch.rows {
+                mark(Flow, &mut row.flow);
+                if row.charge != NO_CHARGE {
+                    mark(Charge, &mut row.charge);
                 }
             }
+            for dst in &mut batch.jr {
+                mark(ResistJac, dst);
+            }
+            for dst in &mut batch.jq {
+                mark(ChargeJac, dst);
+            }
         }
-        let clear = std::array::from_fn(|f| {
-            (0..[n, n, nr, nq][f])
-                .filter(|&k| !seen[base[f] + k])
-                .collect()
-        });
-        let mut sizes = vec![0; num_colors];
+        let clear =
+            std::array::from_fn(|f| (0..lengths[f]).filter(|&k| !seen[base[f] + k]).collect());
+        let mut sizes = vec![ColorSize::default(); num_colors];
         for batch in &batches {
-            sizes[batch.color] += 1;
+            let size = &mut sizes[batch.color];
+            size.batches += 1;
+            // The final offset is a sentinel. Count a partial tail exactly.
+            size.devices += batch.device_offsets.len() - 1;
         }
         Some(Self {
+            batch_size,
             color_sizes: sizes.into(),
             clear: Arc::new(clear),
             batches: batches
@@ -266,18 +482,12 @@ impl Colors {
         charge: &mut [f64],
         buffers: Buffers<'_>,
         workers: usize,
-        jac: bool,
-        fresh: bool,
         endpoint: bool,
-        combined: Option<f64>,
-        evaluate: impl for<'a> Fn(
-                usize,
-                &'a mut OsdiArena,
-                &mut Instance,
-                &mut [f64; 16],
-            ) -> Result<Option<InstanceEvalOutput<'a>>>
-            + Sync,
+        request: &DeviceEvaluation<'_>,
     ) -> Result<(bool, f64)> {
+        let jac = request.need_jacobian;
+        let fresh = request.trial.is_none();
+        let combined = request.combined;
         if fresh {
             for &s in &self.clear[0] {
                 buffers.flow[s] = 0.;
@@ -314,13 +524,12 @@ impl Colors {
             arenas,
             charge,
             workers,
-            |(id, batch, devs, arenas, local)| {
+            |(first_device, batch, devs, arenas, local)| {
                 batch.bound = f64::INFINITY;
                 batch.limited = false;
                 batch.sums.fill([0.; 3]);
 
-                let mut scratch = [0.; 16];
-                let mut offset = 0;
+                let plan = &batch.plan;
                 let mut add = |f, s: u32, v: [f64; 3]| {
                     if s & PRIVATE != 0 {
                         let sum = &mut batch.sums[(s ^ PRIVATE) as usize];
@@ -339,63 +548,45 @@ impl Colors {
                     }
                 };
                 for (j, (dev, arena)) in devs.iter_mut().zip(arenas.iter_mut()).enumerate() {
-                    let Some(out) = evaluate(*id * BATCH + j, arena, dev, &mut scratch)? else {
-                        offset += dev.slots.rows.len();
+                    let [start, ..] = plan.device_offsets[j];
+                    let [end, ..] = plan.device_offsets[j + 1];
+                    let Some(out) = request.evaluate(
+                        first_device + j,
+                        arena,
+                        dev,
+                        Some(&plan.voltage[start..end]),
+                    )?
+                    else {
                         continue;
                     };
                     let _scatter = crate::profiling::Stage::Scatter.enter();
-                    let terms = |f: Field| {
-                        let field = f as usize;
-                        &batch.plan.ops[field][batch.plan.device_offsets[j][field]
-                            ..batch.plan.device_offsets[j + 1][field]]
-                    };
                     batch.limited |= out.limited;
                     if let Some(h) = out.bound_step {
                         batch.bound = batch.bound.min(h);
                     }
-                    if endpoint {
-                        local[offset..offset + out.q.len()].copy_from_slice(out.q);
-                    }
-                    offset += out.q.len();
-                    for &(k, s) in terms(Flow) {
-                        let k = k as usize;
-                        add(Flow, s, [out.f[k], out.lim_rhs_resist[k], out.f[k].abs()]);
-                    }
-                    for &(k, s) in terms(Charge) {
-                        let k = k as usize;
-                        add(Charge, s, [out.q[k], out.lim_rhs_react[k], 0.]);
-                    }
-                    if jac {
-                        if let Some(c) = combined.filter(|_| !out.jq.is_empty()) {
-                            for &(key, s) in terms(ResistJac) {
-                                let k = (key & !REACTIVE) as usize;
-                                let mut v = out.jr[k];
-                                if key & REACTIVE != 0 {
-                                    v += c * out.jq[k];
-                                }
-                                add(ResistJac, s, [v, 0., 0.]);
-                            }
-                        } else {
-                            for &(key, s) in terms(ResistJac) {
-                                add(ResistJac, s, [out.jr[(key & !REACTIVE) as usize], 0., 0.]);
-                            }
-                            if combined.is_some() {
-                                continue;
-                            }
-                            for &(k, s) in terms(ChargeJac) {
-                                add(ChargeJac, s, [out.jq[k as usize], 0., 0.]);
-                            }
-                        }
-                    }
+                    plan.scatter_device(
+                        j,
+                        &out,
+                        endpoint.then(|| &mut local[start..end]),
+                        jac,
+                        combined,
+                        &mut add,
+                    );
                 }
                 Ok(())
             },
         )?;
+        Ok(self.merge_private(&dst, jac, combined.is_some()))
+    }
+
+    // All colors have joined. Merge in netlist batch order regardless of
+    // color, worker count or completion order.
+    fn merge_private(&self, dst: &Targets<'_>, jac: bool, combined: bool) -> (bool, f64) {
         let mut limited = false;
         let mut bound = f64::INFINITY;
         for batch in &self.batches {
             for (&(f, s), &v) in batch.plan.shared.iter().zip(&batch.sums) {
-                if matches!(f, Flow | Charge) || jac && (f != ChargeJac || combined.is_none()) {
+                if matches!(f, Flow | Charge) || jac && (f != ChargeJac || !combined) {
                     // SAFETY: all color barriers have completed.
                     unsafe { dst.write(f, s, v, false) }
                 }
@@ -403,7 +594,7 @@ impl Colors {
             limited |= batch.limited;
             bound = bound.min(batch.bound);
         }
-        Ok((limited, bound))
+        (limited, bound)
     }
 
     fn dispatch(
@@ -412,37 +603,20 @@ impl Colors {
         arenas: &mut [OsdiArena],
         charge: &mut [f64],
         workers: usize,
-        run: impl Fn(&mut Job<'_>) -> Result<()> + Sync,
+        run: impl Fn(Job<'_>) -> Result<()> + Sync,
     ) -> Result<()> {
-        if workers == 1 {
-            // FIRST flags and floating-point sums depend on color order.
-            // Borrow one batch at a time, with no per-pass job lists.
-            for &id in self.order.iter() {
-                let batch = &mut self.batches[id];
-                let range = id * BATCH..devices.len().min((id + 1) * BATCH);
-                let local = &mut charge[batch.plan.charge.clone()];
-                run(&mut (
-                    id,
-                    batch,
-                    &mut devices[range.clone()],
-                    &mut arenas[range],
-                    local,
-                ))?;
-            }
-            return Ok(());
-        }
         // Stable color sort makes IDs within each barrier increasing.
         // Skip intervening batches in O(1) without building a job list.
         let mut order = &self.order[..];
-        for &count in self.color_sizes.iter() {
-            let (ids, tail) = order.split_at(count);
+        for size in self.color_sizes.iter() {
+            let (ids, tail) = order.split_at(size.batches);
             order = tail;
             let mut batches = self.batches.iter_mut();
-            let mut devs = devices.chunks_mut(BATCH);
-            let mut native = arenas.chunks_mut(BATCH);
+            let mut devs = devices.chunks_mut(self.batch_size);
+            let mut native = arenas.chunks_mut(self.batch_size);
             let mut rest = &mut *charge;
             let (mut next, mut offset) = (0, 0);
-            let jobs = ids.iter().map(|&id| {
+            let mut jobs = ids.iter().map(|&id| {
                 let skip = id - next;
                 next = id + 1;
                 let batch = batches.nth(skip).unwrap();
@@ -452,14 +626,19 @@ impl Colors {
                 rest = tail;
                 offset = range.end;
                 (
-                    id,
+                    id * self.batch_size,
                     batch,
                     devs.nth(skip).unwrap(),
                     native.nth(skip).unwrap(),
                     local,
                 )
             });
-            crate::linear::parallel_jobs(jobs, workers, |mut job| run(&mut job))?;
+            // FIRST flags and public sums require the same color barriers at 1T.
+            if size.parallel(workers) {
+                crate::linear::parallel_jobs(jobs, workers, &run)?;
+            } else {
+                jobs.try_for_each(&run)?;
+            }
         }
         Ok(())
     }
@@ -472,3 +651,236 @@ type Job<'a> = (
     &'a mut [OsdiArena],
     &'a mut [f64],
 );
+
+#[test]
+fn color_grain_counts_actual_devices_in_partial_batches() {
+    let device = |row| {
+        Arc::new(InstanceSlots {
+            rows: Arc::from([row]),
+            charge_rows: vec![GROUND],
+            static_slots: vec![],
+            charge_slots: vec![],
+            columns: vec![],
+        })
+    };
+    // Batches 0 and 1 conflict. The tail joins batch 0 in the first color.
+    for tail in [7, 8] {
+        let mut devices = vec![device(0); 32];
+        devices.resize(32 + tail, device(1));
+        let colors = Colors::new(&devices, 2, 0, 0).unwrap();
+        assert_eq!(&*colors.order, &[0, 2, 1]);
+        let first = &colors.color_sizes[0];
+        assert_eq!(first.devices, 16 + tail);
+        assert!(!first.parallel(1));
+        assert_eq!(first.parallel(20), tail == 8);
+        assert!(!colors.color_sizes[1].parallel(20));
+    }
+}
+
+#[test]
+fn projected_charge_rows_do_not_change_voltage_or_flow_bindings() {
+    let device = Arc::new(InstanceSlots {
+        rows: Arc::from([2, 0, 1]),
+        charge_rows: vec![GROUND, Node(1), Node(1)],
+        static_slots: vec![],
+        charge_slots: vec![],
+        columns: vec![],
+    });
+    let colors = Colors::new(&[device], 3, 0, 0).unwrap();
+    let plan = &colors.batches[0].plan;
+    assert_eq!(plan.voltage, [2, 0, 1]);
+    let rows = &plan.rows;
+    assert_eq!(
+        [rows[0].flow, rows[1].flow, rows[2].flow],
+        [FIRST | 2, FIRST, FIRST | 1]
+    );
+    assert_eq!(rows[0].charge, NO_CHARGE);
+    assert_eq!(rows[1].charge, FIRST | 1);
+    assert_eq!(rows[2].charge, 1);
+    assert_eq!(colors.clear[Charge as usize], [0, 2]);
+}
+
+#[test]
+fn jacobian_sources_share_only_matching_descriptor_selections() {
+    let device = |row, reactive| {
+        Arc::new(InstanceSlots {
+            rows: Arc::from([row]),
+            charge_rows: vec![Node(row)],
+            static_slots: vec![(1, row), (7, row), (70_000, row)],
+            charge_slots: vec![(reactive, row)],
+            columns: vec![row],
+        })
+    };
+    let mut devices = vec![device(0, 7); 16];
+    devices.extend([device(1, 7), device(2, 1)]);
+    let colors = Colors::new(&devices, 3, 3, 3).unwrap();
+    fn indexed(source: &JacobianSources) -> &Arc<[u32]> {
+        let JacobianSources::Indexed(keys) = source else {
+            panic!("expected noncontiguous descriptors");
+        };
+        keys
+    }
+    let first = indexed(&colors.batches[0].plan.sources[0]);
+    let tail = &colors.batches[1].plan;
+    assert!(Arc::ptr_eq(first, indexed(&tail.sources[0])));
+    assert_eq!(**first, [1, REACTIVE | 7, 70_000]);
+    assert_eq!(**indexed(&tail.sources[1]), [REACTIVE | 1, 7, 70_000]);
+    assert_eq!(tail.jr, [FIRST | 1, 1, 1, FIRST | 2, 2, 2]);
+    assert_eq!(tail.jq, [FIRST | 1, FIRST | 2]);
+}
+
+#[test]
+#[should_panic(expected = "ResistJac slot 1 out of range")]
+fn invalid_resist_slot_cannot_spill_into_charge_slots() {
+    let device = Arc::new(InstanceSlots {
+        rows: Arc::from([0]),
+        charge_rows: vec![Node(0)],
+        static_slots: vec![(0, 1)],
+        charge_slots: vec![(0, 0)],
+        columns: vec![0],
+    });
+    Colors::new(&[device], 1, 1, 1);
+}
+
+#[test]
+#[should_panic(expected = "JQ must be a subset of JR")]
+fn invalid_charge_descriptor_cannot_shorten_a_stamp() {
+    let device = Arc::new(InstanceSlots {
+        rows: Arc::from([0]),
+        charge_rows: vec![Node(0)],
+        static_slots: vec![(0, 0)],
+        charge_slots: vec![(1, 0)],
+        columns: vec![0],
+    });
+    Colors::new(&[device], 1, 1, 1);
+}
+
+#[test]
+fn contiguous_jacobians_use_the_selected_slice_in_descriptor_order() {
+    let device = Arc::new(InstanceSlots {
+        rows: Arc::from([0]),
+        charge_rows: vec![Node(0)],
+        static_slots: vec![(1, 0), (2, 0), (3, 0)],
+        charge_slots: vec![(1, 0), (2, 0), (3, 0)],
+        columns: vec![0],
+    });
+    let colors = Colors::new(&[device], 1, 1, 1).unwrap();
+    let plan = &colors.batches[0].plan;
+    assert!(matches!(&plan.sources[0], JacobianSources::Contiguous(r) if *r == (1..4)));
+    let mut out = zams_osdi::InstanceEvalOutput {
+        scatter: &Default::default(),
+        f: &[0.],
+        q: &[0.],
+        jr: &[f64::NAN, 1e20, -1e20, 3.],
+        jq: &[f64::NAN, 1., 2., 4.],
+        lim_rhs_resist: &[0.],
+        lim_rhs_react: &[0.],
+        limited: false,
+        bound_step: None,
+    };
+    let run = |out: &zams_osdi::InstanceEvalOutput<'_>, combined| {
+        let mut sums = [0.; 4];
+        plan.scatter_device(0, out, None, true, combined, &mut |f, _, v| {
+            sums[f as usize] += v[0];
+        });
+        [sums[ResistJac as usize], sums[ChargeJac as usize]]
+    };
+    assert_eq!(run(&out, None), [3., 7.]);
+    // Combining before accumulation loses the first two small charge terms.
+    assert_eq!(run(&out, Some(2.)), [11., 0.]);
+    out.jq = &[];
+    assert_eq!(run(&out, Some(2.)), [3., 0.]);
+}
+
+#[test]
+fn fused_scatter_preserves_projected_rows_and_duplicate_derivative_order() {
+    let device = Arc::new(InstanceSlots {
+        rows: Arc::from([0, 1, 2]),
+        charge_rows: vec![Node(1), GROUND, Node(1)],
+        static_slots: vec![(0, 0), (2, 1), (3, 0), (4, 0), (5, 1)],
+        charge_slots: vec![(0, 0), (3, 0), (5, 0)],
+        columns: vec![],
+    });
+    let colors = Colors::new(&[device], 3, 2, 1).unwrap();
+    let plan = &colors.batches[0].plan;
+    // Cancellation leaves a small last term only in descriptor order.
+    // The final reactive entry is beyond the last compact row.
+    let out = zams_osdi::InstanceEvalOutput {
+        scatter: &Default::default(),
+        f: &[1., -2., 3.],
+        q: &[4., -0., 6.],
+        jr: &[1e20, f64::NAN, 7., -1e20, 8., 9.],
+        jq: &[1e20, f64::NAN, f64::NAN, -1e20, f64::NAN, 10.],
+        lim_rhs_resist: &[11., 12., 13.],
+        lim_rhs_react: &[14., 15., 16.],
+        limited: false,
+        bound_step: None,
+    };
+    let mut local = [f64::NAN; 3];
+    let mut sums = [[[0.; 3]; 3]; 4];
+    plan.scatter_device(0, &out, Some(&mut local), true, None, &mut |f, dst, v| {
+        let slot = &mut sums[f as usize][(dst & !FIRST) as usize];
+        for (sum, x) in slot.iter_mut().zip(v) {
+            *sum += x;
+        }
+    });
+    assert_eq!(local.map(f64::to_bits), [4., -0., 6.].map(f64::to_bits));
+    assert_eq!(
+        sums[Flow as usize],
+        [[1., 11., 1.], [-2., 12., 2.], [3., 13., 3.]]
+    );
+    assert_eq!(sums[Charge as usize][1], [10., 30., 0.]);
+    assert_eq!(sums[ResistJac as usize][0], [8., 0., 0.]);
+    assert_eq!(sums[ResistJac as usize][1], [16., 0., 0.]);
+    assert_eq!(sums[ChargeJac as usize][0], [10., 0., 0.]);
+}
+
+#[test]
+fn fused_scatter_handles_short_combined_and_absent_jacobians() {
+    let device = Arc::new(InstanceSlots {
+        rows: Arc::from([0, 1, 2]),
+        charge_rows: vec![GROUND; 3],
+        static_slots: vec![(0, 0), (1, 1)],
+        charge_slots: vec![(1, 1)],
+        columns: vec![],
+    });
+    let colors = Colors::new(&[device], 3, 2, 2).unwrap();
+    let plan = &colors.batches[0].plan;
+    let mut out = zams_osdi::InstanceEvalOutput {
+        scatter: &Default::default(),
+        f: &[1., 2., 3.],
+        q: &[0.; 3],
+        jr: &[4., 5.],
+        jq: &[f64::NAN, 6.],
+        lim_rhs_resist: &[0.; 3],
+        lim_rhs_react: &[0.; 3],
+        limited: false,
+        bound_step: None,
+    };
+    let run = |out: &zams_osdi::InstanceEvalOutput<'_>, jac: bool| {
+        let mut flow = Vec::new();
+        let mut jr = Vec::new();
+        plan.scatter_device(
+            0,
+            out,
+            None,
+            jac,
+            jac.then_some(2.),
+            &mut |f, _, v| match f {
+                Flow => flow.push(v[0]),
+                ResistJac => jr.push(v[0]),
+                _ => panic!("unexpected write to {f:?}"),
+            },
+        );
+        assert_eq!(flow, out.f);
+        jr
+    };
+    assert_eq!(run(&out, true), [4., 17.]);
+    out.jr = &[4., 17.];
+    out.jq = &[];
+    assert_eq!(run(&out, true), [4., 17.]);
+    // Anchor capture can return derivatives even for a residual-only request.
+    assert!(run(&out, false).is_empty());
+    out.jr = &[];
+    assert!(run(&out, false).is_empty());
+}

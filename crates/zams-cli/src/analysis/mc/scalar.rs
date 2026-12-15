@@ -41,9 +41,8 @@ impl<'a> ScalarRequest<'a> {
                     .ok_or("unknown STB scalar (see mc --help)")?;
             }
         } else if let Some(list) = selected {
-            probes = list
-                .split(',')
-                .map(|p| Probe::parse(p.trim()))
+            probes = crate::deck::probe::list(list)
+                .map(Probe::parse)
                 .collect::<Result<_>>()?;
         } else if !deck.measures.iter().any(|m| m.analysis == analysis) {
             return Err(format!("MC {analysis} requires --probe or .meas {analysis}").into());
@@ -109,13 +108,21 @@ impl<'a> ScalarRequest<'a> {
         mut c: Circuit,
         nodes: Vec<Node>,
         mut measures: Vec<Reading>,
+        bias: Option<(&str, f64)>,
+        counters: &mut Option<PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
         if let Some(grid) = &self.hb {
             if *grid != hbmatch::Grid::new(deck, self.flags)? {
                 return Err("MC draw changes HB grid".into());
             }
             c.set_osdi_workers(1);
-            return grid.sample(deck, &c, &nodes);
+            return grid.sample(
+                deck,
+                &mut c,
+                &nodes,
+                self.flags.contains_key("--source"),
+                counters,
+            );
         }
         let resistances = deck.resistances(&c)?;
         let mut probes = vec![None; nodes.len()];
@@ -128,14 +135,21 @@ impl<'a> ScalarRequest<'a> {
                     m.sample(sim.time, |n| sim.voltage(n));
                 }
                 let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
-                crate::sim::advance(
+                let start = counters
+                    .as_ref()
+                    .map(|_| crate::sim::TransientStart::capture(&sim));
+                let result = crate::sim::advance(
                     &mut sim,
                     stop,
                     &jumps,
                     &resistances,
                     &mut measures,
                     |_, _, _, _| Ok(()),
-                )?;
+                );
+                if let (Some(counts), Some(start)) = (counters, start) {
+                    counts.merge(start.counts(&sim));
+                }
+                result?;
                 for (v, &n) in probes.iter_mut().zip(&nodes) {
                     *v = Some(sim.voltage(n));
                 }
@@ -143,7 +157,9 @@ impl<'a> ScalarRequest<'a> {
             "dc" => {
                 let mut previous = None;
                 let mut observe = |value, source| -> Result<()> {
-                    let x = resistances.operating_point(&mut c, 0., previous.as_deref(), source)?;
+                    let x = counted_dc(&mut c, counters, |c| {
+                        resistances.operating_point(c, 0., previous.as_deref(), source)
+                    })?;
                     deck.check_swept_bias(&c, &x)?;
                     for m in &mut measures {
                         m.sample(value, |n| voltage(&x, n));
@@ -156,26 +172,28 @@ impl<'a> ScalarRequest<'a> {
                 };
                 if let Some(list) = &deck.dc_list {
                     for &v in &list.values {
-                        observe(v, Some((&list.source, v)))?;
+                        observe(v, Some(deck.source_bias(&list.source, v)))?;
                     }
                 } else if let Some(sweep) = &deck.dc {
                     for v in sweep.values()? {
-                        observe(v, Some((&sweep.source, v)))?;
+                        observe(v, Some(deck.source_bias(&sweep.source, v)))?;
                     }
                 } else {
-                    observe(0., None)?;
+                    observe(0., bias)?;
                 }
             }
             "ac" => {
                 resistances.check_implicit_dc(&c)?;
                 let sweep = deck.ac.ok_or("missing .ac")?;
                 frequency_batches(deck, "ac", sweep, |hz| {
-                    let points = c.map_ac_frequencies(hz, None, 1, &Backend::Auto, |p| {
-                        let probes = nodes
-                            .iter()
-                            .map(|&n| Some(lti::ac_value(&p, n).abs()))
-                            .collect();
-                        (probes, lti::ac_readings(&p, &measures))
+                    let points = counted_dc(&mut c, counters, |c| {
+                        c.map_ac_frequencies(hz, None, 1, &Backend::Auto, |p| {
+                            let probes = nodes
+                                .iter()
+                                .map(|&n| Some(lti::ac_value(&p, n).abs()))
+                                .collect();
+                            (probes, lti::ac_readings(&p, &measures))
+                        })
                     })?;
                     for (&f, (values, samples)) in hz.iter().zip(points) {
                         probes = values;
@@ -187,12 +205,23 @@ impl<'a> ScalarRequest<'a> {
                 })?;
             }
             "stb" => {
-                resistances.check_implicit_dc(&c)?;
+                // The resistance check needs a separate bias on a private workspace.
+                if !resistances.is_empty() {
+                    counted_dc(&mut c.worker_clone()?, counters, |check| {
+                        resistances.operating_point(check, 0., None, None)
+                    })?;
+                }
                 let card = deck.stb.as_ref().ok_or("missing .stb")?;
                 let mut trace = lti::StabilityTrace::default();
                 let mut selected = None;
+                // Each grid, including retries and refinements, solves its own bias.
+                let mut sweep = |grid: &[f64]| {
+                    counted_dc(&mut c, counters, |c| {
+                        c.directed_stb_sweep_with_workers(grid, &card.probe, 1, &Backend::Auto)
+                    })
+                };
                 frequency_batches(deck, "stb", card.sweep, |hz| {
-                    trace.directed_batch(&c, hz, &card.probe, 1, |_, fields| {
+                    trace.batch(hz, &mut sweep, |_, fields| {
                         if self.stb_field < 4 || selected.is_none() {
                             selected = fields[self.stb_field];
                         }
@@ -229,4 +258,73 @@ fn frequency_batches(
         solve(&chunk)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deck(text: &str) -> Result<LoadedDeck> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("trial.sp");
+        std::fs::write(&path, format!("MC counters\n{text}\n.end\n"))?;
+        crate::deck::load_deck(&path, &Flags::new())
+    }
+
+    fn iterations(deck: &LoadedDeck, analysis: &str, flags: &Flags) -> Result<u64> {
+        let request = ScalarRequest::new(analysis, deck, flags)?;
+        let solve = |counts: &mut Option<PhaseCounters>| {
+            let c = deck.circuit()?;
+            let (nodes, measures) = request.bind(deck, &c)?;
+            request.solve(deck, c, nodes, measures, None, counts)
+        };
+        let plain = solve(&mut None)?;
+        let mut counts = Some(PhaseCounters::default());
+        assert_eq!(solve(&mut counts)?, plain);
+        let one = counts.as_ref().unwrap().newton_iterations;
+        assert_eq!(solve(&mut counts)?, plain);
+        assert_eq!(counts.unwrap().newton_iterations, 2 * one);
+        Ok(one)
+    }
+
+    #[test]
+    fn phase_counters_include_stb_refinement_sweeps() -> Result<()> {
+        let flags = Flags::from([("--probe".into(), "magnitude".into())]);
+        // Constant gain needs the initial sweep and one midpoint sweep.
+        // A controlled resistor also needs a separate bias check.
+        for (load, solves) in [("1k", 2), ("r='1k*(1+v(n))'", 3)] {
+            let deck = deck(&format!(
+                "Rp p 0 {load}\nRn n 0 1k\nG1 p 0 n 0 8m\nVprobe p n 0\n.stb Vprobe lin 2 1k 2k"
+            ))?;
+            let c = deck.circuit()?;
+            c.directed_stb_sweep_with_workers(&[1e3, 2e3], "Vprobe", 1, &Backend::Auto)?;
+            let single = c.dc_stats().iterations as u64;
+            let total = iterations(&deck, "stb", &flags)?;
+            assert!(total > single);
+            assert_eq!(total, solves * single);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase_counters_include_all_hb_corrections() -> Result<()> {
+        let deck = deck("Vin x 0 SIN(0 0.2 1meg)\nBamp out 0 V=2*v(x)-4*v(x)^3\n.hb 1meg 3")?;
+        let flags = Flags::from([("--probe".into(), "v(out)".into())]);
+        let (_, corrections) = deck.circuit()?.harmonic_balance_counted(1e6, 3)?;
+        let total = iterations(&deck, "hb", &flags)?;
+        assert!(total > 1);
+        assert_eq!(total, corrections as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn phase_counters_count_hb_dc_fallback_once() -> Result<()> {
+        let deck = deck("Vin x 0 2\nR1 x 0 1k\n.hb 1meg 3")?;
+        let flags = Flags::from([
+            ("--probe".into(), "v(x)".into()),
+            ("--source".into(), "Vin".into()),
+        ]);
+        assert_eq!(iterations(&deck, "hb", &flags)?, 1);
+        Ok(())
+    }
 }

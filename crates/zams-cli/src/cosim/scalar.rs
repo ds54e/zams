@@ -22,18 +22,9 @@ pub(crate) fn check_columns<'a>(columns: impl IntoIterator<Item = &'a String>) -
 // A differential voltage has a comma inside its terminal list. Keep the
 // original spelling for both the table schema and the final readings.
 fn probe_labels(selected: Option<&String>) -> impl Iterator<Item = &str> {
-    selected.into_iter().flat_map(|list| {
-        let mut inside = false;
-        list.split(move |ch| {
-            match ch {
-                '(' => inside = true,
-                ')' => inside = false,
-                _ => (),
-            }
-            ch == ',' && !inside
-        })
-        .map(str::trim)
-    })
+    selected
+        .into_iter()
+        .flat_map(|list| crate::deck::probe::list(list))
 }
 
 impl Session {

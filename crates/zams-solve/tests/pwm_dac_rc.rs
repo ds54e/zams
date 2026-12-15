@@ -117,7 +117,7 @@ fn run(
 
 #[test]
 fn routed_pwm_dac() -> Result<()> {
-    // Cross the parallel LU threshold on the long fixed-step routes.
+    // Cover both long fixed-step routes and frequent adaptive updates.
     for (segments, adaptive) in [(80, false), (24, true)] {
         let simulate = |workers, mode| run(segments, workers, adaptive, mode, 2. * PERIOD);
         let reference = simulate(1, SparseLuMode::CrossStageRefactor)?;
@@ -138,7 +138,7 @@ fn adaptive_edge_matches_fresh_numeric_analysis() -> Result<()> {
 
 #[test]
 fn parallel_refactors_match_both_tr_bdf2_stages() -> Result<()> {
-    // More than 2048 unknowns exercises parallel scaling and factor updates.
+    // More than 2048 unknowns with narrow elimination levels.
     // Split the rising edge at irregular intervals so k changes between
     // steps but stays fixed between the two stages of each step.
     let simulate = |osdi_workers, sparse_lu_mode| -> Result<_> {
@@ -212,5 +212,53 @@ fn loaded_pwm_dac_converges_and_conserves_output_charge() -> Result<()> {
         Ok(trace)
     };
     assert!(run(1)? == run(20)?);
+    Ok(())
+}
+
+#[test]
+fn long_routes_alternate_refactors_and_rhs_only_steps() -> Result<()> {
+    let simulate = |osdi_workers| -> Result<_> {
+        let (builder, out) = pwm_dac(512);
+        let config = Config {
+            method: Method::BackwardEuler,
+            backend: Backend::Sparse,
+            sparse_lu_mode: SparseLuMode::CrossStageRefactor,
+            initial_step: TICK,
+            max_step: TICK,
+            adaptive: false,
+            osdi_workers,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(builder.build()?, config, vec![], true)?;
+        let mut timings = StageTimings::default();
+        let mut bits = Vec::new();
+        let mut reused = 0;
+        let start = Instant::now();
+        for i in 0..96 {
+            let dt = if i % 4 < 2 { TICK } else { TICK / 2. };
+            let stop = sim.time + dt;
+            timings.measure(|| sim.step(stop))?;
+            assert_eq!(sim.time, stop);
+            assert!(sim.x.iter().all(|x| x.is_finite()));
+            bits.extend(sim.x.iter().map(|x| x.to_bits()));
+            reused += u64::from(sim.stats.last_linear.reused_factor);
+        }
+        eprintln!(
+            "{osdi_workers}T n={} wall={:?} refactor={:?} solve={:?} reused={reused} calls={:?} hash={:x}",
+            sim.x.len(),
+            start.elapsed(),
+            timings.elapsed(Stage::Refactor),
+            timings.elapsed(Stage::Solve),
+            sim.circuit.sparse_calls(),
+            sim.trajectory_hash
+        );
+        assert!(sim.voltage(out) > 0.);
+        assert_eq!(sim.stats.rejected, 0);
+        assert_eq!(sim.circuit.sparse_calls(), (1, 47));
+        assert_eq!(reused, 48);
+        bits.push(sim.trajectory_hash);
+        Ok(bits)
+    };
+    assert!(simulate(1)? == simulate(20)?);
     Ok(())
 }

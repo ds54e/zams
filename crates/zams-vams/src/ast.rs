@@ -101,8 +101,10 @@ pub enum TopItem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NatureDecl {
     pub name: String,
+    pub name_span: Span,
     pub units: Option<String>,
     pub access: Option<String>,
+    pub access_span: Option<Span>,
     pub idt_nature: Option<String>,
     pub ddt_nature: Option<String>,
     pub abstol: Option<f64>,
@@ -121,9 +123,12 @@ pub enum DomainKind {
 pub struct DisciplineDecl {
     pub name: String,
     pub potential: Option<String>,
+    pub potential_span: Option<Span>,
     pub flow: Option<String>,
+    pub flow_span: Option<Span>,
     pub domain: Option<DomainKind>,
     pub domain_raw: Option<String>,
+    pub domain_span: Option<Span>,
     pub span: Span,
 }
 
@@ -151,11 +156,14 @@ pub enum ConnectRule {
         mode: ConnectMode,
         params: Vec<(String, Expr)>,
         from_discipline: String,
+        from_span: Span,
         to_discipline: String,
+        to_span: Span,
         span: Span,
     },
     Resolve {
         discipline: String,
+        discipline_span: Span,
         span: Span,
     },
 }
@@ -166,6 +174,16 @@ pub enum PortDir {
     Input,
     Output,
     Inout,
+}
+
+impl fmt::Display for PortDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::Inout => "inout",
+        })
+    }
 }
 
 /// Bit range `[msb:lsb]` on a port or net.
@@ -181,8 +199,19 @@ pub struct PortDecl {
     pub name: String,
     pub dir: Option<PortDir>,
     pub discipline: Option<String>,
+    /// Shared by grouped ports. A discipline supplied by a net is linted at the net.
+    pub discipline_span: Option<Span>,
     pub bit_range: Option<BitRange>,
     pub span: Span,
+}
+
+impl PortDecl {
+    // A bare wrapper formal forwards its actual's direction. A declared
+    // discipline defaults to inout in both modules and connectmodules.
+    pub(crate) fn endpoint_dir(&self) -> Option<PortDir> {
+        self.dir
+            .or(self.discipline.as_ref().map(|_| PortDir::Inout))
+    }
 }
 
 /// Parameter declaration (`parameter real foo = 1.0;`).
@@ -192,7 +221,27 @@ pub struct ParamDecl {
     pub name: String,
     pub ty: Option<String>,
     pub default: Expr,
+    pub constraints: Vec<ParamConstraint>,
     pub span: Span,
+}
+
+/// A `from` or `exclude` clause, located at its keyword.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamConstraint {
+    pub exclude: bool,
+    pub range: ParamRange,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamRange {
+    /// A single excluded value.
+    Value(Expr),
+    /// Unbounded endpoints stand for `-inf` on the left and `inf` on the right.
+    Interval {
+        lower: std::ops::Bound<Expr>,
+        upper: std::ops::Bound<Expr>,
+    },
 }
 
 /// Net / variable declaration inside a module or connectmodule.
@@ -203,6 +252,9 @@ pub struct NetDecl {
     pub ground: bool,
     pub bit_range: Option<BitRange>,
     pub names: Vec<String>,
+    /// Identifier tokens in the same order as `names`. The declaration
+    /// span below points at the shared discipline or `ground` keyword.
+    pub name_spans: Vec<Span>,
     pub span: Span,
 }
 
@@ -213,6 +265,7 @@ pub struct ConnectModuleDecl {
     pub ports: Vec<PortDecl>,
     pub params: Vec<ParamDecl>,
     pub nets: Vec<NetDecl>,
+    pub branches: Vec<BranchDecl>,
     pub analog_blocks: Vec<AnalogBlock>,
     pub span: Span,
 }
@@ -224,6 +277,24 @@ pub struct ModuleDecl {
     pub ports: Vec<PortDecl>,
     pub params: Vec<ParamDecl>,
     pub nets: Vec<NetDecl>,
+    pub branches: Vec<BranchDecl>,
+    pub instances: Vec<InstanceDecl>,
+    pub analog_blocks: Vec<AnalogBlock>,
+    pub generate_loops: Vec<GenerateFor>,
+    pub span: Span,
+}
+
+/// Named module-level loop. Bounds and the signed increment are evaluated
+/// in the enclosing instance, after parameter overrides have been applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenerateFor {
+    pub genvar: String,
+    pub start: Expr,
+    pub limit: Expr,
+    pub inclusive: bool,
+    pub step: Expr,
+    pub label: String,
+    pub label_span: Span,
     pub instances: Vec<InstanceDecl>,
     pub analog_blocks: Vec<AnalogBlock>,
     pub span: Span,
@@ -251,6 +322,11 @@ pub enum PortConnection {
         net: String,
         span: Span,
     },
+    /// An explicit `.port()` or an empty positional slot.
+    Open {
+        port: Option<String>,
+        span: Span,
+    },
 }
 
 /// `analog <stmt>` behavioral block.
@@ -260,6 +336,24 @@ pub struct AnalogBlock {
     pub span: Span,
 }
 
+/// One oriented terminal pair shared by the names in `branch (p, n) a, b;`.
+/// Omitting the second terminal selects the reference node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchDecl {
+    pub names: Vec<(String, Span)>,
+    pub p: String,
+    pub n: Option<String>,
+    pub spans: BranchSpans,
+}
+
+impl BranchDecl {
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = (&str, (&Self, Span))> {
+        self.names
+            .iter()
+            .map(move |(name, span)| (name.as_str(), (self, *span)))
+    }
+}
+
 /// Branch access kind (`V` potential or `I` flow).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum AccessKind {
@@ -267,13 +361,45 @@ pub enum AccessKind {
     Current,
 }
 
-/// Branch access expression `V(p)` or `V(p, n)` / `I(p, n)`.
+impl AccessKind {
+    pub(crate) fn accessor(self) -> &'static str {
+        match self {
+            Self::Voltage => "V",
+            Self::Current => "I",
+        }
+    }
+}
+
+/// Branch access expression `V(name)`, `V(p)` or `V(p, n)` / `I(p, n)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BranchAccess {
     pub kind: AccessKind,
     pub p: String,
     pub n: Option<String>,
+    /// The access function itself, for diagnostics about the operation.
     pub span: Span,
+    /// Keep source details out of the inline representation of every expression.
+    pub spans: Box<BranchSpans>,
+}
+
+pub(crate) type BranchMap<'a> = std::collections::BTreeMap<&'a str, (&'a BranchDecl, Span)>;
+
+impl BranchAccess {
+    // Only a single argument can name a branch. Two arguments always denote nets.
+    pub(crate) fn declaration<'a>(&self, branches: &BranchMap<'a>) -> Option<&'a BranchDecl> {
+        if self.n.is_some() {
+            return None;
+        }
+        branches.get(self.p.as_str()).map(|&(decl, _)| decl)
+    }
+}
+
+/// Source locations of a branch access or declaration and its individual terminals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchSpans {
+    pub access: Span,
+    pub p: Span,
+    pub n: Option<Span>,
 }
 
 /// Event expression inside `@(...)` in an `analog` block.

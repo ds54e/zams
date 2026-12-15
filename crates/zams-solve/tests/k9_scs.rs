@@ -291,6 +291,17 @@ load (i 0) resistor r=2"
         let i = c.node("i").unwrap().0;
         let x = c.dc(0., &Backend::Auto).unwrap();
         assert_eq!((x[v], x[i]), (0.25, 1.5), "{name}");
+        assert!(matches!(
+            c.map_ac_frequencies(&[1e3], None, 1, &Backend::Auto, |p| p),
+            Err(zams_solve::api::AmsError::ProtocolViolation(msg)) if msg.contains("nonzero AC excitation")
+        ));
+
+        // Drive an isolated node so the AC solve can also verify that neither
+        // DC expression introduced a phasor on its own terminal.
+        let driven = format!("{text}\ntest (isolated 0) vsource dc=0 mag=1");
+        let c = zams_solve::parse_netlist(&driven).unwrap();
+        let v = c.node("v").unwrap().0;
+        let i = c.node("i").unwrap().0;
         let ac = c
             .map_ac_frequencies(&[1e3], None, 1, &Backend::Auto, |p| (p.x[v], p.x[i]))
             .unwrap();

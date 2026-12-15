@@ -233,11 +233,21 @@ pub(crate) fn gmres_with_rtol(
     rtol: f64,
     apply: impl Fn(&[f64]) -> Vec<f64>,
 ) -> Result<Vec<f64>> {
+    gmres_restarted(b, product_roundoff, rtol, 32, apply)
+}
+
+pub(crate) fn gmres_restarted(
+    b: &[f64],
+    product_roundoff: f64,
+    rtol: f64,
+    max_restart: usize,
+    apply: impl Fn(&[f64]) -> Vec<f64>,
+) -> Result<Vec<f64>> {
     let mut x = vec![0.; b.len()];
     let mut residual = b.to_vec();
     let target = rtol * norm(b);
-    let m = b.len().min(32);
-    for _ in 0..16 {
+    for cycle in 0..16 {
+        let m = b.len().min(if cycle == 0 { 32 } else { max_restart });
         let beta = norm(&residual);
         if !beta.is_finite() {
             return Err(error("non-finite GMRES residual"));
@@ -385,34 +395,59 @@ impl ShootingMesh {
             {
                 return direct;
             }
-            let mark = sim.snapshot()?;
-            if !sim.circuit.clone().scale_drive(0.5) {
+            let mut bias = sim.circuit.clone();
+            if !bias.scale_drive(0.) {
                 return direct;
             }
-            // Carry only a closed initial state between amplitudes. The
-            // final solve uses the unmodified forcing and original mark.
-            let mut result = None;
-            let mut iterations = 0;
-            continue_from(sim.x.clone(), "shooting drive", |seed, gain| {
-                let mut trial;
-                let stage = if gain == 1. {
-                    sim
-                } else {
-                    trial = sim.replay(&mark)?;
-                    trial.circuit.scale_drive(gain);
-                    &trial
-                };
-                let mut orbit = Self::shoot_period(stage, config, end, seed)?;
-                iterations += orbit.newton_iterations;
-                let next = orbit.initial.clone();
-                if gain == 1. {
-                    orbit.newton_iterations = iterations;
-                    result = Some(orbit);
+            // A supplied strobe can select one of several periodic branches.
+            // Preserve that seed through the usual drive ramp before trying DC.
+            let ramp = Self::shoot_ramp(sim, config, end, sim.x.clone());
+            if ramp.is_ok()
+                || !bias.has_pn_junctions()
+                || ramp.as_ref().is_err_and(is_fatal_osdi_error)
+            {
+                return ramp;
+            }
+            // Reducing AC alone cannot turn on a cold junction. Its leakage
+            // can make I - Phi numerically singular even at very small drive.
+            match bias
+                .worker_clone()
+                .and_then(|c| c.dc(sim.time, &crate::linear::Backend::Sparse))
+            {
+                Ok(dc) if dc.as_slice() != sim.x.as_ref() => {
+                    Self::shoot_ramp(sim, config, end, dc.into())
                 }
-                Ok(next)
-            })?;
-            result.ok_or_else(|| error("shooting drive continuation did not reach full amplitude"))
+                Err(e) if is_fatal_osdi_error(&e) => Err(e),
+                _ => ramp,
+            }
         })
+    }
+
+    fn shoot_ramp(sim: &Simulator, config: Shooting, end: f64, seed: Arc<[f64]>) -> Result<Self> {
+        let mark = sim.snapshot()?;
+        // Carry only a closed initial state between amplitudes. The
+        // final solve uses the unmodified forcing and original mark.
+        let mut result = None;
+        let mut iterations = 0;
+        continue_from(seed, "shooting drive", |seed, gain| {
+            let mut trial;
+            let stage = if gain == 1. {
+                sim
+            } else {
+                trial = sim.replay(&mark)?;
+                trial.circuit.scale_drive(gain);
+                &trial
+            };
+            let mut orbit = Self::shoot_period(stage, config, end, seed)?;
+            iterations += orbit.newton_iterations;
+            let next = orbit.initial.clone();
+            if gain == 1. {
+                orbit.newton_iterations = iterations;
+                result = Some(orbit);
+            }
+            Ok(next)
+        })?;
+        result.ok_or_else(|| error("shooting drive continuation did not reach full amplitude"))
     }
 
     fn shoot_period(sim: &Simulator, config: Shooting, end: f64, seed: Arc<[f64]>) -> Result<Self> {
@@ -424,8 +459,10 @@ impl ShootingMesh {
             let mut steps = Vec::new();
             let mut pencil = None;
             let traits = trial.circuit.traits();
-            let mut constant = initial.len() <= MAX_PSTB_UNKNOWNS
-                && !(traits.nl_static || traits.nl_charge || traits.smooth_src || traits.osdi);
+            // A time-invariant device may conservatively declare a nonlinear
+            // law even when its tangent is constant along this orbit. For
+            // noise, compare both Jacobians at every recorded stage.
+            let mut constant = !(traits.smooth_src || traits.osdi);
             while trial.time < end {
                 let (s, _) = trial.step(end)?;
                 steps.push(Step::factor(&trial, s, |g, c| {
@@ -510,25 +547,13 @@ impl ShootingMesh {
                 return Err(error(format!("forced shooting did not close after {} Newton iterations (scaled residual {:e})",
                     orbit.newton_iterations, orbit.closure_error)));
             }
-            let mut damping = 1.;
-            orbit = loop {
-                let initial = orbit
-                    .initial
-                    .iter()
-                    .zip(&dx)
-                    .zip(&scale)
-                    .map(|((&a, &d), &s)| a + damping * d * s)
-                    .collect();
-                let candidate = record(initial, orbit.newton_iterations + 1);
-                if candidate.as_ref().is_err_and(is_fatal_osdi_error) {
-                    return candidate;
-                }
-                if let Ok(next) = &candidate {
-                    // Keep the Newton row weights fixed during backtracking.
-                    // Reweighting at a trial can reward an arbitrarily large
-                    // overshoot into saturation just for increasing |x|.
-                    // The next iteration still checks its own closure and dx.
-                    let improves = next
+            // Keep the Newton row weights fixed during backtracking. Reweighting
+            // could reward an overshoot into saturation just for increasing |x|.
+            // Near closure the next correction still tests slow modes below
+            // the endpoint roundoff floor.
+            let improves = |next: &Self| {
+                next.closure_error <= 1.
+                    || next
                         .steps
                         .last()
                         .unwrap()
@@ -536,20 +561,51 @@ impl ShootingMesh {
                         .iter()
                         .zip(next.initial.iter())
                         .zip(&scale)
-                        .all(|((&b, &a), s)| (b - a).abs() / s < orbit.closure_error);
-                    if improves || next.closure_error <= 1. {
-                        // Once endpoints are close, the next correction tests
-                        // progress in slow modes below the drift roundoff floor.
-                        break candidate?;
+                        .all(|((&b, &a), s)| (b - a).abs() / s < orbit.closure_error)
+            };
+            let mut damping = 1.;
+            let mut junction_limit = 1.;
+            orbit = loop {
+                let initial: Arc<[f64]> = orbit
+                    .initial
+                    .iter()
+                    .zip(&dx)
+                    .zip(&scale)
+                    .map(|((&a, &d), &s)| a + damping * d * s)
+                    .collect();
+                // Try the full correction first. If it fails, bound the
+                // entire direction by the most restrictive PN junction
+                // before spending the remaining trials on bisection.
+                if damping == 1. {
+                    junction_limit = sim.circuit.junction_damping(&orbit.initial, &initial);
+                }
+                let candidate = match record(initial, orbit.newton_iterations + 1) {
+                    Ok(next)
+                        if damping == junction_limit
+                            && sim.circuit.has_pn_junctions()
+                            && !improves(&next) =>
+                    {
+                        // One period of relaxation can settle fast collector
+                        // voltages while retaining a slow capacitor correction.
+                        // Replay from the original mark with the same weights.
+                        let seed = next.steps.last().unwrap().state.clone();
+                        drop(next);
+                        record(seed, orbit.newton_iterations + 1)
                     }
+                    other => other,
+                };
+                let exhausted = damping <= junction_limit / 128.;
+                match candidate {
+                    Ok(next) if improves(&next) => break next,
+                    Err(e) if is_fatal_osdi_error(&e) || exhausted => return Err(e),
+                    Ok(_) if exhausted => {
+                        return Err(error(
+                            "shooting Newton line search did not reduce endpoint mismatch",
+                        ))
+                    }
+                    _ => (),
                 }
-                if damping <= 1. / 128. {
-                    candidate?;
-                    return Err(error(
-                        "shooting Newton line search did not reduce endpoint mismatch",
-                    ));
-                }
-                damping *= 0.5;
+                damping = (damping * 0.5).min(junction_limit);
             };
         }
     }
@@ -642,6 +698,7 @@ impl ShootingMesh {
 #[derive(Clone, Copy, Debug)]
 pub struct AutonomousShooting {
     /// Initial period estimate and componentwise endpoint closure tolerances.
+    /// Shooting searches between half and twice this estimate on both meshes.
     pub shooting: Shooting,
     pub probe: Node,
     /// Probe value defining the phase section, at least 10% of the swing from either extreme.
@@ -652,6 +709,38 @@ pub struct AutonomousShooting {
     pub intervals: usize,
     /// Relative frequency and swing-normalized probe waveform agreement at common nodes.
     pub mesh_rtol: f64,
+}
+
+impl AutonomousShooting {
+    // Keep the search local to the requested fundamental. Recentering on each
+    // Newton iterate (or on the HB seed) would allow drift to zero or a multiple.
+    fn check_period(self, start: f64, period: f64) -> Result<()> {
+        let estimate = self.shooting.period;
+        let (lower, upper) = (0.5 * estimate, 2. * estimate);
+        if !(lower > 0. && upper.is_finite()) {
+            return Err(error(format!(
+                "invalid autonomous shooting period estimate {estimate:e} s, expected a positive finite estimate with representable period bounds"
+            )));
+        }
+        if !(lower..=upper).contains(&period) {
+            return Err(error(format!(
+                "autonomous trial period {period:e} s outside bounds [{lower:e}, {upper:e}] s, check the initial period estimate"
+            )));
+        }
+        let end = start + period;
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            return Err(error(format!(
+                "autonomous shooting period {period:e} s must advance start time {start:e} s to a finite endpoint"
+            )));
+        }
+        // Reject an unresolvable mesh before replay, even if its first steps
+        // near t=0 would succeed. Rounding can also vary at interior nodes.
+        let n = self.intervals;
+        interval_end(start, start, period, 1, n)?;
+        let last = start + period * ((n - 1) as f64 / n as f64);
+        interval_end(start, last, period, n, n)?;
+        Ok(())
+    }
 }
 
 /// A verified free-running orbit on the refined mesh.
@@ -678,11 +767,48 @@ struct Shot {
     error: f64,
 }
 
-fn scaled_mismatch(a: &[f64], b: &[f64], tol: Shooting) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs() / (tol.atol + tol.rtol * x.abs().max(y.abs())))
-        .fold(0., f64::max)
+fn check_finite(values: &[f64], what: &str, period: f64) -> Result<()> {
+    if let Some(i) = values.iter().position(|x| !x.is_finite()) {
+        return Err(error(format!(
+            "non-finite autonomous shooting {what} at component {i} (period {period:e} s)"
+        )));
+    }
+    Ok(())
+}
+
+// A non-finite scale can turn a large mismatch into zero, and f64::max
+// discards NaNs. Check each component before reducing the residual.
+fn scaled_difference(x: f64, y: f64, tol: Shooting, i: usize) -> Result<(f64, f64)> {
+    let scale = tol.atol + tol.rtol * x.abs().max(y.abs());
+    let residual = (y - x) / scale;
+    if !scale.is_finite() || !residual.is_finite() {
+        return Err(error(format!(
+            "non-finite autonomous shooting scale or residual at component {i}, check state and closure tolerances"
+        )));
+    }
+    Ok((scale, residual))
+}
+
+fn scaled_mismatch(a: &[f64], b: &[f64], tol: Shooting) -> Result<f64> {
+    let mut peak = 0_f64;
+    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+        let (_, residual) = scaled_difference(x, y, tol, i)?;
+        peak = peak.max(residual.abs());
+    }
+    Ok(peak)
+}
+
+// Check the stage time and derivative weight before calling the integrator.
+fn interval_end(start: f64, left: f64, period: f64, m: usize, intervals: usize) -> Result<f64> {
+    let end = start + period * (m as f64 / intervals as f64);
+    let h = end - left;
+    let middle = left + GAMMA * h;
+    if !(left < middle && middle < end && (2. / (GAMMA * h)).is_finite()) {
+        return Err(error(format!(
+            "unresolved autonomous shooting period {period:e} s at TR-BDF2 interval {m}/{intervals} (start {start:e} s), check the period or use fewer intervals"
+        )));
+    }
+    Ok(end)
 }
 
 // Every trial, including the independent verification, follows exactly these nodes.
@@ -694,27 +820,13 @@ fn march(
     mut visit: impl FnMut(&Simulator, DenseStep) -> Result<()>,
 ) -> Result<()> {
     let start = sim.time;
-    if !period.is_finite() || period <= 0. || !(start + period).is_finite() {
-        return Err(error("invalid autonomous trial period"));
-    }
-    if initial.iter().any(|x| !x.is_finite()) {
-        return Err(error("non-finite autonomous trial state"));
-    }
     sim.x = initial;
     sim.config.adaptive = false;
     for m in 1..=intervals {
-        let end = start + period * (m as f64 / intervals as f64);
+        let end = interval_end(start, sim.time, period, m, intervals)?;
         let step = sim.fixed_mesh_step(end)?;
-        if step.time_at(GAMMA) <= step.start
-            || step.time_at(GAMMA) >= end
-            || step
-                .stage
-                .iter()
-                .chain(step.last.iter())
-                .any(|x| !x.is_finite())
-        {
-            return Err(error("unresolved autonomous shooting stage"));
-        }
+        check_finite(&step.stage, "TR-BDF2 stage state", period)?;
+        check_finite(&step.last, "endpoint state", period)?;
         visit(sim, step)?;
     }
     Ok(())
@@ -727,6 +839,7 @@ impl Shot {
         period: f64,
         cfg: AutonomousShooting,
     ) -> Result<Self> {
+        check_finite(&initial, "trial state", period)?;
         let n = initial.len();
         let mut work = vec![0.; n];
         let mut column = vec![0.; n];
@@ -753,29 +866,27 @@ impl Shot {
                     }
                 }
             });
+            check_finite(&column, "period sensitivity", period)?;
             q0 = qe;
             steps.push(step);
             Ok(())
         })?;
         let tol = cfg.shooting;
-        let scale: Vec<_> = initial
-            .iter()
-            .zip(sim.x.iter())
-            .map(|(x, y)| tol.atol + tol.rtol * x.abs().max(y.abs()))
-            .collect();
-        let mut residual: Vec<_> = initial
-            .iter()
-            .zip(sim.x.iter())
-            .zip(&scale)
-            .map(|((x, y), s)| (y - x) / s)
-            .collect();
-        let p = cfg.probe.0;
-        residual.push((cfg.v_cross - initial[p]) / scale[p]);
-        if residual.iter().chain(&column).any(|v| !v.is_finite()) {
-            return Err(error(
-                "non-finite autonomous shooting residual or period sensitivity",
-            ));
+        let mut scale = Vec::with_capacity(n);
+        let mut residual = Vec::with_capacity(n + 1);
+        for (i, (&x, &y)) in initial.iter().zip(sim.x.iter()).enumerate() {
+            let (s, r) = scaled_difference(x, y, tol, i)?;
+            scale.push(s);
+            residual.push(r);
         }
+        let p = cfg.probe.0;
+        let phase = (cfg.v_cross - initial[p]) / scale[p];
+        if !phase.is_finite() {
+            return Err(error(format!(
+                "non-finite autonomous shooting phase residual at probe {p}"
+            )));
+        }
+        residual.push(phase);
         let error = residual.iter().fold(0_f64, |a, x| a.max(x.abs()));
         Ok(Self {
             initial,
@@ -845,13 +956,17 @@ impl Shot {
 
     fn period_sensitivity_scale(&self) -> Result<f64> {
         // Balance the period unknown in units of fractional period change.
-        let sensitivity = self
-            .period_column
-            .iter()
-            .zip(&self.scale)
-            .map(|(c, s)| (c / s).abs())
-            .fold(0., f64::max);
-        if sensitivity == 0. || !sensitivity.is_finite() {
+        let mut sensitivity = 0_f64;
+        for (i, (c, s)) in self.period_column.iter().zip(&self.scale).enumerate() {
+            let scaled = (c / s).abs();
+            if !scaled.is_finite() {
+                return Err(error(format!(
+                    "non-finite autonomous shooting scaled period sensitivity at component {i}"
+                )));
+            }
+            sensitivity = sensitivity.max(scaled);
+        }
+        if sensitivity == 0. {
             return Err(error(
                 "autonomous shooting lost period sensitivity (DC collapse)",
             ));
@@ -883,7 +998,14 @@ impl Shot {
         for (x, s) in dx.iter_mut().zip(&self.scale) {
             *x *= s;
         }
+        check_finite(&dx[..n], "Newton state correction", self.period)?;
         dx[n] *= self.period / sensitivity;
+        if !dx[n].is_finite() {
+            return Err(error(format!(
+                "non-finite autonomous shooting Newton period correction (period {:e} s, sensitivity {sensitivity:e})",
+                self.period
+            )));
+        }
         Ok(dx)
     }
 
@@ -981,13 +1103,18 @@ impl Shot {
                 s.state[p]
             } - cfg.v_cross;
             let poly = crate::Quadratic::through(left, s.bias[p] - cfg.v_cross, right, GAMMA);
+            if !poly.a.is_finite() || !poly.b.is_finite() {
+                return Err(error(format!(
+                    "non-finite autonomous shooting phase interpolation at probe {p}, interval {}",
+                    m + 1
+                )));
+            }
             if m == 0 {
                 slope = poly.b / (s.end - s.start);
             }
             if m + 1 == self.steps.len() {
                 incoming_slope = (poly.b + 2. * poly.a) / (s.end - s.start);
             }
-            let vertex = -poly.b / (2. * poly.a);
             let mut segment = |end: f64| {
                 // Ignore a zero at a segment boundary until its outgoing sign
                 // is known. A tangent contact does not cross the section.
@@ -1000,8 +1127,11 @@ impl Shot {
                 hi = hi.max(end);
                 lo = lo.min(end);
             };
-            if vertex > 0. && vertex < 1. {
-                segment(poly.at(vertex));
+            if poly.a != 0. {
+                let vertex = -0.5 * poly.b / poly.a;
+                if vertex > 0. && vertex < 1. {
+                    segment(poly.at(vertex));
+                }
             }
             segment(right);
             left = right;
@@ -1043,7 +1173,6 @@ impl AutonomousOrbit {
             || !(cfg.min_swing.is_finite() && cfg.min_swing > 0.)
             || !(cfg.mesh_rtol.is_finite() && cfg.mesh_rtol > 0.)
             || !(tol.atol.is_finite() && tol.atol > 0. && tol.rtol.is_finite() && tol.rtol >= 0.)
-            || sim.x.iter().any(|x| !x.is_finite())
             || cfg.intervals < 2
             || cfg.intervals.checked_mul(2).is_none()
         {
@@ -1051,6 +1180,13 @@ impl AutonomousOrbit {
                 "invalid autonomous shooting section, tolerance or mesh",
             ));
         }
+        // The initial estimate must resolve the independent 2N verification.
+        let refined = AutonomousShooting {
+            intervals: 2 * cfg.intervals,
+            ..cfg
+        };
+        refined.check_period(sim.time, tol.period)?;
+        check_finite(&sim.x, "initial state", tol.period)?;
         if sim.config.method != Method::TrBdf2
             || !sim.circuit.periodic_memoryless()
             || !sim.circuit.norton_drives.is_empty()
@@ -1065,10 +1201,14 @@ impl AutonomousOrbit {
         {
             return Err(error("autonomous shooting requires unforced smooth deterministic memoryless TR-BDF2 stages without Norton drives"));
         }
-        with_native_entry(sim, || Self::shoot_meshes(sim, cfg))
+        with_native_entry(sim, || Self::shoot_meshes(sim, cfg, refined))
     }
 
-    fn shoot_meshes(sim: &Simulator, cfg: AutonomousShooting) -> Result<Self> {
+    fn shoot_meshes(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        fine_cfg: AutonomousShooting,
+    ) -> Result<Self> {
         let tol = cfg.shooting;
         let mark = sim.snapshot()?;
         let mut scratch = None;
@@ -1076,6 +1216,7 @@ impl AutonomousOrbit {
         let mut solve = |cfg: AutonomousShooting, seed, period| -> Result<(Shot, usize, f64)> {
             let mut open = false;
             let mut record = |initial, period| {
+                cfg.check_period(sim.time, period)?;
                 sim.with_isolated_replay(&mark, &mut scratch, |trial| {
                     Shot::record(trial, initial, period, cfg)
                 })
@@ -1098,10 +1239,6 @@ impl AutonomousOrbit {
             direct
         };
         let (coarse, coarse_iters, _) = solve(cfg, sim.x.clone(), tol.period)?;
-        let fine_cfg = AutonomousShooting {
-            intervals: 2 * cfg.intervals,
-            ..cfg
-        };
         let p = cfg.probe.0;
         let coarse_period = coarse.period;
         let seed = coarse.initial.clone();
@@ -1109,12 +1246,21 @@ impl AutonomousOrbit {
         drop(coarse);
         let (fine, fine_iters, swing) = solve(fine_cfg, seed, coarse_period)?;
         let freq_error = (fine.period / coarse_period - 1.).abs();
-        let wave_error = waveform
+        let mut wave_error = 0_f64;
+        for (a, b) in waveform
             .into_iter()
             .zip(fine.steps.iter().skip(1).step_by(2))
-            .map(|(a, b)| (a - b.state[p]).abs() / swing)
-            .fold(0., f64::max);
-        if freq_error.max(wave_error) > cfg.mesh_rtol {
+        {
+            let mismatch = (a - b.state[p]).abs() / swing;
+            if !mismatch.is_finite() {
+                return Err(error(format!(
+                    "non-finite autonomous N/2N waveform mismatch at probe {p}, time {:e} s",
+                    b.end
+                )));
+            }
+            wave_error = wave_error.max(mismatch);
+        }
+        if !freq_error.is_finite() || freq_error.max(wave_error) > cfg.mesh_rtol {
             return Err(error(format!("autonomous N/2N mesh disagreement: relative frequency {freq_error:e}, waveform {wave_error:e}")));
         }
         let mut samples = vec![(sim.time, fine.initial.clone())];
@@ -1126,8 +1272,8 @@ impl AutonomousOrbit {
                 fine_cfg.intervals,
                 |_, step| {
                     let expected = &fine.steps[samples.len() - 1];
-                    if scaled_mismatch(&step.last, &expected.state, tol) > 1.
-                        || scaled_mismatch(&step.stage, &expected.bias, tol) > 1.
+                    if scaled_mismatch(&step.last, &expected.state, tol)? > 1.
+                        || scaled_mismatch(&step.stage, &expected.bias, tol)? > 1.
                     {
                         return Err(error("autonomous fixed-mesh replay diverged"));
                     }
@@ -1136,7 +1282,7 @@ impl AutonomousOrbit {
                 },
             )?;
             Ok((
-                scaled_mismatch(&trial.x, &fine.initial, tol),
+                scaled_mismatch(&trial.x, &fine.initial, tol)?,
                 trial.circuit.clone(),
             ))
         })?;
@@ -1277,6 +1423,13 @@ impl ForcedOrbit {
 }
 
 impl ShootingMesh {
+    // Keep the PAC/PSTB shortcut restricted to small, structurally linear circuits.
+    fn pac_pencil(&self) -> Option<&ConstantPencil> {
+        self.constant_pencil.as_ref().filter(|_| {
+            self.initial.len() <= MAX_PSTB_UNKNOWNS && !self.circuit.traits().nonlinear()
+        })
+    }
+
     // Each readout sees the same driven trajectory and boundary solve.
     fn pac_readouts(
         &self,
@@ -1312,7 +1465,7 @@ impl ShootingMesh {
                 drive[row.0] += v;
             }
         }
-        if let Some(pencil) = &self.constant_pencil {
+        if let Some(pencil) = self.pac_pencil() {
             pencil.solve(hz, &mut drive)?;
             return Ok(probes
                 .iter()
@@ -1608,10 +1761,15 @@ impl ForcedOrbit {
     /// One-sided output PSD per Hz on a stable orbit. Scattering channels
     /// use the harmonic balance callback grid and time-average readout.
     /// On a shooting mesh the callback supplies independent source
-    /// densities at each interval's intermediate time and orbit bias. A white
-    /// interval-average drive has two-sided variance S/(2h). All implicit
-    /// stages see that same drive. Flicker sources are also sampled at the
-    /// endpoints. Keep their order, terminals and exponents fixed, including
+    /// densities at the intermediate time and orbit bias. White noise uses
+    /// an interval-average drive with two-sided variance S/(2h). For TR-BDF2
+    /// time averages on nonuniform meshes it is instead sampled at the
+    /// intermediate and shared endpoint nodes with their quadrature widths.
+    /// For a constant reactive pencil, time averages use the harmonic
+    /// transfer at the readout frequency and integrate the modulated sources
+    /// at the TR-BDF2 quadrature nodes or BE right endpoints.
+    /// Flicker sources are also sampled at the endpoints.
+    /// Keep their order, terminals and exponents fixed, including
     /// at zero power. Signed input bands below the coarsest step's Nyquist
     /// frequency are folded coherently within each band. Resolve the source
     /// modulation and noise bandwidth on the mesh. For intrinsic flicker use
@@ -1711,6 +1869,26 @@ impl ShootingMesh {
         self.pnoise_stability
             .get_or_init(|| self.check_stability())
             .clone()?;
+        let mut projection = Projection::new(&self.circuit, self.period, self.start);
+        if let Some(pencil) = self
+            .constant_pencil
+            .as_ref()
+            .filter(|p| readout == NoiseReadout::TimeAverage && p.reactive())
+        {
+            // A constant tangent cannot mix sidebands. Solve at the output
+            // frequency before integrating the source envelopes. This avoids
+            // stage dispersion near resonance and cancellation in zI - Phi.
+            projection.harmonic = Some(pencil.noise_adjoint(hz, probe)?);
+            for (i, step) in self.steps.iter().enumerate().rev() {
+                let first = if i == 0 {
+                    &self.initial
+                } else {
+                    &self.steps[i - 1].state
+                };
+                projection.step(step, first, &[], &mut sources)?;
+            }
+            return projection.output_power(hz);
+        }
         // Seed the period-average functional at each quadrature point.
         // Sampled readout instead observes the initial state.
         let mut rhs = vec![0.; 2 * n];
@@ -1720,16 +1898,26 @@ impl ShootingMesh {
             rhs = self.reverse_readout(hz, probe, readout, &rhs, |_, _, _| Ok(()))?;
         }
         let terminal = self.boundary(hz, &rhs, true)?;
-        let mut projection = Projection::new(&self.circuit, self.period, self.start);
+        // Equal steps use the original interval-average drive. On an
+        // irregular mesh a shared endpoint can carry a large fraction of
+        // the following interval's readout, even when its own h is tiny.
+        // Allow for accumulated rounding when the last step is clipped.
+        let count = self.steps.len() as f64;
+        let h = self.period / count;
+        let rounding = (count * f64::EPSILON * (self.start.abs() + self.period)).min(0.5 * h);
+        if readout == NoiseReadout::TimeAverage
+            && self.steps[0].middle.is_some()
+            && self
+                .steps
+                .iter()
+                .any(|s| ((s.end - s.start) - h).abs() > rounding)
+        {
+            projection.share_endpoints(hz);
+        }
         self.reverse_readout(hz, probe, readout, &terminal, |s, first, weights| {
             projection.step(s, first, weights, &mut sources)
         })?;
-        let (thermal, flicker) = projection.fold(hz, hz)?;
-        let power = thermal + flicker;
-        if !power.is_finite() {
-            return Err(error("non-finite PNoise spectrum"));
-        }
-        Ok(power)
+        projection.output_power(hz)
     }
 }
 
@@ -1737,6 +1925,74 @@ impl ShootingMesh {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, NonlinearCapacitor};
+
+    #[test]
+    fn stiff_reactive_noise_at_and_near_series_resonance() -> Result<()> {
+        let run = |method, steps: f64, osdi_workers, tabulated| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [a, out] = ["a", "out"].map(|name| b.node(name));
+            let r = 1e-3;
+            if tabulated {
+                // The generic device reports a nonlinear law, but the
+                // recorded Jacobian is the same at every stage.
+                b.device(Box::new(crate::TabulatedPassive::resistor(
+                    [a, GROUND],
+                    300.15,
+                    &[-1., 1.],
+                    &[300.15],
+                    &[r, r],
+                )?));
+            } else {
+                b.resistor(a, GROUND, r);
+            }
+            b.inductor(a, out, 1. / TAU);
+            b.capacitor(out, GROUND, 1. / TAU);
+            let sim = Simulator::new(
+                b.build()?,
+                Config {
+                    method,
+                    osdi_workers,
+                    initial_step: steps.recip(),
+                    max_step: steps.recip(),
+                    adaptive: false,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1.,
+                    max_newton: 3,
+                    atol: 1e-10,
+                    rtol: 1e-8,
+                },
+            )?;
+            let mut bits = vec![];
+            for hz in [0.9995, 1., 1.0005] {
+                let psd = orbit.pnoise_devices(hz, out, NoiseReadout::TimeAverage)?;
+                // Johnson voltage drives the series RLC transfer to the capacitor.
+                let expected = crate::device::thermal_noise(300.15, r) * r * r
+                    / ((1. - hz * hz).powi(2) + (r * hz).powi(2));
+                assert!(
+                    (psd / expected - 1.).abs() < 1e-10,
+                    "{hz}: {psd:e} vs {expected:e}"
+                );
+                bits.push(psd.to_bits());
+            }
+            Ok(bits)
+        };
+        for method in [Method::BackwardEuler, Method::TrBdf2] {
+            for steps in [32., 32.125] {
+                let expected = run(method, steps, 1, false)?;
+                assert_eq!(expected, run(method, steps, 20, false)?);
+                assert_eq!(expected, run(method, steps, 1, true)?);
+                assert_eq!(expected, run(method, steps, 20, true)?);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn backward_euler_white_noise_with_short_final_interval() -> Result<()> {
@@ -1875,6 +2131,131 @@ mod tests {
             mesh_rtol: 0.002,
         };
         Ok((sim, cfg))
+    }
+
+    #[test]
+    fn autonomous_period_bounds_stay_anchored_to_the_estimate() -> Result<()> {
+        let (sim, cfg) = oscillator(-0.9, false, 1.)?;
+        let lower = cfg.shooting.period * 0.5;
+        let upper = cfg.shooting.period * 2.;
+        for mesh in [
+            cfg,
+            AutonomousShooting {
+                intervals: 2 * cfg.intervals,
+                ..cfg
+            },
+        ] {
+            mesh.check_period(sim.time, lower)?;
+            mesh.check_period(sim.time, upper)?;
+            for period in [lower.next_down(), upper.next_up(), f64::NAN, f64::INFINITY] {
+                let err = mesh.check_period(sim.time, period).unwrap_err();
+                assert!(err.to_string().contains("outside bounds"), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_rejects_invalid_periods_and_unresolved_meshes() -> Result<()> {
+        let (mut sim, mut cfg) = oscillator(-0.9, false, 1.)?;
+        for period in [
+            0.,
+            -1.,
+            f64::NAN,
+            f64::INFINITY,
+            f64::from_bits(1),
+            f64::MAX,
+        ] {
+            cfg.shooting.period = period;
+            let err = AutonomousOrbit::shoot(&sim, cfg).err().unwrap();
+            assert!(err.to_string().contains("period estimate"), "{err}");
+        }
+        for (start, period, diagnostic) in [
+            (f64::NAN, 1., "start time"),
+            (f64::MAX, f64::MAX / 2., "finite endpoint"),
+            (1., 1e-30, "advance start time"),
+            // The coarse step spans two ulps, the refined step only one.
+            (1., 96. * f64::EPSILON, "TR-BDF2 interval 1/96"),
+            (0., f64::MIN_POSITIVE, "TR-BDF2 interval"),
+        ] {
+            sim.time = start;
+            cfg.shooting.period = period;
+            let err = AutonomousOrbit::shoot(&sim, cfg).err().unwrap();
+            assert!(err.to_string().contains(diagnostic), "{err}");
+        }
+        // The first step advances at the origin but the last nodes coincide.
+        if usize::BITS > 53 {
+            cfg.intervals = usize::MAX / 2;
+            cfg.shooting.period = 1.;
+            let err = cfg.check_period(0., 1.).unwrap_err();
+            assert!(err.to_string().contains("TR-BDF2 interval"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_rejects_overflow_when_unscaling_the_period_correction() {
+        // With identity propagation this scaled border is a rotation. GMRES
+        // returns a finite correction but T / sensitivity overflows.
+        let shot = Shot {
+            initial: vec![0.].into(),
+            period: 4.,
+            steps: vec![],
+            period_column: vec![1e-308],
+            scale: vec![1.],
+            residual: vec![1., 0.],
+            error: 1.,
+        };
+        let err = shot.correction(0).unwrap_err();
+        assert!(
+            err.to_string().contains("Newton period correction"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn autonomous_rejects_non_finite_states_before_evaluating_charges() -> Result<()> {
+        let (mut sim, cfg) = oscillator(-0.9, false, 1.)?;
+        let seed = sim.x.clone();
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad: Arc<[f64]> = vec![0., value].into();
+            let err = Shot::record(&mut sim, bad.clone(), cfg.shooting.period, cfg)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string().contains("trial state at component 1"),
+                "{err}"
+            );
+            assert_eq!(sim.x, seed);
+            sim.x = bad;
+            let err = AutonomousOrbit::shoot(&sim, cfg).err().unwrap();
+            assert!(
+                err.to_string().contains("initial state at component 1"),
+                "{err}"
+            );
+            sim.x = seed.clone();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_closure_cannot_hide_non_finite_components() -> Result<()> {
+        let (sim, mut cfg) = oscillator(-2., false, 1.)?;
+        for (x, y) in [(0., f64::NAN), (f64::INFINITY, 0.), (-f64::MAX, f64::MAX)] {
+            let err = scaled_mismatch(&[1., x], &[1., y], cfg.shooting).unwrap_err();
+            assert!(err.to_string().contains("component 1"), "{err}");
+        }
+        // Finite states and tolerances can overflow the scale, falsely
+        // reporting zero mismatch for an open orbit.
+        cfg.shooting.rtol = f64::MAX;
+        assert!(scaled_mismatch(&[1.], &[2.], cfg.shooting).is_err());
+        let err = AutonomousOrbit::shoot(&sim, cfg).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("non-finite autonomous shooting scale"),
+            "{err}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2269,6 +2650,135 @@ mod tests {
         assert!(rejection(&dc, cfg).contains("DC"));
         sim.config.method = Method::BackwardEuler;
         assert!(rejection(&sim, cfg).contains("TR-BDF2"));
+        Ok(())
+    }
+
+    #[test]
+    fn shooting_cold_diode_limits_a_nearly_open_junction() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let v = b.node("v");
+        b.capacitor(v, GROUND, 1e-7);
+        b.current(GROUND, v, crate::Source::Dc(1e-3));
+        b.diode(v, GROUND, 1e-15, 0.025);
+        let period = 1. / 1048576.;
+        let sim = Simulator::new(
+            b.build()?,
+            Config {
+                method: Method::BackwardEuler,
+                initial_step: period / 32.,
+                max_step: period / 32.,
+                adaptive: false,
+                ..Config::default()
+            },
+            vec![],
+            false,
+        )?;
+        // There is no AC drive to step. The initial tangent suggests a
+        // multi-gigavolt correction, but the fixed point is the DC drop.
+        let cfg = Shooting {
+            period,
+            max_newton: 8,
+            atol: 1e-10,
+            rtol: 1e-7,
+        };
+        assert!(ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                max_newton: 0,
+                ..cfg
+            }
+        )
+        .is_err());
+        let orbit = ForcedOrbit::shoot(&sim, cfg)?;
+        let expected = 0.025 * 1e12_f64.ln_1p();
+        assert!(orbit.closure_error() <= 1.);
+        assert!(orbit
+            .samples()
+            .all(|(_, x)| (x[v.0] - expected).abs() < 1e-7));
+        assert_eq!(sim.voltage(v), 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn shooting_cold_bjt_mixer_closes_bit_exactly() -> Result<()> {
+        use crate::{AnalyticWaveform, Bjt, BjtModel, BjtType, Source};
+        let f = 1048576.;
+        let period = 1. / f;
+        let h = period / 32.;
+        let mut b = CircuitBuilder::new();
+        let [base, out, rail] = ["base", "out", "rail"].map(|name| b.node(name));
+        b.voltage(rail, GROUND, Source::Dc(3.));
+        b.resistor(rail, out, 1000.);
+        b.bjt(Bjt::new(
+            BjtType::Npn,
+            [out, base, GROUND, GROUND],
+            BjtModel::default(),
+            300.15,
+        )?);
+        // The base changes very little per period at cutoff. Mixing the
+        // second and third harmonics produces a collector tone at f.
+        let cap = 1e-7;
+        b.capacitor(base, GROUND, cap);
+        for (dc, swing, harmonic) in [(1e-5, 0.04, 3.), (0., 0.02, 2.)] {
+            let args = [dc, cap * TAU * f * swing, harmonic * f];
+            b.current(
+                GROUND,
+                base,
+                Source::Analytic(AnalyticWaveform::parse("sin", &args, h, period)?),
+            );
+        }
+        let c = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let sim = Simulator::new(
+                c.worker_clone()?,
+                Config {
+                    method: Method::BackwardEuler,
+                    initial_step: h,
+                    max_step: h,
+                    adaptive: false,
+                    osdi_workers,
+                    ..Config::default()
+                },
+                vec![],
+                false,
+            )?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period,
+                    max_newton: 8,
+                    atol: 1e-10,
+                    rtol: 1e-7,
+                },
+            )?;
+            assert_eq!(sim.time, 0.);
+            assert_eq!(sim.voltage(base), 0.);
+            assert!(orbit.closure_error() <= 1.);
+            let mut dc = 0.;
+            let mut mixed = Complex64::default();
+            let mut previous = 0.;
+            for (t, x) in orbit.samples().skip(1) {
+                let weight = (t - previous) / period;
+                dc += x[out.0] * weight;
+                mixed += phase(-f, t) * (x[out.0] * weight);
+                previous = t;
+            }
+            // With beta=100 the 10 uA mean base current drops 1 V across Rc.
+            assert!((dc - 2.).abs() < 1e-5, "{dc}");
+            assert!(mixed.abs() > 0.03, "{mixed:?}");
+            let bits: Vec<_> = orbit
+                .samples()
+                .flat_map(|(t, x)| {
+                    std::iter::once(t.to_bits()).chain(x.iter().map(|v| v.to_bits()))
+                })
+                .collect();
+            Ok((
+                orbit.newton_iterations(),
+                orbit.closure_error().to_bits(),
+                bits,
+            ))
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 

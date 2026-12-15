@@ -8,55 +8,22 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use zams_osdi::abi::*;
 use zams_osdi::{
-    AbiVersion, InstanceBuilder, InstanceEvalOutput, OsdiArena, OsdiError, OsdiLibrary,
-    OsdiStateSnapshot, ParamScope::*, Purity, PurityReport, SlotClass,
+    AbiVersion, InstanceBuilder, InstanceEvalOutput, MappedStamp, OsdiArena, OsdiError,
+    OsdiLibrary, OsdiStateSnapshot, ParamScope::*, Purity, PurityReport, SlotClass,
 };
 
 #[path = "support/layout.rs"]
 mod layout;
 
+#[path = "support/mock.rs"]
+mod mock;
+use mock::{fingerprint, gcc};
+
 struct Fixtures(PathBuf);
-fn gcc(dir: &Path, source: &str, out: &str, flags: &[&str], shared: bool) {
-    let mut cmd = Command::new("gcc");
-    cmd.env("TMPDIR", dir)
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
-    if shared {
-        cmd.args(["-shared", "-fPIC"]);
-    }
-    let status = cmd
-        .args(flags)
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/osdi_mock")
-                .join(source),
-        )
-        .arg("-lm")
-        .arg("-o")
-        .arg(if shared {
-            dir.join(format!("{out}.osdi"))
-        } else {
-            dir.join(out)
-        })
-        .status()
-        .unwrap();
-    assert!(status.success(), "gcc {source} {flags:?}");
-}
 fn fixtures() -> &'static Fixtures {
     static BUILT: OnceLock<Fixtures> = OnceLock::new();
     BUILT.get_or_init(|| {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/osdi-mock-build");
-        std::fs::create_dir_all(&root).unwrap();
-        // An exclusive directory also works across simultaneous container PID namespaces.
-        let dir = (0..)
-            .find_map(|suffix| {
-                let dir = root.join(format!("{}-{suffix}", std::process::id()));
-                match std::fs::create_dir(&dir) {
-                    Ok(()) => Some(dir),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(e) => panic!("fixture directory: {e}"),
-                }
-            })
-            .unwrap();
+        let dir = mock::build_dir();
         gcc(
             &dir,
             "mock_resistor.c",
@@ -166,24 +133,6 @@ fn mos(rd: f64, mode: i32, term: &[u32]) -> OsdiArena {
     b.set_int_param(Instance, "stateful_mode", mode).unwrap();
     b.setup(300.15, term, 100).unwrap()
 }
-fn fingerprint(out: InstanceEvalOutput<'_>) -> Vec<u64> {
-    [
-        out.f,
-        out.q,
-        out.jr,
-        out.jq,
-        out.lim_rhs_resist,
-        out.lim_rhs_react,
-    ]
-    .into_iter()
-    .flatten()
-    .map(|v| v.to_bits())
-    .chain([
-        out.limited as u64,
-        out.bound_step.map_or(u64::MAX, f64::to_bits),
-    ])
-    .collect()
-}
 
 #[test]
 fn c_abi_every_field_and_flag() {
@@ -238,6 +187,142 @@ fn v4_walks_full_descriptor_array() {
     assert_eq!(
         a.eval(&[1., 0.], 0., ANALYSIS_DC).unwrap().f,
         [0.001, -0.001]
+    );
+}
+
+fn open_compat(name: &str, defines: &[&str]) -> zams_osdi::Result<Arc<OsdiLibrary>> {
+    gcc(&fixtures().0, "mock_compat.c", name, defines, true);
+    open(name)
+}
+
+#[test]
+fn official_v4_abstime_outside_probe_window() {
+    let lib = open_compat("official", &["-DMINOR=4", "-DSTRIDE=352", "-DFLAGS=1"]).unwrap();
+    assert_eq!(lib.version(), AbiVersion::V0_4);
+    let mut arena = lib
+        .instance("resistor_2")
+        .unwrap()
+        .setup(300., &[0, 1], 2)
+        .unwrap();
+    assert!(arena.model_uses_abstime());
+    assert_eq!(
+        arena.noise_capability(),
+        zams_osdi::NoiseCapability::Colored
+    );
+    for time in [0., 1e-9, 2e-9] {
+        assert_eq!(
+            arena.eval(&[1., 0.], time, ANALYSIS_TRAN).unwrap().f,
+            [0.001, -0.001]
+        );
+    }
+    let report = PurityReport::probe(&mut arena, 1e-9).unwrap();
+    assert!(report.repeatable && report.bias_independent && report.snapshot_replays);
+    assert!(!report.time_independent && !report.unlimited_pure && !report.periodic_memoryless());
+    assert_eq!(
+        arena.eval(&[1., 0.], 3e-9, ANALYSIS_TRAN).unwrap().f,
+        [0.002, -0.002]
+    );
+}
+
+#[test]
+fn v5_strides_callbacks_and_per_model_flags() {
+    for (name, stride, flags, uses_abstime) in [
+        ("v5_single", "-DSTRIDE=360", "-DFLAGS=0", false),
+        ("v5_compact", "-DSTRIDE=368", "-DFLAGS=16", false),
+        ("v5_extended", "-DSTRIDE=400", "-DFLAGS=17", true),
+    ] {
+        let lib = open_compat(name, &[stride, flags]).unwrap();
+        assert_eq!(lib.version(), AbiVersion::V0_5);
+        let names = ["resistor", "resistor_2"];
+        let expected = if name == "v5_single" {
+            &names[..1]
+        } else {
+            &names[..]
+        };
+        assert_eq!(lib.model_names().collect::<Vec<_>>(), expected);
+        for &model in expected {
+            let mut arena = lib
+                .instance(model)
+                .unwrap()
+                .setup(300., &[0, 1], 2)
+                .unwrap();
+            let timed = uses_abstime && model == "resistor_2";
+            assert_eq!(arena.model_uses_abstime(), timed);
+            assert_eq!(arena.purity_report().time_independent, !timed);
+            assert_eq!(arena.purity_report().periodic_memoryless(), !timed);
+            assert_eq!(
+                arena.eval(&[1., 0.], 0., ANALYSIS_DC).unwrap().f,
+                [0.001, -0.001]
+            );
+            assert_eq!(
+                arena.noise_capability(),
+                zams_osdi::NoiseCapability::Colored
+            );
+            let tape = arena.noise_tape(&[1., 0.], &[1.]).unwrap();
+            assert_eq!(tape.densities(0).unwrap()[0], 1e-18);
+        }
+    }
+}
+
+#[test]
+fn unsupported_descriptor_features_fail_closed() {
+    for (name, flags, feature) in [
+        ("v4_delay", ["-DMINOR=4", "-DABSDELAY"], "absdelay"),
+        ("v5_delay", ["-DSTRIDE=360", "-DABSDELAY"], "absdelay"),
+        (
+            "v5_transition",
+            ["-DSTRIDE=400", "-DTRANSITION"],
+            "transition",
+        ),
+        (
+            "v5_discontinuity",
+            ["-DSTRIDE=400", "-DDISCONTINUITY"],
+            "discontinuity",
+        ),
+        ("v5_hidden", ["-DSTRIDE=400", "-DFLAGS=2"], "hidden_state"),
+        ("v5_initial", ["-DSTRIDE=368", "-DFLAGS=4"], "initial_step"),
+        ("v5_final", ["-DSTRIDE=360", "-DFLAGS=8"], "final_step"),
+    ] {
+        assert_eq!(
+            open_compat(name, &flags).err(),
+            Some(OsdiError::UnsupportedFeature(feature.into())),
+            "{name}"
+        );
+    }
+    for (name, minor, stride) in [
+        ("v4_unknown", "-DMINOR=4", "-DSTRIDE=352"),
+        ("v5_unknown", "-DMINOR=5", "-DSTRIDE=360"),
+    ] {
+        assert!(
+            matches!(
+                open_compat(name, &[minor, stride, "-DFLAGS=32"]),
+                Err(OsdiError::UnsupportedFeature(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn descriptor_version_and_stride_are_checked_before_array_lookup() {
+    for (minor, size) in [(4, 368), (5, 352), (5, 364), (5, 376), (5, 4104)] {
+        let name = format!("v{minor}_size_{size}");
+        let result = open_compat(
+            &name,
+            &[&format!("-DMINOR={minor}"), &format!("-DBAD_SIZE={size}")],
+        );
+        assert!(
+            matches!(result, Err(OsdiError::LayoutMismatch(_))),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        open_compat("v5_missing_size", &["-DMISSING_SIZE"]).err(),
+        Some(OsdiError::MissingSymbol("OSDI_DESCRIPTOR_SIZE"))
+    );
+    assert_eq!(
+        open_compat("v6", &["-DMINOR=6"]).err(),
+        Some(OsdiError::UnsupportedVersion { major: 0, minor: 6 })
     );
 }
 
@@ -885,6 +970,67 @@ fn mapped_transient_matches_local_bias_and_replays_limiter_bits() {
 }
 
 #[test]
+fn compact_mapped_stamps_preserve_bias_and_limiter_history() {
+    let mut a = mos(5., 0, &[7, 3, GROUND, GROUND]);
+    let rows = a.scatter().local_to_external.clone();
+    assert_eq!(rows, [7, 3, 100]);
+    let start = a.snapshot();
+    let mut run = |mapped| {
+        a.restore(&start).unwrap();
+        let mut trace = Vec::new();
+        for (gate, stamp) in [
+            (4., MappedStamp::Transient(1e9)),
+            (-0., MappedStamp::Residual),
+            (0.8, MappedStamp::Newton),
+        ] {
+            let flags = ANALYSIS_TRAN | ENABLE_LIM;
+            let v = [0.9, gate, 0.875];
+            let out = if mapped {
+                let mut x = [f64::NAN; 101];
+                x[7] = v[0];
+                x[3] = v[1];
+                x[100] = v[2];
+                a.eval_mapped_stamp(&x, &rows, 0., flags, 1e-12, stamp)
+            } else {
+                match stamp {
+                    MappedStamp::Transient(k) => a.eval_transient_stamp(&v, 0., flags, 1e-12, k),
+                    MappedStamp::Residual => a.eval_dae_with_gmin(&v, 0., flags, 1e-12, false),
+                    MappedStamp::Newton => a.eval_dae_with_gmin(&v, 0., flags, 1e-12, true),
+                }
+            };
+            trace.extend(fingerprint(out.unwrap()));
+            let image = a.snapshot();
+            trace.extend(
+                image
+                    .state_values()
+                    .iter()
+                    .chain(image.prev_solve())
+                    .map(|v| v.to_bits()),
+            );
+        }
+        trace
+    };
+    assert_eq!(run(false), run(true));
+    let before = a.snapshot();
+    for invalid in [&[7, 3][..], &[7, 3, u32::MAX]] {
+        assert!(
+            a.eval_mapped_stamp(
+                &[0.; 101],
+                invalid,
+                0.,
+                ANALYSIS_TRAN,
+                1e-12,
+                MappedStamp::Transient(1e9)
+            )
+            .is_err()
+        );
+        let after = a.snapshot();
+        assert_eq!(before.prev_solve(), after.prev_solve());
+        assert_eq!(before.state_values(), after.state_values());
+    }
+}
+
+#[test]
 fn alternating_stateful_timelines_replay_bit_exactly() {
     let mut a = mos(5., 1, &[0, 1, 2, 3]);
     assert!(matches!(a.purity_report().purity, Purity::Stateful { .. }));
@@ -1368,7 +1514,7 @@ fn typed_white_sources_use_descriptor_nodes_and_preserve_accepted_bias() {
 #[test]
 fn tape_uses_one_eval_per_device_and_restores_bias_on_load_error() {
     let lib = open("v4").unwrap();
-    let grid = [1e6, 1., 30., 1.];
+    let grid = [1., 30., 1e3, 1e6];
     let mut evaluations = 0;
     let device_count = 3;
     for row in 0..device_count {
@@ -1379,15 +1525,27 @@ fn tape_uses_one_eval_per_device_and_restores_bias_on_load_error() {
             .unwrap();
         arena.eval(&[1.], 0., 0).unwrap();
         let before = arena.snapshot().epoch();
+        // Rejected grids must not consume any of the evaluation epochs below.
+        assert_eq!(
+            arena.noise_tape(&[2.], &[1e6, 1., 30., 1.]).unwrap_err(),
+            OsdiError::NonIncreasingNoiseFrequency {
+                index: 1,
+                previous_hz: 1e6,
+                hz: 1.,
+            }
+        );
         let tape = arena.noise_tape(&[2.], &grid).unwrap();
         assert_eq!(arena.snapshot().epoch(), before);
         assert_eq!(arena.get_opvar("current").unwrap(), 0.001);
         arena.eval(&[3.], 0., 0).unwrap();
         // Successful eval epochs are never reissued, even after a restore.
         evaluations += arena.snapshot().epoch() - before - 1;
-        // The second load overflows the fixture's 1/f spectrum.
+        // The first load overflows the fixture's 1/f spectrum on a valid grid.
         let before_error = arena.snapshot().epoch();
-        assert!(arena.noise_tape(&[4.], &[1., f64::from_bits(1)]).is_err());
+        assert!(matches!(
+            arena.noise_tape(&[4.], &[f64::from_bits(1), 1.]),
+            Err(OsdiError::InvalidDescriptor(reason)) if reason.contains("PSD")
+        ));
         assert_eq!(arena.snapshot().epoch(), before_error);
         assert_eq!(arena.get_opvar("current").unwrap(), 0.003);
         drop(arena);
@@ -1946,4 +2104,191 @@ fn bsim4_channel_noise_frozen_bias_and_multiplicity() -> zams_osdi::Result<()> {
         assert_eq!(measure(1., 0.)?, [one[0], 0.]);
     }
     Ok(())
+}
+
+#[test]
+fn model_and_qualification_caches_use_exact_setup_inputs() {
+    let lib = open("v4").unwrap();
+    let cache = zams_osdi::QualificationCache::default();
+    let sim = [300., 300., 1e-12];
+    let build = |name, r, scale, label, reverse, [temp, tnom, gmin]: [f64; 3]| {
+        let mut b = lib.instance(name).unwrap();
+        if reverse {
+            b.set_real_param(Model, "R", 999.).unwrap();
+            b.set_string_param(Model, "label", label).unwrap();
+            b.set_int_param(Model, "scale", scale).unwrap();
+            b.set_real_param(Model, "resistance", r).unwrap();
+        } else {
+            b.set_real_param(Model, "r", r).unwrap();
+            b.set_int_param(Model, "scale", scale).unwrap();
+            b.set_string_param(Model, "label", label).unwrap();
+        }
+        b.setup_cached(temp, &[0, 1], 2, tnom, gmin, &cache)
+    };
+    let first = build("resistor", 100., 1, "a", false, sim).unwrap();
+    let model = first.configured_model().clone();
+    let full = setup_evals(first);
+    assert!(full > 1);
+    let check = |a: OsdiArena, shared, evals| {
+        assert_eq!(Arc::ptr_eq(&model, a.configured_model()), shared);
+        assert_eq!(setup_evals(a), evals);
+    };
+    check(build("resistor", 100., 1, "a", true, sim).unwrap(), true, 1);
+    // Operating temperature changes qualification only. Tnom changes both keys.
+    let warmer = [sim[0].next_up(), sim[1], sim[2]];
+    check(
+        build("resistor", 100., 1, "a", true, warmer).unwrap(),
+        true,
+        full,
+    );
+    let nominal = [sim[0], sim[1].next_up(), sim[2]];
+    let gmin = [sim[0], sim[1], sim[2].next_up()];
+    for miss in [
+        build("resistor", 100., 1, "a", false, nominal),
+        build("resistor", 100., 1, "a", false, gmin),
+        build("resistor", 100_f64.next_up(), 1, "a", false, sim),
+        build("resistor", 100., 2, "a", false, sim),
+        build("resistor", 100., 1, "b", false, sim),
+        build("resistor_2", 100., 1, "a", false, sim),
+    ] {
+        check(miss.unwrap(), false, full);
+    }
+    // An omitted scale has the same native value but a different given flag.
+    let mut b = lib.instance("resistor").unwrap();
+    b.set_real_param(Model, "r", 100.).unwrap();
+    b.set_string_param(Model, "label", "a").unwrap();
+    check(
+        b.setup_cached(300., &[0, 1], 2, 300., 1e-12, &cache)
+            .unwrap(),
+        false,
+        full,
+    );
+    assert!(build("resistor", -1., 1, "bad", true, sim).is_err());
+    check(
+        build("resistor", 100., 1, "a", false, sim).unwrap(),
+        true,
+        1,
+    );
+}
+
+#[test]
+fn shared_certificates_keep_common_mode_declarations_local() {
+    let lib = open("resistor").unwrap();
+    let cache = zams_osdi::QualificationCache::default();
+    let build = || {
+        lib.instance("resistor")
+            .unwrap()
+            .setup_cached(300., &[0, 1], 2, 300., 1e-12, &cache)
+            .unwrap()
+    };
+    let a = build();
+    let mut b = std::thread::scope(|scope| scope.spawn(build).join().unwrap());
+    assert!(std::ptr::eq(a.purity_report(), b.purity_report()));
+    b.declare_common_mode(&["p", "n"]).unwrap();
+    assert_eq!(b.purity_report().gauge_slots, [0, 1]);
+    assert!(a.purity_report().gauge_slots.is_empty());
+    assert!(build().purity_report().gauge_slots.is_empty());
+}
+
+mod batch_allocations {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountingAllocator;
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+    thread_local! {
+        static CALLS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    // Count only this test thread. GlobalAlloc's default realloc and
+    // alloc_zeroed both go through alloc.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = CALLS.try_with(|calls| {
+                if let Some(n) = calls.get() {
+                    calls.set(Some(n + 1));
+                }
+            });
+            // SAFETY: forward the caller's layout and return System's pointer.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: all allocations above come from System.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        CALLS.set(Some(0));
+        let result = f();
+        (result, CALLS.replace(None).unwrap())
+    }
+
+    #[test]
+    fn purity_probe_reuses_digest_buffers() {
+        let mut arena = builder("resistor").setup(300., &[0, 1], 2).unwrap();
+        let (_, snapshot_calls) = measured(|| arena.snapshot());
+        let (report, calls) =
+            measured(|| PurityReport::probe_at(&mut arena, &[0., 0.], &[1., 0.], 1e-9).unwrap());
+        assert_eq!(report.purity, Purity::Pure);
+        // Two A-B-A sequences and two comparison buffers cover all evaluations.
+        assert!(calls <= snapshot_calls + 8, "{calls} probe allocations");
+    }
+
+    #[test]
+    fn identical_and_distinct_batches_reuse_setup_scratch_and_preserve_bits() {
+        const N: usize = 1024;
+        let lib = open("mos4").unwrap();
+        let cache = zams_osdi::QualificationCache::default();
+        let setup = |b: InstanceBuilder| {
+            b.setup_cached(300., &[0, 1, GROUND, GROUND], 2, 300.15, 1e-12, &cache)
+                .unwrap()
+        };
+        let width = |i: usize| 1e-6 + i as f64 * 1e-9;
+        let bits =
+            |a: &mut OsdiArena| fingerprint(a.eval(&[0.8, 0.9], 1e-9, ANALYSIS_TRAN).unwrap());
+
+        // Populate certificates with independent scalar setups. Drop all native
+        // owners so the batch has to configure each distinct model itself.
+        let expected: Vec<_> = (0..N)
+            .map(|i| {
+                let mut b = lib.instance("mos4").unwrap();
+                b.set_real_param(Model, "l", 1e-6).unwrap();
+                b.set_real_param(Model, "w", width(i)).unwrap();
+                bits(&mut setup(b))
+            })
+            .collect();
+        assert_ne!(expected[0], expected[N - 1]);
+
+        for distinct in [false, true] {
+            let card = |i| if distinct { i } else { 0 };
+            let (mut builders, batch_calls) = measured(|| lib.instances(&["mos4"; N]).unwrap());
+            assert!(batch_calls <= 12, "{batch_calls} batch allocations");
+            for (i, b) in builders.iter_mut().enumerate() {
+                b.set_real_param(Model, "w", width(card(i))).unwrap();
+                b.set_real_param(Model, "l", 1e-6).unwrap();
+            }
+            let mut devices = Vec::with_capacity(N);
+            let mut builders = builders.into_iter();
+            devices.push(setup(builders.next().unwrap()));
+            let (_, calls) = measured(|| {
+                for b in builders {
+                    devices.push(setup(b));
+                }
+            });
+            // Hits need no heap scratch. Misses own one key each, plus
+            // occasional growth of the bounded weak model table.
+            let budget = if distinct { N - 1 + 16 } else { 0 };
+            assert!(
+                calls <= budget,
+                "distinct={distinct}, {calls} setup allocations"
+            );
+            for (i, a) in devices.iter_mut().enumerate() {
+                assert_eq!(bits(a), expected[card(i)]);
+            }
+        }
+    }
 }

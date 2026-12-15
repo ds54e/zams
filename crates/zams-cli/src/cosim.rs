@@ -42,6 +42,7 @@ pub(crate) use tick::Tick;
 use zams_api::*;
 use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
+    phase_counters::PhaseCounters,
     xwf2,
 };
 use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
@@ -76,7 +77,7 @@ const HELP: &str =
   --noise-flicker                Include causal 1/f noise as in sim
   --noise-seed N                 Base noise seed mixed with each named island (u64, default 0)
   --noise-scale GAIN             Nonnegative noise current multiplier (default 1)
-  --osdi FILE                    Load an OSDI model library
+  --osdi FILE                    Load model libraries in order (repeat or comma-separate)
   --parasitics FILE              Apply an extracted RC network
   --param-seed N                 Seed for deck parameters
   --variation all|process|mismatch  Select Spectre variation
@@ -622,6 +623,19 @@ impl<'a> Circuit<'a> {
                 .contains_key("--islands")
                 .then(|| group.probes().collect::<Vec<_>>());
             voltages.extend(group.columns(i));
+            // The bridge locates guard crossings on each dense step. Give it
+            // the incoming limit too, so the chord ending at a carrier jump
+            // cannot extend back into the quiet interval.
+            let jumps = crate::measure::modulation_jumps(deck)?;
+            if !jumps.is_empty() {
+                group.builder.current(
+                    zams_solve::GROUND,
+                    zams_solve::GROUND,
+                    zams_solve::Source::Pwl(
+                        jumps.into_iter().map(|td| (td.next_down(), 0.)).collect(),
+                    ),
+                );
+            }
             if let Some(fmax) = config.noise_fmax.filter(|_| config.noise_scale == 0.) {
                 let cell = 0.5 / fmax;
                 if cell < stop.0 as f64 * quantum.seconds() {
@@ -636,9 +650,10 @@ impl<'a> Circuit<'a> {
                 .builder
                 .build()
                 .map_err(|e| TrialCircuitError(e.to_string()))?;
-            scalars
-                .groups
-                .push(crate::measure::start(&deck.measures, "tran", &circuit)?);
+            scalars.groups.push(
+                crate::measure::start(&deck.measures, "tran", &circuit)
+                    .map_err(|e| TrialCircuitError(e.to_string()))?,
+            );
             if !scalars.groups[i].is_empty() {
                 crate::sim::limit_measurement_step(&mut config, &circuit);
             }
@@ -1705,13 +1720,20 @@ impl Session {
             let companion = Trial {
                 circuit,
                 decks: trial.decks,
+                count_phases: trial.count_phases,
                 key: String::new(),
                 replay: None,
                 floor: None,
             };
-            floor = exchange(self, runner, companion, None, true)?.jitter;
+            floor = Some(exchange(self, runner, companion, None, true)?);
         }
         let mut result = exchange(self, runner, trial, recording, false)?;
+        let floor = floor.and_then(|quiet| {
+            if let (Some(counts), Some(other)) = (&mut result.counters, quiet.counters) {
+                counts.merge(other);
+            }
+            quiet.jitter
+        });
         if let Some(measured) = &result.jitter {
             result
                 .values
@@ -1862,6 +1884,7 @@ impl CliRecording {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct TrialResult {
+    pub counters: Option<PhaseCounters>,
     jitter: Option<jitter::Statistics>,
     pub values: Vec<(String, Option<f64>)>,
     pub trajectory_hash: u64,
@@ -1869,6 +1892,7 @@ pub(crate) struct TrialResult {
 }
 
 pub(crate) struct Trial<'a> {
+    count_phases: bool,
     floor: Option<Circuit<'a>>,
     decks: &'a [(String, LoadedDeck)],
     circuit: Circuit<'a>,
@@ -1967,6 +1991,7 @@ impl Session {
         };
         let circuit = Circuit::new(inputs, map, stop, mode, quantum, named_islands, flags)?;
         Ok(Trial {
+            count_phases: flags.contains_key("--phase-counters"),
             floor,
             decks,
             circuit,
@@ -2004,6 +2029,11 @@ fn exchange(
         mut replay,
         ..
     } = trial;
+    let starts = trial.count_phases.then(|| {
+        (0..decks.len())
+            .map(|i| crate::sim::TransientStart::capture(circuit.bridge.solver().group(i).unwrap()))
+            .collect::<Vec<_>>()
+    });
     let wave_file = recording.as_ref().map(|r| r.wave_stage.0.join("wave"));
     let event_file = recording.as_ref().map(|r| r.event_stage.0.join("events"));
     let mut wave = wave_file
@@ -2419,6 +2449,13 @@ fn exchange(
     }
     profile.switch(Phase::GridSealRecord);
     let scalars = TrialResult {
+        counters: starts.map(|starts| {
+            let mut counts = PhaseCounters::default();
+            for (i, start) in starts.into_iter().enumerate() {
+                counts.merge(start.counts(circuit.bridge.solver().group(i).unwrap()));
+            }
+            counts
+        }),
         jitter: circuit.scalars.jitter.take().map(|meter| meter.stats),
         values: if floor_only {
             Vec::new()

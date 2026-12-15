@@ -68,7 +68,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let sweep_temp = live
             && time.is_none()
             && cards.analysis.as_deref() == Some("dc")
-            && lower_temperature_sweep(&mut cards)?;
+            && lower_temperature_sweep(
+                &mut cards,
+                flags
+                    .get("--param-seed")
+                    .map(|s| crate::integer(s))
+                    .transpose()?
+                    .unwrap_or(0),
+            )?;
         let plan = DeckPlan::new(&cards, &flags, parasitics.clone())?;
         if sweep_temp {
             if plan.template.axes() != ["temp"] {
@@ -115,46 +122,130 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn live_dc_runs_temperature_sweeps_from_active_includes() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("test.sp");
+    std::fs::write(
+        &path,
+        "guarded sweep
+V1 in 0 1
+R1 in 0 1k
+.if 1
+.include sweep.inc
+.else
+.include missing.inc
+.endif
+.if temper > 80
+Vhot in 0 2
+.endif
+.end",
+    )?;
+    for sweep in ["temp 25 85 30", "temp list 25 85", "V1 0 1 1 temp 25 85 30"] {
+        std::fs::write(dir.0.join("sweep.inc"), format!(".dc {sweep}"))?;
+        for explicit in [false, true] {
+            let mut args = vec![
+                "--netlist".into(),
+                path.display().to_string(),
+                "--live".into(),
+            ];
+            if explicit {
+                args.extend(["--analysis".into(), "dc".into()]);
+            }
+            let error = run(args).unwrap_err().to_string();
+            assert!(
+                error.contains("temp=85") && error.contains("ideal constraint conflict"),
+                "{sweep}, explicit={explicit}: {error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_dc_settles_included_temperature_before_selecting_sweep() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("test.sp");
+    std::fs::write(
+        &path,
+        "initial temperature
+V1 in 0 1
+R1 in 0 1k
+.if temper > 40
+.dc temp list 25 85
+.endif
+.if 1
+.include hot.inc
+.endif
+.if temper > 80
+Vhot in 0 2
+.endif
+.end",
+    )?;
+    std::fs::write(dir.0.join("hot.inc"), ".temp 50")?;
+    let error = run(vec![
+        "--netlist".into(),
+        path.display().to_string(),
+        "--live".into(),
+        "--analysis".into(),
+        "dc".into(),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("temp=85") && error.contains("ideal constraint conflict"),
+        "{error}"
+    );
+    Ok(())
+}
+
 // Temperature changes device stamps and parameter bindings. Schedule a fresh
 // deck point for each temperature, leaving any source axis for the DC solver.
-fn lower_temperature_sweep(cards: &mut crate::cards::Cards) -> Result<bool> {
+fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result<bool> {
+    use crate::cards::split;
+    let Some(mut line) = crate::front::selected_dc_for_temperature(cards, seed)? else {
+        return Ok(false);
+    };
+    // Replace only top-level analyses, including those inside guards. Keep
+    // the original guards and declarations in place for point elaboration.
     let mut depth = 0usize;
-    for line in &mut cards.lines {
-        let (cmd, args) = crate::cards::split(&line.text);
-        if cmd.eq_ignore_ascii_case(".if") || cmd.eq_ignore_ascii_case(".subckt") {
+    cards.dc_replaced = true;
+    cards.lines.retain(|card| {
+        let cmd = split(&card.text).0;
+        if cmd.eq_ignore_ascii_case(".subckt") {
             depth += 1;
-        } else if cmd.eq_ignore_ascii_case(".endif") || cmd.eq_ignore_ascii_case(".ends") {
+        } else if cmd.eq_ignore_ascii_case(".ends") {
             depth = depth.saturating_sub(1);
         }
-        if depth != 0 || !cmd.eq_ignore_ascii_case(".dc") {
-            continue;
+        depth != 0 || !cmd.eq_ignore_ascii_case(".dc")
+    });
+    let args = split(&line.text).1;
+    let (source, rest) = split(args);
+    let list = split(rest).0.eq_ignore_ascii_case("list");
+    let fields = crate::front::tokens(args)?;
+    let (temp, other) = if source.eq_ignore_ascii_case("temp") {
+        if list || fields.len() != 8 {
+            line.text = format!(".step {args}");
+            cards.lines.push(line);
+            return Ok(true);
         }
-        let (source, rest) = crate::cards::split(args);
-        let list = crate::cards::split(rest).0.eq_ignore_ascii_case("list");
-        let fields = crate::front::tokens(args)?;
-        let (temp, other) = if source.eq_ignore_ascii_case("temp") {
-            if list || fields.len() != 8 {
-                line.text = format!(".step {args}");
-                return Ok(true);
-            }
-            if fields[4].eq_ignore_ascii_case("temp") {
-                return Err(crate::front::located(line, "duplicate .dc temperature axis").into());
-            }
-            fields.split_at(4)
-        } else if !list && fields.len() == 8 && fields[4].eq_ignore_ascii_case("temp") {
-            (&fields[4..], &fields[..4])
-        } else {
-            continue;
-        };
-        let step = zams_solve::SpiceLine {
-            text: format!(".step {}", temp.join(" ")),
-            source: line.source.clone(),
-        };
-        line.text = format!(".dc {}", other.join(" "));
-        cards.lines.push(step);
-        return Ok(true);
-    }
-    Ok(false)
+        if fields[4].eq_ignore_ascii_case("temp") {
+            return Err(crate::front::located(&line, "duplicate .dc temperature axis").into());
+        }
+        fields.split_at(4)
+    } else if !list && fields.len() == 8 && fields[4].eq_ignore_ascii_case("temp") {
+        (&fields[4..], &fields[..4])
+    } else {
+        cards.lines.push(line);
+        return Ok(false);
+    };
+    cards.lines.push(zams_solve::SpiceLine {
+        text: format!(".step {}", temp.join(" ")),
+        source: line.source.clone(),
+    });
+    line.text = format!(".dc {}", other.join(" "));
+    cards.lines.push(line);
+    Ok(true)
 }
 
 fn inspect(
@@ -211,17 +302,22 @@ fn inspect(
                         &resistances,
                         &list.source,
                         &list.values,
+                        &mut None,
                         |_, _| {},
                     )?;
                 } else if let Some(sweep) = deck.dc.as_ref().filter(|_| sweep_dc) {
                     if let Some(outer) = &deck.dc2 {
-                        let result = c.dc_sweep_nested(sweep, outer, &Backend::Auto);
+                        let result = c.dc_sweep_nested(
+                            &deck.solver_axis(sweep),
+                            &deck.solver_axis(outer),
+                            &Backend::Auto,
+                        );
                         for point in resistances.sweep_result(result, &c)? {
                             resistances.check(0., &point.x)?;
                             deck.check_swept_bias(&c, &point.x)?;
                         }
                     } else {
-                        let result = c.dc_sweep(sweep, &Backend::Auto);
+                        let result = c.dc_sweep(&deck.solver_axis(sweep), &Backend::Auto);
                         for point in resistances.sweep_result(result, &c)? {
                             resistances.check(0., &point.x)?;
                             deck.check_swept_bias(&c, &point.x)?;

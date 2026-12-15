@@ -329,3 +329,34 @@ fn sg13g2_switched_capacitor_feedback_matches_ngspice47_ring_down() {
     let measured = (deltas[8] / deltas[0]).ln() / 8e-9;
     eprintln!("SG13G2 |mu_max|={radius:.12}, ln(|mu_max|)/T={predicted:.8e}/s, ngspice-47 ring-down={measured:.8e}/s");
 }
+
+#[test]
+fn coupled_inductors_preserve_lti_loop_gain_and_margins() {
+    let bench = Bench::new("pstb-mutual");
+    let deck = "coupled feedback
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+G1 p 0 x 0 8m
+R1 n x 1k
+L1 x 0 1
+L2 y 0 1
+R2 y 0 1k
+K1 L1 L2 0.5
+.tran 1u 100u
+.stb Vprobe dec 3 10 10k";
+    let expected = bench.cli(deck, "stb", &[]);
+    let csv = periodic_report(&bench, deck, &["--period", "100u"]);
+    let rows: Vec<_> = records(&csv, TRACE).collect();
+    assert_eq!(rows.len(), expected.len());
+    assert!(expected.iter().any(|r| r[6].is_finite()));
+    for (row, reference) in rows.iter().zip(&expected) {
+        for (&a, &b) in row.iter().zip(reference) {
+            assert!(
+                (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-9,
+                "{row:?} vs {reference:?}"
+            );
+        }
+    }
+    assert_eq!(records(&csv, MODE).count(), 7);
+}

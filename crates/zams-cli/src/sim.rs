@@ -9,6 +9,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
+use zams_cli::phase_counters::PhaseCounters;
 use zams_solve::{voltage, Simulator, TralConfig};
 use zams_vams::typed::Capabilities;
 
@@ -22,6 +23,7 @@ Sweep axes precede time in waveform columns and label each JSON run.
 .meas DERIV uses the slope between accepted samples bracketing AT or WHEN.
 .four FREQ PROBE ... reports harmonics 0 through 9 and THD over the final period.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
+With .option savecurrents, omitting --probe selects all available named branch currents.
   --wave-out FILE      Write binary samples (default: compressed indexed XWF2)
   --wave-grid print|accepted   Record print samples (default) or initial bias and accepted endpoints
                        Both grids retain the two limits of delayed AM and SFFM jumps
@@ -55,11 +57,47 @@ A .meas tran or .four deck can run without --probe. Results also appear in --jso
                        --json-out. Counts OSDI Newton iterations, cached sparse LU factors and refactors,
                        last-step fill-in (extra factor nonzeros) and LTE rejections.
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
-  --osdi FILE          Load an already compiled model alongside deck libraries
+  --osdi FILE          Load model libraries in order (repeat or comma-separate)
   --verify-ngspice     Compare every emitted sample with ngspice
   --atol VALUE         Absolute verification tolerance (default 2e-3 V or 1e-9 A)
   --rtol VALUE         Relative verification tolerance (default 1e-3)
 Native model paths in the deck and on the command line must point to trusted libraries.";
+
+/// Capture the baseline after initialization or restart. Solver workspace
+/// counters are cumulative, while the linear metrics describe just one step.
+pub(crate) struct TransientStart {
+    iterations: u64,
+    sparse: (u64, u64),
+    lte: u64,
+    residuals: u64,
+    chords: u64,
+}
+
+impl TransientStart {
+    pub(crate) fn capture(sim: &Simulator) -> Self {
+        let timing = sim.circuit.newton_timing();
+        Self {
+            iterations: timing.newton_iters_total(),
+            sparse: sim.circuit.sparse_calls(),
+            lte: sim.stats.lte_rejected,
+            residuals: timing.osdi_residual_evals,
+            chords: timing.chord_solves,
+        }
+    }
+
+    pub(crate) fn counts(&self, sim: &Simulator) -> PhaseCounters {
+        let end = Self::capture(sim);
+        let linear = sim.stats.last_linear;
+        PhaseCounters {
+            newton_iterations: end.iterations.saturating_sub(self.iterations),
+            lu_factorizations: end.sparse.0.saturating_sub(self.sparse.0),
+            lu_refactorizations: end.sparse.1.saturating_sub(self.sparse.1),
+            structural_nnz: linear.structural_nnz,
+            factor_nnz: linear.factor_nnz,
+            lte_rejections: end.lte.saturating_sub(self.lte),
+        }
+    }
+}
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(mut flags) = crate::parse_flags(
@@ -113,12 +151,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     } else {
         1
     };
-    let probes = flags
+    let mut probes = flags
         .get("--probe")
         .into_iter()
-        .flat_map(|s| s.split(','))
-        .map(|s| Probe::parse(s.trim()))
+        .flat_map(|s| crate::deck::probe::list(s))
+        .map(Probe::parse)
         .collect::<Result<Vec<_>>>()?;
+    let explicit_probes = !probes.is_empty();
     let verify = flags.contains_key("--verify-ngspice");
     if !verify && (flags.contains_key("--atol") || flags.contains_key("--rtol")) {
         return Err("--atol and --rtol require --verify-ngspice".into());
@@ -134,21 +173,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         Ok(v)
     };
-    let atols = probes
-        .iter()
-        .map(|probe| {
-            tolerance(
-                "--atol",
-                if matches!(probe, Probe::Voltage(_)) {
-                    2e-3
-                } else {
-                    1e-9
-                },
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let voltage_atol = tolerance("--atol", 2e-3)?;
+    let current_atol = tolerance("--atol", 1e-9)?;
     let rtol = tolerance("--rtol", 1e-3)?;
     let json = flags.get("--json-out").map(String::as_str);
+    let mut result =
+        io::BufWriter::with_capacity(crate::wave::WRITE_BUFFER_BYTES, crate::result_output()?);
     let load_start = flags.contains_key("--profile").then(Instant::now);
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
     let plan = DeckPlan::new(&cards, &flags, parasitics)?;
@@ -195,7 +225,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let mut labels = axes.clone();
     labels.push("time_s".into());
-    labels.extend(probes.iter().map(ToString::to_string));
     let mut outputs = cards.inputs.clone();
     if let Some(path) = flags.get("--restart") {
         outputs.insert(fs::canonicalize(path)?);
@@ -237,8 +266,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         None
     };
     let mut recording = None;
-    let mut csv = (json != Some("-") && destination.is_none() && !probes.is_empty())
-        .then(|| io::BufWriter::new(io::stdout().lock()));
+    let mut csv = (json != Some("-") && destination.is_none()).then_some(&mut result);
+    let mut csv_line = String::new();
     let mut reports = Vec::new();
     let cache = crate::deck::ModelCache::default();
     for point in 0..plan.template.point_count() {
@@ -246,10 +275,35 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if let Some(p) = destinations.iter().find(|p| deck.inputs.contains(*p)) {
             return Err(format!("output would overwrite input {}", p.display()).into());
         }
+        let mut drives = std::collections::BTreeMap::new();
+        let circuit = deck.circuit_with_drives(&mut drives)?;
+        let nodes = if explicit_probes {
+            probes
+                .iter()
+                .map(|p| deck.resolve(p, &circuit))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            // Resolve each point independently. A sweep shares one header,
+            // but the solver can assign different rows to the same names.
+            let (currents, nodes): (Vec<_>, Vec<_>) =
+                deck.saved_currents(&circuit).into_iter().unzip();
+            if point == 0 {
+                probes = currents;
+            } else if currents != probes {
+                return Err("inconsistent sweep output columns".into());
+            }
+            nodes
+        };
+        if point == 0 {
+            labels.extend(probes.iter().map(ToString::to_string));
+            if probes.is_empty() {
+                csv = None;
+            }
+        }
         if let Some((file, format, stage, path)) = destination.take() {
             // XWF2 has no deck alias table. Persist the same public branch
             // names that online .four reports, while the mapping is available.
-            if format == "xwf2" {
+            if format == "xwf2" && explicit_probes {
                 for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
                     if let Probe::Current(name) = probe {
                         *label = format!("i({})", deck.display_name(deck.element_name(name)?));
@@ -285,14 +339,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 || verify
                 || flags.contains_key("--wave-out"))
         {
+            if deck.save_currents() {
+                return Err(".option savecurrents: no named branch currents available".into());
+            }
             return Err("missing --probe".into());
         }
         let (dt, stop) = deck.tran.ok_or("missing .tran")?;
         if !stop.is_finite() || !dt.is_finite() {
             return Err("expected a finite .tran interval and stop time".into());
         }
-        let mut drives = std::collections::BTreeMap::new();
-        let circuit = deck.circuit_with_drives(&mut drives)?;
         let (mut config, mut four) = measurement_config(&deck, &circuit, &flags, stop)?;
         let flicker = deck.flicker_enabled(&flags)?;
         if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -332,10 +387,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 Ok((resistances.start(circuit, config, vec![])?, None))
             }
         })?;
-        let nodes = probes
-            .iter()
-            .map(|p| deck.resolve(p, &sim.circuit))
-            .collect::<Result<Vec<_>>>()?;
         let mut measurements = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
         if let Some(saved) = saved {
             if sim.time > stop {
@@ -376,11 +427,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 )
             };
         let compare = |time: f64, values: &[f64], expected: &[f64]| -> Result<()> {
-            for (i, (&value, &expected)) in values.iter().zip(expected).enumerate() {
-                if !expected.is_finite()
-                    || (value - expected).abs() > atols[i] + rtol * expected.abs()
+            for ((&value, &expected), probe) in values.iter().zip(expected).zip(&probes) {
+                let atol = match probe {
+                    Probe::Voltage(_) => voltage_atol,
+                    Probe::Current(_) => current_atol,
+                };
+                if !expected.is_finite() || (value - expected).abs() > atol + rtol * expected.abs()
                 {
-                    let probe = &probes[i];
                     return Err(format!("ngspice mismatch at {time:e} s: {probe} solver={value:e} ngspice={expected:e}").into());
                 }
             }
@@ -401,11 +454,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 reference = Some(run_reference(&sim, lines, &[])?);
             }
         }
-        if point == 0 {
-            if let Some(csv) = &mut csv {
+        if let Some(csv) = &mut csv {
+            if point == 0 {
                 writeln!(csv, "{}", labels.join(","))?;
             }
+            // Sweep coordinates are identical for every sample in this run.
+            csv_line.clear();
+            append_csv_fields(&mut csv_line, &coords);
         }
+        let prefix_len = csv_line.len();
         let mut drive_inputs = Vec::new();
         let laws: Vec<_> = nodes.iter().map(|node| drives.get(node)).collect();
         let mut row = vec![0.; labels.len()];
@@ -438,15 +495,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 }
             }
             if let Some(csv) = &mut csv {
-                write!(csv, "{:.17e}", row[0])?;
-                for v in &row[1..] {
-                    if v.is_nan() {
-                        write!(csv, ",")?
-                    } else {
-                        write!(csv, ",{v:.17e}")?;
-                    }
-                }
-                writeln!(csv)?;
+                csv_line.truncate(prefix_len);
+                append_csv_fields(&mut csv_line, &row[coords.len()..]);
+                csv_line.push('\n');
+                csv.write_all(csv_line.as_bytes())?;
             }
             if let Some((writer, _, _)) = &mut recording {
                 writer.row(row)?;
@@ -520,11 +572,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let export_counters = flags.contains_key("--phase-counters");
         let initial_counts = (profile || export_counters).then(|| {
             (
-                sim.circuit.newton_timing(),
-                sim.circuit.sparse_calls(),
+                TransientStart::capture(&sim),
                 sim.stats.accepted,
                 sim.stats.rejected,
-                sim.stats.lte_rejected,
             )
         });
         let ((), transient) = timed(profile, "transient", || {
@@ -611,33 +661,24 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             )
         })?;
         let mut counters = String::new();
-        if let Some((init, (f0, r0), accepted, rejected, lte)) = initial_counts {
-            let stats = sim.circuit.newton_timing();
-            let (f, r) = sim.circuit.sparse_calls();
-            let linear = sim.stats.last_linear;
-            let counts = zams_cli::phase_counters::PhaseCounters {
-                newton_iterations: stats.newton_iters_total() - init.newton_iters_total(),
-                lu_factorizations: f - f0,
-                lu_refactorizations: r - r0,
-                structural_nnz: linear.structural_nnz,
-                factor_nnz: linear.factor_nnz,
-                lte_rejections: sim.stats.lte_rejected - lte,
-            };
+        if let Some((init, accepted, rejected)) = initial_counts {
+            let counts = init.counts(&sim);
             if export_counters {
                 if json.is_some() {
                     write!(counters, r#","phase_counters":{}"#, counts.json())?;
                 } else {
-                    eprintln!("phase_counters={}", counts.json());
+                    eprintln!("phase_counters={}", counts.stderr_json());
                 }
             }
             if let Some(elapsed) = transient {
+                let stats = sim.circuit.newton_timing();
                 eprintln!(
                     "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
                     sim.stats.accepted - accepted,
                     sim.stats.rejected - rejected,
                     counts.newton_iterations,
-                    stats.osdi_residual_evals - init.osdi_residual_evals,
-                    stats.chord_solves - init.chord_solves,
+                    stats.osdi_residual_evals - init.residuals,
+                    stats.chord_solves - init.chords,
                     counts.lu_factorizations,
                     counts.lu_refactorizations,
                 );
@@ -734,7 +775,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
     }
-    if let Some(mut csv) = csv {
+    if let Some(csv) = csv {
         csv.flush()?;
     }
     if let Some((writer, stage, path)) = recording {
@@ -752,7 +793,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             )
         };
         if dest == "-" {
-            io::stdout().lock().write_all(report.as_bytes())?;
+            result.write_all(report.as_bytes())?;
+            result.flush()?;
         } else {
             let dest = output_path(Path::new(dest))?;
             let stage = Scratch::in_dir(dest.parent().ok_or("missing output directory")?)?;
@@ -762,6 +804,19 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn append_csv_fields(line: &mut String, values: &[f64]) {
+    for value in values {
+        // The first field is always printed, even for a missing coordinate.
+        if !line.is_empty() {
+            line.push(',');
+            if value.is_nan() {
+                continue;
+            }
+        }
+        write!(line, "{value:.17e}").unwrap();
+    }
 }
 
 pub(super) fn limit_measurement_step(
@@ -941,7 +996,7 @@ fn ng_waveform(
         if matches!(cmd.as_str(), ".option" | ".options") {
             // The selected point supplies one global operating temperature,
             // including overrides from .step, .temp and nested options.
-            let (selected, rest) = crate::front::take_options(args, &["method", "temp"])?;
+            let (selected, rest) = crate::front::take_options(args, &["method", "maxord", "temp"])?;
             if !selected.is_empty() {
                 if !rest.is_empty() {
                     writeln!(body, "{cmd} {rest}")?;
@@ -951,13 +1006,17 @@ fn ng_waveform(
         }
         writeln!(body, "{}", cards.waves.render_reference(line)?)?;
     }
-    // Emit the effective method once. ngspice spells backward Euler as
+    // Emit the effective method and order once. ngspice spells backward Euler as
     // first-order Gear and silently falls back to trap for method=be.
-    if let Some(method) = deck.options.get("method") {
-        if method.eq_ignore_ascii_case("be") {
-            writeln!(body, ".options method=gear maxord=1")?;
-        } else {
+    let method = deck.options.get("method");
+    if method.is_some_and(|m| m.eq_ignore_ascii_case("be")) {
+        writeln!(body, ".options method=gear maxord=1")?;
+    } else {
+        if let Some(method) = method {
             writeln!(body, ".options method={method}")?;
+        }
+        if let Some(order) = deck.options.get("maxord") {
+            writeln!(body, ".options maxord={order}")?;
         }
     }
     // A scalar .temp may depend on parameters at this sweep point.
@@ -1145,6 +1204,27 @@ impl<R: BufRead> Reference<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_csv_reuses_sweep_prefix_and_preserves_missing_coordinates() {
+        let mut line = String::new();
+        append_csv_fields(&mut line, &[f64::NAN, 2., f64::NAN]);
+        let prefix = line.len();
+        for sample in [[-0., f64::MAX], [1., 0.]] {
+            line.truncate(prefix);
+            append_csv_fields(&mut line, &sample);
+            assert_eq!(
+                line,
+                format!(
+                    "NaN,2.00000000000000000e0,,{:.17e},{:.17e}",
+                    sample[0], sample[1]
+                )
+            );
+        }
+        line.clear();
+        append_csv_fields(&mut line, &[0., -1.]);
+        assert_eq!(line, "0.00000000000000000e0,-1.00000000000000000e0");
+    }
 
     #[test]
     fn ngspice_interpolation_uses_the_local_time_interval() {

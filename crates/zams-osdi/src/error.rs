@@ -35,6 +35,18 @@ pub enum OsdiError {
         index: usize,
         count: usize,
     },
+    EmptyNoiseGrid,
+    /// The frequency at this zero-based index is non-finite or non-positive.
+    InvalidNoiseFrequency {
+        index: usize,
+        hz: f64,
+    },
+    /// The frequency at this zero-based index repeats or precedes its neighbor.
+    NonIncreasingNoiseFrequency {
+        index: usize,
+        previous_hz: f64,
+        hz: f64,
+    },
     ChargeNotConserved {
         max_col_sum: f64,
     },

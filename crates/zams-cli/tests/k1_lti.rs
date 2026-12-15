@@ -1112,3 +1112,29 @@ fn q100_all_pass_turn_survives_sparse_stb_sampling() {
         }
     }
 }
+
+#[test]
+fn late_stbmatch_keeps_negative_phase_margin_without_out_of_band_gain_margin() {
+    let bench = Bench::new("late-stbmatch");
+    let expected = 180. - 3. * (8.85_f64.powf(2. / 3.) - 1.).sqrt().atan().to_degrees();
+    for gain in [
+        "{agauss(17.7m,.01m,1)}",
+        "17.7m\n.param unused=agauss(1,.01,1)",
+    ] {
+        let deck = THREE_POLES
+            .replace("8m", gain)
+            .replace("100 1 100k", "100 280 1k");
+        let csv = success(bench.output(&deck, "stbmatch", &[]));
+        let nominal = |metric: &str| {
+            csv.lines()
+                .find(|row| row.contains(metric))
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+        };
+        let pm: f64 = nominal("phase_margin_deg").parse().unwrap();
+        assert!((pm - expected).abs() < 0.01, "{csv}");
+        assert_eq!(nominal("gain_margin_db"), "");
+    }
+}

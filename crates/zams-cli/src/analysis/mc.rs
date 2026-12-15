@@ -3,7 +3,12 @@ mod scalar;
 use super::*;
 use scalar::ScalarRequest;
 
-use std::{fs::File, io::BufWriter, path::PathBuf};
+use std::{
+    fs::File,
+    io::BufWriter,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 pub(super) struct Spool {
     directory: crate::Scratch,
@@ -12,6 +17,7 @@ pub(super) struct Spool {
 
 struct Writer<'a> {
     table: &'a Table,
+    counters: Option<PhaseCounters>,
     trial_prefix: Option<String>,
     rows: BufWriter<File>,
     diagnostics: BufWriter<File>,
@@ -88,10 +94,10 @@ impl Spool {
         &self,
         point: usize,
         runs: u64,
-        table: &Table,
+        table: &mut Table,
         solve: impl Fn(std::ops::Range<u64>, &mut Writer<'_>) -> std::result::Result<(), String> + Sync,
     ) -> Result<Vec<PathBuf>> {
-        trial_batches(runs, self.workers, |trials| {
+        let batches = trial_batches(runs, self.workers, |trials| {
             let path = self.directory.0.join(format!("{point}-{}", trials.start));
             let file = |p| {
                 File::create(p)
@@ -100,6 +106,7 @@ impl Spool {
             };
             let mut writer = Writer {
                 table,
+                counters: table.counters.as_ref().map(|_| PhaseCounters::default()),
                 trial_prefix: None,
                 first: true,
                 rows: file(path.clone())?,
@@ -111,8 +118,16 @@ impl Spool {
                 .flush()
                 .and_then(|()| writer.diagnostics.flush())
                 .map_err(|e| e.to_string())?;
-            Ok(path)
-        })
+            Ok((path, writer.counters))
+        })?;
+        let mut paths = Vec::with_capacity(batches.len());
+        for (path, counters) in batches {
+            if let Some(counts) = counters {
+                table.counters.get_or_insert_default().merge(counts);
+            }
+            paths.push(path);
+        }
+        Ok(paths)
     }
 }
 
@@ -232,46 +247,95 @@ pub(super) fn run(
         if let Some(name) = &source {
             set_sample(&mut deck, name, 0.)?;
         }
-        return spool.batches(point, runs, table, |trials, batch| {
+        let unswept = |d: &LoadedDeck| {
+            analysis == "dc" && d.dc.is_none() && d.dc_list.is_none() && d.dc2.is_none()
+        };
+        // When only the independent DC source varies, keep its zero-valued
+        // card and pass the replacement directly to the operating point.
+        let fixed = !plan.resample_params
+            && (source.is_none()
+                || (unswept(&deck) && deck.typed.is_empty() && deck.libraries.is_empty()))
+            && (analysis != "dc" || deck.set_dc_start().is_ok());
+        let template = crate::deck::TrialCircuit::new(&deck);
+        let bound = AtomicBool::new(false);
+        let binding_error = AtomicBool::new(false);
+        let paths = spool.batches(point, runs, table, |trials, batch| {
             let cache = crate::deck::ModelCache::default();
+            let mut worker_bound = false;
+            // Other source-only analyses need a real card edit. Keep the
+            // mutable deck local to this range and overwrite the bias in full.
+            let mut reusable = None;
             for i in trials {
                 let draw = sampled(i);
                 let mut build = || -> Result<_> {
-                    let mut die = plan.point_for_run(point, i, &cache).inspect_err(|_| {
-                        if !axes.is_empty() {
-                            batch.trial_prefix = plan
-                                .template
-                                .trial_coordinates(point, i)
-                                .ok()
-                                .map(|coords| table.coordinate_prefix(&axes, &coords));
-                        }
-                    })?;
-                    batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die.coordinates));
+                    if fixed {
+                        let bias = draw.map(|(name, value)| deck.source_bias(name, value));
+                        return Ok((None, template.build(&deck, false)?.0, bias));
+                    }
+                    let mut die = match reusable.take() {
+                        Some(die) => die,
+                        None => plan.point_for_run(point, i, &cache).inspect_err(|_| {
+                            if !axes.is_empty() {
+                                batch.trial_prefix = plan
+                                    .template
+                                    .trial_coordinates(point, i)
+                                    .ok()
+                                    .map(|coords| batch.table.coordinate_prefix(&axes, &coords));
+                            }
+                        })?,
+                    };
+                    batch.trial_prefix =
+                        Some(batch.table.coordinate_prefix(&axes, &die.coordinates));
                     if let Some((name, value)) = draw {
                         set_sample(&mut die, name, value)?;
                     }
                     if analysis == "dc" {
                         die.set_dc_start()?;
                     }
-                    let c = die.circuit()?;
-                    Ok((die, c))
+                    let (c, bias) = template.build(&die, unswept(&die))?;
+                    Ok((Some(die), c, bias))
                 };
                 let result = match build() {
-                    Ok((die, c)) => {
-                        if request.labels(&die) != labels {
+                    Ok((sample, c, bias)) => {
+                        let die = sample.as_ref().unwrap_or(&deck);
+                        if !fixed && request.labels(die) != labels {
                             return Err(format!("MC run {i} changed the measurement columns"));
                         }
-                        let (nodes, measures) = request
-                            .bind(&die, &c)
-                            .map_err(|e| format!("MC run {i}: {e}"))?;
-                        request.solve(&die, c, nodes, measures)
+                        // Sampled branches can remove a measurement node or
+                        // probe without changing the requested columns.
+                        let result = match request.bind(die, &c) {
+                            Ok((nodes, measures)) => {
+                                worker_bound = true;
+                                request.solve(die, c, nodes, measures, bias, &mut batch.counters)
+                            }
+                            Err(e) if plan.resample_params => {
+                                binding_error.store(true, Ordering::Relaxed);
+                                Err(e)
+                            }
+                            Err(e) => return Err(format!("MC run {i}: {e}")),
+                        };
+                        if !plan.resample_params {
+                            reusable = sample;
+                        }
+                        result
                     }
                     Err(e) => Err(e),
                 };
                 batch.scalar_row(i, draw.map(|(_, v)| v), result, None)?;
             }
+            if worker_bound {
+                bound.store(true, Ordering::Relaxed);
+            }
             Ok(())
-        });
+        })?;
+        // A typo that binds neither on the schema deck nor on any sampled
+        // topology is a request error. Keep stdout empty in that case.
+        if binding_error.into_inner() && !bound.into_inner() {
+            if let Ok((c, _)) = template.build(&deck, false) {
+                request.bind(&deck, &c)?;
+            }
+        }
+        return Ok(paths);
     }
     let probe = Probe::parse(required(flags, "--probe")?)?;
     let fixed = if plan.resample_params {
@@ -286,6 +350,7 @@ pub(super) fn run(
     columns.push(probe.to_string());
     table.columns(columns)?;
 
+    let template = crate::deck::TrialCircuit::new(&deck);
     spool.batches(point, runs, table, |trials, batch| {
         // Linear DC solves can reuse the worker's assembly buffers. Keep the
         // original copy-on-write switch settings for the start of each trial.
@@ -302,34 +367,39 @@ pub(super) fn run(
         for i in trials {
             let sampled = sampled(i);
             let sampled_checks;
-            let (mut trial, node, checks) = match &fixed {
+            let applied =
+                |die: &LoadedDeck| sampled.map(|(name, value)| die.source_bias(name, value));
+            let (mut trial, node, checks, bias) = match &fixed {
                 Some((template, node, checks)) => {
                     let c = match &linear_worker {
                         Some(worker) => worker.clone(),
                         None => template.worker_clone().map_err(|e| e.to_string())?,
                     };
-                    (c, *node, checks)
+                    (c, *node, checks, applied(&deck))
                 }
                 None => {
                     let mut build = || -> Result<_> {
                         let mut die = plan.point_for_run(point, i, &cache)?;
-                        batch.trial_prefix = Some(table.coordinate_prefix(&axes, &die.coordinates));
+                        batch.trial_prefix =
+                            Some(batch.table.coordinate_prefix(&axes, &die.coordinates));
                         if let Some((name, _)) = sampled {
                             die.set_dc_source(name, 0.)?;
                         }
-                        let c = circuit(&die)?;
+                        let (c, bias) = template.build(&die, sampled.is_none())?;
                         let node = die.resolve(&probe, &c)?;
                         let checks = die.resistances(&c)?;
-                        Ok((c, node, checks))
+                        Ok((c, node, checks, applied(&die), bias))
                     };
-                    let (c, node, checks) = build().map_err(|e| format!("MC run {i}: {e}"))?;
+                    let (c, node, checks, bias, replacement) =
+                        build().map_err(|e| format!("MC run {i}: {e}"))?;
                     sampled_checks = checks;
-                    (c, node, &sampled_checks)
+                    (c, node, &sampled_checks, bias.or(replacement))
                 }
             };
-            let x = checks
-                .operating_point(&mut trial, 0., None, sampled)
-                .map_err(|e| format!("MC run {i}: {e}"))?;
+            let x = counted_dc(&mut trial, &mut batch.counters, |c| {
+                checks.operating_point(c, 0., None, bias)
+            })
+            .map_err(|e| format!("MC run {i}: {e}"))?;
             let result = voltage(&x, node);
             if !result.is_finite() {
                 return Err(format!("non-finite analysis result at MC run {i}"));
@@ -466,6 +536,50 @@ mod tests {
     }
 
     #[test]
+    fn phase_counters_sum_lte_rejections_across_uneven_batches() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("rc.sp");
+        std::fs::write(
+            &file,
+            "RC
+V1 in 0 PULSE(0 1 1n 10p 10p 1n 2n)
+R1 in out 1k
+C1 out 0 1p
+.tran 50p 4n
+.end",
+        )?;
+        let sample = |runs: u64, workers| -> Result<PhaseCounters> {
+            let flags = Flags::from([
+                ("--analysis".into(), "tran".into()),
+                ("--probe".into(), "v(out)".into()),
+                ("--runs".into(), runs.to_string()),
+            ]);
+            let (cards, rc) = crate::deck::load_inputs(&file, &flags, false, Some("tran"))?;
+            let plan = DeckPlan::new(&cards, &flags, rc)?;
+            let mut table = Table {
+                json: true,
+                counters: Some(PhaseCounters::default()),
+                ..Default::default()
+            };
+            run(
+                &plan,
+                0,
+                plan.point(0, &Default::default())?,
+                &flags,
+                &mut table,
+                &Spool::new(workers)?,
+            )?;
+            Ok(table.counters.unwrap())
+        };
+        let one = sample(1, 1)?;
+        assert!(one.lte_rejections > 0);
+        let many = sample(7, 3)?;
+        assert_eq!(many.lte_rejections, 7 * one.lte_rejections);
+        assert_eq!(many, sample(7, 1)?);
+        Ok(())
+    }
+
+    #[test]
     fn sweep_and_trial_workers_share_the_thread_budget() -> Result<()> {
         for (points, budget, expected_outer, expected_trials) in
             [(1, 20, 1, 20), (20, 20, 20, 1), (40, 2, 2, 1), (2, 1, 1, 1)]
@@ -477,6 +591,76 @@ mod tests {
                 ranges.into_iter().flatten().collect::<Vec<_>>(),
                 (0..43).collect::<Vec<_>>()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parameter_trials_match_cold_builds_across_layout_and_branch_changes() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let library = dir.0.join("mos4.osdi");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c");
+        assert!(std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(fixture)
+            .args(["-lm", "-o"])
+            .arg(&library)
+            .status()?
+            .success());
+        let file = dir.0.join("trials.sp");
+        let flags = Flags::from([
+            ("--analysis".into(), "dc".into()),
+            ("--osdi".into(), library.display().to_string()),
+            ("--probe".into(), "v(out)".into()),
+            ("--runs".into(), "64".into()),
+            ("--param-seed".into(), "8732".into()),
+        ]);
+        std::fs::write(
+            &file,
+            "sampled device
+.param z=agauss(0,1,1)
+.model dut mos4
+Vdd dd 0 1.8
+Vg gate 0 {0.75+0.01*max(z,0)}
+.if z > 1
+R1 dd mid 10
+R2 mid out 90
+.else
+R1 dd out 100
+.endif
+N1 out gate 0 0 dut rd={if(z < -0.5,10,0)} delvto={0.02*z}
+.end",
+        )?;
+        let (cards, rc) = crate::deck::load_inputs(&file, &flags, false, Some("dc"))?;
+        let plan = DeckPlan::new(&cards, &flags, rc)?;
+        let cache = crate::deck::ModelCache::default();
+        let mut expected = String::new();
+        let mut sizes = std::collections::BTreeSet::new();
+        for i in 0..64 {
+            let die = plan.point_for_run(0, i, &cache)?;
+            let mut c = die.circuit()?;
+            let x = c.operating_point(None, None, &Backend::Auto)?;
+            sizes.insert((die.elements().len(), x.len()));
+            let v = voltage(&x, c.node("out").unwrap());
+            expected.push_str(&format!("{i},ok,{v}\n"));
+        }
+        assert_eq!(sizes.len(), 3);
+        for workers in [1, 20] {
+            let spool = Spool::new(workers)?;
+            let paths = run(
+                &plan,
+                0,
+                schema_deck(&plan, 0, &flags, &cache)?,
+                &flags,
+                &mut Table::default(),
+                &spool,
+            )?;
+            let rows = paths
+                .into_iter()
+                .map(std::fs::read_to_string)
+                .collect::<std::io::Result<String>>()?;
+            assert_eq!(rows, expected, "{workers} workers");
         }
         Ok(())
     }

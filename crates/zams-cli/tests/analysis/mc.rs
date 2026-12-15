@@ -175,6 +175,93 @@ Vdraw draw 0 {{r}}
 }
 
 #[test]
+fn sampled_measurement_binding_errors_only_fail_the_affected_trials() {
+    let d = Deck::new();
+    let deck = "conditional measurement node
+.param z=agauss(0,1,1)
+Vdraw draw 0 {z}
+.if z >= 0
+Vtap tap 0 2
+.endif
+.meas dc pick find v(tap) at=0
+.end";
+    d.write(&deck.replace("v(tap)", "v(draw)"));
+    let reference = d.mc("dc", &[]);
+    let mut expected = String::from("run,status,v(draw),pick\n");
+    let mut failures = Vec::new();
+    for (i, row) in reference.lines().skip(1).enumerate() {
+        let draw = row.rsplit(',').next().unwrap();
+        if draw.parse::<f64>().unwrap() < 0. {
+            failures.push(i);
+            expected.push_str(&format!("{i},failed,,\n"));
+        } else {
+            expected.push_str(&format!("{i},ok,{draw},2\n"));
+        }
+    }
+    assert!(!failures.is_empty() && failures.len() < 8);
+    d.write(deck);
+    for threads in ["1", "3"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&d.0)
+            .args([
+                "mc",
+                "--netlist",
+                "dut.sp",
+                "--analysis",
+                "dc",
+                "--probe",
+                "v(draw)",
+                "--runs",
+                "8",
+                "--threads",
+                threads,
+            ])
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let runs = errors
+            .lines()
+            .filter_map(|line| {
+                let (run, detail) = line.strip_prefix("MC run ")?.split_once(": ")?;
+                assert!(detail.contains("tap"), "{detail}");
+                Some(run.parse::<usize>().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(runs, failures, "{errors}");
+        assert_eq!(success(output), expected);
+    }
+    let json = d.mc("dc", &["--probe", "v(draw)", "--format", "json"]);
+    assert_eq!(
+        json.matches("\"failed\",null,null]").count(),
+        failures.len()
+    );
+}
+
+#[test]
+fn invalid_measurement_on_every_topology_is_a_request_error() {
+    let d = Deck::new();
+    d.write("missing node\nV1 x 0 {agauss(0,1,1)}\n.meas dc pick find v(absent) at=0\n.end");
+    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&d.0)
+        .args([
+            "mc",
+            "--netlist",
+            "dut.sp",
+            "--analysis",
+            "dc",
+            "--runs",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("absent"));
+}
+
+#[test]
 fn failed_trials_keep_sampled_step_coordinates() {
     let d = Deck::new();
     let deck = "stepped rail
@@ -572,6 +659,137 @@ fn scalar_dc_uses_the_same_last_point_as_dc() {
         assert_eq!(mc.lines().count(), 9);
         for (i, row) in mc.lines().skip(1).enumerate() {
             assert_eq!(row, format!("{i},ok,{expected}"));
+        }
+    }
+}
+
+#[test]
+fn inline_pwl_supply_is_replaced_for_the_whole_transient() {
+    let d = Deck::new();
+    d.write("supply\nVdd out 0 PWL(0 0 1n 1 5n 2)\nR1 out 0 1k\n.tran 1n 5n\n.meas tran supply avg v(out)");
+    let csv = d.mc(
+        "tran",
+        &[
+            "--source", "VDD", "--mean", "1", "--sigma", "0.1", "--probe", "v(out)",
+        ],
+    );
+    for row in csv.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        assert_eq!(fields[2], "ok");
+        let draw: f64 = fields[1].parse().unwrap();
+        for value in &fields[3..] {
+            assert!(
+                (value.parse::<f64>().unwrap() - draw).abs() < 1e-12,
+                "{row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sampled_waveform_becomes_dc_without_changing_other_hb_drives() {
+    let d = Deck::new();
+    for source in ["SIN(4 2 1k)", "PWL(0 1 1m 2)"] {
+        d.write(&format!("sampled bias\nVbias bias 0 {source}\nVin in bias SIN(0 1 1k)\nR1 in 0 1k\n.tran 10u 250u\n.hb fund=1k harmonics=3"));
+        let args = [
+            "--source", "Vbias", "--mean", "1", "--sigma", "0.1", "--probe", "v(in)",
+        ];
+        for analysis in ["tran", "hb"] {
+            let mut flags = args.to_vec();
+            if analysis == "hb" {
+                flags.extend(["--harmonic", "0,1"]);
+            }
+            let csv = d.mc(analysis, &flags);
+            for row in csv.lines().skip(1) {
+                let f: Vec<_> = row.split(',').collect();
+                assert_eq!(f[2], "ok", "{row}");
+                let number = |i: usize| f[i].parse::<f64>().unwrap();
+                let expected = number(1) + f64::from(analysis == "tran");
+                assert!((number(3) - expected).abs() < 1e-12, "{row}");
+                if analysis == "hb" {
+                    assert!((number(8) - 0.5).abs() < 1e-12, "{row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sampling_the_only_hb_tone_leaves_just_the_dc_bin() {
+    let d = Deck::new();
+    d.write("single source\nV1 in 0 SIN(2 3 1k)\nR1 in 0 1k\n.hb fund=1k harmonics=2");
+    let csv = d.mc(
+        "hb",
+        &[
+            "--source",
+            "V1",
+            "--mean",
+            "1",
+            "--sigma",
+            ".1",
+            "--probe",
+            "v(in)",
+            "--harmonic",
+            "0,1",
+        ],
+    );
+    for row in csv.lines().skip(1) {
+        let f: Vec<_> = row.split(',').collect();
+        assert_eq!(f[2], "ok", "{row}");
+        assert_eq!(f[1], f[3]);
+        assert_eq!(f[8], "0");
+    }
+}
+
+#[test]
+fn sampled_current_keeps_its_multiplier_and_does_not_replace_siblings() {
+    let d = Deck::new();
+    for (name, deck) in [
+        (
+            "x1.i1",
+            "native
+.subckt cell out
+I1 0 out DC 4 AC 2 SIN(0 1 1k) m=2
+.ends
+X1 x cell
+X2 y cell
+R1 x 0 1
+R2 y 0 1
+.tran 10u 250u",
+        ),
+        (
+            "a.Supply",
+            "simulator lang=spectre
+subckt cell (out)
+supply (0 out) isource type=sine ampl=1 freq=1k m=2
+ends cell
+a (x) cell
+b (y) cell
+rx (x 0) resistor r=1
+ry (y 0) resistor r=1
+time tran stop=250u step=10u",
+        ),
+    ] {
+        d.write(deck);
+        let csv = d.mc(
+            "tran",
+            &[
+                "--source",
+                name,
+                "--mean",
+                "1",
+                "--sigma",
+                ".1",
+                "--probe",
+                "v(x),v(y)",
+            ],
+        );
+        for row in csv.lines().skip(1) {
+            let f: Vec<_> = row.split(',').collect();
+            assert_eq!(f[2], "ok", "{row}");
+            let number = |i: usize| f[i].parse::<f64>().unwrap();
+            assert!((number(3) - 2. * number(1)).abs() < 1e-12, "{row}");
+            assert!((number(4) - 2.).abs() < 1e-12, "{row}");
         }
     }
 }

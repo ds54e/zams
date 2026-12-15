@@ -47,6 +47,7 @@ impl TypedAnalogIr {
         if !self.capabilities().contains(super::Capabilities::PIECEWISE) {
             return Ok(());
         }
+        let constants = self.constant_values();
         let mut signals = vec![Signal::default(); self.ops.len()];
         let mut boundary_values = vec![None; self.ops.len()];
         boundary_values[0] = Some(BoundaryValue::Exact(0.));
@@ -60,12 +61,22 @@ impl TypedAnalogIr {
                     varying: p != n,
                     jump: None,
                 },
+                Op::Select { cond, yes, no } if constants[cond].is_some() => {
+                    signals[if constants[cond] == Some(0.) { no } else { yes }]
+                }
                 Op::Select { cond, yes, no } => Signal {
                     varying: signals[cond].varying || signals[yes].varying || signals[no].varying,
                     jump: signals[yes].jump.or(signals[no].jump).or_else(|| {
                         (signals[cond].varying
                             && yes != no
-                            && !self.arms_meet(cond, yes, no, &signals, &mut boundary_values))
+                            && !self.arms_meet(
+                                cond,
+                                yes,
+                                no,
+                                &constants,
+                                &signals,
+                                &mut boundary_values,
+                            ))
                         .then_some(span)
                     }),
                 },
@@ -95,32 +106,30 @@ impl TypedAnalogIr {
             };
             signals[i] = signal;
         }
-        for site in &self.laplace_sites {
-            if let Some(span) = signals[site.input].jump {
-                return Err(Diagnostic::error("VAMS-TYPE004", span,
-                    "voltage-dependent Laplace input requires continuous branches at the switching threshold"));
+        let check = |slot: usize, subject: &str| {
+            if let Some(span) = signals[slot].jump {
+                return Err(Diagnostic::error(
+                    "VAMS-TYPE004",
+                    span,
+                    format!("voltage-dependent {subject} requires continuous branches at the switching threshold"),
+                ));
             }
+            Ok(())
+        };
+        for site in &self.laplace_sites {
+            check(site.input, "Laplace input")?;
         }
         for site in &self.delay_taps {
-            if let Some(span) = signals[site.launch].jump {
-                return Err(Diagnostic::error("VAMS-TYPE004", span,
-                    "voltage-dependent absdelay input requires continuous branches at the switching threshold"));
-            }
+            check(site.launch, "absdelay input")?;
         }
         for eq in &self.integrators {
-            if let Some(span) = signals[eq.residual].jump {
-                return Err(Diagnostic::error("VAMS-TYPE004", span,
-                    "voltage-dependent idt input requires continuous branches at the switching threshold"));
-            }
+            check(eq.residual, "idt input")?;
         }
         for row in &self.contributions {
             if row.kind == crate::AccessKind::Current {
-                if let Some(span) = signals[row.f]
-                    .jump
-                    .or_else(|| row.q.and_then(|q| signals[q].jump))
-                {
-                    return Err(Diagnostic::error("VAMS-TYPE004", span,
-                        "voltage-dependent conditional current requires continuous branches at the switching threshold"));
+                check(row.f, "conditional current")?;
+                if let Some(q) = row.q {
+                    check(q, "ddt input")?;
                 }
             }
         }
@@ -132,14 +141,15 @@ impl TypedAnalogIr {
         cond: usize,
         yes: usize,
         no: usize,
+        constants: &[Option<f64>],
         signals: &[Signal],
         values: &mut [Option<BoundaryValue>],
     ) -> bool {
         let (voltage, threshold) = match self.ops[cond].0 {
             Op::Voltage(..) => (cond, 0.),
-            Op::Binary(op, a, b) if op.is_predicate() => match (self.ops[a].0, self.ops[b].0) {
-                (Op::Voltage(..), Op::Constant(t)) => (a, t),
-                (Op::Constant(t), Op::Voltage(..)) => (b, t),
+            Op::Binary(op, a, b) if op.is_predicate() => match (constants[a], constants[b]) {
+                (_, Some(t)) if matches!(self.ops[a].0, Op::Voltage(..)) => (a, t),
+                (Some(t), _) if matches!(self.ops[b].0, Op::Voltage(..)) => (b, t),
                 _ => return false,
             },
             _ => return false,
@@ -228,7 +238,7 @@ mod tests {
             let no = emit(Op::Constant(1.));
             let signals = vec![Signal::default(); ir.ops.len()];
             let mut values = vec![None; ir.ops.len()];
-            assert!(!ir.arms_meet(cond, yes, no, &signals, &mut values));
+            assert!(!ir.arms_meet(cond, yes, no, &ir.constant_values(), &signals, &mut values));
         }
     }
 
@@ -243,7 +253,8 @@ mod tests {
         let mut values = vec![None; ir.ops.len()];
         values[0] = Some(BoundaryValue::Exact(0.));
         // At a=0, the shared read of a meets zero. At b=0 it is unconstrained.
-        assert!(ir.arms_meet(a, shared, 0, &signals, &mut values));
-        assert!(!ir.arms_meet(b, shared, 0, &signals, &mut values));
+        let constants = ir.constant_values();
+        assert!(ir.arms_meet(a, shared, 0, &constants, &signals, &mut values));
+        assert!(!ir.arms_meet(b, shared, 0, &constants, &signals, &mut values));
     }
 }

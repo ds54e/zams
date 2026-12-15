@@ -40,16 +40,6 @@ impl Network {
         };
         self.intern(name)
     }
-    fn dspf_node(&mut self, name: &str, ground: &str, reduction: bool) -> Result<u32> {
-        if reduction {
-            // A later formal or ground declaration can make this a local return.
-            self.intern(name)
-        } else if name.eq_ignore_ascii_case(ground) {
-            self.id("0")
-        } else {
-            self.id(name)
-        }
-    }
     fn intern(&mut self, name: &str) -> Result<u32> {
         let lower;
         let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -200,7 +190,6 @@ impl Network {
         let mut net = Self::default();
         let mut spef_state = Spef::default();
         let mut line = String::new();
-        let mut ground = "0".to_owned();
         let mut count = 0u64;
         let mut dspf_net = None;
         let mut instances = false;
@@ -269,7 +258,8 @@ impl Network {
                     port_continuation = false;
                     continue;
                 }
-                if instances {
+                // Ground is file-wide, even between two ignored device cards.
+                if instances && !cmd.eq_ignore_ascii_case("*|GROUND_NET") {
                     if !["*|NET", ".ends", ".subckt"]
                         .iter()
                         .any(|tag| cmd.eq_ignore_ascii_case(tag))
@@ -302,7 +292,7 @@ impl Network {
             let parsed = if spef {
                 spef_state.card(s, &mut net)
             } else {
-                dspf(s, &mut ground, &mut dspf_net, &mut net, reduction)
+                dspf(s, &mut dspf_net, &mut net)
             };
             parsed.map_err(|e| format!("{}:{count}: {e}", path.display()))?;
         }
@@ -312,35 +302,47 @@ impl Network {
         if net.capacitors.is_empty() && net.resistors.is_empty() && formals.is_empty() {
             return Err(format!("{}: no RC records", path.display()).into());
         }
-        let mut formal_ground = None;
         let mut ordered = Vec::with_capacity(formals.len());
         for name in formals {
-            let id = net.dspf_node(&name, &ground, reduction)?;
-            if reduction && ground != "0" && name.eq_ignore_ascii_case(&ground) {
-                formal_ground = Some(id);
-            }
+            let id = net.intern(&name)?;
             net.ports.insert(id);
             ordered.push(id);
         }
         net.formal_ports = subckt_seen.then_some(ordered);
-        // A late ground declaration also applies to earlier pins and RC cards.
-        // Only reduction preserves a declared return that is a formal port.
-        if !spef {
-            for name in [ground.as_str(), "gnd"] {
-                if let Some(&id) = net.names.get(name) {
-                    if name != "0" && Some(id) != formal_ground {
-                        let zero = net.id("0")?;
-                        net.aliases.insert(id, zero);
-                    }
-                }
-            }
-        }
         if spef {
             net.divider = Some(spef_state.divider.unwrap_or('/'));
+        } else {
+            net.resolve_ground(reduction)?;
         }
-        net.dspf_ground = (!spef && ground != "0").then_some(ground);
         net.resolve_aliases(spef);
         Ok(net)
+    }
+
+    // Wait for the entire subcircuit header and all ground declarations.
+    // A named formal return stays local only when exporting a subcircuit.
+    fn resolve_ground(&mut self, reduction: bool) -> Result<()> {
+        let ground = self.dspf_ground.take().filter(|name| name != "0");
+        for name in ground.iter().map(String::as_str).chain(["gnd"]) {
+            let Some(&id) = self.names.get(name) else {
+                continue;
+            };
+            if reduction
+                && ground.as_deref() == Some(name)
+                && self.formal_ports.as_ref().is_some_and(|p| p.contains(&id))
+            {
+                continue;
+            }
+            if !reduction && !self.names.contains_key("0") {
+                // Reuse the first reference's slot, including on large flat imports.
+                self.names.remove(name);
+                self.names.insert("0".into(), id);
+            } else {
+                let zero = self.id("0")?;
+                self.aliases.insert(id, zero);
+            }
+        }
+        self.dspf_ground = ground;
+        Ok(())
     }
 }
 
@@ -395,13 +397,7 @@ fn dspf_record(s: &str) -> Cow<'_, str> {
     }
 }
 
-fn dspf(
-    s: &str,
-    ground: &mut String,
-    owner: &mut Option<String>,
-    net: &mut Network,
-    reduction: bool,
-) -> Result<()> {
+fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network) -> Result<()> {
     let mut w = s.split_whitespace();
     let Some(cmd) = w.next() else { return Ok(()) };
     if cmd.eq_ignore_ascii_case("*|DIVIDER") {
@@ -409,7 +405,11 @@ fn dspf(
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|GROUND_NET") {
-        *ground = w.next().ok_or("missing ground name")?.to_ascii_lowercase();
+        let name = w.next().ok_or("missing ground name")?.to_ascii_lowercase();
+        if net.dspf_ground.as_ref().is_some_and(|prev| prev != &name) {
+            return Err("conflicting DSPF *|GROUND_NET declarations".into());
+        }
+        net.dspf_ground = Some(name);
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|NET") {
@@ -447,7 +447,7 @@ fn dspf(
         };
         let mut fields = body.split_whitespace();
         let name = fields.next().ok_or("missing DSPF pin")?;
-        let id = net.dspf_node(name, ground, reduction)?;
+        let id = net.intern(name)?;
         net.ports.insert(id);
         if tag.eq_ignore_ascii_case("*|I") {
             net.add_pin(pins::Pin {
@@ -483,8 +483,8 @@ fn dspf(
     if w.next().is_some() {
         return Err("unexpected RC fields".into());
     }
-    let p = net.dspf_node(p, ground, reduction)?;
-    let n = net.dspf_node(n, ground, reduction)?;
+    let p = net.intern(p)?;
+    let n = net.intern(n)?;
     net.add(r, p, n, x)
 }
 #[derive(Default, PartialEq)]
@@ -513,7 +513,8 @@ struct Spef {
     // multiple equal-valued physical capacitors within a single net.
     couplings: HashMap<(u32, u32, u64), (u64, usize)>,
     section: Section,
-    names: HashMap<String, String>,
+    // A map entry can contain a complete pin, including escaped delimiters.
+    names: HashMap<String, (String, Option<usize>)>,
     instance_pins: BTreeSet<u32>,
     r: Option<f64>,
     c: Option<f64>,
@@ -573,23 +574,36 @@ impl Spef {
         if !s.contains(['*', '\\']) {
             return Ok(s.into());
         }
+        self.expand(s).map(|(name, _)| name)
+    }
+
+    // Track the last explicit pin separator in the expanded spelling. A
+    // delimiter escaped in the input or inside a mapped terminal is literal.
+    fn expand<'a>(&'a self, s: &'a str) -> Result<(Cow<'a, str>, Option<usize>)> {
         let delimiter = self.delimiter.unwrap_or(':');
         let divider = self.divider.unwrap_or('/');
+        let mut pin = None;
         let mut expanded = String::new();
         let mut start = 0;
         let mut component = true;
-        let mut chars = s.char_indices();
+        let mut chars = s.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
             if c == '*' && component {
-                let n = i + 1 + s[i + 1..].bytes().take_while(u8::is_ascii_digit).count();
-                let name = self
+                let mut n = i + 1;
+                while chars.next_if(|(_, c)| c.is_ascii_digit()).is_some() {
+                    n += 1;
+                }
+                let (name, mapped_pin) = self
                     .names
                     .get(&s[i..n])
                     .ok_or_else(|| format!("undefined SPEF name {}", &s[i..n]))?;
                 if i == 0 && n == s.len() {
-                    return Ok(name.as_str().into());
+                    return Ok((name.as_str().into(), *mapped_pin));
                 }
                 expanded.push_str(&s[start..i]);
+                if pin.is_none() {
+                    pin = mapped_pin.map(|offset| expanded.len() + offset);
+                }
                 // Repeated map references can otherwise expand a single
                 // routing token far beyond the input line budget.
                 if expanded.len().saturating_add(name.len()) > 1 << 20 {
@@ -599,20 +613,27 @@ impl Spef {
                 start = n;
             } else if c == '\\' {
                 let (j, escaped) = chars.next().ok_or("dangling SPEF name escape")?;
-                if self.bus.is_some_and(|pair| pair.contains(&escaped)) {
+                if escaped == delimiter || self.bus.is_some_and(|pair| pair.contains(&escaped)) {
                     expanded.push_str(&s[start..i]);
                     start = j;
                 }
+            } else if c == delimiter {
+                pin = Some(expanded.len() + (i - start));
+            } else if c == divider {
+                // The terminal separator belongs after the last path component.
+                pin = None;
             }
             component = c == delimiter || c == divider;
         }
-        if start == 0 {
-            Ok(s.into())
+        let name = if start == 0 {
+            s.into()
         } else {
             expanded.push_str(&s[start..]);
-            Ok(expanded.into())
-        }
+            expanded.into()
+        };
+        Ok((name, pin))
     }
+
     fn card(&mut self, s: &str, net: &mut Network) -> Result<()> {
         let mut w = s
             .split_once("//")
@@ -742,17 +763,16 @@ impl Spef {
             }
             "*I" | "*P" if self.section == Section::Conn => {
                 let raw_pin = w.next().ok_or("missing SPEF pin")?;
-                let name = self.name(raw_pin)?;
+                let (name, split) = self.expand(raw_pin)?;
                 let node = net.id(&name)?;
                 net.ports.insert(node);
                 if cmd == "*I" {
-                    let (instance, terminal) = name
-                        .rsplit_once(self.delimiter.unwrap_or(':'))
+                    let divider = self.divider.unwrap_or('/');
+                    let delimiter = self.delimiter.unwrap_or(':');
+                    let (instance, terminal) = split
+                        .and_then(|i| Some((&name[..i], name[i..].strip_prefix(delimiter)?)))
                         .filter(|(path, pin)| {
-                            !pin.is_empty()
-                                && path
-                                    .split(self.divider.unwrap_or('/'))
-                                    .all(|part| !part.is_empty())
+                            !pin.is_empty() && path.split(divider).all(|part| !part.is_empty())
                         })
                         .ok_or("expected SPEF instance:pin")?;
                     net.add_pin(pins::Pin {
@@ -788,9 +808,13 @@ impl Spef {
                 if w.next().is_some() {
                     return Err(format!("unexpected SPEF name fields for {cmd}").into());
                 }
-                let name = self.name(raw)?.into_owned();
+                let (name, pin) = self.expand(raw)?;
                 net.name_bytes = net.name_bytes.saturating_add(name.len());
-                if self.names.insert(cmd.into(), name).is_some() {
+                if self
+                    .names
+                    .insert(cmd.into(), (name.into_owned(), pin))
+                    .is_some()
+                {
                     return Err(format!("duplicate SPEF name {cmd}").into());
                 }
             }
@@ -894,14 +918,13 @@ tap%2ev O
     #[test]
     fn compact_pin_records_end_before_trailing_comments() -> Result<()> {
         let mut net = Network::default();
-        let mut ground = String::from("0");
         let mut owner = None;
         for record in [
             "*|NET n 0",
             "*|P(n(2)) // external",
             "*|i(tap R1 P) // device (output)",
         ] {
-            dspf(record, &mut ground, &mut owner, &mut net, false)?;
+            dspf(record, &mut owner, &mut net)?;
         }
         assert_eq!(
             net.ports,

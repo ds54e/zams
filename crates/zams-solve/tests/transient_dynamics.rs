@@ -276,3 +276,341 @@ R1 out 0 1meg
     }
     Ok(())
 }
+
+#[test]
+fn switched_rc_recovers_after_short_control_edges() -> Result<()> {
+    const H: f64 = 1. / (1u64 << 32) as f64;
+    const EDGE: f64 = H / 16384.;
+    let rise = 4. * H;
+    let fall = 20. * H;
+    let stop = 36. * H;
+    for method in [Method::Gear2, Method::TrBdf2] {
+        deterministic(|osdi_workers| {
+            let mut b = CircuitBuilder::new();
+            let [rail, gate, out] = ["rail", "gate", "out"].map(|name| b.node(name));
+            b.voltage(rail, GROUND, Source::Dc(1.));
+            b.voltage(
+                gate,
+                GROUND,
+                Source::Pwl(vec![
+                    (0., 0.),
+                    (rise, 0.),
+                    (rise + EDGE, 1.),
+                    (fall, 1.),
+                    (fall + EDGE, 0.),
+                ]),
+            );
+            b.switch(Switch {
+                p: rail,
+                n: out,
+                control: Some((gate, GROUND)),
+                ron: 1e3,
+                roff: 9e3,
+                threshold: 0.5,
+                hysteresis: 0.,
+                on: false,
+            });
+            b.resistor(out, GROUND, 1e3);
+            b.capacitor(out, GROUND, 8. * H / 1e3);
+            let mut sim = Simulator::new(
+                b.build()?,
+                Config {
+                    method,
+                    initial_step: H,
+                    max_step: H,
+                    osdi_workers,
+                    ..Config::default()
+                },
+                vec![],
+                true,
+            )?;
+            let on = rise + 0.5 * EDGE;
+            let off = fall + 0.5 * EDGE;
+            // The two voltage dividers have Thevenin resistances of
+            // 500 and 900 ohms, giving time constants 4H and 7.2H.
+            let charging = |t: f64| 0.5 - 0.4 * (-(t - on) / (4. * H)).exp();
+            let exact = |t: f64| {
+                if t < on {
+                    0.1
+                } else if t < off {
+                    charging(t)
+                } else {
+                    0.1 + (charging(off) - 0.1) * (-(t - off) / (7.2 * H)).exp()
+                }
+            };
+            let mut trace = vec![];
+            let mut recovery = [0; 2];
+            let mut previous_h = 0.;
+            while sim.time < stop {
+                let s = sim.step(stop)?.0;
+                let h = s.end - s.start;
+                // The larger restart step is safe only after discarding
+                // the incoming slope. Enforce the usual Gear ratio elsewhere.
+                if s.method == Method::Gear2 {
+                    assert!(h <= 2. * previous_h + f64::EPSILON * s.end);
+                }
+                previous_h = h;
+                for (i, t) in [rise, fall].into_iter().enumerate() {
+                    let corner = t + EDGE;
+                    assert!(s.end <= corner || s.start >= corner);
+                    if s.start == corner && method == Method::Gear2 {
+                        assert_eq!(s.method, Method::BackwardEuler);
+                    }
+                    if s.start >= corner && s.start < corner + H && h < H / 32. {
+                        recovery[i] += 1;
+                    }
+                }
+                for u in [s.middle, 1.] {
+                    let t = s.time_at(u);
+                    let error = (s.node_at(out, u) - exact(t)).abs();
+                    assert!(error < 3e-5, "{method:?} at {t:e}: {error:e}");
+                }
+                trace.push(s.end.to_bits());
+                for row in [&s.first[..], &s.stage, &s.last, sim.accepted_qdot()] {
+                    trace.extend(row.iter().map(|v| v.to_bits()));
+                }
+            }
+            let budget = if method == Method::Gear2 { 8 } else { 5 };
+            assert!(
+                recovery.into_iter().all(|steps| steps <= budget),
+                "{method:?} {recovery:?}"
+            );
+            assert_eq!(sim.stats.rejected, 0);
+            Ok((sim.trajectory_hash, trace))
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn square_law_predictor_follows_curvature_and_restarts_at_a_corner() -> Result<()> {
+    for method in [Method::Gear2, Method::TrBdf2] {
+        check_square_law(method, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn digital_drive_preserves_gear_seed_and_restart_mesh_on_replay() -> Result<()> {
+    check_square_law(Method::Gear2, true)
+}
+
+// Inspect the first Newton evaluation, before correction can hide a poor guess.
+fn check_square_law(method: Method, driven: bool) -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use zams_solve::{api::Coupling, Logic, SsL2e};
+    struct Square([Node; 2], Arc<Mutex<Vec<(f64, f64)>>>);
+    impl DeviceEval for Square {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            if p.tran && p.enable_lim {
+                self.1.lock().unwrap().push((p.time, p.x[1]));
+            }
+            s.f[1] = p.x[1] - p.x[0] * p.x[0];
+            s.jf[2] = -2. * p.x[0];
+            s.jf[3] = 1.;
+            EvalFlags::default()
+        }
+    }
+    deterministic(|osdi_workers| {
+        let mut b = CircuitBuilder::new();
+        let nodes = [b.node("in"), b.node("out")];
+        let source = if driven {
+            let rail = b.node("rail");
+            let mut driver = SsL2e::new(rail, nodes[0], GROUND, 1., Coupling::Pin4);
+            driver.drive(0., Logic::High, 6, 6);
+            b.l2e(driver);
+            rail
+        } else {
+            nodes[0]
+        };
+        b.voltage(
+            source,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (4., 0.04), (4.01, 0.)]),
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        b.device(Box::new(Square(nodes, log.clone())));
+        let mut sim = Simulator::new(
+            b.build()?,
+            Config {
+                method,
+                initial_step: 1.,
+                max_step: 1.,
+                atol: 1e-4,
+                osdi_workers,
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )?;
+        sim.advance(1.)?;
+        sim.advance(1.875)?;
+        let mark = sim.snapshot()?;
+        let run = |sim: &mut Simulator| -> Result<_> {
+            log.lock().unwrap().clear();
+            let s = sim.step(2.875)?.0;
+            assert_eq!(s.end, 2.875);
+            let guess = log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(t, _)| *t == s.end)
+                .unwrap()
+                .1;
+            let square = |t: f64| (0.01 * t).powi(2);
+            // Digital replay uses the original secant from the last two
+            // accepted states. Even Newton rounding affects the host hash.
+            let expected = if driven {
+                square(s.start)
+                    + (s.end - s.start) * (square(s.start) - square(1.)) / (s.start - 1.)
+            } else {
+                square(s.end)
+            };
+            assert!(
+                (guess - expected).abs() < 1e-15,
+                "{method:?} {guess:e} vs {expected:e}"
+            );
+            sim.advance(4.)?;
+            log.lock().unwrap().clear();
+            let edge = sim.step(4.01)?.0;
+            let first = log.lock().unwrap()[0].1;
+            assert_eq!(first.to_bits(), edge.first[nodes[1].0].to_bits());
+            if driven {
+                assert_eq!(edge.end, 4.01);
+                let restart = sim.step(5.)?.0;
+                assert_eq!(restart.method, Method::BackwardEuler);
+                assert_eq!(restart.end, edge.end + 2. * (edge.end - edge.start));
+            }
+            Ok((sim.trajectory_hash, guess.to_bits()))
+        };
+        let first = run(&mut sim)?;
+        sim.restore(&mark)?;
+        assert_eq!(first, run(&mut sim)?);
+        Ok(first)
+    })
+}
+
+#[test]
+fn linear_device_charge_tracks_builtin_rc_on_source_ramps() -> Result<()> {
+    // A device can declare nonlinear charge even for Q = C * V, as
+    // happens with a typed ddt contribution. Compare dense print samples.
+    let deck = parse_spice_str(
+        "driven RC
+Vdrive vin 0 PWL(0 0 10n 1 100n 1 110n 0)
+R1 vin out 1k
+R2 out 0 2k
+.tran 2n 200n 0 1n",
+        None,
+    )?;
+    let run = |device| -> Result<_> {
+        // Only built-in elements are present.
+        let mut b = unsafe { deck.circuit_builder()? };
+        let out = b.node("out");
+        if device {
+            b.nonlinear_capacitor(zams_solve::NonlinearCapacitor::new(out, GROUND, 50e-12, 0.));
+        } else {
+            b.capacitor(out, GROUND, 50e-12);
+        }
+        let mut sim = Simulator::new(b.build()?, deck.transient_config()?, vec![], true)?;
+        let mut values = [0.; 101];
+        let stop = 100. * 2e-9;
+        let mut s = sim.step(stop)?.0;
+        for (i, v) in values.iter_mut().enumerate() {
+            let t = i as f64 * 2e-9;
+            while t > s.end {
+                s = sim.step(stop)?.0;
+            }
+            *v = s.node_at(out, (t - s.start) / (s.end - s.start));
+        }
+        Ok(values)
+    };
+    for (i, (v, reference)) in run(true)?.into_iter().zip(run(false)?).enumerate() {
+        assert!(
+            (v - reference).abs() <= 1e-6,
+            "sample {i}: {v} vs {reference}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn switched_capacitor_tracks_repeated_edges() -> Result<()> {
+    for (method, max_error, max_steps) in
+        [(Method::SpiceTrap, 2e-3, 260), (Method::Gear2, 5e-5, 1150)]
+    {
+        deterministic(|workers| {
+            let mut sim = deck_sim(
+                "switched RC
+Vdd dd 0 1
+Vgate gate 0 pulse(0 1 90p 20p 20p 480p 1n)
+S1 dd q gate 0 sm
+.model sm sw(ron=1k roff=1meg vt=0.5 vh=0)
+R1 q 0 1k
+C1 q 0 50f
+.options reltol=1e-4 vntol=1e-6
+.tran 50p 3n 0 200p",
+                workers,
+                true,
+            )?;
+            sim.config.method = method;
+            let q = sim.circuit.node("q").unwrap();
+            let stop = 3e-9;
+            let mut trace = Vec::new();
+            let mut exact = 1. / 1001.;
+            while sim.time < stop {
+                let s = sim.step(stop)?.0;
+                // Switch crossings are at 100 ps and 600 ps of each cycle.
+                // Between them the divider has Rth = 1 kΩ * (1 - Vtarget).
+                let on = ((s.start + s.end) * 0.5 - 100e-12).rem_euclid(1e-9) < 500e-12;
+                let target = if on { 0.5 } else { 1. / 1001. };
+                let tau = 50e-12 * (1. - target);
+                let at = |u: f64| target + (exact - target) * (-u * (s.end - s.start) / tau).exp();
+                for u in [s.middle, 1.] {
+                    let error = (s.node_at(q, u) - at(u)).abs();
+                    assert!(
+                        error < max_error,
+                        "{method:?} at {}: {error:e}",
+                        s.time_at(u)
+                    );
+                }
+                exact = at(1.);
+                trace.extend([s.end.to_bits(), s.middle.to_bits()]);
+                for row in [
+                    &s.first[..],
+                    &s.stage,
+                    &s.last,
+                    sim.accepted_charge(),
+                    sim.accepted_qdot(),
+                ] {
+                    trace.extend(row.iter().map(|v| v.to_bits()));
+                }
+            }
+            let stats = &sim.stats;
+            // The six transitions previously cost 36 retries per method.
+            eprintln!(
+                "{method:?} {workers}T accepted={} rejected={} {}",
+                stats.accepted, stats.rejected, stats.rejection_reasons
+            );
+            assert!(
+                stats.rejected <= 24,
+                "{method:?} {}",
+                stats.rejection_reasons
+            );
+            assert!(stats.accepted <= max_steps, "{method:?} {}", stats.accepted);
+            Ok((
+                sim.trajectory_hash,
+                (stats.accepted, stats.rejection_reasons, trace),
+            ))
+        })?;
+    }
+    Ok(())
+}

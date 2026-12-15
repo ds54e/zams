@@ -111,17 +111,29 @@ pub struct PowerLaw {
 }
 
 impl PowerLaw {
-    pub(crate) fn density(self, hz: f64) -> f64 {
+    pub(crate) fn density(self, hz: f64) -> crate::Result<f64> {
+        // A DC sideband is singular even when its projected power vanishes.
+        if !hz.is_finite() || hz <= 0. {
+            return Err(crate::error(format!(
+                "singular 1/f noise frequency {hz} Hz"
+            )));
+        }
         if self.pwr == 0. {
-            return 0.;
+            return Ok(0.);
         }
         let scale = hz.powf(self.exp);
-        if scale.is_normal() {
+        let density = if scale.is_normal() {
             self.pwr / scale
         } else {
             // The ratio can be representable even if its denominator is not.
             (self.pwr.ln() - self.exp * hz.ln()).exp()
+        };
+        if !density.is_finite() {
+            return Err(crate::error(format!(
+                "non-finite 1/f noise density at {hz} Hz"
+            )));
         }
+        Ok(density)
     }
 }
 
@@ -226,6 +238,9 @@ pub trait DeviceEval: Send + Sync {
         true
     }
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags;
+    /// Visit exponential junctions for cold DC initialization, in anode,
+    /// cathode, saturation current and effective thermal voltage order.
+    fn dc_junctions(&self, _visit: &mut dyn FnMut(Node, Node, f64, f64)) {}
     /// Fraction of the proposed Newton update allowed by a junction limiter.
     fn damping(&self, _old: &[f64], _new: &[f64]) -> f64 {
         1.
@@ -426,6 +441,9 @@ impl DeviceEval for NonlinearDiode {
     }
     fn has_nonlinear_charge(&self) -> bool {
         self.cj != 0. || self.tt != 0.
+    }
+    fn dc_junctions(&self, visit: &mut dyn FnMut(Node, Node, f64, f64)) {
+        visit(self.terminals[0], self.terminals[1], self.isat, self.vt);
     }
     fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
         let a = old[0] - old[1];

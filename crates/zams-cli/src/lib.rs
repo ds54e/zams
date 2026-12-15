@@ -8,6 +8,9 @@ pub mod replay;
 pub mod vams;
 pub mod xwf2;
 
+/// First field of a version-one JSON report or standalone telemetry object.
+pub const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;
+
 /// Quote a UTF-8 string for the JSON reports emitted by both CLI binaries.
 pub fn quote_json(s: &str) -> String {
     use std::fmt::Write as _;

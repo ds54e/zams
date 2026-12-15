@@ -819,7 +819,7 @@ X1 in out pair
         .skip(1)
         .map(|line| line.rsplit_once(',').unwrap().1.parse().unwrap())
         .collect();
-    assert_eq!(values, [0.5, 0.5, 0.25, 0.25]);
+    assert_eq!(values, [0.25, 0.25, 1. / 6., 1. / 6.]);
 }
 
 #[test]
@@ -1038,8 +1038,7 @@ fn build_mock_resistor(f: &Fixture) {
         .success());
 }
 
-#[test]
-fn phase_counters_match_profile_and_preserve_waveform() {
+fn phase_counter_fixture() -> Fixture {
     let f = Fixture::new();
     build_mock_resistor(&f);
     let mut deck = String::from(
@@ -1052,6 +1051,12 @@ fn phase_counters_match_profile_and_preserve_waveform() {
     }
     deck.push_str(".tran 50p 4n\n.end\n");
     fs::write(f.0.join("bench.sp"), deck).unwrap();
+    f
+}
+
+#[test]
+fn phase_counters_match_profile_and_preserve_waveform() {
+    let f = phase_counter_fixture();
     let base = [SIM, &["--osdi", "resistor.osdi"]].concat();
     let csv = f.success(&base);
     let args = [&base[..], &["--phase-counters"]].concat();
@@ -1094,6 +1099,113 @@ fn phase_counters_match_profile_and_preserve_waveform() {
     )
     .unwrap();
     assert!(report.contains(&counters.json()));
+}
+
+#[test]
+fn phase_counters_match_between_single_runs_and_mc_tables() {
+    let f = phase_counter_fixture();
+    let common = &[
+        "--netlist",
+        "bench.sp",
+        "--probe",
+        "i(vbias)",
+        "--osdi",
+        "resistor.osdi",
+    ][..];
+    for (command, analysis, format) in [
+        ("dc", "dc", ["--format", "json"]),
+        ("sim", "tran", ["--json-out", "-"]),
+    ] {
+        let single = f.success(&[&[command, "--phase-counters"][..], common, &format].concat());
+        let reference = json::parse(&single);
+        let one = &reference["phase_counters"];
+        assert!(one["newton_iterations"].number() > 0.);
+        assert!(one["lu_factorizations"].number() + one["lu_refactorizations"].number() > 0.);
+        let mc = [
+            &[
+                "mc",
+                "--analysis",
+                analysis,
+                "--runs",
+                "5",
+                "--format",
+                "json",
+            ][..],
+            common,
+        ]
+        .concat();
+        let plain = f.success(&mc);
+        assert!(!plain.contains("phase_counters"));
+        let report =
+            |threads| f.success(&[&mc[..], &["--threads", threads, "--phase-counters"]].concat());
+        let serial = report("1");
+        assert_eq!(serial, report("20"));
+        assert_eq!(serial.matches(r#""phase_counters":"#).count(), 1);
+        let data = json::parse(&serial);
+        assert_eq!(data["rows"].array().len(), 5);
+        let total = &data["phase_counters"];
+        for key in [
+            "newton_iterations",
+            "lu_factorizations",
+            "lu_refactorizations",
+            "lte_rejections",
+        ] {
+            assert_eq!(
+                total[key].number(),
+                5. * one[key].number(),
+                "{analysis} {key}"
+            );
+        }
+        for key in ["factor_nnz", "structural_nnz", "fill_in"] {
+            assert_eq!(total[key].number(), one[key].number(), "{analysis} {key}");
+        }
+    }
+}
+
+#[test]
+fn phase_counters_preserve_dc_and_legacy_mc_tables_across_sweep_workers() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "divider
+.step param r list 1k 2k 3k
+V1 in 0 1
+R1 in out {r}
+R2 out 0 2k
+.dc V1 0 1 .5
+.end",
+    )
+    .unwrap();
+    for (args, rows) in [
+        (&["dc"][..], 9),
+        (
+            &[
+                "mc", "--source", "V1", "--mean", "1", "--sigma", "0.1", "--runs", "7",
+            ],
+            21,
+        ),
+    ] {
+        let base = [args, &["--netlist", "bench.sp", "--probe", "v(out)"]].concat();
+        let plain = f.success(&[&base[..], &["--format", "json"]].concat());
+        let counted = [&base[..], &["--phase-counters"]].concat();
+        let csv = f.run(&counted);
+        assert!(csv.status.success());
+        assert_eq!(csv.stdout, f.success(&base).as_bytes());
+        let counts = zams_cli::phase_counters::PhaseCounters::from_stderr(
+            &String::from_utf8(csv.stderr).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(counts.newton_iterations, rows);
+        assert_eq!(counts.lte_rejections, 0);
+        let expected = plain.strip_suffix("}\n").unwrap().to_owned()
+            + &format!(",\"phase_counters\":{}}}\n", counts.json());
+        for threads in ["1", "20"] {
+            assert_eq!(
+                f.success(&[&counted[..], &["--format", "json", "--threads", threads]].concat()),
+                expected
+            );
+        }
+    }
 }
 
 #[test]
@@ -3124,6 +3236,22 @@ fn ngspice_verification_maps_be_to_first_order_gear() {
 
 #[cfg(unix)]
 #[test]
+fn ngspice_verification_emits_only_the_effective_maxord() {
+    for order in [1, 2] {
+        let deck = verification_deck(
+            &format!(".options method=BdF maxord=2\n.option MAXORD={order}"),
+            false,
+        )
+        .to_ascii_lowercase()
+        .replace(' ', "");
+        assert_eq!(deck.matches("maxord=").count(), 1, "{deck}");
+        assert!(deck.contains(&format!("maxord={order}")), "{deck}");
+        assert!(deck.contains("method=gear"), "{deck}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn ngspice_verification_resolves_scalar_temperature_in_sim_and_pvt() {
     for pvt in [false, true] {
         let deck = verification_deck(".param hot=85\n.temp hot", pvt);
@@ -3275,6 +3403,47 @@ if test -f ../damage; then printf bad > model.va; fi
     ]);
     assert!(!duplicate.status.success() && duplicate.stdout.is_empty());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("repeated option --vams"));
+}
+
+#[test]
+fn typed_vams_elaboration_errors_keep_the_source_location_before_binding() {
+    let f = Fixture::new();
+    fs::write(f.0.join("bench.sp"), "ports\nVbias rail 0 1\n.tran 1n 1n").unwrap();
+    let args = [SIM, &["--typed-vams", "load.vams", "--top", "load"]].concat();
+    for (src, location, code, reason) in [
+        (
+            "module load; endmodule\n  module load(input typo p); endmodule",
+            "2:3",
+            "VAMS-ELAB011",
+            "duplicate module 'load'",
+        ),
+        (
+            "module load(output electrical a, p);\n  input p; endmodule",
+            "2:9",
+            "VAMS-PAR002",
+            "duplicate port direction for p (already output, redeclared input)",
+        ),
+        (
+            "module load(inout electrical missing);
+analog I(missing) <+ idt(V(missing)>0
+  ? 1 : 0); endmodule",
+            "3:3",
+            "VAMS-TYPE004",
+            "idt input",
+        ),
+    ] {
+        fs::write(f.0.join("load.vams"), src).unwrap();
+        let run = f.run(&args);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+        let prefix = format!("load.vams:{location}:");
+        assert!(
+            err.lines()
+                .any(|line| line.contains(&prefix) && line.contains(reason) && line.contains(code)),
+            "{err}"
+        );
+        assert!(!err.contains("undefined SPICE node"), "{err}");
+    }
 }
 
 #[test]

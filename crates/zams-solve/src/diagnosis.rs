@@ -1,4 +1,4 @@
-//! Failure-only analysis of the original affine voltage laws. A branch-current
+//! Startup and failure analysis of the original affine voltage laws. A branch-current
 //! unknown is a public Node, so other devices can stamp its row. Such a row
 //! no longer enforces the originating KVL in isolation.
 use super::*;
@@ -212,7 +212,8 @@ impl Circuit {
                 stamp(&mut pat, tie, keep, -1.);
             }
             if analysis == ConstraintAnalysis::InitialDc {
-                for &row in &core.ic_nodes {
+                let active = self.initial_dc_clamps().ok().flatten();
+                for &row in active.as_deref().unwrap_or(&core.ic_nodes) {
                     pat.replace_row(row.0, vec![(row.0, 1.)]);
                 }
             }
@@ -287,17 +288,9 @@ impl Circuit {
             .map_or_else(|| format!("unknown {}", n.0), |(name, _)| name.clone())
     }
 
-    fn constraint_conflict(
-        &self,
-        t: f64,
-        analysis: ConstraintAnalysis,
-        terms: DcTerms,
-    ) -> Option<IdealConflict> {
-        #[cfg(test)]
-        ANALYSES.with(|count| count.set(count.get() + 1));
-        if !t.is_finite() {
-            return None;
-        }
+    // A user can stamp additional flow into a public branch row. Only
+    // unmodified voltage laws can determine a startup voltage on their own.
+    fn excluded_voltage_rows(&self) -> (BTreeSet<Node>, BTreeSet<Node>) {
         let core = &self.core;
         let kvl: BTreeMap<_, _> = core.kvl.iter().map(|k| (k.row, k)).collect();
         let line_voltage_rows: BTreeSet<_> =
@@ -344,6 +337,135 @@ impl Circuit {
         for &(keep, tie) in &core.shorts {
             excluded.extend([keep, tie]);
         }
+        (excluded, line_voltage_rows)
+    }
+
+    // A behavioral voltage source can use a zero-volt branch and stamp its
+    // actual law into that row. Its placeholder cannot establish a supply.
+    pub(super) fn startup_voltage_sources(&self) -> impl Iterator<Item = (&Kvl, usize)> {
+        let core = &self.core;
+        let mut exclusions = None;
+        core.kvl.iter().filter_map(move |k| {
+            let index = k.source?;
+            if k.control_term.is_some()
+                || !core.q.pat.row(k.row.0).is_empty()
+                || self.osdi_node_name(k.row.0).is_some()
+                || exclusions
+                    .get_or_insert_with(|| self.excluded_voltage_rows().0)
+                    .contains(&k.row)
+            {
+                return None;
+            }
+            Some((k, index))
+        })
+    }
+
+    /// An ideal source can transfer impulse charge between its terminals.
+    /// Only a path to ground can change the component's total charge.
+    pub(crate) fn uic_sources(&self) -> Result<UicSources> {
+        let core = &self.core;
+        if core.kvl.is_empty() || core.q.pat.nnz() == 0 {
+            return Ok(UicSources::default());
+        }
+        let ground = core.init.len();
+        let mut sets = circuit_components::Components::new(ground + 1);
+        let mut released = vec![false; ground];
+        for (k, index) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
+            let mut value = core.sources[index].2.value(0.);
+            if let Some(tr) = self.transitions.iter().find(|tr| tr.branch == k.row) {
+                value += tr.value(0.);
+            }
+            if !value.is_finite() {
+                return Err(error(format!(
+                    "non-finite initial source voltage for {}",
+                    self.constraint_node_name(if p == GROUND { n } else { p })
+                )));
+            }
+            let [p, n] = [p, n].map(|node| core.representative(node).0.min(ground));
+            sets.join(p, n);
+            for i in [p, n] {
+                if i != ground && self.differential(i) {
+                    released[i] = true;
+                }
+            }
+        }
+        let grounded = sets.root(ground);
+        let mut floating = BTreeMap::<_, Vec<_>>::new();
+        for (i, &active) in released.iter().enumerate() {
+            if active {
+                let root = sets.root(i);
+                if root != grounded {
+                    floating.entry(root).or_default().push(i);
+                }
+            }
+        }
+        // With just one storage row the ordinary nodal equation is the sum.
+        floating.retain(|_, rows| {
+            if rows.len() == 1 {
+                released[rows[0]] = false;
+                return false;
+            }
+            true
+        });
+        if !released.contains(&true) {
+            return Ok(UicSources::default());
+        }
+        Ok(UicSources {
+            released,
+            supernodes: floating.into_values().collect(),
+        })
+    }
+
+    pub(super) fn initial_dc_clamps(&self) -> Result<Option<Arc<[Node]>>> {
+        if self.core.ic_nodes.is_empty() || self.core.kvl.is_empty() {
+            return Ok(None);
+        }
+        let mut redundant = BTreeSet::new();
+        if let Some(conflict) = self.check_constraints(
+            0.,
+            ConstraintAnalysis::InitialDc,
+            DcTerms {
+                clamp_ic: true,
+                ..DcTerms::CLEAN
+            },
+            &mut redundant,
+        ) {
+            return Err(error(format!("{conflict} at t=0")));
+        }
+        Ok((!redundant.is_empty()).then(|| {
+            self.core
+                .ic_nodes
+                .iter()
+                .copied()
+                .filter(|node| !redundant.contains(node))
+                .collect()
+        }))
+    }
+
+    fn constraint_conflict(
+        &self,
+        t: f64,
+        analysis: ConstraintAnalysis,
+        terms: DcTerms,
+    ) -> Option<IdealConflict> {
+        self.check_constraints(t, analysis, terms, &mut BTreeSet::new())
+    }
+
+    fn check_constraints(
+        &self,
+        t: f64,
+        analysis: ConstraintAnalysis,
+        terms: DcTerms,
+        redundant: &mut BTreeSet<Node>,
+    ) -> Option<IdealConflict> {
+        #[cfg(test)]
+        ANALYSES.with(|count| count.set(count.get() + 1));
+        if !t.is_finite() {
+            return None;
+        }
+        let core = &self.core;
+        let (excluded, line_voltage_rows) = self.excluded_voltage_rows();
         let clamped: BTreeSet<_> = core
             .ic_nodes
             .iter()
@@ -449,6 +571,7 @@ impl Circuit {
                 });
             }
         }
+        let first_ic = rows.len();
         for row in clamped {
             rows.push(ConflictTerm {
                 row,
@@ -460,7 +583,7 @@ impl Circuit {
                 weight: 1.,
             });
         }
-        find_conflict(&rows, &line_voltage_rows)
+        find_conflict(&rows, &line_voltage_rows, first_ic, redundant)
     }
 }
 
@@ -478,7 +601,12 @@ fn eliminate(row: &mut SparseRow, basis: &SparseRow, scale: f64, factor: f64) {
     row.retain(|_, v| *v != 0.);
 }
 
-fn find_conflict(rows: &[ConflictTerm], line_rows: &BTreeSet<Node>) -> Option<IdealConflict> {
+fn find_conflict(
+    rows: &[ConflictTerm],
+    line_rows: &BTreeSet<Node>,
+    first_ic: usize,
+    redundant: &mut BTreeSet<Node>,
+) -> Option<IdealConflict> {
     let mut basis: BTreeMap<usize, (SparseRow, SparseRow)> = BTreeMap::new();
     for (i, original) in rows.iter().enumerate() {
         let mut row = SparseRow::new();
@@ -489,14 +617,30 @@ fn find_conflict(rows: &[ConflictTerm], line_rows: &BTreeSet<Node>) -> Option<Id
         let mut weights = BTreeMap::from([(i, 1.)]);
         loop {
             let Some((&j, &a)) = row.first_key_value() else {
-                if let Some(conflict) = verify(
-                    rows,
-                    &weights,
-                    weights.keys().any(|&i| line_rows.contains(&rows[i].row)),
-                ) {
-                    return Some(conflict);
+                let Some((rhs, tol)) = verify(rows, &weights) else {
+                    break;
+                };
+                if rhs.abs() <= tol {
+                    // ICs come last. When earlier equations already fix the
+                    // voltage, retain KCL to determine the source current.
+                    if i >= first_ic && weights.contains_key(&i) {
+                        redundant.insert(original.row);
+                        break;
+                    }
+                    if !weights.keys().any(|&i| line_rows.contains(&rows[i].row)) {
+                        break;
+                    }
                 }
-                break;
+                return Some(IdealConflict {
+                    terms: weights
+                        .into_iter()
+                        .map(|(i, weight)| ConflictTerm {
+                            weight,
+                            ..rows[i].clone()
+                        })
+                        .collect(),
+                    contradiction: rhs,
+                });
             };
             let Some((pivot, combination)) = basis.get(&j) else {
                 basis.insert(j, (row, weights));
@@ -556,11 +700,8 @@ fn exact_zero(bins: BTreeMap<i32, i128>) -> bool {
     carry == 0
 }
 
-fn verify(
-    rows: &[ConflictTerm],
-    weights: &SparseRow,
-    include_redundant: bool,
-) -> Option<IdealConflict> {
+// For an exact left-null vector return the RHS mismatch and its roundoff bound.
+fn verify(rows: &[ConflictTerm], weights: &SparseRow) -> Option<(f64, f64)> {
     let mut lhs = BTreeMap::<Node, BTreeMap<i32, i128>>::new();
     let mut rhs = 0.;
     let mut magnitude = 0.;
@@ -577,22 +718,10 @@ fn verify(
     }
     // Require separation from accumulated RHS roundoff, including underflow.
     let tol = (weights.len() as f64 + 2.) * (f64::EPSILON * magnitude + f64::from_bits(1));
-    if !rhs.is_finite()
-        || (!include_redundant && rhs.abs() <= tol)
-        || !lhs.into_values().all(exact_zero)
-    {
+    if !rhs.is_finite() || !magnitude.is_finite() || !lhs.into_values().all(exact_zero) {
         return None;
     }
-    Some(IdealConflict {
-        terms: weights
-            .iter()
-            .map(|(&i, &weight)| ConflictTerm {
-                weight,
-                ..rows[i].clone()
-            })
-            .collect(),
-        contradiction: rhs,
-    })
+    Some((rhs, tol))
 }
 
 #[cfg(test)]

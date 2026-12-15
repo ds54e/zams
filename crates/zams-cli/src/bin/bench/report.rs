@@ -1,6 +1,6 @@
 use super::*;
 use std::fmt::Write as _;
-use zams_cli::quote_json;
+use zams_cli::{quote_json, JSON_V1_PREFIX};
 
 pub fn hash(s: &str) -> String {
     sha256::digest(s.as_bytes()).unwrap()
@@ -113,7 +113,7 @@ impl Timing {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"case":{},"reference":{},"zams_ns":{},"reference_ns":{},"speedup":{},"runs_ns":[{runs}]}}"#,
+            r#"{{{JSON_V1_PREFIX}"case":{},"reference":{},"zams_ns":{},"reference_ns":{},"speedup":{},"runs_ns":[{runs}]}}"#,
             quote_json(&self.name),
             quote_json(&self.reference),
             self.zams_ns,
@@ -496,6 +496,7 @@ impl Report {
         let counts = counts.join(",\n    ");
         let json = format!(
             r#"{{
+  {JSON_V1_PREFIX}
   "schema":1,
   "passed":{ok},
   "totals":{{"pass":{total_pass},"fail":{total_fail},"skip":{total_skip}}},
@@ -759,7 +760,11 @@ mod tests {
         report.rows[8].phase_counters = Some(read());
         let (data, _) = report.render(6);
         let doc = json::parse(&data);
+        assert_eq!(doc["schema_version"].number(), 1.);
+        assert_eq!(doc["schema"].number(), 1.);
         let c = &doc["cases"].array()[8]["phase_counters"];
+        assert_eq!(c["schema_version"].number(), 1.);
+        assert_eq!(c["solver_phases"]["lu"]["calls"].number(), 31.);
         assert!(data.contains(r#""newton_iterations":9007199254740993"#));
         assert_eq!(c["fill_in"].number(), 19.);
         assert_eq!(c["lte_rejections"].number(), 3.);
@@ -945,6 +950,7 @@ mod tests {
             Ok(())
         })?;
         let t = json::parse(&report.timings[0].json());
+        assert_eq!(t["schema_version"].number(), 1.);
         assert_eq!(t["runs_ns"].array().len(), 3);
         assert_eq!(t["runs_ns"].array()[0].at(0), 5.);
         assert_eq!(t["runs_ns"].array()[1].at(1), 100.);

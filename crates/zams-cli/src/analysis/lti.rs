@@ -29,12 +29,14 @@ pub(crate) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> 
         "stb" => (deck.stb.as_ref().map(|s| s.sweep), "stb"),
         _ => unreachable!(),
     };
-    let frequencies = frequency_grid(
-        flags,
-        card,
-        deck.grids.get(grid),
-        matches!(command, "xf" | "hbnoise" | "stb"),
-    )?;
+    let frequencies = frequency_grid(flags, card, deck.grids.get(grid), command).map_err(|e| {
+        if command == "noise" && card.is_some() && !sweep_override(flags) {
+            crate::front::located_at(deck.rf.noise_origin.as_ref(), format!(".noise sweep: {e}"))
+                .into()
+        } else {
+            e
+        }
+    })?;
     if frequencies.is_empty() {
         return Err("empty frequency grid".into());
     }
@@ -45,10 +47,17 @@ fn frequency_grid(
     flags: &Flags,
     card: Option<AcSweep>,
     spectre: Option<&crate::spectre::FrequencyGrid<f64>>,
-    allow_dc: bool,
+    command: &str,
 ) -> Result<Vec<f64>> {
     if !sweep_override(flags) {
         let card = card.ok_or("missing frequency sweep card or --start")?;
+        if command == "sp" {
+            crate::rf::check_frequencies(
+                card.start,
+                card.stop,
+                spectre.map_or(&[], |s| &s.explicit),
+            )?;
+        }
         if spectre.is_none() {
             return Ok(card.frequencies()?);
         }
@@ -72,7 +81,16 @@ fn frequency_grid(
         _ => return Err("--scale requires lin or log".into()),
     };
 
-    if start < 0.
+    let allow_dc = matches!(command, "xf" | "hbnoise" | "stb");
+    if command == "sp" {
+        crate::rf::check_frequencies(start, stop, &[])?;
+        if (start == stop) != (points == 1) {
+            return Err(
+                "use one point for equal endpoints and multiple points for distinct endpoints"
+                    .into(),
+            );
+        }
+    } else if start < 0.
         || (start == 0. && (!allow_dc || (log && points > 1)))
         || stop < start
         || (start == stop) != (points == 1)
@@ -104,7 +122,7 @@ pub(crate) fn fixed_grid(start: f64, stop: f64, points: u64, log: bool) -> Resul
             }
         };
         if frequencies.last().is_some_and(|&prev| hz <= prev) {
-            return Err("unrepresentable AC frequency spacing".into());
+            return Err("unrepresentable frequency spacing".into());
         }
         frequencies.push(hz);
     }
@@ -114,7 +132,12 @@ pub(crate) fn fixed_grid(start: f64, stop: f64, points: u64, log: bool) -> Resul
 pub(super) fn stb_probe<'a>(deck: &'a LoadedDeck, flags: &'a Flags) -> Result<&'a str> {
     flags
         .get("--probe")
-        .map(|s| deck.name(s))
+        .map(|s| {
+            crate::deck::probe::validate_name(s, "branch")
+                .map_err(|e| format!("invalid --probe {s:?}: {e}"))?;
+            deck.element_name(s)
+        })
+        .transpose()?
         .or_else(|| deck.stb.as_ref().map(|s| s.probe.as_str()))
         .ok_or_else(|| "missing STB probe".into())
 }
@@ -192,13 +215,7 @@ pub(super) fn run(
         "noise" => {
             let card = deck.noise.as_ref();
             let (p, n) = if let Some(probe) = flags.get("--probe") {
-                let text = probe.to_ascii_lowercase();
-                let nodes = text
-                    .strip_prefix("v(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .ok_or("noise requires v(out[,ref])")?;
-                let (p, n) = nodes.split_once(',').unwrap_or((nodes, "0"));
-                (p.trim().to_owned(), n.trim().to_owned())
+                crate::rf::voltage_nodes(probe)?.into()
             } else {
                 card.ok_or("missing noise output probe")?.output.clone()
             };
@@ -208,8 +225,14 @@ pub(super) fn run(
                 .or_else(|| card.map(|s| s.input.as_str()))
                 .ok_or("missing noise input source")?;
             let node = |name: &str| {
-                c.probe_node(name)
-                    .ok_or_else(|| format!("unknown noise output node {name}"))
+                c.probe_node(name).ok_or_else(|| {
+                    let origin = deck
+                        .rf
+                        .noise_origin
+                        .as_ref()
+                        .filter(|_| !flags.contains_key("--probe"));
+                    crate::front::located_at(origin, format!("unknown noise output node {name}"))
+                })
             };
             let output = (node(&p)?, node(&n)?);
             if flags.contains_key("--top-k") {
@@ -369,6 +392,25 @@ fn xf_table(deck: &LoadedDeck, xf: zams_solve::XfTable, table: &mut Table) -> Re
     Ok(())
 }
 
+fn is_linear_mutual(deck: &LoadedDeck, circuit: &Circuit) -> bool {
+    use crate::devices::Extra;
+    // K stamps mutual flux through DeviceEval, which classifies even
+    // linear charge as nonlinear and disables the exact LTI PAC solve.
+    // Keep the shooting mesh for Floquet modes and probe validation.
+    let traits = circuit.traits();
+    !traits.nl_static
+        && !traits.osdi
+        && !traits.smooth_src
+        && deck.typed.is_empty()
+        && deck.extra.iter().any(|(e, _)| matches!(e, Extra::Mutual(..)))
+        // W contacts are extracted before the native element scan below.
+        && !deck.extra.iter().any(|(e, _)| matches!(e, Extra::CurrentSwitch { .. }))
+        && deck.elements().iter().all(|e| {
+            matches!(e.kind, 'r' | 'c' | 'l' | 'v' | 'i')
+                && e.args.first().is_none_or(|s| s != "table")
+        })
+}
+
 fn periodic_stb(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -389,7 +431,26 @@ fn periodic_stb(
     let resistances = deck.resistances(&circuit)?;
     let sim = resistances.start(circuit, config, vec![])?;
     let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
-    let report = orbit.pstb_with_workers(frequencies, probe, workers)?;
+    let linear_mutual = is_linear_mutual(deck, &sim.circuit);
+    let mut report = orbit.pstb_with_workers(
+        if linear_mutual { &[] } else { frequencies },
+        probe,
+        workers,
+    )?;
+
+    if linear_mutual {
+        let max_hz = frequencies.iter().copied().fold(0., f64::max);
+        let mut previous = None;
+        for (time, _) in orbit.samples() {
+            if previous.is_some_and(|t| max_hz * (time - t) >= 0.5) {
+                return Err("PAC sideband exceeds the orbit mesh Nyquist limit".into());
+            }
+            previous = Some(time);
+        }
+        report.points =
+            sim.circuit
+                .stb_sweep_with_workers(frequencies, probe, workers, &Backend::Auto)?;
+    }
 
     table.columns(
         ["record", "frequency_hz", "real", "imag", "magnitude"]
@@ -534,7 +595,7 @@ struct PhasePoint<const N: usize, T> {
 fn phase_batch<const N: usize, T: Copy>(
     hz: &[f64],
     last_point: Option<PhasePoint<N, T>>,
-    solve: impl Fn(&[f64]) -> Result<Vec<PhasePoint<N, T>>>,
+    mut solve: impl FnMut(&[f64]) -> Result<Vec<PhasePoint<N, T>>>,
     mut visit: impl FnMut(PhasePoint<N, T>, bool) -> Result<()>,
 ) -> Result<()> {
     // Seed adaptive midpoint probing across sparse intervals and the
@@ -679,11 +740,23 @@ impl StabilityTrace {
         hz: &[f64],
         probe: &str,
         workers: usize,
+        emit: impl FnMut(f64, [Option<f64>; 8]),
+    ) -> Result<()> {
+        self.batch(
+            hz,
+            |grid| circuit.directed_stb_sweep_with_workers(grid, probe, workers, &Backend::Auto),
+            emit,
+        )
+    }
+
+    pub(super) fn batch(
+        &mut self,
+        hz: &[f64],
+        mut sweep: impl FnMut(&[f64]) -> zams_solve::Result<Vec<zams_solve::StabilityPoint>>,
         mut emit: impl FnMut(f64, [Option<f64>; 8]),
     ) -> Result<()> {
         let solve = |grid: &[f64]| {
-            Ok(circuit
-                .directed_stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)?
+            Ok(sweep(grid)?
                 .into_iter()
                 .map(|p| PhasePoint {
                     frequency_hz: p.frequency_hz,
@@ -801,6 +874,66 @@ impl StabilityTrace {
 
 fn phasor_row(hz: f64, z: Complex64) -> [f64; 5] {
     [hz, z.re, z.im, z.abs(), z.im.atan2(z.re).to_degrees()]
+}
+
+#[test]
+fn pstb_current_switch_disables_linear_mutual_shortcut() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("mutual.sp");
+    let flags = Flags::from([
+        ("--periodic".into(), String::new()),
+        ("--period".into(), "100u".into()),
+    ]);
+    let gain = |switch: &str| -> Result<Complex64> {
+        std::fs::write(
+            &path,
+            format!(
+                "coupled feedback
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+G1 p 0 x 0 8m
+R1 n x 1k
+L1 x 0 1
+L2 y 0 1
+R2 y 0 1k
+K1 L1 L2 0.5
+Vsense ctrl 0 0
+Iclk 0 ctrl pulse(0 1m 1u 1u 1u 48u 100u)
+{switch}
+.tran 1u 100u
+.stb Vprobe dec 3 10 10k
+.end"
+            ),
+        )?;
+        let deck = crate::deck::load_deck(&path, &Flags::new())?;
+        assert_eq!(is_linear_mutual(&deck, &deck.circuit()?), switch.is_empty());
+        let deck = crate::deck::load_deck(&path, &flags)?;
+        let mut table = Table::default();
+        periodic_stb(&deck, &flags, &mut table, 1, &[1000.])?;
+        let row = table
+            .rows
+            .lines()
+            .next()
+            .unwrap()
+            .split(',')
+            .collect::<Vec<_>>();
+        assert_eq!(row[0], "\"tian_sideband_0\"");
+        Ok(Complex64::new(row[2].parse()?, row[3].parse()?))
+    };
+    let unswitched = gain("")?;
+    let reference = gain("B1 n 0 I={v(n)*(i(vsense)>0.5m ? 0.1 : 1u)}")?;
+    assert!((unswitched - reference).abs() > 0.01);
+    for form in ["conductance", "branch"] {
+        let switched = gain(&format!(
+            ".options switch={form}\nW1 n 0 Vsense contact\n.model contact csw(it=0.5m ron=10 roff=1meg)"
+        ))?;
+        assert!(
+            (switched - reference).abs() < 1e-9,
+            "{form}: {switched:?} vs {reference:?}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

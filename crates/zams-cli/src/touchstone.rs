@@ -52,19 +52,67 @@ impl Encoding {
 pub(super) struct Instance {
     pub name: String,
     pub pins: Vec<String>,
+    pub multiplier: f64,
     pub file: PathBuf,
     pub origin: SourceLine,
 }
 
-pub(super) fn spice_args(args: &str) -> Result<(Vec<String>, &str)> {
-    let fields = crate::front::tokens(args)?;
-    let [pins @ .., kind, key, "=", file] = fields.as_slice() else {
-        return Err("expected terminal pairs followed by nport file=\"path.sNp\"".into());
+pub(super) struct SpiceArgs<'a> {
+    pub pins: Vec<String>,
+    pub file: &'a str,
+    pub multiplier: Option<&'a str>,
+}
+
+pub(super) fn spice_args(args: &str) -> Result<SpiceArgs<'_>> {
+    let fields = crate::front::comma_fields(args)?;
+    let first = fields
+        .windows(2)
+        .position(|w| w[1] == "=")
+        .unwrap_or(fields.len());
+    let (head, params) = fields.split_at(first);
+    let Some((kind, pins)) = head
+        .split_last()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("nport"))
+    else {
+        return Err("expected terminal pairs followed by nport file=\"path.sNp\" [m=value]".into());
     };
-    if !kind.eq_ignore_ascii_case("nport") || !key.eq_ignore_ascii_case("file") {
-        return Err("expected nport file=\"path.sNp\"".into());
+    let pins: Vec<_> = pins
+        .iter()
+        .copied()
+        .flat_map(crate::front::terminal_fields)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if pins.is_empty() || !pins.len().is_multiple_of(2) {
+        return Err(format!(
+            "{kind} requires terminal pairs, got {} terminals",
+            pins.len()
+        )
+        .into());
     }
-    Ok((pins.iter().map(|s| s.to_ascii_lowercase()).collect(), file))
+    let (mut file, mut multiplier) = (None, None);
+    crate::front::visit_assignments(params, |key, values| {
+        let [value] = values else {
+            return Err(format!("expected nport {key}=value").into());
+        };
+        if *value == "=" {
+            return Err(format!("missing nport {key} value").into());
+        }
+        let slot = match key.to_ascii_lowercase().as_str() {
+            "file" => &mut file,
+            "m" => &mut multiplier,
+            _ => return Err(format!("unsupported nport parameter {key}").into()),
+        };
+        if slot.replace(*value).is_some() {
+            return Err(format!("duplicate nport parameter {key}").into());
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("nport: {e}"))?;
+    Ok(SpiceArgs {
+        pins,
+        file: file.ok_or("missing nport file")?,
+        multiplier,
+    })
 }
 
 pub(super) fn filename(token: &str, origin: &SourceLine) -> Result<PathBuf> {
@@ -95,13 +143,36 @@ pub(super) struct Bound {
 
 impl Cache {
     pub fn bind(&self, instance: Instance, inputs: &mut BTreeSet<PathBuf>) -> Result<Bound> {
+        if !instance.multiplier.is_finite() || instance.multiplier <= 0. {
+            return Err(format!(
+                "{}: {}: nport multiplier m must be finite and positive",
+                instance.origin, instance.name
+            )
+            .into());
+        }
         let path = &instance.file;
         let canonical = path
             .canonicalize()
             .map_err(|e| format!("{}: {}: {e}", instance.origin, path.display()))?;
-        let network = self
+        let mut network = self
             .load(path, &canonical, instance.pins.len())
             .map_err(|e| format!("{}: {}: {e}", instance.origin, path.display()))?;
+        // Parallel copies multiply the entire admittance matrix. Dividing
+        // all reference impedances by M achieves this with the same S matrix.
+        // Only this instance's references change, leaving the fit shared.
+        for (i, r) in network.references.iter_mut().enumerate() {
+            *r /= instance.multiplier;
+            if !r.is_finite() || *r <= 0. || !r.recip().is_finite() {
+                return Err(format!(
+                    "{}: {}: invalid scaled nport impedance at port {} (m={})",
+                    instance.origin,
+                    instance.name,
+                    i + 1,
+                    instance.multiplier
+                )
+                .into());
+            }
+        }
         inputs.insert(canonical);
         Ok(Bound {
             name: instance.name,

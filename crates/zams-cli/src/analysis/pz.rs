@@ -208,8 +208,80 @@ pub(super) fn run(
     };
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     let mut result = c.pole_zero_with_workers(drive, output, workers)?;
+    if mode == Mode::Poles {
+        if let Some((rank, bound)) = passive_rc_order(deck, &c, input) {
+            // A rounded residual pivot in a floating capacitor component
+            // can turn an infinite eigenvalue into a very fast pole of
+            // either sign. Discard only modes excluded by passivity.
+            result.poles.retain(|p| p.re <= 0. && p.abs() <= bound);
+            if result.poles.len() != rank {
+                return Err("could not resolve the finite order of the passive RC pencil".into());
+            }
+        }
+    }
     result.gain = result.gain.map(|k| k * sign);
     report(table, result, mode)
+}
+
+// In an RC network the rank of C after shorting independent voltage
+// sources is the number of independent capacitor voltages. Count a spanning
+// forest directly, without subtracting nearly equal capacitances.
+fn passive_rc_order(deck: &LoadedDeck, c: &Circuit, input: Option<&Input>) -> Option<(usize, f64)> {
+    if !deck.extra.is_empty()
+        || !deck.typed.is_empty()
+        || deck.parasitics.is_some()
+        || !deck.rf.ports.is_empty()
+        || !deck.rf.lines.is_empty()
+        || !deck.nports.is_empty()
+    {
+        return None;
+    }
+    let n = c.initial().len() + 1;
+    let mut parent: Vec<_> = (0..n).collect();
+    let mut join = |p: &str, q: &str| {
+        let mut root = |name| {
+            let node = c.node(name)?;
+            let mut i = if node == GROUND { n - 1 } else { node.0 };
+            while i != parent[i] {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            Some(i)
+        };
+        let (a, b) = (root(p)?, root(q)?);
+        parent[a] = b;
+        Some(a != b)
+    };
+    if let Some(Input::Voltage([p, q])) = input {
+        join(p, q)?;
+    }
+    let mut conductance = 0.;
+    let mut min_cap = f64::INFINITY;
+    for e in deck.elements() {
+        match e.kind {
+            'v' => {
+                join(&e.nodes[0], &e.nodes[1])?;
+            }
+            'i' => (),
+            'r' | 'c' if e.args.len() == 1 => {
+                let value = crate::expr::scalar(&e.args[0]).ok().filter(|&v| v > 0.)?;
+                if e.kind == 'r' {
+                    conductance += value.recip();
+                } else {
+                    min_cap = min_cap.min(value);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut rank = 0;
+    for e in deck.elements().iter().filter(|e| e.kind == 'c') {
+        rank += usize::from(join(&e.nodes[0], &e.nodes[1])?);
+    }
+    // On each connected component, path differences bound the smallest
+    // nonzero eigenvalue of C below by Cmin/n². Eliminating algebraic
+    // voltages can only decrease G, whose norm is at most twice sum(1/R).
+    Some((rank, 2. * conductance * (n as f64).powi(2) / min_cap))
 }
 
 fn report(table: &mut Table, result: PoleZero, mode: Mode) -> Result<()> {

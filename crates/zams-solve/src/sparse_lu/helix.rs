@@ -9,38 +9,247 @@ use super::{
 use crate::{error, linear::parallel_batches, Result};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::{Arc, OnceLock};
 
-use super::compact::Compact;
-use super::panel::{Column, Panel, WIDTH};
+use super::compact::{Compact, CompactPattern};
+use super::panel::{Column, Panel, PanelPattern, WIDTH};
 
-pub struct HelixLu {
+// A caller can alternate ordinary and jump projections, or two different
+// matchings of the same stamp. Bound retention and keep lookup off the
+// worker threads and the numeric refactor path.
+thread_local! {
+    static PLANS: std::cell::RefCell<Vec<Arc<Symbolic>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// A fixed matching determines the elimination DAG, including fill, input
+// slots and the order of every update. No values or pivot decisions live here.
+pub(crate) struct Symbolic {
     pattern: CscPattern,
     pub(super) perm: Vec<usize>,
     pub(super) row_perm: Vec<usize>,
-    pub(super) row_scale: Vec<f64>,
-    pub(super) col_scale: Vec<f64>,
-    levels: Vec<Vec<Panel>>,
     position: Vec<(usize, usize)>,
     successors: Vec<Vec<usize>>,
-    dirty: BinaryHeap<Reverse<usize>>,
-    compact: Option<Box<Compact>>,
     solve_plan: super::solve_plan::SolvePlan,
     block_ends: Vec<usize>,
     pub(super) off_block: Vec<Vec<(usize, usize)>>,
+    col_order: Vec<usize>,
+    off_count: usize,
+    static_sizes: (usize, usize),
+    levels: Vec<Vec<Arc<PanelPattern>>>,
+    compact: Option<Arc<CompactPattern>>,
+    leaf: usize,
+    // Only build the fallback ordering if a numeric pivot requires it.
+    gp: OnceLock<Arc<super::GpSymbolic>>,
+}
+
+pub struct HelixLu {
+    pub(super) symbolic: Arc<Symbolic>,
+    pub(super) row_scale: Vec<f64>,
+    pub(super) col_scale: Vec<f64>,
+    levels: Vec<Vec<Panel>>,
+    dirty: BinaryHeap<Reverse<usize>>,
+    compact: Option<Box<Compact>>,
+    // Only segmented BTF levels need this buffer. Public solves can share
+    // a read-only factor, so protect it independently of the symbolic plan.
+    pub(super) segment_sums: std::sync::Mutex<Vec<f64>>,
     pub(super) input: Vec<f64>,
     scale: Vec<f64>,
+    unit_scaling: bool,
+    // Every matched row was certified by match_column_maxima. Only then
+    // are the column scales independent of changes to other columns.
+    column_maxima: bool,
     bad_input: std::sync::atomic::AtomicBool,
     ratios: Vec<f64>,
     pivoted: Option<(GpLu, Vec<usize>)>,
-    col_order: Vec<usize>,
     scaled_input_changed: Vec<bool>,
     queued: Vec<bool>,
-    off_count: usize,
     pub(super) workers: usize,
     valid: bool,
     fallback: bool,
     stats: LuStats,
-    static_sizes: (usize, usize),
+}
+
+impl Symbolic {
+    fn matches_rows(&self, matched: &[usize]) -> bool {
+        self.perm
+            .iter()
+            .zip(&self.row_perm)
+            .all(|(&j, &i)| matched[j] == i)
+    }
+
+    fn new_panels(&self) -> Vec<Vec<Panel>> {
+        self.levels
+            .iter()
+            .map(|level| level.iter().map(Panel::new).collect())
+            .collect()
+    }
+
+    fn cached(a: &CscPattern, matched: &[usize]) -> Arc<Self> {
+        PLANS.with_borrow_mut(|plans| {
+            // Compare the entire ordered CSC representation. Even a row
+            // reorder within one column changes the source slot mapping.
+            if let Some(i) = plans.iter().position(|p| {
+                p.pattern.n == a.n
+                    && p.pattern.col_ptr == a.col_ptr
+                    && p.pattern.row_idx == a.row_idx
+                    && p.matches_rows(matched)
+            }) {
+                plans.swap(0, i);
+                return Arc::clone(&plans[0]);
+            }
+            plans.truncate(1);
+            let plan = Arc::new(Self::build(a, matched));
+            plans.insert(0, Arc::clone(&plan));
+            plan
+        })
+    }
+
+    fn build(a: &CscPattern, matched: &[usize]) -> Self {
+        let n = a.n;
+        let (perm, block_ends) = ordering::btf_amd(a, matched);
+        let row_perm: Vec<_> = perm.iter().map(|&j| matched[j]).collect();
+        let row_order = inverse(&row_perm);
+        let mut position = vec![(0, 0); n];
+        let mut levels: Vec<Vec<PanelPattern>> = Vec::new();
+        let mut off_block = vec![Vec::new(); n];
+        let mut successors = vec![Vec::new(); n];
+        let mut queue = BinaryHeap::new();
+        let mut rows = Vec::new();
+        let zero_slot = a.row_idx.len();
+        let mut sources = vec![zero_slot; n];
+        let mut local_slot = vec![0u16; n];
+        let mut products = Vec::new();
+        let mut panels = 0usize;
+        let mut seen = vec![NONE; n];
+        let mut sizes = (n, n);
+        let mut first = 0;
+        for &end in &block_ends {
+            for k in first..end {
+                rows.clear();
+                for s in a.column(perm[k]) {
+                    let i = row_order[a.row_idx[s]];
+                    if i < first {
+                        off_block[k].push((i, s));
+                    } else {
+                        debug_assert!(i < end);
+                        rows.push(i);
+                        sources[i] = s;
+                        seen[i] = k;
+                        if i < k {
+                            queue.push(Reverse(i));
+                        }
+                    }
+                }
+                let mut level = 0;
+                while let Some(Reverse(p)) = queue.pop() {
+                    successors[p].push(k);
+                    let (l, j) = position[p];
+                    level = level.max(l + 1);
+                    let pred = levels[l][j / WIDTH].column(j % WIDTH);
+                    for &i in &pred.rows[pred.diagonal + 1..] {
+                        if seen[i] != k {
+                            rows.push(i);
+                            sources[i] = zero_slot;
+                            seen[i] = k;
+                            if i < k {
+                                queue.push(Reverse(i));
+                            }
+                        }
+                    }
+                }
+                rows.sort_unstable();
+                let diagonal = rows.binary_search(&k).unwrap();
+                // Every predecessor's lower pattern is a subset of this
+                // column by construction. Index only the touched rows.
+                // Local offsets fit even when the whole factor exceeds 64K.
+                products.clear();
+                let mut cache_offsets = rows.len() <= u16::MAX as usize + 1;
+                if cache_offsets && diagonal != 0 {
+                    for (slot, &row) in rows.iter().enumerate() {
+                        local_slot[row] = slot as u16;
+                    }
+                    for &u in &rows[..diagonal] {
+                        let (l, p) = position[u];
+                        let pred = levels[l][p / WIDTH].column(p % WIDTH);
+                        let lower = &pred.rows[pred.diagonal + 1..];
+                        // Bound scatter storage to 32 bytes per factor entry.
+                        if products.len() + lower.len() > 16 * rows.len() {
+                            cache_offsets = false;
+                            break;
+                        }
+                        products.extend(lower.iter().map(|&i| local_slot[i]));
+                    }
+                }
+                sizes.0 += rows.len() - diagonal - 1;
+                sizes.1 += diagonal;
+                if level == levels.len() {
+                    levels.push(Vec::new());
+                }
+                let group = &mut levels[level];
+                if group.last().is_none_or(|p| p.len() == WIDTH) {
+                    group.push(PanelPattern::default());
+                    panels += 1;
+                }
+                position[k] = (
+                    level,
+                    (group.len() - 1) * WIDTH + group.last().unwrap().len(),
+                );
+                group.last_mut().unwrap().push(
+                    &rows,
+                    diagonal,
+                    perm[k],
+                    &sources,
+                    cache_offsets.then_some(products.as_slice()),
+                );
+            }
+            first = end;
+        }
+        let leaf = panels.max(1).next_power_of_two();
+        for (i, p) in levels.iter_mut().flatten().enumerate() {
+            p.tree_index = leaf + i;
+        }
+        let solve_plan = super::solve_plan::SolvePlan::new(&block_ends, &off_block, &perm, |k| {
+            let (l, p) = position[k];
+            levels[l][p / WIDTH].column(p % WIDTH)
+        });
+        let off_count = off_block.iter().map(Vec::len).sum();
+        let fill = sizes.0 + sizes.1 - n;
+        // Narrow elimination levels rarely amortize a barrier. Flatten
+        // these factors when all offsets fit, leaving wide levels and
+        // segmented BTF reductions on the panel schedule.
+        let compact = (fill <= u16::MAX as usize + 1
+            && (n <= 64 || (off_count < 2048 && panels <= 4 * levels.len())))
+        .then(|| {
+            CompactPattern::new(&perm, a.row_idx.len(), |k| {
+                let (l, p) = position[k];
+                let panel = &levels[l][p / WIDTH];
+                (panel.column(p % WIDTH), panel.sources(p % WIDTH))
+            })
+        })
+        .flatten()
+        .map(Arc::new);
+
+        Self {
+            pattern: a.clone(),
+            col_order: inverse(&perm),
+            perm,
+            row_perm,
+            position,
+            successors,
+            solve_plan,
+            block_ends,
+            off_block,
+            off_count,
+            static_sizes: sizes,
+            levels: levels
+                .into_iter()
+                .map(|level| level.into_iter().map(Arc::new).collect())
+                .collect(),
+            compact,
+            leaf,
+            gp: OnceLock::new(),
+        }
+    }
 }
 
 impl HelixLu {
@@ -81,196 +290,101 @@ impl HelixLu {
                 col_scale: vec![1.; n],
             }
         };
-        let blocks = ordering::btf(a, &assignment.rows);
-        let graph = ordering::graph(a, &assignment.rows);
-        let mut local = vec![NONE; n];
-        let mut perm = Vec::with_capacity(n);
-        let mut block_ends = Vec::new();
-        for mut block in blocks {
-            if block.len() == 1 {
-                perm.push(block[0]);
-            } else {
-                block.sort_unstable();
-                for (i, &j) in block.iter().enumerate() {
-                    local[j] = i;
-                }
-                let subgraph = block
-                    .iter()
-                    .map(|&j| {
-                        graph[j]
-                            .iter()
-                            .map(|&v| local[v])
-                            .filter(|&v| v != NONE)
-                            .collect()
-                    })
-                    .collect();
-                perm.extend(
-                    ordering::quotient_amd(subgraph)
-                        .into_iter()
-                        .map(|i| block[i]),
-                );
-                for j in block {
-                    local[j] = NONE;
-                }
-            }
-            block_ends.push(perm.len());
-        }
-        let row_perm: Vec<_> = perm.iter().map(|&j| assignment.rows[j]).collect();
-        let row_order = inverse(&row_perm);
-        let mut position = vec![(0, 0); n];
-        let mut levels: Vec<Vec<Panel>> = Vec::new();
-        let mut off_block = vec![Vec::new(); n];
-        let mut successors = vec![Vec::new(); n];
-        let mut queue = BinaryHeap::new();
-        let mut rows = Vec::new();
-        let zero_slot = a.row_idx.len();
-        let mut sources = vec![zero_slot; n];
-        let mut products = Vec::new();
-        let mut panels = 0usize;
-        seen.fill(NONE);
-        let mut sizes = (n, n);
-        let mut first = 0;
-        for &end in &block_ends {
-            for k in first..end {
-                rows.clear();
-                for s in a.column(perm[k]) {
-                    let i = row_order[a.row_idx[s]];
-                    if i < first {
-                        off_block[k].push((i, s));
-                    } else {
-                        debug_assert!(i < end);
-                        rows.push(i);
-                        sources[i] = s;
-                        seen[i] = k;
-                        if i < k {
-                            queue.push(Reverse(i));
-                        }
-                    }
-                }
-                let mut level = 0;
-                while let Some(Reverse(p)) = queue.pop() {
-                    successors[p].push(k);
-                    let (l, j) = position[p];
-                    level = level.max(l + 1);
-                    let pred = levels[l][j / WIDTH].column(j % WIDTH);
-                    for &i in &pred.rows[pred.diagonal + 1..] {
-                        if seen[i] != k {
-                            rows.push(i);
-                            sources[i] = zero_slot;
-                            seen[i] = k;
-                            if i < k {
-                                queue.push(Reverse(i));
-                            }
-                        }
-                    }
-                }
-                rows.sort_unstable();
-                let diagonal = rows.binary_search(&k).unwrap();
-                // Cache update offsets when they occupy O(column fill)
-                // space. For long dense updates the numeric kernel merges
-                // the two sorted patterns on demand.
-                products.clear();
-                let mut cache_offsets = true;
-                for &u in &rows[..diagonal] {
-                    let (l, p) = position[u];
-                    let pred = levels[l][p / WIDTH].column(p % WIDTH);
-                    let lower = &pred.rows[pred.diagonal + 1..];
-                    if products.len() + lower.len() > 4 * rows.len() {
-                        cache_offsets = false;
-                        break;
-                    }
-                    products.extend(lower.iter().map(|i| rows.binary_search(i).unwrap()));
-                }
-                sizes.0 += rows.len() - diagonal - 1;
-                sizes.1 += diagonal;
-                if level == levels.len() {
-                    levels.push(Vec::new());
-                }
-                let group = &mut levels[level];
-                if group.last().is_none_or(|p| p.len() == WIDTH) {
-                    group.push(Panel::default());
-                    panels += 1;
-                }
-                position[k] = (
-                    level,
-                    (group.len() - 1) * WIDTH + group.last().unwrap().len(),
-                );
-                group.last_mut().unwrap().push(
-                    &rows,
-                    diagonal,
-                    perm[k],
-                    &sources,
-                    cache_offsets.then_some(products.as_slice()),
-                );
-            }
-            first = end;
-        }
-        let leaf = panels.max(1).next_power_of_two();
-        for (i, p) in levels.iter_mut().flatten().enumerate() {
-            p.tree_index = leaf + i;
-        }
-        let mut scale = Vec::with_capacity(a.row_idx.len());
+        let symbolic = Symbolic::cached(a, &assignment.rows);
+        Ok(Self::from_plan(
+            symbolic,
+            assignment.row_scale,
+            assignment.col_scale,
+            values.is_none(),
+            workers,
+        ))
+    }
+
+    // CscPattern::from_matrix has already validated the coordinates and
+    // emits each column in ascending row order, as matching requires.
+    pub(crate) fn newton_plan(a: &CscPattern) -> Result<Arc<Symbolic>> {
+        Ok(Symbolic::cached(a, &super::matching(a)?))
+    }
+
+    pub(crate) fn from_newton_plan(plan: Arc<Symbolic>, workers: usize) -> Self {
+        let n = plan.pattern.n;
+        Self::from_plan(plan, vec![1.; n], vec![1.; n], true, workers)
+    }
+
+    fn from_plan(
+        symbolic: Arc<Symbolic>,
+        row_scale: Vec<f64>,
+        col_scale: Vec<f64>,
+        unit_scaling: bool,
+        workers: usize,
+    ) -> Self {
+        let a = &symbolic.pattern;
+        let n = a.n;
+        let nnz = a.row_idx.len();
+        let mut scale = Vec::with_capacity(nnz);
         for j in 0..n {
             scale.extend(
                 a.row_idx[a.column(j)]
                     .iter()
-                    .map(|&i| assignment.row_scale[i] * assignment.col_scale[j]),
+                    .map(|&i| row_scale[i] * col_scale[j]),
             );
         }
-        let solve_plan = super::solve_plan::SolvePlan::new(&block_ends, &off_block, &perm, |k| {
-            let (l, p) = position[k];
-            levels[l][p / WIDTH].column(p % WIDTH)
-        });
-        let compact = Compact::new(&perm, a.row_idx.len(), |k| {
-            let (l, p) = position[k];
-            let panel = &levels[l][p / WIDTH];
-            (panel.column(p % WIDTH), panel.sources(p % WIDTH))
-        })
-        .filter(|_| scale.iter().all(|v| v.is_normal()))
-        .map(Box::new);
-        Ok(Self {
+        // Compact arithmetic requires normal combined scales. Recheck on
+        // every stamp even if its matching and schedule are unchanged.
+        let compact = symbolic
+            .compact
+            .as_ref()
+            .filter(|_| scale.iter().all(|v| v.is_normal()))
+            .map(Compact::new)
+            .map(Box::new);
+        let levels = if compact.is_some() {
+            Vec::new()
+        } else {
+            symbolic.new_panels()
+        };
+        Self {
             compact,
+            segment_sums: Default::default(),
             scale,
+            unit_scaling,
+            column_maxima: false,
             bad_input: Default::default(),
-            ratios: vec![1.; 2 * leaf],
-            pattern: a.clone(),
-            col_order: inverse(&perm),
+            ratios: vec![1.; 2 * symbolic.leaf],
+            symbolic,
             scaled_input_changed: vec![false; n],
             queued: vec![false; n],
-            off_count: off_block.iter().map(Vec::len).sum(),
-            perm,
-            row_perm,
-            row_scale: assignment.row_scale,
-            col_scale: assignment.col_scale,
+            row_scale,
+            col_scale,
             levels,
-            position,
-            successors,
             dirty: BinaryHeap::with_capacity(n),
-            solve_plan,
-            block_ends,
-            off_block,
-            input: vec![0.; a.row_idx.len() + 1],
+            input: vec![0.; nnz + 1],
             pivoted: None,
             workers: workers.max(1),
             valid: false,
             fallback: false,
             stats: LuStats::default(),
-            static_sizes: sizes,
-        })
+        }
     }
 
     // On many RC stamps the cached permutation still picks a column
     // maximum in every row. Then all initial assignment costs on the
     // match are zero and weighted() needs no augmenting path. Respect
     // its diagonal preference and defer ambiguous off-diagonal log ties.
-    fn match_column_maxima(&mut self, values: &[f64]) -> bool {
-        for (j, &k) in self.col_order.iter().enumerate() {
-            let row = self.row_perm[k];
+    fn match_column_maxima(
+        &mut self,
+        values: &[f64],
+        columns: impl Iterator<Item = usize>,
+    ) -> bool {
+        for j in columns {
+            let row = self.symbolic.row_perm[self.symbolic.col_order[j]];
             let mut matched = 0.;
             let mut other = 0_f64;
-            for s in self.pattern.column(j) {
+            for s in self.symbolic.pattern.column(j) {
                 let x = values[s].abs();
-                if self.pattern.row_idx[s] == row {
+                if !x.is_finite() {
+                    return false;
+                }
+                if self.symbolic.pattern.row_idx[s] == row {
                     matched = x;
                 } else {
                     other = other.max(x);
@@ -284,44 +398,95 @@ impl HelixLu {
                 return false;
             }
             let col = ordering::dual_scale(-log);
+            if !col.is_normal() {
+                return false;
+            }
             self.col_scale[j] = col;
             // All row duals are zero. Fill contiguous CSC slots while
             // the column is hot, without another gather by row index.
-            self.scale[self.pattern.column(j)].fill(col);
+            self.scale[self.symbolic.pattern.column(j)].fill(col);
         }
-        self.row_scale.fill(1.);
         true
+    }
+
+    pub(crate) fn is_compact(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    pub(crate) fn invalidate_numeric(&mut self) {
+        self.valid = false;
+        self.fallback = false;
+        self.column_maxima = false;
+    }
+
+    pub(crate) fn can_refresh_columns(&self) -> bool {
+        self.is_compact() && self.valid && !self.fallback && self.column_maxima
     }
 
     // The elimination graph and solve plan depend on the matched rows,
     // not their weights. Recompute the same equilibration as fresh analysis
-    // when G + kC changes. The caller must discard a mismatched plan and
-    // run a numeric update before solving with the new scales.
-    pub(crate) fn refresh_scales(&mut self, values: &[f64]) -> bool {
+    // when G + kC changes. A mismatch requires new symbolic analysis.
+    fn refresh_scales(&mut self, values: &[f64]) -> bool {
+        self.unit_scaling = false;
+        self.column_maxima = self.match_column_maxima(values, 0..self.symbolic.perm.len());
+        if self.column_maxima {
+            self.row_scale.fill(1.);
+            return true;
+        }
         if !values.iter().all(|v| v.is_finite()) {
             return false;
         }
-        if !self.match_column_maxima(values) {
-            let Some(m) = ordering::weighted(&self.pattern, values) else {
-                return false;
-            };
-            if self
-                .perm
-                .iter()
-                .zip(&self.row_perm)
-                .any(|(&j, &i)| m.rows[j] != i)
-            {
-                return false;
-            }
-            self.row_scale = m.row_scale;
-            self.col_scale = m.col_scale;
-            for (j, &col) in self.col_scale.iter().enumerate() {
-                for s in self.pattern.column(j) {
-                    self.scale[s] = self.row_scale[self.pattern.row_idx[s]] * col;
-                }
+        let Some(m) = ordering::weighted(&self.symbolic.pattern, values) else {
+            return false;
+        };
+        if !self.symbolic.matches_rows(&m.rows) {
+            return false;
+        }
+        self.row_scale = m.row_scale;
+        self.col_scale = m.col_scale;
+        for (j, &col) in self.col_scale.iter().enumerate() {
+            for s in self.symbolic.pattern.column(j) {
+                self.scale[s] = self.row_scale[self.symbolic.pattern.row_idx[s]] * col;
             }
         }
         self.compact.is_none() || self.scale.iter().all(|v| v.is_normal())
+    }
+
+    pub(crate) fn update_linear(
+        &mut self,
+        values: &[f64],
+        changed: Option<&[usize]>,
+    ) -> Result<bool> {
+        // These columns come from a bitwise comparison of the entire raw
+        // stamp. Unlike device activity hints they are safe at stage entry.
+        let columns = changed.filter(|cols| {
+            self.can_refresh_columns() && self.match_column_maxima(values, cols.iter().copied())
+        });
+        if columns.is_none() && !self.refresh_scales(values) {
+            self.invalidate_numeric();
+            return Ok(false);
+        }
+        let full = !self.valid;
+        self.numeric(|s| values[s], !full, full, columns, true)?;
+        Ok(true)
+    }
+
+    // A symbolic Newton plan stores the original CSC values verbatim,
+    // followed by a zero fill sentinel. During fallback the static input
+    // can be stale and stage entry must still check the pivot choices.
+    pub(crate) fn matches_unscaled(&self, values: &[f64], iter: usize) -> bool {
+        !self.force_factor(iter)
+            && !self.fallback
+            && self.unit_scaling
+            && values.len() + 1 == self.input.len()
+            && values
+                .iter()
+                .zip(&self.input)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     pub fn set_workers(&mut self, workers: usize) {
@@ -332,8 +497,10 @@ impl HelixLu {
         // On small sparse stamps a barrier per elimination level costs
         // more than the column updates. Keep the input chunk local, but
         // retain parallelism for substantial fill even at small dimension.
-        let (l, u) = self.static_sizes;
-        if self.perm.len() < 512 && l + u - self.perm.len() <= crate::linear::CHUNK_CSC {
+        let (l, u) = self.symbolic.static_sizes;
+        if self.symbolic.perm.len() < 512
+            && l + u - self.symbolic.perm.len() <= crate::linear::CHUNK_CSC
+        {
             1
         } else {
             self.workers
@@ -351,11 +518,62 @@ impl HelixLu {
         let _factor = factor.then(|| crate::profiling::Stage::Factor.enter());
         let partial = partial && self.valid && !self.fallback;
         self.valid = false;
+        // Once the static pivots fail, stay with GP for this Newton stage.
+        // Retry the full static plan at stage entry or an explicit factor.
+        let probe_static = !self.fallback || stage_entry || factor;
+        if probe_static && self.try_static(&value, partial, factor, columns)? {
+            self.fallback = false;
+        } else {
+            if self.pivoted.is_none() {
+                let lu = if let Some(gp) = self.symbolic.gp.get() {
+                    GpLu::from_symbolic(Arc::clone(gp))?
+                } else {
+                    let lu = GpLu::analyze(&self.symbolic.pattern)?;
+                    self.symbolic.gp.get_or_init(|| Arc::clone(&lu.symbolic));
+                    lu
+                };
+                let src = inverse(&lu.symbolic.scatter);
+                self.pivoted = Some((lu, src));
+            }
+            let (lu, src) = self.pivoted.as_mut().unwrap();
+            let before = lu.stats;
+            // At stage entry GP rechecks locked pivots against the fresh
+            // choice and repivots only if the cached order no longer agrees.
+            let gp_iter = if factor || !self.fallback {
+                4
+            } else if stage_entry {
+                0
+            } else {
+                1
+            };
+            lu.update_stage(gp_iter, |s| value(src[s]))?;
+            self.stats.nnz_off_block = 0;
+            self.stats.factor_calls += lu.stats.factor_calls - before.factor_calls;
+            self.stats.refactor_calls += lu.stats.refactor_calls - before.refactor_calls;
+            self.stats.updated_columns += lu.stats.updated_columns - before.updated_columns;
+            self.stats.repivots +=
+                u64::from(!self.fallback || lu.stats.factor_calls > before.factor_calls);
+            self.fallback = true;
+            self.stats.nnz_l = lu.stats.nnz_l;
+            self.stats.nnz_u = lu.stats.nnz_u;
+            self.stats.min_pivot_ratio = lu.stats.min_pivot_ratio;
+        }
+        self.valid = true;
+        Ok(())
+    }
+
+    fn try_static(
+        &mut self,
+        value: impl Fn(usize) -> f64 + Sync,
+        partial: bool,
+        factor: bool,
+        columns: Option<&[usize]>,
+    ) -> Result<bool> {
         self.dirty.clear();
-        let n = self.perm.len();
+        let n = self.symbolic.perm.len();
         let columns = columns.filter(|c| partial && c.len() < n / 4);
-        let ptr = &self.pattern.col_ptr;
-        let row = &self.pattern.row_idx;
+        let ptr = &self.symbolic.pattern.col_ptr;
+        let row = &self.symbolic.pattern.row_idx;
         let rs = &self.row_scale;
         let cs = &self.col_scale;
         self.bad_input
@@ -389,16 +607,33 @@ impl HelixLu {
             // Compact plans require normal scales. Accumulate invalid input
             // locally, including loss of a nonzero entry to underflow.
             let mut bad = false;
+            if n > 64 && columns.is_some() {
+                self.scaled_input_changed.fill(false);
+            }
             let mut refresh = |j: usize| {
                 let mut changed = false;
-                for s in ptr[j]..ptr[j + 1] {
-                    let x = value(s);
-                    let scaled = x * self.scale[s];
-                    bad |= !scaled.is_finite() | ((scaled == 0.) & (x != 0.));
-                    changed |= self.input[s].to_bits() != scaled.to_bits();
-                    self.input[s] = scaled;
+                let range = ptr[j]..ptr[j + 1];
+                if self.unit_scaling {
+                    for s in range {
+                        let x = value(s);
+                        bad |= !x.is_finite();
+                        changed |= self.input[s].to_bits() != x.to_bits();
+                        self.input[s] = x;
+                    }
+                } else {
+                    for s in range {
+                        let x = value(s);
+                        let scaled = x * self.scale[s];
+                        bad |= !scaled.is_finite() | ((scaled == 0.) & (x != 0.));
+                        changed |= self.input[s].to_bits() != scaled.to_bits();
+                        self.input[s] = scaled;
+                    }
                 }
-                dirty |= u64::from(changed) << j;
+                if n <= 64 {
+                    dirty |= u64::from(changed) << j;
+                } else {
+                    self.scaled_input_changed[j] = !partial || changed;
+                }
             };
             if let Some(cols) = columns {
                 for &j in cols {
@@ -413,7 +648,7 @@ impl HelixLu {
         } else if let Some(cols) = columns {
             for &j in cols {
                 if load(j, &mut self.input[ptr[j]..ptr[j + 1]]) {
-                    let k = self.col_order[j];
+                    let k = self.symbolic.col_order[j];
                     self.dirty.push(Reverse(k));
                     self.queued[k] = true;
                 }
@@ -457,7 +692,7 @@ impl HelixLu {
             if sparse_update {
                 for (j, &changed) in self.scaled_input_changed.iter().enumerate() {
                     if changed {
-                        let k = self.col_order[j];
+                        let k = self.symbolic.col_order[j];
                         self.dirty.push(Reverse(k));
                         self.queued[k] = true;
                     }
@@ -465,23 +700,28 @@ impl HelixLu {
             }
         }
         if let Some(plan) = &mut self.compact {
-            (self.ratios[1], updated) = plan.numeric(&self.input, dirty);
+            (self.ratios[1], updated) = plan.numeric(
+                &self.input,
+                dirty,
+                &self.symbolic.perm,
+                &mut self.scaled_input_changed,
+            );
             ok &= self.ratios[1] != 0.;
         } else if sparse_update {
             // Sparse update: visit only the changed columns and their reached
             // ancestors, in the same dependency order as the level schedule.
             while let Some(Reverse(k)) = self.dirty.pop() {
                 self.queued[k] = false;
-                let (l, p) = self.position[k];
+                let (l, p) = self.symbolic.position[k];
                 let (prev, cur) = self.levels.split_at_mut(l);
                 let panel = &mut cur[0][p / WIDTH];
-                panel.numeric(p % WIDTH, prev, &self.position, &self.input, true);
+                panel.numeric(p % WIDTH, prev, &self.symbolic.position, &self.input, true);
                 panel.minimum();
                 if panel.ratio == 0. {
                     ok = false;
                     break;
                 }
-                let mut at = panel.tree_index;
+                let mut at = panel.pattern.tree_index;
                 self.ratios[at] = panel.ratio;
                 while at > 1 {
                     at /= 2;
@@ -492,7 +732,7 @@ impl HelixLu {
                     self.ratios[at] = m;
                 }
                 updated += 1;
-                for &s in &self.successors[k] {
+                for &s in &self.symbolic.successors[k] {
                     if !self.queued[s] {
                         self.queued[s] = true;
                         self.dirty.push(Reverse(s));
@@ -506,7 +746,7 @@ impl HelixLu {
                 parallel_batches(&mut cur[0], workers, |panel| {
                     panel.update(
                         prev,
-                        &self.position,
+                        &self.symbolic.position,
                         &self.input,
                         partial,
                         &self.scaled_input_changed,
@@ -514,7 +754,7 @@ impl HelixLu {
                     Ok(())
                 })?;
                 for panel in &cur[0] {
-                    self.ratios[panel.tree_index] = panel.ratio;
+                    self.ratios[panel.pattern.tree_index] = panel.ratio;
                     ok &= panel.ratio != 0.;
                     updated += panel.updated as u64;
                 }
@@ -529,9 +769,8 @@ impl HelixLu {
                     self.ratios[i] = self.ratios[2 * i].min(self.ratios[2 * i + 1]);
                 }
             }
-            self.fallback = false;
-            self.stats.nnz_off_block = self.off_count;
-            (self.stats.nnz_l, self.stats.nnz_u) = self.static_sizes;
+            self.stats.nnz_off_block = self.symbolic.off_count;
+            (self.stats.nnz_l, self.stats.nnz_u) = self.symbolic.static_sizes;
             self.stats.min_pivot_ratio = self.ratios[1];
             if factor {
                 self.stats.factor_calls += 1;
@@ -539,42 +778,20 @@ impl HelixLu {
                 self.stats.refactor_calls += 1;
                 self.stats.updated_columns += updated;
             }
+            Ok(true)
         } else {
             self.queued.fill(false);
-            if self.pivoted.is_none() {
-                let lu = GpLu::analyze(&self.pattern)?;
-                let src = inverse(&lu.scatter);
-                self.pivoted = Some((lu, src));
-            }
-            let (lu, src) = self.pivoted.as_mut().unwrap();
-            let before = lu.stats;
-            // Static panels have immutable pivots. Once they need a numerical
-            // fallback, its first pivots must be independent of earlier stages.
-            let repivot = factor || stage_entry || !self.fallback;
-            // Within a stage, monitor pivot health without forcing the
-            // fresh-factor tie break on every off-diagonal pivot.
-            lu.update_stage(if repivot { 4 } else { 1 }, |s| value(src[s]))?;
-            self.stats.nnz_off_block = 0;
-            self.stats.factor_calls += lu.stats.factor_calls - before.factor_calls;
-            self.stats.refactor_calls += lu.stats.refactor_calls - before.refactor_calls;
-            self.stats.updated_columns += lu.stats.updated_columns - before.updated_columns;
-            self.stats.repivots +=
-                u64::from(!self.fallback || lu.stats.factor_calls > before.factor_calls);
-            self.fallback = true;
-            self.stats.nnz_l = lu.stats.nnz_l;
-            self.stats.nnz_u = lu.stats.nnz_u;
-            self.stats.min_pivot_ratio = lu.stats.min_pivot_ratio;
+            Ok(false)
         }
-        self.valid = true;
-        Ok(())
     }
 
     pub fn factor(&mut self, values: &[f64]) -> Result<()> {
         self.check_len(values)?;
+        self.column_maxima = false;
         self.numeric(|s| values[s], false, true, None, true)
     }
     fn check_len(&self, values: &[f64]) -> Result<()> {
-        if self.pattern.row_idx.len() != values.len() {
+        if self.symbolic.pattern.row_idx.len() != values.len() {
             return Err(error("wrong CSC value count"));
         }
         Ok(())
@@ -584,6 +801,7 @@ impl HelixLu {
         if !self.valid {
             return Err(error("refactor requires a successful factorization"));
         }
+        self.column_maxima = false;
         self.numeric(|s| values[s], false, false, None, false)?;
         Ok(if self.fallback {
             RefactorStatus::Repivoted
@@ -591,34 +809,42 @@ impl HelixLu {
             RefactorStatus::Reused
         })
     }
+    fn force_factor(&self, iter: usize) -> bool {
+        !self.valid || iter == 4
+    }
+
     pub(crate) fn update(
         &mut self,
         iter: usize,
         columns: Option<&[usize]>,
         value: impl Fn(usize) -> f64 + Sync,
     ) -> Result<()> {
-        let full = !self.valid || iter == 4;
+        let full = self.force_factor(iter);
+        self.column_maxima = false;
+        // A Newton activity list says nothing about the previous trial's
+        // integration coefficient or switch state.
+        let columns = columns.filter(|_| iter != 0);
         self.numeric(value, !full, full, columns, iter == 0)
     }
 
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
         assert!(self.valid);
-        assert_eq!(rhs.len(), self.perm.len());
+        assert_eq!(rhs.len(), self.symbolic.perm.len());
         assert_eq!(work.len(), rhs.len());
         if self.fallback {
             self.pivoted.as_ref().unwrap().0.solve(rhs, work);
             return;
         }
         if let Some(plan) = &self.compact {
-            plan.solve(self, &self.block_ends, rhs, work);
+            plan.solve(self, &self.symbolic.block_ends, rhs, work);
         } else {
-            self.solve_plan.dense(self, rhs, work);
+            self.symbolic.solve_plan.dense(self, rhs, work);
         }
     }
     /// Solve Aᵀ x = b in the original coordinates using the current factors.
     pub fn solve_transpose(&self, rhs: &mut [f64], work: &mut [f64]) {
         assert!(self.valid);
-        assert_eq!(rhs.len(), self.perm.len());
+        assert_eq!(rhs.len(), self.symbolic.perm.len());
         assert_eq!(work.len(), rhs.len());
         if self.fallback {
             self.pivoted.as_ref().unwrap().0.solve_transpose(rhs, work);
@@ -628,11 +854,11 @@ impl HelixLu {
         // blocks already contain their final solution when their rows occur
         // in a coupling column. Within each block solve Uᵀ then unit Lᵀ.
         let mut first = 0;
-        for &end in &self.block_ends {
+        for &end in &self.symbolic.block_ends {
             for k in first..end {
-                let j = self.perm[k];
+                let j = self.symbolic.perm[k];
                 let mut v = rhs[j] * self.col_scale[j];
-                for &(i, slot) in &self.off_block[k] {
+                for &(i, slot) in &self.symbolic.off_block[k] {
                     v -= self.input[slot] * work[i];
                 }
                 let c = self.column(k);
@@ -652,7 +878,7 @@ impl HelixLu {
             }
             first = end;
         }
-        for (&i, &v) in self.row_perm.iter().zip(work.iter()) {
+        for (&i, &v) in self.symbolic.row_perm.iter().zip(work.iter()) {
             rhs[i] = v * self.row_scale[i];
         }
     }
@@ -662,12 +888,13 @@ impl HelixLu {
     /// is diagnostic only and never changes pivoting or solve decisions.
     pub fn estimate_kappa_1(&self, values: &[f64]) -> f64 {
         assert!(self.valid);
-        assert_eq!(values.len(), self.pattern.row_idx.len());
-        let n = self.perm.len();
+        assert_eq!(values.len(), self.symbolic.pattern.row_idx.len());
+        let n = self.symbolic.perm.len();
         if n == 0 {
             return 0.;
         }
         let norm = self
+            .symbolic
             .pattern
             .col_ptr
             .windows(2)
@@ -689,7 +916,7 @@ impl HelixLu {
         if let Some(plan) = &self.compact {
             return plan.rank_warning(n);
         }
-        (0..self.perm.len()).any(|k| {
+        (0..self.symbolic.perm.len()).any(|k| {
             let c = self.column(k);
             let p = c.values[c.diagonal].abs();
             c.values[..c.diagonal]
@@ -701,7 +928,7 @@ impl HelixLu {
         if let Some(plan) = &self.compact {
             return plan.column(k);
         }
-        let (l, p) = self.position[k];
+        let (l, p) = self.symbolic.position[k];
         self.levels[l][p / WIDTH].column(p % WIDTH)
     }
     pub(crate) fn solve_activity(
@@ -710,8 +937,9 @@ impl HelixLu {
         work: &mut [f64],
         reach: &mut super::Reach,
     ) {
-        if !self.fallback && rhs.len() >= 256 && self.solve_plan.sparse_rhs(self, rhs) {
-            self.solve_plan.sparse(self, rhs, work, reach);
+        if !self.fallback && rhs.len() >= 256 && self.symbolic.solve_plan.sparse_rhs(self, rhs) {
+            assert!(self.valid);
+            self.symbolic.solve_plan.sparse(self, rhs, work, reach);
         } else {
             self.solve(rhs, work);
         }
@@ -731,6 +959,222 @@ mod tests {
             .flatten()
             .flat_map(|c| c.values.iter().map(|v| v.to_bits()))
             .collect()
+    }
+
+    // Freeze the pre-reuse permutations and unscaled HELIX solution bits.
+    fn check_ordering<const N: usize>(
+        columns: [&[usize]; N],
+        perm: [usize; N],
+        ends: &[usize],
+        global: [usize; N],
+        expected: [f64; N],
+    ) -> Result<()> {
+        let mut a = CscPattern {
+            n: N,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for (j, rows) in columns.into_iter().enumerate() {
+            for &i in rows {
+                a.row_idx.push(i);
+                values.push(if i == j { 8. } else { -1. });
+            }
+            a.col_ptr.push(values.len());
+        }
+        assert_eq!(GpLu::analyze(&a)?.symbolic.col_perm, perm);
+        assert_eq!(
+            super::super::ComplexGpLu::analyze(&a)?.symbolic.col_perm,
+            global
+        );
+        for workers in [1, 20] {
+            // Force independent ordering passes for both worker counts.
+            PLANS.with_borrow_mut(Vec::clear);
+            let mut lu = HelixLu::analyze_pattern(&a, None, workers)?;
+            assert_eq!(lu.symbolic.perm, perm);
+            assert_eq!(lu.symbolic.block_ends, ends);
+            lu.factor(&values)?;
+            let mut x = std::array::from_fn::<_, N, _>(|i| (i + 1) as f64);
+            lu.solve(&mut x, &mut [0.; N]);
+            assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_and_solve_on_coupled_blocks() -> Result<()> {
+        // Shrink, skip a singleton, then grow again with different local edges.
+        check_ordering(
+            [
+                &[0, 1, 2, 3],
+                &[0, 1],
+                &[0, 2, 4],
+                &[0, 3, 4],
+                &[2, 3, 4],
+                &[1, 5, 6],
+                &[6, 5],
+                &[6, 7],
+                &[7, 8, 9, 10, 11],
+                &[8, 9],
+                &[8, 10],
+                &[8, 11],
+            ],
+            [1, 0, 2, 3, 4, 5, 6, 7, 9, 10, 8, 11],
+            &[5, 7, 8, 12],
+            [9, 10, 11, 8, 7, 6, 5, 1, 0, 2, 3, 4],
+            [
+                0.31850790358522785,
+                0.4013515116275706,
+                0.5108558585271261,
+                0.6358558585271261,
+                0.7683389646317815,
+                0.892304189435337,
+                1.138433515482696,
+                1.2151639344262295,
+                1.721311475409836,
+                1.4651639344262295,
+                1.5901639344262295,
+                1.7151639344262295,
+            ],
+        )
+    }
+
+    #[test]
+    fn ordering_and_solve_on_irreducible_sparse_pattern() -> Result<()> {
+        let perm = [2, 6, 3, 5, 0, 1, 4, 7, 8];
+        check_ordering(
+            [
+                &[0, 1, 4, 6],
+                &[1, 2, 5],
+                &[2, 3],
+                &[3, 4, 7],
+                &[1, 4, 5],
+                &[5, 6, 8],
+                &[6, 7],
+                &[0, 7, 8],
+                &[0, 2, 8],
+            ],
+            perm,
+            &[9],
+            perm,
+            [
+                0.44865621835749736,
+                0.40019854095898544,
+                0.5984052492607642,
+                0.5748006561575955,
+                0.7529321093143866,
+                0.8941413312841715,
+                1.0428496937052085,
+                1.2022062937328506,
+                1.3870434531271278,
+            ],
+        )
+    }
+
+    #[test]
+    fn dc_and_transient_share_symbolic_plan_with_identical_solution_bits() -> Result<()> {
+        use crate::{linear::Backend, CircuitBuilder, Source, SparseLuMode, GROUND};
+
+        // Independent RC pairs form wide levels even at the first pivot.
+        let mut builder = CircuitBuilder::new();
+        for _ in 0..320 {
+            let a = builder.private_node();
+            let b = builder.private_node();
+            builder.resistor(a, GROUND, 2.);
+            builder.resistor(a, b, 3.);
+            builder.resistor(b, GROUND, 5.);
+            builder.capacitor(b, GROUND, 0.25);
+            builder.current(GROUND, a, Source::Dc(0.75));
+        }
+        let mut circuit = builder.build()?;
+        // Require a new numeric workspace at each step, even on a cache hit.
+        circuit.sparse_lu_mode = SparseLuMode::FullFactorPerStage;
+        let run = |workers, cold: bool| -> Result<_> {
+            let c = circuit.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut trace = Vec::new();
+            let mut plan = None;
+            for k in [0., 1., 4., 0., 1.] {
+                if cold {
+                    PLANS.with_borrow_mut(Vec::clear);
+                }
+                let x = if k == 0. {
+                    c.dc(0., &Backend::Sparse)?
+                } else {
+                    c.stage(0., &[0.; 640], k, &[0.; 640], &Backend::Sparse)?.0
+                };
+                let current = PLANS.with_borrow(|plans| Arc::clone(&plans[0]));
+                if let Some(prev) = &plan {
+                    assert_eq!(Arc::ptr_eq(prev, &current), !cold);
+                }
+                plan = Some(current);
+                trace.extend(x.into_iter().map(f64::to_bits));
+            }
+            Ok(trace)
+        };
+        let fresh = run(1, true)?;
+        assert_eq!(fresh, run(1, false)?);
+        assert_eq!(fresh, run(20, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_cache_checks_slot_order_and_column_boundaries_and_evicts() -> Result<()> {
+        let a = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 2, 3, 4],
+            row_idx: vec![0, 2, 1, 2],
+        };
+        let mut reordered = a.clone();
+        reordered.row_idx.swap(0, 1);
+        let mut moved = a.clone();
+        moved.col_ptr[1] = 1;
+        let plan = |p: &CscPattern| HelixLu::analyze_pattern(p, None, 1).map(|lu| lu.symbolic);
+        let first = plan(&a)?;
+        let second = plan(&reordered)?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &plan(&a.clone())?));
+        assert!(!Arc::ptr_eq(&first, &plan(&moved)?));
+        assert!(Arc::ptr_eq(&first, &plan(&a)?));
+        assert!(!Arc::ptr_eq(&second, &plan(&reordered)?));
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_cache_respects_rematching_and_keeps_pivots_private() -> Result<()> {
+        let a = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let diagonal = [2., 0., 0., 4.];
+        let swapped = [0., 1., 1., 0.];
+        let mut dc = HelixLu::analyze(&a, &diagonal, 1)?;
+        dc.factor(&diagonal)?;
+        let rematched = HelixLu::analyze(&a, &swapped, 20)?;
+        assert!(!Arc::ptr_eq(&dc.symbolic, &rematched.symbolic));
+        assert!(rematched.symbolic.matches_rows(&[1, 0]));
+
+        let mut first = HelixLu::analyze_pattern(&a, None, 20)?;
+        assert!(Arc::ptr_eq(&dc.symbolic, &first.symbolic));
+        assert_ne!(dc.scale, first.scale);
+        first.factor(&swapped)?;
+        assert!(first.fallback);
+        let mut second = HelixLu::analyze_pattern(&a, None, 1)?;
+        assert!(!second.is_valid());
+        assert_eq!(second.stats(), LuStats::default());
+        assert!(second.pivoted.is_none());
+        second.factor(&[0., 3., 2., 0.])?;
+        assert!(Arc::ptr_eq(
+            &first.pivoted.as_ref().unwrap().0.symbolic,
+            &second.pivoted.as_ref().unwrap().0.symbolic,
+        ));
+        for (lu, expected) in [(&dc, [1., 1.5]), (&first, [6., 2.]), (&second, [2., 1.])] {
+            let mut rhs = [2., 6.];
+            lu.solve(&mut rhs, &mut [0.; 2]);
+            assert_eq!(rhs, expected);
+        }
+        Ok(())
     }
 
     #[test]
@@ -753,7 +1197,8 @@ mod tests {
             for values in inputs {
                 let mut lu = HelixLu::analyze(&pattern, &initial, 1)?;
                 let fresh = HelixLu::analyze(&pattern, &values, 1)?;
-                let same = lu.row_perm == fresh.row_perm && lu.perm == fresh.perm;
+                let same = lu.symbolic.row_perm == fresh.symbolic.row_perm
+                    && lu.symbolic.perm == fresh.symbolic.perm;
                 assert_eq!(lu.refresh_scales(&values), same);
                 if same {
                     assert_eq!(lu.row_scale, fresh.row_scale);
@@ -769,7 +1214,7 @@ mod tests {
     fn compact_refactors_and_solves_match_panels_bit_for_bit() {
         // Two irreducible blocks with cross-block couplings, fill, signed
         // zero RHS entries and a changing column at the mask boundary.
-        for n in [8, 35, 64] {
+        for n in [8, 35, 64, 65, 209] {
             let mut pattern = CscPattern {
                 n,
                 col_ptr: vec![0],
@@ -788,7 +1233,8 @@ mod tests {
                         a.push(if i == j {
                             7. + (i % 5) as f64
                         } else {
-                            -0.013 * (i + j + 1) as f64
+                            // Bound the branch weight as the fixture grows.
+                            -0.013 * ((i + j) % 128 + 1) as f64
                         });
                     }
                 }
@@ -798,6 +1244,7 @@ mod tests {
             let mut panels = HelixLu::analyze(&pattern, &a, 20).unwrap();
             assert!(compact.compact.is_some());
             panels.compact = None;
+            panels.levels = panels.symbolic.new_panels();
             for step in 0..12 {
                 let j = if step == 2 { n - 1 } else { 7 * step % n };
                 let s = if step % 3 == 0 {
@@ -847,6 +1294,142 @@ mod tests {
     }
 
     #[test]
+    fn coupled_singletons_preserve_pivot_boundary_and_solution_bits() -> Result<()> {
+        // Each 2x2 block is followed by two singletons matched to swapped
+        // rows. Both singleton columns also carry an off-block coupling.
+        for n in [8, 68, 1024] {
+            let pattern = CscPattern {
+                n,
+                col_ptr: (0..=n).map(|j| 2 * j).collect(),
+                row_idx: (0..n)
+                    .step_by(4)
+                    .flat_map(|i| [0, 1, 0, 1, 1, 3, 2, 3].map(|r| i + r))
+                    .collect(),
+            };
+            let run = |workers| -> Result<_> {
+                let limit = 0.1_f64 * 43.;
+                let mut a = [limit, -43., 1., 4., -0.5, -3., 5., 0.25].repeat(n / 4);
+                let mut lu = HelixLu::analyze_pattern(&pattern, None, workers)?;
+                if n == 1024 {
+                    assert!(lu.levels[0].len() >= 20);
+                } else {
+                    assert!(lu.is_compact());
+                }
+                lu.factor(&a)?;
+                assert_eq!(lu.stats.nnz_off_block, n / 2);
+                assert_eq!(lu.stats.min_pivot_ratio.to_bits(), (limit / 43.).to_bits());
+
+                a[2 * n - 2] = -2.5;
+                lu.update(1, Some(&[n - 1]), |s| a[s])?;
+                assert_eq!(lu.stats.updated_columns, 1);
+                assert_eq!(lu.column(n - 1).values, &[-2.5]);
+                let mut matrix = crate::linear::Matrix::new(n);
+                for j in 0..n {
+                    for s in pattern.column(j) {
+                        matrix.add(pattern.row_idx[s], j, a[s]);
+                    }
+                }
+                let b = [1., 4.5, 5., 3.25].repeat(n / 4);
+                let mut bits = Vec::new();
+                for k in 0..n {
+                    bits.extend(lu.column(k).values.iter().map(|v| v.to_bits()));
+                }
+                let mut work = vec![0.; n];
+                let mut x = b.clone();
+                lu.solve(&mut x, &mut work);
+                assert!(matrix.backward_error(&x, &b) < 1e-14);
+                bits.extend(x.into_iter().map(f64::to_bits));
+                let mut y = b.clone();
+                lu.solve_transpose(&mut y, &mut work);
+                bits.extend(y.into_iter().map(f64::to_bits));
+
+                a[0] = limit.next_down();
+                assert_eq!(lu.refactor(&a)?, RefactorStatus::Repivoted);
+                let mut x = b;
+                lu.solve(&mut x, &mut work);
+                bits.extend(x.into_iter().map(f64::to_bits));
+                Ok((bits, lu.stats()))
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_pivots_reject_invalid_values_and_recover_from_underflow() -> Result<()> {
+        for n in [1, 512] {
+            let pattern = CscPattern {
+                n,
+                col_ptr: (0..=n).collect(),
+                row_idx: (0..n).collect(),
+            };
+            let mut a = vec![4.; n];
+            let mut lu = HelixLu::analyze(&pattern, &a, 20)?;
+            lu.factor(&a)?;
+            // Scaling by 1/4 loses this nonzero pivot. GP must retry in
+            // original units, where the smallest subnormal is valid.
+            let tiny = f64::from_bits(1);
+            a[n - 1] = tiny;
+            assert_eq!(lu.refactor(&a)?, RefactorStatus::Repivoted);
+            let mut x = a.clone();
+            lu.solve(&mut x, &mut vec![0.; n]);
+            assert_eq!(x, vec![1.; n]);
+
+            let mut unscaled = HelixLu::analyze_pattern(&pattern, None, 20)?;
+            for invalid in [-0., f64::INFINITY, f64::NAN] {
+                unscaled.factor(&a)?;
+                assert!(!unscaled.fallback);
+                assert_eq!(unscaled.stats.min_pivot_ratio, 1.);
+                assert_eq!(unscaled.column(n - 1).values, &[tiny]);
+                a[n - 1] = invalid;
+                assert!(unscaled.refactor(&a).is_err());
+                assert!(!unscaled.is_valid());
+                a[n - 1] = tiny;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_stage_entry_ignores_stale_newton_activity() -> Result<()> {
+        for n in [64, 65] {
+            let pattern = CscPattern {
+                n,
+                col_ptr: (0..=n).collect(),
+                row_idx: (0..n).collect(),
+            };
+            for workers in [1, 20] {
+                let mut lu = HelixLu::analyze_pattern(&pattern, None, workers)?;
+                assert!(lu.is_compact());
+                let mut stamp = vec![2.; n];
+                lu.factor(&stamp)?;
+                // An idle device list from the previous Newton iteration
+                // cannot exclude an integration change in the last column.
+                stamp[n - 1] = 3.;
+                lu.update(0, Some(&[]), |s| stamp[s])?;
+                assert_eq!(lu.stats.updated_columns, 1);
+                assert!(lu.matches_unscaled(&stamp, 0));
+                let mut rhs = stamp.clone();
+                lu.solve(&mut rhs, &mut vec![0.; n]);
+                assert_eq!(rhs, vec![1.; n]);
+
+                stamp[n - 1] = 0.;
+                assert!(lu.update(0, Some(&[0]), |s| stamp[s]).is_err());
+                assert!(!lu.matches_unscaled(&stamp, 0));
+                stamp[n - 1] = 3.;
+                lu.update(0, Some(&[]), |s| stamp[s])?;
+                assert_eq!(lu.stats.factor_calls, 2);
+                lu.invalidate_numeric();
+                assert!(!lu.matches_unscaled(&stamp, 0));
+                lu.update(0, None, |s| stamp[s])?;
+                lu.update(4, Some(&[]), |s| stamp[s])?;
+                assert_eq!(lu.stats.factor_calls, 4);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn each_stage_starts_numerical_fallback_with_fresh_pivots() {
         let pattern = CscPattern {
             n: 2,
@@ -857,14 +1440,56 @@ mod tests {
         let swapped = [0., 2., 3., 0.];
         lu.factor(&swapped).unwrap();
         assert!(lu.fallback);
-        let before = lu.stats.factor_calls;
+        let before = lu.stats;
         lu.update(1, None, |s| swapped[s]).unwrap();
-        assert_eq!(lu.stats.factor_calls, before);
         lu.update(0, None, |s| swapped[s]).unwrap();
-        assert_eq!(lu.stats.factor_calls, before + 1);
+        assert_eq!(lu.stats.factor_calls, before.factor_calls);
+        assert_eq!(lu.stats.refactor_calls, before.refactor_calls + 2);
+        assert_eq!(lu.stats.updated_columns, before.updated_columns);
+        assert_eq!(lu.stats.repivots, before.repivots);
         let mut rhs = [6., 2.];
         lu.solve(&mut rhs, &mut [0.; 2]);
         assert_eq!(rhs, [1., 2.]);
+
+        // A healthy static diagonal returns during Newton. Keep the locked
+        // GP pivot until the next stage or forced factor probes the panels.
+        let restored = [1., 2., 3., 0.];
+        for iter in [0, 4] {
+            lu.update(1, None, |s| restored[s]).unwrap();
+            assert!(lu.fallback);
+            assert_eq!(&lu.input[..4], &swapped);
+            lu.update(iter, Some(&[]), |s| restored[s]).unwrap();
+            assert!(!lu.fallback);
+            let mut rhs = [7., 2.];
+            lu.solve(&mut rhs, &mut [0.; 2]);
+            assert_eq!(rhs, [1., 2.]);
+            lu.factor(&swapped).unwrap();
+            assert!(lu.fallback);
+        }
+    }
+
+    #[test]
+    fn fallback_rechecks_locked_pivot_ties_on_stage_entry() -> Result<()> {
+        let pattern = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 3, 6, 9],
+            row_idx: [0, 1, 2].repeat(3),
+        };
+        let mut lu = HelixLu::analyze_pattern(&pattern, None, 1)?;
+        let mut v = [0., 1., 2., 1., 3., 0., 1., 0., 4.];
+        lu.factor(&v)?;
+        v[1] = 2.;
+        lu.update(1, None, |s| v[s])?;
+        assert_eq!(lu.pivoted.as_ref().unwrap().0.row_perm[0], 2);
+        lu.update(0, None, |s| v[s])?;
+        assert!(lu.fallback);
+        assert_eq!(lu.pivoted.as_ref().unwrap().0.row_perm[0], 1);
+        assert_eq!(lu.stats.factor_calls, 2);
+        lu.update(0, None, |s| v[s])?;
+        assert_eq!(lu.stats.factor_calls, 2);
+        lu.update(4, None, |s| v[s])?;
+        assert_eq!(lu.stats.factor_calls, 3);
+        Ok(())
     }
 
     #[test]
@@ -889,7 +1514,7 @@ mod tests {
         lu.factor(&values).unwrap();
         let mut rhs = vec![0.; n];
         rhs[1] = 8.;
-        assert!(lu.solve_plan.sparse_rhs(&lu, &rhs));
+        assert!(lu.symbolic.solve_plan.sparse_rhs(&lu, &rhs));
         let mut reach = super::super::Reach::new(n);
         lu.solve_activity(&mut rhs, &mut vec![0.; n], &mut reach);
         assert_eq!(&rhs[..2], &[1., 4.]);
@@ -925,6 +1550,93 @@ mod tests {
             factors(&lu)
         };
         assert_eq!(run(1), run(20));
+    }
+
+    #[test]
+    fn parallel_scatter_and_threshold_refactors_match_serial_bits() -> Result<()> {
+        // Twenty full panels per level. In each block the first predecessor
+        // skips row 3, while the next scatters into eight consecutive slots.
+        const BLOCK: usize = 10;
+        let n = BLOCK * WIDTH * 20;
+        let mut a = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for j in 0..n {
+            let first = j / BLOCK * BLOCK;
+            for i in (first..first + BLOCK).rev() {
+                if j == first && i == first + 3 {
+                    continue;
+                }
+                a.row_idx.push(i);
+                values.push(if i == j {
+                    64.
+                } else if j == first && i == first + 1 {
+                    -43.
+                } else {
+                    -0.013 * ((i + j) % 17) as f64
+                });
+            }
+            a.col_ptr.push(values.len());
+        }
+        let mut serial = HelixLu::analyze_pattern(&a, None, 1)?;
+        let mut parallel = HelixLu::analyze_pattern(&a, None, 20)?;
+        assert!(!parallel.is_compact());
+        assert_eq!(parallel.panel_workers(), 20);
+        assert_eq!(parallel.levels[0].len(), 20);
+        // Use the independent compact product schedule as a scatter oracle.
+        let block = CscPattern {
+            n: BLOCK,
+            col_ptr: a.col_ptr[..=BLOCK].to_vec(),
+            row_idx: a.row_idx[..a.col_ptr[BLOCK]].to_vec(),
+        };
+        let mut compact = HelixLu::analyze_pattern(&block, None, 1)?;
+        assert!(compact.is_compact());
+        compact.factor(&values[..a.col_ptr[BLOCK]])?;
+        serial.factor(&values)?;
+        parallel.factor(&values)?;
+
+        // The rounded ratio at equality is just below 0.1. Testing the
+        // ratio instead of multiplying the threshold would repivot early.
+        let limit = 0.1_f64 * 43.;
+        for diag in [limit.next_up(), limit, limit.next_down()] {
+            values[a.col_ptr[1] - 1] = diag;
+            let expected = if diag < limit {
+                RefactorStatus::Repivoted
+            } else {
+                RefactorStatus::Reused
+            };
+            assert_eq!(compact.refactor(&values[..a.col_ptr[BLOCK]])?, expected);
+            assert_eq!(serial.refactor(&values)?, expected);
+            assert_eq!(parallel.refactor(&values)?, expected);
+            assert_eq!(serial.stats(), parallel.stats());
+            if expected == RefactorStatus::Reused {
+                assert_eq!(
+                    serial.stats().min_pivot_ratio.to_bits(),
+                    (diag / 43.).to_bits()
+                );
+                assert_eq!(factors(&serial), factors(&parallel));
+                for k in 0..BLOCK {
+                    let bits = |lu: &HelixLu| {
+                        lu.column(k)
+                            .values
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(&compact), bits(&parallel));
+                }
+            }
+            let solve = |lu: &HelixLu| {
+                let mut rhs = [1., -0., 2., -3., 0.25].repeat(n / 5);
+                lu.solve(&mut rhs, &mut vec![0.; n]);
+                rhs.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(solve(&serial), solve(&parallel));
+        }
+        Ok(())
     }
 
     #[test]

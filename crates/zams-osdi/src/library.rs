@@ -1,14 +1,12 @@
 use crate::abi::*;
-use crate::{InstanceBuilder, OsdiError, Result, SlotClass};
+use crate::{InstanceBuilder, OsdiError, Result, ScatterMap, SlotClass};
 use libloading::Library;
 #[cfg(unix)]
 use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[cfg(target_os = "linux")]
 fn preload_libm() -> Result<()> {
@@ -26,9 +24,11 @@ fn preload_libm() -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AbiVersion {
     V0_3,
     V0_4,
+    V0_5,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +39,7 @@ pub(crate) struct Parameter {
 }
 
 pub(crate) struct Model {
+    pub layout: crate::arena::Layout,
     pub noise_sources: Vec<(String, OsdiNodePair)>,
     pub noise_nodes: Vec<usize>,
     pub spice_rhs_dc: Option<unsafe extern "C" fn(Data, Data, *mut f64, *mut f64)>,
@@ -50,6 +51,7 @@ pub(crate) struct Model {
     pub electrical: Vec<bool>,
     pub charge_offsets: Vec<u32>,
     pub typed_noise: bool,
+    pub uses_abstime: bool,
     pub name: String,
     pub nodes: Vec<String>,
     pub node_class: Vec<SlotClass>,
@@ -58,6 +60,8 @@ pub(crate) struct Model {
     pub pairs: Vec<OsdiNodePair>,
     pub params: HashMap<String, Parameter>,
     pub strings: Vec<Parameter>,
+    pub last_scatter: Mutex<Weak<ScatterMap>>,
+    pub numeric_ranges: OnceLock<Vec<std::ops::Range<usize>>>,
     pub non_real_instance_params: Vec<Parameter>,
     pub collapsed: u32,
     pub mapping: u32,
@@ -80,6 +84,7 @@ pub(crate) struct Model {
 pub struct OsdiLibrary {
     pub(crate) explicit_residuals: bool,
     pub(crate) stateless_instance: bool,
+    pub(crate) time_independent_charge: bool,
     version: AbiVersion,
     file_hash: Option<u64>,
     pub(crate) models: Vec<Model>,
@@ -120,6 +125,118 @@ pub(crate) unsafe fn name(ptr: *const c_char) -> Result<String> {
         .to_str()
         .map(String::from)
         .map_err(|_| invalid("invalid UTF-8 name"))
+}
+
+unsafe fn descriptor_stride(lib: &Library, version: AbiVersion) -> Result<usize> {
+    let allowed: &[usize] = match version {
+        AbiVersion::V0_3 => &[size_of::<OsdiDescriptor>()],
+        AbiVersion::V0_4 => &[
+            size_of::<OsdiDescriptor04Official>(),
+            size_of::<OsdiDescriptor04>(),
+        ],
+        AbiVersion::V0_5 => &[
+            size_of::<OsdiDescriptor05>(),
+            368,
+            size_of::<OsdiDescriptor05Ext>(),
+        ],
+    };
+    let stride = match unsafe { lib.get::<*const u32>(b"OSDI_DESCRIPTOR_SIZE") } {
+        Ok(p) if !p.is_null() && p.is_aligned() => unsafe { **p as usize },
+        Ok(_) => {
+            return Err(OsdiError::LayoutMismatch(
+                "invalid OSDI_DESCRIPTOR_SIZE".into(),
+            ));
+        }
+        Err(_) if version == AbiVersion::V0_3 => size_of::<OsdiDescriptor>(),
+        Err(_) => return Err(OsdiError::MissingSymbol("OSDI_DESCRIPTOR_SIZE")),
+    };
+    if !allowed.contains(&stride) {
+        return Err(OsdiError::LayoutMismatch(format!(
+            "{version:?} descriptor size {stride}, expected one of {allowed:?}"
+        )));
+    }
+    Ok(stride)
+}
+
+fn check_module_flags(flags: u32) -> Result<()> {
+    for (bit, feature) in [
+        (MODULEFLAG_HIDDEN_STATE, "hidden_state"),
+        (MODULEFLAG_INITIAL_STEP, "initial_step"),
+        (MODULEFLAG_FINAL_STEP, "final_step"),
+    ] {
+        if flags & bit != 0 {
+            return Err(OsdiError::UnsupportedFeature(feature.into()));
+        }
+    }
+    let unknown = flags & !(MODULEFLAG_ABSTIME | MODULEFLAG_COMPACT);
+    if unknown != 0 {
+        return Err(OsdiError::UnsupportedFeature(format!(
+            "module flags {unknown:#x}"
+        )));
+    }
+    Ok(())
+}
+
+unsafe fn read_models(lib: &Library, version: AbiVersion, count: usize) -> Result<Vec<Model>> {
+    let stride = unsafe { descriptor_stride(lib, version)? };
+    // symbol rejects null. All allowed strides preserve 8-byte alignment.
+    let base_ptr = unsafe { symbol::<u8>(lib, "OSDI_DESCRIPTORS")? };
+    if !base_ptr.addr().is_multiple_of(8)
+        || count
+            .checked_mul(stride)
+            .is_none_or(|n| n > isize::MAX as usize)
+    {
+        return Err(OsdiError::LayoutMismatch("invalid descriptor array".into()));
+    }
+
+    let mut models = Vec::new();
+    for i in 0..count {
+        // The DSO guarantees the array extent. Only borrow fields covered by
+        // this version and stride, skipping the opaque final word at 368 bytes.
+        unsafe {
+            let ptr = base_ptr.add(i * stride);
+            let (prefix, flags, absdelay_count) = match version {
+                AbiVersion::V0_3 => {
+                    let d = &*ptr.cast::<OsdiDescriptor>();
+                    let mut model = Model::read(d)?;
+                    model.load_noise03 = d.load_noise;
+                    models.push(model);
+                    continue;
+                }
+                AbiVersion::V0_4 if stride == size_of::<OsdiDescriptor04Official>() => {
+                    let d = &*ptr.cast::<OsdiDescriptor04Official>();
+                    (&d.prefix, d.flags, 0)
+                }
+                AbiVersion::V0_4 => {
+                    let d = &*ptr.cast::<OsdiDescriptor04>();
+                    // The legacy flat fields share the prefix declaration.
+                    (&*ptr.cast::<OsdiDescriptor04Prefix>(), 0, d.absdelay_count)
+                }
+                AbiVersion::V0_5 => {
+                    let d = &*ptr.cast::<OsdiDescriptor05>();
+                    (&d.prefix, d.module_flags, d.absdelay_count)
+                }
+            };
+            check_module_flags(flags)?;
+            if absdelay_count != 0 {
+                return Err(OsdiError::UnsupportedFeature("absdelay".into()));
+            }
+            if version == AbiVersion::V0_5 && stride == size_of::<OsdiDescriptor05Ext>() {
+                let ext = &*ptr.cast::<OsdiDescriptor05Ext>();
+                if ext.transition_count != 0 {
+                    return Err(OsdiError::UnsupportedFeature("transition".into()));
+                }
+                if ext.discontinuity_offset != u32::MAX {
+                    return Err(OsdiError::UnsupportedFeature("discontinuity".into()));
+                }
+            }
+            let mut model = Model::read(&prefix.base)?;
+            model.uses_abstime = flags & MODULEFLAG_ABSTIME != 0;
+            model.read_noise(prefix)?;
+            models.push(model);
+        }
+    }
+    Ok(models)
 }
 
 impl OsdiLibrary {
@@ -165,51 +282,14 @@ impl OsdiLibrary {
             let version = match (major, minor) {
                 (0, 3) => AbiVersion::V0_3,
                 (0, 4) => AbiVersion::V0_4,
+                (0, 5) => AbiVersion::V0_5,
                 _ => return Err(OsdiError::UnsupportedVersion { major, minor }),
             };
             let count = *symbol::<u32>(&lib, "OSDI_NUM_DESCRIPTORS")?;
             if count == 0 {
                 return Err(OsdiError::NullDescriptor);
             }
-            let stride = match version {
-                AbiVersion::V0_3 => size_of::<OsdiDescriptor>(),
-                AbiVersion::V0_4 => size_of::<OsdiDescriptor04>(),
-            };
-            match lib.get::<*const u32>(b"OSDI_DESCRIPTOR_SIZE") {
-                Ok(p) if p.is_null() || !p.is_aligned() || **p as usize != stride => {
-                    return Err(OsdiError::LayoutMismatch(format!(
-                        "expected descriptor size {stride}"
-                    )));
-                }
-                Err(_) if version == AbiVersion::V0_4 => {
-                    return Err(OsdiError::MissingSymbol("OSDI_DESCRIPTOR_SIZE"));
-                }
-                _ => {}
-            }
-            let mut models = Vec::new();
-            match version {
-                AbiVersion::V0_3 => {
-                    let p = symbol::<OsdiDescriptor>(&lib, "OSDI_DESCRIPTORS")?;
-                    for d in array(p, count, "descriptors")? {
-                        let mut model = Model::read(d)?;
-                        model.load_noise03 = d.load_noise;
-                        models.push(model)
-                    }
-                }
-                AbiVersion::V0_4 => {
-                    let p = symbol::<OsdiDescriptor04>(&lib, "OSDI_DESCRIPTORS")?;
-                    for d in array(p, count, "descriptors")? {
-                        if d.absdelay_count != 0 {
-                            return Err(OsdiError::UnsupportedFeature("absdelay".into()));
-                        }
-                        // Both versions support pointer loads. 0.4's optional packed
-                        // writers have a different ordering and are not needed here.
-                        let mut model = Model::read(&d.base)?;
-                        model.read_noise(d)?;
-                        models.push(model)
-                    }
-                }
-            }
+            let models = read_models(&lib, version, count as usize)?;
             static REGISTER: Mutex<()> = Mutex::new(());
             {
                 let _lock = REGISTER.lock().unwrap_or_else(|p| p.into_inner());
@@ -219,6 +299,9 @@ impl OsdiLibrary {
                 version,
                 // Opt-in for DSOs whose F and Q are independent of Jacobian flags.
                 explicit_residuals: lib.get::<Data>(b"ZAMS_OSDI_EXPLICIT_RESIDUALS").is_ok(),
+                time_independent_charge: lib
+                    .get::<*const u32>(b"ZAMS_OSDI_TIME_INDEPENDENT_CHARGE")
+                    .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p == 1),
                 stateless_instance: lib
                     .get::<*const u32>(b"ZAMS_OSDI_STATELESS_INSTANCE")
                     .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p != 0),
@@ -261,15 +344,15 @@ impl OsdiLibrary {
     /// Allocate disjoint instance regions and scratch in one fixed batch allocation.
     /// Identically configured models are shared after setup. Builders are returned in netlist order.
     pub fn instances(self: &Arc<Self>, names: &[&str]) -> Result<Vec<InstanceBuilder>> {
-        let ids = names
-            .iter()
-            .map(|&name| {
-                self.models
-                    .iter()
-                    .position(|m| m.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| OsdiError::UnknownModel(name.into()))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut ids = Vec::with_capacity(names.len());
+        for &name in names {
+            let id = self
+                .models
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| OsdiError::UnknownModel(name.into()))?;
+            ids.push(id);
+        }
         InstanceBuilder::allocate(self, &ids)
     }
 }
@@ -543,6 +626,7 @@ impl Model {
                 }
             }
             Ok(Self {
+                layout: crate::arena::Layout::new(size, count, d.num_states as usize, jac.len())?,
                 name: model_name,
                 noise_sources,
                 noise_nodes,
@@ -555,6 +639,7 @@ impl Model {
                 electrical,
                 charge_offsets,
                 typed_noise: false,
+                uses_abstime: false,
                 nodes,
                 node_class,
                 terminals: d.num_terminals as usize,
@@ -562,6 +647,8 @@ impl Model {
                 pairs,
                 params,
                 strings,
+                last_scatter: Mutex::default(),
+                numeric_ranges: OnceLock::new(),
                 non_real_instance_params,
                 collapsed: d.collapsed_offset,
                 mapping: d.node_mapping_offset,

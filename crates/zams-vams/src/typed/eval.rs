@@ -202,8 +202,33 @@ struct Vm<'a> {
     kelvin: f64,
 }
 
+impl Op {
+    #[cold]
+    fn non_finite_message(self, result: Dual, registers: &[Dual]) -> String {
+        let arg = |i: usize| registers[i].value;
+        match self {
+            Op::Unary(op, a) => op.domain_error(arg(a), result.value),
+            Op::LimExp { arg: a, .. } if result.value.is_finite() => {
+                format!("limexp derivative overflow at argument {:?}", arg(a))
+            }
+            Op::LimExp { arg: a, .. } => format!("limexp overflow at argument {:?}", arg(a)),
+            Op::Binary(Binary::Pow, a, b) | Op::IntegerPow(a, b) if !result.value.is_finite() => {
+                super::diagnostics::power_domain_error(arg(a), arg(b))
+            }
+            Op::Binary(Binary::Pow, a, b) | Op::PowSlope(_, a, b) => {
+                format!(
+                    "non-finite pow derivative for base {:?} and exponent {:?}",
+                    arg(a),
+                    arg(b)
+                )
+            }
+            _ => "non-finite expression value or derivative".into(),
+        }
+    }
+}
+
 impl Vm<'_> {
-    fn noise(&self, row: &super::NoiseRow) -> Result<(f64, f64), Diagnostic> {
+    fn noise(&self, name: &str, row: &super::NoiseRow) -> Result<(f64, f64), Diagnostic> {
         let mut registers = vec![Dual::default(); row.ops.len()];
         self.run(&row.ops, None, &mut registers, |_, x| x.fixed_limexp())?;
         let power = registers[row.power].value;
@@ -211,7 +236,7 @@ impl Vm<'_> {
             return Err(Diagnostic::error(
                 "VAMS-EVAL002",
                 row.span,
-                "noise power must be nonnegative",
+                format!("{name} power must be nonnegative, got {power:?}"),
             ));
         }
         Ok((power, registers[row.exponent].value))
@@ -265,7 +290,7 @@ impl Vm<'_> {
                 return Err(Diagnostic::error(
                     "VAMS-EVAL002",
                     span,
-                    "non-finite expression value or derivative",
+                    op.non_finite_message(val, registers),
                 ));
             }
             registers[index] = val;
@@ -331,7 +356,7 @@ impl TypedAnalogIr {
         let vm = self.vm(inputs, kelvin)?;
         self.noise_rows
             .iter()
-            .map(|row| Ok(vm.noise(row)?.0))
+            .map(|row| Ok(vm.noise("white_noise", row)?.0))
             .collect()
     }
 
@@ -352,7 +377,10 @@ impl TypedAnalogIr {
             ));
         }
         let vm = self.vm(inputs, kelvin)?;
-        self.flicker_rows.iter().map(|row| vm.noise(row)).collect()
+        self.flicker_rows
+            .iter()
+            .map(|row| vm.noise("flicker_noise", row))
+            .collect()
     }
 
     /// Fraction of a Newton step allowed by the active limexp arguments.

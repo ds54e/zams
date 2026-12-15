@@ -45,25 +45,42 @@ impl Tick {
     /// Scale the exact binary64 value by the integral tick frequency, then
     /// round once, ties to even. A floating product can create a false tie.
     pub(crate) fn nearest_tick(self, seconds: f64) -> Option<u64> {
+        self.scaled_ticks(seconds, 0)?.try_into().ok()
+    }
+
+    /// A decimal whole-tick time is rounded to seconds in a single step.
+    pub(crate) fn decimal_tick(self, seconds: f64) -> Option<u64> {
+        let tick = self.nearest_tick(seconds)?;
+        (tick as f64 / self.hz() as f64 == seconds).then_some(tick)
+    }
+
+    /// Preserve the side of a tick boundary for fractional trace samples.
+    pub(crate) fn fractional_time(self, seconds: f64) -> Option<zams_api::PhysTime> {
+        self.scaled_ticks(seconds, 64).map(zams_api::PhysTime)
+    }
+
+    fn scaled_ticks(self, seconds: f64, fractional_bits: u32) -> Option<u128> {
         if !seconds.is_finite() || seconds < 0. {
             return None;
         }
         let bits = seconds.abs().to_bits();
         let exponent = (bits >> 52) as u32;
         let shift = (1023_u32 + 52).checked_sub(exponent)?;
+        let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+        let product = u128::from(mantissa) * u128::from(self.hz());
+        if shift <= fractional_bits {
+            let left = fractional_bits - shift;
+            return (left <= product.leading_zeros()).then(|| product << left);
+        }
+        let shift = shift - fractional_bits;
         if shift >= 128 {
             return Some(0); // Includes subnormals. The product fits in 103 bits.
         }
-        if shift == 0 {
-            return None; // Even 2^52 seconds exceeds u64 ticks at 1 ps.
-        }
-        let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
-        let product = u128::from(mantissa) * u128::from(self.hz());
         let whole = product >> shift;
         let remainder = product & ((1_u128 << shift) - 1);
         let half = 1_u128 << (shift - 1);
         let up = remainder > half || remainder == half && whole % 2 == 1;
-        (whole + u128::from(up)).try_into().ok()
+        Some(whole + u128::from(up))
     }
 
     /// Round to seconds once, as for a decimal .meas time literal.

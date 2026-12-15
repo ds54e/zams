@@ -1,6 +1,6 @@
 use super::{Input, Recording, Segments};
 use crate::{
-    four::{covers_period, Spectrum},
+    four::{covers_period, fundamental_period, Spectrum},
     quoted, Result,
 };
 use std::{
@@ -19,8 +19,9 @@ pub(super) fn report(
     harmonics: usize,
     prune: bool,
 ) -> Result<()> {
-    if hz <= 0. || !(1..=1024).contains(&harmonics) {
-        return Err("expected a positive fundamental and 1 through 1024 harmonics".into());
+    let period = fundamental_period(hz, "--fundamental")?;
+    if !(1..=1024).contains(&harmonics) {
+        return Err("--harmonics requires an integer from 1 through 1024".into());
     }
     if !(hz * harmonics as f64).is_finite() {
         return Err("non-finite harmonic frequency".into());
@@ -28,9 +29,13 @@ pub(super) fn report(
     let time = r.time_column()?;
     let available = r.samples(time, rows.start..rows.start + 1)?[0];
     let stop = r.samples(time, rows.end - 1..rows.end)?[0];
-    let period = hz.recip();
     if !covers_period(available, stop, period) {
-        return Err("recording requires a complete fundamental period".into());
+        return Err(format!(
+            "wave four requires a complete fundamental period ({period:e} s at {hz} Hz), \
+             but the selected waveform span is {:e} s ({available:e} s to {stop:e} s)",
+            stop - available
+        )
+        .into());
     }
     // Keep the low part of the window boundary. Rounding either the
     // absolute start or t - stop can hide an overlapping sparse interval.

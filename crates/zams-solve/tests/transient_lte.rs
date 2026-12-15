@@ -124,8 +124,8 @@ C1 a 0 1f
 fn gear_parallel_capacitor_history_is_bit_exact() -> Result<()> {
     use zams_solve::{CircuitBuilder, Config, GROUND};
 
-    // Keep the same time constant while giving all 20 workers an LTE
-    // chunk. Only the per-capacitor stencils control this shared row.
+    // Keep the same time constant with 40,960 identical capacitors.
+    // Only the per-capacitor stencils control this shared row.
     let mut b = CircuitBuilder::new();
     let a = b.node("a");
     let count = 20 * 2048;
@@ -149,6 +149,47 @@ fn gear_parallel_capacitor_history_is_bit_exact() -> Result<()> {
         Ok((sim.trajectory_hash, v.to_bits()))
     };
     assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn gear_identical_parallel_branches_preserve_every_step() -> Result<()> {
+    use zams_solve::{CircuitBuilder, Config, GROUND};
+
+    // Binary capacitances make assembly exact in either order. Grouping
+    // the branches reduces the LTE work from 4096 stencils to two.
+    let run = |grouped: bool, osdi_workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        for i in 0..4096 {
+            let kind = if grouped { i / 2048 } else { i % 2 };
+            b.capacitor(a, GROUND, 2_f64.powi(-50 + kind));
+        }
+        b.resistor(a, GROUND, 256.);
+        b.ic(a, 0.1);
+        let config = Config {
+            method: Method::Gear2,
+            osdi_workers,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], false)?;
+        let mut trace = Vec::new();
+        while sim.time < 5e-9 {
+            let (step, _) = sim.step(5e-9)?;
+            trace.extend([
+                step.end.to_bits(),
+                sim.voltage(a).to_bits(),
+                sim.accepted_qdot()[a.0].to_bits(),
+            ]);
+        }
+        trace.extend([sim.stats.rejected, sim.trajectory_hash]);
+        Ok(trace)
+    };
+    let reference = run(false, 1)?;
+    for workers in [1, 20] {
+        assert_eq!(reference, run(true, workers)?);
+        assert_eq!(reference, run(false, workers)?);
+    }
     Ok(())
 }
 

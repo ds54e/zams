@@ -138,16 +138,15 @@ pub(super) fn stability(
 ) -> Result<()> {
     let parameters = ac_parameters(draws.parameters);
     let correlation = draws.correlation.as_deref();
+    let tian = |hz: &[f64]| c.stb_sweep_with_workers(hz, probe, workers, &Backend::Auto);
     let metrics = if parameters.is_empty() {
-        let mut trace = lti::StabilityTrace::default();
         let mut first = [None; 3];
-        for p in c.stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)? {
-            let [_, _, _, _, unity, phase, _, gain] =
-                trace.sample(p.frequency_hz, p.return_ratio)?;
+        lti::StabilityTrace::default().batch(grid, tian, |_, row| {
+            let [_, _, _, _, unity, phase, _, gain] = row;
             for (slot, value) in first.iter_mut().zip([unity, phase, gain]) {
                 *slot = slot.or(value);
             }
-        }
+        })?;
         first.map(|v| {
             v.map(|value| StbMetric {
                 value,
@@ -157,7 +156,7 @@ pub(super) fn stability(
             })
         })
     } else {
-        let r = c.stb_mismatch(
+        let mut r = c.stb_mismatch(
             grid,
             probe,
             &parameters,
@@ -165,6 +164,15 @@ pub(super) fn stability(
             correlation,
             &Backend::Auto,
         )?;
+        // The mismatch solver unwraps from the first requested frequency.
+        // Recover whole turns from DC at its refined unity crossing, keeping
+        // the solver's local derivatives and in-band crossing selection.
+        if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
+            lti::StabilityTrace::default().batch(&[unity.value], tian, |_, row| {
+                let phase = row[3].unwrap();
+                pm.value += 360. * ((180. + phase - pm.value) / 360.).round();
+            })?;
+        }
         [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
     };
     table.columns(

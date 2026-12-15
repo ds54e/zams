@@ -1,4 +1,4 @@
-//! OSDI wire types. The 0.4 descriptor has a different stride and noise signature.
+//! OSDI wire types. Descriptor tails vary by version and exported byte stride.
 use std::ffi::{c_char, c_void};
 pub type Data = *mut c_void;
 pub const OSDI_VERSION_MAJOR_CURR: u32 = 0;
@@ -18,12 +18,20 @@ pub const JACOBIAN_ENTRY_RESIST_CONST: u32 = 1;
 pub const JACOBIAN_ENTRY_REACT_CONST: u32 = 2;
 pub const JACOBIAN_ENTRY_RESIST: u32 = 4;
 pub const JACOBIAN_ENTRY_REACT: u32 = 8;
+pub const JACOBIAN_ENTRY_RESIST_WEAK_CONST: u32 = 16;
+pub const JACOBIAN_ENTRY_REACT_WEAK_CONST: u32 = 32;
+pub const MODULEFLAG_ABSTIME: u32 = 1;
+pub const MODULEFLAG_HIDDEN_STATE: u32 = 2;
+pub const MODULEFLAG_INITIAL_STEP: u32 = 4;
+pub const MODULEFLAG_FINAL_STEP: u32 = 8;
+pub const MODULEFLAG_COMPACT: u32 = 16;
 pub const CALC_RESIST_RESIDUAL: u32 = 1;
 pub const CALC_REACT_RESIDUAL: u32 = 2;
 pub const CALC_RESIST_JACOBIAN: u32 = 4;
 pub const CALC_REACT_JACOBIAN: u32 = 8;
 pub const NOISE_TYPE_WHITE: u32 = 0;
 pub const NOISE_TYPE_FLICKER: u32 = 1;
+pub const NOISE_TYPE_TABLE: u32 = 2;
 pub const CALC_NOISE: u32 = 16;
 pub const CALC_OP: u32 = 32;
 pub const CALC_RESIST_LIM_RHS: u32 = 64;
@@ -86,6 +94,13 @@ pub struct OsdiSimInfo {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct OsdiSimInfo05 {
+    pub base: OsdiSimInfo,
+    pub dt: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub union OsdiInitErrorPayload {
     pub parameter_id: u32,
 }
@@ -103,6 +118,13 @@ pub struct OsdiInitInfo {
     pub flags: u32,
     pub num_errors: u32,
     pub errors: *mut OsdiInitError,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiInitInfo05 {
+    pub base: OsdiInitInfo,
+    pub entity_seed: u32,
 }
 
 #[repr(C)]
@@ -162,6 +184,15 @@ pub struct OsdiAbsDelayInfo {
     pub max_delay_offset: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiAbsDelay {
+    pub y_node: u32,
+    pub z_node: u32,
+    pub td_offset: u32,
+    pub maxdelay_offset: u32,
+}
+
 pub type Access = unsafe extern "C" fn(Data, Data, u32, u32) -> Data;
 pub type SetupModel = unsafe extern "C" fn(Data, Data, *mut OsdiSimParas, *mut OsdiInitInfo);
 pub type SetupInstance =
@@ -215,8 +246,25 @@ pub struct DescriptorFields<N> {
     pub load_jacobian_tran: Option<JacobianScaled>,
 }
 
-#[repr(C)]
-pub struct OsdiDescriptor04 {
+// Keep the legacy descriptor's flat public fields (including offset_of!)
+// while defining its common 0.4/0.5 prefix only once.
+macro_rules! descriptors_04 {
+    ($($fields:tt)*) => {
+        #[repr(C)]
+        pub struct OsdiDescriptor04Prefix {
+            $($fields)*
+        }
+
+        #[repr(C)]
+        pub struct OsdiDescriptor04 {
+            $($fields)*
+            pub absdelay_count: u32,
+            pub absdelay_info: *const OsdiAbsDelayInfo,
+        }
+    };
+}
+
+descriptors_04! {
     pub base: DescriptorFields<Noise04>,
     pub given_flag_model: Option<unsafe extern "C" fn(Data, u32) -> u32>,
     pub given_flag_instance: Option<unsafe extern "C" fn(Data, u32) -> u32>,
@@ -232,14 +280,82 @@ pub struct OsdiDescriptor04 {
     pub residual_nature: Data,
     pub noise_source_type: *mut u32,
     pub load_noise_params: Option<NoiseParams>,
+}
+
+#[repr(C)]
+pub struct OsdiDescriptor04Official {
+    pub prefix: OsdiDescriptor04Prefix,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct OsdiDescriptor05 {
+    pub prefix: OsdiDescriptor04Prefix,
+    pub module_flags: u32,
     pub absdelay_count: u32,
-    pub absdelay_info: *const OsdiAbsDelayInfo,
+    pub absdelays: *const OsdiAbsDelay,
+}
+
+#[repr(C)]
+pub struct OsdiDescriptor05Ext {
+    pub base: OsdiDescriptor05,
+    pub jacobian_values: Data,
+    pub accept: Option<unsafe extern "C" fn(Data, Data, *mut OsdiSimInfo)>,
+    pub transition_count: u32,
+    pub transitions: Data,
+    pub discontinuity_offset: u32,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::OsdiAbsDelayInfo;
+    use super::*;
     use std::mem::{align_of, offset_of, size_of};
+
+    macro_rules! layout {
+        ($ty:ty, $size:expr, $($field:ident: $offset:expr),+ $(,)?) => {
+            assert_eq!(size_of::<$ty>(), $size);
+            $(assert_eq!(offset_of!($ty, $field), $offset, stringify!($field));)+
+        };
+    }
+
+    #[test]
+    fn callback_info_layouts() {
+        layout!(OsdiSimInfo, 72, paras: 0, abstime: 32, prev_solve: 40,
+            prev_state: 48, next_state: 56, flags: 64);
+        layout!(OsdiSimInfo05, 80, base: 0, dt: 72);
+        layout!(OsdiInitInfo, 16, flags: 0, num_errors: 4, errors: 8);
+        layout!(OsdiInitInfo05, 24, base: 0, entity_seed: 16);
+        layout!(OsdiAbsDelay, 16, y_node: 0, z_node: 4, td_offset: 8, maxdelay_offset: 12);
+    }
+
+    #[test]
+    fn descriptor_layouts() {
+        layout!(OsdiDescriptor04Prefix, 344,
+            base: 0,
+            given_flag_model: 0xf0,
+            given_flag_instance: 0xf8,
+            num_resistive_jacobian_entries: 0x100,
+            num_reactive_jacobian_entries: 0x104,
+            write_jacobian_array_resist: 0x108,
+            write_jacobian_array_react: 0x110,
+            num_inputs: 0x118,
+            inputs: 0x120,
+            load_jacobian_with_offset_resist: 0x128,
+            load_jacobian_with_offset_react: 0x130,
+            unknown_nature: 0x138,
+            residual_nature: 0x140,
+            noise_source_type: 0x148,
+            load_noise_params: 0x150,
+        );
+        layout!(OsdiDescriptor04Official, 352, prefix: 0, flags: 0x158);
+        layout!(OsdiDescriptor04, 360, base: 0, load_noise_params: 0x150,
+            absdelay_count: 0x158, absdelay_info: 0x160);
+        layout!(OsdiDescriptor05, 360, prefix: 0, module_flags: 0x158,
+            absdelay_count: 0x15c, absdelays: 0x160);
+        layout!(OsdiDescriptor05Ext, 400, base: 0, jacobian_values: 0x168,
+            accept: 0x170, transition_count: 0x178, transitions: 0x180,
+            discontinuity_offset: 0x188);
+    }
 
     #[test]
     fn absdelay_info_matches_osdi_0_4_header() {

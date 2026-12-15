@@ -20,6 +20,619 @@ fn elaborate(src: &str) -> Result<SpiceDeck> {
 }
 
 #[test]
+fn step_ranges_reject_functions_selected_by_an_outer_step() {
+    for range in [
+        "lin param y {f(1)} 20 1",
+        "dec param y 1 {f(10)} 1",
+        "oct param y 1 8 {f(1)}",
+    ] {
+        let deck = cards(&format!(
+            ".func f(x) x
+.step param mode list 0 1
+.if mode
+.func f(x) x+10
+.else
+.func f(x) x+1
+.endif
+.step {range}
+V1 out 0 {{y}}"
+        ));
+        let err = Template::new(&deck, 0).err().expect(range).to_string();
+        assert!(
+            err.contains(".step y") && err.contains(".func f") && err.contains(".if"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn unresolved_include_arms_cannot_supply_step_defaults() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("grid.sp");
+    let overrides = ".func f(x) x+10\n.param bias=5";
+    std::fs::write(dir.0.join("override.inc"), overrides)?;
+    std::fs::write(
+        dir.0.join("corner.lib"),
+        format!(".lib tt\n{overrides}\n.endl tt"),
+    )?;
+    for guard in [
+        ".if mode\n.include override.inc",
+        ".if 0\n.elseif mode\n.inc override.inc",
+        ".if mode\n.else\n.lib corner.lib tt",
+    ] {
+        for (before, axis, after, name) in [
+            (
+                ".step param mode list 0 1",
+                "lin param y {f(1)} 20 1",
+                "",
+                ".func f",
+            ),
+            (
+                "",
+                "param y list {bias}",
+                ".step param mode list 0 1",
+                ".param bias",
+            ),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "sweep
+.param mode=0 bias=2
+.func f(x) x
+{before}
+{guard}
+.endif
+.step {axis}
+{after}
+V1 out 0 {{y}}"
+                ),
+            )?;
+            let deck = Cards::load(&path)?;
+            let err = Template::new(&deck, 0).err().expect(guard).to_string();
+            assert!(
+                err.contains(".step y") && err.contains(name) && err.contains(".if"),
+                "{err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn temperature_list_binds_guards_only_after_the_temperature_coordinate() -> Result<()> {
+    let guarded = ".func f(x) x
+.if temper > 50
+.func f(x) x+10
+.endif";
+    for axes in [
+        ".temp 0 100\n.step lin param y {f(1)} 20 1",
+        ".step param y list {f(1)}\n.temp 0 100",
+    ] {
+        let deck = cards(&format!("{guarded}\n{axes}\nV1 out 0 {{y}}"));
+        let err = Template::new(&deck, 0).err().expect(axes).to_string();
+        assert!(
+            err.contains(".step y") && err.contains(".func f") && err.contains(".if"),
+            "{err}"
+        );
+    }
+    let deck = cards(&format!(
+        "{guarded}\n.temp 0 100\n.step param y list {{f(temper)}}\nV1 out 0 {{y}}"
+    ));
+    let template = Template::new(&deck, 0)?;
+    assert_eq!(template.point_parameters(0)?["y"], 0.);
+    assert_eq!(template.point_parameters(1)?["y"], 110.);
+    Ok(())
+}
+
+#[test]
+fn later_unconditional_declarations_resolve_a_guarded_range() -> Result<()> {
+    let deck = cards(
+        ".step param mode list 0 1
+.if mode
+.func f(x) x+10
+.param bias=5
+.endif
+.func f(x) x+1
+.param bias=2
+.step lin param y {f(bias)} 4 1
+V1 out 0 {y}",
+    );
+    let template = Template::new(&deck, 0)?;
+    assert_eq!(template.point_count(), 4);
+    for (i, y) in [3., 4., 3., 4.].into_iter().enumerate() {
+        assert_eq!(template.point_parameters(i)?["y"], y);
+    }
+    Ok(())
+}
+
+#[test]
+fn forward_step_guard_cannot_supply_list_or_temperature_operands() {
+    for (axis, name) in [
+        (".step param y list {f(1)}", ".func f"),
+        (".step param y list {alias}", ".param bias"),
+        (".step lin param y 1 {bias} 1", ".param bias"),
+        (".temp {f(1)} 30", ".func f"),
+        (".temp {bias} 30", "bias"),
+    ] {
+        let deck = cards(&format!(
+            ".param mode=0 bias=2 alias={{bias+1}}
+.func f(x) x
+.if mode
+.func f(x) x+10
+.param bias=5
+.endif
+{axis}
+.step param mode list 0 1
+V1 out 0 1"
+        ));
+        let err = Template::new(&deck, 0).err().expect(axis).to_string();
+        assert!(err.contains(name) && err.contains(".if"), "{axis}: {err}");
+    }
+}
+
+#[test]
+fn later_list_prefix_cannot_fall_back_to_a_forward_guard_default() -> Result<()> {
+    for operand in ["helper(1)", "alias"] {
+        let deck = cards(&format!(
+            ".param mode=0 bias=2 alias={{bias+1}}
+.func f(x) x+2
+.func helper(x) f(x)
+.step param outer list 0 1
+.if outer
+.if mode
+.func f(x) x+10
+.param bias=5
+.endif
+.endif
+.step param y list {{{operand}}}
+.step param mode list 0 1
+V1 out 0 {{y}}"
+        ));
+        let template = Template::new(&deck, 0)?;
+        assert_eq!(template.point_parameters(0)?["y"], 3.);
+        let err = template.point_parameters(2).unwrap_err().to_string();
+        assert!(err.contains(".step y") && err.contains(".if"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_steps_keep_list_order_and_vary_the_last_range_fastest() -> Result<()> {
+    let deck = cards(
+        ".step param z list 3 1 3
+.step LIN param a 2 1 -1
+.step DEC param m 1 100 1
+V1 out 0 {z+a+m}",
+    );
+    let template = Template::new(&deck, 0)?;
+    assert_eq!(template.axes(), ["z", "a", "m"]);
+    assert_eq!(template.point_count(), 18);
+    let mut i = 0;
+    for z in [3., 1., 3.] {
+        for a in [2., 1.] {
+            for m in [1., 10., 100.] {
+                let point = template.elaborate(i, &mut BTreeSet::new())?.0;
+                let p = &point.parameters;
+                assert_eq!((p["z"], p["a"]), (z, a));
+                assert!((p["m"] - m).abs() < 1e-12);
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_steps_bind_lists_between_ranges_by_point_index() -> Result<()> {
+    let deck = cards(
+        ".step dec param rail 1 10 1
+.step param bias list {rail+1} {rail}
+.step lin param gain 1 2 1
+V1 out 0 {bias*gain}",
+    );
+    let template = Template::new(&deck, 0)?;
+    let expected = [2., 4., 1., 2., 11., 22., 10., 20.];
+    assert_eq!(template.point_count(), expected.len());
+    for i in (0..expected.len()).rev() {
+        let point = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!(
+            crate::deck::dc_source_value(&point.elements()[0].args),
+            Some(expected[i])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_steps_keep_equal_range_endpoints_as_single_points() -> Result<()> {
+    let deck = cards(
+        ".step lin param start 2 2 -1
+.step param n list 4 1
+.step dec param scale 10 10 3
+V1 out 0 {start+n*scale}",
+    );
+    let template = Template::new(&deck, 0)?;
+    assert_eq!(template.point_count(), 2);
+    for (i, voltage) in [42., 12.].into_iter().enumerate() {
+        let point = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!(
+            crate::deck::dc_source_value(&point.elements()[0].args),
+            Some(voltage)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_steps_report_empty_ranges_at_the_offending_axis() {
+    for (args, reason) in [
+        ("PARAM,x,LIST,", "empty LIST"),
+        ("lin param x", "expected START STOP INCREMENT"),
+        ("param x 1 3 -1", "increment"),
+        ("lin param x 3 1 1", "increment"),
+        ("lin param x 1 3 0", "increment"),
+        ("dec param x 10 1 1", "stop"),
+        ("oct param x 8 1 1", "stop"),
+        ("dec param x 0 10 1", "start"),
+        ("dec param x", "positive integer count"),
+        ("dec param x 1 10 0", "positive"),
+    ] {
+        let mut deck = cards(&format!(".step param z list 2 1\n.step {args}\nV1 out 0 1"));
+        deck.lines[1].source = Some(SourceLine {
+            file: Path::new("nested.sp").into(),
+            line: 7,
+        });
+        let err = Template::new(&deck, 0).err().expect(args).to_string();
+        assert!(err.starts_with("nested.sp:7: .step x"), "{err}");
+        assert!(
+            err.to_ascii_lowercase()
+                .contains(&reason.to_ascii_lowercase()),
+            "{err}"
+        );
+    }
+}
+
+fn assert_step_error(args: &str, reasons: &[&str]) {
+    let mut deck = cards(&format!(".param zero=0\n.step {args}\nV1 out 0 1"));
+    deck.lines[1].source = Some(SourceLine {
+        file: Path::new("sweep.inc").into(),
+        line: 12,
+    });
+    let err = Template::new(&deck, 0).err().expect(args).to_string();
+    assert!(err.starts_with("sweep.inc:12: .step x: "), "{args}: {err}");
+    let message = err.to_ascii_lowercase();
+    for reason in reasons {
+        assert!(message.contains(reason), "{args}: {err}");
+    }
+}
+
+#[test]
+fn step_dec_and_oct_require_positive_bounds_and_counts() {
+    for (scale, unit) in [("dec", "decade"), ("OCT", "octave")] {
+        for (range, reason) in [
+            ("10 1 1", ["start", "stop"]),
+            ("0 10 1", ["start", "positive"]),
+            ("-1 10 1", ["start", "positive"]),
+            ("1 {zero} 1", ["stop", "positive"]),
+            ("1 -10 1", ["stop", "positive"]),
+        ] {
+            assert_step_error(&format!("{scale} param x {range}"), &reason);
+        }
+        for count in ["0", "-1", "{zero}", "1.5"] {
+            assert_step_error(
+                &format!("{scale} param x 1 10 {count}"),
+                &[&format!("points per {unit} must be a positive integer")],
+            );
+        }
+    }
+}
+
+#[test]
+fn step_lin_rejects_zero_increment_even_at_equal_bounds() {
+    for args in ["lin param x 0 1 0", "lin x 2 2 -0", "param x 2 1 {zero}"] {
+        assert_step_error(args, &["nonzero increment"]);
+    }
+}
+
+#[test]
+fn step_list_requires_a_value() {
+    for args in ["param x list", "x LIST , ,", "PARAM,x,LIST,"] {
+        assert_step_error(args, &["empty list"]);
+    }
+}
+
+#[test]
+fn step_ranges_and_lists_preserve_point_order() -> Result<()> {
+    for (args, expected) in [
+        ("dec param x 1 100 1", [1., 10., 100.]),
+        ("oct param x 1 4 1", [1., 2., 4.]),
+        ("lin param x -1 1 1", [-1., 0., 1.]),
+        ("lin param x 1 -1 -1", [1., 0., -1.]),
+        ("param x list 2 0 2", [2., 0., 2.]),
+    ] {
+        let deck = cards(&format!(".step {args}\nV1 out 0 {{x}}"));
+        let template = Template::new(&deck, 0)?;
+        assert_eq!(template.point_count(), expected.len(), "{args}");
+        for (i, value) in expected.into_iter().enumerate() {
+            let x = template.point_parameters(i)?["x"];
+            assert!((x - value).abs() < 1e-12, "{args}: point {i} was {x}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_lists_distinguish_bare_parameters_from_source_steps() -> Result<()> {
+    for (name, source, expected) in [
+        ("vdd", "", [1., 2.]),
+        ("ibias", "", [1., 2.]),
+        ("vdd", "VDD rail 0 0", [4.5, 4.5]),
+        ("ibias", "IBIAS rail 0 0", [4.5, 4.5]),
+    ] {
+        let deck = cards(&format!(
+            ".param {name}=9
+.step {name} list 2 4
+.step param bias list {{{name}/2}}
+V1 out 0 {{bias}}
+{source}"
+        ));
+        let template = Template::new(&deck, 0)?;
+        assert_eq!(template.point_count(), 2);
+        for (i, bias) in expected.into_iter().enumerate() {
+            let point = template.elaborate(i, &mut BTreeSet::new())?.0;
+            assert_eq!(point.parameters["bias"], bias, "{name} {source}");
+            assert_eq!(
+                crate::deck::dc_source_value(&point.elements()[0].args),
+                Some(bias)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_lists_follow_deferred_bare_steps() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("nested.sp");
+    std::fs::write(dir.0.join("model.inc"), ".model diode d")?;
+    std::fs::write(
+        dir.0.join("supply.lib"),
+        ".lib tt
+VDD rail 0 0
+.endl tt",
+    )?;
+    for (outer, guard, expected) in [
+        ("", ".if 0\nVDD rail 0 0\n.endif", vec![1., 2.]),
+        ("", ".if 1\n.include model.inc\n.endif", vec![1., 2.]),
+        (
+            ".step param enable list 0 1",
+            ".if enable\n.lib supply.lib tt\n.endif",
+            vec![1., 2., 4.5, 4.5],
+        ),
+        (
+            ".step temp list 25 85",
+            ".if temper>50\nVDD rail 0 0\n.endif",
+            vec![1., 2., 4.5, 4.5],
+        ),
+    ] {
+        std::fs::write(
+            &path,
+            format!(
+                "deferred step
+.param vdd=9
+{outer}
+.step vdd list 2 4
+.step param bias list {{vdd/2}}
+V1 out 0 {{bias}}
+{guard}
+.end"
+            ),
+        )?;
+        let deck = Cards::load(&path)?;
+        let template = Template::new(&deck, 0)?;
+        assert_eq!(template.point_count(), expected.len());
+        for (i, bias) in expected.into_iter().enumerate() {
+            let point = template.elaborate(i, &mut BTreeSet::new())?.0;
+            assert_eq!(point.parameters["bias"], bias, "{guard} at {i}");
+            assert_eq!(
+                crate::deck::dc_source_value(&point.elements()[0].args),
+                Some(bias)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hb_fund_specializes_series_resistors_only_for_simulation() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("series.sp");
+    std::fs::write(
+        &path,
+        "series loss
+V1 in 0 pulse(0 1 0 1u 1u 498u 1m)
+Rs in out 0.25
+Rload out 0 1k
+.end",
+    )?;
+    let flags = BTreeMap::from([("--fund".into(), "1k".into())]);
+    let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some("hb"))?;
+    let template = Template::new(&cards, 0)?;
+    let mut inputs = BTreeSet::new();
+    let (deck, extra, ..) = template.elaborate(0, &mut inputs)?;
+    assert!(matches!(
+        &extra[..],
+        [(
+            Extra::Linear {
+                voltage: true,
+                gain: 0.25,
+                ..
+            },
+            _
+        )]
+    ));
+    assert!(!deck.elements().iter().any(|e| e.name == "rs"));
+    let reference = template.reference_at(0, &cards, &mut inputs, None)?;
+    assert!(reference
+        .iter()
+        .any(|line| line.text.eq_ignore_ascii_case("Rs in out 0.25")));
+    Ok(())
+}
+
+#[test]
+fn large_corner_table_preserves_observers_and_lexical_references() -> Result<()> {
+    let mut src = String::from(
+        ".param gain=agauss(2,0.01,1) cap=1p\n\
+         .subckt load p\nC1 p 0 {CAP*Gain}\n.ends\nX1 a load\nV1 a 0 1",
+    );
+    let small = cards(&src);
+    for i in 0..128 {
+        write!(src, "\n.param corner_{i}={{gain+{i}}}")?;
+    }
+    let large = cards(&src);
+    let small = Template::new(&small, 8732)?;
+    let large = Template::new(&large, 8732)?;
+    for run in 0..4 {
+        let expected = small.elaborate_run(0, run, &mut BTreeSet::new())?.0;
+        let actual = large.elaborate_run(0, run, &mut BTreeSet::new())?.0;
+        for (k, v) in &expected.parameters {
+            assert_eq!(actual.parameters[k].to_bits(), v.to_bits());
+        }
+        for i in 0..128 {
+            assert_eq!(
+                actual.parameters[&format!("corner_{i}")].to_bits(),
+                (expected.parameters["gain"] + f64::from(i)).to_bits()
+            );
+        }
+        assert_eq!(actual.elements().len(), expected.elements().len());
+        for (a, b) in actual.elements().iter().zip(expected.elements()) {
+            assert_eq!(a.args, b.args);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_noise_declarations_are_duplicates() {
+    let dotted = ".noise V(a) V1 lin 1 1k 1k";
+    let bare = "NoIsE V(b) V1 lin 1 1k 1k";
+    for (first, second) in [(dotted, bare), (bare, dotted)] {
+        for src in [
+            format!("{first}\n{second}"),
+            format!("{first}\n.if 1\n{second}\n.endif"),
+        ] {
+            let err = elaborate(&src).expect_err("accepted two noise sweeps");
+            assert!(err.to_string().contains("multiple .noise"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn model_card_parentheses_preserve_expressions_and_continuations() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("models.sp");
+    std::fs::write(
+        &path,
+        "models
+.param base=50
+.model junction D(IS=1p,
++ RS=(2 + 3))
+.MODEL fet NMOS (
++ LEVEL = {base + (2 * 2)}
++ VTH0 = max(0.4, 0.5) )
+.model native mos4 ( label=\"a)b\" )
+.end",
+    )?;
+    let input = Cards::load(&path)?;
+    let deck = Template::new(&input, 0)?
+        .elaborate(0, &mut BTreeSet::new())?
+        .0;
+    assert_eq!(deck.models["fet"].model_type, "bsim4_ecl");
+    assert!(deck.models["fet"].numeric.contains(&("vth0".into(), 0.5)));
+    assert_eq!(
+        deck.models["junction"].numeric,
+        [("is".into(), 1e-12), ("rs".into(), 5.)]
+    );
+    assert_eq!(
+        deck.models["native"].strings,
+        [("label".into(), "a)b".into())]
+    );
+    Ok(())
+}
+
+#[test]
+fn model_card_duplicate_parameters_are_case_insensitive_and_local() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("duplicate.sp");
+    for (body, key) in [
+        ("D(IS=1p\n+ is = 2p)", "is"),
+        ("mos4 vth0 1 VTH0=2", "vth0"),
+        ("NMOS(level=54 LEVEL=14)", "level"),
+        ("NMOS level=54 vth0={missing} VTH0=2", "vth0"),
+    ] {
+        std::fs::write(&path, format!("models\n.model m {body}\n.end"))?;
+        let input = Cards::load(&path)?;
+        let routed = Template::new(&input, 0)
+            .and_then(|t| t.elaborate(0, &mut BTreeSet::new()).map(|v| v.0));
+        for result in [routed, parse_spice_cards(&input)] {
+            let err = result.expect_err(body).to_string();
+            assert!(
+                err.contains("duplicate.sp:2")
+                    && err.contains(&format!("duplicate model parameter {key}")),
+                "{err}"
+            );
+        }
+    }
+    elaborate(".model a d(is=1p)\n.model b d(is=2p)\n.if 0\n.model c d(is=1p is=2p)\n.endif")?;
+    Ok(())
+}
+
+#[test]
+fn model_card_rejects_malformed_headers_and_parameter_lists() {
+    for (card, reason) in [
+        (".model", "missing model name"),
+        (".model m", "missing model type"),
+        (".model m (is=1p)", "missing model type"),
+        (".model m level=54", "missing model type"),
+        (".model m level = 54", "missing model type"),
+        (".model m D(is=1p", "unclosed"),
+        (".model m D is=1p)", "unmatched"),
+        (".model m nmos(level=54 vth0=(1+2)", "unclosed"),
+        (".model m nmos(level=54))", "unmatched"),
+        (".model m D(is=)", "value"),
+    ] {
+        for result in [elaborate(card), parse_spice_cards(&cards(card))] {
+            let err = result.expect_err(card).to_string();
+            assert!(
+                err.contains(".model") && err.contains(reason),
+                "{card}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn model_card_level_requires_a_resolved_numeric_expression() -> Result<()> {
+    for kind in ["nmos", "D", "mos4"] {
+        for expr in ["unknown", "{unknown + 1}", "'unknown'"] {
+            let card = format!(".model m {kind}(LeVeL={expr})");
+            for result in [elaborate(&card), parse_spice_cards(&cards(&card))] {
+                let err = result.expect_err(&card).to_string();
+                assert!(
+                    err.contains("level") && err.contains("unknown"),
+                    "{card}: {err}"
+                );
+            }
+        }
+    }
+    let deck = elaborate(".param lv=1\n.model m nmos(level=lv)")?;
+    assert_eq!(deck.models["m"].model_type, "nmos");
+    assert_eq!(deck.models["m"].numeric, [("level".into(), 1.)]);
+    Ok(())
+}
+
+#[test]
 fn foundry_levels_preserve_polarity_and_native_models() {
     for (level, target, kinds) in [
         ("14", "bsim4_ecl", ["NMOS", "PMOS"]),
@@ -399,6 +1012,7 @@ M1 d g s b m l=.5 w=.5";
 
 fn sky130_library_cards(root: &Path) -> Result<Cards> {
     let mut deck = cards(".options scale=1u\nXn d g 0 0 sky130_fd_pr__nfet_01v8 l=0.15 w=1\nXp d g v v sky130_fd_pr__pfet_01v8 l=0.15 w=1");
+    let mut cache = IncludeCache::default();
     let mut include = |path: String| -> Result<()> {
         let card = SpiceLine {
             text: format!(".include {path}"),
@@ -407,7 +1021,7 @@ fn sky130_library_cards(root: &Path) -> Result<Cards> {
                 line: 1,
             }),
         };
-        deck.lines.extend(Cards::included(&card)?.lines);
+        deck.lines.extend_from_slice(&cache.load(&card)?.lines);
         Ok(())
     };
     include("models/parameters/lod.spice".into())?;
@@ -493,6 +1107,275 @@ fn sky130_288_bin_elaborated_size() -> Result<()> {
     if let Some(root) = crate::env_compat::SKY130_MODELS.get() {
         check_elaborated_size(sky130_library_cards(Path::new(&root))?)?;
     }
+    Ok(())
+}
+
+#[test]
+fn option_flags_use_the_last_setting_across_mixed_case_cards() -> Result<()> {
+    for (last, expected) in [
+        ("TrAnNoIsE_FlIcKeR", true),
+        ("TRAnnoise_Flicker=OfF", false),
+        ("trannoise_flicker=TrUe", true),
+        ("trannoise_flicker=FaLsE", false),
+    ] {
+        let input = cards(&format!(
+            ".OpTiOn TrAnNoIsE_FmAx=1Meg trannoise_flicker=off
+.oPtIoNs TRAnnoise_flicker, {last} MeThOd=GeAr
+R1 out 0 1k"
+        ));
+        let flags = BTreeMap::new();
+        let deck =
+            crate::deck::DeckPlan::new(&input, &flags, None)?.point(0, &Default::default())?;
+        assert_eq!(deck.flicker_enabled(&flags)?, expected);
+        assert_eq!(deck.options["method"], "GeAr");
+        assert_eq!(deck.options.len(), 3);
+    }
+    Ok(())
+}
+
+#[test]
+fn savecurrents_uses_the_last_active_boolean_in_both_readers() -> Result<()> {
+    for (setting, enabled) in [
+        ("", true),
+        ("=TrUe", true),
+        ("=FaLsE", false),
+        (" = On", true),
+        ("=off", false),
+        ("=YeS", true),
+        ("=no", false),
+        ("=1", true),
+        ("=0", false),
+    ] {
+        let src = format!(
+            ".option savecurrents={}\n.OpTiOnS MeThOd=GeAr, SaVeCuRrEnTs{setting}\nR1 a 0 1k",
+            !enabled
+        );
+        for deck in [elaborate(&src)?, parse_spice_cards(&cards(&src))?] {
+            assert_eq!(deck.options["savecurrents"], enabled.to_string());
+            assert_eq!(deck.options["method"], "GeAr");
+        }
+    }
+    let deck = elaborate(".option savecurrents\n.if 0\n.option savecurrents=bad\n.endif")?;
+    assert_eq!(deck.options["savecurrents"], "true");
+    Ok(())
+}
+
+#[test]
+fn savecurrents_only_registers_named_branches_in_public_name_order() -> Result<()> {
+    let input = cards(
+        ".option savecurrents switch=branch
+VZ in 0 1
+R1 out 0 1k
+I1 in 0 1m
+Eamp drive 0 in 0 2
+S1 drive out in 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5)
+.subckt stage p
+Vsense p mid 0
+Rload mid 0 1k
+.ends
+X1 out stage",
+    );
+    let flags = BTreeMap::new();
+    let deck = crate::deck::DeckPlan::new(&input, &flags, None)?.point(0, &Default::default())?;
+    let circuit = deck.circuit()?;
+    let probes = deck.saved_currents(&circuit);
+    assert_eq!(
+        probes
+            .iter()
+            .map(|(p, _)| p.to_string())
+            .collect::<Vec<_>>(),
+        ["i(eamp)", "i(s1)", "i(vz)", "i(x1.vsense)"]
+    );
+    for (probe, node) in probes {
+        assert_eq!(deck.resolve(&probe, &circuit)?, node);
+    }
+    Ok(())
+}
+
+#[test]
+fn maxord_selects_the_transient_method_in_both_spice_readers() -> Result<()> {
+    use zams_solve::Method::{BackwardEuler, Gear2, SpiceTrap, TrBdf2};
+
+    for (options, expected) in [
+        ("", SpiceTrap),
+        (".options maxord=1", BackwardEuler),
+        (".options maxord=2", SpiceTrap),
+        (".OPTION MeThOd=TrAp, MaXoRd = 1", BackwardEuler),
+        (".options method=gear maxord=1", BackwardEuler),
+        (".options maxord=1 method=BDF", BackwardEuler),
+        (".options method=trap maxord=2", SpiceTrap),
+        (".OPTIONS MAXORD=2 METHOD=GEAR", Gear2),
+        (".options method=BdF maxord=2", Gear2),
+        (".options method=gear", Gear2),
+        (".options method=trbdf2", TrBdf2),
+        (".option maxord=3 method=bdf\n.options MAXORD=2", Gear2),
+    ] {
+        let src = format!("R1 n 0 1k\n{options}\n.tran 1u 5u");
+        for deck in [elaborate(&src)?, parse_spice_cards(&cards(&src))?] {
+            assert_eq!(deck.transient_config()?.method, expected, "{options}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn maxord_diagnostics_report_the_final_value_in_option_order() {
+    let err = elaborate(".option Zed maxord=1\n.options MaXoRd=1.5 alpha")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "invalid SPICE options\nwarning: unknown .options name alpha\ninvalid .options maxord=1.5: expected an integer (1 or 2)\nwarning: unknown .options name zed"
+    );
+}
+
+#[test]
+fn option_warnings_list_each_active_unknown_name_once_in_name_order() {
+    let options = ".OpTiOn Zed aLPha=1 reLToL=1m
+.OPTIONS ALPHA, zEd=2, ReLtOl=2m";
+    for src in [
+        options.to_owned(),
+        format!(".if 0\n.option Hidden\n.endif\n{options}"),
+    ] {
+        let err = elaborate(&src).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid SPICE options\nwarning: unknown .options name alpha\nwarning: unknown .options name zed"
+        );
+    }
+}
+
+#[test]
+fn option_warnings_keep_specific_diagnostics_for_unsupported_settings() {
+    let err = elaborate(".OPTION Bogus RsErIeS=2 TrAnNoIsE_FmX=3\n.options RSERIES=1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("warning: unknown .options name bogus"));
+    assert_eq!(err.matches("unknown .options name rseries").count(), 1);
+    assert!(err.contains("resistor in series"));
+    assert!(err.contains("unsupported transient noise option trannoise_fmx"));
+}
+
+#[test]
+fn option_flags_survive_extraction_of_repeated_temperature_assignments() -> Result<()> {
+    let deck = elaborate(
+        ".OpTiOnS TeMp=10,TrAnNoIsE_FlIcKeR,TEMP = max (20, 30),tNoM=25
+.OpTiOn TNom=35 TrAnNoIsE_FmAx=1Meg
+R1 out 0 {temper}",
+    )?;
+    assert_eq!(deck.options["temp"].parse::<f64>()?, 30.);
+    assert_eq!(deck.options["tnom"].parse::<f64>()?, 35.);
+    assert_eq!(deck.options["trannoise_flicker"], "true");
+    Ok(())
+}
+
+#[test]
+fn temperature_directives_report_invalid_values_at_the_card() {
+    for (directive, reason) in [
+        (".temp -273.15", "-273.15"),
+        (".temp -300", "absolute zero"),
+        (".temp 25 -273.15 80", "absolute zero"),
+        (".temp NaN", "finite"),
+        (".temp 20 +inf", "finite"),
+        (".temp {1/0}", "finite"),
+        (".temp 25 {sqrt(-1)}", "finite"),
+        (".temp", "at least one"),
+        (".TEMP , ,", "at least one"),
+        (".step temp list 25 -300", "absolute zero"),
+        (".step param temp list -273.15", "absolute zero"),
+        (".step lin temp 25 -273.15 -10", "absolute zero"),
+        (".step temp list -Inf", "finite"),
+        (".step temp list 0 1e999", "finite"),
+        (".step temp list 0 {1/0}", "finite"),
+        (".step temp list", "at least one"),
+        (".STEP PARAM TEMP LIST ,", "at least one"),
+    ] {
+        let mut input = cards(&format!("R1 a 0 1k\n{directive}"));
+        input.lines[1].source = Some(SourceLine {
+            file: Path::new("corners.inc").into(),
+            line: 7,
+        });
+        let err = Template::new(&input, 0)
+            .and_then(|t| t.elaborate(0, &mut BTreeSet::new()))
+            .err()
+            .expect(directive)
+            .to_string();
+        let cmd = directive
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            err.starts_with(&format!("corners.inc:7: {cmd}")),
+            "{directive}: {err}"
+        );
+        assert!(err.contains(reason), "{directive}: {err}");
+    }
+}
+
+#[test]
+fn only_selected_temperature_cards_are_validated() -> Result<()> {
+    for active in [0, 1] {
+        let mut input = cards(&format!(".if {active}\n.temp\n.else\n.temp 25\n.endif"));
+        input.lines[1].source = Some(SourceLine {
+            file: Path::new("guard.sp").into(),
+            line: 2,
+        });
+        let template = Template::new(&input, 0)?;
+        let point = template.elaborate(0, &mut BTreeSet::new());
+        if active == 0 {
+            assert_eq!(point?.0.options["temp"].parse::<f64>()?, 25.);
+        } else {
+            let err = point.err().expect("empty .temp").to_string();
+            assert!(err.starts_with("guard.sp:2: .temp"), "{err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn temperature_expressions_are_checked_at_each_point_before_devices() -> Result<()> {
+    for directive in [".temp {cold}", ".step temp list {cold}"] {
+        let mut input = cards(&format!(
+            ".step param cold list 25 -273.15\nR1 a 0 1k tc1=.01\n{directive}"
+        ));
+        input.lines[2].source = Some(SourceLine {
+            file: Path::new("corners.sp").into(),
+            line: 9,
+        });
+        let template = Template::new(&input, 0)?;
+        template.elaborate(0, &mut BTreeSet::new())?;
+        let err = template
+            .elaborate(1, &mut BTreeSet::new())
+            .err()
+            .expect(directive)
+            .to_string();
+        assert!(err.starts_with("corners.sp:9:"), "{directive}: {err}");
+        assert!(err.contains("absolute zero"), "{directive}: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn temperature_sweeps_preserve_cold_corners_and_repeated_values() -> Result<()> {
+    for directive in [".temp", ".step temp list"] {
+        let input = cards(&format!("{directive} -273.149999 -40 0 85 -40\nR1 a 0 1k"));
+        let template = Template::new(&input, 0)?;
+        let expected = [-273.149999, -40., 0., 85., -40.];
+        assert_eq!(template.point_count(), expected.len());
+        for (i, temp) in expected.into_iter().enumerate() {
+            let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+            assert_eq!(deck.options["temp"].parse::<f64>()?, temp);
+        }
+    }
+    let input = cards(".step temp 100 -200 -300\nR1 a 0 1k");
+    let template = Template::new(&input, 0)?;
+    assert_eq!(template.point_count(), 2);
+    assert_eq!(
+        template.elaborate(1, &mut BTreeSet::new())?.0.options["temp"].parse::<f64>()?,
+        -200.
+    );
     Ok(())
 }
 
@@ -587,6 +1470,21 @@ fn passives_reject_zero_and_negative_temperature_factors() {
         let err = elaborate(&src).err().unwrap().to_string();
         assert!(err.contains("TC1/TC2") && err.contains("positive"), "{err}");
     }
+}
+
+#[test]
+fn direct_bin_selection_does_not_require_a_loaded_descriptor() -> Result<()> {
+    let input = cards(
+        ".model n.1 mos4 wmin=0 wmax=1 lmin=0 lmax=2
+.model n.2 mos4 wmin=1 wmax=2 lmin=0 lmax=2
+M1 d g 0 0 n w=1 l=1",
+    );
+    let (mut deck, _, _, _, _, router, ..) =
+        Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
+    router.bind(&mut deck, &[])?;
+    assert_eq!(deck.elements()[0].args[0], "n%2e2");
+    assert!(deck.models["n%2e2"].numeric.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -691,6 +1589,160 @@ V3 e 0 DC sin(0 -1) AC 1
     assert_eq!(elements[2].args[0].parse::<f64>()?, (-1_f64).sin());
     assert_eq!(elements[3].args[0].parse::<f64>()?, (-0.001_f64).exp());
     assert_eq!(elements[4].args[0].parse::<f64>()?, (-1_f64).sin());
+    Ok(())
+}
+
+#[test]
+fn invalid_waveform_timing_identifies_the_card_and_parameter() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("timing.sp");
+    for (wave, reason) in [
+        ("PULSE(0 1 0 {-dt} 1 2 4)", "rise time"),
+        ("PULSE(0 1 0 1 -1 2 4)", "fall time"),
+        ("PULSE(0 1 0 1 1 2 0)", "period (PER) must be positive"),
+        ("PULSE(0 1 0 1 1 2 -4)", "period (PER) must be positive"),
+        ("PULSE(0 1 0 1 1 5 4)", "pulse width (PW)"),
+        ("PULSE(0 1 0 1 1 -1 4)", "pulse width (PW)"),
+        (
+            "PULSE(0 1 0 0 0 3 4)",
+            "rise time + pulse width + fall time",
+        ),
+        ("PULSE(0 1 -1 1 1 2 4)", "delay"),
+        ("EXP(0 1 1 -1)", "rise time constant"),
+        ("EXP(0 1 1 1 2 {-dt})", "fall time constant"),
+        ("EXP(0 1 2 1 1)", "delay"),
+        ("SIN(0 1 -1)", "frequency"),
+        ("SIN(0 1 1 -1)", "delay"),
+        ("SFFM(0 1 2 1 1 -1)", "delay"),
+    ] {
+        std::fs::write(
+            &path,
+            format!("timing\n.param dt=1\nIbad 0 x {wave} AC 1\n.tran 1 10\n.end"),
+        )?;
+        let cards = Cards::load(&path)?;
+        let point = Template::new(&cards, 0)?
+            .elaborate(0, &mut BTreeSet::new())
+            .map(|p| p.0);
+        for result in [point, parse_spice_file(&path)] {
+            let error = result.unwrap_err().to_string();
+            for part in [
+                "timing.sp:3:",
+                "ibad",
+                wave.split_once('(').unwrap().0,
+                reason,
+            ] {
+                assert!(error.contains(part), "{wave}: {error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nonfinite_waveform_expressions_keep_their_source_location() -> Result<()> {
+    for wave in [
+        "PULSE(0 1 0 1 1 2 {1e308*10})",
+        "PULSE(0 1 0 NaN 1 2 4)",
+        "SIN(0 {1/0} 1)",
+        "SIN(0 1 Inf)",
+        "EXP(0 1 1 {sqrt(-1)})",
+        "SFFM(0 1 1 1 1 0 0 {exp(1000)})",
+        "SFFM(0 1 1 1 1 0 0 -Inf)",
+    ] {
+        let mut input = cards(&format!("Vbad x 0 {wave}\n.tran .1 10"));
+        input.lines[0].source = Some(SourceLine {
+            file: Path::new("drive.inc").into(),
+            line: 7,
+        });
+        let error = Template::new(&input, 0)?
+            .elaborate(0, &mut BTreeSet::new())
+            .err()
+            .unwrap()
+            .to_string()
+            .to_ascii_lowercase();
+        for part in ["drive.inc:7:", "vbad", "non-finite"] {
+            assert!(error.contains(part), "{wave}: {error}");
+        }
+    }
+    // The expression itself is finite, but scaling the current overflows.
+    let err = elaborate("Ibad 0 x SIN(0 1e308 1) m=2")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        (err.contains("parameter 2") || err.contains("scaled source"))
+            && err.contains("non-finite"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn waveform_defaults_match_explicit_fields_at_and_between_edges() -> Result<()> {
+    let deck = elaborate(
+        "Vp p 0 PULSE(-1V 3V .25 0 0 .25 .5) AC 2
+Vpe pe 0 PULSE(-1 3 .25 .125 .125 .25 .5)
+Vs s 0 SIN(1 -2)
+Vse se 0 SIN(1 -2 .5 0 0 0)
+Ve e 0 EXP(1 -2)
+Vee ee 0 EXP(1 -2 .125 .125 .25 .125)
+Vf f 0 SFFM(1 -2)
+Vfe fe 0 SFFM(1 -2 2.5 90 250 0 0 0)
+.tran .125 2",
+    )?;
+    assert_eq!(deck.ac_polar(0), Some((2., 0.)));
+    let circuit = unsafe { deck.build_circuit()? };
+    let node = |name| circuit.node(name).unwrap().0;
+    for t in [
+        0., 0.125, 0.1875, 0.25, 0.3125, 0.375, 0.5, 0.625, 0.6875, 0.75, 1.3125,
+    ] {
+        let x = circuit.dc(t, &Default::default())?;
+        for (short, full) in [("p", "pe"), ("s", "se"), ("e", "ee"), ("f", "fe")] {
+            assert_eq!(x[node(short)], x[node(full)], "{short} at {t}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn analytic_sources_keep_phases_delays_and_scaled_levels() -> Result<()> {
+    let deck = elaborate(
+        ".param delay=.125
+Vs s 0 SIN(2 3 1 {delay} 2 45)
+Ve e 0 EXP(1 3 .125 .125 .25 .5)
+If 0 f SFFM(1 1.5 4 .5 1 {delay} 45 30) m=2
+Rf f 0 1
+.tran .01 1",
+    )?;
+    let circuit = unsafe { deck.build_circuit()? };
+    let node = |name| circuit.node(name).unwrap().0;
+    assert_eq!(circuit.dc(0., &Default::default())?[node("f")], 0.);
+    let x = circuit.dc(0.25, &Default::default())?;
+    assert_eq!(x[node("s")], 2. + 3. * (-0.25_f64).exp());
+    assert_eq!(x[node("e")], 1. - 2. * (-1_f64).exp_m1());
+    let phase = std::f64::consts::PI + 30_f64.to_radians() + 0.5;
+    assert_eq!(x[node("f")], 2. + 3. * phase.sin());
+    Ok(())
+}
+
+#[test]
+fn pulse_checks_use_each_selected_sweep_point_and_allow_roundoff() -> Result<()> {
+    let input = cards(
+        ".step param pw list .1 .4
+.if 0
+Vbad x 0 PULSE(0 1 0 -1 0 1 0)
+.endif
+V1 x 0 PULSE(0 1 0 .1 .1 {pw} .3)
+.tran .01 1",
+    );
+    let template = Template::new(&input, 0)?;
+    let deck = template.elaborate(0, &mut BTreeSet::new())?.0;
+    let circuit = unsafe { deck.build_circuit()? };
+    let x = circuit.node("x").unwrap().0;
+    for (t, expected) in [(0., 0.), (0.05, 0.5), (0.1, 1.), (0.2, 1.), (0.3, 0.)] {
+        assert_eq!(circuit.dc(t, &Default::default())?[x], expected);
+    }
+    let err = template.elaborate(1, &mut BTreeSet::new()).err().unwrap();
+    assert!(err.to_string().contains("pulse width"), "{err}");
     Ok(())
 }
 
@@ -1010,6 +2062,145 @@ fn reference_capacitor_cards_preserve_modeled_and_scalar_initial_voltages() -> R
 }
 
 #[test]
+fn global_cards_accumulate_case_insensitively_in_any_order() -> Result<()> {
+    for (first, last) in [
+        (".GLOBAL V.DD Bias", ".gLoBaL bIAS ReF"),
+        (".global REF bias", ".GLOBAL BIAS v.dd"),
+    ] {
+        let deck = elaborate(&format!(
+            "{first}
+.subckt load p
+R1 V.dd biAS 1k
+R2 ref local 2k
+R3 local p 3k
+.ends
+X.A a load
+Xb b load
+{last}"
+        ))?;
+        let [a, b, c, d, e, f] = deck.elements() else {
+            panic!("expected two loads")
+        };
+        assert_eq!(a.nodes, ["v%2edd", "bias"]);
+        assert_eq!(d.nodes, a.nodes);
+        assert_eq!(b.nodes, ["ref", "x%2ea.local"]);
+        assert_eq!(c.nodes, ["x%2ea.local", "a"]);
+        assert_eq!(e.nodes, ["ref", "xb.local"]);
+        assert_eq!(f.nodes, ["xb.local", "b"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn global_ground_aliases_always_bind_to_zero() -> Result<()> {
+    for aliases in ["0", "GnD", "0 GND gnd"] {
+        let deck = elaborate(&format!(
+            ".global {aliases} VSS
+.subckt load p
+R1 vss Gnd 1k
+R2 vss p 2k
+R3 vss 0 3k
+.ends
+X1 GND load"
+        ))?;
+        assert_eq!(deck.elements().len(), 3);
+        for resistor in deck.elements() {
+            assert_eq!(resistor.nodes, ["vss", "0"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn global_shadowing_is_local_to_the_explicit_port() -> Result<()> {
+    let deck = elaborate(
+        ".subckt leaf p
+Rleaf p VDD 1k
+.ends
+.subckt cell Vdd
+Rcell vDD GND 2k
+Xinner VDD leaf
+.ends
+Xa a cell
+Xb b cell
+.GLOBAL vdd",
+    )?;
+    let [a, inner_a, b, inner_b] = deck.elements() else {
+        panic!("expected two cells with nested loads")
+    };
+    assert_eq!(a.nodes, ["a", "0"]);
+    assert_eq!(inner_a.nodes, ["a", "vdd"]);
+    assert_eq!(b.nodes, ["b", "0"]);
+    assert_eq!(inner_b.nodes, ["b", "vdd"]);
+    Ok(())
+}
+
+#[test]
+fn global_declaration_cannot_override_extracted_pin_ownership() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("pins.dspf");
+    std::fs::write(
+        &path,
+        "*|NET rail 0\n*|I (tap X1.R1 p I 0 0 0)\nRw rail tap 100\n",
+    )?;
+    let network = Arc::new(crate::rc::Network::load(&path)?);
+    let input = cards(".subckt load RAIL\nR1 rail 0 1k\n.ends\nX1 other load\n.global Rail");
+    let template = Template::with_pins(&input, 0, Some(network), DrawKey::default())?;
+    let err = template
+        .elaborate(0, &mut BTreeSet::new())
+        .map(|deck| deck.0)
+        .expect_err("extraction bypassed the explicit port");
+    assert!(
+        err.to_string()
+            .contains("belongs to rail, deck connects other"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn global_dotted_probes_fold_case_before_resolving_paths() {
+    let globals = global_nodes(&cards(".GLOBAL V.DD Gnd\n.global 0 V.SS v.dd").lines);
+    assert_eq!(globals, BTreeSet::from(["v.dd".into(), "v.ss".into()]));
+    let scope = Scope {
+        path: "x1".into(),
+        ports: BTreeMap::from([("v.dd".into(), ScopedName::flat("in%2ea"))]),
+        ..Default::default()
+    };
+    assert_eq!(scope.probe_node("V.Dd", &globals), "in%2ea");
+    assert_eq!(scope.probe_node("V.SS", &globals), "v%2ess");
+    assert_eq!(scope.probe_node("X2.Mid", &globals), "x1.x2.mid");
+}
+
+#[test]
+fn global_shadowing_applies_to_scoped_startup_directives() -> Result<()> {
+    let input = cards(
+        ".global 0 GND V.DD
+.subckt cell v.dd
+.ic V(V.DD)=1
+.nodeset V(v.dd)=1 V(bias)=2
+.ends
+X1 out.a cell
+X2 out.b cell
+.gLOBAL BIAS
+.ic V(v.dd)=3",
+    );
+    let (deck, extra, ..) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
+    assert_eq!(deck.ic["out%2ea"], 1.);
+    assert_eq!(deck.ic["out%2eb"], 1.);
+    assert_eq!(deck.ic["v%2edd"], 3.);
+    let guesses: Vec<_> = extra
+        .iter()
+        .filter_map(|(device, _)| match device {
+            Extra::Nodeset(name, _) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(guesses, ["out%2ea", "bias", "out%2eb"]);
+    Ok(())
+}
+
+#[test]
 fn supplied_global_cards_keep_dollar_identifiers_and_local_nodes() -> Result<()> {
     for prefix in ["", ".if (1)\n.endif\n"] {
         let deck = elaborate(&format!(
@@ -1027,6 +2218,298 @@ X1 output div"
         assert_eq!(a.nodes, ["vdd", "x1.bias"]);
         assert_eq!(b.nodes, ["x1.bias", "output"]);
         assert_eq!(c.nodes, ["output", "rail$1"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn passive_model_library_uses_scoped_sheet_parameters_and_final_scale() -> Result<()> {
+    let temp = crate::Scratch::new()?;
+    std::fs::write(
+        temp.0.join("process.lib"),
+        ".lib tt
+.param sheet=100
+.model unused R(rsh={undefined})
+.model film R(RSH={sheet}
++ DW=0.5u DL=1u)
+.subckt strip a sheet=4
+R1 a 0 film L={sheet} W=2
+.ends
+.endl tt",
+    )?;
+    let path = temp.0.join("deck.sp");
+    std::fs::write(
+        &path,
+        "* strips\n.lib process.lib TT\nX1 a strip\nX2 b strip sheet=7\n.options scale=1u",
+    )?;
+    let input = Cards::load(&path)?;
+    let deck = Template::new(&input, 0)?
+        .elaborate(0, &mut BTreeSet::new())?
+        .0;
+    assert_eq!(deck.elements().len(), 2);
+    for (r, expected) in deck.elements().iter().zip([200., 400.]) {
+        assert_eq!(r.args.len(), 1);
+        assert!((crate::expr::scalar(&r.args[0])? - expected).abs() < 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn passive_model_resistor_coefficients_follow_temperature_sweep() -> Result<()> {
+    for nominal in ["tnom", "tref"] {
+        let input = cards(&format!(
+            ".step temp list 20 30
+.model chip R(res=100 TC1R=.01 tc2r=.001 {nominal}=20)
+R1 a 0 chip
+R2 b 0 chip tc1=0 m=2 scale=3
+R3 c 0 chip tc2r=0"
+        ));
+        let template = Template::new(&input, 0)?;
+        for (point, expected) in [[100., 150., 100.], [120., 165., 110.]]
+            .into_iter()
+            .enumerate()
+        {
+            let deck = template.elaborate(point, &mut BTreeSet::new())?.0;
+            assert_eq!(deck.elements().len(), expected.len());
+            for (r, value) in deck.elements().iter().zip(expected) {
+                assert!((crate::expr::scalar(&r.args[0])? - value).abs() < 1e-9);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn passive_model_explicit_resistance_overrides_geometry_and_model_value() -> Result<()> {
+    let input = cards(
+        ".param base=25
+.model film R(rsh=5 tc1r=.05 tref=20)
+.model chip R(res=4)
+.temp 30
+R1 a 0 film r={base * 2}
+R2 b 0 chip R='base + 5'
+R3 c 0 45 chip
+R4 d 0 r={base + 1}",
+    );
+    let template = Template::new(&input, 0)?;
+    let deck = template.elaborate(0, &mut BTreeSet::new())?.0;
+    let values: Vec<_> = deck
+        .elements()
+        .iter()
+        .map(|r| crate::expr::scalar(&r.args[0]).unwrap())
+        .collect();
+    assert_eq!(values, [75., 30., 45., 26.]);
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    assert!(lines.iter().any(|l| l.text == "r1 a 0 7.5e1"));
+    Ok(())
+}
+
+#[test]
+fn passive_model_resistor_rejects_invalid_geometry_and_values() {
+    for (model, args, diagnostic) in [
+        ("rsh=1 dw=2", "l=3 w=2", "effective width"),
+        ("rsh=1 dl=4", "l=3 w=2", "effective length"),
+        ("rsh=5", "w=2", "requires l"),
+        ("res=-1", "", "model resistance"),
+        ("res=10", "m=0", "m must"),
+        ("res=1 tc1r=-1 tref=26", "", "temperature factor"),
+        (
+            "res=1 invalid=1",
+            "",
+            "unsupported resistor model parameter",
+        ),
+    ] {
+        let src = format!(".model film R({model})\nR1 a 0 film {args}");
+        let err = elaborate(&src).err().unwrap().to_string();
+        assert!(err.contains(diagnostic), "{err}");
+    }
+}
+
+#[test]
+fn passive_model_capacitor_aliases_preserve_default_and_drawn_widths() -> Result<()> {
+    let deck = elaborate(
+        ".model plate C(COX=2 CAPSW=.5 W=3)
+C1 a 0 plate l=2
+C2 b 0 plate l=2 w=3
+.options scale=2",
+    )?;
+    assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 31.);
+    assert_eq!(crate::expr::scalar(&deck.elements()[1].args[0])?, 58.);
+    Ok(())
+}
+
+#[test]
+fn passive_model_fixed_resistor_needs_no_instance_parameters() -> Result<()> {
+    let deck = elaborate("R1 a 0 film\n.model film R(res=2k)")?;
+    assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 2000.);
+    Ok(())
+}
+
+#[test]
+fn pwl_invalid_definitions_identify_source_and_field() {
+    for (wave, reason) in [
+        ("PWL()", "time/value pairs"),
+        ("PWL(0)", "time/value pairs"),
+        ("PWL(0 1 2) r=0", "3 coordinates"),
+        ("PWL(-1n 1 2n 3)", "time at pair 1"),
+        ("PWL(0 1 -2 3) td=5", "time at pair 2"),
+        ("PWL(NaN 1 2 3)", "time at pair 1"),
+        ("PWL(0 1 Inf 3)", "time at pair 2"),
+        ("PWL(0 1 1e999 3)", "time at pair 2"),
+        ("PWL(0 1 2 -Inf)", "value at pair 2"),
+        ("PWL(0 1 1 2 1 3)", "strictly increasing at pair 3"),
+        ("PWL(0 1 2 3 1 4)", "strictly increasing at pair 3"),
+        ("PWL(0 1 2 3) td=-1", "td must be finite and nonnegative"),
+        ("PWL(0 1 2 3 TD=NaN)", "td must be finite and nonnegative"),
+        ("PWL(0 1 2 3) TD=inf", "td must be finite and nonnegative"),
+        ("PWL(0 1 1e308 3) td=1e308", "time + td"),
+        ("PWL(0 1 2 3) td=1e30", "strictly increasing"),
+        ("PWL(0 1 2 3) r=-1", "r must be finite and nonnegative"),
+        ("PWL(0 1 2 3) r=NaN", "r must be finite and nonnegative"),
+        ("PWL(0 1 2 3) r=1e999", "r must be finite and nonnegative"),
+        ("PWL(0 1) r=0", "before the last point"),
+        ("PWL(0 0 2 3 R=2)", "before the last point"),
+        ("PWL(0 0 2 3) r=3 td=5", "before the last point"),
+        ("PWL(0 0 2 3) r=1", "must match a time point"),
+        ("PWL(0 0 2 3) r=0 R=0", "duplicate PWL r"),
+        ("PWL(0 0 2 3 td=0) TD=1", "duplicate PWL td"),
+        ("PWL(0 0 2 3) r=", "missing PWL r"),
+    ] {
+        for name in ["vdrive", "idrive"] {
+            let mut input = cards(&format!("{name} a 0 {wave}"));
+            input.lines[0].source = Some(SourceLine {
+                file: Path::new("drive.sp").into(),
+                line: 7,
+            });
+            let result =
+                Template::new(&input, 0).and_then(|t| t.elaborate(0, &mut BTreeSet::new()));
+            let error = result.err().expect(wave).to_string();
+            for field in ["drive.sp:7", "independent source", name, "PWL", reason] {
+                assert!(error.contains(field), "{wave} missing {field}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pwl_preserves_endpoints_interpolation_and_single_point() -> Result<()> {
+    let deck = elaborate("V1 x 0 PWL (1,-2) (3,6) (4,-2)\nV2 y 0 PWL(1 7) td=2")?;
+    // These decks contain only built-in primitives.
+    let circuit = unsafe { deck.build_circuit()? };
+    for (t, expected) in [
+        (0., -2.),
+        (1., -2.),
+        (1.25, -1.),
+        (3., 6.),
+        (3.5, 2.),
+        (4., -2.),
+        (5., -2.),
+    ] {
+        let x = circuit.dc(t, &Default::default())?;
+        assert_eq!(x[circuit.node("x").unwrap().0], expected, "t={t}");
+        assert_eq!(x[circuit.node("y").unwrap().0], 7.);
+    }
+    Ok(())
+}
+
+#[test]
+fn pwl_zero_repeat_resets_after_endpoint_and_keeps_delay_once() -> Result<()> {
+    let deck = elaborate("V1 x 0 DC 10 PWL(0 -2V 1 2V 2 6V) R=0 AC 3 TD=1")?;
+    assert_eq!(deck.ac_polar(0), Some((3., 0.)));
+    let circuit = unsafe { deck.build_circuit()? };
+    let node = circuit.node("x").unwrap().0;
+    for (t, expected) in [
+        (0., -2.),
+        (1., -2.),
+        (1.5, 0.),
+        (2., 2.),
+        (3., 6.),
+        (3.25, -1.),
+        (5., 6.),
+        (200000001.25, -1.),
+    ] {
+        assert_eq!(circuit.dc(t, &Default::default())?[node], expected, "t={t}");
+    }
+    for edge in [1_f64, 2., 3., 4., 200000002.] {
+        assert_eq!(circuit.next_break(edge.next_down()), Some(edge));
+        assert_eq!(circuit.next_break(edge), Some(edge + 1.));
+    }
+    Ok(())
+}
+
+#[test]
+fn pwl_interior_repeat_preserves_prefix_and_current_scaling() -> Result<()> {
+    let deck = elaborate(
+        ".param start=2\nI1 0 x PWL(0 10 {start} -1 3 1 5 -1 r={start} td=1) m=2\nR1 x 0 1",
+    )?;
+    let circuit = unsafe { deck.build_circuit()? };
+    let node = circuit.node("x").unwrap().0;
+    for (t, expected) in [
+        (0., 20.),
+        (2., 9.),
+        (3., -2.),
+        (4., 2.),
+        (6., -2.),
+        (6.5, 0.),
+        (7., 2.),
+        (8., 0.),
+        (10., 2.),
+    ] {
+        assert_eq!(circuit.dc(t, &Default::default())?[node], expected, "t={t}");
+    }
+    assert_eq!(circuit.next_break(6.), Some(7.));
+    assert_eq!(circuit.next_break(7.), Some(9.));
+    Ok(())
+}
+
+#[test]
+fn pwl_options_follow_waveform_selection_and_parameter_scope() -> Result<()> {
+    let delayed = elaborate("V1 x 0 PWL 0 0 1 1 TD=1 + 2 AC 2")?;
+    let circuit = unsafe { delayed.build_circuit()? };
+    assert_eq!(circuit.next_break(0.), Some(3.));
+    assert_eq!(
+        circuit.dc(4., &Default::default())?[circuit.node("x").unwrap().0],
+        1.
+    );
+
+    let mut input = cards("V1 x 0 PWL(0 1 1 2) td=3 r=0 DC 4 AC 5");
+    input.analysis = Some("dc".into());
+    let deck = Template::new(&input, 0)?
+        .elaborate(0, &mut BTreeSet::new())?
+        .0;
+    assert_eq!(
+        crate::deck::dc_source_value(&deck.elements()[0].args),
+        Some(4.)
+    );
+    assert_eq!(deck.ac_polar(0), Some((5., 0.)));
+    let input = cards(".step param rtime list 0 1\n.if 0\nVbad x 0 PWL(-1 1)\n.endif\nV1 x 0 PWL(0 1 1 2) r={rtime}");
+    let template = Template::new(&input, 0)?;
+    template.elaborate(0, &mut BTreeSet::new())?;
+    let error = template.elaborate(1, &mut BTreeSet::new()).err().unwrap();
+    assert!(
+        error.to_string().contains("before the last point"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_parameter_guards_select_only_the_active_domain() -> Result<()> {
+    let input = cards(
+        ".step param x list 0 -4 4
+.param y=8 ratio={x==0 ? 0 : y/x}
+.param z={x<0 ? sqrt(-x) : x==0 ? 5 : log(x/4)+pow(x,0.5)}
+V1 out 0 {ratio+z}",
+    );
+    let template = Template::new(&input, 0)?;
+    for (i, expected) in [(0., 5.), (-2., 2.), (2., 2.)].into_iter().enumerate() {
+        let point = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!((point.parameters["ratio"], point.parameters["z"]), expected);
+    }
+    for bad in ["1/x", "log(x)", "sqrt(x-1)", "pow(x,-1)"] {
+        let src = format!(".param x=0 z={{x==0 ? ({bad}>0 ? 1 : 2) : 3}}\nV1 out 0 {{z}}");
+        let err = elaborate(&src).unwrap_err().to_string();
+        assert!(err.contains("non-finite value"), "{src}: {err}");
     }
     Ok(())
 }

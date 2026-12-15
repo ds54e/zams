@@ -13,7 +13,7 @@ use crate::linear::{parallel_chunks, CHUNK_CSC, CHUNK_ROWS};
 use crate::tral::{Anchor, Baseline, Gauge};
 use std::{path::Path, time::Duration};
 use zams_osdi::{
-    abi, OsdiArena, OsdiLibrary, ParamScope, Purity, PurityReport, QualificationCache,
+    abi, MappedStamp, OsdiArena, OsdiLibrary, ParamScope, Purity, PurityReport, QualificationCache,
 };
 
 const FATAL_PREFIX: &str = "OSDI fatal:";
@@ -169,8 +169,68 @@ impl ArenaRecipe {
     }
 }
 
+impl Circuit {
+    // Frequent anchor rebuilds can cost more than evaluating a small deck.
+    // Keep large pure networks and diode circuits on per-device TRAL wakeup.
+    pub(crate) fn tral_motion_eligible(&self) -> bool {
+        self.pure_osdi_transient()
+            && self.core.diodes.is_empty()
+            && (self.stateful() || self.core.layouts.len() <= 64)
+    }
+}
+
+pub(super) fn pure_osdi_transient(arenas: &[OsdiArena], stateful: bool) -> bool {
+    !arenas.is_empty()
+        && arenas.iter().all(|a| {
+            let report = a.purity_report();
+            report.periodic_memoryless()
+                && report.time_independent
+                && if stateful {
+                    a.stateless_instance()
+                } else {
+                    !a.charge_may_depend_on_time()
+                }
+        })
+}
+
 pub(super) fn needs_snapshot(d: &OsdiArena) -> bool {
     d.num_states() > 0 || matches!(d.purity_report().purity, Purity::Stateful { .. })
+}
+
+impl Libraries {
+    pub(super) fn allows_dc_prediction(
+        &self,
+        voltage_terminals: &[Node],
+        arenas: &[OsdiArena],
+    ) -> bool {
+        if self.recipes.iter().all(|(r, _)| r.terminals.len() <= 2) {
+            return true;
+        }
+        // A MOS transfer curve can have a free drain, but its gate, source
+        // and bulk must be driven independently of the output. A floating
+        // voltage source fixes only a difference, not either terminal.
+        let mut driven = std::collections::BTreeSet::new();
+        for pair in voltage_terminals.as_chunks::<2>().0 {
+            if let [GROUND, rail] | [rail, GROUND] = pair {
+                driven.insert(*rail);
+            }
+        }
+        let fixed = |&pin: &u32| pin == abi::GROUND || driven.contains(&Node(pin as usize));
+        self.recipes.iter().zip(arenas).all(|((r, report), arena)| {
+            if r.terminals.len() != 4 || !r.terminals[1..].iter().all(fixed) {
+                return false;
+            }
+            let bsim4 = (r.model.eq_ignore_ascii_case("bsim4va")
+                || r.model.eq_ignore_ascii_case("bsim4_ecl"))
+                && arena
+                    .node_names()
+                    .get(..4)
+                    .is_some_and(|pins| pins == ["d", "g", "s", "b"]);
+            (r.library.is_pinned_psp103(&r.model) || bsim4)
+                && report.periodic_memoryless()
+                && report.limiter_replays
+        })
+    }
 }
 
 /// Sweep-local ownership of libraries, immutable configured models and qualification certificates.
@@ -448,6 +508,49 @@ pub struct MosOperatingPoint {
     pub gm_over_id: Option<f64>,
 }
 
+fn accumulate_noise_power(
+    mut power: f64,
+    sources: &[(String, u32, u32)],
+    densities: &[f64],
+    pair: Option<zams_osdi::DrainGate>,
+    hz: f64,
+    weight: &impl Fn(u32) -> crate::complex::ComplexSum,
+) -> f64 {
+    debug_assert_eq!(sources.len(), densities.len());
+    // Adjacent descriptors often share a branch. Its squared gain is
+    // independent of polarity, but each PSD must still round separately.
+    let mut previous = None;
+    let mut transfer = |&(_, p, n): &(String, u32, u32)| {
+        if let Some((a, b, gain)) = previous {
+            if (p, n) == (a, b) || (p, n) == (b, a) {
+                return gain;
+            }
+        }
+        let gain = weight(p).difference(weight(n)).norm2();
+        previous = Some((p, n, gain));
+        gain
+    };
+
+    // Batch independent products only. Carry the running sum across both
+    // block and device boundaries in the original descriptor order.
+    let (blocks, tail) = sources.as_chunks::<4>();
+    let (psds, rest) = densities.as_chunks::<4>();
+    for (block, psd) in blocks.iter().zip(psds) {
+        let gains = block.each_ref().map(&mut transfer);
+        let terms: [f64; 4] = std::array::from_fn(|i| psd[i] * gains[i]);
+        for term in terms {
+            power += term;
+        }
+    }
+    for (source, density) in tail.iter().zip(rest) {
+        power += density * transfer(source);
+    }
+    if let Some(pair) = pair {
+        power += crate::noise::PairGain::new(pair, weight).at(hz).norm2();
+    }
+    power
+}
+
 impl Circuit {
     /// Whether the circuit has no delay history and all OSDI cards passed the
     /// unlimited memorylessness and snapshot replay probes.
@@ -483,7 +586,7 @@ impl Circuit {
         &self,
         bias: &[f64],
         hz: f64,
-        weight: impl Fn(u32) -> crate::Complex64,
+        weight: impl Fn(u32) -> crate::complex::ComplexSum,
     ) -> Result<f64> {
         let workspace = self.workspace.lock().unwrap();
         let Some(native) = &workspace.native else {
@@ -491,21 +594,26 @@ impl Circuit {
         };
         let mut pool = native.pool.lock().unwrap();
         let mut power = 0.;
+        let mut local = Vec::new();
+        let grid = [hz];
         for arena in &mut pool.devices {
-            let local = arena
-                .scatter()
-                .local_to_external
-                .iter()
-                .map(|&row| bias[row as usize])
-                .collect::<Vec<_>>();
-            let grid = [hz];
+            local.clear();
+            local.extend(
+                arena
+                    .scatter()
+                    .local_to_external
+                    .iter()
+                    .map(|&row| bias[row as usize]),
+            );
             let t = arena.noise_tape(&local, &grid).map_err(native_error)?;
-            for ((_, p, n), density) in t.sources().iter().zip(t.densities(0).unwrap()) {
-                power += density * (weight(*p) - weight(*n)).norm2();
-            }
-            if let Some(pair) = t.drain_gate {
-                power += crate::noise::PairGain::new(pair, &weight).at(hz).norm2();
-            }
+            power = accumulate_noise_power(
+                power,
+                t.sources(),
+                t.densities(0).unwrap(),
+                t.drain_gate,
+                hz,
+                &weight,
+            );
         }
         Ok(power)
     }
@@ -1030,7 +1138,7 @@ pub(super) struct BoundLayout {
 impl Circuit {
     pub(crate) fn restore_tral_stats(&self, stats: crate::TralStats) {
         if let Some(native) = &mut self.workspace.lock().unwrap().native {
-            native.tral_stats = stats;
+            native.reset_tral_stats(stats);
         }
     }
     pub(crate) fn decode_tral(&self, r: &mut crate::disk_io::Decoder<'_>) -> Result<TralImage> {
@@ -1361,6 +1469,34 @@ struct Instance {
     candidate: Option<Arc<Anchor>>,
 }
 
+impl Instance {
+    fn new(
+        l: &BoundLayout,
+        slots: &Arc<InstanceSlots>,
+        arenas: &[OsdiArena],
+        i: usize,
+        local: Vec<f64>,
+    ) -> Self {
+        let arena = &arenas[i];
+        Self {
+            gauge: Gauge::new(&arena.purity_report().gauge_slots, l.local_names()),
+            check_time: arena.charge_may_depend_on_time(),
+            same_as_previous: i > 0 && arena.same_pure_setup(&arenas[i - 1]),
+            eligible: arena.purity_report().time_independent
+                && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
+                    || (arena.stateless_instance() && arena.purity_report().periodic_memoryless())),
+            latency: Latency::Active,
+            used_anchor: false,
+            init_on_wake: false,
+            limit_changed: false,
+            affine: Vec::new(),
+            candidate: None,
+            slots: slots.clone(),
+            local,
+        }
+    }
+}
+
 /// Counts include speculative solves and rejected transient trials.
 #[derive(Debug, Clone)]
 pub struct NewtonTiming {
@@ -1437,53 +1573,41 @@ impl DeviceEvaluation<'_> {
         i: usize,
         arena: &'a mut OsdiArena,
         d: &mut Instance,
-        scratch: &mut [f64; 16],
+        batch_rows: Option<&[u32]>,
     ) -> Result<Option<zams_osdi::InstanceEvalOutput<'a>>> {
         if self.trial.is_some() {
-            return self.evaluate_trial(i, arena, d);
+            return self.evaluate_trial(i, arena, d, batch_rows);
         }
-        if self.combined.is_none() {
-            return arena
-                .eval_dae_mapped(
-                    self.x,
-                    &d.slots.rows,
-                    self.t,
-                    self.flags,
-                    self.gmin,
-                    self.need_jacobian,
-                )
-                .map(Some)
-                .map_err(native_error);
-        }
-        // Short terminal vectors live in the worker's reusable stack buffer.
-        let local = if d.slots.rows.len() <= scratch.len() {
-            &mut scratch[..d.slots.rows.len()]
-        } else {
-            &mut d.local[..]
-        };
-        for (v, &i) in local.iter_mut().zip(d.slots.rows.iter()) {
-            *v = self.x[i];
-        }
-        self.sample(arena, local, self.flags, self.need_jacobian)
-            .map(Some)
+        self.mapped(arena, d, batch_rows, self.flags).map(Some)
     }
 
     #[inline]
-    fn sample<'a>(
+    fn mapped<'a>(
         &self,
         arena: &'a mut OsdiArena,
-        local: &[f64],
+        d: &Instance,
+        batch_rows: Option<&[u32]>,
         flags: u32,
-        jac: bool,
     ) -> Result<zams_osdi::InstanceEvalOutput<'a>> {
-        if let Some(k) = self.combined {
-            return arena
-                .eval_transient_stamp(local, self.t, flags, self.gmin, k)
-                .map_err(native_error);
-        }
-        arena
-            .eval_dae_with_gmin(local, self.t, flags, self.gmin, jac)
-            .map_err(native_error)
+        let out = if let Some(rows) = batch_rows {
+            let stamp = match self.combined {
+                Some(k) => MappedStamp::Transient(k),
+                None if self.need_jacobian => MappedStamp::Newton,
+                None => MappedStamp::Residual,
+            };
+            arena.eval_mapped_stamp(self.x, rows, self.t, flags, self.gmin, stamp)
+        } else {
+            debug_assert!(self.combined.is_none());
+            arena.eval_dae_mapped(
+                self.x,
+                &d.slots.rows,
+                self.t,
+                flags,
+                self.gmin,
+                self.need_jacobian,
+            )
+        };
+        out.map_err(native_error)
     }
 
     fn evaluate_trial<'a>(
@@ -1491,6 +1615,7 @@ impl DeviceEvaluation<'_> {
         i: usize,
         arena: &'a mut OsdiArena,
         d: &mut Instance,
+        batch_rows: Option<&[u32]>,
     ) -> Result<Option<zams_osdi::InstanceEvalOutput<'a>>> {
         if let Some(trial) = self.trial.filter(|_| d.latency != Latency::Active) {
             if !self.affine_stamp {
@@ -1508,21 +1633,45 @@ impl DeviceEvaluation<'_> {
                 && self.mode.analysis == Analysis::Tran
                 && !self.mode.limit
         });
-        for (v, &i) in d.local.iter_mut().zip(d.slots.rows.iter()) {
-            *v = self.x[i];
-        }
-        // Latent stamps did not advance the device limiter. Initialize once,
-        // on the first limited Newton visit, even if a residual woke it.
+        // Keep the limiter warm on a small excursion from a latent anchor.
+        // INIT_LIM would forward-bias even a reverse-biased bulk junction.
+        // ENABLE_LIM still applies to the actual device step.
         let mut flags = self.flags;
         if self.mode.limit && std::mem::take(&mut d.init_on_wake) && arena.num_states() > 0 {
-            flags |= abi::INIT_LIM;
+            // Bound the branch motion independently of the user-set TRAL
+            // radius, well inside the two-Vt knee at room temperature.
+            const WARM_LIMITER_SPAN: f64 = 0.01;
+            let nearby = self
+                .trial
+                .and_then(|trial| trial.image.as_ref())
+                .and_then(|image| image.anchors[i].as_ref())
+                .is_some_and(|anchor| {
+                    anchor.gmin == self.gmin
+                        && arena.purity_report().limiter_replays
+                        && anchor.in_region(
+                            self.x,
+                            &d.slots.rows,
+                            &arena.scatter().local_is_flow,
+                            &mut d.local,
+                            false,
+                            WARM_LIMITER_SPAN,
+                        )
+                });
+            if !nearby {
+                flags |= abi::INIT_LIM;
+            }
         }
-        let out = self.sample(
-            arena,
-            &d.local,
-            flags,
-            self.need_jacobian || capture.is_some(),
-        )?;
+        let out = if capture.is_some() {
+            // Only an anchor needs the bias after the callback.
+            for (v, &i) in d.local.iter_mut().zip(d.slots.rows.iter()) {
+                *v = self.x[i];
+            }
+            arena
+                .eval_dae_with_gmin(&d.local, self.t, flags, self.gmin, true)
+                .map_err(native_error)?
+        } else {
+            self.mapped(arena, d, batch_rows, flags)?
+        };
         d.limit_changed |= out.limited;
         if let Some(s) = capture {
             d.candidate = (!out.limited).then(|| {
@@ -1560,47 +1709,49 @@ struct LinearTerms {
 #[derive(Debug)]
 pub(super) struct LinearDeltaPlan {
     // CSR indices are columns. CSC indices are local to the destination chunk.
-    rows: LinearTerms,
-    offsets: Vec<[usize; 2]>,
+    resist: Vec<(usize, usize)>,
+    offsets: Vec<usize>,
     csc: Vec<LinearTerms>,
 }
 
 impl LinearDeltaPlan {
-    pub(super) fn new(
-        native: &Native,
-        linear: &[(usize, usize, usize)],
-        q: &Matrix,
-        charge_slots: &[(usize, f64)],
-    ) -> Self {
-        let mut offsets = vec![[0; 2]; q.dim() + 1];
-        let mut rows = LinearTerms::default();
+    pub(super) fn new(native: &Native, linear: &[(usize, usize, usize)], rc: &RcStamp) -> Self {
+        let mut offsets = vec![0; native.f.len() + 1];
+        let mut resist = Vec::with_capacity(linear.len());
         let mut csc: Vec<_> = (0..native.jr.len().div_ceil(CHUNK_CSC))
             .map(|_| LinearTerms::default())
             .collect();
         for &(i, j, slot) in linear {
-            rows.resist.push((j, slot));
-            offsets[i + 1][0] += 1;
+            resist.push((j, slot));
+            offsets[i + 1] += 1;
             let dst = native.resist_csc[slot];
             csc[dst / CHUNK_CSC].resist.push((dst % CHUNK_CSC, slot));
         }
-        for i in 0..q.dim() {
-            rows.charge.extend_from_slice(q.row(i));
-            offsets[i + 1][0] += offsets[i][0];
-            offsets[i + 1][1] = rows.charge.len();
+        for i in 0..native.f.len() {
+            offsets[i + 1] += offsets[i];
         }
-        for &(slot, c) in charge_slots {
+        for (slot, c) in rc.capacitance() {
             let dst = native.resist_csc[slot];
             csc[dst / CHUNK_CSC].charge.push((dst % CHUNK_CSC, c));
         }
-        Self { rows, offsets, csc }
+        Self {
+            resist,
+            offsets,
+            csc,
+        }
     }
 }
 
 pub(super) struct Native {
     pub(super) pool: ArenaPool,
     pub(super) tral_stats: crate::TralStats,
+    // Outside a trial every arena is active. Fold these passes into the
+    // snapshot to avoid a serial device walk when TRAL is disabled.
+    non_trial_passes: u64,
+    arena_stats: Vec<TralArenaStats>,
     trial: Option<TralTrial>,
     baseline: Baseline,
+    baseline_image: Option<TralImage>,
     affine_stamp: bool,
     combined_jacobian: bool,
     linear_charge: Vec<f64>,
@@ -1697,7 +1848,7 @@ impl StampPlan {
                 })
             })
             .collect();
-        let colors = (devices.len() >= 128)
+        let colors = (devices.len() >= 32)
             .then(|| scatter::Colors::new(&devices, a.dim(), a.nnz(), jq.nnz()))
             .flatten();
         Self {
@@ -1706,6 +1857,10 @@ impl StampPlan {
             colors,
         }
     }
+}
+
+fn same_state(x: &[f64], y: &[f64]) -> bool {
+    x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
 impl Native {
@@ -1748,24 +1903,9 @@ impl Native {
             .layouts
             .iter()
             .zip(&plan.devices)
-            .zip(&arenas.devices)
             .enumerate()
-            .map(|(i, ((l, slots), arena))| Instance {
-                gauge: Gauge::new(&arena.purity_report().gauge_slots, l.local_names()),
-                check_time: arena.charge_may_depend_on_time(),
-                same_as_previous: i > 0 && arena.same_pure_setup(&arenas.devices[i - 1]),
-                eligible: arena.purity_report().time_independent
-                    && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
-                        || (arena.stateless_instance()
-                            && arena.purity_report().periodic_memoryless())),
-                latency: Latency::Active,
-                used_anchor: false,
-                init_on_wake: false,
-                limit_changed: false,
-                affine: Vec::new(),
-                candidate: None,
-                slots: slots.clone(),
-                local: vec![0.; l.rows.len()],
+            .map(|(i, (l, slots))| {
+                Instance::new(l, slots, &arenas.devices, i, vec![0.; l.rows.len()])
             })
             .collect();
         drop(arenas);
@@ -1782,9 +1922,12 @@ impl Native {
             pool,
             trial: None,
             baseline: Baseline::default(),
+            baseline_image: None,
             affine_stamp: false,
             combined_jacobian: false,
             tral_stats: Default::default(),
+            non_trial_passes: 0,
+            arena_stats: vec![TralArenaStats::default(); core.layouts.len()],
             linear_charge,
             local_charge: vec![0.; core.layouts.iter().map(|l| l.rows.len()).sum()],
             active_columns: Vec::with_capacity(n),
@@ -1818,9 +1961,39 @@ impl Native {
             limited: false,
         }
     }
+    // Only used by private DC workers after validating all layouts. Snapshots
+    // belong to the old arenas, even when the new cards have identical values.
+    pub(super) fn replace_dc_arenas(&mut self, core: &Core, arenas: Vec<OsdiArena>) {
+        self.discard_trial();
+        self.residual_history.clear();
+        for (i, (device, layout)) in self.devices.iter_mut().zip(&*core.layouts).enumerate() {
+            let mut local = std::mem::take(&mut device.local);
+            local.fill(0.);
+            *device = Instance::new(layout, &device.slots, &arenas, i, local);
+        }
+        *self.pool.lock().unwrap() = Arenas::new(arenas);
+    }
+
+    pub(super) fn reset_tral_stats(&mut self, totals: TralStats) {
+        self.tral_stats = totals;
+        self.non_trial_passes = 0;
+        self.arena_stats.fill(TralArenaStats::default());
+    }
+
+    pub(super) fn tral_arena_stats(&self) -> Vec<TralArenaStats> {
+        self.arena_stats
+            .iter()
+            .map(|s| TralArenaStats {
+                active_evals: s.active_evals + self.non_trial_passes,
+                latent_hits: s.latent_hits,
+            })
+            .collect()
+    }
+
     pub(super) fn discard_trial(&mut self) {
         self.generation = None;
         self.trial = None;
+        self.baseline_image = None;
         self.affine_stamp = false;
         self.baseline.valid = false;
     }
@@ -1855,7 +2028,17 @@ impl Native {
             d.used_anchor = false;
             d.limit_changed = false;
         }
-        self.baseline.valid = false;
+        // Only a wholly latent step can share the previous reduction.
+        // The immutable anchor array identifies the exact accepted inputs,
+        // even across rejected trials, restored snapshots and forks.
+        self.baseline.valid = self
+            .baseline_image
+            .take()
+            .zip(image)
+            .is_some_and(|(old, new)| {
+                Arc::ptr_eq(&old.anchors, &new.anchors)
+                    && self.devices.iter().all(|d| d.latency != Latency::Active)
+            });
         self.trial = Some(TralTrial {
             config,
             image: image.cloned(),
@@ -1866,18 +2049,21 @@ impl Native {
     }
     pub(super) fn repair_history(
         &mut self,
-        history: &[crate::integrate::ChargeSample],
+        history: &crate::integrate::ChargeHistory,
         time: f64,
         x: &Arc<[f64]>,
         q: &mut Arc<[f64]>,
-    ) -> Result<Option<Vec<crate::integrate::ChargeSample>>> {
+    ) -> Result<Option<crate::integrate::ChargeHistory>> {
         let Some(trial) = &self.trial else {
             return Ok(None);
         };
         let Some(image) = &trial.image else {
             return Ok(None);
         };
-        let mut repaired: Option<Vec<crate::integrate::ChargeSample>> = None;
+        if self.devices.iter().all(|d| d.latency != Latency::Active) {
+            return Ok(None);
+        }
+        let mut repaired: Option<crate::integrate::ChargeHistory> = None;
         let mut pool = self.pool.lock().unwrap();
         let mut offset = x.len();
         for (i, (d, anchor)) in self
@@ -1918,12 +2104,13 @@ impl Native {
                 let native = pool.devices[i]
                     .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, a.gmin, false)
                     .map_err(native_error)?;
+                self.arena_stats[i].active_evals += 1;
                 self.tral_stats.active_evals += 1;
                 self.tral_stats.total_device_evals += 1;
                 let values = if lag == 0 {
                     &mut *q
                 } else {
-                    &mut repaired.get_or_insert_with(|| history.to_vec())[history.len() - lag].q
+                    &mut repaired.get_or_insert_with(|| history.clone())[history.len() - lag].q
                 };
                 Arc::make_mut(values)[start..offset].copy_from_slice(native.q);
             }
@@ -1933,6 +2120,14 @@ impl Native {
     pub(super) fn finish_trial(&mut self) -> Option<TralImage> {
         let TralTrial { image, step, .. } = self.trial.take()?;
         self.generation = None;
+        if self.devices.iter().all(|d| d.latency != Latency::Active) {
+            let mut image = image?;
+            image.step = step;
+            if self.baseline.valid {
+                self.baseline_image = Some(image.clone());
+            }
+            return Some(image);
+        }
         let anchors = self
             .devices
             .iter_mut()
@@ -1968,6 +2163,67 @@ impl Native {
         let mut arenas = pool.lock().unwrap();
         self.eval_locked(t, x, mode, gmin, need_jacobian, &mut arenas)
     }
+    // Combined stamps may contain a local chord correction. Only a fresh
+    // device evaluation without limiter history can supply an exact sample.
+    fn full_newton_residual(&self, arenas: &Arenas) -> bool {
+        self.trial.is_none() && !self.combined_jacobian && arenas.snapshot_devices.is_empty()
+    }
+
+    pub(super) fn can_modify_newton(&self, arenas: &Arenas) -> bool {
+        self.trial.is_none()
+            && arenas.snapshot_devices.is_empty()
+            && arenas.history_dependent.is_empty()
+    }
+
+    pub(super) fn has_limit_correction(&self) -> bool {
+        self.lr.iter().chain(&self.lq).any(|&v| v != 0.)
+    }
+
+    pub(super) fn reuse_newton_residual(
+        &mut self,
+        t: f64,
+        x: &[f64],
+        y: &[f64],
+        gmin: f64,
+        arenas: &Arenas,
+    ) -> bool {
+        if !self.full_newton_residual(arenas)
+            || self.limited
+            || !same_state(x, y)
+            || self.has_limit_correction()
+        {
+            return false;
+        }
+        // The direct solver may have folded linear terms and k*JQ into
+        // JR. Publish only F, Q, local charges, scales and the step bound.
+        self.has_jacobian = false;
+        self.record_sample(t, y, Analysis::Tran, gmin, arenas);
+        true
+    }
+
+    fn record_sample(&mut self, t: f64, x: &[f64], analysis: Analysis, gmin: f64, arenas: &Arenas) {
+        self.generation = Some(arenas.generation);
+        self.x.copy_from_slice(x);
+        self.time = t;
+        self.analysis = analysis;
+        self.gmin = gmin;
+    }
+
+    fn same_sample(
+        &self,
+        t: f64,
+        x: &[f64],
+        analysis: Analysis,
+        gmin: f64,
+        arenas: &Arenas,
+    ) -> bool {
+        self.generation == Some(arenas.generation)
+            && self.analysis == analysis
+            && self.time.to_bits() == t.to_bits()
+            && self.gmin.to_bits() == gmin.to_bits()
+            && same_state(&self.x, x)
+    }
+
     // The unlimited balance check owns the flow, while q and local_charge
     // remain in this workspace. Validate and capture under one arena lock.
     pub(super) fn sample_endpoint(
@@ -1980,12 +2236,17 @@ impl Native {
     ) -> Result<(bool, Option<NativeImage>)> {
         let pool = self.pool.clone();
         let mut arenas = pool.lock().unwrap();
-        let current = verified == Some(arenas.generation)
-            && self.generation == verified
-            && !self.limited
-            && self.time == t
-            && self.x == x;
+        let same = self.same_sample(t, x, Analysis::Tran, gmin, &arenas);
+        let current = same && verified == Some(arenas.generation) && !self.limited;
         if !current {
+            // An unverified residual cannot become a hit in eval_stamp. Replay
+            // its inputs so rechecking a stateful device advances it only once.
+            if same {
+                if !self.has_jacobian {
+                    arenas.restore(&self.residual_history)?;
+                }
+                self.generation = None;
+            }
             self.eval_locked(t, x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
         }
         Ok((current, stateful.then(|| arenas.native_snapshot())))
@@ -2039,6 +2300,13 @@ impl Native {
     pub(super) fn changed_columns(&self) -> Option<&[usize]> {
         self.trial.as_ref().map(|_| self.active_columns.as_slice())
     }
+
+    // Outside TRAL the Newton stamp is already eligible. Within TRAL,
+    // require a frozen affine network with no active Jacobian columns.
+    pub(super) fn can_check_chord(&self) -> bool {
+        self.changed_columns().is_none_or(<[usize]>::is_empty)
+    }
+
     fn select_latent(
         &mut self,
         t: f64,
@@ -2051,14 +2319,14 @@ impl Native {
         let trial = self.trial.as_mut();
         self.tral_stats.total_device_evals += self.devices.len() as u64;
         if let Some(trial) = trial {
-            let mut hits = 0;
             if let Some(image) = &trial.image {
                 let mut checked: Option<(&Anchor, zams_osdi::InstanceEvalOutput<'_>)> = None;
-                for ((d, anchor), arena) in self
+                for (i, ((d, anchor), arena)) in self
                     .devices
                     .iter_mut()
                     .zip(image.anchors.iter())
                     .zip(&mut arenas.devices)
+                    .enumerate()
                 {
                     if d.latency == Latency::Active {
                         checked = None;
@@ -2087,6 +2355,7 @@ impl Native {
                             let out = arena
                                 .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, gmin, true)
                                 .map_err(native_error)?;
+                            self.arena_stats[i].active_evals += 1;
                             self.tral_stats.active_evals += 1;
                             self.tral_stats.total_device_evals += 1;
                             checked = Some((anchor, out));
@@ -2109,7 +2378,6 @@ impl Native {
                         )
                     {
                         d.used_anchor = true;
-                        hits += 1;
                     } else {
                         if d.used_anchor || d.latency == Latency::Latent {
                             d.init_on_wake = true;
@@ -2124,7 +2392,14 @@ impl Native {
             for j in self.active_columns.drain(..) {
                 self.marked_columns[j] = false;
             }
-            for d in self.devices.iter().filter(|d| d.latency == Latency::Active) {
+            let mut hits = 0;
+            for (d, stats) in self.devices.iter().zip(&mut self.arena_stats) {
+                if d.latency != Latency::Active {
+                    stats.latent_hits += 1;
+                    hits += 1;
+                    continue;
+                }
+                stats.active_evals += 1;
                 for &j in &d.slots.columns {
                     if !self.marked_columns[j] {
                         self.marked_columns[j] = true;
@@ -2135,6 +2410,7 @@ impl Native {
             self.tral_stats.latent_hits += hits;
             self.tral_stats.active_evals += self.devices.len() as u64 - hits;
         } else {
+            self.non_trial_passes += 1;
             self.tral_stats.active_evals += self.devices.len() as u64;
         }
         Ok(())
@@ -2163,11 +2439,9 @@ impl Native {
     ) -> Result<()> {
         let delta = !matches!(form, StampForm::Absolute);
         if !mode.limit
-            && self.generation == Some(arenas.generation)
-            && self.time == t
-            && self.analysis == mode.analysis
-            && self.x == x
-            && gmin == self.gmin
+            && !mode.init
+            && !self.limited
+            && self.same_sample(t, x, mode.analysis, gmin, arenas)
         {
             if !need_jacobian || self.has_jacobian {
                 return Ok(());
@@ -2179,8 +2453,7 @@ impl Native {
         let eval = crate::profiling::Stage::Eval.enter();
         let start = Instant::now();
         arenas.invalidate()?;
-        // Only a residual-to-Jacobian upgrade reads this history. Keep its
-        // storage through intervening Newton stamps and refresh before use.
+        // Replay these inputs for a Jacobian upgrade or endpoint recheck.
         if !need_jacobian && !mode.limit {
             if self.residual_history.len() != arenas.snapshot_devices.len() {
                 self.residual_history = arenas.snapshots();
@@ -2196,6 +2469,8 @@ impl Native {
             _ => None,
         };
         self.combined_jacobian = combined.is_some();
+        let endpoint =
+            !delta || (mode.analysis == Analysis::Tran && self.full_newton_residual(arenas));
         self.bound_step = f64::INFINITY;
         if !fresh {
             self.current_scale.fill(0.);
@@ -2261,11 +2536,8 @@ impl Native {
                 charges,
                 buffers,
                 self.workers,
-                need_jacobian,
-                fresh,
-                !delta,
-                combined,
-                |i, arena, d, scratch| request.evaluate(i, arena, d, scratch),
+                endpoint,
+                &request,
             )?;
         }
         if !colored || trial.is_some() {
@@ -2316,9 +2588,9 @@ impl Native {
                     self.bound_step = self.bound_step.min(h);
                 }
 
-                // Limited direct stamps are never endpoint samples. The
-                // unlimited pass supplies the LTE charges and flow scales.
-                if matches!(form, StampForm::TransientDelta(_)) && mode.limit {
+                // Keep LTE charges and flow scales for a possible exact
+                // endpoint. Other direct stamps need only the Newton RHS.
+                if !endpoint && matches!(form, StampForm::TransientDelta(_)) && mode.limit {
                     for (k, &i) in d.slots.rows.iter().enumerate() {
                         debug_assert_eq!(d.slots.charge_rows[k], Node(i));
                         self.f[i] += out.f[k];
@@ -2360,12 +2632,11 @@ impl Native {
                     }
                 }
             };
-            let mut scratch = [0.; 16];
             for (i, (arena, d)) in arenas.devices.iter_mut().zip(&mut self.devices).enumerate() {
                 let (local, rest) = charges.split_at_mut(d.slots.rows.len());
                 charges = rest;
                 if !colored {
-                    let out = request.evaluate(i, arena, d, &mut scratch)?;
+                    let out = request.evaluate(i, arena, d, None)?;
                     scatter(i, d, out, local);
                 } else if d.latency != Latency::Active {
                     scatter(i, d, None, local);
@@ -2395,38 +2666,33 @@ impl Native {
             self.residual_evals += 1;
         }
         self.has_jacobian = need_jacobian;
-        self.generation = (!mode.limit).then_some(arenas.generation);
-        if !mode.limit {
-            self.x.copy_from_slice(x);
-            self.time = t;
-            self.analysis = mode.analysis;
-            self.gmin = gmin;
+        if mode.limit || mode.init {
+            self.generation = None;
+        } else {
+            self.record_sample(t, x, mode.analysis, gmin, arenas);
         }
         Ok(())
     }
     /// Complete the transient Jacobian in the CSC buffer written by device
     /// scatter. This buffer is private to a limited Newton evaluation.
-    pub(super) fn delta_system(
+    pub(super) fn delta_system<const JACOBIAN: bool>(
         &mut self,
         rhs: &mut [f64],
         plan: &LinearDeltaPlan,
         base: &[(usize, f64)],
+        charge: &ChargeModel,
         x: &[f64],
-        k: f64,
-        history: &[f64],
+        (k, history): (f64, &[f64]),
     ) -> Result<()> {
         parallel_chunks(rhs, CHUNK_ROWS, self.workers, |start, rows| {
             for (offset, b) in rows.iter_mut().enumerate() {
                 let row = start + offset;
-                let [g0, q0] = plan.offsets[row];
-                let [g1, q1] = plan.offsets[row + 1];
-                for &(j, slot) in &plan.rows.resist[g0..g1] {
+                let range = plan.offsets[row]..plan.offsets[row + 1];
+                for &(j, slot) in &plan.resist[range] {
                     *b -= base[slot].1 * x[j];
                 }
                 *b += self.lr[row] - self.f[row];
-                for &(j, c) in &plan.rows.charge[q0..q1] {
-                    *b -= k * c * x[j];
-                }
+                charge.subtract_linear(row, x, k, b);
                 *b += k * (self.lq[row] - self.q[row]);
                 // A static sample can supply an empty history.
                 if let Some(h) = history.get(row) {
@@ -2434,6 +2700,9 @@ impl Native {
                 }
             }
         })?;
+        if !JACOBIAN {
+            return Ok(());
+        }
         parallel_chunks(&mut self.jr, CHUNK_CSC, self.workers, |start, values| {
             let chunk = &plan.csc[start / CHUNK_CSC];
             for &(dst, slot) in &chunk.resist {
@@ -2542,6 +2811,122 @@ mod tests {
     use super::mock_fixture::mock_mos;
     use super::*;
     use crate::{api::*, AnalogSolverBridge, Config, Simulator};
+
+    #[test]
+    fn noise_power_preserves_descriptor_rounding_and_low_words() {
+        use crate::{complex::ComplexSum, Complex64};
+        let common = Complex64::new(2_f64.powi(56), -2_f64.powi(56));
+        let mut branch = ComplexSum::from(common);
+        branch.add(Complex64::new(0.6, -0.8));
+        let weight = |row| match row {
+            0 => branch,
+            1 => ComplexSum::from(common),
+            2 => Complex64::new(-1.25, 0.5).into(),
+            abi::GROUND => ComplexSum::default(),
+            _ => unreachable!(),
+        };
+        let sources = [
+            (0, 1),
+            (1, 0),
+            (0, 1),
+            (0, 1),
+            (1, 0),
+            (2, abi::GROUND),
+            (2, 2),
+            (0, 1),
+            (2, abi::GROUND),
+            (1, 0),
+            (0, 1),
+        ]
+        .map(|(p, n)| (String::new(), p, n));
+        let densities = [1., 1., 1., 1., 1., 3., 1e30, 0., 0.7, 0.1, 5.];
+        // At 2^53 each unit term rounds away. Summing a block first would retain it.
+        for initial in [0., 2_f64.powi(53)] {
+            for len in 0..=sources.len() {
+                let sources = &sources[..len];
+                let densities = &densities[..len];
+                let mut expected = initial;
+                for ((_, p, n), density) in sources.iter().zip(densities) {
+                    expected += density * weight(*p).difference(weight(*n)).norm2();
+                }
+                let lookups = std::cell::Cell::new(0);
+                let actual =
+                    accumulate_noise_power(initial, sources, densities, None, 1., &|row| {
+                        lookups.set(lookups.get() + 1);
+                        weight(row)
+                    });
+                assert_eq!(actual.to_bits(), expected.to_bits(), "len={len}");
+                if len == 5 {
+                    // One branch spans the first full block and its tail.
+                    assert_eq!(lookups.get(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noise_power_adds_coherent_drain_gate_after_descriptors() {
+        use crate::Complex64;
+        let pair = zams_osdi::DrainGate {
+            drain: 0,
+            gate: 1,
+            source: 2,
+            drain_amplitude: 1.,
+            gate_amplitude: std::f64::consts::SQRT_2,
+            tau: 1. / std::f64::consts::TAU,
+        };
+        let weight = |row| match row {
+            0 => Complex64::new(4., 1.).into(),
+            1 => Complex64::new(2., 2.).into(),
+            2 => Complex64::new(2., 1.).into(),
+            _ => unreachable!(),
+        };
+        // At the pole the gate contributes -1 to the drain's +2.
+        let sources = [(String::new(), 1, 2)];
+        let large = 2_f64.powi(53);
+        // With one unit carried in, adding the pair first would yield large + 2.
+        for (initial, density, expected) in [(0., 3., 4.), (1., large, large)] {
+            let actual =
+                accumulate_noise_power(initial, &sources, &[density], Some(pair), 1., &weight);
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn native_noise_power_matches_recorded_tapes_across_workers() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("noii"))? };
+        let d = b.node("d");
+        let s = b.node("s");
+        b.resistor(d, GROUND, 4.);
+        b.resistor(s, GROUND, 9.);
+        b.capacitor(s, GROUND, 0.01);
+        b.named_current(
+            "test",
+            GROUND,
+            d,
+            Source::Dc(0.),
+            crate::Complex64::new(1., 0.),
+        )?;
+        for _ in 0..20 {
+            b.add_osdi_instance("PSP103_mock", &[], &[], &[], &[d, s], 27.)?;
+        }
+        let c = b.build()?;
+        let sweep = |k, workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let points = c.ranked_noise_sweep(&[1.], (d, s), "test", k, workers, &Backend::Auto)?;
+            let point = &points[0].point;
+            assert!(point.output_psd > 0. && point.input_psd.is_finite());
+            Ok([point.output_psd, point.input_psd].map(f64::to_bits))
+        };
+        // Ranking forces the independent recorded-tape path even at one frequency.
+        let reference = sweep(1, 1)?;
+        for workers in [1, 20] {
+            assert_eq!(sweep(0, workers)?, reference);
+            assert_eq!(sweep(1, workers)?, reference);
+        }
+        Ok(())
+    }
 
     #[test]
     fn worker_rebinds_native_slots_after_switch_rewiring() -> Result<()> {
@@ -2930,6 +3315,18 @@ mod tests {
     }
 
     #[test]
+    fn driven_pins_do_not_qualify_an_unknown_four_terminal_model_for_secants() -> Result<()> {
+        let mut deck = crate::parse_spice_str(
+            "mock transfer\n.model device mos4\nVg g 0 0\nVd d 0 1\nM1 d g 0 0 device rd=0",
+            None,
+        )?;
+        deck.libraries.push(mock_mos().into());
+        let c = unsafe { deck.build_circuit()? };
+        assert!(!c.can_predict_dc());
+        Ok(())
+    }
+
+    #[test]
     fn sweep_reuses_configured_model_and_allocates_private_instances() -> Result<()> {
         let mut deck = crate::parse_spice_str(
             "mock sweep\n.model device mos4\nM1 d g 0 0 device rd=0",
@@ -2970,6 +3367,100 @@ mod tests {
                 max_col_sum: 1e-13
             }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tral_arena_stats_count_shared_probes_repairs_and_cache_hits() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("time_charge"))? };
+        let p = b.node("p");
+        for _ in 0..2 {
+            b.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 27.)?;
+        }
+        let mut c = b.build()?;
+        let mut x = c.initial();
+        let work = |active_evals, latent_hits| TralArenaStats {
+            active_evals,
+            latent_hits,
+        };
+        c.charges_at(0., &x)?;
+        c.charges_at(0., &x)?;
+        assert_eq!(c.tral_arena_stats(), [work(1, 0); 2]);
+
+        c.configure_tral(Some(Default::default()));
+        assert_eq!(c.tral_arena_stats(), [work(0, 0); 2]);
+        c.begin_tral(None, 0., false);
+        c.charges_at(0., &x)?;
+        let first = c.finish_tral().unwrap();
+        c.begin_tral(Some(&first), 0.5, false);
+        x[p.0] = 1e-4;
+        let mut q = c.truncation_charges(0.5, &x)?;
+        // Both anchors hit, but only the first arena runs the time probe.
+        assert_eq!(c.tral_arena_stats(), [work(2, 1), work(1, 1)]);
+        let second = c.finish_tral().unwrap();
+        c.begin_tral(Some(&second), 1., true);
+        c.repair_tral_history(&Default::default(), 0.5, &x.into(), &mut q)?;
+        assert_eq!(c.tral_arena_stats(), [work(3, 1), work(2, 1)]);
+        assert_eq!(c.tral_stats().total_device_evals, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_arena_stats_follow_instance_order_and_match_across_workers() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("tnom"))? };
+        let fixed = b.node("fixed");
+        let ramp = b.node("ramp");
+        let h = 2f64.powi(-30);
+        let end = 8. * h;
+        b.voltage(fixed, GROUND, Source::Dc(0.1));
+        b.voltage(ramp, GROUND, Source::Pwl(vec![(0., 0.), (end, 0.003)]));
+        // Two independent scatter batches. Only the ramp leaves its trust region.
+        for pin in [fixed, ramp] {
+            for _ in 0..16 {
+                b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 25.)?;
+            }
+        }
+        let c = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let mut sim = Simulator::new(
+                c.worker_clone()?,
+                Config {
+                    osdi_workers,
+                    tral: Some(Default::default()),
+                    adaptive: false,
+                    initial_step: h,
+                    max_step: h,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let mut trace = Vec::new();
+            while sim.time < end {
+                let (s, _) = sim.step(end)?;
+                trace.extend([s.middle.to_bits(), s.end.to_bits()]);
+                trace.extend(s.stage.iter().chain(s.last.iter()).map(|v| v.to_bits()));
+            }
+            let arenas = sim.tral_arena_stats();
+            let total = sim.tral_stats();
+            assert_eq!(arenas.len(), 32);
+            assert!(arenas[..16].iter().all(|s| *s == arenas[0]));
+            assert!(arenas[16..].iter().all(|s| *s == arenas[16]));
+            assert!(arenas[0].latent_hits > arenas[16].latent_hits);
+            assert!(arenas[0].active_evals < arenas[16].active_evals);
+            assert_eq!(
+                arenas.iter().map(|s| s.active_evals).sum::<u64>(),
+                total.active_evals
+            );
+            assert_eq!(
+                arenas.iter().map(|s| s.latent_hits).sum::<u64>(),
+                total.latent_hits
+            );
+            Ok((trace, arenas))
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 
@@ -3106,10 +3597,13 @@ mod tests {
         ] {
             let mut target = zero.clone();
             target[row] = mismatch;
-            let eq = Equation::Jump(&target, &[]);
+            let eq = Equation::Jump(JumpCharge::fixed(&target), &[]);
             w.stamp(&c, 0., &zero, eq);
             assert!(w.projection.differential.contains(&row));
-            assert_eq!(c.native_balanced(0., &zero, eq, &w, &mut None)?, balanced);
+            assert_eq!(
+                c.native_balanced(0., &zero, eq, &mut w, &mut None)?,
+                balanced
+            );
         }
         Ok(())
     }
@@ -3238,11 +3732,228 @@ mod tests {
     }
 
     #[test]
-    fn colored_duplicate_and_shared_rail_stamps_match_across_worker_counts() -> Result<()> {
+    fn colored_transient_hashes_match_at_batch_boundaries() -> Result<()> {
+        let lib = mock_fixture::compile_mock("tnom");
+        for (count, batch_size) in [
+            (31, 16),
+            (32, 16),
+            (39, 16),
+            (40, 16),
+            (127, 16),
+            (128, 32),
+            (255, 32),
+            (511, 32),
+            (512, 64),
+            (513, 64),
+        ] {
+            assert_eq!(scatter::batch_size_for_devices(count), batch_size);
+            let mut b = CircuitBuilder::new();
+            unsafe { b.load_osdi_library(&lib)? };
+            let a = b.node("a");
+            let z = b.node("z");
+            for node in [a, z] {
+                b.current(GROUND, node, Source::Pwl(vec![(0., 1e-3), (2e-9, 2e-3)]));
+                b.capacitor(node, GROUND, 1e-11);
+            }
+            // At 32 the two batches are independent. At 39/40 the first
+            // color has 16 + 7/8 devices. Larger decks share a private rail.
+            let split = if count <= 32 { 16 } else { 32 };
+            for i in 0..count {
+                let node = if i < split { a } else { z };
+                let temp = 25. + (i % 13) as f64;
+                b.add_osdi_instance("resistor", &[], &[], &[], &[node, GROUND], temp)?;
+            }
+            let c = b.build()?;
+            let run = |osdi_workers| -> Result<_> {
+                let mut sim = Simulator::new(
+                    c.worker_clone()?,
+                    Config {
+                        osdi_workers,
+                        initial_step: 1e-9,
+                        max_step: 1e-9,
+                        adaptive: false,
+                        ..Default::default()
+                    },
+                    vec![],
+                    true,
+                )?;
+                {
+                    let w = sim.circuit.workspace.lock().unwrap();
+                    let native = w.native.as_ref().unwrap();
+                    assert_eq!(native.workers, osdi_workers);
+                    assert_eq!(native.colors.is_some(), count >= 32);
+                }
+                let mut trace = Vec::new();
+                while sim.time < 2e-9 {
+                    let (step, _) = sim.step(2e-9)?;
+                    trace.extend(
+                        step.first
+                            .iter()
+                            .chain(&step.stage)
+                            .chain(step.last.iter())
+                            .map(|v| v.to_bits()),
+                    );
+                    trace.push(sim.trajectory_hash);
+                }
+                Ok(trace)
+            };
+            assert_eq!(run(1)?, run(20)?, "{count} devices");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn colored_diode_currents_and_limiter_rhs_match_batch_order_bitwise() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("diode"))? };
+        let rail = b.node("rail");
+        // Vary the compact row count within each batch and leave a partial tail.
+        let mut pins = Vec::new();
+        for i in 0..20 * 64 + 3 {
+            let pin = b.node(&format!("p{i}"));
+            let other = if i % 5 == 0 { GROUND } else { rail };
+            b.add_osdi_instance("diode", &[], &[], &[], &[pin, other], 27.)?;
+            pins.push((pin, other));
+        }
+        let circuit = b.build()?;
+        let run = |c: &Circuit, workers| -> Result<Vec<u64>> {
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            assert!(n.colors.is_some());
+            n.set_workers(workers);
+            let mut x = vec![0.; n.x.len()];
+            x[rail.0] = 0.125;
+            for (i, &(p, _)) in pins.iter().enumerate() {
+                x[p.0] = [0.96, 0.61, -0.25, 0.33][i % 4];
+            }
+            let pool = n.pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            let mut bits = Vec::new();
+            for (limit, form) in [
+                (true, StampForm::TransientDelta(1e9)),
+                (false, StampForm::Absolute),
+            ] {
+                let mode = EvalMode {
+                    analysis: Analysis::Tran,
+                    init: false,
+                    limit,
+                };
+                n.eval_stamp(1e-9, &x, mode, 1e-12, limit, &mut arenas, form)?;
+                if limit {
+                    assert!(n.limited && n.lr.iter().any(|&v| v != 0.));
+                }
+                // Each unshared anode records the opposite of its rail contribution.
+                // Reconstruct the original two-level sum from those independent rows.
+                for field in [&n.f, &n.q, &n.lr, &n.lq] {
+                    let size = scatter::batch_size_for_devices(pins.len());
+                    let expected = pins.chunks(size).fold(0_f64, |total, batch| {
+                        total
+                            + batch
+                                .iter()
+                                .filter(|(_, other)| *other == rail)
+                                .fold(0., |sum, (p, _)| sum - field[p.0])
+                    });
+                    assert_eq!(field[rail.0].to_bits(), expected.to_bits());
+                    bits.extend(field.iter().map(|v| v.to_bits()));
+                }
+                for field in [&n.jr, &n.local_charge, &n.current_scale] {
+                    bits.extend(field.iter().map(|v| v.to_bits()));
+                }
+                bits.push(n.bound_step.to_bits());
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(&circuit.worker_clone()?, 1)?, run(&circuit, 20)?);
+        Ok(())
+    }
+
+    fn mock_mos_builder() -> Result<CircuitBuilder> {
         let mut b = CircuitBuilder::new();
         unsafe {
             b.load_osdi_library(mock_mos())?;
         }
+        Ok(b)
+    }
+
+    fn check_multi_instance_stamps(analysis: Analysis) -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        // Each batch owns its nodes, so even the scalar path has exactly the
+        // same reduction order. Tied and grounded pins exercise both full
+        // descriptor streams and selections with holes.
+        let count = 20 * 64 + 3;
+        let size = scatter::batch_size_for_devices(count);
+        let mut bias = Vec::new();
+        for start in (0..count).step_by(size) {
+            let d = b.node(&format!("d{start}"));
+            let g = b.node(&format!("g{start}"));
+            let s = b.node(&format!("s{start}"));
+            bias.extend([(d, 0.3), (g, 0.85), (s, 0.1)]);
+            for i in start..(start + size).min(count) {
+                let body = if i % 3 == 0 { GROUND } else { s };
+                b.add_osdi_instance(
+                    "mos4",
+                    &[],
+                    &[],
+                    &[("rd".into(), 0.), ("w".into(), (1 + i % 7) as f64 * 1e-6)],
+                    &[d, g, s, body],
+                    27.,
+                )?;
+            }
+        }
+        let circuit = b.build()?;
+        let mut w = circuit.workspace.lock().unwrap();
+        let native = w.native.as_mut().unwrap();
+        let mut x = vec![0.; native.x.len()];
+        for (pin, value) in bias {
+            x[pin.0] = value;
+        }
+        let stamp = |n: &mut Native, workers| -> Result<_> {
+            n.set_workers(workers);
+            let mode = EvalMode {
+                analysis,
+                init: false,
+                limit: true,
+            };
+            n.eval(1e-9, &x, mode, 0., true)?;
+            assert!(n.jr.iter().any(|&v| v != 0.));
+            assert_eq!(
+                n.jq_csc.iter().any(|&v| v != 0.),
+                analysis == Analysis::Tran
+            );
+            Ok([
+                &n.f,
+                &n.q,
+                &n.lr,
+                &n.lq,
+                &n.current_scale,
+                &n.jr,
+                &n.jq_csc,
+                &n.local_charge,
+            ]
+            .map(|field| field.iter().map(|v| v.to_bits()).collect::<Vec<_>>()))
+        };
+        let colors = native.colors.take().unwrap();
+        let expected = stamp(native, 1)?;
+        native.colors = Some(colors);
+        for workers in [1, 20] {
+            assert_eq!(stamp(native, workers)?, expected, "{workers} workers");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_instance_dc_stamps_match_scalar_bits() -> Result<()> {
+        check_multi_instance_stamps(Analysis::Dc)
+    }
+
+    #[test]
+    fn multi_instance_transient_stamps_match_scalar_bits() -> Result<()> {
+        check_multi_instance_stamps(Analysis::Tran)
+    }
+
+    #[test]
+    fn colored_duplicate_and_shared_rail_stamps_match_across_worker_counts() -> Result<()> {
+        let mut b = mock_mos_builder()?;
         let rail = b.node("rail");
         let gates: Vec<_> = (0..1536).map(|i| b.node(&format!("g{i}"))).collect();
         for (i, &d) in gates.iter().enumerate() {
@@ -3416,6 +4127,91 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_requires_exact_unlimited_sample() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("tnom"))? };
+        let pad = b.node("pad");
+        b.add_osdi_instance("resistor", &[], &[], &[], &[pad, GROUND], 25.)?;
+        b.capacitor(pad, GROUND, 1.);
+        let c = b.build()?;
+        assert!(c.pure_osdi_transient() && c.tral_motion_eligible());
+        for (time, voltage, reuse) in [
+            (0., 0., true),
+            (0., -0., false),
+            (-0., 0., false),
+            (0., 0_f64.next_up(), false),
+            (0., 1e-15, false),
+        ] {
+            let initial = c.newton_timing().osdi_residual_evals;
+            let (x, report) = c
+                .factored_stage(0., &[0.], 1., &[0.], &Backend::Sparse, &mut None)
+                .map_err(|e| e.cause)?;
+            assert_eq!(x[0].to_bits(), 0);
+            let before = c.newton_timing().osdi_residual_evals;
+            assert_eq!(before, initial);
+            let sample = c.sample_endpoint(time, &[voltage], report, true)?;
+            assert_eq!(
+                c.newton_timing().osdi_residual_evals - before,
+                u64::from(!reuse)
+            );
+            assert_eq!(sample.charge[0], voltage);
+            assert_eq!(sample.flow[0], voltage / 1000.);
+        }
+        // Even a correction far below Newton's voltage tolerance needs
+        // fresh flow and charge at the actual candidate before KCL.
+        let before = c.newton_timing().osdi_residual_evals;
+        let (y, report) = c
+            .factored_stage(0., &[0.], 1., &[1e-15], &Backend::Sparse, &mut None)
+            .map_err(|e| e.cause)?;
+        assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
+        assert!(y[0] > 0.);
+        let checked = report.balance.unwrap();
+        assert_eq!(checked.flow[0], y[0] / 1000.);
+        assert_eq!(checked.builtin_charge, y);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_newton_stamp_still_needs_an_exact_residual() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("tnom"))? };
+        let pad = b.node("pad");
+        for _ in 0..128 {
+            b.add_osdi_instance("resistor", &[], &[], &[], &[pad, GROUND], 25.)?;
+        }
+        let c = b.build()?;
+        assert!(c.pure_osdi_transient());
+        // Even at an unchanged iterate, combined scatter may have used a
+        // device-local chord. Only the subsequent SAMPLE can be shared.
+        let before = c.newton_timing().osdi_residual_evals;
+        let (x, report) = c
+            .factored_stage(0., &[0.], 1., &[0.], &Backend::Sparse, &mut None)
+            .map_err(|e| e.cause)?;
+        assert_eq!(x[0].to_bits(), 0);
+        assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
+        c.sample_endpoint(0., &x, report, true)?;
+        assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stateful_endpoint_replays_the_residual_without_advancing_twice() -> Result<()> {
+        let sim = Simulator::new(mixed_modes()?, Config::default(), vec![], true)?;
+        let c = &sim.circuit;
+        assert!(!c.pure_osdi_transient());
+        let history: Vec<_> = sim.accepted_charge().iter().map(|q| 1e3 * q).collect();
+        let (x, report) = c
+            .factored_stage(1e-3, &sim.x, 1e3, &history, &Backend::Sparse, &mut None)
+            .map_err(|e| e.cause)?;
+        let flow = report.balance.as_ref().unwrap().flow.clone();
+        let before = c.newton_timing().osdi_residual_evals;
+        let sample = c.sample_endpoint(1e-3, &x, report, true)?;
+        assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
+        assert_eq!(sample.flow, flow);
+        Ok(())
+    }
+
+    #[test]
     fn endpoint_rechecks_flow_after_a_stateful_intervening_sample() -> Result<()> {
         let sim = Simulator::new(mixed_modes()?, Config::default(), vec![], true)?;
         let c = &sim.circuit;
@@ -3431,7 +4227,10 @@ mod tests {
         assert_ne!(sample.flow, original_flow);
         assert_eq!(sample.flow, c.flow(t, &x)?);
         assert_eq!(sample.charge, c.charges_at(t, &x)?);
-        assert_eq!(sample.truncation.unwrap(), c.truncation_charges(t, &x)?);
+        assert_eq!(
+            sample.native_truncation.unwrap(),
+            c.truncation_charges(t, &x)?
+        );
         Ok(())
     }
 

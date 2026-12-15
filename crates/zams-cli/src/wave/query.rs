@@ -1,5 +1,5 @@
-use super::vcd;
-use crate::{number, output_path, parse_flags, Result, Scratch};
+use super::{vcd, WRITE_BUFFER_BYTES};
+use crate::{cosim::Tick, number, output_path, parse_flags, Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -93,6 +93,37 @@ struct Window {
     end: Option<f64>,
 }
 impl Window {
+    // Without an event log XWF2 has no tick metadata. Accept the recorder's
+    // product for a decimal endpoint only when both identify the same fs.
+    // Never round arbitrary cuts or the emitted CSV samples to a grid.
+    fn sampled_rows(&self, r: &mut Recording, run: u64) -> Result<Range<u64>> {
+        let mut bound = |s: f64, include: fn(f64, f64) -> f64| -> io::Result<f64> {
+            let Some(fs) = Tick::Fs1.decimal_tick(s) else {
+                return Ok(s);
+            };
+            let mut result = s;
+            for q in [Tick::Ps, Tick::Fs100, Tick::Fs10, Tick::Fs1] {
+                if fs.is_multiple_of(q.fs()) {
+                    let recorded = (fs / q.fs()) as f64 * q.seconds();
+                    if Tick::Fs1.nearest_tick(recorded) == Some(fs) {
+                        result = include(result, recorded);
+                    }
+                }
+            }
+            // A run can contain both representations as distinct samples.
+            // An exact endpoint takes precedence in that run.
+            if result != s && !r.time_window(run, s, s)?.is_empty() {
+                return Ok(s);
+            }
+            Ok(result)
+        };
+        Self {
+            start: self.start.map(|s| bound(s, f64::min)).transpose()?,
+            end: self.end.map(|s| bound(s, f64::max)).transpose()?,
+        }
+        .rows(r, run)
+    }
+
     fn rows(&self, r: &mut Recording, run: u64) -> Result<Range<u64>> {
         Ok(if self.start.is_none() && self.end.is_none() {
             r.run_rows(run)?
@@ -172,7 +203,11 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     if run >= r.run_count() {
         return Err(format!("unknown waveform run {run}").into());
     }
-    let mut out = BufWriter::new(io::stdout().lock());
+    let mut stdout = io::stdout().lock();
+    if matches!(command.as_str(), "slice" | "export") {
+        return export(&mut stdout, &mut r, &flags, &window, run, &command, path);
+    }
+    let mut out = BufWriter::new(stdout);
     if command == "find" {
         let col = column(&r, get("--probe")?)?;
         let level = number("--cross", get("--cross")?)?;
@@ -181,7 +216,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         r.crossings(col, rows, level, |row, time, rising| {
             writeln!(out, "{row},{time},{}", if rising { "rise" } else { "fall" })
         })?;
-    } else if command == "diff" {
+    } else {
         let mut other = Reader::open(File::open(get("--other")?)?)?;
         if r.run_count() != other.run_count() {
             return Err("waveform run counts differ".into());
@@ -192,8 +227,6 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
             0..r.run_count()
         };
         diff::compare(&mut out, &mut r, &mut other, runs, &window, &flags)?;
-    } else {
-        export(&mut out, &mut r, &flags, &window, run, &command, path)?;
     }
     out.flush()?;
     Ok(())
@@ -231,6 +264,12 @@ fn export(
         cols.retain(|&c| c != time);
         cols.insert(0, time);
     }
+    // Deduplicate aliases by resolved column, in request order. Distinct
+    // sweep axes can share a label. RAW diagnoses duplicate names itself.
+    if !raw && flags.contains_key("--probe") {
+        let mut seen = BTreeSet::new();
+        cols.retain(|&col| seen.insert(col));
+    }
     let variables = raw.then(|| raw_variables(r, &cols)).transpose()?;
     let runs = if command == "export" && !flags.contains_key("--run") {
         0..r.run_count()
@@ -244,7 +283,13 @@ fn export(
     if is_fst && runs.end - runs.start != 1 {
         return Err("FST requires --run N for multi-run recordings".into());
     }
-    let mut write = |w: &mut dyn Write| -> Result<()> {
+    if matches!((window.start, window.end), (Some(a), Some(b)) if a > b) {
+        return Err("waveform start exceeds end".into());
+    }
+    let mut write = |dest: &mut dyn Write| -> Result<()> {
+        // Coalesce headers and short runs. Full chunks can pass straight
+        // through the writer to either stdout or the staged file.
+        let w = &mut BufWriter::with_capacity(WRITE_BUFFER_BYTES, dest);
         if let Some(events) = events {
             return vcd::export(
                 vcd::Outputs {
@@ -267,12 +312,15 @@ fn export(
             }
             writeln!(w)?;
         }
+        let mut buffer = RowBuffer::default();
         for run in runs.clone() {
-            let rows = window.rows(r, run)?;
-            if let Some(variables) = &variables {
-                raw_header(w, variables, rows.end - rows.start, run)?;
-            }
-            write_rows(w, r, &cols, rows, raw)?;
+            let (rows, raw_bytes) = if let Some(variables) = &variables {
+                let (rows, bytes) = raw_header(w, variables, r, window, run)?;
+                (rows, Some(bytes))
+            } else {
+                (window.sampled_rows(r, run)?, None)
+            };
+            write_rows(w, r, &cols, rows, raw_bytes, &mut buffer)?;
         }
         w.flush()?;
         Ok(())
@@ -287,8 +335,9 @@ fn export(
         }
         let stage = Scratch::in_dir(dest.parent().ok_or("missing output directory")?)?;
         let temp = stage.0.join("export");
-        let mut file = BufWriter::new(File::create(&temp)?);
+        let mut file = File::create(&temp)?;
         if is_fst {
+            let file = BufWriter::new(file);
             if let Some(events) = events {
                 vcd::export(
                     vcd::Outputs {
@@ -302,7 +351,7 @@ fn export(
                     (window.start, window.end),
                 )?;
             } else {
-                let rows = window.rows(r, run)?;
+                let rows = window.sampled_rows(r, run)?;
                 write_fst(file, r, &cols, rows)?;
             }
         } else {
@@ -321,7 +370,7 @@ fn write_fst(
     cols: &[usize],
     rows: Range<u64>,
 ) -> Result<()> {
-    use zams_cli::fst::{Kind, Writer};
+    use zams_cli::fst::Kind;
     let vars = cols[1..]
         .iter()
         .map(|&c| {
@@ -331,10 +380,10 @@ fn write_fst(
             } else {
                 Kind::Real
             };
-            (label, kind)
+            (super::trace_name(label), kind)
         })
         .collect::<Vec<_>>();
-    let mut writer = Writer::new(out, &vars)?;
+    let mut writer = super::fst_writer(out, &vars)?;
     let mut values = Vec::with_capacity(vars.len());
     let mut row = rows.start;
     let batch = ((1 << 20) / cols.len()).max(1) as u64;
@@ -348,7 +397,7 @@ fn write_fst(
             .map(|&c| r.samples(c, row..end))
             .collect::<io::Result<Vec<_>>>()?;
         for (i, &seconds) in samples[0].iter().enumerate() {
-            let fs = crate::cosim::Tick::Fs1
+            let fs = Tick::Fs1
                 .nearest_tick(seconds)
                 .ok_or("time_s outside FST femtosecond range")?;
             values.clear();
@@ -370,19 +419,44 @@ fn csv_field(w: &mut dyn Write, label: &str) -> io::Result<()> {
 
 struct RawVariable {
     name: String,
-    kind: &'static str,
+    unit: &'static str,
+}
+
+fn validate_raw_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid RAW variable name {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn raw_probe_unit(label: &str) -> Result<&'static str> {
+    // Keep the original case-sensitive RAW mapping for arbitrary XWF2 labels.
+    let unit = if label.starts_with("v(") {
+        "voltage"
+    } else if label.starts_with("i(") {
+        "current"
+    } else {
+        return Ok("notype");
+    };
+    crate::measure::Signal::parse(label, "tran", &str::to_owned, &str::to_owned)
+        .map_err(|_| format!("invalid RAW {unit} probe {label:?}"))?;
+    Ok(unit)
 }
 
 fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
     let time = r.time_column()?;
+    if cols.first() != Some(&time) || cols[1..].contains(&time) {
+        return Err("RAW requires a single leading time variable".into());
+    }
     let mut reserved = BTreeSet::from(["time".to_owned()]);
     // ngspice also exposes v(node) as node. Reserve all selected probes
     // before assigning any coordinate names, regardless of export order.
     for &col in cols {
         let label = &r.labels()[col];
-        if label.is_empty() || label.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(format!("invalid RAW variable name {label:?}").into());
-        }
+        validate_raw_name(label)?;
         if col > time {
             let name = label.to_ascii_lowercase();
             let alias = name.strip_prefix("v(").and_then(|s| s.strip_suffix(')'));
@@ -393,11 +467,10 @@ fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
             }
         }
     }
-    Ok(cols
-        .iter()
+    cols.iter()
         .map(|&col| {
             let label = &r.labels()[col];
-            let (name, kind) = if col == time {
+            let (name, unit) = if col == time {
                 ("time".to_owned(), "time")
             } else if col < time {
                 let base = format!("sweep_{label}");
@@ -408,19 +481,42 @@ fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
                     suffix += 1;
                 }
                 (name, "notype")
-            } else if label.starts_with("v(") {
-                (label.clone(), "voltage")
-            } else if label.starts_with("i(") {
-                (label.clone(), "current")
             } else {
-                (label.clone(), "notype")
+                (label.clone(), raw_probe_unit(label)?)
             };
-            RawVariable { name, kind }
+            Ok(RawVariable { name, unit })
         })
-        .collect())
+        .collect()
 }
 
-fn raw_header(w: &mut dyn Write, variables: &[RawVariable], count: u64, run: u64) -> Result<()> {
+fn raw_counts(rows: &Range<u64>, width: usize) -> Result<(u64, u64)> {
+    let points = rows
+        .end
+        .checked_sub(rows.start)
+        .ok_or("invalid RAW point range")?;
+    let bytes = points
+        .checked_mul(width as u64)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or("RAW point count overflows binary payload size")?;
+    Ok((points, bytes))
+}
+
+fn raw_header(
+    w: &mut dyn Write,
+    variables: &[RawVariable],
+    r: &mut Recording,
+    window: &Window,
+    run: u64,
+) -> Result<(Range<u64>, u64)> {
+    // Check every final token, including generated sweep names, before
+    // emitting any part of the header to a potentially non-seekable stream.
+    for variable in variables {
+        validate_raw_name(&variable.name)?;
+    }
+    // Only the run index validated by the reader contributes to the title.
+    // Use the same selection for the header and the streamed binary rows.
+    let rows = window.rows(r, run)?;
+    let (count, bytes) = raw_counts(&rows, variables.len())?;
     writeln!(
         w,
         "Title: XWF2 run {run}\nPlotname: Transient Analysis\nFlags: real"
@@ -430,11 +526,18 @@ fn raw_header(w: &mut dyn Write, variables: &[RawVariable], count: u64, run: u64
         "No. Variables: {}\nNo. Points: {count}\nVariables:",
         variables.len()
     )?;
-    for (i, RawVariable { name, kind }) in variables.iter().enumerate() {
-        writeln!(w, "\t{i}\t{name}\t{kind}")?;
+    for (i, RawVariable { name, unit }) in variables.iter().enumerate() {
+        writeln!(w, "\t{i}\t{name}\t{unit}")?;
     }
     writeln!(w, "Binary:")?;
-    Ok(())
+    Ok((rows, bytes))
+}
+
+#[derive(Default)]
+struct RowBuffer {
+    bytes: Vec<u8>,
+    batch: Vec<Vec<f64>>,
+    previous: Vec<Range<usize>>,
 }
 
 fn write_rows(
@@ -442,43 +545,394 @@ fn write_rows(
     r: &mut Recording,
     cols: &[usize],
     range: Range<u64>,
-    raw: bool,
+    mut raw_bytes: Option<u64>,
+    scratch: &mut RowBuffer,
 ) -> Result<()> {
     // Bound the row-major working set even when reading a legacy recording
     // whose group size was chosen independently of its column count.
     let rows_per_batch = ((1 << 20) / cols.len()).max(1) as u64;
     let mut row = range.start;
-    let mut binary = Vec::new();
     while row < range.end {
         let end = r
             .block_end(row)
             .min(range.end)
             .min(row.saturating_add(rows_per_batch));
-        let rows = (end - row) as usize;
-        if raw {
-            let width = 8 * cols.len();
-            binary.resize(width * rows, 0);
-            for (j, &col) in cols.iter().enumerate() {
-                let values = r.samples(col, row..end)?;
-                for (record, value) in binary.chunks_exact_mut(width).zip(values) {
-                    record[j * 8..j * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        if let Some(remaining) = &mut raw_bytes {
+            let buffer = &mut scratch.bytes;
+            let batch = &mut scratch.batch;
+            // Transpose a cache line of adjacent probes at a time. A separate
+            // pass per probe would revisit every wide row for each value.
+            const TILE: usize = 8;
+            buffer.resize(8 * cols.len() * (end - row) as usize, 0);
+            let (samples, _) = buffer.as_chunks_mut::<8>();
+            for (tile, group) in cols.chunks(TILE).enumerate() {
+                batch.clear();
+                for &col in group {
+                    batch.push(r.samples(col, row..end)?);
+                }
+                let offset = tile * TILE;
+                for (i, record) in samples.chunks_exact_mut(cols.len()).enumerate() {
+                    for (dst, values) in record[offset..].iter_mut().zip(batch.iter()) {
+                        *dst = values[i].to_le_bytes();
+                    }
                 }
             }
-            w.write_all(&binary)?;
+            *remaining = remaining
+                .checked_sub(buffer.len() as u64)
+                .ok_or("RAW data exceeds declared point count")?;
+            w.write_all(buffer)?;
         } else {
-            let batch = cols
-                .iter()
-                .map(|&c| r.samples(c, row..end))
-                .collect::<io::Result<Vec<_>>>()?;
-            for i in 0..rows {
-                write!(w, "{}", batch[0][i])?;
-                for values in &batch[1..] {
-                    write!(w, ",{}", values[i])?;
-                }
-                writeln!(w)?;
+            scratch.batch.clear();
+            for &col in cols {
+                scratch.batch.push(r.samples(col, row..end)?);
             }
+            write_csv_batch(w, scratch)?;
         }
         row = end;
     }
+    if raw_bytes.is_some_and(|remaining| remaining != 0) {
+        return Err("RAW data shorter than declared point count".into());
+    }
     Ok(())
+}
+
+fn write_csv_batch(w: &mut dyn Write, scratch: &mut RowBuffer) -> io::Result<()> {
+    let RowBuffer {
+        bytes: buffer,
+        batch,
+        previous,
+    } = scratch;
+    // Leave room for one final field, even a subnormal in decimal notation.
+    buffer.reserve(WRITE_BUFFER_BYTES + 512);
+    previous.resize(batch.len(), 0..0);
+    let mut buffered = 0;
+    for i in 0..batch[0].len() {
+        for (j, values) in batch.iter().enumerate() {
+            let start = buffer.len();
+            // After a full row's worth of fields the previous value for
+            // this probe is still in the buffer, even after a mid-row drain.
+            let value = values[i];
+            if buffered >= batch.len() && value.to_bits() == values[i - 1].to_bits() {
+                buffer.extend_from_within(previous[j].clone());
+            } else {
+                write!(buffer, "{value}")?;
+            }
+            previous[j] = start..buffer.len();
+            buffer.push(if j + 1 == batch.len() { b'\n' } else { b',' });
+            buffered += 1;
+            if buffer.len() >= WRITE_BUFFER_BYTES {
+                w.write_all(buffer)?;
+                buffer.clear();
+                buffered = 0;
+            }
+        }
+    }
+    w.write_all(buffer)?;
+    buffer.clear();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Output {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn export_channels(format: &str) -> Result<Output> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("channels.xwf2");
+        let labels = ["time_s", "v(a,b)", "i(src)", "v(z)"].map(String::from);
+        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?;
+        // Short runs share the output buffer, and the last crosses a storage block.
+        for run in 0..5 {
+            writer.start_run();
+            for i in 0..1640 {
+                writer.row(&[i as f64, (run * 10000 + i) as f64 + 0.25, -0., -1.5])?;
+            }
+        }
+        writer.finish()?;
+        let mut reader = Reader::open(File::open(&path)?)?;
+        let flags = Flags::from([
+            ("--format".into(), format.into()),
+            ("--probe".into(), "i(src),v(z),time_s,v(a,b)".into()),
+        ]);
+        let window = Window {
+            start: None,
+            end: None,
+        };
+        let mut out = Output::default();
+        export(&mut out, &mut reader, &flags, &window, 0, "export", &path)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn buffered_csv_preserves_probe_order_and_quoted_header() -> Result<()> {
+        let out = export_channels("csv")?;
+        let mut expected = b"time_s,i(src),v(z),\"v(a,b)\"\n".to_vec();
+        for run in 0..5 {
+            for i in 0..1640 {
+                writeln!(expected, "{i},-0,-1.5,{}.25", run * 10000 + i)?;
+            }
+        }
+        assert_eq!(out.bytes, expected);
+        assert!((2..4).contains(&out.writes));
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_raw_preserves_probe_order_and_plot_boundaries() -> Result<()> {
+        let out = export_channels("raw")?;
+        let mut expected = Vec::new();
+        for run in 0..5 {
+            write!(
+                expected,
+                "Title: XWF2 run {run}\nPlotname: Transient Analysis\nFlags: real\n\
+                 No. Variables: 4\nNo. Points: 1640\nVariables:\n\
+                 \t0\ttime\ttime\n\t1\ti(src)\tcurrent\n\t2\tv(z)\tvoltage\n\
+                 \t3\tv(a,b)\tvoltage\nBinary:\n"
+            )?;
+            for i in 0..1640 {
+                for value in [i as f64, -0., -1.5, (run * 10000 + i) as f64 + 0.25] {
+                    expected.extend(value.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(out.bytes, expected);
+        assert!((2..4).contains(&out.writes));
+        Ok(())
+    }
+
+    #[test]
+    fn csv_chunks_match_display_across_repeated_fields_and_signed_zero() -> Result<()> {
+        let mut batch = vec![Vec::new(); 6];
+        let mut expected = Vec::new();
+        for i in 0..501 {
+            let time = i as f64 * 1e-12;
+            let zero = if i % 4 < 2 { 0. } else { -0. };
+            let tiny = f64::from_bits(1);
+            let value = (i / 7) as f64 / 3.;
+            let row = [time, zero, tiny, value, f64::NAN, f64::NEG_INFINITY];
+            for (col, sample) in batch.iter_mut().zip(row) {
+                col.push(sample);
+            }
+            writeln!(expected, "{time},{zero},{tiny},{value},NaN,-inf")?;
+        }
+        let mut out = Output::default();
+        let mut buffer = RowBuffer {
+            batch,
+            ..RowBuffer::default()
+        };
+        write_csv_batch(&mut out, &mut buffer)?;
+        assert_eq!(out.bytes, expected);
+        assert!((2..10).contains(&out.writes));
+        assert!(buffer.bytes.is_empty());
+        let mut short = [0u8; 10];
+        let err = write_csv_batch(&mut &mut short[..], &mut buffer).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(short, expected[..10]);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_window_preserves_run_title_units_and_binary_layout() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("input.xwf2");
+        let labels = ["step", "time_s", "v(a,b)", "i(src)", "d(bit)"].map(String::from);
+        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?;
+        writer.row(&[1., 0., 0., 0., 0.])?;
+        writer.start_run();
+        writer.row(&[2., 0., 0., 0., 0.])?;
+        writer.row(&[2., 1., 3., -4., 0.])?;
+        writer.row(&[2., 1., 5., -6., 1.])?;
+        writer.row(&[2., 2., 0., 0., 0.])?;
+        writer.finish()?;
+
+        let mut reader = Reader::open(File::open(&path)?)?;
+        let flags = Flags::from([("--format".into(), "raw".into())]);
+        let window = Window {
+            start: Some(1.),
+            end: Some(1.),
+        };
+        let mut out = Vec::new();
+        export(&mut out, &mut reader, &flags, &window, 0, "export", &path)?;
+        let mut expected = Vec::new();
+        for (run, points) in [(0, 0), (1, 2)] {
+            write!(
+                expected,
+                "Title: XWF2 run {run}\nPlotname: Transient Analysis\nFlags: real\n\
+                 No. Variables: 5\nNo. Points: {points}\nVariables:\n\
+                 \t0\ttime\ttime\n\t1\tsweep_step\tnotype\n\t2\tv(a,b)\tvoltage\n\
+                 \t3\ti(src)\tcurrent\n\t4\td(bit)\tnotype\nBinary:\n"
+            )?;
+        }
+        for value in [1_f64, 2., 3., -4., 0., 1., 2., 5., -6., 1.] {
+            expected.extend(value.to_le_bytes());
+        }
+        assert_eq!(out, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_rejects_invalid_time_and_probe_metadata() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("input.xwf2");
+        let labels =
+            ["time_s", "v()", "v(a,)", "i(a,b)", "i(src", "v(a)\nBinary:"].map(String::from);
+        zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?.finish()?;
+        let mut reader = Reader::open(File::open(path)?)?;
+        for cols in [&[][..], &[1, 0], &[0, 0]] {
+            assert!(raw_variables(&reader, cols).is_err());
+        }
+        for (col, label) in labels.iter().enumerate().skip(1) {
+            assert!(raw_variables(&reader, &[0, col]).is_err(), "{label}");
+        }
+        let vars = raw_variables(&reader, &[0])?;
+        let mut out = Vec::new();
+        let window = Window {
+            start: None,
+            end: None,
+        };
+        assert!(raw_header(&mut out, &vars, &mut reader, &window, 1).is_err());
+        assert!(out.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn raw_rejects_control_and_whitespace_in_sweep_and_signal_labels() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("input.xwf2");
+        let labels = [
+            "step\nBinary:",
+            "bias\taxis",
+            "time_s",
+            "d(bit)\rValues:",
+            "state\0flag",
+            "v(a\x1b)",
+            "i(a b)",
+            "a\u{2003}b",
+        ]
+        .map(String::from);
+        zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?.finish()?;
+        let reader = Reader::open(File::open(path)?)?;
+        let time = reader.time_column()?;
+        for (col, label) in labels.iter().enumerate() {
+            if col != time {
+                let err = raw_variables(&reader, &[time, col]).err().unwrap();
+                assert_eq!(
+                    err.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(
+                    err.to_string(),
+                    format!("invalid RAW variable name {label:?}")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_header_rejects_malformed_final_names_before_writing() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("input.xwf2");
+        let labels = ["time_s", "state"].map(String::from);
+        zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?.finish()?;
+        let mut reader = Reader::open(File::open(path)?)?;
+        let mut vars = raw_variables(&reader, &[0, 1])?;
+        let window = Window {
+            start: None,
+            end: None,
+        };
+        let mut out = Output::default();
+        for c in ('\0'..='\x1f').chain(['\x7f', ' ', '\u{a0}']) {
+            vars[1].name = format!("sweep_step{c}Binary:");
+            let err = raw_header(&mut out, &vars, &mut reader, &window, 0).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(out.writes, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_point_counts_check_ranges_overflow_and_payload_length() -> Result<()> {
+        assert_eq!(raw_counts(&(7..7), 3)?, (0, 0));
+        assert_eq!(raw_counts(&(7..10), 2)?, (3, 48));
+        assert!(raw_counts(&Range { start: 7, end: 6 }, 2).is_err());
+        assert!(raw_counts(&(0..u64::MAX), 2).is_err());
+        assert!(raw_counts(&(0..u64::MAX / 8 + 1), 1).is_err());
+
+        let dir = Scratch::new()?;
+        let path = dir.0.join("input.xwf2");
+        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &["time_s".into()])?;
+        writer.row(&[0.])?;
+        writer.finish()?;
+        let mut reader = Reader::open(File::open(path)?)?;
+        for bytes in [0, 16] {
+            let err = write_rows(
+                &mut io::sink(),
+                &mut reader,
+                &[0],
+                0..1,
+                Some(bytes),
+                &mut RowBuffer::default(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("declared point count"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_reordered_probes_match_little_endian_rows_across_blocks() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("input.xwf2");
+        let mut labels = vec!["time_s".into()];
+        labels.extend((1..12).map(|i| format!("v({i})")));
+        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?;
+        let cols = [0, 11, 1, 7, 4, 5, 9, 8, 3, 2];
+        let mut expected = Vec::new();
+        for i in 0..8195 {
+            let mut row: [f64; 12] = std::array::from_fn(|j| (i * 12 + j) as f64);
+            row[11] = -0.;
+            row[3] = f64::from_bits(0x7ff8_0000_0000_0123);
+            writer.row(&row)?;
+            if i >= 1 {
+                for col in cols {
+                    expected.extend(row[col].to_le_bytes());
+                }
+            }
+        }
+        writer.finish()?;
+        let mut reader = Reader::open(File::open(path)?)?;
+        let mut out = Output::default();
+        write_rows(
+            &mut out,
+            &mut reader,
+            &cols,
+            1..8195,
+            Some(expected.len() as u64),
+            &mut RowBuffer::default(),
+        )?;
+        assert_eq!(out.bytes, expected);
+        assert_eq!(out.writes, 2);
+        Ok(())
+    }
 }

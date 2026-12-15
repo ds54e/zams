@@ -1112,6 +1112,47 @@ fn identical_voltage_terminals_require_zero_after_elaboration() {
 }
 
 #[test]
+fn duplicate_connectmodules_cannot_silently_replace_a_bridge() {
+    let src = "connectmodule bridge; endconnectmodule
+  connectmodule bridge; endconnectmodule
+module top; endmodule";
+    for errors in [
+        compile_vams(src, &Default::default()).unwrap_err(),
+        zams_vams::compile_typed_vams(src, &Default::default()).unwrap_err(),
+    ] {
+        assert_eq!(errors[0].code, "VAMS-ELAB011");
+        assert_eq!((errors[0].span.line, errors[0].span.col), (2, 3));
+        assert!(errors[0]
+            .message
+            .contains("duplicate connectmodule 'bridge'"));
+    }
+}
+
+#[test]
+fn implicit_inout_directions_agree_for_endpoints_and_connectmodule_selection() {
+    for ports in ["(logic d, electrical a);", "(d,a); logic d; electrical a;"] {
+        let src = format!(
+            "connectmodule pad{ports} parameter real vsup=2; endconnectmodule
+             connectmodule drive(input logic d, output electrical a);
+               parameter real vsup=2; endconnectmodule
+             connectrules cr;
+               connect pad split (logic,electrical);
+               connect drive (logic,electrical);
+             endconnectrules
+             module cell(logic io, output logic tx); endmodule
+             module top; electrical io, tx; cell u(io,tx); endmodule"
+        );
+        let out = compile_vams(&src, &Default::default()).unwrap();
+        let cms = &out.inserted_connectmodules;
+        assert_eq!(cms[0].direction, Direction::Bidir);
+        assert_eq!(cms[0].connectmodule, "pad");
+        assert_eq!(cms[1].direction, Direction::L2e);
+        assert_eq!(cms[1].connectmodule, "drive");
+        assert!(out.diagnostics.iter().any(|d| d.code == "VAMS-L005"));
+    }
+}
+
+#[test]
 fn bidirectional_rules_require_inout_ports_in_either_discipline_order() {
     let src = "connectmodule drive(input logic d, output electrical a);
         parameter real vsup = 1.2;

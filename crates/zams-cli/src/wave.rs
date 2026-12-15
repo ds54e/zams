@@ -7,6 +7,35 @@ pub(crate) mod vcd;
 pub(super) use query::run;
 
 use std::io::{self, Write};
+use zams_cli::fst;
+
+pub(super) const WRITE_BUFFER_BYTES: usize = 128 * 1024;
+
+// Keep one printable, whitespace-free name in both trace formats. Escape
+// literal percent signs too, so an encoded byte cannot collide with text.
+fn trace_name(label: &str) -> String {
+    use std::fmt::Write;
+    let mut name = String::with_capacity(label.len());
+    for b in label.bytes() {
+        if b.is_ascii_graphic() && !matches!(b, b'%' | b'\\') {
+            name.push(char::from(b));
+        } else {
+            write!(name, "%{b:02X}").unwrap();
+        }
+    }
+    name
+}
+
+fn fst_writer<W: Write + io::Seek>(
+    out: W,
+    vars: &[(String, fst::Kind)],
+) -> io::Result<fst::Writer<W>> {
+    let refs = vars
+        .iter()
+        .map(|(name, kind)| (name.as_str(), *kind))
+        .collect::<Vec<_>>();
+    fst::Writer::new(out, &refs)
+}
 
 pub struct Writer<W> {
     out: W,

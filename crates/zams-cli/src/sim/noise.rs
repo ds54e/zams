@@ -129,8 +129,11 @@ impl LoadedDeck {
 
     pub(crate) fn flicker_enabled(&self, flags: &Map) -> Result<bool> {
         Ok(setting(flags, &self.options, "flicker", |v| {
-            if v.is_empty() {
+            // A bare CLI flag has no value, a bare SPICE option is "true".
+            if v.is_empty() || v.eq_ignore_ascii_case("true") {
                 Ok(true)
+            } else if v.eq_ignore_ascii_case("false") {
+                Ok(false)
             } else {
                 crate::rf::flicker_switch(v)
             }

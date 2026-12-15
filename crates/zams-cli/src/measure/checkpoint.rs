@@ -1,15 +1,21 @@
 //! Persist the small streaming accumulator for each resolved measurement.
-use super::{Reading, Result};
+use super::{Kind, Reading, Result, Scaled, WindowIntegral};
 
 // Unversioned accumulators could integrate a fictitious ramp across a jump.
 const VERSION: &[u8] = b"ZAMSMEAS2";
 
-// Older DERIV AT checkpoints could retain a finite slope after a jump.
 fn version(readings: &[Reading]) -> &'static [u8] {
-    if readings
+    if readings.iter().any(|r| {
+        matches!(r.accumulator.spec.kind, Kind::Delay(..))
+            || r.accumulator.spec.uses_scaled_window()
+    }) {
+        // Older checkpoints lost fractional delays and out-of-range areas.
+        b"ZAMSMEAS4"
+    } else if readings
         .iter()
-        .any(|r| matches!(r.accumulator.spec.kind, super::Kind::Deriv(..)))
+        .any(|r| matches!(r.accumulator.spec.kind, Kind::Deriv(..)))
     {
+        // Older DERIV AT checkpoints could retain a finite slope after a jump.
         b"ZAMSMEAS3"
     } else {
         VERSION
@@ -23,6 +29,12 @@ pub(crate) fn encode(readings: &[Reading]) -> Result<Vec<u8>> {
     let mut data = version(readings).to_vec();
     for reading in readings {
         let r = &reading.accumulator;
+        // Never resume a partial result after a malformed time sequence.
+        if let Some(reason) = r.invalid_time {
+            return Err(
+                format!("cannot checkpoint measurement {}: {reason}", reading.name()).into(),
+            );
+        }
         // Bind accumulated values to the fully elaborated definition (including
         // thresholds and windows). A changed representation fails closed.
         let spec = format!("{:?}", r.spec);
@@ -46,6 +58,20 @@ pub(crate) fn encode(readings: &[Reading]) -> Result<Vec<u8>> {
         for c in r.counts {
             data.extend(c.to_le_bytes());
         }
+        if matches!(r.spec.kind, Kind::Delay(..)) {
+            for delta in r.edge_residuals {
+                data.extend(delta.to_le_bytes());
+            }
+        }
+        if r.spec.uses_scaled_window() {
+            data.push(r.window.is_some() as u8);
+            if let Some(window) = &r.window {
+                for value in [window.length, window.area] {
+                    data.extend(value.mantissa.to_le_bytes());
+                    data.extend(i16::try_from(value.exponent)?.to_le_bytes());
+                }
+            }
+        }
     }
     Ok(data)
 }
@@ -60,6 +86,16 @@ pub(crate) fn restore(readings: &mut [Reading], mut data: &[u8]) -> Result<()> {
     }
     fn float(data: &mut &[u8]) -> Result<f64> {
         Ok(f64::from_bits(word(data)?))
+    }
+    fn scaled(data: &mut &[u8]) -> Result<Scaled> {
+        let mantissa = float(data)?;
+        let exponent = i16::from_le_bytes(
+            data.split_off(..2)
+                .ok_or("truncated measurement state")?
+                .try_into()?,
+        )
+        .into();
+        Ok(Scaled { mantissa, exponent })
     }
     fn optional(data: &mut &[u8]) -> Result<Option<f64>> {
         match data.split_off_first() {
@@ -79,11 +115,25 @@ pub(crate) fn restore(readings: &mut [Reading], mut data: &[u8]) -> Result<()> {
         if data.split_off(..n) != Some(format!("{:?}", r.spec).as_bytes()) {
             return Err("checkpoint .meas definition mismatch".into());
         }
+        r.invalid_time = None;
         r.prev = Some((float(&mut data)?, [float(&mut data)?, float(&mut data)?]));
         r.duration = float(&mut data)?;
         r.result = optional(&mut data)?;
         r.edges = [optional(&mut data)?, optional(&mut data)?];
         r.counts = [word(&mut data)?, word(&mut data)?];
+        if matches!(r.spec.kind, Kind::Delay(..)) {
+            r.edge_residuals = [float(&mut data)?, float(&mut data)?];
+        }
+        if r.spec.uses_scaled_window() {
+            r.window = match data.split_off_first() {
+                Some(0) => None,
+                Some(1) => Some(WindowIntegral {
+                    length: scaled(&mut data)?,
+                    area: scaled(&mut data)?,
+                }),
+                _ => return Err("invalid measurement window".into()),
+            };
+        }
     }
     if !data.is_empty() {
         return Err("checkpoint .meas count mismatch".into());
@@ -96,6 +146,62 @@ mod tests {
     use super::*;
     use crate::measure::Measure;
     use zams_solve::CircuitBuilder;
+
+    #[test]
+    fn restart_retains_crossing_offsets_and_scaled_window_sums() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        builder.node("n");
+        let circuit = builder.build()?;
+        let base = 2_f64.powi(52);
+        for (op, samples, expected) in [
+            ("trig v(n) val=.75 targ v(n) val=1.25", [0., 1., 2.], 0.5),
+            ("avg v(n)", [1e308, 1e308, 1e308], 1e308),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran m {op}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            let mut original = [spec.start(&circuit)?];
+            original[0].record(base, [samples[0]; 2]);
+            original[0].record(base + 1., [samples[1]; 2]);
+            let image = encode(&original)?;
+            let mut resumed = [spec.start(&circuit)?];
+            restore(&mut resumed, &image)?;
+            for rows in [&mut original, &mut resumed] {
+                rows[0].record(base + 2., [samples[2]; 2]);
+                assert_eq!(rows[0].finish()?.1, expected, "{op}");
+            }
+            assert_eq!(encode(&original)?, encode(&resumed)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backward_time_cannot_be_checkpointed_as_a_valid_area() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        builder.node("n");
+        let circuit = builder.build()?;
+        let spec = Measure::parse(
+            "tran area integ v(n)",
+            str::to_owned,
+            str::to_owned,
+            crate::expr::scalar,
+        )?;
+        let mut readings = [spec.start(&circuit)?];
+        readings[0].record(0., [0.; 2]);
+        readings[0].record(2., [2.; 2]);
+        let image = encode(&readings)?;
+        readings[0].record(1., [1.; 2]);
+        assert!(encode(&readings)
+            .unwrap_err()
+            .to_string()
+            .contains("decreasing"));
+        restore(&mut readings, &image)?;
+        assert_eq!(readings[0].finish()?.1, 2.);
+        Ok(())
+    }
 
     #[test]
     fn legacy_derivative_at_a_jump_cannot_resume() -> Result<()> {
@@ -135,7 +241,7 @@ mod tests {
         readings[0].record(1., [2., 0.]);
         assert_eq!(readings[0].finish()?.1, 1.);
         let bytes = encode(&readings)?;
-        let legacy = bytes.strip_prefix(VERSION).unwrap();
+        let legacy = bytes.strip_prefix(version(&readings)).unwrap();
         let mut resumed = [spec.start(&circuit)?];
         assert!(restore(&mut resumed, legacy)
             .unwrap_err()

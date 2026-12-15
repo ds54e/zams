@@ -1,5 +1,6 @@
 //! Opt-in first-party checks. No foundry inputs, public Report or shared gate.
 use super::{csv, fs, report::hash, stdout, Path, PhaseCounters, Result, Work};
+use zams_cli::JSON_V1_PREFIX;
 
 const MANIFEST: &str = include_str!("tier-b/manifest.csv");
 
@@ -79,6 +80,7 @@ pub fn benchmark(out: &Path, phase_counters: bool) -> Result<()> {
     fs::write(out.join("manifest.csv"), MANIFEST)?;
     let json = format!(
         r#"{{
+  {JSON_V1_PREFIX}
   "tier":"Tier-B", "scope":"first-party zero-silicon predictive", "gating":false,
   "cases":[
     {}

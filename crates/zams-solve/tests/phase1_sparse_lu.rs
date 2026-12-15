@@ -35,6 +35,28 @@ fn allocations(f: impl FnOnce()) -> usize {
     COUNT.replace(None).unwrap()
 }
 
+#[test]
+fn ordering_allocations_on_repeated_blocks() {
+    let count = |n| {
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).map(|j| 2 * j).collect(),
+            row_idx: (0..n).flat_map(|j| [j & !1, j | 1]).collect(),
+        };
+        allocations(|| {
+            black_box(GpLu::analyze(&pattern).unwrap());
+        })
+    };
+    // Allow geometric growth of the block ends and CSC offsets. Each
+    // additional two-column block should fit in the same ordering scratch.
+    let small = count(512);
+    let large = count(4096);
+    assert!(
+        large <= small + 16,
+        "allocations grew from {small} to {large}"
+    );
+}
+
 fn csc(a: &Matrix) -> (CscPattern, Vec<f64>) {
     let c = Csc::from(a);
     (

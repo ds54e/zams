@@ -1,5 +1,6 @@
 //! One-sided cyclostationary noise about a single-tone HB orbit.
 use super::{fft, pac::conversion_grid, synthesize, Circuit, HarmonicBalance, GROUND, Z};
+use crate::complex::ComplexSum;
 use crate::floquet::NoiseSource;
 use crate::{error, Node, PowerLaw, Result};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
@@ -46,6 +47,37 @@ impl HarmonicBalance {
     /// callback sees these phases first, then a verification pass of M+1 phases.
     pub fn pnoise_sample_count(&self) -> usize {
         2 * conversion_grid(self.harmonics.len().saturating_sub(1))
+    }
+}
+
+// With no conversion, only the center band is driven by the readout.
+// Keep its low words through the source projection on both sampling grids.
+enum Adjoint {
+    Constant(Vec<ComplexSum>),
+    Sidebands(Vec<Z>),
+}
+
+impl Adjoint {
+    fn envelope(
+        &self,
+        dim: usize,
+        n: usize,
+        limit: usize,
+        offset: f64,
+    ) -> impl Fn(Node, usize) -> ComplexSum + '_ {
+        let samples = match self {
+            Self::Constant(_) => Vec::new(),
+            Self::Sidebands(bins) => envelope(bins, dim, n, limit, offset),
+        };
+        move |row, i| {
+            if row == GROUND {
+                return ComplexSum::default();
+            }
+            match self {
+                Self::Constant(h) => h[row.0],
+                Self::Sidebands(_) => samples[row.0][i].into(),
+            }
+        }
     }
 }
 
@@ -117,14 +149,28 @@ impl Circuit {
             return Err(error("invalid HB PNoise probe"));
         }
         let system = self.hb_sideband_system(orbit, hz, super::pac::SidebandAnalysis::Noise)?;
-        let mut adjoints = vec![system.readout_adjoint(&self.output_selector(a)?)?];
+        let center = system.uncoupled_center();
+        let readout = |probe| -> Result<Adjoint> {
+            let selector = self.output_selector(probe)?;
+            if let Some(factor) = &center {
+                // HB uses Aᴴ rather than Aᵀ. The voltage selector is real.
+                let mut work = vec![Z::default(); selector.len()];
+                let mut h = factor.refined_adjoint(&selector, &mut work)?;
+                for v in &mut h {
+                    *v = v.conj();
+                }
+                Ok(Adjoint::Constant(h))
+            } else {
+                Ok(Adjoint::Sidebands(system.readout_adjoint(&selector)?))
+            }
+        };
+        let mut adjoints = vec![readout(a)?];
         if a != b {
-            adjoints.push(system.readout_adjoint(&self.output_selector(b)?)?);
+            adjoints.push(readout(b)?);
         }
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
-        let [full, half] = self.project_noise(orbit, hz, &adjoints, sources)?;
-        let mut power = [full.total(), half.total()];
+        let mut bands = self.project_noise(orbit, hz, &adjoints, sources)?;
 
         // Each Bosma mode is coherent across its wave rows. Negative
         // frequency conjugates both the scattering matrix and noise amplitudes.
@@ -133,21 +179,27 @@ impl Circuit {
                 let scattering = channel.scattering(fh.abs())?;
                 for mode in channel.noise_modes(&scattering, self.core.temperature)? {
                     let gain = std::array::from_fn(|i| {
-                        let block = &adjoints[i % adjoints.len()][j * dim..];
-                        let mut gain = Z::default();
+                        let adjoint = &adjoints[i % adjoints.len()];
+                        let mut gain = ComplexSum::default();
                         for (&row, &amplitude) in channel.waves.iter().zip(&mode) {
                             let amplitude = if fh < 0. { amplitude.conj() } else { amplitude };
-                            gain += block[row.0].conj() * amplitude;
+                            let h = match adjoint {
+                                Adjoint::Constant(h) if j == k => h[row.0],
+                                Adjoint::Constant(_) => continue,
+                                Adjoint::Sidebands(bins) => bins[j * dim + row.0].into(),
+                            };
+                            gain.add_scaled(h.conj(), amplitude);
                         }
-                        gain
+                        gain.value()
                     });
-                    add_mode(&mut power[0], gain);
+                    bands[0].white.add_mode(gain);
                     if j.abs_diff(k) <= k / 2 {
-                        add_mode(&mut power[1], gain);
+                        bands[1].white.add_mode(gain);
                     }
                 }
             }
         }
+        let power = bands.each_ref().map(Band::total);
         if power.iter().flatten().flatten().any(|s| !s.is_finite()) {
             return Err(error("non-finite HB PNoise spectrum"));
         }
@@ -177,9 +229,10 @@ impl Circuit {
             .map(|z| z.conj())
             .chain(h.iter().flatten().copied())
             .collect();
-        let [full, _] = self.project_noise(orbit, offset_hz, &[lambda], |t, x| {
-            self.periodic_device_noise(t, x)
-        })?;
+        let [full, _] =
+            self.project_noise(orbit, offset_hz, &[Adjoint::Sidebands(lambda)], |t, x| {
+                self.periodic_device_noise(t, x)
+            })?;
         let scale = (orbit.frequency_hz / offset_hz).powi(2);
         let phase_psd = full.total()[0][0].re * scale;
         if !phase_psd.is_finite() {
@@ -187,7 +240,7 @@ impl Circuit {
         }
         Ok(HbPhaseNoisePoint {
             phase_psd,
-            flicker_phase_psd: full.colored[0][0].re * scale,
+            flicker_phase_psd: full.colored.diagonal[0] * scale,
             l_dbc_per_hz: 10. * (phase_psd * 0.5).log10(),
         })
     }
@@ -196,7 +249,7 @@ impl Circuit {
         &self,
         orbit: &HarmonicBalance,
         hz: f64,
-        adjoints: &[Vec<Z>],
+        adjoints: &[Adjoint],
         mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<[Band; 2]> {
         let k = orbit.harmonics.len() - 1;
@@ -208,7 +261,7 @@ impl Circuit {
             let weights = [k, k / 2].map(|limit| {
                 adjoints
                     .iter()
-                    .map(|lambda| envelope(lambda, dim, n, limit, offset))
+                    .map(|lambda| lambda.envelope(dim, n, limit, offset))
                     .collect::<Vec<_>>()
             });
             let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
@@ -228,8 +281,7 @@ impl Circuit {
                             std::array::from_fn(|a| {
                                 let w = &weights[j][a % adjoints.len()];
                                 crate::noise::PairGain::new(pair, |r| {
-                                    w.get(self.noise_tape_row(r).0)
-                                        .map_or(Z::default(), |v| v[i].conj())
+                                    w(self.noise_tape_row(r), i).conj()
                                 })
                             })
                         });
@@ -264,25 +316,23 @@ impl Circuit {
                     for (j, band) in bands.iter_mut().enumerate() {
                         let gains = std::array::from_fn(|a| {
                             let w = &weights[j][a % adjoints.len()];
-                            let mut gain = Z::default();
+                            let mut gain = ComplexSum::default();
                             let mut magnitude = 0.;
                             for &(node, weight) in &source.rows {
-                                let row = self.residual_row(node);
-                                if row != GROUND {
-                                    gain += w[row.0][i] * weight;
-                                    magnitude += w[row.0][i].abs() * weight.abs();
-                                }
+                                let h = w(self.residual_row(node), i);
+                                gain.add_scaled(h, Z::new(weight, 0.));
+                                magnitude += h.value().abs() * weight.abs();
                             }
                             band.floor[usize::from(trace.is_some())][a] +=
                                 (32. * f64::EPSILON * magnitude * amplitude).powi(2);
-                            gain * amplitude
+                            gain.value() * amplitude
                         });
                         if let Some(id) = trace {
                             for (samples, gain) in traces[id][j].iter_mut().zip(gains) {
                                 samples.push(gain);
                             }
                         } else {
-                            add_mode(&mut band.white, gains.map(Z::conj));
+                            band.white.add_mode(gains.map(Z::conj));
                         }
                     }
                 }
@@ -291,9 +341,7 @@ impl Circuit {
                 }
             }
             for band in &mut bands {
-                for v in band.white.iter_mut().flatten() {
-                    *v = *v * (1. / n as f64);
-                }
+                band.white.average(n);
                 for v in band.floor.iter_mut().flatten() {
                     *v /= n as f64;
                 }
@@ -305,18 +353,19 @@ impl Circuit {
                 for r in -limit..=limit {
                     let f = hz + f64::from(r) * orbit.frequency_hz;
                     for (j, band) in bands.iter_mut().enumerate() {
-                        let mut gains = [Z::default(); 2];
+                        let mut gains = [ComplexSum::default(); 2];
                         if 2 * r.unsigned_abs() as usize != n {
                             for (i, sample) in samples.iter().enumerate() {
                                 let phase = super::phase(
                                     f64::from(r) * (TAU * i as f64 / n as f64 + offset),
                                 ) * (1. / n as f64);
                                 for (g, p) in gains.iter_mut().zip(sample[j]) {
-                                    *g += p.at(f) * phase;
+                                    g.add_product(p.at(f), phase);
                                 }
                             }
                         }
-                        add_mode(&mut band.white, gains);
+                        let gains = gains.map(ComplexSum::value);
+                        band.white.add_mode(gains);
                         band.pair_modes.push(gains);
                     }
                 }
@@ -346,8 +395,8 @@ type Trace = [[Vec<Z>; 2]; 2];
 
 #[derive(Default)]
 struct Band {
-    white: Psd,
-    colored: Psd,
+    white: Covariance,
+    colored: Covariance,
     // Power-law amplitudes in source order, then signed frequency order.
     modes: Vec<[Z; 2]>,
     pair_modes: Vec<[Z; 2]>,
@@ -355,11 +404,34 @@ struct Band {
     floor: [[f64; 2]; 2],
 }
 
-fn add_mode(power: &mut Psd, [a, b]: [Z; 2]) {
-    power[0][0].re += a.norm2();
-    power[1][1].re += b.norm2();
-    power[0][1] += a * b.conj();
-    power[1][0] = power[0][1].conj();
+// Independent sources add positive diagonal powers, but their cross
+// spectra can cancel in either quadrature. Accumulate only the upper
+// triangle and conjugate once, after the final source.
+#[derive(Default, Clone, Copy)]
+struct Covariance {
+    diagonal: [f64; 2],
+    cross: ComplexSum,
+}
+
+impl Covariance {
+    fn add_mode(&mut self, [a, b]: [Z; 2]) {
+        self.diagonal[0] += a.norm2();
+        self.diagonal[1] += b.norm2();
+        self.cross.add_product(a, b.conj());
+    }
+
+    fn average(&mut self, n: usize) {
+        let scale = 1. / n as f64;
+        self.diagonal = self.diagonal.map(|p| p * scale);
+        let sum = std::mem::take(&mut self.cross);
+        self.cross.add_scaled(sum, Z::new(scale, 0.));
+    }
+
+    fn matrix(self) -> Psd {
+        let [a, b] = self.diagonal.map(|p| Z::new(p, 0.));
+        let cross = self.cross.value();
+        [[a, cross], [cross.conj(), b]]
+    }
 }
 
 impl Band {
@@ -386,17 +458,14 @@ impl Band {
                 continue;
             }
             let f = (hz + f64::from(r) * f0).abs();
-            if f == 0. || !f.is_finite() {
-                return Err(error("singular HB 1/f sideband frequency"));
-            }
             let scale = PowerLaw {
                 pwr: 1.,
                 exp: exp * 0.5,
             }
-            .density(f);
+            .density(f)?;
             let bin = r.rem_euclid(n as i32) as usize;
             let gains = bins.each_ref().map(|b| b[bin].conj() * scale);
-            add_mode(&mut self.colored, gains);
+            self.colored.add_mode(gains);
             // The outer product loses common phase. Refer the conjugated
             // coefficients to time zero so an alias retains its phase error.
             self.modes.push(if offset == 0. {
@@ -411,14 +480,11 @@ impl Band {
 
     fn total(&self) -> Psd {
         let mut sum = self.white;
-        for (v, c) in sum
-            .iter_mut()
-            .flatten()
-            .zip(self.colored.into_iter().flatten())
-        {
+        for (v, c) in sum.diagonal.iter_mut().zip(self.colored.diagonal) {
             *v += c;
         }
-        sum
+        sum.cross.add_scaled(self.colored.cross, Z::new(1., 0.));
+        sum.matrix()
     }
 
     fn agrees(&self, other: &Self) -> bool {
@@ -443,6 +509,7 @@ impl Band {
             .into_iter()
             .enumerate()
             .all(|(j, (a, b))| {
+                let (a, b) = (a.matrix(), b.matrix());
                 let p = [0, 1].map(|i| a[i][i].re.max(b[i][i].re));
                 let floor = [0, 1].map(|i| self.floor[j][i] + other.floor[j][i]);
                 let cross = 1e-8 * p[0].sqrt() * p[1].sqrt()

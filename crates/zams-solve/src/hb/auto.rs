@@ -310,44 +310,27 @@ impl Oscillator {
     fn newton(&mut self, mut x: Spectrum, stage: Stage, blocks: &mut Blocks) -> Result<Spectrum> {
         let dim = x[0].len();
         let mut column = vec![vec![Z::default(); dim]; x.len()];
-        let norm = |v: &[f64]| v.iter().fold(0_f64, |r, &a| r.hypot(a));
-        for _ in 0..32 {
+        let mut guard = NewtonGuard::default();
+        loop {
             let (e, done) = self.sample(&x, stage, SampleMode::Newton, Some(&mut column))?;
             if done {
                 return Ok(x);
             }
-            let half = self.half(&x, stage);
+            guard.peak_voltage = Some(2. * self.half(&x, stage));
+            // Frequency is a Newton unknown here. Rebuild the clamped blocks
+            // at the current frequency to preserve phase-noise rounding.
             self.system.factor(blocks, &e.jacobians)?;
             let rhs = blocks.solve(e.residual);
-            let before = norm(&rhs);
+            guard.begin(&rhs)?;
             blocks.linear_solves += 1;
-            let dx = self.solve_step(blocks, &rhs, stage, &e.jacobians, &column)?;
-            let mut damping = 1.;
-            x = loop {
-                let trial: Spectrum = x
-                    .iter()
-                    .zip(&dx)
-                    .map(|(a, d)| a.iter().zip(d).map(|(&a, &d)| a - d * damping).collect())
-                    .collect();
-                match self.sample(&trial, stage, SampleMode::LineSearch, None) {
-                    Ok((next, _)) => {
-                        if norm(&blocks.solve(next.residual)) < before {
-                            break trial;
-                        }
-                    }
-                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                    _ => (),
-                }
-                damping *= 0.5;
-                if damping < 1. / 4096. {
-                    return Err(error(format!(
-                        "autonomous HB Newton line search failed at peak voltage {} V",
-                        2. * half
-                    )));
-                }
-            };
+            let dx = self
+                .solve_step(blocks, &rhs, stage, &e.jacobians, &column)
+                .map_err(|e| guard.linear_failure(e))?;
+            x = guard.backtrack(&x, &dx, |trial| {
+                let (next, _) = self.sample(trial, stage, SampleMode::LineSearch, None)?;
+                Ok(blocks.solve(next.residual))
+            })?;
         }
-        Err(error("autonomous HB Newton iteration limit"))
     }
 
     // Differentiate the fixed-amplitude equations at the unforced solution.
@@ -472,7 +455,9 @@ impl Oscillator {
         // Keep the two fixed-amplitude solutions until the free Newton step
         // succeeds. A curved tuning branch can send its first predictor
         // outside the bracket. Bisect on g and retry from the narrower pair.
-        for _ in 0..24 {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
             let g0 = low.1[1][p].re;
             let dg = high.1[1][p].re - g0;
             let stage = Stage::Free {
@@ -518,10 +503,15 @@ impl Oscillator {
                     return self.verify_orbit(&x, stage);
                 }
                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                Err(_) => {
+                Err(e) => {
+                    if attempts == 24 {
+                        return Err(error(format!(
+                            "free autonomous HB Newton failed within the conductance bracket: {e}"
+                        )));
+                    }
                     let half = low.0 + (high.0 - low.0) * 0.5;
                     if half == low.0 || half == high.0 {
-                        return Err(error("unresolved probe conductance bracket"));
+                        return Err(error(format!("unresolved probe conductance bracket: {e}")));
                     }
                     let x = self.newton(interpolate(0.5), Stage::Ladder { half }, blocks)?;
                     if x[1][p].re < 0. {
@@ -532,9 +522,6 @@ impl Oscillator {
                 }
             }
         }
-        Err(error(
-            "free autonomous HB Newton failed within the conductance bracket",
-        ))
     }
 
     fn verify_orbit(&self, x: &[Vec<Z>], stage: Stage) -> Result<HarmonicBalance> {
@@ -634,18 +621,16 @@ impl Circuit {
         options: AutoHb,
     ) -> Result<(HarmonicBalance, usize)> {
         let k = options.harmonics;
+        let samples = collocation_size(k)?;
         let (lo, hi) = options.frequency_band_hz;
         let band = (lo * TAU, hi * TAU);
-        if !(1..=MAX_HARMONICS).contains(&k)
-            || !(lo > 0.
-                && band.0 < band.1
-                && (band.1 * collocation_size(k) as f64).is_finite()
-                && options.initial_amplitude.is_finite()
-                && options.initial_amplitude * 0.5 > 0.)
-        {
-            return Err(error(
-                "invalid autonomous HB frequency band, harmonic order, or initial amplitude",
-            ));
+        if !(lo > 0. && band.0 < band.1 && (band.1 * samples as f64).is_finite()) {
+            return Err(HbInputDiagnostic::InvalidFrequency.error(format!(
+                "invalid autonomous HB frequency band ({lo}, {hi}) Hz, expected finite 0 < lo < hi within grid range"
+            )));
+        }
+        if !(options.initial_amplitude.is_finite() && options.initial_amplitude * 0.5 > 0.) {
+            return Err(error("invalid autonomous HB initial amplitude"));
         }
         let bias = self.autonomous_bias()?;
         let (p, n) = options.probe;
@@ -663,12 +648,11 @@ impl Circuit {
         // Larger bases start with the fundamental to limit Krylov work.
         let first = if k <= 7 { k } else { 1 };
         let mut blocks = Blocks::with_probe(&jac.0, first + 1, Some(probe))?;
-        let n = collocation_size(k);
         let system = System {
             drive_bin: 1,
             load: None,
-            workers: circuit.into_phase_workers(n)?,
-            n,
+            workers: circuit.into_phase_workers(samples)?,
+            n: samples,
             omega: seed.omega,
             dc_drive,
             drive: vec![Z::default(); dc.len()],
@@ -698,6 +682,194 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+
+    #[test]
+    fn high_q_phase_noise_preserves_fresh_block_rounding() -> Result<()> {
+        use crate::{NoiseCapability, PowerLaw};
+
+        // Match the cubic current and product order of the schema v1 LC
+        // oscillator. A lagged block can change the timing adjoint even
+        // when the orbit passes the physical residual checks.
+        struct Limiter {
+            tank: Node,
+            flicker: bool,
+        }
+        impl DeviceEval for Limiter {
+            fn nodes(&self) -> &[Node] {
+                std::slice::from_ref(&self.tank)
+            }
+            fn is_time_invariant(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn noise_capability(&self) -> NoiseCapability {
+                if self.flicker {
+                    NoiseCapability::Colored
+                } else {
+                    NoiseCapability::WhiteOnly
+                }
+            }
+            fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+                Ok(vec![])
+            }
+            fn flicker_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, PowerLaw)>> {
+                Ok(if self.flicker {
+                    vec![(
+                        self.tank,
+                        GROUND,
+                        PowerLaw {
+                            pwr: 1e-18,
+                            exp: 1.,
+                        },
+                    )]
+                } else {
+                    vec![]
+                })
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                let v = p.x[0];
+                let a = (4e-6 / 3.) * v;
+                s.f[0] = -2e-6 * v + a * v * v;
+                s.jf[0] = -2e-6 + ((a + a) * v + a * v);
+                EvalFlags::default()
+            }
+        }
+        for flicker in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let tank = b.node("tank");
+            // Raw SPICE stamps multiply the coefficient by its unit scale.
+            b.inductor(tank, GROUND, 50. * 1e-9);
+            b.capacitor(tank, GROUND, 200. * 1e-12);
+            b.resistor(tank, GROUND, 1e6);
+            b.device(Box::new(Limiter { tank, flicker }));
+            let c = b.build()?;
+            let cfg = AutoHb {
+                probe: (tank, GROUND),
+                frequency_band_hz: (0.9 * 50e6, 1.1 * 50e6),
+                harmonics: 7,
+                initial_amplitude: 0.02,
+            };
+            for workers in [1, 20] {
+                c.set_osdi_workers(workers);
+                let hb = c.harmonic_balance_auto(cfg)?;
+                assert_eq!(hb.frequency_hz, 50329212.10370064);
+                if flicker {
+                    let noise = c.hb_auto_pnoise_at(&hb, 10.)?;
+                    assert_eq!(noise.phase_psd, 1.1539611552448928e-10);
+                    assert_eq!(noise.flicker_phase_psd, 6.291151492873172e-11);
+                } else {
+                    assert_eq!(c.hb_auto_pnoise(&hb)?.c, 1.0360044900909876e-24);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn diode_tank() -> Result<(Circuit, Node)> {
+        let mut b = CircuitBuilder::new();
+        let v = b.node("tank");
+        b.capacitor(v, GROUND, 1e-9);
+        b.inductor(v, GROUND, 1e-9);
+        b.vccs(v, GROUND, v, GROUND, -1e-3);
+        b.diode(v, GROUND, 1e-12, 0.025);
+        b.diode(GROUND, v, 1e-12, 0.025);
+        Ok((b.build()?, v))
+    }
+
+    #[test]
+    fn diode_frequency_pulling_outside_band_is_bounded() -> Result<()> {
+        let (circuit, v) = diode_tank()?;
+        // Include the small-signal resonance but exclude the large-signal one.
+        let options = AutoHb {
+            probe: (v, GROUND),
+            frequency_band_hz: ((1e9 - 0.1) / TAU, (1e9 + 0.1) / TAU),
+            harmonics: 31,
+            initial_amplitude: 0.5,
+        };
+        let run = |workers| {
+            circuit.set_osdi_workers(workers);
+            circuit.harmonic_balance_auto(options).unwrap_err()
+        };
+        let err = run(1);
+        assert_eq!(err, run(20));
+        assert!(err.to_string().contains("frequency left the search band"));
+        let d = HbNewtonDiagnostic::from_error(&err).unwrap();
+        assert_eq!(d.reason, HbNewtonFailure::LineSearch);
+        assert!(d.residual_norm.is_finite() && d.residual_norm > 0.);
+        assert_eq!(d.trial_norm, None);
+        assert_eq!(d.damping, 1. / 4096.);
+        Ok(())
+    }
+
+    fn check_tank_replay(circuit: Circuit, probe: (Node, Node)) -> Result<f64> {
+        let (p, n) = probe;
+        let options = AutoHb {
+            probe,
+            frequency_band_hz: (0.9e9 / TAU, 1.1e9 / TAU),
+            harmonics: 31,
+            initial_amplitude: 0.05,
+        };
+        circuit.set_osdi_workers(1);
+        let (serial, steps) = circuit.harmonic_balance_auto_counted(options)?;
+        assert!((serial.frequency_hz * TAU / 1e9 - 1.).abs() < 1e-3);
+        assert!(serial.harmonics[3][p.0].abs() > 1e-7);
+        circuit.set_osdi_workers(20);
+        let (parallel, other_steps) = circuit.harmonic_balance_auto_counted(options)?;
+        assert_eq!(steps, other_steps);
+        assert_eq!(
+            serial.frequency_hz.to_bits(),
+            parallel.frequency_hz.to_bits()
+        );
+        let bits = |h: &HarmonicBalance| {
+            h.harmonics
+                .iter()
+                .flatten()
+                .map(|z| [z.re.to_bits(), z.im.to_bits()])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&serial), bits(&parallel));
+        let fundamental = &serial.harmonics[1];
+        Ok(2. * (fundamental[p.0] - fundamental.get(n.0).copied().unwrap_or_default()).re)
+    }
+
+    #[test]
+    fn antiparallel_diode_oscillator_replays_bit_exactly() -> Result<()> {
+        let (circuit, v) = diode_tank()?;
+        let peak = check_tank_replay(circuit, (v, GROUND))?;
+        assert!((0.45..0.65).contains(&peak), "peak={peak}");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_coupled_mos_oscillator_replays_bit_exactly() -> Result<()> {
+        use crate::{Mos1, MosType};
+
+        // The shared tail current limits the negative conductance as the
+        // differential swing grows.
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        let n = b.node("n");
+        let rail = b.node("rail");
+        let tail = b.node("tail");
+        b.voltage(rail, GROUND, Source::Dc(1.5));
+        b.current(tail, GROUND, Source::Dc(1e-4));
+        b.resistor(p, n, 1. / 1.5e-4);
+        for (d, g) in [(p, n), (n, p)] {
+            b.capacitor(d, GROUND, 1e-9);
+            b.inductor(d, rail, 1e-9);
+            let mut m = Mos1::new(MosType::Nmos, d, g, tail, GROUND);
+            m.lambda = 0.;
+            b.mos1(m);
+        }
+        let peak = check_tank_replay(b.build()?, (p, n))?;
+        assert!((0.2..0.5).contains(&peak), "peak={peak}");
+        Ok(())
+    }
 
     #[test]
     fn clamped_current_detects_negative_large_signal_susceptance_slope() -> Result<()> {
@@ -748,7 +920,7 @@ mod tests {
             Blocks::with_probe(&c.transient_jacobians(0., &[0., 0.])?.0, 4, Some(probe))?;
         let mut orbit = vec![vec![Z::default(); 2]; 4];
         orbit[1] = vec![Z::new(0.5, 0.), Z::new(0., 0.5)];
-        let n = collocation_size(3);
+        let n = collocation_size(3)?;
         let mut oscillator = Oscillator {
             system: System {
                 drive_bin: 1,

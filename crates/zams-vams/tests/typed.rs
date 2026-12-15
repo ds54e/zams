@@ -44,6 +44,33 @@ module load(inout electrical p); analog I(p) <+ 2*V(p); endmodule";
 }
 
 #[test]
+fn duplicate_modules_keep_the_original_location_even_with_other_lint_errors() {
+    let src = "  module cell; endmodule
+module Cell; endmodule
+module cell(input typo p); endmodule
+  module cell; endmodule
+module top; endmodule";
+    let opts = zams_vams::ElaborateOptions {
+        top_module: Some("top".into()),
+        ..Default::default()
+    };
+    for errors in [
+        compile_typed_vams(src, &opts).unwrap_err(),
+        zams_vams::compile_typed_vams_for_circuit(src, &opts).unwrap_err(),
+        zams_vams::compile_vams(src, &opts).unwrap_err(),
+    ] {
+        let duplicates: Vec<_> = errors.iter().filter(|d| d.code == "VAMS-ELAB011").collect();
+        assert_eq!(duplicates.len(), 2, "{errors:?}");
+        for (d, location) in duplicates.iter().zip([(3, 1), (4, 3)]) {
+            assert_eq!((d.span.line, d.span.col), location);
+            assert!(d.message.contains("duplicate module 'cell'"));
+            assert!(d.message.contains("first defined at line 1, column 3"));
+        }
+        assert!(errors.iter().any(|d| d.code == "VAMS-L002"));
+    }
+}
+
+#[test]
 fn hierarchy_binds_parameters_terminals_and_both_jacobians() {
     let src = "module leaf(inout electrical p,n,g);
       parameter real k=1;
@@ -497,6 +524,62 @@ fn scaled_temperature_gain_meets_zero_at_voltage_threshold() {
     for v in [-0.01_f64, 0., 0.01] {
         let row = &ir.evaluate_at_temperature(&[v], 300.).unwrap().branches[0];
         close(row.f, 600. * v.max(0.), 1e-12);
+    }
+}
+
+#[test]
+fn continuity_uses_finite_parameter_arithmetic_on_either_side_of_the_comparison() {
+    let ir = compile(
+        "if (V(a,b) > -1) I(a) <+ V(a,b)+1;
+         I(b) <+ (3/2 < V(a,b)) ? V(b,a)+1 : 0;
+         I(c) <+ ddt(V(a,b) >= 3/2.0 ? V(a,b)-1.5 : 0);",
+    );
+    ir.validate_current_law().unwrap();
+    let rows = ir.evaluate(&[2., 0., 0.]).unwrap().branches;
+    assert_eq!((rows[0].f, rows[1].f, rows[2].q), (3., -1., 0.5));
+    for expr in [
+        "V(a) > -1 ? V(a) : 0",
+        "3/2 < V(a) ? V(a)-1.5 : 0",
+        "V(a) > 1/0 ? 0 : 0",
+        "V(a) > V(b)+1 ? V(a)-1 : 0",
+    ] {
+        let src = format!("module m(inout electrical a,b); analog I(a) <+ {expr}; endmodule");
+        let ds = compile_typed_vams(&src, &Default::default()).unwrap_err();
+        assert_eq!(ds[0].code, "VAMS-TYPE004", "{expr}");
+        assert_eq!(ds[0].span.start, src.find('?').unwrap());
+    }
+}
+
+#[test]
+fn continuity_only_checks_the_selected_arm_of_a_parameter_guard() {
+    let src = "module leaf #(parameter integer enable=1)(inout electrical p);
+        analog I(p) <+ enable > 0 ? (V(p) > 0 ? 1 : 0) : V(p);
+        endmodule
+        module top(inout electrical a); leaf #(.enable(0)) u(a); endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    ir.validate_current_law().unwrap();
+    assert_eq!(ir.evaluate(&[-2.]).unwrap().branches[0].f, -2.);
+
+    let active = src.replace(".enable(0)", ".enable(1)");
+    let ds = compile_typed_vams(&active, &Default::default()).unwrap_err();
+    assert_eq!(ds[0].code, "VAMS-TYPE004");
+    assert_eq!(ds[0].span.start, active.rfind('?').unwrap());
+}
+
+#[test]
+fn continuity_reports_the_switch_and_its_consumer_before_feedback_checks() {
+    for (expr, consumer) in [
+        ("ddt(SWITCH)", "ddt"),
+        ("idt(SWITCH)", "idt"),
+        ("absdelay(SWITCH,1n)", "absdelay"),
+        ("laplace_nd(SWITCH,{1},{1,1})", "Laplace"),
+    ] {
+        let expr = expr.replace("SWITCH", "V(p) > 0 ? 1 : 0");
+        let src = format!("module m(inout electrical p);\nanalog I(p) <+ {expr}; endmodule");
+        let ds = compile_typed_vams(&src, &Default::default()).unwrap_err();
+        assert_eq!(ds[0].code, "VAMS-TYPE004", "{ds:?}");
+        assert_eq!(ds[0].span.start, src.find('?').unwrap());
+        assert!(ds[0].message.contains(consumer), "{ds:?}");
     }
 }
 

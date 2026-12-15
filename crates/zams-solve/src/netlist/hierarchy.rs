@@ -329,6 +329,7 @@ fn block(
 }
 
 struct Declarations<'a> {
+    local_tnom: Option<f64>,
     prefix: u32,
     families: BTreeMap<String, BinFamily>,
     block: &'a Block,
@@ -343,7 +344,6 @@ enum MosModel<'a> {
 struct Scope<'a> {
     source_steps: Definitions,
     multiplier: f64,
-    local_tnom: Option<f64>,
     prefix: u32,
     ports: BTreeMap<String, (u32, String)>,
     lexical: Vec<Arc<Declarations<'a>>>,
@@ -354,15 +354,15 @@ impl Scope<'_> {
         let lower = name.to_ascii_lowercase();
         paths.qualify(self.prefix, &lower)
     }
-    // A port can refer to a local node several levels up. Keep the defining
-    // instance and the local spelling together until a name is requested.
+    // A formal shadows a declared global only in this scope. Its actual may
+    // refer to a local node several levels up, so retain the defining path.
     fn terminal<'a>(&'a self, name: &'a str, globals: &BTreeSet<String>) -> (u32, &'a str) {
         if name == "0" || name == "gnd" {
             (0, "0")
-        } else if globals.contains(name) {
-            (0, name)
         } else if let Some((path, label)) = self.ports.get(name) {
             (*path, label)
+        } else if globals.contains(name) {
+            (0, name)
         } else {
             (self.prefix, name)
         }
@@ -420,6 +420,13 @@ pub(super) fn parse(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
         return template.point(0);
     }
     parse_lines(logical_lines(src, path, true)?, dir)
+}
+
+pub(super) fn parse_untitled(src: &str) -> Result<SpiceDeck> {
+    parse_lines(
+        logical_lines(src, Path::new("<input>"), false)?,
+        Path::new("."),
+    )
 }
 
 pub(super) fn parse_lines(lines: Vec<SpiceLine>, dir: &Path) -> Result<SpiceDeck> {
@@ -582,13 +589,16 @@ impl<'a> Elaborator<'a> {
     ) -> Result<()> {
         let globals = self.globals;
         self.active.push(body);
-        if let Some((expr, source)) = &body.local_tnom {
-            scope.local_tnom = Some(
+        // A library subcircuit inherits the nominal temperature where it
+        // was declared. A caller's local option applies only in its own scope.
+        let local_tnom = match &body.local_tnom {
+            Some((expr, source)) => Some(
                 scope
                     .num(expr)
                     .map_err(|e| super::located(source.as_ref(), e))?,
-            );
-        }
+            ),
+            None => scope.lexical.last().and_then(|frame| frame.local_tnom),
+        };
         let mut declarations = BTreeMap::new();
         for Card {
             cmd, args, source, ..
@@ -637,7 +647,7 @@ impl<'a> Elaborator<'a> {
                 }
                 // Bind the default where the model is declared, even if a
                 // descendant uses it under a different nominal temperature.
-                if let Some(tnom) = scope.local_tnom {
+                if let Some(tnom) = local_tnom {
                     if native && !card.is_mos1() {
                         // A native descriptor need not expose a TNOM parameter.
                         // Pass the simulator option separately from card inputs.
@@ -681,6 +691,7 @@ impl<'a> Elaborator<'a> {
             models.insert(name, qualified);
         }
         scope.lexical.push(Arc::new(Declarations {
+            local_tnom,
             prefix: scope.prefix,
             families,
             block: body,
@@ -774,7 +785,6 @@ impl<'a> Elaborator<'a> {
                 let child = Scope {
                     source_steps: Definitions::new(),
                     multiplier,
-                    local_tnom: scope.local_tnom,
                     prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
                     ports: inner
                         .ports
@@ -897,6 +907,47 @@ pub(super) fn next_expression(fields: &mut &[&str]) -> Result<String> {
     *fields = &fields[len..];
     Ok(text)
 }
+
+pub(super) fn nodeset(
+    mut fields: &[&str],
+    hints: &mut BTreeMap<String, f64>,
+    qualify: impl Fn(&str) -> String,
+    number: impl Fn(&str) -> Result<f64>,
+) -> Result<()> {
+    let syntax = || error("expected .nodeset V(node)=value");
+    if fields.is_empty() {
+        return Err(syntax());
+    }
+    while let [kind, probe, "=", rest @ ..] = fields {
+        let name = probe
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(',') && kind.eq_ignore_ascii_case("v"))
+            .ok_or_else(syntax)?;
+        fields = rest;
+        let name = qualify(name);
+        let expression = next_expression(&mut fields)?;
+        let value = number(&expression).map_err(|e| match e {
+            crate::api::AmsError::ProtocolViolation(msg) => error(format!(
+                "invalid .nodeset voltage for {name}: value={expression} ({msg})"
+            )),
+            e => e,
+        })?;
+        if !value.is_finite() {
+            return Err(error(format!(
+                "non-finite .nodeset voltage for {name}: value={value}"
+            )));
+        }
+        // Like the CLI front end, take the last hint for each node.
+        hints.insert(name, value);
+    }
+    if !fields.is_empty() {
+        return Err(syntax());
+    }
+    Ok(())
+}
+
 // Keep option discovery and point-by-point evaluation on the same grammar.
 // A bare flag has no assigned expression.
 pub(super) fn next_option(w: &mut &[&str]) -> Result<Option<(String, Option<String>)>> {
@@ -923,18 +974,35 @@ fn positional_values(mut fields: &[&str], scope: &Scope) -> Result<Vec<f64>> {
     }
     Ok(values)
 }
-fn frequency_sweep(scale: &str, fields: &[&str], scope: &Scope) -> Result<AcSweep> {
+fn frequency_sweep(scale: &str, mut fields: &[&str], scope: &Scope) -> Result<AcSweep> {
     let scale = match scale.to_ascii_lowercase().as_str() {
         "lin" => AcScale::Lin,
         "dec" => AcScale::Dec,
         "oct" => AcScale::Oct,
         _ => return Err(error("expected LIN, DEC or OCT for AC sweep")),
     };
-    let [points, start, stop] = positional_values(fields, scope)?
-        .try_into()
-        .map_err(|_| error("expected AC count, start and stop frequencies"))?;
+    let mut read = |field: &str| {
+        let expr = next_expression(&mut fields)
+            .map_err(|_| error("expected AC count, start and stop frequencies"))?;
+        scope.num(&expr).map_err(|e| match e {
+            crate::api::AmsError::ProtocolViolation(msg) => error(format!(
+                "invalid AC frequency sweep: {field}={expr} (scale={}): {msg}",
+                scale.name()
+            )),
+            e => e,
+        })
+    };
+    let points = read("point count")?;
+    let start = read("start")?;
+    let stop = read("stop")?;
+    if !fields.is_empty() {
+        return Err(error("expected AC count, start and stop frequencies"));
+    }
     if points < 1. || points.fract() != 0. || points >= usize::MAX as f64 {
-        return Err(error("invalid AC point count"));
+        return Err(error(format!(
+            "invalid AC point count: expected a positive integer (scale={}, points={points})",
+            scale.name()
+        )));
     }
     let sweep = AcSweep {
         scale,
@@ -956,12 +1024,18 @@ fn card(
     let number = |s: &str| scope.num(s);
     let readout = |kind: &str, probe: &str| {
         use super::SensOutput;
-        if !(probe.starts_with('(') && probe.ends_with(')')) {
-            return Err(error("expected parenthesized probe terminals"));
+        let inner = probe
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or_else(|| error("expected parenthesized probe terminals"))?;
+        // fields() normally drops empty comma-delimited fields. In a probe,
+        // V(out,) must not silently become the ground-referenced V(out).
+        if inner.split(',').any(|pin| pin.trim().is_empty()) {
+            return Err(error("missing output or reference node in probe"));
         }
         let paths = &deck.expansion.paths;
         let node = |name| scope.probe_node(name, globals, paths);
-        let pins = terminals(&[probe])?;
+        let pins = fields(inner)?;
         match (kind.to_ascii_lowercase().as_str(), pins.as_slice()) {
             ("v", [p]) => Ok(SensOutput::Voltage(node(p), "0".into())),
             ("v", [p, n]) => Ok(SensOutput::Voltage(node(p), node(n))),
@@ -1000,6 +1074,12 @@ fn card(
                 deck.options.insert(key, v);
             }
         }
+        (".nodeset", w) => nodeset(
+            w,
+            &mut deck.nodeset,
+            |node| scope.probe_node(node, globals, &deck.expansion.paths),
+            number,
+        )?,
         (".ic", mut w) => {
             while let [kind, node, rest @ ..] = w {
                 if !kind.eq_ignore_ascii_case("v") {
@@ -1016,26 +1096,39 @@ fn card(
                 } else {
                     deck.ic_lines.remove(&qualified);
                 }
-                deck.ic
-                    .insert(qualified, number(&next_expression(&mut w)?)?);
+                let value = number(&next_expression(&mut w)?).map_err(|e| match e {
+                    crate::api::AmsError::ProtocolViolation(msg) => {
+                        error(format!("invalid initial condition for {qualified}: {msg}"))
+                    }
+                    e => e,
+                })?;
+                if deck
+                    .ic
+                    .insert(qualified.clone(), value)
+                    .is_some_and(|old| old != value)
+                {
+                    return Err(error(format!(
+                        "conflicting initial conditions for {qualified}"
+                    )));
+                }
             }
             if !w.is_empty() {
                 return Err(error("expected .ic v(node)=value"));
             }
         }
         (".tran" | "tran", fields) => {
+            deck.tran_uic = fields.last().is_some_and(|s| s.eq_ignore_ascii_case("uic"));
+            let fields = &fields[..fields.len() - usize::from(deck.tran_uic)];
             let values = positional_values(fields, scope)?;
             let [h, t, extra @ ..] = values.as_slice() else {
                 return Err(error("missing transient window"));
             };
             let start = extra.first().copied().unwrap_or(0.);
             let max = extra.get(1).copied();
-            if extra.len() > 2
-                || !(*h > 0. && start >= 0. && start < *t)
-                || max.is_some_and(|h| h <= 0.)
-            {
+            if extra.len() > 2 {
                 return Err(error("invalid transient window"));
             }
+            super::validate_tran_window(*h, *t, start, max)?;
             // Preserve the integrator's historical startup mesh for a bare
             // step literal, independently of the decimal output coordinates.
             deck.tran_seed = super::stamp_number(&next_expression(&mut &fields[..])?)
@@ -1082,28 +1175,21 @@ fn card(
                 return Err(error("duplicate .sens analysis"));
             }
         }
-        (".noise" | "noise", [v, output, input, scale, fields @ ..])
-            if v.eq_ignore_ascii_case("v") && output.starts_with('(') =>
-        {
-            let nodes = terminals(&[output])?;
-            let (p, n) = match nodes.as_slice() {
-                [p] => (*p, "0"),
-                [p, n] => (*p, *n),
-                _ => {
-                    return Err(error(
-                        "expected .noise v(out[,ref]) source scale count start stop",
-                    ))
-                }
+        (".noise" | "noise", [v, output, input, scale, fields @ ..]) => {
+            let super::SensOutput::Voltage(p, n) = readout(v, output)? else {
+                return Err(error("expected .noise v(out[,ref])"));
             };
-            let sweep = frequency_sweep(scale, fields, scope)?;
+            let sweep = frequency_sweep(scale, fields, scope).map_err(|e| match e {
+                crate::api::AmsError::ProtocolViolation(msg) => {
+                    error(format!(".noise sweep: {msg}"))
+                }
+                e => e,
+            })?;
             if sweep.start <= 0. {
                 return Err(error("noise requires positive frequencies"));
             }
             deck.noise = Some(super::NoiseSweep {
-                output: (
-                    scope.probe_node(p, globals, &deck.expansion.paths),
-                    scope.probe_node(n, globals, &deck.expansion.paths),
-                ),
+                output: (p, n),
                 input: scope.probe(input, &deck.expansion.paths),
                 sweep,
             });
@@ -1188,6 +1274,68 @@ fn numeric_text(s: &str, scope: &Scope) -> Result<String> {
         Ok(scope.num(s)?.to_string())
     }
 }
+// PWL accepts both a single coordinate list and parenthesized pairs.
+// R and TD may follow the group or appear at the end of the list.
+fn pwl_args(
+    rest: &[&str],
+    scope: &Scope,
+    level: impl Fn(&str) -> Result<String>,
+) -> std::result::Result<Vec<String>, String> {
+    fn split_options<'a, 'b>(fields: &'a [&'b str]) -> (&'a [&'b str], &'a [&'b str]) {
+        let i = fields
+            .windows(2)
+            .position(|w| w[1] == "=")
+            .unwrap_or(fields.len());
+        fields.split_at(i)
+    }
+    let (coords, outside) = split_options(rest);
+    let list = arglist(coords).map_err(|e| e.to_string())?;
+    let (mut coords, inside) = split_options(&list);
+    let flat;
+    if coords.iter().all(|s| {
+        s.starts_with('(')
+            && arglist(&[s])
+                .and_then(|w| positional_values(&w, scope))
+                .is_ok_and(|values| values.len() == 2)
+    }) {
+        flat = terminals(coords).map_err(|e| e.to_string())?;
+        coords = &flat;
+    }
+    let mut args = Vec::with_capacity(coords.len());
+    while !coords.is_empty() {
+        let expr = next_expression(&mut coords).map_err(|e| e.to_string())?;
+        let pair = args.len() / 2 + 1;
+        let v = if args.len().is_multiple_of(2) {
+            numeric_text(&expr, scope).map_err(|e| {
+                format!("PWL time at pair {pair} must be finite and nonnegative ({expr}): {e}")
+            })?
+        } else {
+            level(&expr)
+                .map_err(|e| format!("PWL value at pair {pair} must be finite ({expr}): {e}"))?
+        };
+        args.push(v);
+    }
+    for mut options in [inside, outside] {
+        while let [key, "=", tail @ ..] = options {
+            let name = key.to_ascii_lowercase();
+            if !matches!(name.as_str(), "r" | "td") {
+                return Err(format!("unknown PWL option {key}"));
+            }
+            options = tail;
+            let expr =
+                next_expression(&mut options).map_err(|_| format!("missing PWL {name} value"))?;
+            let value = numeric_text(&expr, scope)
+                .map_err(|e| format!("PWL {name} must be finite and nonnegative ({expr}): {e}"))?;
+            args.extend([name, value]);
+        }
+        if !options.is_empty() {
+            return Err(format!("unexpected PWL field {}", options[0]));
+        }
+    }
+    super::pwl_source(&args)?;
+    Ok(args)
+}
+
 fn element(
     deck: &mut SpiceDeck,
     scope: &Scope,
@@ -1520,22 +1668,24 @@ fn primitive(
         (b's' | b'd' | b'q' | b'o', [model]) => {
             e.push(scope.model(model)?.into());
         }
+        (b'v' | b'i', [wave, rest @ ..]) if wave.eq_ignore_ascii_case("pwl") => {
+            e.push("pwl".into());
+            let args = pwl_args(rest, scope, |s| {
+                if kind == b'i' {
+                    scaled_text(s)
+                } else {
+                    numeric_text(s, scope)
+                }
+            })
+            .map_err(|reason| error(format!("invalid independent source {cmd}: {reason}")))?;
+            e.extend(args);
+        }
         (b'v' | b'i', [wave, rest @ ..])
             if super::SOURCE_KEYWORDS.contains(&wave.to_ascii_lowercase().as_str()) =>
         {
             let start = e.len();
             e.push(wave.to_ascii_lowercase());
-            let mut list = arglist(rest)?;
-            if wave.eq_ignore_ascii_case("pwl") && list.iter().all(|s| s.starts_with('(')) {
-                // PWL also accepts a sequence of parenthesized (time, value) pairs.
-                if list.iter().all(|s| {
-                    arglist(&[s])
-                        .and_then(|w| positional_values(&w, scope))
-                        .is_ok_and(|values| values.len() == 2)
-                }) {
-                    list = terminals(&list)?;
-                }
-            }
+            let list = arglist(rest)?;
             let mut args = list.as_slice();
             while !args.is_empty() {
                 let value = next_expression(&mut args)?;
@@ -1543,7 +1693,6 @@ fn primitive(
                 // and phase arguments unchanged.
                 let position = e.len() - start;
                 let amplitude = match e[start].as_str() {
-                    "pwl" => position % 2 == 0,
                     "am" => position <= 3,
                     _ => position <= 2,
                 };
@@ -1601,6 +1750,66 @@ fn primitive(
 #[cfg(test)]
 mod tests {
     use crate::{linear::Backend, parse_spice_str, Result};
+
+    #[test]
+    fn transient_window_reports_the_invalid_bound() {
+        for (args, rule, values) in [
+            ("1n 0", "tstop must be positive", "tstop=0e0"),
+            ("1n -2n", "tstop must be positive", "tstop=-2e-9"),
+            (
+                "1n 2n {1n+1n}",
+                "tstart must be less than tstop",
+                "tstart=2e-9 tstop=2e-9",
+            ),
+            (
+                "1n 2n 3n",
+                "tstart must be less than tstop",
+                "tstart=3e-9 tstop=2e-9",
+            ),
+            ("0 2n", "tstep must be positive", "tstep=0e0"),
+            ("-1n 2n", "tstep must be positive", "tstep=-1e-9"),
+            ("1n 2n -1n", "tstart must be nonnegative", "tstart=-1e-9"),
+            ("1n 2n 0 0", "tmax must be positive", "tmax=0e0"),
+        ] {
+            let err = parse_spice_str(&format!("time bounds\n.tran {args}"), None).unwrap_err();
+            let crate::api::AmsError::ProtocolViolation(msg) = err else {
+                panic!("unexpected error for .tran {args}: {err}");
+            };
+            assert!(
+                msg.contains("<input>:2") && msg.contains(rule) && msg.contains(values),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_window_accepts_start_just_before_stop() -> Result<()> {
+        let deck = parse_spice_str("time bounds\n.tran 1 1 0.9999999999999999 0.5", None)?;
+        assert_eq!(deck.tran, Some((1., 1.)));
+        assert_eq!(deck.tran_start, 1_f64.next_down());
+        assert_eq!(deck.transient_config()?.max_step, 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn transient_window_is_rechecked_after_deck_edits() -> Result<()> {
+        let mut deck = parse_spice_str("time bounds\n.tran 1 2", None)?;
+        assert_eq!(deck.tran_start, 0.);
+        assert_eq!(deck.transient_config()?.max_step, 1.);
+        for (step, stop, start, field) in [
+            (1., 0., 0., "tstop"),
+            (1., 2., 2., "tstart"),
+            (0., 2., 0., "tstep"),
+            (1., f64::INFINITY, 0., "tstop"),
+            (f64::NAN, 2., 0., "tstep"),
+        ] {
+            deck.tran = Some((step, stop));
+            deck.tran_start = start;
+            let err = deck.transient_config().unwrap_err();
+            assert!(err.to_string().contains(field), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn source_step_leaves_same_named_parameter_in_scope() -> Result<()> {

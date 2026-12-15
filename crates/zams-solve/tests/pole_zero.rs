@@ -42,7 +42,9 @@ fn checked(circuit: &Circuit, input: XfSource, output: (Node, Node)) -> Result<P
     assert_eq!(serial.poles.len(), parallel.poles.len());
     assert_eq!(bits(&serial), bits(&parallel));
     assert!(parallel.max_relative_error.unwrap() <= 1e-6);
+    let serial_only = circuit.pole_zero_with_workers(None, output, 1)?;
     let poles_only = circuit.pole_zero(None, output)?;
+    assert_eq!(bits(&serial_only), bits(&poles_only));
     assert_eq!(poles_only.poles, parallel.poles);
     assert!(poles_only.zeros.is_empty() && poles_only.gain.is_none());
     assert!(poles_only.max_relative_error.is_none());
@@ -55,6 +57,108 @@ fn oracle(deck: &str, poles: &[Z], zeros: &[Z], gain: f64) -> Result<()> {
     compare(&pz.poles, poles);
     compare(&pz.zeros, zeros);
     assert!((pz.gain.unwrap() / gain - 1.).abs() < 1e-9, "{pz:?}");
+    Ok(())
+}
+
+#[test]
+fn purely_resistive_transfer_has_no_finite_roots() -> Result<()> {
+    oracle("R1 in out 3k\nR2 out 0 1k", &[], &[], 0.25)?;
+    let circuit = parse_netlist("Iin out 0 0\nR1 out 0 2k")?;
+    let result = checked(
+        &circuit,
+        XfSource::Current("Iin".into()),
+        (circuit.node("out").unwrap(), GROUND),
+    )?;
+    assert!(result.poles.is_empty() && result.zeros.is_empty());
+    assert!((result.gain.unwrap() + 2000.).abs() < 1e-9);
+    Ok(())
+}
+
+fn diagnostic(circuit: &Circuit, input: Option<XfSource>, output: (Node, Node)) -> String {
+    let serial = circuit
+        .pole_zero_with_workers(input.clone(), output, 1)
+        .unwrap_err();
+    assert_eq!(serial, circuit.pole_zero(input, output).unwrap_err());
+    let zams_solve::api::AmsError::ProtocolViolation(detail) = serial else {
+        panic!("unexpected pole-zero error {serial:?}");
+    };
+    detail
+}
+
+#[test]
+fn floating_output_reports_missing_dc_reference() -> Result<()> {
+    let circuit = parse_netlist("Vin in 0 0\nC1 in out 1u")?;
+    let output = (circuit.node("out").unwrap(), GROUND);
+    for input in [None, Some(vin())] {
+        let detail = diagnostic(&circuit, input, output);
+        assert!(
+            detail.contains("pole-zero") && detail.contains("no DC path to ground at out"),
+            "{detail}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unstamped_output_reference_is_diagnosed_by_name() -> Result<()> {
+    let mut builder = CircuitBuilder::new();
+    let input = builder.node("in");
+    let reference = builder.node("ref");
+    builder.named_voltage("Vin", input, GROUND, Source::Dc(0.), Z::default())?;
+    let detail = diagnostic(&builder.build()?, Some(vin()), (input, reference));
+    assert!(detail.contains("no DC path to ground at ref"), "{detail}");
+    Ok(())
+}
+
+#[test]
+fn disconnected_output_has_zero_transfer_but_retains_poles() -> Result<()> {
+    for storage in ["", "C1 out 0 1u"] {
+        let circuit = parse_netlist(&format!("Vin in 0 0\nR1 out 0 1k\n{storage}"))?;
+        let output = (circuit.node("out").unwrap(), GROUND);
+        let detail = diagnostic(&circuit, Some(vin()), output);
+        assert!(
+            detail.contains("singular pole-zero pencil") && detail.contains("zero transfer"),
+            "{detail}"
+        );
+        let result = circuit.pole_zero(None, output)?;
+        if storage.is_empty() {
+            assert!(result.poles.is_empty());
+        } else {
+            compare(&result.poles, &[Z::new(-1000., 0.)]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coincident_output_terminals_only_invalidate_transfer() -> Result<()> {
+    let circuit = parse_netlist("Vin in 0 0\nR1 in out 1k\nC1 out 0 1u")?;
+    for node in [GROUND, circuit.node("out").unwrap()] {
+        let detail = diagnostic(&circuit, Some(vin()), (node, node));
+        assert!(
+            detail.contains("singular pole-zero pencil") && detail.contains("output"),
+            "{detail}"
+        );
+        compare(
+            &circuit.pole_zero(None, (node, node))?.poles,
+            &[Z::new(-1000., 0.)],
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn redundant_voltage_constraints_report_singular_dc_matrix() -> Result<()> {
+    // Both sources fix the same voltage, leaving their branch currents undetermined.
+    let circuit = parse_netlist("Vin out 0 1\nV2 out 0 1\nR1 out 0 1k")?;
+    let output = (circuit.node("out").unwrap(), GROUND);
+    for input in [None, Some(vin())] {
+        let detail = diagnostic(&circuit, input, output);
+        assert!(
+            detail.contains("pole-zero") && detail.contains("DC") && detail.contains("singular"),
+            "{detail}"
+        );
+    }
     Ok(())
 }
 
@@ -209,6 +313,68 @@ fn highpass_ladder_has_double_origin_zero() -> Result<()> {
         "C1 in a 1p\nC2 a out 1p\nR1 a 0 1k\nR2 out 0 1k",
         &[Z::new(-1e9 * phi, 0.), Z::new(-1e9 / phi, 0.)],
         &[Z::default(); 2],
+        1.,
+    )
+}
+
+#[test]
+fn floating_capacitor_chain_has_only_two_finite_modes() -> Result<()> {
+    // For unit shunts det(I+sC) = 1 + 2(1+c)s + 3cs². The common
+    // voltage is algebraic even when 1+c rounds during stamping.
+    let c = 1e-5_f64;
+    let large = 1. + c + (1. - c + c * c).sqrt();
+    oracle(
+        "R1 in a 1\nR2 b 0 1\nR3 out 0 1\nC1 a b 1\nC2 b out 10u",
+        &[Z::new(-1. / large, 0.), Z::new(-large / (3. * c), 0.)],
+        &[Z::default(); 2],
+        1. / 3.,
+    )
+}
+
+#[test]
+fn passive_lossless_lc_keeps_axis_poles() -> Result<()> {
+    let circuit = parse_netlist("Vin in 0 0\nL1 in out 1u\nC1 out 0 1p")?;
+    let pz = checked(&circuit, vin(), (circuit.node("out").unwrap(), GROUND))?;
+    compare(&pz.poles, &[Z::new(0., 1e9), Z::new(0., -1e9)]);
+    assert!(pz.poles.iter().all(|p| p.re <= 0.));
+    assert!(pz.zeros.is_empty());
+    assert!((pz.gain.unwrap() / 1e18 - 1.).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn active_unstable_pole_is_retained() -> Result<()> {
+    oracle(
+        "R1 in out 1\nG1 0 out out 0 2\nC1 out 0 1",
+        &[Z::new(1., 0.)],
+        &[],
+        1.,
+    )
+}
+
+#[test]
+fn passive_differential_output_can_have_rhp_zero() -> Result<()> {
+    // High-pass minus low-pass gives (s-1)/(s+1), with a common factor.
+    let circuit = parse_netlist("Vin in 0 0\nC1 in hi 1\nR1 hi 0 1\nR2 in lo 1\nC2 lo 0 1")?;
+    let pz = checked(
+        &circuit,
+        vin(),
+        (circuit.node("hi").unwrap(), circuit.node("lo").unwrap()),
+    )?;
+    compare(&pz.poles, &[Z::new(-1., 0.); 2]);
+    compare(&pz.zeros, &[Z::new(-1., 0.), Z::new(1., 0.)]);
+    Ok(())
+}
+
+#[test]
+fn independent_tiny_capacitor_is_a_finite_mode() -> Result<()> {
+    // The hidden fast mode is a common factor. It must survive even when
+    // its storage stamp is below epsilon times the visible capacitance.
+    let fast = Z::new(-1e18, 0.);
+    oracle(
+        "R1 in out 1\nC1 out 0 1\nR2 x 0 1\nC2 x 0 1e-18",
+        &[Z::new(-1., 0.), fast],
+        &[fast],
         1.,
     )
 }

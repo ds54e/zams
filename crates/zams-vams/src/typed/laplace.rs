@@ -42,22 +42,22 @@ pub(crate) fn resolve_tolerance(
     let value = match expr {
         Expr::Ident(name, _) if !params.contains_key(name) => match nature_tolerances.get(name) {
             Some(Some(v)) => *v,
-            None if crate::lint::STANDARD_NATURES.contains(&name.as_str()) => {
+            None if crate::lint::ELECTRICAL_NATURES.contains(&name.as_str()) => {
                 return Ok(LaplaceTolerance::Nature(name.clone()));
             }
             _ => {
                 return Err(error(
                     expr.span(),
-                    format!("unresolved {operator} tolerance or nature abstol"),
+                    format!("unresolved {operator} tolerance. Expected a positive constant or a nature with abstol"),
                 ))
             }
         },
         _ => {
             fold_constant(expr, params)
-                .map_err(|span| {
-                    error(
-                        span,
-                        format!("expected a finite {operator} constant or parameter expression"),
+                .map_err(|err| {
+                    err.diagnostic(
+                        "VAMS-TYPE001",
+                        format!("expected a finite {operator} constant or parameter expression for the tolerance (abstol)"),
                     )
                 })?
                 .value
@@ -155,7 +155,7 @@ impl TypedAnalogIr {
             self.ops
                 .push((Op::Unary(Unary::Neg, site.input), site.span));
             self.contributions.push(Contribution {
-                instance: 0,
+                branch: super::BranchId::default(),
                 always_present: true,
                 kind: AccessKind::Current,
                 positive: Some(launch),
@@ -182,7 +182,7 @@ impl TypedAnalogIr {
                 continue;
             }
             let (p, n, span) = (row.positive, row.negative, row.span);
-            let key @ (instance, pair) = row.voltage_branch();
+            let key @ (id, pair) = row.voltage_branch();
             let branch = if let Some(&branch) = branches.get(&key) {
                 branch
             } else {
@@ -196,7 +196,7 @@ impl TypedAnalogIr {
                 let current = self.emit(Op::Voltage(Some(branch), None), span);
                 self.contributions.extend([
                     Contribution {
-                        instance,
+                        branch: id,
                         always_present: true,
                         kind: AccessKind::Current,
                         positive: pair.0,
@@ -206,7 +206,7 @@ impl TypedAnalogIr {
                         span,
                     },
                     Contribution {
-                        instance,
+                        branch: id,
                         always_present: true,
                         kind: AccessKind::Current,
                         positive: Some(branch),
@@ -278,7 +278,7 @@ pub(crate) fn resolve_laplace<'a>(
         _ => {
             return Err(error(
                 span,
-                format!("expected {name}(input, numerator, denominator [, abstol])"),
+                format!("expected {name}(input, numerator, denominator [, abstol]) with three or four arguments, got {}", args.len()),
             ))
         }
     };
@@ -317,14 +317,12 @@ pub(crate) fn resolve_laplace<'a>(
 }
 
 fn constant(expr: &Expr, params: &Parameters) -> Result<f64, Diagnostic> {
-    fold_constant(expr, params)
-        .map(|n| n.value)
-        .map_err(|span| {
-            error(
-                span,
-                "expected a finite Laplace constant or parameter expression",
-            )
-        })
+    fold_constant(expr, params).map(|n| n.value).map_err(|err| {
+        err.diagnostic(
+            "VAMS-TYPE001",
+            "expected a finite Laplace constant or parameter expression",
+        )
+    })
 }
 
 fn polynomial(expr: &Expr, roots: bool, params: &Parameters) -> Result<Vec<f64>, Diagnostic> {

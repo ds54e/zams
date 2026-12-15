@@ -259,3 +259,108 @@ fn hb_geometry_partial_checks_aliased_flow_and_charge_independently() -> Result<
     assert!((resolved.points[0].derivatives[w].re + 1.).abs() < 1e-9);
     Ok(())
 }
+
+#[test]
+fn profile_repeated_dc() -> Result<()> {
+    use zams_solve::profiling::StageTimings;
+    // Exercise worker reuse on every lane, including an uneven last trial.
+    const TRIALS: usize = 41;
+    let nominal = pair(4e-6, [0.; 2], 10.)?;
+    let plan = PelgromMismatch::new(&nominal, &[threshold(0)])?;
+    for backend in [Backend::Auto, Backend::Sparse] {
+        let fresh = (0..TRIALS)
+            .map(|trial| {
+                plan.worker(8732, trial as u64)?
+                    .operating_point(None, None, &backend)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut times = StageTimings::default();
+        let serial = times.measure(|| plan.run_dc(8732, TRIALS, 1, &backend))?;
+        let parallel = plan.run_dc(8732, TRIALS, 20, &backend)?;
+        assert_eq!((serial.len(), parallel.len()), (TRIALS, TRIALS));
+        for (trial, ((x, y), reference)) in serial.iter().zip(parallel).zip(fresh).enumerate() {
+            for result in [x, &y] {
+                assert!(
+                    result
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(reference.iter().map(|v| v.to_bits())),
+                    "trial {trial}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_alias_draws_start_with_cold_switches() -> Result<()> {
+    let lib = geometry_probe(None);
+    let deck = zams_solve::parse_spice_str(
+        &format!(
+            "hysteresis\npre_osdi {}\n.model geom geometry_probe\n\
+         V1 rail 0 1\nR1 rail ctrl 1\nN1 ctrl 0 geom w=2 width=1 l=1 mult=1 nf=1\n\
+         R2 rail out 1\nS1 out 0 ctrl 0 sm\n.model sm sw(ron=1 roff=10 vt=0.5 vh=0.05)",
+            lib.display()
+        ),
+        None,
+    )?;
+    let c = unsafe { deck.build_circuit()? };
+    std::fs::remove_file(lib).unwrap();
+    let before = c.dc(0., &Backend::Auto)?;
+    let specs = ["l", "W"].map(|parameter| PelgromParameter {
+        instance: 0,
+        parameter,
+        coefficient: 0.2,
+    });
+    let plan = PelgromMismatch::new(&c, &specs)?;
+    let ctrl = c.node("ctrl").unwrap().0;
+    let out = c.node("out").unwrap().0;
+    for backend in [Backend::Auto, Backend::Sparse] {
+        let serial = plan.run_dc(2718, 63, 1, &backend)?;
+        let parallel = plan.run_dc(2718, 63, 20, &backend)?;
+        // A warm switch would stay on for the second point of this pair.
+        assert!(serial
+            .windows(2)
+            .any(|w| w[0][ctrl] > 0.55 && (0.45..0.55).contains(&w[1][ctrl]) && w[1][out] > 0.9));
+        for (i, (x, y)) in serial.iter().zip(parallel).enumerate() {
+            let cold = plan
+                .worker(2718, i as u64)?
+                .operating_point(None, None, &backend)?;
+            let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(x), bits(&cold), "serial trial {i}");
+            assert_eq!(bits(&y), bits(&cold), "parallel trial {i}");
+        }
+    }
+    assert_eq!(c.dc(0., &Backend::Auto)?, before);
+    Ok(())
+}
+
+#[test]
+fn later_trial_layout_change_reports_index_and_leaves_template_intact() -> Result<()> {
+    // Unit sigma. Seed 6 draws a positive rd offset followed by a negative
+    // one. Center the second draw exactly at the node-collapse boundary.
+    let spec = [PelgromParameter {
+        instance: 0,
+        parameter: "rd",
+        coefficient: 1e-6,
+    }];
+    let zero = pair(1e-6, [0.; 2], 0.)?;
+    let rd = -PelgromMismatch::new(&zero, &spec)?.sample(6, 1)?[0].2;
+    let nominal = pair(1e-6, [0.; 2], rd)?;
+    let before = nominal.dc(0., &Backend::Sparse)?;
+    let plan = PelgromMismatch::new(&nominal, &spec)?;
+    assert_eq!(plan.sample(6, 1)?[0].2, 0.);
+    for threads in [1, 20] {
+        let err = plan
+            .run_dc(6, 41, threads, &Backend::Sparse)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mismatch trial 1:") && err.contains("layout at instance 0"),
+            "{err}"
+        );
+    }
+    assert_eq!(nominal.dc(0., &Backend::Sparse)?, before);
+    Ok(())
+}

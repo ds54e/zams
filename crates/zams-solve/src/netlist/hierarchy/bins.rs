@@ -1,6 +1,7 @@
 //! Geometry metadata belongs to the lexical model declaration, not the OSDI card.
 use super::{error, Result, Scope};
-use std::{collections::BTreeMap, ops::Range};
+use std::collections::BTreeMap;
+use zams_osdi::binning::{select_bin, BinBounds, ModelBin};
 
 pub(in crate::netlist) fn base_name(name: &str) -> Option<&str> {
     let (base, suffix) = name.rsplit_once('.')?;
@@ -11,8 +12,7 @@ pub(in crate::netlist) fn base_name(name: &str) -> Option<&str> {
 #[derive(Clone)]
 pub(super) struct Bin {
     name: String,
-    length: Range<f64>,
-    width: Range<f64>,
+    bounds: BinBounds,
 }
 
 impl Bin {
@@ -44,16 +44,12 @@ impl Bin {
                 "model {name} requires LMIN, LMAX, WMIN and WMAX"
             )));
         };
-        if lmin >= lmax || wmin >= wmax {
-            return Err(error(format!(
-                "invalid bin bounds on model {name}: expected LMIN < LMAX and WMIN < WMAX"
-            )));
-        }
+        let bounds = BinBounds::new(lmin, lmax, wmin, wmax)
+            .map_err(|e| error(format!("{e} on model {name}")))?;
         params.retain(|(key, _)| !KEYS.contains(&key.as_str()));
         Ok(Some(Self {
             name: qualified.into(),
-            length: lmin..lmax,
-            width: wmin..wmax,
+            bounds,
         }))
     }
 }
@@ -85,43 +81,12 @@ impl BinFamily {
             Ok(super::super::number(value)? * self.mos1_scale.unwrap_or(1.))
         };
         let (l, w) = (dimension("l")?, dimension("w")?);
-        // Match the CLI's scaled edge tolerance and resolve width first.
-        // A bin ending at an internal width boundary must not extend the
-        // outer length of the slice that starts there.
-        let at = |x: f64, edge: f64| (x - edge).abs() <= 4. * f64::EPSILON * edge.abs();
-        let covers = |range: &Range<f64>, v| {
-            (v >= range.start || at(v, range.start)) && (v <= range.end || at(v, range.end))
-        };
-        let contains = |range: &Range<f64>, v, max| {
-            covers(range, v) && (!at(v, range.end) || range.end == max)
-        };
-        let wmax = self
-            .bins
-            .values()
-            .filter(|(_, b)| covers(&b.length, l))
-            .map(|(_, b)| b.width.end)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let slice = || {
-            self.bins
-                .values()
-                .filter(|(_, b)| contains(&b.width, w, wmax))
-        };
-        let lmax = slice()
-            .map(|(_, b)| b.length.end)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let matches = || slice().filter(|(_, b)| contains(&b.length, l, lmax));
-        let depth = matches().map(|(depth, _)| depth).max();
-        let mut visible = matches().filter(|(d, _)| Some(d) == depth);
-        let Some((_, bin)) = visible.next() else {
-            return Err(error(format!("bin gap for {base} at L={l} W={w}")));
-        };
-        if let Some((_, other)) = visible.next() {
-            return Err(error(format!(
-                "bin overlap for {base} at L={l} W={w}: {} and {}",
-                bin.name, other.name
-            )));
-        }
-        Ok(&bin.name)
+        let bins = self.bins.values().map(|(depth, bin)| ModelBin {
+            name: &bin.name,
+            bounds: bin.bounds,
+            depth: *depth,
+        });
+        select_bin(bins, l, w).map_err(|e| error(format!("{e} for {base} at L={l} W={w}")))
     }
 }
 
@@ -137,8 +102,8 @@ mod tests {
                 name,
                 Some(Bin {
                     name: name.into(),
-                    length,
-                    width,
+                    bounds: BinBounds::new(length.start, length.end, width.start, width.end)
+                        .unwrap(),
                 }),
                 0,
             );

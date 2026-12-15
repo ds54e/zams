@@ -33,19 +33,19 @@ pub enum BehaviorKind {
 pub enum Extra {
     FileSource {
         name: String,
+        multiplier: f64,
         voltage: bool,
         pins: [String; 2],
-        // Samples and DC are per copy. AC and its polar form are elaborated totals.
         points: crate::spectre::pwl::Points,
-        dc: Option<f64>,
-        multiplier: zams_solve::SourceMultiplier,
         ac: zams_solve::Complex64,
         polar: Option<(f64, f64)>,
+        dc: Option<f64>,
     },
     CurrentSwitch {
         name: String,
         pins: [String; 2],
         control: String,
+        multiplier: f64,
         ron: f64,
         roff: Option<f64>,
         threshold: f64,
@@ -88,6 +88,17 @@ pub(crate) fn eg_value(tail: &str) -> Option<&str> {
 }
 
 impl Extra {
+    pub(crate) fn branch_name(&self) -> Option<&String> {
+        match self {
+            Self::FileSource { name, .. }
+            | Self::CurrentSwitch { name, .. }
+            | Self::Linear { name, .. }
+            | Self::Behavior { name, .. }
+            | Self::Laplace { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
     // Local branches carry the sum over parallel copies. Evaluate the law
     // with per-copy inputs, then sum only current outputs.
     pub(crate) fn apply_multiplicity(&mut self, m: f64) -> Result<()> {
@@ -143,16 +154,27 @@ impl Extra {
     ) -> Result<Self> {
         let (p, tail) = split(args);
         let (n, tail) = split(tail);
-        if n.is_empty() || tail.is_empty() {
-            return Err(format!("missing fields on {name}").into());
-        }
         let kind = cmd.as_bytes()[0];
         if kind == b'k' {
-            let k = value(tail)?;
-            if k.abs() > 1. || p.eq_ignore_ascii_case(n) {
-                return Err(format!("invalid mutual coupling on {name}").into());
+            if n.is_empty() || tail.is_empty() {
+                return Err(format!(
+                    "{name}: expected two inductor names and a coupling coefficient"
+                )
+                .into());
             }
-            return Ok(Self::Mutual(name.into(), branch(p), branch(n), k));
+            let (a, b) = (branch(p), branch(n));
+            if a.eq_ignore_ascii_case(&b) {
+                return Err(format!("{name}: self-coupling of inductor {a} is not allowed").into());
+            }
+            let requirement = "coupling coefficient must be finite and in [-1, 1]";
+            let k = value(tail).map_err(|e| format!("{name}: {requirement} ({tail}: {e})"))?;
+            if !k.is_finite() || k.abs() > 1. {
+                return Err(format!("{name}: {requirement}, got {k}").into());
+            }
+            return Ok(Self::Mutual(name.into(), a, b, k));
+        }
+        if n.is_empty() || tail.is_empty() {
+            return Err(format!("missing fields on {name}").into());
         }
         let (p, n) = (node(p), node(n));
         let (tail, td) = if matches!(kind, b'e' | b'g') {
@@ -280,37 +302,82 @@ impl Extra {
         })
     }
 }
+
+fn winding_inductance(
+    name: &str,
+    element: Option<&zams_solve::SpiceElement>,
+    extra: &[LocatedExtra],
+) -> Result<f64> {
+    // Some named devices (e.g. controlled sources) are stamped outside SpiceDeck.
+    let known_extra = || {
+        extra.iter().any(|(device, _)| match device {
+            Extra::Mutual(other, ..) | Extra::Mos1(_, _, other, _) => other == name,
+            _ => device.branch_name().is_some_and(|other| other == name),
+        })
+    };
+    let winding = match element {
+        Some(e) if e.kind == 'l' => e,
+        None if !known_extra() => return Err(format!("unknown coupled inductor {name}").into()),
+        _ => return Err(format!("{name} is not an inductor").into()),
+    };
+    let value = winding
+        .args
+        .first()
+        .ok_or_else(|| format!("missing inductance for coupled inductor {name}"))?;
+    let l = scalar(value).map_err(|e| format!("invalid inductance for {name}: {e}"))?;
+    if l <= 0. {
+        return Err(format!("coupled inductor {name} must have positive inductance").into());
+    }
+    Ok(l)
+}
+
 /// Resolve K cards once per elaborated deck point, before any analysis builds a circuit.
 pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTreeMap<String, f64>> {
-    let mut neighbors = BTreeMap::<&str, Vec<(&str, f64)>>::new();
+    // Index only referenced elements. Resolve in card order after expansion so
+    // forward references work and a failure points to the K card that used it.
+    let mut windings = BTreeMap::new();
     for (card, _) in extra {
-        if let Extra::Mutual(_, a, b, k) = card {
-            neighbors.entry(a).or_default().push((b, *k));
-            neighbors.entry(b).or_default().push((a, *k));
+        if let Extra::Mutual(_, a, b, _) = card {
+            windings.insert(a.as_str(), None);
+            windings.insert(b.as_str(), None);
         }
     }
     let mut inductances = BTreeMap::new();
-    if neighbors.is_empty() {
+    if windings.is_empty() {
         return Ok(inductances);
     }
-    for winding in deck
-        .elements()
-        .iter()
-        .filter(|e| e.kind == 'l' && neighbors.contains_key(e.name.as_str()))
-    {
-        let value = winding
-            .args
-            .first()
-            .ok_or_else(|| format!("missing inductance for coupled inductor {}", winding.name))?;
-        let l = scalar(value)?;
-        if l <= 0. {
-            return Err(format!(
-                "coupled inductor {} must have positive inductance",
-                winding.name
-            )
+    for element in deck.elements() {
+        if let Some(slot) = windings.get_mut(element.name.as_str()) {
+            *slot = Some(element);
+        }
+    }
+
+    let mut pairs = BTreeMap::new();
+    let mut neighbors = BTreeMap::<&str, Vec<(&str, f64)>>::new();
+    for (card, location) in extra {
+        let Extra::Mutual(name, a, b, k) = card else {
+            continue;
+        };
+        let at = |message: String| {
+            crate::front::located_at(location.as_ref(), format!("{name}: {message}"))
+        };
+        for winding in [a, b] {
+            if let Some(element) = windings.remove(winding.as_str()) {
+                let l =
+                    winding_inductance(winding, element, extra).map_err(|e| at(e.to_string()))?;
+                inductances.insert(winding.clone(), l);
+            }
+        }
+        let pair = if a < b { (a, b) } else { (b, a) };
+        if let Some((first, origin)) = pairs.insert(pair, (name, location.as_ref())) {
+            let first = crate::front::located_at(origin, first);
+            return Err(at(format!(
+                "duplicate K pair {a}, {b} (first defined by {first})"
+            ))
             .into());
         }
-        inductances.insert(winding.name.clone(), l);
+        neighbors.entry(a).or_default().push((b, *k));
+        neighbors.entry(b).or_default().push((a, *k));
     }
 
     let mut visited = BTreeSet::new();
@@ -322,9 +389,6 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
         let mut i = 0;
         while i < group.len() {
             let name = group[i];
-            if !inductances.contains_key(name) {
-                return Err(format!("unknown coupled inductor {name}").into());
-            }
             for &(next, _) in &neighbors[name] {
                 if visited.insert(next) {
                     group.push(next);
@@ -340,8 +404,7 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
         for (i, name) in group.iter().enumerate() {
             matrix[i][i] = 1.;
             for &(other, k) in &neighbors[name] {
-                // Multiple cards for one pair contribute additive flux stamps.
-                matrix[i][group.binary_search(&other).unwrap()] += k;
+                matrix[i][group.binary_search(&other).unwrap()] = k;
             }
         }
         let rank = passive_rank(matrix).ok_or_else(|| {
@@ -416,7 +479,8 @@ pub fn stamp(
     inductances: &BTreeMap<String, f64>,
     extra: &[LocatedExtra],
     branch_switch: bool,
-    _default_roff: f64,
+    periodic_mutual: bool,
+    default_roff: f64,
     b: &mut CircuitBuilder,
     mut drives: Option<&mut BTreeMap<Node, VoltageDrive>>,
 ) -> Result<()> {
@@ -440,7 +504,6 @@ pub fn stamp(
             voltage,
             pins,
             points,
-            multiplier,
             ac,
             polar,
             dc,
@@ -448,15 +511,14 @@ pub fn stamp(
         } = e
         {
             let [p, n] = pins.each_ref().map(|s| b.node_at(s, location.as_ref()));
+            let wave = dc.map_or_else(|| Source::Pwl(points.to_vec()), Source::Dc);
             if *voltage {
-                let wave = dc.map_or_else(|| Source::Pwl(points.to_vec()), Source::Dc);
                 let id = b.named_voltage(name, p, n, wave, *ac)?;
                 if let Some(loc) = location {
                     b.record_source_line(id, loc.clone())
                 }
             } else {
-                b.named_pwl_current(name, [p, n], points, *dc, *ac, *multiplier)
-                    .map_err(|e| crate::front::located_at(location.as_ref(), e))?;
+                b.named_current(name, p, n, wave, *ac)?;
             }
             b.record_sens_source(name, *polar)?;
         }
@@ -510,6 +572,7 @@ pub fn stamp(
                 name,
                 pins,
                 control,
+                multiplier,
                 ron,
                 roff,
                 threshold,
@@ -522,12 +585,30 @@ pub fn stamp(
                     p,
                     n,
                     control: Some((branch, GROUND)),
-                    ron: *ron,
-                    roff: b.switch_roff(*roff),
-                    threshold: *threshold,
-                    hysteresis: *hysteresis,
+                    // Contacts are in parallel and the local control branch
+                    // carries the sum of the individual sensing currents.
+                    ron: ron / multiplier,
+                    roff: roff.unwrap_or(default_roff) / multiplier,
+                    threshold: threshold * multiplier,
+                    hysteresis: hysteresis * multiplier,
                     on: *on,
                 };
+                // Shooting cannot carry discrete switch state. A finite,
+                // zero-hysteresis contact has a conductance determined by
+                // the sense current at each shooting stage.
+                if periodic_mutual
+                    && s.hysteresis == 0.
+                    && s.ron > 0.
+                    && s.roff.is_finite()
+                    && s.roff >= s.ron
+                {
+                    let p = contact_nodes.get(name).copied().unwrap_or(p);
+                    b.device(Box::new(PeriodicContact {
+                        nodes: [p, n, branch],
+                        switch: s,
+                    }));
+                    continue;
+                }
                 let index = if let Some(&contact) = contact_nodes.get(name) {
                     s.p = contact;
                     b.branch_switch(s).0
@@ -718,6 +799,35 @@ pub fn stamp(
     Ok(())
 }
 
+struct PeriodicContact {
+    nodes: [Node; 3],
+    switch: zams_solve::Switch,
+}
+
+impl DeviceEval for PeriodicContact {
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, stamp: &mut LocalStamp) -> EvalFlags {
+        let s = &self.switch;
+        let on = p.x[2] > s.threshold || (p.x[2] == s.threshold && s.on);
+        let g = if on { s.ron } else { s.roff }.recip();
+        let i = (p.x[0] - p.x[1]) * g;
+        stamp.f[..2].copy_from_slice(&[i, -i]);
+        stamp.jf[..6].copy_from_slice(&[g, -g, 0., -g, g, 0.]);
+        EvalFlags::default()
+    }
+}
+
 struct Mutual([Node; 2], f64);
 impl DeviceEval for Mutual {
     fn noise_capability(&self) -> zams_solve::NoiseCapability {
@@ -904,16 +1014,34 @@ R1 out 0 1k
 
     #[test]
     fn singular_guard_arms_preserve_op_and_ac() -> crate::Result<()> {
-        let dir = crate::Scratch::new()?;
-        let path = dir.0.join("guard.sp");
-        let backend = zams_solve::linear::Backend::Auto;
-        for (law, bias, slope) in [
+        assert_guard_op_and_ac(&[
             ("v(a)==0 ? 0 : v(b)/v(a)", 0., 0.),
             ("v(x)==0 ? 1 : sin(v(x))/v(x)", 1., 0.),
             ("v(a)!=0 ? v(b)/v(a) : 0", 0., 0.),
             // Finite value but singular slope. Keep the literal derivative.
             ("v(a)==0 ? 2*v(a) : sqrt(v(a))", 0., 2.),
-        ] {
+        ])
+    }
+
+    #[test]
+    fn singular_outer_operators_preserve_op_and_ac() -> crate::Result<()> {
+        assert_guard_op_and_ac(&[
+            ("v(b)/(v(a)==0 ? 1 : v(a))", 2., 0.),
+            ("ln(v(a)==0 ? 1 : v(a))", 0., 0.),
+            ("sqrt(v(a)==0 ? 1 : v(a))", 1., 0.),
+            ("pow(v(a)==0 ? 1 : v(a), -1)", 1., 0.),
+            // The retry must still differentiate the literal arm.
+            ("v(b)/(v(a)==0 ? 1+v(a) : v(a))", 2., -2.),
+            // Only the a column needs a retry. Keep the directional x slope.
+            ("ln(v(a)==0 ? 1 : v(a)) + (v(x)==0 ? 0 : v(x))", 0., 1.),
+        ])
+    }
+
+    fn assert_guard_op_and_ac(cases: &[(&str, f64, f64)]) -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("guard.sp");
+        let backend = zams_solve::linear::Backend::Auto;
+        for &(law, bias, slope) in cases {
             std::fs::write(
                 &path,
                 format!(
@@ -985,6 +1113,27 @@ R1 out 0 1k
     fn compound_guards_probe_both_operands_at_the_same_input() -> crate::Result<()> {
         assert_unity_ac_gain("v(in)<=0 ? ((abs(v(in))>0 && v(in)<0) ? v(in) : 0) : v(in)")?;
         assert_unity_ac_gain("v(in)<=0 ? ((abs(v(in))<=0 || v(in)>0) ? 0 : v(in)) : v(in)")
+    }
+
+    #[test]
+    fn nested_comparison_probes_the_discontinuous_operand() -> crate::Result<()> {
+        assert_unity_ac_gain("((v(in)!=0)>0.5 && v(in)<1) ? v(in) : 0")
+    }
+
+    #[test]
+    fn floor_guard_probes_the_outer_direction() -> crate::Result<()> {
+        assert_unity_ac_gain("v(in)<=0 ? ((floor(v(in))==-1 && v(in)<=0) ? v(in) : 0) : v(in)")
+    }
+
+    #[test]
+    fn singular_quotient_preserves_the_sibling_ac_derivative() -> crate::Result<()> {
+        assert_unity_ac_gain("0/(v(in)==0 ? 1 : v(in)) + (v(in)==0 ? 0 : v(in))")
+    }
+
+    #[test]
+    fn narrow_non_tied_compound_guards_preserve_unity_ac_gain() -> crate::Result<()> {
+        assert_unity_ac_gain("(v(in)>-1n && v(in)<1n) ? v(in) : 0")?;
+        assert_unity_ac_gain("(v(in)<=-1n || v(in)>=1n) ? 0 : v(in)")
     }
 
     #[test]

@@ -104,7 +104,16 @@ impl Mos1 {
     }
 
     /// Refer the model to the operating temperature once, before Newton iteration.
+    /// This infallible interface disables invalid junction capacitance. Circuit
+    /// construction uses the checked path and rejects the model instead.
     pub fn at_temperature(mut self, temp_c: f64) -> Self {
+        if self.apply_temperature(temp_c).is_err() {
+            self.cj = 0.;
+        }
+        self
+    }
+
+    pub(crate) fn apply_temperature(&mut self, temp_c: f64) -> crate::Result<()> {
         let nominal = self.kelvin();
         let t = temp_c + 273.15;
         if t != nominal {
@@ -130,7 +139,9 @@ impl Mos1 {
             self.js *= scale;
         }
         self.tnom = Some(temp_c);
-        self
+        (self.cj, self.pb) =
+            super::DiodeCapacitance::mos_junction(self.cj, self.pb, self.mj, t, nominal)?;
+        Ok(())
     }
 
     fn saturation_currents(&self) -> [f64; 2] {
@@ -345,6 +356,17 @@ impl DeviceEval for Mos1 {
             || (self.cgbo != 0. && pair(1, 3))
     }
 
+    fn dc_junctions(&self, visit: &mut dyn FnMut(Node, Node, f64, f64)) {
+        let [d, _, s, bulk] = self.terminals;
+        for (pin, isat) in [d, s].into_iter().zip(self.saturation_currents()) {
+            let (p, n) = match self.kind {
+                MosType::Nmos => (bulk, pin),
+                MosType::Pmos => (pin, bulk),
+            };
+            visit(p, n, isat, K_OVER_Q * self.kelvin());
+        }
+    }
+
     fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
         let vt = K_OVER_Q * self.kelvin();
         let mut fraction: f64 = 1.;
@@ -423,5 +445,24 @@ impl DeviceEval for Mos1 {
         out.f[3] = -(out.f[0] + out.f[2]);
         out.q[3] = -(out.q[0] + out.q[1] + out.q[2]);
         EvalFlags::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mos1_infallible_temperature_scaling_disables_invalid_cold_junctions() {
+        for kind in [MosType::Nmos, MosType::Pmos] {
+            let mut m = Mos1::new(kind, Node(0), Node(1), Node(2), Node(3));
+            m.tnom = Some(27.);
+            m.cj = 1e-12;
+            m.pb = 0.1;
+            m.mj = 0.5;
+            let cold = m.at_temperature(-40.);
+            assert_eq!(cold.cj, 0.);
+            assert_eq!(cold.tnom, Some(-40.));
+        }
     }
 }

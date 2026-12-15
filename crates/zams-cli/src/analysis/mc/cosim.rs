@@ -110,7 +110,11 @@ impl Batch<'_> {
         }
         columns.push("status".into());
         self.columns(&mut table, columns, &scalars)?;
-        table.mc_files = spool.batches(point, runs, &table, |trials, writer| {
+        table.counters = self
+            .flags
+            .contains_key("--phase-counters")
+            .then(PhaseCounters::default);
+        table.mc_files = spool.batches(point, runs, &mut table, |trials, writer| {
             let cache = ModelCache::default();
             // Workers share the compiled image but own their peer stop arguments.
             let mut worker = self.clone();
@@ -127,7 +131,7 @@ impl Batch<'_> {
                 };
                 let result = match build() {
                     Ok((decks, session)) => {
-                        writer.trial_prefix = Some(self.corner(&decks, table.json).prefix);
+                        writer.trial_prefix = Some(self.corner(&decks, writer.table.json).prefix);
                         if session.scalar_labels(&decks, self.flags) != scalars {
                             return Err(format!("MC run {run} changed the measurement columns"));
                         }
@@ -143,10 +147,15 @@ impl Batch<'_> {
                     Err(e) => Err(e),
                 };
                 let (values, hashes) = match result {
-                    Ok(r) => (
-                        Ok(r.values.into_iter().map(|(_, v)| v).collect()),
-                        Some([r.trajectory_hash, r.event_hash]),
-                    ),
+                    Ok(r) => {
+                        if let (Some(counts), Some(trial)) = (&mut writer.counters, r.counters) {
+                            counts.merge(trial);
+                        }
+                        (
+                            Ok(r.values.into_iter().map(|(_, v)| v).collect()),
+                            Some([r.trajectory_hash, r.event_hash]),
+                        )
+                    }
                     Err(e) if e.is::<PeerStartError>() => return Err(e.to_string()),
                     Err(e) => (Err(e), None),
                 };

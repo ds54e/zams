@@ -117,6 +117,14 @@ impl Parser<'_> {
 type Member = (String, String);
 type Graph<'a> = BTreeMap<Member, BTreeMap<Member, (f64, &'a SourceLine)>>;
 
+fn member_key<'a>(base: DrawKey<'a>, path: Option<&str>, (p, n): &Member) -> DrawKey<'a> {
+    let base = base.named("correlate");
+    path.map_or(base, |local| {
+        base.named(if p.is_empty() { local } else { p })
+    })
+    .named(n)
+}
+
 impl Correlation {
     fn connect<'a>(&'a self, graph: &mut Graph<'a>, members: &[Member], cc: f64) -> Result<()> {
         for (i, a) in members.iter().enumerate() {
@@ -340,7 +348,8 @@ impl Groups {
     }
 
     fn coordinate(&self, path: &str, param: &str) -> Option<(&Vector, usize)> {
-        let (group, row) = self.coordinates.get(path)?.get(param)?;
+        let lookup = |path: &str| self.coordinates.get(path)?.get(param);
+        let (group, row) = lookup(path).or_else(|| lookup(""))?;
         Some((&self.vectors[*group], *row))
     }
 }
@@ -385,11 +394,27 @@ pub(crate) fn cholesky(
             row.push(value);
         }
         let pivot = row.iter().fold(1., |r, v| r - v * v);
-        if pivot < -tol {
+        if !pivot.is_finite() || pivot < -tol {
             return None;
         }
         row.push(pivot.max(0.).sqrt());
         lower.push(row);
+    }
+    // A singular pivot can round slightly positive. Taking its square
+    // root injects noise of order sqrt(epsilon) into exact constraints.
+    // Wait for the entire column: a small pivot can still carry a large
+    // part of a later coordinate's variance.
+    // Preserve a direct 1 - cc² pivot for a nearly perfect pair.
+    for j in 2..n {
+        let column = &mut lower[j..];
+        if column[0][j] > 0.
+            && column.iter().all(|row| row[j] * row[j] <= tol)
+            && column[0][1..j].iter().any(|&x| x != 0.)
+        {
+            for row in column {
+                row[j] = 0.;
+            }
+        }
     }
     Some(lower)
 }
@@ -535,6 +560,63 @@ impl<'a> Trial<'a> {
         &self.plans().required
     }
 
+    fn check_limit(&self, draw: &mut Draw, row: usize, limit: f64) -> Result<f64> {
+        if draw.values[row].abs() > limit {
+            // The limit may depend on the candidate. Re-evaluate it when
+            // replaying the hierarchy with the next joint draw.
+            draw.values.clear();
+            self.rejected.set(true);
+            return Err("retry correlated vector".into());
+        }
+        Ok(draw.values[row])
+    }
+
+    // A parameter vector may include a coordinate with no nominal value
+    // in this instance. Its local cutoff still constrains the other rows,
+    // even when only the sampled caller can supply the cutoff expression.
+    pub(crate) fn check_unbound_cutoffs(
+        &self,
+        path: &str,
+        seed: DrawKey,
+        sampled: &BTreeMap<String, f64>,
+        mut eval: impl FnMut(&str) -> Option<f64>,
+    ) -> Result<()> {
+        let groups = &self.plans().mismatch;
+        if groups.vectors.is_empty() || self.draws.borrow().is_empty() {
+            return Ok(());
+        }
+        for (name, laws) in &self.stats.laws {
+            if sampled.contains_key(name) {
+                continue;
+            }
+            let Some((vector, row)) = groups.coordinate(path, name) else {
+                continue;
+            };
+            let law = laws.mismatch.as_ref().unwrap();
+            if law.truncate.parse::<f64>().is_ok() {
+                continue;
+            }
+            let key = member_key(seed.named("mismatch"), Some(path), &vector.members[0]);
+            if !self.draws.borrow().contains_key(&key.0) {
+                continue;
+            }
+            let Some(limit) = eval(&law.truncate) else {
+                continue;
+            };
+            let mut draws = self.draws.borrow_mut();
+            let Some(draw) = draws.get_mut(&key.0).filter(|d| !d.values.is_empty()) else {
+                continue;
+            };
+            if limit == 0. {
+                return Err(error(format!("{}: zero truncation limit", law.origin)));
+            }
+            if limit > 0. {
+                self.check_limit(draw, row, limit)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn draw(
         &self,
         name: &str,
@@ -554,9 +636,7 @@ impl<'a> Trial<'a> {
         };
         let scalar = path.map_or(base, |p| base.named(p)).named(name);
         let path_name = path.unwrap_or("");
-        let coordinate = groups
-            .coordinate(path_name, name)
-            .or_else(|| groups.coordinate("", name));
+        let coordinate = groups.coordinate(path_name, name);
         if let Some(z) = scalar.frozen_value() {
             if let Some((vector, row)) = coordinate {
                 for ((p, n), cc) in &vector.correlations[row] {
@@ -575,15 +655,7 @@ impl<'a> Trial<'a> {
                 Ok(normal::truncated(scalar.uniform(), limit))
             });
         };
-        let key = |(p, n): &Member| {
-            let base = base.named("correlate");
-            if path.is_some() {
-                base.named(if p.is_empty() { path_name } else { p })
-            } else {
-                base
-            }
-            .named(n)
-        };
+        let key = |member: &Member| member_key(base, path, member);
         law.draw(nominal, multiplier, scalar, eval, |limit| {
             let mut draws = self.draws.borrow_mut();
             let draw = draws.entry(key(&vector.members[0]).0).or_default();
@@ -616,14 +688,7 @@ impl<'a> Trial<'a> {
                     .collect::<Vec<_>>();
                 vector.redraw(draw, &keys, &limits)?;
             }
-            if draw.values[row].abs() > limit {
-                // An expression cutoff can itself depend on this candidate.
-                // Re-evaluate it during elaboration of the next candidate.
-                draw.values.clear();
-                self.rejected.set(true);
-                return Err("retry correlated vector".into());
-            }
-            Ok(draw.values[row])
+            self.check_limit(draw, row, limit)
         })
     }
 }
@@ -645,6 +710,24 @@ mod tests {
             outer: None,
         }];
         Ok(Statistics::take(&mut lines)?.unwrap())
+    }
+
+    #[test]
+    fn small_pivot_can_carry_a_later_correlation() {
+        let rho = 1. - f64::EPSILON;
+        let residual = (1. - rho * rho).sqrt();
+        let pair = cholesky(2, |_, _| rho).unwrap();
+        assert_eq!(pair[1][1], residual);
+        // After an unrelated first row, b = rho*a + residual*c,
+        // where a and c are independent.
+        let lower = cholesky(4, |i, j| match (i, j) {
+            (2, 1) => rho,
+            (3, 2) => residual,
+            _ => 0.,
+        })
+        .unwrap();
+        assert_eq!(lower[2][2] * lower[3][2], residual);
+        assert_eq!(lower[3][3], 0.);
     }
 
     #[test]

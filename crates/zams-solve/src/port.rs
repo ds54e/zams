@@ -1,8 +1,10 @@
 //! Real-reference power waves at differential RF ports.
-use super::{value, wave_transfer, Circuit, Node, Result, GROUND, ONE, SWEEP_CHUNKS, Z};
+use super::{
+    noise_weight, value, wave_transfer, Circuit, Node, Result, GROUND, ONE, SWEEP_CHUNKS, Z,
+};
 use crate::error;
 use crate::linear::Backend;
-use crate::sparse_lu::{ComplexGpLu, SparseLuBackend};
+use crate::sparse_lu::{NoiseFactor, SparseLuBackend};
 
 type Matrix = Vec<Vec<Z>>;
 
@@ -152,8 +154,20 @@ impl Circuit {
         self.with_lti(backend, |c, bias, matrix| {
             let sources = c.bias_sources(bias, None, flicker)?;
             let mut points = Vec::with_capacity(frequencies.len());
-            for chunk in frequencies.chunks(c.noise_chunk_len()) {
-                let tapes = c.record_noise_tapes(bias, chunk, workers)?;
+            let mut sweep = matrix.frequency_sweep(workers)?;
+            let chunk_len = c.noise_chunk_len();
+            for chunk in frequencies.chunks(chunk_len) {
+                // Only native noise tapes require a strictly increasing grid.
+                // Keep the matrix sweep in caller order, including repeats.
+                let sorted =
+                    (chunk_len != usize::MAX && !chunk.is_sorted_by(|a, b| a < b)).then(|| {
+                        let mut grid = chunk.to_vec();
+                        grid.sort_unstable_by(f64::total_cmp);
+                        grid.dedup();
+                        grid
+                    });
+                let tapes =
+                    c.record_noise_tapes(bias, sorted.as_deref().unwrap_or(chunk), workers)?;
                 let rows: Vec<_> = tapes
                     .iter()
                     .flat_map(|t| {
@@ -166,29 +180,30 @@ impl Circuit {
                         })
                     })
                     .collect();
-                points.extend(matrix.indexed_sweep(
-                    chunk,
-                    workers,
-                    |index, hz, lu, work, scattering| {
-                        let builtin = sources.iter().map(|s| (s.p, s.n, s.density(hz)));
+                points.extend(
+                    sweep.indexed_sweep(chunk, |index, hz, lu, work, scattering| {
+                        let builtin = sources.iter().map(|s| Ok((s.p, s.n, s.density(hz)?)));
+                        let tape_index = sorted.as_ref().map_or(index, |grid| {
+                            grid.partition_point(|&frequency| frequency < hz)
+                        });
                         // Each descriptor source drives its equation pair once. For
                         // PSP103 the AC matrix itself transfers the internal NOII flow.
                         let native = rows
                             .iter()
-                            .zip(tapes.iter().flat_map(|t| t.densities(index).unwrap()))
+                            .zip(tapes.iter().flat_map(|t| t.densities(tape_index).unwrap()))
                             .filter_map(|(&(p, n, include), &density)| {
-                                include.then_some((p, n, density))
+                                include.then_some(Ok((p, n, density)))
                             });
                         c.port_point(
                             hz,
-                            lu,
+                            matrix.noise_factor(lu, hz),
                             work,
                             builtin.chain(native),
                             tapes.iter().filter_map(|t| t.drain_gate),
                             scattering,
                         )
-                    },
-                )?);
+                    })?,
+                );
             }
             Ok(points)
         })
@@ -197,9 +212,9 @@ impl Circuit {
     fn port_point(
         &self,
         hz: f64,
-        lu: &ComplexGpLu,
+        factor: NoiseFactor<'_>,
         work: &mut [Z],
-        sources: impl Iterator<Item = (Node, Node, f64)>,
+        sources: impl Iterator<Item = Result<(Node, Node, f64)>>,
         pairs: impl Iterator<Item = zams_osdi::DrainGate>,
         scattering: &[Vec<Z>],
     ) -> Result<PortPoint> {
@@ -219,7 +234,7 @@ impl Circuit {
                 self.residual_row(port.n),
                 inv_roots[j],
             );
-            lu.solve(&mut x, work);
+            factor.lu.solve(&mut x, work);
             for (i, out) in ports.iter().enumerate() {
                 v[i][j] = (value(&x, out.p) - value(&x, out.n)) * inv_roots[i];
             }
@@ -228,8 +243,7 @@ impl Circuit {
             // belongs on the second output in the spectral outer product.
             let mut h = vec![Z::default(); work.len()];
             inject(&mut h, port.p, port.n, inv_roots[j]);
-            lu.solve_transpose(&mut h, work);
-            adjoints.push(h);
+            adjoints.push(factor.refined_adjoint(&h, work)?);
         }
         let mut current = zeros(n);
         let mut s = zeros(n);
@@ -258,10 +272,11 @@ impl Circuit {
                 outer_sum(c, &isc);
             }
         };
-        for (p, m, density) in sources {
+        for source in sources {
+            let (p, m, density) = source?;
             let amplitude = density.sqrt();
             for (out, h) in b.iter_mut().zip(&adjoints) {
-                *out = (value(h, p) - value(h, m)) * amplitude;
+                *out = noise_weight(h, p).difference(noise_weight(h, m)) * amplitude;
             }
             accumulate(&b);
         }
@@ -298,5 +313,46 @@ impl Circuit {
             c_b,
             c_y,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{mock_fixture, CircuitBuilder};
+
+    #[test]
+    fn osdi_port_sweep_preserves_unsorted_and_repeated_frequencies() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        // The compatibility fixture exposes the resistor's 1/f noise source.
+        unsafe { builder.load_osdi_library(mock_fixture::compile_mock("compat"))? };
+        let p = builder.node("p");
+        builder.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 27.)?;
+        builder.rf_port(p, GROUND, 50., 0.)?;
+        let circuit = builder.build()?;
+        let low = circuit.port_sweep(&[1.0], &Backend::Auto)?;
+        let high = circuit.port_sweep(&[1e6], &Backend::Auto)?;
+        assert!(low[0].c_b[0][0].re > high[0].c_b[0][0].re);
+
+        let bits = |point: &PortPoint| {
+            let matrices = [
+                &point.s,
+                point.y.as_ref().unwrap(),
+                point.z.as_ref().unwrap(),
+                &point.c_b,
+                point.c_y.as_ref().unwrap(),
+            ];
+            let values = matrices.map(|m| [m[0][0].re.to_bits(), m[0][0].im.to_bits()]);
+            (point.frequency_hz.to_bits(), values)
+        };
+        let grid = [1e6, 1.0, 1.0];
+        let expected = [bits(&high[0]), bits(&low[0]), bits(&low[0])];
+        for points in [
+            circuit.port_sweep_with_workers(&grid, 1, &Backend::Auto)?,
+            circuit.port_sweep(&grid, &Backend::Auto)?,
+        ] {
+            assert_eq!(points.iter().map(bits).collect::<Vec<_>>(), expected);
+        }
+        Ok(())
     }
 }

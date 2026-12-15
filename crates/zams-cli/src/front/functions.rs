@@ -1,0 +1,488 @@
+//! Expand SPICE .func declarations before parameter and sweep resolution.
+use super::*;
+
+struct Function {
+    params: Vec<String>,
+    body: String,
+    source: Option<SourceLine>,
+}
+
+// A function body resolves helpers in its declaring scope. Its actual
+// arguments, on the other hand, are expressions in the caller's scope.
+#[derive(Default)]
+pub(super) struct Functions {
+    local: BTreeMap<String, Function>,
+    pub parent: Option<Arc<Functions>>,
+}
+
+fn identifier(s: &str) -> Result<String> {
+    let s = s.trim();
+    if s.is_empty()
+        || s.starts_with(|c: char| c.is_ascii_digit())
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!("invalid .func identifier {s:?}").into());
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
+// Split only at the call's own commas. Keep empty fields visible so a
+// missing operand cannot shift all subsequent arguments by one position.
+fn arguments<'a>(name: &str, s: &'a str) -> Result<(Vec<&'a str>, &'a str)> {
+    let mut args = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ',' | ')' if depth == 0 => {
+                let arg = s[start..i].trim();
+                if arg.is_empty() {
+                    if c == ',' || !args.is_empty() {
+                        return Err(format!("empty argument to .func {name}").into());
+                    }
+                } else {
+                    args.push(arg);
+                }
+                if c == ')' {
+                    return Ok((args, &s[i + 1..]));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    Err(format!("missing ')' in .func {name}").into())
+}
+
+impl Function {
+    fn actuals<'a>(&self, name: &str, rest: &'a str) -> Result<(Vec<&'a str>, &'a str)> {
+        let (args, tail) = arguments(name, rest)?;
+        let expected = self.params.len();
+        if args.len() != expected {
+            let unit = if expected == 1 {
+                "argument"
+            } else {
+                "arguments"
+            };
+            return Err(
+                format!(".func {name} expects {expected} {unit}, got {}", args.len()).into(),
+            );
+        }
+        Ok((args, tail))
+    }
+}
+
+fn declaration(args: &str, line: &SpiceLine) -> Result<(String, Function)> {
+    let (name, rest) = args
+        .split_once('(')
+        .ok_or("expected .func name(args) body")?;
+    let name = identifier(name)?;
+    let (fields, body) = arguments(&name, rest)?;
+    let mut params = Vec::new();
+    for field in fields {
+        let param = identifier(field)?;
+        if params.contains(&param) {
+            return Err(format!("duplicate parameter {param} in .func {name}").into());
+        }
+        params.push(param);
+    }
+    let body = body.trim();
+    let body = body.strip_prefix('=').unwrap_or(body).trim();
+    let body = body
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(body);
+    if body.is_empty() {
+        return Err(format!("missing body for .func {name}").into());
+    }
+    Ok((
+        name,
+        Function {
+            params,
+            body: body.into(),
+            source: line.source.clone(),
+        },
+    ))
+}
+
+// Follow definition edges, never the nesting of calls in an actual argument.
+// The explicit stack also handles a long chain ending in a short cycle.
+fn validate(defs: &Functions) -> Result<()> {
+    let mut done = BTreeSet::new();
+    let mut active = BTreeMap::new();
+    let mut path: Vec<&str> = Vec::new();
+    for root in defs.local.keys() {
+        let mut work = vec![(root.as_str(), false)];
+        while let Some((name, finish)) = work.pop() {
+            if finish {
+                path.pop();
+                active.remove(name);
+                done.insert(name);
+                continue;
+            }
+            if done.contains(name) {
+                continue;
+            }
+            if let Some(&start) = active.get(name) {
+                let source = path
+                    .last()
+                    .and_then(|&caller| defs.local[caller].source.as_ref());
+                path.push(name);
+                let cycle = path[start..].join(" -> ");
+                return Err(located_at(source, format!("recursive .func cycle: {cycle}")).into());
+            }
+            active.insert(name, path.len());
+            path.push(name);
+            work.push((name, true));
+            let def = &defs.local[name];
+            for (call, rest) in function_sites(&def.body) {
+                if let Some((callee, target, _)) = defs.lookup(call) {
+                    target
+                        .actuals(callee, rest)
+                        .map_err(|e| located_at(def.source.as_ref(), e))?;
+                    // Enclosing scopes have already been validated and cannot
+                    // reference declarations in a child scope.
+                    if defs.local.contains_key(callee) {
+                        work.push((callee, false));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn charge(budget: &mut usize, bytes: usize) -> Result<()> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or(".func expansion too large")?;
+    Ok(())
+}
+
+fn expand(
+    mut text: &str,
+    defs: &Functions,
+    bindings: &[(&str, String)],
+    depth: usize,
+    budget: &mut usize,
+) -> Result<String> {
+    // Even an acyclic definition can double its argument at every level.
+    if depth > 64 {
+        return Err(".func expansion exceeds 64 nested calls".into());
+    }
+    charge(budget, text.len())?;
+    let mut out = String::new();
+    while !text.is_empty() {
+        let n = text
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if n == 0 {
+            let end = text
+                .find(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(text.len());
+            out.push_str(&text[..end]);
+            text = &text[end..];
+            continue;
+        }
+        let (word, tail) = text.split_at(n);
+        text = tail;
+        if let Some(rest) = tail.trim_start().strip_prefix('(') {
+            if let Some((name, def, owner)) = defs.lookup(word) {
+                let (args, rest) = def.actuals(name, rest)?;
+                // Resolve actuals in the caller, then substitute only the callee's
+                // own formals. Group both sides to preserve operator precedence.
+                let args = def
+                    .params
+                    .iter()
+                    .zip(args)
+                    .map(|(key, arg)| {
+                        Ok((
+                            key.as_str(),
+                            expand(arg, defs, bindings, depth + 1, budget)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let body = expand(&def.body, owner, &args, depth + 1, budget)?;
+                write!(out, "({body})")?;
+                text = rest;
+                continue;
+            }
+        } else if let Some((_, value)) = bindings.iter().find(|(k, _)| word.eq_ignore_ascii_case(k))
+        {
+            charge(budget, value.len() + 2)?;
+            write!(out, "({value})")?;
+            continue;
+        }
+        out.push_str(word);
+    }
+    Ok(out)
+}
+
+impl Functions {
+    // Grid selection runs before expansion erases calls, including calls
+    // reached through a helper function. Ignore unrelated device functions.
+    pub fn check_grid_calls(&self, text: &str, guarded: &BTreeSet<String>) -> Result<()> {
+        if guarded.is_empty() {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![text];
+        while let Some(body) = pending.pop() {
+            for call in function_calls(body) {
+                let name = lowercase(call);
+                if guarded.contains(name.as_ref()) {
+                    return Err(format!("unresolved .if guard can change .func {name}").into());
+                }
+                if let Some((key, def, _)) = self.lookup(call) {
+                    if seen.insert(key) {
+                        pending.push(&def.body);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, word: &str) -> Option<(&str, &Function, &Self)> {
+        let name = lowercase(word);
+        let mut scope = self;
+        loop {
+            if let Some((key, function)) = scope.local.get_key_value(name.as_ref()) {
+                return Some((key, function, scope));
+            }
+            scope = scope.parent.as_deref()?;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.parent.is_none()
+    }
+
+    pub fn declare(&mut self, line: &SpiceLine, protected: &BTreeSet<String>) -> Result<()> {
+        let (_, args) = split(&line.text);
+        let (name, def) = declaration(args, line).map_err(|e| located(line, e))?;
+        if !protected.contains(&name) {
+            self.local.insert(name, def);
+        }
+        Ok(())
+    }
+
+    // Only unconditional declarations have forward visibility in predicates.
+    // The selected stream is replayed in order for the final bindings.
+    pub fn hoist<'a>(
+        &mut self,
+        lines: impl IntoIterator<Item = &'a SpiceLine>,
+        protected: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut depth = 0usize;
+        for line in lines {
+            let cmd = split(&line.text).0;
+            if cmd.eq_ignore_ascii_case(".if") || cmd.eq_ignore_ascii_case(".subckt") {
+                depth += 1;
+            } else if cmd.eq_ignore_ascii_case(".endif") || cmd.eq_ignore_ascii_case(".ends") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && cmd.eq_ignore_ascii_case(".func") {
+                self.declare(line, protected)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn names(&self) -> BTreeSet<String> {
+        self.local.keys().cloned().collect()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate(self)
+    }
+
+    pub fn expression<'a>(&self, args: &'a str) -> Result<Cow<'a, str>> {
+        if self.is_empty() || !function_calls(args).any(|k| self.lookup(k).is_some()) {
+            return Ok(Cow::Borrowed(args));
+        }
+        let mut budget = 1 << 20;
+        let expanded = expand(args, self, &[], 0, &mut budget).or_else(|error| {
+            // Guards can call a recursive function before selection finishes.
+            // Report the cycle at its declaration instead of a depth error.
+            self.validate()?;
+            Err(error)
+        })?;
+        // Composition such as g(g(x)) can double the nesting passed to the
+        // expression parser at each level of a shallow definition graph.
+        let mut nesting = 0usize;
+        for c in expanded.bytes() {
+            match c {
+                b'(' | b'{' => nesting += 1,
+                b')' | b'}' => nesting = nesting.saturating_sub(1),
+                _ => continue,
+            }
+            if nesting > 256 {
+                return Err(".func expansion exceeds 256 nested groups".into());
+            }
+        }
+        Ok(Cow::Owned(expanded))
+    }
+
+    pub fn parameters(&self, params: &mut Parameters) -> Result<()> {
+        for (key, rhs) in &mut params.defs {
+            if let Cow::Owned(value) = self
+                .expression(rhs)
+                .map_err(|e| located_at(params.origins.get(key).and_then(Option::as_ref), e))?
+            {
+                *rhs = value;
+            }
+        }
+        Ok(())
+    }
+
+    // Preserve a bare call such as "f (1)" as one LIST operand. The grid
+    // parser normally sees it only after expansion has removed the space.
+    pub fn list_operands(&self, args: &str, header: StepHeader<'_>) -> Result<Vec<String>> {
+        let fields = comma_fields(args)?;
+        let prefix = if header.explicit_param { 3 } else { 2 };
+        let mut fields = fields.into_iter().skip(prefix).peekable();
+        let mut operands = Vec::new();
+        while let Some(word) = fields.next() {
+            let mut expr = word.to_ascii_lowercase();
+            if self.lookup(word).is_some() {
+                if let Some(group) = fields.next_if(|s| s.starts_with('(')) {
+                    expr.push_str(&group.to_ascii_lowercase());
+                }
+            }
+            operands.push(expr);
+        }
+        Ok(operands)
+    }
+
+    pub fn lines(&self, lines: &mut [SpiceLine]) -> Result<()> {
+        // A deferred include may still contain entire subcircuit definitions.
+        // Their header defaults and bodies belong to the child invocation.
+        let mut depth = 0usize;
+        for line in lines {
+            let cmd = split(&line.text).0;
+            if cmd.eq_ignore_ascii_case(".subckt") {
+                depth += 1;
+            } else if cmd.eq_ignore_ascii_case(".ends") {
+                depth = depth.saturating_sub(1);
+            }
+            // GridPlan expands step calls once earlier coordinates are bound.
+            if depth == 0 && !cmd.eq_ignore_ascii_case(".step") {
+                self.line(line)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn line(&self, line: &mut SpiceLine) -> Result<()> {
+        let (cmd, args) = split(&line.text);
+        if crate::cards::is_include(cmd) {
+            return Ok(());
+        }
+        // Parenthesized model parameters and subcircuit pins are not calls.
+        let args = if cmd.eq_ignore_ascii_case(".model") {
+            model_parts(args).1
+        } else if cmd.eq_ignore_ascii_case(".subckt") {
+            args.split_once('=').map_or("", |(_, values)| values)
+        } else {
+            args
+        };
+        if let Cow::Owned(expanded) = self.expression(args).map_err(|e| located(line, e))? {
+            let end = line.text.trim_end().len();
+            line.text.replace_range(end - args.len()..end, &expanded);
+        }
+        Ok(())
+    }
+}
+
+// The mixed reader compiles its source immediately. Expand only its SPICE
+// cards, retaining physical line numbers and leaving native text untouched.
+// Like the mixed reader, select SPICE guards using constant expressions.
+pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> {
+    if !src.contains("simulator")
+        || !src
+            .lines()
+            .any(|s| split(s).0.eq_ignore_ascii_case(".func"))
+    {
+        return Ok(None);
+    }
+    let mut spice = false;
+    let mut cards = Vec::<SpiceLine>::new();
+    let file: Arc<Path> = path.into();
+    let mut output: Vec<_> = src.lines().collect();
+    for (i, raw) in output.iter_mut().enumerate() {
+        let text = crate::cards::physical_card(raw, None);
+        let (cmd, args) = split(text);
+        if cmd == "simulator" {
+            spice = grouped_fields(args, true)?.as_slice() == ["lang", "=", "spice"];
+        } else if spice && !text.is_empty() && !text.starts_with('*') {
+            if cmd.eq_ignore_ascii_case(".end") {
+                break;
+            }
+            if let Some(rest) = text.strip_prefix('+') {
+                let last = cards.last_mut().ok_or("unexpected netlist continuation")?;
+                crate::cards::append_continuation(&mut last.text, rest);
+                *raw = "";
+            } else {
+                cards.push(SpiceLine {
+                    text: text.into(),
+                    source: Some(SourceLine {
+                        file: file.clone(),
+                        line: i + 1,
+                    }),
+                });
+            }
+        }
+    }
+    if !cards
+        .iter()
+        .any(|l| split(&l.text).0.eq_ignore_ascii_case(".func"))
+    {
+        return Ok(None);
+    }
+    let mut conditions = SpiceConditions::default();
+    let mut scopes = vec![(0, Functions::default())];
+    let mut scope = 0;
+    let mut active = Vec::new();
+    for line in &mut cards {
+        let (cmd, args) = split(&line.text);
+        let cmd = lowercase(cmd);
+        if !conditions
+            .select(&cmd, || -> Result<f64> {
+                Expr::parse(args)?.constant_value()
+            })
+            .map_err(|e| located(line, e))?
+        {
+            continue;
+        }
+        match cmd.as_ref() {
+            ".func" => {
+                scopes[scope].1.declare(line, &BTreeSet::new())?;
+                line.text.clear();
+            }
+            ".subckt" => {
+                scopes.push((scope, Functions::default()));
+                scope = scopes.len() - 1;
+                active.push((scope, line));
+            }
+            ".ends" => scope = scopes[scope].0,
+            _ => active.push((scope, line)),
+        }
+    }
+    conditions.finish()?;
+    let mut bound: Vec<Arc<Functions>> = Vec::new();
+    for (parent, mut defs) in scopes {
+        defs.parent = bound.get(parent).cloned();
+        defs.validate()?;
+        bound.push(Arc::new(defs));
+    }
+    for (scope, line) in active {
+        bound[scope].line(line)?;
+    }
+    for line in &cards {
+        output[line.source.as_ref().unwrap().line - 1] = &line.text;
+    }
+    Ok(Some(output.join("\n")))
+}

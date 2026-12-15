@@ -1,5 +1,5 @@
 //! DC continuation and frequency-domain small-signal analysis.
-use super::{inject, voltage, Analysis, Circuit, DcTerms, Equation, EvalMode};
+use super::{inject, voltage, Analysis, Circuit, DcTerms, Equation, EvalMode, Node};
 use crate::linear::Backend;
 use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Complex64, DcSweep, Result, SensOutput};
@@ -26,7 +26,8 @@ pub struct TransferFunction {
     pub gain: f64,
     /// Resistance seen by the input source, in ohms (positive infinity for an open).
     pub r_in: f64,
-    /// Output port resistance with independent excitations zeroed, in ohms.
+    /// Output port resistance with independent excitations zeroed, in ohms
+    /// (positive infinity for an open current probe).
     pub r_out: f64,
 }
 
@@ -37,14 +38,24 @@ pub enum AcScale {
     Oct,
 }
 
+impl AcScale {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Lin => "LIN",
+            Self::Dec => "DEC",
+            Self::Oct => "OCT",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct AcSweep {
     pub scale: AcScale,
     /// Total samples for LIN, or intervals per decade/octave for DEC/OCT.
     pub points: usize,
-    /// First frequency in Hz.
+    /// First frequency in Hz. Only linear AC sweeps can start at DC.
     pub start: f64,
-    /// Upper frequency in Hz. Logarithmic sweeps include an on-grid stop.
+    /// Positive normal upper frequency in Hz. Log sweeps include an on-grid stop.
     pub stop: f64,
 }
 
@@ -145,33 +156,80 @@ fn grid(n: usize, ascending: bool, sample: impl Fn(usize) -> f64) -> Result<Vec<
 }
 
 impl AcSweep {
+    fn invalid(&self, reason: &str) -> crate::api::AmsError {
+        error(format!(
+            "invalid AC frequency sweep: {reason} (scale={}, start={:?} Hz, stop={:?} Hz, points={})",
+            self.scale.name(), self.start, self.stop, self.points
+        ))
+    }
+
+    fn validate_range(&self) -> Result<()> {
+        let (start, stop) = (self.start, self.stop);
+        let reason = if self.points == 0 {
+            "expected a positive point count"
+        } else if !start.is_finite() {
+            "start frequency must be finite"
+        } else if !stop.is_finite() {
+            "stop frequency must be finite"
+        } else if self.scale != AcScale::Lin && start <= 0. {
+            "logarithmic start frequency must be positive"
+        } else if start < 0. {
+            "linear start frequency must be nonnegative"
+        } else if stop <= 0. {
+            "stop frequency must be positive"
+        } else if stop < start {
+            "stop frequency is below start frequency"
+        } else {
+            return Ok(());
+        };
+        Err(self.invalid(reason))
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.points == 0
-            || !self.start.is_finite()
-            || !self.stop.is_finite()
-            || self.start < 0.
-            || self.stop < self.start
-            || (self.scale != AcScale::Lin && self.start == 0.)
-        {
-            return Err(error("invalid AC frequency sweep"));
+        self.validate_range()?;
+        if self.start.is_subnormal() {
+            return Err(self.invalid("start frequency is subnormal"));
+        }
+        if self.stop.is_subnormal() {
+            return Err(self.invalid("stop frequency is subnormal"));
+        }
+        // Only a grid starting at DC can have a subnormal interior
+        // frequency with normal bounds. Check before allocating the grid.
+        if self.start == 0. && self.points > 2 && self.linear_sample(1) < f64::MIN_POSITIVE {
+            return Err(self.invalid("first positive frequency is subnormal or rounds to zero"));
         }
         Ok(())
     }
 
-    /// Frequencies in Hz, in solve order. LIN with one point samples the start.
+    fn linear_sample(&self, k: usize) -> f64 {
+        if k == self.points - 1 {
+            self.stop
+        } else {
+            self.start + (self.stop - self.start) * (k as f64 / (self.points - 1) as f64)
+        }
+    }
+
+    /// Frequencies in Hz, in solve order. Positive frequencies must be normal.
+    /// Equal bounds and LIN with one point sample the start exactly once,
+    /// after validating both bounds.
     pub fn frequencies(&self) -> Result<Vec<f64>> {
         self.validate()?;
+        self.samples()
+    }
+
+    // Logarithmic .step axes share the grid arithmetic, but parameter
+    // values can be subnormal.
+    pub(crate) fn parameter_values(&self) -> Result<Vec<f64>> {
+        self.validate_range()?;
+        self.samples()
+    }
+
+    fn samples(&self) -> Result<Vec<f64>> {
         if self.start == self.stop || (self.points == 1 && self.scale == AcScale::Lin) {
             return Ok(vec![self.start]);
         }
         if self.scale == AcScale::Lin {
-            return grid(self.points, true, |k| {
-                if k == self.points - 1 {
-                    self.stop
-                } else {
-                    self.start + (self.stop - self.start) * (k as f64 / (self.points - 1) as f64)
-                }
-            });
+            return grid(self.points, true, |k| self.linear_sample(k));
         }
         let log_base = match self.scale {
             AcScale::Dec => std::f64::consts::LN_10,
@@ -211,6 +269,69 @@ impl AcSweep {
                 (self.start.ln() + exponent).exp()
             }
         })
+    }
+}
+
+// Use actual intervals even on indexed grids: rounding and endpoint
+// snapping can change their lengths. Never project across a repeat,
+// a reversal, or a jump of more than two previous steps.
+fn secant_ratio(older: f64, last: f64, next: f64) -> Option<f64> {
+    let step = last - older;
+    if step == 0. {
+        return None;
+    }
+    let ratio = (next - last) / step;
+    (ratio > 0. && ratio <= 2.).then_some(ratio)
+}
+
+#[derive(Default)]
+struct DcPredictor {
+    // Reuse the direction as the Newton seed, never mutating accepted points.
+    seed: Vec<f64>,
+}
+
+impl DcPredictor {
+    // History is newest first, with all other source values held fixed.
+    fn predict<'a>(
+        &mut self,
+        circuit: &Circuit,
+        next: f64,
+        mut history: impl Iterator<Item = (f64, &'a [f64])>,
+    ) -> Option<&[f64]> {
+        if !circuit.can_predict_dc() {
+            return None;
+        }
+        let (v2, last) = history.next()?;
+        let (v1, prior) = history.next()?;
+        let ratio = secant_ratio(v1, v2, next)?;
+        self.seed.clear();
+        self.seed.extend(last.iter().zip(prior).map(|(a, b)| a - b));
+
+        // On a smooth stretch, add the quadratic divided difference of the
+        // two secants. Express both slopes in units of the most recent step.
+        if let Some((v0, older)) = history.next() {
+            if let Some(previous) = secant_ratio(v0, v1, v2) {
+                // (next - v1) / (v2 - v0), without forming the wider spans.
+                let weight = (1. + ratio) * previous / (1. + previous);
+                for ((delta, &b), &a) in self.seed.iter_mut().zip(prior).zip(older) {
+                    let difference = *delta - previous * (b - a);
+                    let correction = weight * difference;
+                    // Keep the ordinary secant at turns and sharp knees.
+                    let bound = 0.5 * delta.abs();
+                    if difference.abs() <= bound && correction.abs() <= bound {
+                        *delta += correction;
+                    }
+                }
+            }
+        }
+        let ratio = circuit.extrapolation_ratio(ratio, |i| self.seed[i]);
+        for (d, &x) in self.seed.iter_mut().zip(last) {
+            *d = x + ratio * *d;
+            if !d.is_finite() {
+                return None;
+            }
+        }
+        (self.seed != last).then_some(&self.seed)
     }
 }
 
@@ -277,12 +398,10 @@ impl Circuit {
         (source, value): (&str, f64),
         backend: &Backend,
     ) -> Result<Option<Vec<f64>>> {
-        if !value.is_finite()
-            || seed.len() != self.core.init.len()
-            || !seed.iter().all(|x| x.is_finite())
-        {
+        if !value.is_finite() {
             return Err(error("invalid DC prediction"));
         }
+        self.validate_dc_guess(seed, "prediction")?;
         let terms = DcTerms {
             swept: Some(self.sweep_source(source)?.swept(value)?),
             ..DcTerms::CLEAN
@@ -335,19 +454,16 @@ impl Circuit {
     fn sweep_bias(
         &mut self,
         guess: &[f64],
-        secant: Option<(&[f64], f64)>,
+        seed: Option<&[f64]>,
         backend: &Backend,
         mut terms: DcTerms,
     ) -> Result<Vec<f64>> {
         // Try one direct solve before continuation. An overshoot must not
         // change the limiter history used by the last accepted bias.
-        let mut predicted = None;
-        if let Some((prior, ratio)) = secant.filter(|_| self.can_predict_dc()) {
-            let seed = self.extrapolate(guess, prior, ratio);
-            if seed.iter().all(|x| x.is_finite()) {
-                predicted = self.predicted_bias(&seed, backend, terms)?;
-            }
-        }
+        let predicted = match seed {
+            Some(seed) => self.predicted_bias(seed, backend, terms)?,
+            None => None,
+        };
         let mut x = match predicted {
             Some(x) => x,
             None => self.dc_op_with_terms(0., guess, backend, terms)?,
@@ -366,7 +482,7 @@ impl Circuit {
     }
 
     /// Sweep a named independent source at time zero on the assembled circuit.
-    /// Predict from the last two accepted biases, falling back to the last point.
+    /// Predict from recent accepted biases, falling back to the last point.
     pub fn dc_sweep(&self, sweep: &DcSweep, backend: &Backend) -> Result<Vec<DcPoint>> {
         self.dc_sweep_values(&sweep.source, &sweep.values()?, backend)
     }
@@ -385,23 +501,20 @@ impl Circuit {
         }
         self.with_sweep_state(|circuit| {
             let mut points = Vec::<DcPoint>::new();
-            let initial = self.initial();
+            let mut predictor = DcPredictor::default();
             for &value in values {
-                let guess = points.last().map_or(initial.as_slice(), |p| p.x.as_slice());
-                let secant = match points.as_slice() {
-                    [.., a, b] if a.value != b.value => {
-                        let ratio = (value - b.value) / (b.value - a.value);
-                        (ratio > 0. && ratio <= 2.).then_some((a.x.as_slice(), ratio))
-                    }
-                    _ => None,
-                };
+                let guess = points
+                    .last()
+                    .map_or(self.core.init.as_slice(), |p| p.x.as_slice());
+                let history = points.iter().rev().map(|p| (p.value, p.x.as_slice()));
+                let seed = predictor.predict(circuit, value, history);
                 let terms = DcTerms {
                     swept: Some(source.swept(value)?),
                     cold_init: points.is_empty(),
                     ..DcTerms::CLEAN
                 };
                 let x = circuit
-                    .sweep_bias(guess, secant, backend, terms)
+                    .sweep_bias(guess, seed, backend, terms)
                     .map_err(|e| error(format!("DC sweep {name}={value}: {e}")))?;
                 points.push(DcPoint { value, x });
             }
@@ -433,7 +546,9 @@ impl Circuit {
         let rows = outer.values()?;
         self.with_sweep_state(|c| {
             let mut anchor = None;
+            let mut predictor = DcPredictor::default();
             for (row, &y) in rows.iter().enumerate() {
+                let row_start = points.len();
                 let mut previous = None;
                 if let Some((index, switches, image)) = anchor.take() {
                     c.switches = switches;
@@ -449,13 +564,21 @@ impl Circuit {
                         cold_init: previous.is_none(),
                         ..DcTerms::CLEAN
                     };
-                    // Never extrapolate across the reset of the inner axis.
-                    let secant = (column >= 2).then(|| {
-                        let i = points.len() - 1;
-                        let (a, b) = (&points[i - 1], &points[i]);
-                        (a.x.as_slice(), (x - b.inner) / (b.inner - a.inner))
-                    });
-                    let solution = c.sweep_bias(guess, secant, backend, terms).map_err(|e| {
+                    // Row starts form their own outer sweep at fixed inner bias.
+                    let seed = if column == 0 {
+                        let starts = points
+                            .chunks_exact(columns.len())
+                            .rev()
+                            .map(|r| (r[0].outer, r[0].x.as_slice()));
+                        predictor.predict(c, y, starts)
+                    } else {
+                        let history = points[row_start..]
+                            .iter()
+                            .rev()
+                            .map(|p| (p.inner, p.x.as_slice()));
+                        predictor.predict(c, x, history)
+                    };
+                    let solution = c.sweep_bias(guess, seed, backend, terms).map_err(|e| {
                         error(format!(
                             "DC sweep {}={x}, {}={y}: {e}",
                             inner.source, outer.source
@@ -477,6 +600,23 @@ impl Circuit {
         })
     }
 
+    // Removing an open voltage source separates two components. A unit
+    // excitation shifts one component uniformly, leaving every other
+    // voltage difference and all branch currents unchanged. Use topology
+    // because LU roundoff can exceed the current of a real high-value load.
+    fn open_dc_transfer(&self, branch: Node, p: Node, n: Node) -> Option<f64> {
+        let law = self.core.kvl.iter().find(|k| k.row == branch)?;
+        let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
+        let mut sets = self.dc_voltage_components(false, Some(law.voltage_term));
+        let ground = self.core.init.len();
+        let mut component = |node: Node| sets.root(node.0.min(ground));
+        let positive = component(a);
+        if positive == component(b) {
+            return None;
+        }
+        Some(f64::from(component(p) == positive) - f64::from(component(n) == positive))
+    }
+
     /// Linearize at the settled nominal DC operating point. The forward solve
     /// applies a unit input. The adjoint measures the output port's response to
     /// a unit test current (voltage readout) or series voltage (current readout).
@@ -495,11 +635,15 @@ impl Circuit {
         let (out_p, out_n) = output.resolve(self)?;
         let voltage_input = self.branch(input).is_some();
         // MNA branch current is positive into the voltage source.
-        let resistance = |current: f64| {
-            if current == 0. {
-                f64::INFINITY
+        let resistance = |current: f64, open: bool| -> Result<f64> {
+            if open || current == 0. {
+                return Ok(f64::INFINITY);
+            }
+            let ohms = -1. / current;
+            if ohms.is_finite() {
+                Ok(ohms)
             } else {
-                -1. / current
+                Err(error("DC transfer resistance overflow"))
             }
         };
         self.with_sweep_state(|c| {
@@ -523,26 +667,41 @@ impl Circuit {
             lu.solve(&mut response, &mut work);
             let gain = voltage(&response, out_p) - voltage(&response, out_n);
             let input_response = voltage(&response, drive_p) - voltage(&response, drive_n);
-            let r_in = if voltage_input {
-                resistance(input_response)
-            } else {
-                input_response
-            };
-
             let mut adjoint = vec![0.; bias.len()];
             inject(&mut adjoint, out_p, 1.);
             inject(&mut adjoint, out_n, -1.);
             lu.solve_transpose(&mut adjoint, &mut work);
             let test_response =
                 voltage(&adjoint, c.residual_row(out_p)) - voltage(&adjoint, c.residual_row(out_n));
-            if ![gain, input_response, test_response]
-                .iter()
-                .all(|v| v.is_finite())
+            if !response.iter().chain(&adjoint).all(|v| v.is_finite())
+                || ![gain, input_response, test_response]
+                    .iter()
+                    .all(|v| v.is_finite())
             {
                 return Err(error("non-finite DC transfer response"));
             }
+            let open_input = if voltage_input {
+                c.open_dc_transfer(drive_p, out_p, out_n)
+            } else {
+                None
+            };
+            // For a reciprocal network, driving the current probe with a
+            // unit voltage also gives the exact adjoint transfer.
+            let open_output = if current_output && voltage_input && out_p == drive_p {
+                open_input
+            } else if current_output && c.core.passive_rlc && c.switches.is_empty() {
+                c.open_dc_transfer(out_p, drive_p, drive_n)
+            } else {
+                None
+            };
+            let gain = open_input.or(open_output).unwrap_or(gain);
+            let r_in = if voltage_input {
+                resistance(input_response, open_input.is_some())?
+            } else {
+                input_response
+            };
             let r_out = if current_output {
-                resistance(test_response)
+                resistance(test_response, open_output.is_some())?
             } else {
                 test_response
             };
@@ -572,6 +731,228 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{api::AmsError, parse_netlist};
+
+    fn voltage_transfer(c: &Circuit, output: &str, input: &str) -> Result<TransferFunction> {
+        let probe = SensOutput::Voltage(output.into(), "0".into());
+        c.dc_transfer_function(&probe, input, &Backend::Sparse)
+    }
+
+    #[test]
+    fn tf_loaded_inverting_amplifier() -> Result<()> {
+        let c = parse_netlist(
+            "Vin in 0 0.25\nRin in 0 10k\nEamp amp 0 in 0 -10\nRs amp out 1k\nRl out 0 4k",
+        )?;
+        let tf = voltage_transfer(&c, "out", "VIN")?;
+        for (actual, expected) in [(tf.gain, -8.), (tf.r_in, 10000.), (tf.r_out, 800.)] {
+            assert!((actual - expected).abs() < 1e-10, "{actual} vs {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tf_missing_ports_identify_the_unknown_name() -> Result<()> {
+        let c = parse_netlist("Vin in 0 1\nRin in 0 1k")?;
+        for (output, input, detail) in [
+            ("absent", "Vin", "unknown output node absent"),
+            ("in", "Vlost", "unknown independent source 'Vlost'"),
+        ] {
+            let err = voltage_transfer(&c, output, input).unwrap_err();
+            assert!(
+                matches!(err, AmsError::ProtocolViolation(ref msg) if msg.contains(detail)),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tf_floating_output_has_no_dc_reference() -> Result<()> {
+        let c = parse_netlist("Vin in 0 1\nC1 in out 1u")?;
+        let err = voltage_transfer(&c, "out", "Vin").unwrap_err();
+        assert!(
+            matches!(err, AmsError::ProtocolViolation(ref msg)
+            if msg.contains("singular") && msg.contains("out")),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tf_singular_bias_is_an_error_even_for_an_isolated_load() -> Result<()> {
+        let c = parse_netlist("Vin in 0 1\nVdup in 0 1\nRload out 0 1k")?;
+        let err = voltage_transfer(&c, "out", "Vin").unwrap_err();
+        assert!(
+            matches!(err, AmsError::ProtocolViolation(ref msg)
+            if msg.contains("singular")),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tf_capacitor_blocks_dc_gain_but_preserves_port_resistances() -> Result<()> {
+        let c = parse_netlist("Vin in 0 1\nRin in 0 1k\nC1 in out 1u\nRout out 0 2k")?;
+        let tf = voltage_transfer(&c, "out", "Vin")?;
+        assert_eq!(tf.gain, 0.);
+        assert!((tf.r_in - 1000.).abs() < 1e-10);
+        assert!((tf.r_out - 2000.).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn tf_open_ladder_draws_exactly_zero_current() -> Result<()> {
+        let c =
+            parse_netlist("Vin in 0 1\nR1 in mid 1k\nC1 mid 0 1p\nR2 mid out 100\nC2 out 0 1p")?;
+        let voltage = voltage_transfer(&c, "out", "Vin")?;
+        assert_eq!(voltage.gain, 1.);
+        assert_eq!(voltage.r_in, f64::INFINITY);
+        assert!((voltage.r_out - 1100.).abs() < 1e-10);
+        let drop = SensOutput::Voltage("in".into(), "out".into());
+        assert_eq!(
+            c.dc_transfer_function(&drop, "Vin", &Backend::Sparse)?.gain,
+            0.
+        );
+
+        let probe = SensOutput::Current("Vin".into());
+        let tf = c.dc_transfer_function(&probe, "Vin", &Backend::Sparse)?;
+        assert_eq!(tf.gain, 0.);
+        assert_eq!(tf.r_in, f64::INFINITY);
+        assert_eq!(tf.r_out, f64::INFINITY);
+        Ok(())
+    }
+
+    #[test]
+    fn tf_open_probe_carries_the_injected_current() -> Result<()> {
+        let c = parse_netlist("Vm 0 in 0\nR1 in mid 1k\nR2 mid out 100\nIin 0 out 0")?;
+        let probe = SensOutput::Current("Vm".into());
+        let tf = c.dc_transfer_function(&probe, "Iin", &Backend::Sparse)?;
+        assert_eq!(tf.gain, -1.);
+        assert!((tf.r_in - 1100.).abs() < 1e-10);
+        assert_eq!(tf.r_out, f64::INFINITY);
+        Ok(())
+    }
+
+    #[test]
+    fn tf_distinguishes_a_weak_load_from_resistance_overflow() -> Result<()> {
+        let c = parse_netlist("Vin in 0 1\nRload in 0 1e18")?;
+        let probe = SensOutput::Current("Vin".into());
+        let tf = c.dc_transfer_function(&probe, "Vin", &Backend::Sparse)?;
+        assert!((tf.gain + 1e-18).abs() < 1e-30);
+        assert!((tf.r_in - 1e18).abs() < 256.);
+        assert!((tf.r_out - 1e18).abs() < 256.);
+
+        // This finite shunt conductance has no representable reciprocal.
+        let c = parse_netlist("Vin in 0 0\nGload in 0 in 0 1e-310")?;
+        let err = voltage_transfer(&c, "in", "Vin").unwrap_err();
+        assert!(
+            matches!(err, AmsError::ProtocolViolation(ref msg)
+            if msg.contains("resistance overflow")),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn secants_require_bounded_steps_in_the_same_direction() {
+        for sign in [1., -1.] {
+            assert_eq!(secant_ratio(0., sign, 1.5 * sign), Some(0.5));
+            assert_eq!(secant_ratio(0., sign, 3. * sign), Some(2.));
+            assert_eq!(secant_ratio(0., sign, 3.01 * sign), None);
+            assert_eq!(secant_ratio(0., sign, 0.), None);
+            assert_eq!(secant_ratio(0., sign, sign), None);
+            assert_eq!(secant_ratio(sign, sign, 0.), None);
+        }
+        assert_eq!(secant_ratio(-1e308, 1e308, 1.1e308), None);
+        assert_eq!(secant_ratio(0., f64::MIN_POSITIVE, f64::MAX), None);
+    }
+
+    #[test]
+    fn smooth_secants_follow_unequal_intervals_and_discard_stale_curvature() -> Result<()> {
+        use crate::{CircuitBuilder, GROUND};
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.diode(p, GROUND, 1e-15, 0.025);
+        let c = b.build()?;
+        let mut predictor = DcPredictor::default();
+        let mut predict = |points: [(f64, f64); 3], next| {
+            let history = points
+                .iter()
+                .rev()
+                .map(|(v, x)| (*v, std::slice::from_ref(x)));
+            predictor.predict(&c, next, history).map(|x| x[0])
+        };
+        // x = v^2. Both directions have unequal steps.
+        assert_eq!(predict([(4., 16.), (5., 25.), (7., 49.)], 7.5), Some(56.25));
+        assert_eq!(predict([(8., 64.), (7., 49.), (5., 25.)], 4.), Some(16.));
+        // The previous interval repeated, reversed, or was too small.
+        // A sharp change in the response also keeps the two-point seed.
+        for older in [(5., 25.), (6., 36.), (4.5, 20.25), (4., 26.), (4., 24.)] {
+            assert_eq!(predict([older, (5., 25.), (7., 49.)], 8.), Some(61.));
+        }
+        // A longer next step can amplify even a moderate change of slope.
+        assert_eq!(predict([(4., 17.5), (5., 25.), (7., 49.)], 11.), Some(97.));
+        let points = [(4., 16.), (5., 25.), (7., 49.)];
+        for next in [7., 6., 12.] {
+            assert_eq!(predict(points, next), None);
+        }
+        assert_eq!(predict([(0., 1.), (1., 1.), (2., 1.)], 3.), None);
+        assert_eq!(predict([(0., 0.), (1., 0.), (2., f64::MAX)], 3.), None);
+        Ok(())
+    }
+
+    #[test]
+    fn smooth_diode_sweeps_reduce_newton_work_on_both_axes() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let run = |workers| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("p");
+            b.diode(p, GROUND, 1e-15, 0.025);
+            for source in ["bias", "offset"] {
+                b.named_current(source, GROUND, p, Source::Dc(0.), Default::default())?;
+            }
+            let c = b.build()?;
+            c.set_osdi_workers(workers);
+            let fixed = DcSweep {
+                source: "offset".into(),
+                start: 0.,
+                stop: 0.,
+                step: 1.,
+            };
+            let mut bits = Vec::new();
+            for (start, stop, step) in [(1e-3, 1.06e-3, 2e-5), (1.06e-3, 1e-3, -2e-5)] {
+                let sweep = DcSweep {
+                    source: "bias".into(),
+                    start,
+                    stop,
+                    step,
+                };
+                let values = sweep.values()?;
+                // The shorter sweep reaches the same endpoint with only
+                // two previous biases available for the final Newton solve.
+                c.dc_sweep_values("bias", &values[1..], &Backend::Auto)?;
+                let two_point = c.dc_stats().iterations;
+                let points = c.dc_sweep(&sweep, &Backend::Auto)?;
+                assert!(c.dc_stats().iterations < two_point);
+                for point in &points {
+                    let expected = 0.025 * (point.value / 1e-15).ln_1p();
+                    assert!((point.x[p.0] - expected).abs() < 1e-12);
+                    bits.push(point.x[p.0].to_bits());
+                }
+                for (inner, outer) in [(&fixed, &sweep), (&sweep, &fixed)] {
+                    let nested = c.dc_sweep_nested(inner, outer, &Backend::Auto)?;
+                    assert!(c.dc_stats().iterations < two_point);
+                    assert_eq!(points.len(), nested.len());
+                    for (point, sample) in points.iter().zip(nested) {
+                        assert_eq!(point.x[p.0].to_bits(), sample.x[p.0].to_bits());
+                    }
+                }
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
 
     #[test]
     fn speculative_linear_failures_are_retryable() {
@@ -776,6 +1157,117 @@ point dc
         let points = c.dc_sweep_nested(&sweep(1.1, 1.2, 0.05), &outer, &Backend::Auto)?;
         assert_eq!(points.len(), 9);
         assert_eq!((points[8].inner, points[8].outer), (1.2, 1.1));
+        Ok(())
+    }
+
+    fn assert_invalid_ac_grid(sweep: AcSweep, reason: &str) {
+        let err = sweep.frequencies().unwrap_err();
+        assert!(
+            matches!(&err, AmsError::ProtocolViolation(msg)
+                if msg.contains("invalid AC frequency sweep")
+                    && msg.contains(sweep.scale.name()) && msg.contains(reason)
+                    && msg.contains(&format!("points={}", sweep.points))),
+            "{sweep:?}: {err}"
+        );
+    }
+
+    #[test]
+    fn ac_requires_points_even_for_equal_bounds() {
+        for scale in [AcScale::Lin, AcScale::Dec, AcScale::Oct] {
+            for stop in [1., 10.] {
+                assert_invalid_ac_grid(
+                    AcSweep {
+                        scale,
+                        points: 0,
+                        start: 1.,
+                        stop,
+                    },
+                    "positive point count",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ac_rejects_invalid_bounds_before_single_point_shortcuts() {
+        for scale in [AcScale::Lin, AcScale::Dec, AcScale::Oct] {
+            for (start, stop, reason) in [
+                (-1., 2., "start frequency"),
+                (0., 0., "positive"),
+                (2., 0., "stop frequency"),
+                (2., -1., "stop frequency"),
+                (2., 1., "below start"),
+                (f64::NAN, 1., "start frequency must be finite"),
+                (f64::INFINITY, 1., "start frequency must be finite"),
+                (f64::NEG_INFINITY, 1., "start frequency must be finite"),
+                (1., f64::NAN, "stop frequency must be finite"),
+                (1., f64::INFINITY, "stop frequency must be finite"),
+                (1., f64::NEG_INFINITY, "stop frequency must be finite"),
+                (f64::INFINITY, f64::INFINITY, "finite"),
+            ] {
+                let sweep = AcSweep {
+                    scale,
+                    points: 1,
+                    start,
+                    stop,
+                };
+                assert_invalid_ac_grid(sweep, reason);
+            }
+        }
+    }
+
+    #[test]
+    fn ac_rejects_subnormal_bounds_and_linear_samples_but_accepts_min_normal() -> Result<()> {
+        let min = f64::MIN_POSITIVE;
+        for scale in [AcScale::Lin, AcScale::Dec, AcScale::Oct] {
+            let sweep = |start, stop| AcSweep {
+                scale,
+                points: 1,
+                start,
+                stop,
+            };
+            for tiny in [f64::from_bits(1), min.next_down()] {
+                assert_invalid_ac_grid(sweep(tiny, min), "start frequency is subnormal");
+                assert_invalid_ac_grid(sweep(tiny, tiny), "subnormal");
+                assert_invalid_ac_grid(sweep(min, tiny), "below start");
+            }
+            assert_eq!(sweep(min, min).frequencies()?, [min]);
+        }
+        let lin = |points, stop| AcSweep {
+            scale: AcScale::Lin,
+            points,
+            start: 0.,
+            stop,
+        };
+        assert_invalid_ac_grid(lin(1, min.next_down()), "stop frequency is subnormal");
+        assert_invalid_ac_grid(lin(3, min), "first positive frequency is subnormal");
+        assert_eq!(lin(2, min).frequencies()?, [0., min]);
+        assert_eq!(lin(3, min * 2.).frequencies()?, [0., min, min * 2.]);
+        Ok(())
+    }
+
+    #[test]
+    fn ac_grids_preserve_indexed_sample_and_endpoint_bits() -> Result<()> {
+        use std::f64::consts::{LN_10, SQRT_2};
+        for (scale, points, stop, expected) in [
+            (AcScale::Lin, 4, 2., [1., 1. + 1. / 3., 1. + 2. / 3., 2.]),
+            (
+                AcScale::Dec,
+                1,
+                1000.,
+                [1., LN_10.exp(), (2. * LN_10).exp(), 1000.],
+            ),
+            (AcScale::Oct, 2, 3., [1., SQRT_2, 2., 2. * SQRT_2]),
+        ] {
+            let sweep = AcSweep {
+                scale,
+                points,
+                start: 1.,
+                stop,
+            };
+            let actual: Vec<_> = sweep.frequencies()?.into_iter().map(f64::to_bits).collect();
+            assert_eq!(actual, expected.map(f64::to_bits), "{scale:?}");
+        }
         Ok(())
     }
 

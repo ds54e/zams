@@ -12,77 +12,35 @@ use zams_solve::{
     CircuitBuilder, Node, Result, SourceLine, SsE2l, Threshold, GROUND,
 };
 use zams_vams::{
-    parse_vams, AccessKind, AnalogEvent, AnalogStmt, BinaryOp, Expr, TopItem, UnaryOp,
+    parse_vams, AccessKind, AnalogEvent, AnalogStmt, BinaryOp, BranchAccess, Diagnostic, Expr,
+    NumericKind, ParameterValues, TopItem, UnaryOp,
 };
 
 fn error(msg: impl Into<String>) -> AmsError {
     AmsError::ProtocolViolation(msg.into())
 }
-type Values = BTreeMap<String, f64>;
 
-fn constant(expr: &Expr, values: &Values) -> Result<f64> {
-    let v = match expr {
-        Expr::Number(v, _) => *v,
-        Expr::Ident(s, _) => *values
-            .get(s)
-            .ok_or_else(|| error(format!("unknown constant {s}")))?,
-        Expr::Call { name, args, .. } if name == "sqrt" && args.len() == 1 => {
-            constant(&args[0], values)?.sqrt()
-        }
-        Expr::Unary { op, expr, .. } => {
-            let v = constant(expr, values)?;
-            match op {
-                UnaryOp::Pos => v,
-                UnaryOp::Neg => -v,
-                UnaryOp::Not => f64::from(v == 0.),
-            }
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            let a = constant(lhs, values)?;
-            let b = constant(rhs, values)?;
-            match op {
-                BinaryOp::Add => a + b,
-                BinaryOp::Sub => a - b,
-                BinaryOp::Mul => a * b,
-                BinaryOp::Div => a / b,
-                BinaryOp::Pow => a.powf(b),
-                BinaryOp::Eq => f64::from(a == b),
-                BinaryOp::Ne => f64::from(a != b),
-                BinaryOp::Lt => f64::from(a < b),
-                BinaryOp::Le => f64::from(a <= b),
-                BinaryOp::Gt => f64::from(a > b),
-                BinaryOp::Ge => f64::from(a >= b),
-                BinaryOp::And => f64::from(a != 0. && b != 0.),
-                BinaryOp::Or => f64::from(a != 0. || b != 0.),
-            }
-        }
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => constant(
-            if constant(cond, values)? != 0. {
-                then_expr
-            } else {
-                else_expr
-            },
-            values,
-        )?,
-        _ => return Err(error("expected a constant expression")),
-    };
-    if v.is_finite() {
-        Ok(v)
-    } else {
-        Err(error("non-finite VAMS expression"))
-    }
+fn source_message(file: &Path, d: Diagnostic) -> String {
+    format!(
+        "{}:{}:{}: {} [{}]",
+        file.display(),
+        d.span.line,
+        d.span.col,
+        d.message,
+        d.code
+    )
 }
 
 // Represent the guard as V(p,n) - level. Reversing the terminals also
 // handles above(threshold - V(p,n)) with its original rising polarity.
-fn voltage_guard<'a>(expr: &'a Expr, params: &Values) -> Result<(&'a str, &'a str, f64)> {
+fn voltage_guard<'a>(
+    expr: &'a Expr,
+    params: &ParameterValues,
+    check: &impl Fn(&BranchAccess) -> std::result::Result<(), Diagnostic>,
+) -> std::result::Result<(&'a str, &'a str, f64), Diagnostic> {
     match expr {
         Expr::Branch(b) if b.kind == AccessKind::Voltage => {
+            check(b)?;
             Ok((&b.p, b.n.as_deref().unwrap_or("0"), 0.))
         }
         Expr::Unary {
@@ -90,7 +48,7 @@ fn voltage_guard<'a>(expr: &'a Expr, params: &Values) -> Result<(&'a str, &'a st
             expr,
             ..
         } => {
-            let (p, n, level) = voltage_guard(expr, params)?;
+            let (p, n, level) = voltage_guard(expr, params, check)?;
             Ok((n, p, -level))
         }
         Expr::Binary {
@@ -99,12 +57,12 @@ fn voltage_guard<'a>(expr: &'a Expr, params: &Values) -> Result<(&'a str, &'a st
             rhs,
             ..
         } => {
-            let (guard, value) = if let Ok(value) = constant(lhs, params) {
+            let (guard, value) = if let Ok(value) = params.evaluate(lhs) {
                 (rhs, value)
             } else {
-                (lhs, constant(rhs, params)?)
+                (lhs, params.evaluate(rhs)?)
             };
-            let (p, n, offset) = voltage_guard(guard, params)?;
+            let (p, n, offset) = voltage_guard(guard, params, check)?;
             Ok((p, n, offset - value))
         }
         Expr::Binary {
@@ -118,17 +76,21 @@ fn voltage_guard<'a>(expr: &'a Expr, params: &Values) -> Result<(&'a str, &'a st
                     && b.kind == AccessKind::Voltage
                     && a.n.as_deref().unwrap_or("0") == b.n.as_deref().unwrap_or("0")
                 {
+                    check(a)?;
+                    check(b)?;
                     return Ok((&a.p, &b.p, 0.));
                 }
             }
-            if let Ok(level) = constant(lhs, params) {
-                let (p, n, offset) = voltage_guard(rhs, params)?;
+            if let Ok(level) = params.evaluate(lhs) {
+                let (p, n, offset) = voltage_guard(rhs, params, check)?;
                 return Ok((n, p, -level - offset));
             }
-            let (p, n, offset) = voltage_guard(lhs, params)?;
-            Ok((p, n, offset + constant(rhs, params)?))
+            let (p, n, offset) = voltage_guard(lhs, params, check)?;
+            Ok((p, n, offset + params.evaluate(rhs)?))
         }
-        _ => Err(error(
+        _ => Err(Diagnostic::error(
+            "VAMS-ELAB007",
+            expr.span(),
             "expected a voltage difference and a constant threshold",
         )),
     }
@@ -138,17 +100,24 @@ fn voltage_guard<'a>(expr: &'a Expr, params: &Values) -> Result<(&'a str, &'a st
 // Bind its value at each assignment, never sample it during Newton iteration.
 fn state_variable<'a>(
     expr: &'a Expr,
-    variables: &BTreeMap<&str, bool>,
+    variables: &BTreeMap<&str, NumericKind>,
     found: &mut Option<&'a str>,
-) -> Result<()> {
+) -> std::result::Result<(), Diagnostic> {
     match expr {
         Expr::Ident(s, _) if variables.contains_key(s.as_str()) => {
             if found.is_some_and(|name| name != s) {
-                return Err(error(
+                return Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    expr.span(),
                     "transition target depends on multiple state variables",
                 ));
             }
             *found = Some(s);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                state_variable(arg, variables, found)?;
+            }
         }
         Expr::Unary { expr, .. } => state_variable(expr, variables, found)?,
         Expr::Binary { lhs, rhs, .. } => {
@@ -229,8 +198,8 @@ pub fn bind_driver(
 ) -> Result<()> {
     let ast = parse_vams(source).map_err(|ds| {
         error(
-            ds.iter()
-                .map(ToString::to_string)
+            ds.into_iter()
+                .map(|d| source_message(file, d))
                 .collect::<Vec<_>>()
                 .join("\n"),
         )
@@ -247,6 +216,13 @@ pub fn bind_parsed_driver(
     part: u32,
     events: &mut DriverEvents,
 ) -> Result<()> {
+    let diagnostic = |d| error(source_message(file, d));
+    if let Some(d) = zams_vams::lint_source(ast, Default::default())
+        .into_iter()
+        .find(|d| d.severity == zams_vams::Severity::Error)
+    {
+        return Err(diagnostic(d));
+    }
     let file: Arc<Path> = file.into();
     let location = |span: zams_vams::Span| SourceLine {
         file: file.clone(),
@@ -265,8 +241,34 @@ pub fn bind_parsed_driver(
             _ => None,
         })
         .ok_or_else(|| error(format!("expected a flat VAMS module named {name}")))?;
+    let disciplines = ast.disciplines();
+    let terminals: BTreeMap<_, _> = ports
+        .iter()
+        .map(|p| (p.name.as_str(), p.discipline.as_deref()))
+        .chain(nets.iter().flat_map(|n| {
+            n.names
+                .iter()
+                .map(|name| (name.as_str(), Some(n.discipline.as_str())))
+        }))
+        .collect();
+    let check = |branch: &BranchAccess| {
+        for name in std::iter::once(&branch.p).chain(branch.n.iter()) {
+            match terminals.get(name.as_str()) {
+                Some(Some(disc)) if !disciplines.is_electrical(disc) => return Err(Diagnostic::error(
+                    "VAMS-L002", branch.span,
+                    format!("analog branch requires an electrical terminal, got '{name}' with discipline '{disc}'"))),
+                None if name != "0" && !name.eq_ignore_ascii_case("gnd") => return Err(Diagnostic::error(
+                    "VAMS-ELAB007", branch.span, format!("undeclared terminal '{name}'"))),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
     let mut locals = BTreeMap::new();
-    for net in nets.iter().filter(|net| net.discipline == "electrical") {
+    for net in nets
+        .iter()
+        .filter(|net| disciplines.is_electrical(&net.discipline))
+    {
         for name in &net.names {
             if net.ground {
                 locals.insert(name.as_str(), Some(GROUND));
@@ -283,17 +285,17 @@ pub fn bind_parsed_driver(
         Some(local) => *local.get_or_insert_with(|| builder.private_node()),
         None => builder.node(name),
     };
-    let mut values = Values::new();
-    for param in params {
-        values.insert(param.name.clone(), constant(&param.default, &values)?);
-    }
+    let values = ParameterValues::from_defaults(params).map_err(diagnostic)?;
     let variables: BTreeMap<_, _> = nets
         .iter()
         .filter(|n| matches!(n.discipline.as_str(), "integer" | "real"))
         .flat_map(|n| {
-            n.names
-                .iter()
-                .map(|s| (s.as_str(), n.discipline == "integer"))
+            let kind = if n.discipline == "integer" {
+                NumericKind::Integer
+            } else {
+                NumericKind::Real
+            };
+            n.names.iter().map(move |s| (s.as_str(), kind))
         })
         .collect();
     let mut stmts = vec![];
@@ -305,32 +307,39 @@ pub fn bind_parsed_driver(
         let AnalogStmt::Contribute { lhs, rhs, span } = s else {
             continue;
         };
-        let Expr::Call { name, args, .. } = rhs else {
-            return Err(error("expected transition contribution"));
+        let Expr::Call {
+            name,
+            args,
+            span: call,
+        } = rhs
+        else {
+            return Err(diagnostic(Diagnostic::error(
+                "VAMS-ELAB007",
+                rhs.span(),
+                "expected transition contribution",
+            )));
         };
-        if lhs.kind != AccessKind::Voltage || name != "transition" || !(1..=4).contains(&args.len())
-        {
-            return Err(error(
+        if lhs.kind != AccessKind::Voltage || name != "transition" {
+            return Err(diagnostic(Diagnostic::error(
+                "VAMS-ELAB007",
+                *call,
                 "expected V(p,n) <+ transition(target[,delay,rise,fall])",
-            ));
+            )));
         }
+        check(lhs).map_err(diagnostic)?;
+        let (delay, rise, fall) = values.transition_timing(args, *call).map_err(diagnostic)?;
         let operand = &args[0];
         let mut variable = None;
-        state_variable(operand, &variables, &mut variable)?;
-        let mut initial_values = values.clone();
-        if let Some(v) = variable {
-            initial_values.insert(v.into(), 0.);
+        state_variable(operand, &variables, &mut variable).map_err(diagnostic)?;
+        let initial = if let Some(v) = variable {
+            values
+                .with_variable(v, 0., variables[v], operand.span())
+                .map_err(diagnostic)?
+                .evaluate(operand)
+        } else {
+            values.evaluate(operand)
         }
-        let initial = constant(operand, &initial_values)?;
-        let arg = |i, default| {
-            args.get(i)
-                .map(|e| constant(e, &values))
-                .transpose()
-                .map(|v| v.unwrap_or(default))
-        };
-        let delay = arg(1, 0.)?;
-        let rise = arg(2, 1e-12)?;
-        let fall = arg(3, rise)?;
+        .map_err(diagnostic)?;
         let line = location(*span);
         let p = node(builder, &lhs.p);
         let n = lhs.n.as_deref().map_or(GROUND, |s| node(builder, s));
@@ -360,9 +369,7 @@ pub fn bind_parsed_driver(
                 expr_tol,
                 ..
             } => {
-                let kind = match zams_vams::ir::cross_direction(dir.as_deref(), &values)
-                    .map_err(|d| error(format!("{}:{d}", file.display())))?
-                {
+                let kind = match values.cross_direction(dir.as_deref()).map_err(diagnostic)? {
                     1 => EventKind::Rising,
                     -1 => EventKind::Falling,
                     0 => EventKind::Either,
@@ -378,21 +385,21 @@ pub fn bind_parsed_driver(
             } => (EventKind::Above, expr, time_tol, expr_tol),
             _ => return Err(error("expected a cross/above event")),
         };
-        let tolerance = |e: &Option<Expr>| -> Result<f64> {
-            let tol = e
-                .as_ref()
-                .map(|e| constant(e, &values))
-                .transpose()?
-                .unwrap_or(0.);
-            if tol < 0. {
-                return Err(error("negative event tolerance"));
-            }
-            Ok(tol)
-        };
-        let ttol = tolerance(ttol)?;
+        let ttol = values
+            .event_tolerance(ttol.as_ref(), "time_tol")
+            .map_err(diagnostic)?;
         // The solver refines the voltage root to floating-point resolution.
-        tolerance(vtol)?;
-        let (p, n, level) = voltage_guard(expr, &values)?;
+        values
+            .event_tolerance(vtol.as_ref(), "expr_tol")
+            .map_err(diagnostic)?;
+        let (p, n, level) = voltage_guard(expr, &values, &check).map_err(diagnostic)?;
+        if !level.is_finite() {
+            return Err(diagnostic(Diagnostic::error(
+                "VAMS-ELAB007",
+                expr.span(),
+                "non-finite event threshold",
+            )));
+        }
         let p = node(builder, p);
         let n = node(builder, n);
         let slot = u32::try_from(events.guards.len()).map_err(|_| error("too many VAMS events"))?;
@@ -418,19 +425,17 @@ pub fn bind_parsed_driver(
             let AnalogStmt::Assign { lhs, rhs, span } = stmt else {
                 return Err(error("expected event assignment to a transition target"));
             };
-            let ids = outputs
-                .get(lhs.as_str())
-                .ok_or_else(|| error(format!("unknown transition target {lhs}")))?;
-            let value = constant(rhs, &values)?;
-            let mut assigned = values.clone();
-            assigned.insert(
-                lhs.clone(),
-                if variables[lhs.as_str()] {
-                    value.round()
-                } else {
-                    value
-                },
-            );
+            let ids = outputs.get(lhs.as_str()).ok_or_else(|| {
+                diagnostic(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    *span,
+                    format!("unknown transition target {lhs}"),
+                ))
+            })?;
+            let value = values.evaluate(rhs).map_err(diagnostic)?;
+            let assigned = values
+                .with_variable(lhs, value, variables[lhs.as_str()], rhs.span())
+                .map_err(diagnostic)?;
             for &(id, operand, output) in ids {
                 // The voltage stamp already connects both output terminals.
                 events
@@ -438,7 +443,7 @@ pub fn bind_parsed_driver(
                     .push([if p == GROUND { n } else { p }, output]);
                 guard.drive_transition_at(
                     id,
-                    constant(operand, &assigned)?,
+                    assigned.evaluate(operand).map_err(diagnostic)?,
                     Some(location(*span)),
                 )?;
             }
@@ -446,4 +451,72 @@ pub fn bind_parsed_driver(
         events.guards.push(guard);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zams_solve::{Config, Simulator, Source};
+
+    #[test]
+    fn driver_uses_parameter_and_assignment_kinds_in_guards_and_ramps() -> Result<()> {
+        let src = "discipline pin; potential Voltage; enddiscipline
+            module driver(input pin clk, output pin out);
+              parameter integer k=5/2;
+              localparam real threshold=k/4.0;
+              integer state;
+              analog begin
+                @(cross(V(clk)-threshold, 3/2, 0 && 1/0)) state = 5;
+                V(out) <+ transition(pow(state/2, 2), 0, 1p);
+              end
+            endmodule";
+        let mut b = CircuitBuilder::new();
+        let clk = b.node("clk");
+        let out = b.node("out");
+        b.voltage(clk, GROUND, Source::Pwl(vec![(0., 0.), (1e-9, 1.)]));
+        let (builder, guards) = bind_module(b, src, "driver", 1)?;
+        let mut sim = Simulator::new(builder.build()?, Config::default(), guards, true)?;
+        let events = sim.advance(1e-9)?;
+        assert_eq!(events.len(), 1);
+        assert!((events[0].time - 5e-10).abs() < 1e-15);
+        assert_eq!(sim.voltage(out), 4.);
+        Ok(())
+    }
+
+    #[test]
+    fn driver_locates_invalid_parameters_timings_and_terminals() {
+        for (body, token, reason) in [
+            ("parameter integer k=1.5;", "1.5", "32-bit"),
+            ("parameter real k=1 ? 2 : missing;", "missing", "unresolved"),
+            ("parameter real k=3+sqrt(-1);", "sqrt", "non-finite"),
+            (
+                "analog V(out) <+ transition(1, 2p, -1p);",
+                "-",
+                "transition rise",
+            ),
+            ("analog @(cross(V(out),1,1+ln(0))) ;", "ln", "time_tol"),
+            ("analog @(above(V(out),0,-1)) ;", "-", "expr_tol"),
+            ("analog @(above(V(out,bit_in))) ;", "V(", "logic"),
+            ("analog V(bad) <+ transition(1);", "V(", "undeclared"),
+        ] {
+            let src = format!(
+                "module driver(input logic bit_in, output electrical out);\n{body}\nendmodule"
+            );
+            let err = bind_module_at(
+                CircuitBuilder::new(),
+                &src,
+                Path::new("edge.va"),
+                "driver",
+                1,
+            )
+            .err()
+            .expect("invalid driver")
+            .to_string();
+            let col = body.find(token).unwrap() + 1;
+            assert!(
+                err.contains(&format!("edge.va:2:{col}:")) && err.contains(reason),
+                "{err}"
+            );
+        }
+    }
 }

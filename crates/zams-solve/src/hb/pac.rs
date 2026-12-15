@@ -57,11 +57,14 @@ pub(super) enum SidebandAnalysis {
 
 pub(super) struct PreparedConversion {
     pattern: CscPattern,
-    means: Vec<(f64, f64)>,
     terms: Arc<ConversionTerms>,
 }
 
 struct ConversionTerms {
+    means: Vec<(f64, f64)>,
+    // For constant tangents the sampled G and C are exact means. Keep them
+    // for the noise residual without changing the PAC Fourier coefficients.
+    constant: Option<Vec<(f64, f64)>>,
     // Fine, unshifted Jacobians for the HBSP omitted-band residual.
     tail_samples: Vec<Jacobian>,
     // Sparse Fourier coefficients for positive h-l. Negative differences
@@ -147,7 +150,31 @@ impl Circuit {
         let selector = self.output_selector(output)?;
         let system = self.hb_sideband_system(orbit, f_out, analysis)?;
         let (sources, drives) = self.xf_drives();
-        let points = system.pxf(&selector, &drives)?;
+        // Attribution must use the same refined transfer as the PSD,
+        // including the low words on differential drive rows.
+        let center = match analysis {
+            SidebandAnalysis::Noise => system.uncoupled_center(),
+            _ => None,
+        };
+        let points = if let Some(factor) = center {
+            let mut work = vec![Z::default(); selector.len()];
+            let h = factor.refined_adjoint(&selector, &mut work)?;
+            let gains: Vec<_> = drives.iter().map(|drive| drive.project_noise(&h)).collect();
+            if gains.iter().any(|z| !z.is_finite()) {
+                return Err(error("non-finite HB noise gain"));
+            }
+            let mut points: Vec<_> = system
+                .frequencies()
+                .map(|frequency_hz| XfPoint {
+                    frequency_hz,
+                    gains: vec![Z::default(); drives.len()],
+                })
+                .collect();
+            points[orbit.harmonics.len() - 1].gains = gains;
+            points
+        } else {
+            system.pxf(&selector, &drives)?
+        };
         Ok(XfTable { sources, points })
     }
 
@@ -301,6 +328,7 @@ impl PreparedConversion {
         // The stamped MNA pattern reserves all device and remote-wave slots.
         let pattern = CscPattern::from_matrix(&samples[0].0)?.pattern;
         let mut means = Vec::with_capacity(pattern.row_idx.len());
+        let mut constant = Some(Vec::with_capacity(pattern.row_idx.len()));
         let mut shifts: Vec<_> = layout
             .pairs
             .into_iter()
@@ -323,6 +351,15 @@ impl PreparedConversion {
                     check_g[i] = Z::new(jf.get(row, col), 0.);
                     check_c[i] = Z::new(jq.get(row, col), 0.);
                 }
+                if let Some(entries) = &mut constant {
+                    if g.iter().chain(&check_g).all(|&x| x == g[0])
+                        && c.iter().chain(&check_c).all(|&x| x == c[0])
+                    {
+                        entries.push((g[0].re, c[0].re));
+                    } else {
+                        constant = None;
+                    }
+                }
                 // Separate transforms preserve the precision of small charges.
                 checked_spectrum(&mut g, &mut check_g, &layout.bins, &transform)?;
                 checked_spectrum(&mut c, &mut check_c, &layout.bins, &transform)?;
@@ -338,8 +375,9 @@ impl PreparedConversion {
         let tail_samples = if check_tail { samples } else { Vec::new() };
         Ok(Self {
             pattern,
-            means,
             terms: Arc::new(ConversionTerms {
+                means,
+                constant,
                 shifts,
                 tail_samples,
             }),
@@ -380,6 +418,7 @@ impl PreparedConversion {
         let workers = circuit.workspace.lock().unwrap().workers;
         parallel(&mut bands, workers, 1, |index, band| {
             let mut diagonal: Vec<_> = self
+                .terms
                 .means
                 .iter()
                 .map(|&(g, c)| Z::new(g, band.jw.im * c))
@@ -471,6 +510,21 @@ impl Conversion {
 
     pub(super) fn frequencies(&self) -> impl Iterator<Item = f64> + '_ {
         self.bands.iter().map(|band| band.frequency_hz)
+    }
+
+    pub(super) fn uncoupled_center(&self) -> Option<crate::sparse_lu::NoiseFactor<'_>> {
+        let entries = self.terms.constant.as_ref()?;
+        let band = &self.bands[self.bands.len() / 2];
+        let tails = entries
+            .iter()
+            .zip(&self.terms.means)
+            .map(|(&(g, c), &(gm, cm))| {
+                let w = band.jw.im;
+                let tail = crate::complex::product_tail(TAU, band.frequency_hz, c);
+                Z::new(g - gm, (w * c - w * cm) + tail)
+            });
+        let factor = band.lu.noise_factor(tails);
+        factor.needs_refinement().then_some(factor)
     }
 
     pub(super) fn readout_adjoint(&self, selector: &[Z]) -> Result<Vec<Z>> {

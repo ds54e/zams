@@ -110,7 +110,7 @@ impl Circuit {
                         derivatives[s.param] -= difference(&h, s.rows)
                             * (Z::new(s.g, omega * s.c) * difference(x, s.control));
                         if let Some(dual) = &dual {
-                            derivatives[s.param] += difference(dual, s.rows) * s.dc;
+                            derivatives[s.param] += difference(dual, s.rows) * s.dc_rhs();
                         }
                     }
                 }

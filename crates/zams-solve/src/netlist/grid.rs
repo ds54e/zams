@@ -90,7 +90,7 @@ impl SweepGrid {
                         stop: number(stop)?,
                         points: count as usize,
                     }
-                    .frequencies()?
+                    .parameter_values()?
                 }
                 [start, stop, step] => DcSweep {
                     source: String::new(),
@@ -171,5 +171,18 @@ impl SweepGrid {
             index /= values.len();
         }
         Ok(coordinates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logarithmic_steps_preserve_subnormal_parameter_values() -> Result<()> {
+        let mut grid = SweepGrid::default();
+        grid.take_card(".step", "oct param x 5e-324 2e-323 1", super::super::number)?;
+        assert_eq!(grid.axes()[0].1, [1, 2, 4].map(f64::from_bits));
+        Ok(())
     }
 }

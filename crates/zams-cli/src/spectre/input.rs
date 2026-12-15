@@ -2,6 +2,7 @@
 use super::{error, fields, located};
 use crate::Result;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,11 +20,35 @@ pub(super) struct Line {
 }
 
 impl Line {
+    // Native keywords are case sensitive. In SPICE only dotted directives
+    // open or close a cell, even if a device is named "ends".
+    pub(super) fn opens_cell(&self) -> bool {
+        let cmd = super::split(&self.text).0;
+        if self.spice {
+            cmd.eq_ignore_ascii_case(".subckt")
+        } else {
+            cmd == "subckt"
+        }
+    }
+
+    pub(super) fn closes_cell(&self) -> bool {
+        let cmd = super::split(&self.text).0;
+        if self.spice {
+            cmd.eq_ignore_ascii_case(".ends")
+        } else {
+            cmd == "ends"
+        }
+    }
+
     pub(super) fn directive(text: String, origin: SourceLine) -> Self {
+        Self::new(text, origin, true)
+    }
+
+    fn new(text: String, origin: SourceLine, spice: bool) -> Self {
         Self {
             text,
             origin,
-            spice: true,
+            spice,
             primary: false,
             inline: None,
             outer: None,
@@ -67,7 +92,7 @@ pub(crate) fn spice_alter_header(src: &str) -> Option<usize> {
     }
     let mut alter = false;
     for (_, line) in lines {
-        let cmd = super::split(line).0;
+        let cmd = super::split(crate::cards::physical_card(line, None)).0;
         if cmd == "simulator" {
             return None;
         }
@@ -158,6 +183,7 @@ pub(super) struct Section {
 #[derive(Default)]
 pub(super) struct Flat {
     pub lines: Vec<Line>,
+    pub control: crate::cards::ControlState,
     pub control_blocks: Vec<std::ops::Range<usize>>,
     pub sections: Vec<Section>,
     pub translated: bool,
@@ -166,7 +192,7 @@ pub(super) struct Flat {
 
 struct Reader<'a> {
     inputs: &'a mut BTreeSet<PathBuf>,
-    stack: Vec<(PathBuf, Option<String>)>,
+    stack: Vec<crate::cards::IncludeTarget>,
     flat: Flat,
     in_section_include: bool,
     cells: usize,
@@ -182,7 +208,6 @@ impl Reader<'_> {
         mut spice: bool,
     ) -> Result<()> {
         let mut previous = None::<usize>;
-        let mut control = None;
         let file: Arc<Path> = path.into();
         let mut selection = Selection {
             wanted: section,
@@ -190,15 +215,16 @@ impl Reader<'_> {
         };
         let mut conditions = zams_solve::SpiceConditions::default();
         let mut branches = super::structural::Branches::default();
-        let mut pending = None::<Line>;
-        for (i, raw) in src.trim_start_matches('\u{feff}').lines().enumerate() {
+        let mut pending = None::<(usize, String)>;
+        let mut output = crate::cards::OutputCard::default();
+        let mut lines = src.trim_start_matches('\u{feff}').lines().enumerate();
+        while let Some((i, raw)) = lines.next() {
             let text = if spice {
-                let text = raw.split(';').next().unwrap().trim();
-                let clean = crate::cards::global_line(
-                    text,
+                let clean = crate::cards::physical_card(
+                    raw,
                     previous.map(|i| self.flat.lines[i].text.as_str()),
                 );
-                self.flat.translated |= clean.len() != text.len();
+                self.flat.translated |= clean.len() != raw.trim().len();
                 clean
             } else {
                 uncomment(raw)
@@ -207,48 +233,34 @@ impl Reader<'_> {
             if text.is_empty() || (text.starts_with('*') && (spice || pending.is_none())) {
                 continue;
             }
-            let line = pending.get_or_insert_with(|| Line {
-                spice,
-                text: String::new(),
-                inline: None,
-                primary: false,
-                outer: None,
-                origin: SourceLine {
-                    file: file.clone(),
-                    line: i + 1,
-                },
-            });
-            if !line.text.is_empty() {
-                line.text.push(' ');
-            }
-            if let Some(part) = text.strip_suffix('\\') {
-                self.flat.translated |= !spice;
-                line.text.push_str(part);
-                continue;
-            }
-            line.text.push_str(text);
-            let mut line = pending.take().unwrap();
-            let (cmd, args) = line
-                .text
-                .split_once(char::is_whitespace)
-                .unwrap_or((&line.text, ""));
-            let args = args.trim();
-            let at = |e| located(Some(&line.origin), e);
-            let directive = cmd.to_ascii_lowercase();
-            if let Some((_, start)) = control.as_ref().filter(|_| !cmd.starts_with('+')) {
-                previous = None;
-                if directive == ".endc" && args.is_empty() {
-                    self.flat.control_blocks.push(*start..self.flat.lines.len());
-                    control = None;
-                } else if let Some(text) =
-                    crate::cards::control_card(&directive, args, dir).map_err(at)?
-                {
-                    previous = Some(self.flat.lines.len());
-                    self.flat.lines.push(Line { text, ..line });
+            // Only backslash continuations need a temporary logical line.
+            // A leading '+' can be appended directly from the source slice.
+            let (start, mut text) = if pending.is_some() || text.ends_with('\\') {
+                let (start, mut joined) = pending.take().unwrap_or_else(|| (i + 1, String::new()));
+                if !joined.is_empty() {
+                    joined.push(' ');
                 }
+                if let Some(part) = text.strip_suffix('\\') {
+                    self.flat.translated |= !spice;
+                    joined.push_str(part);
+                    pending = Some((start, joined));
+                    continue;
+                }
+                joined.push_str(text);
+                (start, Cow::Owned(joined))
+            } else {
+                (i + 1, Cow::Borrowed(text))
+            };
+            if output.continuation(&text)? {
                 continue;
             }
-            if selection.boundary(cmd, args, &line.origin).map_err(at)? {
+            let origin = SourceLine {
+                file: file.clone(),
+                line: start,
+            };
+            let (cmd, args) = super::split(&text);
+            let at = |e| located(Some(&origin), e);
+            if selection.boundary(cmd, args, &origin).map_err(at)? {
                 previous = None;
                 continue;
             }
@@ -256,8 +268,13 @@ impl Reader<'_> {
             if !language_header && !selection.active() {
                 continue;
             }
+            let directive = if spice && cmd.starts_with('.') {
+                crate::cards::lowercase(cmd)
+            } else {
+                Cow::Borrowed("")
+            };
             if !conditions
-                .select(if spice { &directive } else { "" }, || {
+                .select(&directive, || {
                     let expr = crate::expr::Expr::parse(args)?;
                     expr.constant_value()
                 })
@@ -267,11 +284,17 @@ impl Reader<'_> {
                 previous = None;
                 continue;
             }
+            if output.start(&directive, args, self.cells, || origin.clone()) {
+                self.flat.translated = true;
+                previous = None;
+                continue;
+            }
+            let params_alias = directive == ".params";
             if !spice {
                 match branches
                     .select(
-                        &line.text,
-                        &line.origin,
+                        &text,
+                        &origin,
                         &mut self.flat.conditions,
                         self.cells != 0,
                         &mut self.flat.lines,
@@ -283,17 +306,28 @@ impl Reader<'_> {
                         previous = None;
                         continue;
                     }
-                    Some(text) if text != line.text => {
+                    Some(selected) if selected != text => {
                         self.flat.translated = true;
-                        line.text = text.to_owned();
+                        text = Cow::Owned(selected.to_owned());
                     }
                     _ => (),
                 }
             }
+            if let Some(rest) = text.strip_prefix('+') {
+                self.flat.translated |= !spice;
+                if self.cells == 0 {
+                    self.flat.conditions.defaults = None;
+                }
+                let index = previous.ok_or_else(|| at(error("unexpected netlist continuation")))?;
+                crate::cards::append_continuation(&mut self.flat.lines[index].text, rest);
+                continue;
+            }
+            let mut line = Line::new(text.into_owned(), origin, spice);
+            let at = |e| located(Some(&line.origin), e);
             // Normalize the SPICE alias before caching structural defaults
             // or forwarding declarations to hierarchy and sweep processing.
-            if spice && directive == ".params" {
-                line.text.replace_range(..directive.len(), ".param");
+            if params_alias {
+                line.text.replace_range(..".params".len(), ".param");
                 self.flat.translated = true;
             }
             let (cmd, args) = super::split(&line.text);
@@ -307,19 +341,18 @@ impl Reader<'_> {
                 self.flat.translated = true;
             }
             let (cmd, args) = super::split(&line.text);
-            match cmd.to_ascii_lowercase().as_str() {
-                "subckt" | ".subckt" => self.cells += 1,
-                "ends" | ".ends" => self.cells = self.cells.saturating_sub(1),
-                keyword
-                    if self.cells == 0
-                        && (super::is_parameters(&line.text)
-                            || matches!(keyword, ".param" | ".temp" | ".option" | ".options")
-                            || (!spice && super::split(args).0 == "options")
-                            || cmd.starts_with('+')) =>
-                {
-                    self.flat.conditions.defaults = None
-                }
-                _ => (),
+            if line.opens_cell() {
+                self.cells += 1;
+            } else if line.closes_cell() {
+                self.cells = self.cells.saturating_sub(1);
+            } else if self.cells == 0
+                && (super::is_parameters(&line.text)
+                    || [".param", ".temp", ".option", ".options"]
+                        .iter()
+                        .any(|name| cmd.eq_ignore_ascii_case(name))
+                    || (!spice && super::split(args).0 == "options"))
+            {
+                self.flat.conditions.defaults = None;
             }
             match cmd {
                 "simulator" => {
@@ -330,27 +363,30 @@ impl Reader<'_> {
                     };
                     previous = None;
                 }
-                _ if cmd.starts_with('+') => {
-                    self.flat.translated |= !spice;
-                    let index =
-                        previous.ok_or_else(|| at(error("unexpected netlist continuation")))?;
-                    self.flat.lines[index].text.push(' ');
-                    self.flat.lines[index].text.push_str(line.text[1..].trim());
-                }
                 _ if spice && cmd.eq_ignore_ascii_case(".end") => break,
-                _ if spice && directive == ".control" && args.is_empty() => {
+                _ if spice && cmd.eq_ignore_ascii_case(".control") => {
                     self.flat.translated = true;
-                    control = Some((line.origin, self.flat.lines.len()));
+                    let block =
+                        crate::cards::ControlBlock::read(&mut lines, line.origin, args, dir)?;
+                    self.flat.control.accept(&block)?;
+                    let start = self.flat.lines.len();
+                    for (text, origin) in block.cards {
+                        self.flat.lines.push(Line::new(text, origin, true));
+                    }
+                    self.flat.control_blocks.push(start..self.flat.lines.len());
                     previous = None;
                 }
-                _ if spice && matches!(directive.as_str(), ".control" | ".endc") => {
+                _ if spice && cmd.eq_ignore_ascii_case(".endc") => {
                     return Err(at(error(format!("invalid {}", line.text))));
                 }
                 _ if (!spice && cmd == "include")
                     || (spice
                         && (cmd.eq_ignore_ascii_case(".include")
-                            || cmd.eq_ignore_ascii_case(".inc"))) =>
+                            || cmd.eq_ignore_ascii_case(".inc")
+                            || crate::cards::is_bare_include(cmd, args))) =>
                 {
+                    // The solver's original-source reader needs dotted SPICE directives.
+                    self.flat.translated |= spice && cmd.eq_ignore_ascii_case("include");
                     self.include(args, dir, spice, &line.origin).map_err(at)?;
                     previous = None;
                 }
@@ -368,15 +404,16 @@ impl Reader<'_> {
                 }
             }
         }
+        output.finish()?;
         branches.finish(&mut self.flat.lines)?;
-        if let Some((origin, _)) = control {
-            return Err(error(format!("{origin}: unclosed .control")));
-        }
         conditions
             .finish()
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
-        if let Some(line) = pending {
-            return Err(error(format!("{}: dangling continuation", line.origin)));
+        if let Some((start, _)) = pending {
+            return Err(error(format!(
+                "{}:{start}: dangling continuation",
+                path.display()
+            )));
         }
         if let Some((name, origin)) = selection.section.or(selection.library) {
             return Err(error(format!("{origin}: unclosed {name}")));
@@ -409,8 +446,8 @@ impl Reader<'_> {
             .canonicalize()
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
         let key = (path.clone(), section.map(str::to_owned));
-        if self.stack.contains(&key) {
-            return Err(error(format!("cyclic include {}", path.display())));
+        if let Some(message) = crate::cards::include_cycle(&self.stack, &key) {
+            return Err(error(message));
         }
         let src = std::fs::read_to_string(&path)
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
@@ -458,6 +495,44 @@ pub(super) fn read_bound(
     };
     reader.flat.conditions.bindings = bindings;
     reader.read(src, path, dir, None, false)?;
+    let mut depth = super::sweep::ScopeDepth::default();
+    // A language switch can pair a SPICE boundary with a native one.
+    // Leave those scopes to the mixed-language hierarchy parser.
+    let spice_cells = !reader
+        .flat
+        .lines
+        .iter()
+        .any(|line| !line.spice && (line.opens_cell() || line.closes_cell()));
+    let mut subckts = crate::cards::Subckts::default();
+    for line in &mut reader.flat.lines {
+        let top = depth.top_level(line);
+        let (cmd, args) = super::split(&line.text);
+        if cmd.eq_ignore_ascii_case(".alter") {
+            return Err(error(format!(
+                "{}: unsupported .alter in a Spectre deck, use alter or altergroup",
+                line.origin
+            )));
+        }
+        if cmd.eq_ignore_ascii_case(".sweep") {
+            return Err(error(format!(
+                "{}: unsupported .sweep directive, use a Spectre sweep block",
+                line.origin
+            )));
+        }
+        if cmd.eq_ignore_ascii_case(".step") && (!top || !line.spice) {
+            return Err(error(format!(
+                "{}: .step requires the top level of a SPICE section, use a Spectre sweep block",
+                line.origin
+            )));
+        }
+        if line.spice {
+            if spice_cells && !depth.in_block() {
+                subckts.boundary(cmd, args, &line.origin)?;
+            }
+            reader.flat.translated |= crate::cards::normalize_params_marker(&mut line.text);
+        }
+    }
+    subckts.finish()?;
     Ok(reader.flat)
 }
 
@@ -472,36 +547,98 @@ pub(super) fn inline_cells(lines: &mut [Line]) -> Result<()> {
     let mut scopes = Vec::new();
     for line in lines {
         let (cmd, _) = super::split(&line.text);
-        match cmd.to_ascii_lowercase().as_str() {
-            "subckt" | ".subckt" => scopes.push(
+        if line.opens_cell() {
+            scopes.push(
                 line.inline
                     .as_ref()
                     .map(|name| (name.clone(), line.origin.clone(), false)),
-            ),
-            "ends" | ".ends" => {
-                if let Some(Some((name, origin, false))) = scopes.pop() {
-                    return Err(format!(
-                        "{origin}: inline subckt {name} requires a primary instance named {name}"
-                    )
-                    .into());
-                }
+            );
+        } else if line.closes_cell() {
+            if let Some(Some((name, origin, false))) = scopes.pop() {
+                return Err(format!(
+                    "{origin}: inline subckt {name} requires a primary instance named {name}"
+                )
+                .into());
             }
-            _ => {
-                if let Some(Some((name, _, found))) = scopes.last_mut() {
-                    if cmd.split('(').next() == Some(name.as_str()) {
-                        if *found {
-                            return Err(format!(
-                                "{}: duplicate inline primary {name}",
-                                line.origin
-                            )
-                            .into());
-                        }
-                        *found = true;
-                        line.primary = true;
-                    }
+        } else if let Some(Some((name, _, found))) = scopes.last_mut() {
+            if cmd.split('(').next() == Some(name.as_str()) {
+                if *found {
+                    return Err(format!("{}: duplicate inline primary {name}", line.origin).into());
                 }
+                *found = true;
+                line.primary = true;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spice_continuations_keep_card_origins_and_control_range() -> Result<()> {
+        let path = Path::new("mixed.scs");
+        let src = r#"simulator lang=spice
+.PARAMS a=1
++ b={a + \
+* comment
+  2} $ ignored
+M1 d g s b model ; device
++ $mfactor=2 // multiplier
++ file="dir//a ; $ b" other='a // b' ; paths
+.probe tran V(d,
++ s)
+.control
+TRAN 1n
++ 10n
+.ENDC
+R2 d
++ 0 1k"#;
+        let flat = read(src, path, Path::new("."), &mut BTreeSet::new())?;
+        let cards: Vec<_> = flat
+            .lines
+            .iter()
+            .map(|line| {
+                assert_eq!(line.origin.file.as_ref(), path);
+                (line.origin.line, line.text.as_str())
+            })
+            .collect();
+        assert_eq!(
+            cards,
+            [
+                (2, ".param a=1 b={a +  2}"),
+                (
+                    6,
+                    r#"M1 d g s b model $mfactor=2 file="dir//a ; $ b" other='a // b'"#
+                ),
+                (12, ".tran 1n 10n"),
+                (15, "R2 d 0 1k"),
+            ]
+        );
+        assert_eq!(flat.control_blocks.len(), 1);
+        assert_eq!(flat.control_blocks[0], 2..3);
+        assert_eq!(
+            crate::front::tokens(cards[1].1)?,
+            [
+                "M1",
+                "d",
+                "g",
+                "s",
+                "b",
+                "model",
+                "$mfactor",
+                "=",
+                "2",
+                "file",
+                "=",
+                r#""dir//a ; $ b""#,
+                "other",
+                "=",
+                "'a // b'"
+            ]
+        );
+        Ok(())
+    }
 }

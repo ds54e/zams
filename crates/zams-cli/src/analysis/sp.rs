@@ -1,12 +1,13 @@
 use super::network_file::NetworkFile;
 use super::{circuit, lti::prepare_sweep, Backend, Flags, LoadedDeck, Result, Table};
+use crate::front::located_at;
 use crate::scaled::{scale, Scaled};
 use zams_solve::{Complex64 as Z, Node, PortPoint, Source, GROUND};
 
 pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's DC bias.
   --p1db or --ip3 F2 selects a large-signal power sweep (see zams rf --help).
   P1 p n [port=1] [z0=50] [dc=0]     SPICE port, numbered from 1
-  .sp LIN|DEC|OCT count start stop [0|1]   Sweep, optional two-port noise reporting (default 1)
+  .sp LIN|DEC|OCT count start stop [0|1] [mode=ss|mm]   Noise defaults on for two ports
   P1 (p n) port num=1 r=50 dc=0       Spectre port
   analysis sp start=1M stop=1G dec=5  Spectre frequency sweep
   --start HZ [--stop HZ --points N --scale lin|log]  Override the card
@@ -204,9 +205,6 @@ fn covariance_determinant(p: &PortPoint) -> Scaled {
 // A unit Norton test current drives each input in turn. The named AC drive
 // suppresses all deck AC phasors and needs no noise models or noise adjoints.
 fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<PortPoint>> {
-    if grid.iter().any(|&hz| !hz.is_finite() || hz <= 0.) {
-        return Err("SP requires positive finite frequencies".into());
-    }
     let mut builder = deck.builder()?;
     let mut ports = Vec::new();
     for (i, port) in deck.rf.analyzed_ports().iter().enumerate() {
@@ -268,16 +266,45 @@ pub(super) fn run(
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
-    let grid = prepare_sweep(deck, "sp", flags)?;
+    let origin = deck.rf.sweep_origin.as_ref();
+    let grid = prepare_sweep(deck, "sp", flags).map_err(|e| {
+        if super::lti::sweep_override(flags) {
+            format!("SP frequency sweep override: {e}")
+        } else {
+            located_at(origin, format!("SP frequency sweep: {e}"))
+        }
+    })?;
     let ports = deck.rf.analyzed_ports();
-    let first = ports.first().ok_or("SP requires at least one RF port")?;
+    let first = ports
+        .first()
+        .ok_or_else(|| located_at(origin, "SP requires at least one RF port"))?;
     let n = ports.len();
-    let file = NetworkFile::from_flags(deck, flags, n)?;
+    if deck.rf.noise == Some(true) && n != 2 {
+        return Err(located_at(
+            origin,
+            format!("SP noise requires exactly two analyzed RF ports, got {n}"),
+        )
+        .into());
+    }
     let mixed = deck.rf.mixed_mode || flags.contains_key("--mixed-mode");
     let (pairs, unpaired) = ports.as_chunks::<2>();
-    if mixed && (!unpaired.is_empty() || pairs.iter().any(|[a, b]| a.z0 != b.z0)) {
-        return Err("mixed-mode SP requires adjacent pairs with equal reference impedances within each pair".into());
+    if mixed {
+        let origin = origin.filter(|_| deck.rf.mixed_mode);
+        if let Some(port) = unpaired.first() {
+            return Err(located_at(
+                origin,
+                format!(
+                    "mixed-mode SP requires adjacent pairs, port {} is unpaired",
+                    port.name
+                ),
+            )
+            .into());
+        }
+        if let Some([a, b]) = pairs.iter().find(|[a, b]| a.z0 != b.z0) {
+            return Err(located_at(origin, format!("mixed-mode SP requires equal reference impedances within each pair ({} has {} ohms, {} has {} ohms)", a.name, a.z0, b.name, b.z0)).into());
+        }
     }
+    let file = NetworkFile::from_flags(deck, flags, n)?;
     let report_noise = n == 2 && deck.rf.noise.unwrap_or(true);
     let points = if report_noise {
         let c = circuit(deck)?;

@@ -2,8 +2,9 @@
 use super::{Backend, Circuit, FrozenMatrix, Node, XfSource, ONE, SWEEP_CHUNKS, Z};
 use crate::{
     adjoint::step_linearize,
+    api::AmsError,
     error,
-    linear::{parallel, Matrix},
+    linear::{parallel, rank_threshold, Matrix},
     passive::eigen,
     sparse_lu::SparseLuBackend,
     Result,
@@ -11,6 +12,23 @@ use crate::{
 use std::{collections::BTreeMap, f64::consts::TAU};
 
 type Pair = (Node, Node);
+
+#[derive(Clone, Copy)]
+enum Pencil {
+    System,
+    Bordered,
+}
+
+impl Pencil {
+    fn singular(self) -> AmsError {
+        error(match self {
+            Self::System => "singular pole-zero pencil (dependent or missing circuit equations)",
+            Self::Bordered => {
+                "singular pole-zero pencil (zero transfer from the selected input to the output)"
+            }
+        })
+    }
+}
 
 /// Finite roots in the complex s plane (rad/s), including multiplicities.
 /// Common factors are retained, including unobservable circuit modes.
@@ -29,7 +47,11 @@ pub struct PoleZero {
 impl Circuit {
     /// Linearize at the DC operating point. With a unit XF source, also
     /// extract the zeros of V(output.0) - V(output.1) and verify the transfer.
-    /// A zero transfer has a singular bordered pencil and returns an error.
+    /// A constant nonzero transfer has empty pole and zero sets in a circuit
+    /// without storage. A singular DC operating point or an identically zero
+    /// transfer returns an error. Poles alone do not require a driven output.
+    /// For passive RLC networks a right-half-plane pole beyond roundoff
+    /// is a numerical error. Transmission zeros have no such restriction.
     /// Requires lumped G+sC stamps and at most 2048 finite modes per pencil.
     pub fn pole_zero(&self, input: Option<XfSource>, output: Pair) -> Result<PoleZero> {
         self.pole_zero_with_workers(input, output, SWEEP_CHUNKS)
@@ -50,7 +72,21 @@ impl Circuit {
             .as_ref()
             .map(|s| self.xf_rhs(&[(s.clone(), ONE)]))
             .transpose()?;
-        let rows = self.with_lti(&Backend::Auto, |_, _, matrix| pencil(matrix))?;
+        if input.is_some() && output.0 == output.1 {
+            return Err(error(
+                "singular pole-zero pencil (zero transfer across identical output terminals)",
+            ));
+        }
+        let matrix = self
+            .with_lti(&Backend::Auto, |_, _, matrix| Ok(matrix))
+            .map_err(|mut cause| {
+                // Retain the DC solver's node and branch details and any error prefix.
+                if let AmsError::ProtocolViolation(detail) = &mut cause {
+                    detail.push_str(" (during pole-zero DC linearization)");
+                }
+                cause
+            })?;
+        let rows = pencil(matrix)?;
         let bordered = rhs.map(|b| {
             // det [G+sC -b; y^T 0] = det(G+sC) y^T (G+sC)^-1 b.
             let mut bordered = rows.clone();
@@ -58,16 +94,20 @@ impl Circuit {
             let mut last = Row::default();
             for (i, row) in bordered.iter_mut().enumerate() {
                 if b[i].re != 0. {
-                    row.g.insert(n, -b[i].re);
+                    row.g.insert(n, Entry::new(-b[i].re));
                 }
                 if selector[i].re != 0. {
-                    last.g.insert(i, selector[i].re);
+                    last.g.insert(i, Entry::new(selector[i].re));
                 }
             }
             bordered.push(last);
             bordered
         });
-        let (poles, denominator) = spectrum(rows, workers)?;
+        let (mut poles, denominator) = spectrum(rows, workers, Pencil::System)?;
+        if self.core.passive_rlc {
+            check_passive_poles(&mut poles)?;
+        }
+        sort_roots(&mut poles);
         let mut result = PoleZero {
             poles,
             zeros: Vec::new(),
@@ -75,8 +115,9 @@ impl Circuit {
             max_relative_error: None,
         };
         if let (Some(source), Some(bordered)) = (input, bordered) {
-            let (zeros, numerator) = spectrum(bordered, workers)?;
+            let (zeros, numerator) = spectrum(bordered, workers, Pencil::Bordered)?;
             result.zeros = zeros;
+            sort_roots(&mut result.zeros);
             let log_gain = numerator.log_abs - denominator.log_abs;
             let sign = numerator.sign * denominator.sign;
             let gain = sign * log_gain.exp();
@@ -90,6 +131,12 @@ impl Circuit {
                 let s = Z::new(0., TAU * point.frequency_hz);
                 let actual = result.evaluate(s, sign, log_gain);
                 let reference = point.gains[index];
+                if reference == Z::default() {
+                    return Err(error(format!(
+                        "pole-zero XF check found zero transfer at {} Hz",
+                        point.frequency_hz
+                    )));
+                }
                 let relative = (actual - reference).abs() / reference.abs();
                 if !relative.is_finite() || relative > 1e-6 {
                     return Err(error(format!(
@@ -103,6 +150,28 @@ impl Circuit {
         }
         Ok(result)
     }
+}
+
+fn sort_roots(roots: &mut [Z]) {
+    roots.sort_by(|a, b| a.re.total_cmp(&b.re).then(a.im.total_cmp(&b.im)));
+}
+
+fn check_passive_poles(poles: &mut [Z]) -> Result<()> {
+    // A lossless mode can round just across the imaginary axis. Scale the
+    // allowance by its own frequency so a fast mode cannot mask a slow one.
+    let tolerance = rank_threshold(poles.len());
+    for pole in poles.iter_mut() {
+        if pole.re > tolerance * pole.im.abs() {
+            return Err(error(format!(
+                "pole-zero analysis found a right-half-plane (RHP) pole in a passive RLC network ({:e}{:+e}j rad/s)",
+                pole.re, pole.im
+            )));
+        }
+        if pole.re > 0. {
+            pole.re = 0.;
+        }
+    }
+    Ok(())
 }
 
 impl PoleZero {
@@ -142,7 +211,34 @@ impl PoleZero {
     }
 }
 
-type Entries = BTreeMap<usize, f64>;
+// Keep the scale of the largest contribution, in the units of this entry.
+// A small Schur complement can carry roundoff from a much larger stamp
+// through several pivots. A matrix-wide threshold would lose independent
+// small storage elements, while testing just the final subtraction misses it.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    value: f64,
+    scale: f64,
+}
+
+impl Entry {
+    fn new(value: f64) -> Self {
+        Self {
+            value,
+            scale: value.abs(),
+        }
+    }
+
+    fn ratio(self, pivot: Self) -> Self {
+        let value = self.value / pivot.value;
+        // Propagate the larger of the numerator and denominator scales.
+        let scale =
+            (self.scale / pivot.value.abs()).max(value.abs() * (pivot.scale / pivot.value.abs()));
+        Self { value, scale }
+    }
+}
+
+type Entries = BTreeMap<usize, Entry>;
 
 #[derive(Clone, Default)]
 struct Row {
@@ -166,10 +262,10 @@ fn pencil(matrix: FrozenMatrix) -> Result<Vec<Row>> {
                 return Err(error("non-finite pole-zero stamp"));
             }
             if g != 0. {
-                row.g.insert(j, g);
+                row.g.insert(j, Entry::new(g));
             }
             if c != 0. {
-                row.c.insert(j, c);
+                row.c.insert(j, Entry::new(c));
             }
         }
     }
@@ -190,25 +286,45 @@ impl Leading {
     }
 }
 
-fn largest(row: &Entries) -> Option<(usize, f64)> {
+fn largest(row: &Entries) -> Option<(usize, Entry)> {
     row.iter()
-        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .max_by(|a, b| a.1.value.abs().total_cmp(&b.1.value.abs()))
         .map(|(&j, &v)| (j, v))
 }
 
-fn subtract(row: &mut Entries, pivot: &Entries, factor: f64) -> Result<()> {
+// Rook pivoting bounds multipliers in both directions. A column maximum
+// alone may move a row with a much larger entry into the pivot position.
+// Only follow strict increases, so ties terminate in deterministic order.
+fn storage_pivot(rows: &[Row], k: usize) -> Option<(usize, usize, Entry)> {
+    let (mut j, _) = largest(&rows[k].c)?;
+    loop {
+        let (i, pivot) = (k..rows.len())
+            .filter_map(|i| Some((i, *rows[i].c.get(&j)?)))
+            .max_by(|a, b| a.1.value.abs().total_cmp(&b.1.value.abs()))?;
+        let (next, best) = largest(&rows[i].c)?;
+        if best.value.abs() <= pivot.value.abs() {
+            return Some((i, j, pivot));
+        }
+        j = next;
+    }
+}
+
+fn subtract(row: &mut Entries, pivot: &Entries, factor: Entry) -> Result<()> {
     for (&j, &v) in pivot {
-        let old = row.get(&j).copied().unwrap_or(0.);
-        let new = (-factor).mul_add(v, old);
-        if !new.is_finite() {
+        let old = row.get(&j).copied().unwrap_or_default();
+        let value = (-factor.value).mul_add(v.value, old.value);
+        let scale = old
+            .scale
+            .max(factor.value.abs() * v.scale)
+            .max(factor.scale * v.value.abs())
+            .max(value.abs());
+        if !value.is_finite() || !scale.is_finite() {
             return Err(error("non-finite pole-zero elimination"));
         }
-        // Local cancellation test preserves independent tiny capacitors
-        // even in a pencil containing much larger inductances.
-        if new.abs() <= 16. * f64::EPSILON * old.abs() {
+        if value.abs() <= 16. * f64::EPSILON * scale {
             row.remove(&j);
         } else {
-            row.insert(j, new);
+            row.insert(j, Entry { value, scale });
         }
     }
     Ok(())
@@ -218,51 +334,60 @@ fn subtract(row: &mut Entries, pivot: &Entries, factor: f64) -> Result<()> {
 // each constant constraint into both matrices, removing one infinite mode.
 // Repeat because substitution may expose further constraints (notably for
 // strictly proper transfers with several zeros at infinity).
-fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>) -> Result<Leading> {
+fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>, kind: Pencil) -> Result<Leading> {
+    let singular = || kind.singular();
+    let position = |columns: &[usize], j| {
+        columns
+            .iter()
+            .position(|&col| col == j)
+            .ok_or_else(singular)
+    };
     let mut lead = Leading {
         sign: 1.,
         log_abs: 0.,
     };
     loop {
         while let Some(i) = rows.iter().position(|r| r.c.is_empty()) {
-            let constraint = rows.remove(i).g;
-            let (j, pivot) =
-                largest(&constraint).ok_or_else(|| error("singular pole-zero pencil"))?;
-            let pos = columns.iter().position(|&col| col == j).unwrap();
+            let mut constraint = rows.remove(i).g;
+            let (j, pivot) = largest(&constraint).ok_or_else(singular)?;
+            let pos = position(columns, j)?;
             columns.remove(pos);
-            lead.multiply(if (i + pos) % 2 == 0 { pivot } else { -pivot });
+            lead.multiply(if (i + pos) % 2 == 0 {
+                pivot.value
+            } else {
+                -pivot.value
+            });
+            // Normalize once, keeping multipliers bounded even when the
+            // constraint is tiny compared with the column it eliminates.
+            constraint.remove(&j);
+            for entry in constraint.values_mut() {
+                *entry = entry.ratio(pivot);
+            }
             for row in &mut *rows {
                 for entries in [&mut row.g, &mut row.c] {
-                    if let Some(&v) = entries.get(&j) {
-                        subtract(entries, &constraint, v / pivot)?;
-                        entries.remove(&j);
+                    if let Some(v) = entries.remove(&j) {
+                        subtract(entries, &constraint, v)?;
                     }
                 }
             }
         }
         for k in 0..rows.len() {
-            let Some((j, _)) = largest(&rows[k].c) else {
+            let Some((p, j, entry)) = storage_pivot(rows, k) else {
                 break;
             };
-            let p = (k..rows.len())
-                .max_by(|&a, &b| {
-                    let size = |i: usize| rows[i].c.get(&j).copied().unwrap_or(0.).abs();
-                    size(a).total_cmp(&size(b))
-                })
-                .unwrap();
             if p != k {
                 rows.swap(k, p);
                 lead.sign = -lead.sign;
             }
-            let pos = columns.iter().position(|&col| col == j).unwrap();
+            let pos = position(columns, j)?;
             if pos != k {
                 columns.swap(pos, k);
                 lead.sign = -lead.sign;
             }
-            let (pivot, rest) = rows[k..].split_first_mut().unwrap();
+            let (pivot, rest) = rows[k..].split_first_mut().ok_or_else(singular)?;
             for row in rest {
                 if let Some(&v) = row.c.get(&j) {
-                    let factor = v / pivot.c[&j];
+                    let factor = v.ratio(entry);
                     subtract(&mut row.c, &pivot.c, factor)?;
                     row.c.remove(&j);
                     subtract(&mut row.g, &pivot.g, factor)?;
@@ -271,17 +396,22 @@ fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>) -> Result<Leading> {
         }
         if rows.iter().all(|r| !r.c.is_empty()) {
             for (row, col) in rows.iter().zip(columns.iter()) {
-                lead.multiply(row.c[col]);
+                lead.multiply(row.c.get(col).ok_or_else(singular)?.value);
             }
             return Ok(lead);
         }
     }
 }
 
-fn spectrum(mut rows: Vec<Row>, workers: usize) -> Result<(Vec<Z>, Leading)> {
+fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>, Leading)> {
     let mut columns = (0..rows.len()).collect();
-    let lead = deflate(&mut rows, &mut columns)?;
+    let lead = deflate(&mut rows, &mut columns, kind)?;
     let order = rows.len();
+    // Even with C = 0, eliminate the constraints first to detect singular
+    // systems and retain the constant determinant for the transfer gain.
+    if order == 0 {
+        return Ok((Vec::new(), lead));
+    }
     if order > 2048 {
         return Err(error("pole-zero dense QR exceeds 2048 finite modes"));
     }
@@ -290,7 +420,7 @@ fn spectrum(mut rows: Vec<Row>, workers: usize) -> Result<(Vec<Z>, Leading)> {
     for row in &mut rows {
         std::mem::swap(&mut row.g, &mut row.c);
     }
-    deflate(&mut rows, &mut columns)?;
+    deflate(&mut rows, &mut columns, kind)?;
     let n = rows.len();
     if n == 0 {
         return Ok((vec![Z::default(); order], lead));
@@ -299,16 +429,18 @@ fn spectrum(mut rows: Vec<Row>, workers: usize) -> Result<(Vec<Z>, Leading)> {
     let mut c = Matrix::new(n);
     let mut shift = f64::INFINITY;
     let indices: BTreeMap<_, _> = columns.iter().copied().zip(0..).collect();
+    let index = |j| indices.get(&j).copied().ok_or_else(|| kind.singular());
     for (i, row) in rows.iter_mut().enumerate() {
         std::mem::swap(&mut row.g, &mut row.c);
         for (&j, &v) in &row.g {
-            g.add(i, indices[&j], v);
+            g.add(i, index(j)?, v.value);
         }
         for (&j, &v) in &row.c {
-            c.add(i, indices[&j], v);
+            c.add(i, index(j)?, v.value);
         }
         if let Some((_, v)) = largest(&row.c) {
-            shift = shift.min((row.g[&columns[i]] / v).abs() * 0.125);
+            let diagonal = row.g.get(&columns[i]).ok_or_else(|| kind.singular())?;
+            shift = shift.min((diagonal.value / v.value).abs() * 0.125);
         }
     }
     if !shift.is_finite() || shift == 0. {
@@ -334,12 +466,109 @@ fn spectrum(mut rows: Vec<Row>, workers: usize) -> Result<(Vec<Z>, Leading)> {
     })?;
     let mut roots = eigen(a)?;
     for root in &mut roots {
+        if !root.is_finite() || *root == Z::default() {
+            return Err(error("invalid pole-zero eigenvalue in shifted inverse"));
+        }
         *root = Z::new(sigma, 0.) - ONE / *root;
         if !root.is_finite() {
             return Err(error("non-finite pole-zero root"));
         }
     }
     roots.resize(order, Z::default());
-    roots.sort_by(|a, b| a.re.total_cmp(&b.re).then(a.im.total_cmp(&b.im)));
     Ok((roots, lead))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn algebraic_pencil_retains_its_signed_determinant() -> Result<()> {
+        let mut rows = vec![Row::default(); 2];
+        rows[0].g.insert(1, Entry::new(2.));
+        rows[1].g.insert(0, Entry::new(1.));
+        let (roots, lead) = spectrum(rows, 1, Pencil::System)?;
+        assert!(roots.is_empty());
+        assert_eq!(lead.sign, -1.);
+        assert_eq!(lead.log_abs, 2_f64.ln());
+        Ok(())
+    }
+
+    #[test]
+    fn dependent_equations_exposed_by_storage_elimination_are_singular() {
+        // Two identical x + s y = 0 rows. Neither starts as a constraint.
+        let mut row = Row::default();
+        row.g.insert(0, Entry::new(1.));
+        row.c.insert(1, Entry::new(1.));
+        let result = spectrum(vec![row; 2], 1, Pencil::System);
+        assert_eq!(result.err(), Some(Pencil::System.singular()));
+    }
+
+    #[test]
+    fn underflowed_inverse_eigenvalue_is_rejected_before_division() {
+        let mut row = Row::default();
+        row.g.insert(0, Entry::new(4.));
+        row.c.insert(0, Entry::new(f64::from_bits(1)));
+        let result = spectrum(vec![row], 1, Pencil::System);
+        let err = result.err().expect("the pole is outside binary64 range");
+        assert!(
+            err.to_string().contains("invalid pole-zero eigenvalue"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn passive_pole_check_uses_local_frequency() -> Result<()> {
+        let fast = Z::new(-1e18, 0.);
+        for unstable in [Z::new(1e-20, 0.), Z::new(1e-6, -1.)] {
+            let err = check_passive_poles(&mut [fast, unstable]).unwrap_err();
+            assert!(err.to_string().contains("passive RLC"));
+        }
+
+        let mut poles = [fast, Z::default(), Z::new(f64::EPSILON, 1.)];
+        check_passive_poles(&mut poles)?;
+        assert_eq!(poles, [fast, Z::default(), Z::new(0., 1.)]);
+        Ok(())
+    }
+
+    #[test]
+    fn floating_conductance_has_an_exact_origin_pole() -> Result<()> {
+        // G is a weighted path Laplacian. Test the reversed pencil directly
+        // because the circuit has no unique DC operating point.
+        let g = 1e-5;
+        let mut rows = vec![Row::default(); 3];
+        for (i, values) in [[1., -1., 0.], [-1., 1. + g, -g], [0., -g, g]]
+            .into_iter()
+            .enumerate()
+        {
+            rows[i].c.insert(i, Entry::new(1.));
+            for (j, value) in values.into_iter().enumerate() {
+                if value != 0. {
+                    rows[i].g.insert(j, Entry::new(value));
+                }
+            }
+        }
+        let (roots, _) = spectrum(rows, 1, Pencil::System)?;
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots.iter().filter(|&&z| z == Z::default()).count(), 1);
+        assert_eq!(roots.iter().filter(|z| z.re < 0.).count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_algebraic_constraint_does_not_overflow_substitution() -> Result<()> {
+        // 2x = y, 1e200 x + s y = 0. Forming 1e200 / 2e-200
+        // overflows even though all reduced coefficients are representable.
+        let mut rows = vec![Row::default(); 2];
+        rows[0].g.insert(0, Entry::new(2e-200));
+        rows[0].g.insert(1, Entry::new(-1e-200));
+        rows[1].g.insert(0, Entry::new(1e200));
+        rows[1].c.insert(1, Entry::new(1.));
+        let (roots, lead) = spectrum(rows, 1, Pencil::System)?;
+        assert_eq!(roots.len(), 1);
+        assert!((roots[0].re / -5e199 - 1.).abs() < 1e-12);
+        assert_eq!(lead.sign, 1.);
+        assert_eq!(lead.log_abs, 2e-200_f64.ln());
+        Ok(())
+    }
 }

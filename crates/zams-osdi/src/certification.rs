@@ -2,8 +2,7 @@
 //! snapshot owners and caller-declared common-mode symmetries belong to each arena.
 use super::*;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 #[derive(PartialEq, Eq, Hash)]
@@ -39,7 +38,7 @@ pub struct QualificationCache {
 
 #[derive(Default)]
 struct Certificates {
-    reports: HashMap<Arc<Class>, PurityReport>,
+    reports: HashMap<Arc<Class>, Arc<PurityReport>>,
     order: VecDeque<Arc<Class>>,
 }
 
@@ -51,6 +50,7 @@ struct WitnessScratch {
     evaluated: StateImage,
     bias: Vec<f64>,
     stamp: [Vec<u64>; 6],
+    charge_rows: Vec<qualification::ChargeRow>,
 }
 
 // Borrow in place instead of moving the class and both state images in and
@@ -61,7 +61,7 @@ thread_local! {
 }
 
 impl QualificationCache {
-    pub(super) fn certify(&self, arena: &mut OsdiArena) -> Result<PurityReport> {
+    pub(super) fn certify(&self, arena: &mut OsdiArena) -> Result<Arc<PurityReport>> {
         // Keep the lookup buffers on a hit. Only a newly published certificate
         // takes ownership of them, and each arena still supplies its own values.
         LOOKUP_CLASS.with(|slot| match slot.try_borrow_mut() {
@@ -70,14 +70,18 @@ impl QualificationCache {
         })
     }
 
-    fn certify_arena(&self, arena: &mut OsdiArena, class: &mut Class) -> Result<PurityReport> {
+    fn certify_arena(&self, arena: &mut OsdiArena, class: &mut Class) -> Result<Arc<PurityReport>> {
         let cacheable = arena.qualification_class(class)?;
         // Apply the same transient stamp and replay checks on first use and reuse.
         let max = arena.qualification_witness()?;
         if cacheable {
             let hit = self.entries.lock().unwrap().reports.get(&*class).cloned();
             if let Some(mut report) = hit {
-                report.max_col_sum = report.max_col_sum.max(max);
+                // A larger witness maximum belongs to this arena alone.
+                let combined = report.max_col_sum.max(max);
+                if combined.to_bits() != report.max_col_sum.to_bits() {
+                    Arc::make_mut(&mut report).max_col_sum = combined;
+                }
                 return Ok(report);
             }
         }
@@ -90,6 +94,7 @@ impl QualificationCache {
         if !report.snapshot_replays {
             return Err(invalid("OSDI instance cannot replay a snapshot"));
         }
+        let report = Arc::new(report);
         if cacheable {
             let mut entries = self.entries.lock().unwrap();
             if !entries.reports.contains_key(&*class) {
@@ -149,19 +154,6 @@ impl OsdiArena {
                 .map(|s| s.value.clone());
             class.non_real_instance_params.push((p.id, given, value));
         }
-        let model_param_hash = *self.configured_model.param_hash.get_or_init(|| {
-            // Descriptor IDs resolve aliases. The last assignment wins and the
-            // presence of the ID distinguishes an explicit value from a default.
-            let settings: BTreeMap<_, _> = self
-                .configured_model
-                .settings
-                .iter()
-                .map(|s| (s.param.id, &s.value))
-                .collect();
-            let mut hash = DefaultHasher::new();
-            settings.hash(&mut hash);
-            hash.finish()
-        });
         // In the pinned PSP103VA source DELVTO is an additive offset to
         // VFB_T (PSP103_scaling / PSP103_macrodefs). It selects neither
         // topology nor callback implementations. Share its threshold-offset
@@ -187,7 +179,7 @@ impl OsdiArena {
             }));
         class.library_hash = library_hash;
         class.descriptor = self.id;
-        class.model_param_hash = model_param_hash;
+        class.model_param_hash = self.configured_model.param_hash;
         class.num_connected_terminals = self.scatter.terminals.len();
         class.node_mapping.clone_from(&self.scatter.node_mapping);
         class.collapse_bits.clone_from(&self.scatter.collapse_bits);
@@ -204,6 +196,7 @@ impl OsdiArena {
             entry,
             evaluated,
             stamp,
+            charge_rows,
         } = scratch;
         bias.clear();
         bias.resize(self.active_nodes(), 0.);
@@ -224,7 +217,7 @@ impl OsdiArena {
             if !ok {
                 return Err(OsdiError::ChargeNotConserved { max_col_sum });
             }
-            self.check_total_charge()?;
+            self.check_total_charge(charge_rows)?;
             for (saved, values) in stamp.iter_mut().zip(self.witness_values()) {
                 if values.iter().any(|v| !v.is_finite()) {
                     return Err(invalid("nonfinite transient qualification witness"));
@@ -254,16 +247,15 @@ impl OsdiArena {
     }
 
     fn witness_values(&self) -> [&[f64]; 6] {
-        let l = &self.layout;
+        let l = &self.model().layout;
         // Include the loader's discarded ground row and next-state values.
         [
-            l.residual[0],
-            l.residual[1],
-            l.jac[0],
-            l.jac[1],
-            l.state,
-            l.prev_solve,
+            self.storage.values(l.residual[0]),
+            self.storage.values(l.residual[1]),
+            self.storage.values(l.jac[0]),
+            self.storage.values(l.jac[1]),
+            self.state_values(),
+            self.storage.values(self.prev_solve()),
         ]
-        .map(|buf| self.storage.values(buf))
     }
 }

@@ -14,7 +14,7 @@
 //! analytic derivatives. Zero duration lowers directly to u.
 //! Integer-only division truncates toward zero. A real operand selects real division.
 //! Parameter-only conditions select contributions during elaboration. Runtime
-//! conditions must leave a voltage source present on the same pair on every path.
+//! conditions must leave a voltage source present on the same branch on every path.
 //! Conditional current laws select the active arm's value and Jacobian. A
 //! differentiated contribution must be evaluated unconditionally. Strict compilation
 //! and solver binding reject a voltage-controlled current switch unless the compiler
@@ -22,9 +22,11 @@
 
 pub(crate) mod constant;
 mod continuity;
+mod diagnostics;
 mod eval;
 mod feedback;
 mod laplace;
+pub(crate) use diagnostics::arity;
 pub use eval::{BranchValue, Evaluation, DEFAULT_TEMPERATURE_K};
 pub(crate) use laplace::{is_laplace, resolve_laplace, resolve_tolerance};
 pub use laplace::{LaplaceSite, LaplaceTolerance};
@@ -70,10 +72,18 @@ impl Capabilities {
     }
 }
 
+// Implicit branches are identified by their terminal pair within the instance.
+// Each declared name (even in a comma-separated declaration) adds its own identity.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct BranchId {
+    instance: usize,
+    name_offset: Option<usize>,
+}
+
 /// One oriented contribution. An absent endpoint denotes the reference potential.
 #[derive(Clone, Debug)]
 pub struct Contribution {
-    instance: usize,
+    branch: BranchId,
     // A conditional term may add to a voltage source guaranteed by a sibling statement.
     always_present: bool,
     pub kind: AccessKind,
@@ -87,8 +97,8 @@ pub struct Contribution {
 type Terminals = (Option<usize>, Option<usize>);
 
 impl Contribution {
-    fn voltage_branch(&self) -> (usize, Terminals) {
-        (self.instance, self.canonical_pair())
+    fn voltage_branch(&self) -> (BranchId, Terminals) {
+        (self.branch, self.canonical_pair())
     }
 
     fn canonical_pair(&self) -> Terminals {
@@ -211,7 +221,8 @@ impl Parts {
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     instance: usize,
-    map: &'a crate::elab::NodeResolver<'a>,
+    map: &'a crate::elab::BranchResolver<'a>,
+    branches: &'a crate::ast::BranchMap<'a>,
     params: &'a Parameters,
     nature_tolerances: &'a BTreeMap<String, Option<f64>>,
     conditional: bool,
@@ -284,11 +295,54 @@ impl Default for TypedAnalogIr {
     }
 }
 
+pub(crate) fn is_stateful(name: &str) -> bool {
+    is_laplace(name) || matches!(name, "ddt" | "idt" | "absdelay" | "slew" | "transition")
+}
+
+pub(crate) fn is_unary_math(name: &str) -> bool {
+    name == "limexp" || Unary::math(name).is_some()
+}
+
+pub(crate) fn noise_arguments<'a>(
+    name: &str,
+    args: &'a [Expr],
+    span: Span,
+) -> Result<(&'a Expr, Option<&'a Expr>, Option<&'a str>), Diagnostic> {
+    let (power, exponent, label) = match (name, args) {
+        ("white_noise", [p]) => (p, None, None),
+        ("white_noise", [p, label]) => (p, None, Some(label)),
+        ("flicker_noise", [p, e]) => (p, Some(e), None),
+        ("flicker_noise", [p, e, label]) => (p, Some(e), Some(label)),
+        _ => {
+            let (signature, expected) = if name == "white_noise" {
+                ("white_noise(power [, label])", "one or two arguments")
+            } else {
+                (
+                    "flicker_noise(power, exp [, label])",
+                    "two or three arguments",
+                )
+            };
+            return Err(error(span, arity(signature, expected, args.len())));
+        }
+    };
+    let label = match label {
+        Some(Expr::StringLit(text, _)) => Some(text.as_str()),
+        Some(expr) => {
+            return Err(error(
+                expr.span(),
+                format!("{name} label must be a string literal"),
+            ))
+        }
+        None => None,
+    };
+    Ok((power, exponent, label))
+}
+
 pub(crate) fn delay_duration(delay: &Expr, params: &Parameters) -> Result<f64, Diagnostic> {
     let td = fold_constant(delay, params)
-        .map_err(|span| {
-            error(
-                span,
+        .map_err(|err| {
+            err.diagnostic(
+                "VAMS-TYPE001",
                 "absdelay td must be a finite time-independent parameter expression",
             )
         })?
@@ -479,7 +533,7 @@ impl TypedAnalogIr {
                 .extend([format!("@absdelay[{i}].a"), format!("@absdelay[{i}].y")]);
             self.ops[site.output].0 = Op::Voltage(Some(launch + 1), None);
             self.contributions.push(Contribution {
-                instance: 0,
+                branch: BranchId::default(),
                 always_present: true,
                 kind: AccessKind::Current,
                 positive: Some(launch),
@@ -624,11 +678,10 @@ impl TypedAnalogIr {
                 .any(|(op, _)| matches!(op, Op::Voltage(None, _) | Op::Voltage(_, None)))
     }
 
-    // Recognize k * operand structurally, including parameter arithmetic.
-    // A zero slope at a particular bias does not prove a constant gain.
-    fn scaled_operands(&self) -> Vec<Option<(f64, usize)>> {
+    // Only finite, bias- and temperature-independent arithmetic can establish
+    // a constant gain or switching threshold. Preserve integer semantics.
+    fn constant_values(&self) -> Vec<Option<f64>> {
         let mut constants = vec![None; self.ops.len()];
-        let mut scaled = vec![None; self.ops.len()];
         for (i, &(op, _)) in self.ops.iter().enumerate() {
             constants[i] = match op {
                 Op::Constant(x) => Some(x),
@@ -643,6 +696,16 @@ impl TypedAnalogIr {
                 _ => None,
             }
             .filter(|k| k.is_finite());
+        }
+        constants
+    }
+
+    // Recognize k * operand structurally, including parameter arithmetic.
+    // A zero slope at a particular bias does not prove a constant gain.
+    fn scaled_operands(&self) -> Vec<Option<(f64, usize)>> {
+        let constants = self.constant_values();
+        let mut scaled = vec![None; self.ops.len()];
+        for (i, &(op, _)) in self.ops.iter().enumerate() {
             scaled[i] = match op {
                 Op::Unary(Unary::Neg, arg) => Some((-1., arg)),
                 Op::Binary(Binary::Mul, a, b) => constants[a]
@@ -727,9 +790,9 @@ impl TypedAnalogIr {
     fn terminals(
         &mut self,
         branch: &BranchAccess,
-        map: &crate::elab::NodeResolver<'_>,
+        map: &crate::elab::BranchResolver<'_>,
     ) -> Result<(Option<usize>, Option<usize>), Diagnostic> {
-        let (p, n) = branch.resolved_nodes(map)?;
+        let (p, n) = map(branch)?;
         // Shorted voltages cannot introduce a private floating node into
         // the DC system, even if this is its only occurrence.
         if p == n && branch.kind == AccessKind::Voltage {
@@ -756,7 +819,8 @@ impl TypedAnalogIr {
         &mut self,
         stmt: &AnalogStmt,
         instance: usize,
-        map: &crate::elab::NodeResolver<'_>,
+        map: &crate::elab::BranchResolver<'_>,
+        branches: &crate::ast::BranchMap<'_>,
         params: &Parameters,
         nature_tolerances: &BTreeMap<String, Option<f64>>,
     ) -> Result<(), Diagnostic> {
@@ -765,6 +829,7 @@ impl TypedAnalogIr {
             Scope {
                 instance,
                 map,
+                branches,
                 params,
                 nature_tolerances,
                 conditional: false,
@@ -794,8 +859,19 @@ impl TypedAnalogIr {
                 let branch = (lhs.kind == AccessKind::Current && !scope.conditional)
                     .then_some((positive, negative));
                 let parts = self.expression(rhs, scope, branch)?;
+                let name_offset = if lhs.kind == AccessKind::Voltage && lhs.n.is_none() {
+                    scope
+                        .branches
+                        .get(lhs.p.as_str())
+                        .map(|(_, span)| span.start)
+                } else {
+                    None
+                };
                 self.contributions.push(Contribution {
-                    instance: scope.instance,
+                    branch: BranchId {
+                        instance: scope.instance,
+                        name_offset,
+                    },
                     always_present: true,
                     kind: lhs.kind,
                     span: lhs.span,
@@ -826,7 +902,10 @@ impl TypedAnalogIr {
                     scope,
                 )?;
             }
-            AnalogStmt::Event { span, .. } => return Err(error(*span, "unsupported analog event")),
+            AnalogStmt::Event { event, span, .. } => {
+                event.resolve_arguments(Some(scope.params))?;
+                return Err(error(*span, "unsupported analog event"));
+            }
         }
         Ok(())
     }
@@ -878,14 +957,16 @@ impl TypedAnalogIr {
                         };
                         let (positive, mut value, present) =
                             (row.positive, row.f, row.always_present);
-                        let i = *indices.entry((row.kind, pair)).or_insert_with(|| {
-                            joined.push(Join {
-                                row,
-                                values: [0; 2],
-                                present: [false; 2],
+                        let i = *indices
+                            .entry((row.kind, row.branch, pair))
+                            .or_insert_with(|| {
+                                joined.push(Join {
+                                    row,
+                                    values: [0; 2],
+                                    present: [false; 2],
+                                });
+                                joined.len() - 1
                             });
-                            joined.len() - 1
-                        });
                         let join = &mut joined[i];
                         if positive != join.row.positive {
                             value = ir.emit(Op::Unary(Unary::Neg, value), span);
@@ -1131,24 +1212,7 @@ impl TypedAnalogIr {
         scope: Scope<'_>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let (power, exponent, label) = match (name, args) {
-            ("white_noise", [p]) => (p, None, None),
-            ("white_noise", [p, label]) => (p, None, Some(label)),
-            ("flicker_noise", [p, e]) => (p, Some(e), None),
-            ("flicker_noise", [p, e, label]) => (p, Some(e), Some(label)),
-            ("white_noise", _) => return Err(error(span, "expected white_noise(power [, label])")),
-            _ => return Err(error(span, "expected flicker_noise(power, exp [, label])")),
-        };
-        let label = match label {
-            Some(Expr::StringLit(text, _)) => Some(text.clone()),
-            Some(expr) => {
-                return Err(error(
-                    expr.span(),
-                    format!("{name} label must be a string literal"),
-                ))
-            }
-            None => None,
-        };
+        let (power, exponent, label) = noise_arguments(name, args, span)?;
         // Both roots share node bindings with the deterministic law, but run
         // in a separate register file only when the noise model is sampled.
         let mut ops = vec![(Op::Constant(0.), span)];
@@ -1174,7 +1238,7 @@ impl TypedAnalogIr {
         rows.push(NoiseRow {
             positive,
             negative,
-            label,
+            label: label.map(str::to_owned),
             span,
             ops,
             power: power?,
@@ -1197,7 +1261,7 @@ impl TypedAnalogIr {
         scope: Scope<'_>,
         span: Span,
     ) -> Result<Parts, Diagnostic> {
-        let stateful = is_laplace(name) || matches!(name, "ddt" | "idt" | "absdelay");
+        let stateful = is_stateful(name);
         if scope.differentiating && (stateful || matches!(name, "ddx" | "limexp")) {
             return Err(error(
                 span,
@@ -1206,7 +1270,7 @@ impl TypedAnalogIr {
         }
         if matches!(name, "$temperature" | "$vt") {
             if !args.is_empty() {
-                return Err(error(span, format!("{name} expects no arguments")));
+                return Err(error(span, arity(name, "no arguments", args.len())));
             }
             let op = if name == "$vt" {
                 Op::ThermalVoltage
@@ -1227,12 +1291,25 @@ impl TypedAnalogIr {
                 format!("{name} inside a conditional branch or condition is unsupported"),
             ));
         }
+        // Diagnose malformed arguments before reporting native evaluator limitations.
+        match (name, args) {
+            ("ddt", [_, tol]) | ("idt", [_, _, _, tol]) => {
+                resolve_tolerance(name, tol, scope.params, scope.nature_tolerances)?;
+            }
+            ("slew", _) => crate::ir::validate_slew(args, span, scope.params)
+                .map_err(|d| error(d.span, d.message))?,
+            ("transition", _) => {
+                crate::ir::transition_timing(args, span, scope.params)
+                    .map_err(|d| error(d.span, d.message))?;
+            }
+            _ => {}
+        }
         if is_laplace(name) {
             return self.laplace(name, args, scope, span);
         }
         if name == "pow" {
             let [a, b] = args else {
-                return Err(error(span, "pow expects two arguments"));
+                return Err(error(span, arity(name, "two arguments", args.len())));
             };
             let a = self.lower_expr(a, scope)?;
             let b = self.lower_expr(b, scope)?;
@@ -1241,15 +1318,25 @@ impl TypedAnalogIr {
         }
         let unary_arg = |ir: &mut Self| {
             let [arg] = args else {
-                return Err(error(span, format!("{name} expects one argument")));
+                return Err(error(span, arity(name, "one argument", args.len())));
             };
             let arg = ir.lower_expr(arg, scope)?;
             Ok((arg.scalar_arg(span)?, arg.constant))
         };
         let op = match name {
+            "slew" if args.len() == 1 => {
+                let (arg, constant) = unary_arg(self)?;
+                return Ok(Parts::scalar(arg, constant));
+            }
             "idt" => {
                 let [arg] = args else {
-                    return Err(error(span, "idt expects exactly one argument, idt(u); initial conditions and reset arguments are unsupported"));
+                    let message = arity("idt(u)", "exactly one argument", args.len());
+                    return Err(error(
+                        span,
+                        format!(
+                            "{message}. Initial conditions and reset arguments are unsupported"
+                        ),
+                    ));
                 };
                 let u = self.lower_expr(arg, scope)?.scalar_arg(span)?;
                 let residual = self.emit(Op::Unary(Unary::Neg, u), span);
@@ -1264,7 +1351,10 @@ impl TypedAnalogIr {
             "ddx" => return self.ddx(args, scope, span),
             "absdelay" => {
                 let [input, delay] = args else {
-                    return Err(error(span, "expected absdelay(u, td)"));
+                    return Err(error(
+                        span,
+                        arity("absdelay(u, td)", "two arguments", args.len()),
+                    ));
                 };
                 let td = delay_duration(delay, scope.params)?;
                 let u = self.lower_expr(input, scope)?;
@@ -1318,7 +1408,10 @@ impl TypedAnalogIr {
     /// voltage seeds give the Jacobian of the derivative (including mixed partials).
     fn ddx(&mut self, args: &[Expr], scope: Scope<'_>, span: Span) -> Result<Parts, Diagnostic> {
         let [expr, variable] = args else {
-            return Err(error(span, "expected ddx(expr, V(p))"));
+            return Err(error(
+                span,
+                arity("ddx(expr, V(p))", "two arguments", args.len()),
+            ));
         };
         let var_error = || {
             error(
@@ -1332,7 +1425,7 @@ impl TypedAnalogIr {
         if branch.kind != AccessKind::Voltage || branch.n.is_some() {
             return Err(var_error());
         }
-        let (Some(node), _) = self.terminals(branch, scope.map)? else {
+        let (Some(node), None) = self.terminals(branch, scope.map)? else {
             return Err(var_error());
         };
         let start = self.ops.len();

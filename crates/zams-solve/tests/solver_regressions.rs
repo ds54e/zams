@@ -283,3 +283,342 @@ fn resistive_pad_release_resolves_dense_voltage_and_falling_edge() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn parallel_diode_keeps_the_unit_reverse_law() -> Result<()> {
+    for build in [spice as fn(&str) -> Result<Circuit>, parse_netlist] {
+        let run = |instances, workers| -> Result<_> {
+            let c = build(&format!(
+                "* reverse leakage
+.options gmin=0
+V1 a 0 -.5 ac 1
+.model dm d(is=100n tt=1n)
+{instances}"
+            ))?;
+            c.set_osdi_workers(workers);
+            let branch = c.branch("v1").unwrap().0;
+            let dc = c.dc(0., &Backend::Auto)?;
+            let ac =
+                c.map_ac_frequencies(&[1e6], None, workers, &Backend::Auto, |p| p.x[branch])?[0];
+            let q = c.charges(&dc)?[c.node("a").unwrap().0];
+            Ok([dc[branch], ac.re, ac.im, q].map(f64::to_bits))
+        };
+        let pair = run("D1 a 0 dm\nD2 a 0 dm", 1)?;
+        close(-f64::from_bits(pair[1]), 3.12e-14, 6e-16);
+        for workers in [1, 20] {
+            assert_eq!(run("D1 a 0 dm m=2", workers)?, pair);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spectre_mos1_junction_tracks_diode_temperature() -> Result<()> {
+    for temp in [27, 125] {
+        let c = parse_netlist(&format!(
+            "simulator lang=spectre
+opts options temp={temp} tnom=27
+model dut mos1 cj=1p pb=.8 mj=.5 cox=0 cgdo=0 cgso=0 cgbo=0
+M1 (d 0 s 0) dut
+simulator lang=spice
+.model ref d(cjo=1p vj=.8 m=.5)
+D1 0 a ref"
+        ))?;
+        let [d, s, a] = ["d", "s", "a"].map(|name| c.node(name).unwrap().0);
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let mut bits = vec![];
+            for bias in [0., 0.5] {
+                let mut x = c.initial();
+                for i in [d, s, a] {
+                    x[i] = bias;
+                }
+                let cap = c.ac_jacobians(0., &x)?.1;
+                let q = c.charges(&x)?;
+                for i in [d, s] {
+                    close(cap.get(i, i), cap.get(a, a), 1e-26);
+                    close(q[i], q[a], 1e-26);
+                    bits.extend([cap.get(i, i).to_bits(), q[i].to_bits()]);
+                }
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn capacitor_uses_tnom_of_declaring_scope() -> Result<()> {
+    let text = "* model defaults
+.temp 77
+.model plate c(cj=.1 tc1=.01)
+.subckt library_cell p
+.model sibling c(cj=.1 tc1=.01)
+C1 p 0 sibling l=1u w=1u
+.ends
+.subckt cell a b d
+.options tnom=77
+Xlib d library_cell
+.model local c(cj=.1 tc1=.01)
+C1 a 0 plate l=1u w=1u
+C2 b 0 local l=1u w=1u
+.ends
+X1 a b d cell
+C3 c 0 plate l=1u w=1u";
+    for build in [spice as fn(&str) -> Result<Circuit>, parse_netlist] {
+        let c = build(text)?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let cap = c.ac_jacobians(0., &c.initial())?.1;
+            let values = ["a", "b", "c", "d"].map(|name| {
+                let i = c.node(name).unwrap().0;
+                cap.get(i, i)
+            });
+            for (got, want) in values.into_iter().zip([150e-15, 100e-15, 150e-15, 150e-15]) {
+                close(got, want, 1e-27);
+            }
+            Ok(values.map(f64::to_bits))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_requires_crossing_the_hysteresis_boundary() -> Result<()> {
+    for (start, peak, next, on) in [
+        (0., 1.25, 1., false),
+        (0., 1.26, 1., true),
+        (0., 1.25, 1.5, true),
+        (2., 0.75, 1., true),
+        (2., 0.74, 1., false),
+        (2., 0.75, 0.5, false),
+    ] {
+        let c = spice(&format!(
+            "* switch
+Vctrl ctrl 0 PWL(0 {start} 1n {peak} 2n {next} 3n 1)
+Vdd dd 0 1
+R1 dd out 1k
+S1 out 0 ctrl 0 swm
+.model swm sw(vt=1 vh=.25 ron=1 roff=1meg)"
+        ))?;
+        let out = c.node("out").unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let mut sim = Simulator::new(
+                c.worker_clone()?,
+                Config {
+                    osdi_workers,
+                    adaptive: false,
+                    initial_step: 2e-9,
+                    max_step: 2e-9,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            sim.advance(1e-9)?;
+            if peak == 1.25 || peak == 0.75 {
+                assert_eq!(sim.voltage(out) < 0.5, start > 1.);
+            }
+            sim.advance(3e-9)?;
+            assert_eq!(sim.voltage(out) < 0.5, on, "peak={peak}, next={next}");
+            Ok((sim.trajectory_hash, sim.voltage(out).to_bits()))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_am_projects_the_jump_at_fixed_charge() -> Result<()> {
+    let deck = parse_spice_str(
+        "* delayed carrier
+V1 in 0 AM(0 1 .5 1meg 5meg 200n 0 90)
+R1 in out 1k
+C1 out 0 100p
+.tran 2n 210n",
+        None,
+    )?;
+    let run = |method, osdi_workers| -> Result<_> {
+        let c = unsafe { deck.build_circuit()? };
+        let [input, out] = ["in", "out"].map(|s| c.node(s).unwrap());
+        let td = c.next_break(0.).unwrap();
+        let mut sim = Simulator::new(
+            c,
+            Config {
+                method,
+                osdi_workers,
+                ..deck.transient_config()?
+            },
+            vec![],
+            true,
+        )?;
+        while sim.time < td {
+            let (step, _) = sim.step(210e-9)?;
+            assert_eq!(step.node_at(input, 1.), 0.);
+            assert_eq!(step.node_at(out, 1.), 0.);
+        }
+        assert_eq!(sim.time, td);
+        assert_eq!(sim.voltage(input), 1.);
+        assert_eq!(sim.voltage(out), 0.);
+        sim.advance(210e-9)?;
+        assert!((0.09..0.1).contains(&sim.voltage(out)));
+        Ok((sim.trajectory_hash, sim.voltage(out).to_bits()))
+    };
+    for method in [
+        Method::TrBdf2,
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+    ] {
+        assert_eq!(run(method, 1)?, run(method, 20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn trbdf2_am_mixer_white_noise_with_a_short_final_step() -> Result<()> {
+    use zams_solve::floquet::{ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum, Shooting};
+    struct Mixer([Node; 3]);
+    impl DeviceEval for Mixer {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn noise_capability(&self) -> NoiseCapability {
+            NoiseCapability::WhiteOnly
+        }
+        fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+            Ok(vec![])
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = -p.x[1] * p.x[2];
+            s.jf[1] = -p.x[2];
+            s.jf[2] = -p.x[1];
+            EvalFlags::default()
+        }
+    }
+    let mut b = CircuitBuilder::new();
+    let [lo, input, out] = ["lo", "in", "out"].map(|s| b.node(s));
+    let wave = AnalyticWaveform::parse("am", &[0., 1., 0.1, 1., 5., 0., 0., 30.], 1e-3, 1.)?;
+    b.voltage(lo, GROUND, Source::Analytic(wave));
+    b.resistor(input, GROUND, 1e3);
+    let branch = b.dependent_voltage("Bmix", out, GROUND)?;
+    b.device(Box::new(Mixer([branch, lo, input])));
+    let c = b.build()?;
+    let run = |method, osdi_workers| -> Result<_> {
+        let h = (1. - 1e-10) / 256.;
+        let sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                method,
+                osdi_workers,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1.,
+                max_newton: 3,
+                atol: 1e-10,
+                rtol: 1e-8,
+            },
+        )?;
+        // The mean square gain of this AM waveform is (1 + 0.1²/2)/2.
+        let want = 4. * 1.380649e-23 * 300.15 * 1e3 * (1. + 0.1 * 0.1 / 2.) / 2.;
+        let mut bits = vec![];
+        for hz in [0., 0.375] {
+            let psd = orbit.pnoise_devices(hz, out, NoiseReadout::TimeAverage)?;
+            close(psd, want, want * 1e-8);
+            let white = orbit.pnoise(hz, out, NoiseReadout::TimeAverage, |_, _| {
+                Ok(vec![NoiseSource::between(
+                    input,
+                    GROUND,
+                    NoiseSpectrum::White(4. * 1.380649e-23 * 300.15 / 1e3),
+                )])
+            })?;
+            close(white, want, want * 1e-8);
+            bits.extend([psd.to_bits(), white.to_bits()]);
+        }
+        Ok(bits)
+    };
+    for method in [Method::BackwardEuler, Method::TrBdf2] {
+        assert_eq!(run(method, 1)?, run(method, 20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn trbdf2_uniform_noise_keeps_interval_averaging() -> Result<()> {
+    use zams_solve::floquet::{ForcedOrbit, NoiseReadout, Shooting};
+
+    let run = |text, h, hz| -> Result<_> {
+        let c = spice(text)?;
+        let out = c.node("out").unwrap();
+        let sim = Simulator::new(
+            c,
+            Config {
+                method: Method::TrBdf2,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1.,
+                max_newton: 10,
+                atol: 1e-9,
+                rtol: 1e-7,
+            },
+        )?;
+        orbit.pnoise_devices(hz, out, NoiseReadout::TimeAverage)
+    };
+
+    // Preserve the established finite-step spectra for both exact and
+    // rounded time grids, including mixed shot and flicker noise.
+    let divider = "* driven divider
+Vin in 0 SIN(0 1 1)
+Rtop in out 1k
+Rbot out 0 1k
+.tran 0.25 1";
+    let diode = "* stationary junction
+.options gmin=0
+I1 0 out 1m
+D1 out 0 junction
+.model junction d(is=1p kf=1e-20 af=1)
+.tran 1m 1";
+    let actual = [
+        run(divider, 1. / 32., 0.1)?,
+        run(diode, 1e-3, 0.1)?,
+        run(diode, 1e-3, 0.2)?,
+    ];
+    assert_eq!(
+        actual,
+        [
+            8.288834744525538e-18,
+            2.812688938716819e-19,
+            2.478192381141991e-19
+        ]
+    );
+    Ok(())
+}

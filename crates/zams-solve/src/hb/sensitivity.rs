@@ -40,7 +40,7 @@ impl Dual {
     }
 
     fn linear_partial(&self, orbit: &HarmonicBalance, stamp: &Stamp) -> f64 {
-        let mut sum = -difference(&self.lambda[0], stamp.rows).re * stamp.dc;
+        let mut sum = -difference(&self.lambda[0], stamp.rows).re * stamp.dc_rhs();
         for (h, band) in orbit.harmonics.iter().enumerate() {
             let v = difference(band, stamp.control);
             let flow = inner(difference(&self.lambda[h], stamp.rows), v) * stamp.g;

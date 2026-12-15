@@ -86,17 +86,35 @@ fn dc_and_ac_against_central_differences() {
     println!("Maximum DC/AC central-difference error {worst:.3e}");
 }
 
-fn median(mut run: impl FnMut()) -> Duration {
-    run();
-    let mut times: Vec<_> = (0..11)
-        .map(|_| {
-            let start = Instant::now();
-            run();
-            start.elapsed()
-        })
-        .collect();
-    times.sort();
-    times[times.len() / 2]
+// Interleave these short solves so both medians see the same changes in
+// load on shared runners. Alternate the order to balance cache effects.
+fn paired_medians(
+    c: &mut Circuit,
+    forward: impl Fn(&mut Circuit),
+    adjoint: impl Fn(&mut Circuit),
+) -> (Duration, Duration) {
+    forward(c);
+    adjoint(c);
+    let mut elapsed = |run: &dyn Fn(&mut Circuit)| {
+        let start = Instant::now();
+        run(c);
+        start.elapsed()
+    };
+    const SAMPLES: usize = 31;
+    let mut primal = [Duration::ZERO; SAMPLES];
+    let mut dual = [Duration::ZERO; SAMPLES];
+    for i in 0..SAMPLES {
+        if i % 2 == 0 {
+            primal[i] = elapsed(&forward);
+            dual[i] = elapsed(&adjoint);
+        } else {
+            dual[i] = elapsed(&adjoint);
+            primal[i] = elapsed(&forward);
+        }
+    }
+    primal.sort_unstable();
+    dual.sort_unstable();
+    (primal[SAMPLES / 2], dual[SAMPLES / 2])
 }
 
 #[test]
@@ -112,7 +130,7 @@ fn thousand_parameter_cost() {
     let node = c.node("n500").unwrap();
     let backend = Backend::Auto;
     for ac in [false, true] {
-        let forward = median(|| {
+        let forward = |c: &mut Circuit| {
             if ac {
                 black_box(
                     c.map_ac_frequencies(&[1000.], None, 1, &backend, |p| p.x)
@@ -121,8 +139,8 @@ fn thousand_parameter_cost() {
             } else {
                 black_box(c.operating_point(None, None, &backend).unwrap());
             }
-        });
-        let adjoint = median(|| {
+        };
+        let adjoint = |c: &mut Circuit| {
             let table = if ac {
                 c.ac_sensitivity(&[1000.], (node, GROUND), &backend)
             } else {
@@ -131,7 +149,8 @@ fn thousand_parameter_cost() {
             .unwrap();
             assert!(table.points[0].derivatives.len() >= 1000);
             black_box(table);
-        });
+        };
+        let (forward, adjoint) = paired_medians(&mut c, forward, adjoint);
         let ratio = adjoint.as_secs_f64() / forward.as_secs_f64();
         println!(
             "{} forward {forward:?}, sensitivity {adjoint:?}, ratio {ratio:.3}",

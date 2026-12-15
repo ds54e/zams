@@ -42,6 +42,62 @@ fn close(x: f64, y: f64) {
 }
 
 #[test]
+fn diode_loop_resistances_match_rebiased_stb_sweeps() -> Result<()> {
+    // Each resistance moves the diode bias as well as changing the AC stamp.
+    let build = |[r, rs, ron, roff]: [f64; 4]| {
+        parse_netlist(&format!(
+            "* diode feedback
+Vloop p n 0
+Rp p 0 1k
+G1 p 0 x ref 0.02
+Vref ref 0 0.55
+G2 0 x n 0 0.001
+Vdd dd 0 0.85
+Rbias dd a {r}
+S1 a b dd 0 {ron} 1meg 0.5 0
+S2 b x 0 dd 1 {roff} 0.5 0
+D1 x 0 dm area=2
+.model dm d(is=1e-13 rs={rs})
+Cx x 0 1n
+.option abstol=1e-16"
+        ))
+    };
+    let nominal = [1000., 40., 50., 200.];
+    let axes = ["rbias", "d1.rs", "s1.ron", "s2.roff"].map(primitive);
+    let grid: Vec<_> = (0..25).map(|i| i as f64 * 250e3).collect();
+    let c = build(nominal)?;
+    let run = |workers| {
+        c.set_osdi_workers(workers);
+        c.stb_mismatch(
+            &grid,
+            "vloop",
+            &axes,
+            &[[(0, 1.)], [(1, 1.)], [(2, 1.)], [(3, 1.)]],
+            None,
+            &Backend::Sparse,
+        )
+    };
+    let report = run(1)?;
+    assert_eq!(bits(&report), bits(&run(20)?));
+    for (j, value) in nominal.into_iter().enumerate() {
+        let h = value * 1e-5;
+        let sweep = |delta| {
+            let mut params = nominal;
+            params[j] += delta;
+            build(params)?.stb_sweep(&grid, "vloop", &Backend::Sparse)
+        };
+        let (hi, lo) = (sweep(h)?, sweep(-h)?);
+        for (i, p) in report.points.iter().enumerate() {
+            let fd = (hi[i].return_ratio - lo[i].return_ratio) * (0.5 / h);
+            assert_eq!(p.sensitivities[j], p.derivatives[j]);
+            let rel = (p.derivatives[j] - fd).abs() / fd.abs();
+            assert!(rel < 1e-6, "{:?} at {} Hz: {rel:e}", axes[j], grid[i]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn bandpass_dc_zero_brackets_first_unity_crossing() -> Result<()> {
     // T(s) = 4/(1+s) - 4/(1+s)^2. Both unity crossings are off grid.
     let c = parse_netlist(

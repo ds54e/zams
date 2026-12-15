@@ -7,6 +7,7 @@ use zams_solve::{
 
 pub(super) const HELP: &str = "Analyze the final fundamental period of a .tran deck.
   .four FREQ V(node[,ref]) [I(branch) ...] selects frequencies and probes.
+  FREQ must be positive and finite. One full period must fit between tstart and tstop.
   --fundamental HZ --probe EXPR   Supply a frequency and probe in place of deck cards.
   --harmonics N                   Highest harmonic, 1 through 1024 (default 9).
   --noise-fmax, --noise-seed, --noise-flicker and --noise-scale configure transient noise as in sim.
@@ -15,16 +16,36 @@ uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is si
 and phases use a cosine reference at the beginning of the window. THD is a percentage.";
 pub(super) const DEFAULT_HARMONICS: usize = 9;
 
+pub(crate) fn fundamental_period(hz: f64, name: &str) -> Result<f64> {
+    if !hz.is_finite() || hz <= 0. {
+        return Err(format!("{name} must be positive and finite (got {hz} Hz)").into());
+    }
+    let period = hz.recip();
+    if !period.is_finite() {
+        return Err(format!("{name} of {hz:e} Hz has an unrepresentable period").into());
+    }
+    Ok(period)
+}
+
 pub(crate) fn covers_period(start: f64, stop: f64, period: f64) -> bool {
+    let span = stop - start;
+    if !span.is_finite() || span <= 0. || !period.is_finite() || period <= 0. {
+        return false;
+    }
     // Each timestamp can round by half an ULP before subtraction. At a
     // large offset their combined error can dwarf the period's own ULP.
+    // Require at least half the significand bits of relative precision
+    // so a coarse timestamp cannot hide a significant part of a cycle.
     let scale = start.abs().max(stop.abs());
-    let tolerance = (8. * f64::EPSILON * period).max(scale - scale.next_down());
-    period.is_finite() && stop > start && period - (stop - start) <= tolerance
+    let tolerance = (8. * f64::EPSILON * period)
+        .max(scale - scale.next_down())
+        .min(f64::EPSILON.sqrt() * period);
+    period - span <= tolerance
 }
 
 pub(super) struct Request {
     hz: f64,
+    period: f64,
     signal: Signal,
 }
 impl Request {
@@ -34,13 +55,25 @@ impl Request {
         node: impl Fn(&str) -> String,
         branch: impl Fn(&str) -> String,
     ) -> Result<Self> {
-        if !hz.is_finite() || hz <= 0. {
-            return Err(".four fundamental must be positive and finite".into());
-        }
         Ok(Self {
             hz,
+            period: fundamental_period(hz, ".four fundamental")?,
             signal: Signal::parse(&probe.to_ascii_lowercase(), "tran", &node, &branch)?,
         })
+    }
+
+    fn window_start(&self, available: f64, stop: f64) -> Result<f64> {
+        if !covers_period(available, stop, self.period) {
+            return Err(format!(
+                ".four requires a complete fundamental period ({:e} s at {} Hz), \
+                 but the transient span is {:e} s (tstart {available:e} s, tstop {stop:e} s)",
+                self.period,
+                self.hz,
+                stop - available
+            )
+            .into());
+        }
+        Ok((stop - self.period).max(available))
     }
 }
 
@@ -53,7 +86,10 @@ pub(super) struct Reading {
     label: String,
     hz: f64,
     start: f64,
+    // Keep the requested period for reporting and grid sizing. At large
+    // offsets the representable endpoints can span a slightly different time.
     period: f64,
+    span: f64,
     harmonics: usize,
     nodes: (Node, Node),
     offset: Option<f64>,
@@ -73,14 +109,8 @@ impl Reading {
         if !(1..=1024).contains(&harmonics) {
             return Err("--harmonics requires an integer from 1 through 1024".into());
         }
-        let available = deck.tran_start;
-        let period = request.hz.recip();
-        if !covers_period(available, stop, period) {
-            return Err(
-                ".four requires a complete fundamental period in the transient window".into(),
-            );
-        }
-        let start = (stop - period).max(available);
+        let start = request.window_start(deck.tran_start, stop)?;
+        let period = request.period;
         // Some integration methods supply linear dense interpolation. At 256
         // intervals per cycle even its sinc-squared amplitude droop is < 0.01%.
         let source_hz = circuit.max_source_frequency();
@@ -117,7 +147,8 @@ impl Reading {
             label: signal.display_label(deck),
             hz: request.hz,
             start,
-            period: stop - start,
+            period,
+            span: stop - start,
             harmonics,
             nodes: signal.nodes(circuit)?,
             offset: None,
@@ -128,7 +159,12 @@ impl Reading {
 
     pub fn check_restart(&self, time: f64) -> Result<()> {
         if time > self.start {
-            return Err("checkpoint starts inside the requested Fourier window".into());
+            return Err(format!(
+                "checkpoint starts inside the requested Fourier window (start {:e} s, \
+                 nominal period {:e} s, span {:e} s)",
+                self.start, self.period, self.span
+            )
+            .into());
         }
         Ok(())
     }
@@ -157,13 +193,13 @@ impl Reading {
                     step.middle,
                 );
                 let (y0, y1) = (signal(u) - offset, signal(1.) - offset);
-                let width = (step.end - left) / self.period;
-                let phase = (left - self.start) / self.period;
+                let width = (step.end - left) / self.span;
+                let phase = (left - self.start) / self.span;
                 // Slopes of the dense polynomial times the clipped interval length.
                 let dy0 = (1. - u) * (2. * poly.a * u + poly.b);
                 let dy1 = (1. - u) * (2. * poly.a + poly.b);
                 let left_root = unit(-TAU * phase);
-                let right_root = unit(-TAU * ((step.end - self.start) / self.period));
+                let right_root = unit(-TAU * ((step.end - self.start) / self.span));
                 let mut l = Z::new(1., 0.);
                 let mut r = l;
                 for (k, bin) in bins.iter_mut().enumerate() {
@@ -180,7 +216,7 @@ impl Reading {
             Projection::Fft { samples, length } => {
                 while samples.len() < *length {
                     let fraction = samples.len() as f64 / *length as f64;
-                    let t = self.period.mul_add(fraction, self.start);
+                    let t = self.span.mul_add(fraction, self.start);
                     // The next interval owns its left endpoint. At a jump
                     // this selects the right limit for a coincident FFT bin.
                     if t >= step.end {
@@ -233,7 +269,7 @@ impl Reading {
             )?;
             let end = sim.snapshot()?;
             sim.restore(initial)?;
-            let result = sampled_fundamental(sim, self.start, self.period, self.nodes, count);
+            let result = sampled_fundamental(sim, self.start, self.span, self.nodes, count);
             sim.restore(&end)?;
             bins[1] = result?;
         }
@@ -286,7 +322,7 @@ fn grid_length(
 fn sampled_fundamental(
     sim: &mut Simulator,
     start: f64,
-    period: f64,
+    span: f64,
     (p, n): (Node, Node),
     count: usize,
 ) -> Result<Z> {
@@ -296,7 +332,7 @@ fn sampled_fundamental(
     let mut compensation = Z::default();
     for i in 1..count {
         let phase = i as f64 / count as f64;
-        sim.advance(period.mul_add(phase, start))?;
+        sim.advance(span.mul_add(phase, start))?;
         let term = unit(-TAU * phase) * (sim.voltage(p) - sim.voltage(n) - offset);
         let corrected = term - compensation;
         let next = bin + corrected;
@@ -384,6 +420,86 @@ pub(crate) fn fft(x: &mut [Z]) {
         }
         width *= 2;
     }
+}
+
+#[test]
+fn invalid_fundamentals_fail_before_probe_binding() {
+    let request = |hz| Request::new(hz, "v(out)", str::to_owned, str::to_owned);
+    for hz in [0., -0., -1000., f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let err = request(hz).err().unwrap().to_string();
+        assert!(
+            err.contains(".four fundamental must be positive and finite"),
+            "{err}"
+        );
+        assert!(err.contains(&format!("{hz} Hz")), "{err}");
+    }
+    let err = request(f64::from_bits(1)).err().unwrap().to_string();
+    assert!(err.contains("unrepresentable period"), "{err}");
+}
+
+#[test]
+fn transient_must_fit_one_period_after_tstart() {
+    let request = Request::new(1000., "v(out)", str::to_owned, str::to_owned).unwrap();
+    for (start, stop) in [(0., 0.0005), (0.0015, 0.002)] {
+        let err = request.window_start(start, stop).unwrap_err().to_string();
+        assert!(
+            err.contains("complete fundamental period (1e-3 s at 1000 Hz)"),
+            "{err}"
+        );
+        assert!(err.contains("span is 5e-4 s"), "{err}");
+        assert!(err.contains(&format!("tstop {stop:e} s")), "{err}");
+    }
+    assert_eq!(request.window_start(0., 0.001).unwrap(), 0.);
+    assert_eq!(request.window_start(0., 0.002).unwrap(), 0.001);
+    assert_eq!(request.window_start(1000., 1000.001).unwrap(), 1000.);
+}
+
+#[test]
+fn shifted_readings_keep_the_nominal_period_and_measured_span() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("shifted.sp");
+    std::fs::write(
+        &path,
+        "shifted\nV1 out 0 1\n.tran 1u 1000.001 1000\n.four 1k v(out)\n.end",
+    )?;
+    let deck = crate::deck::load_deck(&path, &Default::default())?;
+    let circuit = deck.circuit()?;
+    let (_, stop) = deck.tran.unwrap();
+    let span = stop - deck.tran_start;
+    assert_ne!(span, 0.001);
+    for fft in [false, true] {
+        let reading = Reading::start(
+            &deck.four[0],
+            1,
+            fft,
+            &deck,
+            stop,
+            &circuit,
+            &mut Config::default(),
+        )?;
+        assert_eq!(reading.start, deck.tran_start);
+        assert_eq!(reading.period, 0.001);
+        assert_eq!(reading.span, span);
+        let err = reading.check_restart(reading.start.next_up()).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("nominal period 1e-3 s, span {span:e} s")));
+    }
+    Ok(())
+}
+
+#[test]
+fn waveform_coverage_rejects_short_and_degenerate_spans() {
+    assert!(!covers_period(1., 1., 1.));
+    assert!(!covers_period(1., 0., 1.));
+    assert!(!covers_period(0., f64::INFINITY, 1.));
+    assert!(!covers_period(0., 0.5e-15, 1e-15));
+    assert!(covers_period(0., 1e-15, 1e-15));
+
+    // At this offset one timestamp ULP is a whole second.
+    let start = 2_f64.powi(52);
+    assert!(!covers_period(start, start + 7., 8.));
+    assert!(covers_period(start, start + 8., 8.));
 }
 
 #[test]

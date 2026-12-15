@@ -30,7 +30,32 @@ impl Circuit {
         }
 
         let mut arenas = Vec::with_capacity(core.recipes.len());
-        let mut changed = !overrides.is_empty();
+        Self::worker_arenas(&mut core, !overrides.is_empty(), &mut arenas)?;
+        let pool = (!arenas.is_empty())
+            .then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(arenas))));
+        let mut workspace = Workspace::new(&core, &self.switches, &self.drivers, pool);
+        workspace.workers = self.workspace.lock().unwrap().workers;
+        if let Some(native) = &mut workspace.native {
+            native.set_workers(workspace.workers);
+        }
+        Ok(Self {
+            workspace: Arc::new(std::sync::Mutex::new(workspace)),
+            core,
+            transaction: Default::default(),
+            topology: Arc::new(()),
+            ..self.clone()
+        })
+    }
+
+    // The same layout and purity checks apply when a DC lane keeps its
+    // assembly buffers but replaces every native arena for a new draw.
+    fn worker_arenas(
+        core: &mut Arc<Core>,
+        edited: bool,
+        arenas: &mut Vec<zams_osdi::OsdiArena>,
+    ) -> Result<()> {
+        arenas.clear();
+        let mut changed = false;
         let templates = core
             .recipes
             .iter()
@@ -50,27 +75,51 @@ impl Circuit {
             arenas.push(arena);
         }
         if changed {
-            let core = Arc::make_mut(&mut core);
-            for ((_, report), arena) in Arc::make_mut(&mut core.recipes).iter_mut().zip(&arenas) {
+            let core = Arc::make_mut(core);
+            for ((_, report), arena) in Arc::make_mut(&mut core.recipes)
+                .iter_mut()
+                .zip(arenas.iter())
+            {
                 report.clone_from(arena.purity_report());
             }
             core.stateful = arenas.iter().any(osdi::needs_snapshot);
-            core.checkpoint_key.take();
+            core.pure_osdi_transient = osdi::pure_osdi_transient(arenas, core.stateful);
         }
-        let pool = (!arenas.is_empty())
-            .then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(arenas))));
-        let mut workspace = Workspace::new(&core, &self.switches, &self.drivers, pool);
-        workspace.workers = self.workspace.lock().unwrap().workers;
-        if let Some(native) = &mut workspace.native {
-            native.set_workers(workspace.workers);
+        if edited || changed {
+            Arc::make_mut(core).checkpoint_key.take();
         }
-        Ok(Self {
-            workspace: Arc::new(std::sync::Mutex::new(workspace)),
-            core,
-            transaction: Default::default(),
-            topology: Arc::new(()),
-            ..self.clone()
-        })
+        Ok(())
+    }
+
+    // Only for a private mismatch worker with unchanged topology. No solution,
+    // switch state, callback history or fallback decision spans two trials.
+    pub(super) fn reset_dc_trial(&mut self, template: &Self, edited: bool) -> Result<()> {
+        self.switches.clone_from(&template.switches);
+        let mut w = self.workspace.lock().unwrap();
+        let native = w.native.as_mut().unwrap();
+        // The lane is discarded on setup failure. Recycle just the vector
+        // storage, never the previous trial's mutable native instances.
+        let mut arenas = std::mem::take(&mut native.pool.lock().unwrap().devices);
+        Self::worker_arenas(&mut self.core, edited, &mut arenas)?;
+        native.replace_dc_arenas(&self.core, arenas);
+        w.constant_devices = None;
+        // Keep only pattern-based LU analysis. Iteration zero always factors
+        // the new values with fresh pivots.
+        if w.dense_promoted[0]
+            || w.sparse[0]
+                .as_ref()
+                .is_some_and(|c| requires_numeric_dispatch(&c.backend, &w.matrix))
+        {
+            w.sparse[0] = None;
+        } else if let Some(cached) = &mut w.sparse[0] {
+            cached
+                .factorization
+                .sparse_numeric()
+                .unwrap()
+                .invalidate_numeric();
+        }
+        w.dense_promoted[0] = false;
+        Ok(())
     }
 
     pub(super) fn fresh_workspace(&self) -> Arc<std::sync::Mutex<Workspace>> {
@@ -105,9 +154,21 @@ impl Circuit {
         // A different probe's pivot history must not choose the arithmetic
         // for this replay. Keep the workspace's assembly buffers allocated.
         let mut w = self.workspace.lock().unwrap();
-        w.sparse = [None, None];
+        // A failed trial or a restored snapshot can change G, kC and the
+        // matching. Keep the compact schedule for the frozen normal matrix,
+        // but force a complete numeric load before it can solve again.
+        if let Some(cached) = &mut w.sparse[0] {
+            let factor = cached.factorization.sparse_numeric().unwrap();
+            if cached.frozen_pattern && factor.is_compact() {
+                factor.invalidate_numeric();
+            } else {
+                w.sparse[0] = None;
+            }
+        }
+        w.sparse[1] = None;
         w.constant_devices = None;
         w.cached_schur = None;
+        w.linear_lu = None;
         if let Some(native) = &mut w.native {
             native.discard_trial();
         }
@@ -273,6 +334,13 @@ impl Core {
             }
         }
         params.numbers(&self.init);
+        if !self.nodeset.is_empty() {
+            params.bytes(b"DC nodeset");
+            params.word(self.nodeset.len() as u64);
+            for &(node, value) in &self.nodeset {
+                params.words(&[node.0 as u64, value.to_bits()]);
+            }
+        }
         params.numbers(&self.q.atol);
         params.numbers(&self.tolerances);
         params.word(self.gmin.to_bits());
@@ -284,7 +352,7 @@ impl Core {
         layout.word(self.diodes.len() as u64);
         for d in &self.diodes {
             layout.nodes(&[d.p, d.n]);
-            if d.level_one_area.is_some() {
+            if d.level_one {
                 params.bytes(b"level one reverse leakage");
             }
             if d.kf != 0. {
@@ -335,7 +403,11 @@ impl Core {
                     params.word(2);
                     params.numbers(&[p.lo, p.hi, p.delay, p.rise, p.fall, p.width, p.period]);
                 }
-                Source::Pwl(points) => {
+                Source::Pwl(points) | Source::RepeatingPwl(crate::RepeatingPwl { points, .. }) => {
+                    if let Source::RepeatingPwl(p) = src {
+                        params.bytes(b"repeating PWL");
+                        params.words(&[p.repeat as u64, p.period.to_bits()]);
+                    }
                     params.words(&[1, points.len() as u64]);
                     for &(t, v) in points {
                         params.numbers(&[t, v]);

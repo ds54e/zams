@@ -80,6 +80,7 @@ pub(crate) struct Bank {
 
 impl Bank {
     fn new(exp: f64, fmax: f64) -> crate::Result<Self> {
+        NoiseCell::width(fmax)?;
         if !(0.0..2.0).contains(&exp) {
             return Err(crate::error("transient flicker requires 0 <= exponent < 2"));
         }
@@ -189,6 +190,18 @@ pub(crate) struct NoiseCell {
 }
 
 impl NoiseCell {
+    pub(crate) fn width(fmax: f64) -> crate::Result<f64> {
+        if fmax.is_finite() && fmax > 0. {
+            let width = 0.5 / fmax;
+            if width.is_finite() {
+                return Ok(width);
+            }
+        }
+        Err(crate::error(
+            "noise_fmax must define a finite positive cell width",
+        ))
+    }
+
     // A circuit corner (e.g. delay + rise) and m*delta can round to
     // adjacent seconds even when they denote the same clock edge.
     pub(crate) fn edge_index(time: f64, delta: f64) -> Option<u64> {
@@ -221,7 +234,7 @@ impl NoiseCell {
         x: &[f64],
         held: Option<&Self>,
     ) -> crate::Result<Self> {
-        let index = Self::index_at(time, 0.5 / fmax);
+        let index = Self::index_at(time, Self::width(fmax)?);
         // Keep the ordinary cell projection and integration history for a
         // quiet reference without evaluating device PSDs or drawing noise.
         if scale == 0. {
@@ -324,11 +337,14 @@ use crate::Complex64 as Z;
 pub(crate) struct PairGain(Z, Z, f64);
 
 impl PairGain {
-    pub fn new(pair: zams_osdi::DrainGate, weight: impl Fn(u32) -> Z) -> Self {
+    pub fn new(
+        pair: zams_osdi::DrainGate,
+        weight: impl Fn(u32) -> crate::complex::ComplexSum,
+    ) -> Self {
         let common = weight(pair.source);
         Self(
-            (weight(pair.drain) - common) * pair.drain_amplitude,
-            (weight(pair.gate) - common) * pair.gate_amplitude,
+            weight(pair.drain).difference(common) * pair.drain_amplitude,
+            weight(pair.gate).difference(common) * pair.gate_amplitude,
             pair.tau,
         )
     }
@@ -374,6 +390,46 @@ mod tests {
                 },
             )])
         }
+    }
+
+    #[test]
+    fn flicker_density_checks_frequency_before_zero_power() -> Result<()> {
+        let law = PowerLaw { pwr: 0., exp: 1. };
+        for hz in [0., -0.5, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                law.density(hz),
+                Err(crate::api::AmsError::ProtocolViolation(msg)) if msg.contains("singular")
+            ));
+        }
+        assert_eq!(law.density(0.25)?, 0.);
+        // f² underflows, but the scaled density is still representable.
+        let tiny = PowerLaw {
+            pwr: 1e-300,
+            exp: 2.,
+        };
+        assert!((tiny.density(1e-200)? / 1e100 - 1.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn flicker_clock_requires_a_representable_cell_width() -> Result<()> {
+        let mut b = crate::CircuitBuilder::new();
+        let v = b.node("v");
+        b.capacitor(v, crate::GROUND, 1.);
+        b.device(Box::new(Flicker(v)));
+        let c = b.build()?;
+        let freeze = |hz| NoiseCell::freeze(&c, 173, hz, 1., 2., &[1.], None);
+        for hz in [0., -0.25, f64::from_bits(1), f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                freeze(hz),
+                Err(crate::api::AmsError::ProtocolViolation(msg)) if msg.contains("noise_fmax")
+            ));
+            assert!(Bank::new(1.2, hz).is_err());
+        }
+        let cell = freeze(0.25)?;
+        assert_eq!(cell.index, 1);
+        assert!(cell.current[0].is_finite());
+        Ok(())
     }
 
     #[test]

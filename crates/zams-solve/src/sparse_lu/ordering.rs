@@ -3,16 +3,22 @@ use super::{inverse, CscPattern, NONE};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
+pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
+    let mut blocks = Vec::new();
+    visit_blocks(a, matched, |block| blocks.push(std::mem::take(block)));
+    blocks
+}
+
 /// Tarjan's stack emits sinks first. A column-to-matched-row edge therefore
 /// points into the same block or an earlier block (upper triangular form).
-pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
+fn visit_blocks(a: &CscPattern, matched: &[usize], mut emit: impl FnMut(&mut Vec<usize>)) {
     let owner = inverse(matched);
     let mut number = vec![NONE; a.n];
     let mut low = vec![0; a.n];
     let mut pending = Vec::new();
     let mut on_stack = vec![false; a.n];
     let mut dfs = Vec::new();
-    let mut blocks = Vec::new();
+    let mut block = Vec::new();
     let mut time = 0;
     for root in 0..a.n {
         if number[root] != NONE {
@@ -37,7 +43,7 @@ pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
                 }
             } else {
                 if low[v] == number[v] {
-                    let mut block = Vec::new();
+                    block.clear();
                     loop {
                         let w = pending.pop().unwrap();
                         on_stack[w] = false;
@@ -46,7 +52,7 @@ pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
                             break;
                         }
                     }
-                    blocks.push(block);
+                    emit(&mut block);
                 }
                 dfs.pop();
                 if let Some((parent, _)) = dfs.last() {
@@ -55,113 +61,211 @@ pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
             }
         }
     }
-    blocks
 }
 
-/// Each eliminated neighborhood becomes one quotient element. Absorb the
-/// pivot's incident elements. The sum of remaining incident element degrees
-/// bounds the external degree without enumerating fill edges between peers.
-pub(super) fn quotient_amd(mut graph: Vec<Vec<usize>>) -> Vec<usize> {
-    let n = graph.len();
-    let mut elements: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut degree = Vec::with_capacity(n);
-    // On large blocks prefer independent pivots at equal degree. Otherwise
-    // sequential node IDs can put an entire RC run on one dependency path.
-    let wide = n >= 2048;
-    let mut priority: Vec<(usize, usize)> = Vec::with_capacity(n);
-    let mut visited = vec![NONE; n];
-    let mut stamp = 0;
-    let mut queue = BinaryHeap::new();
-    for (j, edges) in graph.iter_mut().enumerate() {
-        edges.sort_unstable();
-        edges.dedup();
-        degree.push(edges.len());
-        priority.push((edges.len(), 0));
-        queue.push(Reverse((priority[j], j)));
+type Priority = (usize, usize);
+
+/// Local to one ordering pass. Keep the row buffers of the largest block
+/// even when a smaller block intervenes.
+#[derive(Default)]
+struct AmdScratch {
+    graph: Vec<Vec<usize>>,
+    elements: Vec<Vec<usize>>,
+    incident: Vec<Vec<usize>>,
+    spare: Vec<Vec<usize>>,
+    degree: Vec<usize>,
+    priority: Vec<Priority>,
+    visited: Vec<usize>,
+    marked: Vec<usize>,
+    queue: BinaryHeap<Reverse<(Priority, usize)>>,
+}
+
+fn rows(storage: &mut Vec<Vec<usize>>, n: usize) -> &mut [Vec<usize>] {
+    if storage.len() < n {
+        storage.resize_with(n, Vec::new);
     }
-    let mut marked = vec![NONE; n];
-    let mut order = Vec::with_capacity(n);
-    while let Some(Reverse((d, j))) = queue.pop() {
-        if degree[j] == NONE || priority[j] != d {
-            continue;
-        }
-        degree[j] = NONE;
-        order.push(j);
-        let mut peers = Vec::new();
-        for v in graph[j].drain(..) {
-            if degree[v] != NONE {
-                degree[v] -= 1;
-                marked[v] = j;
-                peers.push(v);
+    // Each pivot drains its edges and incident list. All elements are
+    // recycled by the time the last vertex is eliminated.
+    debug_assert!(storage[..n].iter().all(Vec::is_empty));
+    &mut storage[..n]
+}
+
+impl AmdScratch {
+    /// Symmetrize in local column coordinates, ignoring rows outside the block.
+    fn order(
+        &mut self,
+        a: &CscPattern,
+        columns: impl ExactSizeIterator<Item = usize>,
+        local_row: &[usize],
+        order: &mut Vec<usize>,
+    ) {
+        let n = columns.len();
+        let graph = rows(&mut self.graph, n);
+        for (k, j) in columns.enumerate() {
+            for &row in &a.row_idx[a.column(j)] {
+                let i = local_row[row];
+                if i != NONE && i != k {
+                    graph[k].push(i);
+                    graph[i].push(k);
+                }
             }
         }
-        for e in incident[j].drain(..) {
-            let old = std::mem::take(&mut elements[e]);
-            for &v in &old {
-                if degree[v] == NONE {
-                    continue;
-                }
-                degree[v] -= old.len() - 1;
-                if marked[v] != j {
+        self.quotient_amd(n, order);
+    }
+
+    /// Each eliminated neighborhood becomes one quotient element. Absorb the
+    /// pivot's incident elements. The sum of remaining incident element degrees
+    /// bounds the external degree without enumerating fill edges between peers.
+    fn quotient_amd(&mut self, n: usize, order: &mut Vec<usize>) {
+        let Self {
+            graph,
+            elements,
+            incident,
+            degree,
+            priority,
+            visited,
+            marked,
+            queue,
+            spare,
+        } = self;
+        let graph = &mut graph[..n];
+        let elements = rows(elements, n);
+        let incident = rows(incident, n);
+        degree.clear();
+        degree.reserve(n);
+        priority.clear();
+        priority.reserve(n);
+        marked.clear();
+        marked.resize(n, NONE);
+        // On large blocks prefer independent pivots at equal degree. Otherwise
+        // sequential node IDs can put an entire RC run on one dependency path.
+        let wide = n >= 2048;
+        if wide {
+            visited.clear();
+            visited.resize(n, NONE);
+        }
+        let mut stamp = 0;
+        debug_assert!(queue.is_empty());
+        queue.reserve(n);
+        for (j, edges) in graph.iter_mut().enumerate() {
+            edges.sort_unstable();
+            edges.dedup();
+            degree.push(edges.len());
+            priority.push((edges.len(), 0));
+            queue.push(Reverse((priority[j], j)));
+        }
+        while let Some(Reverse((d, j))) = queue.pop() {
+            if degree[j] == NONE || priority[j] != d {
+                continue;
+            }
+            degree[j] = NONE;
+            order.push(j);
+            let mut peers = spare.pop().unwrap_or_default();
+            for v in graph[j].drain(..) {
+                if degree[v] != NONE {
+                    degree[v] -= 1;
                     marked[v] = j;
                     peers.push(v);
                 }
             }
-        }
-        for &v in &peers {
-            if peers.len() > 1 {
-                degree[v] += peers.len() - 1;
-                incident[v].push(j);
+            for e in incident[j].drain(..) {
+                let old = &mut elements[e];
+                if old.is_empty() {
+                    continue;
+                }
+                let size = old.len();
+                for v in old.drain(..) {
+                    if degree[v] == NONE {
+                        continue;
+                    }
+                    degree[v] -= size - 1;
+                    if marked[v] != j {
+                        marked[v] = j;
+                        peers.push(v);
+                    }
+                }
+                // Other vertices can still name e. Leave an empty slot there.
+                spare.push(std::mem::take(old));
             }
-        }
-        elements[j] = peers;
-        for &v in &elements[j] {
-            let mut rank = degree[v];
-            // Overlapping cliques double-count nearby taps. Count distinct
-            // neighbors for sparse rows only, so a global rail is never
-            // rescanned for each of its thousands of attached devices.
-            if wide && rank <= 32 {
-                graph[v].retain(|&i| degree[i] != NONE);
-                incident[v].retain(|&e| !elements[e].is_empty());
-                stamp += 1;
-                visited[v] = stamp;
-                rank = graph[v]
-                    .iter()
-                    .chain(incident[v].iter().flat_map(|&e| &elements[e]))
-                    .filter(|&&i| std::mem::replace(&mut visited[i], stamp) != stamp)
-                    .count();
+            for &v in &peers {
+                if peers.len() > 1 {
+                    degree[v] += peers.len() - 1;
+                    incident[v].push(j);
+                }
             }
-            let depth = if wide { priority[v].1.max(d.1 + 1) } else { 0 };
-            priority[v] = (rank, depth);
-            queue.push(Reverse((priority[v], v)));
-        }
-        // Lazy degree updates can otherwise retain O(fill) stale heap keys.
-        if queue.len() > 3 * n {
-            queue.clear();
-            queue.extend(
-                (0..n)
-                    .filter(|&v| degree[v] != NONE)
-                    .map(|v| Reverse((priority[v], v))),
-            );
+            elements[j] = peers;
+            for &v in &elements[j] {
+                let mut rank = degree[v];
+                // Overlapping cliques double-count nearby taps. Count distinct
+                // neighbors for sparse rows only, so a global rail is never
+                // rescanned for each of its thousands of attached devices.
+                if wide && rank <= 32 {
+                    graph[v].retain(|&i| degree[i] != NONE);
+                    incident[v].retain(|&e| !elements[e].is_empty());
+                    stamp += 1;
+                    visited[v] = stamp;
+                    rank = graph[v]
+                        .iter()
+                        .chain(incident[v].iter().flat_map(|&e| &elements[e]))
+                        .filter(|&&i| std::mem::replace(&mut visited[i], stamp) != stamp)
+                        .count();
+                }
+                let depth = if wide { priority[v].1.max(d.1 + 1) } else { 0 };
+                priority[v] = (rank, depth);
+                queue.push(Reverse((priority[v], v)));
+            }
+            // Singletons have no incident links and will never be absorbed.
+            if elements[j].len() <= 1 {
+                elements[j].clear();
+                spare.push(std::mem::take(&mut elements[j]));
+            }
+            // Lazy degree updates can otherwise retain O(fill) stale heap keys.
+            if queue.len() > 3 * n {
+                queue.clear();
+                queue.extend(
+                    (0..n)
+                        .filter(|&v| degree[v] != NONE)
+                        .map(|v| Reverse((priority[v], v))),
+                );
+            }
         }
     }
+}
+
+pub(super) fn amd(a: &CscPattern, matched: &[usize]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(a.n);
+    AmdScratch::default().order(a, 0..a.n, &inverse(matched), &mut order);
     order
 }
 
-pub(super) fn graph(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
-    let owner = inverse(matched);
-    let mut graph = vec![Vec::new(); a.n];
-    for j in 0..a.n {
-        for &row in &a.row_idx[a.column(j)] {
-            let i = owner[row];
-            if i != j {
-                graph[j].push(i);
-                graph[i].push(j);
+/// Order each diagonal block independently, excluding inter-block couplings
+/// from the AMD degrees.
+pub(super) fn btf_amd(a: &CscPattern, matched: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let mut scratch = AmdScratch::default();
+    let mut perm = Vec::with_capacity(a.n);
+    let mut ends = Vec::new();
+    let mut local_row = vec![NONE; a.n];
+    visit_blocks(a, matched, |block| {
+        if block.len() == 1 {
+            perm.push(block[0]);
+        } else {
+            // Local index ties must follow the original column indices.
+            block.sort_unstable();
+            for (k, &j) in block.iter().enumerate() {
+                local_row[matched[j]] = k;
+            }
+            let start = perm.len();
+            scratch.order(a, block.iter().copied(), &local_row, &mut perm);
+            for j in &mut perm[start..] {
+                *j = block[*j];
+            }
+            for &j in block.iter() {
+                local_row[matched[j]] = NONE;
             }
         }
-    }
-    graph
+        ends.push(perm.len());
+    });
+    (perm, ends)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -314,7 +418,12 @@ mod tests {
             graph[0].push(i);
             graph[i] = vec![0, if i == 1 { n } else { i - 1 }, i % n + 1];
         }
-        let order = quotient_amd(graph);
+        let mut scratch = AmdScratch {
+            graph,
+            ..Default::default()
+        };
+        let mut order = Vec::new();
+        scratch.quotient_amd(n + 1, &mut order);
         // Even though the rail has the lowest ID, first eliminate an
         // independent half-ring, then an independent quarter-ring.
         assert!(order[..n / 2].iter().copied().eq((1..n).step_by(2)));

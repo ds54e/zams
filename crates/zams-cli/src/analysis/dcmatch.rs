@@ -1,9 +1,13 @@
 //! Chain rule from zero-draw elaboration to shared physical parameter axes.
 use super::*;
-use crate::{deck::LoadedDeck, expr::scalar, front::DrawLedger};
-use std::sync::Arc;
+use crate::{
+    deck::{osdi_instance, LoadedDeck},
+    expr::scalar,
+    front::DrawLedger,
+};
+use std::sync::{Arc, OnceLock};
 use zams_osdi::{abi, OsdiLibrary, ParamScope};
-use zams_solve::{adjoint::ScopedParam, Complex64, DcMismatchParameter, GROUND};
+use zams_solve::{adjoint::ScopedParam, Complex64, DcMismatchParameter};
 
 pub(super) const HELP: &str = "Estimate first-order DC mismatch at zero statistical draw.
   --probe EXPR          v(node), v(positive,negative), or i(branch). Overrides the deck output.
@@ -17,20 +21,6 @@ and variance contribution. Reused draws move all dependent device parameters tog
 Physical axes include resistances, independent DC sources, diode Is/Vt (including model Is/N), and real
 OSDI instance and model parameters. Draws affecting Spectre MOS1 parameters use paired solves.
 Both perturbations must preserve the selected bins, connectivity, and native node topology.";
-
-// The solver stamps SPICE M cards bound to Spectre MOS1 models directly.
-// They consume no OSDI slot, even in a mixed-language deck.
-fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
-    match e.kind {
-        'n' => true,
-        'm' => !e
-            .args
-            .first()
-            .and_then(|name| deck.models.get(name))
-            .is_some_and(|card| matches!(card.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")),
-        _ => false,
-    }
-}
 
 // OSDI's insertion order is the flattened deck order. Model perturbations
 // apply to each consuming instance, even when they share a model card.
@@ -139,9 +129,28 @@ fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
     })
 }
 
+// Only immutable layout data crosses worker boundaries. Native arenas and
+// their mutable device state always belong to one elaboration.
+struct Layout {
+    collapsed: Vec<(u32, u32)>,
+    mapping: Vec<u32>,
+    external: Vec<u32>,
+}
+
+impl Layout {
+    fn of(arena: &zams_osdi::OsdiArena) -> Self {
+        Self {
+            collapsed: arena.collapsed_pairs().to_vec(),
+            mapping: arena.scatter().node_mapping.clone(),
+            external: arena.scatter().local_to_external.clone(),
+        }
+    }
+}
+
 fn changes(
     center: &LoadedDeck,
     side: &LoadedDeck,
+    layouts: &[OnceLock<std::result::Result<Layout, String>>],
     libs: &[Arc<OsdiLibrary>],
     command: &str,
     hz: Option<f64>,
@@ -259,11 +268,18 @@ fn changes(
                         }
                     })
                     .collect::<Vec<_>>();
-                let a = crate::native::configured_arena(center, e, libs, &pins)?;
-                let b = crate::native::configured_arena(side, f, libs, &pins)?;
-                if a.collapsed_pairs() != b.collapsed_pairs()
-                    || a.scatter().node_mapping != b.scatter().node_mapping
-                    || a.scatter().local_to_external != b.scatter().local_to_external
+                let nominal = layouts[instance]
+                    .get_or_init(|| {
+                        crate::native::configured_arena(center, e, libs, &pins)
+                            .map(|arena| Layout::of(&arena))
+                            .map_err(|e| e.to_string())
+                    })
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                let shifted = crate::native::configured_arena(side, f, libs, &pins)?;
+                if nominal.collapsed != shifted.collapsed_pairs()
+                    || nominal.mapping != shifted.scatter().node_mapping
+                    || nominal.external != shifted.scatter().local_to_external
                 {
                     return Err(format!("draw changes native node topology at {}", e.name).into());
                 }
@@ -423,16 +439,7 @@ pub(super) fn pair(
     c: &Circuit,
     probe: &str,
 ) -> Result<(zams_solve::Node, zams_solve::Node)> {
-    let probe = probe.to_ascii_lowercase();
-    if let Some((p, n)) = probe
-        .strip_prefix("v(")
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| s.split_once(','))
-    {
-        Ok(zams_solve::SensOutput::Voltage(p.trim().into(), n.trim().into()).resolve(c)?)
-    } else {
-        Ok((deck.resolve(&Probe::parse(&probe)?, c)?, GROUND))
-    }
+    deck.resolve_pair(probe, c)
 }
 
 pub(super) fn run(
@@ -493,6 +500,12 @@ pub(super) fn run(
         .iter()
         .map(|p| unsafe { zams_osdi::OsdiLibrary::load(p) })
         .collect::<zams_osdi::Result<Vec<_>>>()?;
+    let native: Vec<_> = deck
+        .elements()
+        .iter()
+        .filter(|e| osdi_instance(deck, e))
+        .collect();
+    let layouts: Vec<_> = native.iter().map(|_| OnceLock::new()).collect();
     let sides = |i: u64| {
         let (key, label) = ordered[i as usize];
         let perturb = |delta| -> Result<(Changes, LoadedDeck)> {
@@ -542,7 +555,7 @@ pub(super) fn run(
             {
                 return Err("draw changes transient mesh or initial conditions".into());
             }
-            let mut delta = changes(deck, &shifted, &libs, command, drive_hz)?;
+            let mut delta = changes(deck, &shifted, &layouts, &libs, command, drive_hz)?;
             if let Some(grid) = &dc {
                 // A sweep replaces the card bias but retains M. A zero
                 // start hides multiplier changes in the clamped source.
@@ -571,6 +584,23 @@ pub(super) fn run(
                 let c = shifted.circuit()?;
                 let output = pair(&shifted, &c, readout.probe)?;
                 return acmatch::outputs(&c, output, grid, ratio.as_ref());
+            }
+            // Paired solves start cold at each bias. Reuse the compiled
+            // side, never the settled switches or pivot history of a solve.
+            if let Some(SourceSweep::Single { source, values, .. }) = &dc {
+                if values.len() > 1 && shifted.typed.is_empty() && native.is_empty() {
+                    let template = shifted.circuit()?;
+                    let (p, n) = pair(&shifted, &template, readout.probe)?;
+                    return values
+                        .iter()
+                        .map(|&value| {
+                            let mut c = template.worker_clone()?;
+                            let bias = shifted.source_bias(source, value);
+                            let x = c.operating_point(None, Some(bias), &Backend::Auto)?;
+                            Ok(Complex64::new(voltage(&x, p) - voltage(&x, n), 0.))
+                        })
+                        .collect();
+                }
             }
             let mut values = Vec::new();
             scalar_points(&mut shifted, dc.as_ref(), |d, _, _| {
@@ -602,11 +632,6 @@ pub(super) fn run(
             .map(sides)
             .collect::<std::result::Result<Vec<_>, String>>()
     })?;
-    let native: Vec<_> = deck
-        .elements()
-        .iter()
-        .filter(|e| osdi_instance(deck, e))
-        .collect();
     let c = deck.circuit()?;
     let (mut sides, paired): (Vec<_>, Vec<_>) = batches.into_iter().flatten().unzip();
     if let Some(hz) = drive_hz {
@@ -895,8 +920,8 @@ fn ac_draw_preserves_card_phase_at_zero_and_signed_magnitude() -> Result<()> {
     };
     let center = deck(-1, 30)?;
     let mut sides = [(
-        changes(&center, &deck(-2, -90)?, &[], "acmatch", Some(100.))?,
-        changes(&center, &deck(0, 150)?, &[], "acmatch", Some(100.))?,
+        changes(&center, &deck(-2, -90)?, &[], &[], "acmatch", Some(100.))?,
+        changes(&center, &deck(0, 150)?, &[], &[], "acmatch", Some(100.))?,
     )];
     acmatch::resolve_drives(&center.circuit()?, 100., &mut sides)?;
     let [(lo, hi)] = sides;

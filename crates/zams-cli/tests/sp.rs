@@ -2312,3 +2312,231 @@ scan sp start=1k stop=10M {scale} values=[10k 100k 1M 1000001]"
         close(imported[0][1], result[2][1]);
     }
 }
+
+#[test]
+fn parenthesized_rf_port_terminals_connect_to_matched_load() {
+    let bench = Bench::new();
+    for pins in ["(in 0)", "(in, 0)"] {
+        let deck = format!("matched load\nP1 {pins} port=1 z0=50\nR1 in 0 50\n.sp lin 1 1k 1k");
+        let rows = csv(&success(bench.run("port.sp", &deck, &[])));
+        assert_eq!(rows.len(), 1);
+        close(rows[0][1], 0.);
+        close(rows[0][2], 0.);
+    }
+}
+
+#[test]
+fn nport_local_and_inherited_m_scale_each_reference_once() {
+    let bench = Bench::new();
+    fs::write(
+        bench.0.join("Two Loads.s2p"),
+        "# Hz S RI R 50 100\n0 0 0 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+    let spice = r#".subckt pair a b params: copies=1
+Yload (a,0) (b,0) nport M={copies + 1} file="Two Loads.s2p"
+.ends
+X1 a b pair copies=2 m=2
+Yref a2,0,b2,0 nport file="Two Loads.s2p"
+P1 a 0
+P2 b 0
+P3 a2 0
+P4 b2 0
+.sp lin 1 1k 1k"#;
+    let spectre = r#"simulator lang=spectre
+subckt pair (a b)
+parameters copies=1
+load (a 0 b 0) nport file="Two Loads.s2p" m=copies + 1
+ends pair
+x1 (a b) pair copies=2 m=2
+ref (a2 0 b2 0) nport file="Two Loads.s2p"
+p1 (a 0) port
+p2 (b 0) port
+p3 (a2 0) port
+p4 (b2 0) port
+s sp freq=1k"#;
+    for (file, deck) in [
+        ("loads.sp", format!("loads\n{spice}")),
+        (
+            "mixed.scs",
+            format!("simulator lang=spectre\nparameters unused=1\nsimulator lang=spice\n{spice}"),
+        ),
+        ("loads.scs", spectre.to_owned()),
+    ] {
+        let rows = csv(&success(bench.run(file, &deck, &[])));
+        assert_eq!(rows.len(), 1);
+        for (i, r) in [50. / 6., 100. / 6., 50., 100.].into_iter().enumerate() {
+            close(rows[0][1 + 10 * i], (r - 50.) / (r + 50.));
+        }
+    }
+}
+
+#[test]
+fn rf_port_aliases_bind_scoped_values_and_preserve_order() {
+    let bench = Bench::new();
+    let spice = "ports
+.param ref=25
+Pout (b,0) 0 PORTNUM=2 R={ref*2}
+Pin a,0 num=1 Z0={ref} DC 0
+Ra a 0 50
+Rb b 0 25
+.sp LIN 1 1k 1k 0";
+    let spectre = "simulator lang=spectre
+parameters ref=25
+out (b,0) port portnum=2 z0=ref*2
+in a 0 port port=1 r=ref dc=0
+ra (a 0) resistor r=50
+rb (b 0) resistor r=25
+s sp freq=1k donoise=no";
+    let expected = success(bench.run("ports.sp", spice, &[]));
+    let row = &csv(&expected)[0];
+    close(row[1], 1. / 3.);
+    close(row[7], -1. / 3.);
+    assert_eq!(success(bench.run("ports.scs", spectre, &[])), expected);
+}
+
+#[test]
+fn malformed_rf_ports_report_the_card_before_output() {
+    let bench = Bench::new();
+    for (file, header, sweep, cards) in [
+        (
+            "bad.sp",
+            "ports",
+            ".sp lin 1 1k 1k",
+            &[
+                ("P1 in port=1", "two port terminals"),
+                ("P1 (in 0 extra)", "two port terminals"),
+                ("P1 in 0 z0= dc=1", "missing RF port parameter"),
+                ("P1 in 0 r=50 Z0=25", "duplicate port parameter"),
+                ("P1 in 0 port=1 num=1", "duplicate port parameter"),
+                ("P1 in 0 1 50 0 dc=1", "duplicate port parameter"),
+                ("P1 in 0 port=1.5", "RF port number"),
+                ("P1 in 0 z0=0", "invalid RF reference"),
+            ][..],
+        ),
+        (
+            "bad.scs",
+            "simulator lang=spectre",
+            "s sp freq=1k",
+            &[
+                ("input (in 0) port r=50 z0=25", "duplicate parameter"),
+                ("input (in 0) port portnum=1 num=1", "duplicate parameter"),
+                ("input (in 0) port num=0", "RF port number"),
+                ("input (in 0) port r=-1", "invalid RF reference"),
+                ("input (in in) port", "distinct terminals"),
+            ][..],
+        ),
+    ] {
+        for (card, reason) in cards {
+            let out = bench.run(file, &format!("{header}\n{card}\n{sweep}"), &[]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && err.contains(reason)
+                    && err.contains(&format!("{file}:2")),
+                "{card}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_nport_m_and_scaled_impedance_are_located() {
+    let bench = Bench::new();
+    fs::write(bench.0.join("load.s1p"), "# Hz S RI R 0.1\n0 0 0\n").unwrap();
+    for (file, header, device, sweep) in [
+        ("bad.sp", "loads\nP1 a 0", "Ydut a 0", ".sp lin 1 1k 1k"),
+        (
+            "bad.scs",
+            "simulator lang=spectre\np (a 0) port",
+            "dut (a 0)",
+            "s sp freq=1k",
+        ),
+    ] {
+        for (option, reason) in [
+            ("m=0", "multiplier"),
+            ("m=-1", "multiplier"),
+            ("m=2 M=3", "duplicate"),
+            ("m=1e308", "invalid scaled nport impedance"),
+            ("m=1e-311", "invalid scaled nport impedance"),
+        ] {
+            let deck = format!("{header}\n{device} nport file=\"load.s1p\" {option}\n{sweep}");
+            let out = bench.run(file, &deck, &[]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && err.contains(reason)
+                    && err.contains(&format!("{file}:3")),
+                "{deck}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sp_grid_errors_precede_noise_and_touchstone_output() {
+    let bench = Bench::new();
+    fs::write(bench.0.join("keep.s2p"), "original").unwrap();
+    let spice = "test\nP1 a 0\nP2 b 0\nR1 a b 50";
+    let spectre = "simulator lang=spectre\np1 (a 0) port\np2 (b 0) port\nr (a b) resistor r=50";
+    let reject = |file: &str, circuit: &str, card: &str, reason: &str| {
+        let deck = format!("{circuit}\n{card}");
+        let out = bench.run(file, &deck, &["--touchstone", "keep.s2p"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && err.contains(reason)
+                && err.contains("SP")
+                && err.contains(&format!("{file}:5")),
+            "{deck}: {out:?}"
+        );
+        assert_eq!(bench.read("keep.s2p"), "original");
+    };
+    for (card, reason) in [
+        (".sp lin 1 0 0 0", "positive finite"),
+        (".sp lin 1 0 0 1", "positive finite"),
+        (".sp dec 1 2k 1k", "stop frequency"),
+        (".sp oct 0 1k 2k", "positive integer"),
+        (".sp lin 1 1e308 1e308", "angular frequency"),
+        (".sp lin 1e17 1k 2k", "representable"),
+        (".sp xyz 1 1k 2k", "LIN, DEC or OCT"),
+        (".sp lin 2 1k 2k 2", "noise selector"),
+        (".sp lin 2 1k 2k mode=bad", "mode"),
+    ] {
+        reject("bad.sp", spice, card, reason);
+    }
+    for (card, reason) in [
+        ("s sp values=[1k 0 2k]", "positive finite"),
+        ("s sp freq=0 donoise=no", "positive finite"),
+        ("s sp start=2k stop=1k lin=2", "stop frequency"),
+        ("s sp start=1k stop=2k dec=0", "positive integer"),
+        ("s sp start=1k stop=2k log=0", "positive integer"),
+        ("s sp start=1k", "stop"),
+        ("s sp freq=1k freq=2k", "duplicate parameter"),
+        ("s sp freq=1k ports=[p1] mode=mm", "p1 is unpaired"),
+        ("s sp freq=1k ports=[p1 p1]", "duplicate port p1"),
+        ("s sp freq=1k ports=[absent]", "unknown port absent"),
+        (
+            "s sp freq=1k ports=[p2] donoise=yes",
+            "two analyzed RF ports",
+        ),
+    ] {
+        reject("bad.scs", spectre, card, reason);
+    }
+    let deck = format!("{spice}\n.sp lin 1 0 0");
+    let out = bench.run("bad.sp", &deck, &["--start", "0"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && err.contains("SP")
+            && !err.contains("AC")
+            && !err.contains("bad.sp:5"),
+        "{out:?}"
+    );
+    let rows = csv(&success(bench.run("bad.sp", &deck, &["--start", "1k"])));
+    assert_eq!(rows[0][0], 1e3);
+}

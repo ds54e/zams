@@ -1,4 +1,4 @@
-//! Independent native level 54 oracle. No OSDI preloads in ngspice.
+//! ngspice references use native level 54 for BSIM4 and preload PSP103 for SG13G2.
 use super::*;
 use std::{fs, path::Path, process::Command};
 
@@ -653,18 +653,130 @@ fn coherent_berkeley(bench: &Bench, lib: &Path, lna: &str) -> Result<f64> {
     Ok(worst[0])
 }
 
-fn sky130_regenerative_dc_vs_ngspice47(bench: &Bench, lib: &Path) -> Result<()> {
+#[test]
+fn sky130_source_follower_avoids_stalled_dc_corrections(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some(lib) = library() else { return Ok(()) };
+    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, "follower")?;
+    let body = format!(
+        "{}
+.options temp=27 tnom=27 reltol=1e-6 abstol=1e-14 vntol=1e-9
+Vdd dd 0 1.8
+Xbuf dd in out 0 sky130_fd_pr__nfet_01v8 l=0.15u w=1u as=0.3p ad=0.3p ps=2.6u pd=2.6u
+Rs out 0 20k
+Vin in 0 0",
+        sky("nfet_01v8", "tt")
+    );
+    let reference = bench.oracle(&body, "dc Vin 0 1.8 0.225", "v(out)");
+    assert_eq!(reference.len(), 9);
+    let mut deck = parse_spice_str(&body, Some(&bench.0))?;
+    deck.libraries.push(lib);
+    let run = |workers| -> Result<_> {
+        let mut c = unsafe { deck.build_circuit()? };
+        c.set_osdi_workers(workers);
+        let out = c.node("out").unwrap().0;
+        let mut previous = None::<Vec<f64>>;
+        let mut bits = Vec::new();
+        let mut iterations = 0;
+        for (i, row) in reference.iter().enumerate() {
+            let vin = i as f64 * 0.225;
+            let x = c.operating_point(previous.as_deref(), Some(("vin", vin)), &Backend::Auto)?;
+            assert!((vin - row[0]).abs() < 1e-12);
+            assert!(
+                (x[out] - row[1]).abs() < 1e-6,
+                "Vin={vin} out={} vs {}",
+                x[out],
+                row[1]
+            );
+            iterations += c.dc_stats().iterations;
+            bits.extend(x.iter().map(|v| v.to_bits()));
+            previous = Some(x);
+        }
+        // Include both the cold shunt ladder and all warm corrections.
+        // A stalled watchdog used to spend 100 iterations on one bias alone.
+        assert!(iterations < 150, "{iterations} DC iterations");
+        Ok((iterations, bits))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn sky130_cascode_mirror_cold_sweep_matches_ngspice(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some(lib) = library() else { return Ok(()) };
+    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, "cascode")?;
+    // Both stacks start in weak inversion. Checking only the output rail
+    // would miss a wrong operating point on either high-impedance node.
+    let n = "sky130_fd_pr__nfet_01v8 l=0.15u w=1u as=0.3p ad=0.3p ps=2.6u pd=2.6u";
+    let body = format!(
+        "{}
+.options temp=27 tnom=27 reltol=1e-6 abstol=1e-14 vntol=1e-9
+Vdd dd 0 1.8
+Rbias dd top 12k
+Rref in top 4k
+Xbias top top lower 0 {n}
+Xref lower lower 0 0 {n}
+Xcas out top middle 0 {n}
+Xsink middle lower 0 0 {n}
+Rload dd out 10k
+Vin in 0 0",
+        sky("nfet_01v8", "tt")
+    );
+    let reference = bench.oracle(
+        &body,
+        "dc Vin 0 1.8 0.225",
+        "v(out) v(top) v(lower) v(middle)",
+    );
+    assert_eq!(reference.len(), 9);
+    let mut deck = parse_spice_str(&body, Some(&bench.0))?;
+    deck.libraries.push(lib);
+    let sweep = zams_solve::DcSweep {
+        source: "vin".into(),
+        start: 0.,
+        stop: 1.8,
+        step: 0.225,
+    };
+    let run = |workers| -> Result<_> {
+        let c = unsafe { deck.build_circuit()? };
+        c.set_osdi_workers(workers);
+        let points = c.dc_sweep(&sweep, &Backend::Auto)?;
+        assert_eq!(points.len(), reference.len());
+        let mut bits = Vec::new();
+        for (point, row) in points.iter().zip(&reference) {
+            assert_eq!(row.len(), 5);
+            assert!((point.value - row[0]).abs() < 1e-12);
+            for (name, expected) in ["out", "top", "lower", "middle"].into_iter().zip(&row[1..]) {
+                let v = point.x[c.node(name).unwrap().0];
+                assert!(
+                    (v - expected).abs() < 1e-7,
+                    "Vin={} {name}: {v} vs {expected}",
+                    point.value
+                );
+            }
+            bits.extend(point.x.iter().map(|v| v.to_bits()));
+        }
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+fn sky_cmos() -> String {
     let pmos = sky("pfet_01v8", "tt")
         .lines()
         .skip(2)
         .collect::<Vec<_>>()
         .join("\n");
+    format!("{}\n{pmos}", sky("nfet_01v8", "tt"))
+}
+
+fn sky130_regenerative_dc_vs_ngspice47(bench: &Bench, lib: &Path) -> Result<()> {
     let models = format!(
         "{}
-{pmos}
 .options temp=27 tnom=27 reltol=1e-9 abstol=1e-14 vntol=1e-10
 Vdd dd 0 1.8",
-        sky("nfet_01v8", "tt")
+        sky_cmos()
     );
     let inverters = "Xp q qb dd dd sky130_fd_pr__pfet_01v8 l=0.15u w=2u
 Xn q qb 0 0 sky130_fd_pr__nfet_01v8 l=0.15u w=1u
@@ -846,6 +958,194 @@ C{i} out{i} 0 20f",
     };
     for tral in [false, true] {
         assert!(run(1, tral)? == run(20, tral)?, "{corner}, TRAL={tral}");
+    }
+    Ok(())
+}
+
+#[test]
+fn open_pdk_tran_matches_ngspice_and_thread_bits(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some(bsim) = library() else { return Ok(()) };
+    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let bench = scratch_bench(&root, "pdk-tran")?;
+    // ngspice uses its built-in level 54 for SKY130 and the same pinned
+    // PSP103 descriptor as the solver for the flattened SG13G2 TT cards.
+    let sky = sky_cmos();
+    let psp = root.join("osdi/psp103.osdi");
+    for (models, lib, rail, prefix, n, p, preload) in [
+        (
+            sky.as_str(),
+            &bsim,
+            1.8,
+            "X",
+            "sky130_fd_pr__nfet_01v8 l=0.15u w=1u as=0.3p ad=0.3p ps=2.6u pd=2.6u",
+            "sky130_fd_pr__pfet_01v8 l=0.15u w=3u as=0.9p ad=0.9p ps=6.6u pd=6.6u",
+            "",
+        ),
+        (
+            "SG13G2 TT\n.include bundle/oracle/models/ihp_sg13g2_lv_flat_tt.mod",
+            &psp,
+            1.2,
+            "N",
+            "sg13g2_lv_nmos_psp l=130n w=1u",
+            "sg13g2_lv_pmos_psp l=130n w=2u",
+            "pre_osdi ./bundle/osdi/psp103.osdi\n",
+        ),
+    ] {
+        let inverter = |out| {
+            format!(
+                "Vin in 0 PWL(0 0 100p 0 250p {rail} 500p {rail} 650p 0)
+{prefix}p {out} in dd dd {p}
+{prefix}n {out} in 0 0 {n}
+Cl {out} 0 10f"
+            )
+        };
+        let ring = format!(
+            "Ikick 0 out PWL(0 0 50p 0 60p 500u 90p 500u 100p 0)
+{prefix}pa a out dd dd {p}
+{prefix}na a out 0 0 {n}
+{prefix}pb b a dd dd {p}
+{prefix}nb b a 0 0 {n}
+{prefix}pc out b dd dd {p}
+{prefix}nc out b 0 0 {n}
+Ca a 0 20f
+Cb b 0 20f
+Cl out 0 20f"
+        );
+        let mirror = format!(
+            "Iref 0 bias PWL(0 10u 100p 10u 300p 80u 500p 80u 700p 10u)
+{prefix}ref bias bias 0 0 {n}
+{prefix}sink out bias 0 0 {n}
+Rload dd out 10k
+Cl out 0 10f"
+        );
+        let mut ladder = inverter("x0");
+        for i in 1..40 {
+            write!(ladder, "\nR{i} x{} x{i} 50\nC{i} x{i} 0 2f", i - 1)?;
+        }
+        ladder.push_str("\nR40 x39 out 50\nC40 out 0 2f");
+        for (name, circuit, step) in [
+            ("inv", inverter("out"), "0.25p"),
+            ("ring", ring, "0.1p"),
+            ("mirror", mirror, "0.25p"),
+            ("ladder", ladder, "0.25p"),
+        ] {
+            let body = format!(
+                "{models}
+.options temp=27 tnom=27 method=trap reltol=1e-6 abstol=1e-14 vntol=1e-9
+Vdd dd 0 {rail}
+{circuit}"
+            );
+            let tran = format!("tran 5p 1n 0 {step}");
+            let wave = bench.oracle(
+                &body,
+                &format!("{preload}{tran}\nlinearize v(out)"),
+                "v(out)",
+            );
+            assert_eq!(wave.len(), 201);
+            for (i, row) in wave.iter().enumerate() {
+                assert_eq!(row.len(), 2);
+                assert!((row[0] - i as f64 * 5e-12).abs() < 1e-21);
+            }
+            assert!(wave.iter().any(|r| (r[1] - wave[0][1]).abs() > 0.2));
+            let mut deck = parse_spice_str(&format!("{body}\n.{tran}"), Some(&bench.0))?;
+            deck.libraries.push(lib.clone());
+            let run = |workers, wide_steps: bool| -> Result<_> {
+                let mut config = deck.transient_config()?;
+                config.osdi_workers = workers;
+                let voltage_limit = if wide_steps {
+                    // Let LTE choose the mesh through the transitions. Keep
+                    // the same fine ngspice waveform as the reference.
+                    config.max_step = 10e-12;
+                    2e-3
+                } else {
+                    config.tral = Some(Default::default());
+                    1e-4
+                };
+                let c = unsafe { deck.build_circuit()? };
+                let out = c.node("out").unwrap();
+                let mut sim = Simulator::new(c, config, vec![], true)?;
+                let mut sample = 0;
+                let mut peak = 0_f64;
+                let mut reused = 0;
+                let mut trace = Vec::new();
+                while sim.time < 1e-9 {
+                    let (s, _) = sim.step(1e-9)?;
+                    reused += usize::from(sim.stats.last_linear.reused_factor);
+                    trace.extend([s.end.to_bits(), s.middle.to_bits()]);
+                    trace.extend(
+                        s.first
+                            .iter()
+                            .chain(s.stage.iter())
+                            .chain(s.last.iter())
+                            .chain(sim.accepted_charge())
+                            .chain(sim.accepted_qdot())
+                            .map(|v| v.to_bits()),
+                    );
+                    while sample < wave.len() && wave[sample][0] <= s.end + 1e-23 {
+                        let row = &wave[sample];
+                        let u = ((row[0] - s.start) / (s.end - s.start)).clamp(0., 1.);
+                        let err = (s.node_at(out, u) - row[1]).abs();
+                        assert!(err < voltage_limit, "{name} at {} s error {err} V", row[0]);
+                        peak = peak.max(err);
+                        sample += 1;
+                    }
+                }
+                let timing = sim.circuit.newton_timing();
+                let iterations = timing.newton_iters_total();
+                eprintln!(
+                    "{} {name} {workers}T peak={peak:e} V reused={reused} Newton={iterations} chord={}",
+                    models.lines().next().unwrap(), timing.chord_solves
+                );
+                // At these step sizes a smooth edge usually takes one full
+                // Newton stamp. Include DC and rejected trials in the budget.
+                if name == "inv" || name == "ring" {
+                    let budget = if name == "inv" { 5000 } else { 10500 };
+                    assert!(iterations <= budget, "{name} used {iterations} iterations");
+                }
+                trace.extend([iterations, timing.chord_solves]);
+                assert_eq!(sample, wave.len());
+                if wide_steps {
+                    let stats = &sim.stats;
+                    eprintln!(
+                        "{name} accepted={} rejected={} {}",
+                        stats.accepted, stats.rejected, stats.rejection_reasons
+                    );
+                    // Trials and rejections with the previous sqrt controller
+                    // at the same 10 ps ceiling. Require fewer total trials
+                    // as well as halving retries, so tiny steps cannot pass.
+                    let (trials, rejected) = match (prefix, name) {
+                        ("X", "ring") => (444, 101),
+                        ("X", "inv") => (280, 58),
+                        ("N", "ring") => (340, 57),
+                        ("N", "inv") => (232, 40),
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        stats.accepted + stats.rejected < trials,
+                        "{prefix} {name}: expected fewer than {trials} trials"
+                    );
+                    assert!(
+                        2 * stats.rejected <= rejected,
+                        "{prefix} {name}: expected at most half of {rejected} rejections"
+                    );
+                } else {
+                    assert!(reused > 0, "{name} never reused a transient factor");
+                }
+                trace.extend([sim.trajectory_hash, sim.stats.accepted, sim.stats.rejected]);
+                Ok(trace)
+            };
+            assert!(
+                run(1, false)? == run(20, false)?,
+                "{name} trajectory mismatch"
+            );
+            if name == "ring" || name == "inv" {
+                assert!(
+                    run(1, true)? == run(20, true)?,
+                    "{name} adaptive trajectory mismatch"
+                );
+            }
+        }
     }
     Ok(())
 }

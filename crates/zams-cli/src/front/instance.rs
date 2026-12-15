@@ -1,7 +1,7 @@
 //! Render native device arguments and adapt the IHP four-terminal wrapper.
 use super::{
-    located, ordered_assignments, split, tokens, value, Block, DrawKey, Env, Frame, OrderedParams,
-    Result, SpiceLine,
+    located, ordered_assignments, split, tokens, value, Block, DrawKey, Env, Frame, Model,
+    OrderedParams, Result, SpiceLine,
 };
 use std::fmt::Write as _;
 
@@ -53,10 +53,7 @@ pub(super) fn mos_header(
             }
             let candidate = fields[i].to_ascii_lowercase();
             frames.iter().rev().any(|f| {
-                f.models.contains_key(&candidate)
-                    || f.models
-                        .keys()
-                        .any(|name| super::mos_family(name) == Some(candidate.as_str()))
+                f.models.exact.contains_key(&candidate) || f.models.families.contains(&candidate)
             })
         });
         let Some(i) = model else {
@@ -104,8 +101,16 @@ pub(super) fn instance_text(
     Ok(text)
 }
 
-pub(super) fn diode_text(cmd: &str, args: &str, env: &Env, seed: DrawKey) -> Result<String> {
-    let (pos, mut params) = device_header(args)?;
+pub(super) fn diode_text(
+    cmd: &str,
+    args: &str,
+    frames: &[Frame<'_, '_>],
+    seed: DrawKey,
+    geometry: &mut super::passive::Models,
+) -> Result<String> {
+    let (mut pos, mut params) = device_header(args)?;
+    let scope = frames.last().unwrap().scope;
+    let env = &scope.env;
     let mut off = false;
     for (key, raw) in &mut params {
         if let Some((prefix, flag)) = raw.rsplit_once(' ') {
@@ -115,6 +120,20 @@ pub(super) fn diode_text(cmd: &str, args: &str, env: &Env, seed: DrawKey) -> Res
                 raw.truncate(prefix.len());
                 off = true;
             }
+        }
+    }
+    // Resolve the exact name before checking its type. Even a native card
+    // shadows an outer level-3 diode.
+    if let Some(Model::Diode(model)) = pos
+        .get(2)
+        .and_then(|name| frames.iter().rev().find_map(|f| f.models.exact.get(name)))
+    {
+        let positional_area = pos.get(3).is_some_and(|arg| arg != "off");
+        if let Some(rect) = model.geometry(&mut params, positional_area, env, seed)? {
+            if positional_area {
+                value(&pos.remove(3), env, seed.named("area"))?;
+            }
+            geometry.diode(&scope.definition, cmd, rect);
         }
     }
     let mut text = instance_text(cmd, &pos, params, env, seed)?;
@@ -159,10 +178,10 @@ fn vbic_model_index(pos: &[String], frames: &[Frame<'_, '_>]) -> Option<usize> {
         frames
             .iter()
             .rev()
-            .find_map(|f| f.models.get(name))
+            .find_map(|f| f.models.exact.get(name))
             .map(|route| (i, route))
     })?;
-    route.as_ref()?.is_vbic().then_some(i)
+    matches!(route, Model::Foundry(m) if m.is_vbic()).then_some(i)
 }
 
 impl Block<'_> {

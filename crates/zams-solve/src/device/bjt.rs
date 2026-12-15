@@ -60,6 +60,7 @@ pub struct BjtModel {
     cjc: f64,
     vjc: f64,
     mjc: f64,
+    lateral: Option<bool>,
     cjs: f64,
     vjs: f64,
     mjs: f64,
@@ -103,6 +104,7 @@ impl Default for BjtModel {
             cjc: 0.,
             vjc: 0.75,
             mjc: 0.33,
+            lateral: None,
             cjs: 0.,
             vjs: 0.75,
             mjs: 0.,
@@ -185,6 +187,14 @@ impl BjtModel {
             "cjc" => &mut self.cjc,
             "vjc" => &mut self.vjc,
             "mjc" => &mut self.mjc,
+            "subs" => {
+                self.lateral = Some(match value {
+                    -1. => true,
+                    1. => false,
+                    _ => return Err(error("BJT subs must be -1 or 1")),
+                });
+                return Ok(());
+            }
             "cjs" => &mut self.cjs,
             "vjs" => &mut self.vjs,
             "mjs" => &mut self.mjs,
@@ -317,7 +327,7 @@ impl Bjt {
             }
         }
         let resistance = |r: f64, [tc1, tc2]: [f64; 2]| {
-            let scaled = r / area * (1. + dt * (tc1 + dt * tc2));
+            let scaled = r * (1. + dt * (tc1 + dt * tc2));
             if scaled.is_finite() && scaled >= 0. {
                 Ok(scaled)
             } else {
@@ -326,15 +336,21 @@ impl Bjt {
                 ))
             }
         };
-        model.rb = resistance(model.rb, model.trb)?;
-        // An omitted RBM denotes a constant (bias-independent) base resistance.
-        model.rbm = Some(match model.rbm {
-            Some(rbm) => resistance(rbm, model.trm)?,
-            None => model.rb,
-        });
-        model.check_base_resistance()?;
-        model.rc = resistance(model.rc, model.trc)?;
-        model.re = resistance(model.re, model.tre)?;
+        model.rb = resistance(model.rb / area, model.trb)?;
+        if let Some(rbm) = model.rbm {
+            model.rbm = Some(resistance(rbm / area, model.trm)?);
+            model.check_base_resistance()?;
+        } else {
+            // Implicit RBM defaults to the area- and TRB-scaled RB. With
+            // IRB, apply TRM to that same default through zero.
+            model.rbm = Some(if model.irb != 0. {
+                resistance(model.rb, model.trm)?
+            } else {
+                model.rb
+            });
+        }
+        model.rc = resistance(model.rc / area, model.trc)?;
+        model.re = resistance(model.re / area, model.tre)?;
         let mut nodes = terminals.to_vec();
         let mut external = [0, 1, 2];
         for (pin, r) in [model.rc, model.rb, model.re].into_iter().enumerate() {
@@ -359,6 +375,11 @@ impl Bjt {
     pub(crate) fn parallel(mut self, multiplier: f64) -> Self {
         self.multiplier = multiplier;
         self
+    }
+
+    // SUBS defaults to vertical (+1) for NPN and lateral (-1) for PNP.
+    fn substrate_terminal(&self) -> usize {
+        usize::from(self.model.lateral.unwrap_or(self.kind == BjtType::Pnp))
     }
 
     fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
@@ -415,11 +436,13 @@ impl Bjt {
             out.jf[n * row..n * row + 3].copy_from_slice(&[-bc, be + bc, -be]);
         }
         if self.has_nonlinear_charge() {
-            let vsc = sign * (x[3] - x[0]);
+            let terminal = self.substrate_terminal();
+            let sub_sign = if terminal == 0 { sign } else { -sign };
+            let vsub = sub_sign * (x[3] - x[terminal]);
             let (mut qbe, mut cbe) = depletion(vbe, m.cje, m.mje, m.vje, m.fc);
             let (qbc, cbc) = depletion(vbc, m.cjc, m.mjc, m.vjc, m.fc);
-            // SPICE continues the collector-substrate capacitance from zero bias.
-            let (qsc, csc) = depletion(vsc, m.cjs, m.mjs, m.vjs, 0.);
+            // SPICE continues the substrate capacitance from zero bias.
+            let (qsub, csub) = depletion(vsub, m.cjs, m.mjs, m.vjs, 0.);
             let mut d_qbe_d_vbc = 0.;
             if m.tf != 0. {
                 // Use the same inverse base charge on both sides of zero bias.
@@ -431,11 +454,12 @@ impl Bjt {
             }
             let qbc = qbc + m.tr * irev;
             let cbc = cbc + m.tr * gr;
-            out.q[0] = -sign * (qbc + qsc);
+            out.q[0] = -sign * qbc;
             out.q[1] = sign * (qbe + qbc);
             out.q[2] = -sign * qbe;
-            out.q[3] = sign * qsc;
-            out.jq[0..4].copy_from_slice(&[cbc + csc, -cbc, 0., -csc]);
+            out.q[3] = sub_sign * qsub;
+            out.q[terminal] -= out.q[3];
+            out.jq[0..4].copy_from_slice(&[cbc, -cbc, 0., 0.]);
             out.jq[n..n + 4].copy_from_slice(&[
                 -cbc - d_qbe_d_vbc,
                 cbe + cbc + d_qbe_d_vbc,
@@ -443,7 +467,10 @@ impl Bjt {
                 0.,
             ]);
             out.jq[2 * n..2 * n + 4].copy_from_slice(&[d_qbe_d_vbc, -cbe - d_qbe_d_vbc, cbe, 0.]);
-            out.jq[3 * n..3 * n + 4].copy_from_slice(&[-csc, 0., 0., csc]);
+            out.jq[terminal * n + terminal] += csub;
+            out.jq[terminal * n + 3] = -csub;
+            out.jq[3 * n + terminal] = -csub;
+            out.jq[3 * n + 3] = csub;
         }
         // Return Rb and its derivatives with respect to normalized Vbe and Vbc.
         let rbm = m.rbm.unwrap_or(m.rb);
@@ -614,6 +641,9 @@ impl DeviceEval for Bjt {
         if self.nodes.len() > 4 {
             h.numbers(&[m.rc, m.rb, m.rbm.unwrap_or(m.rb), m.irb, m.re, self.kelvin]);
         }
+        if m.cjs != 0. && self.substrate_terminal() == 1 {
+            h.bytes(b"lateral");
+        }
         if self.has_nonlinear_charge() {
             h.numbers(&[
                 m.cje, m.vje, m.mje, m.cjc, m.vjc, m.mjc, m.cjs, m.vjs, m.mjs, m.fc, m.tf, m.tr,
@@ -648,7 +678,7 @@ impl DeviceEval for Bjt {
         let pair = |a, b| (row == a || row == b) && (col == a || col == b);
         ((m.cje != 0. || m.tf != 0.) && pair(1, 2))
             || ((m.cjc != 0. || m.tr != 0.) && pair(1, 0))
-            || (m.cjs != 0. && pair(3, 0))
+            || (m.cjs != 0. && pair(3, self.substrate_terminal()))
             || (m.tf != 0.
                 && (m.vaf.is_finite() || m.ikr.is_finite())
                 && matches!(row, 1 | 2)

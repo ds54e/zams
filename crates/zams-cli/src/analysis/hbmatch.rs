@@ -44,8 +44,20 @@ impl Grid {
         Ok(Self { fund, k, bins })
     }
 
-    fn orbit(&self, deck: &LoadedDeck, c: &Circuit) -> Result<HarmonicBalance> {
-        let orbit = c.harmonic_balance(self.fund, self.k)?;
+    fn orbit(
+        &self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        counters: Option<&mut PhaseCounters>,
+    ) -> Result<HarmonicBalance> {
+        // HB works on private circuits. The caller's DC stats do not see its corrections.
+        let (orbit, corrections) = c.harmonic_balance_counted(self.fund, self.k)?;
+        if let Some(counts) = counters {
+            counts.merge(PhaseCounters {
+                newton_iterations: corrections as u64,
+                ..Default::default()
+            });
+        }
         deck.resistances(c)?.check_hb(&orbit)?;
         Ok(orbit)
     }
@@ -53,11 +65,36 @@ impl Grid {
     pub fn sample(
         &self,
         deck: &LoadedDeck,
-        c: &Circuit,
+        c: &mut Circuit,
         nodes: &[Node],
+        sampled_source: bool,
+        counters: &mut Option<PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
-        let orbit = self.orbit(deck, c)?;
-        let y = |h: usize| hb::differential(&orbit.harmonics[h], nodes[0], nodes[1]);
+        let orbit = match self.orbit(deck, c, counters.as_mut()) {
+            Ok(orbit) => orbit,
+            // Replacing the sole tone leaves a constant solution. Let HB
+            // validate the devices and other sources before taking this limit.
+            Err(err)
+                if sampled_source
+                    && err
+                        .to_string()
+                        .contains("harmonic balance requires nonzero forcing") =>
+            {
+                let resistances = deck.resistances(c)?;
+                let dc = counted_dc(c, counters, |c| {
+                    resistances.operating_point(c, 0., None, None)
+                })?;
+                let value = voltage(&dc, nodes[0]) - voltage(&dc, nodes[1]);
+                return Ok(
+                    self.sample_bins(|h| Complex64::new(if h == 0 { value } else { 0. }, 0.))
+                );
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(self.sample_bins(|h| hb::differential(&orbit.harmonics[h], nodes[0], nodes[1])))
+    }
+
+    fn sample_bins(&self, y: impl Fn(usize) -> Complex64) -> Vec<Option<f64>> {
         let mut row = Vec::new();
         for &h in &self.bins {
             let z = y(h);
@@ -66,7 +103,7 @@ impl Grid {
                 row.push(distortion(z, y(1)));
             }
         }
-        Ok(row)
+        row
     }
 }
 
@@ -83,7 +120,7 @@ pub(super) fn report(
     table: &mut Table,
 ) -> Result<()> {
     let output = pair(deck, c, probe)?;
-    let orbit = grid.orbit(deck, c)?;
+    let orbit = grid.orbit(deck, c, None)?;
     table.columns(
         [
             "probe",

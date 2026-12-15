@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.3] - 2026-12-15
+
+### Added
+- **OSDI 0.5 Compatibility Loader**: Added fail-closed OSDI 0.5 descriptor loading (360B/368B/400B byte-strided traversal), official 352B OSDI 0.4 descriptor support, and `MODULEFLAG_ABSTIME` purity enforcement in `zams-osdi`.
+- **SPICE and PDK Compatibility**: Added `.options maxord=1|2`, `.option savecurrents`, SPICE3 Level-3 geometric diode parameters (`js`, `jsw`, `cj`, `cjsw`, `mj`, `mjsw`, `pb`, `php`, `tlev`, `tlevc`), bare quoted `include "..."` in SPICE libraries, and zero-valued/shorted parasitic capacitor handling (`c == 0.0`, `p == n`).
+- **Verilog-AMS**: Added built-in `thermal` discipline, named `branch` preservation in OpenVAF `.va` emission, and hardened `generate for` / `slew()` / analog-event diagnostics.
+
+### Performance
+- **Front-End & Solver Acceleration**: Added subcircuit `.include` caching, post-evaluation model-card deduplication, shared immutable binned-model storage, sparse LU cross-stage pivot reuse, BTF-block AMD ordering, counting-sort CSC assembly, and zero-allocation DC/transient/AC scratch reuse preserving exact `{1, 20}`-thread bit-identical (`0 ULP`) determinism.
+
+### Fixed
+- **Correctness & Robustness**: Fixed transient `UIC` charge conservation across capacitive dividers, nonlinear/OSDI capacitors, series `0 V` ammeters, and ungrounded supernodes; scoped `.func` expansion under `.if`/`.else`/`.subckt`/`.alter`/`.step`; fixed STB mismatch resistance sensitivity scaling and RFC 8259 JSON serialization for non-finite sensitivity nominals.
+
 ## [0.4.2] - 2026-12-14
 
 ### Performance

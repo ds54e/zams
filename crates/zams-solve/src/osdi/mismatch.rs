@@ -1,7 +1,7 @@
 //! Independent Pelgrom draws for scalar real OSDI instance parameters.
 use super::{native_error, Backend, Circuit, ParamScope};
 use crate::{error, noise, Result};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use zams_osdi::OsdiError;
 
 /// A mismatch coordinate in OSDI assembly order. With W and L in metres,
@@ -115,19 +115,24 @@ impl<'a> PelgromMismatch<'a> {
     /// Box–Muller draw uses the SplitMix64 mixer keyed by the full trial index,
     /// assembly index and descriptor parameter index (including aliases).
     pub fn sample(&self, seed: u64, trial: u64) -> Result<Vec<(usize, &'a str, f64)>> {
+        self.draws(seed, trial).collect()
+    }
+
+    fn draws(
+        &self,
+        seed: u64,
+        trial: u64,
+    ) -> impl Iterator<Item = Result<(usize, &'a str, f64)>> + '_ {
         let trial_key = noise::mix(noise::mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15)) ^ trial);
-        self.coordinates
-            .iter()
-            .map(|c| {
-                let device_key = noise::mix(trial_key ^ c.spec.instance as u64);
-                let z = noise::normal(noise::mix(device_key ^ u64::from(c.id)));
-                let value = c.sigma.mul_add(z, c.mean);
-                if !value.is_finite() {
-                    return Err(error(format!("non-finite mismatch draw at trial {trial}")));
-                }
-                Ok((c.spec.instance, c.spec.parameter, value))
-            })
-            .collect()
+        self.coordinates.iter().map(move |c| {
+            let device_key = noise::mix(trial_key ^ c.spec.instance as u64);
+            let z = noise::normal(noise::mix(device_key ^ u64::from(c.id)));
+            let value = c.sigma.mul_add(z, c.mean);
+            if !value.is_finite() {
+                return Err(error(format!("non-finite mismatch draw at trial {trial}")));
+            }
+            Ok((c.spec.instance, c.spec.parameter, value))
+        })
     }
 
     /// Fresh solver and arenas for a DC or transient trial.
@@ -156,14 +161,43 @@ impl<'a> PelgromMismatch<'a> {
         let plan = backend.limited_workers(inner);
         let boundary = |lane: usize| lane * (trials / count) + lane.min(trials % count);
         let solve = |lane| -> Result<Vec<Vec<f64>>> {
-            (boundary(lane)..boundary(lane + 1))
+            let first = boundary(lane);
+            let mut worker = self
+                .worker(seed, first as u64)
+                .map_err(|e| error(format!("mismatch trial {first}: {e}")))?;
+            worker.set_osdi_workers(inner);
+            // worker_clone_with_recipe appended the unique coordinates in
+            // card order. Resolve their slots once, retaining alias precedence
+            // and the complete edited cards for any DC recovery clones.
+            let slots: Vec<_> = self
+                .coordinates
+                .iter()
+                .map(|c| {
+                    worker.core.recipes[c.spec.instance]
+                        .0
+                        .instance
+                        .iter()
+                        .rposition(|(name, _)| name == c.spec.parameter)
+                        .expect("appended mismatch coordinate")
+                })
+                .collect();
+            let mut solve_trial = |trial| {
+                if trial != first {
+                    if !slots.is_empty() {
+                        let core = Arc::make_mut(&mut worker.core);
+                        let recipes = Arc::make_mut(&mut core.recipes);
+                        for (draw, &slot) in self.draws(seed, trial as u64).zip(&slots) {
+                            let (index, _, value) = draw?;
+                            recipes[index].0.instance[slot].1 = value;
+                        }
+                    }
+                    worker.reset_dc_trial(self.template, !slots.is_empty())?;
+                }
+                worker.operating_point(None, None, &plan)
+            };
+            (first..boundary(lane + 1))
                 .map(|trial| {
-                    self.worker(seed, trial as u64)
-                        .and_then(|mut worker| {
-                            worker.set_osdi_workers(inner);
-                            worker.operating_point(None, None, &plan)
-                        })
-                        .map_err(|e| error(format!("mismatch trial {trial}: {e}")))
+                    solve_trial(trial).map_err(|e| error(format!("mismatch trial {trial}: {e}")))
                 })
                 .collect()
         };

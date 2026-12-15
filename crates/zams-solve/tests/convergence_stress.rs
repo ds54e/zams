@@ -96,6 +96,43 @@ fn gear_recovers_from_cutoff_without_changing_the_mesh() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn trbdf2_retries_from_the_stage_when_the_endpoint_guess_crosses_cutoff() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let n = b.node("bias");
+    b.device(Box::new(Load(n)));
+    // A falling bias reaches a plateau just above cutoff at the second
+    // TR stage. Extrapolation to the endpoint gives a singular Jacobian.
+    b.smooth_current(GROUND, n, |t| {
+        let v = (0.05 - 0.026 * t).max(0.009);
+        (1e-3 * v * v, if v > 0.009 { -5.2e-5 * v } else { 0. })
+    });
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let mut s = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                method: Method::TrBdf2,
+                initial_step: 1.,
+                min_step: 1.,
+                max_step: 1.,
+                atol: 0.01,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        s.advance(2.)?;
+        assert_eq!(s.stats.accepted, 2);
+        assert_eq!(s.stats.rejection_reasons.newton, 1);
+        assert!((s.voltage(n) - 0.459).abs() < 1e-10);
+        Ok(s.trajectory_hash)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
 type PdkResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn ihp(deck: &str) -> PdkResult<Option<Circuit>> {
@@ -108,6 +145,69 @@ fn ihp(deck: &str) -> PdkResult<Option<Circuit>> {
     let mut spice = parse_spice_str(&text, Some(&root))?;
     spice.libraries.push(root.join("osdi/psp103.osdi"));
     Ok(Some(unsafe { spice.build_circuit()? }))
+}
+
+#[test]
+fn ihp_dc_transfer_secants_reduce_newton_work() -> PdkResult<()> {
+    let deck = "Vdd rail 0 1.2
+Vin gate 0 0
+Np out gate rail rail sg13g2_lv_pmos_psp w=1u l=0.13u
+Nn out gate 0 0 sg13g2_lv_nmos_psp w=0.5u l=0.13u";
+    let Some(mut reference) = ihp(deck)? else {
+        return Ok(());
+    };
+    let sweep = DcSweep {
+        source: "vin".into(),
+        start: 0.,
+        stop: 1.2,
+        step: 0.012,
+    };
+    let mut warm = Vec::<Vec<f64>>::new();
+    for v in sweep.values()? {
+        warm.push(reference.operating_point(
+            warm.last().map(Vec::as_slice),
+            Some(("vin", v)),
+            &Backend::Auto,
+        )?);
+    }
+    // Include block solves as well as the final full-system Newton polish.
+    let baseline = reference.newton_timing().osdi_newton_evals;
+    let run = |workers| -> PdkResult<_> {
+        let c = ihp(deck)?.unwrap();
+        c.set_osdi_workers(workers);
+        assert!(c.can_predict_dc());
+        let points = c.dc_sweep(&sweep, &Backend::Auto)?;
+        let timing = c.newton_timing();
+        let work = timing.osdi_newton_evals;
+        assert!(work < baseline, "{work} assemblies vs {baseline} warm");
+        assert_eq!(points.len(), warm.len());
+        // A failed speculative solve would add a stage to the histogram.
+        assert_eq!(
+            timing.newton_iters_avg(),
+            timing.newton_iters_total() as f64 / points.len() as f64
+        );
+        for (p, expected) in points.iter().zip(&warm) {
+            for (&a, &b) in p.x.iter().zip(expected) {
+                assert!(
+                    (a - b).abs() <= 1e-10 * (1. + b.abs()),
+                    "vin={} {a} vs {b}",
+                    p.value
+                );
+            }
+        }
+        Ok((work, bits(points.into_iter().flat_map(|p| p.x))))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    for feedback in [
+        deck.replace("Vin gate 0 0", "Rgate gate out 1k"),
+        deck.replace("Vin gate 0 0", "Vgate gate out 0.2"),
+        deck.replace("gate 0 0 sg", "gate tail 0 sg"),
+        deck.replace("gate 0 0 sg", "gate 0 body sg"),
+    ] {
+        let c = ihp(&feedback)?.unwrap();
+        assert!(!c.can_predict_dc());
+    }
+    Ok(())
 }
 
 #[test]

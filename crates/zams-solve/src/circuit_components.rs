@@ -382,7 +382,7 @@ impl Circuit {
     }
 }
 
-fn grounded_rail(p: Node, n: Node) -> Option<(Node, f64)> {
+pub(super) fn grounded_rail(p: Node, n: Node) -> Option<(Node, f64)> {
     match (p, n) {
         (GROUND, rail) if rail != GROUND => Some((rail, -1.)),
         (rail, GROUND) if rail != GROUND => Some((rail, 1.)),

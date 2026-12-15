@@ -75,7 +75,18 @@ impl Bounds {
 
 impl Expr {
     pub(crate) fn bounds(&self, input: &impl Fn(usize) -> Bounds, time: Bounds) -> Option<Bounds> {
-        let eval = |e: &Expr| e.bounds(input, time);
+        self.bounds_with_guard(input, time, &|guard| guard.bounds(input, time))
+    }
+
+    // A derivative can fix the truth of nested guards on one side of a tie
+    // while all arithmetic still uses point bounds at the unperturbed bias.
+    pub(super) fn bounds_with_guard(
+        &self,
+        input: &impl Fn(usize) -> Bounds,
+        time: Bounds,
+        guard: &impl Fn(&Expr) -> Option<Bounds>,
+    ) -> Option<Bounds> {
+        let eval = |e: &Expr| e.bounds_with_guard(input, time, guard);
         let b = match self {
             Self::Input(i) => input(*i),
             Self::Number(v) => Bounds::point(*v),
@@ -90,7 +101,14 @@ impl Expr {
                 Bounds::new(lo, hi)
             }
             Self::Op(op, x, y) => {
-                let (a, b) = (eval(x)?, eval(y)?);
+                let a = eval(x)?;
+                if op == "&&" && a.lo == 0. && a.hi == 0. {
+                    return Some(Bounds::point(0.));
+                }
+                if op == "||" && !a.zero() {
+                    return Some(Bounds::point(1.));
+                }
+                let b = eval(y)?;
                 match op.as_str() {
                     "+" => a.add(b),
                     "-" => Bounds::new(a.lo - b.hi, a.hi - b.lo),
@@ -135,12 +153,19 @@ impl Expr {
                     _ => return None,
                 }
             }
+            Self::Call(name, args) if name == "if" => {
+                let test = guard(&args[0])?;
+                if !test.zero() {
+                    eval(&args[1])?
+                } else if test.lo == test.hi {
+                    eval(&args[2])?
+                } else {
+                    eval(&args[1])?.union(eval(&args[2])?)
+                }
+            }
             Self::Call(name, args) => {
                 let a = eval(&args[0])?;
                 match name.as_str() {
-                    "if" if !a.zero() => eval(&args[1])?,
-                    "if" if a.lo == a.hi => eval(&args[2])?,
-                    "if" => eval(&args[1])?.union(eval(&args[2])?),
                     "min" | "max" => {
                         let b = eval(&args[1])?;
                         let f = if name == "min" { f64::min } else { f64::max };

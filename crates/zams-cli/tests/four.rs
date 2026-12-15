@@ -169,6 +169,28 @@ fn shifted_transient_window_covers_one_rounded_period() {
 }
 
 #[test]
+fn deck_four_diagnoses_invalid_frequency_and_short_transients() {
+    for (hz, times, expected) in [
+        ("0", "1m", "positive and finite (got 0 Hz)"),
+        ("-1k", "1m", "positive and finite (got -1000 Hz)"),
+        ("1k", "500u", "tstop 5e-4 s"),
+        ("1k", "2m 1.5m", "tstart 1.5e-3 s"),
+    ] {
+        let deck = Deck::new(
+            "invalid-card",
+            &format!("short signal\nV1 a 0 sin(0 1 1k)\n.tran 10u {times}\n.four {hz} v(a)"),
+        );
+        for cmd in ["sim", "four", "fft"] {
+            let err = deck.run(cmd, &[]).unwrap_err();
+            assert!(
+                err.contains(".four") && err.contains(expected),
+                "{cmd}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_window_and_undefined_thd_are_errors() {
     let deck = Deck::new(
         "invalid",
@@ -515,4 +537,26 @@ C1 out 0 100p
             }
         }
     }
+}
+
+#[test]
+fn hb_resolves_small_square_law_current_behind_a_series_resistor() {
+    let deck = Deck::new(
+        "hb-small-current",
+        "square law
+Vin in 0 SIN(5 10 1k)
+Rs in x 1m
+B1 x 0 I=1p*v(x)*v(x)
+.hb fund=1k harmonics=3",
+    );
+    let data = json::parse(
+        &deck
+            .run("hb", &["--probe", "i(vin)", "--format", "json"])
+            .unwrap(),
+    );
+    let rows = data["rows"].array();
+    close(rows[0].at(4), -75e-12);
+    close(rows[1].at(4), 100e-12);
+    close(rows[2].at(4), 50e-12);
+    close(rows[2].at(6), 50.);
 }

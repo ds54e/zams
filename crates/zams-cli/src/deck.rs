@@ -1,7 +1,11 @@
+pub(crate) mod probe;
+mod trial;
+pub(crate) use trial::TrialCircuit;
 mod typed;
 use crate::{compile, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
+    borrow::Cow,
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -37,26 +41,18 @@ pub(super) fn voltage_terminals(label: &str) -> Result<(&str, Option<&str>)> {
         .strip_prefix("v(")
         .or_else(|| label.strip_prefix("V("))
     {
-        args.strip_suffix(')').ok_or("expected V(node[,ref])")?
+        args.strip_suffix(')')
+            .ok_or_else(|| format!("expected V(node[,ref]), missing ')' in {label:?}"))?
     } else if label.contains(',') {
-        return Err("expected V(node[,ref])".into());
+        return Err(format!("expected V(node[,ref]), got {label:?}").into());
     } else {
         label
     };
-    let (p, n) = args
-        .split_once(',')
-        .map_or((args, None), |(p, n)| (p, Some(n.trim())));
-    let p = p.trim();
-    if std::iter::once(p)
-        .chain(n)
-        .any(|s| s.is_empty() || s.contains([',', '(', ')']) || s.contains(char::is_whitespace))
-    {
-        return Err("expected V(node[,ref])".into());
-    }
-    Ok((p, n))
+    probe::arguments(args, false)
+        .map_err(|e| format!("expected V(node[,ref]), got {label:?}: {e}").into())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Probe {
     Voltage(String),
     Current(String),
@@ -64,22 +60,38 @@ pub(super) enum Probe {
 
 impl Probe {
     pub(super) fn parse(label: &str) -> Result<Self> {
-        let label = label.to_ascii_lowercase();
-        let (kind, name) = label
+        let (probe, reference) = Self::parse_pair(label)?;
+        if reference.is_some() {
+            return Err(format!(
+                "differential --probe {label:?} is unsupported here, expected v(node) or i(branch)"
+            )
+            .into());
+        }
+        Ok(probe)
+    }
+
+    fn parse_pair(label: &str) -> Result<(Self, Option<String>)> {
+        let expected =
+            || format!("invalid --probe {label:?}: expected v(node), v(node,ref) or i(branch)");
+        let (kind, args) = label
+            .trim()
             .strip_suffix(')')
             .and_then(|s| s.split_once('('))
-            .filter(|(_, name)| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_.$:#-/%[]".contains(c))
-            })
-            .ok_or("expected --probe v(node) or i(branch)")?;
-        match kind {
-            "v" => Ok(Self::Voltage(name.into())),
-            "i" => Ok(Self::Current(name.into())),
-            _ => Err("expected --probe v(node) or i(branch)".into()),
-        }
+            .ok_or_else(expected)?;
+        let current = match kind {
+            "v" | "V" => false,
+            "i" | "I" => true,
+            _ => return Err(expected().into()),
+        };
+        let (name, reference) = probe::arguments(args, current)
+            .map_err(|e| format!("invalid --probe {label:?}: {e}"))?;
+        let name = name.to_ascii_lowercase();
+        let probe = if current {
+            Self::Current(name)
+        } else {
+            Self::Voltage(name)
+        };
+        Ok((probe, reference.map(str::to_ascii_lowercase)))
     }
 
     pub(super) fn resolve(&self, circuit: &Circuit) -> Result<Node> {
@@ -192,6 +204,7 @@ pub(super) struct LoadedDeck {
     pub inputs: BTreeSet<std::path::PathBuf>,
     pub(super) extra: Vec<crate::devices::LocatedExtra>,
     coupled_windings: BTreeMap<String, f64>,
+    periodic_stb: bool,
     pub parasitics: Option<Arc<crate::rc::Network>>,
     cache: ModelCache,
     aliases: BTreeMap<String, String>,
@@ -223,11 +236,32 @@ pub(super) fn dc_source_value(args: &[String]) -> Option<f64> {
     crate::expr::scalar(value).ok()
 }
 
+// The solver stamps SPICE M cards bound to Spectre MOS1 models directly.
+// They consume no OSDI slot, even in a mixed-language deck.
+pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
+    match e.kind {
+        'n' => true,
+        'm' => !e
+            .args
+            .first()
+            .and_then(|name| deck.models.get(name))
+            .is_some_and(|card| matches!(card.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")),
+        _ => false,
+    }
+}
+
 impl LoadedDeck {
     pub fn name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases
             .get(&name.to_ascii_lowercase())
             .map_or(name, String::as_str)
+    }
+    fn element_names(&self) -> impl Iterator<Item = &String> {
+        let extra = self
+            .extra
+            .iter()
+            .filter_map(|(device, _)| device.branch_name());
+        self.elements().iter().map(|e| &e.name).chain(extra)
     }
     // Branches and nodes have separate namespaces. Match the public path
     // before mapping its leaf to the name stamped by the Spectre lowering.
@@ -235,23 +269,31 @@ impl LoadedDeck {
         if !name.contains(['.', '%']) {
             return Ok(self.name(name));
         }
-        let extra = self.extra.iter().filter_map(|(device, _)| {
-            use crate::devices::Extra::*;
-            match device {
-                FileSource { name, .. }
-                | CurrentSwitch { name, .. }
-                | Linear { name, .. }
-                | Behavior { name, .. }
-                | Laplace { name, .. } => Some(name),
-                _ => None,
-            }
-        });
-        let names = self
-            .aliases
-            .keys()
-            .chain(self.elements().iter().map(|e| &e.name))
-            .chain(extra);
+        let names = self.aliases.keys().chain(self.element_names());
         Ok(self.name(crate::spice_name(names, name)?.unwrap_or(name)))
+    }
+    pub fn save_currents(&self) -> bool {
+        self.options
+            .get("savecurrents")
+            .is_some_and(|v| v == "true")
+    }
+
+    // Only the assembled circuit knows which devices have a named current
+    // unknown (for example, a switch with switch=branch). Keep public names
+    // in stable order even when lowering separates primitives and extra stamps.
+    pub fn saved_currents(&self, circuit: &Circuit) -> Vec<(Probe, Node)> {
+        if !self.save_currents() {
+            return Vec::new();
+        }
+        self.element_names()
+            .filter_map(|name| {
+                let node = circuit.branch(name)?;
+                Some((self.display_name(name).to_ascii_lowercase(), node))
+            })
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .map(|(name, node)| (Probe::Current(name), node))
+            .collect()
     }
     pub fn node_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         if !name.contains(['.', '%']) {
@@ -296,6 +338,15 @@ impl LoadedDeck {
         }
         .ok_or_else(|| format!("unknown probe {probe}").into())
     }
+    pub(super) fn resolve_pair(&self, label: &str, circuit: &Circuit) -> Result<(Node, Node)> {
+        let (probe, reference) = Probe::parse_pair(label)?;
+        let p = self.resolve(&probe, circuit)?;
+        let n = match reference {
+            Some(name) => self.resolve(&Probe::Voltage(name), circuit)?,
+            None => zams_solve::GROUND,
+        };
+        Ok((p, n))
+    }
     pub(super) fn independent_sources(&self) -> impl Iterator<Item = (&str, bool, &[String])> {
         self.elements()
             .iter()
@@ -312,11 +363,16 @@ impl LoadedDeck {
             }))
     }
 
-    pub fn has_dc_source(&self, local: &str) -> Result<bool> {
+    fn independent_source(&self, local: &str) -> Result<Option<&str>> {
         let name = self.element_name(local)?;
         Ok(self
             .independent_sources()
-            .any(|(source, _, _)| source.eq_ignore_ascii_case(name)))
+            .find(|(source, _, _)| source.eq_ignore_ascii_case(name))
+            .map(|(source, _, _)| source))
+    }
+
+    pub fn has_dc_source(&self, local: &str) -> Result<bool> {
+        Ok(self.independent_source(local)?.is_some())
     }
     pub fn set_dc_start(&mut self) -> Result<()> {
         if let Some(list) = &self.dc_list {
@@ -330,7 +386,6 @@ impl LoadedDeck {
         }
         Ok(())
     }
-
     pub(super) fn current_multiplier(&self, source: &str) -> Option<f64> {
         if self.current_multipliers.is_empty() {
             return None;
@@ -341,8 +396,37 @@ impl LoadedDeck {
             .copied()
     }
 
+    // File sources are registered outside SpiceDeck. Native sources only
+    // need conversion here if the solver replaces the aggregate bias.
+    fn bias_scale(&self, source: &str) -> Option<f64> {
+        let m = self.current_multiplier(source)?;
+        (!crate::front::solver_scales_current_bias() || self.extra.iter().any(|(e, _)| {
+            matches!(e,
+                crate::devices::Extra::FileSource { name, .. } if name.eq_ignore_ascii_case(source)
+            )
+        }))
+        .then_some(m)
+    }
+
+    pub fn source_bias<'a>(&self, source: &'a str, value: f64) -> (&'a str, f64) {
+        (source, self.bias_scale(source).map_or(value, |m| value * m))
+    }
+
+    pub fn solver_axis<'a>(&self, axis: &'a zams_solve::DcSweep) -> Cow<'a, zams_solve::DcSweep> {
+        let Some(scale) = self.bias_scale(&axis.source) else {
+            return Cow::Borrowed(axis);
+        };
+        Cow::Owned(zams_solve::DcSweep {
+            source: axis.source.clone(),
+            start: axis.start * scale,
+            stop: axis.stop * scale,
+            step: axis.step * scale,
+        })
+    }
+
     pub fn set_dc_source(&mut self, name: &str, value: f64) -> Result<()> {
         let name = self.element_name(name)?.to_owned();
+        let (_, value) = self.source_bias(&name, value);
         for (extra, _) in &mut self.extra {
             if let crate::devices::Extra::FileSource {
                 name: source, dc, ..
@@ -560,6 +644,7 @@ impl LoadedDeck {
             &self.coupled_windings,
             &self.extra,
             branch_switch,
+            self.periodic_stb && !self.coupled_windings.is_empty(),
             default_roff,
             &mut b,
             drives,
@@ -686,8 +771,23 @@ pub(super) fn load_inputs(
     analysis: Option<&str>,
 ) -> Result<Inputs> {
     let periodic_stb = analysis == Some("stb") && flags.contains_key("--periodic");
+    let sampled = match flags.get("--analysis").map(String::as_str) {
+        Some("tran" | "hb") => flags.get("--source").map(String::as_str),
+        _ => None,
+    };
     let mut cards =
-        crate::cards::Cards::load_with_line_meters(path, meters, analysis, periodic_stb)?;
+        crate::cards::Cards::load_for_analysis(path, meters, analysis, periodic_stb, sampled)?;
+    cards.hb_spectrum = analysis == Some("hb")
+        && ![
+            "--sens",
+            "--pnoise",
+            "--sp",
+            "--autonomous",
+            "--pac",
+            "--pxf",
+        ]
+        .iter()
+        .any(|key| flags.contains_key(*key));
     // Only Spectre readout cards can implicitly select a sideband ranking.
     if cards.spectre.is_empty() {
         cards.meter_native_lines &=
@@ -907,8 +1007,9 @@ impl<'a> DeckPlan<'a> {
         };
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
         let spectre = sampled.as_ref().or(spectre);
-        if let Some(lib) = self.flags.get("--osdi") {
-            deck.libraries.insert(0, lib.into());
+        if let Some(paths) = self.flags.get("--osdi") {
+            deck.libraries
+                .splice(0..0, paths.split(',').map(PathBuf::from));
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
@@ -990,14 +1091,15 @@ impl<'a> DeckPlan<'a> {
             .drain(..)
             .map(|instance| self.networks.bind(instance, &mut inputs))
             .collect::<Result<_>>()?;
+        // File sources are registered directly with named_current, outside
+        // SpiceDeck. Their nominal samples and phasors already include M.
         for (device, _) in &extra {
             if let crate::devices::Extra::FileSource {
                 name, multiplier, ..
             } = device
             {
-                let m = multiplier.apply(1.)?;
-                if m != 1. {
-                    current_multipliers.insert(name.clone(), m);
+                if *multiplier != 1. {
+                    current_multipliers.insert(name.clone(), *multiplier);
                 }
             }
         }
@@ -1009,6 +1111,7 @@ impl<'a> DeckPlan<'a> {
             nports,
             rf,
             coupled_windings: crate::devices::coupled_windings(&deck, &extra)?,
+            periodic_stb: self.flags.contains_key("--periodic"),
             typed: self
                 .typed
                 .clone()
@@ -1038,13 +1141,27 @@ impl<'a> DeckPlan<'a> {
             outer.as_mut().map(|v| &mut v.source),
             dc_list.as_mut().map(|v| &mut v.source),
             tf.as_mut().map(|v| &mut v.input),
-            noise.as_mut().map(|v| &mut v.input),
             stb.as_mut().map(|v| &mut v.probe),
         ]
         .into_iter()
         .flatten()
         {
             *source = loaded.element_name(source)?.to_owned();
+        }
+        if let Some(card) = &mut noise {
+            let at = |msg: String| crate::front::located_at(loaded.rf.noise_origin.as_ref(), msg);
+            card.input = loaded
+                .independent_source(&card.input)
+                .map_err(|e| at(format!(".noise input: {e}")))?
+                .ok_or_else(|| {
+                    at(format!(
+                        ".noise input: unknown independent source '{}'",
+                        card.input
+                    ))
+                })?
+                .to_owned();
+            crate::rf::check_frequencies(card.sweep.start, card.sweep.stop, &[])
+                .map_err(|e| at(format!(".noise sweep: {e}")))?;
         }
         if let Some(zams_solve::SensOutput::Current(branch)) = tf.as_mut().map(|v| &mut v.output) {
             *branch = loaded.element_name(branch)?.to_owned();
@@ -1067,6 +1184,348 @@ impl<'a> DeckPlan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k_card_errors_are_located_during_deck_loading() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("coupling.sp");
+        for (args, reason) in [
+            ("Lp Lmissing .5", "unknown coupled inductor lmissing"),
+            ("Lmissing Ls .5", "unknown coupled inductor lmissing"),
+            ("Rload Ls .5", "rload is not an inductor"),
+            ("Lp Vdrive .5", "vdrive is not an inductor"),
+            ("Lp Ebuf .5", "ebuf is not an inductor"),
+            ("Lp Kbad .5", "kbad is not an inductor"),
+            ("Lp lP .5", "self-coupling of inductor lp"),
+            (
+                "Lp Ls",
+                "expected two inductor names and a coupling coefficient",
+            ),
+            ("Lp Ls {0 / 0}", "non-finite"),
+            ("Lp Ls {1 / 0}", "non-finite"),
+            ("Lp Ls 1e999", "non-finite"),
+            ("Lp Ls NaN", "coefficient must be finite"),
+            ("Lp Ls -Inf", "coefficient must be finite"),
+            ("Lp Ls {gain + 1}", "[-1, 1]"),
+            ("Lp Ls -1.01", "[-1, 1]"),
+            ("Lp Ls {missing}", "undefined parameter missing"),
+            ("Lp Ls .5 .4", "unexpected expression suffix"),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "transformer
+Kbad {args}
+.param gain=.25
+Vdrive in 0 AC 1
+Rload in a 1
+Ebuf out 0 in 0 1
+Lp a 0 1m
+Ls b 0 4m"
+                ),
+            )?;
+            let err = load_deck(&path, &Default::default())
+                .err()
+                .unwrap_or_else(|| panic!("accepted Kbad {args}"))
+                .to_string();
+            assert!(
+                err.contains("coupling.sp:2: kbad:") && err.contains(reason),
+                "{args}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn k_card_cannot_bind_an_outer_winding_with_the_same_name() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("outer.sp");
+        std::fs::write(
+            dir.0.join("tx.inc"),
+            ".subckt tx p\nK1 Lp Ls .5\nLp p 0 1m\n.ends",
+        )?;
+        std::fs::write(&path, "outer\n.include tx.inc\nLs b 0 4m\nX1 a tx")?;
+        let err = load_deck(&path, &Default::default())
+            .err()
+            .expect("missing secondary in X1")
+            .to_string();
+        assert!(
+            err.contains("tx.inc:2: x1.k1: unknown coupled inductor x1.ls"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_k_cards_report_both_lines_in_their_instance() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("duplicate.sp");
+        for pair in ["lp LS", "Ls LP"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "transformer
+.subckt tx a b
+Kfirst Lp Ls .25
+Lp a 0 1m
+Ls b 0 4m
+Ksecond {pair} -.25
+.ends
+X1 a b tx"
+                ),
+            )?;
+            let err = load_deck(&path, &Default::default())
+                .err()
+                .unwrap_or_else(|| panic!("accepted duplicate pair {pair}"))
+                .to_string();
+            assert!(
+                err.contains("duplicate.sp:6: x1.ksecond: duplicate K pair")
+                    && err.contains("x1.lp")
+                    && err.contains("x1.ls")
+                    && err.contains("duplicate.sp:3: x1.kfirst"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn k_cards_preserve_signed_transformer_gain_across_scopes() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("transformers.sp");
+        std::fs::write(
+            &path,
+            "transformers
+Vdrive in 0 AC 1
+Rdrive in a 1
+R1 in b 1
+R2 in c 1
+R3 in d 1
+K1 lP LS -.5
+Lp a 0 1m
+Ls flat 0 4m
+.subckt tx p s gain=-1
+K1 LP ls {gain / 2}
+Lp p 0 1m
+Ls s 0 4m
+.ends
+X1 b nested tx
+X2 c positive tx gain=2
+X3 d negative tx gain=-2
+.ac lin 1 1k 1k",
+        )?;
+        let deck = load_deck(&path, &Default::default())?;
+        let circuit = deck.circuit()?;
+        let points = circuit.ac_sweep(
+            deck.ac.as_ref().unwrap(),
+            &zams_solve::linear::Backend::Auto,
+        )?;
+        let voltage = |name| points[0].x[circuit.node(name).unwrap().0];
+        // Open secondary voltage divided by primary voltage is k * sqrt(Ls/Lp).
+        for (primary, node, expected) in [
+            ("a", "flat", -1.),
+            ("b", "nested", -1.),
+            ("c", "positive", 2.),
+            ("d", "negative", -2.),
+        ] {
+            let gain = voltage(node) / voltage(primary);
+            assert!(
+                (gain.re - expected).abs() < 1e-12 && gain.im.abs() < 1e-12,
+                "{node}: {gain:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn noise_cards_preserve_native_terminals_and_frequency_bits() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("noise.sp");
+        for card in [
+            ".NOISE V(out+, ref) vIN DEC 7 1.23k 4.56meg",
+            ".noise v(out+) IBIAS LIN 1 1k 1k",
+            "noise V(out+,0) Vin oct {samples} {lo} {lo * 8}",
+        ] {
+            let text = format!(
+                "noise\n{card}\n.param samples=3 lo=0.31k\nVin ref 0 AC 1\nIbias 0 out+ 1m\nR1 out+ ref 1k"
+            );
+            std::fs::write(&path, &text)?;
+            let expected = zams_solve::parse_spice_str(&text, None)?.noise.unwrap();
+            let deck = load_deck(&path, &Default::default())?;
+            let actual = deck.noise.as_ref().unwrap();
+            assert_eq!(actual.output, expected.output);
+            assert_eq!(actual.input, expected.input);
+            let (a, b) = (actual.sweep, expected.sweep);
+            assert_eq!((a.scale, a.points), (b.scale, b.points));
+            assert_eq!(a.start.to_bits(), b.start.to_bits());
+            assert_eq!(a.stop.to_bits(), b.stop.to_bits());
+            assert!(a
+                .frequencies()?
+                .into_iter()
+                .map(f64::to_bits)
+                .eq(b.frequencies()?.into_iter().map(f64::to_bits)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn noise_card_errors_are_located_during_deck_loading() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("noise.sp");
+        for (args, reason) in [
+            ("I(Vin) Vin dec 1 1 10", "output"),
+            ("out Vin dec 1 1 10", "output"),
+            ("V() Vin dec 1 1 10", "output"),
+            ("V(,out) Vin dec 1 1 10", "output"),
+            ("V(out,) Vin dec 1 1 10", "output"),
+            ("V(out,,ref) Vin dec 1 1 10", "output"),
+            ("V(out,ref,0) Vin dec 1 1 10", "output"),
+            ("V(V(out)) Vin dec 1 1 10", "output"),
+            ("V(out)extra Vin dec 1 1 10", "output"),
+            ("V(out Vin dec 1 1 10", "output"),
+            ("V(out)", "missing input source"),
+            ("V(out) Dec 1 1 10", "missing input source"),
+            (
+                "V(out) Vmissing dec 1 1 10",
+                "unknown independent source 'vmissing'",
+            ),
+            ("V(out) R1 dec 1 1 10", "unknown independent source 'r1'"),
+            ("V(out) Vin log 1 1 10", "LIN, DEC or OCT"),
+            ("V(out) Vin dec 1 1", "start stop"),
+            ("V(out) Vin dec 0 1 10", "points per decade"),
+            ("V(out) Vin dec -2 1 10", "points per decade"),
+            ("V(out) Vin oct 1.5 1 10", "positive integer"),
+            ("V(out) Vin lin 1 0 10", "positive finite frequencies"),
+            ("V(out) Vin dec 1 -1 10", "positive finite frequencies"),
+            ("V(out) Vin dec 1 1 0", "positive finite frequencies"),
+            ("V(out) Vin dec 1 10k 1k", "stop frequency"),
+            ("V(out) Vin dec 1 1 1e999", "positive finite frequencies"),
+            ("V(out) Vin lin 2 1 1e308", "angular frequency"),
+        ] {
+            std::fs::write(
+                &path,
+                format!("noise\nVin in 0 1\nR1 in out 1k\n.noise {args}"),
+            )?;
+            let err = load_deck(&path, &Default::default())
+                .err()
+                .unwrap_or_else(|| panic!("accepted .noise {args}"))
+                .to_string();
+            assert!(
+                err.contains("noise.sp:4") && err.contains(".noise") && err.contains(reason),
+                "{args}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_noise_card_keeps_its_location_and_source_alias() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("mixed.scs");
+        let text = "simulator lang=spectre
+drive (out 0) vsource dc=1
+simulator lang=spice
+.noise V(out) Drive lin 3 1 1.0000000000000002";
+        std::fs::write(&path, text)?;
+        let deck = load_deck(&path, &Default::default())?;
+        assert_eq!(deck.noise.as_ref().unwrap().input, deck.name("drive"));
+        let err = crate::analysis::prepare_sweep(&deck, "noise", &Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mixed.scs:4") && err.contains(".noise sweep"),
+            "{err}"
+        );
+        for (bad, reason) in [
+            ("V(out,) Drive", "output"),
+            ("V(out) missing", "unknown independent source"),
+        ] {
+            std::fs::write(&path, text.replace("V(out) Drive", bad))?;
+            let err = load_deck(&path, &Default::default())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("mixed.scs:4") && err.contains(reason), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn noise_source_is_checked_in_the_selected_instance() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("cell.sp");
+        let text = "noise
+.subckt cell p
+.if 0
+.noise V(,) missing dec 0 0 0
+.else
+.noise V(p) Vref lin 1 1k 1k
+.endif
+Vref p 0 1
+.ends
+X1 out cell";
+        std::fs::write(&path, text)?;
+        let deck = load_deck(&path, &Default::default())?;
+        let card = deck.noise.as_ref().unwrap();
+        assert_eq!(card.input, "x1.vref");
+        assert_eq!(card.output.0, "out");
+        std::fs::write(&path, text.replace("Vref p", "Vother p"))?;
+        let err = load_deck(&path, &Default::default())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("cell.sp:6") && err.contains("x1.vref"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_osdi_loads_both_models_in_cli_order_before_deck_duplicates() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let mocks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
+        let build = |name: &str| -> Result<PathBuf> {
+            let path = dir.0.join(format!("{name}.osdi"));
+            assert!(std::process::Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(mocks.join(format!("mock_{name}.c")))
+                .args(["-lm", "-o"])
+                .arg(&path)
+                .status()?
+                .success());
+            Ok(path.canonicalize()?)
+        };
+        let resistor = build("resistor")?;
+        let diode = build("diode")?;
+        let file = dir.0.join("test.sp");
+        std::fs::write(
+            &file,
+            "models\npre_osdi resistor.osdi\n.model rm resistor\n.model dm diode\n\
+             V1 in 0 1\nNr in out rm\nNd out 0 dm\n.end\n",
+        )?;
+        let flags = crate::parse_flags(
+            [
+                "--osdi".into(),
+                resistor.display().to_string(),
+                "--osdi".into(),
+                format!("{},{}", diode.display(), resistor.display()),
+            ],
+            &["--osdi"],
+        )?
+        .unwrap();
+        let deck = load_deck(&file, &flags)?;
+        assert_eq!(deck.libraries, [resistor, diode.clone()]);
+        assert!(deck.circuit()?.traits().osdi);
+
+        std::fs::write(diode.with_extension("osdi.sha256"), "bad")?;
+        assert!(load_deck(&file, &flags)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("SHA-256 mismatch"));
+        Ok(())
+    }
 
     #[test]
     fn current_switch_zero_gmin_matches_explicit_teraohm() -> Result<()> {

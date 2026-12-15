@@ -166,6 +166,29 @@ impl DiodeCapacitance {
         }
     }
 
+    pub(super) fn mos_junction(
+        cj: f64,
+        pb: f64,
+        mj: f64,
+        kelvin: f64,
+        nominal: f64,
+    ) -> crate::Result<(f64, f64)> {
+        let cap = Self::new(cj, pb, mj, 0.5, 0.)?;
+        if cj == 0. || kelvin == nominal {
+            return Ok((cj, pb));
+        }
+        let scale = cap.temperature_scale(kelvin, nominal, &FoundryDiodeModel::default());
+        // Keep MOS1's built-in potential floor, then validate the scaled
+        // capacitance with the same constructor as the diode path.
+        let pb = if scale.potential <= 0. {
+            0.1
+        } else {
+            scale.potential
+        };
+        let scaled = Self::new(cj * scale.factor, pb, mj, cap.fc, cap.tt)?;
+        Ok((scaled.cjo, scaled.vj))
+    }
+
     pub(crate) fn scaled_area(self, area: f64) -> crate::Result<Self> {
         Self::new(self.cjo * area, self.vj, self.m, self.fc, self.tt)
     }
@@ -916,6 +939,11 @@ impl DeviceEval for FoundryJunction {
         let (q, c) = depletion(v, cap.cjo, cap.m, cap.vj, cap.fc);
         out.pair(i, g, q + cap.tt * i, c + cap.tt * g);
         EvalFlags::default()
+    }
+    fn dc_junctions(&self, visit: &mut dyn FnMut(Node, Node, f64, f64)) {
+        let [p, n] = self.nodes;
+        visit(p, n, self.law.isat, self.law.vt);
+        visit(p, n, self.law.isr, self.law.vtr);
     }
     fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
         let a = old[0] - old[1];

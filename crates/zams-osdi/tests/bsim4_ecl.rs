@@ -201,3 +201,24 @@ fn bsim4_ecl_gmin_stepping_and_compact_replay() -> Result<()> {
     assert_eq!(a.snapshot().prev_solve(), image.prev_solve());
     Ok(())
 }
+
+#[test]
+fn quasi_static_charge_and_tangent_do_not_depend_on_time() -> Result<()> {
+    let Some(path) = berkeley::library() else {
+        return Ok(());
+    };
+    let lib = unsafe { OsdiLibrary::load(path)? };
+    let mut device = lib.instance("bsim4_ecl")?.setup(300.15, &[0, 1, 2, 3], 4)?;
+    assert!(!device.charge_may_depend_on_time());
+    let mut sample = |v: &[f64], t| -> Result<Vec<u64>> {
+        let out = device.eval_dae_with_gmin(v, t, ANALYSIS_TRAN, 1e-12, true)?;
+        assert!(out.q.iter().any(|&v| v != 0.));
+        assert!(out.jq.iter().any(|&v| v != 0.));
+        Ok(out.q.iter().chain(out.jq).map(|v| v.to_bits()).collect())
+    };
+    let bias = [0.8, 1., 0., 0.];
+    let first = sample(&bias, 0.)?;
+    assert_ne!(first, sample(&[0., 0.4, 0.8, 0.], 1e-10)?);
+    assert_eq!(first, sample(&bias, 2e-10)?);
+    Ok(())
+}

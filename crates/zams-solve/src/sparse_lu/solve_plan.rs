@@ -31,7 +31,7 @@ impl SolvePlan {
         ends: &[usize],
         off: &[Vec<(usize, usize)>],
         perm: &[usize],
-        column: impl Fn(usize) -> super::panel::Column<'a>,
+        column: impl Fn(usize) -> super::panel::ColumnPattern<'a>,
     ) -> Self {
         let n = off.len();
         let mut ids = vec![0; n];
@@ -180,7 +180,7 @@ impl SolvePlan {
     pub(super) fn sparse_rhs(&self, lu: &HelixLu, rhs: &[f64]) -> bool {
         let limit = rhs.len() / 16;
         let mut cost = 0;
-        for (k, &i) in lu.row_perm.iter().enumerate() {
+        for (k, &i) in lu.symbolic.row_perm.iter().enumerate() {
             if rhs[i] != 0. {
                 cost += self.forward_work[k];
                 if cost >= limit {
@@ -200,20 +200,25 @@ impl SolvePlan {
                     .iter()
                     .fold(0., |sum, &(i, s)| sum + prev[i] * lu.input[s])
             };
-            let mut sums = Vec::new();
-            if lu.workers > 1 {
+            let mut storage;
+            let sums = if lu.workers > 1 && !segments.is_empty() {
+                storage = lu.segment_sums.lock().unwrap();
+                let sums = &mut *storage;
                 sums.resize(segments.len(), 0.);
-                parallel(&mut sums, lu.workers, 2, |j, sum| {
+                parallel(sums, lu.workers, 2, |j, sum| {
                     *sum = segment_sum(j);
                     Ok(())
                 })
                 .expect("BTF reduction worker failed");
-            }
+                sums.as_slice()
+            } else {
+                &[]
+            };
             let run = |batch: &Batch, mut out: &mut [f64]| {
                 for b in &batch.blocks {
                     let (x, tail) = out.split_at_mut(b.end - b.first);
                     out = tail;
-                    for (v, &i) in x.iter_mut().zip(&lu.row_perm[b.first..b.end]) {
+                    for (v, &i) in x.iter_mut().zip(&lu.symbolic.row_perm[b.first..b.end]) {
                         *v = rhs[i] * lu.row_scale[i];
                     }
                     for &(i, j, s) in &b.incoming {
@@ -300,7 +305,7 @@ impl SolvePlan {
         work: &mut [f64],
         scratch: &mut Reach,
     ) {
-        for (k, &i) in lu.row_perm.iter().enumerate() {
+        for (k, &i) in lu.symbolic.row_perm.iter().enumerate() {
             work[k] = rhs[i] * lu.row_scale[i];
             if work[k] != 0. {
                 scratch.schedule(self.forward[k]);
@@ -325,7 +330,7 @@ impl SolvePlan {
                 }
             } else {
                 let v = work[k] / c.values[c.diagonal];
-                let j = lu.perm[k];
+                let j = lu.symbolic.perm[k];
                 rhs[j] = v * lu.col_scale[j];
                 if v != 0. {
                     for (&i, &u) in c.rows[..c.diagonal].iter().zip(c.values) {
@@ -334,7 +339,7 @@ impl SolvePlan {
                             scratch.schedule(self.backward[i]);
                         }
                     }
-                    for &(i, s) in &lu.off_block[k] {
+                    for &(i, s) in &lu.symbolic.off_block[k] {
                         work[i] -= lu.input[s] * v;
                         if work[i] != 0. {
                             scratch.schedule(self.forward[i]);

@@ -11,6 +11,10 @@ pub(super) struct ScopeDepth {
 }
 
 impl ScopeDepth {
+    pub(super) fn in_block(&self) -> bool {
+        self.braces != 0
+    }
+
     pub(super) fn is_top(&self) -> bool {
         self.subckts == 0 && self.braces == 0
     }
@@ -19,10 +23,10 @@ impl ScopeDepth {
     pub(super) fn top_level(&mut self, line: &Line) -> bool {
         let top = self.is_top();
         if self.braces == 0 {
-            match split(&line.text).0.to_ascii_lowercase().as_str() {
-                "subckt" | ".subckt" => self.subckts += 1,
-                "ends" | ".ends" => self.subckts = self.subckts.saturating_sub(1),
-                _ => (),
+            if line.opens_cell() {
+                self.subckts += 1;
+            } else if line.closes_cell() {
+                self.subckts = self.subckts.saturating_sub(1);
             }
         }
         if !line.spice {
@@ -47,7 +51,8 @@ fn design_parameter(key: &str, defs: &BTreeMap<String, String>) -> Result<()> {
 pub(super) fn operating_temperature(line: &Line) -> Result<Option<String>> {
     let (cmd, args) = split(&line.text);
     if line.spice {
-        return crate::front::operating_temperature(cmd, args);
+        return crate::front::operating_temperature(cmd, args)
+            .map_err(|e| located(Some(&line.origin), e));
     }
     let (kind, params) = split(args);
     if kind == "options" {
@@ -60,6 +65,7 @@ pub(super) fn operating_temperature(line: &Line) -> Result<Option<String>> {
 
 pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
     let mut defs = BTreeMap::new();
+    let mut names = super::parameters::Spellings::default();
     let mut scope = ScopeDepth::default();
     for line in lines {
         if !scope.top_level(line) {
@@ -68,11 +74,18 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
         let (cmd, args) = split(&line.text);
         match cmd.to_ascii_lowercase().as_str() {
             _ if !line.spice && super::is_parameters(&line.text) => {
-                let words = fields(&line.text)?;
-                let params = Params::read(&words[1..])?.render(false)?;
-                defs.extend(crate::front::param_defs(&params)?);
+                let at = |e| located(Some(&line.origin), e);
+                for (name, value) in super::parameters::declaration(&line.text).map_err(at)? {
+                    names.declare(name, &line.origin)?;
+                    defs.insert(
+                        name.to_ascii_lowercase(),
+                        super::front::expression(&value).map_err(at)?,
+                    );
+                }
             }
-            ".param" if line.spice => defs.extend(crate::front::param_defs(args)?),
+            ".param" if line.spice => defs.extend(
+                crate::front::param_defs(args).map_err(|e| located(Some(&line.origin), e))?,
+            ),
             _ => {
                 if let Some(temp) = operating_temperature(line)? {
                     defs.insert("temper".into(), temp);
@@ -98,6 +111,27 @@ fn analysis(text: &str) -> Result<Option<&str>> {
         [_, _, "noise", ..] | [_, _, _, "noise", ..] => Some("noise"),
         _ => None,
     })
+}
+
+pub(super) fn header(line: &Line) -> Option<&str> {
+    let (kind, args) = split(split(&line.text).1);
+    args.strip_suffix('{')
+        .filter(|_| !line.spice && kind == "sweep")
+}
+
+pub(super) fn child_analysis(child: &Line) -> Result<&str> {
+    if header(child).is_some() {
+        return Err(format!("{}: nested sweep blocks are unsupported", child.origin).into());
+    }
+    analysis(&child.text)
+        .map_err(|e| located(Some(&child.origin), e))?
+        .filter(|_| !child.spice)
+        .ok_or_else(|| {
+            format!(
+                "{}: expected dc, dcmatch, acmatch, hbmatch, tran, ac, stb, noise, xf, pz or sp in sweep",
+                child.origin
+            ).into()
+        })
 }
 
 fn density_grid(scale: &str, density: f64, start: f64, stop: f64) -> Result<Vec<f64>> {
@@ -295,12 +329,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
     let mut scope = ScopeDepth::default();
     let mut iter = std::mem::take(lines).into_iter();
     while let Some(line) = iter.next() {
-        let (_, tail) = split(&line.text);
-        let (kind, args) = split(tail);
-        let Some(header) = args
-            .strip_suffix('{')
-            .filter(|_| !line.spice && kind == "sweep")
-        else {
+        let Some(header) = header(&line) else {
             scope.top_level(&line);
             lines.push(line);
             continue;
@@ -326,15 +355,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
             if !child.spice && child.text == "}" {
                 break;
             }
-            let name = analysis(&child.text)
-                .map_err(|e| located(Some(&child.origin), e))?
-                .filter(|_| !child.spice)
-                .ok_or_else(|| {
-                    format!(
-                        "{}: expected dc, dcmatch, acmatch, hbmatch, tran, ac, stb, noise, xf, pz or sp in sweep",
-                        child.origin
-                    )
-                })?;
+            let name = child_analysis(&child)?;
             saw_card = true;
             if wanted.is_some_and(|k| k != name) {
                 continue;

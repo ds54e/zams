@@ -8,14 +8,15 @@ pub mod ir;
 pub mod lexer;
 pub mod lint;
 pub mod parser;
+mod range;
 pub mod typed;
 
 pub use ast::{
-    AccessKind, AnalogBlock, AnalogEvent, AnalogStmt, BinaryOp, BitRange, BranchAccess,
+    AccessKind, AnalogBlock, AnalogEvent, AnalogStmt, BinaryOp, BitRange, BranchAccess, BranchDecl,
     ConnectMode, ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic, DisciplineDecl,
-    DomainKind, Expr, InstanceDecl, ModuleDecl, NatureDecl, NetDecl, NumberLiteral, NumericKind,
-    ParamDecl, PortConnection, PortDecl, PortDir, Severity, SourceFile, Span, Timescale, TopItem,
-    UnaryOp,
+    DomainKind, Expr, GenerateFor, InstanceDecl, ModuleDecl, NatureDecl, NetDecl, NumberLiteral,
+    NumericKind, ParamConstraint, ParamDecl, ParamRange, PortConnection, PortDecl, PortDir,
+    Severity, SourceFile, Span, Timescale, TopItem, UnaryOp,
 };
 pub use elab::{
     elaborate, emit_ams_toml, ElaborateOptions, ElaborationOutput, InsertedConnectModule,
@@ -24,9 +25,12 @@ pub use ir::{AnalogElement, AnalogIr};
 pub use lexer::{tokenize, Token, TokenKind};
 pub use lint::{lint_source, LintConfig};
 pub use parser::parse_vams;
+pub use typed::constant::ParameterValues;
 pub use typed::{LaplaceSite, LaplaceTolerance, TypedAnalogIr};
 
 /// Compiles the analog contributions of the selected hierarchy for native evaluation.
+/// A single argument to `V` or `I` may name a module-local `branch (p, n) b;`.
+/// Its orientation is preserved when resolving the terminals for each instance.
 /// Branch endpoints must resolve to a declared net, a connected port, or ground.
 /// An omitted return terminal, numeric zero, and the SPICE ground name `gnd`
 /// (case-insensitive) denote the reference. A child formal follows its actual
@@ -71,12 +75,14 @@ fn compile_typed(
     let mut typed = TypedAnalogIr::default();
     elab::elaborate_inner(&ast, opts, Some(&mut typed))?;
     typed.validate_voltage_branches().map_err(|d| vec![d])?;
-    typed
-        .validate_dc_feedback(external_feedback)
-        .map_err(|d| vec![d])?;
+    // A jump in an integrator input can also make its DC slope vanish.
+    // Diagnose the offending switch before analyzing the feedback loop.
     if opts.lint.strict_discontinuity {
         typed.validate_current_continuity().map_err(|d| vec![d])?;
     }
+    typed
+        .validate_dc_feedback(external_feedback)
+        .map_err(|d| vec![d])?;
     Ok(typed)
 }
 

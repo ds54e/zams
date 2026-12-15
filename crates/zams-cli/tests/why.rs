@@ -396,6 +396,43 @@ fn spectre_combined_source_follows_the_active_analysis() {
 }
 
 #[test]
+fn live_dc_runs_only_the_last_active_temperature_sweep() {
+    let f = Fixture::new("selected-temperature");
+    let deck = "selected sweep
+.param enabled=1
+V1 in 0 1
+R1 in 0 1k
+.if temper > 80
+Vhot in 0 2
+.endif";
+    for sweep in ["temp 25 85 30", "temp list 25 85"] {
+        f.write(
+            "test.sp",
+            &format!("{deck}\n.if enabled\n.dc {sweep}\n.else\n.dc V1 0 1 1\n.endif"),
+        );
+        let err = f.run(&["why", "--live"], false);
+        assert!(
+            err.contains("temp=85") && err.contains("ideal constraint conflict"),
+            "{err}"
+        );
+        f.write("test.sp", &format!("{deck}\n.dc {sweep}\n.dc V1 0 1 1"));
+        assert!(f
+            .run(&["why", "--live"], true)
+            .contains("Live Dc solve completed"));
+    }
+    // The replacement sweep must actually reach its second source bias.
+    f.write(
+        "test.sp",
+        &format!("{deck}\nRbad in in r='1k*v(in)'\n.dc temp 25 85 30\n.if enabled\n.dc V1 1 -1 -2\n.endif"),
+    );
+    let err = f.run(&["why", "--live", "--analysis", "dc"], false);
+    assert!(
+        err.contains("rbad: behavioral resistance") && !err.contains("temp="),
+        "{err}"
+    );
+}
+
+#[test]
 fn library_temperature_sweep_checks_both_axis_orders_and_locates_hot_failure() {
     let f = Fixture::new("temperature");
     f.write("test.sp", "DC sweep\n.lib cells.lib tt\n.end");

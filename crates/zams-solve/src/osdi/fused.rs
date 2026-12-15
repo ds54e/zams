@@ -7,7 +7,8 @@ use super::*;
 pub(in crate::circuit) struct Fused {
     // (row, column, frozen CSR source, CSC destination)
     conductance: Vec<(usize, usize, usize, usize)>,
-    capacitance: Vec<(usize, usize, usize, f64)>,
+    charge_slots: Vec<usize>,
+    capacitance: Vec<f64>,
     diodes: Vec<[Option<usize>; 4]>,
     // (JQ source, JR destination) in CSC order, after device reduction.
     reactive: Vec<(usize, usize)>,
@@ -28,17 +29,17 @@ impl Fused {
         map: &[usize],
         core: &Core,
         linear: &[(usize, usize, usize)],
-        charge: &[(usize, f64)],
+        rc: &RcStamp,
         diodes: &[Slots],
         prepared: &mut [PreparedDevice],
         native: Option<&Native>,
     ) -> Self {
         let conductance = linear.iter().map(|&(i, j, s)| (i, j, s, map[s])).collect();
-        let capacitance = (0..core.q.lin.dim())
-            .flat_map(|i| core.q.lin.row(i).iter().map(move |&(j, _)| (i, j)))
-            .zip(charge)
-            .map(|((i, j), &(s, c))| (i, j, map[s], c))
-            .collect();
+        // The linear matrix has one entry per coordinate. Stream its
+        // Jacobian in destination order, and its residual in CSR order.
+        let mut capacitance: Vec<_> = rc.capacitance().map(|(s, c)| (map[s], c)).collect();
+        capacitance.sort_unstable_by_key(|entry| entry.0);
+        let (charge_slots, capacitance) = capacitance.into_iter().unzip();
         let values = if diodes.is_empty() && prepared.is_empty() {
             Vec::new()
         } else {
@@ -84,6 +85,7 @@ impl Fused {
         Self {
             reactive,
             conductance,
+            charge_slots,
             capacitance,
             diodes,
             devices,
@@ -93,7 +95,7 @@ impl Fused {
 }
 
 impl Workspace {
-    pub(in crate::circuit) fn stamp_fused(
+    pub(in crate::circuit) fn stamp_fused<const JACOBIAN: bool>(
         &mut self,
         core: &Core,
         t: f64,
@@ -109,33 +111,50 @@ impl Workspace {
         let mut limited = false;
         let primitives = !plan.values.is_empty();
         if primitives {
-            plan.values.fill(0.);
+            if JACOBIAN {
+                plan.values.fill(0.);
+            }
             for &(i, j, s, dst) in &plan.conductance {
                 let g = frozen[s].1;
-                plan.values[dst] = g;
+                if JACOBIAN {
+                    plan.values[dst] = g;
+                }
                 rhs[i] -= g * x[j];
             }
             for (d, slots) in core.diodes.iter().zip(&plan.diodes) {
                 let v = voltage(x, d.p) - voltage(x, d.n);
                 let (v0, i0, g) = d.tangent(v);
                 let offset = -(i0 + g * (v - v0));
-                for (&s, gain) in slots.iter().zip([g, -g, g, -g]) {
-                    if let Some(dst) = s {
-                        plan.values[dst] += gain;
+                if JACOBIAN {
+                    for (&s, gain) in slots.iter().zip([g, -g, g, -g]) {
+                        if let Some(dst) = s {
+                            plan.values[dst] += gain;
+                        }
                     }
+                } else if !g.is_finite() {
+                    return Ok(true);
                 }
                 inject(rhs, d.p, offset);
                 inject(rhs, d.n, -offset);
             }
-            for ((dev, d), slots) in core
-                .devices
-                .iter()
-                .zip(prepared.iter_mut())
-                .zip(&plan.devices)
-            {
-                limited |= evaluate(&*dev.0, t, x, self.mode, &mut d.local, &mut d.out).limited;
-                for &(src, dst) in &slots.jac {
-                    plan.values[dst] += d.out.jf[src];
+            for (d, slots) in prepared.iter().zip(&plan.devices) {
+                limited |= d.flags.limited;
+                if JACOBIAN {
+                    for &(src, dst) in &slots.jac {
+                        plan.values[dst] += d.out.jf[src];
+                    }
+                } else if d
+                    .out
+                    .jf
+                    .iter()
+                    .chain(&d.out.f)
+                    .chain(&d.out.q)
+                    .any(|v| !v.is_finite())
+                    || d.out.jq.iter().any(|v| !(k * v).is_finite())
+                {
+                    // Local laws return derivatives even on a residual visit.
+                    // Route invalid results through full assembly and diagnostics.
+                    return Ok(true);
                 }
                 for &(src, row) in &slots.rows {
                     rhs[row] += -d.out.f[src];
@@ -149,19 +168,23 @@ impl Workspace {
                 x,
                 self.mode,
                 core.gmin,
-                true,
+                JACOBIAN,
                 arenas.unwrap(),
                 StampForm::TransientDelta(k),
             )?;
             limited |= n.limited;
             if primitives {
-                for (v, &g) in n.jr.iter_mut().zip(&plan.values) {
-                    *v += g;
+                if JACOBIAN {
+                    for (v, &g) in n.jr.iter_mut().zip(&plan.values) {
+                        *v += g;
+                    }
                 }
             } else {
                 for &(i, j, s, dst) in &plan.conductance {
                     let g = frozen[s].1;
-                    n.jr[dst] += g;
+                    if JACOBIAN {
+                        n.jr[dst] += g;
+                    }
                     rhs[i] -= g * x[j];
                 }
             }
@@ -172,18 +195,27 @@ impl Workspace {
         } else {
             &mut plan.values
         };
-        for &(i, j, dst, c) in &plan.capacitance {
-            let gain = k * c;
-            values[dst] += gain;
-            rhs[i] -= gain * x[j];
+        if !plan.capacitance.is_empty() {
+            if JACOBIAN {
+                stamp_slots(
+                    values,
+                    &plan.charge_slots,
+                    &plan.capacitance,
+                    self.workers,
+                    |v, &c| *v += k * c,
+                )?;
+            }
+            core.q.subtract_rows(x, k, rhs, self.workers)?;
         }
         // Keep the CSR addition order even when several devices share a
         // terminal. Colored OSDI stamps have already folded k*JQ into JR.
         if k != 0. {
             for (d, slots) in prepared.iter().zip(&plan.devices) {
                 if slots.charge {
-                    for &(src, dst) in &slots.jac {
-                        values[dst] += k * d.out.jq[src];
+                    if JACOBIAN {
+                        for &(src, dst) in &slots.jac {
+                            values[dst] += k * d.out.jq[src];
+                        }
                     }
                     for &(src, row) in &slots.rows {
                         rhs[row] += k * -d.out.q[src];
@@ -191,7 +223,7 @@ impl Workspace {
                 }
             }
             if let Some(n) = &mut self.native {
-                if !n.combined_jacobian {
+                if JACOBIAN && !n.combined_jacobian {
                     for &(src, dst) in &plan.reactive {
                         n.jr[dst] += k * n.jq_csc[src];
                     }

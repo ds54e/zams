@@ -1,6 +1,10 @@
-//! Serial HELIX schedule for blocks small enough to track dirty columns
-//! in one word. Flatten the symbolic panels once, preserving pivot order.
-use super::{helix::HelixLu, panel::Column};
+//! Serial HELIX schedule for factors with 16-bit slot offsets.
+//! Flatten the symbolic panels once, preserving pivot order.
+use super::{
+    helix::HelixLu,
+    panel::{Column, ColumnPattern},
+};
+use std::sync::Arc;
 
 struct Header {
     start: usize,
@@ -8,34 +12,42 @@ struct Header {
     end: usize,
     products: std::ops::Range<usize>,
     dependencies: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColumnState {
     ratio: f64,
     upper_max: f64,
 }
 
-pub(super) struct Compact {
+pub(super) struct CompactPattern {
     cols: Vec<Header>,
     rows: Vec<usize>,
     sources: Vec<usize>,
-    values: Vec<f64>,
     // Absolute slots of destination, multiplier and upper entry.
     products: Vec<[u16; 3]>,
 }
 
-impl Compact {
+pub(super) struct Compact {
+    pattern: Arc<CompactPattern>,
+    state: Vec<ColumnState>,
+    values: Vec<f64>,
+}
+
+impl CompactPattern {
     pub fn new<'a>(
         perm: &[usize],
         nnz: usize,
-        column: impl Fn(usize) -> (Column<'a>, &'a [usize]),
+        column: impl Fn(usize) -> (ColumnPattern<'a>, &'a [usize]),
     ) -> Option<Self> {
-        // At most 64² factor slots. Bound the expansion for dense updates.
-        if perm.len() > 64 || perm.is_empty() {
+        if perm.is_empty() {
             return None;
         }
         let mut cols: Vec<Header> = Vec::with_capacity(perm.len());
         let mut rows = Vec::new();
         let mut sources = Vec::new();
         let mut products = Vec::new();
-        let mut slots = [0u16; 64];
+        let mut slots = vec![0u16; perm.len()];
         for (k, &j) in perm.iter().enumerate() {
             let (c, src) = column(k);
             let start = rows.len();
@@ -43,11 +55,11 @@ impl Compact {
                 slots[row] = (start + s) as u16;
             }
             let first = products.len();
-            let mut dependencies = 1u64 << j;
+            let mut dependencies = if perm.len() <= 64 { 1u64 << j } else { 0 };
             for (d, &p) in c.rows[..c.diagonal].iter().enumerate() {
                 let pred = &cols[p];
                 let lower = pred.diag + 1..pred.end;
-                if products.len() + lower.len() > 4 * nnz {
+                if products.len() + lower.len() > 8 * nnz {
                     return None;
                 }
                 if !lower.is_empty() {
@@ -67,100 +79,132 @@ impl Compact {
                 end: rows.len(),
                 products: first..products.len(),
                 dependencies,
-                ratio: 0.,
-                upper_max: 0.,
             });
         }
         Some(Self {
             cols,
-            values: vec![0.; rows.len()],
             rows,
             sources,
             products,
         })
     }
+}
+
+impl Compact {
+    pub fn new(pattern: &Arc<CompactPattern>) -> Self {
+        Self {
+            pattern: Arc::clone(pattern),
+            state: vec![ColumnState::default(); pattern.cols.len()],
+            values: vec![0.; pattern.rows.len()],
+        }
+    }
 
     pub fn column(&self, k: usize) -> Column<'_> {
-        let c = &self.cols[k];
+        let c = &self.pattern.cols[k];
         Column {
-            rows: &self.rows[c.start..c.end],
+            rows: &self.pattern.rows[c.start..c.end],
             values: &self.values[c.start..c.end],
             diagonal: c.diag - c.start,
         }
     }
 
-    pub fn numeric(&mut self, input: &[f64], dirty: u64) -> (f64, u64) {
+    pub fn numeric(
+        &mut self,
+        input: &[f64],
+        dirty: u64,
+        perm: &[usize],
+        changed: &mut [bool],
+    ) -> (f64, u64) {
         let x = &mut self.values;
         let mut ratio = 1_f64;
         let mut updated = 0;
-        for c in &mut self.cols {
-            if c.dependencies & dirty != 0 {
+        for ((c, state), &j) in self.pattern.cols.iter().zip(&mut self.state).zip(perm) {
+            // Small systems can precompute transitive dependencies in a
+            // word. Otherwise replace each input flag in pivot order by
+            // whether its lower column can affect later updates.
+            let update = if perm.len() <= 64 {
+                c.dependencies & dirty != 0
+            } else {
+                let update = changed[j]
+                    || self.pattern.rows[c.start..c.diag]
+                        .iter()
+                        .any(|&k| changed[perm[k]]);
+                changed[j] = update && c.diag + 1 < c.end;
+                update
+            };
+            if update {
                 updated += 1;
+                if c.end == c.start + 1 {
+                    state.ratio = super::factor_singleton(
+                        &mut x[c.start],
+                        input[self.pattern.sources[c.start]],
+                    );
+                    if state.ratio == 0. {
+                        return (0., updated);
+                    }
+                    continue; // Ratio one, upper_max stays zero.
+                }
                 for (v, &s) in x[c.start..c.end]
                     .iter_mut()
-                    .zip(&self.sources[c.start..c.end])
+                    .zip(&self.pattern.sources[c.start..c.end])
                 {
                     *v = input[s];
                 }
-                for &[dst, m, u] in &self.products[c.products.clone()] {
+                for &[dst, m, u] in &self.pattern.products[c.products.clone()] {
                     x[dst as usize] -= x[m as usize] * x[u as usize];
                 }
-                let diag = x[c.diag];
-                let lower = &x[c.diag + 1..c.end];
-                let max = lower.iter().fold(diag.abs(), |a, v| a.max(v.abs()));
-                if !super::healthy(diag, max) || !x[c.start..c.end].iter().all(|v| v.is_finite()) {
+                state.upper_max = super::max_abs(0., x[c.start..c.diag].iter().copied());
+                state.ratio = super::normalize_lower(x[c.diag], &mut x[c.diag + 1..c.end]);
+                if !state.upper_max.is_finite() || state.ratio == 0. {
                     return (0., updated);
                 }
-                c.upper_max = x[c.start..c.diag].iter().fold(0_f64, |a, v| a.max(v.abs()));
-                c.ratio = diag.abs() / max;
-                for v in &mut x[c.diag + 1..c.end] {
-                    *v /= diag;
-                }
             }
-            ratio = ratio.min(c.ratio);
+            ratio = ratio.min(state.ratio);
         }
         (ratio, updated)
     }
 
     pub fn rank_warning(&self, n: usize) -> bool {
         let limit = super::pivot_warning_threshold(n);
-        self.cols
+        self.pattern
+            .cols
             .iter()
-            .any(|c| self.values[c.diag].abs() <= limit * c.upper_max)
+            .zip(&self.state)
+            .any(|(c, state)| self.values[c.diag].abs() <= limit * state.upper_max)
     }
 
     pub fn solve(&self, lu: &HelixLu, ends: &[usize], rhs: &mut [f64], work: &mut [f64]) {
-        for (v, &i) in work.iter_mut().zip(&lu.row_perm) {
+        for (v, &i) in work.iter_mut().zip(&lu.symbolic.row_perm) {
             *v = rhs[i] * lu.row_scale[i];
         }
-        // With <=64 sources a coupling row never needs segmented reduction.
+        // The schedule excludes segmented coupling rows.
         // Visit solved columns in descending order, as in SolvePlan::dense.
         for (id, &end) in ends.iter().enumerate().rev() {
             let first = if id == 0 { 0 } else { ends[id - 1] };
             for k in first..end {
                 let v = work[k];
                 if v != 0. {
-                    let c = &self.cols[k];
+                    let c = &self.pattern.cols[k];
                     for s in c.diag + 1..c.end {
-                        work[self.rows[s]] -= self.values[s] * v;
+                        work[self.pattern.rows[s]] -= self.values[s] * v;
                     }
                 }
             }
             for k in (first..end).rev() {
-                let c = &self.cols[k];
+                let c = &self.pattern.cols[k];
                 let v = work[k] / self.values[c.diag];
                 work[k] = v;
                 if v != 0. {
                     for s in c.start..c.diag {
-                        work[self.rows[s]] -= self.values[s] * v;
+                        work[self.pattern.rows[s]] -= self.values[s] * v;
                     }
-                    for &(i, s) in &lu.off_block[k] {
+                    for &(i, s) in &lu.symbolic.off_block[k] {
                         work[i] -= lu.input[s] * v;
                     }
                 }
             }
         }
-        for (&j, &v) in lu.perm.iter().zip(work.iter()) {
+        for (&j, &v) in lu.symbolic.perm.iter().zip(work.iter()) {
             rhs[j] = v * lu.col_scale[j];
         }
     }

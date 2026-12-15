@@ -151,3 +151,34 @@ fn early_floor_preserves_forward_transport_and_its_tangent() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn substrate_capacitance_follows_bjt_geometry_and_polarity() -> Result<()> {
+    // ngspice-47, 1 V substrate excitation at 1 MHz and -VJS DC bias.
+    // The default lateral PNP and vertical NPN both see reverse bias.
+    for (kind, subs, terminal, current) in [
+        ("pnp", "", 1, 4.442883e-6),
+        ("pnp", "subs=-1", 1, 4.442883e-6),
+        ("pnp", "subs=1", 0, 9.424778e-6),
+        ("npn", "", 0, 4.442883e-6),
+        ("npn", "subs=-1", 1, 9.424778e-6),
+    ] {
+        let deck = format!("* substrate\nVc c 0 0\nVb b 0 0\nVs s 0 -.75 AC 1\nQ1 c b 0 s q\n.model q {kind}(cjs=1p vjs=.75 mjs=.5 {subs})");
+        let c = spice(&deck)?;
+        let branches = ["vc", "vb", "vs"].map(|name| c.branch(name).unwrap().0);
+        let run = |workers| {
+            c.map_ac_frequencies(&[1e6], None, workers, &Backend::Auto, |p| {
+                branches.map(|i| p.x[i].im)
+            })
+        };
+        let actual = run(1)?[0];
+        assert_eq!(actual.map(f64::to_bits), run(20)?[0].map(f64::to_bits));
+        assert!(
+            (actual[terminal] - current).abs() < 1e-12,
+            "{kind} {subs} {actual:?}"
+        );
+        assert_eq!(actual[1 - terminal], 0.);
+        assert!((actual[2] + current).abs() < 1e-12);
+    }
+    Ok(())
+}

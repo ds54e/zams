@@ -175,8 +175,10 @@ impl AnalyticWaveform {
 
     pub(crate) fn scale_drive(&mut self, gain: f64) -> bool {
         if let Shape::Sin { amplitude, .. } = &mut self.shape {
+            // Report a scalable drive even when removing it to find the bias.
+            let driven = *amplitude != 0.;
             *amplitude *= gain;
-            return *amplitude != 0.;
+            return driven;
         }
         false
     }
@@ -381,6 +383,15 @@ impl AnalyticWaveform {
 
     pub(crate) fn breaks(&self) -> &[f64] {
         &self.delays
+    }
+
+    // AM and SFFM are zero before TD, even for a nonzero starting phase.
+    pub(crate) fn onset_jump(&self) -> Option<f64> {
+        let td = self.delays[0];
+        (td > 0.
+            && matches!(self.shape, Shape::Am { .. } | Shape::Sffm { .. })
+            && self.sample(td).0 != 0.)
+            .then_some(td)
     }
 
     // The slope at a corner is the right-hand derivative, as for PWL.

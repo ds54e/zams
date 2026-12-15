@@ -248,7 +248,7 @@ impl Circuit {
         parts.route_rows(self);
         Ok(DcMismatchDerivative {
             nominal,
-            derivative: parts.dc_derivatives(lambda)[0],
+            derivative: parts.dc_derivatives(lambda)?[0],
         })
     }
 
@@ -313,7 +313,8 @@ impl Circuit {
             }
         });
         let parts = self.collect_partials(bias, false, devices)?;
-        for ((name, nominal), derivative) in parts.labels.iter().zip(parts.dc_derivatives(lambda)) {
+        for ((name, nominal), derivative) in parts.labels.iter().zip(parts.dc_derivatives(lambda)?)
+        {
             record(
                 name.to_ascii_lowercase(),
                 DcMismatchDerivative {

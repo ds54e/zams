@@ -1,7 +1,8 @@
 //! Lowered Analog IR ready for `zams-solve` or OpenVAF `.va` emission.
 
 use crate::ast::*;
-use crate::typed::constant::{fold_constant, Number, Parameters};
+use crate::typed::arity;
+use crate::typed::constant::{check_constant, fold_constant, Number, Parameters};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -16,12 +17,15 @@ pub struct AnalogIr {
     pub params: BTreeMap<String, f64>,
     /// Symbolic parameter and localparam declarations in dependency order.
     pub parameter_declarations: Vec<String>,
+    /// Flattened branch identifiers and their oriented terminal pairs.
+    pub branches: BTreeMap<String, (String, String)>,
     pub elements: Vec<AnalogElement>,
 }
 
 /// Individual lowered analog primitive or behavioral contribution.
 /// Numeric primitive fields describe the default operating point. The symbolic
 /// RHS retains parameter dependencies for compilation with model overrides.
+/// A named contribution retains both its branch identity and physical terminals.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalogElement {
     Conditional {
@@ -31,6 +35,7 @@ pub enum AnalogElement {
     },
     Resistor {
         instance: String,
+        branch: Option<String>,
         p: String,
         n: String,
         rhs: String,
@@ -38,6 +43,7 @@ pub enum AnalogElement {
     },
     Capacitor {
         instance: String,
+        branch: Option<String>,
         p: String,
         n: String,
         rhs: String,
@@ -45,6 +51,7 @@ pub enum AnalogElement {
     },
     VoltageSource {
         instance: String,
+        branch: Option<String>,
         p: String,
         n: String,
         rhs: String,
@@ -52,6 +59,7 @@ pub enum AnalogElement {
     },
     CurrentSource {
         instance: String,
+        branch: Option<String>,
         p: String,
         n: String,
         rhs: String,
@@ -59,6 +67,7 @@ pub enum AnalogElement {
     },
     Ddt {
         instance: String,
+        branch: Option<String>,
         p: String,
         n: String,
         rhs: String,
@@ -83,6 +92,7 @@ pub enum AnalogElement {
     },
     Transition {
         instance: String,
+        branch: Option<String>,
         p: String,
         n: String,
         target: String,
@@ -94,6 +104,7 @@ pub enum AnalogElement {
     BehavioralContrib {
         instance: String,
         kind: AccessKind,
+        branch: Option<String>,
         p: String,
         n: String,
         rhs: String,
@@ -119,6 +130,23 @@ impl AnalogIr {
         if !self.internal_nodes.is_empty() {
             let _ = writeln!(out, "  electrical {};", self.internal_nodes.join(", "));
         }
+        for (name, (p, n)) in &self.branches {
+            // An external short fixes the voltage but leaves the named current
+            // observable. OpenVAF needs both endpoints explicit in this case.
+            let terminals = match branch_terminals(p, n, None) {
+                Some((terminals, _)) => terminals,
+                None if p == "0" => {
+                    // OpenVAF requires node identifiers in a branch declaration.
+                    // '$t' is reserved by the instance path escaping scheme.
+                    let node = format!("{name}$tie");
+                    let _ = writeln!(out, "  electrical {node};");
+                    let _ = writeln!(out, "  ground {node};");
+                    format!("{node}, {node}")
+                }
+                None => format!("{p}, {n}"),
+            };
+            let _ = writeln!(out, "  branch ({terminals}) {name};");
+        }
         for declaration in &self.parameter_declarations {
             let _ = writeln!(out, "  {declaration}");
         }
@@ -132,7 +160,10 @@ impl AnalogIr {
 
 // Verilog-A uses an omitted negative terminal for the reference. Reversing
 // a branch negates both reads and contributions, including voltage sources.
-fn branch_terminals(p: &str, n: &str) -> Option<(String, bool)> {
+fn branch_terminals(p: &str, n: &str, name: Option<&str>) -> Option<(String, bool)> {
+    if let Some(name) = name {
+        return Some((name.to_owned(), p == "0" && n != "0"));
+    }
     match (p, n) {
         _ if p == n => None,
         ("0", _) => Some((n.to_owned(), true)),
@@ -141,23 +172,17 @@ fn branch_terminals(p: &str, n: &str) -> Option<(String, bool)> {
     }
 }
 
-fn access(kind: AccessKind) -> &'static str {
-    match kind {
-        AccessKind::Voltage => "V",
-        AccessKind::Current => "I",
-    }
-}
-
 fn emit_contribution(
     out: &mut String,
     indent: &str,
     kind: AccessKind,
+    branch: Option<&str>,
     p: &str,
     n: &str,
     rhs: &str,
 ) {
-    if let Some((terminals, reversed)) = branch_terminals(p, n) {
-        let acc = access(kind);
+    if let Some((terminals, reversed)) = branch_terminals(p, n, branch) {
+        let acc = kind.accessor();
         if reversed {
             let _ = writeln!(out, "{indent}{acc}({terminals}) <+ -({rhs});");
         } else {
@@ -183,20 +208,53 @@ fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
                 }
                 let _ = writeln!(out, "{indent}end");
             }
-            AnalogElement::Resistor { p, n, rhs, .. }
-            | AnalogElement::Capacitor { p, n, rhs, .. }
-            | AnalogElement::CurrentSource { p, n, rhs, .. }
-            | AnalogElement::Ddt { p, n, rhs, .. } => {
-                emit_contribution(out, &indent, AccessKind::Current, p, n, rhs);
+            AnalogElement::Resistor {
+                branch, p, n, rhs, ..
             }
-            AnalogElement::VoltageSource { p, n, rhs, .. }
-            | AnalogElement::Transition { p, n, rhs, .. } => {
-                emit_contribution(out, &indent, AccessKind::Voltage, p, n, rhs);
+            | AnalogElement::Capacitor {
+                branch, p, n, rhs, ..
+            }
+            | AnalogElement::CurrentSource {
+                branch, p, n, rhs, ..
+            }
+            | AnalogElement::Ddt {
+                branch, p, n, rhs, ..
+            } => {
+                emit_contribution(
+                    out,
+                    &indent,
+                    AccessKind::Current,
+                    branch.as_deref(),
+                    p,
+                    n,
+                    rhs,
+                );
+            }
+            AnalogElement::VoltageSource {
+                branch, p, n, rhs, ..
+            }
+            | AnalogElement::Transition {
+                branch, p, n, rhs, ..
+            } => {
+                emit_contribution(
+                    out,
+                    &indent,
+                    AccessKind::Voltage,
+                    branch.as_deref(),
+                    p,
+                    n,
+                    rhs,
+                );
             }
             AnalogElement::BehavioralContrib {
-                kind, p, n, rhs, ..
+                kind,
+                branch,
+                p,
+                n,
+                rhs,
+                ..
             } => {
-                emit_contribution(out, &indent, *kind, p, n, rhs);
+                emit_contribution(out, &indent, *kind, branch.as_deref(), p, n, rhs);
             }
             AnalogElement::CrossEvent {
                 expr, arguments, ..
@@ -222,7 +280,10 @@ fn emit_event(out: &mut String, indent: &str, name: &str, expr: &str, arguments:
 
 #[derive(Clone, Copy)]
 pub(crate) struct EmitScope<'a> {
+    pub conditional: bool,
     pub prefix: &'a str,
+    pub instance: &'a str,
+    pub genvar: Option<&'a str>,
     pub params: &'a Parameters,
     pub nature_tolerances: &'a BTreeMap<String, Option<f64>>,
 }
@@ -253,24 +314,30 @@ pub(crate) fn map_node(
     }
 }
 
+pub(crate) struct ResolvedBranch {
+    pub p: String,
+    pub n: String,
+    pub name: Option<String>,
+}
+
 pub(crate) fn lower_stmt(
     scope: EmitScope<'_>,
     stmt: &AnalogStmt,
-    resolve: &crate::elab::NodeResolver<'_>,
+    resolve: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     nodes: &mut BTreeSet<String>,
     elements: &mut Vec<AnalogElement>,
 ) -> Result<(), Diagnostic> {
-    let (inst_prefix, params) = (scope.prefix, scope.params);
+    let (inst_prefix, params) = (scope.instance, scope.params);
     let mut node = |branch: &BranchAccess| {
-        let (p, n) = branch.resolved_nodes(resolve)?;
-        if p != n {
-            for name in [&p, &n] {
+        let resolved = resolve(branch)?;
+        if resolved.p != resolved.n || resolved.name.is_some() {
+            for name in [&resolved.p, &resolved.n] {
                 if name != "0" {
                     nodes.insert(name.clone());
                 }
             }
         }
-        Ok((p, n))
+        Ok(resolved)
     };
     match stmt {
         AnalogStmt::Block { stmts, .. } => {
@@ -279,6 +346,7 @@ pub(crate) fn lower_stmt(
             }
         }
         AnalogStmt::Event { event, body, .. } => {
+            let values = event.resolve_arguments(Some(params))?;
             let arguments = |args: &[Option<&Expr>]| {
                 args.iter()
                     .flatten()
@@ -297,14 +365,14 @@ pub(crate) fn lower_stmt(
                     AnalogElement::CrossEvent {
                         instance: inst_prefix.to_string(),
                         expr: format_expr(expr, &mut node, scope)?,
-                        dir: resolve_direction(dir.as_deref(), params)?,
+                        dir: values.dir,
                         arguments: arguments(&[
                             dir.as_deref(),
                             time_tol.as_ref(),
                             expr_tol.as_ref(),
                         ])?,
-                        time_tol: constant_arg(time_tol.as_ref(), params, "time_tol")?,
-                        expr_tol: constant_arg(expr_tol.as_ref(), params, "expr_tol")?,
+                        time_tol: values.time_tol,
+                        expr_tol: values.expr_tol,
                     }
                 }
                 AnalogEvent::Above {
@@ -318,8 +386,8 @@ pub(crate) fn lower_stmt(
                         arguments: arguments(&[time_tol.as_ref(), expr_tol.as_ref()])?,
                         instance: inst_prefix.to_string(),
                         expr: format_expr(expr, &mut node, scope)?,
-                        time_tol: constant_arg(time_tol.as_ref(), params, "time_tol")?,
-                        expr_tol: constant_arg(expr_tol.as_ref(), params, "expr_tol")?,
+                        time_tol: values.time_tol,
+                        expr_tol: values.expr_tol,
                     }
                 }
                 AnalogEvent::Timer { span, .. } => return Err(unsupported_event("timer", *span)),
@@ -337,6 +405,7 @@ pub(crate) fn lower_stmt(
             ..
         } => {
             let condition = format_expr(cond, &mut node, scope)?;
+            let scope = scope.guarded_by(cond);
             let mut yes = Vec::new();
             let mut no = Vec::new();
             lower_stmt(scope, then_branch, resolve, nodes, &mut yes)?;
@@ -350,8 +419,8 @@ pub(crate) fn lower_stmt(
             });
         }
         AnalogStmt::Contribute { lhs, rhs, .. } => {
-            let (p, n) = node(lhs)?;
-            if p == n {
+            let target = node(lhs)?;
+            if target.p == target.n {
                 crate::elab::check_shorted_branch(lhs, rhs, params)?;
                 if lhs.kind == AccessKind::Voltage {
                     return Ok(());
@@ -363,8 +432,9 @@ pub(crate) fn lower_stmt(
                     let (delay, tr, tf) = transition_timing(args, *span, params)?;
                     elements.push(AnalogElement::Transition {
                         instance: inst_prefix.to_string(),
-                        p,
-                        n,
+                        branch: target.name,
+                        p: target.p,
+                        n: target.n,
                         rhs: rendered,
                         target: format_expr(&args[0], &mut node, scope)?,
                         delay,
@@ -378,7 +448,7 @@ pub(crate) fn lower_stmt(
             if let Some(elem) = try_lower_primitive(
                 inst_prefix,
                 lhs.kind,
-                (&p, &n),
+                &target,
                 rhs,
                 &rendered,
                 &mut node,
@@ -389,8 +459,9 @@ pub(crate) fn lower_stmt(
                 elements.push(AnalogElement::BehavioralContrib {
                     instance: inst_prefix.to_string(),
                     kind: lhs.kind,
-                    p,
-                    n,
+                    branch: target.name,
+                    p: target.p,
+                    n: target.n,
                     rhs: rendered,
                 });
             }
@@ -407,6 +478,62 @@ pub(crate) fn lower_stmt(
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct EventValues {
+    dir: i32,
+    time_tol: Option<f64>,
+    expr_tol: Option<f64>,
+}
+
+impl AnalogEvent {
+    /// Check self-contained arguments while parsing. Expressions that depend
+    /// on parameters or genvars must wait for the actual instance bindings.
+    pub(crate) fn resolve_arguments(
+        &self,
+        params: Option<&Parameters>,
+    ) -> Result<EventValues, Diagnostic> {
+        let empty = Parameters::new();
+        let available = |e: &&Expr| params.is_some() || check_constant(e, &empty).is_ok();
+        let params = params.unwrap_or(&empty);
+        let (name, dir, time_tol, expr_tol) = match self {
+            Self::Cross {
+                dir,
+                time_tol,
+                expr_tol,
+                ..
+            } => ("cross", dir.as_deref(), time_tol, expr_tol),
+            Self::Above {
+                time_tol, expr_tol, ..
+            } => ("above", None, time_tol, expr_tol),
+            Self::Timer { period, .. } => {
+                if let Some(e) = period.as_ref().filter(available) {
+                    check_constant_bound(
+                        e,
+                        params,
+                        "timer period must be a finite positive constant",
+                        |v| v > 0.,
+                    )?;
+                }
+                return Ok(EventValues::default());
+            }
+            Self::InitialStep(_) | Self::FinalStep(_) => return Ok(EventValues::default()),
+        };
+        Ok(EventValues {
+            dir: resolve_direction(dir.filter(available), params)?,
+            time_tol: constant_arg(
+                time_tol.as_ref().filter(available),
+                params,
+                format_args!("{name} time_tol"),
+            )?,
+            expr_tol: constant_arg(
+                expr_tol.as_ref().filter(available),
+                params,
+                format_args!("{name} expr_tol"),
+            )?,
+        })
+    }
+}
+
 fn check_event_body(body: &AnalogStmt, span: Span) -> Result<(), Diagnostic> {
     match body {
         AnalogStmt::Empty(_) => Ok(()),
@@ -419,26 +546,41 @@ fn check_event_body(body: &AnalogStmt, span: Span) -> Result<(), Diagnostic> {
     }
 }
 
+impl crate::ParameterValues {
+    pub fn cross_direction(&self, expr: Option<&Expr>) -> Result<i32, Diagnostic> {
+        resolve_direction(expr, &self.0)
+    }
+
+    pub fn event_tolerance(&self, expr: Option<&Expr>, name: &str) -> Result<f64, Diagnostic> {
+        Ok(constant_arg(expr, &self.0, name)?.unwrap_or(0.))
+    }
+
+    pub fn transition_timing(
+        &self,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<(f64, f64, f64), Diagnostic> {
+        transition_timing(args, span, &self.0)
+    }
+}
+
 fn constant_arg(
     expr: Option<&Expr>,
     params: &Parameters,
-    name: &str,
+    name: impl std::fmt::Display,
 ) -> Result<Option<f64>, Diagnostic> {
-    expr.map(|e| {
-        eval_with_params(e, params)
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| {
-                Diagnostic::error(
-                    "VAMS-ELAB007",
-                    e.span(),
-                    format!("{name} must be a finite constant"),
-                )
-            })
-    })
-    .transpose()
+    let Some(e) = expr else { return Ok(None) };
+    let requirement = || format!("{name} must be a finite nonnegative constant");
+    let value = fold_constant(e, params)
+        .map_err(|err| err.diagnostic("VAMS-ELAB007", requirement()))?
+        .value;
+    if value < 0. {
+        return Err(Diagnostic::error("VAMS-ELAB007", e.span(), requirement()));
+    }
+    Ok(Some(value))
 }
 
-fn transition_timing(
+pub(crate) fn transition_timing(
     args: &[Expr],
     span: Span,
     params: &Parameters,
@@ -447,13 +589,66 @@ fn transition_timing(
         return Err(Diagnostic::error(
             "VAMS-ELAB007",
             span,
-            "expected transition(target[, delay, rise, fall])",
+            arity(
+                "transition(target [, delay [, rise [, fall]]])",
+                "one to four arguments",
+                args.len(),
+            ),
         ));
     }
     let delay = constant_arg(args.get(1), params, "transition delay")?.unwrap_or(0.);
     let rise = constant_arg(args.get(2), params, "transition rise")?.unwrap_or(1e-12);
     let fall = constant_arg(args.get(3), params, "transition fall")?.unwrap_or(rise);
     Ok((delay, rise, fall))
+}
+
+fn check_constant_bound(
+    expr: &Expr,
+    params: &Parameters,
+    requirement: &str,
+    valid: impl FnOnce(f64) -> bool,
+) -> Result<(), Diagnostic> {
+    let number =
+        fold_constant(expr, params).map_err(|err| err.diagnostic("VAMS-ELAB007", requirement))?;
+    if !valid(number.value) {
+        return Err(Diagnostic::error("VAMS-ELAB007", expr.span(), requirement));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_slew(
+    args: &[Expr],
+    span: Span,
+    params: &Parameters,
+) -> Result<(), Diagnostic> {
+    if !(1..=3).contains(&args.len()) {
+        return Err(Diagnostic::error(
+            "VAMS-ELAB007",
+            span,
+            arity(
+                "slew(expr [, max_pos_slew_rate [, max_neg_slew_rate]])",
+                "one to three arguments",
+                args.len(),
+            ),
+        ));
+    }
+    if let Some(rise) = args.get(1) {
+        check_constant_bound(
+            rise,
+            params,
+            "slew rise rate must be a finite positive constant",
+            |v| v > 0.,
+        )?;
+    }
+    if let Some(fall) = args.get(2) {
+        check_constant_bound(
+            fall,
+            params,
+            "slew fall rate must be a finite negative constant",
+            |v| v < 0.,
+        )?;
+    }
+    Ok(())
 }
 
 /// Resolve a cross direction in the parameter environment of its module.
@@ -469,15 +664,15 @@ fn resolve_direction<T: Copy + Into<Number>>(
     params: &BTreeMap<String, T>,
 ) -> Result<i32, Diagnostic> {
     let Some(e) = expr else { return Ok(0) };
-    match eval_with_params(e, params) {
-        Some(-1.) => Ok(-1),
-        Some(0.) => Ok(0),
-        Some(1.) => Ok(1),
-        _ => Err(Diagnostic::error(
-            "VAMS-ELAB007",
-            e.span(),
-            "cross direction must be a constant -1, 0, or +1",
-        )),
+    let requirement = "cross direction must be a constant -1, 0, or +1";
+    match fold_constant(e, params)
+        .map_err(|err| err.diagnostic("VAMS-ELAB007", requirement))?
+        .value
+    {
+        -1. => Ok(-1),
+        0. => Ok(0),
+        1. => Ok(1),
+        _ => Err(Diagnostic::error("VAMS-ELAB007", e.span(), requirement)),
     }
 }
 
@@ -492,27 +687,30 @@ fn unsupported_event(name: &str, span: Span) -> Diagnostic {
 fn try_lower_primitive(
     inst: &str,
     kind: AccessKind,
-    (p, n): (&str, &str),
+    target: &ResolvedBranch,
     rhs: &Expr,
     rendered: &str,
-    node: &mut impl FnMut(&BranchAccess) -> Result<(String, String), Diagnostic>,
+    node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     params: &Parameters,
 ) -> Option<AnalogElement> {
+    let ResolvedBranch { p, n, name } = target;
     // Constant voltage / current source
     if let Some(val) = eval_with_params(rhs, params) {
         return Some(match kind {
             AccessKind::Voltage => AnalogElement::VoltageSource {
                 instance: inst.to_string(),
                 rhs: rendered.to_owned(),
-                p: p.to_string(),
-                n: n.to_string(),
+                branch: name.clone(),
+                p: p.clone(),
+                n: n.clone(),
                 voltage: val,
             },
             AccessKind::Current => AnalogElement::CurrentSource {
                 instance: inst.to_string(),
                 rhs: rendered.to_owned(),
-                p: p.to_string(),
-                n: n.to_string(),
+                branch: name.clone(),
+                p: p.clone(),
+                n: n.clone(),
                 current: val,
             },
         });
@@ -529,13 +727,14 @@ fn try_lower_primitive(
         {
             if let (Expr::Branch(b), Some(r)) = (num.as_ref(), eval_with_params(den, params)) {
                 if b.kind == AccessKind::Voltage && r > 0.0 {
-                    let (bp, bn) = node(b).ok()?;
-                    if bp == p && bn == n {
+                    let sense = node(b).ok()?;
+                    if sense.p == *p && sense.n == *n {
                         return Some(AnalogElement::Resistor {
                             instance: inst.to_string(),
                             rhs: rendered.to_owned(),
-                            p: p.to_string(),
-                            n: n.to_string(),
+                            branch: name.clone(),
+                            p: p.clone(),
+                            n: n.clone(),
                             resistance: r,
                         });
                     }
@@ -543,52 +742,86 @@ fn try_lower_primitive(
             }
         }
 
-        // I(p,n) <+ C * ddt(V(p,n))  => Capacitor or general Ddt
-        if let Expr::Binary {
-            op: BinaryOp::Mul,
-            lhs,
-            rhs,
-            ..
-        } = rhs
-        {
-            let (coeff, call) = if let Some(c) = eval_with_params(lhs, params) {
-                (Some(c), rhs.as_ref())
-            } else if let Some(c) = eval_with_params(rhs, params) {
-                (Some(c), lhs.as_ref())
-            } else {
-                (None, rhs.as_ref())
-            };
-            if let (Some(c), Expr::Call { name, args, .. }) = (coeff, call) {
-                if name == "ddt" && args.len() == 1 {
-                    if let Expr::Branch(b) = &args[0] {
-                        if b.kind == AccessKind::Voltage {
-                            let (bp, bn) = node(b).ok()?;
-                            if bp == p && bn == n {
-                                return Some(AnalogElement::Capacitor {
-                                    instance: inst.to_string(),
-                                    rhs: rendered.to_owned(),
-                                    p: p.to_string(),
-                                    n: n.to_string(),
-                                    capacitance: c,
-                                });
-                            }
-                            return Some(AnalogElement::Ddt {
-                                instance: inst.to_string(),
-                                rhs: rendered.to_owned(),
-                                p: p.to_string(),
-                                n: n.to_string(),
-                                gain: c,
-                                arg_p: bp,
-                                arg_n: bn,
-                            });
-                        }
-                    }
-                }
-            }
+        // Keep the original expression (including an explicit tolerance) for
+        // emission. Only a positive, same-branch gain is a passive capacitor.
+        let (gain, voltage) = scaled_ddt(rhs, params)?;
+        let sense = node(voltage).ok()?;
+        if sense.p == *p && sense.n == *n && gain > 0. {
+            return Some(AnalogElement::Capacitor {
+                instance: inst.to_string(),
+                rhs: rendered.to_owned(),
+                branch: name.clone(),
+                p: p.clone(),
+                n: n.clone(),
+                capacitance: gain,
+            });
         }
+        return Some(AnalogElement::Ddt {
+            instance: inst.to_string(),
+            rhs: rendered.to_owned(),
+            branch: name.clone(),
+            p: p.clone(),
+            n: n.clone(),
+            gain,
+            arg_p: sense.p,
+            arg_n: sense.n,
+        });
     }
 
     None
+}
+
+// A derivative is real even when all factors are integer parameters. Fold
+// each parameter subtree independently, preserving integer division within it.
+fn scaled_ddt<'a>(mut expr: &'a Expr, params: &Parameters) -> Option<(f64, &'a BranchAccess)> {
+    let mut gain = 1.0_f64;
+    loop {
+        match expr {
+            Expr::Unary {
+                op: UnaryOp::Pos,
+                expr: inner,
+                ..
+            } => expr = inner,
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+                ..
+            } => {
+                gain = -gain;
+                expr = inner;
+            }
+            Expr::Binary {
+                op: BinaryOp::Mul,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if let Some(k) = eval_with_params(lhs, params) {
+                    gain *= k;
+                    expr = rhs;
+                } else {
+                    gain *= eval_with_params(rhs, params)?;
+                    expr = lhs;
+                }
+            }
+            Expr::Binary {
+                op: BinaryOp::Div,
+                lhs,
+                rhs,
+                ..
+            } => {
+                gain /= eval_with_params(rhs, params)?;
+                expr = lhs;
+            }
+            Expr::Call { name, args, .. } if name == "ddt" => {
+                let Expr::Branch(b) = args.first()? else {
+                    return None;
+                };
+                return (b.kind == AccessKind::Voltage && gain.is_finite()).then_some((gain, b));
+            }
+            _ => return None,
+        }
+    }
 }
 
 pub(crate) fn eval_with_params<T: Copy + Into<Number>>(
@@ -599,18 +832,36 @@ pub(crate) fn eval_with_params<T: Copy + Into<Number>>(
 }
 
 impl EmitScope<'_> {
+    fn guarded_by(self, test: &Expr) -> Self {
+        Self {
+            conditional: self.conditional || check_constant(test, self.params).is_err(),
+            ..self
+        }
+    }
+
     fn validate_call(
         self,
         name: &str,
         args: &[Expr],
         span: Span,
     ) -> Result<Option<crate::LaplaceTolerance>, Diagnostic> {
+        if self.conditional && crate::typed::is_stateful(name) {
+            return Err(Diagnostic::error(
+                "VAMS-ELAB007",
+                span,
+                format!("{name} inside a runtime conditional branch is unsupported"),
+            ));
+        }
         let params = self.params;
         let mut tolerance = None;
+        let wrong_arity = |signature, expected| {
+            Diagnostic::error("VAMS-ELAB007", span, arity(signature, expected, args.len()))
+        };
         match (name, args) {
             ("transition", _) => {
                 transition_timing(args, span, params)?;
             }
+            ("slew", _) => validate_slew(args, span, params)?,
             ("absdelay", _) => match args {
                 [_, td] => {
                     crate::typed::delay_duration(td, params)?;
@@ -618,7 +869,9 @@ impl EmitScope<'_> {
                 [_, td, max] => {
                     let limit = crate::typed::delay_duration(max, params)?;
                     // The three-argument form also permits a varying delay.
-                    if eval_with_params(td, params).is_some_and(|v| v < 0. || v > limit) {
+                    if check_constant(td, params).is_ok()
+                        && crate::typed::delay_duration(td, params)? > limit
+                    {
                         return Err(Diagnostic::error(
                             "VAMS-ELAB007",
                             td.span(),
@@ -627,27 +880,21 @@ impl EmitScope<'_> {
                     }
                 }
                 _ => {
-                    return Err(Diagnostic::error(
-                        "VAMS-ELAB007",
-                        span,
-                        "expected absdelay(input, td [, maxdelay])",
+                    return Err(wrong_arity(
+                        "absdelay(input, td [, maxdelay])",
+                        "two or three arguments",
                     ))
                 }
             },
             // Verilog-A also accepts tolerance, initial condition and reset
             // arguments that the native scalar evaluator cannot bind.
             ("ddt", _) if !(1..=2).contains(&args.len()) => {
-                return Err(Diagnostic::error(
-                    "VAMS-ELAB007",
-                    span,
-                    "expected ddt(input [, abstol])",
-                ))
+                return Err(wrong_arity("ddt(input [, abstol])", "one or two arguments"))
             }
             ("idt", _) if !(1..=4).contains(&args.len()) => {
-                return Err(Diagnostic::error(
-                    "VAMS-ELAB007",
-                    span,
-                    "expected idt(input [, initial_condition [, assert [, abstol]]])",
+                return Err(wrong_arity(
+                    "idt(input [, initial_condition [, assert [, abstol]]])",
+                    "one to four arguments",
                 ))
             }
             ("ddt", [_, tol]) | ("idt", [_, _, _, tol]) => {
@@ -657,6 +904,24 @@ impl EmitScope<'_> {
                     params,
                     self.nature_tolerances,
                 )?);
+            }
+            ("white_noise" | "flicker_noise", _) => {
+                crate::typed::noise_arguments(name, args, span)?;
+            }
+            ("ddx", [_, Expr::Branch(_)]) => {}
+            ("ddx", [_, variable]) => {
+                return Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    variable.span(),
+                    "ddx variable must be a branch access",
+                ));
+            }
+            ("ddx", _) => return Err(wrong_arity("ddx(expr, branch)", "two arguments")),
+            _ if args.len() != 1 && crate::typed::is_unary_math(name) => {
+                return Err(wrong_arity(name, "one argument"));
+            }
+            ("pow", _) if args.len() != 2 => {
+                return Err(wrong_arity(name, "two arguments"));
             }
             _ if crate::typed::is_laplace(name) => {
                 tolerance = crate::typed::resolve_laplace(
@@ -690,7 +955,7 @@ impl EmitScope<'_> {
 
 fn format_expr(
     expr: &Expr,
-    node: &mut impl FnMut(&BranchAccess) -> Result<(String, String), Diagnostic>,
+    node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     scope: EmitScope<'_>,
 ) -> Result<String, Diagnostic> {
     let (inst, params) = (scope.prefix, scope.params);
@@ -704,20 +969,31 @@ fn format_expr(
         }
         Expr::Number(n, literal) if literal.kind == NumericKind::Integer => format!("{n}"),
         Expr::Number(n, _) => format!("{n:e}"),
-        Expr::StringLit(s, _) => format!("\"{s}\""),
-        Expr::Ident(s, _) if !inst.is_empty() && params.contains_key(s) => qualified(inst, s),
-        Expr::Ident(s, _) if params.contains_key(s) || s.starts_with('$') => s.clone(),
-        Expr::Ident(s, span) => {
-            return Err(Diagnostic::error(
-                "VAMS-ELAB007",
-                *span,
-                format!("unresolved parameter '{s}'"),
-            ))
-        }
+        Expr::StringLit(s, _) => format!("{s:?}"),
+        Expr::Ident(s, span) => match params.get(s) {
+            Some(index) if scope.genvar == Some(s) => {
+                // Keep a surrounding unary minus from turning -k into --1.
+                if index.value < 0.0 {
+                    format!("({})", index.value)
+                } else {
+                    index.value.to_string()
+                }
+            }
+            Some(_) if !inst.is_empty() => qualified(inst, s),
+            Some(_) => s.clone(),
+            None if s.starts_with('$') => s.clone(),
+            None => {
+                return Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    *span,
+                    format!("unresolved parameter '{s}'"),
+                ))
+            }
+        },
         Expr::Branch(b) => {
-            let acc = access(b.kind);
-            let (p, n) = node(b)?;
-            match branch_terminals(&p, &n) {
+            let acc = b.kind.accessor();
+            let ResolvedBranch { p, n, name } = node(b)?;
+            match branch_terminals(&p, &n, name.as_deref()) {
                 Some((terminals, true)) => format!("(-{acc}({terminals}))"),
                 Some((terminals, false)) => format!("{acc}({terminals})"),
                 None => "0.0".into(),
@@ -777,10 +1053,15 @@ fn format_expr(
                 BinaryOp::And => "&&",
                 BinaryOp::Or => "||",
             };
+            let rhs_scope = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                scope.guarded_by(lhs)
+            } else {
+                scope
+            };
             format!(
                 "({} {sym} {})",
                 format_expr(lhs, node, scope)?,
-                format_expr(rhs, node, scope)?
+                format_expr(rhs, node, rhs_scope)?
             )
         }
         Expr::Ternary {
@@ -788,11 +1069,197 @@ fn format_expr(
             then_expr,
             else_expr,
             ..
-        } => format!(
-            "({} ? {} : {})",
-            format_expr(cond, node, scope)?,
-            format_expr(then_expr, node, scope)?,
-            format_expr(else_expr, node, scope)?
-        ),
+        } => {
+            let arm = scope.guarded_by(cond);
+            format!(
+                "({} ? {} : {})",
+                format_expr(cond, node, scope)?,
+                format_expr(then_expr, node, arm)?,
+                format_expr(else_expr, node, arm)?
+            )
+        }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{compile_typed_vams, compile_vams, AnalogElement};
+
+    #[test]
+    fn externally_tied_named_branch_preserves_its_current() {
+        for (actual, node) in [("a", "a"), ("0", "top_u_tap$tie")] {
+            let src = format!(
+                "module leaf(inout electrical p, n, o);
+                    branch (p,n) tap;
+                    analog begin
+                        I(tap) <+ 1;
+                        I(o) <+ I(tap);
+                    end
+                endmodule
+                module top(inout electrical out);
+                    electrical a;
+                    leaf u({actual},{actual},out);
+                endmodule"
+            );
+            let ir = compile_vams(&src, &Default::default()).unwrap().analog_ir;
+            let va = ir.emit_openvaf_va();
+            assert!(va.contains(&format!("electrical {node};")), "{va}");
+            if actual == "0" {
+                assert!(va.contains(&format!("ground {node};")), "{va}");
+            }
+            assert!(
+                va.contains(&format!("branch ({node}, {node}) top_u_tap;")),
+                "{va}"
+            );
+            assert!(va.contains("I(top_u_tap) <+ 1;"), "{va}");
+            assert!(va.contains("I(out) <+ I(top_u_tap);"), "{va}");
+        }
+    }
+
+    #[test]
+    fn parallel_named_branches_keep_their_own_voltage_and_current() {
+        let src = "module m(inout electrical p, n);
+            branch (p, n) a, b;
+            analog begin
+                V(a) <+ I(a)*10;
+                V(b) <+ I(b)*20;
+            end endmodule";
+        let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+        let va = ir.emit_openvaf_va();
+        for (name, gain) in [("a", 10), ("b", 20)] {
+            let declaration = format!("branch (p, n) {name};");
+            assert_eq!(va.matches(&declaration).count(), 1, "{va}");
+            assert!(
+                va.contains(&format!("V({name}) <+ (I({name}) * {gain});")),
+                "{va}"
+            );
+        }
+        assert!(!va.contains("V(p, n)") && !va.contains("I(p, n)"), "{va}");
+    }
+
+    #[test]
+    fn analog_event_arguments_use_instance_values_before_backend_checks() {
+        for (call, value, token, reason) in [
+            ("cross(V(p), k)", "2", "k", "direction"),
+            ("above(V(p), 1/k)", "0", "/", "above time_tol"),
+            ("timer(0, k)", "0", "k", "timer period"),
+        ] {
+            let src = format!(
+                "module leaf(input electrical p);
+                    parameter real k=1;
+                    analog @({call}) seen = 1;
+                endmodule
+                module top(input electrical p);
+                    leaf #(.k({value})) u(p);
+                endmodule"
+            );
+            let opts = crate::ElaborateOptions {
+                top_module: Some("top".into()),
+                ..Default::default()
+            };
+            for errors in [
+                compile_vams(&src, &opts).unwrap_err(),
+                compile_typed_vams(&src, &opts).unwrap_err(),
+            ] {
+                let d = &errors[0];
+                assert_eq!(d.code, "VAMS-ELAB007", "{d}");
+                assert!(d.message.contains(reason), "{d}");
+                assert_eq!(
+                    d.span.start,
+                    src.find(call).unwrap() + call.find(token).unwrap()
+                );
+                assert_eq!(&src[d.span.start..d.span.end], token);
+            }
+        }
+    }
+
+    #[test]
+    fn derivative_primitives_preserve_gain_kind_terminals_and_tolerance() {
+        let src = "module m(inout electrical a,b);
+            parameter integer n=5;
+            analog begin
+                I(a) <+ ddt(V(a));
+                I(a) <+ (n/2)*ddt(V(a), Voltage)/4;
+                I(a) <+ -ddt(V(b))*n;
+                I(a) <+ V(b)*ddt(V(a));
+            end endmodule";
+        let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+        assert!(matches!(
+            ir.elements[0],
+            AnalogElement::Capacitor {
+                capacitance: 1.,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ir.elements[1],
+            AnalogElement::Capacitor {
+                capacitance: 0.5,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&ir.elements[2], AnalogElement::Ddt {gain: -5., arg_p, arg_n, ..} if arg_p == "b" && arg_n == "0")
+        );
+        assert!(matches!(
+            ir.elements[3],
+            AnalogElement::BehavioralContrib { .. }
+        ));
+        assert!(ir.emit_openvaf_va().contains("ddt(V(a), Voltage)"));
+    }
+
+    #[test]
+    fn nested_operator_errors_identify_the_bad_argument() {
+        for (call, token, reason) in [
+            ("ddt(V(p), 1+sqrt(-1))", "sqrt", "ddt"),
+            ("idt(V(p), 0, 0, 0)", "0", "positive"),
+            ("white_noise(1, 42)", "42", "string literal"),
+            ("flicker_noise(1)", "flicker_noise", "flicker_noise"),
+            ("ddx(V(p), 2)", "2", "variable"),
+            ("limexp(1, 2)", "limexp", "one argument"),
+            ("pow(V(p))", "pow", "two arguments"),
+        ] {
+            let src =
+                format!("module m(inout electrical p);\nanalog I(p) <+ V(p) + {call}; endmodule");
+            for errors in [
+                compile_vams(&src, &Default::default()).unwrap_err(),
+                compile_typed_vams(&src, &Default::default()).unwrap_err(),
+            ] {
+                let d = &errors[0];
+                assert_eq!(d.span.start, src.rfind(token).unwrap(), "{d}");
+                assert!(d.message.contains(reason), "{d}");
+            }
+        }
+    }
+
+    #[test]
+    fn emission_distinguishes_varying_delay_from_invalid_constants() {
+        for (statement, token, reason) in [
+            ("I(p) <+ 2*absdelay(V(p), 1+sqrt(-1), 2);", "sqrt", "finite"),
+            (
+                "I(p) <+ 2*transition(1, 0, 1p, -2p);",
+                "-",
+                "transition fall",
+            ),
+            ("@(above(V(p), -1p)) ;", "-", "time_tol"),
+            ("@(cross(V(p), 1, 0, 1+ln(0))) ;", "ln", "expr_tol"),
+            ("@(cross(V(p), 1+1/0)) ;", "/", "direction"),
+            ("I(p) <+ V(p) ? ddt(V(p)) : 0;", "ddt", "conditional"),
+            ("I(p) <+ V(p) && sin(idt(1));", "idt", "conditional"),
+        ] {
+            let src = format!("module m(inout electrical p); analog {statement} endmodule");
+            let d = &compile_vams(&src, &Default::default()).unwrap_err()[0];
+            assert_eq!(d.span.start, src.find(token).unwrap(), "{d}");
+            assert!(d.message.contains(reason), "{d}");
+        }
+        let src = "module m(inout electrical p);
+            parameter integer enabled=1;
+            analog if (enabled) I(p) <+ absdelay(ddt(V(p)), V(p), 2);
+            endmodule";
+        let out = compile_vams(src, &Default::default()).unwrap();
+        assert!(out
+            .analog_ir
+            .emit_openvaf_va()
+            .contains("absdelay(ddt(V(p)), V(p), 2)"));
+    }
 }

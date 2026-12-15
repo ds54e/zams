@@ -34,16 +34,419 @@ fn search<'a>(c: &'a Circuit, stop: &'a AtomicBool) -> DcSearch<'a> {
     DcSearch::new(c, 0., &Backend::Auto, DcTerms::CLEAN, stop)
 }
 
+fn dc_trajectory(workers: usize, load: fn(&mut CircuitBuilder, Node)) -> Result<Vec<Vec<u64>>> {
+    let mut b = CircuitBuilder::new();
+    // Independent pairs reach the parallel sparse LU threshold. Vary the
+    // drive so the largest correction need not be on the first row.
+    for i in 0..1024 {
+        let input = b.private_node();
+        let out = b.private_node();
+        b.current(GROUND, input, Source::Dc(1.2e-3 + (i % 7) as f64 * 1e-4));
+        b.resistor(input, GROUND, 1e3);
+        b.resistor(input, out, 500.);
+        load(&mut b, out);
+    }
+    let c = b.build()?;
+    trace_dc(&c, workers, &Backend::Sparse)
+}
+
+fn trace_dc(c: &Circuit, workers: usize, backend: &Backend) -> Result<Vec<Vec<u64>>> {
+    c.set_osdi_workers(workers);
+    c.workspace.lock().unwrap().newton_scratch.dc_trace = Some(Vec::new());
+    let root = c.dc_newton(
+        0.,
+        &c.initial(),
+        backend,
+        DcTerms::CLEAN,
+        &AtomicBool::new(false),
+    )?;
+    let mut trace = c
+        .workspace
+        .lock()
+        .unwrap()
+        .newton_scratch
+        .dc_trace
+        .take()
+        .unwrap();
+    assert_eq!(trace.len(), c.dc_stats().iterations);
+    assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+    trace.push(root.iter().map(|v| v.to_bits()).collect());
+    Ok(trace)
+}
+
+fn check_dense_dc_pivots(load: fn(&mut CircuitBuilder, Node)) -> Result<()> {
+    use crate::linear::DENSE_FACTORS;
+
+    let run = |workers, force| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        // The voltage constraint swaps rows. The load changes the tangent
+        // and its row scale while the source constraint remains fixed.
+        let supply = b.private_node();
+        let out = b.private_node();
+        b.voltage(supply, GROUND, Source::Dc(1.2));
+        b.resistor(supply, out, 1500.);
+        load(&mut b, out);
+        let c = b.build()?;
+        c.workspace.lock().unwrap().newton_scratch.force_dc_pivoting = force;
+        let before = DENSE_FACTORS.get();
+        let trace = trace_dc(&c, workers, &Backend::Auto)?;
+        assert_eq!(c.sparse_calls(), (0, 0));
+        Ok((trace, DENSE_FACTORS.get() - before))
+    };
+    let (reference, full) = run(1, true)?;
+    assert_eq!(full, reference.len() - 1);
+    assert!(full > 2);
+    for workers in [1, 20] {
+        let (actual, searches) = run(workers, false)?;
+        assert_eq!(actual, reference);
+        assert_eq!(searches, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_diode_dc_reuses_pivots_with_bit_exact_trajectory() -> Result<()> {
+    check_dense_dc_pivots(|b, out| {
+        b.diode(out, GROUND, 1e-14, 0.026);
+    })
+}
+
+#[test]
+fn dense_mos_dc_reuses_pivots_with_bit_exact_trajectory() -> Result<()> {
+    check_dense_dc_pivots(|b, out| {
+        b.mos1(Mos1::new(crate::MosType::Nmos, out, out, GROUND, GROUND));
+    })
+}
+
+// Pin one output at every iterate (including the seed and final root) to
+// the pre-optimization solve, then compare every row across worker counts.
+fn check_dc_trajectory(load: fn(&mut CircuitBuilder, Node), expected: &[f64]) -> Result<()> {
+    let serial = dc_trajectory(1, load)?;
+    let parallel = dc_trajectory(20, load)?;
+    assert_eq!(serial.len(), expected.len());
+    assert_eq!(parallel.len(), serial.len());
+    for (i, ((a, b), v)) in serial.iter().zip(&parallel).zip(expected).enumerate() {
+        assert_eq!(a[1], v.to_bits(), "output at iterate {i}");
+        for (row, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x, y, "iterate {i}, row {row}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn diode_dc_trajectory_matches_across_workers() -> Result<()> {
+    check_dc_trajectory(
+        |b, out| {
+            b.diode(out, GROUND, 1e-14, 0.026);
+        },
+        &[
+            0.,
+            0.0734490536916214,
+            0.14606798398987758,
+            0.21755016711716973,
+            0.28784386044377785,
+            0.35735918788383986,
+            0.4341009575937922,
+            0.5195927010485331,
+            0.5991193200335647,
+            0.664377374724782,
+            0.6460481220313565,
+            0.6358576699825714,
+            0.6333571242973761,
+            0.6332344840083758,
+            0.6332342065807867,
+            0.6332342065793715,
+        ],
+    )
+}
+
+#[test]
+fn mos_dc_trajectory_matches_across_workers() -> Result<()> {
+    check_dc_trajectory(
+        |b, out| {
+            b.mos1(Mos1::new(crate::MosType::Nmos, out, out, GROUND, GROUND));
+        },
+        &[
+            0.,
+            0.6666666662044587,
+            1.0408332253121384,
+            0.9842364136207944,
+            0.9828603004342911,
+            0.9828594877229303,
+            0.9828594877226468,
+        ],
+    )
+}
+
+// Resistive ladders with a changing diagonal. The bias is far enough from
+// both anchors that the ten-iteration endpoint probes cannot skip the ramps.
+fn nonlinear_ladders(n: usize, length: usize) -> Result<Circuit> {
+    let mut b = CircuitBuilder::new();
+    let mut previous = None;
+    for i in 0..n {
+        let node = b.private_node();
+        b.device(Box::new(Polynomial {
+            node: [node],
+            law: |v| (1e-3 * v + 1e-7 * v.powi(3), 1e-3 + 3e-7 * v * v),
+        }));
+        b.current(GROUND, node, Source::Dc(0.025 + (i % 5) as f64 * 1e-4));
+        if i % length != 0 {
+            b.resistor(node, previous.unwrap(), 5e3);
+        }
+        previous = Some(node);
+    }
+    b.build()
+}
+
+#[test]
+fn sparse_newton_and_continuation_share_one_analysis_across_workers() -> Result<()> {
+    use crate::linear::SPARSE_ANALYSES;
+    use crate::SparseLuMode::{CrossStageRefactor, FullFactorPerStage};
+
+    let stop = AtomicBool::new(false);
+    // Independent pairs give the parallel LU schedule wide levels.
+    let seed = [0.; 2048];
+    let run = |mut c: Circuit, workers, mode, lane| -> Result<_> {
+        c.set_osdi_workers(workers);
+        c.sparse_lu_mode = mode;
+        let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let root = match lane {
+            0 => path.gmin(&seed, 1e-3)?,
+            1 => path.sources(&seed, 0.125, 0.)?,
+            _ => c.dc(0., &Backend::Sparse)?,
+        };
+        assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        let (full, updates) = c.sparse_calls();
+        assert!(updates > 1);
+        if mode == CrossStageRefactor {
+            assert_eq!(full, 1);
+        } else if lane != 2 {
+            assert!(full > 1);
+        }
+        Ok((
+            root.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            path.steps,
+            c.dc_stats().iterations,
+        ))
+    };
+    let before = SPARSE_ANALYSES.get();
+    let reference = (0..3)
+        .map(|lane| {
+            run(
+                nonlinear_ladders(seed.len(), 2)?,
+                1,
+                FullFactorPerStage,
+                lane,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(reference[0].1.gmin > 1 && reference[1].1.sources > 1);
+    assert_eq!(SPARSE_ANALYSES.get() - before, 3);
+
+    let c = nonlinear_ladders(seed.len(), 2)?;
+    let before = SPARSE_ANALYSES.get();
+    for workers in [1, 20] {
+        for (lane, expected) in reference.iter().enumerate() {
+            let actual = run(c.worker_clone()?, workers, CrossStageRefactor, lane)?;
+            assert_eq!(&actual, expected);
+        }
+    }
+    assert_eq!(SPARSE_ANALYSES.get() - before, 1);
+    Ok(())
+}
+
+#[test]
+fn sparse_block_newton_analyzes_the_ladder_once() -> Result<()> {
+    use crate::linear::SPARSE_ANALYSES;
+
+    let stop = AtomicBool::new(false);
+    let mut reference = None;
+    for workers in [1, 20] {
+        let c = nonlinear_ladders(48, 48)?;
+        c.set_osdi_workers(workers);
+        let before = SPARSE_ANALYSES.get();
+        let x = search(&c, &stop).scc(&[0.; 48])?;
+        assert!(c.dc_stats().iterations > 10);
+        assert_eq!(SPARSE_ANALYSES.get() - before, 1);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        let bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+    }
+    Ok(())
+}
+
+#[test]
+fn warm_sparse_source_steps_recycle_newton_and_line_search_buffers() -> Result<()> {
+    use crate::circuit::workspace_tests::ALLOCATIONS;
+
+    let c = nonlinear_ladders(48, 48)?;
+    let stop = AtomicBool::new(false);
+    let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+    // A shunted ramp avoids the deliberately failing endpoint probe.
+    let warm = path.sources(&[0.; 48], 0.125, 1e-3)?;
+    c.workspace.lock().unwrap().newton_scratch.recycle(warm);
+    ALLOCATIONS.set(Some(0));
+    let result = path.sources(&[0.; 48], 0.125, 1e-3);
+    let allocations = ALLOCATIONS.take();
+    let x = result?;
+    assert!(x[0] > 10.);
+    assert_eq!(allocations, Some(0));
+    Ok(())
+}
+
+#[test]
+fn dense_dc_repivots_at_growth_limit_zero_and_changed_tie() -> Result<()> {
+    use crate::linear::DENSE_FACTORS;
+
+    let mut b = CircuitBuilder::new();
+    let x = b.private_node();
+    let y = b.private_node();
+    b.device(Box::new(Polynomial {
+        node: [x],
+        law: |v| (0.5 * v * v, v),
+    }));
+    b.vccs(x, GROUND, y, GROUND, 1024.);
+    b.vccs(y, GROUND, x, GROUND, 1.);
+    let c = b.build()?;
+    let eq = Equation::Dc(DcTerms::CLEAN);
+    let mut w = c.workspace.lock().unwrap();
+    let mut factors = None;
+    // Row scaling divides the first pivot by 1024. The original units
+    // still favor it on both sides of the scaled multiplier guard.
+    let limit = 1024. * 1e-3_f64;
+    for (iter, (diag, scale, full)) in [
+        (2., 1024., 1),
+        (limit.next_up(), 1024., 0),
+        (limit, 1024., 1),
+        (limit.next_down(), 1024., 1),
+        (2., 1024., 1),
+        (0., 1024., 1),
+        (2., 1., 1),
+        (1., 1., 1), // equal magnitudes select the last row
+        (1., 1., 0),
+        (1., 0., 1), // the second diagonal vanishes after elimination
+        (1., 1., 1), // the failed update must leave no usable factors
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.stamp(&c, 0., &[diag, 0.], eq);
+        *w.matrix.checked_entry_mut(0, 1).unwrap() = scale;
+        w.rhs.copy_from_slice(&[diag + scale, 1.]);
+        let before = DENSE_FACTORS.get();
+        let result = w.solve_iteration(
+            eq,
+            &Backend::Auto,
+            iter,
+            true,
+            Default::default(),
+            &mut factors,
+        );
+        assert_eq!(DENSE_FACTORS.get() - before, full, "iteration {iter}");
+        if scale == 0. {
+            assert!(result.is_err());
+            assert!(factors.is_none());
+            continue;
+        }
+        let (actual, metrics) = result?;
+        assert!(!metrics.sparse_fallback);
+        let mut fresh = Factorization::with_pivoting(&w.matrix, &Backend::Auto, 1, false)?;
+        let (expected, _) = fresh.solve(&w.matrix, &w.rhs)?;
+        assert!(actual
+            .iter()
+            .zip(expected)
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_refactor_preserves_threshold_and_recovers_after_a_singular_stamp() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let x = b.private_node();
+    let y = b.private_node();
+    b.device(Box::new(Polynomial {
+        node: [x],
+        law: |v| (0.5 * v * v, v),
+    }));
+    b.vccs(x, GROUND, y, GROUND, 1.);
+    b.vccs(y, GROUND, x, GROUND, -43.);
+    b.resistor(y, GROUND, 1.);
+    let c = b.build()?;
+    let eq = Equation::Dc(DcTerms::CLEAN);
+    let mut w = c.workspace.lock().unwrap();
+    let Workspace { matrix, sparse, .. } = &mut *w;
+    CachedNewtonLu::prepare(
+        &mut sparse[0],
+        matrix,
+        &Backend::Sparse,
+        1,
+        &c.core.newton_plan,
+    )?;
+    let solve = |w: &mut Workspace, diag, iter| {
+        w.stamp(&c, 0., &[diag, 0.], eq);
+        w.rhs.copy_from_slice(&[1., 2.]);
+        w.solve_iteration(
+            eq,
+            &Backend::Sparse,
+            iter,
+            true,
+            Default::default(),
+            &mut None,
+        )
+    };
+    // Dividing before comparing would reject the exact boundary.
+    let limit = 0.1_f64 * 43.;
+    let first = solve(&mut w, limit, 0)?.0;
+    solve(&mut w, limit.next_up(), 1)?;
+    solve(&mut w, limit, 2)?;
+    assert_eq!(w.lu_calls, (1, 2));
+    solve(&mut w, limit.next_down(), 3)?;
+    assert_eq!(w.lu_calls, (2, 2));
+    assert!(solve(&mut w, -43., 4).is_err());
+    let recovered = solve(&mut w, limit, 0)?.0;
+    assert_eq!(w.lu_calls, (3, 2));
+    assert!(first
+        .iter()
+        .zip(recovered)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    Ok(())
+}
+
+#[test]
+fn dc_norms_respect_strict_update_and_inclusive_residual_limits() -> Result<()> {
+    let c = one_port(|x| (x, 1.))?;
+    let update = 1e-12_f64;
+    assert!(c.small_update(&[update.next_down()], &[0.]));
+    assert!(!c.small_update(&[update], &[0.]));
+
+    let scale = [0.75];
+    let limit = 1e-12_f64 + 1e-10 * scale[0];
+    assert!(c.search_balanced(&[-limit], &scale));
+    assert!(!c.search_balanced(&[-limit.next_up()], &scale));
+    assert!(!c.search_balanced(&[f64::NAN], &scale));
+    assert!(!c.search_balanced(&[0.], &[f64::INFINITY]));
+    Ok(())
+}
+
 #[test]
 fn watchdog_backtracks_until_terminal_residual_decreases() -> Result<()> {
+    use crate::circuit::workspace_tests::ALLOCATIONS;
+
     let c = one_port(|x| (x.powi(3) - 2. * x + 2., 3. * x * x - 2.))?;
     let mut w = c.workspace.lock().unwrap();
     w.mode = DC_MODE;
     w.stamp(&c, 0., &[1.], Equation::Dc(DcTerms::CLEAN));
-    let (next, _) = c.watchdog(
+    // Size only the terminal sample buffers. Even the first line search
+    // should need no further storage for the step or merit calculation.
+    assert!(!c.dc_converged(0., &[1.], DcTerms::CLEAN, &mut w, ResidualCheck::Standard));
+    let mut next = [0.];
+    ALLOCATIONS.set(Some(0));
+    let result = c.watchdog(
         0.,
         &[1.],
-        &[0.],
+        &mut next,
         DcTerms::CLEAN,
         1.,
         1.,
@@ -51,7 +454,10 @@ fn watchdog_backtracks_until_terminal_residual_decreases() -> Result<()> {
         None,
         &[],
         &AtomicBool::new(false),
-    )?;
+    );
+    let allocations = ALLOCATIONS.take();
+    result?;
+    assert_eq!(allocations, Some(0));
     assert_eq!(next, [0.75]);
     Ok(())
 }
@@ -68,7 +474,7 @@ fn cancellation_during_a_device_sample_stops_recovery_loops() -> Result<()> {
 
     STOP.store(false, Ordering::Relaxed);
     let terms = DcTerms {
-        watchdog: false,
+        watchdog: Watchdog::Disabled,
         ..DcTerms::CLEAN
     };
     assert_eq!(path.newton(&[2.], terms).unwrap_err(), cancelled);
@@ -82,8 +488,19 @@ fn cancellation_during_a_device_sample_stops_recovery_loops() -> Result<()> {
     w.stamp(&c, 0., &[2.], Equation::Dc(terms));
     STOP.store(false, Ordering::Relaxed);
     assert_eq!(
-        c.watchdog(0., &[2.], &[1.], terms, 1., 1., &mut w, None, &[], &STOP)
-            .unwrap_err(),
+        c.watchdog(
+            0.,
+            &[2.],
+            &mut [1.],
+            terms,
+            1.,
+            1.,
+            &mut w,
+            None,
+            &[],
+            &STOP
+        )
+        .unwrap_err(),
         cancelled
     );
     Ok(())
@@ -179,7 +596,7 @@ fn rosenbrock_step_uses_off_diagonal_osdi_charge() -> Result<()> {
     let (r, _) = path.sample(&[0., 0.])?;
     assert_eq!(c.excursion(&[0.8, -0.8]), 1.6);
     let h = 2e-12;
-    let (_, d) = path.rosenbrock_step(&[0., 0.], &r, h)?;
+    let (_, d) = path.rosenbrock_step(&[0., 0.], &[-r[0], -r[1]], h)?;
     let coupling = 1e-3 + 1e-12 + 2e-15 / h;
     let det = 1e-3 * 0.5e-3 + 1.5e-3 * coupling;
     let expected = [1e-3 * (0.5e-3 + coupling) / det, 1e-3 * coupling / det];
@@ -256,7 +673,7 @@ fn native_dc_weak_node_requires_both_voltage_and_current_convergence() -> Result
         // Isolate the undamped Newton path used during gmin stepping.
         let stop = AtomicBool::new(false);
         let terms = DcTerms {
-            watchdog: false,
+            watchdog: Watchdog::Disabled,
             ..DcTerms::CLEAN
         };
         let result = search(&c, &stop).newton(&[2e-10], terms);
@@ -313,6 +730,11 @@ fn cold_native_sweep_recovers_in_place_and_removes_the_shunt() -> Result<()> {
         assert_eq!(stats.stage, 1);
         assert!(stats.portfolio_index.is_none());
         assert!(stats.candidates.iter().all(|s| s.attempts == 0));
+        assert!(
+            stats.iterations < 18,
+            "cold sweep used {} iterations",
+            stats.iterations
+        );
         assert!((x[root.0] - 1.).abs() < 1e-12);
         Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
     };
@@ -466,13 +888,18 @@ fn recovery_lanes_share_the_sweep_thread_budget() -> Result<()> {
         27.,
     )?;
     let c = b.build()?;
-    c.set_osdi_workers(3);
-    let worker = c.worker_clone()?;
-    threads.lock().unwrap().clear();
-    worker.dc(0., &Backend::Sparse)?;
-    assert_eq!(worker.dc_stats().portfolio_index, Some(0));
-    assert_eq!(worker.workspace.lock().unwrap().workers, 3);
-    assert!(threads.lock().unwrap().len() <= 3);
+    let mut reference = None;
+    for (workers, max_lanes) in [(1, 1), (20, 4), (3, 3)] {
+        c.set_osdi_workers(workers);
+        let worker = c.worker_clone()?;
+        threads.lock().unwrap().clear();
+        let x = worker.dc(0., &Backend::Sparse)?;
+        assert_eq!(worker.dc_stats().portfolio_index, Some(0));
+        assert_eq!(worker.workspace.lock().unwrap().workers, workers);
+        assert!(threads.lock().unwrap().len() <= max_lanes);
+        let bits: Vec<_> = x.into_iter().map(f64::to_bits).collect();
+        assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+    }
 
     let plan = PelgromMismatch::new(&c, &[])?;
     for (trials, budget) in [(4, 1), (4, 2), (2, 4)] {
@@ -649,6 +1076,43 @@ fn pta_crosses_a_regenerative_region_and_checks_the_clean_root() -> Result<()> {
 }
 
 #[test]
+fn continuation_skips_easy_steps_and_resumes_after_a_bounded_miss() -> Result<()> {
+    let stop = AtomicBool::new(false);
+    for target in [0.5, 24.] {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("bias");
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |v| (1e-3 * v, 1e-3),
+        }));
+        b.current(GROUND, p, Source::Dc(target * 1e-3));
+        let c = b.build()?;
+        let mut path = search(&c, &stop);
+        if target == 24. {
+            // A one-volt trust radius makes the full step too long for
+            // the probe, but leaves ample room for the ordinary ladder.
+            assert!(path.try_endpoint(&[0.], DcTerms::CLEAN)?.is_none());
+            assert_eq!(c.dc_stats().iterations, 10);
+        }
+        let start = c.dc_stats().iterations;
+        let x = path.gmin(&[0.], 1e-3)?;
+        let after_gmin = c.dc_stats().iterations;
+        let y = path.sources(&[0.], 0.125, 0.)?;
+        for root in [x, y] {
+            assert!((root[0] - target).abs() < 1e-12);
+            assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        }
+        if target == 0.5 {
+            // Two Newton iterations per solve. Gmin needs one anchor,
+            // while the source path also solves at zero bias.
+            assert!(after_gmin - start <= 4);
+            assert!(c.dc_stats().iterations - after_gmin <= 6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shunted_source_ladder_crosses_cutoff_and_removes_the_shunt() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let p = b.node("bias");
@@ -671,12 +1135,117 @@ fn shunted_source_ladder_crosses_cutoff_and_removes_the_shunt() -> Result<()> {
 }
 
 #[test]
+fn source_ramp_crosses_a_flat_diode_string_at_swept_bias() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let mid = b.node("mid");
+    let top = b.node("top");
+    let (isat, vt, current) = (1e-32, 0.05, 1e-3);
+    b.diode(mid, GROUND, isat, vt);
+    b.diode(top, mid, isat, vt);
+    b.named_current("drive", GROUND, top, Source::Dc(0.), Default::default())?;
+    let c = b.build()?;
+    let terms = DcTerms {
+        swept: Some(c.sweep_source("drive")?.swept(current)?),
+        ..DcTerms::CLEAN
+    };
+    let stop = AtomicBool::new(false);
+    let mut path = DcSearch::new(&c, 0., &Backend::Auto, terms, &stop);
+    let seed = c.initial();
+    // At 0.5 V per junction even the smallest source step sees no
+    // representable decrease in the current mismatch.
+    for alpha in [0.125, 1. / 1_048_576.] {
+        assert_eq!(
+            path.newton(&seed, DcTerms { alpha, ..terms }).unwrap_err(),
+            error("DC line search exhausted")
+        );
+    }
+    let x = path.lane(&seed, 1)?;
+    let drop = vt * (current / isat).ln_1p();
+    assert!((x[mid.0] - drop).abs() < 1e-12);
+    assert!((x[top.0] - 2. * drop).abs() < 1e-12);
+    assert!(c.dc_balanced(0., &x, terms)?);
+    Ok(())
+}
+
+#[test]
+fn shunted_source_recovery_of_high_side_junction_stack_is_bit_exact() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let rail = b.node("rail");
+    let a = b.node("anode");
+    let q = b.node("base");
+    let m = b.node("gate");
+    let supply = 6000.;
+    let branch = b.voltage(rail, GROUND, Source::Dc(supply));
+    b.current(GROUND, a, Source::Dc(50e-6));
+    b.diode(a, q, 1e-17, 0.021);
+    b.bjt(Bjt::new(
+        crate::BjtType::Npn,
+        [q, q, m, GROUND],
+        crate::BjtModel::default(),
+        300.15,
+    )?);
+    // Exact cutoff makes the zero-source tangent singular. Releasing the
+    // shunt moves the floating stack up to the rail at full source strength.
+    let mut mos = Mos1::new(crate::MosType::Nmos, m, m, rail, rail);
+    mos.gmin = 0.;
+    mos.isat = 0.;
+    b.mos1(mos);
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        let worker = c.worker_clone()?;
+        worker.set_osdi_workers(workers);
+        let x = worker.dc(0., &Backend::Auto)?;
+        let stats = worker.dc_stats();
+        assert_eq!(stats.portfolio_index, Some(6));
+        assert_eq!(stats.stage, 2);
+        assert_eq!(x[rail.0], supply);
+        assert!((x[branch.0] - 50e-6).abs() < 1e-14);
+        assert!((0.61..0.62).contains(&(x[a.0] - x[q.0])));
+        assert!((0.69..0.70).contains(&(x[q.0] - x[m.0])));
+        assert!((0.76..0.77).contains(&(x[m.0] - supply)));
+        let r = worker.dc_residual(0., &x)?;
+        assert!(r.iter().all(|v| v.abs() < 1e-14), "{r:?}");
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn source_fallback_rejects_partial_bias_and_shunt_only_roots() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    // A bounded model has a root at half bias or with 1 mS to ground,
+    // but the unshunted full-bias voltage lies outside its domain.
+    b.device(Box::new(Polynomial {
+        node: [p],
+        law: |v| {
+            if v > 0.75 {
+                (f64::NAN, f64::NAN)
+            } else {
+                (1e-3 * v, 1e-3)
+            }
+        },
+    }));
+    b.current(GROUND, p, Source::Dc(1e-3));
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let mut path = search(&c, &stop);
+    let shunted = path.sources(&[0.], 0.125, 1e-3)?;
+    assert_eq!(shunted, [0.5]);
+    assert!(!c.dc_balanced(0., &shunted, DcTerms::CLEAN)?);
+    assert!(path.lane(&[0.], 1).is_err());
+    assert!(path.lane(&[0.], 6).is_err());
+    Ok(())
+}
+
+#[test]
 fn gmin_release_continues_below_a_picosiemens_when_needed() -> Result<()> {
     // The 1 pS shunt holds a 100 Tohm node near 1 V. The clean
     // correction exceeds the watchdog's 100 one-volt updates.
     let c = one_port(|x| (1e-14 * (x - 120.), 1e-14))?;
     let stop = AtomicBool::new(false);
-    let path = search(&c, &stop);
+    let mut path = search(&c, &stop);
     let shunted = path.newton(
         &[0.],
         DcTerms {
@@ -742,6 +1311,84 @@ I1 b 0 50f
 }
 
 #[test]
+fn osdi_dc_voltage_jitter_is_limited_to_clean_electrical_updates() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    b.set_newton_tolerances(1e-6, 1e-14, 2e-10)?;
+    unsafe { b.load_osdi_library(crate::mock_fixture::compile_mock("domains"))? };
+    let p = b.node("p");
+    let theta = b.node("theta");
+    let branch = b.voltage(p, GROUND, Source::Dc(1.));
+    b.add_osdi_instance("domains", &[], &[], &[], &[p, GROUND, theta], 27.)?;
+    let flow = b.arenas[0].scatter().external_node(4).unwrap() as usize;
+    let c = b.build()?;
+    let dc = Equation::Dc(DcTerms::CLEAN);
+    assert!(c.dc_voltage_jitter(dc, 3, p.0, -2e-10));
+    assert!(!c.dc_voltage_jitter(dc, 2, p.0, 2e-10));
+    assert!(!c.dc_voltage_jitter(dc, 3, p.0, 3e-10));
+    for row in [branch.0, theta.0, flow] {
+        assert!(!c.dc_voltage_jitter(dc, 3, row, 2e-10));
+    }
+    for eq in [
+        Equation::Dc(DcTerms {
+            g: 1e-6,
+            ..DcTerms::CLEAN
+        }),
+        Equation::Dc(DcTerms {
+            alpha: 0.5,
+            ..DcTerms::CLEAN
+        }),
+        Equation::Dc(DcTerms {
+            clamp_ic: true,
+            ..DcTerms::CLEAN
+        }),
+        Equation::Transient(1., &[]),
+        Equation::Jump(JumpCharge::fixed(&[]), &[]),
+    ] {
+        assert!(!c.dc_voltage_jitter(eq, 3, p.0, 2e-10));
+    }
+    Ok(())
+}
+
+#[test]
+fn osdi_dc_voltage_jitter_requires_strict_kcl_on_every_row() -> Result<()> {
+    let lib = crate::mock_fixture::compile_mock("resistor");
+    let run = |current, abstol, law| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-6, abstol, 1e-6)?;
+        unsafe { b.load_osdi_library(&lib)? };
+        // Both quadratic laws halve p on every Newton step.
+        let p = b.node("p");
+        b.ic(p, 24e-9);
+        b.device(Box::new(Polynomial { node: [p], law }));
+        // A 1e-20 A load on the mock 1 kOhm resistor needs a drop below
+        // one ulp at 1 V. Only the standard roundoff check can accept it.
+        let rail = b.node("rail");
+        let load = b.node("load");
+        b.voltage(rail, GROUND, Source::Dc(1.));
+        b.add_osdi_instance("resistor", &[], &[], &[], &[rail, load], 27.)?;
+        b.current(load, GROUND, Source::Dc(current));
+        let c = b.build()?;
+        let x = c.dc_newton(
+            0.,
+            &c.initial(),
+            &Backend::Auto,
+            DcTerms::CLEAN,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(c.dc_residual(0., &x)?[load.0], current);
+        Ok(x[p.0])
+    };
+    let weak = |v: f64| (1e-6 * v * v, 2e-6 * v);
+    // The first correction below 1 nV qualifies only with the load balanced.
+    assert!((run(0., 1e-21, weak)? - 0.75e-9).abs() < 1e-22);
+    assert!(run(1e-20, 1e-21, weak)?.abs() <= 1e-12);
+    // Even a loose deck ABSTOL must not admit a residual above 1 pA here.
+    let p = run(0., 1e-6, |v| (1e7 * v * v, 2e7 * v))?;
+    assert!((p - 0.1875e-9).abs() < 1e-22);
+    Ok(())
+}
+
+#[test]
 fn picoamp_limiter_obeys_deck_abstol() -> Result<()> {
     let compact = crate::parse_netlist(".options abstol=1e-18\nR1 p 0 1")?;
     assert_eq!(compact.current_tolerance(), 1e-18);
@@ -800,5 +1447,654 @@ Q1 c b 0 qm
             .collect::<Vec<_>>())
     };
     assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn summed_access_kcl_resolves_leakage_but_does_not_ground_a_floating_stack() {
+    // Two intrinsic contacts reach the same external terminal through
+    // 1 mOhm each. The branch equations must survive the KCL sum.
+    let mut a = Matrix::new(3);
+    for i in [1, 2] {
+        a.add(i, i, 1000.);
+        a.add(i, 0, -1000.);
+        a.add(0, i, -1000.);
+        a.add(0, 0, 1000.);
+    }
+    let pairs = [(1, 0), (2, 0)];
+    let b = [0., 1e-9, -0.95e-9];
+    assert!(solve_access_kcl(&a, &b, pairs, &Backend::Sparse).is_none());
+    a.add(1, 1, 2e-10);
+    let expected = (b[1] + b[2]) / (a.get(1, 1) - 1000.);
+    for backend in [Backend::Auto, Backend::Sparse] {
+        let (x, _) = solve_access_kcl(&a, &b, pairs, &backend).unwrap();
+        assert!((x[1] - expected).abs() < 1e-13);
+        assert!((x[2] - x[0] - b[2] / 1000.).abs() < 1e-16);
+    }
+}
+
+#[test]
+fn linear_dc_reuses_only_identical_stamps_and_backend() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.named_current("bias", GROUND, out, Source::Dc(1.), Default::default())?;
+    let switch = b.switch(Switch {
+        p: out,
+        n: GROUND,
+        control: None,
+        ron: 0.3,
+        roff: 7.,
+        threshold: 1.,
+        hysteresis: 0.,
+        on: false,
+    });
+    let off = b.build()?;
+    let mut on = off.clone();
+    on.switch_mut(switch).on = true;
+    let stop = AtomicBool::new(false);
+    for (c, backend, bias, hit) in [
+        (&off, Backend::Auto, 1., false),
+        (&off, Backend::Auto, -1.3, true),
+        (&off, Backend::Sparse, -1.3, false),
+        (&off, Backend::Sparse, 2., true),
+        (&on, Backend::Sparse, 2., false),
+        (&on, Backend::Sparse, 0., true),
+        (&off, Backend::Sparse, 2., false),
+        (&off, Backend::Auto, 2., false),
+    ] {
+        let terms = DcTerms {
+            swept: Some(c.sweep_source("bias")?.swept(bias)?),
+            ..DcTerms::CLEAN
+        };
+        let (x, report) = c
+            .newton(
+                0.,
+                &c.initial(),
+                Equation::Dc(terms),
+                &backend,
+                &mut None,
+                &stop,
+            )
+            .map_err(|e| e.cause)?;
+        assert_eq!(report.metrics.reused_factor, hit);
+        let fresh = c
+            .worker_clone()?
+            .operating_point(None, Some(("bias", bias)), &backend)?;
+        assert_eq!(x[out.0].to_bits(), fresh[out.0].to_bits());
+    }
+    // A subsequent standalone analysis releases the sweep's storage.
+    off.dc(0., &Backend::Auto)?;
+    assert!(off.workspace.lock().unwrap().linear_lu.is_none());
+    Ok(())
+}
+
+#[test]
+fn sparse_dc_sweep_matches_fresh_waveform_solves_bit_for_bit() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let mut prev = b.node("in");
+    let ramp = Source::Pwl(vec![(0., 0.), (1., 1.)]);
+    b.named_voltage("v", prev, GROUND, ramp, Default::default())?;
+    for i in 0..128 {
+        let next = b.node(&format!("n{i}"));
+        b.resistor(prev, next, 10.);
+        b.resistor(next, GROUND, 1e6);
+        prev = next;
+    }
+    let mut c = b.build()?;
+    // Evaluating the ramp at time t and overriding its bias with t produce
+    // the same RHS. Only the explicit sweep retains factors between calls.
+    let values: Vec<_> = (0..128).map(|i| ((i * 37) % 128) as f64 / 128.).collect();
+    let start = Instant::now();
+    let fresh = values
+        .iter()
+        .map(|&t| c.operating_point_at(t, None, None, &Backend::Auto))
+        .collect::<Result<Vec<_>>>()?;
+    eprintln!("fresh DC {:?}", start.elapsed());
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        let start = Instant::now();
+        let sweep = c.dc_sweep_values("v", &values, &Backend::Auto)?;
+        eprintln!("{workers}T swept DC {:?}", start.elapsed());
+        assert_eq!(sweep.len(), fresh.len());
+        for (point, expected) in sweep.iter().zip(&fresh) {
+            assert!(point
+                .x
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected.iter().map(|v| v.to_bits())));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_dc_does_not_carry_an_rhs_dependent_sparse_retry() -> Result<()> {
+    // Dense elimination solves the zero RHS exactly. Driving y leaves a
+    // roundoff error on the homogeneous x row, requiring the sparse retry.
+    let mut b = CircuitBuilder::new();
+    let x = b.node("x");
+    let y = b.node("y");
+    b.resistor(x, GROUND, 1.);
+    b.vccs(y, GROUND, x, GROUND, 1.7);
+    b.vccs(y, GROUND, y, GROUND, 0.3);
+    b.named_current("bias", GROUND, y, Source::Dc(0.), Default::default())?;
+    let c = b.build()?;
+    let source = c.sweep_source("bias")?;
+    let mut w = c.workspace.lock().unwrap();
+    for (rhs, hit) in [(0., false), (0., true), (1., false), (0., false)] {
+        let eq = Equation::Dc(DcTerms {
+            swept: Some(source.swept(rhs)?),
+            ..DcTerms::CLEAN
+        });
+        w.stamp(&c, 0., &[0., 0.], eq);
+        let (v, metrics) =
+            w.solve_iteration(eq, &Backend::Auto, 0, false, Default::default(), &mut None)?;
+        assert_eq!(metrics.reused_factor, hit);
+        assert_eq!(metrics.sparse_fallback, rhs != 0.);
+        assert_eq!(v[x.0], 0.);
+    }
+    Ok(())
+}
+
+// A resistive write line joins the Q outputs of cross-coupled inverter
+// pairs. An optional current mirror biases the complementary outputs.
+// Exact cutoff at its input forces a singular cold tangent.
+fn latch_chain(n: usize, supply: f64, mirror: bool, tight: bool) -> Result<(Circuit, Vec<f64>)> {
+    use crate::MosType::{Nmos, Pmos};
+    let mut b = CircuitBuilder::new();
+    if tight {
+        b.set_newton_tolerances(1e-12, 1e-16, 1e-13)?;
+    }
+    let dd = b.node("dd");
+    b.voltage(dd, GROUND, Source::Dc(supply));
+    let bias = mirror.then(|| {
+        let bias = b.node("bias");
+        let mut load = Mos1::new(Nmos, bias, bias, GROUND, GROUND);
+        load.gmin = 0.;
+        load.isat = 0.;
+        b.mos1(load);
+        b.current(GROUND, bias, Source::Dc(50e-6));
+        bias
+    });
+    let mut high = vec![dd];
+    let mut previous = dd;
+    for i in 0..n {
+        let q = b.node(&format!("q{i}"));
+        let qb = b.node(&format!("qb{i}"));
+        for (d, g) in [(q, qb), (qb, q)] {
+            b.mos1(Mos1::new(Pmos, d, g, dd, dd));
+            b.mos1(Mos1::new(Nmos, d, g, GROUND, GROUND));
+        }
+        if let Some(bias) = bias {
+            b.mos1(Mos1::new(Nmos, qb, bias, GROUND, GROUND));
+        }
+        b.resistor(previous, q, 3e3);
+        b.resistor(qb, GROUND, 6e3);
+        b.capacitor(q, GROUND, 1e-14);
+        high.push(q);
+        previous = q;
+    }
+    let c = b.build()?;
+    let mut seed = c.initial();
+    for node in high {
+        seed[node.0] = supply;
+    }
+    if let Some(bias) = bias {
+        seed[bias.0] = 0.75;
+    }
+    Ok((c, seed))
+}
+
+#[test]
+fn latch_chains_match_tight_direct_newton_and_repeat_step_counts() -> Result<()> {
+    let stop = AtomicBool::new(false);
+    // (stages, supply, current mirror, accepted Gmin intervals, cutbacks)
+    for (n, supply, mirror, gmin, cutbacks) in [
+        (32, 1.2, false, 0, 0),
+        (32, 1.2, true, 12, 3),
+        (96, 1.8, true, 11, 3),
+    ] {
+        let (reference, seed) = latch_chain(n, supply, mirror, true)?;
+        let expected = reference.dc_newton(0., &seed, &Backend::Auto, DcTerms::CLEAN, &stop)?;
+        assert!(reference
+            .dc_residual(0., &expected)?
+            .iter()
+            .all(|v| v.abs() < 1e-15));
+        let run = |workers| -> Result<_> {
+            let (c, _) = latch_chain(n, supply, mirror, false)?;
+            c.set_osdi_workers(workers);
+            let check = |x: &[f64]| -> Result<Vec<u64>> {
+                assert_eq!(x.len(), expected.len());
+                for (i, (a, b)) in x.iter().zip(&expected).enumerate() {
+                    assert!((a - b).abs() < 1e-11, "row {i}: {a} vs {b}");
+                }
+                assert!(c.dc_residual(0., x)?.iter().all(|r| r.abs() < 1e-13));
+                Ok(x.iter().map(|v| v.to_bits()).collect())
+            };
+            let mut bits = check(&c.dc(0., &Backend::Auto)?)?;
+            let stats = c.dc_stats();
+            assert_eq!(stats.portfolio_index, mirror.then_some(0));
+            assert_eq!(
+                stats.steps,
+                DcSteps {
+                    gmin,
+                    sources: 0,
+                    cutbacks
+                }
+            );
+            if mirror {
+                assert!(stats.iterations < 160, "{}", stats.iterations);
+                // Also exercise the shunted source path independently of
+                // portfolio priority. Release the shunt before comparison.
+                let mut path = search(&c, &stop);
+                let x = path.sources(&c.initial(), 0.125, 1e-3)?;
+                bits.extend(check(&path.reduce_gmin(x, 1e-3, DcTerms::CLEAN)?)?);
+                assert_eq!(
+                    path.steps,
+                    DcSteps {
+                        sources: 4,
+                        ..stats.steps
+                    }
+                );
+            } else {
+                // A block prepass used to stall for 99 tangents here.
+                assert_eq!(stats.iterations, 4);
+            }
+            Ok((bits, stats.iterations, c.dc_stats().iterations))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_cutback_escapes_a_newton_cycle_from_the_last_accepted_bias() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.device(Box::new(Polynomial {
+        node: [p],
+        // Continuous monotone law. At half bias an undamped solve
+        // oscillates between 0 and 1. A quarter step reaches the steep
+        // middle segment and gives the next solve a convergent seed.
+        law: |x| {
+            if x < 0.25 {
+                (x, 1.)
+            } else if x <= 0.75 {
+                (3. * x - 0.5, 3.)
+            } else {
+                (x + 1., 1.)
+            }
+        },
+    }));
+    b.current(GROUND, p, Source::Dc(2.));
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let terms = DcTerms {
+        watchdog: Watchdog::Disabled,
+        ..DcTerms::CLEAN
+    };
+    let mut path = DcSearch::new(&c, 0., &Backend::Auto, terms, &stop);
+    let x = path.sources(&[0.], 0.5, 0.)?;
+    assert_eq!(x, [1.]);
+    assert_eq!(
+        path.steps,
+        DcSteps {
+            gmin: 0,
+            sources: 3,
+            cutbacks: 1
+        }
+    );
+    // Anchor, rejected cycle, then 1/4, 1/2 and full bias.
+    assert_eq!(c.dc_stats().iterations, 2 + 6 + 3 + 2 + 3);
+    Ok(())
+}
+
+#[test]
+fn continuation_bounds_growth_and_detects_runaway_residuals() {
+    let mut ramp = Ramp::new(1., 1. / 128., 2.);
+    for (iterations, expected) in [(4, 2.), (2, 2.), (13, 1.), (8, 1.), (6, 1.5)] {
+        ramp.accepted(iterations);
+        assert_eq!(ramp.step, expected);
+    }
+    // A trial clipped by a nearby floor must subdivide that interval.
+    ramp.cutback(0.125);
+    ramp.accepted(2);
+    assert_eq!(ramp.step, 0.0625);
+    ramp.cutback(1.5 * ramp.min);
+    ramp.accepted(20);
+    assert_eq!(ramp.step, ramp.min);
+
+    let mut progress = Progress::default();
+    for residual in [1., 10., 0.5, 1., 2.] {
+        assert!(!progress.stalled(&[0., -residual]));
+    }
+    assert!(progress.stalled(&[5., 0.]));
+}
+
+fn cold_seed(c: &Circuit) -> Vec<f64> {
+    c.cold_dc_seed(
+        0.,
+        &c.initial(),
+        DcTerms {
+            cold_init: true,
+            ..DcTerms::CLEAN
+        },
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn dc_initial_guess_rejects_nonfinite_nodesets_and_device_ics() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let cards = format!("R1 out 0 1k\n.nodeset V(out)={value}");
+        for err in [
+            crate::parse_netlist(&cards).unwrap_err(),
+            crate::parse_spice_str(&format!("bad hint\n{cards}"), None).unwrap_err(),
+        ] {
+            let AmsError::ProtocolViolation(msg) = err else {
+                panic!("{err}");
+            };
+            assert!(msg.contains(".nodeset") && msg.contains("out"), "{msg}");
+            assert!(
+                msg.contains("non-finite") && msg.contains("value="),
+                "{msg}"
+            );
+        }
+
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.nodeset("out", value);
+        // A bad seed must be diagnosed before assembling even a bad stamp.
+        b.capacitor(out, GROUND, f64::NAN);
+        assert_eq!(
+            b.build().unwrap_err(),
+            error(format!(
+                "non-finite .nodeset voltage for out: row=0 value={value}"
+            ))
+        );
+
+        let mut b = CircuitBuilder::new();
+        let private = b.private_node();
+        b.ic(private, value);
+        assert_eq!(
+            b.build().unwrap_err(),
+            error(format!(
+                "non-finite initial condition for row=0 value={value}"
+            ))
+        );
+    }
+}
+
+#[test]
+fn dc_initial_guess_checks_warmstarts_before_assembly() -> Result<()> {
+    use crate::linear::SPARSE_ANALYSES;
+
+    let mut c = crate::parse_netlist("V1 in 0 1\nR1 in out 2\nR2 out 0 2")?;
+    let branch = c.branch("v1").unwrap().0;
+    let out = c.node("out").unwrap().0;
+    let stop = AtomicBool::new(false);
+    let before = SPARSE_ANALYSES.get();
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut seed = c.initial();
+            seed[branch] = value;
+            seed[out] = f64::NAN;
+            let expected = |origin: &str| {
+                error(format!(
+                    "non-finite DC initial guess: origin={origin} row={branch} \
+                     name=i(v1) value={value} dim=3"
+                ))
+            };
+            assert_eq!(
+                c.dc_op(0., &seed, &Backend::Sparse),
+                Err(expected("warmstart"))
+            );
+            assert_eq!(
+                c.operating_point(Some(&seed), None, &Backend::Sparse),
+                Err(expected("warmstart"))
+            );
+            assert_eq!(
+                c.try_dc_prediction(&seed, ("v1", 2.), &Backend::Sparse),
+                Err(expected("prediction"))
+            );
+            let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+            assert_eq!(
+                path.warm_start(&seed, DcTerms::CLEAN),
+                Err(expected("Newton"))
+            );
+            let mut ramp = Ramp::new(0.5, 1e-6, 1.);
+            assert_eq!(
+                path.continuation_step(&seed, DcTerms::CLEAN, &mut ramp, 0.5),
+                Err(expected("continuation"))
+            );
+            assert_eq!(path.steps.cutbacks, 0);
+        }
+    }
+    assert_eq!(SPARSE_ANALYSES.get(), before);
+    assert_eq!(c.sparse_calls(), (0, 0));
+    assert_eq!(c.dc_stats().iterations, 0);
+    Ok(())
+}
+
+#[test]
+fn dc_initial_guess_checks_continuation_before_device_sampling() -> Result<()> {
+    let c = one_port(|v| {
+        assert!(v.is_finite(), "device received {v}");
+        (v, 1.)
+    })?;
+    let stop = AtomicBool::new(false);
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            search(&c, &stop).pta(&[value], 1e-9),
+            Err(error(format!(
+                "non-finite DC initial guess: origin=continuation row=0 name=p value={value} dim=1"
+            )))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_initial_guess_rejects_overflow_before_junction_limiting() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let rail = b.node("rail");
+    b.nodeset("rail", 0.5);
+    b.voltage(
+        rail,
+        GROUND,
+        Source::Pwl(vec![(0., -f64::MAX), (1., f64::MAX)]),
+    );
+    b.diode(rail, GROUND, 1e-14, 0.026);
+    let c = b.build()?;
+    assert_eq!(
+        c.dc(0.5, &Backend::Sparse),
+        Err(error(
+            "non-finite DC initial guess: origin=cold row=0 name=rail value=inf dim=2"
+        ))
+    );
+    assert_eq!(c.sparse_calls(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn dc_initial_guess_finite_operating_points_preserve_bits() -> Result<()> {
+    let mut reference = None;
+    for workers in [1, 20] {
+        let mut c =
+            crate::parse_netlist("V1 in 0 1\nR1 in out 2\nR2 out 0 2\n.nodeset V(out)=0.25")?;
+        c.set_osdi_workers(workers);
+        let cold = c.operating_point(None, None, &Backend::Sparse)?;
+        let warm = c.operating_point(Some(&cold), Some(("v1", 2.)), &Backend::Sparse)?;
+        let out = c.node("out").unwrap().0;
+        assert_eq!((cold[out], warm[out]), (0.5, 1.));
+        // Independent nonlinear pairs also exercise wide sparse LU levels.
+        let mut ladder = nonlinear_ladders(2048, 2)?;
+        ladder.set_osdi_workers(workers);
+        let mut seed = vec![20.; 2048];
+        seed[0] = -0.;
+        seed[1] = f64::from_bits(1);
+        let root = ladder.operating_point(Some(&seed), None, &Backend::Sparse)?;
+        assert!(ladder.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        let bits = cold
+            .iter()
+            .chain(&warm)
+            .chain(&root)
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>();
+        assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+    }
+    Ok(())
+}
+
+#[test]
+fn nodeset_survives_a_modified_voltage_branch() -> Result<()> {
+    for hint in [-0.8, 0.8] {
+        let mut b = CircuitBuilder::new();
+        b.nodeset("Q", hint);
+        let q = b.node("q");
+        // The nominal zero-volt source is only part of the law. Together
+        // these stamps enforce V(q) = -I(branch) = tanh(2 V(q)).
+        let branch = b.dependent_voltage("feedback", q, GROUND)?;
+        b.vccs(branch, GROUND, branch, GROUND, 1.);
+        b.device(Box::new(Polynomial {
+            node: [q],
+            law: |v| {
+                let y = (2. * v).tanh();
+                (y, 2. * (1. - y * y))
+            },
+        }));
+        let c = b.build()?;
+        assert_eq!(c.initial()[q.0], 0.);
+        assert_eq!(cold_seed(&c)[q.0], hint);
+        let x = c.dc(0., &Backend::Auto)?;
+        assert!((x[q.0] - hint.signum() * 0.957504024).abs() < 1e-8);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_block_newton_limits_diode_trials_before_sampling() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    let other = b.node("other");
+    b.resistor(other, GROUND, 1e3);
+    b.resistor(out, GROUND, 1e3);
+    b.current(GROUND, out, Source::Dc(5e-3));
+    b.diode(out, GROUND, 1e-14, 0.026);
+    // Observe even the rejected line-search samples. The raw tangent
+    // predicts 5 V and the block's 1 V trust radius still permits 500 A.
+    b.device(Box::new(Polynomial {
+        node: [out],
+        law: |v| {
+            assert!(v < 0.8, "sampled {v} V across a 5 mA clamp");
+            (0., 0.)
+        },
+    }));
+    let c = b.build()?;
+    assert_eq!(c.dc_blocks()?.len(), 2);
+    let x = c.dc(0., &Backend::Auto)?;
+    assert!((0.65..0.73).contains(&x[out.0]));
+    assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+    Ok(())
+}
+
+#[test]
+fn nodeset_diode_clamps_limit_first_bias_and_release_to_clean_kcl() -> Result<()> {
+    // The second diode pulls the common node down, exposing the first.
+    let network = "Vdd dd 0 5
+R1 dd a 2k
+D1 a b 1e-14 0.026
+D2 b 0 1e-14 0.026
+R2 b 0 20k
+Rweak dd weak 1e12
+D3 0 dd 1e-14 0.026";
+    let reference = crate::parse_netlist(network)?.dc(0., &Backend::Auto)?;
+    let mut bits = None;
+    for workers in [1, 20] {
+        let c = crate::parse_netlist(&format!(".nodeset V(a)=80 v(b)=80 V(weak)=1\n{network}"))?;
+        c.set_osdi_workers(workers);
+        let seed = cold_seed(&c);
+        let [a, b, dd, weak] = ["a", "b", "dd", "weak"].map(|s| c.node(s).unwrap().0);
+        assert_eq!(seed[dd], 5.);
+        assert_eq!(seed[weak], 1.);
+        for drop in [seed[a] - seed[b], seed[b]] {
+            assert!(drop > 0. && drop < 0.8, "{drop}");
+        }
+        let x = c.dc(0., &Backend::Auto)?;
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        // Even 1 pS of leftover continuation conductance would halve this.
+        assert!((x[weak] - 5.).abs() < 1e-10);
+        for (actual, expected) in x.iter().zip(&reference) {
+            assert!((actual - expected).abs() < 1e-9);
+        }
+        let actual = x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits.get_or_insert_with(|| actual.clone()), &actual);
+    }
+    Ok(())
+}
+
+#[test]
+fn nodeset_selects_alternating_cmos_latches_without_reseeding_warm_solves() -> Result<()> {
+    use crate::MosType::{Nmos, Pmos};
+    use std::fmt::Write;
+
+    let mut cards = String::from("CMOS latch bank\n.param hi=1.1\nVdd 0 dd -1.2\n");
+    for i in 0..64 {
+        let (high, low) = if i == 0 {
+            ("50", "-50")
+        } else {
+            ("{hi}", "0.1")
+        };
+        let (q, qb) = if i % 2 == 0 { (high, low) } else { (low, high) };
+        writeln!(cards, ".nodeset V(q{i})={q} V(qb{i})={qb}").unwrap();
+    }
+    let deck = crate::parse_spice_str(&cards, None)?;
+    let mut bits = None;
+    for workers in [1, 20] {
+        // Only the independent supply is in the deck. Bind the hints after
+        // the front end adds the MOS devices and their terminals.
+        let mut b = unsafe { deck.circuit_builder()? };
+        let dd = b.node("dd");
+        let mut cells = Vec::new();
+        for i in 0..64 {
+            let q = b.node(&format!("q{i}"));
+            let qb = b.node(&format!("qb{i}"));
+            cells.push(if i % 2 == 0 { (q, qb) } else { (qb, q) });
+            for (d, g) in [(q, qb), (qb, q)] {
+                b.mos1(Mos1::new(Nmos, d, g, GROUND, GROUND));
+                b.mos1(Mos1::new(Pmos, d, g, dd, dd));
+            }
+        }
+        let mut c = b.build()?;
+        c.set_osdi_workers(workers);
+        let seed = cold_seed(&c);
+        assert_eq!(seed[dd.0], 1.2);
+        for &(hi, lo) in &cells {
+            assert!(seed[hi.0] - seed[dd.0] < 0.8 && -seed[lo.0] < 0.8);
+        }
+        let (hi, lo) = cells[1];
+        assert_eq!((seed[hi.0], seed[lo.0]), (1.1, 0.1));
+        let x = c.operating_point(None, None, &Backend::Sparse)?;
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        let mut opposite = x.clone();
+        for &(hi, lo) in &cells {
+            assert!((x[hi.0] - 1.2).abs() < 1e-6 && x[lo.0].abs() < 1e-6);
+            opposite.swap(hi.0, lo.0);
+        }
+        let warm = c.operating_point(Some(&opposite), None, &Backend::Sparse)?;
+        assert!(warm
+            .iter()
+            .zip(&opposite)
+            .all(|(a, b)| (a - b).abs() < 1e-10));
+        let actual = x
+            .iter()
+            .chain(&warm)
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>();
+        assert_eq!(bits.get_or_insert_with(|| actual.clone()), &actual);
+    }
     Ok(())
 }

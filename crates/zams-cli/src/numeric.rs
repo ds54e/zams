@@ -1,13 +1,51 @@
 //! Decimal SPICE scales shared by the CLI binaries.
 use std::str::FromStr;
 
-// Return the number, decimal shift, and integer multiplier. In particular,
-// SPICE M means milli. One mil is exactly 254 * 10^-7 metres.
+pub const UNITS: &[&str] = &[
+    "s", "sec", "secs", "second", "seconds", "v", "volt", "volts", "a", "amp", "amps", "ampere",
+    "amperes", "hz", "ohm", "ohms", "w", "h", "db", "deg",
+];
+
+/// Return the number, decimal shift, and integer multiplier. In particular,
+/// SPICE M means milli. One mil is exactly 254 * 10^-7 metres.
 pub fn scale(s: &str) -> Option<(&str, i64, u16)> {
-    let number = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let suffix = s[number.len()..].to_ascii_lowercase();
+    parse_scale(s).ok()
+}
+
+/// Scan the decimal first. An E immediately after the mantissa always
+/// introduces an exponent, even if a unit or the end of input follows it.
+pub fn parse_scale(s: &str) -> Result<(&str, i64, u16), &'static str> {
+    let bytes = s.as_bytes();
+    let mut i = usize::from(s.starts_with(['+', '-']));
+    let digits = |i: usize| bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let whole = digits(i);
+    i += whole;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let fraction = digits(i);
+        if whole + fraction == 0 {
+            return Err("expected a digit in the mantissa");
+        }
+        i += fraction;
+    } else if whole == 0 {
+        return Err("expected a decimal number");
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        i += usize::from(matches!(bytes.get(i), Some(b'+' | b'-')));
+        let n = digits(i);
+        if n == 0 {
+            return Err("expected digits in the exponent");
+        }
+        i += n;
+    }
+    let (number, suffix) = s.split_at(i);
+    if !suffix.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err("unexpected characters after the number");
+    }
+    let suffix = suffix.to_ascii_lowercase();
     let power = if suffix.starts_with("mil") {
-        return Some((number, -7, 254));
+        return Ok((number, -7, 254));
     } else if suffix.starts_with("meg") {
         6
     } else {
@@ -21,16 +59,21 @@ pub fn scale(s: &str) -> Option<(&str, i64, u16)> {
             Some(b'p') => -12,
             Some(b'f') => -15,
             None => 0,
-            _ => return None,
+            _ if UNITS.contains(&suffix.as_str()) => 0,
+            _ => return Err("unknown SPICE suffix"),
         }
     };
-    Some((number, power, 1))
+    Ok((number, power, 1))
 }
 
 // Unsigned decimal significand, without leading or trailing zeros, and its
 // exponent. Never expand an input exponent into an unbounded string.
 pub fn decimal(s: &str) -> Option<(String, i64)> {
     let (number, power, multiplier) = scale(s)?;
+    // Counts and implicit-ps options accept scales, not bare physical units.
+    if power == 0 && number.len() != s.len() {
+        return None;
+    }
     let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
     let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let mut digits = format!("{whole}{frac}");

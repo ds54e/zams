@@ -186,10 +186,10 @@ impl OsdiArena {
             return Err(invalid("unexpected grounded BSIM4 internal node"));
         }
         let image = self.snapshot();
-        let original = std::mem::replace(&mut self.scatter, Arc::new(pins));
+        let original = self.replace_scatter(Arc::new(pins));
         self.bind_nodes();
         let result = probe(self);
-        self.scatter = original;
+        self.replace_scatter(original);
         self.restore(&image)?;
         result
     }

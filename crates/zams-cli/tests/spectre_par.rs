@@ -899,6 +899,52 @@ fn correlation_worker_and_declaration_replay() {
 }
 
 #[test]
+fn singular_correlation_keeps_the_zero_sum_constraint() {
+    // Five unit-variance draws with every pair at -1/4 have zero sum.
+    let deck = "simulator lang=spectre
+parameters a=0 b=0 c=0 d=0 e=0
+statistics {
+  process { vary a dist=gauss std=1 vary b dist=gauss std=1
+            vary c dist=gauss std=1 vary d dist=gauss std=1 vary e dist=gauss std=1 }
+  correlate param=[a b c d e] cc=-.25
+}
+sum (out 0) vsource dc=a+b+c+d+e";
+    let csv = mc(deck, "v(out)", "process", "32", "1");
+    assert!(samples(&csv).iter().all(|v| v.abs() < 1e-14), "{csv}");
+    let bad = deck.replace("-.25", "-.250001");
+    let out = run("mc", &bad, &["--probe", "v(out)", "--runs", "2"]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("non-PSD"));
+}
+
+#[test]
+fn correlated_mismatch_uses_local_expression_cutoff_for_absent_member() {
+    let deck = "simulator lang=spectre
+parameters base=4
+statistics {
+  mismatch { vary a dist=gauss std=1 }
+  mismatch { vary b dist=gauss std=1 truncate tr=(limit/2) correlate param=[a b] cc=-1 }
+}
+subckt first (p) a=0 base=1
+parameters limit=base/2
+Va (p 0) vsource dc=a
+ends first
+subckt second (p) b=0 limit=2
+Vb (p 0) vsource dc=b
+ends second
+A1 (out) first
+B1 (other) second";
+    let literal = deck.replace("(limit/2)", ".25");
+    let expected = mc(&literal, "v(out)", "mismatch", "32", "1");
+    assert!(samples(&expected).iter().all(|v| v.abs() <= 0.25));
+    assert_eq!(mc(deck, "v(out)", "mismatch", "32", "4"), expected);
+    let argument = deck
+        .replace("a=0 base=1", "a=0 base=2")
+        .replace("A1 (out) first", "A1 (out) first base=1");
+    assert_eq!(mc(&argument, "v(out)", "mismatch", "32", "4"), expected);
+}
+
+#[test]
 fn correlated_mismatch_constant_cutoff_applies_to_the_whole_vector() {
     // Only one coordinate is used in each cell. The other coordinate's
     // constant cutoff must still constrain the joint draw.
@@ -2007,6 +2053,210 @@ fn altergroup_topology_and_scope_errors_precede_output() {
 }
 
 #[test]
+fn spice_alter_rebuilds_step_operands_from_each_selected_scope() {
+    for header in ["cases", "simulator lang=spice"] {
+        let deck = format!(
+            "{header}
+.param mode=0 n=1 twice={{2*n}}
+.if mode
+.param n=3
+.endif
+.step param x list {{twice}} {{n}}
+V1 out 0 {{x+n}}
+.alter selected
+.param mode=1
+.alter direct
+.param mode=1 n=4
+.step PARAM,X,LIST,{{n+1}}
+.alter original"
+        );
+        assert_eq!(
+            deterministic("dc", &deck, &["--probe", "v(out)"]),
+            "alter,x,v(out)\n0,2,3\n0,1,2\n1,6,9\n1,3,6\n2,5,9\n3,2,3\n3,1,2\n"
+        );
+    }
+}
+
+#[test]
+fn mixed_step_ranges_keep_declaration_order_across_workers() {
+    let deck = "simulator lang=spice
+.step param z list 2 1
+.step lin param a 1 0 -1
+.step dec param m 1 10 1
+V1 out 0 {100*z+10*a+m}";
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "v(out)"]),
+        "z,a,m,v(out)\n2,1,1,211\n2,1,10,220\n2,0,1,201\n2,0,10,210\n\
+         1,1,1,111\n1,1,10,120\n1,0,1,101\n1,0,10,110\n"
+    );
+    assert_dc_error(&deck.replace("1 0 -1", "1 0 1"), 3, ".step a: empty range");
+}
+
+#[test]
+fn spice_alter_nested_step_lists_use_current_outer_and_epoch_parameters() {
+    let deck = "cases
+.param offset=1
+.step param x list 0 1
+.if x
+.param n={offset+2}
+.else
+.param n={offset}
+.endif
+.step param y list {n} {n+x}
+V1 out 0 {y}
+.alter changed
+.param offset=5
+.alter original";
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "v(out)"]),
+        "alter,x,y,v(out)\n0,0,1,1\n0,0,1,1\n0,1,3,3\n0,1,4,4\n1,0,5,5\n1,0,5,5\n1,1,7,7\n1,1,8,8\n2,0,1,1\n2,0,1,1\n2,1,3,3\n2,1,4,4\n"
+    );
+}
+
+#[test]
+fn spice_alter_step_replacement_keeps_source_and_parameter_bindings_separate() {
+    let deck = "cases
+.param vdrive=9
+Vdrive in 0 5
+V1 out in {vdrive}
+.step Vdrive,LIST,1,2
+.alter parameter
+.step PARAM vDRIVE list 3
+.alter source again";
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "v(out)"]),
+        "alter,vdrive,v(out)\n0,1,10\n0,2,11\n1,3,8\n2,1,10\n2,2,11\n"
+    );
+}
+
+#[test]
+fn spice_alter_step_cannot_reuse_parameters_from_another_point_or_row() {
+    assert_dc_error(
+        "cases
+V1 out 0 1
+.alter guarded
+.step param x list 0 1
+.if x==0
+.param n=2
+.endif
+.step param y list {n}",
+        8,
+        "undefined parameter n",
+    );
+    assert_dc_error(
+        "cases
+V1 out 0 {y}
+.param n=1
+.step param y list {n}
+.dc data=batch
+.data batch x
+0
+1
+.enddata
+.alter guarded
+.if x
+.param n=2
+.endif",
+        4,
+        "inner sweep grid depends on row-selected parameters",
+    );
+}
+
+#[test]
+fn alter_grid_errors_identify_the_offending_directive_before_output() {
+    for (cards, line, message) in [
+        (
+            ".if 0\n.AlTeR nested\n.endif",
+            4,
+            ".alter requires the top level",
+        ),
+        (
+            ".subckt cell p\n.alter nested\n.ends",
+            4,
+            ".alter requires the top level",
+        ),
+        (
+            ".alter bad\n.if 1\n.step x list 1\n.endif",
+            5,
+            ".step requires the top level",
+        ),
+        (
+            ".alter bad\n.subckt cell p\n.step x list 1\n.ends",
+            5,
+            ".step requires the top level",
+        ),
+        (".alter bad\n.SWEEP x 1 2 1", 4, "unsupported .sweep"),
+        (
+            ".step param ALTER list 1\n.alter bad",
+            3,
+            "alter sweep axis",
+        ),
+        (
+            ".alter bad\n.STEP LIN Param Alter 1 2 1",
+            4,
+            "alter sweep axis",
+        ),
+        (
+            ".alter bad\n.step x list 1\n.step PARAM X list 2",
+            5,
+            "duplicate sweep axis x",
+        ),
+        (
+            ".dc data=batch\n.data batch x\n1\n.enddata\n.alter bad\n.step param X list 2",
+            8,
+            "duplicate sweep axis x",
+        ),
+        (
+            ".dc data=batch\n.data batch alter\n1\n.enddata\n.alter bad",
+            4,
+            "alter sweep axis",
+        ),
+    ] {
+        assert_dc_error(&format!("cases\nV1 out 0 1\n{cards}"), line, message);
+    }
+}
+
+#[test]
+fn spectre_alter_grid_errors_keep_the_original_card_location() {
+    let base =
+        "simulator lang=spectre\nparameters bias=1 alter=0\ndrive (out 0) vsource dc=bias\nbase dc";
+    for (cards, line, message) in [
+        ("change alter param=bias value=2\ns sweep param=alter values=[1] {\nrun dc\n}", 6, "alter sweep axis"),
+        ("simulator lang=spice\n.step param Alter list 1\nsimulator lang=spectre\nchange alter param=bias value=2", 6, "alter sweep axis"),
+        ("change alter param=bias value=2\nsimulator lang=spice\n.step param x list 1", 7, ".step must precede Spectre alter"),
+        ("simulator lang=spice\n.step param BIAS list 1\nsimulator lang=spectre\nchange alter param=bias value=2\ns sweep param=bias values=[2] {\nrun dc\n}", 6, "duplicate sweep axis bias"),
+        ("change altergroup {\ns sweep param=bias values=[2] {\nrun dc\n}\n}", 6, "outside altergroup"),
+        ("change alter param=bias value=2\n.sweep x 1 2 1", 6, "unsupported .sweep"),
+        ("simulator lang=spice\n.alter mixed", 6, "unsupported .alter in a Spectre deck"),
+        ("change alter param=bias value=2\ns sweep param=bias values=[1] {\ninner sweep param=bias values=[2] {\nother ac freq=1k\n}\n}", 7, "nested sweep"),
+        ("change alter param=bias value=2\ns sweep param=bias values=[1] {\n}", 6, "empty Spectre sweep"),
+    ] {
+        assert_dc_error(&format!("{base}\n{cards}"), line, message);
+    }
+}
+
+#[test]
+fn spectre_alter_inherited_sweep_rebinds_aliases_and_inner_steps() {
+    let deck = "simulator lang=spectre
+parameters n=1 bias=9 twice=n*2
+drive (out 0) vsource dc=bias+x
+simulator lang=spice
+.step param x list {n} {twice}
+simulator lang=spectre
+s sweep param=bias values=[n twice] {
+ run dc
+}
+raise alter param=n value=3
+reset altergroup {
+ parameters n=1
+}";
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "v(out)"]),
+        "alter,bias,x,v(out)\n0,1,1,2\n0,1,2,3\n0,2,1,3\n0,2,2,4\n1,3,3,6\n1,3,6,9\n1,6,3,9\n1,6,6,12\n2,1,1,2\n2,1,2,3\n2,2,1,3\n2,2,2,4\n"
+    );
+}
+
+#[test]
 fn altergroup_wraps_row_sweeps_with_epoch_local_defaults() {
     let deck = "simulator lang=spectre
 parameters bias=1 n=2
@@ -2685,6 +2935,43 @@ op1 dc";
             .copied()
             .chain(expected.iter().map(|x| -x))
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn specialized_spectre_rejects_case_distinct_parameters() {
+    for body in [
+        "drive (out 0) vsource dc=max(VDD,0)",
+        "if (VDD > 0) { drive (out 0) vsource dc=VDD }",
+        "subckt stage (p)
+if (VDD > 0) { drive (p 0) vsource dc=VDD }
+ends
+dut (out) stage",
+    ] {
+        let src = format!("simulator lang=spectre\nparameters VDD=1\nparameters vdd=2\n{body}");
+        assert_dc_error(&src, 3, "case-distinct Spectre parameters VDD and vdd");
+    }
+    let inherited = "simulator lang=spectre
+subckt stage (p) vdd=2
+drive (p 0) vsource dc=max(VDD,0)
+ends
+parameters(VDD=1)
+dut (out) stage";
+    assert_dc_error(inherited, 2, "case-distinct Spectre parameters VDD and vdd");
+}
+
+#[test]
+fn sweep_temperature_rebinds_temper_aliases() {
+    let deck = "simulator lang=spectre
+parameters ambient=temper
+setup options temp=45
+drive (out 0) vsource dc=ambient
+corners sweep param=temp values=[-40 45 85] {
+ op1 dc
+}";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "temp,v(out)\n-40,-40\n45,45\n85,85\n"
     );
 }
 

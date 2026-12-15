@@ -113,11 +113,15 @@ static inline double pnjlim(bool init,bool *check,double v,double old,double vt,
     }
     if (v>crit && fabs(v-old)>vt+vt && (old>0 || v>0)) {
         double delta=(v-old)/vt, result;
-        if (old<=0) result=v/vt>0 ? vt*log(v/vt) : old;
-        else if (delta>0) result=old+vt*(2+log(delta-2));
-        else result=old-vt*(2+log(2-delta));
-        *check=true;
-        return isfinite(result) ? result : fallback;
+        if (old<=0) result=vt*log1p(v/vt);
+        else result=old+copysign(vt*(2+log1p(fabs(delta)-2)),delta);
+        if (!isfinite(result)) {
+            *check=true;
+            return fallback;
+        }
+        result=fmax(fmin(old,v),fmin(result,fmax(old,v)));
+        if (result!=v) *check=true;
+        return result;
     }
     if (v<0) {
         double floor=old>0 ? -old-1 : 2*old-1;

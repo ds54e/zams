@@ -20,6 +20,9 @@ pub mod binning;
 mod error;
 mod library;
 mod limiter;
+#[cfg(test)]
+#[path = "../tests/support/mock.rs"]
+mod mock;
 mod noise;
 pub use noise::{
     Bsim4ChannelNoise, DrainGate, NoiseCapability, NoiseTape, WhiteNoiseSample, WhiteNoiseSource,
@@ -27,8 +30,8 @@ pub use noise::{
 mod purity;
 mod scatter;
 pub use arena::{
-    InstanceBuilder, InstanceEvalOutput, InstanceTemplate, OsdiArena, OsdiModel, OsdiStateSnapshot,
-    ParamProbe, ParamScope, QualificationCache,
+    InstanceBuilder, InstanceEvalOutput, InstanceTemplate, MappedStamp, OsdiArena, OsdiModel,
+    OsdiStateSnapshot, ParamProbe, ParamScope, QualificationCache,
 };
 pub use error::{OsdiError, OsdiInitErrorReport, Result};
 pub use library::{AbiVersion, OsdiLibrary};

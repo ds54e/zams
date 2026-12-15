@@ -404,3 +404,33 @@ fn split_real_edits_keep_the_eight_round_limit_at_one_physical_time() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn delayed_sffm_a2d_crosses_at_the_carrier_start() -> Result<()> {
+    let dir = Scratch::new()?;
+    let path = dir.0.join("burst.sp");
+    fs::write(
+        &path,
+        "burst\nVdd vdd 0 1\nVfm n 0 SFFM(0 1 1G 0 1M 100p 0 90)\nR1 n 0 1k\n.tran 20p 150p",
+    )?;
+    let deck = load_deck(&path, &Flags::new())?;
+    let map = Map::parse(r#"{"a2d":[{"port":"sense","node":"n"}]}"#)?;
+    let stop = SvTick(150);
+    let mut c = Circuit::new(
+        vec![("", &deck, deck.transient_config()?)],
+        &map,
+        stop,
+        Mode::Event,
+        Tick::Ps,
+        false,
+        &Flags::new(),
+    )?;
+    c.open(SvTick(0))?;
+    c.seal(SvTick(0))?;
+    let grant = c.reserve(stop, Cause::Stop, None)?;
+    assert_eq!(grant.tick, 100);
+    let events = c.open(SvTick(100))?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].at, PhysTime::at(SvTick(100)));
+    Ok(())
+}

@@ -1,4 +1,6 @@
-use super::{verification_size, Circuit, Jacobian, QpLattice, Samples, WaveTerm, Z};
+use super::{
+    verification_size, Circuit, HbInputDiagnostic, Jacobian, QpLattice, Samples, WaveTerm, Z,
+};
 use crate::circuit::{Core, Workspace};
 use crate::sparse_lu::ComplexGpLu;
 use crate::{error, Result};
@@ -218,7 +220,10 @@ impl QpOptions {
         lattice: QpLattice,
     ) -> Result<([usize; 2], usize)> {
         if !(4096..=MAX_SAMPLES).contains(&self.max_samples) {
-            return Err(error("QP HB max_samples must be in 4096..=8192"));
+            return Err(HbInputDiagnostic::SampleLimit.error(format!(
+                "QP HB max_samples must be in 4096..={MAX_SAMPLES}, got {}",
+                self.max_samples
+            )));
         }
         if !(1..=MAX_BYTES).contains(&self.max_bytes) {
             return Err(error(
@@ -262,12 +267,12 @@ impl QpOptions {
             newton.samples(coarse, dim)?;
             newton.jacobians(coarse, dim, slots)?;
             newton.charge::<Z>(&[2, coarse])?;
-            // GMRES restarts at 32. Include packed vectors, continuation seeds,
+            // Budget for the widest GMRES restart. Include packed vectors, continuation seeds,
             // trial/residual spectra and the small Hessenberg system.
             let coords = (2 * bands - 1)
                 .checked_mul(dim)
                 .ok_or_else(|| error("QP HB coordinate count overflow"))?;
-            let restart = coords.min(32);
+            let restart = coords.min(super::super::NEWTON_RESTART);
             newton.charge::<f64>(&[restart + 6, coords])?;
             newton.charge::<f64>(&[restart + 4, restart + 1])?;
             newton.charge::<Z>(&[10, bands, dim])?;

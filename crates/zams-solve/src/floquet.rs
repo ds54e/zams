@@ -285,7 +285,7 @@ mod arnoldi;
 // Smooth forced analyses share the same implicit stage factors in both directions.
 #[path = "monodromy.rs"]
 mod shooting;
-pub(crate) use shooting::{gmres, gmres_with_rtol};
+pub(crate) use shooting::{gmres, gmres_restarted, gmres_with_rtol};
 pub use shooting::{
     AutonomousOrbit, AutonomousShooting, ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum,
     PacPoint, PhaseDiffusion, PstbReport, Shooting,

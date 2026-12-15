@@ -70,6 +70,7 @@ pub(super) fn needs_binding(line: &Line) -> bool {
 pub(crate) struct Layout {
     pub(crate) conditional: bool,
     hierarchy: Hierarchy,
+    source_steps: BTreeSet<String>,
     pub(super) replay: Option<Box<super::structural::Replay>>,
     directory: PathBuf,
     use_waveform: bool,
@@ -78,6 +79,7 @@ pub(crate) struct Layout {
 pub(crate) struct Hierarchy {
     pub(crate) lines: Vec<SpiceLine>,
     cards: Vec<Line>,
+    sources: front::Sources,
 }
 
 impl Hierarchy {
@@ -85,6 +87,11 @@ impl Hierarchy {
     // devices stamped by the CLI. Sampling replays the other cards by index.
     pub(super) fn new(lines: &[Line], selected: Option<&BTreeSet<usize>>) -> Result<Self> {
         let declarations = Declarations::collect(lines, true)?;
+        let mut guards = super::parameters::Guards::default();
+        let check_selected = selected.is_none()
+            && lines.iter().any(|line| {
+                guards.guarded(line) && !line.spice && super::is_parameters(&line.text)
+            });
         let mut hierarchy = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let (cmd, args) = split(&line.text);
@@ -164,6 +171,16 @@ impl Hierarchy {
                 text,
                 source: Some(line.origin.clone()),
             });
+            // Preserve original parameter spellings through branch selection.
+            // Each expanded definition has its own header and closing .ends.
+            if check_selected
+                && (line.opens_cell() || (!line.spice && super::is_parameters(&line.text)))
+            {
+                hierarchy.push(SpiceLine {
+                    text: format!(".spectre_param {index}"),
+                    source: Some(line.origin.clone()),
+                });
+            }
             if selected.is_none() && line.inline.is_some() {
                 // The expanded header receives a generated master name. Carry
                 // its original inline name into each selected definition.
@@ -175,6 +192,7 @@ impl Hierarchy {
         }
         Ok(Self {
             lines: hierarchy,
+            sources: Default::default(),
             cards: if selected.is_none() {
                 lines.to_vec()
             } else {
@@ -183,15 +201,50 @@ impl Hierarchy {
         })
     }
 
+    fn card(&self, index: usize) -> Result<&Line> {
+        self.cards
+            .get(index)
+            .ok_or_else(|| format!("invalid Spectre card index {index}").into())
+    }
+
     pub(crate) fn model_name(&self, index: usize) -> Option<&str> {
         super::front::model_name(self.cards.get(index)?)
     }
 
     // The native instance reader accepts arithmetic only. Evaluate a whole
     // function call with the CLI evaluator after lexical and sweep binding.
-    pub(crate) fn bind_card(&self, index: usize, env: &BTreeMap<String, f64>) -> Result<String> {
-        let line = &self.cards[index];
+    pub(crate) fn bind_card(
+        &self,
+        index: usize,
+        env: &BTreeMap<String, f64>,
+        path: &str,
+    ) -> Result<String> {
+        let line = self.card(index)?;
         let mut marker = format!(".spectre_card {index}");
+        let name = split(&line.text).0.split('(').next().unwrap_or_default();
+        if self.sources.samples(path, name) {
+            if line.spice {
+                if let Some(text) = self.sources.lower_sampled(&line.text)? {
+                    return Ok(format!("{marker} {text}"));
+                }
+            } else {
+                let words = fields(&line.text)?;
+                let (source, tail) = words.split_first().ok_or("expected a sampled source")?;
+                if let Some((pins, master @ ("vsource" | "isource"), rest)) =
+                    super::front::instance_parts(tail)
+                {
+                    let mut params = Params::read(rest)?;
+                    params.0.retain(|k, _| {
+                        matches!(k.as_str(), "m" | "mag" | "phase" | "pacmag" | "pacphase")
+                    });
+                    return Ok(format!(
+                        "{marker} {source} {} {master} dc=0 {}",
+                        pins.join(" "),
+                        params.assignments()
+                    ));
+                }
+            }
+        }
         if !line.spice {
             let mut last = 0;
             for range in binary_calls(&line.text) {
@@ -217,14 +270,45 @@ impl Layout {
         lines: &[Line],
         dir: &Path,
         conditional: bool,
-        use_waveform: bool,
+        sources: &front::Sources,
     ) -> Result<Self> {
+        // Bare V/I axes name parameters unless a top-level source matches.
+        // Resolve that distinction before sampling hides devices behind markers.
+        let mut source_steps = BTreeSet::new();
+        if sources.has_steps() {
+            let mut scope = super::sweep::ScopeDepth::default();
+            for line in lines {
+                if !scope.top_level(line) {
+                    continue;
+                }
+                let cmd = split(&line.text).0;
+                let name = cmd
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if sources.is_stepped(&name)
+                    && (line.spice
+                        || matches!(
+                            fields(&line.text)?
+                                .get(1..)
+                                .and_then(super::front::instance_parts),
+                            Some((_, "vsource" | "isource", _))
+                        ))
+                {
+                    source_steps.insert(name);
+                }
+            }
+        }
+        let mut hierarchy = Hierarchy::new(lines, None)?;
+        hierarchy.sources = sources.clone();
         Ok(Self {
             conditional,
-            hierarchy: Hierarchy::new(lines, None)?,
+            hierarchy,
+            source_steps,
             replay: None,
             directory: dir.into(),
-            use_waveform,
+            use_waveform: sources.use_waveform,
         })
     }
 
@@ -264,32 +348,47 @@ impl Layout {
 
     pub(super) fn expand(
         &self,
-        coordinates: BTreeMap<String, f64>,
+        mut coordinates: BTreeMap<String, f64>,
         key: DrawKey,
         trial: Option<&Trial>,
     ) -> Result<Vec<Line>> {
         let bound = !coordinates.is_empty();
         let temperature = coordinates.get("temp").copied();
-        let expanded = front::sample_hierarchy(&self.hierarchy, coordinates, key, trial)?;
+        // Let the native solver apply each source bias as a singleton step.
+        // Only parameter coordinates may override lexical definitions here.
         let mut lines = Vec::new();
+        for name in &self.source_steps {
+            if let Some(value) = coordinates.remove(name) {
+                lines.push(Line::directive(
+                    format!(".step {name} list {value:e}"),
+                    self.hierarchy.card(0)?.origin.clone(),
+                ));
+            }
+        }
+        let expanded = front::sample_hierarchy(&self.hierarchy, coordinates, key, trial)?;
         if let Some(t) = temperature {
             lines.push(Line {
                 spice: true,
                 text: format!(".temp {t:e}"),
-                origin: self.hierarchy.cards[0].origin.clone(),
+                origin: self.hierarchy.card(0)?.origin.clone(),
                 inline: None,
                 primary: false,
                 outer: None,
             });
         }
+        let mut declarations = Vec::new();
         let mut header = None;
         for card in expanded {
             let (cmd, args) = split(&card.text);
             if cmd == ".subckt" {
                 header = Some(lines.len());
             }
+            if cmd == ".spectre_param" {
+                declarations.push(self.hierarchy.card(args.parse()?)?.clone());
+                continue;
+            }
             if cmd == ".spectre_inline" {
-                let original = &self.hierarchy.cards[args.parse::<usize>()?];
+                let original = self.hierarchy.card(args.parse()?)?;
                 let index = header.take().ok_or("missing inline subckt header")?;
                 lines[index].inline.clone_from(&original.inline);
                 lines[index].origin.clone_from(&original.origin);
@@ -297,7 +396,7 @@ impl Layout {
             }
             if cmd == ".spectre_card" {
                 let (index, bound_text) = split(args);
-                let mut line = self.hierarchy.cards[index.parse::<usize>()?].clone();
+                let mut line = self.hierarchy.card(index.parse()?)?.clone();
                 if !bound_text.is_empty() {
                     line.text = bound_text.into();
                 }
@@ -313,11 +412,17 @@ impl Layout {
                 {
                     // The row's .temp supersedes only temp, not tnom or solver tolerances.
                     let words = fields(&line.text)?;
-                    let mut options = Params::read(&words[2..])?;
+                    let [name, "options", args @ ..] = words.as_slice() else {
+                        return Err(
+                            format!("{}: expected named Spectre options", line.origin).into()
+                        );
+                    };
+                    let mut options =
+                        Params::read(args).map_err(|e| super::located(Some(&line.origin), e))?;
                     if options.0.remove("temp").is_some() {
                         if !options.0.is_empty() {
                             let mut card = line.clone();
-                            card.text = format!("{} options", words[0]);
+                            card.text = format!("{name} options");
                             for (key, value) in options.0 {
                                 card.text.push_str(&format!(" {key}={value}"));
                             }
@@ -329,9 +434,13 @@ impl Layout {
                 lines.push(line);
                 continue;
             }
-            let origin = card
-                .source
-                .unwrap_or_else(|| self.hierarchy.cards[0].origin.clone());
+            let origin = match card.source {
+                Some(origin) => origin,
+                None => self.hierarchy.card(0)?.origin.clone(),
+            };
+            if cmd == ".ends" && !declarations.is_empty() {
+                declarations.push(Line::directive(".ends".into(), origin.clone()));
+            }
             let (spice, text) = if cmd == ".spectre_call" {
                 (false, args.to_owned())
             } else if let Some(name) = cmd.strip_prefix('x') {
@@ -348,6 +457,9 @@ impl Layout {
                 outer: None,
             });
         }
+        if !declarations.is_empty() {
+            super::parameters::validate(&declarations)?;
+        }
         super::input::inline_cells(&mut lines)?;
         Ok(lines)
     }
@@ -356,6 +468,33 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temperature_override_rejects_a_missing_options_name() -> Result<()> {
+        let dir = Path::new(".");
+        let lines = super::super::input::read(
+            ", options",
+            Path::new("case.scs"),
+            dir,
+            &mut BTreeSet::new(),
+        )?
+        .lines;
+        let layout = Layout::new(&lines, dir, true, &Default::default())?;
+        let result = layout.expand(
+            BTreeMap::from([("temp".into(), 25.)]),
+            Default::default(),
+            None,
+        );
+        let err = result
+            .err()
+            .ok_or("accepted malformed options")?
+            .to_string();
+        assert!(
+            err.contains("case.scs:1: expected named Spectre options"),
+            "{err}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn inactive_nested_model_leaves_outer_cell_visible() -> Result<()> {
@@ -373,7 +512,7 @@ dut (out) stage";
         let dir = Path::new(".");
         let lines =
             super::super::input::read(src, Path::new("test.scs"), dir, &mut BTreeSet::new())?.lines;
-        let layout = Layout::new(&lines, dir, true, false)?;
+        let layout = Layout::new(&lines, dir, true, &Default::default())?;
         let expanded = layout.expand(BTreeMap::new(), Default::default(), None)?;
         assert!(expanded
             .iter()

@@ -140,7 +140,7 @@ impl Simulator {
             w.sample(s);
         }
         w.word(c.charge_history.len() as u64);
-        for s in &c.charge_history {
+        for s in c.charge_history.iter() {
             w.sample(s);
         }
         for s in cp.switches.iter() {
@@ -361,10 +361,10 @@ impl Simulator {
         if history > 2 {
             return Err(invalid());
         }
-        c.charge_history = (0..history)
-            .map(|_| r.sample(n, storage))
-            .collect::<Result<Vec<_>>>()?
-            .into();
+        c.charge_history.clear();
+        for _ in 0..history {
+            c.charge_history.push(r.sample(n, storage)?);
+        }
         for s in Arc::make_mut(&mut cp.switches) {
             s.on = r.flag()?;
         }

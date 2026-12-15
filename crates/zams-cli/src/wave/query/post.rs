@@ -174,7 +174,7 @@ pub(super) fn run(
             }
         }
         let spec = Measure::parse(body, terminal_name, terminal_name, |s| {
-            crate::front::bound_value(s, &env)
+            crate::front::measurement_value(s, &env, None, crate::expr::measurement_scalar)
         })?;
         if spec.analysis != "tran" {
             return Err("wave meas requires a transient measurement".into());

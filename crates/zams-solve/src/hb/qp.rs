@@ -1,7 +1,8 @@
 //! Two independent source phases on a rectangular collocation torus.
 use super::{
     add_waves, fft, is_fatal_osdi_error, phase, sample_grid, Blocks, Circuit, DcTerms, HbDevices,
-    HbNewton, Jacobian, NewtonSample, SampleMode, Simulator, Spectrum, WaveTerm, Z,
+    HbInputDiagnostic, HbNewton, Jacobian, NewtonSample, SampleMode, Simulator, Spectrum, WaveTerm,
+    Z,
 };
 use crate::circuit::{finite_sample, EvalMode, FlowRequest};
 use crate::sparse_lu::SparseLuBackend;
@@ -38,12 +39,14 @@ impl QpLattice {
         // Bound both axes before arithmetic. More than 4*K points keeps
         // cubic products through 3*K off the retained endpoints.
         if orders.iter().any(|k| !(1..=1024).contains(k)) {
-            return Err(error("QP HB requires positive bounded lattice orders"));
+            return Err(HbInputDiagnostic::InvalidHarmonics.error(format!(
+                "QP HB requires positive bounded lattice orders in 1..=1024, got {orders:?}"
+            )));
         }
         let size = orders.map(|k| (4 * k + 1).next_power_of_two());
         if size[0] * size[1] > max_samples {
-            return Err(error(format!(
-                "QP HB initial torus exceeds {max_samples} samples"
+            return Err(HbInputDiagnostic::SampleLimit.error(format!(
+                "QP HB initial torus exceeds {max_samples} samples for orders {orders:?}"
             )));
         }
         Ok(size)
@@ -111,7 +114,16 @@ impl Torus {
 
     fn from_size(f1: f64, f2: f64, lattice: QpLattice, size: [usize; 2]) -> Result<Self> {
         if [f1, f2].iter().any(|f| !f.is_finite() || *f <= 0.) {
-            return Err(error("QP HB requires two finite positive frequencies"));
+            return Err(HbInputDiagnostic::InvalidFrequency.error(format!(
+                "QP HB requires two finite positive frequencies, got f1={f1} Hz and f2={f2} Hz"
+            )));
+        }
+        // The odd verification grid covers signed indices through +/-N on
+        // each axis. Its positive corner bounds every frequency we use.
+        if !(TAU * (size[0] as f64).mul_add(f1, size[1] as f64 * f2)).is_finite() {
+            return Err(HbInputDiagnostic::InvalidFrequency.error(format!(
+                "QP HB frequency grid overflow at f1={f1:e} Hz and f2={f2:e} Hz"
+            )));
         }
         let [k1, k2] = lattice.orders().map(|k| k as i32);
         // A collision in the full signed lattice has a nonzero difference
@@ -142,9 +154,6 @@ impl Torus {
                 }
                 indices.push((a, b));
                 let w = TAU * f64::from(a).mul_add(f1, f64::from(b) * f2);
-                if !w.is_finite() {
-                    return Err(error("QP HB frequency grid overflow"));
-                }
                 omega.push(w);
             }
         }

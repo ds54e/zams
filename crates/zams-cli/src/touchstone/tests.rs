@@ -116,6 +116,7 @@ fn cache_shares_aliases_and_refits_changed_contents() -> Result<()> {
         cache.bind(
             Instance {
                 name: "y1".into(),
+                multiplier: 1.,
                 file: file.into(),
                 pins: vec!["in".into(), "0".into()],
                 origin: SourceLine {

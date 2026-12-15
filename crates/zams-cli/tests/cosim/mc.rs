@@ -553,6 +553,35 @@ fn failed_first_deck_elaboration_still_publishes_later_draws() {
 }
 
 #[test]
+fn sampled_measurement_binding_failure_keeps_cosim_rows_and_hash_columns() {
+    let b = bench();
+    b.put(
+        "dut.sp",
+        &DECK.replace(
+            ".meas tran peak max v(out)",
+            ".if offset <= 0.6\nVtap tap 0 2\n.endif\n.meas tran peak max v(tap)",
+        ),
+    );
+    let flags = ["--param-seed", "2"];
+    let output = mc(&b, "2", "2", &flags);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("MC run 0:") && errors.contains("tap"),
+        "{errors}"
+    );
+    let csv = success(output);
+    assert_eq!(csv, success(mc(&b, "2", "1", &flags)));
+    let mut rows = csv.lines();
+    assert_eq!(
+        rows.next(),
+        Some("run,status,peak,committed_trajectory_hash,event_log_hash")
+    );
+    assert_eq!(rows.next(), Some("0,failed,,,"));
+    assert!(rows.next().unwrap().starts_with("1,ok,2,"));
+    assert_eq!(rows.next(), None);
+}
+
+#[test]
 fn invalid_sampled_diode_model_fails_only_its_trial() {
     let b = bench();
     b.put(
@@ -641,4 +670,18 @@ fn final_voltage_probes_preserve_case_and_differential_columns() {
         csv.starts_with("run,status,V(VDD),v(die),\"v(VDD,die)\",d(drive),peak,"),
         "{csv}"
     );
+}
+
+#[test]
+fn phase_counters_preserve_cosim_rows_across_worker_counts() {
+    let b = bench();
+    let flags = &["--probe", PROBES, "--format", "json"][..];
+    let plain = success(mc(&b, "3", "1", flags));
+    let counted = [flags, &["--phase-counters"]].concat();
+    let serial = success(mc(&b, "3", "1", &counted));
+    assert_eq!(serial, success(mc(&b, "3", "3", &counted)));
+    let (rows, counters) = serial.split_once(r#","phase_counters":"#).unwrap();
+    assert_eq!(rows, plain.strip_suffix("}\n").unwrap());
+    let log = format!("phase_counters={}", counters.strip_suffix("}\n").unwrap());
+    zams_cli::phase_counters::PhaseCounters::from_stderr(&log).unwrap();
 }

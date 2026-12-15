@@ -3,13 +3,13 @@ pub(super) mod checkpoint;
 use crate::{deck::Probe, scaled::Scaled, Result};
 use zams_solve::{Circuit, DenseStep, Node, Quadratic, GROUND};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Signal {
     probe: Probe,
     negative: Option<String>,
     component: Component,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Component {
     Real,
     Imaginary,
@@ -18,6 +18,25 @@ enum Component {
     Phase,
 }
 impl Signal {
+    fn component(kind: &str, analysis: &str) -> Option<Component> {
+        match kind {
+            "v" | "i" => Some(Component::Real),
+            _ if analysis != "ac" => None,
+            "vm" | "im" => Some(Component::Magnitude),
+            "vdb" | "idb" => Some(Component::Decibels),
+            "vi" | "ii" => Some(Component::Imaginary),
+            "vp" | "ip" => Some(Component::Phase),
+            "vr" | "ir" => Some(Component::Real),
+            _ => None,
+        }
+    }
+
+    pub(super) fn supports(label: &str, analysis: &str) -> bool {
+        label.split_once('(').is_some_and(|(kind, _)| {
+            Self::component(&kind.to_ascii_lowercase(), analysis).is_some()
+        })
+    }
+
     pub(super) fn parse(
         s: &str,
         analysis: &str,
@@ -27,38 +46,16 @@ impl Signal {
         let (kind, args) = s
             .strip_suffix(')')
             .and_then(|s| s.split_once('('))
-            .ok_or("expected measurement probe")?;
+            .ok_or_else(|| {
+                format!("expected measurement probe v(node), v(node,ref) or i(branch), got {s:?}")
+            })?;
         let kind = kind.to_ascii_lowercase();
-        let (access, component) = match kind.as_str() {
-            access @ ("v" | "i") => (access, Component::Real),
-            "vm" | "im" | "vdb" | "idb" | "vi" | "ii" | "vp" | "ip" | "vr" | "ir"
-                if analysis == "ac" =>
-            {
-                (
-                    &kind[..1],
-                    match &kind[1..] {
-                        "m" => Component::Magnitude,
-                        "db" => Component::Decibels,
-                        "i" => Component::Imaginary,
-                        "p" => Component::Phase,
-                        _ => Component::Real,
-                    },
-                )
-            }
-            _ => return Err(format!("unsupported measurement probe {s}").into()),
-        };
-        let (p, n) = args
-            .split_once(',')
-            .map_or((args, None), |(p, n)| (p, Some(n)));
-        let p = p.trim();
-        let n = n.map(str::trim);
-        if p.is_empty()
-            || n.is_some_and(|s| s.is_empty() || s.contains(','))
-            || (n.is_some() && access == "i")
-        {
-            return Err("invalid measurement probe".into());
-        }
-        let probe = if access == "i" {
+        let component = Self::component(&kind, analysis)
+            .ok_or_else(|| format!("unsupported measurement probe {s}"))?;
+        let current = kind.starts_with('i');
+        let (p, n) = crate::deck::probe::arguments(args, current)
+            .map_err(|e| format!("invalid measurement probe {s:?}: {e}"))?;
+        let probe = if current {
             Probe::Current(branch(p))
         } else {
             Probe::Voltage(node(p))
@@ -147,6 +144,40 @@ enum Kind {
     Delay(Trigger, Trigger),
     When(Edge),
 }
+
+impl Kind {
+    fn is_derivative_or_integral(&self) -> bool {
+        matches!(self, Self::Deriv(..) | Self::DerivWhen(..)) || self.integral_bounds().is_some()
+    }
+
+    fn integral_bounds(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::Window(op, _, from, to) if op == "integ" => Some((*from, *to)),
+            Self::Supply(s) if !s.average => Some((s.from, s.to)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MeasurementError {
+    name: String,
+    operation: String,
+    reason: &'static str,
+}
+
+impl std::fmt::Display for MeasurementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "measurement {} did not resolve ({} {})",
+            self.name, self.operation, self.reason
+        )
+    }
+}
+
+impl std::error::Error for MeasurementError {}
+
 #[derive(Debug)]
 struct Supply {
     aperture_rail: bool,
@@ -203,10 +234,35 @@ impl Trigger {
             Self::Crossing(e) => Some(&e.probe),
         }
     }
-    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<f64> {
+    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<(f64, f64)> {
         match self {
-            Self::At(at) => arc.contains(*at).then_some(*at),
+            Self::At(at) => arc.contains(*at).then_some((*at, 0.)),
             Self::Crossing(e) => e.hit(arc, count),
+        }
+    }
+
+    fn unresolved(&self, count: u64) -> String {
+        match self {
+            Self::At(at) => format!("AT={at} outside the sampled range"),
+            Self::Crossing(e) => {
+                let direction = e.direction.to_ascii_uppercase();
+                let requested = e.count.map_or_else(|| "LAST".into(), |n| n.to_string());
+                let td = if e.delay.is_finite() {
+                    format!(" TD={}", e.delay)
+                } else {
+                    String::new()
+                };
+                let found = match count {
+                    0 => "no matching crossing".into(),
+                    1 => "only 1 matching crossing".into(),
+                    n => format!("only {n} matching crossings"),
+                };
+                format!(
+                    "{} VAL={} {direction}={requested}{td} had {found}",
+                    e.probe.label(),
+                    e.level
+                )
+            }
         }
     }
 }
@@ -225,63 +281,94 @@ impl Edge {
         parse_value: &impl Fn(&str) -> Result<f64>,
     ) -> Result<Self> {
         let (p, parts) = parts.split_first().ok_or("missing crossing probe")?;
-        let mut e = Self {
-            probe: probe(p)?,
-            level: f64::NAN,
-            direction: "cross".into(),
-            count: Some(1),
-            delay: f64::NEG_INFINITY,
-        };
+        let probe = probe(p)?;
+        let (mut level, mut selector, mut delay) = (None, None, None);
         for pair in parts.chunks(2) {
             let [key, value] = pair else {
                 return Err("missing crossing option value".into());
             };
             match *key {
-                "val" => e.level = parse_value(value)?,
+                "val" if level.is_none() => level = Some(parse_value(value)?),
+                "td" if delay.is_none() => delay = Some(parse_value(value)?),
+                "val" | "td" => return Err(format!("duplicate crossing option {key}").into()),
                 "rise" | "fall" | "cross" => {
-                    e.direction = key.to_string();
-                    e.count = if *value == "last" {
-                        None
-                    } else {
-                        Some(value.parse()?)
+                    if selector.is_some() {
+                        return Err("expected only one RISE, FALL or CROSS selector".into());
+                    }
+                    let count = match *value {
+                        "last" => None,
+                        s => {
+                            let n = s
+                                .parse::<std::num::NonZeroU64>()
+                                .map_err(|_| "expected a positive crossing count or LAST")?;
+                            Some(n.get())
+                        }
                     };
+                    selector = Some((*key, count));
                 }
-                "td" => e.delay = parse_value(value)?,
                 _ => return Err(format!("unsupported crossing option {key}").into()),
             }
         }
-        if !e.level.is_finite() || e.count == Some(0) {
-            return Err("invalid crossing threshold or count".into());
+        let level = level.ok_or("missing crossing threshold VAL")?;
+        let (direction, count) = selector.unwrap_or(("cross", Some(1)));
+        if !level.is_finite() {
+            return Err("non-finite crossing threshold VAL".into());
         }
-        Ok(e)
+        if delay.is_some_and(|td| !td.is_finite()) {
+            return Err("non-finite crossing TD".into());
+        }
+        Ok(Self {
+            probe,
+            level,
+            direction: direction.into(),
+            count,
+            delay: delay.unwrap_or(f64::NEG_INFINITY),
+        })
     }
-    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<f64> {
+    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<(f64, f64)> {
         let SignalArc { x, y, .. } = arc;
         let rise = x < self.level && y >= self.level && self.direction != "fall";
         let fall = x > self.level && y <= self.level && self.direction != "rise";
         if !rise && !fall {
             return None;
         }
-        let mut hit = if let Some((zero, other, db)) = arc.zero_magnitude(self.probe.component) {
-            // A zero magnitude is -inf dB. Interpolate the magnitude relative
-            // to the finite endpoint instead of taking a difference of infinities.
-            interpolate(zero, other, 10_f64.powf((self.level - db) / 20.))
-        } else {
-            arc.crossing(self.level)
-        };
-        if hit < self.delay {
-            // TD is inclusive. Allow one rounding step for an interpolated
-            // crossing, without moving a sampled hit or leaving the segment.
-            if y == self.level || hit.next_up() != self.delay || !arc.contains(self.delay) {
+        let (mut hit, mut residual) =
+            if let Some((zero, other, db)) = arc.zero_magnitude(self.probe.component) {
+                // A zero magnitude is -inf dB. Interpolate the magnitude relative
+                // to the finite endpoint instead of taking a difference of infinities.
+                (
+                    interpolate(zero, other, 10_f64.powf((self.level - db) / 20.)),
+                    0.,
+                )
+            } else {
+                arc.crossing(self.level)
+            };
+        if hit < self.delay || (hit == self.delay && residual < 0.) {
+            // TD is inclusive. Limit rounding slack to one coordinate ulp
+            // and to the interpolation error scale of this step. At large
+            // offsets one coordinate ulp can span the entire step.
+            if y == self.level
+                || hit.next_up() < self.delay
+                || !arc.contains(self.delay)
+                || (self.delay - hit) - residual > f64::EPSILON * (arc.t - arc.t0).abs()
+            {
                 return None;
             }
             hit = self.delay;
+            residual = 0.;
         }
         *count += 1;
-        self.count.is_none_or(|n| n == *count).then_some(hit)
+        self.count
+            .is_none_or(|n| n == *count)
+            .then_some((hit, residual))
     }
 }
 impl Measure {
+    fn uses_scaled_window(&self) -> bool {
+        matches!(&self.kind, Kind::Window(op, ..)
+            if matches!(op.as_str(), "integ" | "avg") || (op == "rms" && self.analysis == "dc"))
+    }
+
     pub(super) fn default_tran_start(&mut self, start: f64) {
         match &mut self.kind {
             Kind::Window(_, _, from, _) | Kind::Supply(Supply { from, .. })
@@ -317,8 +404,15 @@ impl Measure {
             return Err("expected .meas tran|dc|ac NAME operation".into());
         };
         let probe = |s: &str| Signal::parse(s, analysis, &node, &branch);
+        let coordinate = |key: &str, s: &str| -> Result<f64> {
+            let t = value(s)?;
+            if !t.is_finite() {
+                return Err(format!("non-finite {key} coordinate").into());
+            }
+            Ok(t)
+        };
         let kind = match (*op, tail) {
-            ("deriv", [p, "at", t]) => Kind::Deriv(probe(p)?, value(t)?),
+            ("deriv", [p, "at", t]) => Kind::Deriv(probe(p)?, coordinate("AT", t)?),
             (op @ ("deriv" | "find"), [p, "when", q, level, opts @ ..]) => {
                 let mut fields = vec![*q, "val", *level];
                 fields.extend_from_slice(opts);
@@ -334,8 +428,8 @@ impl Measure {
                 let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
                 for pair in opts.chunks(2) {
                     match pair {
-                        ["from", t] => from = value(t)?,
-                        ["to", t] => to = value(t)?,
+                        ["from", t] => from = coordinate("FROM", t)?,
+                        ["to", t] => to = coordinate("TO", t)?,
                         _ => return Err("expected FROM/TO".into()),
                     }
                 }
@@ -372,7 +466,8 @@ impl Measure {
                     .ok_or("missing TARG")?;
                 let trigger = |parts: &[&str]| -> Result<Trigger> {
                     match parts {
-                        ["at", t] => Ok(Trigger::At(value(t)?)),
+                        ["at", t] => Ok(Trigger::At(coordinate("AT", t)?)),
+                        ["at", ..] => Err("expected AT followed by a single coordinate".into()),
                         _ => Ok(Trigger::Crossing(Edge::parse(parts, &probe, &value)?)),
                     }
                 };
@@ -469,11 +564,13 @@ impl Measure {
         Accumulator {
             spec: self,
             prev: None,
+            invalid_time: None,
             result: None,
             edges: [None; 2],
+            edge_residuals: [0.; 2],
             counts: [0; 2],
             duration: 0.,
-            dc_window: None,
+            window: None,
         }
     }
 }
@@ -577,32 +674,45 @@ pub(super) fn transient_step(
 pub(crate) struct Accumulator<'a> {
     spec: &'a Measure,
     prev: Option<Sample>,
+    invalid_time: Option<&'static str>,
     result: Option<f64>,
     edges: [Option<f64>; 2],
+    edge_residuals: [f64; 2],
     counts: [u64; 2],
     duration: f64,
-    // DC lists can reverse, revisit a bias, and span the entire f64 range.
-    // Transient checkpoints use the ordinary running area and duration above.
-    dc_window: Option<DcWindow>,
+    window: Option<WindowIntegral>,
 }
 
 #[derive(Default)]
-struct DcWindow {
+struct WindowIntegral {
     length: Scaled,
     area: Scaled,
 }
 
-impl DcWindow {
-    fn add(&mut self, a: f64, b: f64, u: f64, v: f64, squared: bool) {
+impl WindowIntegral {
+    fn add(&mut self, a: f64, b: f64, arc: SignalArc, squared: bool) {
         if a == b {
             return;
         }
         let length = Scaled::new(b).add(Scaled::new(-a));
-        let (u, v) = (Scaled::new(u), Scaled::new(v));
+        let (u, v) = (Scaled::new(arc.at(a)), Scaled::new(arc.at(b)));
         let mean = if squared {
+            // Only DC RMS uses this path, so the arc is linear.
             u.mul(u).add(u.mul(v)).add(v.mul(v)).div(Scaled::new(3.))
         } else {
-            u.add(v).mul(Scaled::new(0.5))
+            let chord = u.add(v).mul(Scaled::new(0.5));
+            if arc.curvature == 0. {
+                chord
+            } else {
+                // The mean of s*(s-1) on the clipped arc is -1/6.
+                let width = length.div(Scaled::new(arc.t - arc.t0));
+                chord.add(
+                    Scaled::new(-arc.curvature)
+                        .mul(width)
+                        .mul(width)
+                        .div(Scaled::new(6.)),
+                )
+            }
         };
         self.length = self.length.add(length);
         self.area = self.area.add(length.mul(mean));
@@ -703,6 +813,9 @@ impl Reading<'_> {
     }
 
     fn sample_dense(&mut self, step: &DenseStep, [u0, u1]: [f64; 2], [t0, t1]: [f64; 2]) {
+        if !self.accumulator.valid_interval(t0, t1) {
+            return;
+        }
         let nodes = self.nodes;
         let signals = |u| nodes.map(|(p, n, _)| step.node_at(p, u) - step.node_at(n, u));
         if let Kind::Supply(s) = &self.accumulator.spec.kind {
@@ -1088,7 +1201,7 @@ impl SignalArc {
         delta / span
     }
 
-    fn crossing(self, level: f64) -> f64 {
+    fn crossing(self, level: f64) -> (f64, f64) {
         let Self {
             t0,
             t,
@@ -1096,8 +1209,21 @@ impl SignalArc {
             y,
             curvature,
         } = self;
-        if curvature == 0. || t0 == t || y == level {
-            return crossing_coordinate(t0, t, x, y, level);
+        if t0 == t || y == level {
+            return (t, 0.);
+        }
+        if curvature == 0. {
+            let hit = crossing_coordinate(t0, t, x, y, level);
+            // Recenter the chord at the rounded hit when both translations
+            // are exact. The remaining offset can be smaller than one clock
+            // ulp and still matter when subtracting two nearby events.
+            let (a, da) = difference(t0, hit);
+            let (b, db) = difference(t, hit);
+            if da == 0. && db == 0. && (a != t0 || b != t) {
+                let offset = crossing_coordinate(a, b, x, y, level);
+                return difference(hit, -offset);
+            }
+            return (hit, 0.);
         }
         // Start at the flatter endpoint. With this orientation the quadratic
         // formula adds two nonnegative terms and needs no subtractive root.
@@ -1110,32 +1236,25 @@ impl SignalArc {
         let b = ((y - x).abs() - a).max(0.);
         let scale = a.max(b).max(d);
         let (a, b, d) = (a / scale, b / scale, d / scale);
-        interpolate(start, end, 2. * d / (b + b.mul_add(b, 4. * a * d).sqrt()))
+        let weight = (2. * d / (b + b.mul_add(b, 4. * a * d).sqrt())).clamp(0., 1.);
+        let hit = interpolate(start, end, weight);
+        let residual = (end - start).mul_add(weight, start - hit);
+        (hit, residual)
     }
 
-    fn integral(self, dt: f64, u: f64, v: f64, squared: bool) -> f64 {
+    fn square_integral(self, dt: f64, u: f64, v: f64) -> f64 {
         if self.curvature == 0. {
-            return if squared {
-                dt * (u * u + u * v + v * v) / 3.
-            } else {
-                dt * (u + v) * 0.5
-            };
+            return dt * (u * u + u * v + v * v) / 3.;
         }
         // Evaluate in the clipped arc's local coordinates to avoid rounding
         // quadrature abscissas to an endpoint at large absolute times.
         let k = self.curvature * (dt / (self.t - self.t0)).powi(2);
         let mid = 0.5 * (u + v) - 0.25 * k;
-        if squared {
-            // Three-point Gauss-Legendre is exact through degree five.
-            let offset = (3_f64 / 5.).sqrt() * 0.5 * (v - u);
-            let center = 0.5 * (u + v) - 0.1 * k;
-            dt * (5. * (center - offset).powi(2)
-                + 8. * mid.powi(2)
-                + 5. * (center + offset).powi(2))
-                / 18.
-        } else {
-            dt * (u + 4. * mid + v) / 6.
-        }
+        // Three-point Gauss-Legendre is exact through degree five.
+        let offset = (3_f64 / 5.).sqrt() * 0.5 * (v - u);
+        let center = 0.5 * (u + v) - 0.1 * k;
+        dt * (5. * (center - offset).powi(2) + 8. * mid.powi(2) + 5. * (center + offset).powi(2))
+            / 18.
     }
 }
 
@@ -1155,7 +1274,17 @@ impl Accumulator<'_> {
             Kind::Supply(s) => overlaps(0, s.from, s.to),
             Kind::Find(_, t) | Kind::Deriv(_, t) => overlaps(0, *t, *t),
             Kind::When(e) => overlaps(1, e.level, e.level),
-            Kind::DerivWhen(_, e) | Kind::FindWhen(_, e) => overlaps(2, e.level, e.level),
+            Kind::DerivWhen(_, e) => {
+                // A jump at the selected crossing can start the next block,
+                // even if its trigger is flat throughout that block.
+                if let Some(hit) = self.edges[0] {
+                    if overlaps(0, hit, hit)? {
+                        return Ok(true);
+                    }
+                }
+                overlaps(2, e.level, e.level)
+            }
+            Kind::FindWhen(_, e) => overlaps(2, e.level, e.level),
             Kind::Delay(a, b) => {
                 let mut hit = |index, t: &Trigger| match t {
                     Trigger::At(t) => overlaps(0, *t, *t),
@@ -1189,7 +1318,6 @@ impl Accumulator<'_> {
     pub fn record(&mut self, t: f64, y: [f64; 2]) {
         let sample = (t, y);
         self.record_segment(self.prev.unwrap_or(sample), sample);
-        self.prev = Some(sample);
     }
 
     // Equal times with different values represent an instantaneous crossing.
@@ -1201,11 +1329,38 @@ impl Accumulator<'_> {
             y: y[i],
             curvature: 0.,
         }));
+        self.prev = Some((t, y));
+    }
+
+    // Equal timestamps are valid jump limits. A backward transient step
+    // would double count area, but a reversing DC sweep is intentional.
+    fn valid_interval(&mut self, t0: f64, t: f64) -> bool {
+        if self.invalid_time.is_some() {
+            return false;
+        }
+        let finite = t0.is_finite() && t.is_finite();
+        if finite
+            && (self.spec.analysis != "tran"
+                || (t >= t0 && self.prev.is_none_or(|(prev, _)| t0 >= prev)))
+        {
+            return true;
+        }
+        if self.spec.kind.is_derivative_or_integral() {
+            self.invalid_time = Some(if finite {
+                "encountered decreasing transient timestamps"
+            } else {
+                "encountered a non-finite coordinate"
+            });
+        }
+        self.invalid_time.is_none()
     }
 
     fn record_arcs(&mut self, arcs: [SignalArc; 2]) {
         let arc = arcs[0];
         let SignalArc { t0, t, x, y, .. } = arc;
+        if !self.valid_interval(t0, t) {
+            return;
+        }
         match &self.spec.kind {
             Kind::Supply(s) => {
                 if let Some((dt, bounds)) = s.clip(t0, t) {
@@ -1246,44 +1401,47 @@ impl Accumulator<'_> {
                 if a > b {
                     return;
                 }
-                let (u, v) = (arc.at(a), arc.at(b));
-                // Each DC traversal contributes its clipped length, including
-                // return legs. Normalize only after accumulating all legs.
-                if self.spec.analysis == "dc" && matches!(op.as_str(), "integ" | "avg" | "rms") {
-                    self.dc_window.get_or_insert_with(DcWindow::default).add(
+                // Accumulate the clipped length and area before rounding to
+                // f64, including the return legs of reversing DC sweeps.
+                if self.spec.uses_scaled_window() {
+                    self.window.get_or_insert_with(WindowIntegral::default).add(
                         a,
                         b,
-                        u,
-                        v,
+                        arc,
                         op == "rms",
                     );
                     return;
                 }
+                let (u, v) = (arc.at(a), arc.at(b));
                 let dt = if t >= t0 { b - a } else { a - b };
                 let last = self.result.unwrap_or(0.);
                 self.result = Some(match op.as_str() {
                     "min" => self.result.unwrap_or(u).min(u).min(v),
                     "max" => self.result.unwrap_or(u).max(u).max(v),
                     _ if dt == 0. => last,
-                    _ => last + arc.integral(dt, u, v, op == "rms"),
+                    _ => last + arc.square_integral(dt, u, v),
                 });
                 self.duration += dt;
             }
             Kind::Delay(a, b) => {
                 for (i, edge) in [a, b].into_iter().enumerate() {
-                    if let Some(hit) = edge.hit(arcs[i], &mut self.counts[i]) {
+                    if let Some((hit, residual)) = edge.hit(arcs[i], &mut self.counts[i]) {
                         self.edges[i] = Some(hit);
+                        self.edge_residuals[i] = residual;
                     }
                 }
-                self.result = self.edges[0].zip(self.edges[1]).map(|(a, b)| b - a);
+                let [da, db] = self.edge_residuals;
+                self.result = self.edges[0]
+                    .zip(self.edges[1])
+                    .map(|(a, b)| (b - a) + (db - da));
             }
             Kind::When(e) => {
-                if let Some(hit) = e.hit(arc, &mut self.counts[0]) {
+                if let Some((hit, _)) = e.hit(arc, &mut self.counts[0]) {
                     self.result = Some(hit);
                 }
             }
             Kind::FindWhen(signal, e) => {
-                if let Some(hit) = e.hit(arcs[1], &mut self.counts[1]) {
+                if let Some((hit, _)) = e.hit(arcs[1], &mut self.counts[1]) {
                     // On a linear chord map the trigger straight to the output.
                     // Rounding an intermediate sweep coordinate can move an
                     // interior crossing to an endpoint at a large DC offset.
@@ -1302,7 +1460,7 @@ impl Accumulator<'_> {
                 }
             }
             Kind::DerivWhen(_, e) => {
-                if let Some(hit) = e.hit(arcs[1], &mut self.counts[1]) {
+                if let Some((hit, _)) = e.hit(arcs[1], &mut self.counts[1]) {
                     self.edges[0] = Some(hit);
                     self.result = (t0 != t).then(|| arc.slope(hit));
                 } else if self.spec.analysis == "dc" && t != t0 {
@@ -1318,8 +1476,8 @@ impl Accumulator<'_> {
         self.duration += dt;
     }
 
-    fn value(&self) -> Option<f64> {
-        if let (Some(window), Kind::Window(op, ..)) = (&self.dc_window, &self.spec.kind) {
+    fn raw_value(&self) -> Option<f64> {
+        if let (Some(window), Kind::Window(op, ..)) = (&self.window, &self.spec.kind) {
             return window.value(op);
         }
         let v = self.result?;
@@ -1327,16 +1485,85 @@ impl Accumulator<'_> {
         let mean = || (self.duration != 0.).then(|| v / self.duration);
         match &self.spec.kind {
             Kind::Window(op, ..) if op == "rms" => mean().map(f64::sqrt),
-            Kind::Window(op, ..) if op == "avg" => mean(),
             Kind::Supply(s) if s.average => mean(),
             _ => Some(v),
         }
     }
+    fn value(&self) -> Option<f64> {
+        if self.invalid_time.is_some() {
+            return None;
+        }
+        // Other measurements retain non-finite values for trial classification
+        // (e.g. FIND of a transmission zero in dB is a failed MC trial).
+        self.raw_value()
+            .filter(|v| v.is_finite() || !self.spec.kind.is_derivative_or_integral())
+    }
+
+    fn measurement_error(&self) -> Option<MeasurementError> {
+        let (operation, reason) = match &self.spec.kind {
+            Kind::Deriv(_, at) => {
+                let reason = if self.edges[0].is_some() {
+                    "is undefined at a jump"
+                } else if self.prev.is_some_and(|(t, _)| t == *at) {
+                    "requires two distinct sample coordinates"
+                } else {
+                    "outside the sampled range"
+                };
+                (format!("DERIV AT={at}"), reason)
+            }
+            Kind::DerivWhen(_, edge) => {
+                let reason = if self.counts[1] >= edge.count.unwrap_or(1) {
+                    "is undefined at a jump"
+                } else {
+                    "did not reach the requested crossing"
+                };
+                ("DERIV WHEN".into(), reason)
+            }
+            kind => {
+                let (from, to) = kind.integral_bounds()?;
+                let mut op = String::from("INTEG");
+                if from.is_finite() {
+                    op.push_str(&format!(" FROM={from}"));
+                }
+                if to.is_finite() {
+                    op.push_str(&format!(" TO={to}"));
+                }
+                (op, "outside the sampled range")
+            }
+        };
+        let reason = self.invalid_time.unwrap_or_else(|| {
+            if self.raw_value().is_some() {
+                "has a non-finite result"
+            } else {
+                reason
+            }
+        });
+        Some(MeasurementError {
+            name: self.spec.name.clone(),
+            operation,
+            reason,
+        })
+    }
+
     pub fn finish(&self) -> Result<(&str, f64)> {
         self.value()
             .filter(|v| v.is_finite())
             .map(|v| (self.spec.name.as_str(), v))
-            .ok_or_else(|| format!("measurement {} did not resolve", self.spec.name).into())
+            .ok_or_else(|| {
+                if let Some(error) = self.measurement_error() {
+                    return error.into();
+                }
+                let mut message = format!("measurement {} did not resolve", self.spec.name);
+                if let Kind::Delay(a, b) = &self.spec.kind {
+                    for (i, (side, trigger)) in [("TRIG", a), ("TARG", b)].into_iter().enumerate() {
+                        if self.edges[i].is_none() {
+                            let reason = trigger.unresolved(self.counts[i]);
+                            message.push_str(&format!(" ({side} {reason})"));
+                        }
+                    }
+                }
+                message.into()
+            })
     }
 }
 
@@ -1358,6 +1585,442 @@ pub fn report(readings: &[Reading], mut out: impl std::io::Write) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurement_probes_resolve_spice_node_names() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("names.sp");
+        let names = ["out+", "vdd!", "net<3>", "bus<7:0>", "in-"];
+        let mut text = String::from("schematic nodes\n.tran 1n 2n\n");
+        for (i, name) in names.iter().enumerate() {
+            text.push_str(&format!(
+                "R{i} {name} 0 1k\n.meas tran m{i} max v({name})\n"
+            ));
+        }
+        std::fs::write(&file, text)?;
+        let deck = crate::deck::load_deck(&file, &Default::default())?;
+        let circuit = deck.circuit()?;
+        assert_eq!(deck.measures.len(), names.len());
+        for (measure, name) in deck.measures.iter().zip(names) {
+            let signal = measure.signals()[0].unwrap();
+            assert_eq!(signal.label(), format!("v({name})"));
+            assert_eq!(Some(signal.nodes(&circuit)?.0), circuit.probe_node(name));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn when_rounds_the_interpolated_coordinate_and_counts_a_plateau_once() -> Result<()> {
+        // Rounding the weight 1/3 before multiplying by 10 loses one ulp.
+        for (selector, expected) in [
+            ("rise=1", 10. / 3.),
+            ("cross=2", 12.),
+            ("cross=1 td=12s", 12.),
+            ("cross=last", 15.),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran m when v(a)=1V {selector}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::measurement_scalar,
+            )?;
+            let mut acc = spec.accumulator();
+            for (t, x) in [
+                (0., 0.),
+                (10., 3.),
+                (12., 1.),
+                (13., 1.),
+                (14., 0.),
+                (16., 2.),
+            ] {
+                acc.record(t, [x, 0.]);
+            }
+            assert_eq!(acc.finish()?.1, expected, "{selector}");
+        }
+        Ok(())
+    }
+
+    fn delay(trig: &str, targ: &str) -> Result<Measure> {
+        Measure::parse(
+            &format!("tran d TRIG {trig} TARG {targ}"),
+            str::to_owned,
+            str::to_owned,
+            |s| Ok(s.parse()?),
+        )
+    }
+
+    #[test]
+    fn delay_selects_last_on_each_side_in_sample_order() -> Result<()> {
+        // A rises at 1, 5 and 8 (a jump), and falls at 3 and 7.
+        // B falls at 1 and 5, and rises at 3 and 7 (a plateau).
+        for (trig, targ, expected) in [
+            ("RISE=LaSt", "fall=LAST", -3.),
+            ("fall=last", "rise=last", 0.),
+            ("cross=last", "cross=last", -1.),
+            ("rise=1", "cross=last", 6.),
+            ("cross=last", "rise=1", -5.),
+            ("td=5 rise=1", "rise=1 td=4", 2.),
+            ("fall=LAST td=3", "td=1 fall=2", -2.),
+        ] {
+            let spec = delay(&format!("v(a) VAL=1 {trig}"), &format!("v(b) VAL=1 {targ}"))?;
+            let mut acc = spec.accumulator();
+            for (t, a, b) in [
+                (0., 0., 2.),
+                (2., 2., 0.),
+                (4., 0., 2.),
+                (6., 2., 0.),
+                (7., 1., 1.),
+                (8., 0., 1.),
+                (8., 2., 1.),
+                (9., 2., 2.),
+            ] {
+                acc.record(t, [a, b]);
+            }
+            assert_eq!(acc.finish()?.1, expected, "{trig} / {targ}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delay_includes_at_endpoints_and_jumps_at_td() -> Result<()> {
+        for (trig, targ, expected) in [
+            ("at=4", "at=2", Some(-2.)),
+            ("at=3", "v(b) val=1 cross=last td=4", Some(1.)),
+            ("v(a) val=1 rise=last td=4", "at=4", Some(0.)),
+            ("v(a) val=1 rise=last td=5", "at=4", None),
+            ("at=2", "v(b) val=0 cross=last", None),
+        ] {
+            let spec = delay(trig, targ)?;
+            let mut acc = spec.accumulator();
+            acc.record(2., [0.; 2]);
+            acc.record(4., [0.; 2]);
+            acc.record(4., [2.; 2]);
+            assert_eq!(acc.value(), expected, "{trig} / {targ}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delay_reports_only_the_unresolved_sides() -> Result<()> {
+        for (trig, targ, missing) in [
+            ("at=1", "at=4", &["TRIG AT=1"][..]),
+            ("at=2", "at=5", &["TARG AT=5"]),
+            (
+                "v(a) val=1 fall=last",
+                "at=3",
+                &["TRIG", "FALL=LAST", "no matching crossing"],
+            ),
+            (
+                "at=3",
+                "v(b) val=1 rise=2",
+                &["TARG", "RISE=2", "only 1 matching crossing"],
+            ),
+            (
+                "v(a) val=1 td=3.1",
+                "v(b) val=3 cross=last",
+                &["TRIG", "TD=3.1", "TARG", "CROSS=LAST"],
+            ),
+        ] {
+            let spec = delay(trig, targ)?;
+            let mut acc = spec.accumulator();
+            acc.record(2., [0.; 2]);
+            acc.record(4., [2.; 2]);
+            assert_eq!(acc.value(), None);
+            let message = acc.finish().unwrap_err().to_string();
+            assert!(
+                message.contains("measurement d did not resolve"),
+                "{message}"
+            );
+            for part in missing {
+                assert!(message.contains(part), "{message}");
+            }
+            for side in ["TRIG", "TARG"] {
+                assert_eq!(
+                    message.contains(side),
+                    missing.iter().any(|s| s.starts_with(side)),
+                    "{message}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delay_td_excludes_earlier_crossings_on_a_one_ulp_step() -> Result<()> {
+        let base = 2_f64.powi(52);
+        for level in [0.25, 0.75, 1.] {
+            let spec = delay(
+                &format!("at={base}"),
+                &format!("v(b) val={level} rise=last td={}", base + 1.),
+            )?;
+            let mut acc = spec.accumulator();
+            acc.record(base, [0.; 2]);
+            acc.record(base + 1., [1.; 2]);
+            assert_eq!(acc.value(), (level == 1.).then_some(1.), "{level}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delay_rejects_ambiguous_selectors_and_invalid_bounds() {
+        for side in [
+            "v(a) val=1 rise=0",
+            "v(a) val=1 cross=-1",
+            "v(a) val=1 fall=latest",
+            "v(a) val=1 rise=0 fall=last",
+            "v(a) val=1 rise=last cross=1",
+            "v(a) val=1 fall=2 fall=last",
+            "v(a) val=1 val=2",
+            "v(a) val=1 td=0 td=1",
+            "v(a) val=1 td=NaN",
+            "at=inf",
+            "at=0 td=1",
+        ] {
+            assert!(delay(side, "at=1").is_err(), "TRIG {side}");
+            assert!(delay("at=1", side).is_err(), "TARG {side}");
+        }
+    }
+
+    #[test]
+    fn delay_retains_sub_sample_offsets_at_large_coordinates() -> Result<()> {
+        let base = 2_f64.powi(52);
+        for (op, expected) in [
+            ("trig v(a) val=0.25 targ v(b) val=0.75", 0.5),
+            ("trig v(a) val=0.75 targ v(b) val=0.25", -0.5),
+            ("trig v(a) val=0.75 targ v(b) val=1.25", 0.5),
+            ("trig at=4503599627370496 targ v(b) val=0.25", 0.25),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran d {op}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            let mut acc = spec.accumulator();
+            for i in [0., 1., 2.] {
+                acc.record(base + i, [i, i]);
+            }
+            assert_eq!(acc.finish()?.1, expected, "{op}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_linear_segments_give_local_slopes_and_clipped_areas() -> Result<()> {
+        // Slopes are +2 and -1. The incoming segment owns the shared endpoint.
+        let samples = [(1., 1.), (3., 5.), (6., 2.)];
+        for (op, expected) in [
+            ("deriv v(a) at=1", 2.),
+            ("deriv v(a) at=3", 2.),
+            ("deriv v(a) at=4.5", -1.),
+            ("deriv v(a) at=6", -1.),
+            ("deriv v(a) when v(a)=4 fall=1", -1.),
+            ("integ v(a)", 16.5),
+            ("integ v(a) from=2 to=4", 8.5),
+            ("integ v(a) from=1.5 to=2.5", 3.),
+            ("integ v(a) from=-1 to=3", 6.),
+            ("integ v(a) from=3 to=9", 10.5),
+            ("integ v(a) from=-1 to=9", 16.5),
+        ] {
+            assert_eq!(transient_value(op, &samples)?, expected, "{op}");
+        }
+        Ok(())
+    }
+
+    fn transient_value(op: &str, samples: &[(f64, f64)]) -> Result<f64> {
+        let spec = Measure::parse(
+            &format!("tran m {op}"),
+            str::to_owned,
+            str::to_owned,
+            crate::expr::measurement_scalar,
+        )?;
+        let mut acc = spec.accumulator();
+        for &(t, x) in samples {
+            acc.record(t, [x, x]);
+        }
+        let result = acc.finish().map(|(_, v)| v);
+        assert_eq!(acc.value(), result.as_ref().ok().copied(), "{op}");
+        result
+    }
+
+    fn assert_unresolved(op: &str, samples: &[(f64, f64)], reason: &str) {
+        let error = transient_value(op, samples).unwrap_err();
+        let diagnostic = error.downcast_ref::<MeasurementError>().unwrap();
+        assert_eq!(diagnostic.name, "m");
+        assert_eq!(diagnostic.reason, reason, "{op}");
+        assert!(diagnostic
+            .operation
+            .starts_with(&op.split_whitespace().next().unwrap().to_uppercase()));
+    }
+
+    #[test]
+    fn disjoint_windows_and_derivatives_report_the_requested_range() {
+        for op in [
+            "deriv v(a) at=0",
+            "deriv v(a) at=4",
+            "integ v(a) to=0",
+            "integ v(a) from=4",
+            "integ v(a) from=4 to=4",
+            "integ p(a,vs) from=-2 to=0",
+        ] {
+            assert_unresolved(op, &[(1., 1.), (3., 5.)], "outside the sampled range");
+        }
+        for op in ["deriv v(a) at=0", "integ v(a)"] {
+            assert_unresolved(op, &[], "outside the sampled range");
+        }
+        assert!(transient_value("integ v(a) from=3 to=1", &[])
+            .unwrap_err()
+            .to_string()
+            .contains("invalid measurement interval"));
+    }
+
+    #[test]
+    fn point_overlap_and_single_samples_have_exactly_zero_area() -> Result<()> {
+        for op in [
+            "integ v(a) from=1 to=1",
+            "integ v(a) from=2 to=2",
+            "integ v(a) from=3 to=3",
+            "integ v(a) to=1",
+            "integ v(a) from=3",
+            "integ p(a,vs) from=2 to=2",
+        ] {
+            assert_eq!(transient_value(op, &[(1., 1.), (3., 5.)])?, 0., "{op}");
+        }
+        for samples in [&[(2., 7.)][..], &[(2., 7.), (2., 7.)]] {
+            assert_eq!(transient_value("integ v(a)", samples)?, 0.);
+            assert_eq!(transient_value("integ v(a) from=2 to=2", samples)?, 0.);
+            assert_unresolved(
+                "deriv v(a) at=2",
+                samples,
+                "requires two distinct sample coordinates",
+            );
+            assert_unresolved(
+                "deriv v(a) when v(a)=7",
+                samples,
+                "did not reach the requested crossing",
+            );
+            assert_unresolved("integ v(a) from=3", samples, "outside the sampled range");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_samples_preserve_slopes_but_jumps_have_no_derivative() -> Result<()> {
+        let repeated = [(0., 0.), (1., 2.), (1., 2.), (2., 3.)];
+        assert_eq!(transient_value("deriv v(a) at=1", &repeated)?, 2.);
+        assert_eq!(transient_value("integ v(a)", &repeated)?, 3.5);
+        let jump = [(0., 0.), (1., 2.), (1., 6.), (2., 7.)];
+        assert_eq!(transient_value("integ v(a)", &jump)?, 7.5);
+        for op in ["deriv v(a) at=1", "deriv v(a) when v(a)=4"] {
+            assert_unresolved(op, &jump, "is undefined at a jump");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_keeps_a_jump_following_a_deriv_when_at_a_block_boundary() -> Result<()> {
+        let spec = Measure::parse(
+            "tran m deriv v(a) when v(b)=1",
+            str::to_owned,
+            str::to_owned,
+            crate::expr::scalar,
+        )?;
+        let mut acc = spec.accumulator();
+        let hit = (1., [2., 1.]);
+        acc.record_segment((0., [0., 0.]), hit);
+        assert_eq!(acc.finish()?.1, 2.);
+        let keep = acc.may_contribute(|i| -> Result<_> {
+            Ok(Some(if i == 1 { (2., 6.) } else { (1., 1.) }))
+        })?;
+        assert!(keep);
+        acc.record_segment(hit, (1., [6., 1.]));
+        assert!(acc.finish().unwrap_err().to_string().contains("jump"));
+        Ok(())
+    }
+
+    #[test]
+    fn backward_time_invalidates_even_a_previously_resolved_measurement() {
+        let samples = [(0., 0.), (2., 4.), (2., 4.), (1., 2.), (3., 6.)];
+        for op in [
+            "deriv v(a) at=1",
+            "deriv v(a) when v(a)=1",
+            "integ v(a) from=0 to=1",
+            "integ p(a,vs)",
+        ] {
+            assert_unresolved(op, &samples, "encountered decreasing transient timestamps");
+        }
+    }
+
+    #[test]
+    fn non_finite_coordinates_and_results_are_unresolved() {
+        for op in [
+            "deriv v(a) at=NaN",
+            "integ v(a) from=-inf",
+            "integ v(a) to=inf",
+        ] {
+            let err = Measure::parse(&format!("tran m {op}"), str::to_owned, str::to_owned, |s| {
+                Ok(s.parse()?)
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("non-finite"), "{err}");
+        }
+        for op in ["deriv v(a) at=1", "integ v(a)"] {
+            assert_unresolved(
+                op,
+                &[(0., 0.), (f64::NAN, 1.), (2., 2.)],
+                "encountered a non-finite coordinate",
+            );
+            assert_unresolved(op, &[(0., 0.), (2., f64::NAN)], "has a non-finite result");
+        }
+    }
+
+    #[test]
+    fn clipped_windows_use_the_correct_side_of_an_instantaneous_jump() -> Result<()> {
+        // The incoming ramp ends at 2. The outgoing ramp begins at 6.
+        for (op, expected) in [
+            ("avg v(a) from=.5 to=1", Some(1.5)),
+            ("avg v(a) from=1 to=1.5", Some(6.5)),
+            ("integ v(a) from=.5 to=1.5", Some(4.)),
+            ("integ v(a) from=1 to=1", Some(0.)),
+            ("avg v(a) from=1 to=1", None),
+            ("integ v(a) from=3 to=4", None),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran m {op}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            let mut acc = spec.accumulator();
+            for (t, x) in [(0., 0.), (1., 2.), (1., 6.), (2., 8.)] {
+                acc.record(t, [x, 0.]);
+            }
+            assert_eq!(acc.value(), expected, "{op}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_transient_windows_keep_representable_results_at_extreme_scales() -> Result<()> {
+        for (op, end, level, expected) in [
+            ("avg", 1., 1.6e308, 1.2e308),
+            ("integ", 1., 1.6e308, 6e307),
+            ("avg", 1e-200, 4e-200, 3e-200),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran m {op} v(a) from={:e} to={:e}", end * 0.5, end),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            let mut acc = spec.accumulator();
+            acc.record(0., [0., 0.]);
+            acc.record(end, [level, 0.]);
+            let actual = acc.finish()?.1;
+            assert!((actual / expected - 1.).abs() < 1e-14, "{op}: {actual}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn reversing_dc_find_and_deriv_retain_small_residuals_and_finite_slopes() -> Result<()> {

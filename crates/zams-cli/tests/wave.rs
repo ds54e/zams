@@ -2,17 +2,21 @@ use std::fs::{self, File};
 use std::io::{BufRead, Cursor, Read};
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zams_cli::xwf2::Writer;
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("xwf2-wave-{}-{stamp}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("xwf2-wave-{}-{stamp}-{id}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
@@ -174,6 +178,81 @@ fn slice_and_export_preserve_window_endpoints_and_runs() {
     ] {
         assert!(!f.run(&args).status.success(), "{args:?}");
     }
+}
+
+#[test]
+fn export_selects_each_physical_column_once_across_runs() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["step", "time_s", "v(A.out)", "v(a.out)", "v(x,y)"]);
+    for step in [1., 2.] {
+        w.start_run();
+        for value in [3., 4.] {
+            w.row(&[step, 0., value, 5., 6.]).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    let probes = "V(X,Y),time_s,V(A.OUT),step,v(x,y),step,v(a.out),v(A.out),time_s";
+    let csv = f.success(&["export", "a", "--format", "csv", "--probe", probes]);
+    assert_eq!(
+        csv,
+        b"time_s,\"v(x,y)\",v(A.out),step,v(a.out)\n0,6,3,1,5\n0,6,4,1,5\n0,6,3,2,5\n0,6,4,2,5\n"
+    );
+    let fst = |selection| {
+        f.success(&[
+            "export", "a", "--run", "1", "--format", "fst", "--probe", selection, "--out",
+            "out.fst",
+        ]);
+        fs::read(f.0.join("out.fst")).unwrap()
+    };
+    assert_eq!(fst(probes), fst("v(x,y),v(A.out),step,v(a.out)"));
+}
+
+#[test]
+fn export_includes_decimal_tick_bounds_without_rounding_neighboring_cuts() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["time_s", "v(out)"]);
+    // The recorder's products straddle their decimal representations.
+    let first = 11. * 1e-12;
+    let last = 210. * 1e-13;
+    assert!(first < 11e-12 && last > 21e-12);
+    // Prefer exact matches, including repeated rows, when both forms exist.
+    for row in [
+        [first, 0.],
+        [11e-12, 1.],
+        [21e-12, 2.],
+        [21e-12, 3.],
+        [last, 4.],
+    ] {
+        w.row(&row).unwrap();
+    }
+    w.start_run();
+    w.row(&[first, 5.]).unwrap();
+    w.row(&[last, 6.]).unwrap();
+    w.finish().unwrap();
+    let csv = |start, end| {
+        f.success(&[
+            "export", "a", "--format", "csv", "--start", start, "--end", end,
+        ])
+    };
+    assert_eq!(
+        csv("11ps", "21ps"),
+        format!(
+            "time_s,v(out)\n{0},1\n{1},2\n{1},3\n{first},5\n{last},6\n",
+            11e-12, 21e-12
+        )
+        .as_bytes()
+    );
+    assert_eq!(
+        csv("1.1000000000000002e-11", "2.0999999999999996e-11"),
+        b"time_s,v(out)\n"
+    );
+    f.success(&[
+        "export", "a", "--format", "fst", "--run", "1", "--start", "11ps", "--end", "21ps",
+        "--out", "a.fst",
+    ]);
+    let bytes = fs::read(f.0.join("a.fst")).unwrap();
+    assert_eq!(u64::from_be_bytes(bytes[9..17].try_into().unwrap()), 11000);
+    assert_eq!(u64::from_be_bytes(bytes[17..25].try_into().unwrap()), 21000);
 }
 
 #[test]
@@ -422,6 +501,57 @@ R1 out 0 1k
         "tran x find v(out) at={temper/100}",
     ]);
     assert_eq!(post["measurements"]["x"].number(), 0.27);
+}
+
+#[test]
+fn measurement_units_and_clipped_edges_agree_online_and_in_replay() {
+    let f = Fixture::new();
+    let cards = [
+        ("hit", "WHEN V(out)=1V RISE=1 TD=1e-9s", 1e-9),
+        (
+            "delay",
+            "TRIG V(out) VAL=5e2mV RISE=1 TARG V(out) VAL=500MV FALL=1",
+            4e-9,
+        ),
+        ("mean", "AVG V(out) FROM=500PS TO={4.5ns + 0s}", 1.4375),
+        ("area", "INTEG V(out) FROM=5e-1NS TO=4500pS", 5.75e-9),
+    ];
+    let mut deck =
+        String::from("ramp with a flat top\nV1 out 0 PWL(0 0 2n 2 3n 2 5n 0)\n.tran 0.7n 5n\n");
+    for (name, op, _) in cards {
+        deck.push_str(&format!(".meas tran {name} {op}\n"));
+    }
+    let online = f.record_accepted(&deck, "v(out)");
+    for (name, op, expected) in cards {
+        let card = format!(".measure tran {name} {op}");
+        let replay = f.post(&["meas", "a.xwf2", "--meas", &card]);
+        let value = online["measurements"][name].number();
+        assert!((value / expected - 1.).abs() < 1e-12, "{card}: {value}");
+        assert_eq!(
+            value.to_bits(),
+            replay["measurements"][name].number().to_bits()
+        );
+    }
+}
+
+#[test]
+fn measurement_rejects_malformed_suffixes_including_in_expressions() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(a)"]);
+    w.row(&[0., 0.]).unwrap();
+    w.row(&[1., 1.]).unwrap();
+    w.finish().unwrap();
+    for op in [
+        "when v(a)=500mVV",
+        "trig at=1nonsense targ at=1",
+        "avg v(a) from={1nSfoo + 0} to=1",
+        "integ v(a) to=1e-n",
+    ] {
+        let card = format!("tran m {op}");
+        let result = f.run(&["meas", "wave", "--meas", &card]);
+        assert!(!result.status.success(), "{card}");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("did not resolve"));
+    }
 }
 
 #[test]
@@ -860,6 +990,34 @@ fn four_accepts_a_complete_millisecond_at_a_large_time_offset() {
 }
 
 #[test]
+fn four_rejects_a_recording_one_timestamp_tick_short_of_a_period() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "x"]);
+    for i in 0..8 {
+        let t = f64::from(i);
+        w.row(&[2_f64.powi(52) + t, t]).unwrap();
+    }
+    w.finish().unwrap();
+    let output = f.run(&[
+        "four",
+        "wave",
+        "--probe",
+        "x",
+        "--fundamental",
+        "0.125",
+        "--harmonics",
+        "1",
+    ]);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("complete fundamental period (8e0 s at 0.125 Hz)"),
+        "{err}"
+    );
+    assert!(err.contains("waveform span is 7e0 s"), "{err}");
+}
+
+#[test]
 fn four_uses_requested_period_at_large_absolute_times_and_rejects_sparse_samples() {
     let f = Fixture::new();
     let mut w = f.writer("wave", &["time_s", "x"]);
@@ -1134,6 +1292,97 @@ fn vcd_clip_seeds_the_selected_pin_and_rounds_half_fs_to_even() {
     assert!(
         !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("d(q) low pulse")
     );
+}
+
+#[test]
+fn export_escapes_trace_names_and_quotes_original_csv_labels() {
+    let f = Fixture::new();
+    let label = "v(a b\\\t%λ,\"x\"\r\n)";
+    let mut w = f.writer("a", &["time_s", label, "v(a%20b)", "v(a b)"]);
+    w.row(&[0., 1., 2., 3.]).unwrap();
+    w.finish().unwrap();
+    fs::write(f.0.join("edges"), "").unwrap();
+    let csv = f.success(&["export", "a", "--format", "csv"]);
+    assert_eq!(
+        csv,
+        "time_s,\"v(a b\\\t%λ,\"\"x\"\"\r\n)\",v(a%20b),v(a b)\n0,1,2,3\n".as_bytes()
+    );
+    let encoded = [
+        "v(a%20b%5C%09%25%CE%BB,\"x\"%0D%0A)",
+        "v(a%2520b)",
+        "v(a%20b)",
+    ];
+    let vcd =
+        String::from_utf8(f.success(&["export", "a", "--format", "vcd", "--events", "edges"]))
+            .unwrap();
+    for (i, name) in encoded.iter().enumerate() {
+        assert!(
+            vcd.contains(&format!("$var real 64 s{} \\{name} $end\n", i + 1)),
+            "{vcd}"
+        );
+    }
+    let vars = encoded.map(|name| (name, zams_cli::fst::Kind::Real));
+    let mut expected = Cursor::new(Vec::new());
+    let mut writer = zams_cli::fst::Writer::new(&mut expected, &vars).unwrap();
+    writer.row(0, &[1., 2., 3.]).unwrap();
+    writer.finish().unwrap();
+    for extra in [&[][..], &["--events", "edges"]] {
+        let args = ["export", "a", "--format", "fst", "--out", "a.fst"];
+        f.success(&[&args[..], extra].concat());
+        assert_eq!(
+            fs::read(f.0.join("a.fst")).unwrap(),
+            expected.get_ref().as_slice()
+        );
+    }
+}
+
+#[test]
+fn export_event_merge_keeps_sub_tick_cuts_and_decimal_samples_distinct() {
+    let f = Fixture::new();
+    let mut w = f.writer("trace", &["time_s", "d(q)"]);
+    for row in [[0., 0.], [1.7e-12, 1.], [2.7e-12, 0.]] {
+        w.row(&row).unwrap();
+    }
+    w.finish().unwrap();
+    fs::write(
+        f.0.join("edges"),
+        "#tick_fs=100\n0.0000000000000000\td2a\tq\t0\n\
+         17.0000000000000000\td2a\tq\t1\n27.0000000000000000\td2a\tq\t0\n",
+    )
+    .unwrap();
+    let export = |end| {
+        String::from_utf8(f.success(&[
+            "export", "trace", "--format", "vcd", "--events", "edges", "--end", end,
+        ]))
+        .unwrap()
+    };
+    // Multiplication by 10^13 rounds this earlier cut to exactly 17.
+    assert!(export("1.6999999999999998e-12").ends_with("#0\n0s1\n#1700\n"));
+    assert!(export("2.7ps").ends_with("#1700\n1s1\n#2700\n0s1\n"));
+}
+
+#[test]
+fn vcd_decimal_end_includes_exact_tick_edge_and_pad() {
+    let f = Fixture::new();
+    let mut wave = f.writer("trace", &["time_s", "d(q)", "v(pad)"]);
+    wave.row(&[0., 0., 0.]).unwrap();
+    wave.row(&[210. * 1e-13, 1., 1.]).unwrap();
+    wave.row(&[211. * 1e-13, 1., 2.]).unwrap();
+    wave.finish().unwrap();
+    fs::write(
+        f.0.join("edges"),
+        "#tick_fs=100\n0.0000000000000000\td2a\tq\t0\n210.0000000000000000\td2a\tq\t1\n",
+    )
+    .unwrap();
+    let export = |end| {
+        String::from_utf8(f.success(&[
+            "export", "trace", "--format", "vcd", "--events", "edges", "--end", end,
+        ]))
+        .unwrap()
+    };
+    let text = export("2.1e-11");
+    assert!(text.ends_with("#21000\n1s1\nr1e0 s2\n"), "{text}");
+    assert!(!export("2.0999999999999996e-11").contains("1s1"));
 }
 
 #[test]

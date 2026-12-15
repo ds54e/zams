@@ -265,6 +265,52 @@ fn bound_nested_current_reads_outputs_and_stamps_negative_inputs() {
 }
 
 #[test]
+fn parallel_named_branches_keep_independent_voltage_constraints() {
+    let circuit = |laws: &str| {
+        let src = format!(
+            "module m(inout electrical p);
+            branch (p) a;
+            branch (p) b;
+            analog begin
+                {laws}
+                I(p) <+ laplace_nd(V(p), {{1}}, {{1,1}});
+            end endmodule"
+        );
+        bind(compile_typed_vams_for_circuit(&src, &Default::default()).unwrap())
+    };
+    let residual = |ir: TypedAnalogIr, x: &[f64]| {
+        ir.validate_current_law().unwrap();
+        assert_eq!(ir.nodes().len(), x.len());
+        let mut f = vec![0.; x.len()];
+        for (row, value) in ir
+            .contributions()
+            .iter()
+            .zip(ir.evaluate(x).unwrap().branches)
+        {
+            if let Some(p) = row.positive {
+                f[p] += value.f;
+            }
+            if let Some(n) = row.negative {
+                f[n] -= value.f;
+            }
+        }
+        f
+    };
+    // At 3 V neither constraint is satisfied. Both branch currents enter KCL.
+    let ir = circuit("V(a) <+ 1; V(b) <+ 2;");
+    assert_eq!(residual(ir, &[3., 0., 0., 4., 5.]), [9., -3., 0., 2., 1.]);
+    let ir = circuit(
+        "if (V(p) > 0) begin V(a) <+ 1; V(b) <+ 2; end
+         else begin V(b) <+ 2; V(a) <+ 1; end",
+    );
+    assert_eq!(residual(ir, &[-1., 0., 0., 4., 5.]), [9., 1., 0., -2., -3.]);
+    let ir = circuit("V(a) <+ 1; V(a) <+ 2;");
+    assert_eq!(residual(ir, &[3., 0., 0., 4.]), [4., -3., 0., 0.]);
+    let ir = circuit("I(a) <+ 1; I(b) <+ 2;");
+    assert_eq!(residual(ir, &[3., 0., 0.]), [3., -3., 0.]);
+}
+
+#[test]
 fn voltage_branches_are_local_to_each_filter_instance() {
     let src = "module filter(inout electrical out, a);
         analog V(out) <+ laplace_nd(V(a), {1}, {1,1});

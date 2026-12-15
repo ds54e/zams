@@ -120,9 +120,81 @@ impl Div for Complex64 {
     }
 }
 
+// Low word of (a*b)*c. Use the same operand order as the frequency stamp.
+pub(crate) fn product_tail(a: f64, b: f64, c: f64) -> f64 {
+    let ab = a * b;
+    ab.mul_add(c, -(ab * c)) + a.mul_add(b, -ab) * c
+}
+
+// Keep the two quadratures separate through coherent projections and
+// residuals. A small branch response can be entirely in the low words.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ComplexSum {
+    hi: Complex64,
+    lo: Complex64,
+}
+
+impl From<Complex64> for ComplexSum {
+    fn from(hi: Complex64) -> Self {
+        Self {
+            hi,
+            lo: Complex64::default(),
+        }
+    }
+}
+
+impl ComplexSum {
+    pub fn add(&mut self, z: Complex64) {
+        let (re, dr) = crate::linear::two_sum(self.hi.re, z.re);
+        let (im, di) = crate::linear::two_sum(self.hi.im, z.im);
+        self.hi = Complex64::new(re, im);
+        self.lo += Complex64::new(dr, di);
+    }
+
+    pub fn add_product(&mut self, a: Complex64, b: Complex64) {
+        // Recover product roundoff before the real and imaginary terms cancel.
+        for (x, y) in [(a, b.re), (Complex64::new(-a.im, a.re), b.im)] {
+            let p = x * y;
+            self.add(p);
+            self.lo.re += x.re.mul_add(y, -p.re);
+            self.lo.im += x.im.mul_add(y, -p.im);
+        }
+    }
+
+    pub fn add_scaled(&mut self, a: Self, scale: Complex64) {
+        self.add_product(a.hi, scale);
+        self.add(a.lo * scale);
+    }
+
+    pub fn conj(self) -> Self {
+        Self {
+            hi: self.hi.conj(),
+            lo: self.lo.conj(),
+        }
+    }
+
+    pub fn value(self) -> Complex64 {
+        self.hi + self.lo
+    }
+
+    pub fn difference(self, other: Self) -> Complex64 {
+        (self.hi - other.hi) + (self.lo - other.lo)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complex_projection_recovers_product_roundoff_in_both_quadratures() {
+        // (1+d)(1-d) rounds to one, so subtracting the unit phasor
+        // after ordinary complex multiplication leaves two false zeros.
+        let d = 2_f64.powi(-30);
+        let mut sum = ComplexSum::from(Complex64::new(-1., 1.));
+        sum.add_product(Complex64::new(1. + d, -1. - d), Complex64::new(1. - d, 0.));
+        assert_eq!(sum.value(), Complex64::new(-d * d, d * d));
+    }
 
     #[test]
     fn unit_disk_resolves_the_low_bit_of_the_squared_norm() {

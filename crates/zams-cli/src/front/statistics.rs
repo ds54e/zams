@@ -38,6 +38,7 @@ pub(super) struct Arguments<'a> {
     key: DrawKey<'a>,
     values: BTreeMap<String, Binding>,
     active: BTreeSet<String>,
+    alter_targets: BTreeSet<String>,
 }
 
 impl<'a> Arguments<'a> {
@@ -48,7 +49,35 @@ impl<'a> Arguments<'a> {
             key,
             values: BTreeMap::new(),
             active: BTreeSet::new(),
+            alter_targets: BTreeSet::new(),
         }
+    }
+
+    // Keep only new names until sibling references and the child's
+    // conditional declarations have both been resolved.
+    pub(super) fn check_alter_targets(
+        &mut self,
+        original: Option<&str>,
+        sub: &str,
+        defaults: &Defs,
+    ) {
+        self.alter_targets.extend(
+            self.defs
+                .keys()
+                .filter(|k| k.as_str() != "m" && !defaults.contains_key(*k))
+                .cloned(),
+        );
+        if let Some(args) = original.filter(|_| !self.alter_targets.is_empty()) {
+            if let Ok((pins, base)) = header(args) {
+                if pins.last().is_some_and(|master| master == sub) {
+                    self.alter_targets.retain(|k| !base.contains_key(k));
+                }
+            }
+        }
+    }
+
+    pub(super) fn into_alter_targets(self) -> BTreeSet<String> {
+        self.alter_targets
     }
 
     pub(super) fn get(&mut self, name: &str) -> Result<Binding> {
@@ -69,6 +98,8 @@ impl<'a> Arguments<'a> {
     // Otherwise a sibling override (even a forward reference) shadows builtins.
     fn lookup(&mut self, name: &str) -> Result<Binding> {
         if !self.caller.env.contains_key(name) && self.defs.contains_key(name) {
+            // A helper used by another argument needs no matching formal.
+            self.alter_targets.remove(name);
             return self.get(name);
         }
         lookup(&self.caller.env, name).map(Binding::nominal)
@@ -202,18 +233,15 @@ impl Expansion<'_> {
         trial: &Trial,
         parent: Option<&str>,
     ) -> Result<()> {
+        // Statistical bindings can follow nominal definitions recursively
+        // before the ordinary resolver sees them.
+        parameters::check_cycles(defs, &scope.overrides)?;
         if scope.path.is_empty() {
             trial.bind_coefficients(|expr| {
                 let mut env = scope.env.clone();
                 env.extend(scope.overrides.clone());
                 constant(expr, None, &mut |name| {
-                    resolve(
-                        name,
-                        defs,
-                        &mut env,
-                        &mut BTreeSet::new(),
-                        self.seed.named(""),
-                    )
+                    resolve(name, defs, &mut env, self.seed.named(""))
                 })
             })?;
         }
@@ -221,37 +249,35 @@ impl Expansion<'_> {
         // across rejection retries. A call argument can depend on a draw.
         let defines = |name: &str| defs.contains_key(name) || scope.overrides.contains_key(name);
         trial.bind_cutoffs(&scope.path, parent, defines, |expr, inherited| {
-            if scope.path.is_empty() {
-                // Follow aliases and arithmetic, stopping at any varied
-                // dependency so its cutoff is evaluated on each candidate.
-                let mut env = scope.overrides.clone();
-                return constant(expr, None, &mut |name| {
-                    resolve_with(
-                        name,
-                        defs,
-                        &mut env,
-                        &mut BTreeSet::new(),
-                        self.seed.named(""),
-                        &mut |key| {
-                            if trial.stats.laws(key).is_some() {
-                                return Err("candidate-dependent cutoff".into());
-                            }
-                            Ok(None)
-                        },
-                    )
-                })
-                .ok();
+            let root = scope.path.is_empty();
+            if !root {
+                if let Ok(Expr::Name(name)) = Expr::parse(expr) {
+                    if !defines(&name) {
+                        return inherited;
+                    }
+                }
             }
-            let name = expr.to_ascii_lowercase();
-            if trial.stats.laws(&name).is_some() || scope.overrides.contains_key(&name) {
-                return None;
-            }
-            match defs.get(&name) {
-                Some(rhs) => Expr::parse(rhs).ok()?.constant_value().ok(),
-                // A local definition may shadow any operand of an expression.
-                None if matches!(Expr::parse(expr), Ok(Expr::Name(_))) => inherited,
-                None => None,
-            }
+            // Follow aliases and arithmetic in the defining scope. Only
+            // top-level overrides (sweep coordinates) are fixed across retries.
+            let mut env = scope.overrides.clone();
+            constant(expr, None, &mut |name| {
+                resolve_with(
+                    name,
+                    defs,
+                    &mut env,
+                    self.seed.named(&scope.path),
+                    &mut |key| {
+                        if trial.stats.laws(key).is_some()
+                            || (!root
+                                && (scope.overrides.contains_key(key) || !defs.contains_key(key)))
+                        {
+                            return Err("candidate-dependent cutoff".into());
+                        }
+                        Ok(None)
+                    },
+                )
+            })
+            .ok()
         });
         // An inherited process-only parameter already contains the sampled
         // dependencies of its defining scope. Only mismatch needs a new site.
@@ -326,6 +352,9 @@ impl Expansion<'_> {
             }
             self.bound_statistics.insert((*name).clone());
         }
+        trial.check_unbound_cutoffs(&scope.path, self.seed, &sampled, |expr| {
+            constant(expr, None, &mut |key| Ok(devices.get(key)?.value)).ok()
+        })?;
         for name in targets
             .into_iter()
             .chain(defs.keys())

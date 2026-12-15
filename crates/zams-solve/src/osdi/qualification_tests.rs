@@ -308,3 +308,85 @@ fn sg13g2_psp103_residual_bypass() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn psp103_chain_stamps_match_bitwise_across_workers() -> Result<()> {
+    // Reproduce the PSP chain's shared rail and adjacent stages with the
+    // charge-bearing mock so rebinding is exercised without a PDK.
+    let mut builder = CircuitBuilder::new();
+    unsafe { builder.load_osdi_library(mock_mos())? };
+    let vdd = builder.node("vdd");
+    let nodes: Vec<_> = (0..=500).map(|i| builder.node(&format!("n{i}"))).collect();
+    for pair in nodes.windows(2) {
+        for rail in [vdd, GROUND] {
+            builder.add_osdi_instance(
+                "mos4",
+                &[],
+                &[],
+                &[],
+                &[pair[1], pair[0], rail, rail],
+                27.,
+            )?;
+        }
+    }
+    let c = builder.build()?;
+    let mut x = c.initial();
+    x[vdd.0] = 1.2;
+    for (i, node) in nodes.iter().enumerate() {
+        x[node.0] = (i % 25) as f64 * 0.05;
+    }
+    let run = |workers| -> Result<_> {
+        let worker = c.worker_clone()?;
+        let mut w = worker.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        assert_eq!(n.devices.len(), 1000);
+        assert!(n.colors.is_some());
+        n.set_workers(workers);
+        let pool = n.pool.clone();
+        let mut arenas = pool.lock().unwrap();
+        let mode = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        // Rebind from split to combined loaders, repeat at the same bias
+        // to exercise chord reuse, then return to split Jacobians.
+        let mut bits = Vec::new();
+        for form in [
+            StampForm::Absolute,
+            StampForm::TransientDelta(5e10),
+            StampForm::TransientDelta(5e10),
+            StampForm::Absolute,
+        ] {
+            n.eval_stamp(1e-9, &x, mode, c.core.gmin, true, &mut arenas, form)?;
+            assert_eq!(
+                n.combined_jacobian,
+                matches!(form, StampForm::TransientDelta(_))
+            );
+            for v in [
+                &n.f,
+                &n.q,
+                &n.lr,
+                &n.lq,
+                &n.current_scale,
+                &n.local_charge,
+                &n.jr,
+                &n.jq_csc,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(v.is_finite());
+                bits.push(v.to_bits());
+            }
+            bits.extend([n.limited as u64, n.bound_step.to_bits()]);
+        }
+        Ok(bits)
+    };
+    let reference = run(1)?;
+    let parallel = run(20)?;
+    assert_eq!(reference.len(), parallel.len());
+    for (i, (a, b)) in reference.iter().zip(&parallel).enumerate() {
+        assert_eq!(a, b, "mock MOS chain stamp mismatch at word {i}");
+    }
+    Ok(())
+}

@@ -118,6 +118,49 @@ fn evaluate(deck: &SpiceDeck, workers: usize) -> Result<Vec<u64>> {
 }
 
 #[test]
+fn bsim4_nested_dc_secants_1t_20t_zero_ulp() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    let mut src = String::from(
+        "gate transfer curves
+.model dut nmos level=54 vth0=0.55 k1=0.53 k2=-0.0186
+Vd d 0 0.8
+Vg 0 g -1
+.dc Vg -1 -0.8 0.05 Vd 0.8 1 0.2
+",
+    );
+    // All twenty batches contribute to the same drain and gate currents.
+    for i in 0..1280 {
+        writeln!(src, "M{i} d g 0 0 dut w={}u l=0.5u", 1 + i % 3).unwrap();
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    let run = |workers| -> Result<_> {
+        let c = unsafe { deck.build_circuit()? };
+        c.set_osdi_workers(workers);
+        assert!(c.can_predict_dc());
+        let points = c.dc_sweep_nested(
+            deck.dc.as_ref().unwrap(),
+            deck.dc2.as_ref().unwrap(),
+            &Backend::Auto,
+        )?;
+        assert_eq!(points.len(), 10);
+        let drain = c.branch("vd").unwrap().0;
+        let gate = c.node("g").unwrap().0;
+        for row in points.as_chunks::<5>().0 {
+            assert!(row.windows(2).all(|w| w[0].x[drain] < w[1].x[drain]));
+            assert!(row.iter().all(|p| (p.x[gate] + p.inner).abs() < 1e-12));
+        }
+        Ok(points
+            .into_iter()
+            .flat_map(|p| p.x)
+            .map(f64::to_bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn bsim4_ecl_dc_ac_tran_1t_20t_zero_ulp() -> Result<()> {
     let Some(path) = library() else { return Ok(()) };
     differential(path)

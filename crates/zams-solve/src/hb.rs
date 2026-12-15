@@ -1,11 +1,15 @@
 //! Alternating frequency/time harmonic balance for F + dQ/dt = 0.
 use super::{is_fatal_osdi_error, Circuit, DcTerms, LineHistory, Source, GROUND};
-use crate::floquet::gmres;
+use crate::floquet::{gmres, gmres_restarted};
 use crate::linear::{parallel, Backend, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{error, Complex64 as Z, Config, Result, Simulator};
 use std::{f64::consts::TAU, sync::Arc};
 
+#[path = "hb/newton.rs"]
+mod newton;
+use newton::NewtonGuard;
+pub use newton::{HbNewtonDiagnostic, HbNewtonFailure};
 #[path = "hb/envelope.rs"]
 mod envelope;
 pub use envelope::{EnvelopeOptions, EnvelopeTrace, EnvelopeWork};
@@ -39,11 +43,49 @@ pub use qp::{QpHarmonicBalance, QpLattice, QpOptions};
 pub(super) use stability::Certificate;
 
 const MAX_HARMONICS: usize = 31;
+// Even with extra sampling, stay within the largest default K=31 grid.
+const MAX_COLLOCATION: usize = (4 * MAX_HARMONICS).next_power_of_two();
+// A sharply varying junction conductance couples the whole harmonic
+// ladder. After a restart, allow space for all 2K+1 real harmonics of
+// one such node plus the drive direction, including on the mixing grid.
+const NEWTON_RESTART: usize = 2 * MAX_HARMONICS + 2;
 const VERIFY_RTOL: f64 = 1e-6;
 
 type WaveTerm = (usize, usize, Z);
 type Spectrum = Vec<Vec<Z>>;
 type Jacobian = (Matrix, Matrix);
+
+/// Input failures detected before a harmonic balance solve starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HbInputDiagnostic {
+    InvalidFrequency,
+    InvalidHarmonics,
+    InvalidOversampling,
+    SampleLimit,
+    EmptyExcitation,
+}
+
+impl HbInputDiagnostic {
+    fn error(self, message: impl std::fmt::Display) -> crate::api::AmsError {
+        error(format!("{message} [hb_input reason={self:?}]"))
+    }
+
+    /// Recover the input failure from a solver error, including wrapped messages.
+    pub fn from_error(err: &crate::api::AmsError) -> Option<Self> {
+        let crate::api::AmsError::ProtocolViolation(message) = err else {
+            return None;
+        };
+        let (_, fields) = message.split_once("[hb_input reason=")?;
+        match fields.split_once(']')?.0 {
+            "InvalidFrequency" => Some(Self::InvalidFrequency),
+            "InvalidHarmonics" => Some(Self::InvalidHarmonics),
+            "InvalidOversampling" => Some(Self::InvalidOversampling),
+            "SampleLimit" => Some(Self::SampleLimit),
+            "EmptyExcitation" => Some(Self::EmptyExcitation),
+            _ => None,
+        }
+    }
+}
 
 /// Normalized Fourier series. The time origin follows the independent sources
 /// for driven HB and the probe phase for autonomous HB.
@@ -344,8 +386,35 @@ fn orders(k: usize) -> impl Iterator<Item = usize> {
     [1, 3, 7].into_iter().filter(move |&h| h < k).chain([k])
 }
 
-fn collocation_size(k: usize) -> usize {
-    (4 * k).next_power_of_two().max(16)
+fn collocation_size(k: usize) -> Result<usize> {
+    if !(1..=MAX_HARMONICS).contains(&k) {
+        return Err(HbInputDiagnostic::InvalidHarmonics.error(format!(
+            "harmonic balance requires 1 <= K <= {MAX_HARMONICS}, got K={k}"
+        )));
+    }
+    Ok((4 * k).next_power_of_two().max(16))
+}
+
+fn driven_grid(f0: f64, k: usize, oversampling: usize) -> Result<usize> {
+    if !f0.is_finite() || f0 <= 0. {
+        return Err(HbInputDiagnostic::InvalidFrequency.error(format!(
+            "harmonic balance requires finite f0 > 0, got {f0} Hz"
+        )));
+    }
+    let base = collocation_size(k)?;
+    let limit = MAX_COLLOCATION / base;
+    if !(1..=limit).contains(&oversampling) {
+        return Err(HbInputDiagnostic::InvalidOversampling.error(format!(
+            "harmonic balance oversampling factor must be in 1..={limit} for K={k}, got {oversampling}"
+        )));
+    }
+    let n = (base * oversampling).next_power_of_two();
+    if !(TAU * f0 * (verification_size(n) / 2) as f64).is_finite() {
+        return Err(HbInputDiagnostic::InvalidFrequency.error(format!(
+            "harmonic balance frequency grid overflow at f0={f0:e} Hz"
+        )));
+    }
+    Ok(n)
 }
 
 fn verification_size(n: usize) -> usize {
@@ -390,21 +459,19 @@ impl Circuit {
         Ok(terms)
     }
 
-    fn hb_forcing(&self, f0: f64, k: usize) -> Result<(Vec<f64>, Vec<Z>)> {
-        if !(f0.is_finite() && f0 > 0. && (1..=MAX_HARMONICS).contains(&k)) {
-            return Err(error(
-                "harmonic balance requires finite f0 > 0 and 1 <= K <= 31",
-            ));
-        }
-        if !(TAU * f0 * (verification_size(collocation_size(k)) / 2) as f64).is_finite() {
-            return Err(error("harmonic balance frequency grid overflow"));
-        }
-        let (bias, [drive]) = self.hb_drives([f0])?;
-        Ok((bias, drive))
+    fn hb_forcing(&self, f0: f64, k: usize) -> Result<()> {
+        driven_grid(f0, k, 1)?;
+        self.hb_drives([f0])?;
+        Ok(())
     }
 
     fn hb_drives<const N: usize>(&self, frequencies: [f64; N]) -> Result<(Vec<f64>, [Vec<Z>; N])> {
         self.hb_validate_devices()?;
+        if self.core.sources.is_empty() {
+            return Err(HbInputDiagnostic::EmptyExcitation.error(
+                "driven harmonic balance requires a SIN excitation, but the circuit has no sources",
+            ));
+        }
         let mut bias = Vec::with_capacity(self.core.sources.len());
         let mut drives = std::array::from_fn(|_| vec![Z::default(); self.core.init.len()]);
         let mut assigned = [None; N];
@@ -439,8 +506,8 @@ impl Circuit {
             return Err(error("non-finite harmonic drive"));
         }
         if drives.iter().flatten().all(|z| *z == Z::default()) {
-            return Err(error(
-                "harmonic balance requires nonzero forcing; autonomous circuits are unsupported",
+            return Err(HbInputDiagnostic::EmptyExcitation.error(
+                "driven harmonic balance requires nonzero forcing from a SIN source (use autonomous HB for unforced circuits)",
             ));
         }
         Ok((bias, drives))
@@ -536,18 +603,31 @@ impl Circuit {
         self.harmonic_balance_counted(f0, k).map(|v| v.0)
     }
 
+    /// Multiply the default collocation size by a positive factor and round
+    /// up to a power of two, at most 128 points. A factor of 1 is the default.
+    pub fn harmonic_balance_with_oversampling(
+        &self,
+        f0: f64,
+        k: usize,
+        factor: usize,
+    ) -> Result<HarmonicBalance> {
+        self.solve_hb(f0, k, factor, self.hb_transient_control)
+            .map(|v| v.0)
+    }
+
     /// Also report the number of linear corrections, including rejected attempts.
     pub fn harmonic_balance_counted(&self, f0: f64, k: usize) -> Result<(HarmonicBalance, usize)> {
-        self.solve_hb(f0, k, self.hb_transient_control)
+        self.solve_hb(f0, k, 1, self.hb_transient_control)
     }
 
     fn solve_hb(
         &self,
         f0: f64,
         k: usize,
+        oversampling: usize,
         unsupported: Option<&str>,
     ) -> Result<(HarmonicBalance, usize)> {
-        let (driven, seed) = self.driven_hb(f0, k, unsupported)?;
+        let (driven, seed) = self.driven_hb_with_oversampling(f0, k, oversampling, unsupported)?;
         let (harmonics, steps) = driven.stationary_counted(seed)?;
         Ok((
             HarmonicBalance {
@@ -569,6 +649,7 @@ impl Circuit {
         division: usize,
         fundamental: &[Z],
     ) -> Result<(HarmonicBalance, usize)> {
+        driven_grid(f0, k, 1)?;
         if !(2..=k).contains(&division)
             || fundamental.len() != self.core.init.len()
             || fundamental.iter().any(|z| !z.is_finite())
@@ -612,17 +693,27 @@ impl Circuit {
         k: usize,
         unsupported: Option<&str>,
     ) -> Result<(DrivenSystem, Spectrum)> {
+        self.driven_hb_with_oversampling(f0, k, 1, unsupported)
+    }
+
+    fn driven_hb_with_oversampling(
+        &self,
+        f0: f64,
+        k: usize,
+        oversampling: usize,
+        unsupported: Option<&str>,
+    ) -> Result<(DrivenSystem, Spectrum)> {
         if let Some(control) = unsupported {
             return Err(error(format!(
                 "harmonic balance does not support {control}"
             )));
         }
-        let (bias, drive) = self.hb_forcing(f0, k)?;
+        let n = driven_grid(f0, k, oversampling)?;
+        let (bias, [drive]) = self.hb_drives([f0])?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let waves = (0..=k)
             .map(|h| self.hb_wave_terms(h as f64 * f0))
             .collect::<Result<_>>()?;
-        let n = collocation_size(k);
         let jacobian = circuit.transient_jacobians(0., &dc)?;
         let devices = HbDevices::new(&circuit);
         let system = System {
@@ -773,16 +864,30 @@ impl Simulator {
         self.harmonic_balance_counted(f0, k).map(|v| v.0)
     }
 
+    /// Apply [`Circuit::harmonic_balance_with_oversampling`] with the current controls.
+    pub fn harmonic_balance_with_oversampling(
+        &self,
+        f0: f64,
+        k: usize,
+        factor: usize,
+    ) -> Result<HarmonicBalance> {
+        self.solve_hb(f0, k, factor).map(|v| v.0)
+    }
+
     pub(crate) fn harmonic_balance_counted(
         &self,
         f0: f64,
         k: usize,
     ) -> Result<(HarmonicBalance, usize)> {
+        self.solve_hb(f0, k, 1)
+    }
+
+    fn solve_hb(&self, f0: f64, k: usize, factor: usize) -> Result<(HarmonicBalance, usize)> {
         if !self.guards.is_empty() {
             return Err(error("harmonic balance does not support guards"));
         }
         self.circuit
-            .solve_hb(f0, k, self.config.hb_unsupported_control())
+            .solve_hb(f0, k, factor, self.config.hb_unsupported_control())
     }
 }
 
@@ -1160,46 +1265,30 @@ trait HbNewton {
         amplitude: Self::Gain,
         blocks: &mut Blocks,
     ) -> Result<Spectrum> {
-        for _ in 0..32 {
+        let mut guard = NewtonGuard::default();
+        loop {
             let e = self.newton_sample(&x, amplitude, SampleMode::Newton)?;
             if e.converged {
                 return Ok(x);
             }
-            self.factor(blocks, &e.jacobians)?;
-            let rhs = blocks.solve(e.residual);
-            // A step can excite a previously zero row or harmonic. Measure
-            // progress in the same preconditioned coordinates as GMRES,
-            // keeping its factors fixed across trials of this Newton step.
-            let norm = |v: &[f64]| v.iter().fold(0_f64, |r, &a| r.hypot(a));
-            let before = norm(&rhs);
-            blocks.linear_solves += 1;
-            let dx = gmres(&rhs, 1e-14, |v| {
-                blocks.solve(self.product(&unpack(v, x[0].len()), &e.jacobians))
+            x = guard.fixed_frequency_step(e.residual, |guard, residual, reuse| {
+                if !reuse {
+                    self.factor(blocks, &e.jacobians)?;
+                }
+                let rhs = blocks.solve(residual);
+                guard.begin(&rhs)?;
+                blocks.linear_solves += 1;
+                let dx = gmres_restarted(&rhs, 1e-14, 1e-10, NEWTON_RESTART, |v| {
+                    blocks.solve(self.product(&unpack(v, x[0].len()), &e.jacobians))
+                })
+                .map_err(|e| guard.linear_failure(e))?;
+                let dx = unpack(&dx, x[0].len());
+                guard.backtrack(&x, &dx, |trial| {
+                    let next = self.newton_sample(trial, amplitude, SampleMode::LineSearch)?;
+                    Ok(blocks.solve(next.residual))
+                })
             })?;
-            let dx = unpack(&dx, x[0].len());
-            let mut damping = 1.;
-            x = loop {
-                let trial: Spectrum = x
-                    .iter()
-                    .zip(&dx)
-                    .map(|(a, d)| a.iter().zip(d).map(|(&a, &d)| a - d * damping).collect())
-                    .collect();
-                match self.newton_sample(&trial, amplitude, SampleMode::LineSearch) {
-                    Ok(next) => {
-                        if norm(&blocks.solve(next.residual)) < before {
-                            break trial;
-                        }
-                    }
-                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                    _ => (),
-                }
-                damping *= 0.5;
-                if damping < 1. / 1024. {
-                    return Err(error("harmonic Newton line search failed"));
-                }
-            };
         }
-        Err(error("harmonic Newton iteration limit"))
     }
 }
 
@@ -1274,6 +1363,10 @@ fn scaled_peak(
         let scale = &scales[h.min(scales.len() - 1)];
         for ((z, s), (f, q)) in block.iter().zip(scale).zip(roundoff) {
             let tolerance = rtol * s + f + h as f64 * omega * q;
+            // f64::max otherwise discards NaN and could report convergence.
+            if !z.is_finite() || !tolerance.is_finite() {
+                return f64::INFINITY;
+            }
             peak = peak.max(z.abs() / tolerance.max(f64::MIN_POSITIVE));
         }
     }
@@ -1370,6 +1463,240 @@ impl Blocks {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, NonlinearCapacitor};
+
+    const F0: f64 = 1e6;
+    const F2: f64 = F0 * std::f64::consts::SQRT_2;
+    const LATTICE: QpLattice = QpLattice::Diamond { order: 1 };
+
+    fn sine(peak: f64) -> Result<Source> {
+        Ok(Source::Analytic(crate::AnalyticWaveform::parse(
+            "sin",
+            &[0., peak, F0],
+            1e-9,
+            1.,
+        )?))
+    }
+
+    fn driven_resistor() -> Result<Circuit> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.resistor(p, GROUND, 1.);
+        b.current(GROUND, p, sine(1.)?);
+        b.build()
+    }
+
+    fn rejected<T: std::fmt::Debug>(result: Result<T>, reason: HbInputDiagnostic, hint: &str) {
+        let err = result.unwrap_err();
+        assert_eq!(HbInputDiagnostic::from_error(&err), Some(reason), "{err}");
+        assert!(err.to_string().contains(hint), "{err}");
+    }
+
+    #[test]
+    fn invalid_fundamentals_are_rejected_on_each_axis() -> Result<()> {
+        let c = driven_resistor()?;
+        let reason = HbInputDiagnostic::InvalidFrequency;
+        for hz in [0., -0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            rejected(c.harmonic_balance(hz, 1), reason, "finite f0 > 0");
+            rejected(c.harmonic_balance_qp(hz, F2, LATTICE), reason, "f1=");
+            rejected(c.harmonic_balance_qp(F0, hz, LATTICE), reason, "f2=");
+        }
+        // The fundamental itself fits, but the verification frequencies do not.
+        let hz = f64::MAX / 32.;
+        rejected(c.harmonic_balance_counted(hz, 1), reason, "grid overflow");
+        rejected(
+            c.harmonic_balance_qp(F0, hz, LATTICE),
+            reason,
+            "grid overflow",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn harmonic_bounds_precede_grid_arithmetic_and_seed_checks() -> Result<()> {
+        let c = driven_resistor()?;
+        let reason = HbInputDiagnostic::InvalidHarmonics;
+        for k in [0, MAX_HARMONICS + 1, usize::MAX] {
+            rejected(c.harmonic_balance(F0, k), reason, "1 <= K <= 31");
+            rejected(c.harmonic_balance_divider(F0, k, 2, &[]), reason, "K=");
+            rejected(
+                c.harmonic_balance_auto(AutoHb {
+                    probe: (crate::Node(0), GROUND),
+                    frequency_band_hz: (F0, F2),
+                    harmonics: k,
+                    initial_amplitude: 0.1,
+                }),
+                reason,
+                "K=",
+            );
+        }
+        for lattice in [
+            QpLattice::Diamond { order: 0 },
+            QpLattice::Box {
+                k1_max: 0,
+                k2_max: 1,
+            },
+            QpLattice::Box {
+                k1_max: 1,
+                k2_max: 0,
+            },
+            QpLattice::Diamond { order: usize::MAX },
+        ] {
+            rejected(
+                c.harmonic_balance_qp(F0, F2, lattice),
+                reason,
+                "lattice orders",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversampling_is_bounded_before_multiplication() -> Result<()> {
+        let sim = Simulator::new(driven_resistor()?, Config::default(), vec![], true)?;
+        for (k, factor) in [(1, 0), (1, 9), (31, 2), (1, usize::MAX)] {
+            rejected(
+                sim.harmonic_balance_with_oversampling(F0, k, factor),
+                HbInputDiagnostic::InvalidOversampling,
+                "oversampling factor",
+            );
+        }
+        let c = &sim.circuit;
+        for (factor, size) in [(1, 16), (3, 64), (8, 128)] {
+            let hb = c.harmonic_balance_with_oversampling(F0, 1, factor)?;
+            assert_eq!(hb.fft_size, size);
+            assert_eq!(hb.harmonics[1][0], Z::new(0., -0.5));
+        }
+        rejected(
+            sim.harmonic_balance_qp_with_options(
+                F0,
+                F2,
+                LATTICE,
+                QpOptions {
+                    max_samples: usize::MAX,
+                    ..Default::default()
+                },
+            ),
+            HbInputDiagnostic::SampleLimit,
+            "max_samples",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_dc_zero_and_cancelled_drives_have_no_excitation() -> Result<()> {
+        let check = |c: Circuit| {
+            let reason = HbInputDiagnostic::EmptyExcitation;
+            rejected(c.harmonic_balance(F0, 1), reason, "SIN");
+            rejected(c.harmonic_balance_qp(F0, F2, LATTICE), reason, "SIN");
+        };
+        check(CircuitBuilder::new().build()?);
+        for sources in [
+            vec![],
+            vec![Source::Dc(1.)],
+            vec![sine(0.)?],
+            vec![sine(1.)?, sine(-1.)?],
+        ] {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("p");
+            b.resistor(p, GROUND, 1.);
+            for source in sources {
+                b.current(GROUND, p, source);
+            }
+            check(b.build()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decreasing_residual_reuses_harmonic_factors_bit_exactly() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let out = b.node("out");
+        let f = 1048576.;
+        let drive = crate::AnalyticWaveform::parse("sin", &[0.35, 0.06, f], 1e-9, 1.)?;
+        b.voltage(input, GROUND, Source::Analytic(drive));
+        b.resistor(input, out, 1000.);
+        b.diode(out, GROUND, 1e-9, 0.035);
+        b.capacitor(out, GROUND, 1e-12);
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let (driven, seed) = c.driven_hb(f, 15, None)?;
+            let mut blocks = Blocks::new(&driven.jacobian.0, seed.len())?;
+            let x = driven.newton(seed, 1., &mut blocks)?;
+            driven.verify(&x)?;
+            let factorizations = blocks.factors[0].stats().factor_calls;
+            assert!(factorizations > 0 && factorizations < blocks.linear_solves as u64);
+            for lu in &blocks.factors {
+                assert_eq!(lu.stats().factor_calls, factorizations);
+            }
+            let bits = x
+                .iter()
+                .flatten()
+                .map(|v| [v.re.to_bits(), v.im.to_bits()])
+                .collect::<Vec<_>>();
+            Ok((bits, factorizations, blocks.linear_solves))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn stiff_junction_hb_matches_dc_and_is_bit_exact_across_workers() -> Result<()> {
+        use crate::{AnalyticWaveform, Bjt, BjtModel, BjtType};
+        let f = 1048576.;
+        for bipolar in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let input = b.node("in");
+            let out = b.node("out");
+            let (dc, swing) = if bipolar { (0.81, 0.13) } else { (1.15, 0.31) };
+            let drive = AnalyticWaveform::parse("sin", &[dc, swing, f], 1e-9, 1.)?;
+            b.voltage(input, GROUND, Source::Analytic(drive));
+            if bipolar {
+                // Both junctions conduct throughout the cycle. Their slopes
+                // span four decades, coupling distant harmonic blocks.
+                let rail = b.node("rail");
+                b.voltage(rail, GROUND, Source::Dc(2.));
+                b.resistor(rail, out, 1e6);
+                b.bjt(Bjt::new(
+                    BjtType::Npn,
+                    [out, input, GROUND, GROUND],
+                    BjtModel::default(),
+                    300.15,
+                )?);
+            } else {
+                b.diode(input, out, 1e-15, 0.025);
+                b.diode(out, GROUND, 2e-15, 0.025);
+            }
+            let c = b.build()?;
+            c.set_osdi_workers(1);
+            let (hb, count) = c.harmonic_balance_counted(f, 31)?;
+            // With no storage the independent DC solution at each source
+            // extremum also solves the instantaneous nonlinear equations.
+            let states = hb.phase_states();
+            for quarter in [1, 3] {
+                let reference = c.dc(quarter as f64 / (4. * f), &Backend::Sparse)?;
+                let actual = states[quarter * hb.fft_size / 4][out.0];
+                assert!(
+                    (actual - reference[out.0]).abs() < 1e-8,
+                    "{actual} vs {}",
+                    reference[out.0]
+                );
+            }
+            c.set_osdi_workers(20);
+            let (parallel, parallel_count) = c.harmonic_balance_counted(f, 31)?;
+            assert_eq!(count, parallel_count);
+            let bits = |h: &HarmonicBalance| {
+                h.harmonics
+                    .iter()
+                    .flatten()
+                    .map(|v| [v.re.to_bits(), v.im.to_bits()])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&hb), bits(&parallel));
+        }
+        Ok(())
+    }
 
     #[test]
     fn drive_backtracks_from_the_clipped_endpoint() -> Result<()> {

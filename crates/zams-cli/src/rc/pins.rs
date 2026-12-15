@@ -67,7 +67,7 @@ pub(crate) struct PinBindings<'a> {
 }
 
 impl Network {
-    // A coupling can reference a lumped pin before its *D_NET has appeared.
+    // An RC endpoint can reference a lumped pin before its *D_NET has appeared.
     // Rewrite endpoints only after matching mirrored SPEF coupling records.
     pub(super) fn resolve_aliases(&mut self, spef: bool) {
         if self.aliases.is_empty() {
@@ -81,17 +81,13 @@ impl Network {
         for port in self.formal_ports.iter_mut().flatten() {
             *port = canonical(*port);
         }
-        self.capacitors.retain_mut(|(p, n, _)| {
-            let was_self = p == n;
-            *p = canonical(*p);
-            *n = canonical(*n);
-            !spef || was_self || p != n
-        });
-        if !spef {
-            for (p, n, _) in &mut self.resistors {
+        for branches in [&mut self.resistors, &mut self.capacitors] {
+            branches.retain_mut(|(p, n, _)| {
+                let was_self = p == n;
                 *p = canonical(*p);
                 *n = canonical(*n);
-            }
+                !spef || was_self || p != n
+            });
         }
     }
 
@@ -306,7 +302,7 @@ impl PinBindings<'_> {
             .flat_map(crate::front::terminal_fields);
         let count = match kind {
             b'x' => formals.ok_or("missing extraction cell ports")?.len(),
-            b'y' => crate::touchstone::spice_args(args)?.0.len(),
+            b'y' => crate::touchstone::spice_args(args)?.pins.len(),
             b'm' | b'n' => mos_terminals(args)?,
             b'q' => {
                 let mut fields = crate::front::grouped_fields(args, true)?;
@@ -458,18 +454,20 @@ impl PinBindings<'_> {
         Ok(Some(line))
     }
 
-    pub(crate) fn conflicts(&self, globals: &BTreeSet<String>) -> bool {
-        self.taps
-            .values()
-            .flat_map(|taps| taps.values())
-            .any(|port| globals.contains(port))
+    pub(crate) fn needs_global_replay(&self, globals: &BTreeSet<String>) -> bool {
+        // Rebind a deferred pin with all globals in scope. The declaration
+        // alone cannot establish ownership if a formal shadows that name.
+        self.pending_globals.keys().any(|net| globals.contains(net))
+            || self
+                .taps
+                .values()
+                .flat_map(|taps| taps.values())
+                .any(|port| globals.contains(port))
     }
 
     pub(crate) fn finish(self) -> Result<()> {
-        for (name, error) in self.pending_globals {
-            if !self.global_names.contains(&name) {
-                return Err(error.into());
-            }
+        if let Some(error) = self.pending_globals.into_values().next() {
+            return Err(error.into());
         }
         if let Some(instance) = self.pins.keys().next() {
             return Err(format!("unresolved extraction instance {instance}").into());

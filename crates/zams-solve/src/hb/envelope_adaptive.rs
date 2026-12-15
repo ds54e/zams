@@ -39,6 +39,7 @@ fn next_corner(source: &Source, t: f64) -> Option<f64> {
             .get(points.partition_point(|&(s, _)| s <= t))
             .map(|p| p.0),
         Source::Pulse(p) => p.next_break(t),
+        Source::RepeatingPwl(p) => p.next_break(t),
         Source::Analytic(w) => w
             .breaks()
             .iter()

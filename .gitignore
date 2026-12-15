@@ -8,6 +8,10 @@ target/
 *.gcno
 xezim_cov.json
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Third-party binary / GPL / BSD / MPL / Si2-CMC toolchain & PDK bundle (156 MB — rebuild via fetch script)
 third_party/osdi/
 

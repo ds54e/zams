@@ -2,13 +2,17 @@
 
 use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 /// Parses a Verilog-AMS source string into a [`SourceFile`] AST.
 /// Preprocess macros, conditional compilation and user includes externally.
 /// Only `` `timescale `` and `` `include "disciplines.vams" `` are supported.
 /// For cosimulation, point the connect map at the preprocessed file containing
 /// the selected module definition. Validation precedes module selection.
-/// Parameter constraints are rejected until their bounds can be enforced.
+/// Parameter ranges are checked against defaults before module selection.
+/// Event argument counts and constant values are checked here. Arguments
+/// that depend on parameters or genvars are resolved per instance.
 pub fn parse_vams(src: &str) -> Result<SourceFile, Vec<Diagnostic>> {
     parse_source(src, false)
 }
@@ -31,13 +35,26 @@ fn parse_source(src: &str, typed: bool) -> Result<SourceFile, Vec<Diagnostic>> {
                     .trim_end()
                     .to_owned()
             }
-            TokenKind::From | TokenKind::Exclude => "unsupported parameter range constraint".into(),
             _ => continue,
         };
         let code = if typed { "VAMS-TYPE001" } else { "VAMS-PAR016" };
         return Err(vec![Diagnostic::error(code, token.span, message)]);
     }
-    Parser::new(tokens).parse_file()
+    let file = Parser::new(tokens).parse_file()?;
+    let mut errors = Vec::new();
+    for item in &file.items {
+        let params = match item {
+            TopItem::Module(m) => &m.params,
+            TopItem::ConnectModule(m) => &m.params,
+            _ => continue,
+        };
+        crate::range::check_defaults(params, typed, &mut errors);
+    }
+    if errors.is_empty() {
+        Ok(file)
+    } else {
+        Err(errors)
+    }
 }
 
 struct Parser {
@@ -123,6 +140,31 @@ impl Parser {
         }
     }
 
+    // At item scope, an identifier followed directly by '(' cannot be
+    // a net declaration or an instance (which needs an instance name).
+    fn looks_like_contribution(&self) -> bool {
+        *self.peek_kind() == TokenKind::Contribute
+            || matches!(self.peek_kind(), TokenKind::Ident(_))
+                && self
+                    .peek_n(1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::LParen | TokenKind::Contribute))
+    }
+
+    fn reject_outside_contribution(&mut self) {
+        if *self.peek_kind() != TokenKind::Contribute && self.parse_expr().is_none() {
+            return;
+        }
+        if let Some(op) = self.expect(&TokenKind::Contribute, "'<+'") {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR018",
+                op.span,
+                "contribution operator '<+' outside an analog block",
+            ));
+            self.parse_expr();
+            self.eat(&TokenKind::Semi);
+        }
+    }
+
     fn parse_file(&mut self) -> Result<SourceFile, Vec<Diagnostic>> {
         let mut file = SourceFile::default();
         while *self.peek_kind() != TokenKind::Eof {
@@ -166,6 +208,7 @@ impl Parser {
                         file.items.push(TopItem::Module(m));
                     }
                 }
+                _ if self.looks_like_contribution() => self.reject_outside_contribution(),
                 _ => {
                     let tok = self.bump();
                     self.errors.push(Diagnostic::error(
@@ -186,13 +229,15 @@ impl Parser {
 
     fn parse_nature(&mut self) -> Option<NatureDecl> {
         let start = self.bump().span;
-        let (name, _) = self.expect_ident("nature name")?;
+        let (name, name_span) = self.expect_ident("nature name")?;
         self.eat(&TokenKind::Semi);
 
         let mut decl = NatureDecl {
             name,
+            name_span,
             units: None,
             access: None,
+            access_span: None,
             idt_nature: None,
             ddt_nature: None,
             abstol: None,
@@ -200,6 +245,21 @@ impl Parser {
         };
 
         while !matches!(self.peek_kind(), TokenKind::EndNature | TokenKind::Eof) {
+            let duplicate = match self.peek_kind() {
+                TokenKind::Units if decl.units.is_some() => Some("units"),
+                TokenKind::Access if decl.access.is_some() => Some("access"),
+                TokenKind::IdtNature if decl.idt_nature.is_some() => Some("idt_nature"),
+                TokenKind::DdtNature if decl.ddt_nature.is_some() => Some("ddt_nature"),
+                TokenKind::Abstol if decl.abstol.is_some() => Some("abstol"),
+                _ => None,
+            };
+            if let Some(attribute) = duplicate {
+                self.errors.push(Diagnostic::error(
+                    "VAMS-L003",
+                    self.peek().span,
+                    format!("duplicate {attribute} in nature '{}'", decl.name),
+                ));
+            }
             match self.peek_kind().clone() {
                 TokenKind::Units => {
                     self.bump();
@@ -220,8 +280,9 @@ impl Parser {
                 TokenKind::Access => {
                     self.bump();
                     self.expect(&TokenKind::Eq, "'='");
-                    if let Some((acc, _)) = self.expect_ident("access function") {
+                    if let Some((acc, span)) = self.expect_ident("access function") {
                         decl.access = Some(acc);
+                        decl.access_span = Some(span);
                     }
                     self.expect(&TokenKind::Semi, "';'");
                 }
@@ -257,6 +318,7 @@ impl Parser {
                     }
                     self.expect(&TokenKind::Semi, "';'");
                 }
+                TokenKind::Contribute => self.reject_outside_contribution(),
                 _ => {
                     // Skip unknown attribute statement up to ';'
                     self.bump();
@@ -267,38 +329,76 @@ impl Parser {
         Some(decl)
     }
 
+    fn at_discipline_boundary(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::EndDiscipline
+                | TokenKind::Eof
+                | TokenKind::Nature
+                | TokenKind::Discipline
+                | TokenKind::Module
+                | TokenKind::ConnectModule
+                | TokenKind::ConnectRules
+        )
+    }
+
     fn parse_discipline(&mut self) -> Option<DisciplineDecl> {
-        let start = self.bump().span;
-        let (name, _) = self.expect_ident("discipline name")?;
+        let mut start = self.bump().span;
+        let Some((name, name_span)) = self.expect_ident("discipline name") else {
+            while !self.at_discipline_boundary() {
+                self.bump();
+            }
+            self.eat(&TokenKind::EndDiscipline);
+            return None;
+        };
+        start.end = name_span.end;
         self.eat(&TokenKind::Semi);
 
         let mut decl = DisciplineDecl {
             name,
             potential: None,
+            potential_span: None,
             flow: None,
+            flow_span: None,
             domain: None,
             domain_raw: None,
+            domain_span: None,
             span: start,
         };
 
-        while !matches!(self.peek_kind(), TokenKind::EndDiscipline | TokenKind::Eof) {
+        while !self.at_discipline_boundary() {
             match self.peek_kind().clone() {
-                TokenKind::Potential => {
-                    self.bump();
-                    if let Some((n, _)) = self.expect_ident("potential nature") {
-                        decl.potential = Some(n);
+                TokenKind::Potential | TokenKind::Flow => {
+                    let (role, binding, location) = match self.bump().kind {
+                        TokenKind::Potential => {
+                            ("potential", &mut decl.potential, &mut decl.potential_span)
+                        }
+                        _ => ("flow", &mut decl.flow, &mut decl.flow_span),
+                    };
+                    if let Some((nature, span)) = self.expect_ident(&format!("{role} nature")) {
+                        if let Some(first) = binding {
+                            self.errors.push(Diagnostic::error(
+                                "VAMS-L002",
+                                span,
+                                format!("duplicate {role} in discipline '{}' (first nature '{first}', repeated with '{nature}')", decl.name),
+                            ));
+                        } else {
+                            *binding = Some(nature);
+                            *location = Some(span);
+                        }
+                        self.expect(&TokenKind::Semi, "';'");
                     }
-                    self.expect(&TokenKind::Semi, "';'");
-                }
-                TokenKind::Flow => {
-                    self.bump();
-                    if let Some((n, _)) = self.expect_ident("flow nature") {
-                        decl.flow = Some(n);
-                    }
-                    self.expect(&TokenKind::Semi, "';'");
                 }
                 TokenKind::Domain => {
-                    self.bump();
+                    let keyword = self.bump().span;
+                    if decl.domain_span.is_some() {
+                        self.errors.push(Diagnostic::error(
+                            "VAMS-L002",
+                            keyword,
+                            format!("duplicate domain in discipline '{}'", decl.name),
+                        ));
+                    }
+                    decl.domain_span = Some(self.peek().span);
                     match self.peek_kind().clone() {
                         TokenKind::Continuous => {
                             self.bump();
@@ -313,22 +413,32 @@ impl Parser {
                             decl.domain_raw = Some(raw);
                         }
                         _ => {
-                            let tok = self.bump();
                             self.errors.push(Diagnostic::error(
                                 "VAMS-PAR007",
-                                tok.span,
+                                self.peek().span,
                                 "expected 'continuous' or 'discrete' after 'domain'",
                             ));
+                            continue;
                         }
                     }
                     self.expect(&TokenKind::Semi, "';'");
                 }
+                TokenKind::Contribute => self.reject_outside_contribution(),
                 _ => {
                     self.bump();
                 }
             }
         }
-        self.expect(&TokenKind::EndDiscipline, "'enddiscipline'");
+        // Avoid reporting a second missing token at the same location.
+        if self
+            .errors
+            .last()
+            .is_some_and(|e| e.span == self.peek().span)
+        {
+            self.eat(&TokenKind::EndDiscipline);
+            return None;
+        }
+        self.expect(&TokenKind::EndDiscipline, "'enddiscipline'")?;
         Some(decl)
     }
 
@@ -359,9 +469,9 @@ impl Parser {
                         Vec::new()
                     };
                     self.expect(&TokenKind::LParen, "'('");
-                    let (from_discipline, _) = self.expect_ident("from discipline")?;
+                    let (from_discipline, from_span) = self.expect_ident("from discipline")?;
                     self.expect(&TokenKind::Comma, "','");
-                    let (to_discipline, _) = self.expect_ident("to discipline")?;
+                    let (to_discipline, to_span) = self.expect_ident("to discipline")?;
                     self.expect(&TokenKind::RParen, "')'");
                     self.expect(&TokenKind::Semi, "';'");
                     rules.push(ConnectRule::Connect {
@@ -369,19 +479,23 @@ impl Parser {
                         mode,
                         params,
                         from_discipline,
+                        from_span,
                         to_discipline,
+                        to_span,
                         span: rspan,
                     });
                 }
                 TokenKind::Resolve => {
                     let rspan = self.bump().span;
-                    let (discipline, _) = self.expect_ident("resolve discipline")?;
+                    let (discipline, discipline_span) = self.expect_ident("resolve discipline")?;
                     self.expect(&TokenKind::Semi, "';'");
                     rules.push(ConnectRule::Resolve {
                         discipline,
+                        discipline_span,
                         span: rspan,
                     });
                 }
+                _ if self.looks_like_contribution() => self.reject_outside_contribution(),
                 _ => {
                     let tok = self.bump();
                     self.errors.push(Diagnostic::error(
@@ -412,6 +526,7 @@ impl Parser {
         self.expect(&TokenKind::Semi, "';'");
 
         let mut nets = Vec::new();
+        let mut branches = Vec::new();
         let mut analog_blocks = Vec::new();
 
         while !matches!(
@@ -420,17 +535,23 @@ impl Parser {
         ) {
             match self.peek_kind().clone() {
                 TokenKind::Parameter | TokenKind::Localparam => {
-                    self.parse_param_group(&mut params);
+                    self.parse_param_group(&mut params, TokenKind::Semi);
                     self.expect(&TokenKind::Semi, "';'");
                 }
                 TokenKind::Input | TokenKind::Output | TokenKind::Inout => {
                     self.parse_body_port_decl(&mut ports);
+                }
+                TokenKind::Branch => {
+                    if let Some(decl) = self.parse_branch_decl() {
+                        branches.push(decl);
+                    }
                 }
                 TokenKind::Analog => {
                     if let Some(ab) = self.parse_analog_block() {
                         analog_blocks.push(ab);
                     }
                 }
+                _ if self.looks_like_contribution() => self.reject_outside_contribution(),
                 TokenKind::Ident(_) | TokenKind::Real | TokenKind::Integer | TokenKind::Ground => {
                     if let Some(nd) = self.parse_net_decl_and_update_ports(&mut ports) {
                         nets.push(nd);
@@ -452,6 +573,7 @@ impl Parser {
             ports,
             params,
             nets,
+            branches,
             analog_blocks,
             span: start,
         })
@@ -478,7 +600,7 @@ impl Parser {
                 ));
                 return None;
             }
-            self.parse_param_group(&mut params)?;
+            self.parse_param_group(&mut params, TokenKind::RParen)?;
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -499,23 +621,65 @@ impl Parser {
         self.expect(&TokenKind::Semi, "';'");
 
         let mut nets = Vec::new();
+        let mut branches = Vec::new();
         let mut instances = Vec::new();
         let mut analog_blocks = Vec::new();
+        let mut generate_loops = Vec::new();
+        let mut genvars = BTreeSet::new();
+        let mut in_generate = false;
 
         while !matches!(self.peek_kind(), TokenKind::EndModule | TokenKind::Eof) {
             match self.peek_kind().clone() {
+                TokenKind::Generate if !in_generate => {
+                    self.bump();
+                    in_generate = true;
+                }
+                TokenKind::EndGenerate if in_generate => {
+                    self.bump();
+                    in_generate = false;
+                }
+                TokenKind::Genvar => {
+                    self.bump();
+                    loop {
+                        let (var, _) = self.expect_ident("genvar")?;
+                        genvars.insert(var);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::Semi, "';'")?;
+                }
+                TokenKind::For => {
+                    if let Some(block) = self.parse_generate_for(&genvars) {
+                        generate_loops.push(block);
+                    } else {
+                        // A malformed header leaves the body outside any valid scope.
+                        while !matches!(
+                            self.peek_kind(),
+                            TokenKind::EndGenerate | TokenKind::EndModule | TokenKind::Eof
+                        ) {
+                            self.bump();
+                        }
+                    }
+                }
                 TokenKind::Parameter | TokenKind::Localparam => {
-                    self.parse_param_group(&mut params);
+                    self.parse_param_group(&mut params, TokenKind::Semi);
                     self.expect(&TokenKind::Semi, "';'");
                 }
                 TokenKind::Input | TokenKind::Output | TokenKind::Inout => {
                     self.parse_body_port_decl(&mut ports);
+                }
+                TokenKind::Branch => {
+                    if let Some(decl) = self.parse_branch_decl() {
+                        branches.push(decl);
+                    }
                 }
                 TokenKind::Analog => {
                     if let Some(ab) = self.parse_analog_block() {
                         analog_blocks.push(ab);
                     }
                 }
+                _ if self.looks_like_contribution() => self.reject_outside_contribution(),
                 TokenKind::Ident(_) => {
                     if self.looks_like_instance() {
                         if let Some(inst) = self.parse_instance() {
@@ -540,15 +704,150 @@ impl Parser {
                 }
             }
         }
+        if in_generate {
+            self.expect(&TokenKind::EndGenerate, "'endgenerate'")?;
+        }
         self.expect(&TokenKind::EndModule, "'endmodule'");
         Some(ModuleDecl {
             name,
             ports,
             params,
             nets,
+            branches,
             instances,
             analog_blocks,
+            generate_loops,
             span: start,
+        })
+    }
+
+    fn parse_generate_for(&mut self, genvars: &BTreeSet<String>) -> Option<GenerateFor> {
+        let span = self.bump().span;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let inline = self.eat(&TokenKind::Genvar);
+        let (genvar, var_span) = self.expect_ident("generate-for variable")?;
+        if !inline && !genvars.contains(&genvar) {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR017",
+                var_span,
+                format!("undeclared generate-for genvar '{genvar}'"),
+            ));
+        }
+        self.expect(&TokenKind::Eq, "'='")?;
+        let start = self.parse_expr()?;
+        self.expect(&TokenKind::Semi, "';'")?;
+        self.expect(
+            &TokenKind::Ident(genvar.clone()),
+            &format!("genvar '{genvar}'"),
+        )?;
+        let inclusive = self.eat(&TokenKind::Le);
+        if !inclusive {
+            self.expect(
+                &TokenKind::Lt,
+                "'<' or '<=' for an ascending generate-for loop",
+            )?;
+        }
+        let limit = self.parse_expr()?;
+        self.expect(&TokenKind::Semi, "';'")?;
+        let step = self.parse_generate_step(&genvar)?;
+        self.expect(&TokenKind::RParen, "')'")?;
+        self.expect(&TokenKind::Begin, "'begin'")?;
+        self.expect(&TokenKind::Colon, "':' before generate block label")?;
+        let (label, label_span) = self.expect_ident("generate block label")?;
+        let mut instances = Vec::new();
+        let mut analog_blocks = Vec::new();
+        loop {
+            match self.peek_kind() {
+                TokenKind::Analog => analog_blocks.push(self.parse_analog_block()?),
+                _ if self.looks_like_contribution() => self.reject_outside_contribution(),
+                TokenKind::Ident(_) if self.looks_like_instance() => {
+                    instances.push(self.parse_instance()?)
+                }
+                TokenKind::End => {
+                    self.bump();
+                    if self.eat(&TokenKind::Colon) {
+                        self.expect(
+                            &TokenKind::Ident(label.clone()),
+                            &format!("closing label '{label}'"),
+                        )?;
+                    }
+                    break;
+                }
+                _ => {
+                    self.errors.push(Diagnostic::error(
+                        "VAMS-PAR017",
+                        self.peek().span,
+                        "expected an instance, analog block or 'end' in generate-for block",
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(GenerateFor {
+            genvar,
+            start,
+            limit,
+            inclusive,
+            step,
+            label,
+            label_span,
+            instances,
+            analog_blocks,
+            span,
+        })
+    }
+
+    // Normalize the update to a signed increment. Never execute an arbitrary
+    // assignment as a loop update during elaboration.
+    fn parse_generate_step(&mut self, genvar: &str) -> Option<Expr> {
+        let var = TokenKind::Ident(genvar.to_string());
+        let expected = format!("genvar '{genvar}' in generate-for step");
+        let mut update = self.expect(&var, &expected)?.span;
+        let integer = |value, span| {
+            Expr::Number(
+                value,
+                NumberLiteral {
+                    kind: NumericKind::Integer,
+                    span,
+                },
+            )
+        };
+        let assignment = self.eat(&TokenKind::Eq);
+        if assignment {
+            update.end = self.expect(&var, &expected)?.span.end;
+            if *self.peek_kind() == TokenKind::RParen {
+                return Some(integer(0., update));
+            }
+        }
+        let mut op = self.bump();
+        if !matches!(op.kind, TokenKind::Plus | TokenKind::Minus) {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR017",
+                op.span,
+                "expected a constant increment in generate-for step",
+            ));
+            return None;
+        }
+        let amount = if assignment {
+            self.parse_mul()?
+        } else if self.peek_kind() == &op.kind {
+            op.span.end = self.bump().span.end;
+            integer(1., op.span)
+        } else {
+            op.span.end = self
+                .expect(&TokenKind::Eq, "'=' in generate-for step")?
+                .span
+                .end;
+            self.parse_expr()?
+        };
+        Some(if op.kind == TokenKind::Minus {
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(amount),
+                span: op.span,
+            }
+        } else {
+            amount
         })
     }
 
@@ -582,15 +881,28 @@ impl Parser {
         self.expect(&TokenKind::LParen, "'('");
         let mut connections = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            if self.eat(&TokenKind::Dot) {
+            let named = self.eat(&TokenKind::Dot);
+            if named {
                 let (port, pspan) = self.expect_ident("port name")?;
                 self.expect(&TokenKind::LParen, "'('");
-                let (net, _) = self.terminal("net name")?;
-                self.expect(&TokenKind::RParen, "')'");
-                connections.push(PortConnection::Named {
-                    port,
-                    net,
-                    span: pspan,
+                if self.eat(&TokenKind::RParen) {
+                    connections.push(PortConnection::Open {
+                        port: Some(port),
+                        span: pspan,
+                    });
+                } else {
+                    let (net, _) = self.terminal("net name")?;
+                    self.expect(&TokenKind::RParen, "')'");
+                    connections.push(PortConnection::Named {
+                        port,
+                        net,
+                        span: pspan,
+                    });
+                }
+            } else if *self.peek_kind() == TokenKind::Comma {
+                connections.push(PortConnection::Open {
+                    port: None,
+                    span: self.peek().span,
                 });
             } else {
                 let (net, nspan) = self.terminal("net name")?;
@@ -598,6 +910,12 @@ impl Parser {
             }
             if !self.eat(&TokenKind::Comma) {
                 break;
+            }
+            if !named && *self.peek_kind() == TokenKind::RParen {
+                connections.push(PortConnection::Open {
+                    port: None,
+                    span: self.peek().span,
+                });
             }
         }
         self.expect(&TokenKind::RParen, "')'");
@@ -611,7 +929,7 @@ impl Parser {
         })
     }
 
-    fn parse_port_discipline(&mut self) -> Option<String> {
+    fn parse_port_discipline(&mut self) -> Option<(String, Span)> {
         let discipline = match self.peek_kind() {
             TokenKind::Ident(name)
                 if self.peek_n(1).is_some_and(|t| {
@@ -623,13 +941,12 @@ impl Parser {
             TokenKind::Real => "wreal".into(),
             _ => return None,
         };
-        self.bump();
-        Some(discipline)
+        Some((discipline, self.bump().span))
     }
 
     fn parse_port_list(&mut self) -> Vec<PortDecl> {
         let mut ports = Vec::new();
-        let mut names = std::collections::BTreeSet::new();
+        let mut names = BTreeMap::new();
         let mut dir = None;
         let mut discipline = None;
         let mut bit_range = None;
@@ -658,17 +975,27 @@ impl Parser {
             }
 
             if let Some((name, nspan)) = self.expect_ident("port name") {
-                if !names.insert(name.clone()) {
-                    self.errors.push(Diagnostic::error(
-                        "VAMS-PAR002",
-                        nspan,
-                        format!("duplicate port declaration {name}"),
-                    ));
+                match names.entry(name.clone()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(nspan);
+                    }
+                    Entry::Occupied(entry) => {
+                        let first = entry.get();
+                        self.errors.push(Diagnostic::error(
+                            "VAMS-PAR002",
+                            nspan,
+                            format!(
+                                "duplicate port declaration {name} (first declared at line {}, column {})",
+                                first.line, first.col
+                            ),
+                        ));
+                    }
                 }
                 ports.push(PortDecl {
                     name,
                     dir,
-                    discipline: discipline.clone(),
+                    discipline: discipline.as_ref().map(|(d, _)| d.clone()),
+                    discipline_span: discipline.as_ref().map(|(_, span)| *span),
                     bit_range,
                     span: if new_dir.is_some() { start } else { nspan },
                 });
@@ -681,7 +1008,7 @@ impl Parser {
         ports
     }
 
-    fn parse_body_port_decl(&mut self, ports: &mut Vec<PortDecl>) {
+    fn parse_body_port_decl(&mut self, ports: &mut [PortDecl]) {
         let start = self.peek().span;
         let dir = match self.bump().kind {
             TokenKind::Input => PortDir::Input,
@@ -695,30 +1022,46 @@ impl Parser {
             None
         };
         while let Some((name, span)) = self.expect_ident("port name") {
-            if let Some(p) = ports.iter_mut().find(|p| p.name == name) {
-                if p.dir.is_some() {
+            match ports.iter_mut().find(|p| p.name == name) {
+                None => self.errors.push(Diagnostic::error(
+                    "VAMS-PAR002",
+                    span,
+                    format!("port '{name}' is not listed in the module header"),
+                )),
+                Some(PortDecl {
+                    dir: Some(previous),
+                    ..
+                }) => {
                     self.errors.push(Diagnostic::error(
                         "VAMS-PAR002",
                         span,
-                        format!("duplicate port direction for {name}"),
+                        format!("duplicate port direction for {name} (already {previous}, redeclared {dir})"),
                     ));
-                } else {
+                }
+                Some(p) => {
                     p.dir = Some(dir);
+                    match (&p.discipline, &discipline) {
+                        (Some(old), Some((disc, disc_span)))
+                            if crate::connect::canonical_discipline(old)
+                                != crate::connect::canonical_discipline(disc) =>
+                        {
+                            self.errors.push(Diagnostic::error(
+                                "VAMS-L002",
+                                *disc_span,
+                                format!("port '{name}' has conflicting disciplines '{old}' and '{disc}'"),
+                            ));
+                        }
+                        (None, Some((disc, disc_span))) => {
+                            p.discipline = Some(disc.clone());
+                            p.discipline_span = Some(*disc_span);
+                            p.span = start;
+                        }
+                        _ => {}
+                    }
+                    if bit_range.is_some() {
+                        p.bit_range = bit_range;
+                    }
                 }
-                if discipline.is_some() {
-                    p.discipline = discipline.clone();
-                }
-                if bit_range.is_some() {
-                    p.bit_range = bit_range;
-                }
-            } else {
-                ports.push(PortDecl {
-                    name,
-                    dir: Some(dir),
-                    discipline: discipline.clone(),
-                    bit_range,
-                    span: start,
-                });
             }
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -742,7 +1085,8 @@ impl Parser {
             None
         };
         let mut names = Vec::new();
-        while let Some((name, _)) = self.expect_ident("net name") {
+        let mut name_spans = Vec::new();
+        while let Some((name, span)) = self.expect_ident("net name") {
             if let Some(p) = ports.iter_mut().find(|p| p.name == name) {
                 if p.discipline.is_none() {
                     p.discipline = Some(discipline.clone());
@@ -752,6 +1096,7 @@ impl Parser {
                 }
             }
             names.push(name);
+            name_spans.push(span);
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -762,6 +1107,7 @@ impl Parser {
             ground,
             bit_range,
             names,
+            name_spans,
             span: start,
         })
     }
@@ -797,7 +1143,7 @@ impl Parser {
         None
     }
 
-    fn parse_param_group(&mut self, params: &mut Vec<ParamDecl>) -> Option<()> {
+    fn parse_param_group(&mut self, params: &mut Vec<ParamDecl>, end: TokenKind) -> Option<()> {
         let local = *self.peek_kind() == TokenKind::Localparam;
         let mut start = self.bump().span;
         let ty = match self.peek_kind() {
@@ -815,11 +1161,13 @@ impl Parser {
             let (name, _) = self.expect_ident("parameter name")?;
             self.expect(&TokenKind::Eq, "'='")?;
             let default = self.parse_expr()?;
+            let constraints = self.parse_param_constraints(&name, &end);
             params.push(ParamDecl {
                 local,
                 name,
                 ty: ty.clone(),
                 default,
+                constraints,
                 span: start,
             });
             // In a module header a comma can also introduce a new declaration.
@@ -833,6 +1181,130 @@ impl Parser {
             self.bump();
             start = self.peek().span;
         }
+    }
+
+    fn parse_param_constraints(&mut self, name: &str, end: &TokenKind) -> Vec<ParamConstraint> {
+        let mut constraints = Vec::new();
+        while matches!(self.peek_kind(), TokenKind::From | TokenKind::Exclude) {
+            let keyword = self.bump();
+            let exclude = keyword.kind == TokenKind::Exclude;
+            let start = self.pos;
+            let first_error = self.errors.len();
+            if let Some(range) = self.parse_param_range(exclude) {
+                constraints.push(ParamConstraint {
+                    exclude,
+                    range,
+                    span: keyword.span,
+                });
+                continue;
+            }
+            let clause = if exclude { "exclude" } else { "from" };
+            for d in &mut self.errors[first_error..] {
+                d.message = format!(
+                    "malformed {clause} range for parameter '{name}': {}",
+                    d.message
+                );
+            }
+            // An incomplete expression may have consumed the declaration terminator.
+            self.pos = start;
+            while !matches!(
+                self.peek_kind(),
+                TokenKind::Semi
+                    | TokenKind::EndModule
+                    | TokenKind::EndConnectModule
+                    | TokenKind::Eof
+            ) {
+                if self.peek_kind() == end
+                    && self
+                        .peek_n(1)
+                        .is_some_and(|t| matches!(t.kind, TokenKind::LParen | TokenKind::Semi))
+                {
+                    break;
+                }
+                self.bump();
+            }
+            break;
+        }
+        constraints
+    }
+
+    fn parse_param_range(&mut self, exclude: bool) -> Option<ParamRange> {
+        let start = self.pos;
+        let closed = match self.peek_kind() {
+            TokenKind::LBracket => true,
+            TokenKind::LParen => false,
+            _ if exclude => return self.parse_expr().map(ParamRange::Value),
+            _ => {
+                self.errors.push(Diagnostic::error(
+                    "VAMS-PAR001",
+                    self.peek().span,
+                    "expected '[' or '(' to start an interval",
+                ));
+                return None;
+            }
+        };
+        self.bump();
+        let lower = self.parse_expr()?;
+        if exclude && !closed && *self.peek_kind() == TokenKind::RParen {
+            // A parenthesized scalar expression can also start with '('.
+            self.pos = start;
+            return self.parse_expr().map(ParamRange::Value);
+        }
+        self.expect(&TokenKind::Colon, "':' between range bounds")?;
+        let upper = self.parse_expr()?;
+        let upper_closed = match self.peek_kind() {
+            TokenKind::RBracket => true,
+            TokenKind::RParen => false,
+            _ => {
+                self.errors.push(Diagnostic::error(
+                    "VAMS-PAR001",
+                    self.peek().span,
+                    "expected ']' or ')' to end the interval",
+                ));
+                return None;
+            }
+        };
+        self.bump();
+        Some(ParamRange::Interval {
+            lower: self.range_bound(lower, closed, true)?,
+            upper: self.range_bound(upper, upper_closed, false)?,
+        })
+    }
+
+    fn range_bound(&mut self, expr: Expr, closed: bool, lower: bool) -> Option<Bound<Expr>> {
+        let (negative, atom) = match &expr {
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } => (true, expr.as_ref()),
+            Expr::Unary {
+                op: UnaryOp::Pos,
+                expr,
+                ..
+            } => (false, expr.as_ref()),
+            _ => (false, &expr),
+        };
+        if matches!(atom, Expr::Ident(name, _) if name == "inf") {
+            if negative != lower {
+                let message = if lower {
+                    "lower bound must be finite or -inf"
+                } else {
+                    "upper bound must be finite or inf"
+                };
+                let mut span = expr.span();
+                span.end = atom.span().end;
+                self.errors
+                    .push(Diagnostic::error("VAMS-PAR016", span, message));
+                return None;
+            }
+            return Some(Bound::Unbounded);
+        }
+        Some(if closed {
+            Bound::Included(expr)
+        } else {
+            Bound::Excluded(expr)
+        })
     }
 
     fn parse_param_override_list(&mut self) -> Vec<(String, Expr)> {
@@ -868,6 +1340,16 @@ impl Parser {
     }
 
     fn parse_analog_stmt(&mut self) -> Option<AnalogStmt> {
+        // Keep the body in the current statement context, including any
+        // enclosing if/else, even when an extra 'analog' precedes it.
+        while *self.peek_kind() == TokenKind::Analog {
+            let span = self.bump().span;
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR012",
+                span,
+                "nested analog blocks are not allowed; use 'begin' and 'end' to group statements",
+            ));
+        }
         match self.peek_kind().clone() {
             TokenKind::Begin => {
                 let span = self.bump().span;
@@ -889,7 +1371,8 @@ impl Parser {
                 self.expect(&TokenKind::LParen, "'('")?;
                 let cond = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, "')'")?;
-                let then_branch = Box::new(self.parse_analog_stmt()?);
+                // Consume the else branch even when the first statement failed.
+                let then_branch = self.parse_analog_stmt();
                 let else_branch = if self.eat(&TokenKind::Else) {
                     Some(Box::new(self.parse_analog_stmt()?))
                 } else {
@@ -897,7 +1380,7 @@ impl Parser {
                 };
                 Some(AnalogStmt::If {
                     cond,
-                    then_branch,
+                    then_branch: Box::new(then_branch?),
                     else_branch,
                     span,
                 })
@@ -905,110 +1388,142 @@ impl Parser {
             TokenKind::At => {
                 let span = self.bump().span;
                 self.expect(&TokenKind::LParen, "'('")?;
-                let event = self.parse_analog_event()?;
+                let event = self.parse_analog_event();
+                // Consume the body even after a bad argument list so it cannot
+                // produce a cascade of unrelated module-level diagnostics.
                 self.expect(&TokenKind::RParen, "')'")?;
                 let body = Box::new(self.parse_analog_stmt()?);
-                Some(AnalogStmt::Event { event, body, span })
+                Some(AnalogStmt::Event {
+                    event: event?,
+                    body,
+                    span,
+                })
             }
             TokenKind::Semi => {
                 let span = self.bump().span;
                 Some(AnalogStmt::Empty(span))
             }
-            TokenKind::Ident(name)
-                if (name == "V" || name == "I")
-                    && self.peek_n(1).is_some_and(|t| t.kind == TokenKind::LParen) =>
-            {
-                let lhs = self.parse_branch_access()?;
-                let span = lhs.span;
-                self.expect(&TokenKind::Contribute, "'<+'")?;
-                let rhs = self.parse_expr()?;
-                self.expect(&TokenKind::Semi, "';'");
-                Some(AnalogStmt::Contribute { lhs, rhs, span })
-            }
-            TokenKind::Ident(_) => {
+            TokenKind::Ident(_) if self.peek_n(1).is_some_and(|t| t.kind == TokenKind::Eq) => {
                 let (lhs, span) = self.expect_ident("variable")?;
-                self.expect(&TokenKind::Eq, "'='")?;
+                self.bump();
                 let rhs = self.parse_expr()?;
                 self.expect(&TokenKind::Semi, "';'");
                 Some(AnalogStmt::Assign { lhs, rhs, span })
             }
+            _ => self.parse_contribution(),
+        }
+    }
+
+    fn parse_contribution(&mut self) -> Option<AnalogStmt> {
+        let span = self.peek().span;
+        let mut lhs_span = span;
+        let lhs = if *self.peek_kind() == TokenKind::Contribute {
+            None
+        } else {
+            let expr = self.parse_expr()?;
+            lhs_span.end = self.tokens[self.pos - 1].span.end;
+            Some(expr)
+        };
+        self.expect(&TokenKind::Contribute, "'<+'")?;
+        let lhs = match lhs {
+            // Parentheses are erased by parse_expr, so also require the
+            // accessor itself to start the statement.
+            Some(Expr::Branch(access)) if access.span == span => Some(access),
             _ => {
-                let tok = self.bump();
                 self.errors.push(Diagnostic::error(
-                    "VAMS-PAR012",
-                    tok.span,
-                    format!("unexpected token {:?} in analog statement", tok.kind),
+                    "VAMS-PAR014",
+                    lhs_span,
+                    "left-hand side of '<+' must be a V or I branch access",
                 ));
                 None
             }
+        };
+        let rhs = self.parse_expr()?;
+        self.expect(&TokenKind::Semi, "';' after analog contribution")?;
+        Some(AnalogStmt::Contribute {
+            lhs: lhs?,
+            rhs,
+            span,
+        })
+    }
+
+    fn parse_event_args<const MAX: usize>(
+        &mut self,
+        name: &str,
+        span: Span,
+        expected: &str,
+    ) -> Option<[Option<Expr>; MAX]> {
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut args = [const { None }; MAX];
+        let mut count = 0;
+        let mut missing = None;
+        if *self.peek_kind() != TokenKind::RParen {
+            loop {
+                count += 1;
+                if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RParen) {
+                    missing.get_or_insert((count, self.peek().span));
+                } else {
+                    let expr = self.parse_expr()?;
+                    if let Some(slot) = args.get_mut(count - 1) {
+                        *slot = Some(expr);
+                    }
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
         }
+        self.expect(&TokenKind::RParen, "')'")?;
+        if let Some((index, at)) = missing {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR013",
+                at,
+                format!("{name} expects {expected}, missing argument {index}"),
+            ));
+            return None;
+        }
+        if !(1..=MAX).contains(&count) {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR013",
+                span,
+                crate::typed::arity(name, expected, count),
+            ));
+            return None;
+        }
+        Some(args)
     }
 
     fn parse_analog_event(&mut self) -> Option<AnalogEvent> {
         let (name, span) = self.expect_ident("analog event")?;
-        match name.as_str() {
+        let event = match name.as_str() {
             "cross" => {
-                self.expect(&TokenKind::LParen, "'('")?;
-                let expr = self.parse_expr()?;
-                let dir = if self.eat(&TokenKind::Comma) {
-                    Some(Box::new(self.parse_expr()?))
-                } else {
-                    None
-                };
-                let time_tol = if self.eat(&TokenKind::Comma) {
-                    self.parse_expr()
-                } else {
-                    None
-                };
-                let expr_tol = if self.eat(&TokenKind::Comma) {
-                    self.parse_expr()
-                } else {
-                    None
-                };
-                self.expect(&TokenKind::RParen, "')'")?;
-                Some(AnalogEvent::Cross {
-                    expr,
-                    dir,
+                let [expr, dir, time_tol, expr_tol] =
+                    self.parse_event_args(&name, span, "one to four arguments")?;
+                AnalogEvent::Cross {
+                    expr: expr?,
+                    dir: dir.map(Box::new),
                     time_tol,
                     expr_tol,
                     span,
-                })
+                }
             }
             "above" => {
-                self.expect(&TokenKind::LParen, "'('")?;
-                let expr = self.parse_expr()?;
-                let time_tol = if self.eat(&TokenKind::Comma) {
-                    self.parse_expr()
-                } else {
-                    None
-                };
-                let expr_tol = if self.eat(&TokenKind::Comma) {
-                    self.parse_expr()
-                } else {
-                    None
-                };
-                self.expect(&TokenKind::RParen, "')'")?;
-                Some(AnalogEvent::Above {
-                    expr,
+                let [expr, time_tol, expr_tol] =
+                    self.parse_event_args(&name, span, "one to three arguments")?;
+                AnalogEvent::Above {
+                    expr: expr?,
                     time_tol,
                     expr_tol,
                     span,
-                })
+                }
             }
             "timer" => {
-                self.expect(&TokenKind::LParen, "'('")?;
-                let start = self.parse_expr()?;
-                let period = if self.eat(&TokenKind::Comma) {
-                    self.parse_expr()
-                } else {
-                    None
-                };
-                self.expect(&TokenKind::RParen, "')'")?;
-                Some(AnalogEvent::Timer {
-                    start,
+                let [start, period] = self.parse_event_args(&name, span, "one or two arguments")?;
+                AnalogEvent::Timer {
+                    start: start?,
                     period,
                     span,
-                })
+                }
             }
             "initial_step" => {
                 if self.eat(&TokenKind::LParen) {
@@ -1017,7 +1532,7 @@ impl Parser {
                     }
                     self.expect(&TokenKind::RParen, "')'");
                 }
-                Some(AnalogEvent::InitialStep(span))
+                AnalogEvent::InitialStep(span)
             }
             "final_step" => {
                 if self.eat(&TokenKind::LParen) {
@@ -1026,7 +1541,7 @@ impl Parser {
                     }
                     self.expect(&TokenKind::RParen, "')'");
                 }
-                Some(AnalogEvent::FinalStep(span))
+                AnalogEvent::FinalStep(span)
             }
             other => {
                 self.errors.push(Diagnostic::error(
@@ -1034,9 +1549,13 @@ impl Parser {
                     span,
                     format!("unknown analog event '{other}'"),
                 ));
-                None
+                return None;
             }
+        };
+        if let Err(d) = event.resolve_arguments(None) {
+            self.errors.push(d);
         }
+        Some(event)
     }
 
     fn terminal(&mut self, label: &str) -> Option<(String, Span)> {
@@ -1060,15 +1579,52 @@ impl Parser {
                 return None;
             }
         };
+        let (p, n, spans) = self.parse_branch_terminals(span)?;
+        Some(BranchAccess {
+            kind,
+            p,
+            n,
+            span,
+            spans: Box::new(spans),
+        })
+    }
+
+    fn parse_branch_decl(&mut self) -> Option<BranchDecl> {
+        let span = self.bump().span;
+        let (p, n, mut spans) = self.parse_branch_terminals(span)?;
+        let mut names = Vec::new();
+        loop {
+            names.push(self.expect_ident("branch name")?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        spans.access.end = self.expect(&TokenKind::Semi, "';'")?.span.end;
+        Some(BranchDecl { names, p, n, spans })
+    }
+
+    fn parse_branch_terminals(
+        &mut self,
+        span: Span,
+    ) -> Option<(String, Option<String>, BranchSpans)> {
         self.expect(&TokenKind::LParen, "'('")?;
-        let (p, _) = self.terminal("positive node")?;
-        let n = if self.eat(&TokenKind::Comma) {
-            Some(self.terminal("negative node")?.0)
+        let (p, p_span) = self.terminal("positive node")?;
+        let (n, n_span) = if self.eat(&TokenKind::Comma) {
+            let (name, span) = self.terminal("negative node")?;
+            (Some(name), Some(span))
         } else {
-            None
+            (None, None)
         };
-        self.expect(&TokenKind::RParen, "')'")?;
-        Some(BranchAccess { kind, p, n, span })
+        let end = self.expect(&TokenKind::RParen, "')'")?.span.end;
+        Some((
+            p,
+            n,
+            BranchSpans {
+                access: Span { end, ..span },
+                p: p_span,
+                n: n_span,
+            },
+        ))
     }
 
     // Expression parser (precedence climbing)
@@ -1358,6 +1914,253 @@ fn parse_time_literal(raw: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
+    // Vertical bars mark the exact source range that should be diagnosed.
+    fn assert_contribution_error(marked: &str, reason: &str) {
+        let (prefix, rest) = marked.split_once('|').unwrap();
+        let (token, suffix) = rest.split_once('|').unwrap();
+        let src = format!("{prefix}{token}{suffix}");
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix.rsplit('\n').next().unwrap().len() + 1;
+        let expected = Span::new(line, col, prefix.len(), prefix.len() + token.len());
+        for parse in [parse_vams, parse_typed_source] {
+            let errors = parse(&src).unwrap_err();
+            assert_eq!(errors.len(), 1, "{src}: {errors:?}");
+            let d = &errors[0];
+            assert_eq!(d.severity, Severity::Error);
+            assert!(d.message.contains(reason), "{src}: {d}");
+            assert_eq!(d.span, expected, "{src}: {d}");
+        }
+    }
+
+    #[test]
+    fn contribution_requires_a_branch_access_on_the_left() {
+        for lhs in [
+            "x",
+            "42",
+            "foo(p)",
+            "V(p) + I(n)",
+            "(x + 1)",
+            "-V(n)",
+            "(V(p))",
+        ] {
+            let src = format!("module m; analog begin\n  |{lhs}| <+ V(p,n);\nend endmodule");
+            assert_contribution_error(
+                &src,
+                "left-hand side of '<+' must be a V or I branch access",
+            );
+        }
+        assert_contribution_error("module m; analog |<+| 1; endmodule", "left-hand side");
+        assert_contribution_error(
+            "module m; analog if (1) |x| <+ 1; else V(p) <+ 0; endmodule",
+            "left-hand side",
+        );
+    }
+
+    #[test]
+    fn contribution_outside_analog_points_to_the_operator() {
+        for src in [
+            "V(p) |<+| 1;",
+            "module m;\n  I(p,n) |<+| V(p); endmodule",
+            "connectmodule c;\n  V(p) |<+| 1; endconnectmodule",
+            "module m; for (genvar i=0; i<2; i++) begin : g\n  I(p) |<+| i; end endmodule",
+            "nature N; V(p) |<+| 1; endnature",
+            "discipline d; I(p) |<+| 1; enddiscipline",
+            "connectrules r; V(p) |<+| 1; endconnectrules",
+        ] {
+            assert_contribution_error(src, "outside an analog block");
+        }
+    }
+
+    #[test]
+    fn nested_analog_points_to_the_inner_keyword() {
+        for body in [
+            "|analog| V(p) <+ 1;",
+            "begin\n  |analog| begin I(p) <+ 1; end\nend",
+            "if (1) |analog| I(p) <+ 1; else I(p) <+ 0;",
+        ] {
+            let src = format!("module m; analog {body} endmodule");
+            assert_contribution_error(&src, "nested analog");
+        }
+    }
+
+    #[test]
+    fn contribution_requires_a_semicolon_before_the_next_token() {
+        for src in [
+            "module m; analog V(p) <+ 1\n|endmodule|",
+            "module m; analog begin I(p) <+ 1\n|end| endmodule",
+            "module m; analog begin I(p) <+ 1\n  |V|(p) <+ 2; end endmodule",
+            "module m; analog if (1) V(p) <+ 1 |else| I(p) <+ 2; endmodule",
+        ] {
+            assert_contribution_error(src, "expected ';' after analog contribution");
+        }
+    }
+
+    #[test]
+    fn potential_and_flow_contributions_preserve_branch_accesses() {
+        let src = "module m(inout electrical p, n);
+            analog begin
+                V(p,n) <+ 1;
+                begin I(n) <+ V(p,n); end
+            end
+        endmodule";
+        let ir = crate::compile_typed_vams(src, &Default::default()).unwrap();
+        let [v, i] = ir.contributions() else {
+            panic!("expected both contributions")
+        };
+        assert_eq!(v.kind, AccessKind::Voltage);
+        assert_eq!(i.kind, AccessKind::Current);
+        assert_eq!((v.positive, v.negative), (Some(0), Some(1)));
+        assert_eq!((i.positive, i.negative), (Some(1), None));
+    }
+
+    #[test]
+    fn analog_events_accept_each_supported_argument_count() {
+        for call in [
+            "cross(V(p))",
+            "cross(V(p), -1)",
+            "cross(V(p), 0, 0)",
+            "cross(V(p), +1, 2p, 0.5)",
+            "above(V(p))",
+            "above(V(p), 0)",
+            "above(V(p), 1p, 0 && 1/0)",
+        ] {
+            let src = format!("module m(input electrical p); analog @({call}) ; endmodule");
+            crate::compile_vams(&src, &Default::default()).unwrap();
+        }
+
+        // Timers are valid in the frontend but unsupported by analog IR.
+        for (call, expected) in [("timer(0)", None), ("timer(0, 1n)", Some(1e-9))] {
+            let src = format!("module m; analog @({call}) ; endmodule");
+            let file = parse_vams(&src).unwrap();
+            assert!(
+                crate::lint_source(&file, Default::default()).is_empty(),
+                "{call}"
+            );
+            let TopItem::Module(module) = &file.items[0] else {
+                panic!("expected a module");
+            };
+            let AnalogStmt::Event {
+                event: AnalogEvent::Timer { start, period, .. },
+                ..
+            } = &module.analog_blocks[0].body
+            else {
+                panic!("expected a timer for {call}");
+            };
+            assert_eq!(eval_const_expr(start), Some(0.));
+            assert_eq!(
+                period.as_ref().map(|e| eval_const_expr(e).unwrap()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn analog_events_report_wrong_counts_and_missing_arguments_without_cascading() {
+        for (call, token, reason) in [
+            ("cross()", "cross", "one to four arguments, got 0"),
+            ("cross(V(p), 1, 0, 0, pow(2,3))", "cross", "got 5"),
+            ("above()", "above", "one to three arguments, got 0"),
+            ("above(V(p), 0, 0, 0)", "above", "got 4"),
+            ("timer()", "timer", "one or two arguments, got 0"),
+            ("timer(0, 1n, 1p)", "timer", "got 3"),
+            ("cross(V(p), , 1p)", ",", "missing argument 2"),
+            ("above(V(p), 1p,)", ")", "missing argument 3"),
+            ("timer(, 1n)", ",", "missing argument 1"),
+        ] {
+            let prefix = "module m(input electrical p);\n  analog @(";
+            let src = format!("{prefix}{call}) ; endmodule");
+            let errors = parse_vams(&src).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let d = &errors[0];
+            assert_eq!(d.code, "VAMS-PAR013");
+            assert!(d.message.contains(call.split('(').next().unwrap()), "{d}");
+            assert!(d.message.contains(reason), "{d}");
+            let offset = call.rfind(token).unwrap();
+            let start = prefix.len() + offset;
+            assert_eq!(
+                d.span,
+                Span::new(2, 12 + offset, start, start + token.len())
+            );
+        }
+    }
+
+    #[test]
+    fn analog_event_values_point_to_the_invalid_constant_or_operation() {
+        for (call, token, reason) in [
+            ("cross(V(p), 2)", "2", "direction"),
+            ("cross(V(p), -2)", "-", "direction"),
+            ("cross(V(p), 0.5)", "0.5", "direction"),
+            ("cross(V(p), 1, 0/0)", "/", "cross time_tol"),
+            ("cross(V(p), 0, 0, sqrt(-1))", "sqrt", "cross expr_tol"),
+            ("above(V(p), 1/0)", "/", "above time_tol"),
+            ("above(V(p), 0, exp(1000))", "exp", "above expr_tol"),
+            ("above(V(p), 0, -1p)", "-", "above expr_tol"),
+            ("timer(0, 0)", "0", "timer period"),
+            ("timer(0, -1n)", "-", "timer period"),
+            ("timer(0, 1/2)", "/", "timer period"),
+            ("timer(0, 1.0/0)", "/", "timer period"),
+        ] {
+            let src = format!("module m(input electrical p);\n  analog @({call}) ; endmodule");
+            let errors = parse_vams(&src).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let d = &errors[0];
+            assert_eq!(d.severity, Severity::Error);
+            assert_eq!(d.code, "VAMS-ELAB007");
+            assert!(d.message.contains(reason), "{d}");
+            assert_eq!(d.span.start, src.rfind(token).unwrap(), "{d}");
+            assert_eq!(&src[d.span.start..d.span.end], token);
+        }
+    }
+
+    #[test]
+    fn incomplete_disciplines_point_to_the_missing_value_without_cascading() {
+        for (prefix, token, rest, code, reason) in [
+            ("", ";", " enddiscipline", "VAMS-PAR002", "discipline name"),
+            (
+                " t; domain",
+                ";",
+                " enddiscipline",
+                "VAMS-PAR007",
+                "continuous",
+            ),
+            (" t; domain", "enddiscipline", "", "VAMS-PAR007", "discrete"),
+            (
+                " t; potential",
+                "enddiscipline",
+                "",
+                "VAMS-PAR002",
+                "potential nature",
+            ),
+            (" t; flow", "", "", "VAMS-PAR002", "flow nature"),
+            (
+                " t; potential Temperature;",
+                "",
+                "",
+                "VAMS-PAR001",
+                "enddiscipline",
+            ),
+            (
+                " t;",
+                "module",
+                " m; endmodule",
+                "VAMS-PAR001",
+                "enddiscipline",
+            ),
+        ] {
+            let header = format!("discipline{prefix}\n  ");
+            let src = format!("{header}{token}{rest}");
+            let errors = parse_vams(&src).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let error = &errors[0];
+            assert_eq!(error.code, code, "{error}");
+            assert!(error.message.contains(reason), "{error}");
+            assert_eq!(
+                error.span,
+                Span::new(2, 3, header.len(), header.len() + token.len())
+            );
+        }
+    }
+
     #[test]
     fn split_directions_cannot_be_overwritten_in_the_body() {
         let src = "\u{feff}module pad(dq_o,dq_oe,dq_i);\r\n output logic dq_o, /* enable */ dq_oe;\r\n input logic dq_i;\r\nendmodule";
@@ -1430,7 +2233,7 @@ mod tests {
             "module m; parameter real level=1.5 BOUNDS; endmodule",
             "module m; localparam integer level=1 BOUNDS; endmodule",
         ] {
-            for bounds in ["from [0:1]", "from (0:2]", "exclude 0", "exclude [1:2)"] {
+            for bounds in ["from [0:1)", "from (0:1)", "exclude [1:2)", "exclude (0:2)"] {
                 let src = template.replace("BOUNDS", bounds);
                 let keyword = bounds.split_whitespace().next().unwrap();
                 for (typed, code) in [(false, "VAMS-PAR016"), (true, "VAMS-TYPE001")] {
@@ -1440,9 +2243,11 @@ mod tests {
                     assert!(err.message.contains("parameter range constraint"));
                 }
             }
-            let control = template.replace("BOUNDS", "");
-            parse_vams(&control).unwrap();
-            parse_typed_source(&control).unwrap();
+            for bounds in ["", "from (0:2]", "exclude 0", "from [1:2] exclude 0"] {
+                let control = template.replace("BOUNDS", bounds);
+                parse_vams(&control).unwrap();
+                parse_typed_source(&control).unwrap();
+            }
         }
     }
 

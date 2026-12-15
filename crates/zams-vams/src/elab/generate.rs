@@ -1,0 +1,392 @@
+//! Bounded expansion of named generate-for blocks in a resolved module instance.
+
+use super::*;
+
+// Bound the total work across the hierarchy, including loops inside generated
+// children. Count empty bodies too, so a huge empty loop never needs walking.
+pub(super) const MAX_GENERATED_ITEMS: i64 = 65_536;
+
+#[derive(Clone, Copy)]
+pub(super) struct Iteration<'a> {
+    block: &'a GenerateFor,
+    index: i64,
+}
+
+impl Iteration<'_> {
+    pub(super) fn hier(self, prefix: &str) -> String {
+        format!("{prefix}.{}[{}]", self.block.label, self.index)
+    }
+
+    pub(super) fn flat(self, prefix: &str) -> String {
+        // '$g' cannot occur inside an escaped path component.
+        let label = qualified(prefix, &self.block.label);
+        let index = self.index.to_string().replace('-', "n");
+        format!("{label}$g{index}")
+    }
+
+    fn bind(self, params: &mut Parameters) {
+        params.insert(
+            self.block.genvar.clone(),
+            Number {
+                value: self.index as f64,
+                kind: NumericKind::Integer,
+            },
+        );
+    }
+}
+
+fn integer(expr: &Expr, params: &Parameters, part: &str) -> Result<i64, Diagnostic> {
+    let requirement = format!("generate-for {part} must be a constant 32-bit integer");
+    let value = fold_constant(expr, params)
+        .map_err(|err| err.diagnostic("VAMS-ELAB014", &requirement))?
+        .value;
+    if value.fract() != 0. || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
+        return Err(Diagnostic::error(
+            "VAMS-ELAB014",
+            expr.span(),
+            format!("{requirement}, got {value}"),
+        ));
+    }
+    Ok(value as i64)
+}
+
+pub(super) fn expand<'a>(
+    module: &'a ModuleDecl,
+    params: &Parameters,
+    remaining: &mut i64,
+) -> Result<Vec<Iteration<'a>>, Diagnostic> {
+    let mut iterations = Vec::new();
+    for block in &module.generate_loops {
+        let start = integer(&block.start, params, "lower bound")?;
+        let limit = integer(&block.limit, params, "upper bound")?;
+        let step = integer(&block.step, params, "step")?;
+        if step <= 0 {
+            return Err(Diagnostic::error(
+                "VAMS-ELAB015",
+                block.step.span(),
+                format!("generate-for step must be positive, got {step}"),
+            ));
+        }
+        // Widen before subtraction and inclusive-end adjustment. Every emitted
+        // index lies inside the original i32 range, even at i32::MAX.
+        let width = (limit - start + i64::from(block.inclusive)).max(0);
+        let count = (width + step - 1) / step;
+        let items = (block.instances.len() + block.analog_blocks.len()).max(1) as i64;
+        if count > *remaining / items {
+            return Err(Diagnostic::error(
+                "VAMS-ELAB018",
+                block.limit.span(),
+                format!(
+                    "generate-for block '{}' exceeds the expansion limit of {MAX_GENERATED_ITEMS} generated items",
+                    block.label
+                ),
+            ));
+        }
+        *remaining -= count * items;
+        iterations.extend((0..count).map(|n| Iteration {
+            block,
+            index: start + n * step,
+        }));
+    }
+    Ok(iterations)
+}
+
+// Merge ordinary declarations with the expanded bodies in source order.
+// Compare against the loop's position so its iterations stay contiguous.
+pub(super) fn items<'a: 'b, 'b, T>(
+    ordinary: &'a [T],
+    iterations: &'b [Iteration<'a>],
+    body: impl Fn(&'a GenerateFor) -> &'a [T] + 'b,
+    span: impl Fn(&T) -> Span + 'b,
+) -> impl Iterator<Item = (&'a T, Option<Iteration<'a>>)> + 'b {
+    let mut ordinary = ordinary.iter().peekable();
+    let mut generated = iterations
+        .iter()
+        .flat_map(move |&it| body(it.block).iter().map(move |item| (item, it)))
+        .peekable();
+    std::iter::from_fn(move || {
+        if let Some((_, it)) = generated.peek() {
+            if ordinary
+                .peek()
+                .is_none_or(|item| span(item).start > it.block.span.start)
+            {
+                return generated.next().map(|(item, it)| (item, Some(it)));
+            }
+        }
+        ordinary.next().map(|item| (item, None))
+    })
+}
+
+impl<'a> EmitScope<'a> {
+    pub(super) fn for_iteration(
+        self,
+        iteration: Option<Iteration<'a>>,
+        params: &'a mut Parameters,
+    ) -> Self {
+        let Some(it) = iteration else { return self };
+        params.clone_from(self.params);
+        it.bind(params);
+        Self {
+            genvar: Some(&it.block.genvar),
+            params,
+            ..self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{compile_typed_vams, compile_vams, AnalogElement, Severity, Span};
+
+    fn check_currents(src: &str, expected: &[f64]) -> crate::AnalogIr {
+        let opts = Default::default();
+        let ir = compile_vams(src, &opts).unwrap().analog_ir;
+        let currents: Vec<_> = ir
+            .elements
+            .iter()
+            .map(|e| match e {
+                AnalogElement::CurrentSource { current, .. } => *current,
+                other => panic!("unexpected element {other:?}"),
+            })
+            .collect();
+        assert_eq!(currents, expected);
+        let typed = compile_typed_vams(src, &opts).unwrap();
+        let point = typed.evaluate(&[0.]).unwrap();
+        assert_eq!(
+            point.branches.iter().map(|b| b.f).collect::<Vec<_>>(),
+            expected
+        );
+        ir
+    }
+
+    #[test]
+    fn generated_instances_use_overridden_bounds_and_distinct_indexed_paths() {
+        let src = "module bank #(parameter integer size=1)(inout electrical p);
+                localparam integer stride=2;
+                genvar i;
+                generate
+                    for (i=1; i<=size; i=i+stride) begin : lane
+                        cell #(.value(i+size)) u(p);
+                    end
+                endgenerate
+            endmodule
+            module top(inout electrical p);
+                bank #(.size(5)) a(p);
+                bank b(p);
+            endmodule
+            module cell #(parameter integer value=0)(inout electrical x);
+                analog I(x) <+ value;
+            endmodule";
+        let ir = check_currents(src, &[6., 8., 10., 2.]);
+        assert_eq!(ir.params["top_a_lane$g1_u_value"], 6.);
+        assert_eq!(ir.params["top_a_lane$g3_u_value"], 8.);
+        assert_eq!(ir.params["top_a_lane$g5_u_value"], 10.);
+        assert!(ir
+            .emit_openvaf_va()
+            .contains("top_b_lane$g1_u_value = (1 + top_b_size)"));
+    }
+
+    #[test]
+    fn generated_analog_blocks_preserve_order_and_exclusive_end() {
+        let src = "module top(inout electrical p);
+                analog I(p) <+ 7;
+                for (genvar k=-1; k<4; k+=2) begin : odd
+                    analog I(p) <+ k;
+                end
+                for (genvar k=2; k<2; k++) begin : empty
+                    analog I(p) <+ 99;
+                end
+                analog I(p) <+ 8;
+            endmodule";
+        let ir = check_currents(src, &[7., -1., 1., 3., 8.]);
+        assert!(
+            matches!(&ir.elements[1], AnalogElement::CurrentSource { instance, rhs, .. }
+            if instance == "top_odd$gn1" && rhs == "(-1)")
+        );
+    }
+
+    #[test]
+    fn negative_genvar_is_parenthesized_under_unary_minus() {
+        let src = "module top(inout electrical p);
+                for (genvar k=-1; k<=0; k++) begin : lane
+                    analog I(p) <+ -k;
+                end
+            endmodule";
+        let va = check_currents(src, &[1., 0.]).emit_openvaf_va();
+        assert!(va.contains("I(p) <+ (-(-1));"), "{va}");
+        assert!(!va.contains("--"), "{va}");
+    }
+
+    #[test]
+    fn initially_false_loops_skip_instances_and_analog_blocks() {
+        let src = "module top #(parameter integer N=1)(inout electrical p);
+                genvar i;
+                generate
+                    for (i=1; i<=N-1; i=i+1) begin : middle
+                        cell u(p);
+                    end
+                    for (i=5; i<2; i++) begin : empty
+                        analog I(p) <+ 99;
+                    end
+                    for (i=1; i<=N; i++) begin : last
+                        analog I(p) <+ i;
+                    end
+                endgenerate
+            endmodule
+            module cell(inout electrical p);
+                analog I(p) <+ 42;
+            endmodule";
+        check_currents(src, &[1.]);
+    }
+
+    fn check_error(src: &str, code: &str, token: &str, reason: &str) {
+        let start = src.rfind(token).unwrap();
+        let before = &src[..start];
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().unwrap().len() + 1;
+        let opts = Default::default();
+        for errors in [
+            compile_vams(src, &opts).unwrap_err(),
+            compile_typed_vams(src, &opts).unwrap_err(),
+        ] {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let d = &errors[0];
+            assert_eq!((d.severity, d.code), (Severity::Error, code), "{d}");
+            assert_eq!(
+                d.span,
+                Span::new(line, col, start, start + token.len()),
+                "{d}"
+            );
+            assert!(d.message.contains(reason), "{d}");
+        }
+    }
+
+    fn invalid_loop(header: &str, code: &str, token: &str, reason: &str) {
+        let src = format!(
+            "module top(input electrical p);
+            genvar i;
+            generate for ({header}) begin : lane
+                analog I(p) <+ i;
+            end endgenerate
+        endmodule"
+        );
+        check_error(&src, code, token, reason);
+    }
+
+    #[test]
+    fn inverted_bounds_identify_the_upper_bound() {
+        invalid_loop(
+            "i=5; i<2.5; i++",
+            "VAMS-ELAB014",
+            "2.5",
+            "upper bound must be a constant 32-bit integer",
+        );
+    }
+
+    #[test]
+    fn initially_false_loops_still_require_a_positive_step() {
+        invalid_loop("i=1; i<=0; i+=0", "VAMS-ELAB015", "0", "positive, got 0");
+        invalid_loop("i=5; i<2; i--", "VAMS-ELAB015", "--", "positive, got -1");
+    }
+
+    #[test]
+    fn empty_loop_does_not_increase_the_expansion_budget() {
+        let src = "module top;
+            for (genvar i=5; i<2; i++) begin : empty end
+            for (genvar j=0; j<65537; j++) begin : oversized end
+        endmodule";
+        check_error(src, "VAMS-ELAB018", "65537", "expansion limit");
+    }
+
+    #[test]
+    fn zero_step_is_rejected_even_when_folded() {
+        invalid_loop("i=0; i<4; i=i", "VAMS-ELAB015", "i=i", "positive, got 0");
+        invalid_loop("i=0; i<4; i=i+0", "VAMS-ELAB015", "0", "positive, got 0");
+        invalid_loop("i=0; i<4; i+=(2-2)", "VAMS-ELAB015", "-", "positive, got 0");
+    }
+
+    #[test]
+    fn step_is_checked_after_instance_overrides() {
+        let src = "module top;
+            bank #(.stride(0)) bad();
+        endmodule
+        module bank #(parameter integer stride=1);
+            for (genvar i=0; i<4; i=i+stride) begin : lane end
+        endmodule";
+        check_error(src, "VAMS-ELAB015", "stride", "positive, got 0");
+    }
+
+    #[test]
+    fn negative_steps_cannot_run_backwards() {
+        for (update, token) in [
+            ("i=i-1", "-"),
+            ("i=i+(-2)", "-"),
+            ("i-=3", "-="),
+            ("i--", "--"),
+        ] {
+            let header = format!("i=0; i<4; {update}");
+            invalid_loop(&header, "VAMS-ELAB015", token, "positive, got -");
+        }
+    }
+
+    #[test]
+    fn nonconstant_bounds_and_steps_point_at_the_offending_operand() {
+        for (header, token, part) in [
+            ("i=runtime; i<4; i++", "runtime", "lower bound"),
+            ("i=0; i<N+1; i++", "N", "upper bound"),
+            ("i=0; i<V(p); i++", "V", "upper bound"),
+            ("i=0; i<4; i=i+delta", "delta", "step"),
+            ("i=0; i<2.5; i++", "2.5", "upper bound"),
+            ("i=0; i<2147483648; i++", "2147483648", "upper bound"),
+        ] {
+            invalid_loop(
+                header,
+                "VAMS-ELAB014",
+                token,
+                &format!("{part} must be a constant 32-bit integer"),
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_labels_point_to_the_second_declaration_across_regions() {
+        let src = "module top;
+            generate for (genvar i=0; i<1; i++) begin : lane end endgenerate
+            generate for (genvar j=0; j<2; j++) begin : lane end endgenerate
+        endmodule";
+        check_error(
+            src,
+            "VAMS-ELAB017",
+            "lane",
+            "duplicate generate block label 'lane'",
+        );
+    }
+
+    #[test]
+    fn extreme_bounds_use_wide_arithmetic_and_bounded_work() {
+        invalid_loop(
+            "i=-2147483648; i<=2147483647; i++",
+            "VAMS-ELAB018",
+            "2147483647",
+            "expansion limit",
+        );
+        check_currents(
+            "module top(inout electrical p);
+            for (genvar i=2147483646; i<=2147483647; i++) begin : high
+                analog I(p) <+ i;
+            end
+        endmodule",
+            &[2147483646., 2147483647.],
+        );
+    }
+
+    #[test]
+    fn generated_instances_participate_in_cycle_detection() {
+        let src = "module top;
+            for (genvar i=0; i<1; i++) begin : cycle
+                top u();
+            end
+        endmodule";
+        check_error(src, "VAMS-ELAB009", "top", "recursive module");
+    }
+}

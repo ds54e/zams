@@ -9,7 +9,7 @@ typedef struct {
     IFvalue value[NI], op[NO];
     bool given[NI], collapse[7];
     uint32_t map[N], state[NS];
-    double *jr[NJ], *jq[NJ], g[NJ], c[NJ];
+    double *jr[NJ], *jq[NJ], g[NJ];
     double f[N], q[N], lr[N], lq[N], temp, power[NN];
     BSIM4model model;
     BSIM4instance device;
@@ -135,11 +135,7 @@ static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
     BSIM4instance *h=&x->work;
     double saved_von=h->BSIM4von;
     int saved_mode=h->BSIM4mode;
-    for (int i=0;i<x->count;i++) {
-        Entry e=x->active[i];
-        double *cell=x->mat.v[e.row][e.col];
-        cell[0]=cell[1]=0;
-    }
+    memset(&x->mat,0,sizeof x->mat);
     double v[N], rhs[N]={0}, s[BSIM4numStates]={0}, delta[N]={0};
     for (int j=0;j<N;j++) v[j]=info->prev_solve[x->map[j]];
     uint32_t flags=info->flags;
@@ -182,22 +178,34 @@ static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
         x->f[r]=-rhs[r];
         x->lr[r]=x->lq[r]=0;
     }
-    for (int i=0;i<x->count;i++) {
-        Entry e=x->active[i];
-        int r=e.row, j=e.col;
-        double y=x->mat.v[r][j][0];
-        if (flags&CALC_RESIST_JACOBIAN) x->g[e.slot]=y;
-        x->f[r]+=y*((v[j]-v[r])+(delta[j]-delta[r]));
-        x->lr[r]+=y*delta[j];
+    // In the common unlimited case delta is identically zero. Keep
+    // descriptor order and avoid a second reduction into each row.
+    if (!c.limited) {
+        for (int i=0;i<x->count;i++) {
+            Entry e=x->active[i];
+            double y=x->mat.v[e.row][e.col][0];
+            if (flags&CALC_RESIST_JACOBIAN) x->g[i]=y;
+            x->f[e.row]+=y*(v[e.col]-v[e.row]);
+        }
+    } else {
+        for (int i=0;i<x->count;i++) {
+            Entry e=x->active[i];
+            int r=e.row, j=e.col;
+            double y=x->mat.v[r][j][0];
+            if (flags&CALC_RESIST_JACOBIAN) x->g[i]=y;
+            x->f[r]+=y*((v[j]-v[r])+(delta[j]-delta[r]));
+            x->lr[r]+=y*delta[j];
+        }
     }
     if ((flags&(CALC_REACT_JACOBIAN|CALC_OP)) ||
         (c.limited && (flags&(CALC_REACT_RESIDUAL|CALC_REACT_LIM_RHS)))) {
         BSIM4acLoad(&model->gen,&c);
-        for (int i=0;i<x->count;i++) {
+        // acLoad also stamps the real part, so G was saved above in
+        // active-entry order. The imaginary cells remain available to
+        // both OSDI loaders without a second gather and scratch copy.
+        if (c.limited) for (int i=0;i<x->count;i++) {
             Entry e=x->active[i];
-            double y=x->mat.v[e.row][e.col][1];
-            x->c[e.slot]=y;
-            x->lq[e.row]+=y*delta[e.col];
+            x->lq[e.row]+=x->mat.v[e.row][e.col][1]*delta[e.col];
         }
     }
     if (flags&CALC_OP) {
@@ -247,21 +255,21 @@ static void resist(void *inst,void *model) {
     Instance *x=inst;
     for (int i=0;i<x->count;i++) {
         int j=x->active[i].slot;
-        *x->jr[j]+=x->g[j];
+        *x->jr[j]+=x->g[i];
     }
 }
 static void react(void *inst,void *model,double alpha) {
     Instance *x=inst;
     for (int i=0;i<x->count;i++) {
-        int j=x->active[i].slot;
-        *x->jq[j]+=alpha*x->c[j];
+        Entry e=x->active[i];
+        *x->jq[e.slot]+=alpha*x->mat.v[e.row][e.col][1];
     }
 }
 static void tran(void *inst,void *model,double alpha) {
     Instance *x=inst;
     for (int i=0;i<x->count;i++) {
-        int j=x->active[i].slot;
-        *x->jr[j]+=x->g[j]+alpha*x->c[j];
+        Entry e=x->active[i];
+        *x->jr[e.slot]+=x->g[i]+alpha*x->mat.v[e.row][e.col][1];
     }
 }
 
@@ -275,6 +283,9 @@ static OsdiNoiseSource sources[NN]={
     {"rbpb",{8,3}},{"rbsb",{3,9}},{"rbdb",{3,10}},{"thermal",{4,5}},
     {"flicker",{4,5}},{"igs",{6,5}},{"igd",{6,4}},{"igb",{6,8}},{"rgmid",{7,1}}};
 static uint32_t types[NN]={[BSIM4FLNOIZ]=NOISE_TYPE_FLICKER};
+// Quasi-static Q and dQ/dV use the instantaneous bias and setup
+// temperature only. The adapter never reads info->abstime.
+const uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE=1;
 const uint32_t ZAMS_OSDI_EXPLICIT_RESIDUALS=1;
 // setup rejects both transient and AC NQS. All history is in OSDI states.
 const uint32_t ZAMS_OSDI_STATELESS_INSTANCE=1;

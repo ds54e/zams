@@ -56,17 +56,24 @@ unsafe extern "C" fn pnjlim(
     {
         (fallback, true)
     } else if v > crit && (v - old).abs() > vt + vt && (old > 0.0 || v > 0.0) {
-        let delta = (v - old) / vt;
         let result = if old <= 0.0 {
-            let ratio = v / vt;
-            if ratio > 0.0 { vt * ratio.ln() } else { old }
-        } else if delta > 0.0 {
-            old + vt * (2.0 + (delta - 2.0).ln())
+            // Start from zero when crossing out of reverse bias.
+            vt * (v / vt).ln_1p()
         } else {
-            old - vt * (2.0 + (2.0 - delta).ln())
+            // Compress only the excess beyond two thermal voltages. log1p
+            // joins the unrestricted step with unit slope at the knee.
+            // Taking log(excess) instead could reverse a small forward step.
+            let delta = (v - old) / vt;
+            let step = vt * (2.0 + (delta.abs() - 2.0).ln_1p());
+            old + step.copysign(delta)
         };
         // Even finite inputs can overflow the ratios or the final voltage.
-        (if result.is_finite() { result } else { fallback }, true)
+        if result.is_finite() {
+            let result = result.clamp(old.min(v), old.max(v));
+            (result, result != v)
+        } else {
+            (fallback, true)
+        }
     } else if v < 0.0 {
         let floor = if old > 0.0 {
             -old - 1.0
@@ -246,6 +253,46 @@ mod tests {
             0.2
         );
         assert!(check);
+    }
+
+    #[test]
+    fn pnjlim_compresses_both_directions_continuously_at_two_vt() {
+        // Exactly representable knee, with both endpoints above vcrit.
+        let old = 1.0;
+        let vt = 0.03125;
+        for sign in [-1., 1.] {
+            let mut prior = 0.;
+            for units in [1.9, 2., 2.000001, 2.01, 2.5, 3., 6., 10.] {
+                let v = old + sign * units * vt;
+                let mut check = false;
+                let limited = unsafe { pnjlim(false, &mut check, v, old, vt, 0.6) };
+                let step = sign * (limited - old);
+                assert!(step > prior && step <= (v - old).abs());
+                assert_eq!(check, units > 2.);
+                assert_eq!(limited != v, check);
+                prior = step;
+            }
+        }
+    }
+
+    #[test]
+    fn pnjlim_crosses_zero_without_reversing_and_reaches_fixed_bias() {
+        for v in [0.001, 0.8, 1.8] {
+            let mut old = -1.;
+            let mut check = false;
+            for _ in 0..20 {
+                check = false;
+                let next = unsafe { pnjlim(false, &mut check, v, old, 0.026, 0.) };
+                assert!(next > 0. && next <= v);
+                if !check {
+                    assert_eq!(next, v);
+                    break;
+                }
+                assert!(next > old);
+                old = next;
+            }
+            assert!(!check, "did not settle at {v}");
+        }
     }
 
     #[test]

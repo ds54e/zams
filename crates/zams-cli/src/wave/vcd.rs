@@ -97,7 +97,23 @@ pub(crate) fn sample_time(s: f64, quantum: Tick) -> Result<PhysTime> {
     if ticks >= 0. && ticks < ONE_TICK as f64 && ticks * tick_sec == s {
         return Ok(PhysTime::at(SvTick(ticks as u64)));
     }
-    Ok(PhysTime::from_sec(s, tick_sec)?)
+    // Decimal samples and window bounds round only once. Require an exact
+    // round trip before snapping either to an integral tick.
+    if let Some(tick) = quantum.decimal_tick(s) {
+        return Ok(PhysTime::at(SvTick(tick)));
+    }
+    // Recover exact fractional edges too, e.g. 62.5 fs = 1/16 ps.
+    // Only the power-of-two factor of the half-fs count per tick can
+    // divide a Q64.64 tick exactly. Require the same decimal round trip.
+    let bits = (2 * quantum.fs()).trailing_zeros();
+    if let Some(units) = quantum.decimal_tick(s * (1_u64 << bits) as f64) {
+        if units < 1 << 52 {
+            return Ok(PhysTime(u128::from(units) << (64 - bits)));
+        }
+    }
+    quantum
+        .fractional_time(s)
+        .ok_or_else(|| "trace timestamp outside Q64.64 range".into())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -359,21 +375,6 @@ impl Trace<'_> {
     }
 }
 
-fn reference(label: &str) -> String {
-    // VCD escaped references terminate at whitespace. Percent-encode bytes
-    // outside printable ASCII and the escape marker itself without collisions.
-    let mut name = String::from("\\");
-    for b in label.bytes() {
-        if b.is_ascii_graphic() && b != b'%' {
-            name.push(char::from(b));
-        } else {
-            use std::fmt::Write;
-            write!(name, "%{b:02X}").unwrap();
-        }
-    }
-    name
-}
-
 struct Signals<'a> {
     quantum: Tick,
     labels: &'a [String],
@@ -454,10 +455,11 @@ impl<'a> Signals<'a> {
             } else {
                 (Kind::Real, "real 64")
             };
-            vars.push((label.as_str(), kind));
+            let name = super::trace_name(label);
             if let Some(out) = &mut vcd {
-                writeln!(out, "$var {declaration} s{col} {} $end", reference(label))?;
+                writeln!(out, "$var {declaration} s{col} \\{name} $end")?;
             }
+            vars.push((name, kind));
         }
         if let Some(out) = vcd {
             writeln!(out, "$upscope $end\n$enddefinitions $end")?;
@@ -465,7 +467,7 @@ impl<'a> Signals<'a> {
         }
         if let Some(out) = outputs.fst {
             sinks.push(Box::new(Fst {
-                out: Writer::new(out, &vars)?,
+                out: super::fst_writer(out, &vars)?,
                 handles,
             }));
         }
@@ -651,6 +653,33 @@ mod tests {
         );
         assert_eq!(pulse_limit("1e-500", Tick::Ps)?.0, 1);
         assert!(pulse_limit("1e500", Tick::Ps).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_samples_preserve_tick_sides_and_half_fs_ties() -> Result<()> {
+        let edge = PhysTime(ONE_TICK / 16);
+        let sec = 62.5e-15_f64;
+        assert!(sample_time(sec.next_down(), Tick::Ps)? < edge);
+        assert_eq!(sample_time(sec, Tick::Ps)?, edge);
+        assert!(sample_time(sec.next_up(), Tick::Ps)? > edge);
+        assert_eq!(femtoseconds(edge, Tick::Ps)?, 62);
+        assert_eq!(
+            femtoseconds(sample_time(187.5e-15, Tick::Ps)?, Tick::Ps)?,
+            188
+        );
+        // Multiplying these binary64 samples by the tick frequency first
+        // pushes them onto or across the wrong side of a half-fs boundary.
+        for (quantum, seconds, fs) in [
+            (Tick::Ps, 2.45e-14, 24),
+            (Tick::Fs100, 2.55e-14, 25),
+            (Tick::Fs10, 2.45e-14, 24),
+        ] {
+            assert_eq!(femtoseconds(sample_time(seconds, quantum)?, quantum)?, fs);
+        }
+        for invalid in [-1., f64::INFINITY, f64::NAN, 18447.] {
+            assert!(sample_time(invalid, Tick::Fs1).is_err());
+        }
         Ok(())
     }
 

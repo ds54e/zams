@@ -107,6 +107,7 @@ fn source(builder: &mut CircuitBuilder, w: &[&str], (step, stop): (f64, f64)) ->
         _ => w,
     };
     match w {
+        ["pwl", params @ ..] => pwl_source(params).map_err(error),
         [v] | ["dc", v] => Ok(Source::Dc(number(v)?)),
         [name @ ("sin" | "exp" | "sffm" | "am"), args @ ..] => {
             let nums = args.iter().map(|s| number(s)).collect::<Result<Vec<_>>>()?;
@@ -115,17 +116,91 @@ fn source(builder: &mut CircuitBuilder, w: &[&str], (step, stop): (f64, f64)) ->
             )?))
         }
         ["pulse", params @ ..] => pulse_source(params, step),
-        ["pwl", points @ ..] if points.len() >= 2 && points.len() % 2 == 0 => Ok(Source::Pwl(
-            points
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| Ok((stamp_number(p[0])?, stamp_number(p[1])?)))
-                .collect::<Result<_>>()?,
-        )),
         _ => Err(error("invalid independent source")),
     }
 }
+
+// After expression binding, options are name/value pairs following the knots.
+// Use stamp_number throughout, including R, so literal suffixes compare with
+// exactly the same rounding used to interpolate the original waveform.
+fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String> {
+    let start = fields
+        .iter()
+        .position(|s| matches!(s.as_ref(), "r" | "td"))
+        .unwrap_or(fields.len());
+    let (coords, options) = fields.split_at(start);
+    let (pairs, remainder) = coords.as_chunks::<2>();
+    if pairs.is_empty() || !remainder.is_empty() {
+        return Err(format!(
+            "expected complete PWL time/value pairs, got {start} coordinates"
+        ));
+    }
+    let mut delay = None;
+    let mut repeat = None;
+    for option in options.chunks(2) {
+        let name = option[0].as_ref();
+        let slot = match name {
+            "r" => &mut repeat,
+            "td" => &mut delay,
+            _ => return Err(format!("unexpected PWL option {name}")),
+        };
+        if slot.is_some() {
+            return Err(format!("duplicate PWL {name}"));
+        }
+        let value = option
+            .get(1)
+            .and_then(|v| stamp_number(v.as_ref()).ok())
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .ok_or_else(|| format!("PWL {name} must be finite and nonnegative"))?;
+        *slot = Some(value);
+    }
+    let delay = delay.unwrap_or(0.);
+    let mut points = Vec::with_capacity(pairs.len());
+    let mut index = None;
+    let mut last = 0.;
+    for (i, [time, level]) in pairs.iter().enumerate() {
+        let pair = i + 1;
+        let time = stamp_number(time.as_ref())
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .ok_or_else(|| format!("PWL time at pair {pair} must be finite and nonnegative"))?;
+        let level = stamp_number(level.as_ref())
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("PWL value at pair {pair} must be finite"))?;
+        if repeat == Some(time) {
+            index = Some(i);
+        }
+        last = time;
+        let time = time + delay;
+        if !time.is_finite() {
+            return Err(format!("PWL time + td at pair {pair} must be finite"));
+        }
+        if points.last().is_some_and(|&(prev, _)| time <= prev) {
+            return Err(format!(
+                "PWL times must be strictly increasing at pair {pair} (including td)"
+            ));
+        }
+        points.push((time, level));
+    }
+    match repeat {
+        None => Ok(Source::Pwl(points)),
+        Some(r) => {
+            if r >= last {
+                return Err(format!(
+                    "PWL r={r} must be strictly before the last point ({last})"
+                ));
+            }
+            let repeat = index.ok_or_else(|| format!("PWL r={r} must match a time point"))?;
+            Ok(Source::RepeatingPwl(crate::RepeatingPwl {
+                points,
+                repeat,
+                period: last - r,
+            }))
+        }
+    }
+}
+
 fn ac_polar(values: &[f64]) -> Result<(f64, f64)> {
     let (mag, phase) = match values {
         [] => (1., 0.),
@@ -418,6 +493,7 @@ fn stamp_diode<'a>(
 ) -> Result<()> {
     const K_OVER_Q: f64 = 1.380649e-23 / 1.602176634e-19;
     let card = params.first().and_then(|name| lookup(name));
+    let mut copies = 1.;
     if let Some(card) = card {
         if card.model_type != "d" {
             return Err(error("expected diode model"));
@@ -426,8 +502,13 @@ fn stamp_diode<'a>(
         if instance.get("off").is_some_and(|v| !matches!(*v, 0. | 1.)) {
             return Err(error("diode OFF must be zero or one"));
         }
+        copies = instance.get("m").copied().unwrap_or(1.);
+        if !copies.is_finite() || copies <= 0. {
+            return Err(error("invalid diode multiplier"));
+        }
+        // M replicates the unit device. Only geometry and model parameters
+        // select the foundry current law and its reverse continuation.
         let extended = instance.get("area").is_some_and(|&v| v != 1.)
-            || instance.get("m").is_some_and(|&v| v != 1.)
             || instance.contains_key("pj")
             || card
                 .numeric
@@ -451,7 +532,7 @@ fn stamp_diode<'a>(
             let process = crate::FoundryDiodeModel {
                 area: pget("area", get("area", 1.)),
                 pj: pget("pj", get("pj", 0.)),
-                multiplier: pget("m", 1.),
+                multiplier: copies,
                 jsw: get("jsw", 0.),
                 ns: card.value("ns"),
                 cjp: get("cjp", 0.),
@@ -502,7 +583,14 @@ fn stamp_diode<'a>(
                 }
                 let log_scale =
                     process.log_saturation_scale(kelvin, nominal, vt / (K_OVER_Q * nominal));
-                builder.temperature_scaled_diode(p, n, model, (kelvin, nominal), log_scale)?;
+                builder.temperature_scaled_diode(
+                    p,
+                    n,
+                    model,
+                    (kelvin, nominal),
+                    log_scale,
+                    copies,
+                )?;
                 builder.record_sens_diode(name, model.capacitance);
                 return Ok(());
             }
@@ -541,7 +629,7 @@ fn stamp_diode<'a>(
         return Err(error("invalid diode temperature scaling"));
     }
     let model = diode_model(nominal_is, vt_nom, |k| card.and_then(|c| c.value(k)))?;
-    builder.temperature_scaled_diode(p, n, model, (kelvin, nominal), log_is_scale)?;
+    builder.temperature_scaled_diode(p, n, model, (kelvin, nominal), log_is_scale, copies)?;
     builder.record_sens_diode(name, model.capacitance);
     Ok(())
 }
@@ -601,13 +689,25 @@ fn bjt_pin_count(
 }
 
 pub fn parse_netlist(input: &str) -> Result<Circuit> {
-    if let Some(template) = SpiceTemplate::spectre(
+    let template = SpiceTemplate::spectre(
         input,
         Path::new("<input>"),
         Path::new("."),
         &mut Default::default(),
-    )? {
-        let deck = template.point(0)?;
+    )?;
+    // The compact reader has a single option and model namespace. Resolve
+    // subcircuit declarations before collecting any of their local options.
+    if template.is_some()
+        || input.lines().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case(".subckt"))
+        })
+    {
+        let deck = match template {
+            Some(template) => template.point(0)?,
+            None => hierarchy::parse_untitled(input)?,
+        };
         if !deck.libraries.is_empty() {
             return Err(error("native libraries require the explicit deck builder"));
         }
@@ -642,7 +742,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             if control {
                 String::new()
             } else if s.starts_with(grouped_cards)
-                || matches!(s.split_whitespace().next(), Some(".param" | ".model"))
+                || matches!(
+                    s.split_whitespace().next(),
+                    Some(".param" | ".model" | ".nodeset")
+                )
             {
                 s
             } else if matches!(s.split_whitespace().next(), Some(".option" | ".options")) {
@@ -776,10 +879,22 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             break;
         }
         let parse = || -> Result<()> {
+            if w[0] == ".nodeset" {
+                return hierarchy::nodeset(
+                    &hierarchy::fields(s)?[1..],
+                    &mut b.nodeset,
+                    str::to_owned,
+                    |v| expr::definition_value(v, &params),
+                );
+            }
             if w[0] == ".ic" {
                 for entry in w[1..].chunks(3) {
                     if let [kind, name, value] = entry {
-                        ic.push((*kind, *name, number(value)?))
+                        let value = number(value)?;
+                        if !value.is_finite() {
+                            return Err(error(format!("non-finite initial condition for {name}")));
+                        }
+                        ic.push((*kind, *name, value, line + 1))
                     } else {
                         return Err(error("malformed .ic"));
                     }
@@ -833,20 +948,23 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                             temperatures,
                         )?;
                     } else {
-                        b.semiconductor_capacitor(
-                            p,
-                            n,
-                            semiconductor_cap(
-                                &models[model],
-                                &fields[1..],
-                                temp,
-                                tnom,
-                                geometry_scale,
-                            )?,
-                        );
+                        let c = semiconductor_cap(
+                            &models[model],
+                            &fields[1..],
+                            temp,
+                            tnom,
+                            geometry_scale,
+                        )?;
+                        if !b.semiconductor_capacitor(p, n, c) {
+                            return Ok(());
+                        }
                     }
                 }
-                (b'c', [c]) => b.capacitor(p, n, stamp_number(c)?),
+                (b'c', [c]) => {
+                    if !b.stamp_capacitor(p, n, stamp_number(c)?) {
+                        return Ok(());
+                    }
+                }
                 (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, |s| {
                     expr::definition_value(s, &params)
                 })?,
@@ -986,9 +1104,12 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         b.bind_switch_current(index, control)
             .map_err(|e| located(Some(&loc), e))?;
     }
-    for (kind, name, v) in ic {
+    let mut assigned = BTreeMap::new();
+    for (kind, name, v, line) in ic {
         let n = match kind {
-            "v" => b.node(name),
+            "v" => b
+                .probe_node(name)
+                .ok_or_else(|| error(format!("unknown .ic node {name}")))?,
             "i" => *b
                 .branches
                 .get(name)
@@ -998,7 +1119,26 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         if n == GROUND {
             return Err(error("cannot initialize ground"));
         }
-        b.ic(n, v)
+        if let Some(previous) = assigned.insert(n, v) {
+            if previous != v {
+                return Err(error(format!(
+                    "line {line}: conflicting initial conditions for {name}"
+                )));
+            }
+            continue;
+        }
+        if kind == "v" {
+            b.spice_ic(n, v);
+            b.record_ic_line(
+                n,
+                SourceLine {
+                    file: file.clone(),
+                    line,
+                },
+            );
+        } else {
+            b.ic(n, v);
+        }
     }
     b.build()
 }
@@ -1180,6 +1320,14 @@ pub struct NoiseSweep {
     pub input: String,
     pub sweep: AcSweep,
 }
+impl NoiseSweep {
+    /// Resolve both voltage terminals against the assembled circuit. Only an
+    /// omitted reference in the original card defaults to ground.
+    pub fn resolve_output(&self, c: &Circuit) -> Result<(crate::Node, crate::Node)> {
+        let (p, n) = &self.output;
+        voltage_output(c, p, n)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct SensAnalysis {
     /// Flattened voltage node pair or current branch readout.
@@ -1192,14 +1340,19 @@ pub enum SensOutput {
     Voltage(String, String),
     Current(String),
 }
+fn voltage_output(c: &Circuit, p: &str, n: &str) -> Result<(crate::Node, crate::Node)> {
+    let output = c
+        .probe_node(p)
+        .ok_or_else(|| error(format!("unknown output node {p}")))?;
+    let reference = c
+        .probe_node(n)
+        .ok_or_else(|| error(format!("unknown output reference node {n}")))?;
+    Ok((output, reference))
+}
 impl SensOutput {
     pub fn resolve(&self, c: &Circuit) -> Result<(crate::Node, crate::Node)> {
-        let node = |name: &str| {
-            c.probe_node(name)
-                .ok_or_else(|| error(format!("unknown output node {name}")))
-        };
         match self {
-            Self::Voltage(p, n) => Ok((node(p)?, node(n)?)),
+            Self::Voltage(p, n) => voltage_output(c, p, n),
             Self::Current(b) => Ok((
                 c.branch(b)
                     .ok_or_else(|| error(format!("unknown output branch {b}")))?,
@@ -1225,6 +1378,8 @@ pub struct SpiceDeck {
     pub tran: Option<(f64, f64)>,
     /// Earliest requested transient output time, in seconds.
     pub tran_start: f64,
+    /// The transient analysis requests a charge-based cold start.
+    pub tran_uic: bool,
     tran_max_step: Option<f64>,
     // Original print interval and the initial integration step bound into
     // legacy checkpoints. A caller may replace the public tran interval.
@@ -1242,6 +1397,8 @@ pub struct SpiceDeck {
     pub sens: Option<SensAnalysis>,
     pub four: Vec<(f64, SensOutput)>,
     pub op: bool,
+    /// Initial voltage hints for a cold DC solve, independent of charge ICs.
+    pub nodeset: BTreeMap<String, f64>,
     pub ic: BTreeMap<String, f64>,
     ic_lines: BTreeMap<String, SourceLine>,
     elements: Vec<SpiceElement>,
@@ -1437,6 +1594,35 @@ fn add_tline<'a>(
     Ok(())
 }
 
+fn validate_tran_window(step: f64, stop: f64, start: f64, max: Option<f64>) -> Result<()> {
+    fn positive(field: &str, value: f64) -> Result<()> {
+        if !value.is_finite() || value <= 0. {
+            return Err(error(format!(
+                "invalid transient window (.tran {field} must be positive and finite) [{field}={value:e}]"
+            )));
+        }
+        Ok(())
+    }
+
+    // Spectre can derive the print step from stop, so diagnose stop first.
+    positive("tstop", stop)?;
+    positive("tstep", step)?;
+    if !start.is_finite() || start < 0. {
+        return Err(error(format!(
+            "invalid transient window (.tran tstart must be nonnegative and finite) [tstart={start:e}]"
+        )));
+    }
+    if start >= stop {
+        return Err(error(format!(
+            "invalid transient window (.tran tstart must be less than tstop) [tstart={start:e} tstop={stop:e}]"
+        )));
+    }
+    if let Some(max) = max {
+        positive("tmax", max)?;
+    }
+    Ok(())
+}
+
 impl SpiceDeck {
     /// Build the local stamp of an already expanded primitive at the deck temperature.
     /// Terminal and model names here are canonical and must not be escaped again.
@@ -1552,8 +1738,10 @@ impl SpiceDeck {
         self.options.get(k).map_or(Ok(default), |v| number(v))
     }
     pub fn transient_config(&self) -> Result<crate::Config> {
-        let (step, _) = self.tran.ok_or_else(|| error("missing .tran"))?;
+        let (step, stop) = self.tran.ok_or_else(|| error("missing .tran"))?;
+        validate_tran_window(step, stop, self.tran_start, self.tran_max_step)?;
         Ok(crate::Config {
+            uic: self.tran_uic,
             method: match self
                 .options
                 .get("method")
@@ -1589,7 +1777,11 @@ impl SpiceDeck {
     /// Each pre_osdi library in the deck and its includes must satisfy the
     /// native callback contract of `OsdiLibrary::load`.
     pub unsafe fn build_circuit(&self) -> Result<Circuit> {
-        unsafe { self.circuit_builder() }?.build()
+        let circuit = unsafe { self.circuit_builder() }?.build()?;
+        if let Some(noise) = &self.noise {
+            noise.resolve_output(&circuit)?;
+        }
+        Ok(circuit)
     }
     /// Configure the builder before adding mixed-signal interfaces.
     ///
@@ -1689,9 +1881,15 @@ impl SpiceDeck {
                             geometry_scale,
                         )
                         .map_err(|e| located(loc, e))?;
-                        b.semiconductor_capacitor(p, n, c);
+                        if !b.semiconductor_capacitor(p, n, c) {
+                            return Ok(());
+                        }
                     }
-                    ('c', [c]) => b.capacitor(p, n, stamp_number(c)?),
+                    ('c', [c]) => {
+                        if !b.stamp_capacitor(p, n, stamp_number(c)?) {
+                            return Ok(());
+                        }
+                    }
                     ('l', args) => stamp_inductor(&mut b, (p, n), name, args, number)
                         .map_err(|e| located(loc, e))?,
                     (kind @ ('v' | 'i'), args) => {
@@ -1835,6 +2033,7 @@ impl SpiceDeck {
             b.bind_switch_current(index, &control)
                 .map_err(|e| located(loc.as_ref(), e))?;
         }
+        b.nodeset.clone_from(&self.nodeset);
         for (n, &v) in &self.ic {
             b.initial_conditions
                 .push((n.clone(), v, self.ic_lines.get(n).cloned()));
@@ -1871,4 +2070,171 @@ fn pulse_source(w: &[&str], step: f64) -> Result<Source> {
         return Err(error("invalid PULSE timing or levels"));
     }
     Ok(Source::Pulse(pulse))
+}
+
+#[cfg(test)]
+mod frequency_tests {
+    use super::*;
+    use crate::api::AmsError;
+
+    #[test]
+    fn ac_cards_identify_invalid_counts_and_frequency_fields() {
+        for scale in ["DEC", "OCT", "LIN"] {
+            for (args, field, reason) in [
+                ("0 1 10", "points=0", "positive integer"),
+                ("-2 1 10", "points=-2", "positive integer"),
+                ("1.5 1 10", "points=1.5", "positive integer"),
+                ("2 10 1", "stop", "below start"),
+                ("2 NaN 1", "start=", "non-finite"),
+                ("2 1 1e999", "stop=", "non-finite"),
+                ("2 5e-324 1", "start", "subnormal"),
+            ] {
+                let deck = format!("bad grid\n.ac {scale} {args}");
+                assert!(
+                    matches!(parse_spice_str(&deck, None),
+                        Err(AmsError::ProtocolViolation(msg))
+                            if msg.contains(scale) && msg.contains(field) && msg.contains(reason)),
+                    "{deck}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ac_and_noise_cards_validate_frequency_domains() {
+        for card in [".ac", ".noise v(out) vin"] {
+            for grid in [
+                "lin 0 1 1",
+                "lin 1 0 0",
+                "lin 1 -1 2",
+                "lin 1 2 1",
+                "lin 2 2 1",
+                "dec 1 0 1",
+                "oct 1 0 0",
+            ] {
+                let deck = format!("bad grid\n{card} {grid}");
+                assert!(
+                    matches!(
+                        parse_spice_str(&deck, None),
+                        Err(AmsError::ProtocolViolation(msg)) if msg.contains("frequency sweep") || msg.contains("point count")
+                    ),
+                    "{deck}"
+                );
+            }
+        }
+        assert!(matches!(
+            parse_spice_str("bad noise\n.noise v(out) vin lin 1 0 1", None),
+            Err(AmsError::ProtocolViolation(msg)) if msg.contains("noise requires positive")
+        ));
+    }
+
+    #[test]
+    fn noise_distinguishes_implicit_ground_from_missing_terminals() -> Result<()> {
+        let deck = |probe: &str| {
+            parse_spice_str(
+                &format!("noise\n.noise v({probe}) vin lin 1 1 1\nVin in 0 1\nR1 in out 1k"),
+                None,
+            )
+        };
+        for probe in ["", "out,", ",out", "out, ,in"] {
+            assert!(matches!(
+                deck(probe),
+                Err(AmsError::ProtocolViolation(msg)) if msg.contains("missing output or reference")
+            ));
+        }
+        for (probe, reason) in [
+            ("absent", "output node absent"),
+            ("out,absent", "reference node absent"),
+        ] {
+            let d = deck(probe)?;
+            assert!(matches!(
+                unsafe { d.build_circuit() },
+                Err(AmsError::ProtocolViolation(msg)) if msg.contains(reason)
+            ));
+        }
+        for (probe, reference) in [("out", "0"), ("out,gnd", "0"), ("out,IN", "in")] {
+            let d = deck(probe)?;
+            let c = unsafe { d.build_circuit()? };
+            assert_eq!(
+                d.noise.unwrap().resolve_output(&c)?,
+                (c.node("out").unwrap(), c.node(reference).unwrap())
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capacitor_tests {
+    use super::*;
+    use crate::{Config, Simulator};
+
+    fn build_deck(cards: &str) -> Result<Circuit> {
+        let deck = parse_spice_str(&format!("parasitic capacitors\n{cards}"), None)?;
+        // These test decks contain no native libraries.
+        unsafe { deck.build_circuit() }
+    }
+
+    #[test]
+    fn open_capacitors_keep_their_nodes_without_storage() -> Result<()> {
+        let cards = "C1 a b 0\nC2 vss vss 10f";
+        for c in [parse_netlist(cards)?, build_deck(cards)?] {
+            let nodes = ["a", "b", "vss"].map(|name| c.node(name).unwrap());
+            assert_eq!(nodes, [crate::Node(0), crate::Node(1), crate::Node(2)]);
+            assert!(nodes.iter().all(|node| !c.has_charge_storage(node.0)));
+            assert!(c.history_capacitors().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_capacitors_do_not_reuse_sensitivity_slots() -> Result<()> {
+        let cards = "R1 a 0 1k\nCload a 0 1p\nC1 a 0 0\nC2 a a 10f";
+        for c in [parse_netlist(cards)?, build_deck(cards)?] {
+            let out = (c.node("a").unwrap(), GROUND);
+            let table = c.dc_sensitivity(out, &crate::linear::Backend::Auto)?;
+            assert_eq!(
+                table.parameters,
+                [("r1".into(), 1e3), ("cload".into(), 1e-12)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_capacitance_is_rejected_even_on_a_short() {
+        for card in ["C3 a b -1f", "C4 a a -1f", "C5 a a NaN", "C6 a a Inf"] {
+            assert!(parse_netlist(card).is_err(), "{card}");
+            assert!(build_deck(card).is_err(), "{card}");
+        }
+    }
+
+    #[test]
+    fn parasitic_capacitors_transient_1t_20t_zero_ulp() -> Result<()> {
+        let rc = "V1 a 0 PULSE(0 1 1n 100p 100p 3n 8n)\nR1 a b 1k\nCload b 0 1p";
+        let extra = "C1 a b 0\nC2 b b 10f\nC3 b 0 0";
+        let mut reference = None;
+        for parasitics in ["", extra] {
+            for osdi_workers in [1, 20] {
+                let circuit = build_deck(&format!("{rc}\n{parasitics}"))?;
+                let out = circuit.node("b").unwrap();
+                let config = Config {
+                    osdi_workers,
+                    ..Config::default()
+                };
+                let mut sim = Simulator::new(circuit, config, vec![], true)?;
+                let mut trace = Vec::new();
+                let mut peak = 0_f64;
+                while sim.time < 8e-9 {
+                    sim.step(8e-9)?;
+                    peak = peak.max(sim.voltage(out));
+                    trace.push(sim.time.to_bits());
+                    trace.extend(sim.x.iter().map(|v| v.to_bits()));
+                }
+                assert!(peak > 0.9 && sim.voltage(out) < 0.1);
+                assert_eq!(&trace, reference.get_or_insert_with(|| trace.clone()));
+            }
+        }
+        Ok(())
+    }
 }

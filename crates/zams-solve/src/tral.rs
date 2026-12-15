@@ -35,6 +35,15 @@ pub struct TralStats {
     pub wake_events: u64,
 }
 
+/// Work attributed to one OSDI instance, including rejected and speculative trials.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TralArenaStats {
+    /// Native evaluations, including time probes and charge history repairs.
+    pub active_evals: u64,
+    /// Requests served by the instance's affine anchor.
+    pub latent_hits: u64,
+}
+
 /// Projection direction for a floating electrical network within one descriptor.
 #[derive(Debug)]
 pub(crate) struct Gauge {
@@ -184,7 +193,7 @@ impl Anchor {
             .map(|((&v, &f), &q)| [v, f, q])
             .collect();
         let mut charges = charge_slots.iter().peekable();
-        let mut terms = Vec::new();
+        let mut terms = Vec::with_capacity(static_slots.len());
         let mut intercept: Vec<_> = out.f.iter().zip(out.q).map(|(&f, &q)| [-f, -q]).collect();
         for &(k, static_slot) in static_slots {
             let charge_slot = charges.next_if(|&&(j, _)| j == k).map(|&(_, slot)| slot);

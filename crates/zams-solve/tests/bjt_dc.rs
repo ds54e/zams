@@ -650,14 +650,14 @@ fn ngspice47_base_conductance_follows_trb_when_rbm_is_omitted() -> Result<()> {
             close(c.jacobians(0., &x)?.0.get(b, b), gx, 1e-15);
         }
     }
-    // Even under high injection, omitted RBM follows scaled RB including AREA.
+    // Without TRM, omitted RBM follows scaled RB including AREA.
     let c = spice("* omitted rbm\n.temp 77\nQ1 c b 0 q 2\n.model q npn(rb=100 trb1=.01 irb=1p)")?;
     let mut x = c.initial();
     x[c.bjt_nodes(0)[1].0] = 0.8;
     let b = c.node("b").unwrap().0;
     close(c.jacobians(0., &x)?.0.get(b, b), 1. / 75., 1e-15);
 
-    // TRM cannot create a separate minimum when RBM is absent. At 77 C
+    // Without IRB or an explicit RBM, TRM has no effect. At 77 C
     // ngspice-47 reports GX = 1 / (100 * (1 + .002*50 + 5e-6*50^2)).
     let c = spice(
         "* hot base\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=100 trb1=.002 trb2=5e-6 trm1=.01)",
@@ -684,7 +684,7 @@ Q1 c b 0 qm 2
         let c = build(deck)?;
         let x = c.dc(0., &Backend::Sparse)?;
         let b = c.node("b").unwrap().0;
-        // With RBM omitted, even a nonzero TRM1 leaves GX = AREA / RB(T).
+        // With IRB and RBM omitted, a nonzero TRM1 leaves GX = AREA / RB(T).
         let rb = 100. * (1. - 0.002 * 50. + 5e-6 * 50. * 50.);
         close(c.jacobians(0., &x)?.0.get(b, b), 2. / rb, 1e-15);
     }
@@ -735,6 +735,49 @@ D2 x 0 dm
             if name == "vd" {
                 close(y.im, std::f64::consts::TAU * 1e-3 * y.re, 1e-12);
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn implicit_rbm_is_continuous_at_zero_trm() -> Result<()> {
+    let conductance = |trm: f64, workers| -> Result<f64> {
+        let c = spice(&format!(
+            "* hot base\n.temp 77\nQ1 c b 0 q 2\n.model q npn(rb=100 trb1=.01 irb=1p trm1={trm})"
+        ))?;
+        c.set_osdi_workers(workers);
+        let mut x = c.initial();
+        x[c.bjt_nodes(0)[1].0] = 0.8;
+        let b = c.node("b").unwrap().0;
+        Ok(c.jacobians(0., &x)?.0.get(b, b))
+    };
+    let zero = conductance(0., 1)?;
+    close(zero, 1. / 75., 1e-15);
+    for trm in [0., 1e-20, -1e-20] {
+        let gx = conductance(trm, 1)?;
+        close(gx, zero, 1e-15);
+        assert_eq!(gx.to_bits(), conductance(trm, 20)?.to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn irb_scales_implicit_minimum_base_resistance_with_trm() -> Result<()> {
+    // ngspice-47 @q1[gx], 100 uA base current at TNOM + 50 C.
+    for (trm, gx) in [(0.01, 6.666818e-3), (-0.01, 1.999864e-2)] {
+        let deck = format!("* hot base\n.temp 77\nVc c 0 1\nIb 0 b 100u\nQ1 c b 0 q\n.model q npn(rb=100 irb=1p trm1={trm})");
+        for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+            let c = build(&deck)?;
+            let b = c.node("b").unwrap().0;
+            let run = |workers| -> Result<f64> {
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &Backend::Auto)?;
+                Ok(c.jacobians(0., &x)?.0.get(b, b))
+            };
+            let actual = run(1)?;
+            close(actual, gx, gx * 2e-5);
+            assert_eq!(actual.to_bits(), run(20)?.to_bits());
         }
     }
     Ok(())

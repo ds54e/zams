@@ -43,17 +43,17 @@ use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use zams_cli::env_compat::{self, osdi_dir};
 use zams_cli::numeric::integer;
-use zams_cli::quote_json as quoted;
+use zams_cli::{quote_json as quoted, JSON_V1_PREFIX};
 use zams_solve::adjoint::AdjointTape;
 use zams_solve::{parse_spice_str, Config, Method, Node, Simulator, Source, SpiceDeck, GROUND};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;
 const FC: f64 = 1e-15;
 const PS: f64 = 1e-12;
 const UPSET_HELP: &str = "\
@@ -196,7 +196,18 @@ fn parse_flags_with(
                 .filter(|s| !s.is_empty() && !s.starts_with("--") && s != "-h")
                 .ok_or_else(|| format!("missing value for {flag}"))?
         };
-        if !collect_repeated(&flag, &value) && flags.insert(flag.clone(), value).is_some() {
+        if flag == "--osdi" {
+            let libraries = flags.entry(flag).or_insert_with(String::new);
+            for path in value.split(',').map(str::trim) {
+                if path.is_empty() {
+                    return Err("empty path in --osdi".into());
+                }
+                if !libraries.is_empty() {
+                    libraries.push(',');
+                }
+                libraries.push_str(path);
+            }
+        } else if !collect_repeated(&flag, &value) && flags.insert(flag.clone(), value).is_some() {
             return Err(format!("repeated option {flag}").into());
         }
     }
@@ -421,35 +432,41 @@ fn spice_spelling(name: &str) -> String {
 }
 
 // A literal dot can occur in any component, including an instance name.
-// Never guess between two paths that have the same printed spelling.
+// Canonical paths take precedence. Only use a printed spelling if it
+// identifies one path and no exact match exists anywhere in the deck.
 fn spice_name<'a>(
     names: impl Iterator<Item = &'a String>,
     requested: &str,
 ) -> Result<Option<&'a str>> {
     let requested = requested.to_ascii_lowercase();
     let mut found = None;
+    let mut ambiguous = false;
     for name in names {
-        if name != &requested {
-            if !name.contains('%') {
-                continue;
-            }
-            // A card inside a subcircuit has a canonical parent prefix
-            // followed by a relative path. Any component of that path can
-            // still use its literal spelling, including instance names.
-            let suffix = name
-                .split_inclusive('.')
-                .try_fold(requested.as_str(), |rest, part| {
-                    rest.strip_prefix(part)
-                        .or_else(|| rest.strip_prefix(&spice_spelling(part)))
-                });
-            if suffix != Some("") {
-                continue;
-            }
+        if name == &requested {
+            return Ok(Some(name));
         }
-        if found.is_some_and(|other| other != name.as_str()) {
-            return Err(format!("ambiguous SPICE name {requested}, escape literal dots with %2e and percent with %25").into());
+        if ambiguous || !name.contains('%') {
+            continue;
         }
-        found = Some(name.as_str());
+        // A card inside a subcircuit has a canonical parent prefix
+        // followed by a relative path. Any component of that path can
+        // still use its literal spelling, including instance names.
+        let suffix = name
+            .split_inclusive('.')
+            .try_fold(requested.as_str(), |rest, part| {
+                rest.strip_prefix(part)
+                    .or_else(|| rest.strip_prefix(&spice_spelling(part)))
+            });
+        if suffix == Some("") {
+            ambiguous = found.is_some_and(|other| other != name.as_str());
+            found = Some(name.as_str());
+        }
+    }
+    if ambiguous {
+        return Err(format!(
+            "ambiguous SPICE name {requested}, escape literal dots with %2e and percent with %25"
+        )
+        .into());
     }
     Ok(found)
 }
@@ -1104,6 +1121,32 @@ fn run() -> Result<()> {
     }
 }
 
+// A CLI process runs one command. Reserve stdout for the result writer
+// before any worker can load a native model.
+// OSDI display callbacks (and native stdio at process exit) then go to stderr.
+#[cfg(unix)]
+fn result_output() -> io::Result<std::fs::File> {
+    use std::io::Write as _;
+    use std::os::fd::{AsFd, AsRawFd};
+    unsafe extern "C" {
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+    }
+    let stdout = io::stdout();
+    stdout.lock().flush()?;
+    let result = stdout.as_fd().try_clone_to_owned()?;
+    // SAFETY: both descriptors are live standard streams. dup2 atomically
+    // replaces fd 1 while the owned duplicate keeps the result stream open.
+    if unsafe { dup2(io::stderr().as_raw_fd(), stdout.as_raw_fd()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result.into())
+}
+
+#[cfg(not(unix))]
+fn result_output() -> io::Result<io::Stdout> {
+    Ok(io::stdout())
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -1117,6 +1160,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multi_osdi_flags_preserve_order_and_reject_empty_paths() -> Result<()> {
+        let parse =
+            |args: &[&str]| parse_flags(args.iter().map(|s| s.to_string()), &["--osdi", "--probe"]);
+        let flags = parse(&["--osdi", "z, a b", "--probe", "v(out)", "--osdi", "c,d"])?.unwrap();
+        assert_eq!(flags["--osdi"], "z,a b,c,d");
+        for bad in [",a", "b,", "a, ,c", "a,,b"] {
+            assert!(parse(&["--osdi", "first", "--osdi", bad]).is_err());
+        }
+        assert!(parse(&["--probe", "x", "--probe", "y"]).is_err());
+        Ok(())
+    }
+
     fn options(extra: &[&str]) -> Result<Options> {
         let args = [
             "--netlist",

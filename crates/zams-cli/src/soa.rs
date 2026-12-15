@@ -1,21 +1,7 @@
-use crate::deck::{load_deck, LoadedDeck, Probe};
+use crate::deck::load_deck;
 use crate::{number, parse_flags_with, quoted, Result};
 use std::path::Path;
-use zams_solve::{Circuit, Node, SoaPeak, GROUND};
-
-fn terminals(deck: &LoadedDeck, label: &str, c: &Circuit) -> Result<(Node, Node)> {
-    let label = label.to_ascii_lowercase();
-    let node = |s: &str| deck.resolve(&Probe::Voltage(s.trim().into()), c);
-    if let Some((p, n)) = label
-        .strip_prefix("v(")
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| s.split_once(','))
-    {
-        Ok((node(p)?, node(n)?))
-    } else {
-        Ok((deck.resolve(&Probe::parse(&label)?, c)?, GROUND))
-    }
-}
+use zams_solve::SoaPeak;
 
 pub(super) struct Monitor {
     probe: String,
@@ -107,7 +93,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
     let c = deck.circuit()?;
     let pairs = monitors
         .iter()
-        .map(|m| terminals(&deck, &m.probe, &c))
+        .map(|m| deck.resolve_pair(&m.probe, &c))
         .collect::<Result<Vec<_>>>()?;
     let resistances = deck.resistances(&c)?;
     let mut sim = resistances.start(c, deck.transient_config()?, vec![])?;

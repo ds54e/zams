@@ -51,17 +51,43 @@ impl ConstantPencil {
         }
     }
 
-    pub(super) fn solve(&self, hz: f64, rhs: &mut [Z]) -> Result<()> {
+    pub(super) fn reactive(&self) -> bool {
+        (0..self.c.dim()).any(|i| self.c.row(i).iter().any(|&(_, c)| c != 0.))
+    }
+
+    fn factor(&self, hz: f64, mut record_c: impl FnMut(f64)) -> Result<ComplexGpLu> {
         // The transient flow stamp reserves the full G + sC pattern.
         let pattern = CscPattern::from_matrix(&self.g)?.pattern;
         let mut values = Vec::with_capacity(pattern.row_idx.len());
         for (j, col) in pattern.col_ptr.windows(2).enumerate() {
             for &i in &pattern.row_idx[col[0]..col[1]] {
-                values.push(Z::new(self.g.get(i, j), (self.c.get(i, j) * hz) * TAU));
+                let c = self.c.get(i, j);
+                record_c(c);
+                values.push(Z::new(self.g.get(i, j), (c * hz) * TAU));
             }
         }
         let mut lu = ComplexGpLu::analyze(&pattern)?;
         lu.factor(&values)?;
+        Ok(lu)
+    }
+
+    pub(super) fn noise_adjoint(
+        &self,
+        hz: f64,
+        probe: Node,
+    ) -> Result<Vec<crate::complex::ComplexSum>> {
+        let mut selector = vec![Z::default(); self.g.dim()];
+        selector[probe.0].re = 1.;
+        let mut tails = Vec::new();
+        let lu = self.factor(hz, |c| {
+            tails.push(Z::new(0., crate::complex::product_tail(c, hz, TAU)))
+        })?;
+        lu.noise_factor(tails.into_iter())
+            .refined_adjoint(&selector, &mut vec![Z::default(); selector.len()])
+    }
+
+    pub(super) fn solve(&self, hz: f64, rhs: &mut [Z]) -> Result<()> {
+        let lu = self.factor(hz, |_| {})?;
         lu.solve(rhs, &mut vec![Z::default(); rhs.len()]);
         if rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite constant-pencil PAC response"));
@@ -166,7 +192,7 @@ impl ShootingMesh {
             let mut current = vec![Z::default(); dim];
             current[node.0] = one;
             let pair = [node, branch];
-            let (readouts, v_index, i_index) = if self.constant_pencil.is_some() {
+            let (readouts, v_index, i_index) = if self.pac_pencil().is_some() {
                 (unknowns.as_slice(), node.0, branch.0)
             } else {
                 (pair.as_slice(), 0, 1)
@@ -175,7 +201,7 @@ impl ShootingMesh {
             let vshort = x[v_index].sideband;
             let ib = x[i_index].sideband;
             let mut port_current = if at_p { one - ib } else { one + ib };
-            if let Some(pencil) = &self.constant_pencil {
+            if let Some(pencil) = self.pac_pencil() {
                 port_current = pencil.port_current(hz, node, branch, &x, port_current);
             }
             let (ib_p, ib_n) = if at_p {

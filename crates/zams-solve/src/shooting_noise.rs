@@ -1,38 +1,89 @@
 //! Projection of independent stationary processes onto discrete shooting adjoints.
 use super::*;
+use crate::complex::ComplexSum;
 use crate::{Circuit, HbPhaseNoisePoint, PowerLaw};
 
 #[derive(Clone, Copy)]
-enum Drive {
+enum Drive<'a> {
+    Harmonic(&'a [ComplexSum], f64),
     Constant,
     Tr,
     End,
 }
 
-impl Drive {
+impl Drive<'_> {
     // Each source can inject into several residual rows coherently.
-    fn gain(self, circuit: &Circuit, source: &NoiseSource, weights: &[DriveWeights]) -> Complex64 {
-        let row_gain = self.row_gain(weights);
-        let mut gain = Complex64::default();
+    fn gain(self, circuit: &Circuit, source: &NoiseSource, weights: &[DriveWeights]) -> ComplexSum {
+        let mut gain = ComplexSum::default();
         for &(node, weight) in &source.rows {
-            gain += row_gain(circuit.residual_row(node)) * weight;
+            let g = self.weight(weights, circuit.residual_row(node));
+            gain.add_scaled(g, Complex64::new(weight, 0.));
         }
         gain
     }
 
-    fn row_gain(self, weights: &[DriveWeights]) -> impl Fn(Node) -> Complex64 + '_ {
-        move |row| {
-            let component = |w: &DriveWeights| {
-                let end = crate::voltage(&w.end, row);
-                let tr = w.tr.get(row.0).copied().unwrap_or_default();
-                match self {
-                    Self::Constant => end + 2. * tr,
-                    Self::Tr => tr,
-                    Self::End => end,
-                }
-            };
-            Complex64::new(component(&weights[0]), weights.get(1).map_or(0., component))
+    fn weight(self, weights: &[DriveWeights], row: Node) -> ComplexSum {
+        let select: fn(f64, f64) -> f64 = match self {
+            Self::Harmonic(h, _) => return h.get(row.0).copied().unwrap_or_default(),
+            Self::Constant => |end, tr| end + 2. * tr,
+            Self::Tr => |_, tr| tr,
+            Self::End => |end, _| end,
+        };
+        let component = |w: &DriveWeights| {
+            select(
+                crate::voltage(&w.end, row),
+                w.tr.get(row.0).copied().unwrap_or_default(),
+            )
+        };
+        Complex64::new(component(&weights[0]), weights.get(1).map_or(0., component)).into()
+    }
+}
+
+// A TR-BDF2 endpoint is also the next step's left evaluation. These
+// contributions drive the same sample, including across the period seam.
+#[derive(Default)]
+struct WhiteNode {
+    width: f64,
+    gain: Vec<Complex64>,
+}
+
+impl WhiteNode {
+    fn save(&mut self, width: f64, dim: usize, gain: impl Fn(Node) -> Complex64) {
+        self.width = width;
+        self.gain.clear();
+        self.gain.extend((0..dim).map(|i| gain(Node(i))));
+    }
+}
+
+struct WhiteSample<'a> {
+    drive: Drive<'a>,
+    width: f64,
+    shared: Option<&'a WhiteNode>,
+}
+
+impl WhiteSample<'_> {
+    fn power(
+        &self,
+        circuit: &Circuit,
+        source: &NoiseSource,
+        weights: &[DriveWeights],
+        period: f64,
+        psd: f64,
+    ) -> f64 {
+        let mut gain = self.drive.gain(circuit, source, weights);
+        if let Drive::Harmonic(_, fraction) = self.drive {
+            return fraction * psd * gain.value().norm2();
         }
+        let mut width = self.width;
+        if let Some(node) = self.shared {
+            width += node.width;
+            for &(row, weight) in &source.rows {
+                if let Some(g) = node.gain.get(circuit.residual_row(row).0) {
+                    gain.add_product(*g, Complex64::new(weight, 0.));
+                }
+            }
+        }
+        (period / width) * psd * gain.value().norm2()
     }
 }
 
@@ -48,7 +99,12 @@ pub(super) struct Projection<'a> {
     start: f64,
     max_step: f64,
     white: f64,
-    times: Vec<f64>,
+    pub(super) harmonic: Option<Vec<ComplexSum>>,
+    seam_phase: Option<Complex64>,
+    next: WhiteNode,
+    seam: WhiteNode,
+    // Stage adjoints already include their widths. Harmonic gains use h/T.
+    times: Vec<(f64, f64)>,
     traces: Vec<Trace>,
     pairs: Vec<Vec<crate::noise::PairGain>>,
 }
@@ -61,10 +117,18 @@ impl<'a> Projection<'a> {
             start,
             max_step: 0.,
             white: 0.,
+            harmonic: None,
+            seam_phase: None,
+            next: WhiteNode::default(),
+            seam: WhiteNode::default(),
             times: Vec::new(),
             traces: Vec::new(),
             pairs: Vec::new(),
         }
+    }
+
+    pub(super) fn share_endpoints(&mut self, hz: f64) {
+        self.seam_phase = Some(phase(hz, self.period));
     }
 
     // One real adjoint for timing, real and imaginary adjoints for forced noise.
@@ -83,9 +147,11 @@ impl<'a> Projection<'a> {
         let dim = first.len();
         let mut initialize = self.max_step == 0.;
         self.max_step = self.max_step.max(h);
-        // White noise is an interval average. Spectral drives need the extra
-        // evaluations. For BE its sole drive is at the right endpoint.
-        let mut sample = |t, bias: &[f64], drive: Option<Drive>, white: bool| -> Result<bool> {
+        let mut sample = |t,
+                          bias: &[f64],
+                          drive: Option<Drive>,
+                          white: Option<WhiteSample<'_>>|
+         -> Result<bool> {
             let mut index = 0;
             let mut pair_index = 0;
             for source in sources(t, bias)? {
@@ -95,7 +161,7 @@ impl<'a> Projection<'a> {
                     }
                     if let Some(drive) = drive {
                         let gains = crate::noise::PairGain::new(pair, |r| {
-                            drive.row_gain(weights)(self.circuit.noise_tape_row(r))
+                            drive.weight(weights, self.circuit.noise_tape_row(r))
                         });
                         self.pairs
                             .get_mut(pair_index)
@@ -126,16 +192,15 @@ impl<'a> Projection<'a> {
                         })
                         .ok_or_else(|| error("inconsistent shooting 1/f sources"))?;
                     if let Some(drive) = drive {
-                        trace
-                            .gains
-                            .push(drive.gain(self.circuit, &source, weights) * law.pwr.sqrt());
+                        trace.gains.push(
+                            drive.gain(self.circuit, &source, weights).value() * law.pwr.sqrt(),
+                        );
                     }
                     index += 1;
                 } else {
                     let psd = source.white_density(dim)?;
-                    if white {
-                        let gain = Drive::Constant.gain(self.circuit, &source, weights);
-                        self.white += (self.period / h) * psd * gain.norm2();
+                    if let Some(w) = &white {
+                        self.white += w.power(self.circuit, &source, weights, self.period, psd);
                     }
                 }
             }
@@ -143,20 +208,102 @@ impl<'a> Projection<'a> {
                 return Err(error("inconsistent shooting spectral source count"));
             }
             index += pair_index;
-            if index != 0 && drive.is_some() {
-                self.times.push(t - self.start);
+            if let Some(drive) = drive.filter(|_| index != 0) {
+                let weight = match drive {
+                    Drive::Harmonic(_, fraction) => fraction,
+                    _ => 1.,
+                };
+                self.times.push((t - self.start, weight));
             }
             initialize = false;
             Ok(index != 0)
         };
-        let tr = step.middle.as_ref().map(|_| Drive::Tr);
-        if sample(middle, &step.bias, tr, true)? {
-            sample(step.end, &step.state, Some(Drive::End), false)?;
-            if tr.is_some() {
-                sample(step.start, first, tr, false)?;
+        let w = DenseStep::TR_WEIGHT;
+        if let Some(adjoint) = &self.harmonic {
+            // The transfer is already demodulated. Each interval contributes
+            // its own share of the endpoint width, even across the seam.
+            let mut node = |t, bias: &[f64], width| {
+                let drive = Drive::Harmonic(adjoint, width / self.period);
+                sample(
+                    t,
+                    bias,
+                    Some(drive),
+                    Some(WhiteSample {
+                        drive,
+                        width,
+                        shared: None,
+                    }),
+                )
+            };
+            if step.middle.is_some() {
+                node(middle, &step.bias, w * h)?;
+                node(step.end, &step.state, (1. - 2. * w) * h)?;
+                node(step.start, first, w * h)?;
+            } else {
+                node(step.end, &step.state, h)?;
             }
+            return Ok(());
+        }
+        let tr = step.middle.as_ref().map(|_| Drive::Tr);
+        let seam_phase = self.seam_phase.filter(|_| tr.is_some());
+        let (mid, end, left) = if let Some(z) = seam_phase {
+            // Divide each squared adjoint gain by its quadrature width. In
+            // reverse order the following step's left gain is already known,
+            // except at the seam, where we rotate the last gain to time zero.
+            let right = (1. - 2. * w) * h;
+            if self.next.gain.is_empty() {
+                self.seam.save(right, dim, |row| {
+                    z * Drive::End.weight(weights, row).value()
+                });
+            }
+            let mid = WhiteSample {
+                drive: Drive::Tr,
+                width: w * h,
+                shared: None,
+            };
+            let end = (!self.next.gain.is_empty()).then_some(WhiteSample {
+                drive: Drive::End,
+                width: right,
+                shared: Some(&self.next),
+            });
+            let left = (step.start == self.start).then_some(WhiteSample {
+                drive: Drive::Tr,
+                width: w * h,
+                shared: Some(&self.seam),
+            });
+            (mid, end, left)
+        } else {
+            (
+                WhiteSample {
+                    drive: Drive::Constant,
+                    width: h,
+                    shared: None,
+                },
+                None,
+                None,
+            )
+        };
+        let spectral = sample(middle, &step.bias, tr, Some(mid))?;
+        if spectral || end.is_some() {
+            sample(step.end, &step.state, Some(Drive::End), end)?;
+        }
+        if (spectral && tr.is_some()) || left.is_some() {
+            sample(step.start, first, tr, left)?;
+        }
+        if seam_phase.is_some() {
+            self.next
+                .save(w * h, dim, |row| Drive::Tr.weight(weights, row).value());
         }
         Ok(())
+    }
+
+    pub(super) fn output_power(&self, hz: f64) -> Result<f64> {
+        let (thermal, flicker) = self.fold(hz, hz)?;
+        let power = thermal + flicker;
+        if !power.is_finite() {
+            return Err(error("non-finite PNoise spectrum"));
+        }
+        Ok(power)
     }
 
     // The forced adjoint includes output demodulation, so inject at f+k/T.
@@ -176,43 +323,77 @@ impl<'a> Projection<'a> {
         let center = -demod_hz * self.period;
         let lo = (center - nyquist).floor() as i64;
         let hi = (center + nyquist).ceil() as i64;
+        // Harmonic weights are already normalized by T. Accumulate
+        // in mesh order, before applying the sideband phase.
+        let period_mean = |sample: &dyn Fn(usize) -> Complex64| {
+            let mut mean = ComplexSum::default();
+            for (j, &(_, weight)) in self.times.iter().enumerate() {
+                mean.add_product(sample(j), Complex64::new(weight, 0.));
+            }
+            mean.value()
+        };
+        // Trace gains are fixed, while drain/gate gains depend on signed frequency.
+        let trace_means = self.harmonic.as_ref().map(|_| {
+            self.traces
+                .iter()
+                .map(|trace| period_mean(&|j| trace.gains[j]))
+                .collect::<Vec<_>>()
+        });
         let mut power = 0.;
-        let mut gains = vec![Complex64::default(); self.traces.len()];
+        let mut phases = Vec::with_capacity(self.times.len());
         for k in lo..=hi {
             let shift = k as f64 * f0;
             let drive = demod_hz + shift;
             if drive.abs() * self.max_step >= 0.5 {
                 continue;
             }
+            // The constant-pencil transfer has no readout phase left.
+            let drive = if self.harmonic.is_some() {
+                shift
+            } else {
+                drive
+            };
+            // The period mean integrates to zero at nonzero harmonics.
+            // Subtract it first to prevent leakage on a clipped mesh.
+            let remove_dc = self.harmonic.is_some() && k != 0;
+            phases.clear();
+            phases.extend(
+                self.times
+                    .iter()
+                    .map(|&(t, weight)| phase(drive, t) * weight),
+            );
+            let project = |sample: &dyn Fn(usize) -> Complex64, mean: Option<Complex64>| {
+                let dc = if remove_dc {
+                    mean.unwrap_or_else(|| period_mean(sample))
+                } else {
+                    Complex64::default()
+                };
+                let mut sum = ComplexSum::default();
+                for (j, &z) in phases.iter().enumerate() {
+                    sum.add_product(sample(j) - dc, z);
+                }
+                sum.value()
+            };
             let f = (hz + shift).abs();
             for pair in &self.pairs {
-                let gain = pair
-                    .iter()
-                    .zip(&self.times)
-                    .fold(Complex64::default(), |sum, (p, &t)| {
-                        sum + p.at(hz + shift) * phase(drive, t)
-                    });
-                thermal += gain.norm2();
+                thermal += project(&|j| pair[j].at(hz + shift), None).norm2();
             }
-            if self.traces.is_empty() {
-                continue;
-            }
-            if f == 0. || !f.is_finite() {
-                return Err(error("singular shooting 1/f sideband frequency"));
-            }
-            gains.fill(Complex64::default());
-            for (j, &t) in self.times.iter().enumerate() {
-                let z = phase(drive, t);
-                for (gain, trace) in gains.iter_mut().zip(&self.traces) {
-                    *gain += trace.gains[j] * z;
-                }
-            }
-            for (gain, trace) in gains.iter().zip(&self.traces) {
+            for (i, trace) in self.traces.iter().enumerate() {
+                let gain = if let Some(means) = &trace_means {
+                    project(&|j| trace.gains[j], Some(means[i]))
+                } else {
+                    // Preserve the discrete stage sum and its rounding order.
+                    trace
+                        .gains
+                        .iter()
+                        .zip(&phases)
+                        .fold(Complex64::default(), |sum, (&g, &z)| sum + g * z)
+                };
                 power += PowerLaw {
                     pwr: gain.norm2(),
                     exp: trace.exp,
                 }
-                .density(f);
+                .density(f)?;
             }
         }
         Ok((thermal, power))
@@ -253,5 +434,91 @@ impl AutonomousOrbit {
             flicker_phase_psd,
             l_dbc_per_hz: 10. * (phase_psd * 0.5).log10(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitBuilder, Config};
+
+    fn clipped_mesh_noise(source: impl Fn(Node, f64) -> NoiseSource) -> Result<f64> {
+        let run = |osdi_workers| {
+            let mut b = CircuitBuilder::new();
+            let out = b.node("out");
+            b.resistor(out, GROUND, 1.);
+            b.capacitor(out, GROUND, 1. / TAU);
+            let sim = Simulator::new(
+                b.build()?,
+                Config {
+                    method: Method::BackwardEuler,
+                    osdi_workers,
+                    initial_step: 0.375,
+                    max_step: 0.375,
+                    adaptive: false,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1.,
+                    max_newton: 3,
+                    atol: 1e-10,
+                    rtol: 1e-8,
+                },
+            )?;
+            orbit.pnoise(0.25, out, NoiseReadout::TimeAverage, |t, _| {
+                Ok(vec![source(out, if t == 1. { 5. } else { 1. })])
+            })
+        };
+        let power = run(1)?;
+        assert_eq!(power.to_bits(), run(20)?.to_bits());
+        // Undo the common RC transfer at the output frequency.
+        Ok(power * (1. + 0.25_f64.powi(2)))
+    }
+
+    fn sideband_power() -> f64 {
+        // Endpoint weights (3/8, 3/8, 1/4) give mean 2, so the centered
+        // amplitudes are (-1, -1, 3). Only k = ±1 pass Nyquist besides DC.
+        (Complex64::new(0.75, 0.) - (phase(1., 0.375) + phase(1., 0.75)) * 0.375).norm2()
+    }
+
+    #[test]
+    fn flicker_subtracts_weighted_mean_only_at_nonzero_harmonics() -> Result<()> {
+        let actual = clipped_mesh_noise(|out, a| {
+            NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::Flicker(PowerLaw {
+                    pwr: a * a,
+                    exp: 1.,
+                }),
+            )
+        })?;
+        let expected = 4. / 0.25 + sideband_power() * (1. / 0.75 + 1. / 1.25);
+        assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        Ok(())
+    }
+
+    #[test]
+    fn drain_gate_subtracts_weighted_mean_at_each_sideband_frequency() -> Result<()> {
+        let actual = clipped_mesh_noise(|out, a| NoiseSource {
+            rows: vec![],
+            spectrum: NoiseSpectrum::DrainGate(zams_osdi::DrainGate {
+                drain: out.0 as u32,
+                gate: out.0 as u32,
+                source: zams_osdi::abi::GROUND,
+                drain_amplitude: a,
+                gate_amplitude: a,
+                tau: 1. / TAU,
+            }),
+        })?;
+        let density = |f: f64| 1. + f * f / (1. + f * f);
+        let expected = 4. * density(0.25) + sideband_power() * (density(-0.75) + density(1.25));
+        assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        Ok(())
     }
 }

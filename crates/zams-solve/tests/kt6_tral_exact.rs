@@ -1280,3 +1280,47 @@ fn portable_checkpoint_psp100() -> Result<()> {
     assert_eq!(run(1)?, run(20)?);
     Ok(())
 }
+
+#[test]
+fn psp_inverter_uses_chord_checks_and_replays_the_edge() -> Result<()> {
+    if osdi_dir::configured_dir().is_none() && !osdi_dir::osdi_dir().exists() {
+        return Ok(());
+    }
+    let d = deck("psp103_inv_tran");
+    let run = |workers| -> Result<_> {
+        let c = unsafe { d.build_circuit()? };
+        let out = c.node("out").unwrap();
+        let mut config = d.transient_config()?;
+        config.max_step = 0.25e-12;
+        config.osdi_workers = workers;
+        config.tral = Some(TralConfig::default());
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        sim.advance(90e-12)?;
+        assert!(sim.voltage(out) > 1.1);
+        assert!(sim.tral_stats().latent_hits > 0);
+        let saved = sim.snapshot()?;
+        let edge = |s: &mut Simulator| -> Result<_> {
+            let before = s.circuit.newton_timing();
+            let mut bits = Vec::new();
+            while s.time < 250e-12 {
+                let (step, _) = s.step(250e-12)?;
+                bits.push(step.end.to_bits());
+                bits.extend(
+                    step.last
+                        .iter()
+                        .chain(s.accepted_charge())
+                        .map(|v| v.to_bits()),
+                );
+            }
+            assert!(s.voltage(out) < 0.1);
+            assert!(s.circuit.newton_timing().chord_solves > before.chord_solves);
+            Ok(bits)
+        };
+        let bits = edge(&mut sim)?;
+        sim.restore(&saved)?;
+        assert!(bits == edge(&mut sim)?);
+        Ok(bits)
+    };
+    assert!(run(1)? == run(20)?);
+    Ok(())
+}

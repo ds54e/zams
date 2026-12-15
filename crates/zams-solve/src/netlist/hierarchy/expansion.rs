@@ -88,14 +88,15 @@ impl SubcktTemplate {
                 } else {
                     let slot = index(t.terminals.len())?;
                     slots.insert(name.clone(), slot);
+                    // Match Scope::terminal, retaining the slot for replay on each call.
                     let terminal = if name == "0" || name == "gnd" {
                         Terminal::Global("0".into())
-                    } else if globals.contains(name) {
-                        Terminal::Global(name.clone())
                     } else if scope.ports.contains_key(name) {
                         let binding = index(t.ports.len())?;
                         t.ports.push(name.clone());
                         Terminal::Port(binding)
+                    } else if globals.contains(name) {
+                        Terminal::Global(name.clone())
                     } else {
                         Terminal::Local(name.clone())
                     };

@@ -118,6 +118,49 @@ mod tests {
     use crate::{linear::Backend, parse_netlist, Result};
 
     #[test]
+    fn mos1_rejects_negative_cold_junction_capacitance() -> Result<()> {
+        let deck = |temp: i32, pb: f64| {
+            parse_netlist(&format!(
+                "simulator lang=spectre
+                 opts options temp={temp} tnom=27
+                 model dut mos1 cj=1p pb={pb} mj=0.5 cox=0 cgdo=0 cgso=0 cgbo=0
+                 M1 (d 0 s 0) dut
+                 simulator lang=spice
+                 Vd d 0 0.5 ac 1
+                 Vs s 0 0"
+            ))
+        };
+        // The nominal CJ is positive, but the temperature factor is negative.
+        deck(27, 0.1)?;
+        let err = deck(-40, 0.1).expect_err("negative scaled CJ must fail at build");
+        assert!(
+            err.to_string().contains("MOS1 junction capacitance"),
+            "{err}"
+        );
+
+        let c = deck(-40, 0.8)?;
+        let frequencies: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e3).collect();
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            let d = c.node("d").unwrap().0;
+            let s = c.node("s").unwrap().0;
+            let cap = c.ac_jacobians(0., &x)?.1;
+            let q = c.charges(&x)?;
+            assert!(cap.get(d, d) > 0. && cap.get(s, s) > 0. && q[d] > 0.);
+            let junctions = [cap.get(d, d), cap.get(s, s), q[d], q[s]].map(f64::to_bits);
+            let sweep = c.map_ac_frequencies(&frequencies, None, workers, &Backend::Auto, |p| {
+                p.x.iter()
+                    .map(|z| (z.re.to_bits(), z.im.to_bits()))
+                    .collect::<Vec<_>>()
+            })?;
+            Ok((junctions, sweep))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn spectre_mos1_local_tnom_defaults_only_the_declared_model() -> Result<()> {
         let c = parse_netlist(
             "simulator lang=spectre

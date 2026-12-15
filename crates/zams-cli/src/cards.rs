@@ -1,28 +1,74 @@
 //! Expand file-relative SPICE includes and selected library sections.
+mod control;
 use crate::Result;
+pub(crate) use control::{ControlBlock, ControlState};
 use std::{
-    collections::BTreeSet,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use zams_solve::{SourceLine, SpiceLine};
+
+pub(crate) type IncludeTarget = (PathBuf, Option<String>);
+pub(crate) type IncludeSite = (Arc<Path>, usize);
+pub(crate) type IncludePaths = BTreeMap<IncludeSite, Vec<IncludeTarget>>;
+
+// Only the active suffix starting at the repeated target forms the cycle.
+// Keep enough of each path to distinguish identically named files.
+pub(crate) fn include_cycle(stack: &[IncludeTarget], next: &IncludeTarget) -> Option<String> {
+    let start = stack.iter().position(|key| key == next)?;
+    let cycle = &stack[start..];
+    let base = next
+        .0
+        .ancestors()
+        .skip(1)
+        .find(|dir| cycle.iter().all(|(path, _)| path.starts_with(dir)));
+    let trace = cycle
+        .iter()
+        .chain([next])
+        .map(|(path, section)| {
+            let name = base
+                .and_then(|dir| path.strip_prefix(dir).ok())
+                .unwrap_or(path)
+                .display();
+            match section {
+                Some(section) => format!("{name}[{section}]"),
+                None => name.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    Some(format!("cyclic include or .lib: {trace}"))
+}
 
 #[derive(Default)]
 pub struct Cards {
     pub rows: Option<crate::rows::RowAxis>,
     pub analysis: Option<String>,
+    // A lowered sweep already supplies the selected top-level DC analysis.
+    pub dc_replaced: bool,
     pub periodic_stb: bool,
+    pub sampled_source: Option<String>,
+    pub hb_spectrum: bool,
     pub mismatch: crate::spectre::MatchCard,
     pub meter_native_lines: bool,
     pub waves: crate::spectre::pwl::Files,
     pub title: String,
-    pub statistics: Option<std::sync::Arc<crate::spectre::statistics::Statistics>>,
+    pub statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
     pub spectre: Vec<crate::spectre::Template>,
     pub lines: Vec<SpiceLine>,
+    pub(crate) mixed_functions: bool,
+    pub(crate) control: ControlState,
     pub(crate) control_blocks: Vec<std::ops::Range<usize>>,
     pub control_runs: Vec<Vec<SpiceLine>>,
     pub has_control_output: bool,
     pub inputs: BTreeSet<PathBuf>,
+    // A deferred directive may select a file already loaded at the top level.
+    pub(crate) preloaded: CardCache,
+    // Only cached includes need the path to each nested, deferred directive.
+    pub(crate) include_paths: Option<IncludePaths>,
 }
 
 // A control measurement reads the most recent transient plot. Keep ordinary
@@ -79,15 +125,50 @@ fn file_arg(s: &str) -> Result<(&str, &str)> {
     }
 }
 
-// Foundry decks often annotate the corner selector and its .endl. Strip
-// comments before classifying a .lib as a definition or an inclusion.
-fn physical_card(raw: &str) -> &str {
+// Strip comments before folding continuations or classifying .lib cards.
+// A continuation inherits the dollar-comment rules of the original card.
+pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str {
     let raw = raw.trim();
-    if !raw.contains([';', '$']) {
+    // Discard the trailer before a backslash can continue the .end card.
+    if raw.starts_with('.') {
+        let cmd = split(raw).0;
+        if cmd.eq_ignore_ascii_case(".end") {
+            return cmd;
+        }
+    }
+    if !raw.contains([';', '$']) && !raw.contains("//") {
         return raw;
     }
-    let cmd = split(raw).0;
-    let file_card = is_include(cmd) || cmd.eq_ignore_ascii_case(".endl");
+    let (cmd, args) = if let Some(rest) = raw.strip_prefix('+') {
+        let (cmd, args) = split(previous.unwrap_or(""));
+        (
+            cmd,
+            if args.is_empty() {
+                rest.trim_start()
+            } else {
+                ""
+            },
+        )
+    } else {
+        split(raw)
+    };
+    // Doubled separators belong to an unquoted file argument. A
+    // one-argument .lib opens a section and has no file argument.
+    let (first, tail) = split(args);
+    let section = cmd.eq_ignore_ascii_case(".lib")
+        && (tail.is_empty() || tail.starts_with([';', '$']) || tail.starts_with("//"));
+    let path_end =
+        if is_include(cmd) && !section && !first.is_empty() && !first.starts_with(['\'', '"']) {
+            raw.len() - args.len() + first.len()
+        } else {
+            0
+        };
+    let dollar_comment = is_include(cmd)
+        || [
+            ".endl", ".ends", ".global", ".param", ".params", ".func", ".control", ".endc",
+        ]
+        .iter()
+        .any(|k| cmd.eq_ignore_ascii_case(k));
     let mut quote = None;
     for (i, c) in raw.char_indices() {
         if let Some(q) = quote {
@@ -97,10 +178,14 @@ fn physical_card(raw: &str) -> &str {
         } else if matches!(c, '\'' | '"') {
             quote = Some(c);
         } else if c == ';'
+            || (i >= path_end && raw[i..].starts_with("//"))
             || c == '$'
                 && (i == 0 || raw[..i].ends_with(char::is_whitespace))
                 // Preserve device parameters such as $mfactor and node names.
-                && (file_card || raw[i + 1..].starts_with(char::is_whitespace) || i + 1 == raw.len())
+                && (dollar_comment
+                    || raw[i + 1..].starts_with(char::is_whitespace)
+                    || i + 1 == raw.len()
+                    || is_bare_include(cmd, split(&raw[..i]).1))
         {
             return raw[..i].trim_end();
         }
@@ -122,57 +207,180 @@ pub fn split(s: &str) -> (&str, &str) {
         .unwrap_or((s, ""))
 }
 
-// Strip comments on each physical .global line before folding continuations.
-// A dollar within a node identifier is literal.
-pub(crate) fn global_line<'a>(text: &'a str, previous: Option<&str>) -> &'a str {
-    let card = if text.starts_with('+') {
-        previous.unwrap_or("")
+pub(crate) fn lowercase(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
     } else {
-        text
-    };
-    if !card
-        .split_whitespace()
-        .next()
-        .is_some_and(|cmd| cmd.eq_ignore_ascii_case(".global"))
-    {
-        return text;
+        Cow::Borrowed(s)
     }
-    let end = text
-        .char_indices()
-        .find(|&(i, c)| c == ';' || c == '$' && text[..i].ends_with(char::is_whitespace));
-    end.map_or(text, |(i, _)| text[..i].trim_end())
 }
 
-/// Translate analyses to ordinary cards. Output commands belong
-/// to ngspice's UI. Never execute them or silently discard simulation edits.
-pub(crate) fn control_card(cmd: &str, args: &str, dir: &Path) -> Result<Option<String>> {
-    let text = match cmd {
-        "op" | "dc" | "tf" | "xf" | "pz" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp"
-        | "hb" | "four" | "meas" | "measure" => format!(".{cmd} {args}"),
-        "fourier" => format!(".four {args}"),
-        "pre_osdi" => format!(
-            "pre_osdi {}",
-            dir.join(args.trim_matches(['\'', '"'])).display()
-        ),
-        "save" | "write" | "wrdata" | "plot" | "print" | "quit" | "run" | "echo" | "display"
-        | "remzerovec" | "linearize" | "rusage" => return Ok(None),
-        "set" if output_setting(args) => return Ok(None),
-        _ => return Err(format!("unsupported .control command: {cmd} {args}").into()),
-    };
-    Ok(Some(text))
+pub(crate) fn append_continuation(line: &mut String, rest: &str) {
+    let rest = rest.trim();
+    line.reserve(1 + rest.len());
+    line.push(' ');
+    line.push_str(rest);
 }
 
-fn output_setting(args: &str) -> bool {
-    let (key, value) = args.split_once('=').unwrap_or((args, ""));
-    match key.trim().to_ascii_lowercase().as_str() {
-        "numdgt" | "measdgt" => value.trim().parse::<u32>().is_ok(),
-        "filetype" => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "ascii" | "binary"
-        ),
-        "wr_singlescale" | "wr_vecnames" | "noaskquit" | "appendwrite" => value.is_empty(),
-        _ => false,
+#[derive(Default)]
+pub(crate) struct Subckts {
+    openings: Vec<(String, SourceLine)>,
+    pending: Option<usize>,
+}
+
+impl Subckts {
+    // The SPICE reader folds '+' lines in place. Wait for the whole
+    // logical card before reading the header or the optional .ends name.
+    fn flush(&mut self, lines: &[SpiceLine]) -> Result<()> {
+        if let Some(index) = self.pending.take() {
+            let line = &lines[index];
+            let (cmd, args) = split(&line.text);
+            self.boundary(cmd, args, line.source.as_ref().unwrap())?;
+        }
+        Ok(())
     }
+
+    pub(crate) fn boundary(&mut self, cmd: &str, args: &str, origin: &SourceLine) -> Result<()> {
+        if cmd.eq_ignore_ascii_case(".subckt") {
+            let name = crate::front::subckt_name(args);
+            if name.is_empty() {
+                return Err(format!("{origin}: missing subcircuit name").into());
+            }
+            self.openings.push((name.into(), origin.clone()));
+        } else if cmd.eq_ignore_ascii_case(".ends") {
+            let (name, opening) = self
+                .openings
+                .pop()
+                .ok_or_else(|| format!("{origin}: unmatched .ends"))?;
+            if !args.is_empty() && !args.eq_ignore_ascii_case(&name) {
+                return Err(format!(
+                    "{origin}: .ends {args} does not match .subckt {name} (opened at {opening})"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) -> Result<()> {
+        if let Some((name, opening)) = self.openings.last() {
+            return Err(format!("{opening}: unterminated .subckt {name} (missing .ends)").into());
+        }
+        Ok(())
+    }
+}
+
+// Output cards are advisory. Validate the complete logical card, including
+// continuations, without resolving names or selecting output columns.
+#[derive(Default)]
+pub(crate) struct OutputCard {
+    pending: Option<(SourceLine, &'static str)>,
+    args: String,
+}
+
+impl OutputCard {
+    pub(crate) fn start(
+        &mut self,
+        command: &str,
+        args: &str,
+        subckt_depth: usize,
+        source: impl FnOnce() -> SourceLine,
+    ) -> bool {
+        let directive = match command {
+            ".probe" => ".probe",
+            ".print" if subckt_depth == 0 => ".print",
+            ".save" if subckt_depth == 0 => ".save",
+            _ => return false,
+        };
+        self.pending = Some((source(), directive));
+        self.args.clear();
+        self.args.push_str(args);
+        true
+    }
+
+    pub(crate) fn continuation(&mut self, text: &str) -> Result<bool> {
+        if self.pending.is_some() {
+            if let Some(rest) = text.strip_prefix('+') {
+                append_continuation(&mut self.args, rest);
+                return Ok(true);
+            }
+            self.finish()?;
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        if let Some((source, directive)) = self.pending.take() {
+            let args = &self.args;
+            parse_output_card(directive, args)
+                .map_err(|e| format!("{source}: invalid {directive} {args:?}: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_output_card(directive: &str, args: &str) -> Result<HashSet<crate::measure::Signal>> {
+    use crate::measure::Signal;
+
+    let (first, rest) = split(args);
+    let keyword = lowercase(first);
+    let (analysis, probes) = match keyword.as_ref() {
+        "tran" | "ac" | "dc" | "op" | "noise" => (keyword.as_ref(), rest),
+        _ => ("", args),
+    };
+    let mut signals = HashSet::new();
+    // A bare .probe or .probe TRAN requests all outputs.
+    if probes.is_empty() {
+        if directive == ".probe" {
+            return Ok(signals);
+        }
+        return Err("expected at least one signal".into());
+    }
+    for group in crate::deck::probe::list(probes) {
+        if group.is_empty() {
+            return Err("empty probe between separators".into());
+        }
+        for label in crate::front::tokens(group)? {
+            // ngspice also accepts device parameters and built-in vectors.
+            // These advisory requests don't select columns in our output.
+            if label.eq_ignore_ascii_case("all")
+                || [
+                    "onoise_spectrum",
+                    "inoise_spectrum",
+                    "onoise_total",
+                    "inoise_total",
+                ]
+                .iter()
+                .any(|name| label.eq_ignore_ascii_case(name))
+                || label
+                    .strip_prefix('@')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.rsplit_once('['))
+                    .is_some_and(|(device, param)| {
+                        !device.is_empty() && !param.is_empty() && !label.contains(['(', ')'])
+                    })
+            {
+                continue;
+            }
+            if !Signal::supports(label, analysis) {
+                // .probe also permits simulator-specific outputs such as ALLI and IB(...).
+                if directive == ".probe" {
+                    continue;
+                }
+                return Err(format!(
+                    "unknown signal expression {label:?}, expected v(node), v(node,ref) or i(branch)"
+                )
+                .into());
+            }
+            signals.insert(Signal::parse(
+                label,
+                analysis,
+                &str::to_ascii_lowercase,
+                &str::to_ascii_lowercase,
+            )?);
+        }
+    }
+    Ok(signals)
 }
 
 /// Find a top-level scalar option and remove just its assignment from the card.
@@ -239,10 +447,19 @@ pub fn is_include(cmd: &str) -> bool {
         .iter()
         .any(|name| cmd.eq_ignore_ascii_case(name))
 }
+
+// Foundry files sometimes omit the dot. "include" is also a valid current
+// source name, so only a single quoted file argument disambiguates it.
+pub(crate) fn is_bare_include(cmd: &str, args: &str) -> bool {
+    cmd.eq_ignore_ascii_case("include")
+        && args.starts_with(['\'', '"'])
+        && matches!(file_arg(args), Ok((file, "")) if !file.is_empty())
+}
+
 fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
     let (cmd, args) = split(raw);
-    let cmd = cmd.to_ascii_lowercase();
-    let (file, tail) = if cmd == ".lib" || args.starts_with(['\'', '"']) {
+    let library = cmd.eq_ignore_ascii_case(".lib");
+    let (file, tail) = if library || args.starts_with(['\'', '"']) {
         file_arg(args)?
     } else {
         (args, "")
@@ -250,7 +467,7 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
     if file.is_empty() {
         return Err("empty include path".into());
     }
-    let section = if cmd == ".lib" {
+    let section = if library {
         Some(section_name(tail)?)
     } else if tail.is_empty() {
         None
@@ -259,6 +476,31 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
     };
     Ok((file, section))
 }
+// Both hierarchy readers expect PARAMS: as a separate field. Only split
+// the first assignment name, leaving pin names and expressions untouched.
+pub(super) fn normalize_params_marker(card: &mut String) -> bool {
+    let (cmd, args) = split(card);
+    if !(cmd.starts_with(['x', 'X']) || cmd.eq_ignore_ascii_case(".subckt")) || !args.contains(':')
+    {
+        return false;
+    }
+    let Ok(fields) = crate::front::comma_fields(args) else {
+        return false;
+    };
+    let Some(&[name, _]) = fields.windows(2).find(|w| w[1] == "=") else {
+        return false;
+    };
+    let Some((prefix, key)) = name.split_once(':') else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("params") || key.is_empty() {
+        return false;
+    }
+    let offset = key.as_ptr() as usize - card.as_ptr() as usize;
+    card.insert(offset, ' ');
+    true
+}
+
 // Native SPICE source cards accept engineering scales such as 0m. Keep the
 // scale and remove an explicit volt unit from a literal DC voltage.
 pub(super) fn normalize_dc_voltage_unit(card: &mut String) -> bool {
@@ -280,6 +522,58 @@ pub(super) fn normalize_dc_voltage_unit(card: &mut String) -> bool {
         return true;
     }
     false
+}
+
+// A SPICE language header can replace the title. Function declarations
+// need the per-instance SPICE selector, just like SPICE .alter cases.
+fn spice_function_header(path: &Path, cache: &mut CardCache) -> Option<usize> {
+    let src = cache.source(path).ok()?;
+    let mut lines = src
+        .lines()
+        .enumerate()
+        .map(|(i, raw)| (i, physical_card(raw, None)))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('*'));
+    let (index, line) = lines.next()?;
+    let ("simulator", args) = split(line) else {
+        return None;
+    };
+    if crate::front::comma_fields(args).ok()?.as_slice() != ["lang", "=", "spice"] {
+        return None;
+    }
+    let mut needs_spice = false;
+    let mut includes = false;
+    for (_, line) in lines {
+        let (cmd, args) = split(line);
+        if cmd == "simulator" {
+            return None;
+        }
+        if cmd.eq_ignore_ascii_case(".end") {
+            break;
+        }
+        needs_spice |= cmd.eq_ignore_ascii_case(".func") || cmd.eq_ignore_ascii_case(".lib");
+        includes |= is_include(cmd) || is_bare_include(cmd, args);
+    }
+    if includes {
+        // Use the usual section selection and include cache. A nested file
+        // can supply functions or switch languages. Leave unresolved includes
+        // and mixed-language syntax to the mixed reader.
+        let mut parsed = ParsedCards::default();
+        parsed
+            .parse(path, src.lines().enumerate().skip(index + 1), None)
+            .ok()?;
+        let mut cards = Cards::default();
+        cards
+            .append(&parsed, &mut vec![(path.to_owned(), None)], cache)
+            .ok()?;
+        for line in &cards.lines {
+            let cmd = split(&line.text).0;
+            if cmd == "simulator" || is_include(cmd) {
+                return None;
+            }
+            needs_spice |= cmd.eq_ignore_ascii_case(".func");
+        }
+    }
+    needs_spice.then_some(index)
 }
 
 impl Cards {
@@ -312,12 +606,26 @@ impl Cards {
     }
 
     /// Read a selected include in the directory of the physical card.
-    pub fn included(line: &SpiceLine) -> Result<Self> {
-        let origin = line.source.as_ref().ok_or("missing include origin")?;
-        let mut cards = Self::default();
+    pub fn included(include: &Include<'_>, cache: &mut CardCache) -> Result<Self> {
+        let origin = include.origin;
+        let mut cards = Self {
+            include_paths: Some(IncludePaths::new()),
+            ..Self::default()
+        };
         let mut stack = vec![(origin.file.to_path_buf(), None)];
-        cards.read_include(&line.text, origin, &mut stack)?;
+        cards.read_include(include, &mut stack, cache)?;
         for line in &mut cards.lines {
+            // A deferred include is selected inside a guard or a cell, after
+            // the invocation's cases and axes have already been scheduled.
+            let cmd = split(&line.text).0;
+            if cmd.eq_ignore_ascii_case(".alter") || cmd.eq_ignore_ascii_case(".step") {
+                return Err(crate::front::located(
+                    line,
+                    format!("{} requires the top level of the deck", lowercase(cmd)),
+                )
+                .into());
+            }
+            normalize_params_marker(&mut line.text);
             normalize_dc_voltage_unit(&mut line.text);
         }
         Ok(cards)
@@ -338,7 +646,17 @@ impl Cards {
         analysis: Option<&str>,
         periodic_stb: bool,
     ) -> Result<Self> {
+        Self::load_for_analysis(path, meter_native_lines, analysis, periodic_stb, None)
+    }
+    pub fn load_for_analysis(
+        path: &Path,
+        meter_native_lines: bool,
+        analysis: Option<&str>,
+        periodic_stb: bool,
+        sampled_source: Option<&str>,
+    ) -> Result<Self> {
         let mut cards = Self {
+            sampled_source: sampled_source.map(str::to_ascii_lowercase),
             analysis: analysis.map(str::to_owned),
             periodic_stb,
             meter_native_lines,
@@ -347,13 +665,21 @@ impl Cards {
         let path = path
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        cards.read(&path, None, &mut vec![])?;
+        let mut cache = CardCache::default();
+        cards.read_root(&path, &mut cache)?;
+        if cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
+            cards.preloaded = cache;
+        }
         if analysis == Some("tran") && !cards.control_blocks.is_empty() {
             cards.control_runs =
                 take_control_runs(&mut cards.lines, &cards.control_blocks, |l| &l.text);
             cards.has_control_output = cards.control_runs.iter().any(|run| run.len() > 1);
         }
+        if cards.control.present && !cards.has_deferred_cards() {
+            cards.lines.retain(|l| split(&l.text).0 != ".control");
+        }
         for line in &mut cards.lines {
+            normalize_params_marker(&mut line.text);
             normalize_dc_voltage_unit(&mut line.text);
         }
         if cards.spectre.is_empty() && cards.rows.is_none() {
@@ -388,6 +714,7 @@ impl Cards {
         for line in &self.lines {
             let (cmd, args) = split(&line.text);
             if cmd.eq_ignore_ascii_case(".if")
+                || cmd.eq_ignore_ascii_case(".func")
                 || is_include(cmd)
                 || (scopes.len() > 1 && cmd.eq_ignore_ascii_case(".global"))
             {
@@ -397,7 +724,7 @@ impl Cards {
                 if !scopes
                     .last_mut()
                     .unwrap()
-                    .insert(split(args).0.to_ascii_lowercase())
+                    .insert(crate::front::subckt_name(args).to_ascii_lowercase())
                 {
                     return true;
                 }
@@ -411,10 +738,111 @@ impl Cards {
 
     fn read_include(
         &mut self,
-        raw: &str,
-        origin: &SourceLine,
-        stack: &mut Vec<(PathBuf, Option<String>)>,
+        include: &Include<'_>,
+        stack: &mut Vec<IncludeTarget>,
+        cache: &mut CardCache,
     ) -> Result<()> {
+        let (path, _) = &include.target;
+        let origin = include.origin;
+        if let Some(message) = include_cycle(stack, &include.target) {
+            return Err(format!("{origin}: {message}").into());
+        }
+        if stack.len() >= 128 {
+            return Err(format!("include depth exceeds 128 at {}", path.display()).into());
+        }
+        stack.push(include.target.clone());
+        self.inputs.insert(path.clone());
+        let parsed = if let Some(parsed) = cache.sections.get(&include.target) {
+            parsed.clone()
+        } else {
+            let src = cache.source(path)?;
+            let mut parsed = ParsedCards::default();
+            let selection = include.section.map(|name| (name, origin));
+            if let Err(error) = parsed.parse(path, src.lines().enumerate(), selection) {
+                // An earlier include can fail before this file's syntax error.
+                self.append(&parsed, stack, cache)?;
+                return Err(error);
+            }
+            let parsed = Arc::new(parsed);
+            cache
+                .sections
+                .insert(include.target.clone(), parsed.clone());
+            parsed
+        };
+        self.append(&parsed, stack, cache)?;
+        stack.pop();
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        parsed: &ParsedCards,
+        stack: &mut Vec<IncludeTarget>,
+        cache: &mut CardCache,
+    ) -> Result<()> {
+        let mut start = 0;
+        for (end, action) in &parsed.actions {
+            self.lines.extend_from_slice(&parsed.lines[start..*end]);
+            start = *end;
+            match action {
+                Action::Include(raw, origin) => {
+                    self.read_include(&Include::resolve(raw, origin)?, stack, cache)?;
+                }
+                Action::Deferred(site) => {
+                    if let Some(paths) = &mut self.include_paths {
+                        // Exclude the caller of the selected include.
+                        paths.insert(site.clone(), stack[1..].to_vec());
+                    }
+                }
+                Action::Control(block, guarded) => {
+                    if *guarded {
+                        self.control.present = true;
+                    } else {
+                        self.control.accept(block)?;
+                    }
+                    let start = self.lines.len();
+                    block.append(&mut self.lines);
+                    if self.analysis.as_deref() == Some("tran") {
+                        self.control_blocks.push(start..self.lines.len());
+                    }
+                }
+            }
+        }
+        self.lines.extend_from_slice(&parsed.lines[start..]);
+        Ok(())
+    }
+
+    fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
+        self.inputs.insert(path.to_owned());
+        let header = crate::spectre::spice_alter_header(cache.source(path)?)
+            .or_else(|| spice_function_header(path, cache));
+        let src = cache.source(path)?;
+        let mut lines = src.lines().enumerate();
+        if header.is_none()
+            && crate::spectre::Template::read(src, path, path.parent().unwrap(), self)?
+        {
+            return Ok(());
+        }
+        self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
+        let mut parsed = ParsedCards::default();
+        let result = parsed.parse(path, lines, None);
+        if parsed.actions.is_empty() {
+            self.lines = parsed.lines;
+        } else {
+            self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
+        }
+        result
+    }
+}
+
+pub(crate) struct Include<'a> {
+    pub target: IncludeTarget,
+    section: Option<&'a str>,
+    origin: &'a SourceLine,
+}
+
+impl<'a> Include<'a> {
+    pub fn resolve(raw: &'a str, origin: &'a SourceLine) -> Result<Self> {
         let (file, section) = include_args(raw).map_err(|e| format!("{origin}: {e}"))?;
         let mut path = origin.file.parent().unwrap().join(file);
         if section.is_some() && !path.try_exists()? {
@@ -425,75 +853,101 @@ impl Cards {
         let path = path
             .canonicalize()
             .map_err(|e| format!("{origin}: cannot open include {file}: {e}"))?;
-        self.read(&path, section, stack)
+        Ok(Self {
+            target: (path, section.map(str::to_ascii_lowercase)),
+            section,
+            origin,
+        })
+    }
+}
+
+// Only syntax belongs in the cache. Replaying include edges against the
+// current stack preserves cycle traces, depth limits and deferred origins.
+#[derive(Clone, Default)]
+pub(crate) struct CardCache {
+    sources: BTreeMap<PathBuf, Arc<String>>,
+    sections: BTreeMap<IncludeTarget, Arc<ParsedCards>>,
+}
+
+impl CardCache {
+    fn source(&mut self, path: &Path) -> Result<&str> {
+        let entry = self.sources.entry(path.to_owned());
+        Ok(match entry {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                // Some foundry libraries use Latin-1 in their comments.
+                let mut bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if bytes.starts_with(b"\xef\xbb\xbf") {
+                    bytes.drain(..3);
+                }
+                let src = String::from_utf8(bytes)
+                    .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect());
+                entry.insert(Arc::new(src))
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct ParsedCards {
+    lines: Vec<SpiceLine>,
+    actions: Vec<(usize, Action)>,
+}
+
+enum Action {
+    Include(String, SourceLine),
+    Deferred(IncludeSite),
+    Control(ControlBlock, bool),
+}
+
+impl ParsedCards {
+    fn record(&mut self, action: Action) {
+        self.actions.push((self.lines.len(), action));
     }
 
-    fn read(
+    fn parse<'a>(
         &mut self,
         path: &Path,
-        section: Option<&str>,
-        stack: &mut Vec<(PathBuf, Option<String>)>,
+        mut lines: impl Iterator<Item = (usize, &'a str)>,
+        selection: Option<(&str, &SourceLine)>,
     ) -> Result<()> {
-        let key = (path.to_owned(), section.map(str::to_ascii_lowercase));
-        if stack.contains(&key) {
-            return Err(format!("cyclic include or .lib at {}", path.display()).into());
-        }
-        if stack.len() >= 128 {
-            return Err(format!("include depth exceeds 128 at {}", path.display()).into());
-        }
-        let root = stack.is_empty();
-        self.inputs.insert(path.to_owned());
-        stack.push(key);
-        // Some foundry libraries use Latin-1 in their comments.
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let src = match std::str::from_utf8(bytes) {
-            Ok(utf8) => std::borrow::Cow::Borrowed(utf8),
-            Err(_) => std::borrow::Cow::Owned(bytes.iter().copied().map(char::from).collect()),
-        };
-        let mut lines = src.lines().enumerate();
-        if root {
-            let header = crate::spectre::spice_alter_header(&src);
-            if header.is_none()
-                && crate::spectre::Template::read(&src, path, path.parent().unwrap(), self)?
-            {
-                stack.pop();
-                return Ok(());
-            }
-            self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
-        }
-        let file: std::sync::Arc<Path> = path.into();
-        let mut active = None::<String>;
-        let mut found = false;
+        let file: Arc<Path> = path.into();
+        let section = selection.map(|(name, _)| name);
+        let mut active = None;
+        let mut first_definition = None;
         let dir = path.parent().unwrap();
         let mut conditional_depth = 0usize;
-        let mut subckt_depth = 0usize;
-        let mut control = None;
+        let mut subckts = Subckts::default();
         let mut previous = None::<usize>;
+        let mut output = OutputCard::default();
         let mut data = false;
-        for (i, raw) in lines {
+        while let Some((i, raw)) = lines.next() {
+            let source = || SourceLine {
+                file: file.clone(),
+                line: i + 1,
+            };
             let card = |text| SpiceLine {
                 text,
-                source: Some(SourceLine {
-                    file: file.clone(),
-                    line: i + 1,
-                }),
+                source: Some(source()),
             };
-            let raw = physical_card(raw);
+            let raw = physical_card(raw, previous.map(|i| self.lines[i].text.as_str()));
             if raw.is_empty() || raw.starts_with('*') {
+                continue;
+            }
+            // Drop the complete logical output card. Its continuations must
+            // never become part of the previous device or analysis.
+            if output.continuation(raw)? {
                 continue;
             }
             // The preceding card already belongs to the selected section.
             // Fold its continuations before allocating another command name.
-            if !data && raw.starts_with('+') {
+            if let Some(rest) = raw.strip_prefix('+').filter(|_| !data) {
                 if let Some(index) = previous {
-                    let line = &mut self.lines[index].text;
-                    let rest = global_line(raw, Some(line))[1..].trim();
-                    line.push(' ');
-                    line.push_str(rest);
+                    append_continuation(&mut self.lines[index].text, rest);
                     continue;
                 }
             }
+            subckts.flush(&self.lines)?;
             let raw = if data || split(raw).0.eq_ignore_ascii_case(".data") {
                 raw.split('$').next().unwrap().trim_end()
             } else {
@@ -502,72 +956,61 @@ impl Cards {
             if raw.is_empty() {
                 continue;
             }
-            let raw = global_line(raw, previous.map(|i| self.lines[i].text.as_str()));
             let (command, args) = split(raw);
-            let cmd = command.to_ascii_lowercase();
-            if let Some((_, start)) = control {
-                previous = None;
-                if cmd == ".endc" && args.is_empty() {
-                    if self.analysis.as_deref() == Some("tran") {
-                        self.control_blocks.push(start..self.lines.len());
-                    }
-                    control = None;
-                } else if let Some(text) = control_card(&cmd, args, dir)
-                    .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?
-                {
-                    previous = Some(self.lines.len());
-                    self.lines.push(card(text));
-                }
-                continue;
-            }
+            // Device names only need their original spelling at this stage.
+            let cmd = if command.starts_with('.') {
+                lowercase(command)
+            } else {
+                Cow::Borrowed(command)
+            };
             if cmd == ".lib" && conditional_depth == 0 {
-                let (file, tail) =
-                    file_arg(args).map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
+                let (name, tail) = file_arg(args).map_err(|e| format!("{}: {e}", source()))?;
                 if tail.is_empty() {
-                    if active.is_some() || file.is_empty() {
-                        return Err(
-                            format!("{}:{}: invalid .lib section", path.display(), i + 1).into(),
-                        );
+                    let origin = source();
+                    if active.is_some() || name.is_empty() {
+                        return Err(format!("{origin}: invalid .lib section").into());
                     }
-                    active = Some(file.into());
-                    if section.is_some_and(|s| s.eq_ignore_ascii_case(file)) {
-                        if found {
+                    if section.is_some_and(|s| s.eq_ignore_ascii_case(name)) {
+                        if let Some(first) = first_definition.replace(origin.clone()) {
                             return Err(format!(
-                                "{}:{}: duplicate .lib section {file}",
-                                path.display(),
-                                i + 1
+                                "{origin}: duplicate .lib section {name} (first defined at {first})"
                             )
                             .into());
                         }
-                        found = true;
                     }
+                    active = Some((name, origin));
                     previous = None;
                     continue;
                 }
             }
             if cmd == ".endl" {
-                let origin = format!("{}:{}", path.display(), i + 1);
-                let name = active
+                let origin = source();
+                let (name, opening) = active
                     .take()
                     .ok_or_else(|| format!("{origin}: unmatched .endl"))?;
                 if !args.is_empty()
                     && !section_name(args)
                         .map_err(|e| format!("{origin}: {e}"))?
-                        .eq_ignore_ascii_case(&name)
+                        .eq_ignore_ascii_case(name)
                 {
-                    return Err(format!("{origin}: .endl {args} does not match {name}").into());
+                    return Err(format!(
+                        "{origin}: .endl {args} does not match {name} (.lib opened at {opening})"
+                    )
+                    .into());
                 }
                 previous = None;
                 continue;
             }
             if !match (&active, section) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (Some((name, _)), Some(requested)) => name.eq_ignore_ascii_case(requested),
                 _ => false,
             } {
                 continue;
             }
-            if data && cmd != ".enddata" {
+            // Keep enclosing boundaries visible even if the table is
+            // missing .enddata. The row parser diagnoses the open table.
+            if data && !matches!(cmd.as_ref(), ".enddata" | ".ends" | ".end") {
                 self.lines
                     .push(card(raw.strip_prefix('+').unwrap_or(raw).trim().into()));
                 continue;
@@ -575,39 +1018,59 @@ impl Cards {
             data = cmd == ".data";
             if let Some(rest) = raw.strip_prefix('+') {
                 let index: usize = previous.ok_or("unexpected continuation")?;
-                self.lines[index].text.push(' ');
-                self.lines[index].text.push_str(rest.trim());
+                append_continuation(&mut self.lines[index].text, rest);
                 continue;
             }
             previous = None;
-            match cmd.as_str() {
-                ".subckt" => subckt_depth += 1,
-                ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+            match cmd.as_ref() {
+                ".alter" | ".step" if conditional_depth > 0 || !subckts.openings.is_empty() => {
+                    return Err(format!(
+                        "{}:{}: {cmd} requires the top level of the deck",
+                        path.display(),
+                        i + 1
+                    )
+                    .into());
+                }
+                ".sweep" => {
+                    return Err(format!("{}:{}: unsupported .sweep directive, use .step or an analysis with sweep data=NAME", path.display(), i + 1).into());
+                }
+                ".subckt" | ".ends" => subckts.pending = Some(self.lines.len()),
                 ".if" => conditional_depth += 1,
                 ".endif" => conditional_depth = conditional_depth.saturating_sub(1),
                 _ => (),
             }
-            match cmd.as_str() {
-                ".control" if args.is_empty() => control = Some((i + 1, self.lines.len())),
-                ".control" | ".endc" => {
+            if output.start(&cmd, args, subckts.openings.len(), source) {
+                continue;
+            }
+            match cmd.as_ref() {
+                ".control" => {
+                    self.record(Action::Control(
+                        ControlBlock::read(&mut lines, source(), args, dir)?,
+                        conditional_depth > 0,
+                    ));
+                }
+                ".endc" => {
                     return Err(format!("{}:{}: invalid {raw}", path.display(), i + 1).into())
                 }
-                "pre_osdi" => self.lines.push(card(format!(
+                _ if cmd.eq_ignore_ascii_case("pre_osdi") => self.lines.push(card(format!(
                     "pre_osdi {}",
                     dir.join(args.trim_matches(['\'', '"'])).display()
                 ))),
                 ".end" => break,
-                ".include" | ".inc" | ".lib" => {
-                    if conditional_depth > 0 || subckt_depth > 0 {
+                _ if is_include(&cmd) || is_bare_include(&cmd, args) => {
+                    if conditional_depth > 0 || !subckts.openings.is_empty() {
+                        self.record(Action::Deferred((file.clone(), i + 1)));
                         previous = Some(self.lines.len());
-                        self.lines.push(card(raw.into()));
+                        // Deferred readers recognize directives by command alone.
+                        self.lines
+                            .push(card(if cmd.eq_ignore_ascii_case("include") {
+                                format!(".{raw}")
+                            } else {
+                                raw.into()
+                            }));
                         continue;
                     }
-                    let origin = SourceLine {
-                        file: file.clone(),
-                        line: i + 1,
-                    };
-                    self.read_include(raw, &origin, stack)?;
+                    self.record(Action::Include(raw.into(), source()));
                 }
                 _ => {
                     previous = Some(self.lines.len());
@@ -620,18 +1083,19 @@ impl Cards {
                 }
             }
         }
-        if let Some((line, _)) = control {
-            return Err(format!("{}:{line}: unclosed .control", path.display()).into());
+        output.finish()?;
+        subckts.flush(&self.lines)?;
+        subckts.finish()?;
+        if let Some((name, opening)) = active {
+            return Err(format!("{opening}: unclosed .lib section {name}").into());
         }
-        if active.is_some() {
-            return Err(format!("unclosed .lib section in {}", path.display()).into());
+        if let (Some((name, origin)), None) = (selection, first_definition) {
+            return Err(format!(
+                "{origin}: missing .lib section {name} in {}",
+                path.display()
+            )
+            .into());
         }
-        if let Some(name) = section {
-            if !found {
-                return Err(format!("missing .lib section {name} in {}", path.display()).into());
-            }
-        }
-        stack.pop();
         Ok(())
     }
 }
@@ -639,6 +1103,436 @@ impl Cards {
 #[cfg(test)]
 mod tests {
     use super::take_scalar_option;
+
+    #[test]
+    fn end_ignores_inline_text_and_the_entire_trailer() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        for header in ["title", "simulator lang=spice"] {
+            for end in [
+                ".end",
+                "  .EnD trailing text",
+                ".END; comment",
+                ".end // note",
+                ".end trailing text \\",
+            ] {
+                std::fs::write(
+                    &deck,
+                    format!(
+                        "{header}\nV1 a 0 1\nR1 a 0 1k\n{end}\n* trailer\n+ ignored\n\
+                         .ends stray\n.include missing.inc\nsimulator lang=spice\n.func broken"
+                    ),
+                )?;
+                let circuit = crate::deck::load_deck(&deck, &Default::default())?.circuit()?;
+                assert!(circuit.branch("v1").is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unterminated_subckt_reports_the_opening_at_end_or_eof() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        for header in ["title", "simulator lang=spice"] {
+            for tail in ["", ".end\n.ends Cell"] {
+                std::fs::write(
+                    &deck,
+                    format!("{header}\n.subckt Cell a\nR1 a 0 1k\n{tail}"),
+                )?;
+                let err = super::Cards::load(&deck).err().unwrap().to_string();
+                assert!(
+                    err.contains("deck.sp:2:")
+                        && err.contains(".subckt Cell")
+                        && err.contains("missing .ends"),
+                    "{err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stray_and_mismatched_ends_report_the_closing_card() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        for header in ["title", "simulator lang=spice"] {
+            std::fs::write(&deck, format!("{header}\n.ends stray"))?;
+            let err = super::Cards::load(&deck).err().unwrap().to_string();
+            assert!(err.contains("deck.sp:2: unmatched .ends"), "{err}");
+
+            std::fs::write(
+                &deck,
+                format!("{header}\n.subckt Outer p\n.SUBCKT Inner(p)\n.EnDs Outer\n.ends"),
+            )?;
+            let err = super::Cards::load(&deck).err().unwrap().to_string();
+            assert!(
+                err.contains("deck.sp:4:")
+                    && err.contains(".ends Outer")
+                    && err.contains("Inner")
+                    && err.contains("deck.sp:3"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_ends_accepts_omitted_and_case_insensitive_names() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        for header in ["title", "simulator lang=spice"] {
+            std::fs::write(
+                &deck,
+                format!(
+                    "{header}\n.subckt Outer p\n.subckt Inner p\n.ends\n+ iNNER\n.ends $note\n.end"
+                ),
+            )?;
+            super::Cards::load(&deck)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continued_subckt_cards_match_single_lines_and_origins() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let model = dir.0.join("cell ; $ model.inc");
+        std::fs::write(
+            &model,
+            "* library\r\n.SuBcKt Cell (p,\r\n+ n) params:r=1k ; default\r\n\
+             Rload p n {r}\r\n.EnDs Cell",
+        )?;
+        let continued = r#"title
+.InClUdE ".//cell ; $ model.inc" // file
+.PaRaMs base=1k ; comment
+* between parts
+  + scale={1 + 1} $ignored
+.if 1
+Xone (Out,
++ 0) cell // master
++ params:r='base * scale' ; value
+V1 Out 0
++ DC 1V
+.endif
+.end"#;
+        std::fs::write(&deck, continued)?;
+        let cards = super::Cards::load(&deck)?;
+        let deck = deck.canonicalize()?;
+        let model = model.canonicalize()?;
+        let actual: Vec<_> = cards
+            .lines
+            .iter()
+            .map(|line| {
+                let at = line.source.as_ref().unwrap();
+                (at.file.as_ref(), at.line, line.text.as_str())
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (model.as_path(), 2, ".SuBcKt Cell (p, n) params: r=1k"),
+                (model.as_path(), 4, "Rload p n {r}"),
+                (model.as_path(), 5, ".EnDs Cell"),
+                (deck.as_path(), 3, ".param base=1k scale={1 + 1}"),
+                (deck.as_path(), 6, ".if 1"),
+                (
+                    deck.as_path(),
+                    7,
+                    "Xone (Out, 0) cell params: r='base * scale'"
+                ),
+                (deck.as_path(), 10, "V1 Out 0 DC 1"),
+                (deck.as_path(), 12, ".endif"),
+            ]
+        );
+
+        // Keep the starting lines fixed so the comparison includes source locations.
+        std::fs::write(
+            &model,
+            "* library\n.SuBcKt Cell (p, n) params: r=1k\n\nRload p n {r}\n.EnDs Cell",
+        )?;
+        std::fs::write(
+            &deck,
+            "title\n.include 'cell ; $ model.inc'\n.param base=1k scale={1 + 1}\n\n\n.if 1\n\
+             Xone (Out, 0) cell params: r='base * scale'\n\n\nV1 Out 0 DC 1\n\n.endif\n.end",
+        )?;
+        let single = super::Cards::load(&deck)?;
+        assert!(cards
+            .lines
+            .iter()
+            .map(|l| (&l.source, &l.text))
+            .eq(single.lines.iter().map(|l| (&l.source, &l.text))));
+        let render = |cards: &super::Cards| -> crate::Result<Vec<_>> {
+            let template = crate::front::Template::new(cards, 0)?;
+            let lines = template.reference_lines(0, cards, &mut Default::default())?;
+            Ok(lines
+                .into_owned()
+                .into_iter()
+                .map(|l| (l.source, l.text))
+                .collect())
+        };
+        assert_eq!(render(&cards)?, render(&single)?);
+        Ok(())
+    }
+
+    #[test]
+    fn self_include_reports_the_closing_card_in_both_spice_readers() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        for header in ["title", "simulator lang=spice"] {
+            std::fs::write(&deck, format!("{header}\n.include './deck.sp'"))?;
+            let err = super::Cards::load(&deck).err().unwrap().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "{}:2: cyclic include or .lib: deck.sp -> deck.sp",
+                    deck.canonicalize()?.display()
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn include_cycle_omits_the_prefix_and_distinguishes_same_named_files() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        std::fs::create_dir(dir.0.join("nested"))?;
+        std::fs::write(&deck, "title\n.include a.inc")?;
+        std::fs::write(dir.0.join("a.inc"), ".inc nested/a.inc")?;
+        let last = dir.0.join("nested/a.inc");
+        std::fs::write(&last, "* back edge\n.include '../a.inc'")?;
+        let err = super::Cards::load(&deck).err().unwrap().to_string();
+        assert_eq!(
+            err,
+            format!(
+                "{}:2: cyclic include or .lib: a.inc -> nested/a.inc -> a.inc",
+                last.canonicalize()?.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lib_cycle_tracks_sections_case_insensitively_across_includes() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let lib = dir.0.join("models.lib");
+        std::fs::write(&deck, "title\n.lib models.lib TT")?;
+        std::fs::write(
+            &lib,
+            ".lib tt\n.include link.inc\n.endl\n.lib ff\n.lib ./models.lib Tt\n.endl",
+        )?;
+        std::fs::write(dir.0.join("link.inc"), ".lib models.lib FF")?;
+        let err = super::Cards::load(&deck).err().unwrap().to_string();
+        assert_eq!(
+            err,
+            format!("{}:5: cyclic include or .lib: models.lib[tt] -> link.inc -> models.lib[ff] -> models.lib[tt]", lib.canonicalize()?.display())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lib_cycle_takes_precedence_at_the_include_depth_limit() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        std::fs::write(&deck, "title\n.lib corners.lib c0")?;
+        // The root and 127 distinct sections fill the active stack.
+        let mut library = String::new();
+        for i in 0..127 {
+            let next = if i == 126 { 125 } else { i + 1 };
+            library.push_str(&format!(".lib c{i}\n.lib corners.lib c{next}\n.endl\n"));
+        }
+        std::fs::write(dir.0.join("corners.lib"), library)?;
+        let err = super::Cards::load(&deck).err().unwrap().to_string();
+        assert!(err.ends_with("cyclic include or .lib: corners.lib[c125] -> corners.lib[c126] -> corners.lib[c125]"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_endl_reports_closing_and_opening_lines() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let lib = dir.0.join("models.lib");
+        std::fs::write(&deck, "title\n.lib models.lib tt")?;
+        std::fs::write(
+            &lib,
+            "* corners\r\n\r\n.LIB 'Tt' $ typical\r\n* body\r\n.ENDL ss $ stale",
+        )?;
+        let err = super::Cards::load(&deck).err().unwrap().to_string();
+        let lib = lib.canonicalize()?;
+        let path = lib.display();
+        assert_eq!(
+            err,
+            format!("{path}:5: .endl ss does not match Tt (.lib opened at {path}:3)")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_lib_section_reports_both_definitions() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let lib = dir.0.join("models.lib");
+        std::fs::write(&deck, "title\n.lib models.lib Tt")?;
+        std::fs::write(
+            &lib,
+            "* corners\n.lib tt\n.endl\n.lib ss\n.endl SS\n.lib TT $ duplicate\n.endl",
+        )?;
+        let err = super::Cards::load(&deck).err().unwrap().to_string();
+        let lib = lib.canonicalize()?;
+        let path = lib.display();
+        assert_eq!(
+            err,
+            format!("{path}:6: duplicate .lib section TT (first defined at {path}:2)")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_lib_section_reports_nested_request_and_target() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let caller = dir.0.join("corners.lib");
+        let target = dir.0.join("device models.lib");
+        std::fs::write(&deck, "title\n.lib corners.lib tt")?;
+        std::fs::write(
+            &caller,
+            ".lib TT\n* devices\n\n.lib 'device models.lib' Fast\n.endl",
+        )?;
+        std::fs::write(&target, ".lib slow\n.endl")?;
+        let err = super::Cards::load(&deck).err().unwrap().to_string();
+        assert_eq!(
+            err,
+            format!(
+                "{}:4: missing .lib section Fast in {}",
+                caller.canonicalize()?.display(),
+                target.canonicalize()?.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unclosed_lib_section_reports_its_opening_line() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let lib = dir.0.join("models.lib");
+        std::fs::write(&deck, "title\n.lib models.lib tt")?;
+        std::fs::write(&lib, ".lib ss\n.endl\n.lib tt\n.param r=1\n")?;
+        let err = super::Cards::load(&deck).err().unwrap().to_string();
+        assert_eq!(
+            err,
+            format!(
+                "{}:3: unclosed .lib section tt",
+                lib.canonicalize()?.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_sibling_includes_can_reuse_a_library_section() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        std::fs::write(&deck, "title\n.include a.inc\n.include a.inc")?;
+        std::fs::write(dir.0.join("a.inc"), ".lib models.lib tt")?;
+        std::fs::write(
+            dir.0.join("models.lib"),
+            ".lib tt\n.lib models.lib base\n.endl\n.lib base\n.param r=1\n.endl",
+        )?;
+        let cards = super::Cards::load(&deck)?;
+        let lines: Vec<_> = cards.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(lines, [".param r=1", ".param r=1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn bare_quoted_includes_resolve_relative_to_each_spice_file() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let models = dir.0.join("models");
+        std::fs::create_dir(&models)?;
+        std::fs::write(&deck, "corner\n.lib models/corners.lib tt\n.end")?;
+        std::fs::write(
+            models.join("corners.lib"),
+            r#".lib ss
+include "missing.spice"
+.endl ss
+.lib tt
+Iinclude n1 n2 1m
+InClUdE 'device wrapper.spice' $wrapper
+.endl tt"#,
+        )?;
+        std::fs::write(
+            models.join("device wrapper.spice"),
+            "include \"device.pm3\" // model\ninclude n1 n2 1m",
+        )?;
+        let model = models.join("device.pm3");
+        std::fs::write(&model, ".model nfet nmos")?;
+        let cards = super::Cards::load(&deck)?;
+        let lines: Vec<_> = cards.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            lines,
+            ["Iinclude n1 n2 1m", ".model nfet nmos", "include n1 n2 1m"]
+        );
+        assert!(cards.inputs.contains(&model.canonicalize()?));
+        assert!(!cards.has_deferred_cards());
+        Ok(())
+    }
+
+    #[test]
+    fn bare_include_requires_exactly_one_quoted_path() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let ordinary = [
+            "include n1 n2 1m",
+            "include n1 $n2 1m",
+            "include \"n1\" n2 1m",
+            "INCLUDE 'n1' 'n2' 1m",
+            "Iinclude \"file.pm3\"",
+            "include_extra 'file.pm3'",
+            "include file.pm3",
+            "include \"\"",
+            "include 'one' 'two'",
+            "include \"file.pm3\"suffix",
+            "include \"unterminated",
+        ];
+        std::fs::write(&deck, format!("title\n{}", ordinary.join("\n")))?;
+        let cards = super::Cards::load(&deck)?;
+        let lines: Vec<_> = cards.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(lines, ordinary);
+        assert!(!cards.has_deferred_cards());
+        Ok(())
+    }
+
+    #[test]
+    fn double_slashes_in_unquoted_include_paths_survive_inline_comments() {
+        for card in [
+            ".include /opt/pdk//models.spice",
+            ".inc //server/models.spice",
+            ".lib pdk//cells.lib tt",
+            "R1 a 0 1k",
+        ] {
+            assert_eq!(super::physical_card(&format!("{card} // note"), None), card);
+        }
+        assert_eq!(super::physical_card("R1 a 0 1k//note", None), "R1 a 0 1k");
+    }
+
+    #[test]
+    fn lib_section_names_end_at_attached_comments() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("deck.sp");
+        std::fs::write(&path, "corner\n.lib .//models.lib tt//select\n.end")?;
+        std::fs::write(
+            dir.0.join("models.lib"),
+            ".lib tt//typical\nR1 out 0 1k\n.endl tt",
+        )?;
+        let cards = super::Cards::load(&path)?;
+        assert_eq!(cards.lines.len(), 1);
+        assert_eq!(cards.lines[0].text, "R1 out 0 1k");
+        Ok(())
+    }
 
     #[test]
     fn scalar_options_keep_grouped_values_and_neighboring_assignments() {
@@ -653,5 +1547,236 @@ mod tests {
         assert_eq!(gain, "a b -2");
         assert!(take_scalar_option("a b 2 TD=1p m=2 td=3p", "TD").is_err());
         assert!(take_scalar_option("a b 2 TD=", "TD").is_err());
+    }
+
+    #[test]
+    fn skip_top_level_output_cards_with_their_continuations() -> crate::Result<()> {
+        let temp = crate::Scratch::new()?;
+        let path = temp.0.join("test.sp");
+        std::fs::write(
+            &path,
+            "* title
+R1 a 0 1k
+.SAVE v(a)
+* comment
++ v(b)
++ i(v1)
+.Probe tran v(a)
+.print tran v(a)
++ v(b)
+.tran 1n 2n
+.meas tran peak max v(a)
+.printout v(a)
+.subckt cell a
+.save v(a)
+.ends",
+        )?;
+        let cards = super::Cards::load(&path)?;
+        let lines: Vec<_> = cards.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "R1 a 0 1k",
+                ".tran 1n 2n",
+                ".meas tran peak max v(a)",
+                ".printout v(a)",
+                ".subckt cell a",
+                ".save v(a)",
+                ".ends"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn print_and_save_deduplicate_normalized_signals() -> crate::Result<()> {
+        for directive in [".print", ".save"] {
+            for analysis in ["", "TrAn", "dC", "Op", "NoIsE", "aC"] {
+                let args = format!(
+                    "{analysis} V(Out), i(X1.Vs) v(out) V(OUT, ref) I( x1.vs ) v(out,REF) v(out,0)"
+                );
+                let signals = super::parse_output_card(directive, &args)?;
+                let mut labels: Vec<_> = signals.iter().map(|s| s.label()).collect();
+                labels.sort();
+                assert_eq!(labels, ["i(x1.vs)", "v(out)", "v(out,0)", "v(out,ref)"]);
+            }
+            let ac = super::parse_output_card(directive, "Ac VdB(out) vdb(OUT) VP(out) v(out)")?;
+            assert_eq!(ac.len(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn print_and_save_are_advisory_in_both_spice_readers() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("test.sp");
+        for header in ["title", "simulator lang=spice"] {
+            std::fs::write(
+                &file,
+                format!(
+                    "{header}
+V1 a 0 1
+R1 a 0 1k
+.SaVe AlL
+.PrInT TrAn V(X1.P,
+* comment
++ X1.N), i(Vs)
++ v(x1.p,x1.n)
+.SAVE V(a) v(A)
++ I(v1)"
+                ),
+            )?;
+            let circuit = crate::deck::load_deck(&file, &Default::default())?.circuit()?;
+            assert!(circuit.probe_node("a").is_some());
+            assert!(circuit.branch("v1").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ngspice_output_vectors_coexist_with_checked_probes() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("output.sp");
+        for header in ["title", "simulator lang=spice"] {
+            std::fs::write(
+                &file,
+                format!(
+                    "{header}
+R1 out 0 1k
+.save @m1[id]
++ @m.x1.m2[gm] v(out)
+.print tran all
+.print noise onoise_spectrum INOISE_SPECTRUM"
+                ),
+            )?;
+            let circuit = crate::deck::load_deck(&file, &Default::default())?.circuit()?;
+            assert!(circuit.probe_node("out").is_some());
+        }
+        for (directive, args) in [
+            (".save", "@m1[id] v()"),
+            (".print", "tran all i(v1,v2)"),
+            (".print", "noise onoise_spectrum v(out"),
+        ] {
+            assert!(super::parse_output_card(directive, args).is_err(), "{args}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn print_and_save_report_bad_signals_at_the_directive() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("test.sp");
+        for header in ["title", "simulator lang=spice"] {
+            for directive in [".print", ".save"] {
+                for (args, reason) in [
+                    ("TrAn", "at least one signal"),
+                    ("v()", "node name"),
+                    ("DC i( )", "branch name"),
+                    ("v(a,)", "reference node"),
+                    ("v(a,b,c)", "one or two nodes"),
+                    ("i(v1,v2)", "exactly one branch"),
+                    ("i(x1..vs)", "empty path component"),
+                    ("v(a b)", "unexpected character"),
+                    ("v(a),,i(v1)", "empty probe"),
+                    ("v(a", "unclosed"),
+                    ("i(v1))", "unmatched"),
+                    ("v(a)extra", "expected"),
+                    ("v(a) V(A) p(r1)", "unknown signal expression"),
+                    ("v(a)\n+ I()", "branch name"),
+                    ("unknown", "unknown signal expression"),
+                ] {
+                    std::fs::write(&file, format!("{header}\nR1 a 0 1k\n{directive} {args}"))?;
+                    let err = super::Cards::load(&file).err().unwrap().to_string();
+                    assert!(
+                        err.contains("test.sp:3:")
+                            && err.contains(directive)
+                            && err.contains(&args.replace("\n+ ", " "))
+                            && err.contains(reason),
+                        "{err}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_cards_validate_complete_expressions_without_selecting_outputs() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("test.sp");
+        std::fs::write(
+            &file,
+            "title
+R1 a 0 1k
+.Probe TRAN V(X1.X2.p,
+* continuation
++ X1.X2.n), I(X1.X2.Vs)
++ v(out[2]) v(0)
+.tran 1n 2n
+.probe ac vdb(x%2e1.out,0)
+.probe v(out+) v(vdd!) v(net<3>) v(bus<7:0>,in-)
+.probe alli
+.probe vd(m1:d,m1:s)
+.probe p(r1)
+.probe ib(q1)
+.probe tran custom(a, b), V(out+,in-)
++ ib(q1) I(v1)",
+        )?;
+        let cards = super::Cards::load(&file)?;
+        assert!(cards
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .eq(["R1 a 0 1k", ".tran 1n 2n"]));
+        Ok(())
+    }
+
+    #[test]
+    fn probe_card_errors_include_source_and_bad_argument() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("test.sp");
+        for header in ["title", "simulator lang=spice"] {
+            for (args, reason) in [
+                ("v(a,)", "reference node"),
+                ("alli V()", "node name"),
+                ("p(r1), I(v1,v2)", "exactly one branch"),
+                ("vd(m1:d,m1:s) v(out+,net<3)", "closing"),
+                ("v(a b)", "unexpected character"),
+                ("v(a\x7fb)", "unexpected character"),
+                ("i(v1\t)", "unexpected character"),
+                ("i(v%zz)", "%25"),
+                ("v(out+))", "unmatched"),
+                ("v(x1..p,n)", "empty path component"),
+                ("v(p,\n+ x1..n)", "reference node"),
+                ("i(x1.x2.)", "branch name"),
+                ("i(v1,v2)", "exactly one branch"),
+                ("v(a),,i(v1)", "empty probe"),
+                ("v(a", "unclosed"),
+            ] {
+                std::fs::write(&file, format!("{header}\nR1 a 0 1k\n.probe tran {args}"))?;
+                let err = super::Cards::load(&file).err().unwrap().to_string();
+                assert!(
+                    err.contains("test.sp:3:") && err.contains(".probe") && err.contains(reason),
+                    "{err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn output_cards_do_not_relax_control_command_checks() -> crate::Result<()> {
+        let temp = crate::Scratch::new()?;
+        let path = temp.0.join("test.sp");
+        std::fs::write(
+            &path,
+            "* title\n.save all\n.control\nprint v(a)\nalter r1=5\n.endc",
+        )?;
+        let error = super::Cards::load(&path).err().unwrap().to_string();
+        assert!(
+            error.contains("unsupported .control command: alter"),
+            "{error}"
+        );
+        Ok(())
     }
 }

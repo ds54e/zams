@@ -24,15 +24,54 @@ In SPICE mode the case-insensitive suffix `mil` means one thousandth of an inch.
 For example, `1mil` and `25.4u` both give `25.4e-6`, while `1m` gives `1e-3`.
 Spectre uses its own case-sensitive scale factors. Write `25.4um` in Spectre.
 
-In xschem netlists, a `tran` command inside `.control` and `.endc` supplies the same analysis as a `.tran` card. Put `meas tran` or `measure tran` after the `tran` it measures. Each run has its own measurement names. Use CLI probes and output flags to select the results. Zams skips `save`, `write`, `wrdata`, `plot`, `print` and `quit` without executing them. Unsupported commands, including `alterparam`, `alter`, `let`, `reset`, `option`, `set temp`, loops such as `foreach` and conditionals, stop the run with the file and line number.
+In xschem netlists, `tran` inside `.control` and `.endc` supplies the same analysis as a `.tran` card. If the deck already has an analysis card, `run` uses it without adding another analysis. Put `meas tran` or `measure tran` after the `tran` it measures. Each run has its own measurement names.
+
+Put solver settings such as `option reltol=1e-5` or `options method=gear` before the first `run` or analysis command. They apply to the whole deck. Zams accepts output settings such as `set filetype=ascii`, `set numdgt=17` and `set wr_singlescale wr_vecnames`. Use CLI probes and output flags to select the results. Zams skips `save`, `write`, `wrdata`, `plot`, `print` and `quit` without executing them.
+
+Inside the block, comments may contain commands or delimiters. Zams skips lines starting with `*`, strips comments beginning with `;`, `//` or a whitespace-separated `$`, and supports nested `/* ... */` comments. Unsupported commands such as `alterparam`, `alter`, `let`, `reset`, `set temp`, loops and conditionals stop the run with the file and line number.
+
+Use `--probe` to select output columns. Zams checks the syntax of `.probe` and top-level `.save` and `.print` cards, including continuation lines, without looking up names or adding output columns. For example, `.print tran v(x1.x2.out,0) i(x1.x2.vsense)` names a differential voltage and a branch current.
+
+Analysis keywords and signal names ignore case. Repeated signals on a card count once. Zams accepts `.save all` and reports malformed or unknown signal expressions on `.save` and `.print` at the card's starting line. The `.probe` directive also accepts simulator-specific outputs.
+
+With `.option savecurrents` or `.options savecurrents`, `sim`, `op` and `dc` default to the named branch currents in alphabetical order. For example, `L1` and `Vin` produce `i(l1)` and `i(vin)`, positive into the first terminal. This includes devices with a current variable such as switches using `switch=branch`. Resistors and independent current sources have no named branch variable. The flag accepts `true`/`false`, `on`/`off`, `yes`/`no` and `1`/`0`, ignoring case.
+
+On `sim` and `dc`, an explicit `--probe` selects only the requested columns. On `op` and `dc`, `--instance NAME` requests the selected device's operating-point table even with `.option savecurrents`. For `dc`, use only one of these flags at a time.
+
+Transient analysis starts from a DC operating point. Zams rejects `.tran ... UIC` because it cannot skip that solve. Use `.ic V(out)=1` to hold a node at 1 V during initialization or `.nodeset V(out)=1` to give Newton a starting guess.
+
+Both directives accept parameter expressions and ignore case in `V(node)`. Each target names one node. Separate assignments with whitespace or a comma. A differential target such as `V(out,ref)` is invalid.
+
+```spice
+.param supply=1.8
+.ic V(out)={supply / 2}, v(ref)=0
+.nodeset v ( Bias ) = {min(supply, 1)}
+```
+
+Repeated assignments of the same voltage are accepted. Two different values for the same node within `.ic` or within `.nodeset` stop the run, even across separate cards. If `.ic` and `.nodeset` disagree, `.ic` takes precedence. Zams warns once per conflicting node in name order for each elaborated point.
 
 Every CLI JSON report includes `"schema_version": 1`. Tables use `--format json` and contain `columns` and `rows`, including `pss`, `pac` and `pnoise`. A transient sweep carries one version for the entire `runs` array. For multiple monitors, `zams soa` keeps the ordered array and versions each monitor object.
+
+With `--phase-counters`, JSON reports from `sim`, `dc`, `mc` and transient benchmark cases include a `phase_counters` object. It keeps all seven flat integer counters and adds its own `schema_version` of 1 and a `solver_phases` breakdown.
+
+| Phase | Fields | Meaning |
+| --- | --- | --- |
+| `newton` | `iterations` | DC iterations, harmonic balance corrections or transient OSDI Newton iterations |
+| `lu` | `calls`, `factorizations`, `refactorizations` | Total cached sparse LU calls and their split by operation |
+| `lu` | `structural_nnz`, `factor_nnz`, `fill_in` | Nonzeros at the last accepted transient step and the nonnegative difference between factor and structural counts |
+| `lte` | `rejections` | Transient steps rejected for local truncation error |
+
+`sim` reports each sweep point separately. Tables sum the work across runs and keep the nonzero counts from the run with the largest final fill. With CSV output, the `phase_counters=` line on stderr keeps its original seven-key format.
 
 Transient noise defaults to white noise. A diode with nonzero model `KF` requires `.trannoise flicker=yes` with a noise bandwidth or the corresponding CLI options. With `flicker=no`, such a diode stops the run before simulation.
 
 With `.option switch=branch`, the on-state equation uses a minimum resistance of 1e-12 Ω so the branch current remains determined during capacitor charge jumps.
 
-An unknown `.option` or `.options` name stops the run. To model winding resistance, place a resistor in series with each inductor. Zams does not support ngspice’s `rseries` option.
+The `.option` and `.options` directives and option names are case-insensitive. Separate settings with spaces or commas. If a name repeats within a card or across cards, the last active setting wins. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker noise and a later `.OPTIONS trannoise_flicker=off` disables it.
+
+Use `.options maxord=1` to limit transient integration to backward Euler. With `maxord=2` or no order limit, `method=trap` (the default) uses trapezoidal integration and `method=gear` or `method=bdf` uses Gear2. Only integer orders 1 and 2 are supported.
+
+Zams reports each unknown option name once in alphabetical order and stops the run. To model winding resistance, place a resistor in series with each inductor. Zams does not support ngspice’s `rseries` option.
 
 Element names are case-insensitive and must be unique within each selected scope. This includes coupling cards such as `K12`. Separate subcircuit instances can each contain their own `R1`.
 
@@ -42,11 +81,15 @@ Behavioral sources take `Bname p n V=expr` or `I=expr`. Expressions can read tim
 
 From highest to lowest precedence, expressions use powers (`^`, `**`), unary signs, multiplication and division, addition and subtraction, comparisons, `&&`, `||`, then the conditional operator (`?:`). Powers associate right to left. All six comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) share one level and associate left to right. With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` evaluates as `(v(cmd)==v(sense))>0.5` and returns 0. Write `v(cmd)==(v(sense)>0.5)` to compare against the threshold result and get 1.
 
-E/G use a pair of control nodes and a gain. F/H use a named controlling branch and a gain. A K card takes two inductor names and their signed coupling coefficient. A voltage `.nodeset` supplies a Newton starting guess. A Gaussian in a global `.param` supplies one process draw to every instance in a trial. A Gaussian in a subcircuit parameter or device field supplies a mismatch draw keyed by its hierarchical name. The PDK expressions control variation through switches such as `mc_pr_switch`, `mc_mm_switch` and `mm_ok`. Reordering siblings or adding an unrelated draw preserves existing samples.
+E/G use a pair of control nodes and a gain. F/H use a named controlling branch and a gain.
+
+A K card such as `K1 Lp Ls {gain / 2}` couples two distinct inductors in the same scope. The inductors can appear before or after the K card. The signed coefficient must evaluate to a finite value in `[-1, 1]`. Each pair can appear only once per instance, even if a second card reverses the names.
+
+A Gaussian in a global `.param` supplies one process draw to every instance in a trial. A Gaussian in a subcircuit parameter or device field supplies a mismatch draw keyed by its hierarchical name. The PDK expressions control variation through switches such as `mc_pr_switch`, `mc_mm_switch` and `mm_ok`. Reordering siblings or adding an unrelated draw preserves existing samples.
 
 Use `--param-seed N` to select the realization for a single analysis. For multiple dies, run `zams mc --netlist pair.sp --probe 'v(out)' --runs 100 --seed 7`. Trial zero uses the same deck draws as a single analysis with parameter seed 7. Each later trial gets a new realization, independent of worker count. An explicit `--param-seed` selects the deck seed when sampling a source with a separate `--seed`.
 
-Hierarchical probes use a dot between path components. Within a component, spell a literal dot as `%2e` and a percent sign as `%25`. For example, `v(x1.x2.m)` selects node `m` in nested instances `X1` and `X2`. The same node in an instance named `X1.X2` is `v(x1%2ex2.m)`.
+Hierarchical probes use a dot between nonempty path components. The same rule applies to each node in a differential voltage and to branch names. Within a component, spell a literal dot as `%2e` and a percent sign as `%25`. For example, `v(x1.x2.m)` selects node `m` in nested instances `X1` and `X2`. The same node in an instance named `X1.X2` is `v(x1%2ex2.m)`.
 
 E and G sources also accept a `TABLE` of input and output pairs. E outputs volts and G outputs amperes. The default matches ngspice-47's piecewise-linear transfer, including its rounded corners. Use `interp=pchip` for a monotone cubic on each interval. It passes through every knot, has a continuous slope, and clamps to the endpoint values outside the table. AC uses the slope at the DC operating point.
 
@@ -114,6 +157,11 @@ value or frequency in hertz, respectively. Use `V(node)`, `V(p,n)` or
 `I(branch)` for a signal. A crossing can use a different signal from the
 one being measured.
 
+SPICE measurement values accept unit labels such as `V`, `A`, `s` and `Hz`,
+including inside expressions. For example, `500mV` and `0.5V` select the
+same threshold. Scales are case-insensitive, so `M` means milli and
+`MEG` means mega. Unknown suffixes cause a parse error.
+
 ```spice
 .meas dc first FIND V(out) AT=1
 .meas dc back WHEN V(out)=750m FALL=1
@@ -142,9 +190,11 @@ rising edge in the transient.
 For these probes, `zams sim` interpolates linearly between accepted
 solver endpoints. DC and AC use adjacent sweep points. `DERIV` returns
 the local slope with respect to the analysis coordinate. At a shared
-endpoint the incoming segment takes precedence. A jump can trigger a crossing, but a derivative across a
-zero-width jump is unresolved. A missing crossing fails an ordinary
-analysis. In `zams mc --analysis dc` the trial is marked `unresolved`.
+endpoint the incoming segment takes precedence. A single sample or
+repeated copies of that sample cannot establish a slope. A jump can
+trigger a crossing, but its derivative is unresolved. A missing crossing
+fails an ordinary analysis. In `zams mc --analysis dc` the trial is marked
+`unresolved`.
 
 Read the named values on stderr. To get just the transient report on
 stdout, run `zams sim --netlist divider.sp --json-out -` and read
@@ -159,7 +209,33 @@ the window. A return leg adds length and a repeated bias adds none.
 
 `MIN`, `MAX`, `AVG`, `RMS` and `INTEG` accept `FROM` and `TO`. Transient
 windows start at the `.tran` output start time by default. Use `FROM=0` to
-include startup. For delay between two events, use `TRIG ... TARG`.
+include startup.
+Each interval contributes only its overlap with the window. An instantaneous
+jump contributes zero area. A window touching the trace at just one point
+has zero integral and no average. This includes `FROM=TO` within the sampled
+range and windows containing the only sample of a trace. A disjoint window
+leaves `INTEG` unresolved. Decreasing transient timestamps invalidate both
+`DERIV` and `INTEG`.
+
+For delay between two events, use `TRIG ... TARG`. Delay is the signed
+target time minus the trigger time, even for two events inside one sample
+interval.
+
+```spice
+.meas tran delay TRIG V(in) VAL=0.5 RISE=LAST TD=2n TARG V(out) VAL=0.5 FALL=LAST
+.meas tran remaining TRIG V(out) VAL=0.5 CROSS=LAST TARG AT=10n
+```
+
+Each side independently selects a crossing using the same rules as `WHEN`.
+In `delay`, only the input rise must occur at or after 2 ns. The last
+output fall can precede it, giving a negative delay. Either side can use
+`AT=x` within the sampled range, including its endpoints. If a side has
+too few crossings or its `AT` falls outside the range, the error identifies
+the unresolved side or sides.
+
+Create fresh checkpoints for runs with `TRIG ... TARG` or signal `AVG` and
+`INTEG` measurements. Older checkpoints lack the fractional event offsets
+and scaled sums needed to resume these calculations.
 
 For AC `vdb` and `idb` crossings and `FIND` values, an interval with a zero-magnitude endpoint uses linear magnitude interpolation. Intervals with two finite dB values use linear interpolation in dB.
 
@@ -449,7 +525,9 @@ A SPICE port such as `P1 in 0 port=1 z0=50 dc=0.8` applies a DC Thevenin
 bias and a real reference impedance. Use `.sp dec 10 1meg 1g`
 for a decade sweep. The equivalent Spectre cards are `input (in 0) port
 num=1 r=50 dc=0.8` and `sweep sp start=1MHz stop=1GHz dec=10`. Reference
-impedances default to 50 Ω. Port numbers start at one. An explicit Spectre
+impedances default to 50 Ω. Port numbers start at one. Both syntaxes accept
+`num`, `port` or `portnum` for the number and `r` or `z0` for the impedance.
+Specify each quantity only once. An explicit Spectre
 `ports=[input output]` list selects the measurement ports in the given order. Selected ports have noiseless reference
 terminations. Each unselected port contributes thermal noise from its termination
 at the deck temperature and retains its DC bias.
@@ -459,6 +537,8 @@ NFmin in dB, Rn in ohms, complex Γopt, Rollett K, |Δ|, μ and μ′. Port one
 is the input. The noise reference is 290 K at every deck temperature. Use
 `.temp 16.85` in SPICE to run the DUT at that temperature. A trailing `0`
 on the SPICE sweep, or `donoise=no` on a Spectre sweep, omits noise metrics.
+Explicitly enabling noise requires exactly two selected ports. All SP
+frequencies must be positive, including entries in a Spectre `values` list.
 
 `--touchstone-format RI|MA|DB` selects the file encoding. RI preserves every
 binary64 component on readback. MA and DB use degrees. An exact zero magnitude
@@ -472,6 +552,11 @@ Ychannel in inp_ret out out_ret nport file="models/Channel.s2p"
 ```
 
 The Spectre equivalent is `channel (in inp_ret out out_ret) nport file="models/Channel.s2p"`.
+Append `m=2` in either syntax to connect two identical channels in parallel.
+The finite positive multiplier combines with enclosing instance multipliers.
+The simulator divides each reference impedance by the resulting factor and
+keeps the fitted scattering matrix unchanged.
+
 Paths resolve relative to the file containing the instance. Both forms accept
 `.s1p` through `.s16p`. Legacy files use S11, S21, S12, S22 for two ports
 and row-major order for larger networks. Version 2.0 files can specify
@@ -715,7 +800,13 @@ In a SPICE deck, each top-level `.alter [title]` starts a case based on the
 original circuit. A matching element, model or subcircuit replaces the base
 definition. A new name adds a definition. Each case runs its own sweeps with
 fresh solver state. The numeric `alter` output column identifies the base as
-zero and the alternates in deck order.
+zero and the alternates in deck order. An empty section, including a trailing
+`.alter`, repeats the base sweep with its own number. A `.param` override
+applies only to its case, including expressions in inherited `.step` cards.
+
+To change an instance, supply its complete card, including the terminals.
+For example, `X1 out cell gain=3` sets the `gain` parameter on `cell`.
+The CLI reports unknown or repeated subcircuit arguments at the edited card.
 
 Spectre `alter` and `altergroup` build on the preceding case. Selecting a new
 section of the same library replaces its entire expansion in place, including
@@ -754,6 +845,23 @@ use the budget for frequencies. Sweep rows and measurement reports follow deck o
 worker count. If direct nonlinear DC convergence fails, the solver starts its
 own 20 recovery lanes independently of this CLI budget.
 
+### Piecewise-linear voltage and current sources
+
+Inline `PWL` takes one or more time/value pairs. All numbers must be finite.
+Times must be nonnegative and strictly increasing. The source interpolates
+linearly between points and holds the first and last levels outside the list.
+
+```spice
+Vdrive in 0 PWL(0 0 1n 1 3n 0) R=0 TD=2n
+```
+
+`TD` delays the waveform once. `R` repeats the part starting at an exact
+undelayed time in the list, strictly before the last point. Both options
+must be finite and nonnegative. Here the first ramp starts at 2 ns and
+repeats every 3 ns. If the last level differs from the repeat level, the
+source takes the last level at the endpoint and resumes from the repeat
+level immediately afterward.
+
 ```spice
 Sampled divider
 Vdrive in 0 PWL FILE="stimuli/input waveform.txt"
@@ -784,13 +892,25 @@ zams gm-id --netlist inverter.sp --source Vin --start 0 --stop 1.2 --step 0.05
 zams soa --netlist inverter.sp --probe 'v(in,out)' --limit 1.3
 ```
 
-The operating-point table has one row per flattened native instance. Use `--instance NAME` to select a device. `gm-id` also accepts the deck's `.dc` sweep. For a `.op` deck, `dc` without a probe prints the operating-point table.
+The operating-point table has one row per flattened native instance. Use `--instance NAME` to select a device. `gm-id` also accepts the deck's `.dc` sweep. For a `.op` deck, `dc` without a probe defaults to the operating-point table unless `.option savecurrents` is enabled.
 
 For PSP103, `id_A` is the model's total drain current (`ide`) in its native polarity convention, and `vdsat_V` is `vdss`. Region 0 denotes cutoff (`vgt <= 0`), region 1 denotes linear operation (`vgt > 0` and `vsat < 0`), and region 2 denotes saturation. Other models retain their native region codes. The efficiency column reports `gm / |Id|`. Unsupported fields and gm/Id at `|Id| <= abstol` appear as empty CSV fields or JSON `null`.
 
 The SOA command scans the accepted transient from time zero, including the initial bias. It reports the signed value and time of the largest absolute terminal voltage or branch current, and sets `violated` when its magnitude exceeds the limit. When an explicit time law can have unresolved peaks and every observed value is within the limit, the verdict is `null` with an undecidable warning. An interior extremum in the quadratic dense output triggers a replay with steps at most half the original length and a solve at the candidate time.
 
-## Tabulated passives and geometry bins
+## Passive models and geometry bins
+
+A resistor can use a sheet model or a fixed nominal resistance. For example, the following strip has three squares and a resistance of 300 Ω at 25 °C.
+
+```spice
+.model strip R(rsh=100 dl=1u dw=0.5u tc1r=0.001 tc2r=1u tref=25)
+R1 a b strip l=7u w=2.5u
+```
+
+An explicit instance `r=` expression takes precedence over model `res`, followed by `rsh * (l - dl) / (w - dw)`. The deck scale applies to drawn dimensions before subtracting offsets. The temperature multiplier is `1 + tc1 * ΔT + tc2 * ΔT²`, with ΔT measured from `tnom` or `tref`. Instance coefficients override model coefficients. Instance `scale` multiplies the resistance and `m` divides it.
+
+Capacitor models accept `cox`, `capsw` and `w` as aliases for area density `cj`, perimeter density `cjsw` and default width `defw`.
+
 
 An R or C instance can supply a voltage axis, a temperature axis in kelvins, and one row of measurements per temperature. The resistance table contains ohms and the capacitor table contains charge in coulombs. Both axes ascend. Deck parameters and scale factors work in each vector.
 
@@ -861,6 +981,8 @@ The `rc` command reports the number of nodes, resistors and capacitors loaded. `
 
 Use `zams rc --netlist chip.spef --reduce reduced.dspf --fmax 1g --rtol 0.01` to reduce internal nodes. TICER keeps a pivot when elimination would produce a negative capacitance. It checks the worst row-relative admittance error at four frequencies and halves the elimination time-constant cutoff if a check exceeds tolerance. After 16 unsuccessful attempts it exports the original branches. DSPF output retains the declared positional port order. If the declared ground is a named subcircuit port, reduction preserves that return separately from global node `0`. Flat `--parasitics` imports ground the declared net.
 
+DSPF `*|GROUND_NET` applies to the whole extraction, including earlier pins and RC cards. Repeated declarations must name the same net, ignoring case.
+
 ### IEEE 1481 SPEF hierarchical pins
 
 Set `*DIVIDER` between hierarchy components (default `/`) and
@@ -892,6 +1014,10 @@ Zams expands each `*NAME_MAP` reference separately. Splitting
 and the terminal `din`. Following `|` through the subcircuit calls selects
 `Xlane` inside `Xbank`. The extracted resistor goes in series with that
 pin's 1 kΩ load. Other instances of the same cell keep their connections.
+
+When a terminal contains the pin delimiter, escape the literal character
+or map the terminal separately. With `*DELIMITER .`, both `Xlane.din\.v`
+and `Xlane.*3` with `*3 din.v` select the terminal `din.v`.
 
 ```sh
 zams rc --netlist route.spef
@@ -943,9 +1069,15 @@ zams wave export run.xwf2 --format fst --run 1 --out second.fst
 
 Time windows include both endpoints and all samples at a repeated timestamp. Slice and find default to run 0. Diff and CSV/RAW export process every run in recording order unless you select `--run N`. Diff requires equal run counts. CSV and RAW default to stdout. A probe selection on slice or CSV/RAW export includes time as the first column. A full CSV retains the recording's column order. Binary RAW stores time first and writes one transient plot per run using little-endian binary64 values.
 
+Slice, CSV and sampled FST keep the first occurrence of each selected column, even if several probe spellings resolve to it. For a decimal endpoint on a whole femtosecond, an exact time match takes precedence in each run. If there is none, these commands also accept the time produced by multiplying a whole cosim tick count by its tick period when it rounds to the same femtosecond. CSV writes the original sample times.
+
+Each RAW plot has the title `XWF2 run N`, where N is the original zero-based run number. `No. Points` counts the selected rows in that run, including repeated timestamps. An empty selection writes a zero-point header with no binary samples. Probe labels starting with `v(` or `i(` must be valid transient probes and export as `voltage` or `current`, respectively. Other probes use `notype`.
+
 RAW names the time scale `time`. Sweep coordinates preceding the last `time_s` column in XWF2 become `sweep_<label>` vectors of type `notype`. For example, a `vdd` sweep exports as `sweep_vdd` so ngspice can still read the measured voltage as `v(vdd)`. If a generated name conflicts with a selected probe, its voltage alias or an earlier coordinate, the exporter adds `_2`, `_3` and so on, ignoring case. CSV keeps the original labels.
 
 FST export requires a file destination and a `time_s` column. Select `--run N` for a multi-run file. Timestamps round to the nearest femtosecond with ties to even. GTKWave shows sampled `d(...)` columns as four-state wires and other probes as reals under `zams`. The exporter keeps the last sample of a flat segment before a slope so linear interpolation preserves the plateau.
+
+VCD and FST encode whitespace, backslashes, percent signs and bytes outside printable ASCII as `%HH` using the UTF-8 bytes of the recorded name. For example, `v(a b)` appears as `v(a%20b)` and `v(a%20b)` appears as `v(a%2520b)`. Use the original label with `--probe`.
 
 Diff compares each pair of samples on the same time grid. Its CSV gives the sample count, count outside tolerance, maximum absolute error, RMS error, and the first time of maximum error (blank for identical values). The tolerance is `atol + rtol * max(abs(a), abs(b))`. Both tolerances default to zero. Signed zeros compare equal. Nonfinite values match when their bits agree. A grid mismatch or any sample outside tolerance gives a failing exit status.
 

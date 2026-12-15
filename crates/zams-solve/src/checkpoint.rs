@@ -78,8 +78,7 @@ impl PortableCheckpoint {
             + slice(&c.alternating)
             + c.previous.as_ref().map_or(0, |p| slice(&p.x) + slice(&p.q))
             + 2 * size_of::<usize>()
-            + size_of::<Vec<ChargeSample>>()
-            + c.charge_history.capacity() * size_of::<ChargeSample>()
+            + size_of::<ChargeHistory>()
             + c.charge_history
                 .iter()
                 .map(|h| slice(&h.x) + slice(&h.q))
@@ -149,6 +148,7 @@ impl PortableCheckpoint {
             guard.restore(memory);
         }
         Simulator {
+            scratch: TrialScratch::default(),
             lineage,
             accepted,
             circuit,

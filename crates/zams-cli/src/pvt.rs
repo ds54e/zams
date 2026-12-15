@@ -219,7 +219,14 @@ fn check_output_paths(analysis: &str, args: &[String], corners: &[(String, Strin
                 "--parasitics" | "--vams" | "--typed-vams" | "--osdi" | "--restart"
             )
         }) {
-            inputs.insert(Path::new(&pair[1].replace("{corner}", name)).canonicalize()?);
+            let value = pair[1].replace("{corner}", name);
+            if pair[0] == "--osdi" {
+                for path in value.split(',') {
+                    inputs.insert(Path::new(path.trim()).canonicalize()?);
+                }
+            } else {
+                inputs.insert(Path::new(&value).canonicalize()?);
+            }
         }
     }
     if let Some(path) = outputs.intersection(&inputs).next() {

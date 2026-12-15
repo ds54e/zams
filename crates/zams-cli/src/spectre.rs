@@ -9,6 +9,7 @@ pub(crate) use input::spice_alter_header;
 mod laplace;
 mod mos;
 mod mtline;
+mod parameters;
 pub(crate) mod pwl;
 pub(crate) mod sampling;
 pub(crate) mod statistics;
@@ -84,6 +85,10 @@ pub(super) fn number(s: &str) -> Result<f64> {
     }
     Ok(v)
 }
+
+// File data stays outside the metadata deck. A DC step can replace the
+// bias, but only current multiplicity changes this unit waveform sample.
+const FILE_WAVEFORM: &str = "PWL(0 1)";
 
 enum Device {
     Laplace(laplace::Filter),
@@ -190,7 +195,47 @@ impl DcGrid {
     }
 }
 
+fn bind_port(
+    name: String,
+    element: &zams_solve::SpiceElement,
+    origin: Option<SourceLine>,
+) -> Result<crate::rf::Port> {
+    let (params, remaining) = element.args[1..].as_chunks::<2>();
+    if !remaining.is_empty() {
+        return Err("missing RF port parameter value".into());
+    }
+    let mut port = crate::rf::Port {
+        name,
+        origin,
+        pins: element
+            .nodes
+            .clone()
+            .try_into()
+            .map_err(|_| "expected two port terminals")?,
+        number: None,
+        z0: 50.,
+        dc: 0.,
+    };
+    for [key, raw] in params {
+        let value = crate::expr::scalar(raw)?;
+        match key.as_str() {
+            "num" => {
+                port.number = Some(
+                    crate::rf::positive_integer(value)
+                        .map_err(|e| format!("{}: RF port number: {e}", port.name))?,
+                )
+            }
+            "r" => port.z0 = value,
+            "dc" => port.dc = value,
+            _ => return Err(format!("{}: unexpected RF port operand {key}", port.name).into()),
+        }
+    }
+    Ok(port)
+}
+
 struct SpAnalysis {
+    origin: SourceLine,
+    intervals: bool,
     mixed_mode: bool,
     scale: String,
     ports: Vec<String>,
@@ -207,6 +252,7 @@ pub struct Template {
     pub(super) mismatch: MatchCard,
     pub(super) sampling: Option<sampling::Layout>,
     pub(super) dc_list: Option<(String, String, SourceLine)>,
+    noise_origin: Option<SourceLine>,
     pub(super) measurements: Vec<(String, SourceLine, crate::expr::NumberParser)>,
     pub(super) spice_devices: Option<sampling::Hierarchy>,
     sp: Option<SpAnalysis>,
@@ -262,7 +308,13 @@ impl Template {
         if !input::detected(src, path) {
             return Ok(false);
         }
+        // A plain SPICE deck may contain arbitrary simulator and function
+        // text after .end. Only expand functions for mixed-language input.
+        let expanded = crate::front::mixed_functions(src, path)?;
+        cards.mixed_functions = expanded.is_some();
+        let src = expanded.as_deref().unwrap_or(src);
         let mut flat = input::read(src, path, dir, &mut cards.inputs)?;
+        cards.control.present = flat.control.present;
         let analysis = cards.analysis.clone();
         // Older decks use DC sweep blocks to select mismatch bias points.
         let wanted = match analysis.as_deref() {
@@ -276,6 +328,7 @@ impl Template {
         let runs =
             crate::cards::take_control_runs(&mut flat.lines, &flat.control_blocks, |l| &l.text);
         if wanted == Some("tran") && !runs.is_empty() {
+            parameters::validate(&flat.lines)?;
             cards.has_control_output = runs.iter().any(|run| run.len() > 1);
             for (ordinal, run) in runs.into_iter().enumerate() {
                 let mut lines = flat.lines.clone();
@@ -318,6 +371,11 @@ impl Template {
         structural: bool,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
+        // Alter plans and control runs validate their shared declarations
+        // before filtering or materializing individual runs.
+        if epoch.is_none() {
+            parameters::validate(&lines)?;
+        }
         let row_analysis = if epoch.is_some() || wanted == Some("pz") {
             wanted
         } else {
@@ -329,12 +387,19 @@ impl Template {
         changed |= has_match;
         // Use the ordinary SPICE elaborator when the circuit is entirely SPICE.
         // Spectre parameters and statistics can still drive that circuit.
+        let mut seen_step = false;
         let spice_extension = rows.is_none()
             && lines.iter().any(|line| {
                 let (cmd, args) = split(&line.text);
+                if line.spice && cmd.eq_ignore_ascii_case(".step") {
+                    let nested = seen_step;
+                    seen_step = true;
+                    return nested;
+                }
                 line.spice
-                    && (crate::front::dc_list_args(cmd, args).is_some()
-                        || cmd.starts_with(['e', 'E', 'g', 'G', 'b', 'B'])
+                    && (crate::front::startup_directive(cmd, args)
+                        || crate::front::dc_list_args(cmd, args).is_some()
+                        || cmd.starts_with(['e', 'E', 'g', 'G', 'b', 'B', 'w', 'W'])
                         || (cmd.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
                         || cmd.eq_ignore_ascii_case(".meas")
                         || cmd.eq_ignore_ascii_case(".measure"))
@@ -345,9 +410,7 @@ impl Template {
             && !(structural && cards.statistics.is_some())
             && (cards.statistics.is_some() || has_match || spice_extension)
             && lines.iter().any(|l| l.spice)
-            && lines
-                .iter()
-                .all(|l| l.spice || split(&l.text).0 == "parameters")
+            && lines.iter().all(|l| l.spice || is_parameters(&l.text))
         {
             cards.rows = rows;
             cards.mismatch = mismatch;
@@ -355,7 +418,7 @@ impl Template {
                 let text = if line.spice {
                     line.text
                 } else {
-                    let (_, args) = split(&line.text);
+                    let args = line.text.trim_start_matches("parameters");
                     fields(args)
                         .and_then(|w| sampling::parameters(&w))
                         .map_err(|e| located(Some(&line.origin), e))?
@@ -372,7 +435,7 @@ impl Template {
                 .iter()
                 .filter(|line| line.spice)
                 .map(|line| line.text.as_str()),
-            cards.use_waveform(),
+            cards,
         );
         let mut scope = sweep::ScopeDepth::default();
         let mut scoped_global = false;
@@ -407,12 +470,15 @@ impl Template {
             );
             changed |= !line_meters.is_empty();
         }
+        // A sampled source belongs to one instance, even when multiple
+        // instances share its declaration. Bind it during specialization.
         let conditional = scoped_global
+            || cards.sampled_source.is_some()
             || lines
                 .iter()
                 .any(|l| (l.spice && split(&l.text).0 == ".if") || sampling::needs_binding(l));
         let sampling = (conditional || cards.statistics.is_some())
-            .then(|| sampling::Layout::new(&lines, dir, conditional, sources.use_waveform))
+            .then(|| sampling::Layout::new(&lines, dir, conditional, &sources))
             .transpose()?;
         if conditional {
             lines = sampling
@@ -461,6 +527,7 @@ impl Template {
         let mut bindings = BTreeMap::new();
         let mut files = pwl::Files::default();
         let mut dc_list = None;
+        let mut noise_origin = None;
         let mut measurements = Vec::new();
         let mut spice_devices = BTreeSet::new();
         let mut device_lines = std::borrow::Cow::Borrowed(lines);
@@ -489,7 +556,7 @@ impl Template {
                 // resolves the parameters for this sweep point.
                 if declarations.top_level(index) {
                     let parse_number = if line.spice {
-                        crate::expr::scalar
+                        crate::expr::measurement_scalar
                     } else {
                         number
                     };
@@ -507,10 +574,26 @@ impl Template {
                 source: Some(line.origin.clone()),
             };
             let lang = if line.spice {
-                crate::front::normalize_mils(&mut card);
+                if declarations.top_level(index) {
+                    crate::front::analysis_cards::check(&card, name, args)?;
+                }
+                // Check embedded SPICE in the selected instance scope. The
+                // solver still owns the .ic clamp and its source location.
+                if crate::front::startup_directive(name, args) {
+                    spice_devices.insert(index);
+                    if !name.eq_ignore_ascii_case(".ic") {
+                        changed = true;
+                        continue;
+                    }
+                }
+                crate::front::normalize_spice_units(&mut card);
                 changed |= card.text != line.text;
                 changed |= crate::cards::normalize_dc_voltage_unit(&mut card.text);
-                if name.eq_ignore_ascii_case(".trannoise") {
+                if crate::front::normalize_noise(name).eq_ignore_ascii_case(".noise") {
+                    crate::rf::check_noise_card(args)
+                        .map_err(|e| located(Some(&line.origin), e))?;
+                    noise_origin = Some(line.origin.clone());
+                } else if name.eq_ignore_ascii_case(".trannoise") {
                     card.text = crate::sim::noise::spice_options(args, |_, raw| Ok(raw.to_owned()))
                         .map_err(|e| located(Some(&line.origin), e))?;
                     changed = true;
@@ -521,7 +604,7 @@ impl Template {
                     changed = true;
                 } else if name.eq_ignore_ascii_case(".sp") {
                     card.text = declarations
-                        .spice_sp(args)
+                        .spice_sp(args, &line.origin)
                         .map_err(|e| located(Some(&line.origin), e))?;
                     changed = true;
                 } else if name.starts_with(['p', 'P']) && !name.eq_ignore_ascii_case("pre_osdi") {
@@ -561,19 +644,25 @@ impl Template {
                     };
                     card.text = text;
                 } else if name.starts_with(['y', 'Y']) {
-                    let (pins, file) = crate::touchstone::spice_args(args)
+                    let args = crate::touchstone::spice_args(args)
                         .map_err(|e| located(Some(&line.origin), e))?;
-                    card.text = declarations.nport(name, &pins.join(" "), file, &line.origin)?;
+                    card.text = declarations
+                        .nport(
+                            name,
+                            &args.pins.join(" "),
+                            args.file,
+                            args.multiplier,
+                            &line.origin,
+                        )
+                        .map_err(|e| located(Some(&line.origin), e))?;
                     changed = true;
                 }
                 files.bind(&mut card, inputs)?;
                 if let Some((_, points)) = files.source(&card, inputs)? {
-                    // Match the unit metadata source used by native PWL files.
-                    // M is a trailing instance option, after both DC and AC.
                     let (source, m) = crate::cards::take_scalar_option(&card.text, "m")?;
                     card.text = match m {
-                        Some(m) => format!("{source} DC 1 m={m}"),
-                        None => format!("{source} DC 1"),
+                        Some(m) => format!("{source} {FILE_WAVEFORM} m={m}"),
+                        None => format!("{source} {FILE_WAVEFORM}"),
                     };
                     declarations.device = Some(Device::File(points));
                     changed = true;
@@ -682,6 +771,7 @@ impl Template {
             }),
             sampling: None,
             dc_list,
+            noise_origin,
             measurements,
             spice_devices: (!spice_devices.is_empty())
                 .then(|| sampling::Hierarchy::new(&device_lines, Some(&spice_devices)))
@@ -718,12 +808,18 @@ impl Template {
         extra: &mut Vec<crate::devices::LocatedExtra>,
         rf: &mut crate::rf::Deck,
     ) -> Result<SpiceDeck> {
+        rf.noise_origin = self.noise_origin.clone();
         let mut suffix = String::new();
         if self.row_text.is_some() {
             use std::fmt::Write;
             suffix.push_str("\nsimulator lang=spice\n");
             for (name, value) in bindings {
                 writeln!(suffix, ".step param {name} list {value:e}")?;
+            }
+            // Resolve aliases of temper against the row before evaluating
+            // parameters, just as the sampled hierarchy does.
+            if let Some(temp) = bindings.get("temp") {
+                writeln!(suffix, ".param temper={temp:e}")?;
             }
         }
         let point = |base: &SpiceTemplate, text: Option<&str>| -> Result<SpiceDeck> {
@@ -734,7 +830,9 @@ impl Template {
             } else {
                 base
             };
-            template.point(i).map_err(|e| remap(&self.origins, e))
+            template
+                .point(i)
+                .map_err(|e| remap(&self.origins, crate::front::analysis_cards::diagnostic(e)))
         };
         if let Some(devices) = &self.devices {
             let metadata = point(
@@ -788,6 +886,14 @@ impl Template {
                                 .original(line, &element.name)
                                 .unwrap_or_else(|| element.name.clone()),
                             file: file.clone(),
+                            multiplier: match &element.args[1..] {
+                                [] => 1.,
+                                [key, value] if matches!(key.as_str(), "m" | "$mfactor") => {
+                                    crate::expr::scalar(value)
+                                        .map_err(|e| located(origin.as_ref(), e))?
+                                }
+                                _ => return Err("unexpected nport operand".into()),
+                            },
                             pins: element.nodes.clone(),
                             origin: origin.ok_or("missing nport origin")?,
                         });
@@ -861,28 +967,11 @@ impl Template {
                         continue;
                     }
                     Device::Port => {
-                        let mut port = crate::rf::Port {
-                            name: self
-                                .original(line, &element.name)
-                                .unwrap_or_else(|| element.name.clone()),
-                            pins: element
-                                .nodes
-                                .clone()
-                                .try_into()
-                                .map_err(|_| "expected two port terminals")?,
-                            number: None,
-                            z0: 50.,
-                            dc: 0.,
-                        };
-                        for pair in element.args[1..].as_chunks::<2>().0 {
-                            let value = crate::expr::scalar(&pair[1])?;
-                            match pair[0].as_str() {
-                                "num" => port.number = Some(crate::rf::positive_integer(value)?),
-                                "r" => port.z0 = value,
-                                "dc" => port.dc = value,
-                                _ => return Err("unexpected port operand".into()),
-                            }
-                        }
+                        let name = self
+                            .original(line, &element.name)
+                            .unwrap_or_else(|| element.name.clone());
+                        let port = bind_port(name, element, origin.clone())
+                            .map_err(|e| located(origin.as_ref(), e))?;
                         rf.ports.push(port);
                         continue;
                     }
@@ -893,22 +982,31 @@ impl Template {
                         scale,
                     )
                     .map_err(|e| located(origin.as_ref(), e))?,
-                    Device::File(points) => crate::devices::Extra::FileSource {
-                        name: self
-                            .original(line, &element.name)
-                            .unwrap_or_else(|| element.name.clone()),
-                        voltage: element.kind == 'v',
-                        pins: element
-                            .nodes
-                            .clone()
-                            .try_into()
-                            .map_err(|_| "expected two source terminals")?,
-                        points: points.clone(),
-                        multiplier: zams_solve::SourceMultiplier::new(element.multiplier)?,
-                        ac: element.ac.unwrap_or_default(),
-                        polar: metadata.ac_polar(ordinal),
-                        dc: None,
-                    },
+                    Device::File(points) => {
+                        let [.., wave, _, sample] = element.args.as_slice() else {
+                            return Err("missing file waveform sample".into());
+                        };
+                        if wave != "pwl" {
+                            return Err("expected file waveform metadata".into());
+                        }
+                        let multiplier = crate::expr::scalar(sample)?;
+                        crate::devices::Extra::FileSource {
+                            multiplier,
+                            name: self
+                                .original(line, &element.name)
+                                .unwrap_or_else(|| element.name.clone()),
+                            voltage: element.kind == 'v',
+                            pins: element
+                                .nodes
+                                .clone()
+                                .try_into()
+                                .map_err(|_| "expected two source terminals")?,
+                            points: pwl::scaled(points.clone(), multiplier)?,
+                            ac: element.ac.unwrap_or_default(),
+                            polar: metadata.ac_polar(ordinal),
+                            dc: None,
+                        }
+                    }
                 };
                 extra.push((stamp, origin));
             }
@@ -1101,18 +1199,26 @@ impl Template {
             }
             if analysis == "sp" {
                 let sp = self.sp.as_ref().ok_or("missing SP analysis")?;
-                rf.set_sweep(crate::rf::sweep(
-                    &sp.scale,
-                    number("count")?,
-                    number("start")?,
-                    number("stop")?,
-                )?)?;
+                // Spectre lin/log count intervals. Params::sweep adds one
+                // endpoint, so a zero interval count would look like one point.
+                let count = number("count")?;
+                if sp.intervals && count == 1. {
+                    return Err(format!(
+                        "{}: SP interval count must be a positive integer",
+                        sp.origin
+                    )
+                    .into());
+                }
+                let sweep = crate::rf::sweep(&sp.scale, count, number("start")?, number("stop")?)
+                    .map_err(|e| format!("{}: SP sweep count: {e}", sp.origin))?;
+                rf.set_sweep(sweep, Some(sp.origin.clone()))?;
                 rf.selection.clone_from(&sp.ports);
                 rf.noise = values
                     .get("noise")
                     .copied()
                     .map(crate::rf::noise_selector)
-                    .transpose()?
+                    .transpose()
+                    .map_err(|e| located(Some(&sp.origin), e))?
                     .or(sp.noise);
                 rf.mixed_mode = sp.mixed_mode;
             }

@@ -37,7 +37,7 @@ impl ConnectModuleDecl {
         // A bridge can also have input-only supply or enable ports.
         [from, to].into_iter().all(|disc| {
             self.ports.iter().any(|p| {
-                p.dir == Some(PortDir::Inout)
+                p.endpoint_dir() == Some(PortDir::Inout)
                     && p.discipline
                         .as_deref()
                         .is_some_and(|name| matches(name, disc))
@@ -54,14 +54,13 @@ pub(crate) fn parameters(
 ) -> Result<BTreeMap<String, f64>, Diagnostic> {
     let mut values = Parameters::new();
     let evaluate = |name: &str, ty: Option<&str>, expr: &Expr, values: &Parameters| {
-        let number = fold_constant(expr, values).map_err(|span| {
-            Diagnostic::error(
+        let number = fold_constant(expr, values).map_err(|err| {
+            err.diagnostic(
                 if ty == Some("integer") {
                     "VAMS-ELAB007"
                 } else {
                     "VAMS-L004"
                 },
-                span,
                 format!("cannot resolve connectmodule parameter '{name}'"),
             )
         })?;
@@ -97,6 +96,14 @@ pub(crate) fn parameters(
                 Err(d) => return Err(d),
             }
         }
+    }
+    // Check the final environment after dependent defaults have been refreshed.
+    for p in declarations {
+        let span = overrides
+            .iter()
+            .find(|(name, _)| *name == p.name)
+            .map(|(_, expr)| expr.span());
+        p.check_constraints(values[&p.name].value, &values, "VAMS-ELAB007", span)?;
     }
     Ok(values.into_iter().map(|(k, v)| (k, v.value)).collect())
 }

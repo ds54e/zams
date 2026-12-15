@@ -114,6 +114,7 @@ fn predictive_phase_counters_follow_the_benchmark_flag() {
         let results = bench.read("tier-b/predictive.json");
         assert_eq!(results.contains("\"phase_counters\""), enabled);
         let report = json::parse(&results);
+        assert_eq!(report["schema_version"].number(), 1.);
         let cases = report["cases"].array();
         assert_eq!(cases.len(), 2);
         for case in cases {
@@ -124,7 +125,12 @@ fn predictive_phase_counters_follow_the_benchmark_flag() {
                 String::from_utf8_lossy(&out.stderr)
             );
             if enabled {
-                assert!(case["phase_counters"]["factor_nnz"].number() > 0.);
+                let counters = &case["phase_counters"];
+                assert!(counters["factor_nnz"].number() > 0.);
+                assert_eq!(
+                    counters["solver_phases"]["lu"]["factor_nnz"].number(),
+                    counters["factor_nnz"].number()
+                );
             }
         }
     }
