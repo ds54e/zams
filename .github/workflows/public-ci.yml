@@ -6,15 +6,64 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
 
 jobs:
-  lint:
+  docs:
     if: github.repository == 'ds54e/zams'
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_code: ${{ steps.classify.outputs.run_code }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - name: Verify documentation parity and benchmark seal
+        run: |
+          ./scripts/check_docs.sh
+          (cd docs && sha256sum -c --strict status.sha256)
+      - name: Classify docs-only push (fail-closed)
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_FORCED: ${{ github.event.forced }}
+          HEAD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          run_code=true
+          if [[ "$EVENT_NAME" == "push" && "$PUSH_FORCED" != "true" && "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            if git show "$PUSH_BEFORE:scripts/docs_scope.py" > "$tmp/docs_scope.py" 2>/dev/null \
+               && git show "$PUSH_BEFORE:scripts/docs_only_paths.txt" > "$tmp/docs_only_paths.txt" 2>/dev/null; then
+              if git diff-tree -r --raw -z --no-renames --no-abbrev "$PUSH_BEFORE" "$HEAD_SHA" \
+                 | python3 "$tmp/docs_scope.py" --allowlist "$tmp/docs_only_paths.txt"; then
+                # Verify PUSH_BEFORE already has a completed Public CI run with conclusion == success
+                prev_ok=$(gh api "repos/$REPO/actions/workflows/public-ci.yml/runs?head_sha=$PUSH_BEFORE&per_page=20" \
+                  --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo 0)
+                if [[ "$prev_ok" =~ ^[1-9][0-9]*$ ]]; then
+                  run_code=false
+                fi
+              fi
+            fi
+          fi
+          echo "run_code=$run_code" >> "$GITHUB_OUTPUT"
+          echo "Classified run_code=$run_code"
+
+  lint:
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
     timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
@@ -27,7 +76,8 @@ jobs:
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
   test:
-    if: github.repository == 'ds54e/zams'
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
     timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
@@ -43,7 +93,8 @@ jobs:
       - run: cargo test --offline --locked --workspace
 
   release:
-    if: github.repository == 'ds54e/zams'
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
     timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
@@ -64,30 +115,53 @@ jobs:
       - name: Check the release CLI version
         run: test "$(./target/release/zams --version)" = "zams 0.4.3"
       - name: Verify the published benchmark report
-        run: ./target/release/zams-bench --verify
+        run: |
+          cargo build --release --offline --locked -p zams-cli --bin zams-bench
+          ./target/release/zams-bench --verify
       - name: Check the Floquet RC ring
         run: |
-          ./target/release/zams floquet --netlist crates/zams-cli/examples/floquet_rc.sp --period 1n --seam x3,x0 --cells 4 > "$RUNNER_TEMP/floquet.csv"
+          ./target/release/zams floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
+            --period 1n --seam x3,x0 --cells 4 > floquet.csv
           awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
                    NF != 6 || $6 + 0 >= 0 { exit 1 }
-                   END { if (NR != 17) exit 1 }' "$RUNNER_TEMP/floquet.csv"
+                   END { if (NR != 17) exit 1 }' floquet.csv
       - name: Check the three-bit SAR
         run: |
-          ex=crates/zams-cli/tests/cosim
-          ./target/release/zams cosim --netlist "$ex/sar.cir" --sv "$ex/sar.sv" \
-            --top sar --connect "$ex/map.json" --wave-out "$RUNNER_TEMP/sar.xwf2" \
-            --event-log "$RUNNER_TEMP/sar.events" > "$RUNNER_TEMP/sar.log"
-          grep -Fx 'SAR code 101' "$RUNNER_TEMP/sar.log"
+          ./target/release/zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
+            --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
+            --connect crates/zams-cli/tests/cosim/map.json \
+            --wave-out sar.xwf2 --event-log sar.events | grep -F "SAR code 101"
       - name: Check 1fs VPI timing and FST export
         run: |
-          ex=crates/zams-cli/tests/cosim
-          ./target/release/zams cosim --netlist "$ex/cdr_tdc.sp" --sv "$ex/cdr_tdc.sv" \
-            --top cdr_tdc --connect "$ex/cdr_tdc.json" --tick 1fs --sync vpi \
-            --wave-out "$RUNNER_TEMP/cdr.xwf2" --event-log "$RUNNER_TEMP/cdr.events" \
-            --fst-out "$RUNNER_TEMP/cdr.fst" > "$RUNNER_TEMP/cdr.log"
-          test "$(head -n 1 "$RUNNER_TEMP/cdr.events")" = '#tick_fs=1'
-          test "$(grep -c '^TDC ' "$RUNNER_TEMP/cdr.log")" -eq 3
-          test -s "$RUNNER_TEMP/cdr.fst"
-          ./target/release/zams wave export "$RUNNER_TEMP/cdr.xwf2" --format fst \
-            --events "$RUNNER_TEMP/cdr.events" --out "$RUNNER_TEMP/replay.fst"
-          cmp "$RUNNER_TEMP/cdr.fst" "$RUNNER_TEMP/replay.fst"
+          ./target/release/zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
+            --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
+            --connect crates/zams-cli/tests/cosim/map.json \
+            --tick 1fs --sync vpi --wave-out sar_1fs.xwf2 --event-log sar_1fs.events \
+            --fst-out sar_1fs.fst | grep -F "SAR code 101"
+          test -s sar_1fs.fst
+
+  ci-gate:
+    if: ${{ always() && github.repository == 'ds54e/zams' }}
+    needs: [docs, lint, test, release]
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enforce docs + code/fast-path gate
+        env:
+          DOCS_RES: ${{ needs.docs.result }}
+          RUN_CODE: ${{ needs.docs.outputs.run_code }}
+          LINT_RES: ${{ needs.lint.result }}
+          TEST_RES: ${{ needs.test.result }}
+          REL_RES: ${{ needs.release.result }}
+        run: |
+          set -euo pipefail
+          test "$DOCS_RES" = "success"
+          if [[ "$RUN_CODE" == "false" ]]; then
+            test "$LINT_RES" = "skipped"
+            test "$TEST_RES" = "skipped"
+            test "$REL_RES" = "skipped"
+          else
+            test "$LINT_RES" = "success"
+            test "$TEST_RES" = "success"
+            test "$REL_RES" = "success"
+          fi

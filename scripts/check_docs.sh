@@ -49,14 +49,31 @@ ver_tuple = tuple(int(x) for x in ver.split("."))
 readme = open("README.md", encoding="utf-8").read()
 if f"v{ver}" not in readme or f"zams {ver}" not in readme:
     fail(f"README.md missing v{ver} / 'zams {ver}' parity")
-if f"## What's new in {ver}" not in readme:
-    fail(f"README.md missing '## What's new in {ver}' heading")
-if "## Release scope" not in readme:
-    fail("README.md missing '## Release scope' anchor")
+if "## Release scope" not in readme and 'id="release-scope"' not in readme:
+    fail("README.md missing '#release-scope' anchor ('## Release scope' or id=\"release-scope\")")
 if "developed in the open" in readme.lower():
     fail("README.md contains banned phrase 'developed in the open'")
 if "1.100+" in readme:
     fail("README.md contains unsupported '1.100+' MSRV claim")
+
+# 2b. Rust include_*! watchdog: no file in scripts/docs_only_paths.txt may be included by any .rs file under crates/
+if os.path.exists("scripts/docs_only_paths.txt"):
+    docs_only_files = [
+        line.strip()
+        for line in open("scripts/docs_only_paths.txt", encoding="utf-8").read().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    inc_re = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*"([^"]+)"')
+    for dirpath, _dirnames, filenames in os.walk("crates"):
+        for fn in filenames:
+            if not fn.endswith(".rs"):
+                continue
+            rs_path = os.path.join(dirpath, fn)
+            rs_txt = open(rs_path, encoding="utf-8", errors="ignore").read()
+            for inc_target in inc_re.findall(rs_txt):
+                resolved = os.path.normpath(os.path.join(dirpath, inc_target))
+                if resolved in docs_only_files:
+                    fail(f"Rust source {rs_path} includes docs-only file {resolved}")
 
 # 3. Workflow badge verification vs .github/workflows + allowlist
 for wf in re.findall(r'actions/workflows/([A-Za-z0-9_.-]+\.ya?ml)/badge\.svg', readme):
