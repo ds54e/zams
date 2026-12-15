@@ -1,5 +1,10 @@
 # Contributing to Zams
 
+Use [GitHub Discussions](https://github.com/ds54e/zams/discussions) (`General`
+and `Ideas`) for architecture RFCs, benchmark methodology, and usage questions.
+Use [GitHub Issues](https://github.com/ds54e/zams/issues) for reproducible
+bugs, numerical regressions, and targeted feature requests.
+
 For a simulation bug, share the smallest redistributable deck that shows the
 problem. Include the command, `zams --version`, host, model versions, expected
 and observed values with units, and the first point where they diverge. For a

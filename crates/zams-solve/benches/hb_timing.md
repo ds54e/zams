@@ -1,5 +1,7 @@
 # MOS+RC stage profile and one-tone HB timing
 
+> **Historical benchmark note:** This document records standalone development measurements taken during solver optimization. For the SHA-256-sealed open-PDK benchmark suite, see [`docs/status.md`](../../../docs/status.md).
+
 The baseline ran on Linux with an i7-12700 with 20 logical CPUs, Rust 1.100.0, Cargo release profile and `RUSTFLAGS="-C debuginfo=0"`.
 
 ## MOS+RC transient

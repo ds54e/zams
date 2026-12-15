@@ -30,6 +30,7 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
           ./target/release/zams-bench --verify
+          ./scripts/check_docs.sh
       - name: Package and test the archived CLI
         shell: bash
         run: |

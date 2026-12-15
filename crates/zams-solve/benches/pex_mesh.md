@@ -1,5 +1,7 @@
 # Sparse PEX qualification
 
+> **Historical benchmark note:** This document records standalone development measurements taken during solver optimization. For the SHA-256-sealed open-PDK benchmark suite, see [`docs/status.md`](../../../docs/status.md).
+
 Run the fast checks with the default test profile.
 
 ```sh

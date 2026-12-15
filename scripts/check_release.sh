@@ -90,6 +90,7 @@ unset ZAMS_OSDI_DIR
 target_dir=$(release_target)
 
 cargo fmt --all -- --check
+./scripts/check_docs.sh
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked --workspace
 cargo build --offline --locked --workspace --release

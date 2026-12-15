@@ -1,5 +1,7 @@
 # Open-PDK transient throughput
 
+> **Historical benchmark note:** This document records standalone development measurements taken during solver optimization. For the SHA-256-sealed open-PDK benchmark suite, see [`docs/status.md`](../../../docs/status.md).
+
 Use two offline release builds of `zams`, with the same OSDI library and model cards.
 The benchmark checks the accepted-state hash, step count and round-trippable CSV
 for both binaries at 1 and 20 threads. It then times alternating unprofiled
@@ -40,7 +42,7 @@ taskset -c 2 vacask -n 1 -b 1 -se -sp dut.sim
 
 ## Measurements
 
-On an i7-12700 with Rust 1.100.0, 11 pairs against `89d6170c9d33` took
+On an i7-12700 with Rust 1.100.0, 11 pairs against `development build between v0.4.1 and v0.4.2` took
 241.190 ms before and 211.835 ms after at the median, or 41,519 and 47,273
 accepted steps/s. Both runs accepted 10,014 steps, rejected none, and produced
 trajectory hash `6fc915440ad5a92e`. Peak errors at the 200 output times

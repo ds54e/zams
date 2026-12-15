@@ -1,5 +1,7 @@
 # KT-5b: Icarus Verilog (`iverilog`/`vvp`) Thin VPI Scheduler Oracle Results
 
+> **Historical note:** These VPI parity measurements document Zams Icarus Verilog 12.0 synchronization verification. See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for current reproduction commands.
+
 ## 1. Objective & Architecture
 Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mode ③ scheduling/cancellation protocol (`cbValueChange` → coalesced `cbReadWriteSynch` → `cbAfterDelay` + `vpi_remove_cb` cancel/reschedule → `vpi_put_value(..., vpiNoDelay)`) using **Icarus Verilog 12.0** (`/usr/bin/iverilog -g2012`, `/usr/bin/vvp`, `/usr/bin/iverilog-vpi`).
 

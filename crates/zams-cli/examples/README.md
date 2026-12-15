@@ -54,3 +54,14 @@ The SystemVerilog controller tries one DAC bit at a time and reads the analog co
 | [Hierarchical SPEF](spice-front.md#ieee-1481-spef-hierarchical-pins) | `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` | The extra 1 kΩ in series reduces the current magnitude to 0.5 mA. |
 | [Spectre statistics](spice-front.md#spectre-monte-carlo) | `zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42` | The midpoint varies around 0.5 V. Try `--variation process` to hold it fixed. |
 | [Verilog-AMS connectrules](cosim.md#verilog-ams-connectrules-and-cycle-checks) | `zams compile pad.vams --top top` | The manifest lists one logic-to-electrical boundary. Requires OpenVAF. |
+
+## Workflow guides
+
+- [SPICE and Spectre front-end guide](spice-front.md)
+- [Co-simulation guide](cosim.md)
+- [Floquet and shooting guide](floquet.md)
+- [Forall corner-verification guide](forall.md)
+- [Multiverse exploration guide](multiverse.md)
+- [Rerun differential replay guide](rerun.md)
+- [Rescue convergence recovery guide](rescue.md)
+- [Differential beta (`dbeta`) guide](dbeta.md)

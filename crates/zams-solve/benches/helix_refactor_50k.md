@@ -1,5 +1,7 @@
 # HELIX uncached updates on the 50k PSP103 fixture
 
+> **Historical benchmark note:** This document records standalone development measurements taken during solver optimization. For the SHA-256-sealed open-PDK benchmark suite, see [`docs/status.md`](../../../docs/status.md).
+
 The baseline used a release build with 20 workers. The fixture is the 50,000-MOS deck and DSPF from `rc_mismatch_scaling::rc_mismatch_50k`. The run used the following command in the fixture directory.
 
 ```sh

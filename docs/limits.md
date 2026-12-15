@@ -27,6 +27,12 @@ counts before quoting a result. An unavailable simulator provides no comparison.
 - The Berkeley BSIM4 adapter supports quasi-static operation. It lacks
   non-quasi-static support. The SKY130 test library covers the two 1.8 V MOS
   families used by the corpus.
+- **OSDI 0.5 fail-closed compatibility boundary**: `zams-osdi` supports OSDI
+  `0.3`, `0.4` (`352 B`), and byte-strided OSDI `0.5` descriptors
+  (`360 / 368 / 400 B`). Modules requesting unsupported behavioral or
+  time-discontinuity features (`HIDDEN_STATE`, `INITIAL_STEP`, `FINAL_STEP`,
+  `absdelay`, `transition`, or `discontinuity`) fail closed with a clear
+  diagnostic rather than silently approximating behavior.
 - Periodic noise defaults to white sources. Enable flicker noise with
   `flicker=yes` on `.pnoise` or `.hbnoise`. For a LAPLACE pole at the
   origin, provide feedback that yields a regular DC operating point. Lossy
@@ -35,5 +41,7 @@ counts before quoting a result. An unavailable simulator provides no comparison.
   against a simpler reference. Halve the maximum time step or increase the
   harmonic count and compare the quantity you intend to report.
 - A 1 fs tick requires matching simulator precision. Keep the event log with
-  its XWF2 recording to reproduce a mixed-signal export. See the
+  its XWF2 recording to reproduce a mixed-signal export. Offline `XWF2`
+  waveform queries use piecewise-linear interpolation between stored samples;
+  narrow spikes between saved grid points are not reconstructed. See the
   [co-simulation guide](../crates/zams-cli/examples/cosim.md).

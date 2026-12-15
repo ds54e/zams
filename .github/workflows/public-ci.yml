@@ -23,6 +23,7 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt && rustup default 1.100.0
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
+      - run: ./scripts/check_docs.sh
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
   test:

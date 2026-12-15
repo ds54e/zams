@@ -1,21 +1,16 @@
 # Zams roadmap
 
-## v0.3.0 release goals
+The [changelog](../CHANGELOG.md) records shipped releases through `v0.4.3`. This roadmap outlines planned work for `v0.4.4` and `v0.5.0`. Join the design discussions on [GitHub Discussions](https://github.com/ds54e/zams/discussions).
+
+## v0.4.4 planned goals
 
 | Priority | How to evaluate it |
 | --- | --- |
-| Preserve the v0.2.0 Quick Start | Replay the [compatibility fixtures](../crates/zams-cli/tests/compat_v020.rs) and verify the 16 decaying RC modes and SAR code `101`. |
-| Make compact models reproducible | Build PSP103 and Berkeley BSIM4 from [pinned inputs](provenance.md). Check the local installation with `zams pdk doctor`. |
-| Make accuracy claims traceable | Publish the circuit inventory, tolerances, skips, input hashes and host-dependent timings alongside [benchmark results](status.md). |
-| Keep public checks independent of model downloads | Exercise the solver, Icarus bridge and FST replay on the [public runner](../.github/workflows/public-ci.yml). Run live model comparisons separately. |
+| Wire `.tran ... UIC` in the CLI | Run SPICE/Spectre `.tran ... UIC` decks through `zams sim` with capacitor `ic=` charge conservation, checkpoint identity binding, and explicit diagnostics for unsupported analyses. |
+| Elaboration, waveform, and PEX throughput | Cut peak RSS on large hierarchical open-PDK decks, accelerate `XWF2`/LZ4 waveform I/O, and speed up SPEF/DSPF parsing and TICER RC reduction while preserving `0 ULP` `{1, 20}`-thread determinism. |
+| Open-PDK breadth (GF180MCU & BSIM3v3) | Qualify GF180MCU (`sm141064.ngspice`) and clean BSD-3 BSIM3v3 compact models alongside SG13G2 (PSP103) and SKY130 (BSIM4 4.8.3 ECL-2.0). |
+| Re-seal public benchmarks with full provenance | Re-run `./scripts/zams-bench.sh --warmup 1 --repeats 3` on `v0.4.4` with explicit release version and toolchain provenance in `docs/status.md`. |
 
-The [changelog](../CHANGELOG.md) records shipped changes. These goals describe
-the release under preparation. Use `zams --version` to identify a local build.
+## v0.5.0 horizon
 
-## Beyond v0.3.0
-
-Candidate work includes covering more process corners and temperatures,
-comparing more AC and noise results with independent references, and adding
-replay cases for experimental co-simulation modes. A useful proposal names
-a circuit, a reference and a measurable acceptance criterion. See
-[limits](limits.md) and [contributing](../CONTRIBUTING.md).
+Candidate work includes broader full-subsystem open-PDK benchmarks (SAR ADCs, PLLs, and RCX post-layout blocks), deeper OSDI 0.5 compact-model coverage, expanded AC/noise/RF cross-verification against independent references, and hardened mixed-signal co-simulation replay. A useful proposal names a circuit, a reference, and a measurable acceptance criterion. See [limits](limits.md) and [contributing](../CONTRIBUTING.md).
