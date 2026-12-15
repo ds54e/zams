@@ -2,14 +2,13 @@
 
 <p align="center">
   <b>Zams — Zero-lock-in Analog and Mixed-Signal Simulator.</b><br>
-  Pure-Rust SPICE, RF, Verilog-A (OSDI), and SystemVerilog co-simulation with bit-exact parallel determinism.
+  An open-source AMS simulator, written in Rust.<br>
+  SPICE, RF, Verilog-A models via OSDI, and SystemVerilog co-simulation.
 </p>
 
 <p align="center">
   <a href="https://github.com/ds54e/zams/actions/workflows/public-ci.yml"><img src="https://github.com/ds54e/zams/actions/workflows/public-ci.yml/badge.svg?branch=main" alt="Public CI"></a>
   <a href="https://github.com/ds54e/zams/releases"><img src="https://img.shields.io/github/v/release/ds54e/zams?label=release&color=informational" alt="Release"></a>
-  <a href="docs/status.md"><img src="https://img.shields.io/badge/open--PDK%20v0.4.0-60%2F60%20pass-brightgreen" alt="open-PDK v0.4.0: 60/60 pass"></a>
-  <a href="CONTRIBUTING.md#run-a-focused-check"><img src="https://img.shields.io/badge/Rust-1.100.0-orange" alt="Rust 1.100.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="License: Apache 2.0"></a>
 </p>
 
@@ -18,7 +17,6 @@
   <a href="#linux-release-binaries">Install</a> ·
   <a href="#benchmarks-and-verification">Benchmarks</a> ·
   <a href="crates/zams-cli/examples/README.md">Examples</a> ·
-  <a href="docs/roadmap.md">Roadmap</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/ds54e/zams/discussions">Discussions</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
@@ -28,31 +26,51 @@
 
 <table>
   <tr>
-    <td width="33%" valign="top">
-      <b>Pure-Rust SPICE &amp; RF Core</b><br>
-      DC, AC, transient, noise, stability, pole-zero, sensitivity, shooting, Floquet, and multi-tone harmonic balance in a single static binary.
+    <td width="50%" valign="top">
+      <b>Single binary, open netlists</b><br>
+      <ul>
+        <li>Pure-Rust SPICE and Spectre front ends with <code>.op</code>, <code>.dc</code>, <code>.ac</code>, <code>.tran</code>, <code>.noise</code>, <code>.stb</code>, <code>.sens</code>, <code>.pz</code>, and <code>.sp</code></li>
+        <li>LTRA/MTL transmission lines, <code>LAPLACE</code> filters, Touchstone <code>.s1p</code>–<code>.s16p</code>, and <code>XAMSCKP2</code> checkpoints</li>
+      </ul>
     </td>
-    <td width="33%" valign="top">
-      <b>Open-PDK &amp; OSDI Compact Models</b><br>
-      Loads compiled Verilog-A models via OSDI <code>0.3</code>, <code>0.4</code>, and fail-closed <code>0.5</code>, verified on IHP SG13G2 (PSP103) and SkyWater SKY130 (BSIM4 4.8.3 ECL-2.0).
-    </td>
-    <td width="33%" valign="top">
-      <b>0-ULP Parallel Determinism</b><br>
-      Single-thread and 20-thread runs produce bit-identical (<code>0 ULP</code>) outputs across the 60-circuit open-PDK corpus using deterministic math kernels.
+    <td width="50%" valign="top">
+      <b>Open-PDK &amp; OSDI compact models</b><br>
+      <ul>
+        <li>Loads compiled Verilog-A models through OSDI <code>0.3</code>, <code>0.4</code>, and fail-closed <code>0.5</code></li>
+        <li>Verified on IHP SG13G2 (PSP103) and SkyWater SKY130 (Berkeley BSIM4 4.8.3 ECL-2.0) via <code>zams pdk</code></li>
+      </ul>
     </td>
   </tr>
   <tr>
-    <td width="33%" valign="top">
-      <b>Mixed-Signal Co-Simulation</b><br>
-      Closed-loop analog/SystemVerilog co-simulation with Icarus Verilog (default) or Xezim (<code>--sv-backend xezim</code>), VPI sync down to 1 fs, and FST/XWF2 output.
+    <td width="50%" valign="top">
+      <b>RF, periodic &amp; variation</b><br>
+      <ul>
+        <li>Shooting (<code>pss</code>/<code>pac</code>/<code>pnoise</code>), Floquet stability, single/two-tone and autonomous harmonic balance, and envelope analysis</li>
+        <li>Seeded Monte Carlo, PVT sweeps, adjoint mismatch (<code>dcmatch</code>–<code>hbmatch</code>), DSPF/SPEF parasitics, TICER RC reduction, and eye/CDR</li>
+      </ul>
     </td>
-    <td width="33%" valign="top">
-      <b>Variation &amp; Post-Layout PEX</b><br>
-      Seeded Monte Carlo, PVT sweeps, adjoint mismatch (<code>dcmatch</code>..<code>hbmatch</code>), IEEE 1481 SPEF/DSPF parasitics, TICER RC reduction, and NRZ eye/CDR analysis.
+    <td width="50%" valign="top">
+      <b>Mixed-signal co-simulation</b><br>
+      <ul>
+        <li>Closed-loop analog/SystemVerilog co-simulation with Icarus Verilog (default) or Xezim (<code>--sv-backend xezim</code>)</li>
+        <li>Analog islands, real-number/EEnet ports, VPI synchronization down to 1 fs, and <code>XWF2</code> / <code>FST</code> / <code>VCD</code> export</li>
+      </ul>
     </td>
-    <td width="33%" valign="top">
-      <b>Auditable &amp; Reproducible</b><br>
-      SHA-256-sealed benchmark reports, offline release binary checksums, pinned model provenance, and zero proprietary license lock-in.
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Deterministic &amp; fast</b><br>
+      <ul>
+        <li>Single-thread and 20-thread runs produce bit-identical (<code>0 ULP</code>) outputs across the 60-circuit open-PDK corpus</li>
+        <li>BTF-block AMD ordering, sparse LU pivot reuse, and deterministic math kernels</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <b>Open &amp; verifiable</b><br>
+      <ul>
+        <li>SHA-256-sealed benchmark reports, offline release binary checksums, and pinned model provenance</li>
+        <li>Apache-2.0 licensed with zero proprietary lock-in</li>
+      </ul>
     </td>
   </tr>
 </table>
@@ -65,20 +83,9 @@
 
 See the full [Changelog](CHANGELOG.md) for `v0.4.3` fixes and earlier releases.
 
-## What Zams does
-
-| Domain | Capabilities |
-| --- | --- |
-| **DC, AC & Small Signal** | `.op`, `.dc` (linear, decade, list), `.ac`, `.xf`, `.noise`, `.stb` loop-gain/margins, `.sens` adjoint sensitivities, `.pz` pole-zero extraction, `.sp` S-parameters and mixed-mode `S_mm` (Touchstone `.s1p`–`.s16p`). |
-| **Transient & Checkpoints** | Adaptive `.tran` integration, `.meas` (`FIND`, `WHEN`, `DERIV`), `XAMSCKP2` save/restart checkpoints, and `XWF2` / `FST` / `VCD` waveform output. |
-| **RF & Periodic** | Shooting `pss`/`pac`/`pnoise`, `floquet` periodic stability, single/two-tone and autonomous `hb`/`hbac`/`hbxf`/`hbnoise`/`pxf`, envelope analysis, and `rf --engine hb` (compression, IIP3, NF). |
-| **Variation & Design Exploration** | `mc`, `pvt`, Spectre `statistics` (`process`/`mismatch`/`correlate`/`truncate`), `dcmatch`/`acmatch`/`tranmatch`/`stbmatch`/`hbmatch`, `gm-id`, `why`, `ledger`, `multiverse`, `rerun`, `forall`, `prove`, `margin`, `rescue`, `dbeta`. |
-| **Models, Lines & Parasitcs** | SPICE/Spectre front ends, OSDI `0.3/0.4/0.5`, `pdk install\|doctor`, `check-bin`, LTRA/MTL transmission lines, `LAPLACE` filters, DSPF/SPEF parasitics, `rc --reduce` (TICER), and `wave eye` / `--cdr pll`. |
-| **Mixed-Signal Co-Simulation** | `cosim` with Icarus Verilog or `--sv-backend xezim`, analog islands, real-number/EEnet ports, VPI synchronization down to 1 fs, and ADC/jitter/power measurements. |
-
 ## Quick start
 
-Install a [prebuilt Linux binary](#linux-release-binaries) or build from source with Rust 1.100.0. No PDK or external simulator is required for the built-in analog examples:
+Install a [prebuilt Linux binary](#linux-release-binaries) or build from source. No PDK or external simulator is required for the built-in analog examples:
 
 ```sh
 cargo build --release --locked
@@ -127,9 +134,9 @@ steps:
 
 The SHA-256-sealed [benchmark report](docs/status.md) (`docs/status.md`, `docs/status.json`, `docs/timings.json`, `docs/status.sha256`, generated on `2026-12-13` at **`v0.4.0`**) compares Zams against both **`ngspice-47` KLU** and **`VACASK 0.3.4`** across 60 unmodified open-PDK circuits (30 IHP SG13G2 PSP103 + 30 SkyWater SKY130 BSIM4 4.8.3 ECL-2.0):
 
-- **Accuracy**: `40/40` foundry DC/transient circuits within `≤ 0.0183 mV` peak voltage error vs `ngspice-47` KLU (`41/41` within `≤ 0.0309 mV` vs `VACASK 0.3.4`, `0` skipped).
-- **Determinism**: `60/60` bit-identical (`0 ULP`) across `1` and `20` threads.
-- **Throughput (`1T`)**: Every SG13G2 (`> 1.16×`) and SKY130 (`≥ 1.30×`) DC/transient circuit in the sealed snapshot outperformed `ngspice-47` KLU at 1 thread.
+- **vs `ngspice-47` KLU**: `40/40` foundry DC/transient circuits within `≤ 0.0183 mV` peak voltage error; single-thread Zams outperformed `ngspice-47` KLU on every SG13G2 (`> 1.16×`) and SKY130 (`≥ 1.30×`) circuit.
+- **vs `VACASK 0.3.4`**: `41/41` circuits within `≤ 0.0309 mV` peak difference (`0` skipped); in the `v0.4.0` snapshot, Zams was faster on `7/41` and slower on `34/41` circuits (`0.08×–3.28×`).
+- **Parallel determinism**: `60/60` bit-identical (`0 ULP`) across `1` and `20` threads.
 
 Verify the published seal offline with `./scripts/zams-bench.sh --verify`, or run a fresh measurement against a local [two-kit certification bundle](crates/zams-cli/tests/silicon_corpus/README.md) with `ZAMS_OSDI_DIR` set. These benchmarks compare simulators using open PDK models and contain no measured silicon data; see [Simulation limits](docs/limits.md).
 
@@ -160,12 +167,7 @@ Verify the published seal offline with `./scripts/zams-bench.sh --verify`, or ru
 
 ## Background
 
-The **Z** in **Zams** stands for **zero lock-in** — an independent, open-source analog and mixed-signal simulator built in Rust so circuit designers, researchers, and open-PDK toolchains can verify silicon-grade netlists without proprietary licensing barriers. Portions of Zams's implementation, test suites, and documentation are developed with AI coding assistance under human review and automated numerical/determinism verification.
-
-## Acknowledgements
-
-- **[Xezim](https://github.com/aionhw/xezim)** — an independent Rust SystemVerilog simulator supported via `--sv-backend xezim`, and the inspiration for this README layout.
-- **ngspice**, **VACASK**, **OpenVAF / OSDI**, **Icarus Verilog**, **Verilator / GTKWave FST**, the **IHP SG13G2** and **SkyWater SKY130** open-PDK communities, and the **Rust** ecosystem (`rust-lang/libm`).
+The **Z** in **Zams** stands for **zero lock-in** — an independent, open-source analog and mixed-signal simulator in Rust built around automated regression and reference-oracle verification. Zams interfaces with and builds on open-source ecosystems including ngspice, VACASK, OpenVAF/OSDI, Icarus Verilog, Xezim, IHP SG13G2, SkyWater SKY130, and Rust (`rust-lang/libm`).
 
 ## License
 
