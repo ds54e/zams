@@ -456,6 +456,9 @@ pub(super) fn run(
         return Err("--h must be positive".into());
     }
     let command = readout.command;
+    if command == "tranmatch" && deck.uic {
+        return Err("tranmatch requires DC initialization and does not support UIC".into());
+    }
     // Native DC axes live inside a deck point. Clamp the swept sources on
     // both sides of every draw so their original cards contribute no loading.
     let dc = if command == "dcmatch" {

@@ -411,7 +411,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             ]
             .map(String::from),
         )?;
-        table.row(&format!(
+        table.row_fmt(format_args!(
             "{hz:.15e},{k},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
             hz + f64::from(k) / period,
             response.sideband.re,
@@ -440,9 +440,9 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 })?
             };
             if flicker {
-                table.row(&format!("{hz},{psd}"));
+                table.row_fmt(format_args!("{hz},{psd}"));
             } else {
-                table.row(&format!("{hz:.15e},{psd:.15e}"));
+                table.row_fmt(format_args!("{hz:.15e},{psd:.15e}"));
             }
         }
     }
@@ -462,7 +462,7 @@ pub(crate) fn write_pss(
     };
     table.columns(["time_s".into(), label])?;
     for (time, value) in samples {
-        table.row(&format!("{time:.15e},{value:.15e}"));
+        table.row_fmt(format_args!("{time:.15e},{value:.15e}"));
     }
     table.write(std::io::stdout().lock())
 }

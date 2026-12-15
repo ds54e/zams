@@ -33,6 +33,18 @@ impl Default for DiodeModel {
     }
 }
 
+pub(crate) fn diode_area(area: f64, copies: f64, has_sidewall: bool) -> crate::Result<f64> {
+    super::positive_parameter("diode multiplier", "m", copies)?;
+    if area == 0. && has_sidewall {
+        return Ok(0.);
+    }
+    super::positive_parameter("diode", "area", area)?;
+    // Two valid factors can still underflow or overflow before RS / AREA.
+    let effective = area * copies;
+    super::positive_parameter("diode effective area", "area*m", effective)?;
+    Ok(effective)
+}
+
 /// Avalanche adds A * (exp(-BV/VT) - exp(-(BV+V)/VT)) to the
 /// Shockley current. This vanishes at zero bias. Solving for A at -BV
 /// includes reverse saturation leakage and avoids exponentiating +BV/VT.
@@ -557,6 +569,14 @@ impl FoundryDiodeModel {
         nodes: [Node; 2],
         model: DiodeModel,
     ) -> crate::Result<()> {
+        if !self.pj.is_finite() || self.pj < 0. {
+            return Err(crate::error(format!(
+                "diode pj must be finite and nonnegative, got pj={:?}",
+                self.pj
+            )));
+        }
+        let has_sidewall = self.pj > 0. && (self.jsw > 0. || self.cjp > 0.);
+        let area = diode_area(self.area, self.multiplier, has_sidewall)?;
         let temp = builder.temp_c.unwrap_or(27.) + 273.15;
         let nominal = self.tnom + 273.15;
         let n = model.vt / (K_OVER_Q * nominal);
@@ -565,12 +585,10 @@ impl FoundryDiodeModel {
         if !matches!(self.level, 1 | 3)
             || self.tlev > 2
             || self.tlevc > 1
-            || [temp, nominal, n, ns, nbv, self.nr, self.multiplier]
+            || [temp, nominal, n, ns, nbv, self.nr]
                 .iter()
                 .any(|x| !x.is_finite() || *x <= 0.)
             || [
-                self.area,
-                self.pj,
                 self.ik,
                 self.ikp,
                 model.rs,
@@ -589,8 +607,10 @@ impl FoundryDiodeModel {
                 "invalid foundry diode temperature, geometry or model parameter",
             ));
         }
-        let area = self.area * self.multiplier;
         let perimeter = self.pj * self.multiplier;
+        if self.pj > 0. {
+            super::positive_parameter("diode effective perimeter", "pj*m", perimeter)?;
+        }
         let vt = K_OVER_Q * temp;
         let scale = |density, size, emission| {
             if density == 0. || size == 0. {
@@ -654,8 +674,8 @@ impl FoundryDiodeModel {
         bottom.validate()?;
         side.validate()?;
         let rs_factor = 1. + dt * (self.trs + dt * self.trs2);
-        // RS / AREA tends to an open circuit. Omit everything behind
-        // that open path, including GMIN, without adding a floating node.
+        // At zero area a positive shared RS is an open circuit. An explicit
+        // RSW still connects the sidewall independently of the bottom junction.
         let open = area == 0. && model.rs > 0. && rs_factor > 0.;
         let resistance = if area > 0. {
             model.rs / area * rs_factor

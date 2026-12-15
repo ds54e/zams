@@ -1,9 +1,83 @@
 //! Numeric expressions and dependency resolution within a SPICE parameter scope.
 use super::{error, number, BTreeMap, Result};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
 
-pub(super) type Values = BTreeMap<String, f64>;
+type Values = BTreeMap<String, f64>;
 pub(super) type Definitions = BTreeMap<String, String>;
+
+/// Immutable bindings shared by declarations, instances and primitive cache keys.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct ScopedValues(Option<Arc<Frame>>);
+
+struct Frame {
+    parent: ScopedValues,
+    local: Values,
+    hash: u64,
+}
+
+impl ScopedValues {
+    fn child(&self, local: Values) -> Self {
+        if local.is_empty() {
+            return self.clone();
+        }
+        // Hash only the new bindings. The parent's hash is already cached.
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        for (name, value) in &local {
+            (name, value.to_bits()).hash(&mut hasher);
+        }
+        Self(Some(Arc::new(Frame {
+            parent: self.clone(),
+            local,
+            hash: hasher.finish(),
+        })))
+    }
+
+    fn get(&self, name: &str) -> Option<f64> {
+        let mut next = self.0.as_deref();
+        while let Some(frame) = next {
+            if let Some(&value) = frame.local.get(name) {
+                return Some(value);
+            }
+            next = frame.parent.0.as_deref();
+        }
+        None
+    }
+
+    /// The public deck exposes only the top-level parameters, once per point.
+    pub(super) fn root_parameters(&self) -> Values {
+        self.0.as_ref().map_or_else(Values::new, |frame| {
+            debug_assert!(frame.parent.0.is_none());
+            frame.local.clone()
+        })
+    }
+}
+
+impl Hash for ScopedValues {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.as_ref().map_or(0, |frame| frame.hash));
+    }
+}
+
+// Hash collisions must never alias distinct specializations, including +/-0.
+// Arc equality stops at the first shared ancestor.
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.parent == other.parent
+            && self.local.len() == other.local.len()
+            && self
+                .local
+                .iter()
+                .zip(&other.local)
+                .all(|((k, v), (l, w))| k == l && v.to_bits() == w.to_bits())
+    }
+}
+impl Eq for Frame {}
 
 // A bare source sweep binds a DC literal on the element. Only the other
 // axes participate in parameter lookup and dependency resolution.
@@ -152,16 +226,16 @@ fn evaluate(s: &str, lookup: impl FnMut(&str) -> Result<f64>) -> Result<f64> {
     }
     Ok(v)
 }
-pub(super) fn value(s: &str, values: &Values) -> Result<f64> {
+pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
     evaluate(s, |name| {
         values
             .get(name)
-            .copied()
             .ok_or_else(|| error(format!("undefined parameter {name}")))
     })
 }
 struct Resolver<'a> {
-    caller: &'a Values,
+    lexical: &'a ScopedValues,
+    caller: &'a ScopedValues,
     defaults: &'a Definitions,
     overrides: &'a Definitions,
     values: Values,
@@ -174,16 +248,21 @@ impl Resolver<'_> {
             return Ok(*v);
         }
         let override_expr = self.overrides.get(name);
-        let expr = override_expr
-            .or_else(|| self.defaults.get(name))
-            .ok_or_else(|| error(format!("undefined parameter {name}")))?;
+        // Even an unresolved local shadows the parent (forward references
+        // and cycles). Only names absent from both tables can be inherited.
+        let Some(expr) = override_expr.or_else(|| self.defaults.get(name)) else {
+            return self
+                .lexical
+                .get(name)
+                .ok_or_else(|| error(format!("undefined parameter {name}")));
+        };
         if !self.active.insert(name.into()) {
             return Err(error(format!("circular .param dependency at {name}")));
         }
         let v = evaluate(expr, |key| {
             if override_expr.is_some() {
                 if let Some(v) = self.caller.get(key) {
-                    return Ok(*v);
+                    return Ok(v);
                 }
             }
             self.visit(key)
@@ -201,10 +280,11 @@ impl Resolver<'_> {
     }
 }
 pub(super) fn definition_value(s: &str, defaults: &Definitions) -> Result<f64> {
-    let caller = Values::new();
+    let empty = ScopedValues::default();
     let overrides = Definitions::new();
     let mut resolver = Resolver {
-        caller: &caller,
+        lexical: &empty,
+        caller: &empty,
         defaults,
         overrides: &overrides,
         values: Values::new(),
@@ -218,25 +298,59 @@ pub(super) fn definition_value(s: &str, defaults: &Definitions) -> Result<f64> {
 /// references resolve against the effective local definitions, including forward
 /// references and overridden defaults.
 pub(super) fn resolve(
-    lexical: &Values,
-    caller: &Values,
+    lexical: &ScopedValues,
+    caller: &ScopedValues,
     defaults: &Definitions,
     overrides: &Definitions,
     origins: &BTreeMap<String, super::SourceLine>,
-) -> Result<Values> {
+) -> Result<ScopedValues> {
     let mut resolver = Resolver {
+        lexical,
         caller,
         defaults,
         overrides,
-        values: lexical.clone(),
+        values: Values::new(),
         origins: Some(origins),
         active: BTreeSet::new(),
     };
     for key in defaults.keys().chain(overrides.keys()) {
-        resolver.values.remove(key);
-    }
-    for key in defaults.keys().chain(overrides.keys()) {
         resolver.visit(key)?;
     }
-    Ok(resolver.values)
+    Ok(lexical.child(resolver.values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_instance_scopes_share_the_parent_table() -> Result<()> {
+        let empty = ScopedValues::default();
+        let parent = empty.child((0..1000).map(|i| (format!("p{i}"), i as f64)).collect());
+        let root = parent.0.as_ref().unwrap();
+        let weak = Arc::downgrade(root);
+        let mut keys = std::collections::HashSet::new();
+        for i in 0..1000 {
+            let overrides = Definitions::from([("p0".into(), i.to_string())]);
+            let child = resolve(
+                &parent,
+                &parent,
+                &Definitions::new(),
+                &overrides,
+                &BTreeMap::new(),
+            )?;
+            let frame = child.0.as_ref().unwrap();
+            assert!(Arc::ptr_eq(frame.parent.0.as_ref().unwrap(), root));
+            assert_eq!(frame.local.len(), 1);
+            assert_eq!(child.get("p0"), Some(i as f64));
+            assert_eq!(child.get("p999"), Some(999.));
+            assert!(keys.insert(child));
+        }
+        // One shared table and one local binding per distinct cache key.
+        assert_eq!(Arc::strong_count(root), 1001);
+        drop(parent);
+        drop(keys);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
 }

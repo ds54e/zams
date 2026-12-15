@@ -7,16 +7,26 @@ use crate::{
 
 impl History {
     fn encode(&self, w: &mut Encoder) {
-        w.word(self.cells.len() as u64);
-        for c in self.cells.iter() {
+        let cells = self.read();
+        w.word(cells.ends().len() as u64);
+        for k in 0..cells.ends().len() {
+            let c = cells.cell(k);
             w.float(c.end);
-            w.floats(&c.values);
-            w.floats(&c.integral);
+            w.floats(c.values);
+            w.floats(c.integral);
         }
     }
-    fn decode(r: &mut Decoder<'_>, ports: usize, time: f64) -> Result<Self> {
-        let count = r.size()?;
-        let mut cells = VecDeque::new();
+
+    fn decode(r: &mut Decoder<'_>, width: usize, time: f64) -> Result<Self> {
+        if !(1..=MAX_PORTS).contains(&width) {
+            return Err(invalid());
+        }
+        // One end time and two length-prefixed vectors per cell. Check
+        // the entire claimed payload before allocating either flat array.
+        let stride = width.checked_mul(2).ok_or_else(invalid)?;
+        let bytes = (stride + 3).checked_mul(8).ok_or_else(invalid)?;
+        let count = r.count(bytes)?;
+        let mut log = FlatLog::with_capacity(width, count).ok_or_else(invalid)?;
         let mut last = 0.;
         for _ in 0..count {
             let end = r.float()?;
@@ -24,15 +34,17 @@ impl History {
                 return Err(invalid());
             }
             last = end;
-            cells.push_back(Arc::new(Cell {
-                end,
-                values: r.floats(ports)?.to_vec(),
-                integral: r.floats(ports)?.to_vec(),
-            }));
+            log.ends.push(end);
+            for _ in 0..2 {
+                if r.size()? != width {
+                    return Err(invalid());
+                }
+                for _ in 0..width {
+                    log.rows.push(r.float()?);
+                }
+            }
         }
-        Ok(Self {
-            cells: Arc::new(cells),
-        })
+        Ok(Self::from_log(log))
     }
 }
 impl Channel {
@@ -45,6 +57,7 @@ impl Channel {
         }
         if let Some(model) = self.original_model.legacy_model(version)? {
             self.state = WaveState::new(Arc::new(model));
+            self.clear_cache();
         }
         Ok(())
     }
@@ -132,6 +145,11 @@ impl Channel {
         time: f64,
         launch_events: bool,
     ) -> Result<()> {
+        let ports = self.state.model.ports();
+        if !(1..=MAX_PORTS).contains(&ports) {
+            return Err(invalid());
+        }
+        self.clear_cache();
         let s = &mut self.state;
         self.steady = r.flag()?;
         s.time = r.float()?;
@@ -142,20 +160,14 @@ impl Channel {
         s.states = (0..s.states.len())
             .map(|_| Ok(C::new(r.float()?, r.float()?)))
             .collect::<Result<_>>()?;
-        let ports = s.model.ports();
         s.initial_input = r.floats(ports)?;
         s.initial_output = r.floats(ports)?;
         s.last_input = r.floats(ports)?;
         s.last_output = r.floats(ports)?;
-        let input_width = if s.model.transport_taps().is_some() {
-            2 * ports
-        } else {
-            ports
-        };
-        s.input = History::decode(r, input_width, time)?;
+        s.input = History::decode(r, s.model.input_width(), time)?;
         if s.model.transport_taps().is_some()
             && time > 0.
-            && !s.input.cells.back().is_some_and(|c| c.end == time)
+            && s.input.read().ends().last() != Some(&time)
         {
             return Err(invalid());
         }
@@ -169,7 +181,9 @@ impl Channel {
                 let mut jumps = VecDeque::new();
                 let mut launch = 0.;
                 let mut left = &*s.initial_input;
-                for c in &*s.input.cells {
+                let input = s.input.read();
+                for k in 0..input.ends().len() {
+                    let c = input.cell(k);
                     if launch + td >= time {
                         corners.push_back(launch);
                     }
@@ -187,10 +201,7 @@ impl Channel {
                 self.jumps = Arc::new(jumps);
             } else {
                 for (queue, delay) in [(&mut self.corners, td), (&mut self.jumps, tail)] {
-                    let count = r.size()?;
-                    if count > r.0.len() / 8 {
-                        return Err(invalid());
-                    }
+                    let count = r.count(8)?;
                     let mut launches = VecDeque::new();
                     for _ in 0..count {
                         let t = r.float()?;
@@ -205,7 +216,6 @@ impl Channel {
                 }
             }
         }
-        self.cache = Default::default();
         Ok(())
     }
 }
@@ -213,6 +223,132 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_checkpoint_four_way_zero_ulp() -> Result<()> {
+        super::super::tests::four_way(|i, baseline| {
+            let width = i % 16 + 1;
+            let mut deque: VecDeque<(f64, Vec<f64>, Vec<f64>)> = VecDeque::new();
+            let mut history = History::new(width);
+            let mut bits = Vec::new();
+            let mut start = 0.;
+            for k in 1..=80 {
+                let end = start + ((k + i) % 5 + 1) as f64 / 13.;
+                let values: Vec<f64> = (0..width)
+                    .map(|j| match (k + j) % 7 {
+                        0 => -0.,
+                        1 => 0.,
+                        2 => f64::from_bits(1),
+                        _ => (j as f64 - k as f64) / 9.,
+                    })
+                    .collect();
+                let cutoff = end - 1.25;
+                if baseline {
+                    let integral = values
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &v)| deque.back().map_or(0., |c| c.2[j]) + (end - start) * v)
+                        .collect();
+                    deque.push_back((end, values, integral));
+                    while deque.front().is_some_and(|c| c.0 < cutoff) {
+                        deque.pop_front();
+                    }
+                    // The original little-endian word layout, including both lengths.
+                    bits.push(deque.len() as u64);
+                    for (t, v, integral) in &deque {
+                        bits.push(t.to_bits());
+                        for row in [v, integral] {
+                            bits.push(row.len() as u64);
+                            bits.extend(row.iter().map(|x| x.to_bits()));
+                        }
+                    }
+                } else {
+                    history.push(start, end, &values)?;
+                    history.prune(cutoff);
+                    let mut w = Encoder(Vec::new());
+                    history.encode(&mut w);
+                    bits.extend(
+                        w.0.as_chunks::<8>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u64::from_le_bytes),
+                    );
+                    if k % 23 == 0 {
+                        let mut r = Decoder(&w.0);
+                        history = History::decode(&mut r, width, end)?;
+                        assert!(r.0.is_empty());
+                    }
+                }
+                start = end;
+            }
+            Ok(bits)
+        })
+    }
+
+    #[test]
+    fn history_rejects_truncation_bad_lengths_and_excess_ports() -> Result<()> {
+        let mut w = Encoder(Vec::new());
+        w.word(1);
+        w.float(1.);
+        w.floats(&[-0., 2.]);
+        // Do not recompute or normalize saved integrals.
+        w.floats(&[-0., f64::from_bits(1)]);
+        for len in 0..w.0.len() {
+            assert!(History::decode(&mut Decoder(&w.0[..len]), 2, 1.).is_err());
+        }
+        for (offset, bad) in [
+            (0, 2),
+            (0, u64::MAX),
+            (16, 1),
+            (16, 3),
+            (40, 0),
+            (40, u64::MAX),
+        ] {
+            let mut bytes = w.0.clone();
+            bytes[offset..offset + 8].copy_from_slice(&bad.to_le_bytes());
+            assert!(History::decode(&mut Decoder(&bytes), 2, 1.).is_err());
+        }
+        for width in [0, 17, usize::MAX] {
+            assert!(History::decode(&mut Decoder(&[0; 8]), width, 0.).is_err());
+        }
+        assert!(FlatLog::with_capacity(16, usize::MAX).is_none());
+        assert!(History::new(17).push(0., 1., &[0.; 17]).is_err());
+        assert!(History::new(2).push(0., 1., &[0.]).is_err());
+        let log = History::decode(&mut Decoder(&w.0), 2, 1.)?;
+        let mut saved = Encoder(Vec::new());
+        log.encode(&mut saved);
+        assert_eq!(saved.0, w.0);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_encodes_only_its_own_live_rows() -> Result<()> {
+        let mut h = History::new(1);
+        for i in 0..5 {
+            let t = f64::from(i);
+            h.push(t, t + 1., &[t])?;
+        }
+        h.prune(3.);
+        let mut branch = h.clone();
+        let mut saved = Encoder(Vec::new());
+        branch.encode(&mut saved);
+        h.push(5., 6., &[7.])?;
+        assert!(Arc::ptr_eq(&branch.log, &h.log));
+        for i in 6..17 {
+            h.push(f64::from(i), f64::from(i + 1), &[0.])?;
+        }
+        h.prune(17.);
+        h.push(17., 18., &[8.])?;
+        assert!(!Arc::ptr_eq(&branch.log, &h.log));
+        let mut replay = Encoder(Vec::new());
+        branch.encode(&mut replay);
+        assert_eq!(saved.0, replay.0);
+        branch.push(5., 6., &[-7.])?;
+        assert_eq!(branch.read().cell(3).integral[0], 3.);
+        assert_eq!(h.read().cell(1).integral[0], 25.);
+        Ok(())
+    }
 
     #[test]
     fn legacy_retry_restores_unreplaced_channels_and_discards_trial_state() -> Result<()> {

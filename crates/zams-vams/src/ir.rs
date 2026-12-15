@@ -28,6 +28,9 @@ pub struct AnalogIr {
 /// A named contribution retains both its branch identity and physical terminals.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalogElement {
+    SystemTask {
+        call: String,
+    },
     Conditional {
         condition: String,
         then_branch: Vec<AnalogElement>,
@@ -195,6 +198,9 @@ fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
     let indent = "  ".repeat(depth);
     for elem in elements {
         match elem {
+            AnalogElement::SystemTask { call } => {
+                let _ = writeln!(out, "{indent}{call};");
+            }
             AnalogElement::Conditional {
                 condition,
                 then_branch,
@@ -281,6 +287,7 @@ fn emit_event(out: &mut String, indent: &str, name: &str, expr: &str, arguments:
 #[derive(Clone, Copy)]
 pub(crate) struct EmitScope<'a> {
     pub conditional: bool,
+    pub active: bool,
     pub prefix: &'a str,
     pub instance: &'a str,
     pub genvar: Option<&'a str>,
@@ -405,12 +412,23 @@ pub(crate) fn lower_stmt(
             ..
         } => {
             let condition = format_expr(cond, &mut node, scope)?;
-            let scope = scope.guarded_by(cond);
             let mut yes = Vec::new();
             let mut no = Vec::new();
-            lower_stmt(scope, then_branch, resolve, nodes, &mut yes)?;
+            lower_stmt(
+                scope.guarded_by(cond, true),
+                then_branch,
+                resolve,
+                nodes,
+                &mut yes,
+            )?;
             if let Some(branch) = else_branch {
-                lower_stmt(scope, branch, resolve, nodes, &mut no)?;
+                lower_stmt(
+                    scope.guarded_by(cond, false),
+                    branch,
+                    resolve,
+                    nodes,
+                    &mut no,
+                )?;
             }
             elements.push(AnalogElement::Conditional {
                 condition,
@@ -465,6 +483,11 @@ pub(crate) fn lower_stmt(
                     rhs: rendered,
                 });
             }
+        }
+        AnalogStmt::SystemTask(call) => {
+            elements.push(AnalogElement::SystemTask {
+                call: format_expr(call, &mut node, scope)?,
+            });
         }
         AnalogStmt::Assign { lhs, span, .. } => {
             return Err(Diagnostic::error(
@@ -832,8 +855,10 @@ pub(crate) fn eval_with_params<T: Copy + Into<Number>>(
 }
 
 impl EmitScope<'_> {
-    fn guarded_by(self, test: &Expr) -> Self {
+    fn guarded_by(self, test: &Expr, when: bool) -> Self {
         Self {
+            active: self.active
+                && eval_with_params(test, self.params).is_some_and(|v| (v != 0.) == when),
             conditional: self.conditional || check_constant(test, self.params).is_err(),
             ..self
         }
@@ -958,8 +983,18 @@ fn format_expr(
     node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     scope: EmitScope<'_>,
 ) -> Result<String, Diagnostic> {
+    render_operand(expr, node, scope).map(|(text, _)| text)
+}
+
+fn render_operand(
+    expr: &Expr,
+    node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
+    scope: EmitScope<'_>,
+) -> Result<(String, NumericKind), Diagnostic> {
     let (inst, params) = (scope.prefix, scope.params);
-    Ok(match expr {
+    let invalid = |msg| Diagnostic::error("VAMS-ELAB007", expr.span(), msg);
+    let mut kind = NumericKind::Real;
+    let text = match expr {
         Expr::Array(values, _) => {
             let elements: Vec<_> = values
                 .iter()
@@ -967,29 +1002,36 @@ fn format_expr(
                 .collect::<Result<_, _>>()?;
             format!("'{{{}}}", elements.join(", "))
         }
-        Expr::Number(n, literal) if literal.kind == NumericKind::Integer => format!("{n}"),
+        Expr::Number(n, literal) if literal.kind == NumericKind::Integer => {
+            kind = literal.kind;
+            format!("{n}")
+        }
         Expr::Number(n, _) => format!("{n:e}"),
         Expr::StringLit(s, _) => format!("{s:?}"),
-        Expr::Ident(s, span) => match params.get(s) {
-            Some(index) if scope.genvar == Some(s) => {
-                // Keep a surrounding unary minus from turning -k into --1.
-                if index.value < 0.0 {
-                    format!("({})", index.value)
-                } else {
-                    index.value.to_string()
+        Expr::Ident(s, span) => {
+            let parameter = params.get(s);
+            kind = parameter.map_or(NumericKind::Real, |n| n.kind);
+            match parameter {
+                Some(index) if scope.genvar == Some(s) => {
+                    // Keep a surrounding unary minus from turning -k into --1.
+                    if index.value < 0.0 {
+                        format!("({})", index.value)
+                    } else {
+                        index.value.to_string()
+                    }
+                }
+                Some(_) if !inst.is_empty() => qualified(inst, s),
+                Some(_) => s.clone(),
+                None if s.starts_with('$') => s.clone(),
+                None => {
+                    return Err(Diagnostic::error(
+                        "VAMS-ELAB007",
+                        *span,
+                        format!("unresolved parameter '{s}'"),
+                    ))
                 }
             }
-            Some(_) if !inst.is_empty() => qualified(inst, s),
-            Some(_) => s.clone(),
-            None if s.starts_with('$') => s.clone(),
-            None => {
-                return Err(Diagnostic::error(
-                    "VAMS-ELAB007",
-                    *span,
-                    format!("unresolved parameter '{s}'"),
-                ))
-            }
-        },
+        }
         Expr::Branch(b) => {
             let acc = b.kind.accessor();
             let ResolvedBranch { p, n, name } = node(b)?;
@@ -1034,8 +1076,11 @@ fn format_expr(
                 UnaryOp::Neg => "-",
                 UnaryOp::Pos => "+",
                 UnaryOp::Not => "!",
+                UnaryOp::BitNot => "~",
             };
-            format!("({sym}{})", format_expr(expr, node, scope)?)
+            let (arg, operand) = render_operand(expr, node, scope)?;
+            kind = operand.unary(*op).map_err(invalid)?;
+            format!("({sym}{arg})")
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             let sym = match op {
@@ -1043,6 +1088,15 @@ fn format_expr(
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
+                BinaryOp::Shl => "<<",
+                BinaryOp::Shr => ">>",
+                BinaryOp::Ashl => "<<<",
+                BinaryOp::Ashr => ">>>",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::BitXor => "^",
+                BinaryOp::BitXnor => "^~",
                 BinaryOp::Pow => "**",
                 BinaryOp::Lt => "<",
                 BinaryOp::Le => "<=",
@@ -1053,32 +1107,47 @@ fn format_expr(
                 BinaryOp::And => "&&",
                 BinaryOp::Or => "||",
             };
-            let rhs_scope = if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                scope.guarded_by(lhs)
-            } else {
-                scope
+            let (left, a) = render_operand(lhs, node, scope)?;
+            let rhs_scope = match op {
+                BinaryOp::And => scope.guarded_by(lhs, true),
+                BinaryOp::Or => scope.guarded_by(lhs, false),
+                _ => scope,
             };
-            format!(
-                "({} {sym} {})",
-                format_expr(lhs, node, scope)?,
-                format_expr(rhs, node, rhs_scope)?
-            )
+            let (right, b) = render_operand(rhs, node, rhs_scope)?;
+            if scope.active
+                && matches!(
+                    op,
+                    BinaryOp::Div
+                        | BinaryOp::Mod
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr
+                        | BinaryOp::Ashl
+                        | BinaryOp::Ashr
+                )
+            {
+                if let Some(msg) = eval_with_params(rhs, params).and_then(|v| op.domain_error(v)) {
+                    return Err(invalid(msg));
+                }
+            }
+            kind = a.binary(*op, b).map_err(invalid)?;
+            format!("({left} {sym} {right})")
         }
         Expr::Ternary {
             cond,
             then_expr,
             else_expr,
-            ..
+            span,
         } => {
-            let arm = scope.guarded_by(cond);
-            format!(
-                "({} ? {} : {})",
-                format_expr(cond, node, scope)?,
-                format_expr(then_expr, node, arm)?,
-                format_expr(else_expr, node, arm)?
-            )
+            crate::typed::constant::check_ternary(then_expr, else_expr)
+                .map_err(|msg| Diagnostic::error("VAMS-ELAB007", *span, msg))?;
+            let test = format_expr(cond, node, scope)?;
+            let (yes, a) = render_operand(then_expr, node, scope.guarded_by(cond, true))?;
+            let (no, b) = render_operand(else_expr, node, scope.guarded_by(cond, false))?;
+            kind = a.promote(b);
+            format!("({test} ? {yes} : {no})")
         }
-    })
+    };
+    Ok((text, kind))
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::ParamScope;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,24 @@ pub enum OsdiError {
     },
     UnknownModel(String),
     UnknownParam(String),
+    InvalidIntegerParam {
+        scope: ParamScope,
+        name: String,
+        value: f64,
+    },
+    ParamStringNul {
+        scope: ParamScope,
+        name: String,
+        /// Byte offset of the first embedded NUL.
+        position: usize,
+    },
+    InvalidParamIndex {
+        scope: ParamScope,
+        name: String,
+        /// Preserve negative indices and values too large for the ABI.
+        index: String,
+        len: u32,
+    },
     SetupFailed {
         stage: &'static str,
         flags: u32,

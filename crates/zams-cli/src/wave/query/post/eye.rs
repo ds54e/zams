@@ -61,6 +61,27 @@ impl Clock {
         }
         Ok(Fold { edge, tie })
     }
+
+    fn fold_pair(
+        &self,
+        t0: f64,
+        t1: f64,
+        previous: &mut Option<(u64, Fold)>,
+    ) -> Result<(Fold, Fold)> {
+        // Compare scaled timestamps bitwise, including the sign of zero.
+        // On a miss keep the original division and left-to-right error order.
+        let a = match previous.take() {
+            Some((bits, fold)) if bits == t0.to_bits() => fold,
+            _ => self.fold(t0)?,
+        };
+        let b = if t0.to_bits() == t1.to_bits() {
+            a
+        } else {
+            self.fold(t1)?
+        };
+        *previous = Some((t1.to_bits(), b));
+        Ok((a, b))
+    }
 }
 
 const EMPTY_RANGE: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -178,9 +199,11 @@ impl Eye {
         x: f64,
         t1: f64,
         y: f64,
+        previous: &mut Option<(u64, Fold)>,
         mut timing: Option<&mut Timing>,
     ) -> Result<()> {
         if !t1.is_finite() || !y.is_finite() {
+            *previous = None;
             if let Some(timing) = timing.as_deref_mut() {
                 timing.reset();
             }
@@ -191,6 +214,7 @@ impl Eye {
         let (t0, x) = if t0.is_finite() && x.is_finite() && t0 <= t1 {
             (t0, x)
         } else {
+            *previous = None;
             if let Some(timing) = timing.as_deref_mut() {
                 timing.reset();
             }
@@ -198,8 +222,7 @@ impl Eye {
         };
         let ui = self.clock.ui;
         let half = ui * 0.5;
-        let a = self.clock.fold(t0)?;
-        let b = self.clock.fold(t1)?;
+        let (a, b) = self.clock.fold_pair(t0, t1, previous)?;
         let threshold = self.opening.threshold;
         let arrives = (x < threshold && y >= threshold) || (x > threshold && y <= threshold);
         let crossing = if !arrives {
@@ -281,22 +304,34 @@ impl Eye {
             self.clock.fold(hi * self.clock.scale)?;
         }
         let mut segments = Segments::new(rows, [Input(Some(time), None), signal, Input::default()]);
+        let mut previous = None;
         while let Some(block) = segments.next_block(r, |r, span| {
             if !prune {
                 return Ok(true);
             }
-            Ok(signal.bounds(r, span, true)?.is_some_and(|(lo, hi)| {
+            let keep = signal.bounds(r, span, true)?.is_some_and(|(lo, hi)| {
                 // Interpolated values stay inside the endpoint hull. A hull
                 // wholly beyond an established rail cannot improve any metric.
                 !lo.is_finite()
                     || !hi.is_finite()
                     || !((hi < self.opening.threshold && hi <= self.opening.low)
                         || (lo > self.opening.threshold && lo >= self.opening.high))
-            }))
+            });
+            if !keep {
+                previous = None;
+            }
+            Ok(keep)
         })? {
             for ((t0, x), (t1, y)) in block {
                 let scale = self.clock.scale;
-                self.segment(t0 * scale, x[0], t1 * scale, y[0], timing.as_deref_mut())?;
+                self.segment(
+                    t0 * scale,
+                    x[0],
+                    t1 * scale,
+                    y[0],
+                    &mut previous,
+                    timing.as_deref_mut(),
+                )?;
             }
         }
         Ok(())
@@ -311,8 +346,13 @@ fn mid_swing(
     prune: bool,
 ) -> Result<f64> {
     let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut has_samples = false;
     for run in runs {
         let mut rows = window.rows(r, run)?;
+        if rows.is_empty() {
+            continue;
+        }
+        has_samples = true;
         if let (true, Input(Some(col), None)) = (prune, signal) {
             let Some((lo, hi)) = r.min_max(col, rows.clone())? else {
                 continue;
@@ -336,8 +376,14 @@ fn mid_swing(
             rows.start = end;
         }
     }
+    if !has_samples {
+        return Err("empty waveform window".into());
+    }
     if low > high {
         return Err("closed eye: no finite probe samples".into());
+    }
+    if low == high {
+        return Err("closed eye: flat trace has no finite threshold crossings".into());
     }
     Ok(low.midpoint(high))
 }
@@ -407,9 +453,14 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     };
     let mut timing = Timing::new(flags, ui, threshold)?;
     let mut eye = Eye::new(Clock::new(ui, phase), threshold);
+    let mut has_samples = false;
     for run in runs {
         let rows = window.rows(&mut r, run)?;
+        has_samples |= !rows.is_empty();
         eye.scan(&mut r, rows, signal, prune, timing.as_mut())?;
+    }
+    if !has_samples {
+        return Err("empty waveform window".into());
     }
     let (ui_hat, extra) = match timing {
         Some(timing) => timing.report(ui)?,
@@ -433,14 +484,106 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     }
     let pp = (eye.ties.1 - eye.ties.0) / eye.clock.scale;
     let rms = (eye.scaled_squares / eye.arrivals as f64).sqrt() * eye.max_abs_tie / eye.clock.scale;
+    if !width.is_finite() || !pp.is_finite() || !rms.is_finite() {
+        return Err("eye width or jitter exceeds the finite time range".into());
+    }
     println!("{{{}\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", crate::JSON_V1_PREFIX, quoted(label), eye.arrivals);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::four_way;
     use super::*;
     use zams_cli::xwf2::Writer;
+
+    #[test]
+    fn four_way_endpoint_fold_bits() {
+        four_way(|case, baseline| {
+            let ui = [1., 0.1, 97e-12, 1e-310, 1e305][case % 5];
+            let clock = Clock::new(ui, (case / 5) as f64 * (ui * 0.125));
+            let mut previous = None;
+            let mut result = Vec::new();
+            let mut left = -0.;
+            for k in -32..=32 {
+                let center = (f64::from(k) + 0.5).mul_add(clock.ui, clock.phase);
+                for right in [center.next_down(), center, center, center.next_up()] {
+                    let (a, b) = if baseline {
+                        (clock.fold(left).unwrap(), clock.fold(right).unwrap())
+                    } else {
+                        clock.fold_pair(left, right, &mut previous).unwrap()
+                    };
+                    result.push([a, b].map(|f| (f.edge, f.tie.to_bits())));
+                    left = right;
+                }
+                // Force a miss at the adjacent representable time.
+                left = left.next_up();
+            }
+            result
+        });
+    }
+
+    #[test]
+    fn four_way_eye_scan_bits() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("eye.xwf2");
+        let mut w = Writer::new(
+            File::create(&path)?,
+            &["time_s".into(), "P".into(), "N".into()],
+        )?;
+        let row = |i: usize| {
+            let t = (i / 2) as f64 * 0.025;
+            let level = if i == 8183 {
+                f64::NAN
+            } else {
+                [-1., -0.75, 0., 1., 0.875][(i / 3) % 5]
+            };
+            [t, level, (i % 3) as f64 * 0.03125]
+        };
+        for i in 0..8250 {
+            w.row(&row(i))?;
+        }
+        w.finish()?;
+        four_way(|case, baseline| {
+            let mut eye = Eye::new(Clock::new(0.1, case as f64 * 0.003), 0.);
+            let start = 8120 + case;
+            if baseline {
+                // Replay the original rows without retaining folds between segments.
+                for i in start..8250 {
+                    let [t0, p, n] = row(start.max(i - 1));
+                    let [t1, q, m] = row(i);
+                    eye.segment(t0, p - n, t1, q - m, &mut None, None).unwrap();
+                }
+            } else {
+                let mut r = Recording::open(File::open(&path).unwrap()).unwrap();
+                eye.scan(
+                    &mut r,
+                    start as u64..8250,
+                    Input(Some(1), Some(2)),
+                    case.is_multiple_of(2),
+                    None,
+                )
+                .unwrap();
+            }
+            let o = eye.opening;
+            assert!(eye.arrivals > 0);
+            (
+                eye.arrivals,
+                [
+                    o.low,
+                    o.high,
+                    o.occupied.0,
+                    o.occupied.1,
+                    eye.ties.0,
+                    eye.ties.1,
+                    eye.max_abs_tie,
+                    eye.scaled_squares,
+                ]
+                .map(f64::to_bits),
+            )
+        });
+        Ok(())
+    }
 
     #[test]
     fn trailing_nan_does_not_mask_an_unresolvable_clock_index() -> Result<()> {

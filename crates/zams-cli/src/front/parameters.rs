@@ -111,8 +111,8 @@ fn dependency_order<'a>(
 pub(super) fn resolve_inner<'a>(
     k: &str,
     defs: &'a Defs,
-    env: &mut Env,
-    seed: DrawKey,
+    env: &mut ScopedEnv,
+    mut parse: impl FnMut(&str, &str) -> Result<Expr>,
     binding: &mut impl FnMut(&str) -> Result<Option<f64>>,
     failed: &mut Option<&'a str>,
 ) -> Result<f64> {
@@ -125,7 +125,7 @@ pub(super) fn resolve_inner<'a>(
     let order = dependency_order(
         defs,
         [root],
-        |name, rhs| Expr::parse_with_seed(rhs, Some(seed.named(name))).map(Some),
+        |name, rhs| parse(name, rhs).map(Some),
         |name| Ok(binding(name)?.or_else(|| env.get(name).copied())),
         failed,
     )?;
@@ -134,5 +134,5 @@ pub(super) fn resolve_inner<'a>(
         let x = eval_constant(expr, &defs[name], &mut |key| lookup(env, key))?;
         env.insert(name.into(), x);
     }
-    Ok(env[k])
+    Ok(*env.get(k).expect("resolved root"))
 }

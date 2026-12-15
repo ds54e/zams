@@ -52,7 +52,7 @@ impl From<f64> for Number {
 }
 
 impl NumericKind {
-    pub(super) fn promote(self, other: Self) -> Self {
+    pub(crate) fn promote(self, other: Self) -> Self {
         if self == Self::Real || other == Self::Real {
             Self::Real
         } else {
@@ -60,14 +60,62 @@ impl NumericKind {
         }
     }
 
-    pub(super) fn binary(self, op: Binary, other: Self) -> Self {
+    pub(crate) fn unary(self, op: UnaryOp) -> Result<Self, &'static str> {
         match op {
-            Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Pow => {
-                self.promote(other)
+            UnaryOp::BitNot if self != Self::Integer => {
+                Err("bitwise '~' requires an integer operand")
             }
-            _ => Self::Integer,
+            UnaryOp::Not | UnaryOp::BitNot => Ok(Self::Integer),
+            UnaryOp::Pos | UnaryOp::Neg => Ok(self),
         }
     }
+
+    pub(crate) fn binary(self, op: Binary, other: Self) -> Result<Self, &'static str> {
+        use Binary::*;
+        let promoted = self.promote(other);
+        match op {
+            Add | Sub | Mul | Div | Pow => Ok(promoted),
+            Shl | Shr | Ashl | Ashr if promoted == Self::Real => {
+                Err("shift requires integer operands")
+            }
+            BitAnd | BitOr | BitXor | BitXnor if promoted == Self::Real => {
+                Err("bitwise operator requires integer operands")
+            }
+            Mod if promoted == Self::Real => Err("modulo requires integer operands"),
+            _ => Ok(Self::Integer),
+        }
+    }
+}
+
+impl Binary {
+    pub(crate) fn domain_error(self, rhs: f64) -> Option<&'static str> {
+        match self {
+            Self::Div if rhs == 0. => Some("division by zero"),
+            Self::Mod if rhs == 0. => Some("modulo by zero"),
+            Self::Shl | Self::Shr | Self::Ashl | Self::Ashr if rhs < 0. => {
+                Some("negative shift count")
+            }
+            _ => None,
+        }
+    }
+}
+
+// Integer and real scalars promote to a common numeric kind. A string or
+// array cannot be converted to that kind, even in an unselected arm.
+pub(crate) fn check_ternary(yes: &Expr, no: &Expr) -> Result<(), String> {
+    fn kind(expr: &Expr) -> &'static str {
+        match expr {
+            Expr::StringLit(..) => "string",
+            Expr::Array(..) => "array",
+            Expr::Ternary { then_expr, .. } => kind(then_expr),
+            _ => "numeric",
+        }
+    }
+    let (yes, no) = (kind(yes), kind(no));
+    if yes != no {
+        return Err(format!("mismatched ternary branch types ({yes} and {no})"));
+    }
+    Ok(())
 }
 
 // Keep division by zero non-finite for the caller's source-located domain check.
@@ -231,24 +279,29 @@ fn fold<T: Copy + Into<Number>>(
         .into(),
         Expr::Unary { op, expr, .. } => {
             let n = eval(expr)?;
-            match op {
-                UnaryOp::Pos => n,
-                UnaryOp::Neg => Number {
-                    value: -n.value,
-                    ..n
-                },
-                UnaryOp::Not => Number {
-                    value: f64::from(n.value == 0.),
-                    kind: NumericKind::Integer,
-                },
-            }
+            let kind = n.kind.unary(*op).map_err(|msg| invalid(msg.into()))?;
+            let value = match op {
+                UnaryOp::Pos => n.value,
+                UnaryOp::Neg => -n.value,
+                UnaryOp::Not => f64::from(n.value == 0.),
+                UnaryOp::BitNot => Unary::BitNot.value(n.value),
+            };
+            Number { value, kind }
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             let a = eval(lhs)?;
             let skip =
                 (*op == Binary::And && a.value == 0.) || (*op == Binary::Or && a.value != 0.);
             let b = fold(rhs, params, active && !skip)?;
-            let kind = a.kind.binary(*op, b.kind);
+            if active {
+                if let Some(detail) = op.domain_error(b.value) {
+                    return Err(invalid(format!("non-finite result — {detail}")));
+                }
+            }
+            let kind = a
+                .kind
+                .binary(*op, b.kind)
+                .map_err(|msg| invalid(msg.into()))?;
             let value = match (op, kind) {
                 (Binary::Div, NumericKind::Integer) => integer_div(a.value, b.value),
                 (Binary::Pow, NumericKind::Integer) => integer_pow(a.value, b.value),
@@ -258,7 +311,12 @@ fn fold<T: Copy + Into<Number>>(
         }
         Expr::Call { name, args, .. } => {
             let non_finite = |detail: String| invalid(format!("non-finite result — {detail}"));
-            let value = if name == "pow" {
+            let value = if name == "$vt" {
+                let [temperature] = args.as_slice() else {
+                    return Err(invalid("$vt without a temperature is not constant".into()));
+                };
+                eval(temperature)?.value * super::eval::K_OVER_Q
+            } else if name == "pow" {
                 let [a, b] = args.as_slice() else {
                     return Err(invalid(arity(name, "two arguments", args.len())));
                 };
@@ -289,6 +347,7 @@ fn fold<T: Copy + Into<Number>>(
             else_expr,
             ..
         } => {
+            check_ternary(then_expr, else_expr).map_err(invalid)?;
             let select = eval(cond)?.value != 0.;
             let yes = fold(then_expr, params, active && select)?;
             let no = fold(else_expr, params, active && !select)?;

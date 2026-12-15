@@ -68,7 +68,7 @@ fn terminal(r: &Recording, name: &str) -> Result<Option<usize>> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Input(Option<usize>, Option<usize>);
 impl Input {
     fn samples(self, r: &mut Recording, rows: Range<u64>) -> io::Result<Vec<f64>> {
@@ -78,18 +78,23 @@ impl Input {
             vec![0.; (rows.end - rows.start) as usize]
         };
         if let Some(c) = self.1 {
-            for (v, n) in values.iter_mut().zip(r.samples(c, rows)?) {
-                let difference = *v - n;
-                if difference.is_infinite() && v.is_finite() && n.is_finite() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "differential probe subtraction overflow",
-                    ));
-                }
-                *v = difference;
-            }
+            Self::subtract(&mut values, &r.samples(c, rows)?)?;
         }
         Ok(values)
+    }
+
+    fn subtract(values: &mut [f64], negative: &[f64]) -> io::Result<()> {
+        for (v, &n) in values.iter_mut().zip(negative) {
+            let difference = *v - n;
+            if difference.is_infinite() && v.is_finite() && n.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "differential probe subtraction overflow",
+                ));
+            }
+            *v = difference;
+        }
+        Ok(())
     }
 
     fn bounds(
@@ -229,6 +234,9 @@ pub(super) fn run(
             crate::JSON_V1_PREFIX,
             quoted(name)
         );
+    } else if command == "fft" {
+        let rate = number("--sample-rate", get("--sample-rate")?)?;
+        four::fft_report(&mut r, rows, inputs[1], get("--probe")?, rate)?;
     } else if command == "four" {
         let hz = number("--fundamental", get("--fundamental")?)?;
         let harmonics = flags
@@ -262,6 +270,7 @@ pub(super) fn run(
 struct Segments {
     rows: Range<u64>,
     inputs: [Input; 3],
+    block: Vec<(Input, Vec<f64>)>,
     previous: Option<Sample>,
     next: u64,
 }
@@ -271,26 +280,60 @@ impl Segments {
             next: rows.start,
             rows,
             inputs,
+            block: Vec::with_capacity(3),
             previous: None,
         }
     }
+
+    // Keep one copy of each requested signal for this block. A differential
+    // can overwrite its positive terminal unless another input needs it raw.
+    fn load(&mut self, r: &mut Recording, rows: &Range<u64>, input: Input) -> io::Result<usize> {
+        if let Some(i) = self.block.iter().position(|(key, _)| *key == input) {
+            return Ok(i);
+        }
+        let values = match input {
+            Input(None, None) => Vec::new(),
+            Input(Some(c), None) => r.samples(c, rows.clone())?,
+            Input(positive, Some(n)) => {
+                let mut values = match positive {
+                    None => vec![0.; (rows.end - rows.start) as usize],
+                    Some(p)
+                        if self.inputs.iter().any(|&other| {
+                            other.1 == Some(p) || (other != input && other.0 == Some(p))
+                        }) =>
+                    {
+                        let i = self.load(r, rows, Input(Some(p), None))?;
+                        self.block[i].1.clone()
+                    }
+                    Some(p) => r.samples(p, rows.clone())?,
+                };
+                let i = self.load(r, rows, Input(Some(n), None))?;
+                Input::subtract(&mut values, &self.block[i].1)?;
+                values
+            }
+        };
+        let i = self.block.len();
+        self.block.push((input, values));
+        Ok(i)
+    }
+
     fn next_block(
         &mut self,
         r: &mut Recording,
         possible: impl FnMut(&mut Recording, TreeSpan) -> io::Result<bool>,
     ) -> io::Result<Option<impl Iterator<Item = (Sample, Sample)> + '_>> {
+        self.block.clear();
         let Some(block) = r.next_matching_block(&mut self.rows, possible)? else {
             return Ok(None);
         };
         let gap = block.start != self.next;
         self.next = block.end;
         let rows = block.start - u64::from(gap)..block.end;
-        let [time, a, b] = self.inputs.map(|p| p.samples(r, rows.clone()));
-        let mut samples = time?
-            .into_iter()
-            .zip(a?)
-            .zip(b?)
-            .map(|((t, a), b)| (t, [a, b]));
+        let [time, a, b] = self.inputs.map(|input| self.load(r, &rows, input));
+        let [time, mut a, mut b] = [time?, a?, b?].map(|i| self.block[i].1.iter().copied());
+        // The clock is always recorded. Empty probe slices supply ground
+        // without allocating or streaming a block of zeros.
+        let mut samples = time.map(move |t| (t, [a.next().unwrap_or(0.), b.next().unwrap_or(0.)]));
         if gap {
             self.previous = samples.next();
         }
@@ -331,4 +374,123 @@ fn peak(r: &mut Recording, mut rows: Range<u64>, signal: Input, prune: bool) -> 
     }
     let (row, v) = peak.ok_or("no sampled SOA peak")?;
     Ok((r.samples(r.time_column()?, row..row + 1)?[0], v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zams_cli::xwf2::Writer;
+
+    // Each scan is serial. Run the same independent cases on real workers
+    // and compare by case number, regardless of completion order.
+    pub(super) fn four_way<T: Send + PartialEq + std::fmt::Debug>(
+        job: impl Fn(usize, bool) -> T + Sync,
+    ) {
+        let run = |baseline, threads| {
+            let barrier = std::sync::Barrier::new(threads);
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|id| {
+                        let (barrier, job) = (&barrier, &job);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            (id..20)
+                                .step_by(threads)
+                                .map(|i| (i, job(i, baseline)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .flat_map(|w| w.join().unwrap())
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+        };
+        let reference = run(true, 1);
+        for (baseline, threads) in [(true, 20), (false, 1), (false, 20)] {
+            let actual = run(baseline, threads);
+            for i in 0..20 {
+                assert_eq!(
+                    actual[&i], reference[&i],
+                    "case {i}, baseline={baseline}, {threads}T"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn four_way_segment_endpoint_bits() -> Result<()> {
+        const N: u64 = 8192;
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("segments.xwf2");
+        let row = |i: u64| {
+            let p = [-0., 0., 1.25, -2., f64::from_bits(0x7ff8_0000_0000_0023)][i as usize % 5];
+            [i as f64, p, (i % 7) as f64 - 3.]
+        };
+        let mut writer = Writer::new(
+            File::create(&path)?,
+            &["time_s".into(), "P".into(), "N".into()],
+        )?;
+        for i in 0..2 * N + 64 {
+            writer.row(&row(i))?;
+        }
+        writer.finish()?;
+
+        let t = Input(Some(0), None);
+        let p = Input(Some(1), None);
+        let n = Input(Some(2), None);
+        let d = Input(p.0, n.0);
+        let g = Input::default();
+        let probes = [
+            [p, g],
+            [g, g],
+            [p, p],
+            [d, d],
+            [d, p],
+            [n, d],
+            [d, Input(n.0, p.0)],
+            [Input(None, n.0), n],
+            [Input(p.0, p.0), t],
+            [Input(t.0, p.0), Input(n.0, p.0)],
+        ];
+        four_way(|case, baseline| {
+            let [a, b] = probes[case % probes.len()];
+            let skip = case >= probes.len();
+            let start = N - 31 + case as u64;
+            let end = if skip { 2 * N } else { N } + 33;
+            let bits = |(t, [a, b]): Sample| [t, a, b].map(f64::to_bits);
+            let mut result = Vec::new();
+            if baseline {
+                let sample = |i| {
+                    let row = row(i);
+                    let value = |Input(pos, neg): Input| {
+                        let x = pos.map_or(0., |c| row[c]);
+                        neg.map_or(x, |c| x - row[c])
+                    };
+                    bits((row[0], [value(a), value(b)]))
+                };
+                for i in start..end {
+                    if !skip || !(N..2 * N).contains(&i) {
+                        result.push((sample(start.max(i - 1)), sample(i)));
+                    }
+                }
+            } else {
+                let mut r = Recording::open(File::open(&path).unwrap()).unwrap();
+                let mut segments = Segments::new(start..end, [t, a, b]);
+                while let Some(block) = segments
+                    .next_block(&mut r, |r, span| {
+                        Ok(!skip
+                            || r.span_bounds(0, span, false)?
+                                != Some((N as f64, (2 * N - 1) as f64)))
+                    })
+                    .unwrap()
+                {
+                    result.extend(block.map(|(left, right)| (bits(left), bits(right))));
+                }
+            }
+            result
+        });
+        Ok(())
+    }
 }

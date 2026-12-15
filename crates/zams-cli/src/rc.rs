@@ -41,19 +41,27 @@ impl Network {
         self.intern(name)
     }
     fn intern(&mut self, name: &str) -> Result<u32> {
-        let lower;
+        // Most mixed-case endpoints are short and have already been interned.
+        // ASCII folding preserves UTF-8, including non-ASCII path components.
+        let mut lower;
         let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            lower = name.to_ascii_lowercase();
-            &lower
+            lower = [0u8; 128];
+            if let Some(buf) = lower.get_mut(..name.len()) {
+                buf.copy_from_slice(name.as_bytes());
+                buf.make_ascii_lowercase();
+                Cow::Borrowed(std::str::from_utf8(buf)?)
+            } else {
+                Cow::Owned(name.to_ascii_lowercase())
+            }
         } else {
-            name
+            Cow::Borrowed(name)
         };
-        if let Some(&i) = self.names.get(name) {
+        if let Some(&i) = self.names.get(name.as_ref()) {
             return Ok(i);
         }
-        let id = self.names.len().try_into()?;
+        let id = u32::try_from(self.names.len())?;
         self.name_bytes = self.name_bytes.saturating_add(name.len());
-        self.names.insert(name.into(), id);
+        self.names.insert(name.into_owned(), id);
         Ok(id)
     }
     fn add_pin(&mut self, pin: pins::Pin) {
@@ -189,6 +197,8 @@ impl Network {
         let mut reader = BufReader::new(File::open(path)?);
         let mut net = Self::default();
         let mut spef_state = Spef::default();
+        // Both expanded RC endpoints must remain live until the card validates.
+        let mut spef_scratch = [String::new(), String::new()];
         let mut line = String::new();
         let mut count = 0u64;
         let mut dspf_net = None;
@@ -232,6 +242,16 @@ impl Network {
                 &line
             }
             .trim();
+            // Plain DSPF branches need only borrowed fields. Leave escaped
+            // records, comments and Unicode whitespace to the general parser.
+            if !spef && !instances {
+                if let Some(r) = dspf_branch(s).filter(|_| plain_dspf(s)) {
+                    port_continuation = false;
+                    dspf_rc(r, s.split_ascii_whitespace().skip(1), &mut net)
+                        .map_err(|e| format!("{}:{count}: {e}", path.display()))?;
+                    continue;
+                }
+            }
             // A comment may precede the *SPEF signature in a .pex file.
             if s.starts_with("//") {
                 continue;
@@ -290,7 +310,7 @@ impl Network {
                 }
             }
             let parsed = if spef {
-                spef_state.card(s, &mut net)
+                spef_state.card(s, &mut net, &mut spef_scratch)
             } else {
                 dspf(s, &mut dspf_net, &mut net)
             };
@@ -472,11 +492,25 @@ fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network) -> Result<()> {
     {
         return Ok(());
     }
-    let r = match cmd.as_bytes()[0].to_ascii_lowercase() {
-        b'r' => true,
-        b'c' => false,
-        _ => return Err(format!("expected RC card, got {cmd}").into()),
-    };
+    let r = dspf_branch(cmd).ok_or_else(|| format!("expected RC card, got {cmd}"))?;
+    dspf_rc(r, w, net)
+}
+
+fn dspf_branch(s: &str) -> Option<bool> {
+    match s.as_bytes().first()? {
+        b'R' | b'r' => Some(true),
+        b'C' | b'c' => Some(false),
+        _ => None,
+    }
+}
+
+fn plain_dspf(s: &str) -> bool {
+    // Vertical tab is whitespace for split_whitespace but not split_ascii_whitespace.
+    s.bytes()
+        .all(|b| b.is_ascii() && !matches!(b, b'\\' | b';' | b'$' | 0x0b))
+}
+
+fn dspf_rc<'a>(r: bool, mut w: impl Iterator<Item = &'a str>, net: &mut Network) -> Result<()> {
     let p = w.next().ok_or("missing terminal")?;
     let n = w.next().ok_or("missing terminal")?;
     let x = scalar(w.next().ok_or("missing RC value")?)?;
@@ -570,20 +604,24 @@ impl Spef {
     // A path may mix literal and mapped components, including a mapped
     // terminal with a bit suffix. Never reinterpret text from the map as
     // another reference. Keep the common single-reference case borrowed.
-    fn name<'a>(&'a self, s: &'a str) -> Result<Cow<'a, str>> {
+    fn name<'a>(&'a self, s: &'a str, scratch: &'a mut String) -> Result<&'a str> {
         if !s.contains(['*', '\\']) {
-            return Ok(s.into());
+            return Ok(s);
         }
-        self.expand(s).map(|(name, _)| name)
+        self.expand(s, scratch).map(|(name, _)| name)
     }
 
     // Track the last explicit pin separator in the expanded spelling. A
     // delimiter escaped in the input or inside a mapped terminal is literal.
-    fn expand<'a>(&'a self, s: &'a str) -> Result<(Cow<'a, str>, Option<usize>)> {
+    fn expand<'a>(
+        &'a self,
+        s: &'a str,
+        expanded: &'a mut String,
+    ) -> Result<(&'a str, Option<usize>)> {
         let delimiter = self.delimiter.unwrap_or(':');
         let divider = self.divider.unwrap_or('/');
         let mut pin = None;
-        let mut expanded = String::new();
+        expanded.clear();
         let mut start = 0;
         let mut component = true;
         let mut chars = s.char_indices().peekable();
@@ -598,7 +636,7 @@ impl Spef {
                     .get(&s[i..n])
                     .ok_or_else(|| format!("undefined SPEF name {}", &s[i..n]))?;
                 if i == 0 && n == s.len() {
-                    return Ok((name.as_str().into(), *mapped_pin));
+                    return Ok((name.as_str(), *mapped_pin));
                 }
                 expanded.push_str(&s[start..i]);
                 if pin.is_none() {
@@ -626,15 +664,20 @@ impl Spef {
             component = c == delimiter || c == divider;
         }
         let name = if start == 0 {
-            s.into()
+            s
         } else {
             expanded.push_str(&s[start..]);
-            expanded.into()
+            expanded.as_str()
         };
         Ok((name, pin))
     }
 
-    fn card(&mut self, s: &str, net: &mut Network) -> Result<()> {
+    fn card(
+        &mut self,
+        s: &str,
+        net: &mut Network,
+        [scratch, other]: &mut [String; 2],
+    ) -> Result<()> {
         let mut w = s
             .split_once("//")
             .map_or(s, |(line, _)| line)
@@ -719,7 +762,7 @@ impl Spef {
                     return Err("invalid *D_NET or missing *END".into());
                 }
                 self.owner = self
-                    .name(w.next().ok_or("missing *D_NET name")?)?
+                    .name(w.next().ok_or("missing *D_NET name")?, scratch)?
                     .to_ascii_lowercase();
                 spef_value(
                     w.next().ok_or("missing *D_NET total capacitance")?,
@@ -759,12 +802,12 @@ impl Spef {
             "*PORTS" => self.section = Section::Ports,
             "*DEFINE" | "*POWER_NETS" | "*GROUND_NETS" => {
                 self.section = Section::Metadata;
-                self.metadata(w)?;
+                self.metadata(w, scratch)?;
             }
             "*I" | "*P" if self.section == Section::Conn => {
                 let raw_pin = w.next().ok_or("missing SPEF pin")?;
-                let (name, split) = self.expand(raw_pin)?;
-                let node = net.id(&name)?;
+                let (name, split) = self.expand(raw_pin, scratch)?;
+                let node = net.id(name)?;
                 net.ports.insert(node);
                 if cmd == "*I" {
                     let divider = self.divider.unwrap_or('/');
@@ -789,13 +832,13 @@ impl Spef {
             }
             "*I" | "*P" => return Err(format!("{cmd} outside SPEF *CONN").into()),
             "*N" if self.section == Section::Conn => {
-                self.name(w.next().ok_or("missing SPEF coordinate node")?)?;
+                self.name(w.next().ok_or("missing SPEF coordinate node")?, scratch)?;
             }
             _ if self.section == Section::Ports
                 && (!cmd.starts_with('*')
                     || cmd.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) =>
             {
-                let id = net.id(&self.name(raw)?)?;
+                let id = net.id(self.name(raw, scratch)?)?;
                 spef_direction(w.next())?;
                 net.ports.insert(id);
             }
@@ -808,11 +851,11 @@ impl Spef {
                 if w.next().is_some() {
                     return Err(format!("unexpected SPEF name fields for {cmd}").into());
                 }
-                let (name, pin) = self.expand(raw)?;
+                let (name, pin) = self.expand(raw, scratch)?;
                 net.name_bytes = net.name_bytes.saturating_add(name.len());
                 if self
                     .names
-                    .insert(cmd.into(), (name.into_owned(), pin))
+                    .insert(cmd.into(), (name.to_owned(), pin))
                     .is_some()
                 {
                     return Err(format!("duplicate SPEF name {cmd}").into());
@@ -821,13 +864,13 @@ impl Spef {
             _ if matches!(self.section, Section::Cap | Section::Res) && !cmd.starts_with('*') => {
                 let r = self.section == Section::Res;
                 cmd.parse::<u64>().map_err(|_| "invalid SPEF RC index")?;
-                let p = self.name(w.next().ok_or("missing RC node")?)?;
+                let p = self.name(w.next().ok_or("missing RC node")?, scratch)?;
                 let second = w.next().ok_or("missing RC value")?;
                 let last = w.next();
                 let coupled = !r && last.is_some();
                 let (n, v) = match last {
-                    Some(v) => (self.name(second)?, v),
-                    None if !r => ("0".into(), second),
+                    Some(v) => (self.name(second, other)?, v),
+                    None if !r => ("0", second),
                     _ => return Err("missing resistance".into()),
                 };
                 if w.next().is_some() {
@@ -835,7 +878,7 @@ impl Spef {
                 }
                 let scale = (if r { self.r } else { self.c }).ok_or("missing SPEF RC unit")?;
                 let value = spef_value(v, scale, r)?;
-                let (p, n) = (net.id(&p)?, net.id(&n)?);
+                let (p, n) = (net.id(p)?, net.id(n)?);
                 if coupled {
                     let key = (p.min(n), p.max(n), value.to_bits());
                     let (owner, remaining) =
@@ -853,7 +896,7 @@ impl Spef {
                 && (!raw.starts_with('*')
                     || raw.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) =>
             {
-                self.metadata(std::iter::once(raw).chain(w))?;
+                self.metadata(std::iter::once(raw).chain(w), scratch)?;
             }
             "*SPEF" | "*DESIGN" | "*DATE" | "*VENDOR" | "*PROGRAM" | "*VERSION"
             | "*DESIGN_FLOW" | "*T_UNIT" | "*L_UNIT"
@@ -865,7 +908,11 @@ impl Spef {
 
     // Metadata may follow either *NAME_MAP or *PORTS and can span lines.
     // Resolve references without allocating ports or grounding supply nets.
-    fn metadata<'a>(&self, fields: impl Iterator<Item = &'a str>) -> Result<()> {
+    fn metadata<'a>(
+        &self,
+        fields: impl Iterator<Item = &'a str>,
+        scratch: &mut String,
+    ) -> Result<()> {
         let mut quoted = false;
         for field in fields {
             if quoted {
@@ -873,7 +920,7 @@ impl Spef {
             } else if let Some(text) = field.strip_prefix('"') {
                 quoted = !text.ends_with('"');
             } else {
-                self.name(field)?;
+                self.name(field, scratch)?;
             }
         }
         if quoted {
@@ -890,6 +937,197 @@ pub fn run(args: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::{BufWriter, Write};
+
+    // Frozen outputs from e5fc8af9933f. Check the exported bytes as well as
+    // internal IDs and pin boundaries that cannot be recovered from SPICE.
+    fn fixture(ext: &str, input: &str, baseline: &str) -> Result<Network> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join(format!("fixture.{ext}"));
+        std::fs::write(&path, input)?;
+        let net = Network::load(&path)?;
+        let mut spice = Vec::new();
+        net.write_spice(&mut spice)?;
+        assert_eq!(String::from_utf8(spice)?, baseline);
+        Ok(net)
+    }
+
+    fn pin_fields(net: &Network) -> Vec<(u32, &str, &str, &str)> {
+        net.pins
+            .iter()
+            .map(|p| {
+                (
+                    p.node,
+                    p.instance.as_str(),
+                    p.terminal.as_str(),
+                    p.net.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dspf_exact_baseline_parity() -> Result<()> {
+        let net = fixture(
+            "dspf",
+            r"*|DIVIDER /
+.SUBCKT cell IN
++ VSS Out
+*|NET XU/ΣBus 0
+*|P(IN I)
+*|I(Tap\;A XU/R1 P)
+R1   In	TAP\;a 2.5K ; inline
+r2 tap\;A MID$1 3
+C1 Mid$1 Vss 1.25f $ stray
+C2 OUT 0 0
+*|INSTANCE_SECTION
+Rignored Vss OUT 22
+*|GROUND_NET VSS
+.ENDS",
+            "R__zams_parasitic_0 in tap;a 2.5e3
+R__zams_parasitic_1 tap;a mid$1 3e0
+C__zams_parasitic_0 mid$1 0 1.25e-15
+C__zams_parasitic_1 out 0 0e0
+",
+        )?;
+        assert_eq!(
+            net.ordered_names(),
+            ["in", "tap;a", "mid$1", "vss", "out", "0"]
+        );
+        assert_eq!(net.ports, BTreeSet::from([0, 1, 4, 5]));
+        assert_eq!(net.hierarchical_owners, BTreeSet::from(["xu/Σbus".into()]));
+        assert_eq!(net.formal_ports, Some(vec![0, 5, 4]));
+        assert_eq!(net.dspf_ground.as_deref(), Some("vss"));
+        assert_eq!(net.divider, Some('/'));
+        assert_eq!(net.aliases, HashMap::from([(3, 5)]));
+        assert_eq!(net.name_bytes, 41);
+        assert_eq!(pin_fields(&net), [(1, "xu/r1", "p", "xu/Σbus")]);
+        assert!(net.circuit_aliases.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn spef_exact_baseline_parity() -> Result<()> {
+        let net = fixture(
+            "spef",
+            r"*SPEF
+*DIVIDER |
+*DELIMITER .
+*BUS_DELIMITER [ ]
+*R_UNIT 1 KOHM
+*C_UNIT 1 FF
+*NAME_MAP
+*1 Xµ
+*2 XLane.D\.N
+*3 *1|*2
+*4 A.B
+*4294967296 DQ
+*PORTS
+*4294967296 I
+*D_NET *4294967296 1:2:3
+*CONN
+*I *3 I
+*I *1|X2.*4\[2\] O
+*RES
+1 *4294967296 *1|*2 1:1.25:2
+2 *1|*2 *1|X2.*4\[2\] 0.5
+*CAP
+1 *3 1.5
+2 *1|X2.*4\[2\] *1|NEXT.1 0.25
+*END
+*D_NET *1|NEXT 0
+*CAP
+1 *1|NEXT.1 *1|X2.*4\[2\] 0.25
+2 *1|NEXT.1 GND 3
+*END",
+            "R__zams_parasitic_0 dq xµ|xlane.d.n 1.25e3
+R__zams_parasitic_1 xµ|xlane.d.n xµ|x2.a.b[2] 5e2
+C__zams_parasitic_0 xµ|xlane.d.n 0 1.5000000000000001e-15
+C__zams_parasitic_1 xµ|x2.a.b[2] xµ|next.1 2.5e-16
+C__zams_parasitic_2 xµ|next.1 0 3.0000000000000002e-15
+",
+        )?;
+        assert_eq!(
+            net.ordered_names(),
+            ["dq", "xµ|xlane.d.n", "xµ|x2.a.b[2]", "0", "xµ|next.1"]
+        );
+        assert_eq!(net.ports, BTreeSet::from([0, 1, 2]));
+        assert_eq!(net.hierarchical_owners, BTreeSet::from(["xµ|next".into()]));
+        assert_eq!(net.formal_ports, None);
+        assert_eq!(net.dspf_ground, None);
+        assert_eq!(net.divider, Some('|'));
+        assert!(net.aliases.is_empty());
+        assert_eq!(net.name_bytes, 105);
+        assert_eq!(
+            pin_fields(&net),
+            [(1, "xµ|xlane", "d.n", "dq"), (2, "xµ|x2", "a.b[2]", "dq")]
+        );
+        assert_eq!(
+            net.circuit_aliases,
+            HashMap::from([
+                (1, "xµ|xlane%2ed%2en".into()),
+                (2, "xµ|x2%2ea%2eb[2]".into())
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dspf_short_and_long_names_share_ids_across_scanners() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("mixed.dspf");
+        let a = "A".repeat(128);
+        let b = "B".repeat(129);
+        std::fs::write(
+            &path,
+            format!(
+                "r1\t{a}  {b} 1k\nC1 {}\x0b{} 2f\nR2 µZ µz 3",
+                b.to_ascii_lowercase(),
+                a.to_ascii_lowercase()
+            ),
+        )?;
+        let net = Network::load(&path)?;
+        assert_eq!(net.resistors, [(0, 1, 1000.), (2, 2, 3.)]);
+        assert_eq!(net.capacitors, [(1, 0, 2e-15)]);
+        assert_eq!(net.names["µz"], 2);
+        assert_eq!(net.name_bytes, 128 + 129 + "µz".len());
+        Ok(())
+    }
+
+    #[test]
+    fn spef_scratch_preserves_expansion_limit_and_pin_offsets() -> Result<()> {
+        let mut spef = Spef::default();
+        let mut scratch = String::new();
+        spef.names
+            .insert("*1".into(), ("X".repeat((1 << 20) - 2), None));
+        assert_eq!(spef.expand("A/*1", &mut scratch)?.0.len(), 1 << 20);
+        assert_eq!(
+            spef.expand("AB/*1", &mut scratch).unwrap_err().to_string(),
+            "expanded SPEF name exceeds memory budget"
+        );
+        // A mapped pin carries its byte offset even when a later colon is literal.
+        spef.names
+            .insert("*2".into(), ("µ:A:B".into(), Some("µ".len())));
+        assert_eq!(spef.expand("*2", &mut scratch)?, ("µ:A:B", Some(2)));
+        assert_eq!(spef.expand("X/*2", &mut scratch)?, ("X/µ:A:B", Some(4)));
+        assert_eq!(spef.expand("X:*2", &mut scratch)?, ("X:µ:A:B", Some(1)));
+        assert_eq!(spef.expand("*2/Y", &mut scratch)?, ("µ:A:B/Y", None));
+        Ok(())
+    }
+
+    #[test]
+    fn spef_rc_rejects_spice_suffixes_in_every_corner() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("strict.spef");
+        for value in ["1k", "1p:2:3", "1:2f:3", "1:2:3m"] {
+            std::fs::write(
+                &path,
+                format!("*C_UNIT 1 FF\n*D_NET N 0\n*CAP\n1 N {value}\n*END"),
+            )?;
+            let err = Network::load(&path).err().expect("accepted SPICE suffix");
+            assert!(err.to_string().contains(":4: invalid SPEF value"), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn spef_ports_escape_once_and_leave_unbound_nodes_qualified() -> Result<()> {

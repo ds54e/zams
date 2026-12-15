@@ -90,24 +90,24 @@ impl Header {
                     "encoding"
                 }
                 "R" => {
-                    let mut refs = vec![resistance(
-                        fields.next().ok_or("missing reference resistance")?,
-                    )?];
+                    let first = resistance(fields.next().ok_or("missing reference resistance")?)?;
+                    header.references.fill(first);
+                    let mut count = 1;
                     while !v2 && fields.peek().is_some_and(|s| s.parse::<f64>().is_ok()) {
-                        refs.push(resistance(fields.next().unwrap())?);
+                        let r = resistance(fields.next().unwrap())?;
+                        if count < n {
+                            header.references[count] = r;
+                        }
+                        count += 1;
                     }
-                    if refs.len() > 1 && fields.peek().is_some() {
+                    if count > 1 && fields.peek().is_some() {
                         return Err(
                             "per-port reference resistances must end the option line".into()
                         );
                     }
-                    if refs.len() == 1 {
-                        refs.resize(n, refs[0]);
-                    }
-                    if refs.len() != n {
+                    if count != 1 && count != n {
                         return Err("expected one reference resistance per port".into());
                     }
-                    header.references = refs;
                     "reference"
                 }
                 _ => return Err(format!("unsupported Touchstone option {field}").into()),
@@ -118,19 +118,126 @@ impl Header {
         }
         Ok(header)
     }
+}
 
-    fn record(&self, fields: &[f64], coords: &[(usize, usize)], data: &mut Samples) -> Result<()> {
-        let hz = fields[0] * self.unit;
-        if !hz.is_finite() || hz < 0. || data.hz.last().is_some_and(|&prev| hz <= prev) {
+// A file has one record shape, even when physical lines split or pack records.
+struct Decoder {
+    header: Header,
+    coords: Vec<(usize, usize)>,
+    width: usize,
+    fields: Vec<f64>,
+    conversion: Option<Conversion>,
+    noise: bool,
+    noise_rows: usize,
+    hz: Vec<f64>,
+    scattering: Vec<Z>,
+}
+
+impl Decoder {
+    fn new(header: Header, text: &str) -> Result<Self> {
+        let n = header.references.len();
+        let cells = n.checked_mul(n).ok_or("matrix size overflow")?;
+        let mut coords = Vec::with_capacity(cells);
+        for i in 0..n {
+            for j in 0..n {
+                if (header.layout == Layout::Upper && j < i)
+                    || (header.layout == Layout::Lower && j > i)
+                {
+                    continue;
+                }
+                coords.push((i, j));
+            }
+        }
+        if header.legacy_order && header.layout == Layout::Full {
+            coords.swap(1, 2);
+        }
+        let width = 1 + 2 * coords.len();
+        // At least one digit and one separator per field (the header covers
+        // a missing final newline). Counts can only lower this initial limit.
+        let min_rec = width.checked_mul(2).ok_or("record size overflow")?;
+        let limit = (text.len() / min_rec).min(16_384);
+        let records = header.frequencies.map_or(limit, |count| count.min(limit));
+        let values = records.checked_mul(cells).ok_or("sample size overflow")?;
+        let conversion = Conversion::new(&header, cells);
+        Ok(Self {
+            header,
+            coords,
+            width,
+            fields: Vec::with_capacity(width),
+            conversion,
+            noise: false,
+            noise_rows: 0,
+            hz: Vec::with_capacity(records),
+            scattering: Vec::with_capacity(values),
+        })
+    }
+
+    fn line(&mut self, s: &str) -> Result<()> {
+        let mut values = s.split_whitespace().map(number).peekable();
+        if self.noise {
+            let mut count = 0usize;
+            for value in values {
+                value?;
+                count += 1;
+            }
+            if count != 5 {
+                return Err("invalid noise record".into());
+            }
+            self.noise_rows += 1;
+            return Ok(());
+        }
+
+        let at_boundary = self.fields.is_empty();
+        while let Some(value) = values.next() {
+            self.fields.push(value?);
+            if self.fields.len() != self.width {
+                continue;
+            }
+            // Only v2 permits multiple network records on a line.
+            let result = if !self.header.v2 && values.peek().is_some() {
+                Err("too many network fields".into())
+            } else {
+                self.record()
+            };
+            if let Err(error) = result {
+                // A malformed number anywhere on this line takes precedence.
+                for remaining in values {
+                    remaining?;
+                }
+                return Err(error);
+            }
+        }
+        // Legacy two-port noise starts with a five-field line at or below
+        // the last network frequency. A partial continuation cannot start it.
+        if !self.header.v2
+            && self.header.references.len() == 2
+            && at_boundary
+            && self.fields.len() == 5
+            && self
+                .hz
+                .last()
+                .is_some_and(|&f| self.fields[0] * self.header.unit <= f)
+        {
+            self.noise = true;
+            self.fields.clear();
+        }
+        Ok(())
+    }
+
+    fn record(&mut self) -> Result<()> {
+        let hz = self.fields[0] * self.header.unit;
+        if !hz.is_finite() || hz < 0. || self.hz.last().is_some_and(|&prev| hz <= prev) {
             return Err("expected finite, strictly increasing, nonnegative frequencies".into());
         }
-        let n = self.references.len();
-        let mut matrix = vec![Z::default(); n * n];
-        for (&(i, j), &[a, b]) in coords.iter().zip(fields[1..].as_chunks::<2>().0) {
-            let z = match self.encoding {
+        let n = self.header.references.len();
+        let start = self.scattering.len();
+        self.scattering.resize(start + n * n, Z::default());
+        let matrix = &mut self.scattering[start..];
+        for (&(i, j), &[a, b]) in self.coords.iter().zip(self.fields[1..].as_chunks::<2>().0) {
+            let z = match self.header.encoding {
                 Encoding::Ri => Z::new(a, b),
                 Encoding::Ma | Encoding::Db => {
-                    let magnitude = match self.encoding {
+                    let magnitude = match self.header.encoding {
                         Encoding::Db => 10f64.powf(a / 20.),
                         _ if a >= 0. => a,
                         _ => return Err("negative Touchstone magnitude".into()),
@@ -140,83 +247,120 @@ impl Header {
                 }
             };
             matrix[i * n + j] = z;
-            if self.layout != Layout::Full {
+            if self.header.layout != Layout::Full {
                 matrix[j * n + i] = z;
             }
         }
-        if self.parameter != Parameter::S {
-            // Legacy Y and Z are already normalized. In v2 they are in
-            // siemens and ohms, including when [Reference] is present.
-            if self.v2 {
-                let roots: Vec<_> = self.references.iter().map(|r| r.sqrt()).collect();
-                for (k, value) in matrix.iter_mut().enumerate() {
-                    let (left, right) = (roots[k / n], roots[k % n]);
-                    *value = if self.parameter == Parameter::Y {
-                        *value * left * right
-                    } else {
-                        *value * left.recip() * right.recip()
-                    };
-                }
-            }
-            matrix = scattering(matrix, n, self.parameter)?;
+        if let Some(conversion) = &mut self.conversion {
+            conversion.solve(matrix, n)?;
         }
         if matrix.iter().any(|z| !z.is_finite()) {
             return Err("non-finite scattering matrix".into());
         }
-        data.hz.push(hz);
-        data.scattering.extend(matrix);
+        self.hz.push(hz);
+        self.fields.clear();
         Ok(())
     }
 }
 
-// Solve (I+A)S = I-A for normalized admittance, or A-I for normalized
-// impedance. Pivoted elimination with all incident-wave columns as RHS
-// also handles singular A (e.g. a floating resistor or an ideal short).
-fn scattering(mut lhs: Vec<Z>, n: usize, parameter: Parameter) -> Result<Vec<Z>> {
-    let sign = if parameter == Parameter::Y { -1. } else { 1. };
-    let mut rhs = lhs.clone();
-    for k in 0..n * n {
-        let eye = Z::new(f64::from(k / n == k % n), 0.);
-        rhs[k] = (lhs[k] - eye) * sign;
-        lhs[k] += eye;
-    }
-    for col in 0..n {
-        let pivot = (col..n)
-            .max_by(|&i, &j| lhs[i * n + col].abs().total_cmp(&lhs[j * n + col].abs()))
-            .unwrap();
-        let d = lhs[pivot * n + col];
-        if d == Z::default() || !d.is_finite() {
-            return Err("singular Y/Z to S conversion".into());
-        }
-        for j in 0..n {
-            lhs.swap(col * n + j, pivot * n + j);
-            rhs.swap(col * n + j, pivot * n + j);
-            lhs[col * n + j] = lhs[col * n + j] / d;
-            rhs[col * n + j] = rhs[col * n + j] / d;
-        }
-        for i in 0..n {
-            if i == col {
-                continue;
-            }
-            let factor = lhs[i * n + col];
-            for j in 0..n {
-                lhs[i * n + j] = lhs[i * n + j] - factor * lhs[col * n + j];
-                rhs[i * n + j] = rhs[i * n + j] - factor * rhs[col * n + j];
-            }
-        }
-    }
-    Ok(rhs)
+struct Conversion {
+    scales: Vec<f64>,
+    sign: f64,
+    lhs: Vec<Z>,
 }
 
-fn keyword(line: &str) -> Result<(String, &str)> {
+impl Conversion {
+    fn new(header: &Header, cells: usize) -> Option<Self> {
+        let sign = match header.parameter {
+            Parameter::S => return None,
+            Parameter::Y => -1.,
+            Parameter::Z => 1.,
+        };
+        // Legacy Y/Z is already normalized. V2 supplies siemens or ohms.
+        let scales = if header.v2 {
+            header
+                .references
+                .iter()
+                .map(|r| {
+                    let root = r.sqrt();
+                    if header.parameter == Parameter::Y {
+                        root
+                    } else {
+                        root.recip()
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            scales,
+            sign,
+            lhs: vec![Z::default(); cells],
+        })
+    }
+
+    // Solve (I+A)S = I-A for normalized admittance, or A-I for normalized
+    // impedance. The output slice doubles as the right-hand side.
+    fn solve(&mut self, rhs: &mut [Z], n: usize) -> Result<()> {
+        let lhs = &mut self.lhs;
+        for k in 0..rhs.len() {
+            let (i, j) = (k / n, k % n);
+            let eye = Z::new(f64::from(i == j), 0.);
+            // Preserve both roundings, including the reversed order for
+            // the mirrored half of a triangular matrix.
+            let value = if self.scales.is_empty() {
+                rhs[k]
+            } else {
+                rhs[k] * self.scales[i] * self.scales[j]
+            };
+            rhs[k] = (value - eye) * self.sign;
+            lhs[k] = value + eye;
+        }
+        for col in 0..n {
+            let pivot = (col..n)
+                .max_by(|&i, &j| lhs[i * n + col].abs().total_cmp(&lhs[j * n + col].abs()))
+                .unwrap();
+            let d = lhs[pivot * n + col];
+            if d == Z::default() || !d.is_finite() {
+                return Err("singular Y/Z to S conversion".into());
+            }
+            for j in 0..n {
+                lhs.swap(col * n + j, pivot * n + j);
+                rhs.swap(col * n + j, pivot * n + j);
+                lhs[col * n + j] = lhs[col * n + j] / d;
+                rhs[col * n + j] = rhs[col * n + j] / d;
+            }
+            for i in 0..n {
+                if i == col {
+                    continue;
+                }
+                let factor = lhs[i * n + col];
+                for j in 0..n {
+                    let pivot_lhs = lhs[col * n + j];
+                    let pivot_rhs = rhs[col * n + j];
+                    lhs[i * n + j] -= factor * pivot_lhs;
+                    rhs[i * n + j] -= factor * pivot_rhs;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn keyword(line: &str) -> Result<(&str, &str)> {
     let (key, args) = line
         .strip_prefix('[')
         .and_then(|l| l.split_once(']'))
         .ok_or("expected a Touchstone [keyword]")?;
-    Ok((key.to_ascii_lowercase(), args.trim()))
+    Ok((key, args.trim()))
 }
 
 pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
+    // Only the validated extension determines the dimensions of the buffers.
+    if !(1..=16).contains(&n) {
+        return Err("expected .s1p through .s16p".into());
+    }
     let mut lines = text
         .lines()
         .flat_map(|l| l.split('\r'))
@@ -228,7 +372,8 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
     let (_, first) = lines.next().ok_or("empty Touchstone file")?;
     let v2 = first.starts_with('[');
     let options = if v2 {
-        if keyword(first)? != ("version".into(), "2.0") {
+        let (key, version) = keyword(first)?;
+        if !key.eq_ignore_ascii_case("version") || version != "2.0" {
             return Err("expected [Version] 2.0".into());
         }
         lines.next().ok_or("missing option line")?.1
@@ -239,96 +384,87 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
     if v2 {
         let (_, ports) = lines.next().ok_or("missing [Number of Ports]")?;
         let (key, value) = keyword(ports)?;
-        if key != "number of ports" || value.parse::<usize>()? != n {
+        if !key.eq_ignore_ascii_case("number of ports") || value.parse::<usize>()? != n {
             return Err(format!("[Number of Ports] must match the .s{n}p extension").into());
         }
-        let mut seen = HashSet::new();
+        // Six optional/required keywords can precede [Network Data].
+        let mut seen: Vec<&str> = Vec::with_capacity(7);
         loop {
             let (line, s) = lines.next().ok_or("missing [Network Data]")?;
             let (key, value) = keyword(s)?;
-            if !seen.insert(key.clone()) {
-                return Err(format!("line {line}: repeated [{key}]").into());
+            let is = |name: &str| key.eq_ignore_ascii_case(name);
+            if seen.iter().copied().any(is) {
+                return Err(format!("line {line}: repeated [{}]", key.to_ascii_lowercase()).into());
             }
-            match key.as_str() {
-                "network data" if value.is_empty() => break,
-                "number of frequencies" => header.frequencies = Some(value.parse()?),
-                "number of noise frequencies" if n == 2 => {
-                    header.noise_frequencies = value.parse()?
-                }
-                "two-port data order" if n == 2 => {
-                    header.legacy_order = match value {
-                        "12_21" => false,
-                        "21_12" => true,
-                        _ => return Err("invalid two-port data order".into()),
+            seen.push(key);
+            if is("network data") && value.is_empty() {
+                break;
+            } else if is("number of frequencies") {
+                header.frequencies = Some(value.parse()?);
+            } else if n == 2 && is("number of noise frequencies") {
+                header.noise_frequencies = value.parse()?;
+            } else if n == 2 && is("two-port data order") {
+                header.legacy_order = match value {
+                    "12_21" => false,
+                    "21_12" => true,
+                    _ => return Err("invalid two-port data order".into()),
+                };
+            } else if is("matrix format") {
+                header.layout = if value.eq_ignore_ascii_case("full") {
+                    Layout::Full
+                } else if value.eq_ignore_ascii_case("lower") {
+                    Layout::Lower
+                } else if value.eq_ignore_ascii_case("upper") {
+                    Layout::Upper
+                } else {
+                    return Err("invalid [Matrix Format]".into());
+                };
+            } else if is("reference") {
+                let mut count = 0;
+                let mut part = value;
+                loop {
+                    for field in part.split_whitespace() {
+                        let r = resistance(field)?;
+                        if count < n {
+                            header.references[count] = r;
+                        }
+                        count += 1;
                     }
-                }
-                "matrix format" => {
-                    header.layout = match value.to_ascii_lowercase().as_str() {
-                        "full" => Layout::Full,
-                        "lower" => Layout::Lower,
-                        "upper" => Layout::Upper,
-                        _ => return Err("invalid [Matrix Format]".into()),
+                    if count >= n {
+                        break;
                     }
+                    part = lines.next().ok_or("incomplete [Reference]")?.1;
                 }
-                "reference" => {
-                    let mut refs = value
-                        .split_whitespace()
-                        .map(resistance)
-                        .collect::<Result<Vec<_>>>()?;
-                    while refs.len() < n {
-                        let (_, more) = lines.next().ok_or("incomplete [Reference]")?;
-                        refs.extend(
-                            more.split_whitespace()
-                                .map(resistance)
-                                .collect::<Result<Vec<_>>>()?,
-                        );
-                    }
-                    if refs.len() != n {
-                        return Err("[Reference] requires one resistance per port".into());
-                    }
-                    header.references = refs;
+                if count != n {
+                    return Err("[Reference] requires one resistance per port".into());
                 }
-                "begin information" if value.is_empty() => {
-                    if !lines
-                        .by_ref()
-                        .any(|(_, l)| l.eq_ignore_ascii_case("[End Information]"))
-                    {
-                        return Err("missing [End Information]".into());
-                    }
+            } else if is("begin information") && value.is_empty() {
+                if !lines
+                    .by_ref()
+                    .any(|(_, l)| l.eq_ignore_ascii_case("[End Information]"))
+                {
+                    return Err("missing [End Information]".into());
                 }
-                _ => return Err(format!("line {line}: unsupported or misplaced [{key}]").into()),
+            } else {
+                return Err(format!(
+                    "line {line}: unsupported or misplaced [{}]",
+                    key.to_ascii_lowercase()
+                )
+                .into());
             }
         }
-        if n == 2 && !seen.contains("two-port data order") {
+        if n == 2
+            && !seen
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case("two-port data order"))
+        {
             return Err("missing [Two-Port Data Order]".into());
         }
         if header.frequencies.is_none() {
             return Err("missing [Number of Frequencies]".into());
         }
     }
-    let mut coords = Vec::new();
-    for i in 0..n {
-        for j in 0..n {
-            if (header.layout == Layout::Upper && j < i)
-                || (header.layout == Layout::Lower && j > i)
-            {
-                continue;
-            }
-            coords.push((i, j));
-        }
-    }
-    if header.legacy_order && header.layout == Layout::Full {
-        coords.swap(1, 2);
-    }
-    let width = 1 + 2 * coords.len();
-    let mut record = Vec::with_capacity(width);
-    let mut data = Samples {
-        hz: vec![],
-        scattering: vec![],
-        references: header.references.clone(),
-    };
-    let mut noise = false;
-    let mut noise_rows = 0;
+    let mut decoder = Decoder::new(header, text)?;
     let mut ended = false;
     for (line, s) in lines {
         if !v2 && s.starts_with('#') {
@@ -341,58 +477,253 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
             ended = true;
             continue;
         }
-        if v2 && n == 2 && !noise && s.eq_ignore_ascii_case("[Noise Data]") && record.is_empty() {
-            noise = true;
-            continue;
-        }
-        let row = s
-            .split_whitespace()
-            .map(number)
-            .collect::<Result<Vec<_>>>()
-            .map_err(|e| format!("line {line}: {e}"))?;
-        // Legacy two-port noise starts a five-field record at or below the last network frequency.
-        if !v2
+        if v2
             && n == 2
-            && record.is_empty()
-            && row.len() == 5
-            && data.hz.last().is_some_and(|&f| row[0] * header.unit <= f)
+            && !decoder.noise
+            && s.eq_ignore_ascii_case("[Noise Data]")
+            && decoder.fields.is_empty()
         {
-            noise = true;
-        }
-        if noise {
-            if row.len() != 5 {
-                return Err(format!("line {line}: invalid noise record").into());
-            }
-            noise_rows += 1;
+            decoder.noise = true;
             continue;
         }
-        if !v2 && record.len() + row.len() > width {
-            return Err(format!("line {line}: too many network fields").into());
-        }
-        // V2 records are delimited by matrix size, even when several
-        // frequencies share a physical line.
-        for value in row {
-            record.push(value);
-            if record.len() == width {
-                header
-                    .record(&record, &coords, &mut data)
-                    .map_err(|e| format!("line {line}: {e}"))?;
-                record.clear();
-            }
-        }
+        decoder.line(s).map_err(|e| format!("line {line}: {e}"))?;
     }
-    if !record.is_empty() || data.hz.is_empty() {
+    if !decoder.fields.is_empty() || decoder.hz.is_empty() {
         return Err("incomplete or missing network data".into());
     }
-    if header
+    if decoder
+        .header
         .frequencies
-        .is_some_and(|count| count != data.hz.len())
-        || (v2 && noise_rows != header.noise_frequencies)
+        .is_some_and(|count| count != decoder.hz.len())
+        || (v2 && decoder.noise_rows != decoder.header.noise_frequencies)
     {
         return Err("Touchstone frequency count does not match data".into());
     }
     if v2 && !ended {
         return Err("missing [End]".into());
     }
-    Ok(data)
+    Ok(Samples {
+        hz: decoder.hz,
+        scattering: decoder.scattering,
+        references: decoder.header.references,
+    })
+}
+
+#[cfg(test)]
+mod parity {
+    use super::*;
+
+    const LEGACY: &str = "! split record\r\n# kHz S RI R 37 81\r1.125 -0 0 .2 -3\r\
+        # ignored\r4.5 -6e-5 7 -8 ! comment\n1.125 3 .2 90 50";
+    const PACKED: &str = "[Version] 2.0\n# GHz S DB\n[Number of Ports] 1\n\
+        [Number of Frequencies] 3\n[Network Data]\n-0 -8000 -45 1.345 -6.2\n\
+        395 2.5 -12 -117\n[End]";
+    const Y: &str = "[Version] 2.0\n# MHz Y RI\n[Number of Ports] 2\n\
+        [Number of Frequencies] 2\n[Two-Port Data Order] 12_21\n\
+        [Reference] 37.5\n83\n[Network Data]\n\
+        0 .013 .005 -.023 .007 .049 -.02 .05 .027 2 .03 0\n\
+        .017 .2 -.005 -.007 .031 .042\n[End]";
+    const Z_UPPER: &str = "[Version] 2.0\n# Hz Z MA\n[Number of Ports] 2\n\
+        [Number of Frequencies] 2\n[Two-Port Data Order] 21_12\n\
+        [Reference] 47 71\n[Matrix Format] Upper\n[Number of Noise Frequencies] 1\n\
+        [Network Data]\n1 12 3 78 -115 19 22\n2 34 17 45 -67 89 21\n\
+        [Noise Data]\n1 2 3 4 5\n[End]";
+    const LOWER: &str = "[Version] 2.0\n# Hz S RI\n[Number of Ports] 3\n\
+        [Number of Frequencies] 1\n[Matrix Format] Lower\n[Network Data]\n\
+        2 1 -1 2 -2 3\n-3 4 -4 5 -5 6 -6\n[End]";
+
+    // Round-trip decimals and diagnostics captured from e9468b99f53f before
+    // changing the reader. Check both components, including the sign of zero.
+    fn check(input: &str, hz: &[f64], refs: &[f64], baseline: &[(f64, f64)]) {
+        let candidate = read(input, refs.len()).unwrap();
+        assert_eq!(candidate.hz.len(), hz.len());
+        assert_eq!(candidate.references.len(), refs.len());
+        assert_eq!(candidate.scattering.len(), baseline.len());
+        for (actual, expected) in candidate
+            .hz
+            .iter()
+            .zip(hz)
+            .chain(candidate.references.iter().zip(refs))
+        {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        for (actual, &(re, im)) in candidate.scattering.iter().zip(baseline) {
+            assert_eq!(actual.re.to_bits(), re.to_bits());
+            assert_eq!(actual.im.to_bits(), im.to_bits());
+        }
+    }
+
+    #[test]
+    fn baseline_network_bits() {
+        check(
+            LEGACY,
+            &[1125.],
+            &[37., 81.],
+            &[(-0., 0.), (4.5, -6e-5), (0.2, -3.), (7., -8.)],
+        );
+        check(
+            PACKED,
+            &[-0., 1.345e9, 2.5e9],
+            &[50.],
+            &[
+                (0., -0.),
+                (0.40120332113511153, 0.28092558981357607),
+                (-0.11403725763300208, -0.22381071984952738),
+            ],
+        );
+        check(
+            LOWER,
+            &[2.],
+            &[50.; 3],
+            &[
+                (1., -1.),
+                (2., -2.),
+                (4., -4.),
+                (2., -2.),
+                (3., -3.),
+                (5., -5.),
+                (4., -4.),
+                (5., -5.),
+                (6., -6.),
+            ],
+        );
+    }
+
+    #[test]
+    fn baseline_conversion_bits() {
+        check(
+            Y,
+            &[0., 2e6],
+            &[37.5, 83.],
+            &[
+                (0.04287718499884319, 0.25261207560442134),
+                (0.2286734819761964, -0.11564806626716273),
+                (-0.477852037907583, 0.29979394005486165),
+                (-0.7138828487411405, -0.013570602198493986),
+                (-0.22861779132530935, -0.40827759867857094),
+                (-1.9080295823525741, -0.438969217606747),
+                (0.07992642682878993, -0.02554307066213105),
+                (-0.8863336629865738, -0.35371697397726476),
+            ],
+        );
+        check(
+            Z_UPPER,
+            &[1., 2.],
+            &[47., 71.],
+            &[
+                (0.2739655655780211, -0.4059496850552497),
+                (-0.005965568973895663, -0.8969797972346703),
+                (-0.0059655689738956665, -0.8969797972346703),
+                (0.24578426024702843, -0.3553731245550667),
+                (-0.006163972505853543, 0.1919098148641742),
+                (0.003185562696530475, -0.3600173582730376),
+                (0.0031855626965304196, -0.3600173582730376),
+                (0.24018120718446367, 0.20881921918156343),
+            ],
+        );
+        for (parameter, sign) in [("Z", 1.), ("Y", -1.)] {
+            check(
+                &format!("# Hz {parameter} RI R 23\n0 .13 -.5\n3 .4 .7"),
+                &[0., 3.],
+                &[23.],
+                &[
+                    (-0.48012312528652834 * sign, -0.6549217368524461 * sign),
+                    (-0.1428571428571429 * sign, 0.5714285714285715 * sign),
+                ],
+            );
+        }
+    }
+
+    fn reject(input: &str, ports: usize, baseline: &str) {
+        assert_eq!(read(input, ports).err().unwrap().to_string(), baseline);
+    }
+
+    #[test]
+    fn baseline_header_counts() {
+        let mismatch = "Touchstone frequency count does not match data";
+        for (count, parse_error) in [
+            ("-1".to_owned(), Some("invalid digit found in string")),
+            (
+                format!("{}0", usize::MAX),
+                Some("number too large to fit in target type"),
+            ),
+            (usize::MAX.to_string(), None),
+            ("1000000000".to_owned(), None),
+            ("0".to_owned(), None),
+        ] {
+            reject(
+                &Y.replace("Frequencies] 2", &format!("Frequencies] {count}")),
+                2,
+                parse_error.unwrap_or(mismatch),
+            );
+            reject(
+                &Z_UPPER.replace(
+                    "Noise Frequencies] 1",
+                    &format!("Noise Frequencies] {count}"),
+                ),
+                2,
+                parse_error.unwrap_or(mismatch),
+            );
+            reject(
+                &Y.replace("Ports] 2", &format!("Ports] {count}")),
+                2,
+                parse_error.unwrap_or("[Number of Ports] must match the .s2p extension"),
+            );
+        }
+    }
+
+    #[test]
+    fn reservations_ignore_excess_header_counts() {
+        // A full two-port record needs nine fields, at least 18 bytes.
+        for (bytes, expected) in [(17, 0), (179, 9), (18 * 20_000, 16_384)] {
+            let mut header = Header::options("# Hz S RI", 2, true).unwrap();
+            header.frequencies = Some(usize::MAX);
+            let decoder = Decoder::new(header, &" ".repeat(bytes)).unwrap();
+            assert_eq!(decoder.hz.capacity(), expected);
+            assert_eq!(decoder.scattering.capacity(), expected * 4);
+        }
+        // A triangular record still produces a full matrix. Even a maximum
+        // count cannot reserve one when the file is shorter than 273 fields.
+        let mut header = Header::options("# Hz S RI", 16, true).unwrap();
+        header.layout = Layout::Lower;
+        header.frequencies = Some(usize::MAX);
+        let decoder = Decoder::new(header, &" ".repeat(545)).unwrap();
+        assert_eq!(decoder.hz.capacity(), 0);
+        assert_eq!(decoder.scattering.capacity(), 0);
+    }
+
+    #[test]
+    fn packed_records_can_grow_past_the_reservation_limit() {
+        use std::fmt::Write as _;
+        let mut text = String::from("[Version] 2.0\n# Hz S RI\n[Number of Ports] 1\n[Number of Frequencies] 16385\n[Network Data]\n");
+        for i in 0..16_385 {
+            write!(text, "{i} {i} -0 ").unwrap();
+        }
+        text.push_str("\n[End]");
+        let data = read(&text, 1).unwrap();
+        assert_eq!(data.hz.len(), 16_385);
+        assert_eq!(data.scattering.len(), 16_385);
+        for (i, (&hz, z)) in data.hz.iter().zip(&data.scattering).enumerate() {
+            let bits = (i as f64).to_bits();
+            assert_eq!(hz.to_bits(), bits);
+            assert_eq!(z.re.to_bits(), bits);
+            assert_eq!(z.im.to_bits(), (-0.0_f64).to_bits());
+        }
+    }
+
+    #[test]
+    fn baseline_line_errors() {
+        reject("# Hz S RI\n1 0 0 42 NaN", 1, "line 2: non-finite value NaN");
+        reject("# Hz S RI\n1 0\n0 42", 1, "line 3: too many network fields");
+        reject(
+            &PACKED.replace("-8000 -45 1.345", "10000 -45 bad"),
+            1,
+            "line 6: invalid number \"bad\"",
+        );
+        reject(
+            &LEGACY.replace("90 50", "90 50\n2 3 4 5"),
+            2,
+            "line 7: invalid noise record",
+        );
+    }
 }

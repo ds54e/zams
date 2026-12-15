@@ -3,9 +3,52 @@
 use super::*;
 use crate::api::AmsError;
 use crate::integrate::NativeImage;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::atomic::Ordering;
 
 pub(super) type Blocks = Vec<Vec<(usize, usize)>>;
+
+// Retain storage across biases, never the previous topology or tangent.
+pub(super) struct DcScratch {
+    components: circuit_components::Components,
+    block: BlockScratch,
+}
+
+impl DcScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            components: circuit_components::Components::new(0),
+            block: BlockScratch::new(),
+        }
+    }
+}
+
+struct BlockScratch {
+    dense: DenseScratch,
+    x: Vec<f64>,
+    trial: Vec<f64>,
+    flow: FlowScratch,
+    local: Vec<usize>,
+    a: Matrix,
+    rhs: Vec<f64>,
+    correction: Vec<f64>,
+}
+
+impl BlockScratch {
+    fn new() -> Self {
+        Self {
+            dense: DenseScratch::default(),
+            x: Vec::new(),
+            trial: Vec::new(),
+            flow: FlowScratch::default(),
+            local: Vec::new(),
+            a: Matrix::new(0),
+            rhs: Vec::new(),
+            correction: Vec::new(),
+        }
+    }
+}
 
 // Sum a linear leaf's KCL into its neighbour before adding device
 // tangents. This removes the series conductance from the neighbour's
@@ -15,91 +58,161 @@ pub(super) type Blocks = Vec<Vec<(usize, usize)>>;
 pub(super) struct Leaf {
     row: usize,
     parent: usize,
-    diagonal: usize,
+    pub(super) diagonal: usize,
     coupling: usize,
+    conductance: f64,
     reduced_diagonal: f64,
 }
 
 impl Leaf {
-    pub(super) fn find(core: &Core, pattern: &Matrix) -> Vec<Self> {
-        if core.traits.osdi || core.devices.is_empty() || !core.shorts.is_empty() {
-            return Vec::new();
+    pub(super) fn find(core: &Core, pattern: &Matrix) -> (Vec<Self>, Vec<Self>) {
+        if !core.shorts.is_empty()
+            || (!core.traits.osdi && core.devices.is_empty())
+            || core.linear_branches.is_empty()
+        {
+            return Default::default();
         }
-        let mut nonlinear = vec![false; pattern.dim()];
+        // Capacitors are open at DC, regardless of the transient pattern.
+        let mut device = vec![false; pattern.dim()];
+        for node in core.devices.iter().flat_map(|d| d.0.nodes()) {
+            if *node != GROUND {
+                device[node.0] = true;
+            }
+        }
+        let mut protected = device.clone();
         for node in core
-            .devices
+            .diodes
             .iter()
-            .flat_map(|d| d.0.nodes())
-            .copied()
-            .chain(core.diodes.iter().flat_map(|d| [d.p, d.n]))
+            .flat_map(|d| [d.p, d.n])
+            .chain(core.temperature_rows.iter().copied().map(Node))
+            .chain(
+                core.layouts
+                    .iter()
+                    .flat_map(|l| l.rows())
+                    .copied()
+                    .map(Node),
+            )
+            .chain(core.smooth.iter().flat_map(|s| [s.0, s.1]))
+            .chain(core.kvl.iter().map(|k| k.row))
+            .chain(core.ic_nodes.iter().copied())
+            .chain(
+                core.norton_ports
+                    .iter()
+                    .flat_map(|p| [p.node, p.return_node]),
+            )
+            .chain(core.tlines.iter().flat_map(|line| {
+                let s = line.spec;
+                [s.p1, s.n1, s.p2, s.n2, line.currents[0], line.currents[1]]
+            }))
         {
             if node != GROUND {
-                nonlinear[node.0] = true;
+                protected[node.0] = true;
             }
         }
-        // Count physical connections before rounding the matrix. Even a
-        // shunt invisible in the assembled diagonal disqualifies a leaf.
-        let mut connections = vec![0usize; pattern.dim()];
-        for &(p, n, c, d, _) in &core.linear_branches {
-            for node in [p, n, c, d] {
-                if node != GROUND {
-                    connections[node.0] += 1;
+
+        // Count physical branches before rounding. XOR lets us remove an
+        // edge in constant time and gives its index when only one remains.
+        let mut degree = vec![0usize; pattern.dim()];
+        let mut edge_xor = vec![0usize; pattern.dim()];
+        for (edge, &(p, n, c, d, g)) in core.linear_branches.iter().enumerate() {
+            if p == c && n == d && p != GROUND && n != GROUND && p != n && g > 0. {
+                for node in [p, n] {
+                    degree[node.0] += 1;
+                    edge_xor[node.0] ^= edge;
+                }
+            } else {
+                for node in [p, n, c, d] {
+                    if node != GROUND {
+                        protected[node.0] = true;
+                    }
                 }
             }
         }
-        let mut leaves = Vec::new();
-        for &(p, n, r) in &core.resistors {
-            if p == GROUND || n == GROUND || nonlinear[p.0] == nonlinear[n.0] {
+        let neighbour = |row: usize, edge: usize| {
+            let (p, n, ..) = core.linear_branches[edge];
+            if p.0 == row {
+                n
+            } else {
+                p
+            }
+        };
+        let bind = |row, parent: Node, edge: usize| Self {
+            row,
+            parent: parent.0,
+            diagonal: pattern.slot(parent.0, parent.0),
+            coupling: pattern.slot(parent.0, row),
+            conductance: core.linear_branches[edge].4,
+            reduced_diagonal: 0.,
+        };
+        let mut omit_at = vec![GROUND; core.linear_branches.len()];
+        // Keep the original one-hop KCL sum for an injected current
+        // reaching a device through a single resistor. The source fixes
+        // a nonzero drop. Never peel it or decrement its neighbour's degree.
+        let mut contacts = Vec::new();
+        for node in core.sources.iter().flat_map(|&(p, n, _)| [p, n]) {
+            if node == GROUND || protected[node.0] {
                 continue;
             }
-            let (row, parent) = if nonlinear[p.0] {
-                (n.0, p.0)
-            } else {
-                (p.0, n.0)
-            };
-            let g = 1. / r;
-            if connections[row] == 2
-                && pattern.row(row).len() == 2
-                && core.g.get(row, row) == g
-                && core.g.get(row, parent) == -g
-                && core.g.get(parent, row) == -g
-                && core.g.get(parent, parent) != 0.
-            {
-                connections[row] = 0;
-                leaves.push(Self {
-                    row,
-                    parent,
-                    diagonal: pattern.slot(parent, parent),
-                    coupling: pattern.slot(parent, row),
-                    reduced_diagonal: 0.,
-                });
+            let row = node.0;
+            protected[row] = true;
+            if degree[row] == 1 {
+                let edge = edge_xor[row];
+                let parent = neighbour(row, edge);
+                if device[parent.0] {
+                    contacts.push(bind(row, parent, edge));
+                    omit_at[edge] = parent;
+                }
             }
         }
-        if !leaves.is_empty() {
-            // Reassemble without the eliminated branches. Subtracting g
-            // from the rounded diagonal loses sub-ulp drain leakage.
+        let mut ready: BinaryHeap<_> = (0..pattern.dim())
+            .filter(|&i| !protected[i] && degree[i] == 1)
+            .map(Reverse)
+            .collect();
+        let mut leaves = Vec::new();
+        while let Some(Reverse(row)) = ready.pop() {
+            // Both ends of the last edge of a floating tree can be queued.
+            if degree[row] == 0 {
+                continue;
+            }
+            let edge = edge_xor[row];
+            let parent = neighbour(row, edge);
+            omit_at[edge] = parent;
+            degree[row] = 0;
+            degree[parent.0] -= 1;
+            edge_xor[parent.0] ^= edge;
+            if degree[parent.0] == 1 && !protected[parent.0] {
+                ready.push(Reverse(parent.0));
+            }
+            leaves.push(bind(row, parent, edge));
+        }
+        if !leaves.is_empty() || !contacts.is_empty() {
+            // Reassemble in branch order to retain sub-ulp leakage. Drop
+            // each peeled edge only at its parent: the child still needs
+            // that conductance in its own voltage-drop equation.
             let mut diagonal = vec![0.; pattern.dim()];
-            for &(p, n, c, d, g) in &core.linear_branches {
-                if [p, n].iter().any(|i| *i != GROUND && connections[i.0] == 0) {
-                    continue;
-                }
+            for (&(p, n, c, d, g), parent) in core.linear_branches.iter().zip(omit_at) {
                 for (i, j, gain) in [(p, c, g), (p, d, -g), (n, c, -g), (n, d, g)] {
-                    if i != GROUND && i == j {
+                    if i != GROUND && i == j && i != parent {
                         diagonal[i.0] += gain;
                     }
                 }
             }
-            for leaf in &mut leaves {
+            for leaf in leaves.iter_mut().chain(&mut contacts) {
                 leaf.reduced_diagonal = diagonal[leaf.parent];
             }
         }
-        leaves
+        (leaves, contacts)
     }
 
     pub(super) fn reduce(&self, entries: &mut [(usize, f64)], rhs: &mut [f64]) {
         rhs[self.parent] += rhs[self.row];
         entries[self.diagonal].1 = self.reduced_diagonal;
         entries[self.coupling].1 = 0.;
+    }
+
+    fn unreduce(&self, entries: &mut [(usize, f64)]) {
+        entries[self.diagonal].1 += self.conductance;
+        entries[self.coupling].1 = -self.conductance;
     }
 }
 
@@ -115,15 +228,20 @@ pub(super) fn retry_access_kcl(
     core: &Core,
     backend: &Backend,
 ) -> Option<(Vec<f64>, Metrics)> {
-    // Restrict row operations to electrical couplings within a native
-    // device. Leave KVL equations and separate passive islands intact.
+    // Only sum electrical KCLs. A passive chain may extend a native
+    // contact in either direction.
     let voltage = |i| core.dc_voltage_rows.binary_search(&i).is_ok();
     let pairs = core
         .layouts
         .iter()
         .flat_map(|layout| layout.entries())
         .filter_map(|(Node(i), Node(j), _)| (i != j && voltage(i) && voltage(j)).then_some((i, j)));
-    solve_access_kcl(a, b, pairs, backend)
+    let resistors = core
+        .resistors
+        .iter()
+        .filter(|&&(p, n, _)| p != GROUND && n != GROUND && p != n && voltage(p.0) && voltage(n.0))
+        .flat_map(|&(p, n, _)| [(p.0, n.0), (n.0, p.0)]);
+    solve_access_kcl(a, b, pairs.chain(resistors), backend)
 }
 
 fn solve_access_kcl(
@@ -139,7 +257,22 @@ fn solve_access_kcl(
         // significant bits of one diagonal. The far end can be shared.
         let d = a.get(i, i);
         let threshold = f64::EPSILON.sqrt() * d;
-        if d > 0. && (d + a.get(i, j)).abs() <= threshold && (d + a.get(j, i)).abs() <= threshold {
+        let ij = a.get(i, j);
+        let ji = a.get(j, i);
+        let dominant = (d + ij).abs() <= threshold && (d + ji).abs() <= threshold;
+        // Inside a chain several reciprocal edges share the diagonal.
+        // Check the net row conductance, including continuation shunts.
+        let chain = || {
+            let mut sum = 0.;
+            let mut tail = 0.;
+            for &(_, v) in a.row(i) {
+                let (next, low) = crate::linear::two_sum(sum, v);
+                sum = next;
+                tail += low;
+            }
+            (sum + tail).abs() <= threshold
+        };
+        if d > 0. && (dominant || (ij < 0. && ji == ij && -ij >= 0.25 * d && chain())) {
             sets.join(j, i);
             joined = true;
         }
@@ -237,9 +370,9 @@ impl Ramp {
 
     fn accepted(&mut self, iterations: usize) {
         let growth = match iterations {
-            0..=4 => 2.,
-            5..=7 => 1.5,
-            8..=12 => 1.,
+            0..=6 => 2.,
+            7..=12 => 1.5,
+            13..=25 => 1.,
             _ => 0.5,
         };
         if !self.retry || growth < 1. {
@@ -296,6 +429,83 @@ pub(super) fn check_stop(stop: &AtomicBool) -> Result<()> {
     }
 }
 
+const STIFF_CONDUCTANCE: f64 = 1e2;
+
+#[derive(Default)]
+struct StiffIslands {
+    visited: Vec<bool>,
+    queue: Vec<usize>,
+}
+
+impl StiffIslands {
+    // Series current roundoff cancels between the two terminals. It
+    // cannot explain a net current into the whole connected island.
+    fn balanced(
+        &mut self,
+        c: &Circuit,
+        a: &Matrix,
+        flow: &FlowScratch,
+        start: usize,
+        abstol: f64,
+    ) -> bool {
+        let voltage = |i| {
+            !c.source_branch(i)
+                && !c.core.thermal[i]
+                && (!c.traits().osdi || c.core.dc_voltage_rows.binary_search(&i).is_ok())
+        };
+        if !voltage(start) {
+            return true;
+        }
+        if self.visited.is_empty() {
+            self.visited.resize(a.dim(), false);
+        }
+        if self.visited[start] {
+            return true;
+        }
+        self.queue.clear();
+        self.queue.push(start);
+        self.visited[start] = true;
+        let mut next = 0;
+        let mut island_r = 0.;
+        let mut tail = 0.;
+        let mut island_s = 0.;
+        let mut island_atol = 0.;
+        while next < self.queue.len() {
+            let i = self.queue[next];
+            next += 1;
+            let (sum, low) = crate::linear::two_sum(island_r, flow.r[i]);
+            island_r = sum;
+            tail += low;
+            island_s += flow.scale[i];
+            island_atol += c.residual_atol(i, abstol);
+            for &(j, g) in a.row(i) {
+                if g > -STIFF_CONDUCTANCE || self.visited[j] || !voltage(j) {
+                    continue;
+                }
+                let reverse = a.get(j, i);
+                // A diode-connected native MOSFET stamps its gate derivative
+                // on one side of the reciprocal access resistor. Recognize
+                // that shared conductance only if both directions and one
+                // contact diagonal agree to within one part per million.
+                let shared = (-g).min(-reverse);
+                let contact = || {
+                    let tol = 1e-6 * shared;
+                    c.traits().osdi
+                        && shared >= STIFF_CONDUCTANCE
+                        && (g - reverse).abs() <= tol
+                        && [i, j].iter().any(|&k| (a.get(k, k) - shared).abs() <= tol)
+                };
+                if reverse == g || contact() {
+                    self.visited[j] = true;
+                    self.queue.push(j);
+                }
+            }
+        }
+        // Ordinary device rows without a stiff pair retain the local bound.
+        self.queue.len() == 1 || (island_r + tail).abs() <= island_atol + 1e-10 * island_s
+    }
+}
+
 impl Circuit {
     // These intermediate solves only produce Newton seeds. Requiring the
     // final ABSTOL on every continuation step can stall a path before it
@@ -340,6 +550,7 @@ impl Circuit {
         };
         let flow = &mut w.newton_scratch.flow;
         self.physical_flow_into(t, x, terms, false, w.native.as_ref(), None, flow);
+        let mut islands = StiffIslands::default();
         flow.r
             .iter()
             .zip(&flow.scale)
@@ -358,15 +569,27 @@ impl Circuit {
                 if r.abs() <= tol {
                     return true;
                 }
-                // Never let roundoff justify a residual that would fail even
-                // the intermediate search criterion.
-                if matches!(check, ResidualCheck::Strict) || !self.search_row_balanced(i, r, s) {
+                if matches!(check, ResidualCheck::Strict) || self.source_branch(i) {
                     return false;
+                }
+                // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.
+                let cap = self.residual_atol(i, 1e-9) + 1e-6 * s;
+                if r.abs() > cap {
+                    return false;
+                }
+                // The physical residual uses both ends of each resistor.
+                // Restore them once for the row bound and island traversal.
+                if std::mem::replace(&mut w.dc_reduced, false) {
+                    for leaf in w.dc_leaves.iter().chain(&w.dc_contacts) {
+                        leaf.unreduce(w.matrix.entries_mut());
+                    }
                 }
                 // A series drop may be only a few ulps of the two potentials.
                 // Bound the current uncertainty by |J| |x| on this row alone.
                 let magnitude: f64 = w.matrix.row(i).iter().map(|&(k, g)| (g * x[k]).abs()).sum();
-                magnitude.is_finite() && r.abs() <= tol + 8. * f64::EPSILON * magnitude
+                magnitude.is_finite()
+                    && r.abs() <= tol + 8. * f64::EPSILON * magnitude
+                    && islands.balanced(self, &w.matrix, flow, i, abstol)
             })
     }
 
@@ -533,15 +756,57 @@ impl Circuit {
             .map_err(|e| e.cause)
     }
 
+    // A weak shunt can lose significant bits when added to the series
+    // conductance on the diagonal. Refine with currents evaluated from
+    // the original branches, keeping the strict factor and error checks.
+    #[cold]
+    fn refine_linear_dc(
+        &self,
+        t: f64,
+        guess: &[f64],
+        backend: &Backend,
+        terms: DcTerms,
+    ) -> Option<Vec<f64>> {
+        let mut w = self.workspace.lock().unwrap();
+        w.mode = DC_MODE;
+        w.stamp(self, t, guess, Equation::Dc(terms));
+        if w.native_error.take().is_some() {
+            return None;
+        }
+        let mut factor = Factorization::with_workers(&w.matrix, backend, w.workers).ok()?;
+        let (mut x, _) = factor.solve(&w.matrix, &w.rhs).ok()?;
+        for _ in 0..8 {
+            self.physical_flow_into(t, &x, terms, false, None, None, &mut w.newton_scratch.flow);
+            let (delta, _) = factor.solve(&w.matrix, &w.newton_scratch.flow.r).ok()?;
+            let mut changed = false;
+            for (v, d) in x.iter_mut().zip(delta) {
+                let next = *v - d;
+                changed |= next != *v;
+                *v = next;
+            }
+            if !changed {
+                break;
+            }
+        }
+        (w.matrix.backward_error(&x, &w.rhs) <= crate::linear::BACKWARD_LIMIT
+            && self.dc_converged(t, &x, terms, &mut w, ResidualCheck::Standard))
+        .then_some(x)
+    }
+
     // The assembled diagonal can round a sum of branch conductances
     // by an ulp. That fictitious shunt can even yield an exact Ax=b.
     // A common shift of an unreferenced component leaves every DC law
     // unchanged. No continuation seed can resolve that ambiguity.
-    fn floating_dc_nodes(&self, terms: DcTerms) -> Option<String> {
+    fn floating_dc_nodes(
+        &self,
+        terms: DcTerms,
+        sets: &mut circuit_components::Components,
+    ) -> Option<String> {
         if terms.g != 0. {
             return None;
         }
-        self.unreferenced_names(self.dc_voltage_components(terms.clamp_ic, None))
+        self.dc_voltage_components(terms.clamp_ic, None, sets);
+        self.unreferenced_names(sets)
     }
 
     // Omit a single voltage law to test whether the source alone fixes
@@ -550,10 +815,11 @@ impl Circuit {
         &self,
         clamp_ic: bool,
         omit: Option<usize>,
-    ) -> circuit_components::Components {
+        sets: &mut circuit_components::Components,
+    ) {
         let core = &self.core;
         let ground = core.init.len();
-        let mut sets = circuit_components::Components::new(ground + 1);
+        sets.reset(ground + 1);
         // Each linear law senses a voltage difference. A voltage source
         // or inductor joins its pins through its KVL row. Capacitors and
         // independent current sources impose no voltage constraint.
@@ -603,10 +869,9 @@ impl Circuit {
         for &node in core.wave_rows.iter().flat_map(|rows| rows.iter()) {
             sets.join(node.0, ground);
         }
-        sets
     }
 
-    fn unreferenced_names(&self, mut sets: circuit_components::Components) -> Option<String> {
+    fn unreferenced_names(&self, sets: &mut circuit_components::Components) -> Option<String> {
         let reference = sets.root(self.core.init.len());
         let names: Vec<_> = self
             .core
@@ -663,7 +928,7 @@ impl Circuit {
             }
         }
         drop(w);
-        if let Some(names) = self.unreferenced_names(sets) {
+        if let Some(names) = self.unreferenced_names(&mut sets) {
             message.push_str(&format!(
                 "; possibly floating or weakly grounded at {names}"
             ));
@@ -758,6 +1023,17 @@ impl Circuit {
         backend: &Backend,
         terms: DcTerms,
     ) -> Result<Vec<f64>> {
+        self.dc_op_with_scratch(t, guess, backend, terms, &mut DcScratch::new())
+    }
+
+    pub(super) fn dc_op_with_scratch(
+        &self,
+        t: f64,
+        guess: &[f64],
+        backend: &Backend,
+        terms: DcTerms,
+        scratch: &mut DcScratch,
+    ) -> Result<Vec<f64>> {
         if !t.is_finite() {
             return Err(error(format!("non-finite DC time: t={t}")));
         }
@@ -773,8 +1049,8 @@ impl Circuit {
         let stop = AtomicBool::new(false);
         let search = DcSearch::new(self, t, backend, terms, &stop);
         let history = &search.history;
-        let check_reference = |direct: &Result<Vec<f64>>| -> Result<()> {
-            if let Some(names) = self.floating_dc_nodes(terms) {
+        let mut check_reference = |direct: &Result<Vec<f64>>| -> Result<()> {
+            if let Some(names) = self.floating_dc_nodes(terms, &mut scratch.components) {
                 self.native_restore(history)?;
                 let mut message = format!("singular matrix: no DC path to ground at {names}");
                 if let Err(AmsError::ProtocolViolation(detail)) = direct {
@@ -796,6 +1072,7 @@ impl Circuit {
         };
         let mut seed = None;
         let mut direct_failure = None;
+        let mut deferred_cold_scc = false;
         if self.traits().nl_static && self.dc_blocks().is_ok_and(|b| b.len() > 1) {
             // Each local SCC iteration samples the entire netlist. On a
             // fragmented extraction, try the sparse full system once before
@@ -803,7 +1080,8 @@ impl Circuit {
             // A dominant feedback block also costs nearly a full solve
             // per iteration, with a fresh factorization and line search.
             let blocks = self.dc_blocks()?;
-            if (guess.len() >= 2048 && blocks.len() > 64)
+            let fragmented = guess.len() >= 2048 && blocks.len() > 64;
+            if fragmented
                 || (guess.len() >= 64 && blocks.iter().any(|b| b.len() >= guess.len() / 2))
             {
                 let direct = direct_newton(guess);
@@ -817,19 +1095,27 @@ impl Circuit {
                 }
                 direct_failure = direct.err();
             }
-            match search.scc(guess) {
-                Ok(x) => seed = Some(x),
-                Err(e) if is_fatal_osdi_error(&e) => {
-                    self.native_restore(history)?;
-                    return Err(e);
+            // Every block iteration re-evaluates all OSDI devices. On large
+            // fragmented decks, let homotopy run before the portfolio's SCC lane.
+            if fragmented && self.traits().osdi {
+                // Preserve block damping without restarting native initialization
+                // during continuation or the final Newton polish.
+                deferred_cold_scc = terms.cold_init;
+            } else {
+                match search.scc_into(guess, &mut scratch.block, terms.cold_init) {
+                    Ok(()) => seed = Some(scratch.block.x.as_slice()),
+                    Err(e) if is_fatal_osdi_error(&e) => {
+                        self.native_restore(history)?;
+                        return Err(e);
+                    }
+                    Err(_) => (),
                 }
-                Err(_) => (),
+                self.native_restore(history)?;
             }
-            self.native_restore(history)?;
         }
         let direct = match (seed, direct_failure) {
             (None, Some(failure)) => Err(failure),
-            (seed, _) => direct_newton(seed.as_deref().unwrap_or(guess)),
+            (seed, _) => direct_newton(seed.unwrap_or(guess)),
         };
         if direct.as_ref().is_err_and(is_fatal_osdi_error) {
             self.native_restore(history)?;
@@ -841,6 +1127,16 @@ impl Circuit {
         };
         self.native_restore(history)?;
         if !self.traits().nonlinear() {
+            if self
+                .core
+                .resistors
+                .iter()
+                .any(|&(p, n, r)| p != GROUND && n != GROUND && 1. / r >= STIFF_CONDUCTANCE)
+            {
+                if let Some(x) = self.refine_linear_dc(t, guess, backend, terms) {
+                    return Ok(x);
+                }
+            }
             return Err(self.diagnose_dc_failure(t, terms, cause));
         }
         let cold_sweep = terms.cold_init && terms.swept.is_some() && self.traits().osdi;
@@ -872,7 +1168,7 @@ impl Circuit {
         let plan = backend.limited_workers(inner_workers);
         let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant| {
             let mut search = DcSearch::new(worker, t, &plan, terms, stop);
-            let root = search.lane(guess, index);
+            let root = search.lane(guess, index, deferred_cold_scc);
             let elapsed = start.elapsed();
             let mut w = self.workspace.lock().unwrap();
             let stats = &mut w.dc_stats.candidates[index];
@@ -1006,7 +1302,7 @@ impl<'a> DcSearch<'a> {
         }
     }
 
-    fn lane(&mut self, guess: &[f64], index: usize) -> Result<Vec<f64>> {
+    fn lane(&mut self, guess: &[f64], index: usize, deferred_cold_scc: bool) -> Result<Vec<f64>> {
         let variant = index / 5;
         let mut seed = guess.to_vec();
         for (k, &i) in self.circuit.core.dc_voltage_rows.iter().enumerate() {
@@ -1048,7 +1344,7 @@ impl<'a> DcSearch<'a> {
             }
             2 => self.pta(&seed, [1e-9, 1e-10, 1e-8, 1e-7][variant])?,
             3 => return self.arclength(&seed, 0.125 / (variant + 1) as f64, |_| ()),
-            _ => self.scc(&seed)?,
+            _ => self.scc(&seed, variant == 0 && deferred_cold_scc)?,
         };
         self.newton(&x, self.terms)
     }
@@ -1217,6 +1513,9 @@ impl<'a> DcSearch<'a> {
     }
 
     fn reduce_gmin(&mut self, mut x: Vec<f64>, mut g: f64, terms: DcTerms) -> Result<Vec<f64>> {
+        // Count the initial probe if the anchor is already in the probe range.
+        let probe_decade = |g: f64| (g <= 1e-6).then(|| (-g.log10()).floor());
+        let mut last_probe_decade = probe_decade(g);
         if g > GMIN_RELEASE {
             if let Some(root) = self.try_endpoint(&x, terms)? {
                 return Ok(root);
@@ -1238,7 +1537,13 @@ impl<'a> DcSearch<'a> {
                 // A pS can still dominate a high-impedance node. If removing
                 // it in one Newton solve fails, continue from the shunted
                 // solution. Only the original equations can finish the lane.
-                let mut cause = match self.newton(&x, self.terms) {
+                let mut release = self.newton(&x, terms);
+                if matches!(terms.watchdog, Watchdog::Disabled)
+                    && release.as_ref().is_err_and(|e| !is_fatal_osdi_error(e))
+                {
+                    release = self.newton(&x, self.terms);
+                }
+                let mut cause = match release {
                     Err(e) if !is_fatal_osdi_error(&e) => e,
                     result => return result,
                 };
@@ -1259,9 +1564,21 @@ impl<'a> DcSearch<'a> {
             } else {
                 ramp.step
             };
-            if let Some(y) =
-                self.continuation_step(&x, DcTerms { g: next, ..terms }, &mut ramp, attempted)?
-            {
+            let step =
+                self.continuation_step(&x, DcTerms { g: next, ..terms }, &mut ramp, attempted);
+            let accepted = match step {
+                Ok(y) => y,
+                Err(e) if g <= 1e-10 && !is_fatal_osdi_error(&e) => {
+                    // The shunted tangent can be singular even when the clean
+                    // solve only needs more iterations than an endpoint probe.
+                    return match self.newton(&x, terms) {
+                        Err(release) if !is_fatal_osdi_error(&release) => Err(e),
+                        result => result,
+                    };
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(y) = accepted {
                 self.steps.gmin += 1;
                 self.circuit
                     .workspace
@@ -1271,6 +1588,15 @@ impl<'a> DcSearch<'a> {
                     .recycle(x);
                 x = y;
                 g = next;
+                // Probe only from accepted points, once per new decade even
+                // when cutbacks divide it into many small intervals.
+                let decade = probe_decade(g);
+                if decade != last_probe_decade {
+                    last_probe_decade = decade;
+                    if let Some(root) = self.try_endpoint(&x, terms)? {
+                        return Ok(root);
+                    }
+                }
             }
         }
         Err(error("Gmin continuation step limit"))
@@ -1419,16 +1745,30 @@ impl<'a> DcSearch<'a> {
         Err(error("pseudo-time continuation stalled"))
     }
 
-    fn scc(&self, seed: &[f64]) -> Result<Vec<f64>> {
-        let mut x = seed.to_vec();
+    fn scc(&self, seed: &[f64], cold_init: bool) -> Result<Vec<f64>> {
+        let mut scratch = BlockScratch::new();
+        self.scc_into(seed, &mut scratch, cold_init)?;
+        Ok(scratch.x)
+    }
+
+    fn scc_into(&self, seed: &[f64], scratch: &mut BlockScratch, cold_init: bool) -> Result<()> {
+        let BlockScratch {
+            dense,
+            x,
+            trial,
+            flow,
+            local,
+            a,
+            rhs,
+            correction,
+        } = scratch;
         let blocks = self.circuit.dc_blocks()?;
-        let mut flow = FlowScratch::default();
-        self.sample_into(&x, &mut flow)?;
-        let mut local = vec![usize::MAX; x.len()];
-        let mut a = Matrix::new(0);
-        let mut rhs = Vec::new();
-        let mut trial = x.clone();
-        let mut correction = Vec::new();
+        seed.clone_into(x);
+        self.sample_into(x, flow)?;
+        // An earlier block solve may have failed with a partial column map.
+        local.clear();
+        local.resize(x.len(), usize::MAX);
+        seed.clone_into(trial);
         for block in blocks {
             let mut cached: Option<Factorization> = None;
             check_stop(self.stop)?;
@@ -1450,7 +1790,7 @@ impl<'a> DcSearch<'a> {
                 // Reinsert entries in row order, still omitting numeric zeros.
                 a.reset_rows(block.len());
                 rhs.clear();
-                self.with_tangent(&x, |j| {
+                self.with_tangent(x, |j| {
                     for (k, &(i, _)) in block.iter().enumerate() {
                         rhs.push(-flow.r[i]);
                         for &(col, v) in j.row(i) {
@@ -1461,15 +1801,15 @@ impl<'a> DcSearch<'a> {
                     }
                 })?;
                 check_stop(self.stop)?;
-                let sparse = a.dim() > DENSE_MAX && !requires_numeric_dispatch(&Backend::Auto, &a);
-                correction = if sparse {
+                let sparse = a.dim() > DENSE_MAX && !requires_numeric_dispatch(&Backend::Auto, a);
+                *correction = if sparse {
                     let reuse = match &mut cached {
-                        Some(f) => f.update_block(&a)?,
+                        Some(f) => f.update_block(a)?,
                         None => false,
                     };
                     if !reuse {
                         cached = Some(Factorization::with_workers(
-                            &a,
+                            a,
                             &Backend::Auto,
                             self.workers,
                         )?);
@@ -1477,22 +1817,28 @@ impl<'a> DcSearch<'a> {
                     cached
                         .as_mut()
                         .unwrap()
-                        .solve_checked_into(&a, &rhs, correction)?
+                        .solve_checked_into(a, rhs, std::mem::take(correction))?
                         .0
                 } else if a.dim() <= DENSE_MAX {
-                    let mut factor = match cached.take().and_then(|f| f.refactor_dense_dc(&a, true))
+                    let mut factor = match cached.take().and_then(|f| f.refactor_dense_dc(a, true))
                     {
                         Some(f) => f,
-                        None => Factorization::with_workers(&a, &Backend::Auto, self.workers)?,
+                        None => Factorization::with_dense_scratch(
+                            a,
+                            &Backend::Auto,
+                            self.workers,
+                            true,
+                            dense,
+                        )?,
                     };
-                    let (x, _) = factor.solve_into(&a, &rhs, correction)?;
+                    let (x, _) = factor.solve_into(a, rhs, std::mem::take(correction))?;
                     if factor.is_dense() {
                         cached = Some(factor);
                     }
                     x
                 } else {
-                    Factorization::with_workers(&a, &Backend::Auto, self.workers)?
-                        .solve(&a, &rhs)?
+                    Factorization::with_workers(a, &Backend::Auto, self.workers)?
+                        .solve_into(a, rhs, std::mem::take(correction))?
                         .0
                 };
                 // Columns outside this block have no correction. Read the
@@ -1502,26 +1848,26 @@ impl<'a> DcSearch<'a> {
                     .excursion_by(|i| correction.get(local[i]).copied().unwrap_or(0.));
                 let mut alpha = 1. / size.max(1.);
                 let update = |trial: &mut [f64], alpha: f64| {
-                    for (&(_, j), &d) in block.iter().zip(&correction) {
+                    for (&(_, j), &d) in block.iter().zip(correction.iter()) {
                         trial[j] = x[j] + alpha * d;
                     }
                 };
-                if self.terms.cold_init {
+                if cold_init {
                     // Block Newton samples its own trial before full Newton
                     // gets a chance to apply device damping.
-                    update(&mut trial, alpha);
+                    update(trial, alpha);
                     let mut w = self.circuit.workspace.lock().unwrap();
-                    alpha *= self.circuit.newton_damping(&x, &trial, &mut w, true);
+                    alpha *= self.circuit.newton_damping(x, trial, &mut w, true);
                 }
-                let initial = norm(&rhs);
+                let initial = norm(rhs);
                 loop {
-                    update(&mut trial, alpha);
+                    update(trial, alpha);
                     // The accepted residual is already in rhs. Trial samples
                     // can overwrite the previous one, even after a cutback.
-                    self.sample_into(&trial, &mut flow)?;
+                    self.sample_into(trial, flow)?;
                     let residual = block.iter().fold(0.0_f64, |s, &(i, _)| s.hypot(flow.r[i]));
                     if residual < initial {
-                        std::mem::swap(&mut x, &mut trial);
+                        std::mem::swap(x, trial);
                         break;
                     }
                     alpha *= 0.5;
@@ -1530,12 +1876,15 @@ impl<'a> DcSearch<'a> {
                     }
                 }
             }
+            if let Some(factor) = cached {
+                dense.recycle(factor);
+            }
             for &(_, j) in block {
                 local[j] = usize::MAX;
                 trial[j] = x[j];
             }
         }
-        Ok(x)
+        Ok(())
     }
 
     // H(x,lambda) = F(x) - (1-lambda) F(seed). Both the predictor and

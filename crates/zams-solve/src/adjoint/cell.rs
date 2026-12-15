@@ -5,7 +5,7 @@ mod monodromy;
 pub use ledger::{DefectEvaluator, ErrorLedger, LedgerWindow, Uncertified};
 pub use monodromy::Monodromy;
 
-use super::{factor, stage_history, step_linearize, Bias, History, ParamSpec, ScopedParam};
+use super::{factor, stage_history, Bias, History, LuTemplatePool, ParamSpec, ScopedParam};
 use crate::{
     api::AmsError, error, linear::Matrix, sparse_lu::GpLu, Circuit, DenseStep, Logic, Method, Node,
     Simulator, Threshold, GROUND,
@@ -536,9 +536,11 @@ impl CellTape {
             )?;
             Ok(())
         };
-        let mut initial = self.reverse(objective, expected, &mut visit, None)?;
+        let mut pool = LuTemplatePool::new();
+        let mut initial =
+            self.reverse_with_pool(objective, expected, &mut visit, None, &mut pool)?;
         if self.initial_dc && !params.is_empty() {
-            let dc = super::linearize_initial_dc(&first.circuit, first.start.t, &first.start.x)?;
+            let dc = pool.initial_dc(&first.circuit, first.start.t, &first.start.x)?;
             let zeros = vec![0.; initial.len()];
             let mut work = vec![0.; initial.len()];
             dc.solve_transpose(&mut initial, &mut work);
@@ -562,7 +564,24 @@ impl CellTape {
         objective: &[f64],
         expected: &CellPath,
         visit: &mut Visitor<'_>,
+        ledger: Option<&mut ledger::Accumulator<'_>>,
+    ) -> Result<Vec<f64>> {
+        self.reverse_with_pool(
+            objective,
+            expected,
+            visit,
+            ledger,
+            &mut LuTemplatePool::new(),
+        )
+    }
+
+    fn reverse_with_pool(
+        &self,
+        objective: &[f64],
+        expected: &CellPath,
+        visit: &mut Visitor<'_>,
         mut ledger: Option<&mut ledger::Accumulator<'_>>,
+        pool: &mut LuTemplatePool,
     ) -> Result<Vec<f64>> {
         self.check_path(expected)?;
         if objective.len() != self.segments[0].start.x.len()
@@ -582,6 +601,7 @@ impl CellTape {
                     &mut time_bar,
                     &mut event_bars,
                     visit,
+                    pool,
                 )?;
             }
             let mut lag = None;
@@ -596,9 +616,9 @@ impl CellTape {
                     step.outgoing.as_ref().unwrap_or(start),
                     step,
                     &mut rhs,
-                    &mut time_bar,
-                    &mut event_bars,
+                    (&mut time_bar, &mut event_bars),
                     (visit, ledger.as_deref_mut()),
+                    pool,
                 )?;
                 // The next BDF2 step also depends directly on this left endpoint.
                 if let Some((state, time)) = lag {
@@ -757,12 +777,15 @@ fn reverse_jump(
     time_bar: &mut f64,
     event_bars: &mut [f64],
     visit: &mut Visitor<'_>,
+    pool: &mut LuTemplatePool,
 ) -> Result<()> {
     let left = pre.last();
     let right = &post.start;
     let n = rhs.len();
     let (projection, differential) = post.circuit.jump_linearization(right.t, &right.x)?;
-    let lu = factor(&projection).map_err(|_| CellError::SingularProjection)?;
+    let lu = pool
+        .factor_matrix(&projection)
+        .map_err(|_| CellError::SingularProjection)?;
     lu.solve_transpose(rhs, &mut vec![0.; n]);
     // Transfer only the conserved charge rows. S^T copies each floating
     // group's summed KCL multiplier to all its constituent residual rows.
@@ -812,6 +835,17 @@ fn linearize_step(
     step: &Step,
     h: f64,
     map: impl Fn(Matrix) -> Matrix,
+) -> Result<(Vec<Bias>, Vec<Stage>)> {
+    linearize_step_with_pool(c, points, step, h, map, &mut LuTemplatePool::new())
+}
+
+fn linearize_step_with_pool(
+    c: &Circuit,
+    points: &[&Point],
+    step: &Step,
+    h: f64,
+    map: impl Fn(Matrix) -> Matrix,
+    pool: &mut LuTemplatePool,
 ) -> Result<(Vec<Bias>, Vec<Stage>)> {
     let n = points[0].x.len();
     let mut biases = vec![];
@@ -873,7 +907,7 @@ fn linearize_step(
                     .collect();
             }
         }
-        let lu = step_linearize(&biases[2].f, &biases[2].q, alpha, &[])?;
+        let lu = pool.linearize(&biases[2].f, &biases[2].q, alpha, &[])?;
         return Ok((
             biases,
             vec![Stage {
@@ -907,13 +941,32 @@ fn linearize_step(
             }
         }
         stages.push(Stage {
-            lu: step_linearize(&bias.f, &bias.q, alpha, &[])?,
+            lu: pool.linearize(&bias.f, &bias.q, alpha, &[])?,
             alpha,
             history,
             time,
         });
     }
     Ok((biases, stages))
+}
+
+fn add_guard_history(v: &mut [f64], hist: &History, bias: &Bias, velocity: &[f64]) {
+    #[cfg(test)]
+    if super::tests::BASELINE.get() {
+        let q = bias.q.product(velocity);
+        let f = bias.f.product(velocity);
+        for i in 0..v.len() {
+            v[i] += hist.charge * q[i] - hist.flow * f[i];
+        }
+        return;
+    }
+    // Stream both products in row order. product_rows uses sum::<f64>()
+    // (including its -0.0 seed for empty and all-negative-zero rows).
+    let q = bias.q.product_rows(velocity);
+    let f = bias.f.product_rows(velocity);
+    for ((value, q), f) in v.iter_mut().zip(q).zip(f) {
+        *value += hist.charge * q - hist.flow * f;
+    }
 }
 
 fn guard_velocity(
@@ -923,22 +976,18 @@ fn guard_velocity(
     stages: &[Stage],
     work: &mut [f64],
 ) -> Result<(Vec<f64>, f64)> {
-    let n = work.len();
     // Schur complement of the bordered system [R_x R_tau; g_x 0].
     // Eliminate all implicit stages (including the intermediate TR stage)
     // to obtain v = -R_x^-1 R_tau and the discrete crossing rate g_x v.
     use crate::sparse_lu::SparseLuBackend;
     let initial_count = biases.len() - stages.len();
-    let mut velocity = vec![vec![0.; n]; initial_count];
+    // Initial mesh points are fixed, so only store implicit stage velocities.
+    let mut velocity: Vec<Vec<f64>> = Vec::with_capacity(stages.len());
     for stage in stages {
         let mut v: Vec<_> = stage.time[1].iter().map(|r| -r).collect();
         for hist in stage.history.iter().filter(|t| t.parent >= initial_count) {
             let j = hist.parent;
-            let q = biases[j].q.product(&velocity[j]);
-            let f = biases[j].f.product(&velocity[j]);
-            for i in 0..n {
-                v[i] += hist.charge * q[i] - hist.flow * f[i];
-            }
+            add_guard_history(&mut v, hist, &biases[j], &velocity[j - initial_count]);
         }
         stage.lu.solve(&mut v, work);
         velocity.push(v);
@@ -979,9 +1028,9 @@ fn reverse_step(
     start: &Point,
     step: &Step,
     rhs: &mut Vec<f64>,
-    time_bar: &mut f64,
-    event_bars: &mut [f64],
+    (time_bar, event_bars): (&mut f64, &mut [f64]),
     (visit, mut ledger): (&mut Visitor<'_>, Option<&mut ledger::Accumulator<'_>>),
+    pool: &mut LuTemplatePool,
 ) -> Result<Option<(Vec<f64>, f64)>> {
     let c = &segment.circuit;
     let points: Vec<_> = step
@@ -993,7 +1042,7 @@ fn reverse_step(
         .collect();
     let n = rhs.len();
     let h = step.end.t - start.t;
-    let (biases, stages) = linearize_step(c, &points, step, h, |m| m)?;
+    let (biases, stages) = linearize_step_with_pool(c, &points, step, h, |m| m, pool)?;
     let mut work = vec![0.; n];
     if let Some(g) = &step.guard {
         apply_guard_border(
@@ -1061,4 +1110,95 @@ fn reverse_step(
     let left = usize::from(step.older.is_some());
     *rhs = std::mem::take(&mut bars[left]);
     Ok(step.older.as_ref().map(|_| (bars.swap_remove(0), times[2])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitBuilder, Config, Source, Switch};
+
+    #[test]
+    fn guard_history_signed_zero_four_way_zero_ulp() -> crate::Result<()> {
+        super::super::tests::four_way(|case, _| {
+            let mut f = Matrix::new(3);
+            let mut q = Matrix::new(3);
+            for i in 0..3 {
+                f.add(i, 0, 1.);
+            }
+            // Empty row, single negative zero, and exact cancellation.
+            q.add(1, 1, 1.);
+            q.add(2, 0, 1.);
+            q.add(2, 2, -1.);
+            let x = (case + 1) as f64;
+            let bias = Bias {
+                t: 0.,
+                x: Arc::from([x, -0., x]),
+                f,
+                q,
+            };
+            let hist = History {
+                parent: 0,
+                charge: 1.,
+                flow: 0.,
+            };
+            let mut v = [-0.; 3];
+            add_guard_history(&mut v, &hist, &bias, &bias.x);
+            assert_eq!(v.map(f64::to_bits), [-0.0_f64, -0., 0.].map(f64::to_bits));
+            Ok(v.map(f64::to_bits).to_vec())
+        })
+    }
+
+    #[test]
+    fn moving_guard_and_projection_four_way_zero_ulp() -> crate::Result<()> {
+        super::super::tests::four_way(|case, osdi_workers| {
+            let mut b = CircuitBuilder::new();
+            let gate = b.node("gate");
+            let out = b.node("out");
+            b.ic(gate, 0.021);
+            for node in [gate, out] {
+                b.capacitor(node, GROUND, 1e-12);
+                b.current(GROUND, node, Source::Dc(1e-4));
+            }
+            b.switch(Switch {
+                p: out,
+                n: GROUND,
+                control: Some((gate, GROUND)),
+                threshold: 0.153 + case as f64 * 1e-4,
+                hysteresis: 0.,
+                ron: 500.,
+                roff: 2e4,
+                on: false,
+            });
+            let config = Config {
+                method: [Method::BackwardEuler, Method::Gear2, Method::TrBdf2][case % 3],
+                adaptive: false,
+                initial_step: 1e-10,
+                max_step: 1e-10,
+                atol: 1e-9,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(b.build()?, config, vec![], false)?;
+            let tape = CellTape::record(&mut sim, 2.487e-9, &[], |_, _| vec![]).unwrap();
+            assert_eq!(tape.segments.len(), 2);
+            let mut objective = vec![-0.; sim.x.len()];
+            objective[out.0] = 1.;
+            let mut bits = vec![];
+            let initial = tape
+                .reverse(
+                    &objective,
+                    tape.path(),
+                    &mut |p, _, wf, wq| {
+                        bits.push(p.t.to_bits());
+                        bits.extend(wf.iter().chain(wq).map(|v| v.to_bits()));
+                        Ok(())
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(initial[gate.0].abs() > 0.01);
+            bits.extend(initial.into_iter().map(f64::to_bits));
+            Ok(bits)
+        })
+    }
 }

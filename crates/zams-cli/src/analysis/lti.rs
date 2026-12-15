@@ -209,7 +209,7 @@ pub(super) fn run(
                     .map(str::to_owned),
             )?;
             StabilityTrace::default().directed_batch(&c, &freqs, probe, workers, |hz, row| {
-                table.row(&format!("{hz},{}", format_stb_fields(row, table.json)));
+                table.numeric_row(std::iter::once(Some(hz)).chain(row));
             })
         }
         "noise" => {
@@ -460,11 +460,12 @@ fn periodic_stb(
     )?;
     let mut trace = StabilityTrace::default();
     for point in report.points {
-        let fields = trace.fields(point.frequency_hz, point.return_ratio, table.json)?;
-        table.row(&format!(
-            "\"tian_sideband_0\",{},{fields}",
-            point.frequency_hz
-        ));
+        let fields = trace.sample(point.frequency_hz, point.return_ratio)?;
+        let missing = table.missing();
+        table.row_with(|out| {
+            write!(out, "\"tian_sideband_0\",{},", point.frequency_hz).unwrap();
+            write_numbers(out, fields, missing);
+        });
     }
     // Each spectrum belongs to the same deck point and orbit as its trace.
     // Include algebraic (zero) modes, even for a sweep without any crossings.
@@ -482,15 +483,6 @@ fn periodic_stb(
         "warning: scalar Tian sideband-0 phase margin alone cannot establish LPTV stability. Floquet multipliers are discrete on the shooting mesh. Closed-loop Floquet |mu_max|={}",
         report.multipliers[0].abs())?;
     Ok(())
-}
-
-fn format_stb_fields(row: [Option<f64>; 8], json: bool) -> String {
-    row.map(|v| match v {
-        Some(v) => v.to_string(),
-        None if json => "null".into(),
-        None => String::new(),
-    })
-    .join(",")
 }
 
 pub(super) const STB_COLUMNS: [&str; 8] = [
@@ -790,10 +782,6 @@ impl StabilityTrace {
         }
         self.phase = Some(phase);
         phase
-    }
-
-    fn fields(&mut self, hz: f64, gain: Complex64, json: bool) -> Result<String> {
-        Ok(format_stb_fields(self.sample(hz, gain)?, json))
     }
 
     pub(super) fn sample(&mut self, hz: f64, gain: Complex64) -> Result<[Option<f64>; 8]> {

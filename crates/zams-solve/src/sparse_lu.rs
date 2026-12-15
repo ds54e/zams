@@ -4,7 +4,12 @@
 //! implement that factorization when their inputs and pivot choices agree.
 //! Later Newton iterations can refactor in the locked elimination order.
 
-use crate::{error, linear::Matrix, Result};
+use crate::{
+    complex::ComplexSum,
+    error,
+    linear::{Matrix, RankPolicy},
+    Complex64, Result,
+};
 mod compact;
 mod helix;
 mod ordering;
@@ -292,6 +297,7 @@ pub(crate) fn verify_blocks(
     residual: &[f64],
     referenced: &[crate::linear::Reference],
     require_rank: bool,
+    policy: RankPolicy,
 ) -> Result<()> {
     let mut local = vec![NONE; a.dim()];
     for pairs in dc_blocks(a)? {
@@ -348,7 +354,12 @@ pub(crate) fn verify_blocks(
         // Away from weak cuts an exact solution certifies consistency
         // even at numerical rank loss. A sensitivity also requires uniqueness,
         // including on blocks where the selector is identically zero.
-        if !require_rank && !weak_tie && rmax == 0. && pairs.iter().all(|&(i, _)| residual[i] == 0.)
+        // Newton must rule out a zero rcond even for an exact correction.
+        if policy == RankPolicy::Strict
+            && !require_rank
+            && !weak_tie
+            && rmax == 0.
+            && pairs.iter().all(|&(i, _)| residual[i] == 0.)
         {
             continue;
         }
@@ -431,11 +442,19 @@ pub(crate) fn verify_blocks(
                     || island.correction > limit
             })
         };
-        // At numerical rank loss even a small incompatibility can drive a
-        // huge null-space component. Away from rank loss a small backward
-        // error is sufficient unless both conditioning and RHS residual fail.
+        // Asymmetric device stamps cannot use reciprocal reference
+        // restoration. A Newton correction can still be useful below
+        // the rank threshold if the block is nonsingular and accurate.
+        let rank_loss = !grounded && rcond <= crate::linear::rank_threshold(n);
+        let reject_rank = match policy {
+            RankPolicy::Strict => rank_loss,
+            RankPolicy::NonlinearNewton => {
+                let accurate = !weak_tie && relative <= crate::linear::RELATIVE_LIMIT;
+                !rcond.is_finite() || rcond <= 0. || (rank_loss && !accurate)
+            }
+        };
         if unresolved_cut
-            || (!grounded && rcond <= crate::linear::rank_threshold(n))
+            || reject_rank
             || (rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT)
         {
             return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
@@ -971,7 +990,7 @@ impl<T: Scalar> GilbertPeierls<T> {
 // residual, even when the two stamped susceptances round to the same value.
 pub(crate) struct NoiseFactor<'a> {
     pub lu: &'a ComplexGpLu,
-    tail: Vec<crate::Complex64>,
+    tail: Vec<Complex64>,
 }
 
 impl NoiseFactor<'_> {
@@ -979,38 +998,88 @@ impl NoiseFactor<'_> {
         !self.tail.is_empty()
     }
 
-    // Refine against the stored, unfactored CSC columns. Noise readouts
-    // need the correction even when adding it to a node would round it away.
     pub(crate) fn refined_adjoint(
         &self,
-        rhs: &[crate::Complex64],
-        work: &mut [crate::Complex64],
-    ) -> Result<Vec<crate::complex::ComplexSum>> {
-        use crate::complex::ComplexSum;
-        let lu = self.lu;
-        let mut correction = rhs.to_vec();
-        lu.solve_transpose(&mut correction, work);
-        let mut h: Vec<_> = correction.iter().copied().map(ComplexSum::from).collect();
-        if !self.needs_refinement() {
-            return Ok(h);
+        rhs: &[Complex64],
+        work: &mut [Complex64],
+    ) -> Result<Vec<ComplexSum>> {
+        let mut scratch = NoiseAdjointScratch::new(rhs.len());
+        self.lu.refined_adjoint_into(
+            &self.tail,
+            rhs,
+            work,
+            &mut scratch.correction,
+            &mut scratch.h,
+        )?;
+        Ok(scratch.h)
+    }
+}
+
+pub(crate) struct NoiseAdjointScratch {
+    correction: Vec<Complex64>,
+    h: Vec<ComplexSum>,
+    tail: Vec<Complex64>,
+}
+
+impl NoiseAdjointScratch {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            correction: vec![Complex64::default(); n],
+            h: vec![ComplexSum::default(); n],
+            tail: Vec::new(),
+        }
+    }
+
+    pub(crate) fn solve(
+        &mut self,
+        lu: &ComplexGpLu,
+        tails: impl ExactSizeIterator<Item = Complex64>,
+        rhs: &[Complex64],
+        work: &mut [Complex64],
+    ) -> Result<&[ComplexSum]> {
+        lu.fill_noise_tail(tails, &mut self.tail);
+        lu.refined_adjoint_into(&self.tail, rhs, work, &mut self.correction, &mut self.h)?;
+        Ok(&self.h)
+    }
+}
+
+impl ComplexGpLu {
+    // Refine against the stored, unfactored CSC columns. Noise readouts
+    // need the correction even when adding it to a node would round it away.
+    fn refined_adjoint_into(
+        &self,
+        tails: &[Complex64],
+        rhs: &[Complex64],
+        work: &mut [Complex64],
+        correction: &mut [Complex64],
+        h: &mut [ComplexSum],
+    ) -> Result<()> {
+        correction.copy_from_slice(rhs);
+        self.solve_transpose(correction, work);
+        // Reset both words, even when the previous point needed refinement.
+        for (x, &z) in h.iter_mut().zip(correction.iter()) {
+            *x = ComplexSum::from(z);
+        }
+        if tails.is_empty() {
+            return Ok(());
         }
         for _ in 0..3 {
-            for (k, &j) in lu.symbolic.col_perm.iter().enumerate() {
+            for (k, &j) in self.symbolic.col_perm.iter().enumerate() {
                 let mut residual = ComplexSum::from(rhs[j]);
-                for slot in lu.symbolic.ordered.column(k) {
-                    let x = h[lu.symbolic.original_row[lu.symbolic.ordered.row_idx[slot]]];
-                    let a = lu.values[slot] * -1.;
+                for slot in self.symbolic.ordered.column(k) {
+                    let x = h[self.symbolic.original_row[self.symbolic.ordered.row_idx[slot]]];
+                    let a = self.values[slot] * -1.;
                     residual.add_scaled(x, a);
-                    let tail = self.tail[slot];
-                    if tail != crate::Complex64::default() {
+                    let tail = tails[slot];
+                    if tail != Complex64::default() {
                         residual.add_scaled(x, tail * -1.);
                     }
                 }
                 correction[j] = residual.value();
             }
-            lu.solve_transpose(&mut correction, work);
+            self.solve_transpose(correction, work);
             let mut converged = true;
-            for (x, &d) in h.iter_mut().zip(&correction) {
+            for (x, &d) in h.iter_mut().zip(correction.iter()) {
                 converged &= d.abs() <= f64::EPSILON * x.value().abs();
                 x.add(d);
                 if !x.value().is_finite() {
@@ -1021,13 +1090,7 @@ impl NoiseFactor<'_> {
                 break;
             }
         }
-        Ok(h)
-    }
-}
-
-impl ComplexGpLu {
-    pub(crate) fn new_workspace(&self) -> Result<Self> {
-        Self::from_symbolic(Arc::clone(&self.symbolic))
+        Ok(())
     }
 
     // A new sweep chunk must start with the same pivot search as a fresh LU.
@@ -1059,22 +1122,26 @@ impl ComplexGpLu {
 
     pub(crate) fn noise_factor(
         &self,
-        tails: impl ExactSizeIterator<Item = crate::Complex64>,
+        tails: impl ExactSizeIterator<Item = Complex64>,
     ) -> NoiseFactor<'_> {
+        let mut tail = Vec::new();
+        self.fill_noise_tail(tails, &mut tail);
+        NoiseFactor { lu: self, tail }
+    }
+
+    fn fill_noise_tail(
+        &self,
+        tails: impl ExactSizeIterator<Item = Complex64>,
+        low: &mut Vec<Complex64>,
+    ) {
         assert_eq!(tails.len(), self.symbolic.scatter.len());
         if !self.needs_noise_refinement() {
-            return NoiseFactor {
-                lu: self,
-                tail: Vec::new(),
-            };
+            low.clear();
+            return;
         }
-        let mut low = vec![crate::Complex64::default(); tails.len()];
+        low.resize(tails.len(), Complex64::default());
         for (&slot, tail) in self.symbolic.scatter.iter().zip(tails) {
             low[slot] = tail;
-        }
-        NoiseFactor {
-            lu: self,
-            tail: low,
         }
     }
 
@@ -1101,14 +1168,33 @@ impl ComplexGpLu {
     }
 
     fn excessive_growth(&self) -> bool {
+        const GROWTH: f64 = crate::linear::BACKWARD_LIMIT / f64::EPSILON;
         (0..self.symbolic.ordered.n).any(|k| {
-            let scale = self.values[self.symbolic.ordered.column(k)]
-                .iter()
-                .fold(0_f64, |m, a| m.max(a.abs()));
+            let input = &self.values[self.symbolic.ordered.column(k)];
+            let pivot = self.u_diag[k];
+            let upper = self.u.column(k);
+            // max(|re|, |im|) <= hypot(re, im) <= |re| + |im|.
+            // Leave a factor of two for rounding. Zero, overflow, nonfinite
+            // data and anything near the boundary take the original test.
+            let mut lower = 0_f64;
+            for &a in input {
+                if !a.is_finite() {
+                    lower = f64::NAN;
+                    break;
+                }
+                lower = lower.max(a.re.abs()).max(a.im.abs());
+            }
+            let bound = lower * GROWTH;
+            let small = |z: Complex64| z.re.abs() + z.im.abs() < bound * 0.5;
+            if bound.is_finite() && small(pivot) && upper.iter().all(|&(_, u)| small(u)) {
+                return false;
+            }
+
+            let scale = input.iter().fold(0_f64, |m, a| m.max(a.abs()));
             // Repivot before growth can amplify roundoff past the
             // backward-error budget. Leave well-scaled factors unchanged.
-            let limit = scale * (crate::linear::BACKWARD_LIMIT / f64::EPSILON);
-            self.u_diag[k].abs() > limit || self.u.column(k).iter().any(|&(_, u)| u.abs() > limit)
+            let limit = scale * GROWTH;
+            pivot.abs() > limit || upper.iter().any(|&(_, u)| u.abs() > limit)
         })
     }
 }
@@ -1144,6 +1230,29 @@ impl GpLu {
         x: &mut [f64],
         work: &mut [f64],
         residual: &mut [f64],
+    ) -> f64 {
+        self.solve_refined(
+            orig_pattern,
+            orig_values,
+            rhs,
+            x,
+            work,
+            residual,
+            RankPolicy::Strict,
+        )
+    }
+
+    // The same numeric factor can serve Newton and strict solves.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_refined(
+        &self,
+        orig_pattern: &CscPattern,
+        orig_values: &[f64],
+        rhs: &[f64],
+        x: &mut [f64],
+        work: &mut [f64],
+        residual: &mut [f64],
+        policy: RankPolicy,
     ) -> f64 {
         assert_eq!(orig_pattern.n, self.symbolic.ordered.n);
         assert_eq!(orig_values.len(), orig_pattern.row_idx.len());
@@ -1209,11 +1318,19 @@ impl GpLu {
                     }
                     // A weak reference may require a common voltage
                     // correction. Return the error of the corrected solution.
-                    return crate::linear::verify_refined(&live, rhs, x, residual, None, |r| {
-                        let mut d = r.to_vec();
-                        self.solve(&mut d, work);
-                        Ok(d)
-                    })
+                    return crate::linear::verify_refined(
+                        &live,
+                        rhs,
+                        x,
+                        residual,
+                        None,
+                        policy,
+                        |r| {
+                            let mut d = r.to_vec();
+                            self.solve(&mut d, work);
+                            Ok(d)
+                        },
+                    )
                     .unwrap_or(f64::INFINITY);
                 }
                 return eta;
@@ -1276,6 +1393,10 @@ fn update<T: Scalar>(x: &mut [T], lower: &[Entry<T>], u: T) {
 }
 
 impl<T: Scalar> GilbertPeierls<T> {
+    pub(crate) fn new_workspace(&self) -> Result<Self> {
+        Self::from_symbolic(Arc::clone(&self.symbolic))
+    }
+
     fn from_symbolic(symbolic: Arc<GpSymbolic>) -> Result<Self> {
         let n = symbolic.ordered.n;
         Ok(Self {
@@ -1537,6 +1658,137 @@ mod tests {
         assert_eq!(rhs, [zero, one]);
         second.solve_transpose(&mut rhs, &mut [zero; 2]);
         assert_eq!(rhs, [zero, one]);
+        Ok(())
+    }
+
+    #[test]
+    fn noise_adjoint_reuses_buffers_when_refinement_switches() -> Result<()> {
+        let mut lu = ComplexGpLu::analyze(&CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        })?;
+        let zero = Complex64::default();
+        let rhs = [Complex64::new(1., 0.), zero];
+        let mut work = [zero; 2];
+        let mut scratch = NoiseAdjointScratch::new(2);
+        let mut buffers = None;
+        for w in [1e6, 1., 1e5] {
+            let diagonal = Complex64::new(1., w);
+            let coupling = Complex64::new(0., -w);
+            lu.factor_frequency(&[diagonal, coupling, coupling, diagonal])?;
+            scratch.solve(&lu, [zero; 4].into_iter(), &rhs, &mut work)?;
+            assert_eq!(scratch.tail.is_empty(), w == 1.);
+            let current = (
+                scratch.correction.as_ptr(),
+                scratch.h.as_ptr(),
+                scratch.tail.as_ptr(),
+            );
+            assert_eq!(*buffers.get_or_insert(current), current);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn growth_prescreen_matches_hypot_at_extremes() -> Result<()> {
+        use crate::Complex64 as Z;
+        let mut lu = ComplexGpLu::analyze(&CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        })?;
+        let zero = Z::default();
+        let one = Z::new(1., 0.);
+        lu.factor(&[one, zero, one, one])?;
+        for input in [
+            Z::new(-0., 0.),
+            Z::new(3., -4.),
+            Z::new(f64::from_bits(1), 0.),
+            Z::new(f64::MAX, f64::MAX),
+            Z::new(f64::NAN, 1.),
+            Z::new(f64::INFINITY, 1.),
+        ] {
+            lu.values[lu.symbolic.ordered.column(1)].copy_from_slice(&[zero, input]);
+            let limit = 0_f64.max(input.abs()) * (crate::linear::BACKWARD_LIMIT / f64::EPSILON);
+            for z in [
+                zero,
+                Z::new(-limit.next_down(), 0.),
+                Z::new(0., limit),
+                Z::new(limit.next_up(), 0.),
+                Z::new(0.8 * limit, 0.8 * limit),
+                Z::new(f64::INFINITY, 0.),
+                Z::new(f64::NAN, 1.),
+            ] {
+                for (diag, upper) in [(z, zero), (zero, z)] {
+                    lu.u_diag[1] = diag;
+                    lu.u.column_mut(1)[0].1 = upper;
+                    assert_eq!(lu.excessive_growth(), z.abs() > limit, "{input:?} {z:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frequency_growth_four_way_bit_parity() -> Result<()> {
+        use crate::Complex64 as Z;
+        let n = 51;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).map(|i| 2 * i).collect(),
+            row_idx: (0..n).flat_map(|i| [i, (i + 1) % n]).collect(),
+        };
+        // Frequency workspaces are independent. Replay each sweep with the
+        // original hypot scan, including a growth-triggered repivot.
+        let run = |workers, candidate: bool| -> Result<Vec<Vec<u64>>> {
+            let mut sweeps = vec![Vec::new(); 20];
+            crate::linear::parallel(&mut sweeps, workers, 1, |j, bits| {
+                let mut lu = ComplexGpLu::analyze(&pattern)?;
+                for gain in [1.1, 3.] {
+                    let a = [Z::new(1., 0.), Z::new(0., gain)].repeat(n);
+                    if candidate {
+                        lu.factor_frequency(&a)?;
+                    } else {
+                        if lu.valid {
+                            lu.refactor(&a)?;
+                        } else {
+                            lu.factor(&a)?;
+                        }
+                        let growth = (0..n).any(|k| {
+                            let scale = lu.values[lu.symbolic.ordered.column(k)]
+                                .iter()
+                                .fold(0_f64, |m, a| m.max(a.abs()));
+                            let limit = scale * (crate::linear::BACKWARD_LIMIT / f64::EPSILON);
+                            lu.u_diag[k].abs() > limit
+                                || lu.u.column(k).iter().any(|&(_, u)| u.abs() > limit)
+                        });
+                        if lu.stats.min_pivot_ratio != 1. && growth {
+                            lu.factor_with_pivots::<true>()?;
+                            lu.stats.repivots += 1;
+                        }
+                    }
+                    assert_eq!(lu.stats.repivots, u64::from(gain == 3.));
+                    bits.push(lu.stats.min_pivot_ratio.to_bits());
+                    for transpose in [false, true] {
+                        let mut rhs = vec![Z::new(1., -0.); n];
+                        rhs[j] = Z::new(-0.3, 1.7);
+                        let mut work = vec![Z::default(); n];
+                        if transpose {
+                            lu.solve_transpose(&mut rhs, &mut work);
+                        } else {
+                            lu.solve(&mut rhs, &mut work);
+                        }
+                        bits.extend(rhs.iter().flat_map(|z| [z.re.to_bits(), z.im.to_bits()]));
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(sweeps)
+        };
+        let baseline = run(1, false)?;
+        assert_eq!(baseline, run(20, false)?);
+        assert_eq!(baseline, run(1, true)?);
+        assert_eq!(baseline, run(20, true)?);
         Ok(())
     }
 

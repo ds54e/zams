@@ -255,6 +255,7 @@ pub struct Template {
     noise_origin: Option<SourceLine>,
     pub(super) measurements: Vec<(String, SourceLine, crate::expr::NumberParser)>,
     pub(super) spice_devices: Option<sampling::Hierarchy>,
+    pub(super) startup: crate::front::Startup,
     sp: Option<SpAnalysis>,
     dc_grids: Vec<DcGrid>,
     envlp_tags: Vec<String>,
@@ -398,6 +399,8 @@ impl Template {
                 }
                 line.spice
                     && (crate::front::startup_directive(cmd, args)
+                        || crate::front::has_inline_ic(cmd, args)
+                        || sampling::spice_inductor(line)
                         || crate::front::dc_list_args(cmd, args).is_some()
                         || cmd.starts_with(['e', 'E', 'g', 'G', 'b', 'B', 'w', 'W'])
                         || (cmd.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
@@ -579,7 +582,13 @@ impl Template {
                 }
                 // Check embedded SPICE in the selected instance scope. The
                 // solver still owns the .ic clamp and its source location.
-                if crate::front::startup_directive(name, args) {
+                if name.eq_ignore_ascii_case(".tran") || name.eq_ignore_ascii_case("tran") {
+                    let window = declarations
+                        .startup
+                        .spice(args, Some(&line.origin))
+                        .map_err(|e| located(Some(&line.origin), e))?;
+                    card.text = format!(".tran {window}");
+                } else if crate::front::startup_directive(name, args) {
                     spice_devices.insert(index);
                     if !name.eq_ignore_ascii_case(".ic") {
                         changed = true;
@@ -678,6 +687,37 @@ impl Template {
             } else {
                 false
             };
+            if lang && !line.spice && card.text.starts_with(".ic ") {
+                device_lines.to_mut()[index] =
+                    input::Line::directive(card.text.clone(), line.origin.clone());
+                spice_devices.insert(index);
+            }
+            // The native SPICE reader expects a positional C/L value before IC.
+            if line.spice && card.text.starts_with(['c', 'C', 'l', 'L']) && card.text.contains('=')
+            {
+                if let Some((before, value, after)) =
+                    crate::cards::scalar_option(&card.text, &card.text[..1])
+                        .map_err(|e| located(Some(&line.origin), e))?
+                {
+                    card.text = format!("{before}{value}{after}");
+                    changed = true;
+                }
+            }
+            // The native reader stamps both devices and binds the inductor
+            // current. Bind the capacitor voltage in the CLI instance scope.
+            if lang && card.text.starts_with(['c', 'C', 'l', 'L']) && card.text.contains('=') {
+                let (name, args) = split(&card.text);
+                let (fields, ic) = crate::front::passive_fields(name, args)
+                    .map_err(|e| located(Some(&line.origin), e))?;
+                if ic.is_some() && name.starts_with(['c', 'C']) {
+                    let scalar = format!("{name} {}", fields.join(" "));
+                    device_lines.to_mut()[index] =
+                        input::Line::directive(card.text, line.origin.clone());
+                    spice_devices.insert(index);
+                    card.text = scalar;
+                    changed = true;
+                }
+            }
             // Retain the full instance multiplier for PAC and swept mismatch,
             // even when the solver scales replacement DC biases itself.
             if lang
@@ -773,6 +813,7 @@ impl Template {
             dc_list,
             noise_origin,
             measurements,
+            startup: declarations.startup,
             spice_devices: (!spice_devices.is_empty())
                 .then(|| sampling::Hierarchy::new(&device_lines, Some(&spice_devices)))
                 .transpose()?,

@@ -4,7 +4,7 @@
 //! temperature, port impedance, or a conductance on an auxiliary unknown.
 use super::{error, Binary, Op, TypedAnalogIr, Unary};
 use crate::{AccessKind, Diagnostic};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Row = BTreeMap<usize, Option<f64>>;
 
@@ -199,11 +199,12 @@ impl TypedAnalogIr {
                 add(&mut rows[r], col, partials[slot].slope.map(|v| sign * v));
             }
         }
+        let top_ports: BTreeSet<_> = self.top_ports.iter().collect();
         let ports: Vec<_> = self
             .nodes
             .iter()
             .enumerate()
-            .filter_map(|(i, name)| self.top_ports.contains(name).then_some(i))
+            .filter_map(|(i, name)| top_ports.contains(name).then_some(i))
             .collect();
         for &r in &ports {
             rows[r].insert(r, None);

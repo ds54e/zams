@@ -1,6 +1,6 @@
 # Host toolchain, PDK and OSDI ABI manifest
 
-> **Historical note:** This manifest records the initial Phase 1 Zams verification toolchain snapshot. For current `v0.4.3` open-PDK qualification inputs, see [`docs/provenance.md`](provenance.md).
+> **Historical note:** This manifest records the initial Phase 1 Zams verification toolchain snapshot. For current `v0.5.0` open-PDK qualification inputs, see [`docs/provenance.md`](provenance.md).
 
 - **Host OS**: Ubuntu 24.04.5 LTS (`noble`, `x86_64`, WSL2 Linux, `libLLVM.so.18.1` system runtime)
 - **Bundle Root**: `third_party/osdi/` (`156 MB` total, portable inputs pinned in `scripts/osdi-inputs.sha256`)

@@ -659,13 +659,7 @@ pub(super) fn run(
         values.extend([f2, input, input + gain]);
     }
     table.columns(columns.into_iter().map(String::from))?;
-    table.row(
-        &values
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(","),
-    );
+    table.numeric_row(values.into_iter().map(Some));
     Ok(())
 }
 

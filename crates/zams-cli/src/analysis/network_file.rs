@@ -61,7 +61,7 @@ impl<'a> NetworkFile<'a> {
         let path = self.path;
         let stage = crate::Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
         let tmp = stage.0.join("network");
-        let mut out = BufWriter::new(File::create(&tmp)?);
+        let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp)?);
         header(&mut out)?;
         let encoding = self.encoding;
         writeln!(out, "# HZ S {} R {}", encoding.name(), self.z0)?;
@@ -89,5 +89,39 @@ impl<'a> NetworkFile<'a> {
         out.flush()?;
         drop(out);
         Ok(std::fs::rename(tmp, path)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_two_port_bytes_across_buffer_flushes() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("out.s2p");
+        let file = NetworkFile {
+            path: &path,
+            encoding: Encoding::Ri,
+            z0: 50.,
+        };
+        let matrix = [
+            vec![Complex64::new(-0., 1.), Complex64::new(2., 3.)],
+            vec![Complex64::new(4., 5.), Complex64::new(6., -7.)],
+        ];
+        let points = (1..=2048).map(|hz| (f64::from(hz), matrix.as_slice()));
+        file.write(
+            |out| {
+                assert_eq!(out.capacity(), 64 * 1024);
+                writeln!(out, "! header")
+            },
+            points,
+        )?;
+        let mut baseline = String::from("! header\n# HZ S RI R 50\n");
+        for hz in 1..=2048 {
+            baseline.push_str(&format!("{hz:e} -0e0 1e0 4e0 5e0 2e0 3e0 6e0 -7e0\n"));
+        }
+        assert_eq!(std::fs::read_to_string(path)?, baseline);
+        Ok(())
     }
 }

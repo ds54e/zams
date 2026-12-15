@@ -1,6 +1,6 @@
 //! Bind a SPICE M card to a level-one model lowered by the Spectre reader.
 use super::{error, instance_values, ModelCard, Result};
-use crate::{Mos1, MosType, Node};
+use crate::{device::positive_parameter, DeviceEval, Mos1, MosType, Node};
 
 impl ModelCard {
     pub(super) fn mos1(
@@ -71,15 +71,15 @@ impl ModelCard {
             .or_else(|| params.get("$mfactor"))
             .copied()
             .unwrap_or(1.);
-        if copies <= 0. || !scale.is_finite() || scale <= 0. {
-            return Err(error("invalid MOS1 scale or multiplier"));
-        }
+        positive_parameter("MOS1 multiplier", "m", copies)?;
+        positive_parameter("MOS1", "scale", scale)?;
         if let Some(w) = params.get("w") {
             m.w = w * scale;
         }
         if let Some(l) = params.get("l") {
             m.l = l * scale;
         }
+        m.validate_parameters()?;
         m.ad = params.get("ad").copied().unwrap_or(0.) * scale * scale;
         m.asrc = params.get("as").copied().unwrap_or(0.) * scale * scale;
         // Parallel copies add channel current, charge and leakage.
@@ -96,9 +96,7 @@ impl ModelCard {
         ] {
             *value *= copies;
         }
-        if [m.w, m.l, m.pb, m.phi]
-            .iter()
-            .any(|v| !v.is_finite() || *v <= 0.)
+        if [m.pb, m.phi].iter().any(|v| !v.is_finite() || *v <= 0.)
             || m.tnom.is_some_and(|t| t <= -273.15)
             || [
                 m.gamma, m.isat, m.js, m.ad, m.asrc, m.kp, m.cox, m.cgso, m.cgdo, m.cgbo, m.cj,

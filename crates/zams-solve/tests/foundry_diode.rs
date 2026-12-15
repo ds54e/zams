@@ -449,12 +449,18 @@ fn zero_area_opens_shared_series_path_but_keeps_independent_sidewall() -> Result
         };
         let near = sample(1e-9, "rs=10")?;
         assert!(near.0 > 0. && near.0 <= 2.1e-11);
+        let tiny = sample(1e-15, "rs=10")?;
+        assert!(tiny.0.abs() < 1e-16 && tiny.1 < 1e-15);
         assert_eq!(sample(0., "rs=10")?, (0., 0.));
-        let direct = sample(0., "rs=0")?;
-        assert!(direct.0 > 1e-6 && direct.1 > 1e-5);
-        assert_eq!(sample(0., "rs=10 rsw=0")?, direct);
-        let separate = sample(0., "rs=10 rsw=1000")?;
-        assert!(separate.0 > 0. && separate.0 < direct.0);
+        for area in [0., 1e-15] {
+            let direct = sample(area, "rs=0")?;
+            assert!(direct.0 > 1e-6 && direct.1 > 1e-5);
+            let independent = sample(area, "rs=10 rsw=0")?;
+            relative(independent.0, direct.0, 1e-12);
+            relative(independent.1, direct.1, 1e-12);
+            let separate = sample(area, "rs=10 rsw=1000")?;
+            assert!(separate.0 > 0. && separate.0 < direct.0);
+        }
     }
     Ok(())
 }
@@ -491,8 +497,8 @@ D1 0 out dz
 #[test]
 fn sidewall_diffusion_follows_intrinsic_current_with_or_without_rsw() -> Result<()> {
     // ngspice at 0.7 V and 10 MHz, TT=10 ns. Only the sidewall conducts.
-    for (rsw, r) in [("", 0.), ("rsw=0", 0.), ("rsw=4", 4.)] {
-        let c = spice(&format!("* diffusion\n.options gmin=0 reltol=1e-10\nV1 a 0 .7 AC 1\nD1 a 0 dm pj=1\n.model dm D(is=0 jsw=1e-14 tt=10n {rsw})"))?;
+    let check = |level, area, rsw, r: f64| -> Result<()> {
+        let c = spice(&format!("* diffusion\n.options gmin=0 reltol=1e-10\nV1 a 0 .7 AC 1\nD1 a 0 dm area={area} pj=1\n.model dm D(level={level} is=0 jsw=1e-14 tt=10n {rsw})"))?;
         let row = c.branch("v1").unwrap().0;
         let dc = c.dc(0., &Backend::Sparse)?;
         let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
@@ -513,6 +519,11 @@ fn sidewall_diffusion_follows_intrinsic_current_with_or_without_rsw() -> Result<
             relative(re, -0.2192, 5e-4);
             relative(im, -0.1377, 5e-4);
         }
+        Ok(())
+    };
+    for (rsw, r) in [("", 0.), ("rsw=0", 0.), ("rsw=4", 4.)] {
+        check(1, 1, rsw, r)?;
+        check(3, 0, rsw, r)?;
     }
     Ok(())
 }

@@ -94,9 +94,14 @@ impl Tangent {
     pub(super) fn solve(&self, rhs: Spectrum) -> Result<Spectrum> {
         let dim = self.blocks.pattern.n;
         let rhs = self.blocks.solve(rhs);
+        let scratch = RefCell::new(HbGmresScratch::default());
         let x = gmres(&rhs, 1e-14, |v| {
-            self.blocks
-                .solve(self.system.product(&unpack(v, dim), &self.samples))
+            scratch
+                .borrow_mut()
+                .apply(v, &self.blocks, |direction, grid, result| {
+                    self.system
+                        .product_into(direction, &self.samples, grid, result);
+                })
         })?;
         let x = unpack(&x, dim);
         self.check_tail(&x)?;

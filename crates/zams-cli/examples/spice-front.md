@@ -38,7 +38,7 @@ With `.option savecurrents` or `.options savecurrents`, `sim`, `op` and `dc` def
 
 On `sim` and `dc`, an explicit `--probe` selects only the requested columns. On `op` and `dc`, `--instance NAME` requests the selected device's operating-point table even with `.option savecurrents`. For `dc`, use only one of these flags at a time.
 
-Transient analysis starts from a DC operating point. Zams rejects `.tran ... UIC` because it cannot skip that solve. Use `.ic V(out)=1` to hold a node at 1 V during initialization or `.nodeset V(out)=1` to give Newton a starting guess.
+By default, transient analysis starts from a DC operating point. Use `.ic V(out)=1` to hold a node at 1 V during initialization or `.nodeset V(out)=1` to give Newton a starting guess.
 
 Both directives accept parameter expressions and ignore case in `V(node)`. Each target names one node. Separate assignments with whitespace or a comma. A differential target such as `V(out,ref)` is invalid.
 
@@ -49,6 +49,19 @@ Both directives accept parameter expressions and ignore case in `V(node)`. Each 
 ```
 
 Repeated assignments of the same voltage are accepted. Two different values for the same node within `.ic` or within `.nodeset` stop the run, even across separate cards. If `.ic` and `.nodeset` disagree, `.ic` takes precedence. Zams warns once per conflicting node in name order for each elaborated point.
+
+To skip the operating point, append `UIC` to `.tran TSTEP TSTOP [TSTART [TMAX]]` or pass `--uic` to `zams sim`, its alias `zams tran`, or `zams mc --analysis tran`. Spectre `tran ... skipdc=yes` selects the same startup. An explicit `skipdc=no` conflicts with `--uic`.
+
+With UIC, `.ic` supplies the initial node voltages used to compute stored charge. A capacitor's `ic=` sets its own voltage from the first terminal to the second, overriding the difference implied by `.ic` for that capacitor. An inductor's `ic=` sets its initial current in the same direction. Unspecified node voltages and inductor currents default to zero. `.nodeset` supplies no stored charge.
+
+```spice
+* Two discharges with a 1 us time constant
+C1 a 0 1n ic=2
+R1 a 0 1k
+L1 b 0 1m ic=2m
+R2 b 0 1k
+.tran 100n 2u 0 10n UIC
+```
 
 Every CLI JSON report includes `"schema_version": 1`. Tables use `--format json` and contain `columns` and `rows`, including `pss`, `pac` and `pnoise`. A transient sweep carries one version for the entire `runs` array. For multiple monitors, `zams soa` keeps the ordered array and versions each monitor object.
 
@@ -254,6 +267,8 @@ Zams compares every emitted sample of each requested voltage or current
 against ngspice at the same time, for every sweep point. The default grid
 uses print times and the stop time. Add `--wave-out run.xwf2 --wave-grid accepted`
 to check the initial bias and accepted endpoints of a fresh run.
+Use the print grid to verify a fresh UIC run because ngspice starts its
+UIC output after time zero.
 
 A sample passes when `abs(value - reference) <= atol + rtol * abs(reference)`,
 where `reference` is the ngspice value. The default `--atol` is `2e-3` V
@@ -894,7 +909,15 @@ zams soa --netlist inverter.sp --probe 'v(in,out)' --limit 1.3
 
 The operating-point table has one row per flattened native instance. Use `--instance NAME` to select a device. `gm-id` also accepts the deck's `.dc` sweep. For a `.op` deck, `dc` without a probe defaults to the operating-point table unless `.option savecurrents` is enabled.
 
-For PSP103, `id_A` is the model's total drain current (`ide`) in its native polarity convention, and `vdsat_V` is `vdss`. Region 0 denotes cutoff (`vgt <= 0`), region 1 denotes linear operation (`vgt > 0` and `vsat < 0`), and region 2 denotes saturation. Other models retain their native region codes. The efficiency column reports `gm / |Id|`. Unsupported fields and gm/Id at `|Id| <= abstol` appear as empty CSV fields or JSON `null`.
+For a single SPICE source sweep, `gm-id` uses the following CSV header and the same ordered JSON `columns` array. A nested sweep replaces `source_value` with `outer_value,inner_value`.
+
+```csv
+source_value,instance,gm_S,gds_S,vth_V,vdsat_V,cgg_F,region,id_A,gm_over_id_per_V
+```
+
+`gm_S` and `id_A` preserve the model's signs. For example, Berkeley BSIM4 reports negative drain current for a forward-biased PMOS. The efficiency column reports `gm / |Id|`, so only the denominator uses the magnitude. Unsupported fields, non-finite results reaching the formatter and ratios at `|Id| <= abstol` appear as empty CSV fields or JSON `null`. A non-finite native variable rejected by the solver fails the sweep before any table is printed.
+
+For PSP103, `id_A` is the model's total drain current (`ide`) in its native polarity convention, and `vdsat_V` is `vdss`. Region 0 denotes cutoff (`vgt <= 0`), region 1 denotes linear operation (`vgt > 0` and `vsat < 0`), and region 2 denotes saturation. Other models retain their native region codes.
 
 The SOA command scans the accepted transient from time zero, including the initial bias. It reports the signed value and time of the largest absolute terminal voltage or branch current, and sets `violated` when its magnitude exceeds the limit. When an explicit time law can have unresolved peaks and every observed value is within the limit, the verdict is `null` with an undecidable warning. An interior extremum in the quadratic dense output triggers a replay with steps at most half the original length and a solve at the candidate time.
 
@@ -1060,6 +1083,7 @@ Use `wave` to extract samples, compare recordings, locate crossings, or write an
 
 ```sh
 zams wave slice run.xwf2 --probe 'v(in),v(out)' --start 1e-9 --end 4e-9
+zams wave query run.xwf2 --probe 'v(out)' --run 0
 zams wave diff reference.xwf2 run.xwf2 --probe 'v(out)' --atol 1e-6 --rtol 1e-4
 zams wave find run.xwf2 --probe 'v(out)' --cross 0.9
 zams wave export run.xwf2 --format raw --out run.raw
@@ -1067,7 +1091,9 @@ zams wave export run.xwf2 --format csv --run 1 --out second.csv
 zams wave export run.xwf2 --format fst --run 1 --out second.fst
 ```
 
-Time windows include both endpoints and all samples at a repeated timestamp. Slice and find default to run 0. Diff and CSV/RAW export process every run in recording order unless you select `--run N`. Diff requires equal run counts. CSV and RAW default to stdout. A probe selection on slice or CSV/RAW export includes time as the first column. A full CSV retains the recording's column order. Binary RAW stores time first and writes one transient plot per run using little-endian binary64 values.
+Time windows include both endpoints and all samples at a repeated timestamp. Slice, query and find default to run 0. Diff and CSV/RAW export process every run in recording order unless you select `--run N`. Diff requires equal run counts. CSV and RAW default to stdout. A probe selection on slice or CSV/RAW export includes time as the first column. A full CSV retains the recording's column order. Binary RAW stores time first and writes one transient plot per run using little-endian binary64 values.
+
+`wave query` writes the same CSV as `wave slice` and requires at least one named probe and one selected sample. An empty window or unknown probe produces a diagnostic on stderr and a failing exit status before the CSV header is written.
 
 Slice, CSV and sampled FST keep the first occurrence of each selected column, even if several probe spellings resolve to it. For a decimal endpoint on a whole femtosecond, an exact time match takes precedence in each run. If there is none, these commands also accept the time produced by multiplying a whole cosim tick count by its tick period when it rounds to the same femtosecond. CSV writes the original sample times.
 
@@ -1089,6 +1115,7 @@ Find emits the absolute right-hand row, interpolated crossing time, and directio
 zams sim --netlist inverter.sp --probe 'v(in),v(out)' --wave-grid accepted --wave-out run.xwf2
 zams wave meas run.xwf2 --meas '.meas tran delay trig v(in) val=0.5 rise=1 targ v(out) val=0.5 fall=1'
 zams wave four run.xwf2 --probe 'v(out)' --fundamental 1Meg --harmonics 5
+zams wave fft uniform.xwf2 --probe 'v(out)' --sample-rate 1G
 zams wave soa run.xwf2 --probe 'v(out,in)' --limit 1.8
 ```
 
@@ -1101,6 +1128,8 @@ Bit-exact agreement requires the same endpoint trajectory and the same interpola
 For power `INTEG` and `AVG`, online measurements use quadratic dense output for voltage and current. XWF2 omits internal solver stages even on the accepted grid. Replay linearly interpolates each terminal and integrates their product, so the results can differ. For example, with a 0 to 1 V ramp over 1 µs, a load drawing `1m*v(in)^2`, and `.tran 50n 1u 0 500n`, online `integ p(in,v1)` gives the analytic 250 pJ while accepted-grid replay gives about 265.8 pJ. Exact dense replay would require a separately versioned extension to store stage data.
 
 `wave four` integrates the linear segments over the final fundamental period ending at the last selected sample. Its JSON contains signed DC, peak harmonic amplitudes, cosine-reference phases in degrees, and THD in percent. A complete period and a numerically resolved fundamental are required. Each contributing sample interval must be shorter than half a period of the highest requested harmonic.
+
+`wave fft` treats the selected rows as uniformly spaced at the supplied positive sample rate in Hz. Timestamps select the window. The command does no resampling. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
 
 `wave soa` returns the earliest sample attaining the greatest absolute value, its signed value and time, the limit, and a strict above-limit verdict. Its `"sampled_grid": true` field identifies the scope of the verdict. An empty window or any non-finite sample in the selected probe and window yields an error.
 

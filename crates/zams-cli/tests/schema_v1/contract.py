@@ -17,9 +17,14 @@ def unique_object(pairs):
     return result
 
 
+def invalid_constant(token):
+    raise ValueError(f"invalid JSON number {token}")
+
+
 def parse(data):
     # JSON has one numeric type. Parsing integer tokens as floats preserves -0.
-    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_int=float)
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_int=float, parse_constant=invalid_constant)
 
 
 def compare(actual, expected, path):
@@ -107,6 +112,40 @@ def check(case):
             serial = report, default
         else:
             assert (report, default) == serial, f"stdout changed with --threads 20 for {argv}"
+
+
+def check_gm_id(library):
+    columns = ["source_value", "instance", "gm_S", "gds_S", "vth_V", "vdsat_V",
+               "cgg_F", "region", "id_A", "gm_over_id_per_V"]
+    for selection, devices in (([], ["mp", "mn"]), (["--instance", "MP"], ["mp"])):
+        args = ["gm-id", "--netlist", "gm_id.sp", "--osdi", library, *selection]
+        report = run([*args, "--format", "json"])
+        table = parse(report)
+        assert set(table) == {"schema_version", "columns", "rows"}
+        compare(table["schema_version"], 1.0, "schema_version")
+        compare(table["columns"], columns, "columns")
+        expected = [[gate, dev] for gate in (1.0, 0.0, 0.75) for dev in devices]
+        compare([row[:2] for row in table["rows"]], expected, "biases")
+        for row in table["rows"]:
+            gate, device, gm, gds, vth, vdsat, cgg, region, current, ratio = row
+            assert all(type(v) is float and math.isfinite(v)
+                       for v in (gm, gds, vth, vdsat, cgg, current)), row
+            assert region is None, row
+            if gate == 0:
+                assert abs(current) <= 1e-9 and ratio is None, row
+            else:
+                sign = -1 if device == "mp" else 1
+                assert sign * current > 1e-9 and gm > 0, row
+                compare(ratio, gm / abs(current), f"{device} at {gate} V")
+        default = run(args)
+        check_csv(default, table)
+        assert run([*args, "--format", "csv"]) == default
+        assert run([*args, "--format", "json"]) == report
+
+
+if sys.argv[2] == "gm-id":
+    check_gm_id(sys.argv[3])
+    sys.exit(0)
 
 
 corpus = parse(Path("golden.json").read_bytes())

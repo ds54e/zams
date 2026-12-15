@@ -101,7 +101,7 @@ parsed = [tuple(int(x) for x in h.split(".")) for h in headings]
 for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
-required_versions = {"0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3"}
+required_versions = {"0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.5.0"}
 missing = required_versions - set(headings)
 if missing:
     fail(f"CHANGELOG.md missing required stable versions: {sorted(missing)}")
@@ -123,6 +123,7 @@ checked_docs = [
     "docs/roadmap.md",
     "docs/limits.md",
     "docs/provenance.md",
+    "docs/subsystems.md",
     "crates/zams-cli/examples/README.md",
     "crates/zams-solve/benches/ring_vco.md",
 ]
@@ -173,6 +174,16 @@ for fn in sorted(os.listdir("crates/zams-cli/examples")):
 res = subprocess.run(["sha256sum", "-c", "--strict", "status.sha256"], cwd="docs", capture_output=True, text=True)
 if res.returncode != 0:
     fail(f"docs/status.sha256 seal check failed:\n{res.stdout}\n{res.stderr}")
+
+# The subsystem manifest uses repository-relative names. Require both entries
+# so deleting a line cannot leave one report unchecked.
+with open("docs/subsystems.sha256", encoding="ascii") as seal:
+    entries = seal.read().splitlines()
+if sorted(line[64:] for line in entries) != ["  docs/subsystems.json", "  docs/subsystems.md"]:
+    fail("expected exactly the two subsystem reports in docs/subsystems.sha256")
+res = subprocess.run(["sha256sum", "-c", "--strict", "docs/subsystems.sha256"], capture_output=True, text=True)
+if res.returncode != 0:
+    fail(f"docs/subsystems.sha256 seal check failed:\n{res.stdout}\n{res.stderr}")
 
 print(f"check_docs PASS (v{ver}, {len(headings)} changelog versions, {len(checked_docs)} docs, HTML/anchor+badge+seal verified)")
 PY

@@ -53,7 +53,7 @@ pub(super) fn bind(
         .and_then(|s| s.strip_suffix(')'))
         .unwrap_or(raw);
     let model_key = data.seed.named(&owner.scope.name(&model));
-    let model_value = |s: &str, k: &str| value(s, &owner.scope.env, model_key.named(k));
+    let model_value = |s: &str, k: &str| owner.scope.value(s, model_key.named(k));
     if rlgc.is_none() {
         if !kind.eq_ignore_ascii_case("csw") {
             return Err("positional W requires a current-controlled switch (.model CSW)".into());
@@ -98,9 +98,8 @@ pub(super) fn bind(
         return Err("RLGCMODEL requires a .MODEL of type W MODELTYPE=RLGC".into());
     }
     let mut instance_value = |k: &str| -> Result<f64> {
-        value(
+        scope.value(
             params.remove(k).ok_or_else(|| format!("missing W {k}"))?,
-            &scope.env,
             key.named(k),
         )
     };

@@ -16,11 +16,12 @@ impl Binding {
     }
 
     fn expression(
+        expressions: &ExprCache,
         rhs: &str,
         key: DrawKey,
         mut resolve: impl FnMut(&str) -> Result<Self>,
     ) -> Result<Self> {
-        let expr = Expr::parse_with_seed(rhs, Some(key))?;
+        let expr = expressions.parse(rhs, key)?;
         if let Expr::Name(name) = expr {
             return resolve(&name);
         }
@@ -30,7 +31,7 @@ impl Binding {
 
 // An alias can be defined at the sampled device value but singular at its
 // process-only nominal. Report that error only if a call uses the alias.
-pub(super) type ProcessValues = BTreeMap<String, std::result::Result<Binding, String>>;
+pub(super) type ProcessValues = ScopedEnv<std::result::Result<Binding, String>>;
 
 pub(super) struct Arguments<'a> {
     caller: &'a Scope,
@@ -106,7 +107,7 @@ impl<'a> Arguments<'a> {
     }
 
     fn evaluate(&mut self, formal: &str, rhs: &str, key: DrawKey) -> Result<Binding> {
-        let expr = Expr::parse_with_seed(rhs, Some(key))?;
+        let expr = self.caller.expressions.parse(rhs, key)?;
         // A pure alias forwards the process binding through renamed formals.
         if let Expr::Name(name) = expr {
             return match self.caller.process_values.get(&name) {
@@ -134,8 +135,10 @@ impl<'a> Arguments<'a> {
 // references. Local parameters and call-site overrides supply the nominal
 // value in their scope. Inherited targets start from the shared process draw.
 struct Bindings<'a> {
+    expressions: &'a ExprCache,
     defs: &'a Defs,
     env: ProcessValues,
+    inherited: Option<&'a ScopedEnv>,
     overrides: &'a Env,
     process_args: &'a BTreeMap<String, String>,
     process: &'a ProcessValues,
@@ -150,6 +153,14 @@ impl Bindings<'_> {
     fn get(&mut self, name: &str) -> Result<Binding> {
         if let Some(v) = self.env.get(name) {
             return Ok(v.clone()?);
+        }
+        if let Some(&value) = self.inherited.and_then(|env| env.get(name)) {
+            let process = self
+                .process
+                .get(name)
+                .and_then(|v| v.as_ref().ok())
+                .and_then(|v| v.process.clone());
+            return Ok(Binding { value, process });
         }
         if !self.active.insert(name.into()) {
             return Err(format!("circular statistical parameter dependency at {name}").into());
@@ -170,7 +181,12 @@ impl Bindings<'_> {
                 process: self.process_args.get(name).cloned(),
             }
         } else if let Some(rhs) = self.defs.get(name) {
-            Binding::expression(rhs, self.key.named(self.path).named(name), |k| self.get(k))?
+            Binding::expression(
+                self.expressions,
+                rhs,
+                self.key.named(self.path).named(name),
+                |k| self.get(k),
+            )?
         } else if let Some(v) = self.process.get(name) {
             v.clone()?
         } else {
@@ -238,8 +254,10 @@ impl Expansion<'_> {
         parameters::check_cycles(defs, &scope.overrides)?;
         if scope.path.is_empty() {
             trial.bind_coefficients(|expr| {
-                let mut env = scope.env.clone();
-                env.extend(scope.overrides.clone());
+                let mut env = scope.env.child();
+                for (name, &value) in &scope.overrides {
+                    env.insert(name.clone(), value);
+                }
                 constant(expr, None, &mut |name| {
                     resolve(name, defs, &mut env, self.seed.named(""))
                 })
@@ -259,7 +277,7 @@ impl Expansion<'_> {
             }
             // Follow aliases and arithmetic in the defining scope. Only
             // top-level overrides (sweep coordinates) are fixed across retries.
-            let mut env = scope.overrides.clone();
+            let mut env = ScopedEnv::from(&scope.overrides);
             constant(expr, None, &mut |name| {
                 resolve_with(
                     name,
@@ -286,7 +304,7 @@ impl Expansion<'_> {
             .names()
             .filter(|k| {
                 defines(k)
-                    || (scope.process_values.contains_key(*k)
+                    || (scope.process_values.contains_key(k)
                         && trial
                             .stats
                             .laws(k)
@@ -299,47 +317,40 @@ impl Expansion<'_> {
                 .or_default()
                 .extend(targets.iter().map(|n| (*n).clone()));
         }
-        let binder = |mut env: ProcessValues, draw_mismatch: bool| {
-            for name in targets
-                .iter()
-                .copied()
-                .chain(defs.keys())
-                .chain(scope.overrides.keys())
-            {
-                env.remove(name);
-            }
-            Bindings {
-                defs,
-                env,
-                overrides: &scope.overrides,
-                process_args: &scope.process_args,
-                process: &scope.process_values,
-                key: self.seed,
-                path: &scope.path,
-                trial,
-                draw_process: trial.variation != Variation::Mismatch,
-                mismatch_multiplier: draw_mismatch.then_some(scope.multiplier),
-                active: Default::default(),
-            }
+        // Inherit device samples and process-only aliases lazily. Only local
+        // declarations, overrides and fresh mismatch sites need rebinding.
+        let mut inherited = scope.env.child();
+        let mut process_values = scope.process_values.child();
+        for name in targets
+            .iter()
+            .copied()
+            .chain(defs.keys())
+            .chain(scope.overrides.keys())
+        {
+            inherited.hide(name);
+            process_values.hide(name);
+        }
+        let binder = |env, inherited, draw_mismatch: bool| Bindings {
+            expressions: &scope.expressions,
+            defs,
+            env,
+            inherited,
+            overrides: &scope.overrides,
+            process_args: &scope.process_args,
+            process: &scope.process_values,
+            key: self.seed,
+            path: &scope.path,
+            trial,
+            draw_process: trial.variation != Variation::Mismatch,
+            mismatch_multiplier: draw_mismatch.then_some(scope.multiplier),
+            active: Default::default(),
         };
-        // Devices and ordinary expressions see mismatch. Keep a separate
-        // process-only environment for aliases and per-instance mismatch.
         let mut devices = binder(
-            scope
-                .env
-                .iter()
-                .map(|(k, &value)| {
-                    let process = scope
-                        .process_values
-                        .get(k)
-                        .and_then(|v| v.as_ref().ok())
-                        .and_then(|v| v.process.clone());
-                    (k.clone(), Ok(Binding { value, process }))
-                })
-                .collect(),
+            ProcessValues::default(),
+            Some(&inherited),
             trial.variation != Variation::Process,
         );
-        let mut process = binder(scope.process_values.clone(), false);
+        let mut process = binder(process_values, None, false);
         let mut sampled = Env::new();
         for name in &targets {
             let binding = devices.get(name)?;

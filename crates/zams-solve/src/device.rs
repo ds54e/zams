@@ -5,13 +5,23 @@ mod bjt;
 pub use bjt::{Bjt, BjtModel, BjtType};
 mod diode_charge;
 pub(crate) use diode_charge::{
-    diode_limit, diode_tangent, junction_tangent, Breakdown, DepletionScale, DiodeCharge,
+    diode_area, diode_limit, diode_tangent, junction_tangent, Breakdown, DepletionScale,
+    DiodeCharge,
 };
 pub use diode_charge::{DiodeCapacitance, DiodeModel, FoundryDiodeModel};
 mod mos1;
 pub use mos1::{Mos1, MosType};
 mod tabulated;
 pub use tabulated::TabulatedPassive;
+
+pub(crate) fn positive_parameter(device: &str, key: &str, value: f64) -> crate::Result<()> {
+    if !value.is_finite() || value <= 0. {
+        return Err(crate::error(format!(
+            "{device} {key} must be finite and positive, got {key}={value:?}"
+        )));
+    }
+    Ok(())
+}
 
 /// Voltages in the exact order returned by `DeviceEval::nodes`, including ground.
 pub struct EvalPoint<'a> {
@@ -32,6 +42,16 @@ pub struct LocalStamp {
     pub dq_dt: Vec<f64>,
 }
 impl LocalStamp {
+    pub(crate) fn with_capacity(m: usize) -> Self {
+        Self {
+            f: Vec::with_capacity(m),
+            q: Vec::with_capacity(m),
+            jf: Vec::with_capacity(m * m),
+            jq: Vec::with_capacity(m * m),
+            dq_dt: Vec::with_capacity(m),
+        }
+    }
+
     pub fn clear(&mut self, m: usize) {
         self.dq_dt.clear();
         for (v, len) in [
@@ -138,6 +158,10 @@ impl PowerLaw {
 }
 
 pub trait DeviceEval: Send + Sync {
+    /// Check instance parameters before the builder samples the device at its initial bias.
+    fn validate_parameters(&self) -> crate::Result<()> {
+        Ok(())
+    }
     /// Nonlinear two-terminal I(V) laws can also have multiple operating
     /// points. Opt in only for monotone laws so a secant cannot skip a branch.
     fn allows_dc_prediction(&self) -> bool {

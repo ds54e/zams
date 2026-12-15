@@ -31,15 +31,13 @@ impl Models {
     pub fn bind(
         &mut self,
         cmd: &str,
-        args: &str,
+        fields: &[&str],
         frames: &[Frame<'_, '_>],
         seed: DrawKey,
         instance_key: DrawKey,
+        ic: Option<f64>,
     ) -> Result<Option<String>> {
-        if frames.iter().all(|f| f.declarations.is_empty()) {
-            return Ok(None);
-        }
-        let (pos, mut params) = instance::device_header(args)?;
+        let (pos, mut params) = instance::device_fields(fields)?;
         let resistor = cmd.starts_with('r');
         let (p, n, name) = match pos.as_slice() {
             [p, n, name] => (p, n, name),
@@ -75,7 +73,7 @@ impl Models {
             } else {
                 capacitor::model_field(&field)?
             };
-            let x = value(&expr.join(" "), &frame.scope.env, key.named(field))?;
+            let x = frame.scope.value(&expr.join(" "), key.named(field))?;
             model.insert(field.into(), x);
             Ok(())
         })
@@ -88,11 +86,10 @@ impl Models {
                 "tc1r" if resistor => "tc1",
                 "tc2r" if resistor => "tc2",
                 "r" if resistor => "r",
-                "ic" if !resistor => "ic",
                 k @ ("l" | "w" | "scale" | "m" | "tc1" | "tc2") => k,
                 _ => return Err(format!("unsupported {cmd} parameter {field}").into()),
             };
-            let x = value(&expr, &scope.env, instance_key.named(field))?;
+            let x = scope.value(&expr, instance_key.named(field))?;
             instance.insert(field.into(), x);
         }
         let temp = lookup(&frames[0].scope.env, "temper")?
@@ -132,6 +129,7 @@ impl Models {
                 &model,
                 &instance,
                 factor * scale * m,
+                ic,
             )?)
         };
         self.0

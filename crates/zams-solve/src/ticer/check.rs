@@ -1,8 +1,9 @@
 //! Independent complex star-mesh elimination down to the port admittance.
 //! Store only the upper triangle. Never materialize a dense port matrix.
-use super::{put, Edge, Graph};
+use super::{Edge, HybridRow};
 use crate::{error, Complex64 as Y, Result};
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::rc::Rc;
 
 type Key = (u32, u32);
@@ -22,27 +23,95 @@ pub(super) struct Order {
     measured: bool,
 }
 
-fn response<'a>(
+// None distinguishes absent or eliminated nodes from live, isolated nodes.
+// A zero-degree internal node must still contribute a pivot to the plan.
+type Row = Option<HybridRow<Y>>;
+
+#[derive(Default)]
+struct MinDegreeQueue {
+    heap: BinaryHeap<Reverse<(usize, u32)>>,
+    live: usize,
+}
+
+impl MinDegreeQueue {
+    fn build(graph: &[Row], fixed: &[bool]) -> Self {
+        let heap: BinaryHeap<_> = graph
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let row = row.as_ref()?;
+                (!fixed[i]).then(|| {
+                    let id = u32::try_from(i).expect("node count bounded by MAX_RECORDS");
+                    Reverse((row.len(), id))
+                })
+            })
+            .collect();
+        Self {
+            live: heap.len(),
+            heap,
+        }
+    }
+
+    fn pop(&mut self, graph: &[Row]) -> Option<u32> {
+        while let Some(Reverse((degree, i))) = self.heap.pop() {
+            // Even if the degree changed back, this is the correct key.
+            // Taking the pivot row invalidates every duplicate.
+            if graph[i as usize]
+                .as_ref()
+                .is_some_and(|row| row.len() == degree)
+            {
+                self.live -= 1;
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn update(&mut self, graph: &[Row], fixed: &[bool], star: &[(u32, Y, usize)]) {
+        for &(i, _, before) in star {
+            if !fixed[i as usize] {
+                let degree = graph[i as usize].as_ref().unwrap().len();
+                if degree != before {
+                    self.heap.push(Reverse((degree, i)));
+                }
+            }
+        }
+        // Rebuild only between pivots, when all degrees are final. Limit
+        // stale keys to one per remaining pivot plus a small tail.
+        if self.heap.len() > 2 * self.live + 64 {
+            *self = Self::build(graph, fixed);
+        }
+    }
+}
+
+fn put(graph: &mut [Row], i: u32, j: u32, y: Y) {
+    graph[i as usize].get_or_insert_default().insert(j, y);
+    graph[j as usize].get_or_insert_default().insert(i, y);
+}
+
+fn response(
     edges: &[Edge],
-    fixed: &'a [bool],
+    fixed: &[bool],
     ground: Option<u32>,
     hz: f64,
     plan: &mut Order,
-) -> Result<(usize, impl Iterator<Item = (Key, Y)> + 'a)> {
+) -> Result<(usize, impl Iterator<Item = (Key, Y)>)> {
     // Allow 3 GiB for active adjacency at 768 bytes per undirected edge.
     const MAX_EDGES: usize = 4 * 1024 * 1024;
-    let mut graph = Graph::<Y>::new();
+    let nodes = u32::try_from(fixed.len()).map_err(|_| error("invalid TICER node count"))?;
+    let mut graph: Vec<Row> = std::iter::repeat_with(|| None).take(fixed.len()).collect();
     let mut nnz = 0usize;
     let mut complete = true;
+    let omega = std::f64::consts::TAU * hz;
     for &(i, j, b) in edges {
-        let y = Y::new(b.g, (std::f64::consts::TAU * hz) * b.c);
+        let y = Y::new(b.g, omega * b.c);
         if i == j || y == Y::default() {
             complete &= i == j || b.c == 0.;
             continue;
         }
-        let old = graph.get(&i).and_then(|row| row.get(&j));
+        let old = graph[i as usize].as_ref().and_then(|row| row.get(j));
         nnz += usize::from(old.is_none());
-        let sum = old.copied().unwrap_or_default() + y;
+        let sum = old.unwrap_or_default() + y;
         if nnz > MAX_EDGES || !sum.is_finite() {
             return Err(error(
                 "TICER port check exceeds numerical or storage budget",
@@ -51,15 +120,12 @@ fn response<'a>(
         put(&mut graph, i, j, sum);
     }
     let replay = complete && plan.complete;
-    let mut order = BTreeSet::new();
-    if !replay {
+    let mut order = if replay {
+        MinDegreeQueue::default()
+    } else {
         plan.ids.clear();
-        for (&i, row) in &graph {
-            if !fixed[i as usize] {
-                order.insert((row.len(), i));
-            }
-        }
-    }
+        MinDegreeQueue::build(&graph, fixed)
+    };
     let mut stats = super::KronStats::default();
     let mut star = Vec::new();
     loop {
@@ -68,17 +134,17 @@ fn response<'a>(
                 break;
             };
             k
-        } else if let Some((_, k)) = order.pop_first() {
+        } else if let Some(k) = order.pop(&graph) {
             plan.ids.push(k);
             k
         } else {
             break;
         };
-        let row = graph.remove(&k).unwrap();
+        let row = graph[k as usize].take().unwrap();
         let degree = row.len();
         stats.pivots += 1;
         stats.max_degree = stats.max_degree.max(degree);
-        let grounded = ground.is_some_and(|g| row.contains_key(&g));
+        let grounded = ground.is_some_and(|g| row.get(g).is_some());
         stats.nnz_lu += 2 * (degree + 1 - usize::from(grounded));
         // Every pair of neighbors will occupy one entry after this pivot,
         // even when the clique overlaps existing edges.
@@ -86,22 +152,20 @@ fn response<'a>(
             return Err(error("AC Kron fill exceeds the 16 GiB workspace budget"));
         }
         star.clear();
-        star.extend(row);
-        let pivot = star.iter().fold(Y::default(), |sum, (_, y)| sum + *y);
+        let mut pivot = Y::default();
+        for (i, y) in row.iter() {
+            pivot += y;
+            let other = graph[i as usize].as_mut().unwrap();
+            star.push((i, y, other.len()));
+            other.remove(k);
+        }
         if degree > 1 && (pivot == Y::default() || !pivot.is_finite()) {
             return Err(error("invalid AC Kron pivot"));
         }
         nnz -= degree;
-        for &(i, _) in &star {
-            let other = graph.get_mut(&i).unwrap();
-            if !replay && !fixed[i as usize] {
-                order.remove(&(other.len(), i));
-            }
-            other.remove(&k);
-        }
-        for (index, &(i, a)) in star.iter().enumerate() {
-            for &(j, b) in &star[index + 1..] {
-                let old = graph[&i].get(&j);
+        for (index, &(i, a, _)) in star.iter().enumerate() {
+            for &(j, b, _) in &star[index + 1..] {
+                let old = graph[i as usize].as_ref().unwrap().get(j);
                 nnz += usize::from(old.is_none());
                 if nnz > MAX_EDGES {
                     return Err(error("AC Kron fill exceeds the 16 GiB workspace budget"));
@@ -113,17 +177,15 @@ fn response<'a>(
                 } else {
                     (b, a)
                 };
-                let next = old.copied().unwrap_or_default() + (large / pivot) * small;
+                let next = old.unwrap_or_default() + (large / pivot) * small;
                 if !next.is_finite() {
                     return Err(error("nonfinite TICER port response"));
                 }
                 put(&mut graph, i, j, next);
             }
         }
-        for &(i, _) in &star {
-            if !replay && !fixed[i as usize] {
-                order.insert((graph[&i].len(), i));
-            }
+        if !replay {
+            order.update(&graph, fixed, &star);
         }
     }
     plan.complete = complete;
@@ -132,21 +194,19 @@ fn response<'a>(
         plan.measured = true;
     }
     // One diagonal per signal port and one off-diagonal per non-ground edge.
-    let grounded = ground.and_then(|g| graph.get(&g));
-    let entries = graph.len() + nnz - grounded.map_or(0, |row| 1 + row.len());
-    // Visit the upper triangle in key order after the last pivot. Each row
-    // still sums its neighbors in the BTreeMap's original order.
-    let rows = fixed.iter().enumerate().filter_map(move |(i, &port)| {
-        let i = i as u32;
-        if !port || Some(i) == ground {
+    let grounded = ground.and_then(|g| graph[g as usize].as_ref());
+    let entries = graph.iter().flatten().count() + nnz - grounded.map_or(0, |row| 1 + row.len());
+    // Consume rows in node order. Only the original response is cached.
+    let rows = (0..nodes).zip(graph).filter_map(move |(i, row)| {
+        if Some(i) == ground {
             return None;
         }
-        graph.remove(&i).map(|row| (i, row))
+        row.map(|row| (i, row))
     });
     let matrix = rows.flat_map(move |(i, row)| {
-        let diag = row.values().fold(Y::default(), |sum, &y| sum + y);
+        let diag = row.iter().fold(Y::default(), |sum, (_, y)| sum + y);
         let off_diag = row
-            .into_iter()
+            .into_entries()
             .filter(move |&(j, _)| i < j && Some(j) != ground)
             .map(move |(j, y)| ((i, j), y * -1.));
         std::iter::once(((i, i), diag)).chain(off_diag)
@@ -164,18 +224,28 @@ impl Original {
         plan: &mut Order,
     ) -> Result<Self> {
         let (len, matrix) = response(edges, fixed, ground, hz, plan)?;
-        let mut keys = Vec::with_capacity(len);
+        // Usually only values change. Allocate a new key vector only on
+        // the first mismatch (underflow can change the sparsity pattern).
+        let mut shared = previous
+            .map(|old| &old.keys)
+            .filter(|keys| keys.len() == len);
+        let mut keys = Vec::with_capacity(if shared.is_some() { 0 } else { len });
         let mut values = Vec::with_capacity(len);
-        for (key, y) in matrix {
-            keys.push(key);
+        for (index, (key, y)) in matrix.enumerate() {
+            if let Some(old) = shared {
+                if old[index] != key {
+                    keys.reserve(len);
+                    keys.extend_from_slice(&old[..index]);
+                    shared = None;
+                }
+            }
+            if shared.is_none() {
+                keys.push(key);
+            }
             values.push(y);
         }
-        // Underflow can change sparsity across frequencies. Share indices
-        // only when the computed pattern matches exactly.
-        let keys = match previous {
-            Some(old) if *old.keys == keys => old.keys.clone(),
-            _ => Rc::new(keys),
-        };
+        debug_assert_eq!(values.len(), len);
+        let keys = shared.cloned().unwrap_or_else(|| Rc::new(keys));
         Ok(Self { keys, values })
     }
 }
@@ -235,9 +305,150 @@ pub(super) fn compare(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::ticer::Branch;
+    use crate::ticer::KronStats;
+    use std::collections::BTreeMap;
+
+    type Matrix = BTreeMap<Key, Y>;
+
+    // Test oracle: recompute the minimum from all current degrees at each
+    // step and materialize the upper triangle, without replay or streaming.
+    fn baseline_matrix(
+        input: &[Edge],
+        fixed: &[bool],
+        ground: Option<u32>,
+        hz: f64,
+    ) -> (KronStats, Matrix) {
+        let mut rows = BTreeMap::<u32, BTreeMap<u32, Y>>::new();
+        for &(i, j, b) in input {
+            let y = Y::new(b.g, (std::f64::consts::TAU * hz) * b.c);
+            if i != j && y != Y::default() {
+                *rows.entry(i).or_default().entry(j).or_default() += y;
+                *rows.entry(j).or_default().entry(i).or_default() += y;
+            }
+        }
+        let mut stats = KronStats::default();
+        while let Some((degree, k)) = rows
+            .iter()
+            .filter(|&(&i, _)| !fixed[i as usize])
+            .map(|(&i, row)| (row.len(), i))
+            .min()
+        {
+            let star = rows.remove(&k).unwrap();
+            stats.pivots += 1;
+            stats.max_degree = stats.max_degree.max(degree);
+            stats.nnz_lu += 2 * (1 + star.keys().filter(|&&i| Some(i) != ground).count());
+            let pivot = star.values().fold(Y::default(), |acc, &v| acc + v);
+            let size = |y: Y| y.re.abs().max(y.im.abs());
+            for (&i, &a) in &star {
+                rows.get_mut(&i).unwrap().remove(&k);
+                for (&j, &b) in star.range(i + 1..) {
+                    let y = if size(a) >= size(b) {
+                        (a / pivot) * b
+                    } else {
+                        (b / pivot) * a
+                    };
+                    *rows.get_mut(&i).unwrap().entry(j).or_default() += y;
+                    *rows.get_mut(&j).unwrap().entry(i).or_default() += y;
+                }
+            }
+        }
+        let mut matrix = Matrix::new();
+        for (i, row) in rows {
+            if Some(i) != ground {
+                let diag = row.values().fold(Y::default(), |acc, &v| acc + v);
+                matrix.insert((i, i), diag);
+                for (j, v) in row {
+                    if i < j && Some(j) != ground {
+                        matrix.insert((i, j), v * -1.);
+                    }
+                }
+            }
+        }
+        (stats, matrix)
+    }
+
+    pub(in crate::ticer) fn baseline_compare(
+        input: &[Edge],
+        edges: &[Edge],
+        fixed: &[bool],
+        ground: Option<u32>,
+        hz: f64,
+    ) -> (KronStats, KronStats, f64, f64) {
+        let (original, mut left) = baseline_matrix(input, fixed, ground, hz);
+        let (reduced, right) = baseline_matrix(edges, fixed, ground, hz);
+        let mut norms = vec![0_f64; fixed.len()];
+        for (&(i, j), y) in &left {
+            for k in [i, j] {
+                norms[k as usize] = norms[k as usize].max(y.abs());
+            }
+        }
+        for (key, y) in right {
+            *left.entry(key).or_default() -= y;
+        }
+        let (mut abs, mut rel) = (0_f64, 0_f64);
+        for ((i, j), y) in left {
+            let delta = y.abs();
+            abs = abs.max(delta);
+            if delta > 0. {
+                rel = rel.max(delta / norms[i as usize].min(norms[j as usize]));
+            }
+        }
+        (original, reduced, abs, rel)
+    }
+
+    #[test]
+    fn stale_queue_is_bounded_and_ties_use_node_id() {
+        let fixed = [false, false, true];
+        let mut graph: [Row; 3] = std::array::from_fn(|_| Some(HybridRow::default()));
+        let mut order = MinDegreeQueue::build(&graph, &fixed);
+        let y = Y::new(1., 0.);
+        let mut rebuilt = false;
+        for n in 0..200 {
+            let before = graph[0].as_ref().unwrap().len();
+            if n % 2 == 0 {
+                put(&mut graph, 0, 2, y);
+            } else {
+                graph[0].as_mut().unwrap().remove(2);
+                graph[2].as_mut().unwrap().remove(0);
+            }
+            order.update(&graph, &fixed, &[(0, y, before), (2, y, before)]);
+            assert!(order.heap.len() <= 2 * order.live + 64);
+            rebuilt |= order.heap.len() == order.live;
+        }
+        assert!(rebuilt);
+        for i in [0, 1] {
+            assert_eq!(order.pop(&graph), Some(i));
+            graph[i as usize] = None;
+        }
+        assert_eq!(order.pop(&graph), None);
+    }
+
+    #[test]
+    fn streamed_entries_match_ordered_maps_through_rebuild_and_replay() {
+        // Peeling leaves keeps queuing lower degrees for the same hub.
+        // Include an isolated component and a port row that spills on fill.
+        let mut fixed = vec![false; 202];
+        fixed[..35].fill(true);
+        let mut input = vec![(200, 201, Branch { g: 1., c: 0. })];
+        for i in (0..199).rev() {
+            let g = 0.1 + f64::from(i) / 17.;
+            input.push((199, i, Branch { g, c: g * 1e-12 }));
+        }
+        for ground in [Some(1), None] {
+            let mut plan = Order::default();
+            for hz in [1e3, 1e6] {
+                let (stats, expected) = baseline_matrix(&input, &fixed, ground, hz);
+                let (len, entries) = response(&input, &fixed, ground, hz, &mut plan).unwrap();
+                assert_eq!(stats, plan.stats);
+                assert_eq!(len, expected.len());
+                let bits = |(key, y): (Key, Y)| (key, y.re.to_bits(), y.im.to_bits());
+                assert!(entries.map(bits).eq(expected.into_iter().map(bits)));
+            }
+        }
+    }
 
     #[test]
     fn sparse_patterns_can_differ_by_frequency_and_candidate() {

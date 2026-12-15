@@ -74,7 +74,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in pvt").into()),
             "--autonomous" if analysis == "pss" => common.push(arg),
-            "--profile" | "--phase-counters" | "--noise-flicker" if analysis == "sim" => {
+            "--profile" | "--phase-counters" | "--noise-flicker" | "--uic" if analysis == "sim" => {
                 common.push(arg)
             }
             "--verify-ngspice" => common.push(arg),

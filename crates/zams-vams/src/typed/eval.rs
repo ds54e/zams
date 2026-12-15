@@ -1,5 +1,8 @@
 use super::{Binary, Op, PowPartial, TypedAnalogIr, Unary};
 use crate::{Diagnostic, Span};
+use std::cell::RefCell;
+
+mod chunk;
 
 /// SPICE default operating temperature, 27 degrees Celsius, in kelvin.
 pub const DEFAULT_TEMPERATURE_K: f64 = 300.15;
@@ -32,6 +35,39 @@ pub struct Evaluation {
 struct Dual {
     value: f64,
     derivative: f64,
+}
+
+#[derive(Default)]
+struct EvalScratch {
+    registers: Vec<Dual>,
+    chunks: Vec<chunk::Chunk>,
+    old_args: Vec<Option<f64>>,
+}
+
+impl EvalScratch {
+    fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        thread_local! {
+            static SCRATCH: RefCell<EvalScratch> = RefCell::default();
+        }
+        SCRATCH.with(|slot| match slot.try_borrow_mut() {
+            Ok(mut scratch) => f(&mut scratch),
+            // A nested evaluation must leave the outer VM's registers intact.
+            Err(_) => f(&mut Self::default()),
+        })
+    }
+
+    fn reset<T: Default + Clone>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
+        // Keep the allocation but start each program with fresh registers,
+        // including slots skipped by guards or left over after an error.
+        buffer.clear();
+        buffer.resize(len, T::default());
+        buffer
+    }
+}
+
+// Keep the low 32 bits of integer expressions, including unsigned masks.
+fn word(x: f64) -> i32 {
+    (x % 4_294_967_296.) as i64 as i32
 }
 
 impl Dual {
@@ -68,28 +104,10 @@ impl Dual {
     }
 
     fn unary(self, op: Unary) -> Self {
-        let x = self.value;
-        match op {
-            Unary::Not => Self {
-                value: f64::from(x == 0.),
-                derivative: 0.,
-            },
-            Unary::Neg => self.chain(-x, -1.),
-            Unary::Exp => {
-                let y = x.exp();
-                self.chain(y, y)
-            }
-            Unary::Ln => self.chain(x.ln(), x.recip()),
-            Unary::Sqrt => {
-                let y = x.sqrt();
-                self.chain(y, 0.5 / y)
-            }
-            Unary::Sin => self.chain(x.sin(), x.cos()),
-            Unary::Cos => self.chain(x.cos(), -x.sin()),
-            Unary::Tanh => {
-                let y = x.tanh();
-                self.chain(y, 1. - y * y)
-            }
+        let (value, slope) = op.value_slope(self.value);
+        match slope {
+            Some(slope) => self.chain(value, slope),
+            None => value.into(),
         }
     }
 
@@ -105,6 +123,22 @@ impl Dual {
             Binary::Ne => (f64::from(a != b), 0.),
             Binary::And => (f64::from(a != 0. && b != 0.), 0.),
             Binary::Or => (f64::from(a != 0. || b != 0.), 0.),
+            // Floating remainder also handles MIN % -1 and returns NaN on zero.
+            Binary::Mod => (a % b, 0.),
+            Binary::BitAnd => (f64::from(word(a) & word(b)), 0.),
+            Binary::BitOr => (f64::from(word(a) | word(b)), 0.),
+            Binary::BitXor => (f64::from(word(a) ^ word(b)), 0.),
+            Binary::BitXnor => (f64::from(!(word(a) ^ word(b))), 0.),
+            Binary::Shl | Binary::Ashl | Binary::Shr | Binary::Ashr if b < 0. => (f64::NAN, 0.),
+            // A count at least as wide as the operand shifts out every bit.
+            Binary::Shl | Binary::Ashl => {
+                (f64::from(word(a).checked_shl(b as u32).unwrap_or(0)), 0.)
+            }
+            Binary::Shr => (
+                f64::from((word(a) as u32).checked_shr(b as u32).unwrap_or(0) as i32),
+                0.,
+            ),
+            Binary::Ashr => (f64::from(word(a) >> (b as u32).min(31)), 0.),
             Binary::Add => (a + b, da + db),
             Binary::Sub => (a - b, da - db),
             Binary::Mul => (a * b, da * b + a * db),
@@ -161,6 +195,30 @@ impl PowPartial {
 }
 
 impl Unary {
+    // Discrete operations always produce +0 tangents, even for negative seeds.
+    fn value_slope(self, x: f64) -> (f64, Option<f64>) {
+        match self {
+            Self::Not => (f64::from(x == 0.), None),
+            Self::BitNot => (f64::from(!word(x)), None),
+            Self::Neg => (-x, Some(-1.)),
+            Self::Exp => {
+                let y = x.exp();
+                (y, Some(y))
+            }
+            Self::Ln => (x.ln(), Some(x.recip())),
+            Self::Sqrt => {
+                let y = x.sqrt();
+                (y, Some(0.5 / y))
+            }
+            Self::Sin => (x.sin(), Some(x.cos())),
+            Self::Cos => (x.cos(), Some(-x.sin())),
+            Self::Tanh => {
+                let y = x.tanh();
+                (y, Some(1. - y * y))
+            }
+        }
+    }
+
     pub(super) fn value(self, x: f64) -> f64 {
         Dual::from(x).unary(self).value
     }
@@ -195,6 +253,22 @@ enum Limiter<'a> {
     Newton(Option<&'a [f64]>),
 }
 
+impl Evaluation {
+    fn limexp(&mut self, limiter: Limiter<'_>, site: usize, x: f64) -> (f64, f64) {
+        let Limiter::Newton(previous) = limiter else {
+            return fixed_limexp(x);
+        };
+        let knee = previous.map_or(INITIAL_NEWTON_KNEE, |p| {
+            (p[site] + 1.).max(INITIAL_NEWTON_KNEE)
+        });
+        let point = x.min(knee);
+        self.limiter_points[site] = point;
+        self.limited |= x > knee;
+        let slope = point.exp();
+        (slope * (1. + (x - point)), slope)
+    }
+}
+
 struct Vm<'a> {
     inputs: &'a [f64],
     voltages: usize,
@@ -222,15 +296,25 @@ impl Op {
                     arg(b)
                 )
             }
+            Op::IntegerDiv(_, b) if arg(b) == 0. => "division by zero".into(),
+            Op::Binary(op, _, b) => op
+                .domain_error(arg(b))
+                .unwrap_or("non-finite expression value or derivative")
+                .into(),
             _ => "non-finite expression value or derivative".into(),
         }
     }
 }
 
 impl Vm<'_> {
-    fn noise(&self, name: &str, row: &super::NoiseRow) -> Result<(f64, f64), Diagnostic> {
-        let mut registers = vec![Dual::default(); row.ops.len()];
-        self.run(&row.ops, None, &mut registers, |_, x| x.fixed_limexp())?;
+    fn noise(
+        &self,
+        name: &str,
+        row: &super::NoiseRow,
+        scratch: &mut EvalScratch,
+    ) -> Result<(f64, f64), Diagnostic> {
+        let registers = EvalScratch::reset(&mut scratch.registers, row.ops.len());
+        self.run(&row.ops, None, registers, |_, x| x.fixed_limexp())?;
         let power = registers[row.power].value;
         if power < 0. {
             return Err(Diagnostic::error(
@@ -354,10 +438,12 @@ impl TypedAnalogIr {
     /// Evaluate only the one-sided noise power roots, in noise_rows() order.
     pub fn noise_powers(&self, inputs: &[f64], kelvin: f64) -> Result<Vec<f64>, Diagnostic> {
         let vm = self.vm(inputs, kelvin)?;
-        self.noise_rows
-            .iter()
-            .map(|row| Ok(vm.noise("white_noise", row)?.0))
-            .collect()
+        EvalScratch::with(|scratch| {
+            self.noise_rows
+                .iter()
+                .map(|row| Ok(vm.noise("white_noise", row, scratch)?.0))
+                .collect()
+        })
     }
 
     /// Evaluate the 1 Hz powers and frequency exponents in flicker_rows() order.
@@ -377,10 +463,12 @@ impl TypedAnalogIr {
             ));
         }
         let vm = self.vm(inputs, kelvin)?;
-        self.flicker_rows
-            .iter()
-            .map(|row| vm.noise("flicker_noise", row))
-            .collect()
+        EvalScratch::with(|scratch| {
+            self.flicker_rows
+                .iter()
+                .map(|row| vm.noise("flicker_noise", row, scratch))
+                .collect()
+        })
     }
 
     /// Fraction of a Newton step allowed by the active limexp arguments.
@@ -391,14 +479,25 @@ impl TypedAnalogIr {
         if self.limiter_count == 0 {
             return 1.;
         }
-        let mut old_args = vec![None::<f64>; self.limiter_count];
-        let mut registers = vec![Dual::default(); self.ops.len()];
+        EvalScratch::with(|scratch| self.damping_inner(old, new, kelvin, scratch))
+    }
+
+    fn damping_inner(
+        &self,
+        old: &[f64],
+        new: &[f64],
+        kelvin: f64,
+        scratch: &mut EvalScratch,
+    ) -> f64 {
+        // A guarded site may be active only at the trial point.
+        let old_args = EvalScratch::reset(&mut scratch.old_args, self.limiter_count);
+        let registers = EvalScratch::reset(&mut scratch.registers, self.ops.len());
         let mut alpha = 1_f64;
         for (trial, inputs) in [(false, old), (true, new)] {
             let Ok(vm) = self.vm(inputs, kelvin) else {
                 return 0.5;
             };
-            let run = vm.run(&self.ops, None, &mut registers, |site, x| {
+            let run = vm.run(&self.ops, None, registers, |site, x| {
                 if trial {
                     if let Some(a) = old_args[site] {
                         let forward = x.value - a.max(0.);
@@ -431,6 +530,18 @@ impl TypedAnalogIr {
         limiter: Limiter<'_>,
     ) -> Result<Evaluation, Diagnostic> {
         let vm = self.vm(inputs, kelvin)?;
+        EvalScratch::with(|scratch| {
+            let result = self.empty_evaluation(limiter)?;
+            match self.evaluate_chunks(&vm, limiter, scratch, result) {
+                Some(result) => Ok(result),
+                // A later column can fail at an earlier instruction. Discard
+                // partial rows and limiter updates and replay in column order.
+                None => self.evaluate_vm(vm, limiter, scratch),
+            }
+        })
+    }
+
+    fn empty_evaluation(&self, limiter: Limiter<'_>) -> Result<Evaluation, Diagnostic> {
         let limiter_points = match limiter {
             Limiter::Fixed => Vec::new(),
             Limiter::Newton(None) => vec![0.; self.limiter_count],
@@ -446,50 +557,57 @@ impl TypedAnalogIr {
             }
         };
 
+        let width = self.input_count();
         let empty_row = || BranchValue {
             f: 0.,
             q: 0.,
-            df_dv: vec![0.; inputs.len()],
-            dq_dv: vec![0.; inputs.len()],
+            df_dv: vec![0.; width],
+            dq_dv: vec![0.; width],
         };
-        let mut result = Evaluation {
+        Ok(Evaluation {
             branches: self.contributions.iter().map(|_| empty_row()).collect(),
             integrators: self.integrators.iter().map(|_| empty_row()).collect(),
             delay_launches: self.delay_taps.iter().map(|_| empty_row()).collect(),
             limiter_points,
             limited: false,
-        };
-        let mut registers = vec![Dual::default(); self.ops.len()];
-        // Seed one independent input at a time. Constant-only partitions
-        // still require one value pass.
+        })
+    }
+
+    fn output_rows<'a>(
+        &'a self,
+        result: &'a mut Evaluation,
+    ) -> impl Iterator<Item = ((usize, usize), &'a mut BranchValue)> {
+        let branches = self.contributions.iter().map(|r| (r.f, r.q.unwrap_or(0)));
+        let states = self.integrators.iter().map(|r| (r.residual, r.state));
+        branches
+            .chain(states)
+            .chain(self.delay_taps.iter().map(|s| (s.launch, 0)))
+            .zip(
+                result
+                    .branches
+                    .iter_mut()
+                    .chain(&mut result.integrators)
+                    .chain(&mut result.delay_launches),
+            )
+    }
+
+    // Scalar reference and diagnostic path. Keep the original seed order,
+    // including a single pass for programs with no input columns.
+    fn evaluate_vm(
+        &self,
+        vm: Vm<'_>,
+        limiter: Limiter<'_>,
+        scratch: &mut EvalScratch,
+    ) -> Result<Evaluation, Diagnostic> {
+        let inputs = vm.inputs;
+        let mut result = self.empty_evaluation(limiter)?;
+        let registers = EvalScratch::reset(&mut scratch.registers, self.ops.len());
         for col in 0..inputs.len().max(1) {
-            vm.run(&self.ops, Some(col), &mut registers, |site, x| {
-                if let Limiter::Newton(previous) = limiter {
-                    let knee = previous.map_or(INITIAL_NEWTON_KNEE, |p| {
-                        (p[site] + 1.).max(INITIAL_NEWTON_KNEE)
-                    });
-                    let point = x.value.min(knee);
-                    result.limiter_points[site] = point;
-                    result.limited |= x.value > knee;
-                    let slope = point.exp();
-                    x.chain(slope * (1. + (x.value - point)), slope)
-                } else {
-                    x.fixed_limexp()
-                }
+            vm.run(&self.ops, Some(col), registers, |site, x| {
+                let (value, slope) = result.limexp(limiter, site, x.value);
+                x.chain(value, slope)
             })?;
-            let branches = self.contributions.iter().map(|r| (r.f, r.q.unwrap_or(0)));
-            let states = self.integrators.iter().map(|r| (r.residual, r.state));
-            for ((f, q), out) in branches
-                .chain(states)
-                .chain(self.delay_taps.iter().map(|s| (s.launch, 0)))
-                .zip(
-                    result
-                        .branches
-                        .iter_mut()
-                        .chain(&mut result.integrators)
-                        .chain(&mut result.delay_launches),
-                )
-            {
+            for ((f, q), out) in self.output_rows(&mut result) {
                 let f = registers[f];
                 let q = registers[q];
                 out.f = f.value;
@@ -501,5 +619,256 @@ impl TypedAnalogIr {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(body: &str) -> TypedAnalogIr {
+        let src = format!("module m(inout electrical a,b); analog begin\n{body}\nend endmodule");
+        crate::compile_typed_vams(&src, &Default::default()).unwrap()
+    }
+
+    fn assert_bits(actual: &Evaluation, expected: &Evaluation) {
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(actual.limited, expected.limited);
+        assert_eq!(bits(&actual.limiter_points), bits(&expected.limiter_points));
+        for (rows, reference) in [
+            (&actual.branches, &expected.branches),
+            (&actual.integrators, &expected.integrators),
+            (&actual.delay_launches, &expected.delay_launches),
+        ] {
+            assert_eq!(rows.len(), reference.len());
+            for (a, b) in rows.iter().zip(reference) {
+                assert_eq!(a.f.to_bits(), b.f.to_bits());
+                assert_eq!(a.q.to_bits(), b.q.to_bits());
+                assert_eq!(bits(&a.df_dv), bits(&b.df_dv));
+                assert_eq!(bits(&a.dq_dv), bits(&b.dq_dv));
+            }
+        }
+    }
+
+    fn wide_program(nodes: usize, body: &str) -> TypedAnalogIr {
+        let ports = (0..nodes).map(|i| format!("n{i}")).collect::<Vec<_>>();
+        let sum = ports
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{}*V({name})", i + 1))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let src = format!(
+            "module m(inout electrical {}); analog begin
+             I(n0) <+ tanh(({sum})/100) + ddt(sin({sum}));
+             {body}
+             end endmodule",
+            ports.join(",")
+        );
+        crate::compile_typed_vams(&src, &Default::default()).unwrap()
+    }
+
+    #[test]
+    fn eight_lane_chunks_match_scalar_bits_at_width_boundaries() {
+        for width in [0, 1, 7, 8, 9, 15, 16, 17] {
+            let ir = if width == 0 {
+                compile("I(gnd) <+ limexp(47) + ddt(-0.0);")
+            } else {
+                // At width 17 the state and delay output straddle a chunk boundary.
+                let (nodes, extra) = if width == 17 {
+                    (15, "I(n0) <+ idt(V(n0,n14)) + absdelay(V(n13), 2n);")
+                } else {
+                    (width, "")
+                };
+                let last = nodes - 1;
+                wide_program(
+                    nodes,
+                    &format!(
+                        "I(n0) <+ V(n0);
+                     I(n0) <+ ddt(V(n0));
+                     I(n0) <+ V(n0)*(-2.0);
+                     I(n0) <+ V(n0) > 0 ? sqrt(V(n0)) : 0;
+                     I(n0) <+ limexp(47+V(n0));
+                     I(n0) <+ ddx(pow(2+V(n0), 3+V(n{last})), V(n0));
+                     I(n0) <+ ddt(ddx(pow(2+V(n0), 3+V(n{last})), V(n{last})));
+                     {extra}"
+                    ),
+                )
+            };
+            assert_eq!(ir.input_count(), width);
+            let mut inputs: Vec<_> = (0..width).map(|i| i as f64 / 16.).collect();
+            if width > 0 {
+                inputs[0] = -0.;
+            }
+            for limiter in [
+                Limiter::Fixed,
+                Limiter::Newton(None),
+                Limiter::Newton(Some(&[41.])),
+            ] {
+                let vm = ir.vm(&inputs, 310.).unwrap();
+                // Exercise the chunk kernel itself so a silent scalar retry cannot pass.
+                let candidate = ir
+                    .evaluate_chunks(
+                        &vm,
+                        limiter,
+                        &mut EvalScratch::default(),
+                        ir.empty_evaluation(limiter).unwrap(),
+                    )
+                    .unwrap();
+                let baseline = ir
+                    .evaluate_vm(vm, limiter, &mut EvalScratch::default())
+                    .unwrap();
+                assert_bits(&candidate, &baseline);
+                assert_bits(
+                    &ir.evaluate_inner(&inputs, 310., limiter).unwrap(),
+                    &baseline,
+                );
+                if width > 0 {
+                    let negative_zero = (-0.0_f64).to_bits();
+                    assert_eq!(candidate.branches[1].f.to_bits(), negative_zero);
+                    assert_eq!(candidate.branches[2].q.to_bits(), negative_zero);
+                    for d in &candidate.branches[3].df_dv[1..] {
+                        assert_eq!(d.to_bits(), negative_zero);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_replay_reports_the_first_column_before_the_first_span() {
+        let ir = wide_program(
+            17,
+            "I(n0) <+ sqrt(V(n15));
+             I(n0) <+ sqrt(V(n8));",
+        );
+        // The first chunk succeeds. In the second, lane 7 fails at the
+        // earlier span, but the scalar VM encounters lane 0's error first.
+        let inputs = [0.; 17];
+        let baseline = ir
+            .evaluate_vm(
+                ir.vm(&inputs, DEFAULT_TEMPERATURE_K).unwrap(),
+                Limiter::Fixed,
+                &mut EvalScratch::default(),
+            )
+            .unwrap_err();
+        assert_eq!(baseline.span.line, 4);
+        assert_eq!(ir.evaluate(&inputs).unwrap_err(), baseline);
+    }
+
+    #[test]
+    fn zero_exponent_partial_preserves_seed_dependent_signed_zero() {
+        let ir = compile("I(a) <+ ddx(pow(V(a), V(b)), V(a));");
+        let inputs = [2., -0.];
+        let baseline = ir
+            .evaluate_vm(
+                ir.vm(&inputs, DEFAULT_TEMPERATURE_K).unwrap(),
+                Limiter::Fixed,
+                &mut EvalScratch::default(),
+            )
+            .unwrap();
+        assert_eq!(baseline.branches[0].f.to_bits(), (-0.0_f64).to_bits());
+        assert_bits(&ir.evaluate(&inputs).unwrap(), &baseline);
+    }
+
+    #[test]
+    fn reused_registers_match_fresh_scalar_passes_bit_for_bit() {
+        let ir = compile(
+            "I(a) <+ V(a);
+            I(b) <+ ddt(V(a));
+            I(a) <+ V(a)*V(b);
+            I(a,b) <+ V(b) > 0 ? limexp(V(b)) : 1;
+            I(a) <+ idt(V(a,b)) + absdelay(V(b), 2n);",
+        );
+        for a in [-0.0_f64, 0.0, -1.25, -0.0] {
+            for b in [81., -2., 0., 41.5] {
+                let inputs = [a, b, -0., 0.25];
+                for limiter in [
+                    Limiter::Fixed,
+                    Limiter::Newton(None),
+                    Limiter::Newton(Some(&[41.])),
+                ] {
+                    let expected = ir
+                        .evaluate_vm(
+                            ir.vm(&inputs, 310.).unwrap(),
+                            limiter,
+                            &mut EvalScratch::default(),
+                        )
+                        .unwrap();
+                    let actual = match limiter {
+                        Limiter::Fixed => ir.evaluate_at_temperature(&inputs, 310.),
+                        Limiter::Newton(previous) => {
+                            ir.evaluate_with_limits(&inputs, 310., previous)
+                        }
+                    }
+                    .unwrap();
+                    assert_bits(&actual, &expected);
+                    assert_eq!(actual.branches[0].f.to_bits(), a.to_bits());
+                    assert_eq!(actual.branches[1].q.to_bits(), a.to_bits());
+                    // Product rule in scalar order: for a = -0 and b < 0
+                    // both terms are negative zero.
+                    let db = 0.0 * b + a * 1.0;
+                    assert_eq!(actual.branches[2].df_dv[1].to_bits(), db.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn errors_preserve_spans_and_do_not_poison_later_evaluations() {
+        let ir = compile("I(a) <+ sqrt(V(a));");
+        for a in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1., -0., 0.] {
+            let inputs = [a];
+            let fresh = ir
+                .vm(&inputs, DEFAULT_TEMPERATURE_K)
+                .and_then(|vm| ir.evaluate_vm(vm, Limiter::Fixed, &mut EvalScratch::default()))
+                .unwrap_err();
+            let error = ir.evaluate(&inputs).unwrap_err();
+            assert_eq!(error, fresh);
+            if a.is_finite() {
+                assert_eq!(error.code, "VAMS-EVAL002");
+                assert_eq!((error.span.line, error.span.col), (2, 9));
+            } else {
+                assert_eq!(error.code, "VAMS-EVAL001");
+                assert_eq!(error.span, Span::default());
+            }
+            assert_eq!(
+                ir.evaluate(&[4.]).unwrap().branches[0].f.to_bits(),
+                2f64.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_evaluation_keeps_live_registers_and_reuses_the_outer_buffer() {
+        let ir = compile("I(a) <+ V(a) + limexp(V(b));");
+        let nested = compile("I(a) <+ V(a) + white_noise(V(b));");
+        let vm = ir.vm(&[3., 0.], 300.).unwrap();
+        let ptr = EvalScratch::with(|scratch| {
+            let registers = EvalScratch::reset(&mut scratch.registers, ir.ops.len());
+            vm.run(&ir.ops, Some(0), registers, |_, x| {
+                let value = nested.evaluate(&[-0., 1.]).unwrap();
+                assert_eq!(value.branches[0].f.to_bits(), (-0f64).to_bits());
+                let noise = nested.noise_powers(&[0., -0.], 300.).unwrap();
+                assert_eq!(noise[0].to_bits(), (-0f64).to_bits());
+                assert!(nested.noise_powers(&[0., -1.], 300.).is_err());
+                x.fixed_limexp()
+            })
+            .unwrap();
+            let out = registers[ir.contributions[0].f];
+            assert_eq!(out.value.to_bits(), 4f64.to_bits());
+            assert_eq!(out.derivative.to_bits(), 1f64.to_bits());
+            registers.as_ptr()
+        });
+        ir.evaluate(&[1., 2.]).unwrap();
+        EvalScratch::with(|scratch| assert_eq!(ptr, scratch.registers.as_ptr()));
+    }
+
+    #[test]
+    fn damping_forgets_sites_skipped_at_the_old_point() {
+        let ir = compile("I(a) <+ V(a) > 0 ? limexp(V(a)) : 1;");
+        let trial = [30.];
+        assert!(ir.damping(&[1.], &trial, 300.) < 1.);
+        assert_eq!(ir.damping(&[-1.], &trial, 300.).to_bits(), 1f64.to_bits());
     }
 }

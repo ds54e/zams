@@ -253,9 +253,7 @@ impl Bjt {
         mut allocate: impl FnMut() -> Node,
     ) -> Result<Self> {
         model.check_base_resistance()?;
-        if !area.is_finite() || area <= 0. {
-            return Err(error("BJT area must be finite and positive"));
-        }
+        super::positive_parameter("BJT", "area", area)?;
         let vt = kelvin * (1.380649e-23 / 1.602176634e-19);
         if [model.nf, model.nr, model.ne, model.nc].iter().any(|n| {
             let v = vt * n;
@@ -372,9 +370,10 @@ impl Bjt {
         })
     }
 
-    pub(crate) fn parallel(mut self, multiplier: f64) -> Self {
+    pub(crate) fn parallel(mut self, multiplier: f64) -> Result<Self> {
+        super::positive_parameter("BJT multiplier", "m", multiplier)?;
         self.multiplier = multiplier;
-        self
+        Ok(self)
     }
 
     // SUBS defaults to vertical (+1) for NPN and lateral (-1) for PNP.

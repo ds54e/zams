@@ -401,6 +401,11 @@ impl Components {
         }
     }
 
+    pub(super) fn reset(&mut self, dim: usize) {
+        self.parent.clear();
+        self.parent.extend(0..dim);
+    }
+
     pub(super) fn root(&mut self, mut i: usize) -> usize {
         while self.parent[i] != i {
             self.parent[i] = self.parent[self.parent[i]];

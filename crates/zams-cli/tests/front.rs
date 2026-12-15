@@ -810,7 +810,10 @@ fn libraries_select_relative_sections_and_preserve_per_instance_conditions() {
     let d=Deck::new("sections\n.lib 'lib dir/first.lib' TYP\nX1 a cell gain=2\nX2 b cell gain=3\n.tran 1n 1n\n.end\n");
     fs::create_dir(d.0.join("lib dir")).unwrap();
     d.write("lib dir/first.lib",".lib wrong\n.include absent.lib\n.endl\n.lib typ\n.lib nested.lib values\n.include cell.inc\n.endl TYP\n");
-    d.write("lib dir/nested.lib", ".lib values\n.param base=4\n.endl\n");
+    d.write(
+        "lib dir/nested.lib",
+        ".lib values\n.param base=4\n.endl vals\n",
+    );
     d.write("lib dir/cell.inc",".subckt cell out gain=1\n.if (gain>2)\nB1 out 0 V={gain*base}\n.else\nV1 out 0 {base}\n.endif\n.ends\n");
     let csv = output(d.run("sim", &["--probe", "v(a),v(b)"]));
     let last: Vec<f64> = csv
@@ -2944,6 +2947,536 @@ fn unresolved_narrow_behavioral_pulse_cannot_pass_soa() {
 }
 
 #[test]
+fn uic_rc_and_rl_waveforms_match_spice_and_replay_across_workers() {
+    // Both time constants are 1 us. Positive I(L1) flows from b to ground,
+    // so the parallel resistor has negative voltage during discharge.
+    let body = "startup
+.param seed=2
+C1 a 0 1n IC={seed}
+R1 a 0 1k
+L1 b 0 1m ic=2m
+R2 b 0 1k
+V1 supply 0 3
+R3 supply c 1k
+C3 c 0 1n
+.nodeset v(c)=7
+.tran 100n 2u 0 10n";
+    let deck = Deck::new(body);
+    let run = |command, workers, flag| {
+        let mut args = vec!["--probe", "v(a),i(l1),v(b),v(c)", "--threads", workers];
+        if flag {
+            args.push("--uic");
+        }
+        let result = deck.run(command, &args);
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("is unused"));
+        output(result)
+    };
+    let expected = run("sim", "1", true);
+    let mut rows = expected.lines();
+    assert_eq!(rows.next(), Some("time_s,v(a),i(l1),v(b),v(c)"));
+    let mut count = 0;
+    for row in rows {
+        let [t, a, i, b, c]: [f64; 5] = row
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        count += 1;
+        close(t, count as f64 * 1e-7, 1e-20);
+        let factor = (-t / 1e-6).exp();
+        close(a, 2. * factor, 3e-5);
+        close(i, 0.002 * factor, 3e-8);
+        close(b, -2. * factor, 3e-5);
+        close(c, 3. * (1. - factor), 4e-5);
+    }
+    assert_eq!(count, 20);
+    assert_eq!(run("tran", "20", true), expected);
+    deck.write("test.sp", &format!("{body}, UiC"));
+    for workers in ["1", "20"] {
+        assert_eq!(run("sim", workers, false), expected);
+        assert_eq!(run("tran", workers, true), expected);
+    }
+    let parallel = body
+        .replace("1n IC=", "0.5n m=2 IC=")
+        .replace("1m ic=", "2m m=2 ic=");
+    deck.write("test.sp", &parallel);
+    assert_eq!(run("sim", "1", true), expected);
+}
+
+#[test]
+fn uic_starts_without_dc_and_diagnoses_conflicting_options_at_the_card() {
+    // A constant current into an isolated capacitor has no DC solution.
+    let deck = Deck::new("ramp\nI1 0 x 1m\nC1 x 0 1n\n.include run.inc");
+    deck.write("run.inc", ".tran 100n 1u UIC");
+    let probe = ["--probe", "v(x)"];
+    let csv = output(deck.run("sim", &probe));
+    assert_eq!(csv.lines().count(), 11);
+    for row in csv.lines().skip(1) {
+        let (time, value) = row.split_once(',').unwrap();
+        close(
+            value.parse().unwrap(),
+            time.parse::<f64>().unwrap() * 1e6,
+            1e-10,
+        );
+    }
+    let failed = deck.run(
+        "sim",
+        &[
+            "--probe",
+            "v(x)",
+            "--verify-ngspice",
+            "--wave-out",
+            "wave.xwf2",
+            "--wave-grid",
+            "accepted",
+        ],
+    );
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(
+        error.contains("run.inc:1:") && error.contains("--wave-grid print"),
+        "{error}"
+    );
+    deck.write("run.inc", ".tran 100n 1u UIC\n.tran 200n 2u");
+    let failed = deck.run("sim", &probe);
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(
+        error.contains("run.inc:2: conflicting") && error.contains("run.inc:1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn uic_capacitor_ic_overrides_only_its_own_charge() {
+    // C1 points from ground to x and contributes -2 nC. C2 takes
+    // +6 nC from .ic. Charge sharing gives (6 - 2) / 3 volts.
+    let deck = Deck::new(
+        "parallel
+.model mim C(cj=1)
+.subckt cell p seed=2
+C1 0 p mim l=1u w=1m ic={seed}
+.ends
+X1 x cell
+C2 x 0 2n
+R1 x 0 1k
+.ic v(x)=3
+.tran 100n 1u 0 10n uic",
+    );
+    let csv = output(deck.run("sim", &["--probe", "v(x)"]));
+    assert_eq!(csv.lines().count(), 11);
+    for row in csv.lines().skip(1) {
+        let (time, value) = row.split_once(',').unwrap();
+        close(
+            value.parse().unwrap(),
+            (4. / 3.) * (-time.parse::<f64>().unwrap() / 3e-6).exp(),
+            2e-5,
+        );
+    }
+}
+
+#[test]
+fn uic_switch_settles_only_after_capacitor_overrides() {
+    // The .ic alone would turn the switch on. The final 0.5 V lies inside
+    // the hysteresis band, so it must preserve the declared off state.
+    let deck = Deck::new(
+        "hysteresis
+V1 rail 0 1
+S1 rail out gate 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+R1 out 0 1k
+C1 gate 0 1n ic=0.5
+.ic v(gate)=1
+.tran 1n 2n uic",
+    );
+    let csv = output(deck.run("sim", &["--probe", "v(gate),v(out)"]));
+    let row = csv.lines().nth(1).unwrap().split(',').collect::<Vec<_>>();
+    close(row[1].parse().unwrap(), 0.5, 1e-9);
+    close(row[2].parse().unwrap(), 1. / 1001., 1e-9);
+}
+
+#[test]
+fn uic_table_capacitor_replaces_only_its_initial_charge() {
+    // Q(1.5) = 3 nC replaces Q(0.5) = 0.5 nC. C2 retains 0.5 nC.
+    // Above 1 V, Qtotal = (5 V - 3) nC, hence V = 1.3 V.
+    let deck = Deck::new(
+        "charge sharing
+C1 x.y 0 TABLE (0 1 2) (300) (0 1n 5n) ic=1.5
+C2 x.y 0 1n
+.ic v(x.y)=0.5
+.tran 1n 2n uic",
+    );
+    let csv = output(deck.run("sim", &["--probe", "v(x.y)"]));
+    let (_, value) = csv.lines().nth(1).unwrap().split_once(',').unwrap();
+    close(value.parse().unwrap(), 1.3, 1e-9);
+}
+
+#[test]
+fn uic_consumers_use_the_cold_start_or_reject_it_explicitly() {
+    let deck = Deck::new("discharge\nR1 x 0 1k\nC1 x 0 1n ic=2\n.tran 1n 10n uic");
+    let report = output(deck.run("soa", &["--probe", "v(x)", "--limit", "1"]));
+    assert!(report.contains("\"violated\":true"), "{report}");
+    let ledger = output(deck.run("ledger", &["--probe", "v(x)"]));
+    let (_, estimate) = ledger.split_once(" = ").unwrap();
+    let value = estimate.split_whitespace().next().unwrap().parse().unwrap();
+    close(value, 2. * (-0.01_f64).exp(), 1e-5);
+
+    let dc = deck.run("dc", &["--probe", "v(x)"]);
+    let err = String::from_utf8_lossy(&dc.stderr);
+    assert!(!dc.status.success() && dc.stdout.is_empty());
+    assert!(err.contains("test.sp:4:") && err.contains("UIC"), "{err}");
+
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cosim/");
+    let sv = format!("{fixtures}sar.sv");
+    let map = format!("{fixtures}map.json");
+    for (cmd, args) in [
+        ("tranmatch", &["--probe", "v(x)", "--threshold", "1"][..]),
+        (
+            "cosim",
+            &["--sv", &sv, "--top", "sar", "--connect", &map][..],
+        ),
+    ] {
+        let failed = deck.run(cmd, args);
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        assert!(err.contains(cmd) && err.contains("UIC"), "{err}");
+    }
+}
+
+#[test]
+fn uic_restart_binds_mode_names_and_exact_initial_voltages() {
+    let source = "checkpoint
+R1 x 0 1k
+C1 x 0 1n ic=2
+C2 x 0 1n ic=-0
+.meas tran initial find v(x) at=0
+.tran 1n 10n uic";
+    let deck = Deck::new(source);
+    let save = [
+        "--probe",
+        "v(x)",
+        "--save-state",
+        "state",
+        "--save-at",
+        "4e-9",
+    ];
+    let restart = ["--probe", "v(x)", "--restart", "state"];
+    output(deck.run("sim", &save));
+    let resumed = deck.run("sim", &restart);
+    assert!(String::from_utf8_lossy(&resumed.stderr).contains("initial = 1"));
+    assert!(output(resumed).lines().count() > 1);
+    for changed in [
+        source.replace("ic=2", "ic=3"),
+        source.replace("ic=-0", "ic=0"),
+        source.replace("C2", "C3"),
+        source.replace(" uic", ""),
+    ] {
+        deck.write("test.sp", &changed);
+        let failed = deck.run("sim", &restart);
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{changed}"
+        );
+        assert!(
+            err.contains("checkpoint") && err.contains("mismatch"),
+            "{err}"
+        );
+    }
+    // UIC must also be part of the identity without overrides or measures.
+    deck.write("test.sp", "plain\nR1 x 0 1k\nC1 x 0 1n\n.tran 1n 10n");
+    output(deck.run("sim", &save));
+    let failed = deck.run("sim", &[&restart[..], &["--uic"]].concat());
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("checkpoint"));
+}
+
+#[test]
+fn uic_restart_binds_each_override_to_its_resolved_capacitor() {
+    // Keep the solver's ordered terminal pairs and aggregate Q matrix fixed.
+    // The table makes this a non-RLC circuit, where parallel linear stamps
+    // can trade capacitance without changing the solver fingerprint.
+    let source = "checkpoint
+R1 x 0 1k
+R2 y 0 1k
+C1 x 0 1n ic=2
+C2 x 0 2n
+C3 y 0 1n
+C4 x 0 1n
+C5 y 0 TABLE (0 1 2) (300) (0 1n 5n) ic=1
+.model empty C(cj=0)
+C6 x 0 empty l=1u w=1u ic=3
+.tran 1n 10n uic";
+    let deck = Deck::new(source);
+    output(deck.run("sim", &["--save-state", "state", "--save-at", "4e-9"]));
+    let restart = ["--probe", "v(x)", "--restart", "state"];
+    assert!(output(deck.run("sim", &restart)).lines().count() > 1);
+    for changed in [
+        // Move the override to a different node or an identical parallel branch.
+        source
+            .replace("C1 x 0 1n ic=2", "C3 x 0 1n")
+            .replace("C3 y 0 1n", "C1 y 0 1n ic=2"),
+        source
+            .replace("C4 x 0 1n", "C1 x 0 1n ic=2")
+            .replacen("C1 x 0 1n ic=2", "C4 x 0 1n", 1),
+        // A zero-capacitance model has no storage stamp. Only the bound
+        // terminal indices distinguish these changes at the same ordinal.
+        source.replace("C6 x 0", "C6 y 0"),
+        source.replace("C6 x 0", "C6 x y"),
+        source
+            .replace("1n ic=2", "2n ic=2")
+            .replace("C2 x 0 2n", "C2 x 0 1n"),
+        source.replace("ic=1", "ic=1.5"),
+    ] {
+        deck.write("test.sp", &changed);
+        let failed = deck.run("sim", &restart);
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{changed}"
+        );
+        assert!(err.contains("checkpoint startup mismatch"), "{err}");
+    }
+}
+
+#[test]
+fn uic_restart_rejects_untagged_and_name_only_checkpoints() {
+    let source = "checkpoint
+R1 x 0 1k
+C1 x 0 1n ic=2
+.meas tran initial find v(x) at=0
+.tran 1n 10n uic";
+    let deck = Deck::new(source);
+    output(deck.run("sim", &["--save-state", "state", "--save-at", "4e-9"]));
+    let path = deck.0.join("state");
+    let saved = fs::read(&path).unwrap();
+    let start = saved.windows(10).position(|w| w == b"ZAMSSTART2").unwrap();
+    let meas = saved.windows(9).position(|w| w == b"ZAMSMEAS2").unwrap();
+    let measurements = &saved[meas..saved.len() - 8];
+    // Recreate the V1 prefix for C1 without its four new binding words.
+    let mut v1 = saved[start..meas - 4 * 8].to_vec();
+    v1[..10].copy_from_slice(b"ZAMSSTART1");
+    v1.extend(measurements);
+    let dc = source.replace(" ic=2", "").replace(" uic", "");
+    let plain = dc.replace(".meas tran initial find v(x) at=0\n", "");
+    for (netlist, context) in [(source, v1.as_slice()), (&dc, measurements), (&plain, &[])] {
+        // Keep both the context length and the outer XAMSCKP2 checksum valid.
+        let mut image = saved[..start - 8].to_vec();
+        image.extend((context.len() as u64).to_le_bytes());
+        image.extend(context);
+        image.extend(zams_solve::fnv1a(zams_solve::FNV_OFFSET, &image).to_le_bytes());
+        fs::write(&path, image).unwrap();
+        deck.write("test.sp", netlist);
+        let failed = deck.run("sim", &["--probe", "v(x)", "--restart", "state"]);
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        assert!(err.contains("checkpoint startup mismatch"), "{err}");
+    }
+}
+
+#[test]
+fn uic_embedded_spice_inductors_apply_local_m_once_in_instance_scope() {
+    let deck = Deck::new(
+        "reference
+R1 a 0 1k
+R2 b 0 1k
+L1 a 0 1m ic=2m
+L2 b 0 0.5m ic=4m
+.tran 10n 100n uic",
+    );
+    let args = ["--probe", "v(a),v(b)"];
+    let expected = output(deck.run("sim", &args));
+    for options in ["m={copies} ic={copies*1m}", "ic={copies*1m} m={copies}"] {
+        deck.write(
+            "test.scs",
+            &format!(
+                "simulator lang=spectre
+R1 (a 0) resistor r=1k
+R2 (b 0) resistor r=1k
+simulator lang=spice
+.subckt coil p copies=2
+Lcoil p 0 l=2m {options}
+.ends
+X1 a coil
+X2 b coil copies=4
+.tran 10n 100n uic"
+            ),
+        );
+        assert_eq!(output(deck.run_netlist("test.scs", "sim", &args)), expected);
+    }
+}
+
+#[test]
+fn uic_embedded_spice_inductor_evaluates_m_without_ic() {
+    // Local m and the outer instance multiplicity both divide L once.
+    let deck = Deck::new("reference\nI1 0 a 1m\nR1 a 0 1k\nL1 a 0 1m\n.tran 10n 50n uic");
+    deck.write(
+        "test.scs",
+        "simulator lang=spectre
+I1 (0 a) isource dc=1m
+R1 (a 0) resistor r=1k
+simulator lang=spice
+.subckt coil p copies=3
+L1 p 0 4m m={max(copies,1)}
+.ends
+X1 a coil copies=2 m=2
+.tran 10n 50n uic",
+    );
+    let args = ["--probe", "v(a)"];
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "sim", &args)),
+        output(deck.run("sim", &args))
+    );
+}
+
+#[test]
+fn uic_mc_measures_initial_and_final_state_at_one_and_twenty_threads() {
+    let body = "startup
+.param seed={agauss(2,0.1,1)}
+C1 x 0 1n
+.ic v(x)={seed}
+R1 x 0 1k
+L1 y 0 1m ic={-seed/1000}
+R2 y 0 1k
+.meas tran vx find v(x) at=0
+.meas tran il find i(l1) at=0
+.tran 100n 1u 0 10n";
+    let deck = Deck::new(body);
+    let run = |workers, flag| {
+        let mut args = vec![
+            "--analysis",
+            "tran",
+            "--probe",
+            "v(x),i(l1)",
+            "--seed",
+            "7",
+            "--runs",
+            "40",
+            "--threads",
+            workers,
+        ];
+        if flag {
+            args.push("--uic");
+        }
+        output(deck.run("mc", &args))
+    };
+    let serial = run("1", true);
+    assert_eq!(serial, run("20", true));
+    deck.write("test.sp", &format!("{body} UIC"));
+    assert_eq!(serial, run("1", false));
+    assert_eq!(serial, run("20", false));
+    assert_eq!(serial.lines().count(), 41);
+    let mut seeds = Vec::new();
+    for row in serial.lines().skip(1) {
+        let [_, status, end_v, end_i, vx, il]: [&str; 6] =
+            row.split(',').collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(status, "ok", "{row}");
+        let initial: f64 = vx.parse().unwrap();
+        assert!(initial > 1. && initial < 3.);
+        seeds.push(initial);
+        close(il.parse().unwrap(), -initial * 1e-3, 1e-14);
+        close(end_v.parse().unwrap(), initial * (-1f64).exp(), 3e-5);
+        close(
+            end_i.parse().unwrap(),
+            -initial * 1e-3 * (-1f64).exp(),
+            3e-8,
+        );
+    }
+    assert!(seeds.windows(2).any(|w| w[0] != w[1]));
+}
+
+#[test]
+fn uic_spectre_skipdc_and_mixed_control_share_startup_and_locate_conflicts() {
+    let deck = Deck::new(
+        "startup
+C1 x 0 1n ic=2
+L1 y 0 1m ic=-2m
+R1 x 0 1k
+R2 y 0 1k
+.tran 100n 1u uic",
+    );
+    let args = ["--probe", "v(x),i(l1)"];
+    let expected = output(deck.run("sim", &args));
+    let circuit = "simulator lang=spectre
+parameters seed=2
+C1 (x 0) capacitor c=1n ic=seed
+L1 (y 0) inductor l=1m ic=-2m
+R1 (x 0) resistor r=1k
+R2 (y 0) resistor r=1k";
+    let write = |analysis| deck.write("test.scs", &format!("{circuit}\n{analysis}"));
+    let run = |args: &[&str]| deck.run_netlist("test.scs", "sim", args);
+    for analysis in [
+        "tr tran step=100n stop=1u skipdc=YES",
+        "simulator lang=spice\n.control\ntran 100n 1u\n+ uic\n.endc",
+    ] {
+        write(analysis);
+        assert_eq!(output(run(&args)), expected);
+    }
+    write("tr tran step=100n stop=1u skipdc=no");
+    let dc = output(run(&args));
+    assert_eq!(dc.lines().count(), 11);
+    for row in dc.lines().skip(1) {
+        assert!(
+            row.split(',')
+                .skip(1)
+                .all(|x| x.parse::<f64>().unwrap() == 0.),
+            "{row}"
+        );
+    }
+    let failed = run(&["--uic", "--probe", "v(x)"]);
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(
+        error.contains("test.scs:7:") && error.contains("--uic") && error.contains("skipdc=no"),
+        "{error}"
+    );
+    write("tr tran step=100n stop=1u skipdc=maybe");
+    let failed = run(&args);
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(
+        error.contains("test.scs:7:") && error.contains("skipdc"),
+        "{error}"
+    );
+    // Native node ICs pass through the same scoped SPICE assignments.
+    deck.write(
+        "test.scs",
+        &format!(
+            "{}\nic x=seed\ntr tran step=100n stop=1u skipdc=yes",
+            circuit.replace(" ic=seed", "")
+        ),
+    );
+    assert_eq!(output(run(&args)), expected);
+    deck.write(
+        "test.scs",
+        "simulator lang=spectre
+R1 (x 0) resistor r=1k
+R2 (y 0) resistor r=1k
+simulator lang=spice
+C1 x 0 c=1n ic=2
+L1 y 0 l=1m ic=-2m
+simulator lang=spectre
+tr tran step=100n stop=1u skipdc=yes",
+    );
+    assert_eq!(output(run(&args)), expected);
+    let failed = deck.run(
+        "mc",
+        &[
+            "--analysis",
+            "dc",
+            "--uic",
+            "--runs",
+            "1",
+            "--probe",
+            "v(x)",
+        ],
+    );
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("--analysis tran"));
+}
+
+#[test]
 fn startup_diagnostics_keep_warnings_off_stdout_and_errors_out_of_csv() {
     let deck = Deck::new("startup\nR1 out 0 1k\nC1 out 0 1n\n.ic v(out)=1\n.tran 1n 2n");
     let run = || deck.run("sim", &["--probe", "v(out)"]);
@@ -2960,7 +3493,7 @@ fn startup_diagnostics_keep_warnings_off_stdout_and_errors_out_of_csv() {
     assert_eq!(output(seeded), baseline);
 
     for (card, reason) in [
-        (".tran 1n 2n UiC", "unsupported .tran UIC"),
+        (".tran 1n 2n UiC UIC", "duplicate .tran UIC"),
         (".ic v(out)=2\n.tran 1n 2n", "conflicting .ic values"),
     ] {
         deck.write("test.sp", &format!("{body}\n{card}"));
@@ -8542,13 +9075,36 @@ fn spef_bad_records_cannot_leave_a_partial_reduction() {
 }
 
 #[test]
+fn tier3_library_labels_preserve_the_full_code_sweep_at_both_thread_counts() {
+    let d = Deck::new("codes\n.lib corners.lib MOS_TT\nVcode code 0 0\n.dc Vcode 0 255 1\n.end");
+    d.write(
+        "corners.lib",
+        ".lib slow\n.inc absent.inc\n.endl mos_tt\n\
+         .lib 'mos_tt'\nEout out 0 code 0 0.5\n.ENDL 'old label' $ nominal\n",
+    );
+    let run = |threads| output(d.run("dc", &["--probe", "v(out)", "--threads", threads]));
+    let serial = run("1");
+    assert_eq!(serial, run("20"));
+    let mut lines = serial.lines();
+    assert!(lines.next().unwrap().ends_with(",v(out)"));
+    for code in 0..256 {
+        let expected = format!("{code},{}", f64::from(code) / 2.);
+        assert_eq!(lines.next(), Some(expected.as_str()));
+    }
+    assert_eq!(lines.next(), None);
+}
+
+#[test]
 fn library_corner_errors_identify_the_physical_card_before_solving() {
     let d = Deck::new("corner\n.lib 'cornerMOSlv.lib' \"mos_tt\" $ select\nV1 dq 0 1\n.end");
     for (library, diagnostic) in [
         (
-            ".lib mos_tt\r\n.endl mos_ss $ stale",
-            ":2: .endl mos_ss does not match mos_tt",
+            ".lib mos_tt\r\n.param r=1",
+            ":1: unclosed .lib section mos_tt",
         ),
+        (".lib mos_tt\n.endl tt\n.endl mos_tt", ":3: unmatched .endl"),
+        (".lib mos_tt\n.endl ''", ":2: invalid .lib section"),
+        (".lib mos_tt\n.endl tt extra", ":2: invalid .lib section"),
         (
             ".lib mos_tt\n.endl\n.lib MOS_TT $ duplicate\n.endl",
             ":3: duplicate .lib section",

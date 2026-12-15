@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- **Full Open-PDK Subsystem Verification (`docs/subsystems.md`)**: Added SHA-256-sealed simulation-to-simulation verification (`4/4` cases passing vs `ngspice-47` KLU with `0 ULP` `1T == 20T` determinism, not measured silicon) across two unmodified open PDKs:
+  - **SkyWater SKY130 11-bit SAR ADC (`b01_sar`)**: 4 conversions (`1093..1487`, `0 LSB` code error, `17.66 ps` DV edge delta).
+  - **IHP SG13G2 8-bit Video DAC (`b02_s1_dac_dc`, `b02_s1_dac_carry`)**: Full 256-code DC sweep (`0.112 nV` max code error, `2.32e-7 LSB` INL delta, `3.61e-7 LSB` DNL delta) and `127→128` major-carry transient (`0.605 mV` max metric delta).
+  - **IHP SG13G2 SSTL-2 DDR-PHY (`b03_sstl2_eye`)**: Full 64-UI (`340 ns`) eye (`47.7 nV` center error, `7.67 fs` eye-width delta, `52.1 fs` crossing delta).
+- **CLI `.tran ... UIC` Wire-Up**: Enabled `.tran ... UIC` in `zams sim` across SPICE and Spectre front ends with capacitor/inductor `ic=` charge conservation, strict fail-closed checkpoint state binding, and explicit diagnostics for unsupported analyses.
+- **Re-Sealed Public Benchmark Provenance**: Re-sealed `docs/status.{md,json,sha256}` and `docs/timings.json` on `v0.5.0` with explicit release version, date, compiler, and host provenance (`40/40` foundry circuits `1.40×–5.48×` faster than `ngspice-47` KLU within `≤ 0.0182 mV`; `41/41` vs `VACASK 0.3.4` within `≤ 0.0309 mV`, `11/41` faster; `5/5` adjoint `*match` `542×–1,308×` faster vs `4,096–65,536`-trial Monte Carlo; `60/60` `0 ULP`).
+- **Release & Report Tooling**: Added deterministic SHA-256-sealed subsystem report generation (`scripts/generate_subsystems_report.py`), isolated SKY130 `.spiceinit` handling in `scripts/run_tier3_bench.py`, and fail-closed `docs-only` fast-path checks in `scripts/export_public.sh` and Public CI.
+
+### Performance
+- **Large-Scale Elaboration, Solver, PEX & Waveform Speedups**:
+  - Markowitz minimum-degree pivoting for large rectangular jump systems (`linear::constrained_solution`), avoiding dense natural-order fill-in on high-degree hub nodes.
+  - Large-OSDI DC solver acceleration: recursive OSDI-enabled DC leaf peeling, passive access-KCL retry, large-deck SCC skip, `RankPolicy::NonlinearNewton` for asymmetric MOSFET blocks, and improved Gmin continuation stepping.
+  - Cleanroom throughput upgrades across scoped netlist elaboration, OSDI 2-phase dispatch, `XWF2`/LZ4 codec & slab buffers, TICER flat rows, SPEF/DSPF zero-`unsafe` interning, adjoint LU pooling, HB/Floquet/PAC/PSTB/LTI scratch reuse, and `EvalScratch` — with zero new production `unsafe` code and `0 ULP` `{1, 20}`-thread determinism.
+
+### Fixed
+- **Numerical & Front-End Correctness**: Fixed bounded IEEE-754 cancellation roundoff with stiff-island compensated net KCL conservation in `dc::dc_converged`, lazy unreduction of `dc_leaves`/`dc_contacts` during residual checks, Markowitz ghost-row retirement while preserving `2ε` unit differences near `2^50`, subcircuit formal port shadowing over `.GLOBAL` in template replay, `.endl` label compatibility, Spectre embedded inductor `ic=`, VAMS `$simparam`/`$mfactor` checks, and strict fail-closed rejection of untagged legacy checkpoints.
+
 ## [0.4.3] - 2026-12-15
 
 ### Added

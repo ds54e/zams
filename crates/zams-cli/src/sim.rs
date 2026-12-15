@@ -14,6 +14,7 @@ use zams_solve::{voltage, Simulator, TralConfig};
 use zams_vams::typed::Capabilities;
 
 const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE)|i(BRANCH)'] [OPTIONS]
+Alias: zams tran
 Run the deck's .tran and write samples at each print interval and tstop.
 .step [param] NAME list VALUES or START STOP INCREMENT and .temp VALUES select
 independent runs. Use .step LIN, DEC or OCT to select a grid.
@@ -24,6 +25,8 @@ Sweep axes precede time in waveform columns and label each JSON run.
 .four FREQ PROBE ... reports harmonics 0 through 9 and THD over the final period.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
 With .option savecurrents, omitting --probe selects all available named branch currents.
+  --uic                Skip DC initialization, as with .tran ... UIC or Spectre skipdc=yes.
+                       Start from .ic and C/L ic= values, with unassigned storage at zero.
   --wave-out FILE      Write binary samples (default: compressed indexed XWF2)
   --wave-grid print|accepted   Record print samples (default) or initial bias and accepted endpoints
                        Both grids retain the two limits of delayed AM and SFFM jumps
@@ -105,6 +108,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         &[
             "--netlist",
             "--probe",
+            "--uic",
             "--wave-out",
             "--wave-format",
             "--wave-grid",
@@ -266,8 +270,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         None
     };
     let mut recording = None;
-    let mut csv = (json != Some("-") && destination.is_none()).then_some(&mut result);
-    let mut csv_line = String::new();
+    let mut csv =
+        (json != Some("-") && destination.is_none()).then(|| TransientCsv::new(&mut result));
+    let mut coordinate_json = String::new();
     let mut reports = Vec::new();
     let cache = crate::deck::ModelCache::default();
     for point in 0..plan.template.point_count() {
@@ -320,13 +325,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .iter()
             .map(|k| deck.coordinates.get(k).copied().unwrap_or(f64::NAN))
             .collect();
-        let coordinate_json = axes
-            .iter()
-            .zip(&coords)
-            .filter(|(_, v)| v.is_finite())
-            .map(|(k, v)| format!("{}:{v:e}", crate::quoted(k)))
-            .collect::<Vec<_>>()
-            .join(",");
+        coordinate_json.clear();
+        for (key, value) in axes.iter().zip(&coords).filter(|(_, v)| v.is_finite()) {
+            if !coordinate_json.is_empty() {
+                coordinate_json.push(',');
+            }
+            zams_cli::append_json_string(&mut coordinate_json, key);
+            write!(coordinate_json, ":{value:e}")?;
+        }
         if !axes.is_empty() {
             eprintln!("sweep {point} {{{coordinate_json}}}");
         }
@@ -384,7 +390,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 let (sim, context) = deck.restart(circuit, config, Path::new(path))?;
                 Ok((sim, Some(context)))
             } else {
-                Ok((resistances.start(circuit, config, vec![])?, None))
+                Ok((start_transient(&deck, circuit, config, &resistances)?, None))
             }
         })?;
         let mut measurements = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
@@ -403,6 +409,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         }
         let mut pending = checkpoint::Pending::new(
+            &deck,
             checkpoint.as_deref(),
             flags.get("--save-at").map(String::as_str),
             sim.time,
@@ -455,14 +462,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         }
         if let Some(csv) = &mut csv {
-            if point == 0 {
-                writeln!(csv, "{}", labels.join(","))?;
-            }
-            // Sweep coordinates are identical for every sample in this run.
-            csv_line.clear();
-            append_csv_fields(&mut csv_line, &coords);
+            csv.start_run(&labels, &coords)?;
         }
-        let prefix_len = csv_line.len();
         let mut drive_inputs = Vec::new();
         let laws: Vec<_> = nodes.iter().map(|node| drives.get(node)).collect();
         let mut row = vec![0.; labels.len()];
@@ -495,10 +496,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 }
             }
             if let Some(csv) = &mut csv {
-                csv_line.truncate(prefix_len);
-                append_csv_fields(&mut csv_line, &row[coords.len()..]);
-                csv_line.push('\n');
-                csv.write_all(csv_line.as_bytes())?;
+                csv.sample(&row[coords.len()..])?;
             }
             if let Some((writer, _, _)) = &mut recording {
                 writer.row(row)?;
@@ -776,7 +774,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
     }
     if let Some(csv) = csv {
-        csv.flush()?;
+        csv.out.flush()?;
     }
     if let Some((writer, stage, path)) = recording {
         writer.finish()?;
@@ -804,6 +802,50 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct TransientCsv<W> {
+    out: W,
+    line: String,
+    prefix_len: usize,
+    wrote_header: bool,
+}
+
+impl<W: Write> TransientCsv<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            line: String::new(),
+            prefix_len: 0,
+            wrote_header: false,
+        }
+    }
+
+    fn start_run(&mut self, labels: &[String], coords: &[f64]) -> io::Result<()> {
+        if !self.wrote_header {
+            // Sim has always emitted the labels verbatim, including commas.
+            for (i, label) in labels.iter().enumerate() {
+                if i != 0 {
+                    self.out.write_all(b",")?;
+                }
+                self.out.write_all(label.as_bytes())?;
+            }
+            self.out.write_all(b"\n")?;
+            self.wrote_header = true;
+        }
+        // Sweep coordinates are identical for every sample in this run.
+        self.line.clear();
+        append_csv_fields(&mut self.line, coords);
+        self.prefix_len = self.line.len();
+        Ok(())
+    }
+
+    fn sample(&mut self, values: &[f64]) -> io::Result<()> {
+        self.line.truncate(self.prefix_len);
+        append_csv_fields(&mut self.line, values);
+        self.line.push('\n');
+        self.out.write_all(self.line.as_bytes())
+    }
 }
 
 fn append_csv_fields(line: &mut String, values: &[f64]) {
@@ -863,6 +905,23 @@ pub(super) enum Landing {
     ModulationJump,
 }
 
+pub(super) fn start_transient(
+    deck: &LoadedDeck,
+    circuit: zams_solve::Circuit,
+    config: zams_solve::Config,
+    resistances: &crate::devices::resistance::Resistances,
+) -> Result<Simulator> {
+    if !deck.uic {
+        return resistances.start(circuit, config, vec![]);
+    }
+
+    // The circuit includes the per-element charge overrides. Project once,
+    // before initializing hysteretic switches and transient histories.
+    let sim = Simulator::new(circuit, config, vec![], false)?;
+    resistances.check(sim.time, &sim.x)?;
+    Ok(sim)
+}
+
 pub(super) fn prepare_transient(
     sim: &mut Simulator,
     deck: &LoadedDeck,
@@ -871,7 +930,7 @@ pub(super) fn prepare_transient(
     // The initial measurement and accepted-grid row retain the clamped DC
     // bias. Release at fixed charge and flux before constructing the first
     // dense step or taking the Fourier replay snapshot at t=0+.
-    if sim.time == 0. && !deck.ic.is_empty() {
+    if sim.time == 0. && !deck.uic && !deck.ic.is_empty() {
         sim.jump()?;
         resistances.check(sim.time, &sim.x)?;
     }
@@ -979,6 +1038,7 @@ fn ng_waveform(
             ".step"
                 | ".temp"
                 | ".tran"
+                | "tran"
                 | ".dc"
                 | ".tf"
                 | ".op"
@@ -1110,9 +1170,10 @@ fn ng_waveform(
         writeln!(body, "pre_osdi ./{name}")?;
     }
     let max = config.max_step;
+    let startup = if deck.uic { " uic" } else { "" };
     writeln!(
         body,
-        "set numdgt=17\nset wr_singlescale\ntran {dt:e} {stop:e} 0 {max:e}\nwrdata wave.dat {probe}\nquit\n.endc\n.end"
+        "set numdgt=17\nset wr_singlescale\ntran {dt:e} {stop:e} 0 {max:e}{startup}\nwrdata wave.dat {probe}\nquit\n.endc\n.end"
     )?;
     fs::write(scratch.0.join("verify.sp"), body)?;
     let binary = ngspice_binary(osdi_dir)?;
@@ -1204,6 +1265,36 @@ impl<R: BufRead> Reference<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_csv_bytes() -> io::Result<()> {
+        let mut csv = TransientCsv::new(Vec::new());
+        csv.start_run(&["time_s", "v(a,b)"].map(String::from), &[])?;
+        csv.sample(&[0., -0.])?;
+        csv.sample(&[0.25, 0.])?;
+        assert_eq!(
+            csv.out,
+            b"time_s,v(a,b)\n\
+              0.00000000000000000e0,-0.00000000000000000e0\n\
+              2.50000000000000000e-1,0.00000000000000000e0\n"
+        );
+
+        let mut csv = TransientCsv::new(Vec::new());
+        let labels = ["step", "temp", "time_s", "i(src)"].map(String::from);
+        csv.start_run(&labels, &[-0., f64::NAN])?;
+        csv.sample(&[0., 1.])?;
+        csv.sample(&[1., -0.])?;
+        csv.start_run(&labels, &[0., 25.])?;
+        csv.sample(&[0., 0.])?;
+        assert_eq!(
+            csv.out,
+            b"step,temp,time_s,i(src)\n\
+              -0.00000000000000000e0,,0.00000000000000000e0,1.00000000000000000e0\n\
+              -0.00000000000000000e0,,1.00000000000000000e0,-0.00000000000000000e0\n\
+              0.00000000000000000e0,2.50000000000000000e1,0.00000000000000000e0,0.00000000000000000e0\n"
+        );
+        Ok(())
+    }
 
     #[test]
     fn transient_csv_reuses_sweep_prefix_and_preserves_missing_coordinates() {

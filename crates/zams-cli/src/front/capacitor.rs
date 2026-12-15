@@ -14,24 +14,6 @@ pub(super) struct Geometry {
     ic: Option<f64>,
 }
 
-pub(super) fn initial_voltage(
-    text: &mut String,
-    ic: Option<f64>,
-    reference: bool,
-    name: &str,
-) -> Result<()> {
-    if let Some(ic) = ic {
-        if reference {
-            write!(text, " ic={ic:e}")?;
-        } else {
-            eprintln!(
-                "{name}: capacitor ic={ic:e} is unused with DC operating-point initialization"
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn model_field(field: &str) -> Result<&str> {
     Ok(match field {
         "cox" => "cj",
@@ -49,6 +31,7 @@ impl Geometry {
         model: &Env,
         instance: &Env,
         multiplier: f64,
+        ic: Option<f64>,
     ) -> Result<Self> {
         let length = *instance.get("l").unwrap_or(&0.);
         let width = instance.get("w").copied();
@@ -72,7 +55,7 @@ impl Geometry {
             width,
             cj,
             cjsw,
-            ic: instance.get("ic").copied(),
+            ic,
             multiplier,
         })
     }
@@ -94,7 +77,6 @@ impl Geometry {
         if !c.is_finite() || c < 0. {
             return Err(located(line, "invalid model capacitance").into());
         }
-        let name = cmd.to_owned();
         if c == 0. {
             // The native model-backed C keeps the terminals and sensitivity
             // index for an open circuit without adding a charge stamp.
@@ -102,6 +84,9 @@ impl Geometry {
         } else {
             write!(line.text, " {c:e}")?;
         }
-        initial_voltage(&mut line.text, self.ic, reference, &name)
+        if let Some(ic) = self.ic.filter(|_| reference) {
+            write!(line.text, " ic={ic:e}")?;
+        }
+        Ok(())
     }
 }

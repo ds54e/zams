@@ -1,4 +1,4 @@
-//! Check selected startup directives before duplicate node assignments are lost.
+//! Bind initial conditions on selected devices and check startup directives.
 use super::*;
 
 pub(super) fn has_uic(args: &str) -> bool {
@@ -10,6 +10,171 @@ pub(crate) fn startup_directive(cmd: &str, args: &str) -> bool {
         || cmd.eq_ignore_ascii_case(".nodeset")
         || ((cmd.eq_ignore_ascii_case(".tran") || cmd.eq_ignore_ascii_case("tran"))
             && has_uic(args))
+}
+
+// The direct SPICE reader also needs the instance scope to evaluate IC.
+// Leave syntax checks to the selected card, including unbalanced groups.
+pub(crate) fn has_inline_ic(cmd: &str, args: &str) -> bool {
+    cmd.starts_with(['c', 'C', 'l', 'L'])
+        && args.match_indices('=').any(|(i, _)| {
+            args[..i]
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|key| key.eq_ignore_ascii_case("ic"))
+        })
+}
+
+// Split off the whole expression before binding either a scalar or a model.
+// Grouped expressions stay intact, including comparisons and function calls.
+pub(crate) fn passive_fields<'a>(
+    cmd: &str,
+    args: &'a str,
+) -> Result<(Vec<&'a str>, Option<String>)> {
+    let mut fields = tokens(args).map_err(|e| {
+        if has_inline_ic(cmd, args) {
+            format!("{cmd}: invalid ic assignment: {e}")
+        } else {
+            e.to_string()
+        }
+    })?;
+    if !cmd.starts_with(['c', 'C', 'l', 'L']) {
+        return Ok((fields, None));
+    }
+    let mut assignments = fields
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[1] == "=");
+    let Some((i, _)) = assignments.find(|(_, pair)| pair[0].eq_ignore_ascii_case("ic")) else {
+        return Ok((fields, None));
+    };
+    let mut end = fields.len();
+    for (j, pair) in assignments {
+        if pair[0].eq_ignore_ascii_case("ic") {
+            return Err(format!("{cmd}: duplicate ic assignment").into());
+        }
+        end = end.min(j);
+    }
+    if fields.get(i + 2) == Some(&"=") {
+        return Err(format!("{cmd}: unexpected '=' in ic value").into());
+    }
+    if end <= i + 2 {
+        return Err(format!("{cmd}: missing ic value").into());
+    }
+    let rhs = fields[i + 2..end].join(" ");
+    fields.drain(i..end);
+    Ok((fields, Some(rhs)))
+}
+
+pub(super) fn inline_value(rhs: &str, scope: &Scope, key: DrawKey) -> Result<f64> {
+    let expr = scope.expressions.parse(rhs, key.named("ic"))?;
+    eval_constant(expr, rhs, &mut |name| {
+        // The expression lexer treats NaN and infinity as identifiers.
+        // A declared parameter of the same name still takes precedence.
+        if matches!(name, "nan" | "inf" | "infinity") && !scope.env.contains_key(name) {
+            return Err(format!("non-finite value {name}").into());
+        }
+        lookup(&scope.env, name)
+    })
+}
+
+// Keep the startup choice with the selected numeric window. Only an
+// explicit Spectre skipdc=no rules out --uic on an otherwise ordinary run.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Default,
+    Dc,
+    Uic,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Startup {
+    option: Option<(Mode, Option<SourceLine>)>,
+    pub capacitors: Env,
+}
+
+impl Startup {
+    fn select(&mut self, mode: Mode, source: Option<&SourceLine>) -> Result<()> {
+        if let Some((previous, first)) = &self.option {
+            if (*previous == Mode::Uic) != (mode == Mode::Uic) {
+                let mut reason = "conflicting transient startup options (UIC/skipdc)".to_owned();
+                if let Some(first) = first {
+                    write!(reason, " (first at {first})")?;
+                }
+                return Err(reason.into());
+            }
+            if mode == Mode::Default || *previous == mode {
+                return Ok(());
+            }
+        }
+        self.option = Some((mode, source.cloned()));
+        Ok(())
+    }
+
+    pub fn spectre(&mut self, skipdc: Option<&str>, source: &SourceLine) -> Result<()> {
+        let mode = match skipdc.map(str::to_ascii_lowercase).as_deref() {
+            None => Mode::Default,
+            Some("yes" | "1" | "on") => Mode::Uic,
+            Some("no" | "0" | "off") => Mode::Dc,
+            Some(value) => return Err(format!("skipdc requires yes or no, got {value}").into()),
+        };
+        self.select(mode, Some(source))
+    }
+
+    pub fn spice<'s>(&mut self, args: &'s str, source: Option<&SourceLine>) -> Result<&'s str> {
+        let fields = comma_fields(args)?;
+        let mut keywords = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.eq_ignore_ascii_case("uic"));
+        let Some((i, keyword)) = keywords.next() else {
+            self.select(Mode::Default, source)?;
+            return Ok(args);
+        };
+        if keywords.next().is_some() {
+            return Err("duplicate .tran UIC".into());
+        }
+        if i < 2 || i + 1 != fields.len() {
+            return Err("expected .tran TSTEP TSTOP [TSTART [TMAX]] [UIC]".into());
+        }
+        self.select(Mode::Uic, source)?;
+        let separator = |c: char| c == ',' || c.is_whitespace();
+        Ok(args
+            .trim_end_matches(separator)
+            .strip_suffix(keyword)
+            .ok_or("expected trailing .tran UIC")?
+            .trim_end_matches(separator))
+    }
+
+    pub fn resolve(&self, flags: &BTreeMap<String, String>, transient: bool) -> Result<bool> {
+        let flag = flags.contains_key("--uic");
+        let (mode, origin) = self
+            .option
+            .as_ref()
+            .map_or((Mode::Default, None), |(mode, line)| (*mode, line.as_ref()));
+        if mode == Mode::Dc && flag {
+            return Err(located_at(origin, "--uic conflicts with Spectre skipdc=no").into());
+        }
+        let uic = flag || mode == Mode::Uic;
+        if uic && !transient {
+            return Err(located_at(
+                origin,
+                "this analysis does not support .tran UIC or Spectre skipdc=yes",
+            )
+            .into());
+        }
+        // ngspice's first UIC sample is at positive time. A fresh accepted
+        // recording includes t=0 and verification must cover every row.
+        if uic
+            && flags.contains_key("--verify-ngspice")
+            && flags
+                .get("--wave-grid")
+                .is_some_and(|grid| grid == "accepted")
+            && !flags.contains_key("--restart")
+        {
+            return Err(located_at(origin, "--verify-ngspice cannot verify --wave-grid accepted at t=0 with UIC, use --wave-grid print").into());
+        }
+        Ok(uic)
+    }
 }
 
 fn valid_node(node: &str) -> bool {
@@ -57,7 +222,7 @@ fn value_end(fields: &[&str]) -> usize {
 pub(super) fn assignments(
     cmd: &str,
     args: &str,
-    env: &Env,
+    env: &ScopedEnv,
     key: DrawKey,
     mut visit: impl FnMut(&str, f64) -> Result<()>,
 ) -> Result<()> {
@@ -237,17 +402,169 @@ mod tests {
     }
 
     #[test]
+    fn inline_ic_binds_per_element_in_the_instance_scope() -> Result<()> {
+        let input = cards(
+            ".model plate C(cj=1)
+.param bias=7
+.subckt cell p params: bias=1
+Cs p 0 C=1n iC = {max(BIAS, 0) + 0.25} m=2
+cM p 0 plate l=1 Ic= '-Bias / 2' w=1
+Ls p 0 1m m=2 IC = -bias * 1m
+.ends
+X1 a cell BIAS=2
+X2 b cell
+Czero a 0 1n ic=-0
+Cplain b 0 1n
+lTop a 0 L=1u iC=3m",
+        );
+        let template = Template::new(&input, 0)?;
+        let (deck, .., startup) = template.elaborate(0, &mut BTreeSet::new())?;
+        assert_eq!(startup.capacitors.len(), 5);
+        assert_eq!(startup.capacitors["x1.cs"], 2.25);
+        assert_eq!(startup.capacitors["x2.cs"], 1.25);
+        assert_eq!(startup.capacitors["x1.cm"], -1.);
+        assert_eq!(startup.capacitors["x2.cm"], -0.5);
+        assert_eq!(startup.capacitors["czero"].to_bits(), (-0.0_f64).to_bits());
+        for deck in [deck, parse_spice_cards(&input)?] {
+            let circuit = unsafe { deck.build_circuit()? };
+            for (branch, expected) in [("x1.ls", -0.002), ("x2.ls", -0.001), ("ltop", 0.003)] {
+                assert_eq!(
+                    circuit.initial()[circuit.branch(branch).unwrap().0],
+                    expected
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_inline_error(option: &str, reason: &str) {
+        for (name, value) in [("C1", "1n"), ("L1", "1m"), ("Cm", "plate l=1 w=1")] {
+            let src = format!(".model plate C(cj=1)\n{name} p 0 {value} {option}");
+            for result in [elaborate(&src), parse_spice_cards(&cards(&src))] {
+                let err = result.unwrap_err().to_string();
+                assert!(err.starts_with("init.sp:3: "), "{src}: {err}");
+                assert!(err.contains(&name.to_ascii_lowercase()), "{src}: {err}");
+                assert!(err.contains("ic") && err.contains(reason), "{src}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_ic_rejects_duplicate_assignments_even_when_equal() {
+        for option in ["ic=1 IC=1", "Ic={1 + 2} m=2 iC = -3", "ic=1 IC={missing}"] {
+            check_inline_error(option, "duplicate");
+        }
+    }
+
+    #[test]
+    fn inline_ic_locates_bad_syntax_and_unbound_expressions() {
+        for (option, reason) in [
+            ("IC =", "missing"),
+            ("ic= m=2", "missing"),
+            ("ic= =2", "unexpected"),
+            ("ic={}", "expected expression"),
+            ("ic={1 + }", "expected expression"),
+            ("ic={1 + 2", "unclosed expression"),
+            ("ic=1}", "unmatched expression"),
+            ("ic=1 extra", "unexpected expression"),
+            ("ic={missing + 1}", "undefined parameter missing"),
+            ("ic={V(p)}", "constant expression"),
+        ] {
+            check_inline_error(option, reason);
+        }
+    }
+
+    #[test]
+    fn inline_ic_locates_non_finite_literals_and_results() {
+        for rhs in [
+            "NaN",
+            "-iNF",
+            "{+Infinity}",
+            "1e999",
+            "{1/0}",
+            "{0/0}",
+            "{1e308 * 10}",
+        ] {
+            check_inline_error(&format!("iC={rhs}"), "non-finite");
+        }
+    }
+
+    #[test]
+    fn inline_ic_distinguishes_parameter_names_and_inactive_cards() -> Result<()> {
+        let input = cards(
+            ".param ic=2 inf=3
+.if 0
+Cbad p 0 1n ic=Nan IC=2
+Lbad p 0 1m ic=
+.endif
+C1 ic 0 1n Ic = ic == 2 ? inf : 0
+L1 p 0 1m ic={-IC * 1m}",
+        );
+        let (deck, .., startup) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
+        assert_eq!(startup.capacitors["c1"], 3.);
+        let circuit = unsafe { deck.build_circuit()? };
+        assert_eq!(circuit.initial()[circuit.branch("l1").unwrap().0], -0.002);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_ic_in_embedded_spice_keeps_expressions_and_card_locations() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("initial.scs");
+        let run = |body: &str| -> Result<ParsedDeck> {
+            std::fs::write(
+                &path,
+                format!(
+                    "simulator lang=spectre
+parameters bias=2
+R1 (p 0) resistor r=1k
+simulator lang=spice
+{body}
+.tran 1n 2n uic"
+                ),
+            )?;
+            let input = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
+            Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())
+        };
+        let (deck, .., startup) = run("C1 p 0 c=1n Ic = BIAS + 1\nL1 q 0 l=1m iC={-bias * 1m}")?;
+        assert_eq!(startup.capacitors["c1"], 3.);
+        let circuit = unsafe { deck.build_circuit()? };
+        assert_eq!(circuit.initial()[circuit.branch("l1").unwrap().0], -0.002);
+        for device in ["C1 p 0 1n", "L1 q 0 1m"] {
+            for (option, reason) in [
+                ("ic=1 IC=2", "duplicate ic"),
+                ("ic=", "missing ic"),
+                ("ic={1e308 * 10}", "non-finite"),
+            ] {
+                let err = run(&format!("{device} {option}"))
+                    .err()
+                    .expect("invalid ic")
+                    .to_string();
+                assert!(
+                    err.contains("initial.scs:5:") && err.contains(reason),
+                    "{err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn uic_is_a_located_error_on_selected_transient_cards() -> Result<()> {
-        for card in [
-            ".TRAN 1n 4n UiC",
-            "tran 1n 4n 0 1n, UIC",
-            ".tran 1n 4n uic uic",
+        for card in [".TRAN 1n 4n UiC", "tran 1n 4n 0 1n, UIC"] {
+            let src = format!("R1 out 0 1k\n{card}");
+            for deck in [elaborate(&src)?, parse_spice_cards(&cards(&src))?] {
+                assert_eq!(deck.tran, Some((1e-9, 4e-9)));
+            }
+        }
+        for (card, reason) in [
+            (".tran 1n 4n uic uic", "duplicate .tran UIC"),
+            (".tran 1n uic 4n", "expected .tran"),
         ] {
             let src = format!("R1 out 0 1k\n{card}");
-            let expected =
-                "init.sp:3: unsupported .tran UIC: Zams requires DC operating-point initialization";
             for result in [elaborate(&src), parse_spice_cards(&cards(&src))] {
-                assert_eq!(result.unwrap_err().to_string(), expected);
+                let err = result.unwrap_err().to_string();
+                assert!(err.starts_with(&format!("init.sp:3: {reason}")), "{err}");
             }
         }
         let deck =
@@ -270,8 +587,8 @@ mod tests {
             let line = header.lines().count() + 3;
             for (body, reason) in [
                 (
-                    ".control\ntran 1n 2n\n+ UIC ; comment\n.endc",
-                    "unsupported .tran UIC",
+                    ".control\ntran 1n 2n uic\n+ UIC ; comment\n.endc",
+                    "duplicate .tran UIC",
                 ),
                 (".ic V(x)=1\n.ic v(X)=0", "conflicting .ic values for V(x)"),
                 (
@@ -280,9 +597,8 @@ mod tests {
                 ),
             ] {
                 std::fs::write(&path, format!("{header}\nR1 x 0 1k\n{body}\n.end"))?;
-                let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
-                let err = Template::new(&cards, 0)?
-                    .elaborate(0, &mut BTreeSet::new())
+                let err = Cards::load_for_analysis(&path, false, Some("tran"), false, None)
+                    .and_then(|cards| Template::new(&cards, 0)?.elaborate(0, &mut BTreeSet::new()))
                     .err()
                     .expect("invalid startup")
                     .to_string();

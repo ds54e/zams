@@ -63,8 +63,15 @@ fn binary_calls(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_
     })
 }
 
+// Lower the entire L card in the lexical instance. The native reader
+// scales both L and IC for a trailing m=, whereas a local SPICE m=
+// divides L and leaves the declared aggregate branch current intact.
+pub(super) fn spice_inductor(line: &Line) -> bool {
+    line.spice && line.text.starts_with(['l', 'L']) && line.text.contains('=')
+}
+
 pub(super) fn needs_binding(line: &Line) -> bool {
-    !line.spice && binary_calls(&line.text).next().is_some()
+    spice_inductor(line) || (!line.spice && binary_calls(&line.text).next().is_some())
 }
 
 pub(crate) struct Layout {
@@ -116,11 +123,12 @@ impl Hierarchy {
             let text = if line.spice {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
-                } else if [
-                    ".subckt", ".ends", ".param", ".if", ".elseif", ".else", ".endif",
-                ]
-                .iter()
-                .any(|k| cmd.eq_ignore_ascii_case(k))
+                } else if (selected.is_none() && spice_inductor(line))
+                    || [
+                        ".subckt", ".ends", ".param", ".if", ".elseif", ".else", ".endif",
+                    ]
+                    .iter()
+                    .any(|k| cmd.eq_ignore_ascii_case(k))
                 {
                     line.text.clone()
                 } else {
@@ -216,7 +224,7 @@ impl Hierarchy {
     pub(crate) fn bind_card(
         &self,
         index: usize,
-        env: &BTreeMap<String, f64>,
+        env: &impl front::ParameterLookup,
         path: &str,
     ) -> Result<String> {
         let line = self.card(index)?;

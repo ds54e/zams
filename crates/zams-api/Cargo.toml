@@ -1,6 +1,6 @@
 [package]
 repository.workspace = true
 name = "zams-api"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"

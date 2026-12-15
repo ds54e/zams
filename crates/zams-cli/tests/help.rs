@@ -120,6 +120,7 @@ fn every_advertised_command_handles_help_and_invalid_arguments() {
         let usage = success(&[name, "--help"]);
         assert_eq!(usage, success(&[name, "-h"]), "{name}");
         let canonical = match name {
+            "tran" => "sim",
             "synthesize" => "dbeta",
             "symbolic-x" => "forall",
             _ => name,

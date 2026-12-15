@@ -2,7 +2,6 @@
 //! directly on the closed MNA system. The unexcited mode sees a short, even
 //! when imbalance converts part of the injected signal to that mode.
 use super::*;
-use std::fmt::Write as _;
 use zams_solve::{Complex64 as Z, Source};
 
 pub(super) fn run(
@@ -128,16 +127,19 @@ pub(super) fn run(
         }
         let hz = point.frequency_hz;
         let conversion = point.extra;
-        let mut row = hz.to_string();
-        for (mode, trace) in traces.iter_mut().enumerate() {
-            let fields = trace.fields(hz, point.gains[mode], table.json)?;
-            write!(row, ",{fields}")?;
-            if conversion[mode] > worst.0 {
-                worst = (conversion[mode], hz, ["DM to CM", "CM to DM"][mode]);
+        let dm = traces[0].sample(hz, point.gains[0])?;
+        let cm = traces[1].sample(hz, point.gains[1])?;
+        for (value, label) in conversion.into_iter().zip(["DM to CM", "CM to DM"]) {
+            if value > worst.0 {
+                worst = (value, hz, label);
             }
         }
-        write!(row, ",{},{}", conversion[0], conversion[1])?;
-        table.row(&row);
+        table.numeric_row(
+            std::iter::once(Some(hz))
+                .chain(dm)
+                .chain(cm)
+                .chain(conversion.map(Some)),
+        );
         Ok(())
     })?;
     if worst.0 > 0.1 {

@@ -1,4 +1,5 @@
 //! DC continuation and frequency-domain small-signal analysis.
+use super::dc::DcScratch;
 use super::{inject, voltage, Analysis, Circuit, DcTerms, Equation, EvalMode, Node};
 use crate::linear::Backend;
 use crate::sparse_lu::SparseLuBackend;
@@ -457,6 +458,7 @@ impl Circuit {
         seed: Option<&[f64]>,
         backend: &Backend,
         mut terms: DcTerms,
+        scratch: &mut DcScratch,
     ) -> Result<Vec<f64>> {
         // Try one direct solve before continuation. An overshoot must not
         // change the limiter history used by the last accepted bias.
@@ -466,7 +468,7 @@ impl Circuit {
         };
         let mut x = match predicted {
             Some(x) => x,
-            None => self.dc_op_with_terms(0., guess, backend, terms)?,
+            None => self.dc_op_with_scratch(0., guess, backend, terms, scratch)?,
         };
         if self.switches.is_empty() {
             return Ok(x);
@@ -476,7 +478,9 @@ impl Circuit {
             if !self.update_switches(&x) {
                 return Ok(x);
             }
-            x = self.dc_op_with_terms(0., &x, backend, terms)?;
+            let next = self.dc_op_with_scratch(0., &x, backend, terms, scratch)?;
+            self.recycle_solution(x);
+            x = next;
         }
         Err(error("DC sweep switch state did not settle"))
     }
@@ -501,7 +505,11 @@ impl Circuit {
         }
         self.with_sweep_state(|circuit| {
             let mut points = Vec::<DcPoint>::new();
+            points
+                .try_reserve_exact(values.len())
+                .map_err(|_| error("sweep exceeds available storage"))?;
             let mut predictor = DcPredictor::default();
+            let mut scratch = DcScratch::new();
             for &value in values {
                 let guess = points
                     .last()
@@ -514,7 +522,7 @@ impl Circuit {
                     ..DcTerms::CLEAN
                 };
                 let x = circuit
-                    .sweep_bias(guess, seed, backend, terms)
+                    .sweep_bias(guess, seed, backend, terms, &mut scratch)
                     .map_err(|e| error(format!("DC sweep {name}={value}: {e}")))?;
                 points.push(DcPoint { value, x });
             }
@@ -546,12 +554,21 @@ impl Circuit {
         let rows = outer.values()?;
         self.with_sweep_state(|c| {
             let mut anchor = None;
+            // Only the on/off bits change. Holding another Arc to the switches
+            // would force a full copy on the next inner point of every row.
+            let mut switch_states = Vec::new();
             let mut predictor = DcPredictor::default();
+            let mut scratch = DcScratch::new();
             for (row, &y) in rows.iter().enumerate() {
                 let row_start = points.len();
                 let mut previous = None;
-                if let Some((index, switches, image)) = anchor.take() {
-                    c.switches = switches;
+                if let Some((index, image)) = anchor.take() {
+                    if !switch_states.is_empty() {
+                        let switches = std::sync::Arc::make_mut(&mut c.switches);
+                        for (s, on) in switches.iter_mut().zip(switch_states.drain(..)) {
+                            s.on = on;
+                        }
+                    }
                     c.native_restore(&image)?;
                     previous = Some(index);
                 }
@@ -578,12 +595,14 @@ impl Circuit {
                             .map(|p| (p.inner, p.x.as_slice()));
                         predictor.predict(c, x, history)
                     };
-                    let solution = c.sweep_bias(guess, seed, backend, terms).map_err(|e| {
-                        error(format!(
-                            "DC sweep {}={x}, {}={y}: {e}",
-                            inner.source, outer.source
-                        ))
-                    })?;
+                    let solution = c
+                        .sweep_bias(guess, seed, backend, terms, &mut scratch)
+                        .map_err(|e| {
+                            error(format!(
+                                "DC sweep {}={x}, {}={y}: {e}",
+                                inner.source, outer.source
+                            ))
+                        })?;
                     let index = points.len();
                     points.push(NestedDcPoint {
                         inner: x,
@@ -591,7 +610,8 @@ impl Circuit {
                         x: solution,
                     });
                     if column == 0 && row + 1 < rows.len() {
-                        anchor = Some((index, c.switches.clone(), c.native_snapshot()));
+                        switch_states.extend(c.switches.iter().map(|s| s.on));
+                        anchor = Some((index, c.native_snapshot()));
                     }
                     previous = Some(index);
                 }
@@ -607,7 +627,8 @@ impl Circuit {
     fn open_dc_transfer(&self, branch: Node, p: Node, n: Node) -> Option<f64> {
         let law = self.core.kvl.iter().find(|k| k.row == branch)?;
         let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
-        let mut sets = self.dc_voltage_components(false, Some(law.voltage_term));
+        let mut sets = super::circuit_components::Components::new(0);
+        self.dc_voltage_components(false, Some(law.voltage_term), &mut sets);
         let ground = self.core.init.len();
         let mut component = |node: Node| sets.root(node.0.min(ground));
         let positive = component(a);
@@ -898,6 +919,259 @@ mod tests {
         }
         assert_eq!(predict([(0., 1.), (1., 1.), (2., 1.)], 3.), None);
         assert_eq!(predict([(0., 0.), (1., 0.), (2., f64::MAX)], 3.), None);
+        Ok(())
+    }
+
+    #[test]
+    fn diode_sweep_preserves_quadratic_curve_bits() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        let q = b.node("q");
+        b.diode(p, GROUND, 1e-15, 0.025);
+        b.resistor(q, p, 100.);
+        b.named_current("bias", GROUND, q, Source::Dc(0.), Default::default())?;
+        let c = b.build()?;
+        assert!(c.can_predict_dc());
+        // Round-tripping samples from before scratch reuse. The smooth stretch
+        // admits quadratic seeds, then a repeat and reversal discard them.
+        let values = [1e-3, 1.02e-3, 1.04e-3, 1.06e-3, 1.08e-3, 1.08e-3, 1.01e-3];
+        let expected = [
+            [0.6907755278982387, 0.7907755278982386],
+            [0.6912705935806427, 0.7932705935806427],
+            [0.6917560457270698, 0.7957560457270698],
+            [0.6922322506013368, 0.7982322506013367],
+            [0.6926995539266401, 0.80069955392664],
+            [0.6926995539266401, 0.80069955392664],
+            [0.6910242861695677, 0.7920242861695677],
+        ];
+        for workers in [1, 20] {
+            c.set_osdi_workers(workers);
+            let points = c.dc_sweep_values("bias", &values, &Backend::Auto)?;
+            assert_eq!(points.len(), values.len());
+            for ((point, value), voltages) in points.iter().zip(values).zip(expected) {
+                assert_eq!(point.value.to_bits(), value.to_bits());
+                let actual = [point.x[p.0], point.x[q.0]];
+                assert_eq!(
+                    actual.map(f64::to_bits),
+                    voltages.map(f64::to_bits),
+                    "I={value}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn axis(source: &str, start: f64, stop: f64, step: f64) -> DcSweep {
+        DcSweep {
+            source: source.into(),
+            start,
+            stop,
+            step,
+        }
+    }
+
+    // Round-tripping output voltages from the original nested sweep. Check
+    // every MNA unknown and both axes, including the first point of each row.
+    fn check_surface<const N: usize>(
+        c: &Circuit,
+        inner: DcSweep,
+        outer: DcSweep,
+        outputs: [[f64; 4]; 4],
+        solution: impl Fn(f64, f64) -> [f64; N],
+    ) -> Result<()> {
+        use crate::circuit::workspace_tests::ALLOCATIONS;
+
+        let columns = inner.values()?;
+        let rows = outer.values()?;
+        assert_eq!((columns.len(), rows.len()), (4, 4));
+        for workers in [1, 20] {
+            c.set_osdi_workers(workers);
+            let points = c.dc_sweep_nested(&inner, &outer, &Backend::Auto)?;
+            assert_eq!(points.len(), columns.len() * rows.len());
+            for (i, point) in points.iter().enumerate() {
+                let (row, col) = (i / columns.len(), i % columns.len());
+                let x = columns[col];
+                let y = rows[row];
+                assert_eq!(point.inner.to_bits(), x.to_bits());
+                assert_eq!(point.outer.to_bits(), y.to_bits());
+                let expected = solution(outputs[row][col], x);
+                assert_eq!(point.x.len(), N);
+                for (j, (&actual, expected)) in point.x.iter().zip(expected).enumerate() {
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "workers={workers}, inner={x}, outer={y}, unknown={j}"
+                    );
+                }
+            }
+        }
+
+        // Extend every row after warming Newton. Each extra point owns one
+        // solution vector, even when the bias needs multiple block solves.
+        c.set_osdi_workers(1);
+        let count = |axis: &DcSweep| -> Result<usize> {
+            ALLOCATIONS.set(Some(0));
+            let result = c.dc_sweep_nested(axis, &outer, &Backend::Auto);
+            let allocations = ALLOCATIONS.take().unwrap();
+            assert_eq!(result?.len(), axis.values()?.len() * rows.len());
+            Ok(allocations)
+        };
+        let longer = DcSweep {
+            stop: inner.step.mul_add(7., inner.start),
+            ..inner.clone()
+        };
+        assert_eq!(count(&longer)?, count(&inner)? + 4 * rows.len());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_diode_surface_is_bit_exact() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.diode(p, GROUND, 1e-15, 0.025);
+        for source in ["bias", "offset"] {
+            b.named_current(source, GROUND, p, Source::Dc(0.), Default::default())?;
+        }
+        let c = b.build()?;
+        assert!(c.can_predict_dc());
+        check_surface(
+            &c,
+            axis("bias", 1e-3, 1.06e-3, 2e-5),
+            axis("offset", 3e-5, 0., -1e-5),
+            [
+                [
+                    0.6915144979542767,
+                    0.6919952820024733,
+                    0.6924669941100825,
+                    0.692929970304263,
+                ],
+                [
+                    0.6912705935806428,
+                    0.6917560457270698,
+                    0.6922322506013366,
+                    0.6926995539266401,
+                ],
+                [
+                    0.6910242861695677,
+                    0.6915144979542766,
+                    0.6919952820024733,
+                    0.6924669941100825,
+                ],
+                [
+                    0.6907755278982388,
+                    0.6912705935806427,
+                    0.6917560457270698,
+                    0.6922322506013368,
+                ],
+            ],
+            |voltage, _| [voltage],
+        )
+    }
+
+    #[test]
+    fn nested_mos_surface_is_bit_exact() -> Result<()> {
+        use crate::{CircuitBuilder, Mos1, MosType, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let d = b.node("d");
+        let g = b.node("g");
+        b.mos1(Mos1::new(MosType::Nmos, d, g, GROUND, GROUND));
+        b.resistor(d, GROUND, 1e3);
+        b.named_voltage("vg", g, GROUND, Source::Dc(0.), Default::default())?;
+        b.named_current("id", GROUND, d, Source::Dc(0.), Default::default())?;
+        let c = b.build()?;
+        assert!(!c.can_predict_dc());
+        check_surface(
+            &c,
+            axis("vg", 0.4, 1.3, 0.3),
+            axis("id", 0.5e-3, 1.1e-3, 0.2e-3),
+            [
+                [
+                    0.49999999949,
+                    0.46845721376294097,
+                    0.3649018536201263,
+                    0.2927868983188217,
+                ],
+                [
+                    0.69999999929,
+                    0.6683322916393931,
+                    0.5470992772593859,
+                    0.4262275031038944,
+                ],
+                [
+                    0.89999999909,
+                    0.8682073695158452,
+                    0.7464918613628854,
+                    0.5733219905954644,
+                ],
+                [
+                    1.0999999988900002,
+                    1.0680824473922974,
+                    0.9458886857696581,
+                    0.7395916122067494,
+                ],
+            ],
+            |drain, gate| [drain, gate, 0.],
+        )
+    }
+
+    fn npn_circuit() -> Result<Circuit> {
+        parse_netlist("Vbias b 0 0\nVc c 0 1\nQ1 c b 0 qm\n.model qm npn(is=1e-16 bf=100)")
+    }
+
+    #[test]
+    fn transistor_sweep_matches_fresh_block_solves_bit_for_bit() -> Result<()> {
+        let values = [0.48, 0.52, 0.56, 0.60, 0.64, 0.68, 0.72];
+        let mut reference = npn_circuit()?;
+        assert!(!reference.can_predict_dc());
+        reference.set_osdi_workers(1);
+        // Each operating_point gets fresh block and residual storage. Carry
+        // only the last accepted solution, just as the sweep does for a BJT.
+        let mut expected = Vec::new();
+        for value in values {
+            let guess = expected.last().map(Vec::as_slice);
+            expected.push(reference.operating_point(
+                guess,
+                Some(("Vbias", value)),
+                &Backend::Auto,
+            )?);
+        }
+        for workers in [1, 20] {
+            let c = npn_circuit()?;
+            c.set_osdi_workers(workers);
+            let points = c.dc_sweep_values("Vbias", &values, &Backend::Auto)?;
+            assert_eq!(points.len(), values.len());
+            for ((point, value), x) in points.iter().zip(values).zip(&expected) {
+                assert_eq!(point.value.to_bits(), value.to_bits());
+                assert_eq!(point.x.len(), x.len());
+                for (row, (a, b)) in point.x.iter().zip(x).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "Vbias={value}, row={row}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settled_sweep_allocates_only_one_solution_per_extra_point() -> Result<()> {
+        use crate::circuit::workspace_tests::ALLOCATIONS;
+
+        let c = npn_circuit()?;
+        c.set_osdi_workers(1);
+        // Repeated biases still evaluate every block and check convergence,
+        // but require no new block factors. Warm the sparse Newton workspace.
+        let values = [0.60; 28];
+        c.dc_sweep_values("Vbias", &values[..4], &Backend::Sparse)?;
+        let count = |values: &[f64]| -> Result<usize> {
+            ALLOCATIONS.set(Some(0));
+            let result = c.dc_sweep_values("Vbias", values, &Backend::Sparse);
+            let allocations = ALLOCATIONS.take().unwrap();
+            assert_eq!(result?.len(), values.len());
+            Ok(allocations)
+        };
+        let short = count(&values[..4])?;
+        assert_eq!(count(&values)?, short + values.len() - 4);
         Ok(())
     }
 

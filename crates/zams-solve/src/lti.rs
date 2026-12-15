@@ -3,7 +3,7 @@ use super::{terminal_bias, AcPoint, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
 use crate::linear::{parallel, two_sum, Backend, Csc};
 use crate::passive::Channel;
-use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
+use crate::sparse_lu::{ComplexGpLu, CscPattern, NoiseAdjointScratch, SparseLuBackend};
 use crate::{error, Complex64 as Z, PowerLaw, Result};
 
 use std::sync::Arc;
@@ -24,6 +24,7 @@ struct BiasNoise {
 
 impl BiasNoise {
     fn density(&self, hz: f64) -> Result<f64> {
+        // Even a zero-power law validates hz. Keep the addition for signed zero.
         Ok(self.white + self.flicker.density(hz)?)
     }
 }
@@ -130,9 +131,38 @@ pub(super) struct FrozenMatrix {
     pattern: CscPattern,
     conductance: Vec<f64>,
     capacitance: Vec<f64>,
+    cap_entries: Vec<usize>,
     channels: std::sync::Arc<[Channel]>,
     channel_slots: Vec<Vec<usize>>,
     line_delays: Vec<(f64, Vec<(usize, f64)>)>,
+}
+
+// Merge the CSC columns with the sorted charge rows. Each cursor moves
+// forward only, even when the two sparsity patterns differ.
+fn align_capacitance(pattern: &CscPattern, c: &crate::linear::Matrix) -> (Vec<f64>, Vec<usize>) {
+    let mut rows: Vec<_> = (0..pattern.n).map(|i| c.row(i)).collect();
+    let mut values = vec![0.; pattern.row_idx.len()];
+    let mut cap_entries = Vec::new();
+    for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+        for k in col[0]..col[1] {
+            let row = &mut rows[pattern.row_idx[k]];
+            while let Some((&(column, value), rest)) = row.split_first() {
+                if column > j {
+                    break;
+                }
+                *row = rest;
+                if column == j {
+                    values[k] = value;
+                    // Explicit -0 must still take part in both multiplications.
+                    if value.to_bits() != 0 {
+                        cap_entries.push(k);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    (values, cap_entries)
 }
 
 impl FrozenMatrix {
@@ -144,12 +174,7 @@ impl FrozenMatrix {
             col_ptr: csc.offsets,
             row_idx: csc.row_indices,
         };
-        let mut capacitance = Vec::with_capacity(csc.values.len());
-        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
-            for &i in &pattern.row_idx[col[0]..col[1]] {
-                capacitance.push(c.get(i, j));
-            }
-        }
+        let (capacitance, cap_entries) = align_capacitance(&pattern, &c);
         let mut conductance = csc.values;
         // The AC Jacobian contains the instantaneous branch law. Stamp the
         // opposite port at each frequency using the exact propagation phase.
@@ -191,19 +216,20 @@ impl FrozenMatrix {
             pattern,
             conductance,
             capacitance,
+            cap_entries,
             channels: circuit.channels.clone(),
             channel_slots,
             line_delays,
         })
     }
 
-    fn noise_factor<'a>(&self, lu: &'a ComplexGpLu, hz: f64) -> crate::sparse_lu::NoiseFactor<'a> {
-        lu.noise_factor(self.capacitance.iter().map(|&c| {
+    fn noise_tails(&self, hz: f64) -> impl ExactSizeIterator<Item = Z> + '_ {
+        self.capacitance.iter().map(move |&c| {
             Z::new(
                 0.,
                 crate::complex::product_tail(c, hz, std::f64::consts::TAU),
             )
-        }))
+        })
     }
 
     // Plain transpose contraction with the very same C used to factor G+jωC.
@@ -221,7 +247,9 @@ impl FrozenMatrix {
         SweepLane {
             lu,
             work: vec![Z::default(); self.pattern.n],
-            values: vec![Z::default(); self.conductance.len()],
+            values: self.conductance.iter().map(|&g| Z::new(g, 0.)).collect(),
+            negative_zero: false,
+            port: None,
             scattering: Vec::with_capacity(self.channels.len()),
         }
     }
@@ -230,19 +258,34 @@ impl FrozenMatrix {
         let SweepLane {
             lu,
             values,
+            negative_zero,
             scattering,
             ..
         } = lane;
         if !hz.is_finite() || hz < 0. {
             return Err(error("frequency must be finite and nonnegative"));
         }
-        for ((v, &g), &c) in values
-            .iter_mut()
-            .zip(&self.conductance)
-            .zip(&self.capacitance)
-        {
-            *v = Z::new(g, (c * hz) * std::f64::consts::TAU);
+        // Restore additive stamps before applying any contributions. A slot
+        // can appear more than once and may also carry capacitance.
+        for &k in self.channel_slots.iter().flatten().chain(
+            self.line_delays
+                .iter()
+                .flat_map(|(_, slots)| slots.iter().map(|(k, _)| k)),
+        ) {
+            values[k] = Z::new(self.conductance[k], 0.);
         }
+        // At -0 Hz even implicit +0 entries acquire a negative sign. Refresh
+        // every slot there and on the first point back at a positive sign.
+        if hz.is_sign_negative() || *negative_zero {
+            for (v, &c) in values.iter_mut().zip(&self.capacitance) {
+                v.im = (c * hz) * std::f64::consts::TAU;
+            }
+        } else {
+            for &k in &self.cap_entries {
+                values[k].im = (self.capacitance[k] * hz) * std::f64::consts::TAU;
+            }
+        }
+        *negative_zero = hz.is_sign_negative();
         for (td, slots) in &self.line_delays {
             let (sin, cos) = (-(hz * td) * std::f64::consts::TAU).sin_cos();
             for &(k, g) in slots {
@@ -304,7 +347,9 @@ impl FrozenMatrix {
         sample: impl Fn(&mut W, usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         self.frequency_sweep(workers)?
-            .run(frequencies, init, sample)
+            .run(frequencies, init, |worker, i, hz, lane| {
+                sample(worker, i, hz, &lane.lu, &mut lane.work, &lane.scattering)
+            })
     }
 }
 
@@ -312,6 +357,8 @@ struct SweepLane {
     lu: ComplexGpLu,
     work: Vec<Z>,
     values: Vec<Z>,
+    negative_zero: bool,
+    port: Option<Box<port::PortScratch>>,
     scattering: Vec<Vec<Z>>,
 }
 
@@ -332,7 +379,7 @@ impl FrequencySweep<'_> {
         self.run(
             frequencies,
             || Ok(()),
-            |_, i, hz, lu, work, s| sample(i, hz, lu, work, s),
+            |_, i, hz, lane| sample(i, hz, &lane.lu, &mut lane.work, &lane.scattering),
         )
     }
 
@@ -342,7 +389,7 @@ impl FrequencySweep<'_> {
         &mut self,
         frequencies: &[f64],
         init: impl Fn() -> Result<W> + Sync,
-        sample: impl Fn(&mut W, usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T> + Sync,
+        sample: impl Fn(&mut W, usize, f64, &mut SweepLane) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         let chunks = frequencies.len().clamp(1, SWEEP_CHUNKS);
         let lanes = self.workers.min(chunks);
@@ -372,14 +419,7 @@ impl FrequencySweep<'_> {
                 let start = point(k);
                 for (offset, &hz) in frequencies[start..point(k + 1)].iter().enumerate() {
                     matrix.factor_at(lane, hz)?;
-                    points.push(sample(
-                        &mut worker,
-                        start + offset,
-                        hz,
-                        &lane.lu,
-                        &mut lane.work,
-                        &lane.scattering,
-                    )?);
+                    points.push(sample(&mut worker, start + offset, hz, lane)?);
                 }
             }
             Ok(())
@@ -792,13 +832,14 @@ impl Circuit {
                         );
                     }
                 }
-                result.extend(
-                    sweep.indexed_sweep(chunk, |index, hz, lu, work, scattering| {
-                        let h = matrix
-                            .noise_factor(lu, hz)
-                            .refined_adjoint(&selector, work)?;
+                result.extend(sweep.run(
+                    chunk,
+                    || Ok(NoiseAdjointScratch::new(selector.len())),
+                    |scratch, index, hz, lane| {
+                        let SweepLane { lu, work, scattering, .. } = lane;
+                        let h = scratch.solve(lu, matrix.noise_tails(hz), &selector, work)?;
                         let transfer =
-                            |p, n| noise_weight(&h, p).difference(noise_weight(&h, n)).norm2();
+                            |p, n| noise_weight(h, p).difference(noise_weight(h, n)).norm2();
                         let mut contributions = Vec::new();
                         let mut contribute = |p, n, density| {
                             let power = density * transfer(p, n);
@@ -813,7 +854,7 @@ impl Circuit {
                             .sum::<Result<f64>>()?;
                         power += if scalar {
                             circuit.native_noise_power(bias, hz, |r| {
-                                noise_weight(&h, circuit.noise_tape_row(r))
+                                noise_weight(h, circuit.noise_tape_row(r))
                             })?
                         } else {
                             let tape_index = sorted.as_ref().map_or(index, |grid| {
@@ -828,7 +869,7 @@ impl Circuit {
                                 .fold(0., |sum, power| sum + power)
                         };
                         for pair in native.iter().filter_map(|t| t.drain_gate) {
-                            let p = circuit.pair_transfer(pair, &h, hz).norm2();
+                            let p = circuit.pair_transfer(pair, h, hz).norm2();
                             if top_k != 0 {
                                 contributions.push((contributions.len(), p));
                             }
@@ -838,7 +879,7 @@ impl Circuit {
                             let modes = channel.noise_modes(s, circuit.core.temperature)?;
                             let channel_power = modes
                                 .iter()
-                                .map(|m| wave_transfer(&h, &channel.waves, m).norm2())
+                                .map(|m| wave_transfer(h, &channel.waves, m).norm2())
                                 .sum::<f64>();
                             if top_k != 0 {
                                 contributions.push((contributions.len(), channel_power));
@@ -879,8 +920,8 @@ impl Circuit {
                                 .map(|(i, psd)| (labels[i].clone(), psd))
                                 .collect(),
                         })
-                    })?,
-                );
+                    },
+                )?);
             }
             Ok(result)
         })
@@ -1288,6 +1329,194 @@ mod tests {
             .collect()
     }
 
+    fn noise_bits(p: NoisePoint) -> [u64; 3] {
+        [p.frequency_hz, p.output_psd, p.input_psd].map(f64::to_bits)
+    }
+
+    pub(super) fn four_way<T: std::fmt::Debug + PartialEq>(
+        run: impl Fn(bool, usize) -> Result<Vec<T>>,
+    ) -> Result<()> {
+        let reference = run(true, 1)?;
+        assert!(reference.len() >= 20);
+        for (baseline, workers) in [(true, 20), (false, 1), (false, 20)] {
+            let points = run(baseline, workers)?;
+            assert_eq!(reference.len(), points.len());
+            for (i, (a, b)) in reference.iter().zip(points).enumerate() {
+                assert_eq!(*a, b, "baseline={baseline}, {workers}T, point {i}");
+            }
+        }
+        Ok(())
+    }
+
+    // Rebuild every CSC slot, including structural zeros, and use fresh LU
+    // storage for each of the original fixed pivot-search chunks.
+    pub(super) fn baseline_sweep<T: Send>(
+        matrix: &FrozenMatrix,
+        grid: &[f64],
+        workers: usize,
+        sample: impl Fn(f64, &mut SweepLane) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let mut chunks: Vec<Vec<T>> = (0..SWEEP_CHUNKS).map(|_| Vec::new()).collect();
+        let boundary =
+            |i: usize| i * (grid.len() / SWEEP_CHUNKS) + i.min(grid.len() % SWEEP_CHUNKS);
+        parallel(&mut chunks, workers, 1, |i, points| {
+            let mut lane = matrix.lane(ComplexGpLu::analyze(&matrix.pattern)?);
+            for &hz in &grid[boundary(i)..boundary(i + 1)] {
+                for ((v, &g), &c) in lane
+                    .values
+                    .iter_mut()
+                    .zip(&matrix.conductance)
+                    .zip(&matrix.capacitance)
+                {
+                    *v = Z::new(g, (c * hz) * std::f64::consts::TAU);
+                }
+                for (td, slots) in &matrix.line_delays {
+                    let (sin, cos) = (-(hz * td) * std::f64::consts::TAU).sin_cos();
+                    for &(k, g) in slots {
+                        lane.values[k] += Z::new(cos, sin) * g;
+                    }
+                }
+                lane.scattering.clear();
+                for (channel, slots) in matrix.channels.iter().zip(&matrix.channel_slots) {
+                    let s = channel.scattering(hz)?;
+                    for (&k, &entry) in slots.iter().zip(&s) {
+                        lane.values[k] += entry;
+                    }
+                    lane.scattering.push(s);
+                }
+                lane.lu.factor_frequency(&lane.values)?;
+                points.push(sample(hz, &mut lane)?);
+            }
+            Ok(())
+        })?;
+        Ok(chunks.into_iter().flatten().collect())
+    }
+
+    #[test]
+    fn cap_entries_keep_negative_zero_and_skip_unmatched_charge() {
+        let pattern = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 2, 3, 5],
+            row_idx: vec![0, 2, 1, 0, 2],
+        };
+        let mut c = crate::linear::Matrix::new(3);
+        c.replace_row(0, vec![(1, 7.), (2, -0.)]);
+        c.replace_row(1, vec![(1, 0.)]);
+        c.replace_row(2, vec![(0, -1.), (2, 2.)]);
+        let (values, active) = align_capacitance(&pattern, &c);
+        assert_eq!(active, [1, 3, 4]);
+        assert_eq!(
+            values.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            [0., -1., 0., -0., 2.].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn cap_entries_four_way_zero_ulp() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, q] = ["p", "q"].map(|name| b.node(name));
+        b.named_current("drive", GROUND, p, Source::Dc(0.), Z::new(1., -0.25))?;
+        b.resistor(p, GROUND, 37.);
+        b.resistor(q, GROUND, 81.);
+        b.capacitor(p, GROUND, 1.7e-10);
+        b.tline(crate::Tline {
+            p1: p,
+            n1: GROUND,
+            p2: q,
+            n2: GROUND,
+            z0: 50.,
+            td: 2e-9,
+        })?;
+        let circuit = b.build()?;
+        let grid = [-0., 0., 7.1e8, 1., -0., 1e6, 1e6].repeat(7);
+        circuit.with_lti(&Backend::Auto, |c, bias, matrix| {
+            let (_, charge) = c.ac_jacobians(0., bias)?;
+            for (j, col) in matrix.pattern.col_ptr.windows(2).enumerate() {
+                for k in col[0]..col[1] {
+                    assert_eq!(
+                        matrix.capacitance[k].to_bits(),
+                        charge.get(matrix.pattern.row_idx[k], j).to_bits()
+                    );
+                }
+            }
+            assert!(!matrix.cap_entries.is_empty());
+            assert!(matrix.cap_entries.len() < matrix.conductance.len());
+            let rhs = c.ac_rhs(None)?;
+            let sample = |hz: f64, lane: &mut SweepLane| {
+                let mut x = rhs.clone();
+                lane.lu.solve(&mut x, &mut lane.work);
+                let mut bits = vec![hz.to_bits()];
+                for z in lane.values.iter().chain(&x) {
+                    bits.extend([z.re.to_bits(), z.im.to_bits()]);
+                }
+                Ok(bits)
+            };
+            four_way(|baseline, workers| {
+                if baseline {
+                    baseline_sweep(&matrix, &grid, workers, sample)
+                } else {
+                    matrix.frequency_sweep(workers)?.run(
+                        &grid,
+                        || Ok(()),
+                        |_, _, hz, lane| sample(hz, lane),
+                    )
+                }
+            })
+        })
+    }
+
+    #[test]
+    fn zero_flicker_still_validates_frequency_and_adds_signed_zero() {
+        let source = BiasNoise {
+            p: Node(0),
+            n: GROUND,
+            white: -0.,
+            flicker: PowerLaw::default(),
+        };
+        for hz in [-1., -0., 0., f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                source.density(hz).unwrap_err(),
+                source.flicker.density(hz).unwrap_err()
+            );
+        }
+        assert_eq!(
+            source.density(1.).unwrap().to_bits(),
+            (-0.0_f64 + 0.).to_bits()
+        );
+    }
+
+    #[test]
+    fn noise_four_way_zero_ulp() -> Result<()> {
+        let c = parse_netlist("I1 0 a DC 500u AC 1\nRa a 0 1k\nRb b 0 1k\nC1 a b 1u\nD1 a 0 dmod\n.model dmod D(IS=1p KF=1e-14 AF=1)")?;
+        let output = (c.node("a").unwrap(), c.node("b").unwrap());
+        let grid = test_grid();
+        four_way(|baseline, workers| {
+            if !baseline {
+                return Ok(c
+                    .noise_sweep_with_workers(&grid, output, "i1", workers, &Backend::Auto)?
+                    .into_iter()
+                    .map(noise_bits)
+                    .collect());
+            }
+            c.with_lti(&Backend::Auto, |c, bias, matrix| {
+                let sources = c.noise_at_bias(bias, None)?;
+                let selector = c.output_selector(output)?;
+                let (p, n) = c.drive_rows("i1")?;
+                baseline_sweep(&matrix, &grid, workers, |hz, lane| {
+                    let factor = lane.lu.noise_factor(matrix.noise_tails(hz));
+                    let h = factor.refined_adjoint(&selector, &mut lane.work)?;
+                    let gain = |p, n| noise_weight(&h, p).difference(noise_weight(&h, n)).norm2();
+                    let power = sources
+                        .iter()
+                        .map(|s| Ok((s.white + s.flicker.density(hz)?) * gain(s.p, s.n)))
+                        .sum::<Result<f64>>()?
+                        + 0.;
+                    Ok([hz, power, power / gain(p, n)].map(f64::to_bits))
+                })
+            })
+        })
+    }
+
     #[test]
     fn ac_requires_excitation_unless_using_a_unit_drive() -> Result<()> {
         let sweep = AcSweep {
@@ -1680,6 +1909,35 @@ mod tests {
     }
 
     #[test]
+    fn white_and_flicker_noise_match_fresh_solves_across_workers() -> Result<()> {
+        // The floating capacitor switches between direct and refined solves
+        // over this grid. The shunts keep the same diagonal pivots throughout.
+        let grid = test_grid();
+        for load in ["", "D1 a 0 dmod\n.model dmod D(IS=1p KF=1e-14 AF=1)"] {
+            let c = parse_netlist(&format!(
+                "I1 0 a DC 500u AC 1\nRa a 0 1k\nRb b 0 1k\nC1 a b 1u\n{load}"
+            ))?;
+            let output = (c.node("a").unwrap(), c.node("b").unwrap());
+            let sweep = |grid: &[f64], workers| {
+                c.noise_sweep_with_workers(grid, output, "i1", workers, &Backend::Auto)
+            };
+            let serial = sweep(&grid, 1)?;
+            let parallel = sweep(&grid, 20)?;
+            assert_eq!((serial.len(), parallel.len()), (grid.len(), grid.len()));
+            for (i, &hz) in grid.iter().enumerate() {
+                let fresh = noise_bits(sweep(&[hz], 1)?[0]);
+                assert_eq!(noise_bits(serial[i]), fresh, "serial at {hz} Hz, {load}");
+                assert_eq!(
+                    noise_bits(parallel[i]),
+                    fresh,
+                    "parallel at {hz} Hz, {load}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn well_conditioned_rc_noise_keeps_the_direct_solve_rounding() -> Result<()> {
         let mut b = CircuitBuilder::new();
         let [input, out] = ["in", "out"].map(|name| b.node(name));
@@ -1821,16 +2079,21 @@ mod tests {
         };
         let serial = sweep(usize::MAX, 1)?;
         let parallel = sweep(3, 20)?;
-        let totals = circuit.noise_sweep(&grid, (out, GROUND), "itest", &Backend::Auto)?;
+        let unranked = |workers| {
+            circuit.noise_sweep_with_workers(&grid, (out, GROUND), "itest", workers, &Backend::Auto)
+        };
+        let totals = unranked(20)?;
+        assert!(unranked(1)?
+            .into_iter()
+            .map(noise_bits)
+            .eq(totals.iter().copied().map(noise_bits)));
         assert_eq!(
             (serial.len(), parallel.len(), totals.len()),
             (grid.len(), grid.len(), grid.len())
         );
         for (((&hz, all), top), total) in grid.iter().zip(serial).zip(parallel).zip(totals) {
-            let bits =
-                |p: NoisePoint| [p.frequency_hz, p.output_psd, p.input_psd].map(f64::to_bits);
-            assert_eq!(bits(all.point), bits(top.point));
-            assert_eq!(bits(all.point), bits(total));
+            assert_eq!(noise_bits(all.point), noise_bits(top.point));
+            assert_eq!(noise_bits(all.point), noise_bits(total));
             assert_eq!(total.frequency_hz.to_bits(), hz.to_bits());
             assert_eq!(all.contributors.len(), 11);
             assert_eq!(top.contributors.len(), 3);

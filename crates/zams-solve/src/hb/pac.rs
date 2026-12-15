@@ -1,13 +1,18 @@
 //! Linear conversion about a forced HB orbit. Only the orbit and its real
 //! device Jacobians have conjugate symmetry. The probe envelope is complex.
 use super::super::lti::XfDrive;
-use super::{fft, synthesize, Circuit, HarmonicBalance, Jacobian, GROUND, Z};
+use super::{fft, Circuit, HarmonicBalance, Jacobian, GROUND, Z};
 use crate::floquet::gmres;
 use crate::linear::parallel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{error, Node, Result, XfPoint, XfTable};
 use std::f64::consts::TAU;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[path = "pac_grid.rs"]
+mod grid;
+use grid::CsrToCscSlots;
+pub(super) use grid::GridTransform;
 
 struct Sideband {
     frequency_hz: f64,
@@ -57,6 +62,8 @@ pub(super) enum SidebandAnalysis {
 
 pub(super) struct PreparedConversion {
     pattern: CscPattern,
+    // Offset sweeps reuse the same analysis across calls to factor().
+    prototype: OnceLock<Result<ComplexGpLu>>,
     terms: Arc<ConversionTerms>,
 }
 
@@ -228,8 +235,13 @@ impl Circuit {
         // a pump harmonic into DC now changes its sampled phase.
         let offset = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
         let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
+        let workers = self.workspace.lock().unwrap().workers;
+        // The stability refinement takes an Fn callback. All passes are
+        // sequential and can share one transform allocation.
+        let grid = std::cell::RefCell::new(GridTransform::new(workers));
         let sample = |harmonics: &[Vec<Z>], count| {
-            synthesize(harmonics, count)
+            grid.borrow_mut()
+                .synthesize(harmonics, count)?
                 .into_iter()
                 .map(|x| local.transient_jacobians(0., &x))
                 .collect::<Result<Vec<_>>>()
@@ -258,14 +270,22 @@ impl Circuit {
         let check_tail =
             matches!(analysis, SidebandAnalysis::Scattering) && self.traits().nonlinear();
         let count = samples.len();
-        let system = PreparedConversion::from_samples(
+        // The fine grid is odd. Only retained bins enter the conversion.
+        let roots: Vec<_> = (0..count)
+            .map(|j| super::phase(-TAU * j as f64 / count as f64))
+            .collect();
+        let system = PreparedConversion::from_grid(
             samples,
             check,
             layout,
             check_tail,
+            grid.into_inner(),
             |fine, coarse| {
                 fft(coarse, false);
-                fft(fine, false);
+                let mut output = [Z::default(); 2 * super::MAX_HARMONICS + 1];
+                let retained = &mut output[..2 * k + 1];
+                grid::direct(fine, retained, &roots, false);
+                fine[..retained.len()].copy_from_slice(retained);
             },
         )?;
         super::tangent::verify_regions(self, &orbit.harmonics, count)?;
@@ -323,7 +343,25 @@ impl PreparedConversion {
         check: Vec<Jacobian>,
         layout: ConversionLayout,
         check_tail: bool,
-        transform: impl Fn(&mut [Z], &mut [Z]),
+        transform: impl Fn(&mut [Z], &mut [Z]) + Sync,
+    ) -> Result<Self> {
+        Self::from_grid(
+            samples,
+            check,
+            layout,
+            check_tail,
+            GridTransform::single(),
+            transform,
+        )
+    }
+
+    fn from_grid(
+        samples: Vec<Jacobian>,
+        check: Vec<Jacobian>,
+        layout: ConversionLayout,
+        check_tail: bool,
+        mut grid: GridTransform,
+        transform: impl Fn(&mut [Z], &mut [Z]) + Sync,
     ) -> Result<Self> {
         // The stamped MNA pattern reserves all device and remote-wave slots.
         let pattern = CscPattern::from_matrix(&samples[0].0)?.pattern;
@@ -337,32 +375,39 @@ impl PreparedConversion {
                 terms: Vec::new(),
             })
             .collect();
-        let mut g = vec![Z::default(); samples.len()];
-        let mut c = g.clone();
-        let mut check_g = vec![Z::default(); check.len()];
-        let mut check_c = check_g.clone();
-        for (col, range) in pattern.col_ptr.windows(2).enumerate() {
-            for &row in &pattern.row_idx[range[0]..range[1]] {
-                for (i, (jf, jq)) in samples.iter().enumerate() {
-                    g[i] = Z::new(jf.get(row, col), 0.);
-                    c[i] = Z::new(jq.get(row, col), 0.);
+        let fine = samples.len();
+        let width = fine + check.len();
+        grid.run(
+            pattern.row_idx.len(),
+            2 * width,
+            |slot, bins| {
+                let col = pattern.col_ptr.partition_point(|&start| start <= slot) - 1;
+                let row = pattern.row_idx[slot];
+                let mut slots = CsrToCscSlots::default();
+                let (g, c) = bins.split_at_mut(width);
+                for (i, sample) in samples.iter().chain(&check).enumerate() {
+                    (g[i], c[i]) = slots.gather(row, col, sample);
                 }
-                for (i, (jf, jq)) in check.iter().enumerate() {
-                    check_g[i] = Z::new(jf.get(row, col), 0.);
-                    check_c[i] = Z::new(jq.get(row, col), 0.);
-                }
-                if let Some(entries) = &mut constant {
-                    if g.iter().chain(&check_g).all(|&x| x == g[0])
-                        && c.iter().chain(&check_c).all(|&x| x == c[0])
-                    {
-                        entries.push((g[0].re, c[0].re));
-                    } else {
-                        constant = None;
-                    }
-                }
+                let exact = (g.iter().all(|&x| x == g[0]) && c.iter().all(|&x| x == c[0]))
+                    .then_some((g[0].re, c[0].re));
                 // Separate transforms preserve the precision of small charges.
-                checked_spectrum(&mut g, &mut check_g, &layout.bins, &transform)?;
-                checked_spectrum(&mut c, &mut check_c, &layout.bins, &transform)?;
+                for values in [g, c] {
+                    let (a, b) = values.split_at_mut(fine);
+                    checked_spectrum(a, b, &layout.bins, &transform)?;
+                }
+                Ok((col, exact))
+            },
+            |slot, bins, &(col, exact)| {
+                // Commit in CSC order, including the first sample's zero sign.
+                let row = pattern.row_idx[slot];
+                if let Some(pair) = exact {
+                    if let Some(entries) = &mut constant {
+                        entries.push(pair);
+                    }
+                } else {
+                    constant = None;
+                }
+                let (g, c) = bins.split_at(width);
                 means.push((g[0].re, c[0].re));
                 for (shift, bin) in shifts.iter_mut().zip(&layout.bins[1..]) {
                     let (g, c) = (g[bin.fine], c[bin.fine]);
@@ -370,11 +415,12 @@ impl PreparedConversion {
                         shift.terms.push(Coupling { row, col, g, c });
                     }
                 }
-            }
-        }
+            },
+        )?;
         let tail_samples = if check_tail { samples } else { Vec::new() };
         Ok(Self {
             pattern,
+            prototype: OnceLock::new(),
             terms: Arc::new(ConversionTerms {
                 means,
                 constant,
@@ -412,7 +458,12 @@ impl PreparedConversion {
             bands.push(Sideband {
                 frequency_hz: hz,
                 jw: Z::new(0., omega),
-                lu: ComplexGpLu::analyze(pattern)?,
+                lu: self
+                    .prototype
+                    .get_or_init(|| ComplexGpLu::analyze(pattern))
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .new_workspace()?,
             });
         }
         let workers = circuit.workspace.lock().unwrap().workers;
@@ -682,3 +733,7 @@ mod tests {
 #[cfg(test)]
 #[path = "qp_conversion_tests.rs"]
 mod qp_conversion_tests;
+
+#[cfg(test)]
+#[path = "pac_parity.rs"]
+pub(super) mod parity;

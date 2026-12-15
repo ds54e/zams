@@ -3,6 +3,19 @@ use super::{comma_fields, located_at, split, tokens, Block, DrawKey, Env, Expr, 
 use std::collections::BTreeMap;
 use zams_solve::{AnalyticWaveform, SpiceDeck};
 
+const CHECKED_WAVES: &[&str] = &["pulse", "sin", "exp", "sffm"];
+
+// A waveform keyword is literal even when its arguments depend on the
+// instance. Accept false positives (e.g. a node named SIN) and leave all
+// binding, scaling and diagnostics to check_waveforms.
+pub(super) fn may_need_waveform_check(cmd: &str, args: &str) -> bool {
+    crate::cards::is_include(cmd)
+        || (cmd.starts_with(['v', 'V', 'i', 'I'])
+            && args
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|word| CHECKED_WAVES.iter().any(|w| word.eq_ignore_ascii_case(w))))
+}
+
 pub(super) fn is_waveform(keyword: &str) -> bool {
     ["pulse", "sin", "pwl", "exp", "am", "sffm"]
         .iter()
@@ -24,7 +37,7 @@ pub(super) fn check_waveforms(deck: &SpiceDeck) -> Result<()> {
         let Some((wave, params)) = args.split_first() else {
             continue;
         };
-        if !matches!(wave.as_str(), "pulse" | "sin" | "exp" | "sffm") {
+        if !CHECKED_WAVES.contains(&wave.as_str()) {
             continue;
         }
         check_waveform(wave, params, step, stop).map_err(|e| {
@@ -312,7 +325,7 @@ impl Sources {
             StepTarget::Parameter => false,
             StepTarget::Source => {
                 scope.overrides.remove(name);
-                scope.env.remove(name);
+                scope.env.hide(name);
                 true
             }
             StepTarget::Deferred => {
@@ -330,7 +343,7 @@ impl Sources {
             && self.steps.contains_key(name)
             && scope.overrides.remove(name).is_some()
         {
-            scope.env.clone_from(&scope.overrides);
+            scope.reset_to_overrides();
         }
     }
 
@@ -353,7 +366,7 @@ impl Sources {
     ) -> Result<Option<f64>> {
         if scope.path.is_empty() && !self.use_waveform {
             if let Some(bias) = self.steps.get(name) {
-                return Ok(Some(super::value(bias, &scope.env, key)?));
+                return Ok(Some(scope.value(bias, key)?));
             }
         }
         let fields = match fields {
@@ -372,7 +385,7 @@ impl Sources {
             Expr::parse(&bias)?;
             return Ok(None);
         }
-        Ok(Some(super::value(&bias, &scope.env, key)?))
+        Ok(Some(scope.value(&bias, key)?))
     }
 
     pub(crate) fn samples(&self, path: &str, name: &str) -> bool {

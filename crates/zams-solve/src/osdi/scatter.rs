@@ -98,6 +98,8 @@ impl ColorSize {
     }
 }
 
+pub(super) type Stamp<'a> = Option<zams_osdi::InstanceEvalOutput<'a>>;
+
 #[derive(Clone, Debug)]
 pub(super) struct Colors {
     batch_size: usize,
@@ -107,7 +109,7 @@ pub(super) struct Colors {
     clear: Arc<[Vec<usize>; 4]>,
 }
 
-// Keep the lifetime of each exclusive slice in its handle. Only Colors::run
+// Keep the lifetime of each exclusive slice in its handle. Only Colors::scatter
 // publishes the handles to workers. The color construction below guarantees
 // distinct output indices across simultaneous batches, including merged
 // charge representatives and repeated descriptor coordinates.
@@ -474,17 +476,71 @@ impl Colors {
         })
     }
 
+    // Evaluation touches only per-instance storage. Schedule all batches
+    // together, regardless of output conflicts. Keep the stamps borrowed
+    // until scatter completes, including empty entries for latent devices.
+    fn evaluate<'a>(
+        &self,
+        devices: &mut [Instance],
+        arenas: &'a mut [OsdiArena],
+        outputs: &mut [Stamp<'a>],
+        workers: usize,
+        request: &DeviceEvaluation<'_>,
+    ) -> Result<()> {
+        assert_eq!(devices.len(), arenas.len());
+        assert_eq!(devices.len(), outputs.len());
+        let size = self.batch_size;
+        let jobs = devices
+            .chunks_mut(size)
+            .zip(arenas.chunks_mut(size))
+            .zip(outputs.chunks_mut(size))
+            .enumerate();
+        crate::linear::parallel_jobs(jobs, workers, |(id, ((devs, native), stamps))| {
+            let plan = &self.batches[id].plan;
+            for (j, ((dev, arena), stamp)) in devs.iter_mut().zip(native).zip(stamps).enumerate() {
+                let [start, ..] = plan.device_offsets[j];
+                let [end, ..] = plan.device_offsets[j + 1];
+                *stamp =
+                    request.evaluate(id * size + j, arena, dev, Some(&plan.voltage[start..end]))?;
+            }
+            Ok(())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
         devices: &mut [Instance],
         arenas: &mut [OsdiArena],
+        slots: &mut Vec<Stamp<'static>>,
         charge: &mut [f64],
         buffers: Buffers<'_>,
         workers: usize,
         endpoint: bool,
         request: &DeviceEvaluation<'_>,
     ) -> Result<(bool, f64)> {
+        let mut outputs = std::mem::take(slots);
+        let result = self
+            .evaluate(devices, arenas, &mut outputs, workers, request)
+            .and_then(|()| self.scatter(&outputs, charge, buffers, workers, endpoint, request));
+        // Collect in place over the same element layout. Discard all borrows
+        // even after a callback error, restoring only 'static empty slots.
+        *slots = outputs.into_iter().map(|_| None).collect();
+        result
+    }
+
+    fn scatter(
+        &mut self,
+        outputs: &[Stamp<'_>],
+        charge: &mut [f64],
+        buffers: Buffers<'_>,
+        workers: usize,
+        endpoint: bool,
+        request: &DeviceEvaluation<'_>,
+    ) -> Result<(bool, f64)> {
+        // Time the whole phase on the driver, including the color barriers
+        // and private reductions, even when workers claim every scatter job.
+        let _scatter = crate::profiling::Stage::Scatter.enter();
         let jac = request.need_jacobian;
         let fresh = request.trial.is_none();
         let combined = request.combined;
@@ -519,63 +575,52 @@ impl Colors {
             jr: buffers.jr.into(),
             jq: buffers.jq.into(),
         };
-        self.dispatch(
-            devices,
-            arenas,
-            charge,
-            workers,
-            |(first_device, batch, devs, arenas, local)| {
-                batch.bound = f64::INFINITY;
-                batch.limited = false;
-                batch.sums.fill([0.; 3]);
+        self.dispatch(charge, workers, |(first_device, batch, local)| {
+            batch.bound = f64::INFINITY;
+            batch.limited = false;
+            batch.sums.fill([0.; 3]);
 
-                let plan = &batch.plan;
-                let mut add = |f, s: u32, v: [f64; 3]| {
-                    if s & PRIVATE != 0 {
-                        let sum = &mut batch.sums[(s ^ PRIVATE) as usize];
-                        sum[0] += v[0];
-                        if matches!(f, Flow | Charge) {
-                            sum[1] += v[1];
-                            if endpoint && f == Flow {
-                                sum[2] += v[2];
-                            }
-                        }
-                    } else {
-                        // SAFETY: s is in this batch's statically colored footprint.
-                        unsafe {
-                            dst.write(f, (s & !FIRST) as usize, v, fresh && s & FIRST != 0);
+            let plan = &batch.plan;
+            let mut add = |f, s: u32, v: [f64; 3]| {
+                if s & PRIVATE != 0 {
+                    let sum = &mut batch.sums[(s ^ PRIVATE) as usize];
+                    sum[0] += v[0];
+                    if matches!(f, Flow | Charge) {
+                        sum[1] += v[1];
+                        if endpoint && f == Flow {
+                            sum[2] += v[2];
                         }
                     }
-                };
-                for (j, (dev, arena)) in devs.iter_mut().zip(arenas.iter_mut()).enumerate() {
-                    let [start, ..] = plan.device_offsets[j];
-                    let [end, ..] = plan.device_offsets[j + 1];
-                    let Some(out) = request.evaluate(
-                        first_device + j,
-                        arena,
-                        dev,
-                        Some(&plan.voltage[start..end]),
-                    )?
-                    else {
-                        continue;
-                    };
-                    let _scatter = crate::profiling::Stage::Scatter.enter();
-                    batch.limited |= out.limited;
-                    if let Some(h) = out.bound_step {
-                        batch.bound = batch.bound.min(h);
+                } else {
+                    // SAFETY: s is in this batch's statically colored footprint.
+                    unsafe {
+                        dst.write(f, (s & !FIRST) as usize, v, fresh && s & FIRST != 0);
                     }
-                    plan.scatter_device(
-                        j,
-                        &out,
-                        endpoint.then(|| &mut local[start..end]),
-                        jac,
-                        combined,
-                        &mut add,
-                    );
                 }
-                Ok(())
-            },
-        )?;
+            };
+            let count = plan.device_offsets.len() - 1;
+            let stamps = &outputs[first_device..first_device + count];
+            for (j, stamp) in stamps.iter().enumerate() {
+                let Some(out) = stamp else {
+                    continue;
+                };
+                let [start, ..] = plan.device_offsets[j];
+                let [end, ..] = plan.device_offsets[j + 1];
+                batch.limited |= out.limited;
+                if let Some(h) = out.bound_step {
+                    batch.bound = batch.bound.min(h);
+                }
+                plan.scatter_device(
+                    j,
+                    out,
+                    endpoint.then(|| &mut local[start..end]),
+                    jac,
+                    combined,
+                    &mut add,
+                );
+            }
+            Ok(())
+        })?;
         Ok(self.merge_private(&dst, jac, combined.is_some()))
     }
 
@@ -599,8 +644,6 @@ impl Colors {
 
     fn dispatch(
         &mut self,
-        devices: &mut [Instance],
-        arenas: &mut [OsdiArena],
         charge: &mut [f64],
         workers: usize,
         run: impl Fn(Job<'_>) -> Result<()> + Sync,
@@ -612,8 +655,6 @@ impl Colors {
             let (ids, tail) = order.split_at(size.batches);
             order = tail;
             let mut batches = self.batches.iter_mut();
-            let mut devs = devices.chunks_mut(self.batch_size);
-            let mut native = arenas.chunks_mut(self.batch_size);
             let mut rest = &mut *charge;
             let (mut next, mut offset) = (0, 0);
             let mut jobs = ids.iter().map(|&id| {
@@ -625,13 +666,7 @@ impl Colors {
                 let local = &mut prefix[range.start - offset..];
                 rest = tail;
                 offset = range.end;
-                (
-                    id * self.batch_size,
-                    batch,
-                    devs.nth(skip).unwrap(),
-                    native.nth(skip).unwrap(),
-                    local,
-                )
+                (id * self.batch_size, batch, local)
             });
             // FIRST flags and public sums require the same color barriers at 1T.
             if size.parallel(workers) {
@@ -644,13 +679,7 @@ impl Colors {
     }
 }
 
-type Job<'a> = (
-    usize,
-    &'a mut Batch,
-    &'a mut [Instance],
-    &'a mut [OsdiArena],
-    &'a mut [f64],
-);
+type Job<'a> = (usize, &'a mut Batch, &'a mut [f64]);
 
 #[test]
 fn color_grain_counts_actual_devices_in_partial_batches() {

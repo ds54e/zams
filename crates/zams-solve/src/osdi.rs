@@ -1766,6 +1766,9 @@ pub(super) struct Native {
     resist_csc: Vec<usize>,
     charge_csc: Vec<usize>,
     colors: Option<scatter::Colors>,
+    // Only empty slots survive between colored passes. The borrowed
+    // numeric outputs stay in each arena's own scratch.
+    stamps: Vec<scatter::Stamp<'static>>,
     active_columns: Vec<usize>,
     marked_columns: Vec<bool>,
     pub(super) jq: Matrix,
@@ -1933,6 +1936,11 @@ impl Native {
             active_columns: Vec::with_capacity(n),
             marked_columns: vec![false; n],
             colors: plan.colors.clone(),
+            stamps: if plan.colors.is_some() {
+                plan.devices.iter().map(|_| None).collect()
+            } else {
+                Vec::new()
+            },
             devices,
             resist_csc,
             charge_csc,
@@ -2533,6 +2541,7 @@ impl Native {
             (self.limited, self.bound_step) = colors.run(
                 &mut self.devices,
                 &mut arenas.devices,
+                &mut self.stamps,
                 charges,
                 buffers,
                 self.workers,
@@ -3873,6 +3882,96 @@ mod tests {
             b.load_osdi_library(mock_mos())?;
         }
         Ok(b)
+    }
+
+    fn check_profiled_osdi_bits(run: impl Fn(Circuit, usize) -> Result<Vec<u64>>) -> Result<()> {
+        use crate::profiling::{Stage, StageTimings};
+
+        let mut b = mock_mos_builder()?;
+        let gate = b.node("gate");
+        let supply = b.node("supply");
+        b.voltage(gate, GROUND, Source::Pwl(vec![(0., 0.65), (1., 0.85)]));
+        b.voltage(supply, GROUND, Source::Dc(1.));
+        // Each drain spans two conflicting batches. The common gate uses
+        // private sums, and the final batch has only three instances.
+        for group in 0..11 {
+            let drain = b.node(&format!("d{group}"));
+            b.resistor(supply, drain, 4.);
+            let count = if group == 10 { 3 } else { 128 };
+            for i in 0..count {
+                b.add_osdi_instance(
+                    "mos4",
+                    &[],
+                    &[],
+                    &[("rd".into(), 0.), ("w".into(), (1 + i % 5) as f64 * 1e-6)],
+                    &[drain, gate, GROUND, GROUND],
+                    27.,
+                )?;
+            }
+        }
+        let circuit = b.build()?;
+        let mut reference = None;
+        for workers in [1, 20] {
+            for profile in [false, true] {
+                let c = circuit.worker_clone()?;
+                let mut timings = StageTimings::default();
+                let solve = || run(c, workers);
+                let bits = if profile {
+                    timings.measure(solve)
+                } else {
+                    solve()
+                }?;
+                assert!(!bits.is_empty());
+                for stage in [Stage::Eval, Stage::Scatter] {
+                    assert_eq!(!timings.elapsed(stage).is_zero(), profile, "{stage:?}");
+                }
+                if let Some(expected) = &reference {
+                    assert_eq!(&bits, expected, "workers={workers}, profile={profile}");
+                } else {
+                    reference = Some(bits);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn colored_dc_bits_with_and_without_profiling() -> Result<()> {
+        check_profiled_osdi_bits(|c, workers| {
+            c.set_osdi_workers(workers);
+            let dc = c.dc(0., &Backend::Auto)?;
+            assert!(!c.newton_timing().osdi_eval_time.is_zero());
+            Ok(dc.into_iter().map(f64::to_bits).collect())
+        })
+    }
+
+    #[test]
+    fn colored_transient_bits_with_and_without_profiling() -> Result<()> {
+        check_profiled_osdi_bits(|c, osdi_workers| {
+            let config = Config {
+                osdi_workers,
+                initial_step: 0.25,
+                max_step: 0.25,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c, config, vec![], true)?;
+            let mut trace = Vec::new();
+            while sim.time < 1. {
+                let (step, _) = sim.step(1.)?;
+                trace.extend([step.start, step.middle, step.end].map(f64::to_bits));
+                trace.extend(
+                    step.first
+                        .iter()
+                        .chain(&step.stage)
+                        .chain(step.last.iter())
+                        .map(|v| v.to_bits()),
+                );
+                trace.push(sim.trajectory_hash);
+            }
+            assert!(!sim.circuit.newton_timing().osdi_eval_time.is_zero());
+            Ok(trace)
+        })
     }
 
     fn check_multi_instance_stamps(analysis: Analysis) -> Result<()> {

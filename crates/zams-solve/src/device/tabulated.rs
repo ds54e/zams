@@ -127,7 +127,7 @@ impl TabulatedPassive {
             slopes,
         })
     }
-    fn interpolate(&self, v: f64) -> (f64, f64) {
+    pub(crate) fn interpolate(&self, v: f64) -> (f64, f64) {
         let last = self.voltage.len() - 1;
         let i = self
             .voltage

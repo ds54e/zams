@@ -15,6 +15,9 @@ four integrates each dense step with Hermite quadrature. fft samples dense outpu
 uniform grid and applies a radix-2 FFT. Magnitudes are peak amplitudes, DC is signed,
 and phases use a cosine reference at the beginning of the window. THD is a percentage.";
 pub(super) const DEFAULT_HARMONICS: usize = 9;
+// A 2^24-point complex buffer occupies 256 MiB. Check the size before
+// allocation even on systems that overcommit virtual memory.
+pub(crate) const MAX_FFT_SAMPLES: usize = 1 << 24;
 
 pub(crate) fn fundamental_period(hz: f64, name: &str) -> Result<f64> {
     if !hz.is_finite() || hz <= 0. {
@@ -285,9 +288,6 @@ fn grid_length(
     stop: f64,
     noise_fmax: Option<f64>,
 ) -> Result<usize> {
-    // A 2^24-point complex buffer occupies 256 MiB. Check the size before
-    // allocation even on systems that overcommit virtual memory.
-    const MAX_SAMPLES: usize = 1 << 24;
     let source_hz = circuit.max_source_frequency();
     // Keep known source tones below Nyquist, including tones outside
     // the reported band that would otherwise fold into a requested bin.
@@ -310,8 +310,10 @@ fn grid_length(
         .max(nyquist.checked_add(1).ok_or("FFT grid is too large")?)
         .checked_next_power_of_two()
         .ok_or("FFT grid is too large")?;
-    if count > MAX_SAMPLES {
-        return Err(format!("FFT grid is too large: {count} points (limit {MAX_SAMPLES})").into());
+    if count > MAX_FFT_SAMPLES {
+        return Err(
+            format!("FFT grid is too large: {count} points (limit {MAX_FFT_SAMPLES})").into(),
+        );
     }
     if stop - period / count as f64 == stop {
         return Err("unrepresentable FFT sample interval".into());

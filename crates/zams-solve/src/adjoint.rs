@@ -11,11 +11,13 @@ use crate::{error, Circuit, Method, Node, Result, Simulator, GAMMA};
 pub use crate::{
     DcMismatchParameter as TransientParameter, DcMismatchProjection as TransientMismatch,
 };
+use std::collections::VecDeque;
 use std::sync::Arc;
 pub use zams_osdi::ParamScope;
 
 mod cell;
 mod crossing;
+mod heatmap;
 pub use cell::Monodromy;
 pub use cell::{
     CellError, CellPath, CellTape, DefectEvaluator, ErrorLedger, Event, GuardId, LedgerWindow,
@@ -40,40 +42,224 @@ impl Bias {
 /// factors solve forward tangent and transposed adjoint systems. Pass the
 /// sampled transient Jacobians for a dynamic stage, or DC clamps on entry.
 pub fn step_linearize(flow: &Matrix, charge: &Matrix, alpha: f64, clamps: &[Node]) -> Result<GpLu> {
-    let n = flow.dim();
-    if charge.dim() != n || !alpha.is_finite() || clamps.iter().any(|r| r.0 >= n) {
-        return Err(error("invalid stage linearization"));
-    }
-    let mut a = Matrix::new(n);
-    for i in 0..n {
-        for &(j, v) in flow.row(i) {
-            a.add(i, j, v);
-        }
-        for &(j, v) in charge.row(i) {
-            a.add(i, j, alpha * v);
-        }
-    }
-    for node in clamps {
-        a.replace_row(node.0, vec![(node.0, 1.)]);
-    }
-    factor(&a)
+    let mut stage = StageCsc::new();
+    stage.assemble(flow, charge, alpha, clamps)?;
+    factor_fresh(&stage.pattern, &stage.values)
 }
 
-fn linearize_initial_dc(c: &Circuit, t: f64, x: &[f64]) -> Result<GpLu> {
-    let (f, q) = c.jacobians(t, x)?;
-    step_linearize(&f, &q, 0., c.dc_clamps())
+// Matrix rows are sorted and unique. Match Matrix::add: ignore each zero
+// stamp (including underflow after scaling), but keep a slot if two nonzero
+// stamps cancel. Add flow first, with exactly one rounding of alpha * q.
+fn stage_row(
+    flow: &[(usize, f64)],
+    charge: &[(usize, f64)],
+    alpha: f64,
+    mut emit: impl FnMut(usize, f64),
+) {
+    let mut q = charge
+        .iter()
+        .map(|&(j, v)| (j, alpha * v))
+        .filter(|&(_, v)| v != 0.)
+        .peekable();
+    for &(j, f) in flow {
+        if f == 0. {
+            continue;
+        }
+        while let Some((k, v)) = q.next_if(|&(k, _)| k < j) {
+            emit(k, v);
+        }
+        let value = match q.next_if(|&(k, _)| k == j) {
+            Some((_, v)) => f + v,
+            None => f,
+        };
+        emit(j, value);
+    }
+    for (j, v) in q {
+        emit(j, v);
+    }
 }
 
-pub(crate) fn factor(a: &Matrix) -> Result<GpLu> {
+pub(crate) struct StageCsc {
+    pattern: CscPattern,
+    values: Vec<f64>,
+    clamped: Vec<bool>,
+}
+
+impl StageCsc {
+    pub(crate) fn new() -> Self {
+        Self {
+            pattern: CscPattern {
+                n: 0,
+                col_ptr: vec![],
+                row_idx: vec![],
+            },
+            values: vec![],
+            clamped: vec![],
+        }
+    }
+
+    // Floquet steps use the same zero-stamp and cancellation rules as
+    // step_linearize, with no DC clamps.
+    pub(crate) fn pencil(
+        &mut self,
+        flow: &Matrix,
+        charge: &Matrix,
+        alpha: f64,
+    ) -> Result<(&CscPattern, &[f64])> {
+        self.assemble(flow, charge, alpha, &[])?;
+        Ok((&self.pattern, &self.values))
+    }
+
+    fn assemble(
+        &mut self,
+        flow: &Matrix,
+        charge: &Matrix,
+        alpha: f64,
+        clamps: &[Node],
+    ) -> Result<()> {
+        let n = flow.dim();
+        if charge.dim() != n || !alpha.is_finite() || clamps.iter().any(|r| r.0 >= n) {
+            return Err(error("invalid stage linearization"));
+        }
+        self.clamped.clear();
+        if !clamps.is_empty() {
+            self.clamped.resize(n, false);
+            for node in clamps {
+                self.clamped[node.0] = true;
+            }
+        }
+        let clamped = |i: usize| !clamps.is_empty() && self.clamped[i];
+        let CscPattern {
+            n: dim,
+            col_ptr,
+            row_idx,
+        } = &mut self.pattern;
+        *dim = n;
+        col_ptr.clear();
+        col_ptr.resize(n + 1, 0);
+        for i in 0..n {
+            if clamped(i) {
+                col_ptr[i + 1] += 1;
+            } else {
+                stage_row(flow.row(i), charge.row(i), alpha, |j, _| {
+                    col_ptr[j + 1] += 1
+                });
+            }
+        }
+        for j in 0..n {
+            col_ptr[j + 1] += col_ptr[j];
+        }
+        row_idx.resize(col_ptr[n], 0);
+        self.values.resize(col_ptr[n], 0.);
+        // Scatter in increasing row order, using column starts as cursors.
+        for i in 0..n {
+            let mut write = |j: usize, v| {
+                let slot = col_ptr[j];
+                col_ptr[j] += 1;
+                row_idx[slot] = i;
+                self.values[slot] = v;
+            };
+            if clamped(i) {
+                write(i, 1.);
+            } else {
+                stage_row(flow.row(i), charge.row(i), alpha, write);
+            }
+        }
+        col_ptr.rotate_right(1);
+        col_ptr[0] = 0;
+        Ok(())
+    }
+}
+
+// One pool per recording or reverse sweep. Templates never hold a numeric
+// factorization. Each returned stage owns its pivots and numeric workspace.
+struct LuTemplatePool {
+    templates: VecDeque<(CscPattern, GpLu)>,
+    stage: StageCsc,
+}
+
+impl LuTemplatePool {
+    fn new() -> Self {
+        Self {
+            templates: VecDeque::new(),
+            stage: StageCsc::new(),
+        }
+    }
+
+    fn linearize(
+        &mut self,
+        flow: &Matrix,
+        charge: &Matrix,
+        alpha: f64,
+        clamps: &[Node],
+    ) -> Result<GpLu> {
+        #[cfg(test)]
+        if tests::BASELINE.get() {
+            return factor(&tests::baseline_matrix(flow, charge, alpha, clamps));
+        }
+        self.stage.assemble(flow, charge, alpha, clamps)?;
+        Self::factor(&mut self.templates, &self.stage.pattern, &self.stage.values)
+    }
+
+    fn factor_matrix(&mut self, a: &Matrix) -> Result<GpLu> {
+        #[cfg(test)]
+        if tests::BASELINE.get() {
+            return factor(a);
+        }
+        // Projections already have their final pattern, including explicit zeros.
+        let (pattern, values) = matrix_csc(a);
+        Self::factor(&mut self.templates, &pattern, &values)
+    }
+
+    fn factor(
+        templates: &mut VecDeque<(CscPattern, GpLu)>,
+        pattern: &CscPattern,
+        values: &[f64],
+    ) -> Result<GpLu> {
+        const SLOTS: usize = 4;
+        let template = match templates.iter().find(|(p, _)| {
+            p.n == pattern.n && p.col_ptr == pattern.col_ptr && p.row_idx == pattern.row_idx
+        }) {
+            Some((_, lu)) => lu,
+            None => {
+                let lu = GpLu::analyze(pattern)?;
+                if templates.len() == SLOTS {
+                    templates.pop_front();
+                }
+                templates.push_back((pattern.clone(), lu));
+                &templates.back().unwrap().1
+            }
+        };
+        let mut lu = template.new_workspace()?;
+        lu.factor(values)?;
+        Ok(lu)
+    }
+
+    fn initial_dc(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<GpLu> {
+        let (f, q) = c.jacobians(t, x)?;
+        self.linearize(&f, &q, 0., c.dc_clamps())
+    }
+}
+
+fn matrix_csc(a: &Matrix) -> (CscPattern, Vec<f64>) {
     let csc = Csc::from(a);
     let pattern = CscPattern {
         n: a.dim(),
         col_ptr: csc.offsets,
         row_idx: csc.row_indices,
     };
-    let mut lu = GpLu::analyze(&pattern)?;
-    lu.factor(&csc.values)?;
+    (pattern, csc.values)
+}
+
+fn factor_fresh(pattern: &CscPattern, values: &[f64]) -> Result<GpLu> {
+    let mut lu = GpLu::analyze(pattern)?;
+    lu.factor(values)?;
     Ok(lu)
+}
+
+pub(crate) fn factor(a: &Matrix) -> Result<GpLu> {
+    let (pattern, values) = matrix_csc(a);
+    factor_fresh(&pattern, &values)
 }
 
 // A stage residual is f_k + alpha*q_k - I_k minus the sum over
@@ -256,13 +442,14 @@ impl AdjointTape {
         }
         // The DC initialization is another implicit equation on the tape. An
         // explicit IC replaces its KCL row with a parameter-independent clamp.
+        let mut pool = LuTemplatePool::new();
         let initial_dc = sim
             .adjoint_dc_bias()
             .map(|x| -> Result<_> {
                 Ok(InitialDc {
                     x: x.clone(),
                     projected: !sim.at_initial_dc(),
-                    lu: linearize_initial_dc(&sim.circuit, start.t, x)?,
+                    lu: pool.initial_dc(&sim.circuit, start.t, x)?,
                 })
             })
             .transpose()?;
@@ -306,7 +493,13 @@ impl AdjointTape {
                         term.parent += parent;
                     }
                 }
-                tape.push(Bias::sample(&circuit, t, x)?, alpha, history)?;
+                let bias = Bias::sample(&circuit, t, x)?;
+                tape.stages.push(Stage {
+                    alpha,
+                    lu: pool.linearize(&bias.f, &bias.q, alpha, &[])?,
+                    history,
+                });
+                tape.biases.push(bias);
             }
             tape.steps.push(AdjointStep {
                 endpoint: tape.biases.len() - 1,
@@ -315,16 +508,6 @@ impl AdjointTape {
             });
         }
         Ok(tape)
-    }
-
-    fn push(&mut self, bias: Bias, alpha: f64, history: Vec<History>) -> Result<()> {
-        self.stages.push(Stage {
-            alpha,
-            lu: step_linearize(&bias.f, &bias.q, alpha, &[])?,
-            history,
-        });
-        self.biases.push(bias);
-        Ok(())
     }
 
     /// Initial sample, followed by every implicit stage in chronological order.
@@ -737,47 +920,214 @@ impl AdjointHeatmap {
             .map(|s| (1. - (s.time - center).abs() / half) * s.area / half * s.lambda[node.0])
             .sum())
     }
-
-    /// Rank physically accessible nodes and mesh phases for complete triangular
-    /// pulses. Pass netlist terminal nodes to exclude private compact-model rows.
-    /// Clamped potentials, branch currents and numerical zeros are discarded.
-    pub fn top_candidates(
-        &self,
-        nodes: &[Node],
-        width: f64,
-        limit: usize,
-    ) -> Result<Vec<Candidate>> {
-        if !(width.is_finite() && width > 0.) {
-            return Err(error("invalid adjoint pulse width"));
-        }
-        let mut candidates = Vec::new();
-        for (_, t) in self.pulse_centers(width) {
-            for &node in nodes {
-                if self.injectable.get(node.0) != Some(&true) {
-                    continue;
-                }
-                let signed_lambda = self.triangle_sensitivity(node, t, width)?;
-                candidates.push(Candidate {
-                    node,
-                    t_inj: t,
-                    signed_lambda,
-                });
-            }
-        }
-        candidates.sort_by(|a, b| b.signed_lambda.abs().total_cmp(&a.signed_lambda.abs()));
-        if let Some(first) = candidates.first() {
-            let floor = first.signed_lambda.abs() * 1e-12;
-            candidates.retain(|c| c.signed_lambda.abs() > floor);
-        }
-        candidates.truncate(limit);
-        Ok(candidates)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{parse_netlist, Config};
+
+    // Keep the original assembly and independent analysis as a test oracle.
+    thread_local! {
+        pub(super) static BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn baseline_matrix(
+        flow: &Matrix,
+        charge: &Matrix,
+        alpha: f64,
+        clamps: &[Node],
+    ) -> Matrix {
+        let mut a = Matrix::new(flow.dim());
+        for i in 0..flow.dim() {
+            for &(j, v) in flow.row(i) {
+                a.add(i, j, v);
+            }
+            for &(j, v) in charge.row(i) {
+                a.add(i, j, alpha * v);
+            }
+        }
+        for node in clamps {
+            a.replace_row(node.0, vec![(node.0, 1.)]);
+        }
+        a
+    }
+
+    // A serial recording or reverse sweep stays on one worker. Use twenty
+    // independent cases so even small circuits exercise the full worker count.
+    pub(super) fn four_way(trace: fn(usize, usize) -> Result<Vec<u64>>) -> Result<()> {
+        let run = |workers, baseline| -> Result<_> {
+            let mut results = vec![vec![]; 20];
+            crate::linear::parallel(&mut results, workers, 1, |i, words| {
+                let previous = BASELINE.replace(baseline);
+                let result = trace(i, workers);
+                BASELINE.set(previous);
+                *words = result?;
+                assert!(!words.is_empty());
+                Ok(())
+            })?;
+            Ok(results)
+        };
+        let baseline = run(1, true)?;
+        for (name, actual) in [
+            ("baseline 20T", run(20, true)?),
+            ("candidate 1T", run(1, false)?),
+            ("candidate 20T", run(20, false)?),
+        ] {
+            for (i, (reference, result)) in baseline.iter().zip(actual).enumerate() {
+                assert_eq!(*reference, result, "{name}, case {i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_csc_matches_zero_stamps_cancellation_and_clamps() -> Result<()> {
+        let mut f = Matrix::new(4);
+        let mut q = Matrix::new(4);
+        f.replace_row(0, vec![(0, 1.), (1, -0.), (2, 2.)]);
+        f.replace_row(2, vec![(1, 4.), (3, 0.)]);
+        q.replace_row(0, vec![(0, -2.), (1, -0.), (3, f64::from_bits(1))]);
+        q.replace_row(1, vec![(0, -f64::from_bits(1)), (2, -3.)]);
+        q.replace_row(2, vec![(0, 1.), (1, 0.), (2, -4.)]);
+        f.freeze();
+        q.freeze();
+        let mut stage = StageCsc::new();
+        for alpha in [0.5, -0., -1., f64::MIN_POSITIVE] {
+            for clamps in [&[][..], &[Node(3), Node(0), Node(3)]] {
+                stage.assemble(&f, &q, alpha, clamps)?;
+                let expected = Csc::from(&baseline_matrix(&f, &q, alpha, clamps));
+                assert_eq!(stage.pattern.col_ptr, expected.offsets);
+                assert_eq!(stage.pattern.row_idx, expected.row_indices);
+                assert_eq!(
+                    stage.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected
+                        .values
+                        .into_iter()
+                        .map(f64::to_bits)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        assert!(step_linearize(&f, &q, f64::INFINITY, &[]).is_err());
+        assert!(step_linearize(&f, &q, 1., &[Node(4)]).is_err());
+        assert!(step_linearize(&f, &Matrix::new(3), 1., &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lu_pool_four_way_zero_ulp() -> Result<()> {
+        four_way(|case, _| {
+            let mut pool = LuTemplatePool::new();
+            let mut bits = vec![];
+            let mut q = Matrix::new(4);
+            q.add(0, 0, 1.);
+            // Relative to the first pattern, the second differs only in
+            // row_idx and the third only in col_ptr. Change values on a
+            // hit, evict the oldest template, then revisit that pattern.
+            for (k, (i, j)) in [(1, 0), (2, 0), (1, 2), (3, 2), (1, 0), (1, 3), (1, 0)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut f = Matrix::new(4);
+                for d in 0..4 {
+                    f.add(d, d, 1. + d as f64);
+                }
+                f.add(i, j, 2. + case as f64 / 8.);
+                let alpha = if k == 4 { -0.99 } else { 0.25 };
+                let lu = pool.linearize(&f, &q, alpha, &[])?;
+                assert_eq!(lu.stats().factor_calls, 1);
+                assert_eq!(lu.stats().refactor_calls, 0);
+                if !BASELINE.get() {
+                    assert_eq!(pool.templates.len(), (k + 1).min(4));
+                    if k == 5 {
+                        assert_eq!(pool.templates.front().unwrap().0.row_idx, [0, 2, 1, 2, 3]);
+                    }
+                }
+                let mut rhs = [0.25, -3., -0., case as f64];
+                let mut work = [0.; 4];
+                lu.solve(&mut rhs, &mut work);
+                bits.extend(rhs.map(f64::to_bits));
+                lu.solve_transpose(&mut rhs, &mut work);
+                bits.extend(rhs.map(f64::to_bits));
+            }
+            Ok(bits)
+        })
+    }
+
+    #[test]
+    fn numeric_failure_does_not_poison_a_template() -> Result<()> {
+        let mut pool = LuTemplatePool::new();
+        let mut f = Matrix::new(1);
+        let mut q = Matrix::new(1);
+        f.add(0, 0, 1.);
+        q.add(0, 0, -1.);
+        let first = pool.linearize(&f, &q, 0., &[])?;
+        assert!(pool.linearize(&f, &q, 1., &[]).is_err());
+        let last = pool.linearize(&f, &q, 0.5, &[])?;
+        assert_eq!(pool.templates.len(), 1);
+        for (lu, expected) in [(first, 1.0_f64), (last, 2.)] {
+            let mut rhs = [1.];
+            lu.solve(&mut rhs, &mut [0.]);
+            assert_eq!(rhs[0].to_bits(), expected.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adjoint_tape_four_way_zero_ulp() -> Result<()> {
+        four_way(|case, osdi_workers| {
+            let circuit = parse_netlist(
+                "* RC ladder
+V1 in 0 1
+R1 in a 1k
+C1 a 0 1p
+R2 a out 2k
+C2 out 0 2p
+.ic v(out)=0.125",
+            )?;
+            let out = circuit.node("out").unwrap();
+            let method = [
+                Method::BackwardEuler,
+                Method::Trapezoidal,
+                Method::SpiceTrap,
+                Method::Gear2,
+                Method::TrBdf2,
+            ][case % 5];
+            let h = (case + 10) as f64 * 1e-12;
+            let config = Config {
+                method,
+                adaptive: false,
+                initial_step: h,
+                max_step: h,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit, config, vec![], true)?;
+            let tape = AdjointTape::record(&mut sim, 8.75 * h)?;
+            let mut objective = vec![-0.; sim.x.len()];
+            objective[out.0] = 1.;
+            let heatmap = tape.backward(&objective)?;
+            let mut bits = vec![];
+            for sample in heatmap.samples {
+                bits.extend([sample.time.to_bits(), sample.area.to_bits()]);
+                bits.extend(
+                    sample
+                        .state
+                        .iter()
+                        .chain(&sample.lambda)
+                        .map(|v| v.to_bits()),
+                );
+            }
+            let params = ["r1", "c1", "r2", "c2", "v1"]
+                .map(|name| TransientParameter::Primitive(name.into()));
+            let weights = vec![objective; tape.samples().len()];
+            for p in tape.stage_gradient(&weights, &params, 1)? {
+                bits.extend([p.nominal.to_bits(), p.derivative.to_bits()]);
+            }
+            Ok(bits)
+        })
+    }
 
     #[test]
     fn parallel_rl_startup_weights_follow_inductances() -> Result<()> {

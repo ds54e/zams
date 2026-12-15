@@ -525,6 +525,7 @@ pub(super) struct Declarations {
     pub(super) pac_sources: BTreeMap<String, String>,
     pub(super) dc_grids: Vec<super::DcGrid>,
     pub(super) grid_card: Option<String>,
+    pub(super) startup: crate::front::Startup,
     pub(super) sp: Option<super::SpAnalysis>,
     pub(super) device: Option<super::Device>,
     pub(super) alias: Option<(String, String)>,
@@ -755,6 +756,7 @@ impl Declarations {
             hb_tags: Vec::new(),
             pac_sources: BTreeMap::new(),
             grid_card: None,
+            startup: Default::default(),
             sp: None,
             device: None,
             alias: None,
@@ -1127,8 +1129,17 @@ impl Declarations {
                     .lower(&grouped, index, inputs, files)?
                     .or(Some((false, grouped.text))))
             }
+            ["ic", args @ ..] if matches!(args, [_, "=", ..]) => {
+                let mut card = String::from(".ic");
+                for (node, value) in super::parameters::assignments(args)? {
+                    card.push_str(&format!(" v({node})={{{}}}", expression(&value)?));
+                }
+                spice(card)
+            }
             [name, "tran", args @ ..] => {
                 let mut p = Params::read(args)?;
+                let skipdc = p.0.remove("skipdc");
+                self.startup.spectre(skipdc.as_deref(), &line.origin)?;
                 let mut noise = Vec::new();
                 for (key, option) in [
                     ("noisefmax", "fmax"),
@@ -1151,16 +1162,13 @@ impl Declarations {
                         u8::from(crate::rf::flicker_switch(&raw)?)
                     ));
                 }
-                if noise.is_empty() {
+                if !noise.is_empty() {
+                    self.grid_card = Some(format!(".options {}", noise.join(" ")));
+                } else if skipdc.is_none() {
                     return Ok(None);
                 }
-                self.grid_card = Some(format!(".options {}", noise.join(" ")));
                 // Leave time expressions and defaults to the native tran translator.
-                let args =
-                    p.0.into_iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>();
-                Ok(Some((false, format!("{name} tran {}", args.join(" ")))))
+                Ok(Some((false, format!("{name} tran {}", p.assignments()))))
             }
             [_, "dc", rest @ ..] if !rest.is_empty() || line.outer.is_some() => {
                 spice(self.dc(rest, line)?)
@@ -1418,6 +1426,22 @@ impl Declarations {
                     let (filter, args) =
                         super::laplace::Filter::read(*master == "svcvs", Params::read(rest)?)?;
                     return spice(self.laplace(name, &pins.join(" "), filter, &args));
+                }
+                if matches!(*master, "capacitor" | "inductor")
+                    && rest.iter().any(|s| s.eq_ignore_ascii_case("ic"))
+                {
+                    let mut params = Params::read(rest)?;
+                    if params.contains("ic") {
+                        let (kind, key) = if *master == "capacitor" {
+                            ('c', "c")
+                        } else {
+                            ('l', "l")
+                        };
+                        let value = params.expr(key)?;
+                        let ic = params.expr("ic")?;
+                        params.finish()?;
+                        return spice(format!("{} {pins} {value} ic={ic}", self.name(name, kind)));
+                    }
                 }
                 if *master == "capacitor" {
                     // Spectre c= is always an expression. Group it so a bare

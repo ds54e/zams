@@ -158,6 +158,34 @@ mod tests {
     }
 
     #[test]
+    fn direct_duplicate_check_uses_only_expanded_instances() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("duplicate.sp");
+        let body = "duplicate\n.subckt cell p\nRload p 0 1k\nrLOAD p 0 2k\n.ends";
+        std::fs::write(&path, format!("{body}\nRok n 0 1k"))?;
+        assert_eq!(parse_spice_file(&path)?.elements().len(), 1);
+
+        std::fs::write(&path, format!("{body}\nXfirst n cell\nXsecond n cell"))?;
+        let err = parse_spice_file(&path).unwrap_err().to_string();
+        let file = path.display();
+        assert_eq!(err, format!("{file}:4: duplicate subcircuit instance xfirst.rload in the same scope (first defined at {file}:3)"));
+        Ok(())
+    }
+
+    #[test]
+    fn bound_waveform_error_keeps_instance_and_definition_line() -> Result<()> {
+        for prefix in ["", ".if 1\n"] {
+            let end = if prefix.is_empty() { "" } else { "\n.endif" };
+            check_error(
+                &format!(".subckt cell p width=1\nIp p 0 PuLsE(0 1 0 1 1 {{width}} 4)\n.ends\n{prefix}Xok n cell\nXbad n cell width=-1{end}"),
+                3,
+                "invalid independent source xbad.ip (PULSE): pulse width (PW) must be nonnegative and must not exceed the period (PER)",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_recursion_reports_the_closing_call() -> Result<()> {
         for call in ["Xtop n Cell", ".if 1\nXtop n Cell\n.endif"] {
             check_error(

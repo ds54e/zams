@@ -291,6 +291,10 @@ fn pair(matrix: &mut [f64], i: usize, j: usize, value: f64) {
 }
 
 impl DeviceEval for Mos1 {
+    fn validate_parameters(&self) -> crate::Result<()> {
+        super::positive_parameter("MOS1", "w", self.w)?;
+        super::positive_parameter("MOS1", "l", self.l)
+    }
     fn noise_capability(&self) -> crate::NoiseCapability {
         crate::NoiseCapability::Unknown
     }

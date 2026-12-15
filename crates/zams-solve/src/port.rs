@@ -1,10 +1,11 @@
 //! Real-reference power waves at differential RF ports.
 use super::{
-    noise_weight, value, wave_transfer, Circuit, Node, Result, GROUND, ONE, SWEEP_CHUNKS, Z,
+    noise_weight, value, wave_transfer, Circuit, ComplexSum, FrozenMatrix, Node, Result, SweepLane,
+    GROUND, ONE, SWEEP_CHUNKS, Z,
 };
 use crate::error;
 use crate::linear::Backend;
-use crate::sparse_lu::{NoiseFactor, SparseLuBackend};
+use crate::sparse_lu::{NoiseAdjointScratch, SparseLuBackend};
 
 type Matrix = Vec<Vec<Z>>;
 
@@ -29,6 +30,42 @@ fn zeros(n: usize) -> Matrix {
     vec![vec![Z::default(); n]; n]
 }
 
+// The port basis and MNA dimension are fixed for the entire sweep. Only
+// the matrices returned in PortPoint need independent storage per frequency.
+pub(super) struct PortScratch {
+    roots: Vec<f64>,
+    inv_roots: Vec<f64>,
+    rhs: Vec<Z>,
+    noise: NoiseAdjointScratch,
+    adjoints: Vec<Vec<ComplexSum>>,
+    v: Matrix,
+    current: Matrix,
+    elimination: Matrix,
+    inv_v: Matrix,
+    b: Vec<Z>,
+    isc: Vec<Z>,
+}
+
+impl PortScratch {
+    fn new(circuit: &Circuit, dim: usize) -> Self {
+        let ports = &circuit.core.rf_ports;
+        let n = ports.len();
+        Self {
+            roots: ports.iter().map(|p| p.z0.sqrt()).collect(),
+            inv_roots: ports.iter().map(|p| p.inv_root()).collect(),
+            rhs: vec![Z::default(); dim],
+            noise: NoiseAdjointScratch::new(dim),
+            adjoints: vec![vec![ComplexSum::default(); dim]; n],
+            v: zeros(n),
+            current: zeros(n),
+            elimination: zeros(n),
+            inv_v: zeros(n),
+            b: vec![Z::default(); n],
+            isc: vec![Z::default(); n],
+        }
+    }
+}
+
 fn dot(row: &[Z], column: &[Z]) -> Z {
     row.iter()
         .zip(column)
@@ -37,7 +74,7 @@ fn dot(row: &[Z], column: &[Z]) -> Z {
 
 // These are small port-coordinate transforms, independent of the MNA factors.
 // For I - V, account for roundoff from subtracting the incident wave.
-fn inverse(mut a: Matrix, roundoff_scale: f64) -> Option<Matrix> {
+fn inverse(a: &mut Matrix, inv: &mut Matrix, roundoff_scale: f64) -> bool {
     let n = a.len();
     let scale = a
         .iter()
@@ -45,15 +82,17 @@ fn inverse(mut a: Matrix, roundoff_scale: f64) -> Option<Matrix> {
         .map(|v| v.abs())
         .fold(roundoff_scale, f64::max);
     let tol = 64. * f64::EPSILON * n as f64 * scale;
-    let mut inv = zeros(n);
     for (i, row) in inv.iter_mut().enumerate() {
+        row.fill(Z::default());
         row[i] = ONE;
     }
     for k in 0..n {
-        let p = (k..n).max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))?;
+        let p = (k..n)
+            .max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))
+            .unwrap();
         let pivot = a[p][k];
         if pivot.abs() <= tol {
-            return None;
+            return false;
         }
         a.swap(k, p);
         inv.swap(k, p);
@@ -73,7 +112,7 @@ fn inverse(mut a: Matrix, roundoff_scale: f64) -> Option<Matrix> {
             }
         }
     }
-    Some(inv)
+    true
 }
 
 // L * R with a diagonal physical-unit scale applied on both sides.
@@ -180,8 +219,10 @@ impl Circuit {
                         })
                     })
                     .collect();
-                points.extend(
-                    sweep.indexed_sweep(chunk, |index, hz, lu, work, scattering| {
+                points.extend(sweep.run(
+                    chunk,
+                    || Ok(()),
+                    |_, index, hz, lane| {
                         let builtin = sources.iter().map(|s| Ok((s.p, s.n, s.density(hz)?)));
                         let tape_index = sorted.as_ref().map_or(index, |grid| {
                             grid.partition_point(|&frequency| frequency < hz)
@@ -196,14 +237,13 @@ impl Circuit {
                             });
                         c.port_point(
                             hz,
-                            matrix.noise_factor(lu, hz),
-                            work,
+                            &matrix,
+                            lane,
                             builtin.chain(native),
                             tapes.iter().filter_map(|t| t.drain_gate),
-                            scattering,
                         )
-                    })?,
-                );
+                    },
+                )?);
             }
             Ok(points)
         })
@@ -212,40 +252,55 @@ impl Circuit {
     fn port_point(
         &self,
         hz: f64,
-        factor: NoiseFactor<'_>,
-        work: &mut [Z],
+        matrix: &FrozenMatrix,
+        lane: &mut SweepLane,
         sources: impl Iterator<Item = Result<(Node, Node, f64)>>,
         pairs: impl Iterator<Item = zams_osdi::DrainGate>,
-        scattering: &[Vec<Z>],
     ) -> Result<PortPoint> {
         let ports = &self.core.rf_ports;
         let n = ports.len();
-        let roots: Vec<_> = ports.iter().map(|p| p.z0.sqrt()).collect();
-        let inv_roots: Vec<_> = ports.iter().map(|p| p.inv_root()).collect();
-        let mut v = zeros(n);
-        let mut adjoints = Vec::with_capacity(n);
-        let mut x = vec![Z::default(); work.len()];
+        let SweepLane {
+            lu,
+            work,
+            scattering,
+            port,
+            ..
+        } = lane;
+        let PortScratch {
+            roots,
+            inv_roots,
+            rhs,
+            noise,
+            adjoints,
+            v,
+            current,
+            elimination,
+            inv_v,
+            b,
+            isc,
+        } = port
+            .get_or_insert_with(|| Box::new(PortScratch::new(self, work.len())))
+            .as_mut();
         for (j, port) in ports.iter().enumerate() {
             // Unit normalized Norton current corresponds to an incident wave of 1/2.
-            x.fill(Z::default());
+            rhs.fill(Z::default());
             inject(
-                &mut x,
+                rhs,
                 self.residual_row(port.p),
                 self.residual_row(port.n),
                 inv_roots[j],
             );
-            factor.lu.solve(&mut x, work);
+            lu.solve(rhs, work);
             for (i, out) in ports.iter().enumerate() {
-                v[i][j] = (value(&x, out.p) - value(&x, out.n)) * inv_roots[i];
+                v[i][j] = (value(rhs, out.p) - value(rhs, out.n)) * inv_roots[i];
             }
 
             // Bilinear transpose gives the complex transfer directly. Conjugation
             // belongs on the second output in the spectral outer product.
-            let mut h = vec![Z::default(); work.len()];
-            inject(&mut h, port.p, port.n, inv_roots[j]);
-            adjoints.push(factor.refined_adjoint(&h, work)?);
+            rhs.fill(Z::default());
+            inject(rhs, port.p, port.n, inv_roots[j]);
+            adjoints[j].copy_from_slice(noise.solve(lu, matrix.noise_tails(hz), rhs, work)?);
         }
-        let mut current = zeros(n);
         let mut s = zeros(n);
         for i in 0..n {
             for j in 0..n {
@@ -254,44 +309,45 @@ impl Circuit {
                 s[i][j] = v[i][j] - current[i][j];
             }
         }
-        let inv_v = inverse(v.clone(), 0.);
-        let y = inv_v.as_ref().map(|a| parameter(&current, a, &inv_roots));
-        let z = inverse(current, 1.).map(|a| parameter(&v, &a, &roots));
+        elimination.clone_from(v);
+        let has_y = inverse(elimination, inv_v, 0.);
+        let y = has_y.then(|| parameter(current, inv_v, inv_roots));
+        // Current is consumed only after forming Y. The elimination buffer
+        // can now hold its inverse, while inv_v is still needed for noise.
+        let z = inverse(current, elimination, 1.).then(|| parameter(v, elimination, roots));
         let mut c_b = zeros(n);
-        let mut c_y = inv_v.as_ref().map(|_| zeros(n));
-        let mut b = vec![Z::default(); n];
-        let mut isc = b.clone();
+        let mut c_y = has_y.then(|| zeros(n));
         let mut accumulate = |b: &[Z]| {
             outer_sum(&mut c_b, b);
-            if let (Some(a), Some(c)) = (&inv_v, &mut c_y) {
+            if let Some(c) = &mut c_y {
                 // The short-circuit current is R^(-1/2) V^(-1) b, up to
                 // a common sign that cancels in its covariance.
-                for (i, row) in a.iter().enumerate() {
+                for (i, row) in inv_v.iter().enumerate() {
                     isc[i] = dot(row, b) * inv_roots[i];
                 }
-                outer_sum(c, &isc);
+                outer_sum(c, isc);
             }
         };
         for source in sources {
             let (p, m, density) = source?;
             let amplitude = density.sqrt();
-            for (out, h) in b.iter_mut().zip(&adjoints) {
+            for (out, h) in b.iter_mut().zip(adjoints.iter()) {
                 *out = noise_weight(h, p).difference(noise_weight(h, m)) * amplitude;
             }
-            accumulate(&b);
+            accumulate(b);
         }
         for pair in pairs {
-            for (out, h) in b.iter_mut().zip(&adjoints) {
+            for (out, h) in b.iter_mut().zip(adjoints.iter()) {
                 *out = self.pair_transfer(pair, h, hz);
             }
-            accumulate(&b);
+            accumulate(b);
         }
         for (channel, s) in self.channels.iter().zip(scattering) {
             for mode in channel.noise_modes(s, self.core.temperature)? {
-                for (out, h) in b.iter_mut().zip(&adjoints) {
+                for (out, h) in b.iter_mut().zip(adjoints.iter()) {
                     *out = wave_transfer(h, &channel.waves, &mode);
                 }
-                accumulate(&b);
+                accumulate(b);
             }
         }
         complete_covariance(&mut c_b);
@@ -318,8 +374,213 @@ impl Circuit {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        tests::{baseline_sweep, four_way},
+        BiasNoise,
+    };
     use super::*;
     use crate::{mock_fixture, CircuitBuilder};
+
+    fn point_bits(p: &PortPoint) -> Vec<u64> {
+        let mut words = vec![p.frequency_hz.to_bits()];
+        for m in [
+            Some(&p.s),
+            p.y.as_ref(),
+            p.z.as_ref(),
+            Some(&p.c_b),
+            p.c_y.as_ref(),
+        ] {
+            words.push(u64::from(m.is_some()));
+            if let Some(m) = m {
+                for row in m {
+                    assert_eq!(row.len(), p.s.len());
+                    for z in row {
+                        words.extend([z.re.to_bits(), z.im.to_bits()]);
+                    }
+                }
+            }
+        }
+        words
+    }
+
+    // Independent allocating path for built-in sources and passive channels.
+    // In particular, build the noise factor once and give each port its own
+    // selector and freshly allocated, refined adjoint.
+    fn baseline_point(
+        c: &Circuit,
+        matrix: &FrozenMatrix,
+        sources: &[BiasNoise],
+        hz: f64,
+        lane: &mut SweepLane,
+    ) -> Result<PortPoint> {
+        let ports = &c.core.rf_ports;
+        let n = ports.len();
+        let roots: Vec<_> = ports.iter().map(|p| p.z0.sqrt()).collect();
+        let inv_roots: Vec<_> = ports.iter().map(|p| p.inv_root()).collect();
+        let factor = lane.lu.noise_factor(matrix.noise_tails(hz));
+        let mut v = zeros(n);
+        let mut adjoints = Vec::new();
+        for (j, port) in ports.iter().enumerate() {
+            let mut x = vec![Z::default(); lane.work.len()];
+            inject(
+                &mut x,
+                c.residual_row(port.p),
+                c.residual_row(port.n),
+                inv_roots[j],
+            );
+            factor.lu.solve(&mut x, &mut lane.work);
+            for (i, out) in ports.iter().enumerate() {
+                v[i][j] = (value(&x, out.p) - value(&x, out.n)) * inv_roots[i];
+            }
+            let mut h = vec![Z::default(); lane.work.len()];
+            inject(&mut h, port.p, port.n, inv_roots[j]);
+            adjoints.push(factor.refined_adjoint(&h, &mut lane.work)?);
+        }
+        let mut current = zeros(n);
+        let mut s = zeros(n);
+        for i in 0..n {
+            for j in 0..n {
+                current[i][j] = Z::new(f64::from(i == j), 0.) - v[i][j];
+                s[i][j] = v[i][j] - current[i][j];
+            }
+        }
+        let invert = |mut a, scale| {
+            let mut inv = zeros(n);
+            inverse(&mut a, &mut inv, scale).then_some(inv)
+        };
+        let inv_v = invert(v.clone(), 0.);
+        let y = inv_v.as_ref().map(|a| parameter(&current, a, &inv_roots));
+        let z = invert(current, 1.).map(|a| parameter(&v, &a, &roots));
+        let mut c_b = zeros(n);
+        let mut c_y = inv_v.as_ref().map(|_| zeros(n));
+        let mut accumulate = |b: Vec<Z>| {
+            outer_sum(&mut c_b, &b);
+            if let (Some(a), Some(c)) = (&inv_v, &mut c_y) {
+                let isc: Vec<_> = a
+                    .iter()
+                    .zip(&inv_roots)
+                    .map(|(row, &r)| dot(row, &b) * r)
+                    .collect();
+                outer_sum(c, &isc);
+            }
+        };
+        for src in sources {
+            let amplitude = (src.white + src.flicker.density(hz)?).sqrt();
+            accumulate(
+                adjoints
+                    .iter()
+                    .map(|h| noise_weight(h, src.p).difference(noise_weight(h, src.n)) * amplitude)
+                    .collect(),
+            );
+        }
+        for (channel, scattering) in c.channels.iter().zip(&lane.scattering) {
+            for mode in channel.noise_modes(scattering, c.core.temperature)? {
+                accumulate(
+                    adjoints
+                        .iter()
+                        .map(|h| wave_transfer(h, &channel.waves, &mode))
+                        .collect(),
+                );
+            }
+        }
+        complete_covariance(&mut c_b);
+        if let Some(c) = &mut c_y {
+            complete_covariance(c);
+        }
+        Ok(PortPoint {
+            frequency_hz: hz,
+            s,
+            y,
+            z,
+            c_b,
+            c_y,
+        })
+    }
+
+    #[test]
+    fn port_scratch_four_way_zero_ulp() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, q, r] = ["p", "q", "r"].map(|name| b.node(name));
+        b.rf_port(p, r, 37., 0.3)?;
+        b.rf_port(r, q, 81., 0.)?;
+        b.resistor(r, GROUND, 10.);
+        b.resistor(q, r, 120.);
+        b.capacitor(p, q, 1.7e-6);
+        b.diode_model(
+            p,
+            r,
+            crate::DiodeModel {
+                kf: 1e-14,
+                ..Default::default()
+            },
+        )?;
+        let model = crate::passive::PassiveModel::from_modes(
+            vec![2e-9, 3e-9],
+            vec![0.1, 0.3, 0.3, -0.2],
+            vec![],
+        )?;
+        b.passive_nport(&[(p, r, 37.), (r, q, 81.)], model.into())?;
+        let c = b.build()?;
+        let grid = [0.5, 1e8, 1e8, 2.3e4, 1., 1e7, 1.7].repeat(7);
+        for flicker in [false, true] {
+            four_way(|baseline, workers| {
+                if baseline {
+                    c.with_lti(&Backend::Auto, |c, bias, matrix| {
+                        let sources = c.bias_sources(bias, None, flicker)?;
+                        baseline_sweep(&matrix, &grid, workers, |hz, lane| {
+                            Ok(point_bits(&baseline_point(c, &matrix, &sources, hz, lane)?))
+                        })
+                    })
+                } else {
+                    Ok(c.port_sweep_noise(&grid, workers, flicker, &Backend::Auto)?
+                        .iter()
+                        .map(point_bits)
+                        .collect())
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn port_scratch_survives_singular_bases_across_batches() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, q] = ["p", "q"].map(|name| b.node(name));
+        b.rf_port(p, GROUND, 50., 0.)?;
+        b.rf_port(q, GROUND, 50., 0.)?;
+        b.resistor(p, GROUND, 50.);
+        b.capacitor(q, GROUND, 1e-3);
+        let c = b.build()?;
+        c.with_lti(&Backend::Auto, |c, bias, matrix| {
+            let sources = c.bias_sources(bias, None, false)?;
+            let mut sweep = matrix.frequency_sweep(1)?;
+            let mut storage = None;
+            for hz in [1., 1e-20, 1e16, 1.] {
+                let points = sweep.run(
+                    &[hz],
+                    || Ok(()),
+                    |_, _, hz, lane| {
+                        let expected = baseline_point(c, &matrix, &sources, hz, lane)?;
+                        let builtin = sources.iter().map(|s| Ok((s.p, s.n, s.density(hz)?)));
+                        let point = c.port_point(hz, &matrix, lane, builtin, std::iter::empty())?;
+                        assert_eq!(point_bits(&point), point_bits(&expected));
+                        assert_eq!(point.c_b[0][1].im.to_bits(), (-0.0_f64).to_bits());
+                        Ok(point)
+                    },
+                )?;
+                assert_eq!(points[0].y.is_some(), hz != 1e16);
+                assert_eq!(points[0].z.is_some(), hz != 1e-20);
+                let scratch = sweep.lanes[0].port.as_ref().unwrap();
+                let buffers = (
+                    scratch.rhs.as_ptr(),
+                    scratch.adjoints[0].as_ptr(),
+                    scratch.v[0].as_ptr(),
+                );
+                assert_eq!(*storage.get_or_insert(buffers), buffers);
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn osdi_port_sweep_preserves_unsorted_and_repeated_frequencies() -> Result<()> {

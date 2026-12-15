@@ -234,12 +234,14 @@ pub(super) fn run(
             "blocker_compression_db",
         ]);
     }
+    let mut fields = Vec::with_capacity(columns.len());
     table.columns(columns.into_iter().map(str::to_owned))?;
     let mut previous: Option<EqualPoint> = None;
     let mut intercepts = [None; 2];
     for pin in powers {
         let pin = pin?;
-        let mut fields = vec![Some(sweep.f1), Some(f2), Some(pin), Some(gain)];
+        fields.clear();
+        fields.extend([Some(sweep.f1), Some(f2), Some(pin), Some(gain)]);
         if equal {
             let powers = sweep.qp_output(base, f2, pin, Some(pin), lattice)?;
             let current = EqualPoint { pin, powers };
@@ -263,14 +265,7 @@ pub(super) fn run(
                 .ok_or("unresolved wanted tone under blocker")?;
             fields.extend([wanted, output, output - wanted, baseline - output].map(Some));
         }
-        let absent = if table.json { "null" } else { "" };
-        table.row(
-            &fields
-                .into_iter()
-                .map(|v| v.map_or_else(|| absent.to_owned(), |v| v.to_string()))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        table.numeric_row(fields.iter().copied());
     }
     if equal && intercepts.contains(&None) {
         return Err(

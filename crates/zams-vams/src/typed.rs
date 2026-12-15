@@ -6,6 +6,7 @@
 //! before voltage seeding, so current and charge Jacobians include its second
 //! partials. Time-differentiated quantities may be added, subtracted and
 //! scaled by time-independent constants. `$vt` and `$temperature` are constant at a deck point.
+//! With an explicit temperature, `$vt(T)` follows the value and derivatives of T.
 //! Additive white and flicker noise on current branches have separate small-signal expressions.
 //! Each unconditional `idt(u)` reads an auxiliary state with residual `-u` and
 //! charge equal to the state. Feedback must determine its DC operating point.
@@ -36,6 +37,7 @@ use crate::ast::{
     UnaryOp,
 };
 use constant::{fold_constant, integer_div, integer_pow, Parameters};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// Features of a compiled program. Bits describe the local evaluator's contract.
@@ -124,6 +126,7 @@ pub struct NoiseRow {
 #[derive(Clone, Copy, Debug)]
 enum Unary {
     Not,
+    BitNot,
     Neg,
     Exp,
     Ln,
@@ -185,6 +188,31 @@ enum Op {
     },
 }
 
+impl Op {
+    fn constant_value(self, value: impl Fn(usize) -> Option<f64>) -> Option<f64> {
+        let result = match self {
+            Self::Constant(x) => x,
+            Self::Unary(f, a) => f.value(value(a)?),
+            Self::Binary(f, a, b) => f.value(value(a)?, value(b)?),
+            Self::IntegerDiv(a, b) => integer_div(value(a)?, value(b)?),
+            Self::IntegerPow(a, b) => integer_pow(value(a)?, value(b)?),
+            _ => return None,
+        };
+        result.is_finite().then_some(result)
+    }
+
+    fn is_piecewise(self) -> bool {
+        use Binary::*;
+        matches!(
+            self,
+            Self::Guard { .. }
+                | Self::Select { .. }
+                | Self::Unary(Unary::Not, _)
+                | Self::Binary(Eq | Ne | Lt | Le | Gt | Ge | And | Or, ..)
+        )
+    }
+}
+
 /// Register indices of the instantaneous part and optional differentiated quantity.
 /// A constant gain can be moved inside ddt when distributing products.
 #[derive(Clone, Copy)]
@@ -218,11 +246,15 @@ impl Parts {
     }
 }
 
+// A single index spans all instances and expression scopes during lowering.
+// Keep IDs in first-use order even when the names sort differently.
+pub(crate) type NodeIndex = RefCell<BTreeMap<String, usize>>;
+
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     instance: usize,
     map: &'a crate::elab::BranchResolver<'a>,
-    branches: &'a crate::ast::BranchMap<'a>,
+    nodes: &'a NodeIndex,
     params: &'a Parameters,
     nature_tolerances: &'a BTreeMap<String, Option<f64>>,
     conditional: bool,
@@ -231,6 +263,23 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
+    fn terminals(self, branch: &BranchAccess) -> Result<(Terminals, Option<usize>), Diagnostic> {
+        let (p, n, name_offset) = (self.map)(branch)?;
+        // Shorted voltages must not introduce a private floating node.
+        if p == n && branch.kind == AccessKind::Voltage {
+            return Ok(((None, None), name_offset));
+        }
+        let mut nodes = self.nodes.borrow_mut();
+        let mut index = |name: String| {
+            if name == "0" {
+                return None;
+            }
+            let next = nodes.len();
+            Some(*nodes.entry(name).or_insert(next))
+        };
+        Ok(((index(p), index(n)), name_offset))
+    }
+
     fn conditional(self) -> Self {
         Self {
             conditional: true,
@@ -573,25 +622,7 @@ impl TypedAnalogIr {
         if self.limiter_count > 0 {
             bits |= Capabilities::LIMEXP;
         }
-        if self.ops.iter().any(|(op, _)| {
-            matches!(
-                op,
-                Op::Guard { .. }
-                    | Op::Select { .. }
-                    | Op::Unary(Unary::Not, _)
-                    | Op::Binary(
-                        Binary::Eq
-                            | Binary::Ne
-                            | Binary::Lt
-                            | Binary::Le
-                            | Binary::Gt
-                            | Binary::Ge
-                            | Binary::And
-                            | Binary::Or,
-                        ..
-                    )
-            )
-        }) {
+        if self.ops.iter().any(|(op, _)| op.is_piecewise()) {
             bits |= Capabilities::PIECEWISE;
         }
         // Smooth current/charge stamps replay their analytic Jacobians at any bias.
@@ -683,21 +714,44 @@ impl TypedAnalogIr {
     fn constant_values(&self) -> Vec<Option<f64>> {
         let mut constants = vec![None; self.ops.len()];
         for (i, &(op, _)) in self.ops.iter().enumerate() {
-            constants[i] = match op {
-                Op::Constant(x) => Some(x),
-                Op::Unary(f, a) => constants[a].map(|x| f.value(x)),
-                Op::IntegerDiv(a, b) => constants[a]
-                    .zip(constants[b])
-                    .map(|(x, y)| integer_div(x, y)),
-                Op::IntegerPow(a, b) => constants[a]
-                    .zip(constants[b])
-                    .map(|(x, y)| integer_pow(x, y)),
-                Op::Binary(f, a, b) => constants[a].zip(constants[b]).map(|(x, y)| f.value(x, y)),
-                _ => None,
-            }
-            .filter(|k| k.is_finite());
+            constants[i] = op.constant_value(|r| constants[r]);
         }
         constants
+    }
+
+    // Check only instructions guaranteed to execute. An unknown guard defers
+    // domain checks to the VM, which knows the active path at each bias.
+    pub(crate) fn validate_constant_domains(&self) -> Result<(), Diagnostic> {
+        let noise = self.noise_rows.iter().chain(&self.flicker_rows);
+        for ops in std::iter::once(&self.ops).chain(noise.map(|row| &row.ops)) {
+            let mut constants = vec![None; ops.len()];
+            let mut i = 0;
+            while i < ops.len() {
+                let (op, span) = ops[i];
+                let problem = match op {
+                    Op::Guard { cond, when, end }
+                        if constants[cond].map(|v| v != 0.) != Some(when) =>
+                    {
+                        i = end;
+                        continue;
+                    }
+                    Op::IntegerDiv(_, b) => constants[b].and_then(|v| Binary::Div.domain_error(v)),
+                    Op::Binary(op, _, b) => constants[b].and_then(|v| op.domain_error(v)),
+                    _ => None,
+                };
+                if let Some(message) = problem {
+                    return Err(error(span, message));
+                }
+                constants[i] = match op {
+                    Op::Select { cond, yes, no } => {
+                        constants[cond].and_then(|v| constants[if v != 0. { yes } else { no }])
+                    }
+                    _ => op.constant_value(|r| constants[r]),
+                };
+                i += 1;
+            }
+        }
+        Ok(())
     }
 
     // Recognize k * operand structurally, including parameter arithmetic.
@@ -787,32 +841,12 @@ impl TypedAnalogIr {
         index
     }
 
-    fn terminals(
-        &mut self,
-        branch: &BranchAccess,
-        map: &crate::elab::BranchResolver<'_>,
-    ) -> Result<(Option<usize>, Option<usize>), Diagnostic> {
-        let (p, n) = map(branch)?;
-        // Shorted voltages cannot introduce a private floating node into
-        // the DC system, even if this is its only occurrence.
-        if p == n && branch.kind == AccessKind::Voltage {
-            return Ok((None, None));
+    pub(crate) fn finish_nodes(&mut self, index: NodeIndex) {
+        let nodes = index.into_inner();
+        self.nodes.resize(nodes.len(), String::new());
+        for (name, id) in nodes {
+            self.nodes[id] = name;
         }
-        let mut index = |name: String| {
-            if name == "0" {
-                return None;
-            }
-            Some(
-                self.nodes
-                    .iter()
-                    .position(|n| n == &name)
-                    .unwrap_or_else(|| {
-                        self.nodes.push(name);
-                        self.nodes.len() - 1
-                    }),
-            )
-        };
-        Ok((index(p), index(n)))
     }
 
     pub(crate) fn lower_stmt(
@@ -820,7 +854,7 @@ impl TypedAnalogIr {
         stmt: &AnalogStmt,
         instance: usize,
         map: &crate::elab::BranchResolver<'_>,
-        branches: &crate::ast::BranchMap<'_>,
+        nodes: &NodeIndex,
         params: &Parameters,
         nature_tolerances: &BTreeMap<String, Option<f64>>,
     ) -> Result<(), Diagnostic> {
@@ -829,7 +863,7 @@ impl TypedAnalogIr {
             Scope {
                 instance,
                 map,
-                branches,
+                nodes,
                 params,
                 nature_tolerances,
                 conditional: false,
@@ -847,7 +881,7 @@ impl TypedAnalogIr {
                 }
             }
             AnalogStmt::Contribute { lhs, rhs, .. } => {
-                let (positive, negative) = self.terminals(lhs, scope.map)?;
+                let ((positive, negative), name_offset) = scope.terminals(lhs)?;
                 if positive == negative {
                     crate::elab::check_shorted_branch(lhs, rhs, scope.params)?;
                     // A redundant V(p,p) = 0 would allocate an unconstrained
@@ -859,18 +893,10 @@ impl TypedAnalogIr {
                 let branch = (lhs.kind == AccessKind::Current && !scope.conditional)
                     .then_some((positive, negative));
                 let parts = self.expression(rhs, scope, branch)?;
-                let name_offset = if lhs.kind == AccessKind::Voltage && lhs.n.is_none() {
-                    scope
-                        .branches
-                        .get(lhs.p.as_str())
-                        .map(|(_, span)| span.start)
-                } else {
-                    None
-                };
                 self.contributions.push(Contribution {
                     branch: BranchId {
                         instance: scope.instance,
-                        name_offset,
+                        name_offset: name_offset.filter(|_| lhs.kind == AccessKind::Voltage),
                     },
                     always_present: true,
                     kind: lhs.kind,
@@ -882,6 +908,12 @@ impl TypedAnalogIr {
                 });
             }
             AnalogStmt::Empty(_) => {}
+            AnalogStmt::SystemTask(call) => {
+                return Err(error(
+                    call.span(),
+                    "the native evaluator does not support $bound_step or $discontinuity system tasks",
+                ));
+            }
             AnalogStmt::Assign { lhs, span, .. } => {
                 return Err(error(
                     *span,
@@ -927,7 +959,11 @@ impl TypedAnalogIr {
                     if when == (predicate.value != 0.) {
                         self.statement(body, scope)?;
                     } else {
-                        Self::default().statement(body, scope)?;
+                        let inactive = Scope {
+                            nodes: &NodeIndex::default(),
+                            ..scope
+                        };
+                        Self::default().statement(body, inactive)?;
                     }
                 }
             }
@@ -1081,9 +1117,7 @@ impl TypedAnalogIr {
         let span = expr.span();
         let parts = match expr {
             Expr::Number(value, literal) => self.constant(*value, span)?.with_kind(literal.kind),
-            Expr::Ident(name, _) if matches!(name.as_str(), "$vt" | "$temperature") => {
-                self.call(name, &[], scope, span)?
-            }
+            Expr::Ident(name, _) if name.starts_with('$') => self.call(name, &[], scope, span)?,
             Expr::Ident(name, _) => {
                 let number = scope
                     .params
@@ -1092,7 +1126,7 @@ impl TypedAnalogIr {
                 self.constant(number.value, span)?.with_kind(number.kind)
             }
             Expr::Branch(branch) => {
-                let (p, n) = self.terminals(branch, scope.map)?;
+                let ((p, n), _) = scope.terminals(branch)?;
                 if branch.kind != AccessKind::Voltage {
                     return Err(error(
                         span,
@@ -1106,7 +1140,7 @@ impl TypedAnalogIr {
                 }
             }
             Expr::Unary { op, expr, .. } => {
-                let branch = if *op == UnaryOp::Not {
+                let branch = if matches!(op, UnaryOp::Not | UnaryOp::BitNot) {
                     None
                 } else {
                     noise_branch
@@ -1122,11 +1156,19 @@ impl TypedAnalogIr {
                             ..arg
                         }
                     }
-                    UnaryOp::Not => Parts::scalar(
-                        self.emit(Op::Unary(Unary::Not, arg.scalar_arg(span)?), span),
-                        arg.constant,
-                    )
-                    .with_kind(NumericKind::Integer),
+                    UnaryOp::Not | UnaryOp::BitNot => {
+                        let kind = arg.kind.unary(*op).map_err(|msg| error(span, msg))?;
+                        let op = if *op == UnaryOp::Not {
+                            Unary::Not
+                        } else {
+                            Unary::BitNot
+                        };
+                        Parts::scalar(
+                            self.emit(Op::Unary(op, arg.scalar_arg(span)?), span),
+                            arg.constant,
+                        )
+                        .with_kind(kind)
+                    }
                 }
             }
             Expr::Binary {
@@ -1160,6 +1202,17 @@ impl TypedAnalogIr {
                 // Reversing an independent current source leaves its power unchanged.
                 let a = self.expression(lhs, scope, branch)?;
                 let b = self.expression(rhs, scope, branch)?;
+                // A real operand prevents lowering to a modulo instruction.
+                // Preserve the more specific zero-divisor error in that case.
+                if *op == Binary::Mod
+                    && a.kind.promote(b.kind) == NumericKind::Real
+                    && fold_constant(rhs, scope.params).is_ok_and(|n| n.value == 0.)
+                {
+                    return Err(error(
+                        span,
+                        "modulo by zero (expected nonzero integer divisor)",
+                    ));
+                }
                 self.binary(*op, a, b, span)?
             }
             Expr::Call { name, args, .. }
@@ -1188,6 +1241,7 @@ impl TypedAnalogIr {
                 ..
             } => {
                 let scope = scope.conditional();
+                constant::check_ternary(then_expr, else_expr).map_err(|msg| error(span, msg))?;
                 let predicate = self.lower_expr(cond, scope)?;
                 self.select_expr(
                     predicate,
@@ -1268,16 +1322,25 @@ impl TypedAnalogIr {
                 format!("{name} inside ddx requires a smooth local expression"),
             ));
         }
-        if matches!(name, "$temperature" | "$vt") {
-            if !args.is_empty() {
-                return Err(error(span, arity(name, "no arguments", args.len())));
+        match (name, args) {
+            ("$vt", [temperature]) => {
+                let t = self.lower_expr(temperature, scope)?;
+                let kelvin = t.scalar_arg(temperature.span())?;
+                let scale = self.emit(Op::Constant(eval::K_OVER_Q), span);
+                let voltage = self.emit(Op::Binary(Binary::Mul, kelvin, scale), span);
+                return Ok(Parts::scalar(voltage, t.constant));
             }
-            let op = if name == "$vt" {
-                Op::ThermalVoltage
-            } else {
-                Op::Temperature
-            };
-            return Ok(Parts::scalar(self.emit(op, span), true));
+            ("$vt", []) => return Ok(Parts::scalar(self.emit(Op::ThermalVoltage, span), true)),
+            ("$temperature", []) => {
+                return Ok(Parts::scalar(self.emit(Op::Temperature, span), true))
+            }
+            ("$abstime", []) => {
+                return Err(error(
+                    span,
+                    "$abstime requires simulation time, unavailable in the native evaluator",
+                ));
+            }
+            _ => {}
         }
         if stateful && scope.noise_power {
             return Err(error(
@@ -1425,7 +1488,7 @@ impl TypedAnalogIr {
         if branch.kind != AccessKind::Voltage || branch.n.is_some() {
             return Err(var_error());
         }
-        let (Some(node), None) = self.terminals(branch, scope.map)? else {
+        let ((Some(node), None), _) = scope.terminals(branch)? else {
             return Err(var_error());
         };
         let start = self.ops.len();
@@ -1449,18 +1512,10 @@ impl TypedAnalogIr {
                 Op::Constant(x) => Some(x),
                 _ => None,
             };
-            let folded = match op {
-                Op::IntegerDiv(a, b) => literal(a).zip(literal(b)).map(|(x, y)| integer_div(x, y)),
-                Op::IntegerPow(a, b) => literal(a).zip(literal(b)).map(|(x, y)| integer_pow(x, y)),
-                Op::Unary(f, a) if !matches!(f, Unary::Not) => literal(a).map(|x| f.value(x)),
-                Op::Binary(
-                    f @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Pow),
-                    a,
-                    b,
-                ) => literal(a).zip(literal(b)).map(|(x, y)| f.value(x, y)),
-                _ => None,
-            };
-            if let Some(value) = folded.filter(|x| x.is_finite()) {
+            if op.is_piecewise() {
+                return Err(error(loc, "piecewise expression inside ddx"));
+            }
+            if let Some(value) = op.constant_value(literal) {
                 self.ops[i].0 = Op::Constant(value);
                 derivatives.push(0);
                 continue;
@@ -1476,7 +1531,7 @@ impl TypedAnalogIr {
                 Op::Voltage(p, _) if p == Some(node) => one,
                 Op::Voltage(_, n) if n == Some(node) => self.emit(Op::Constant(-1.), loc),
                 Op::Voltage(..) => 0,
-                Op::Unary(Unary::Not, _) | Op::Select { .. } | Op::Guard { .. } => {
+                Op::Unary(Unary::Not | Unary::BitNot, _) | Op::Select { .. } | Op::Guard { .. } => {
                     return Err(error(loc, "piecewise expression inside ddx"));
                 }
                 Op::Unary(op, a) => {
@@ -1501,7 +1556,7 @@ impl TypedAnalogIr {
                                 let yy = self.diff_binary(Binary::Mul, i, i, loc);
                                 self.diff_binary(Binary::Sub, one, yy, loc)
                             }
-                            Unary::Not => unreachable!(),
+                            Unary::Not | Unary::BitNot => unreachable!(),
                         };
                         self.diff_binary(Binary::Mul, da, slope, loc)
                     }
@@ -1601,7 +1656,7 @@ impl TypedAnalogIr {
     }
 
     fn binary(&mut self, op: Binary, a: Parts, b: Parts, span: Span) -> Result<Parts, Diagnostic> {
-        let kind = a.kind.binary(op, b.kind);
+        let kind = a.kind.binary(op, b.kind).map_err(|msg| error(span, msg))?;
         // A noise-only term lowers to the implicit zero register. Keep the
         // other term's exact deterministic value, charge and Jacobians.
         if matches!(op, Binary::Add | Binary::Sub) && b.f == 0 && b.q.is_none() {

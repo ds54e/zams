@@ -118,23 +118,29 @@ pub(super) fn decimal_bindings(rest: &str) -> String {
     normalize_literals(rest, false)
 }
 
-fn is_probe_fn(ident: &str) -> bool {
-    matches!(
-        ident.to_ascii_lowercase().as_str(),
-        "v" | "i"
-            | "vr"
-            | "vi"
-            | "vm"
-            | "vp"
-            | "vdb"
-            | "vph"
-            | "ir"
-            | "ii"
-            | "im"
-            | "ip"
-            | "idb"
-            | "iph"
-    )
+// Probe arguments are node or branch names, even when they look like quantities.
+fn identifier_or_probe_len(s: &str) -> usize {
+    let n = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    let tail = s[n..].trim_start_matches([' ', '\t']);
+    const PROBES: &[&str] = &[
+        "v", "i", "vr", "vi", "vm", "vp", "vdb", "vph", "ir", "ii", "im", "ip", "idb", "iph",
+    ];
+    if !tail.starts_with('(') || !PROBES.iter().any(|name| s[..n].eq_ignore_ascii_case(name)) {
+        return n;
+    }
+    let mut depth = 0;
+    for (i, byte) in tail.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 1 => return s.len() - tail.len() + i + 1,
+            b')' => depth -= 1,
+            _ => (),
+        }
+    }
+    n
 }
 
 pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> String {
@@ -170,34 +176,7 @@ pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Strin
             rest = tail;
         } else {
             let n = if ch.is_ascii_alphabetic() || ch == '_' {
-                let ident_len = rest
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                let ws = rest[ident_len..]
-                    .bytes()
-                    .take_while(|b| matches!(b, b' ' | b'\t'))
-                    .count();
-                if is_probe_fn(&rest[..ident_len]) && rest[ident_len + ws..].starts_with('(') {
-                    let mut depth = 0usize;
-                    let mut end = rest.len();
-                    for (offset, c) in rest[ident_len + ws..].char_indices() {
-                        match c {
-                            '(' => depth += 1,
-                            ')' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    end = ident_len + ws + offset + 1;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    end
-                } else {
-                    ident_len
-                }
+                identifier_or_probe_len(rest)
             } else if ch == '"' {
                 rest[1..].find('"').map_or(rest.len(), |i| i + 2)
             } else {
@@ -211,22 +190,19 @@ pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Strin
 }
 
 #[test]
-fn normalize_literals_preserves_probe_node_names() {
-    assert_eq!(
-        normalize_literals("V(a)=0 V(3V)=1.2V", true),
-        "V(a)=0 V(3V)=1.2"
-    );
-    assert_eq!(normalize_literals("V=V(3V)+100mV", true), "V=V(3V)+100m");
-    assert_eq!(normalize_literals("V=V(3V,1V)", true), "V=V(3V,1V)");
-    assert_eq!(
-        normalize_literals("R={V(3V)*10kohm}", true),
-        "R={V(3V)*10k}"
-    );
-    assert_eq!(
-        normalize_literals("V(a)=0 V (3V)=1.2V", true),
-        "V(a)=0 V (3V)=1.2"
-    );
-    assert_eq!(normalize_literals("V=V (3V)+100mV", true), "V=V (3V)+100m");
+fn normalize_literals_preserves_probe_names_and_scales_surrounding_values() {
+    for (input, expected) in [
+        (".ic V(a)=0 V(3V)=1.2V", ".ic V(a)=0 V(3V)=1.2"),
+        (".nodeset V (3V)=1V", ".nodeset V (3V)=1"),
+        ("V=V(3V)+100mV", "V=V(3V)+100m"),
+        ("V=V(3V,1V)", "V=V(3V,1V)"),
+        ("R={V(3V)*10kohm}", "R={V(3V)*10k}"),
+        ("C={max(V(3V),2V)*1pF}", "C={max(V(3V),2)*1p}"),
+        ("I=IdB\t(x(3V).1A)+2mA", "I=IdB\t(x(3V).1A)+2m"),
+    ] {
+        assert_eq!(normalize_literals(input, true), expected, "{input}");
+    }
+    assert_eq!(decimal_bindings("x=V(3V)+100mV"), "x=V(3V)+1e-1");
 }
 
 #[test]

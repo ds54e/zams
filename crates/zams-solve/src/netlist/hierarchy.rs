@@ -1,5 +1,5 @@
 //! Read logical cards before expanding instances, so declarations may follow use.
-use super::expr::{resolve, value, Definitions, Values};
+use super::expr::{resolve, value, Definitions, ScopedValues};
 use super::{
     ac_phasor, ac_polar, error, split_ac, AcScale, AcSweep, BTreeMap, DcSweep, ModelCard, Path,
     PathBuf, Result, SourceLine, SpiceDeck, SpiceElement, SpiceLine,
@@ -333,7 +333,7 @@ struct Declarations<'a> {
     prefix: u32,
     families: BTreeMap<String, BinFamily>,
     block: &'a Block,
-    values: Values,
+    values: ScopedValues,
     models: BTreeMap<String, String>,
 }
 enum MosModel<'a> {
@@ -347,7 +347,7 @@ struct Scope<'a> {
     prefix: u32,
     ports: BTreeMap<String, (u32, String)>,
     lexical: Vec<Arc<Declarations<'a>>>,
-    values: Values,
+    values: ScopedValues,
 }
 impl Scope<'_> {
     fn qualify(&self, name: &str, paths: &Paths) -> String {
@@ -536,8 +536,8 @@ impl SpiceTemplate {
             source_steps,
             multiplier: 1.,
             values: resolve(
-                &Values::new(),
-                &Values::new(),
+                &ScopedValues::default(),
+                &ScopedValues::default(),
                 &self.root.params,
                 &overrides,
                 &self.root.origins,
@@ -545,7 +545,7 @@ impl SpiceTemplate {
             ..Default::default()
         };
         let mut deck = SpiceDeck {
-            parameters: scope.values.clone(),
+            parameters: scope.values.root_parameters(),
             ..Default::default()
         };
         let mut expansion = Elaborator {
@@ -642,7 +642,10 @@ impl<'a> Elaborator<'a> {
                         Err(_) if native && model_string(&v) => {
                             card.strings.push((k, v.trim_matches(['"', '\'']).into()))
                         }
-                        Err(e) => return Err(super::located(source.as_ref(), e)),
+                        Err(e) => {
+                            let e = super::parameter_error(&k, &v, e);
+                            return Err(super::located(source.as_ref(), e));
+                        }
                     }
                 }
                 // Bind the default where the model is declared, even if a
@@ -773,8 +776,10 @@ impl<'a> Elaborator<'a> {
                 let formal_m = inner.formal_m || (explicit && inner.params.contains_key("m"));
                 if !formal_m {
                     if let Some(expr) = params.remove("m") {
-                        multiplier = combined_multiplier(multiplier, scope.num(&expr).map_err(at)?)
-                            .map_err(at)?;
+                        let local = scope
+                            .num(&expr)
+                            .map_err(|e| at(super::parameter_error("m", &expr, e)))?;
+                        multiplier = combined_multiplier(multiplier, local).map_err(at)?;
                     }
                 }
                 if explicit {
@@ -1387,17 +1392,17 @@ pub(super) fn model_instance_args(
     while let [key, tail @ ..] = args {
         if let ["=", rest @ ..] = tail {
             args = rest;
-            let value = eval(&next_expression(&mut args)?)?;
+            let expr = next_expression(&mut args)?;
+            let value = eval(&expr).map_err(|e| super::parameter_error(key, &expr, e))?;
             out.extend([key.to_ascii_lowercase(), value.to_string()]);
         } else if kind == b'd' && key.eq_ignore_ascii_case("off") {
             // OFF selects the zero-voltage Newton start, already the default.
             out.extend(["off".into(), "1".into()]);
             args = tail;
         } else if kind == b'd' && out.len() == 1 {
-            out.extend([
-                "area".into(),
-                eval(&next_expression(&mut args)?)?.to_string(),
-            ]);
+            let expr = next_expression(&mut args)?;
+            let area = eval(&expr).map_err(|e| super::parameter_error("diode area", &expr, e))?;
+            out.extend(["area".into(), area.to_string()]);
         } else {
             return Err(error(format!("expected parameter assignment at {key}")));
         }
@@ -1407,9 +1412,7 @@ pub(super) fn model_instance_args(
 
 pub(super) fn combined_multiplier(inherited: f64, local: f64) -> Result<f64> {
     let m = inherited * local;
-    if !m.is_finite() || m <= 0. {
-        return Err(error("instance multiplier m must be finite and positive"));
-    }
+    crate::device::positive_parameter("instance multiplier", "m", m)?;
     Ok(m)
 }
 
@@ -1474,7 +1477,10 @@ fn primitive(
     {
         if let [rest @ .., key, "=", value] = w {
             if key.eq_ignore_ascii_case("m") {
-                m = combined_multiplier(m, scope.num(value)?)?;
+                let local = scope
+                    .num(value)
+                    .map_err(|e| super::parameter_error("m", value, e))?;
+                m = combined_multiplier(m, local)?;
                 w = rest;
             }
         }
@@ -1617,8 +1623,8 @@ fn primitive(
         }
         (b'm' | b'n', [model, rest @ ..]) => {
             let mut params = model_params(rest)?;
-            for (_, v) in &mut params {
-                *v = numeric_text(v, scope)?;
+            for (key, v) in &mut params {
+                *v = numeric_text(v, scope).map_err(|e| super::parameter_error(key, v, e))?;
             }
             let selected = match mos.unwrap().1 {
                 MosModel::Exact(name) => name,
@@ -1663,7 +1669,10 @@ fn primitive(
         }
         (b'q', [model, area] | [model, _, "=", area]) => {
             e.push(scope.model(model)?.into());
-            e.push(numeric_text(area, scope)?);
+            e.push(
+                numeric_text(area, scope)
+                    .map_err(|e| super::parameter_error("BJT area", area, e))?,
+            );
         }
         (b's' | b'd' | b'q' | b'o', [model]) => {
             e.push(scope.model(model)?.into());
@@ -1750,6 +1759,29 @@ fn primitive(
 #[cfg(test)]
 mod tests {
     use crate::{linear::Backend, parse_spice_str, Result};
+
+    #[test]
+    fn unresolved_shadow_and_override_errors_preserve_source_lines() {
+        for (instance, expected) in [
+            (
+                "X1 p cell",
+                "<input>:6: <input>:4: circular .param dependency at a",
+            ),
+            (
+                "X1 p cell a=missing",
+                "<input>:6: undefined parameter missing",
+            ),
+        ] {
+            let text = format!(
+                "shadow\n.param a=1\n.subckt cell p a=2\n.param a={{a+1}}\n.ends\n{instance}"
+            );
+            let err = parse_spice_str(&text, None).unwrap_err();
+            let crate::api::AmsError::ProtocolViolation(msg) = err else {
+                panic!("unexpected error: {err}");
+            };
+            assert_eq!(msg, expected);
+        }
+    }
 
     #[test]
     fn transient_window_reports_the_invalid_bound() {

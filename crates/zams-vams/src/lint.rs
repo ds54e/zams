@@ -53,15 +53,41 @@ impl DisciplineDecl {
 /// connectmodule. Bare child ports may inherit their actuals' disciplines.
 /// Instance-specific connectivity is checked by elaboration.
 pub fn lint_source(file: &SourceFile, cfg: LintConfig) -> Vec<Diagnostic> {
-    lint_source_inner(file, cfg, "VAMS-ELAB007", None)
+    lint_source_inner(file, cfg, "VAMS-ELAB007", None).diagnostics
 }
 
-pub(crate) fn lint_source_inner(
-    file: &SourceFile,
+type PortMap<'a> = BTreeMap<&'a str, &'a PortDecl>;
+type ParamMap<'a> = BTreeMap<&'a str, &'a ParamDecl>;
+
+// Share the checked declarations across all instances. The AST vectors still
+// determine positional binding, parameter evaluation and emission order.
+pub(crate) struct ModuleSymbols<'a> {
+    pub decl: &'a ModuleDecl,
+    pub ports: PortMap<'a>,
+    pub params: ParamMap<'a>,
+    pub branches: BranchMap<'a>,
+}
+
+pub(crate) struct ConnectModuleSymbols<'a> {
+    pub decl: &'a ConnectModuleDecl,
+    pub params: ParamMap<'a>,
+}
+
+pub(crate) type Modules<'a> = BTreeMap<&'a str, ModuleSymbols<'a>>;
+pub(crate) type ConnectModules<'a> = BTreeMap<&'a str, ConnectModuleSymbols<'a>>;
+
+pub(crate) struct LintOutput<'a> {
+    pub diagnostics: Vec<Diagnostic>,
+    pub modules: Modules<'a>,
+    pub connect_modules: ConnectModules<'a>,
+}
+
+pub(crate) fn lint_source_inner<'a>(
+    file: &'a SourceFile,
     cfg: LintConfig,
     terminal_code: &'static str,
     top: Option<&str>,
-) -> Vec<Diagnostic> {
+) -> LintOutput<'a> {
     let mut diags = Vec::new();
     let mut known_natures = BTreeSet::from(ELECTRICAL_NATURES);
     for &(_, potential, flow) in NON_ELECTRICAL_DISCIPLINES {
@@ -129,11 +155,10 @@ pub(crate) fn lint_source_inner(
         }
     }
 
-    let mut connect_modules: BTreeMap<String, &ConnectModuleDecl> = BTreeMap::new();
+    let mut connect_modules = ConnectModules::new();
     for item in &file.items {
         if let TopItem::ConnectModule(cm) = item {
-            connect_modules.entry(cm.name.clone()).or_insert(cm);
-            lint_connectmodule(
+            let symbols = lint_connectmodule(
                 cm,
                 &known_disciplines,
                 &known_natures,
@@ -141,9 +166,11 @@ pub(crate) fn lint_source_inner(
                 terminal_code,
                 &mut diags,
             );
+            connect_modules.entry(&cm.name).or_insert(symbols);
         }
     }
 
+    let mut modules = Modules::new();
     for item in &file.items {
         match item {
             TopItem::ConnectRules(cr) => {
@@ -153,7 +180,7 @@ pub(crate) fn lint_source_inner(
                 // A bare child formal can inherit its declaration from an
                 // actual. A root module has no parent to supply one.
                 let child = instantiated.contains(m.name.as_str()) && top != Some(&m.name);
-                lint_module(
+                let symbols = lint_module(
                     m,
                     child,
                     &known_disciplines,
@@ -162,12 +189,17 @@ pub(crate) fn lint_source_inner(
                     terminal_code,
                     &mut diags,
                 );
+                modules.entry(&m.name).or_insert(symbols);
             }
             _ => {}
         }
     }
 
-    diags
+    LintOutput {
+        diagnostics: diags,
+        modules,
+        connect_modules,
+    }
 }
 
 fn lint_nature(n: &NatureDecl, diags: &mut Vec<Diagnostic>) {
@@ -387,15 +419,18 @@ fn lint_signals<'a>(
     terminals
 }
 
-fn lint_connectmodule(
-    cm: &ConnectModuleDecl,
+fn lint_connectmodule<'a>(
+    cm: &'a ConnectModuleDecl,
     known_disciplines: &Disciplines<'_>,
     known_natures: &BTreeSet<&str>,
     cfg: LintConfig,
     terminal_code: &'static str,
     diags: &mut Vec<Diagnostic>,
-) {
-    check_parameters(&cm.params, diags);
+) -> ConnectModuleSymbols<'a> {
+    let symbols = ConnectModuleSymbols {
+        decl: cm,
+        params: check_parameters(&cm.params, diags),
+    };
     let terminals = lint_signals(
         &format!("connectmodule '{}'", cm.name),
         &cm.ports,
@@ -404,7 +439,7 @@ fn lint_connectmodule(
         known_disciplines,
         diags,
     );
-    match crate::connect::parameters(&cm.params, &[]) {
+    match crate::connect::parameters(Some(&symbols), &[]) {
         Ok(values) => {
             lint_connectmodule_parameters(cm, &values, &terminals, known_disciplines, diags)
         }
@@ -412,13 +447,14 @@ fn lint_connectmodule(
     }
     let mut scope = AnalogScope::new(
         terminals,
-        &cm.params,
+        &symbols.params,
         known_disciplines,
         known_natures,
         terminal_code,
     );
-    scope.check_declarations(&cm.branches, &cm.ports, &cm.nets, diags);
+    scope.check_declarations(&cm.branches, &index_ports(&cm.ports), &cm.nets, diags);
     scope.check_blocks(&cm.analog_blocks, cfg, diags);
+    symbols
 }
 
 fn lint_connectmodule_parameters(
@@ -512,7 +548,7 @@ fn lint_connectmodule_parameters(
 fn lint_connectrules(
     cr: &ConnectRulesDecl,
     known_disciplines: &Disciplines<'_>,
-    connect_modules: &BTreeMap<String, &ConnectModuleDecl>,
+    connect_modules: &ConnectModules<'_>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for rule in &cr.rules {
@@ -527,12 +563,13 @@ fn lint_connectrules(
                 span,
                 params,
             } => {
+                let cm = connect_modules.get(module_name.as_str());
                 let mut seen = BTreeSet::new();
                 for (name, expr) in params {
                     let reason = if !seen.insert(name) {
                         "duplicate parameter override"
-                    } else if let Some(cm) = connect_modules.get(module_name) {
-                        match cm.params.iter().find(|p| p.name == *name) {
+                    } else if let Some(cm) = cm {
+                        match cm.params.get(name.as_str()) {
                             Some(p) if p.local => "cannot override localparam",
                             Some(_) => continue,
                             None => "unknown parameter override",
@@ -561,9 +598,9 @@ fn lint_connectrules(
                     }
                 }
                 if *mode == ConnectMode::Split {
-                    let is_bidir = connect_modules.get(module_name).map_or_else(
+                    let is_bidir = cm.map_or_else(
                         || module_name.to_ascii_lowercase().contains("bidir"),
-                        |cm| cm.bidirectional(from_discipline, to_discipline),
+                        |cm| cm.decl.bidirectional(from_discipline, to_discipline),
                     );
                     if is_bidir {
                         diags.push(Diagnostic::warning(
@@ -598,10 +635,20 @@ fn lint_connectrules(
     }
 }
 
-fn check_parameters(params: &[ParamDecl], diags: &mut Vec<Diagnostic>) {
-    let mut names = BTreeSet::new();
+fn index_ports(ports: &[PortDecl]) -> PortMap<'_> {
+    let mut names = PortMap::new();
+    for port in ports {
+        names.entry(&port.name).or_insert(port);
+    }
+    names
+}
+
+fn check_parameters<'a>(params: &'a [ParamDecl], diags: &mut Vec<Diagnostic>) -> ParamMap<'a> {
+    let mut names = ParamMap::new();
     for p in params {
-        if !names.insert(&p.name) {
+        if let Entry::Vacant(entry) = names.entry(&p.name) {
+            entry.insert(p);
+        } else {
             diags.push(Diagnostic::error(
                 "VAMS-ELAB007",
                 p.span,
@@ -609,18 +656,20 @@ fn check_parameters(params: &[ParamDecl], diags: &mut Vec<Diagnostic>) {
             ));
         }
     }
+    names
 }
 
-fn lint_module(
-    m: &ModuleDecl,
+fn lint_module<'a>(
+    m: &'a ModuleDecl,
     child: bool,
     known_disciplines: &Disciplines<'_>,
     known_natures: &BTreeSet<&str>,
     cfg: LintConfig,
     terminal_code: &'static str,
     diags: &mut Vec<Diagnostic>,
-) {
-    check_parameters(&m.params, diags);
+) -> ModuleSymbols<'a> {
+    let params = check_parameters(&m.params, diags);
+    let ports = index_ports(&m.ports);
     check_instances(&m.instances, diags);
     let terminals = lint_signals(
         &format!("module '{}'", m.name),
@@ -632,12 +681,12 @@ fn lint_module(
     );
     let mut scope = AnalogScope::new(
         terminals,
-        &m.params,
+        &params,
         known_disciplines,
         known_natures,
         terminal_code,
     );
-    scope.check_declarations(&m.branches, &m.ports, &m.nets, diags);
+    scope.check_declarations(&m.branches, &ports, &m.nets, diags);
     let mut labels = BTreeMap::new();
     for block in &m.generate_loops {
         match labels.entry(&block.label) {
@@ -655,13 +704,17 @@ fn lint_module(
             }
         }
         check_instances(&block.instances, diags);
-        let added = scope.params.insert(&block.genvar);
+        scope.genvar = Some(&block.genvar);
         scope.check_blocks(&block.analog_blocks, cfg, diags);
-        if added {
-            scope.params.remove(block.genvar.as_str());
-        }
+        scope.genvar = None;
     }
     scope.check_blocks(&m.analog_blocks, cfg, diags);
+    ModuleSymbols {
+        decl: m,
+        ports,
+        branches: scope.branches,
+        params,
+    }
 }
 
 fn check_instances(declarations: &[InstanceDecl], diags: &mut Vec<Diagnostic>) {
@@ -677,27 +730,29 @@ fn check_instances(declarations: &[InstanceDecl], diags: &mut Vec<Diagnostic>) {
     }
 }
 
-struct AnalogScope<'a> {
+struct AnalogScope<'a, 'ctx> {
     terminals: Terminals<'a>,
-    natures: &'a BTreeSet<&'a str>,
+    natures: &'ctx BTreeSet<&'ctx str>,
     branches: BranchMap<'a>,
-    params: BTreeSet<&'a str>,
-    disciplines: &'a Disciplines<'a>,
+    params: &'ctx ParamMap<'a>,
+    genvar: Option<&'a str>,
+    disciplines: &'ctx Disciplines<'ctx>,
     terminal_code: &'static str,
 }
 
-impl<'a> AnalogScope<'a> {
+impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
     fn new(
         terminals: Terminals<'a>,
-        params: &'a [ParamDecl],
-        disciplines: &'a Disciplines<'a>,
-        natures: &'a BTreeSet<&'a str>,
+        params: &'ctx ParamMap<'a>,
+        disciplines: &'ctx Disciplines<'ctx>,
+        natures: &'ctx BTreeSet<&'ctx str>,
         terminal_code: &'static str,
     ) -> Self {
         Self {
             terminals,
             branches: BranchMap::new(),
-            params: params.iter().map(|p| p.name.as_str()).collect(),
+            params,
+            genvar: None,
             disciplines,
             natures,
             terminal_code,
@@ -707,7 +762,7 @@ impl<'a> AnalogScope<'a> {
     fn check_declarations(
         &mut self,
         declarations: &'a [BranchDecl],
-        ports: &[PortDecl],
+        ports: &PortMap<'_>,
         nets: &[NetDecl],
         diags: &mut Vec<Diagnostic>,
     ) {
@@ -721,7 +776,7 @@ impl<'a> AnalogScope<'a> {
         let ground = |name: &str| {
             // A child formal, even one declared ground, follows its actual.
             (grounds.contains(name) || name.eq_ignore_ascii_case("gnd"))
-                && !ports.iter().any(|p| p.name == name)
+                && !ports.contains_key(name)
         };
         for decl in declarations {
             let p = decl.p.as_str();
@@ -789,7 +844,7 @@ impl<'a> AnalogScope<'a> {
 fn lint_analog_stmt(
     stmt: &AnalogStmt,
     in_event_guard: bool,
-    scope: &AnalogScope<'_>,
+    scope: &AnalogScope<'_, '_>,
     cfg: LintConfig,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -867,7 +922,7 @@ fn lint_analog_stmt(
             scope.check_branch(lhs, diags);
             scope.check_expr(rhs, diags);
         }
-        AnalogStmt::Assign { rhs, .. } => {
+        AnalogStmt::Assign { rhs, .. } | AnalogStmt::SystemTask(rhs) => {
             scope.check_expr(rhs, diags);
         }
         AnalogStmt::Empty(_) => {}
@@ -883,7 +938,7 @@ enum Dependency {
     Invalid,
 }
 
-impl AnalogScope<'_> {
+impl AnalogScope<'_, '_> {
     fn is_terminal(&self, name: &str) -> bool {
         name == "0" || name.eq_ignore_ascii_case("gnd") || self.terminals.contains_key(name)
     }
@@ -899,7 +954,7 @@ impl AnalogScope<'_> {
     }
 
     fn check_branch(&self, branch: &BranchAccess, diags: &mut Vec<Diagnostic>) -> Dependency {
-        let declared = branch.declaration(&self.branches);
+        let declared = branch.binding(&self.branches).map(|(decl, _)| decl);
         let (p, n) = if let Some(decl) = declared {
             // Declaration endpoints are checked once, even if never accessed.
             (&decl.p, &decl.n)
@@ -943,7 +998,7 @@ impl AnalogScope<'_> {
         match expr {
             Expr::Number(_, _) | Expr::StringLit(_, _) => Constant,
             Expr::Ident(name, span) => {
-                if self.params.contains(name.as_str()) {
+                if self.genvar == Some(name.as_str()) || self.params.contains_key(name.as_str()) {
                     return Constant;
                 }
                 match self.terminals.get(name.as_str()) {

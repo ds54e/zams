@@ -99,17 +99,28 @@ impl Output {
         envelope_files: impl Iterator<Item = std::path::PathBuf>,
         writer: impl io::Write,
     ) -> Result<()> {
-        let columns = axes.into_iter().chain(self.columns);
         let mut out = io::BufWriter::new(writer);
         if json {
-            let columns = columns
-                .map(|s| crate::quoted(&s))
-                .collect::<Vec<_>>()
-                .join(",");
             let schema = crate::JSON_V1_PREFIX;
-            write!(out, "{{{schema}\"columns\":[{columns}],\"rows\":[")?;
+            write!(out, "{{{schema}\"columns\":[")?;
+        }
+        let mut quoted = String::new();
+        for (i, column) in axes.into_iter().chain(self.columns).enumerate() {
+            if i != 0 {
+                out.write_all(b",")?;
+            }
+            if json {
+                quoted.clear();
+                zams_cli::append_json_string(&mut quoted, &column);
+                out.write_all(quoted.as_bytes())?;
+            } else {
+                out.write_all(column.as_bytes())?;
+            }
+        }
+        if json {
+            out.write_all(b"],\"rows\":[")?;
         } else {
-            writeln!(out, "{}", columns.collect::<Vec<_>>().join(","))?;
+            out.write_all(b"\n")?;
         }
         for (i, rows) in self.rows.into_iter().enumerate() {
             if json && i != 0 {
@@ -323,6 +334,48 @@ fn run_parallel(
     })?;
     if let Some(error) = queue.into_inner().unwrap().error {
         return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn single_point_table_bytes() -> Result<()> {
+    let mut table = Table::default();
+    table.numeric(["v(out)".into()], &[[-0.]])?;
+    let mut bytes = Vec::new();
+    table.write(&mut bytes)?;
+    assert_eq!(bytes, b"v(out)\n-0\n");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn swept_table_bytes() -> Result<()> {
+    for json in [false, true] {
+        let axes = ["temp", "step"].map(String::from);
+        let mut output = Output::default();
+        for temp in [-0., 25.] {
+            let mut table = Table {
+                json,
+                ..Default::default()
+            };
+            table.prefix = table.coordinate_prefix(&axes, &BTreeMap::from([("temp".into(), temp)]));
+            table.numeric(
+                ["time_s", "v(\"a\")"].map(String::from),
+                &[[0., -0.], [0.125, 0.]],
+            )?;
+            output.commit(Point { table, error: None })?;
+        }
+        let mut bytes = Vec::new();
+        output.finish(axes.into(), json, std::iter::empty(), &mut bytes)?;
+        let expected: &[u8] = if json {
+            b"{\"schema_version\":1,\"columns\":[\"temp\",\"step\",\"time_s\",\"v(\\\"a\\\")\"],\"rows\":[\
+              [-0,null,0,-0]\n,[-0,null,0.125,0]\n,[25,null,0,-0]\n,[25,null,0.125,0]\n]}\n"
+        } else {
+            b"temp,step,time_s,v(\"a\")\n-0,,0,-0\n-0,,0.125,0\n25,,0,-0\n25,,0.125,0\n"
+        };
+        assert_eq!(bytes, expected);
     }
     Ok(())
 }

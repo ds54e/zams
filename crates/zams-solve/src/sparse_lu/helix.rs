@@ -12,7 +12,7 @@ use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
 use super::compact::{Compact, CompactPattern};
-use super::panel::{Column, Panel, PanelPattern, WIDTH};
+use super::panel::{Column, FlatSolvePlan, Panel, PanelPattern, SolveRow, WIDTH};
 
 // A caller can alternate ordinary and jump projections, or two different
 // matchings of the same stamp. Bound retention and keep lookup off the
@@ -30,6 +30,7 @@ pub(crate) struct Symbolic {
     position: Vec<(usize, usize)>,
     successors: Vec<Vec<usize>>,
     solve_plan: super::solve_plan::SolvePlan,
+    flat: Option<FlatSolvePlan>,
     block_ends: Vec<usize>,
     pub(super) off_block: Vec<Vec<(usize, usize)>>,
     col_order: Vec<usize>,
@@ -213,11 +214,11 @@ impl Symbolic {
             levels[l][p / WIDTH].column(p % WIDTH)
         });
         let off_count = off_block.iter().map(Vec::len).sum();
-        let fill = sizes.0 + sizes.1 - n;
+        let fill = sizes.1.checked_sub(n).and_then(|u| sizes.0.checked_add(u));
         // Narrow elimination levels rarely amortize a barrier. Flatten
         // these factors when all offsets fit, leaving wide levels and
         // segmented BTF reductions on the panel schedule.
-        let compact = (fill <= u16::MAX as usize + 1
+        let compact = (fill.is_some_and(|size| size <= u16::MAX as usize + 1)
             && (n <= 64 || (off_count < 2048 && panels <= 4 * levels.len())))
         .then(|| {
             CompactPattern::new(&perm, a.row_idx.len(), |k| {
@@ -229,7 +230,13 @@ impl Symbolic {
         .flatten()
         .map(Arc::new);
 
+        // Compact factors already have a contiguous solve schedule.
+        let flat = fill
+            .filter(|_| compact.is_none())
+            .and_then(|size| FlatSolvePlan::new(&position, &levels, size));
+
         Self {
+            flat,
             pattern: a.clone(),
             col_order: inverse(&perm),
             perm,
@@ -837,8 +844,14 @@ impl HelixLu {
         }
         if let Some(plan) = &self.compact {
             plan.solve(self, &self.symbolic.block_ends, rhs, work);
+        } else if let Some(flat) = &self.symbolic.flat {
+            self.symbolic
+                .solve_plan
+                .dense(self, rhs, work, |k| flat.column(&self.levels, k));
         } else {
-            self.symbolic.solve_plan.dense(self, rhs, work);
+            self.symbolic
+                .solve_plan
+                .dense(self, rhs, work, |k| self.column(k));
         }
     }
     /// Solve Aᵀ x = b in the original coordinates using the current factors.
@@ -850,6 +863,19 @@ impl HelixLu {
             self.pivoted.as_ref().unwrap().0.solve_transpose(rhs, work);
             return;
         }
+        if let Some(flat) = &self.symbolic.flat {
+            self.transpose_columns(rhs, work, |k| flat.column(&self.levels, k));
+        } else {
+            self.transpose_columns(rhs, work, |k| self.column(k));
+        }
+    }
+
+    fn transpose_columns<'a, I: SolveRow + 'a>(
+        &self,
+        rhs: &mut [f64],
+        work: &mut [f64],
+        column: impl Fn(usize) -> Column<'a, I>,
+    ) {
         // Transposing the upper BTF gives a lower block triangle. Earlier
         // blocks already contain their final solution when their rows occur
         // in a coupling column. Within each block solve Uᵀ then unit Lᵀ.
@@ -861,17 +887,16 @@ impl HelixLu {
                 for &(i, slot) in &self.symbolic.off_block[k] {
                     v -= self.input[slot] * work[i];
                 }
-                let c = self.column(k);
-                for (&i, &u) in c.rows[..c.diagonal].iter().zip(c.values) {
+                let c = column(k);
+                for (i, u) in c.upper() {
                     v -= u * work[i];
                 }
                 work[k] = v / c.values[c.diagonal];
             }
             for k in (first..end).rev() {
-                let c = self.column(k);
-                let lower = c.diagonal + 1;
+                let c = column(k);
                 let mut v = work[k];
-                for (&i, &l) in c.rows[lower..].iter().zip(&c.values[lower..]) {
+                for (i, l) in c.lower() {
                     v -= l * work[i];
                 }
                 work[k] = v;
@@ -916,13 +941,8 @@ impl HelixLu {
         if let Some(plan) = &self.compact {
             return plan.rank_warning(n);
         }
-        (0..self.symbolic.perm.len()).any(|k| {
-            let c = self.column(k);
-            let p = c.values[c.diagonal].abs();
-            c.values[..c.diagonal]
-                .iter()
-                .any(|u| p <= super::pivot_warning_threshold(n) * u.abs())
-        })
+        let limit = super::pivot_warning_threshold(n);
+        self.levels.iter().flatten().any(|p| p.rank_warning(limit))
     }
     pub(super) fn column(&self, k: usize) -> Column<'_> {
         if let Some(plan) = &self.compact {
@@ -939,7 +959,12 @@ impl HelixLu {
     ) {
         if !self.fallback && rhs.len() >= 256 && self.symbolic.solve_plan.sparse_rhs(self, rhs) {
             assert!(self.valid);
-            self.symbolic.solve_plan.sparse(self, rhs, work, reach);
+            let plan = &self.symbolic.solve_plan;
+            if let Some(flat) = &self.symbolic.flat {
+                plan.sparse(self, rhs, work, reach, |k| flat.column(&self.levels, k));
+            } else {
+                plan.sparse(self, rhs, work, reach, |k| self.column(k));
+            }
         } else {
             self.solve(rhs, work);
         }
@@ -959,6 +984,179 @@ mod tests {
             .flatten()
             .flat_map(|c| c.values.iter().map(|v| v.to_bits()))
             .collect()
+    }
+
+    const BOUNDARIES: [usize; 9] = [31, 32, 33, 63, 64, 65, 127, 128, 129];
+
+    #[test]
+    fn flat_solve_four_way_bit_parity() -> Result<()> {
+        // Enough independent two-row blocks for 20 solve batches. Include
+        // both a segmented coupling row and a short sparse reach at the end.
+        let n = 12_288;
+        let mut a = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for j in 0..n {
+            if (2..2050).contains(&j) || j == n - 1 {
+                a.row_idx.push(if j == n - 1 { n - 4 } else { 0 });
+                values.push(-0.007);
+            }
+            a.row_idx.extend([j & !1, j | 1]);
+            values.extend(if j % 2 == 0 {
+                [3.1, -0.7]
+            } else {
+                [0.21, -2.3]
+            });
+            a.col_ptr.push(values.len());
+        }
+        let run = |workers, candidate: bool| -> Result<Vec<u64>> {
+            let mut symbolic = Symbolic::build(&a, &(0..n).collect::<Vec<_>>());
+            assert!(symbolic.flat.is_some());
+            if !candidate {
+                symbolic.flat = None;
+            }
+            let mut lu = HelixLu::from_newton_plan(Arc::new(symbolic), workers);
+            let mut stamp = values.clone();
+            let mut work = vec![0.; n];
+            let mut reach = super::super::Reach::new(n);
+            let mut bits = Vec::new();
+            for step in 0..2 {
+                if step == 0 {
+                    lu.factor(&stamp)?;
+                } else {
+                    stamp[a.col_ptr[n - 2]] = 4.9;
+                    lu.update(step, Some(&[n - 2]), |s| stamp[s])?;
+                }
+                assert!(!lu.fallback && !lu.is_compact());
+                assert_eq!(lu.panel_workers(), workers);
+                let mut dense = [0.7, -1.2, -0., 0.].repeat(n / 4);
+                dense[n - 10] = f64::from_bits(0x7ff8_0000_0000_0123);
+                dense[n - 8] = f64::INFINITY;
+                dense[n - 6] = f64::NEG_INFINITY;
+                for transpose in [false, true] {
+                    let mut rhs = dense.clone();
+                    if transpose {
+                        lu.solve_transpose(&mut rhs, &mut work);
+                    } else {
+                        lu.solve(&mut rhs, &mut work);
+                    }
+                    assert!(rhs.iter().any(|v| v.is_nan()));
+                    assert!(rhs.iter().any(|v| v.to_bits() == (-0_f64).to_bits()));
+                    bits.extend(rhs.into_iter().map(f64::to_bits));
+                }
+                let mut rhs = vec![-0.; n];
+                rhs[n - 1] = 1.3;
+                rhs[n - 10] = f64::from_bits(0x7ff8_0000_0000_0456);
+                rhs[n - 6] = f64::INFINITY;
+                assert!(lu.symbolic.solve_plan.sparse_rhs(&lu, &rhs));
+                lu.solve_activity(&mut rhs, &mut work, &mut reach);
+                assert_ne!(rhs[n - 4], 0.);
+                bits.extend(rhs.into_iter().map(f64::to_bits));
+            }
+            Ok(bits)
+        };
+        let baseline = run(1, false)?;
+        for (workers, candidate) in [(20, false), (1, true), (20, true)] {
+            let actual = run(workers, candidate)?;
+            assert_eq!(baseline.len(), actual.len());
+            for (i, (a, b)) in baseline.iter().zip(actual).enumerate() {
+                assert_eq!(*a, b, "workers={workers} candidate={candidate} slot={i}");
+            }
+        }
+        Ok(())
+    }
+
+    fn check_panel_warning(lu: &HelixLu, n: usize, expected: bool) {
+        assert!(!lu.fallback && lu.compact.is_none());
+        // Original entry-by-entry diagnostic in pivot order.
+        let uncached = (0..lu.symbolic.perm.len()).any(|k| {
+            let c = lu.column(k);
+            let p = c.values[c.diagonal].abs();
+            c.values[..c.diagonal]
+                .iter()
+                .any(|u| p <= super::super::pivot_warning_threshold(n) * u.abs())
+        });
+        assert_eq!(uncached, expected, "n={n}");
+        assert_eq!(lu.rank_warning(n), uncached, "n={n}");
+    }
+
+    #[test]
+    fn panel_rank_warning_matches_scan_at_rounded_threshold() -> Result<()> {
+        // Structural zeros keep the arrowhead in one block without changing
+        // the last pivot. Its largest upper entry is negative and interior.
+        for n in BOUNDARIES {
+            let mut a = CscPattern {
+                n,
+                col_ptr: vec![0],
+                row_idx: Vec::new(),
+            };
+            let mut values = Vec::new();
+            for j in 0..n - 1 {
+                a.row_idx.extend([j, n - 1]);
+                values.extend([1., -0.]);
+                a.col_ptr.push(values.len());
+            }
+            a.row_idx.extend(0..n);
+            values.extend(vec![0.5; n]);
+            values[a.col_ptr[n - 1] + n / 2] = -1.05;
+            a.col_ptr.push(values.len());
+            let mut lu = HelixLu::analyze_pattern(&a, None, 1)?;
+            // Small systems would otherwise bypass the panel schedule.
+            lu.compact = None;
+            lu.levels = lu.symbolic.new_panels();
+            let edge = super::super::pivot_warning_threshold(n) * 1.05;
+            for (step, pivot) in [edge.next_up(), edge, edge.next_down(), edge.next_up()]
+                .into_iter()
+                .enumerate()
+            {
+                *values.last_mut().unwrap() = -pivot;
+                lu.update(step, Some(&[n - 1]), |s| values[s])?;
+                check_panel_warning(&lu, n, pivot <= edge);
+                // A Schur check can use a larger dimension on the same factors.
+                check_panel_warning(&lu, n + 1, true);
+                check_panel_warning(&lu, n, pivot <= edge);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panel_rank_warning_tracks_predecessors_across_panel_boundaries() -> Result<()> {
+        // One column per block in each of three levels. Include enough
+        // full panels to exercise all twenty workers as well as short tails.
+        for width in BOUNDARIES.into_iter().chain([20 * WIDTH]) {
+            let n = 3 * width;
+            let a = CscPattern {
+                n,
+                col_ptr: (0..=n).map(|j| 3 * j).collect(),
+                row_idx: (0..n).flat_map(|j| 3 * (j / 3)..3 * (j / 3) + 3).collect(),
+            };
+            let run = |workers| -> Result<_> {
+                let mut lu = HelixLu::analyze_pattern(&a, None, workers)?;
+                lu.compact = None;
+                lu.levels = lu.symbolic.new_panels();
+                let mut values = [1., 1., 0., 0., 1., 0., 1., -1., 1.].repeat(width);
+                *values.last_mut().unwrap() = 2. * super::super::pivot_warning_threshold(n);
+                let mut bits = Vec::new();
+                for (step, lower) in [1., 0.5, 1., 1.].into_iter().enumerate() {
+                    // Only the predecessor changes. Elimination makes the
+                    // last column's largest U magnitude 1 + lower.
+                    values[a.col_ptr[n - 3] + 1] = lower;
+                    lu.update(step, Some(&[n - 3]), |s| values[s])?;
+                    check_panel_warning(&lu, n, lower == 1.);
+                    bits.extend(factors(&lu));
+                    let mut rhs = [1., -0., 3.].repeat(width);
+                    lu.solve(&mut rhs, &mut vec![0.; n]);
+                    bits.extend(rhs.into_iter().map(f64::to_bits));
+                }
+                Ok(bits)
+            };
+            assert_eq!(run(1)?, run(20)?, "width={width}");
+        }
+        Ok(())
     }
 
     // Freeze the pre-reuse permutations and unscaled HELIX solution bits.

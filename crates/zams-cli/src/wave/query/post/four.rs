@@ -10,6 +10,80 @@ use std::{
 };
 use zams_solve::Complex64 as Z;
 
+pub(super) fn fft_report(
+    r: &mut Recording,
+    mut rows: Range<u64>,
+    signal: Input,
+    label: &str,
+    rate: f64,
+) -> Result<()> {
+    fundamental_period(rate, "--sample-rate")?;
+    let n = rows.end - rows.start;
+    if n < 2 || !n.is_power_of_two() {
+        return Err("FFT requires a power-of-two sample count of at least two".into());
+    }
+    if n > crate::four::MAX_FFT_SAMPLES as u64 {
+        return Err("FFT grid is too large".into());
+    }
+    let mut bins = Vec::new();
+    bins.try_reserve_exact(n as usize)
+        .map_err(|_| "FFT grid is too large")?;
+    // Center before transforming, as in the transient FFT. Keep DC signed.
+    let mut offset = None;
+    while !rows.is_empty() {
+        let end = r.block_end(rows.start).min(rows.end);
+        for value in signal.samples(r, rows.start..end)? {
+            let ac = value - *offset.get_or_insert(value);
+            if !ac.is_finite() {
+                return Err("non-finite FFT sample or excursion".into());
+            }
+            bins.push(Z::new(ac, 0.));
+        }
+        rows.start = end;
+    }
+    if bins.iter().all(|z| z.re == 0.) {
+        return Err("flat trace has no AC spectrum".into());
+    }
+    crate::four::fft(&mut bins);
+    let nyquist = bins.len() / 2;
+    bins.truncate(nyquist + 1);
+    let scale = 1. / n as f64;
+    for (k, z) in bins.iter_mut().enumerate() {
+        *z = *z * scale;
+        if k == 0 {
+            z.re += offset.ok_or("empty FFT window")?;
+        } else if k != nyquist {
+            *z = *z * 2.;
+        }
+        if !z.abs().is_finite() {
+            return Err("non-finite FFT result".into());
+        }
+    }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    write!(
+        out,
+        "{{{}\"probe\":{},\"sample_rate_hz\":{rate},\"bins\":[",
+        crate::JSON_V1_PREFIX,
+        quoted(label)
+    )?;
+    for (k, z) in bins.iter().enumerate() {
+        let frequency = k as f64 * (rate * scale);
+        let (amplitude, phase) = if k == 0 {
+            (z.re, 0.)
+        } else {
+            write!(out, ",")?;
+            (z.abs(), z.im.atan2(z.re).to_degrees())
+        };
+        write!(
+            out,
+            "{{\"frequency_hz\":{frequency},\"amplitude\":{amplitude},\"phase_deg\":{phase}}}"
+        )?;
+    }
+    writeln!(out, "]}}")?;
+    out.flush()?;
+    Ok(())
+}
+
 pub(super) fn report(
     r: &mut Recording,
     rows: Range<u64>,

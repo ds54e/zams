@@ -83,12 +83,22 @@ impl<'a> TrialCircuit<'a> {
         let polar =
             |deck: &LoadedDeck, i| deck.ac_polar(i).map(|(m, p)| (m.to_bits(), p.to_bits()));
         for (i, (a, b)) in base.elements().iter().zip(die.elements()).enumerate() {
+            // Current source arguments already include M. Replaying them as
+            // a replacement bias can apply the multiplier a second time.
+            let multiplier = |deck: &LoadedDeck| {
+                if a.kind == 'i' {
+                    deck.current_multiplier(&a.name).unwrap_or(1.)
+                } else {
+                    1.
+                }
+            };
+            let m = multiplier(base);
             if a.kind != b.kind
                 || a.name != b.name
+                || m.to_bits() != multiplier(die).to_bits()
                 || a.location != b.location
                 || a.nodes != b.nodes
                 || a.ac != b.ac
-                || a.multiplier.to_bits() != b.multiplier.to_bits()
                 || polar(base, i) != polar(die, i)
             {
                 return None;
@@ -130,7 +140,7 @@ impl<'a> TrialCircuit<'a> {
                         edits.instance.push((instance, key, value));
                     }
                 } else if allow_bias
-                    && a.multiplier == 1.
+                    && m == 1.0
                     && edits.bias.is_none()
                     && matches!(a.kind, 'v' | 'i')
                 {
@@ -155,6 +165,30 @@ impl<'a> TrialCircuit<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_multiplier_changes_and_scaled_biases_require_rebuild() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("current.sp");
+        let load = |bias, m| -> Result<_> {
+            std::fs::write(&file, format!("trial\nI1 0 a {bias} m={m}\nR1 a 0 1\n.end"))?;
+            load_deck(&file, &BTreeMap::new())
+        };
+        let base = load(2, 2)?;
+        let template = TrialCircuit::new(&base);
+        let changed = load(1, 4)?;
+        // Both cards elaborate to the same current despite different M.
+        assert_eq!(base.elements()[0].args, changed.elements()[0].args);
+        assert!(template.edits(&changed, true).is_none());
+        assert!(template.edits(&load(3, 2)?, true).is_none());
+
+        let single = load(2, 1)?;
+        let edits = TrialCircuit::new(&single)
+            .edits(&load(3, 1)?, true)
+            .unwrap();
+        assert_eq!(edits.bias, Some(("i1", 3.)));
+        Ok(())
+    }
 
     #[test]
     fn only_replay_supported_numeric_changes() -> Result<()> {

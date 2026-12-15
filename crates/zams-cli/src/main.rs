@@ -182,6 +182,7 @@ fn parse_flags_with(
                     | "--periodic"
                     | "--flicker"
                     | "--noise-flicker"
+                    | "--uic"
                     | "--autonomous"
                     | "--cross-check"
                     | "--verify-ngspice"
@@ -631,7 +632,10 @@ impl Deck {
     }
 }
 
-fn simulator(deck: &SpiceDeck, config: Config, mesh_point: Option<f64>) -> Result<Simulator> {
+fn transient_builder(
+    deck: &SpiceDeck,
+    mesh_point: Option<f64>,
+) -> Result<zams_solve::CircuitBuilder> {
     // User-supplied pre_osdi paths name trusted native model libraries.
     let mut builder = unsafe { deck.circuit_builder() }?;
     if let Some(t) = mesh_point {
@@ -639,6 +643,11 @@ fn simulator(deck: &SpiceDeck, config: Config, mesh_point: Option<f64>) -> Resul
         // even if earlier source breakpoints shifted the fixed-step grid.
         builder.current(GROUND, GROUND, Source::Pwl(vec![(0., 0.), (t, 0.)]));
     }
+    Ok(builder)
+}
+
+fn simulator(deck: &SpiceDeck, config: Config, mesh_point: Option<f64>) -> Result<Simulator> {
+    let builder = transient_builder(deck, mesh_point)?;
     Ok(Simulator::new(builder.build()?, config, vec![], true)?)
 }
 
@@ -1097,7 +1106,7 @@ fn run() -> Result<()> {
         Some("ledger") => ledger::run(args.collect()),
         Some("rc") => rc::run(args.collect()),
         Some("why") => why::run(args.collect()),
-        Some("sim") => sim::run(args.collect()),
+        Some("sim" | "tran") => sim::run(args.collect()),
         Some("wave") => wave::run(args.collect()),
         Some("zoom") => wave::zoom(args.collect()),
         Some("pvt") => pvt::run(args.collect()),

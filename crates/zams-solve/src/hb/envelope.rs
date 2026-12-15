@@ -101,6 +101,18 @@ struct Step<'a> {
 
 impl Step<'_> {
     fn evaluate(&self, x: &[Vec<Z>], gain: f64, mode: SampleMode) -> Result<(Evaluation, Samples)> {
+        let mut grid = PhaseGrid::default();
+        let e = self.evaluate_into(x, gain, mode, &mut grid)?;
+        Ok((e, grid.charge))
+    }
+
+    fn evaluate_into(
+        &self,
+        x: &[Vec<Z>],
+        gain: f64,
+        mode: SampleMode,
+        grid: &mut PhaseGrid,
+    ) -> Result<Evaluation> {
         let n = self.history.previous.len();
         let highest = if mode == SampleMode::Verify {
             n / 2
@@ -108,11 +120,11 @@ impl Step<'_> {
             x.len() - 1
         };
         let system = &self.driven.system;
-        let mut samples = system.phase_samples(x, gain, mode, n)?;
+        let mut samples = system.phase_samples(x, gain, mode, n, grid)?;
         for jacobian in &mut samples.jacobians {
             add_bdf_jacobian(jacobian, self.alpha)?;
         }
-        let (mut e, charge) = system.balance_samples(x, gain, highest, None, samples)?;
+        let mut e = system.balance_samples(x, gain, highest, None, samples, grid)?;
         let dc: Vec<_> = x[0].iter().map(|v| v.re).collect();
         // An affine flow law may have a constant offset. Evaluate its DC
         // term at X0 alone so no projection of the carrier enters that bin.
@@ -121,7 +133,7 @@ impl Step<'_> {
             if linear {
                 self.linear_balance(&mut e, row, x, gain, flow[row]);
             } else {
-                let (delta, old) = self.history.nonlinear_bdf(&charge, row);
+                let (delta, old) = self.history.nonlinear_bdf(&grid.charge, row);
                 for (h, r) in e.residual.iter_mut().enumerate() {
                     let a = delta[h] * self.alpha;
                     let b = old[h] * self.beta;
@@ -163,7 +175,7 @@ impl Step<'_> {
         {
             return Err(error("non-finite envelope balance"));
         }
-        Ok((e, charge))
+        Ok(e)
     }
 
     fn verified_charge(&self, x: &[Vec<Z>], gain: f64, n: usize) -> Result<Samples> {
@@ -223,8 +235,14 @@ impl Step<'_> {
 impl HbNewton for Step<'_> {
     type Gain = f64;
 
-    fn newton_sample(&self, x: &[Vec<Z>], gain: f64, mode: SampleMode) -> Result<NewtonSample> {
-        let (e, _) = self.evaluate(x, gain, mode)?;
+    fn newton_sample(
+        &self,
+        x: &[Vec<Z>],
+        gain: f64,
+        mode: SampleMode,
+        grid: &mut PhaseGrid,
+    ) -> Result<NewtonSample> {
+        let e = self.evaluate_into(x, gain, mode, grid)?;
         let converged = mode == SampleMode::Newton
             && scaled_peak(
                 &e.residual,
@@ -240,8 +258,14 @@ impl HbNewton for Step<'_> {
         })
     }
 
-    fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum {
-        self.driven.system.product(x, jacobians)
+    fn product_into(
+        &self,
+        x: &[Vec<Z>],
+        jacobians: &[Jacobian],
+        grid: &mut PhaseGrid,
+        result: &mut Spectrum,
+    ) {
+        self.driven.system.product_into(x, jacobians, grid, result)
     }
 
     fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {
@@ -443,7 +467,14 @@ mod tests {
         x[1][z.0] = Z::new(0.5, 0.2);
         let direction = unpack(&[0.3, 0.1, -0.5, 0.8, 0.2, 0.4, 0.1, -0.2, 0.6, 0.7], 2);
         let (at_x, _) = step.evaluate(&x, 1., SampleMode::Newton)?;
-        let product = pack(&step.product(&direction, &at_x.jacobians));
+        let mut product = Spectrum::new();
+        step.product_into(
+            &direction,
+            &at_x.jacobians,
+            &mut PhaseGrid::default(),
+            &mut product,
+        );
+        let product = pack(&product);
         let residual = |eps: f64| -> Result<Vec<f64>> {
             let mut trial = x.clone();
             for (v, &d) in trial.iter_mut().flatten().zip(direction.iter().flatten()) {

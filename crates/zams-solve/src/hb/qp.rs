@@ -1,8 +1,8 @@
 //! Two independent source phases on a rectangular collocation torus.
 use super::{
-    add_waves, fft, is_fatal_osdi_error, phase, sample_grid, Blocks, Circuit, DcTerms, HbDevices,
-    HbInputDiagnostic, HbNewton, Jacobian, NewtonSample, SampleMode, Simulator, Spectrum, WaveTerm,
-    Z,
+    add_waves, fft, is_fatal_osdi_error, phase, resize_rows, sample_grid, Blocks, Circuit, DcTerms,
+    HbDevices, HbInputDiagnostic, HbNewton, Jacobian, NewtonSample, PhaseGrid, SampleMode,
+    Simulator, Spectrum, TransformBuffers, WaveTerm, Z,
 };
 use crate::circuit::{finite_sample, EvalMode, FlowRequest};
 use crate::sparse_lu::SparseLuBackend;
@@ -181,17 +181,21 @@ impl Torus {
     // The second phase is contiguous. Transform complete rows followed by
     // complete columns in a fixed order for both synthesis and analysis.
     fn transform(&self, bins: &mut [Z], synthesis: bool) {
+        self.transform_into(bins, synthesis, &mut Vec::new());
+    }
+
+    fn transform_into(&self, bins: &mut [Z], synthesis: bool, col: &mut Vec<Z>) {
         let [n1, n2] = self.size;
         for row in bins.chunks_exact_mut(n2) {
             fft(row, synthesis);
         }
-        let mut col = vec![Z::default(); n1];
+        col.resize(n1, Z::default());
         for j in 0..n2 {
             for (v, row) in col.iter_mut().zip(bins.chunks_exact(n2)) {
                 *v = row[j];
             }
-            fft(&mut col, synthesis);
-            for (row, &v) in bins.chunks_exact_mut(n2).zip(&col) {
+            fft(col, synthesis);
+            for (row, &v) in bins.chunks_exact_mut(n2).zip(col.iter()) {
                 row[j] = v;
             }
         }
@@ -217,21 +221,27 @@ impl Torus {
     }
 
     fn synthesize_ac(&self, x: &[Vec<Z>]) -> Vec<Vec<f64>> {
+        let mut grid = PhaseGrid::default();
+        self.synthesize_ac_into(x, &mut grid);
+        grid.states
+    }
+
+    fn synthesize_ac_into(&self, x: &[Vec<Z>], grid: &mut PhaseGrid) {
         let count = self.size.iter().product();
-        let mut samples = vec![vec![0.; x[0].len()]; count];
-        let mut bins = vec![Z::default(); count];
+        resize_rows(&mut grid.states, count, x[0].len());
+        let bins = &mut grid.bins.f;
+        bins.resize(count, Z::default());
         for row in 0..x[0].len() {
             bins.fill(Z::default());
             for (&(a, b), block) in self.indices[1..].iter().zip(&x[1..]) {
                 bins[self.slot(a, b)] = block[row];
                 bins[self.slot(-a, -b)] = block[row].conj();
             }
-            self.transform(&mut bins, true);
-            for (sample, v) in samples.iter_mut().zip(&bins) {
+            self.transform_into(bins, true, &mut grid.bins.column);
+            for (sample, v) in grid.states.iter_mut().zip(bins.iter()) {
                 sample[row] = v.re;
             }
         }
-        samples
     }
 
     // Hold the other phase fixed. A mixed sideband is also a resolved
@@ -266,27 +276,37 @@ impl Torus {
         Ok(())
     }
 
-    fn row_spectra(&self, row: usize, flow: &[Vec<f64>], charge: &[Vec<f64>]) -> (Vec<Z>, Vec<Z>) {
-        let mut f: Vec<_> = flow.iter().map(|s| Z::new(s[row], 0.)).collect();
-        let mut q: Vec<_> = charge
-            .iter()
-            .map(|s| Z::new(s[row] - charge[0][row], 0.))
-            .collect();
-        self.transform(&mut f, false);
-        self.transform(&mut q, false);
-        (f, q)
+    fn row_spectra(
+        &self,
+        row: usize,
+        flow: &[Vec<f64>],
+        charge: &[Vec<f64>],
+        bins: &mut TransformBuffers,
+    ) {
+        bins.f.clear();
+        bins.f.extend(flow.iter().map(|s| Z::new(s[row], 0.)));
+        bins.q.clear();
+        bins.q
+            .extend(charge.iter().map(|s| Z::new(s[row] - charge[0][row], 0.)));
+        self.transform_into(&mut bins.f, false, &mut bins.column);
+        self.transform_into(&mut bins.q, false, &mut bins.column);
     }
 
-    fn balance(&self, flow: &[Vec<f64>], charge: &[Vec<f64>]) -> Spectrum {
-        let mut r = vec![vec![Z::default(); flow[0].len()]; self.indices.len()];
+    fn balance_into(
+        &self,
+        flow: &[Vec<f64>],
+        charge: &[Vec<f64>],
+        bins: &mut TransformBuffers,
+        r: &mut Spectrum,
+    ) {
+        resize_rows(r, self.indices.len(), flow[0].len());
         for row in 0..flow[0].len() {
-            let (f, q) = self.row_spectra(row, flow, charge);
+            self.row_spectra(row, flow, charge, bins);
             for ((block, &(a, b)), &w) in r.iter_mut().zip(&self.indices).zip(&self.omega) {
                 let slot = self.slot(a, b);
-                block[row] = f[slot] + Z::new(0., w) * q[slot];
+                block[row] = bins.f[slot] + Z::new(0., w) * bins.q[slot];
             }
         }
-        r
     }
 }
 
@@ -542,8 +562,10 @@ impl QpSystem {
         };
         let mut peak = 0_f64;
         let mut worst = (0, 0, 0);
+        let mut bins = TransformBuffers::default();
         for row in 0..ac.len() {
-            let (f, q) = fine.row_spectra(row, &s.flow, &s.charge);
+            fine.row_spectra(row, &s.flow, &s.charge, &mut bins);
+            let (f, q) = (&bins.f, &bins.q);
             let mut expected = vec![Z::default(); n1 * n2];
             for (i, &(a, b)) in fine.indices.iter().enumerate() {
                 let slot = fine.slot(a, b);
@@ -628,9 +650,17 @@ impl HbNewton for QpSystem {
         x: &[Vec<Z>],
         gain: Self::Gain,
         mode: SampleMode,
+        grid: &mut PhaseGrid,
     ) -> Result<NewtonSample> {
-        let samples = self.sample(&self.grid.synthesize_ac(x), &x[0], mode, None)?;
-        let mut residual = self.grid.balance(&samples.flow, &samples.charge);
+        self.grid.synthesize_ac_into(x, grid);
+        let samples = self.sample(&grid.states, &x[0], mode, None)?;
+        let mut residual = Spectrum::new();
+        self.grid.balance_into(
+            &samples.flow,
+            &samples.charge,
+            &mut grid.bins,
+            &mut residual,
+        );
         let mut converged = true;
         for (i, block) in residual.iter_mut().enumerate() {
             let gain = match self.grid.indices[i] {
@@ -683,15 +713,18 @@ impl HbNewton for QpSystem {
         })
     }
 
-    fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum {
-        let (f, q): (Vec<_>, Vec<_>) = self
-            .grid
-            .synthesize(x)
-            .iter()
-            .zip(jacobians)
-            .map(|(v, (g, c))| (g.product(v), c.product(v)))
-            .unzip();
-        let mut r = self.grid.balance(&f, &q);
+    fn product_into(
+        &self,
+        x: &[Vec<Z>],
+        jacobians: &[Jacobian],
+        grid: &mut PhaseGrid,
+        r: &mut Spectrum,
+    ) {
+        self.grid.synthesize_ac_into(x, grid);
+        Torus::add_bias(&mut grid.states, &x[0]);
+        grid.multiply(jacobians);
+        self.grid
+            .balance_into(&grid.flow, &grid.charge, &mut grid.bins, r);
         for (i, block) in r.iter_mut().enumerate().skip(1) {
             for (row, value) in block.iter_mut().enumerate() {
                 if self.devices.linear_rows[row] {
@@ -706,8 +739,7 @@ impl HbNewton for QpSystem {
                 }
             }
         }
-        add_waves(&self.waves, &mut r, x);
-        r
+        add_waves(&self.waves, r, x);
     }
 }
 

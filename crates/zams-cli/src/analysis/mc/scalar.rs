@@ -130,7 +130,7 @@ impl<'a> ScalarRequest<'a> {
             "tran" => {
                 let (_, stop) = deck.tran.ok_or("missing .tran")?;
                 let (config, _) = crate::sim::measurement_config(deck, &c, self.flags, stop)?;
-                let mut sim = resistances.start(c, config, vec![])?;
+                let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
                 for m in &mut measures {
                     m.sample(sim.time, |n| sim.voltage(n));
                 }
@@ -269,6 +269,83 @@ mod tests {
         let path = dir.0.join("trial.sp");
         std::fs::write(&path, format!("MC counters\n{text}\n.end\n"))?;
         crate::deck::load_deck(&path, &Flags::new())
+    }
+
+    #[test]
+    fn transient_probes_keep_requested_rows_and_repeated_columns() -> Result<()> {
+        let deck = deck(
+            ".subckt cell ref
+V.s out.a ref 1
+R1 out.a ref 1k
+.ends
+X.1 0 cell
+X.10 0 cell
+.tran 1n 4n",
+        )?;
+        let flags = Flags::from([(
+            "--probe".into(),
+            "I(X.10.V.s),V(x%2E1.Out.A),V(GnD),i(X.1.v%2Es),v(X.1.OUT.A)".into(),
+        )]);
+        let request = ScalarRequest::new("tran", &deck, &flags)?;
+        let c = deck.circuit()?;
+        let (nodes, _) = request.bind(&deck, &c)?;
+        assert_eq!(
+            nodes,
+            [
+                c.branch("x%2e10.v%2es").unwrap(),
+                c.node("x%2e1.out%2ea").unwrap(),
+                zams_solve::GROUND,
+                c.branch("x%2e1.v%2es").unwrap(),
+                c.node("x%2e1.out%2ea").unwrap(),
+            ]
+        );
+        assert_eq!(
+            request.labels(&deck),
+            [
+                "i(x.10.v.s)",
+                "v(x%2e1.out.a)",
+                "v(gnd)",
+                "i(x.1.v%2es)",
+                "v(x.1.out.a)"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dc_probes_keep_nodes_and_branches_distinct_and_report_first_error() -> Result<()> {
+        let deck = deck(
+            "V.in V.in 0 1
+R1 V.in out 1k
+R2 out 0 1k
+.dc V.in 0 2 1
+.meas dc find_out find v(out) at=1",
+        )?;
+        let c = deck.circuit()?;
+        let flags = Flags::from([("--probe".into(), "v(OUT),I(V.IN),V(v.in),i(V%2Ein)".into())]);
+        let request = ScalarRequest::new("dc", &deck, &flags)?;
+        let (nodes, measures) = request.bind(&deck, &c)?;
+        assert_eq!(
+            nodes,
+            [
+                c.node("out").unwrap(),
+                c.branch("v%2ein").unwrap(),
+                c.node("v%2ein").unwrap(),
+                c.branch("v%2ein").unwrap(),
+            ]
+        );
+        assert_eq!(measures.len(), 1);
+        assert_eq!(
+            request.labels(&deck),
+            ["v(out)", "i(v.in)", "v(v.in)", "i(v%2ein)", "find_out"]
+        );
+        let flags = Flags::from([("--probe".into(), "v(out),I(V.I),v(missing)".into())]);
+        let bad = ScalarRequest::new("dc", &deck, &flags)?;
+        assert_eq!(
+            bad.bind(&deck, &c).err().unwrap().to_string(),
+            "unknown probe i(v.i)"
+        );
+        Ok(())
     }
 
     fn iterations(deck: &LoadedDeck, analysis: &str, flags: &Flags) -> Result<u64> {

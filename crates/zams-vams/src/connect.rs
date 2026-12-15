@@ -6,9 +6,10 @@
 //! | 0 | 0 | s0 / (6 Rlo) |
 //! | X with drive | s1 / (6 Rhi) | s0 / (6 Rlo) |
 //! | Z or undriven X | 0 | 1 / Rz |
-use crate::ast::{ConnectModuleDecl, Diagnostic, Expr, ParamDecl, PortDir};
+use crate::ast::{ConnectModuleDecl, Diagnostic, Expr, PortDir};
+use crate::lint::ConnectModuleSymbols;
 use crate::typed::constant::{fold_constant, Parameters};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use zams_api::AmsValue;
 
 // Use the same built-in domain names for endpoints, rules and bridge ports.
@@ -49,7 +50,7 @@ impl ConnectModuleDecl {
 // Lint and insertion must use the same parameter environment. A rule can
 // override an early parameter on which later defaults (e.g. thresholds) depend.
 pub(crate) fn parameters(
-    declarations: &[ParamDecl],
+    module: Option<&ConnectModuleSymbols<'_>>,
     overrides: &[(String, Expr)],
 ) -> Result<BTreeMap<String, f64>, Diagnostic> {
     let mut values = Parameters::new();
@@ -66,23 +67,23 @@ pub(crate) fn parameters(
         })?;
         number.declared(ty, name, expr.span())
     };
+    let declarations = module.map_or(&[][..], |cm| cm.decl.params.as_slice());
     for p in declarations {
         let number = evaluate(&p.name, p.ty.as_deref(), &p.default, &values)?;
         values.insert(p.name.clone(), number);
     }
-    let mut explicit = BTreeSet::new();
+    let mut explicit = BTreeMap::new();
     for (index, (name, expr)) in overrides.iter().enumerate() {
-        let ty = declarations
-            .iter()
-            .find(|p| p.name == *name)
+        let ty = module
+            .and_then(|cm| cm.params.get(name.as_str()))
             .and_then(|p| p.ty.as_deref());
         let number = evaluate(name, ty, expr, &values)?;
         values.insert(name.clone(), number);
-        explicit.insert(name.as_str());
+        explicit.entry(name.as_str()).or_insert(expr.span());
         // Later overrides may read a default derived from this one. Refresh
         // the dependency chain now, preserving all explicit values so far.
         for p in declarations {
-            if explicit.contains(p.name.as_str()) {
+            if explicit.contains_key(p.name.as_str()) {
                 continue;
             }
             match evaluate(&p.name, p.ty.as_deref(), &p.default, &values) {
@@ -99,10 +100,7 @@ pub(crate) fn parameters(
     }
     // Check the final environment after dependent defaults have been refreshed.
     for p in declarations {
-        let span = overrides
-            .iter()
-            .find(|(name, _)| *name == p.name)
-            .map(|(_, expr)| expr.span());
+        let span = explicit.get(p.name.as_str()).copied();
         p.check_constraints(values[&p.name].value, &values, "VAMS-ELAB007", span)?;
     }
     Ok(values.into_iter().map(|(k, v)| (k, v.value)).collect())

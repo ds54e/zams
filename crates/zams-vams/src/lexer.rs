@@ -70,6 +70,16 @@ pub enum TokenKind {
     NotEq,      // !=
     AndAnd,     // &&
     OrOr,       // ||
+    Shl,        // <<
+    Shr,        // >>
+    Ashl,       // <<<
+    Ashr,       // >>>
+    BitAnd,     // &
+    BitOr,      // |
+    BitXor,     // ^
+    BitXnor,    // ^~ or ~^
+    BitNot,     // ~
+    Percent,    // %
     Pow,        // **
     Lt,         // <
     Gt,         // >
@@ -521,6 +531,28 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Pow
             }
+            (b'<', Some(b'<')) | (b'>', Some(b'>')) => {
+                self.bump();
+                let arithmetic = self.peek() == Some(b);
+                if arithmetic {
+                    self.bump();
+                }
+                match (b, arithmetic) {
+                    (b'<', false) => TokenKind::Shl,
+                    (b'<', true) => TokenKind::Ashl,
+                    (_, false) => TokenKind::Shr,
+                    (_, true) => TokenKind::Ashr,
+                }
+            }
+            (b'^', Some(b'~')) | (b'~', Some(b'^')) => {
+                self.bump();
+                TokenKind::BitXnor
+            }
+            (b'&', _) => TokenKind::BitAnd,
+            (b'|', _) => TokenKind::BitOr,
+            (b'^', _) => TokenKind::BitXor,
+            (b'~', _) => TokenKind::BitNot,
+            (b'%', _) => TokenKind::Percent,
             (b'<', _) => TokenKind::Lt,
             (b'>', _) => TokenKind::Gt,
             (b'=', _) => TokenKind::Eq,

@@ -66,7 +66,7 @@ impl Compiled {
         })
     }
 
-    fn bind(&self, env: &Env, bound: &mut Bindings) -> Result<Arc<zams_solve::ModelCard>> {
+    fn bind(&self, env: &ScopedEnv, bound: &mut Bindings) -> Result<Arc<zams_solve::ModelCard>> {
         if self.dynamic.is_empty() {
             return Ok(self.card.clone());
         }
@@ -288,7 +288,7 @@ impl Table {
         Some(Arc::new(table))
     }
 
-    pub fn bind(&self, env: &Env, key: DrawKey) -> Result<Vec<[f64; 4]>> {
+    pub fn bind(&self, env: &ScopedEnv, key: DrawKey) -> Result<Vec<[f64; 4]>> {
         self.dynamic
             .iter()
             .map(|name| {
@@ -416,7 +416,7 @@ impl Card {
         }?)
     }
 
-    fn bind_bounds(&self, name: &str, env: &Env, key: DrawKey) -> Result<[f64; 4]> {
+    fn bind_bounds(&self, name: &str, env: &ScopedEnv, key: DrawKey) -> Result<[f64; 4]> {
         let mut bounds = [0.; 4];
         for (i, field) in BIN_BOUNDS.iter().enumerate() {
             bounds[i] = match self.literals[i] {
@@ -444,7 +444,7 @@ impl Bin {
         cache: &CardCache,
         line: &SpiceLine,
         name: &str,
-        env: &Env,
+        env: &ScopedEnv,
         key: DrawKey,
     ) -> Result<Option<Bin>> {
         let Some(card) = Card::read(cache, line, name)? else {
@@ -831,6 +831,49 @@ Xright p cell size=2
     }
 
     #[test]
+    fn thousand_mos_instances_share_the_pdk_parameter_table() -> Result<()> {
+        let mut src = String::new();
+        for i in 0..1024 {
+            writeln!(src, ".param pdk{i}={i}")?;
+        }
+        src.push_str(
+            ".subckt cell d trim=0
+.param threshold={pdk1023/4096+trim}
+.model nch.1 nmos level=54 lmin=0 lmax=2u wmin=0 wmax=2u vth0={threshold}
+M1 d d 0 0 nch l=1u w=1u
+.ends\n",
+        );
+        for i in 0..1000 {
+            writeln!(src, "X{i} d{i} cell trim={}", i % 3)?;
+        }
+        let input = cards(&src);
+        // Inspect the live scopes before deferred selection releases them.
+        // Every instance should point to the very same inherited coefficient.
+        {
+            let root = Block::read(&mut input.lines.iter(), None)?;
+            let mut expansion = Expansion::default();
+            expansion.render_point(&root, &Env::new(), None, false, &mut Vec::new())?;
+            let frames = &expansion.bins.declarations;
+            assert_eq!(frames.len(), 1000);
+            let mut coefficients = frames.values().map(|f| f.scope.env.get("pdk1023").unwrap());
+            let first = coefficients.next().unwrap();
+            assert!(coefficients.all(|value| std::ptr::eq(value, first)));
+        }
+        let deck = Template::new(&input, 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        assert_eq!(deck.elements().len(), 1000);
+        for (i, device) in deck.elements().iter().enumerate() {
+            assert_eq!(device.name, format!("x{i}.m1"));
+            let model = &deck.models[&device.args[0]];
+            let (_, threshold) = model.numeric.iter().find(|(k, _)| k == "vth0").unwrap();
+            let expected = 1023. / 4096. + (i % 3) as f64;
+            assert_eq!(threshold.to_bits(), expected.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_binned_hierarchy() -> Result<()> {
         let src = binned_hierarchy(1024, 192);
         let start = std::time::Instant::now();
@@ -1094,7 +1137,7 @@ M1 d g 0 0 dut l=1u w=2u";
             let line = &cards.lines[index];
             let args = split(&line.text).1;
             let scope = Scope {
-                env: deck.parameters.clone(),
+                env: ScopedEnv::from(&deck.parameters),
                 ..Default::default()
             };
             let key = template.draw_key(run);

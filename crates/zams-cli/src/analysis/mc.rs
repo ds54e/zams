@@ -25,7 +25,7 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn row(&mut self, fields: &str) -> std::result::Result<(), String> {
+    fn row(&mut self, fields: impl std::fmt::Display) -> std::result::Result<(), String> {
         let (open, close) = self.table.delimiters(self.first);
         let prefix = self.trial_prefix.take();
         let prefix = prefix.as_ref().unwrap_or(&self.table.prefix);
@@ -57,26 +57,38 @@ impl Writer<'_> {
                 ("failed", Vec::new())
             }
         };
-        let string = |s: &str| {
-            if self.table.json {
-                crate::quoted(s)
-            } else {
-                s.into()
+        let width = self.table.columns.len();
+        let quote = if self.table.json { "\"" } else { "" };
+        self.row(std::fmt::from_fn(|out| {
+            write!(out, "{run}")?;
+            if let Some(v) = draw {
+                if v.is_finite() {
+                    write!(out, ",{v}")?;
+                } else {
+                    write!(out, ",{missing}")?;
+                }
             }
-        };
-        let number = |v: Option<f64>| v.map_or_else(|| missing.into(), |v| v.to_string());
-        let mut fields = vec![run.to_string()];
-        if let Some(v) = draw {
-            fields.push(number(v.is_finite().then_some(v)));
-        }
-        fields.push(string(status));
-        fields.extend(values.into_iter().map(number));
-        if status == "failed" {
-            fields.resize(self.table.columns.len(), missing.into());
-        } else if let Some(pair) = hashes {
-            fields.extend(pair.map(|h| string(&format!("{h:016x}"))));
-        }
-        self.row(&fields.join(","))
+            write!(out, ",{quote}{status}{quote}")?;
+            if status == "failed" {
+                let written = 2 + usize::from(draw.is_some());
+                for _ in written..width {
+                    write!(out, ",{missing}")?;
+                }
+            } else {
+                for value in &values {
+                    match value {
+                        Some(v) => write!(out, ",{v}")?,
+                        None => write!(out, ",{missing}")?,
+                    }
+                }
+                if let Some(pair) = hashes {
+                    for hash in pair {
+                        write!(out, ",{quote}{hash:016x}{quote}")?;
+                    }
+                }
+            }
+            Ok(())
+        }))
     }
 }
 
@@ -405,9 +417,9 @@ pub(super) fn run(
                 return Err(format!("non-finite analysis result at MC run {i}"));
             }
             if let Some((_, value)) = sampled {
-                batch.row(&format!("{i},{value},{result}"))?;
+                batch.row(format_args!("{i},{value},{result}"))?;
             } else {
-                batch.row(&format!("{i},{result}"))?;
+                batch.row(format_args!("{i},{result}"))?;
             }
         }
         Ok(())

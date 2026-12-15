@@ -1,0 +1,512 @@
+//! Bitwise oracles for the HB transforms and harmonic preconditioner.
+use super::*;
+
+fn bits(z: Z) -> [u64; 2] {
+    [z.re.to_bits(), z.im.to_bits()]
+}
+
+// Uncached transform, computing each angle at the point of use. Preserve
+// the original butterfly order and odd-grid DC subtraction.
+fn reference_fft(x: &mut [Z], synthesis: bool) {
+    let n = x.len();
+    if n.is_power_of_two() {
+        for i in 1..n {
+            let j = i.reverse_bits() >> (usize::BITS - n.trailing_zeros());
+            if i < j {
+                x.swap(i, j);
+            }
+        }
+        let mut width = 2;
+        while width <= n {
+            let half = width / 2;
+            for j in 0..half {
+                let angle = TAU * j as f64 / width as f64;
+                let w = phase(if synthesis { angle } else { -angle });
+                for block in x.chunks_exact_mut(width) {
+                    let (a, b) = (block[j], w * block[j + half]);
+                    block[j] = a + b;
+                    block[j + half] = a - b;
+                }
+            }
+            width *= 2;
+        }
+    } else {
+        let input = x.to_vec();
+        let sign = if synthesis { 1. } else { -1. };
+        for (k, out) in x.iter_mut().enumerate() {
+            let dc = if !synthesis && k != 0 {
+                input[0]
+            } else {
+                Z::default()
+            };
+            *out = Z::default();
+            for (j, &z) in input.iter().enumerate() {
+                *out += (z - dc) * phase(sign * TAU * (k * j % n) as f64 / n as f64);
+            }
+        }
+    }
+    if !synthesis {
+        for z in x {
+            *z = *z * (1. / n as f64);
+        }
+    }
+}
+
+#[test]
+fn fft_matches_uncached_bits_in_both_directions() {
+    for n in [
+        0, 1, 2, 3, 7, 16, 17, 64, 65, 128, 257, 1024, 2048, 8192, 16384,
+    ] {
+        let input: Vec<_> = (0..n)
+            .map(|j| match j % 5 {
+                0 => Z::new(-0., 0.),
+                1 => Z::new(0., -0.),
+                _ => Z::new(j as f64 / 7. - 9., (j % 17) as f64 / 13.),
+            })
+            .collect();
+        for synthesis in [false, true] {
+            let mut expected = input.clone();
+            reference_fft(&mut expected, synthesis);
+            for _ in 0..2 {
+                let mut actual = input.clone();
+                fft(&mut actual, synthesis);
+                for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(bits(a), bits(e), "n={n} synthesis={synthesis} bin={i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_rows_and_balance_preserve_zero_signs() {
+    let x = vec![
+        vec![Z::new(2., 0.), Z::new(-0., -0.), Z::new(1., 0.)],
+        vec![Z::new(-0.4, 1.), Z::new(-0., 0.), Z::new(1e-22, -0.)],
+    ];
+    for n in [16, verification_size(16)] {
+        let states = synthesize(&x, n);
+        let mut bins = vec![Z::default(); n];
+        for row in [2, 0, 1] {
+            let mut expected = vec![Z::default(); n];
+            expected[0] = x[0][row];
+            expected[1] = x[1][row];
+            expected[n - 1] = x[1][row].conj();
+            reference_fft(&mut expected, true);
+            synthesize_row(&x, row, &mut bins);
+            for ((sample, &actual), &z) in states.iter().zip(&bins).zip(&expected) {
+                assert_eq!(bits(actual), bits(z));
+                assert_eq!(sample[row].to_bits(), z.re.to_bits());
+            }
+        }
+        assert!(states
+            .iter()
+            .any(|s| s[1].to_bits() == (-0.0_f64).to_bits()));
+        let mut column = vec![vec![Z::default(); 3]; n / 2 + 1];
+        let residual =
+            balance_with_frequency_column(&states, &states, n / 2, TAU, Some(&mut column));
+        for row in 0..3 {
+            let mut f: Vec<_> = states.iter().map(|s| Z::new(s[row], 0.)).collect();
+            let mut q: Vec<_> = states
+                .iter()
+                .map(|s| Z::new(s[row] - states[0][row], 0.))
+                .collect();
+            reference_fft(&mut f, false);
+            reference_fft(&mut q, false);
+            for h in 0..=n / 2 {
+                let displacement = Z::new(0., TAU * h as f64) * q[h];
+                assert_eq!(bits(column[h][row]), bits(displacement));
+                assert_eq!(bits(residual[h][row]), bits(f[h] + displacement));
+            }
+        }
+    }
+}
+
+fn matrix(dim: usize, entries: &[(usize, usize, f64)]) -> Matrix {
+    let mut m = Matrix::new(dim);
+    for &(i, j, v) in entries {
+        m.add(i, j, v);
+    }
+    m
+}
+
+#[test]
+fn changing_csr_slots_and_shared_factors_match_fresh_gathers_bitwise() -> Result<()> {
+    // Include a load border absent from the sampled Jacobians.
+    let pattern = matrix(
+        4,
+        &[
+            (0, 0, 1.),
+            (0, 1, 1.),
+            (1, 0, 1.),
+            (1, 1, 1.),
+            (1, 2, 1.),
+            (2, 2, 1.),
+            (2, 3, 1.),
+            (3, 2, 1.),
+            (3, 3, 1.),
+        ],
+    );
+    let mut blocks = Blocks::new(&pattern, 2)?;
+    blocks.extend(3)?;
+    // Equal nnz with changed row boundaries and column numbers, an entry
+    // outside the target pattern, and a cancellation sensitive to order.
+    let mut samples = vec![
+        (
+            matrix(3, &[(0, 0, 4.), (0, 1, 1e16), (1, 1, 5.), (2, 2, 7.)]),
+            matrix(3, &[(0, 1, 0.1), (2, 2, 0.3)]),
+        ),
+        (
+            matrix(3, &[(0, 0, 3.), (0, 1, 1.), (1, 0, -1.), (2, 2, 8.)]),
+            matrix(3, &[(1, 1, 0.7), (2, 0, 0.4)]),
+        ),
+        (
+            matrix(3, &[(0, 0, 1.), (0, 1, -1e16), (1, 1, 4.), (2, 2, 9.)]),
+            matrix(3, &[(0, 0, 0.2), (1, 2, -0.6)]),
+        ),
+    ];
+    samples[1].0.freeze();
+    samples[2].1.freeze();
+    let waves = vec![vec![(3, 3, Z::new(1., 0.))]; 4];
+    let omega = |h| h as f64 * TAU;
+    for _ in 0..3 {
+        let mut expected = Vec::new();
+        for (j, col) in blocks.pattern.col_ptr.windows(2).enumerate() {
+            for &i in &blocks.pattern.row_idx[col[0]..col[1]] {
+                let (mut g, mut c) = (0., 0.);
+                if i < 3 && j < 3 {
+                    for (jf, jq) in &samples {
+                        g += jf.get(i, j);
+                        c += jq.get(i, j);
+                    }
+                }
+                expected.push(Z::new(g / samples.len() as f64, c / samples.len() as f64));
+            }
+        }
+        for ((g, c), &z) in blocks.mean_jacobian(&samples).into_iter().zip(&expected) {
+            assert_eq!(bits(Z::new(g, c)), bits(z));
+        }
+        blocks.factor(2, &samples, &waves, omega)?;
+        for (h, lu) in blocks.factors.iter().enumerate() {
+            let mut a: Vec<_> = expected
+                .iter()
+                .map(|z| Z::new(z.re, omega(h) * z.im))
+                .collect();
+            *a.last_mut().unwrap() += waves[h][0].2;
+            let mut fresh = ComplexGpLu::analyze(&blocks.pattern)?;
+            fresh.factor(&a)?;
+            let mut rhs = [Z::new(-1., 0.25); 4];
+            let mut reference = rhs;
+            fresh.solve(&mut reference, &mut [Z::default(); 4]);
+            lu.solve(&mut rhs, &mut [Z::default(); 4]);
+            assert_eq!(rhs.map(bits), reference.map(bits));
+        }
+        samples.rotate_left(1);
+    }
+    Ok(())
+}
+
+// Use fresh circuits for all four runs. The reference uses allocating circuit
+// samples and matrix products, so it cannot observe the candidate's buffers.
+fn four_way(run: impl Fn(&DrivenSystem, Spectrum, bool) -> Result<Vec<u64>>) -> Result<()> {
+    let solve = |workers, reuse| {
+        let mut b = crate::CircuitBuilder::new();
+        let input = b.node("in");
+        let out = b.node("out");
+        let idle = b.node("idle");
+        let f = 1048576.;
+        let drive = crate::AnalyticWaveform::parse("sin", &[0.35, 0.06, f], 1e-9, 1.)?;
+        b.voltage(input, GROUND, Source::Analytic(drive));
+        b.resistor(input, out, 1000.);
+        b.diode(out, GROUND, 1e-9, 0.035);
+        b.nonlinear_capacitor(crate::NonlinearCapacitor::new(out, GROUND, 1e-12, 0.5));
+        b.resistor(idle, GROUND, 2.);
+        let circuit = b.build()?;
+        circuit.set_osdi_workers(workers);
+        let (driven, mut seed) = circuit.driven_hb(f, 7, None)?;
+        assert_eq!(driven.system.workers.len(), workers);
+        seed[0][idle.0] = Z::new(-0., 0.);
+        seed[1][idle.0] = Z::new(-0., 0.);
+        seed[1][out.0] = Z::new(0.012, -0.019);
+        seed[3][out.0] = Z::new(-0.004, 0.003);
+        run(&driven, seed, reuse)
+    };
+    let baseline_1t = solve(1, false)?;
+    let baseline_20t = solve(20, false)?;
+    let candidate_1t = solve(1, true)?;
+    let candidate_20t = solve(20, true)?;
+    assert!(!baseline_1t.is_empty());
+    for (name, actual) in [
+        ("baseline 20T", baseline_20t),
+        ("candidate 1T", candidate_1t),
+        ("candidate 20T", candidate_20t),
+    ] {
+        assert_eq!(actual.len(), baseline_1t.len(), "{name}");
+        for (i, (&a, &b)) in actual.iter().zip(&baseline_1t).enumerate() {
+            assert_eq!(a, b, "{name} vs baseline 1T at word {i}");
+        }
+    }
+    Ok(())
+}
+
+fn reference_states(x: &[Vec<Z>], n: usize) -> Vec<Vec<f64>> {
+    let mut states = vec![vec![0.; x[0].len()]; n];
+    for row in 0..x[0].len() {
+        let mut bins = vec![Z::default(); n];
+        bins[0] = x[0][row];
+        for h in 1..x.len() {
+            bins[h] = x[h][row];
+            bins[n - h] = x[h][row].conj();
+        }
+        reference_fft(&mut bins, true);
+        for (state, z) in states.iter_mut().zip(bins) {
+            state[row] = z.re;
+        }
+    }
+    states
+}
+
+fn grid_bits(grid: &PhaseGrid) -> impl Iterator<Item = u64> + '_ {
+    [&grid.states, &grid.flow, &grid.charge]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|v| v.to_bits())
+}
+
+// Evaluate each AC scale as a separate scalar sum. This also checks that
+// worker-local maxima and roundoff floors are reset between evaluations.
+fn reference_samples(
+    system: &System,
+    x: &[Vec<Z>],
+    mode: SampleMode,
+    grid: &mut PhaseGrid,
+) -> Result<PhaseSamples> {
+    grid.states = reference_states(x, system.n);
+    let batches = sample_grid(&system.workers, &grid.states, Vec::new(), |c, s, batch| {
+        let (flow, scale, _) = c.terminal_balance(0., s, DcTerms::CLEAN, true)?;
+        let charge = c.charges(s)?;
+        let jac = if mode == SampleMode::LineSearch {
+            None
+        } else {
+            Some(c.transient_jacobians(0., s)?)
+        };
+        batch.push((flow, charge, scale, jac));
+        Ok(())
+    })?;
+    let dim = x[0].len();
+    let mut scale = vec![vec![0.; dim]; x.len() + 1];
+    scale[0] = system.dc_drive.iter().map(|v| v.abs()).collect();
+    scale[system.drive_bin] = system.drive.iter().map(|z| z.abs()).collect();
+    let mut roundoff = vec![(0_f64, 0_f64); dim];
+    if mode != SampleMode::LineSearch {
+        for h in 1..x.len() {
+            system.add_branch_magnitudes(&x[h], &mut scale[h]);
+            for (floor, &s) in roundoff.iter_mut().zip(&scale[h]) {
+                floor.0 += 16. * f64::EPSILON * s;
+            }
+        }
+    }
+    let mut jacobians = Vec::new();
+    grid.flow.clear();
+    grid.charge.clear();
+    for (s, (f, q, peaks, jac)) in grid.states.iter().zip(batches.into_iter().flatten()) {
+        grid.flow.push(f);
+        grid.charge.push(q);
+        for (peak, v) in scale[0].iter_mut().zip(peaks) {
+            *peak = peak.max(v);
+        }
+        if let Some((g, c)) = jac {
+            for (i, floor) in roundoff.iter_mut().enumerate() {
+                let dc = |m: &Matrix| m.row(i).iter().map(|&(j, v)| (v * s[j]).abs()).sum::<f64>();
+                floor.0 = floor.0.max(16. * f64::EPSILON * dc(&g));
+                floor.1 = floor.1.max(16. * f64::EPSILON * dc(&c));
+                for h in 1..x.len() {
+                    let ac = |m: &Matrix| {
+                        m.row(i)
+                            .iter()
+                            .map(|&(j, v)| (v * x[h][j].abs()).abs())
+                            .sum::<f64>()
+                    };
+                    scale[h][i] = scale[h][i].max(ac(&g) + system.omega * h as f64 * ac(&c));
+                }
+            }
+            if mode == SampleMode::Newton {
+                jacobians.push((g, c));
+            }
+        }
+    }
+    Ok(PhaseSamples {
+        jacobians,
+        scale,
+        roundoff,
+    })
+}
+
+#[test]
+fn hb_sample_phase_four_way_zero_ulp() -> Result<()> {
+    four_way(|driven, mut x, reuse| {
+        let system = &driven.system;
+        let mut grid = PhaseGrid::default();
+        let mut words = Vec::new();
+        for mode in [
+            SampleMode::Newton,
+            SampleMode::LineSearch,
+            SampleMode::Verify,
+            SampleMode::Newton,
+        ] {
+            let sample = if reuse {
+                system.phase_samples(&x, 1., mode, system.n, &mut grid)?
+            } else {
+                reference_samples(system, &x, mode, &mut grid)?
+            };
+            words.extend(grid_bits(&grid));
+            words.extend(sample.scale.iter().flatten().map(|v| v.to_bits()));
+            words.extend(
+                sample
+                    .roundoff
+                    .iter()
+                    .flat_map(|(f, q)| [f.to_bits(), q.to_bits()]),
+            );
+            for (g, c) in sample.jacobians {
+                for matrix in [g, c] {
+                    for row in 0..matrix.dim() {
+                        words.extend(matrix.row(row).iter().map(|(_, v)| v.to_bits()));
+                    }
+                }
+            }
+            // Overwrite a formerly nonzero direction with signed zeros.
+            for z in x[1..].iter_mut().flatten() {
+                *z = Z::new(-0., 0.);
+            }
+        }
+        assert!(words.contains(&(-0.0_f64).to_bits()));
+        Ok(words)
+    })
+}
+
+#[test]
+fn hb_gmres_scratch_four_way_zero_ulp() -> Result<()> {
+    four_way(|driven, x, reuse| {
+        let system = &driven.system;
+        let states = reference_states(&x, system.n);
+        let jacobians: Vec<_> =
+            sample_grid(&system.workers, &states, Vec::new(), |c, s, batch| {
+                batch.push(c.transient_jacobians(0., s)?);
+                Ok(())
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut blocks = Blocks::new(&driven.jacobian.0, x.len())?;
+        system.factor(&mut blocks, &jacobians)?;
+        let scratch = RefCell::new(HbGmresScratch::default());
+        let words = RefCell::new(Vec::new());
+        let apply = |v: &[f64]| {
+            let mut words = words.borrow_mut();
+            let result = if reuse {
+                scratch
+                    .borrow_mut()
+                    .apply(v, &blocks, |direction, grid, result| {
+                        system.product_into(direction, &jacobians, grid, result);
+                        words.extend(grid_bits(grid));
+                        words.extend(result.iter().flatten().flat_map(|&z| bits(z)));
+                    })
+            } else {
+                let direction = unpack(v, x[0].len());
+                let states = reference_states(&direction, system.n);
+                let (flow, charge): (Vec<_>, Vec<_>) = states
+                    .iter()
+                    .zip(&jacobians)
+                    .map(|(s, (g, c))| (g.product(s), c.product(s)))
+                    .unzip();
+                let mut r = balance(&flow, &charge, x.len() - 1, system.omega);
+                system.add_spectral_terms(&mut r, &direction);
+                for rows in [&states, &flow, &charge] {
+                    words.extend(rows.iter().flatten().map(|v| v.to_bits()));
+                }
+                words.extend(r.iter().flatten().flat_map(|&z| bits(z)));
+                blocks.solve(r)
+            };
+            words.extend(result.iter().map(|v| v.to_bits()));
+            result
+        };
+        let rhs = pack(&x);
+        apply(&rhs);
+        apply(&vec![-0.0; rhs.len()]);
+        let correction = gmres_restarted(&rhs, 1e-14, 1e-10, NEWTON_RESTART, apply)?;
+        let mut words = words.into_inner();
+        words.extend(correction.iter().map(|v| v.to_bits()));
+        Ok(words)
+    })
+}
+
+#[test]
+fn empty_and_stored_zero_rows_keep_distinct_sum_signs() {
+    let mut sums = [f64::NAN; MAX_HARMONICS];
+    let ac = [1.; MAX_HARMONICS];
+    for row in [&[][..], &[(0, -0.)][..], &[][..]] {
+        scratch::row_ac(row, &ac, &mut sums);
+        let expected = row.iter().map(|&(_, v)| (v * ac[0]).abs()).sum::<f64>();
+        assert_eq!(sums.map(f64::to_bits), [expected.to_bits(); MAX_HARMONICS]);
+    }
+}
+
+// Run the complete fixed-frequency correction loop with fresh storage for
+// every trial and matvec. Keep the production damping and restart policy.
+fn reference_newton(
+    driven: &DrivenSystem,
+    mut x: Spectrum,
+    blocks: &mut Blocks,
+) -> Result<Spectrum> {
+    let system = &driven.system;
+    let evaluate = |x: &[Vec<Z>], mode| {
+        let mut grid = PhaseGrid::default();
+        let samples = reference_samples(system, x, mode, &mut grid)?;
+        let mut e = system.balance_samples(x, 1., x.len() - 1, None, samples, &mut grid)?;
+        let bin = system.drive_bin;
+        let forced = driven.forced_balance(&x[bin], 1., &mut e.residual[bin], 1e-11)?;
+        Ok::<_, crate::api::AmsError>((e, forced))
+    };
+    let mut guard = NewtonGuard::default();
+    loop {
+        let (e, forced) = evaluate(&x, SampleMode::Newton)?;
+        if forced && scaled_peak(&e.residual, &e.scale, &e.roundoff, system.omega, 1e-11) <= 1. {
+            return Ok(x);
+        }
+        x = guard.fixed_frequency_step(e.residual, |guard, residual, reuse| {
+            if !reuse {
+                driven.factor(blocks, &e.jacobians)?;
+            }
+            let rhs = blocks.solve(residual);
+            guard.begin(&rhs)?;
+            blocks.linear_solves += 1;
+            let dx = gmres_restarted(&rhs, 1e-14, 1e-10, NEWTON_RESTART, |v| {
+                let direction = unpack(v, x[0].len());
+                let states = reference_states(&direction, system.n);
+                let mut r = tangent_product(&states, &e.jacobians, x.len() - 1, system.omega);
+                system.add_spectral_terms(&mut r, &direction);
+                blocks.solve(r)
+            })?;
+            guard.backtrack(&x, &unpack(&dx, x[0].len()), |trial| {
+                Ok(blocks.solve(evaluate(trial, SampleMode::LineSearch)?.0.residual))
+            })
+        })?;
+    }
+}
+
+#[test]
+fn hb_newton_scratch_four_way_zero_ulp() -> Result<()> {
+    four_way(|driven, seed, reuse| {
+        let mut blocks = Blocks::new(&driven.jacobian.0, seed.len())?;
+        let solution = if reuse {
+            driven.newton(seed, 1., &mut blocks)?
+        } else {
+            reference_newton(driven, seed, &mut blocks)?
+        };
+        assert!(blocks.linear_solves > 1);
+        let mut words = vec![blocks.linear_solves as u64];
+        words.extend(solution.iter().flatten().flat_map(|&z| bits(z)));
+        Ok(words)
+    })
+}

@@ -80,6 +80,7 @@ fn compile_typed(
     if opts.lint.strict_discontinuity {
         typed.validate_current_continuity().map_err(|d| vec![d])?;
     }
+    typed.validate_constant_domains().map_err(|d| vec![d])?;
     typed
         .validate_dc_feedback(external_feedback)
         .map_err(|d| vec![d])?;

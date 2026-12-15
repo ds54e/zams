@@ -681,11 +681,17 @@ impl InstanceBuilder {
             // integer LEVEL denotes the model family, as in the SPICE router.
             103.
         } else {
-            // Decimal scale factors can leave an integer a few ulps off.
-            // Normalize before applying model-specific integer checks.
+            // Allow a few ulps of scale-factor roundoff, but never round an
+            // out-of-range input back onto an i32 endpoint.
             let nearest = value.round();
-            if !value.is_finite() || (value - nearest).abs() > 4. * f64::EPSILON * nearest.abs() {
-                return Err(invalid(format!("expected integer for {name}, got {value}")));
+            if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value)
+                || (value - nearest).abs() > 4. * f64::EPSILON * nearest.abs()
+            {
+                return Err(OsdiError::InvalidIntegerParam {
+                    scope,
+                    name: name.into(),
+                    value,
+                });
             }
             nearest
         };
@@ -714,7 +720,11 @@ impl InstanceBuilder {
         self.set(scope, name, Value::Int(value))
     }
     pub fn set_string_param(&mut self, scope: ParamScope, name: &str, value: &str) -> Result<()> {
-        let value = CString::new(value).map_err(|_| invalid("string contains NUL"))?;
+        let value = CString::new(value).map_err(|err| OsdiError::ParamStringNul {
+            scope,
+            name: name.into(),
+            position: err.nul_position(),
+        })?;
         self.set(scope, name, Value::String(Arc::new(value)))
     }
     fn set(&mut self, scope: ParamScope, name: &str, value: Value) -> Result<()> {
@@ -1227,10 +1237,31 @@ impl OsdiArena {
         } else {
             name
         };
-        let &p = params
-            .get(name)
-            .or_else(|| params.get(&name.to_ascii_lowercase()))
-            .ok_or_else(|| OsdiError::UnknownParam(name.into()))?;
+        let lookup = |key: &str| {
+            params
+                .get(key)
+                .or_else(|| params.get(&key.to_ascii_lowercase()))
+        };
+        // Literal descriptor names take precedence over bracket syntax.
+        let p = if let Some(&p) = lookup(name) {
+            p
+        } else if let Some((base, index)) = name.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+            && let Some(&p) = lookup(base)
+            && p.len != 0
+        {
+            if !matches!(index.parse::<u32>(), Ok(i) if i < p.len) {
+                return Err(OsdiError::InvalidParamIndex {
+                    scope,
+                    name: base.into(),
+                    index: index.into(),
+                    len: p.len,
+                });
+            }
+            // In-range elements still cannot be accessed as scalar slots.
+            p
+        } else {
+            return Err(OsdiError::UnknownParam(name.into()));
+        };
         let kind = p.flags & PARA_KIND_MASK;
         if kind == PARA_KIND_OPVAR
             || (kind == PARA_KIND_MODEL && scope == ParamScope::Instance)
@@ -2311,6 +2342,98 @@ mod setup_tests {
         (ParamScope::Model, "model"),
         (ParamScope::Instance, "instance"),
     ];
+
+    fn mos4() -> Arc<OsdiLibrary> {
+        let dir = mock::build_dir();
+        mock::gcc(&dir, "mock_mos4.c", "mos4", &[], true);
+        // SAFETY: the fixture uses scalar state and descriptor-declared pointers.
+        unsafe { OsdiLibrary::load(dir.join("mos4.osdi")) }.unwrap()
+    }
+
+    #[test]
+    fn invalid_integer_inputs_preserve_the_last_setting() {
+        let mut b = mos4().instance("mos4").unwrap();
+        let name = "stateful_mode";
+        for (scope, _) in STAGES {
+            b.set_int_param(scope, name, i32::MIN).unwrap();
+            assert_eq!(b.get_int_param(scope, name), Ok(i32::MIN));
+            b.set_param_numeric(scope, name, f64::from(i32::MAX))
+                .unwrap();
+            for input in [
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::from(i32::MIN).next_down(),
+                f64::from(i32::MAX).next_up(),
+                f64::from(i32::MIN) - 1.,
+                f64::from(i32::MAX) + 1.,
+                1.5,
+            ] {
+                assert!(matches!(
+                    b.set_param_numeric(scope, name, input),
+                    Err(OsdiError::InvalidIntegerParam { scope: s, name: n, value })
+                        if s == scope && n == name && value.to_bits() == input.to_bits()
+                ));
+                assert_eq!(b.get_int_param(scope, name), Ok(i32::MAX));
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_nul_reports_byte_offset_and_preserves_string() {
+        let mut b = resistor();
+        for (scope, _) in STAGES {
+            let label = "résistance Ω";
+            b.set_string_param(scope, "label", label).unwrap();
+            assert_eq!(
+                b.set_string_param(scope, "label", "Ω\0suffix"),
+                Err(OsdiError::ParamStringNul {
+                    scope,
+                    name: "label".into(),
+                    position: 2,
+                })
+            );
+            assert_eq!(b.get_string_param(scope, "label").unwrap(), label);
+        }
+    }
+
+    #[test]
+    fn vector_indices_are_checked_before_scalar_access() {
+        let mut lib = mos4();
+        // Give the scalar rd slot a vector alias in Rust metadata only.
+        let params = &mut Arc::get_mut(&mut lib).unwrap().models[0].params;
+        params.insert(
+            "weights".into(),
+            Parameter {
+                len: 2,
+                ..params["rd"]
+            },
+        );
+        let mut b = lib.instance("mos4").unwrap();
+        for (scope, _) in STAGES {
+            b.set_real_param(scope, "rd", -0.).unwrap();
+            for index in ["2", "-1", "4294967296"] {
+                let name = format!("Weights[{index}]");
+                let error = OsdiError::InvalidParamIndex {
+                    scope,
+                    name: "Weights".into(),
+                    index: index.into(),
+                    len: 2,
+                };
+                assert_eq!(b.set_param_numeric(scope, &name, 1.), Err(error.clone()));
+                assert_eq!(b.set_real_param(scope, &name, 1.), Err(error.clone()));
+                assert_eq!(b.get_real_param(scope, &name), Err(error));
+            }
+            assert!(matches!(
+                b.set_real_param(scope, "weights[1]", 1.),
+                Err(OsdiError::UnsupportedFeature(_))
+            ));
+            assert_eq!(
+                b.get_real_param(scope, "rd").unwrap().to_bits(),
+                (-0_f64).to_bits()
+            );
+        }
+    }
 
     #[test]
     fn out_of_bounds_preserves_model_parameter_id() {

@@ -1,6 +1,6 @@
 //! Streaming GTKWave FST with a single module and a 1 fs time base.
 //! Fixed-width integers are big endian. Doubles use the header probe's endian.
-use crate::xwf2::lz4::compress;
+use crate::xwf2::lz4;
 use std::io::{Error, Result, Seek, SeekFrom, Write};
 
 const CHUNK: usize = 8 << 20;
@@ -73,6 +73,8 @@ pub struct Writer<W> {
     times: Vec<u8>,
     count: u64,
     chain_bytes: usize,
+    compressor: lz4::Scratch,
+    packed: Vec<u8>,
 }
 
 impl<W: Write + Seek> Writer<W> {
@@ -104,7 +106,8 @@ impl<W: Write + Seek> Writer<W> {
         }
         hierarchy.push(255);
         let mut packed = (hierarchy.len() as u64).to_be_bytes().to_vec();
-        packed.extend(compress(&hierarchy));
+        let mut compressor = lz4::Scratch::default();
+        compressor.compress_into(&hierarchy, &mut packed);
         out.write_all(&[0; HEADER])?;
         block(&mut out, 6, &packed)?; // FST_BL_HIER_LZ4
         block(&mut out, 3, &geometry)?; // FST_BL_GEOM
@@ -120,6 +123,8 @@ impl<W: Write + Seek> Writer<W> {
             times: Vec::new(),
             count: 0,
             chain_bytes: 0,
+            compressor,
+            packed,
         })
     }
 
@@ -256,10 +261,13 @@ impl<W: Write + Seek> Writer<W> {
                 index.push(0);
             }
             // Raw LZ4 cannot start a match in the final twelve bytes.
-            let packed = (s.chain.len() > 12).then(|| compress(&s.chain));
-            if let Some(packed) = packed.filter(|p| p.len() < s.chain.len()) {
+            self.packed.clear();
+            if s.chain.len() > 12 {
+                self.compressor.compress_into(&s.chain, &mut self.packed);
+            }
+            if !self.packed.is_empty() && self.packed.len() < s.chain.len() {
                 varint(&mut body, s.chain.len() as u64);
-                body.extend(packed);
+                body.extend_from_slice(&self.packed);
             } else {
                 body.push(0);
                 body.extend(&s.chain);
@@ -345,7 +353,7 @@ mod tests {
                 raw.extend(bits.to_le_bytes());
             }
         }
-        assert_eq!(compress(&raw[1..]).len(), raw.len() - 1);
+        assert_eq!(lz4::compress(&raw[1..]).len(), raw.len() - 1);
         w.finish().unwrap();
         let b = out.into_inner();
         let index = b.len() - 24 - 4 - 8 - 4;

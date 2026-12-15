@@ -1,4 +1,59 @@
-use crate::{api::AmsDriverHandle, error, voltage, DenseStep, Logic, Node, Result};
+use crate::{api::AmsDriverHandle, error, voltage, DenseStep, Logic, Node, Result, SnapshotData};
+
+// Match sort_by(total_cmp) followed by Vec::dedup. Equal sort keys have
+// identical bits, but numeric deduplication must keep -0.0 ahead of +0.0.
+fn sort_dedup(values: &mut [f64]) -> usize {
+    values.sort_unstable_by(f64::total_cmp);
+    let mut len = 0;
+    for i in 0..values.len() {
+        if len == 0 || values[i] != values[len - 1] {
+            values[len] = values[i];
+            len += 1;
+        }
+    }
+    len
+}
+
+// Affine guards fit inline. Nonlinear brackets can contribute arbitrarily
+// many cuts, including repeated roots at adjacent bracket endpoints.
+struct GuardCuts {
+    stack: [f64; 64],
+    used: usize,
+    spill: Vec<f64>,
+}
+
+impl GuardCuts {
+    fn new() -> Self {
+        Self {
+            stack: [0.; 64],
+            used: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.used < self.stack.len() {
+            self.stack[self.used] = value;
+            self.used += 1;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.reserve(2 * self.stack.len());
+                self.spill.extend_from_slice(&self.stack);
+            }
+            self.spill.push(value);
+        }
+    }
+
+    fn sorted_unique(&mut self) -> &[f64] {
+        let values = if self.spill.is_empty() {
+            &mut self.stack[..self.used]
+        } else {
+            self.spill.as_mut_slice()
+        };
+        let len = sort_dedup(values);
+        &values[..len]
+    }
+}
 
 /// Coefficients of g(u) on the normalized interval 0 <= u <= 1.
 #[derive(Copy, Clone, Debug)]
@@ -26,27 +81,32 @@ impl Quadratic {
             || (self.a == 0. && self.b == 0. && self.c.abs() <= resolution)
     }
     pub fn roots(self) -> Vec<f64> {
+        self.unit_roots().collect()
+    }
+    fn unit_roots(self) -> impl Iterator<Item = f64> {
         let Self { a, b, c } = self;
-        let mut r = vec![];
+        let mut r = [0.; 2];
+        let mut len = 0;
         if a.abs() <= f64::EPSILON * b.abs() {
             if b != 0. {
-                r.push(-c / b)
+                r[0] = -c / b;
+                len = 1;
             }
         } else {
             let d = b.mul_add(b, -4. * a * c);
             if d >= 0. {
                 let q = -0.5 * (b + d.sqrt().copysign(b));
                 if q == 0. {
-                    r.push(-b / (2. * a))
+                    r[0] = -b / (2. * a);
+                    len = 1;
                 } else {
-                    r.extend([q / a, c / q])
+                    r = [q / a, c / q];
+                    len = 2;
                 }
             }
         }
-        r.retain(|u| (0. ..=1.).contains(u));
-        r.sort_by(f64::total_cmp);
-        r.dedup();
-        r
+        let len = sort_dedup(&mut r[..len]);
+        r.into_iter().take(len).filter(|u| (0. ..=1.).contains(u))
     }
 }
 /// Safeguarded inverse quadratic interpolation with bisection (Brent-Dekker).
@@ -178,7 +238,7 @@ pub struct SsE2l {
     armed: [bool; 2],
     initial_above: bool,
     vams: Option<(crate::vams::EventKind, f64)>,
-    actions: Vec<crate::vams::Assignment>,
+    actions: Option<SnapshotData<Vec<crate::vams::Assignment>>>,
     pending: Option<(f64, Logic)>,
 }
 #[derive(Clone, Debug)]
@@ -196,6 +256,13 @@ pub(crate) struct GuardMemory {
     pending: Option<(f64, Logic)>,
 }
 impl GuardMemory {
+    // A snapshot must preserve the sign of a zero deadline, even though
+    // ordinary equality (used by the periodic solver) ignores it.
+    fn same_bits(self, other: Self) -> bool {
+        let pending = |m: Self| m.pending.map(|(t, level)| (t.to_bits(), level));
+        self.state == other.state && self.armed == other.armed && pending(self) == pending(other)
+    }
+
     pub(crate) fn encode(self, w: &mut crate::disk_io::Encoder) {
         w.word(self.state as u64);
         for armed in self.armed {
@@ -216,6 +283,29 @@ impl GuardMemory {
                 .then(|| Ok((r.nonnegative()?, Logic::from_tag(r.word()?)?)))
                 .transpose()?,
         })
+    }
+}
+
+impl SnapshotData<Vec<SsE2l>> {
+    /// Trial updates may change only GuardMemory. Keep the snapshot shared
+    /// until the first change, then process the remaining guards in place.
+    pub(crate) fn try_update_memory(
+        &mut self,
+        mut update: impl FnMut(&mut SsE2l) -> Result<()>,
+    ) -> Result<()> {
+        for i in 0..self.len() {
+            let mut trial = self[i].clone();
+            update(&mut trial)?;
+            if !trial.memory().same_bits(self[i].memory()) {
+                let guards = &mut self[i..];
+                guards[0] = trial;
+                for guard in &mut guards[1..] {
+                    update(guard)?;
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -282,8 +372,8 @@ impl SsE2l {
         if let Some((kind, tol)) = self.vams {
             params.words(&[kind as u64, tol.to_bits()]);
         }
-        layout.word(self.actions.len() as u64);
-        for action in &self.actions {
+        layout.word(self.actions().len() as u64);
+        for action in self.actions() {
             layout.word(action.id.0 as u64);
             match action.target {
                 crate::vams::Target::Constant(v) => params.word(v.to_bits()),
@@ -331,7 +421,7 @@ impl SsE2l {
             armed: [true; 2],
             initial_above: false,
             vams: None,
-            actions: vec![],
+            actions: None,
             pending: None,
         }
     }
@@ -398,12 +488,13 @@ impl SsE2l {
             return Err(error("invalid VAMS event assignment"));
         }
         self.actions
+            .get_or_insert_with(SnapshotData::default)
             .push(crate::vams::Assignment { id, target, source });
         self.invasive = true;
         Ok(())
     }
     pub(crate) fn actions(&self) -> &[crate::vams::Assignment] {
-        &self.actions
+        self.actions.as_deref().map_or(&[], Vec::as_slice)
     }
     /// Whether crossings from this guard are published to the digital boundary.
     pub fn is_boundary_guard(&self) -> bool {
@@ -680,7 +771,7 @@ impl SsE2l {
                     c: p.c - level,
                     ..p
                 })
-                .roots()
+                .unit_roots()
                 {
                     let slope = 2. * p.a * u + p.b;
                     let t = s.time_at(u);
@@ -699,7 +790,9 @@ impl SsE2l {
             out.extend(self.flush(through));
             return Ok(out);
         }
-        let mut cuts = vec![0., 1.];
+        let mut cuts = GuardCuts::new();
+        cuts.push(0.);
+        cuts.push(1.);
         // Split at landing and re-arming surfaces independently. An excursion
         // shorter than the re-arm margin cannot publish repeated crossings.
         let levels = [
@@ -779,25 +872,26 @@ impl SsE2l {
             }
             // A request for a coarse time tolerance must still distinguish
             // nearby roots and preserve the sign of the open intervals.
-            crate::vams::cuts(
-                p,
-                (ttol / (s.end - s.start)).min(4. * f64::EPSILON),
-                &mut cuts,
-            );
+            crate::vams::cuts(p, (ttol / (s.end - s.start)).min(4. * f64::EPSILON), |u| {
+                cuts.push(u)
+            });
         } else {
             for (i, level) in levels {
                 let g = |u| self.guards(|n| s.node_at(n, u))[i] - level;
-                cuts.extend(Quadratic::through(g(0.), g(s.middle), g(1.), s.middle).roots());
+                for u in Quadratic::through(g(0.), g(s.middle), g(1.), s.middle).unit_roots() {
+                    cuts.push(u);
+                }
             }
         }
         // The supply can dip below lockout and recover within one dense
         // step, even while both pad threshold functions keep their signs.
         let supply = self.supply_surface(s);
         if let Some((p, _)) = supply {
-            cuts.extend(p.roots());
+            for u in p.unit_roots() {
+                cuts.push(u);
+            }
         }
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup();
+        let cuts = cuts.sorted_unique();
         let mut out = vec![];
         for w in cuts.windows(2) {
             let a = s.time_at(w[0]);
@@ -892,6 +986,158 @@ mod tests {
                 ordinal: 1,
             },
         )
+    }
+
+    const SIZES: [usize; 5] = [1, 63, 64, 65, 128];
+
+    #[test]
+    fn cut_storage_matches_vec_bits_across_spill_boundary() {
+        for n in SIZES {
+            for zero in [0.0_f64, -0.0] {
+                let mut cuts = GuardCuts::new();
+                let mut reference = Vec::new();
+                for i in 0..n {
+                    let u = match i {
+                        0 => zero,
+                        64 => -zero,
+                        _ => (n - i) as f64 / n as f64,
+                    };
+                    cuts.push(u);
+                    reference.push(u);
+                }
+                assert_eq!(cuts.spill.capacity() == 0, n <= 64);
+                reference.sort_by(f64::total_cmp);
+                reference.dedup();
+                assert!(
+                    cuts.sorted_unique()
+                        .iter()
+                        .map(|u| u.to_bits())
+                        .eq(reference.into_iter().map(f64::to_bits)),
+                    "n={n}, zero={zero}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guard_snapshots_detach_on_deadline_sign_change() -> Result<()> {
+        for n in SIZES {
+            for zero in [0.0_f64, -0.0] {
+                let mut g = ratio_receiver();
+                g.pending = Some((zero, Logic::High));
+                let saved = SnapshotData::from(vec![g; n]);
+                let mut trial = saved.clone();
+                trial.try_update_memory(|g| {
+                    g.request(1., Logic::High);
+                    Ok(())
+                })?;
+                assert!(std::ptr::eq(&*trial, &*saved));
+                let mut visited = 0;
+                trial.try_update_memory(|g| {
+                    if visited == n / 2 {
+                        g.pending = Some((-zero, Logic::High));
+                    }
+                    visited += 1;
+                    Ok(())
+                })?;
+                assert_eq!(visited, n);
+                assert!(!std::ptr::eq(&*trial, &*saved));
+                for i in 0..n {
+                    let expected = if i == n / 2 { -zero } else { zero };
+                    assert_eq!(trial[i].pending.unwrap().0.to_bits(), expected.to_bits());
+                    assert_eq!(saved[i].pending.unwrap().0.to_bits(), zero.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_guard_replay_matches_serial_bits_on_twenty_threads() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.threshold = Threshold::Absolute {
+            low: 0.5,
+            high: 0.5,
+        };
+        g = g.vams_event(crate::vams::EventKind::Either, 0.)?;
+        g.drive_transition(crate::vams::TransitionId(0), -0.)?;
+        let cases = SIZES.map(|n| {
+            let mut step = DenseStep {
+                start: 0.,
+                end: 1.,
+                middle: 0.5,
+                method: crate::Method::TrBdf2,
+                first: vec![-0.; n].into(),
+                stage: vec![0.; n],
+                last: vec![1.; n].into(),
+            };
+            step.stage[n - 1] = 0.375;
+            let mut guard = g.clone();
+            guard.pad = Node(n - 1);
+            guard.initialize(&step.first);
+            (SnapshotData::from(vec![guard]), step)
+        });
+        let replay = || -> Result<_> {
+            let mut times = Vec::new();
+            for (saved, step) in &cases {
+                let mut trial = saved.clone();
+                trial.try_update_memory(|guard| {
+                    let edges = guard.observe(step)?;
+                    assert_eq!(edges.len(), 1);
+                    assert_eq!(edges[0].value, Logic::High);
+                    times.push(edges[0].time.to_bits());
+                    Ok(())
+                })?;
+                assert_eq!(trial[0].state(), Logic::High);
+                assert!(std::ptr::eq(trial[0].actions(), saved[0].actions()));
+            }
+            Ok(times)
+        };
+        let serial = replay()?;
+        std::thread::scope(|scope| -> Result<()> {
+            let runs = (0..20).map(|_| scope.spawn(replay)).collect::<Vec<_>>();
+            for run in runs {
+                assert_eq!(run.join().unwrap()?, serial);
+            }
+            Ok(())
+        })?;
+        assert!(cases
+            .iter()
+            .all(|(saved, _)| saved[0].state() == Logic::Low));
+        Ok(())
+    }
+
+    #[test]
+    fn nonlinear_spill_preserves_all_crossings() -> Result<()> {
+        let mut g = ratio_receiver();
+        // Sixteen triangular cycles. Each of the four surfaces contributes
+        // the same 32 grid roots, including repeats at bracket boundaries.
+        g.threshold = Threshold::Nonlinear {
+            measure: |v| ((16. * v(Node(0))).fract() - 0.5).abs() - 0.25,
+            low: 0.,
+            high: 0.,
+            brackets: 64,
+        };
+        let step = DenseStep {
+            start: 0.,
+            end: 1.,
+            middle: 0.5,
+            method: crate::Method::TrBdf2,
+            first: vec![0.].into(),
+            stage: vec![0.5],
+            last: vec![1.].into(),
+        };
+        g.initialize(&step.first);
+        let edges = g.observe(&step)?;
+        assert_eq!(edges.len(), 32);
+        for (i, edge) in edges.iter().enumerate() {
+            assert_eq!(edge.time.to_bits(), ((2 * i + 1) as f64 / 64.).to_bits());
+            assert_eq!(
+                edge.value,
+                if i % 2 == 0 { Logic::Low } else { Logic::High }
+            );
+        }
+        Ok(())
     }
 
     #[test]

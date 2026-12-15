@@ -25,6 +25,8 @@ pub(super) struct PanelPattern {
 #[derive(Clone, Copy, Default)]
 struct ColumnState {
     ratio: f64,
+    pivot_abs: f64,
+    upper_max: f64,
     changed: bool,
 }
 
@@ -41,10 +43,116 @@ pub(super) struct ColumnPattern<'a> {
     pub diagonal: usize,
 }
 
-pub(super) struct Column<'a> {
-    pub rows: &'a [usize],
+pub(super) struct Column<'a, I = usize> {
+    pub rows: &'a [I],
     pub values: &'a [f64],
     pub diagonal: usize,
+}
+
+pub(super) trait SolveRow: Copy {
+    fn index(self) -> usize;
+}
+
+impl SolveRow for usize {
+    fn index(self) -> usize {
+        self
+    }
+}
+
+impl SolveRow for u32 {
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+impl<I: SolveRow> Column<'_, I> {
+    pub fn upper(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.rows[..self.diagonal]
+            .iter()
+            .zip(self.values)
+            .map(|(&i, &v)| (i.index(), v))
+    }
+
+    pub fn lower(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.rows[self.diagonal..]
+            .iter()
+            .zip(&self.values[self.diagonal..])
+            .skip(1)
+            .map(|(&i, &v)| (i.index(), v))
+    }
+}
+
+struct FlatColumn {
+    level: u32,
+    panel: u32,
+    values: std::ops::Range<u32>,
+    rows: std::ops::Range<u32>,
+    diagonal: u32,
+}
+
+// One immutable copy per symbolic analysis, in triangular solve order.
+// Values stay in the panels so even a partial refactor is visible immediately.
+pub(super) struct FlatSolvePlan {
+    columns: Vec<FlatColumn>,
+    rows: Vec<u32>,
+}
+
+impl FlatSolvePlan {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    pub fn new(
+        position: &[(usize, usize)],
+        levels: &[Vec<PanelPattern>],
+        fill: usize,
+    ) -> Option<Self> {
+        let narrow = |i| u32::try_from(i).ok();
+        narrow(position.len())?;
+        narrow(fill)?;
+        let headers = position.len().checked_mul(size_of::<FlatColumn>())?;
+        let indices = fill.checked_mul(size_of::<u32>())?;
+        if position.is_empty() || headers.checked_add(indices)? > Self::MAX_BYTES {
+            return None;
+        }
+        let mut columns = Vec::new();
+        let mut rows = Vec::new();
+        columns.try_reserve_exact(position.len()).ok()?;
+        rows.try_reserve_exact(fill).ok()?;
+        for &(level, p) in position {
+            narrow(p)?;
+            let panel = p / WIDTH;
+            let pattern = levels.get(level)?.get(panel)?;
+            let c = pattern.cols.get(p % WIDTH)?;
+            let values = narrow(c.start)?..narrow(c.end)?;
+            let diagonal = narrow(c.diagonal)?;
+            let src = pattern.rows.get(c.start..c.end)?;
+            let start = rows.len();
+            let end = start.checked_add(src.len())?;
+            if end > fill || c.diagonal >= src.len() {
+                return None;
+            }
+            columns.push(FlatColumn {
+                level: narrow(level)?,
+                panel: narrow(panel)?,
+                values,
+                rows: narrow(start)?..narrow(end)?,
+                diagonal,
+            });
+            for &row in src {
+                rows.push(narrow(row)?);
+            }
+        }
+        (rows.len() == fill).then_some(Self { columns, rows })
+    }
+
+    pub fn column<'a>(&'a self, levels: &'a [Vec<Panel>], k: usize) -> Column<'a, u32> {
+        let c = &self.columns[k];
+        let panel = &levels[c.level as usize][c.panel as usize];
+        Column {
+            rows: &self.rows[c.rows.start as usize..c.rows.end as usize],
+            values: &panel.values[c.values.start as usize..c.values.end as usize],
+            diagonal: c.diagonal as usize,
+        }
+    }
 }
 
 impl PanelPattern {
@@ -125,6 +233,7 @@ impl Panel {
                     &mut self.values[c.start],
                     input[self.pattern.sources[c.start]],
                 );
+                state.pivot_abs = self.values[c.start].abs();
             }
             return dirty;
         }
@@ -144,6 +253,7 @@ impl Panel {
         }
         state.changed = c.diagonal + 1 < x.len();
         let mut offset = c.scatter;
+        let mut upper_max = 0_f64;
         for d in 0..c.diagonal {
             // Earlier predecessors have finished updating this U slot.
             let u = x[d];
@@ -151,6 +261,7 @@ impl Panel {
                 state.ratio = 0.;
                 return true;
             }
+            upper_max = upper_max.max(u.abs());
             let (l, i) = position[rows[d]];
             let panel = &previous[l][i / WIDTH];
             if offset != NONE {
@@ -197,8 +308,19 @@ impl Panel {
                 }
             }
         }
+        state.upper_max = upper_max;
+        state.pivot_abs = x[c.diagonal].abs();
         state.ratio = super::normalize_lower(x[c.diagonal], &mut x[c.diagonal + 1..]);
         true
+    }
+
+    pub fn rank_warning(&self, limit: f64) -> bool {
+        // Valid pivots are nonzero, so empty and all-zero upper columns
+        // cannot warn. Keep the rounded product, even at equality, since
+        // dividing by the maximum can change the boundary decision.
+        self.state
+            .iter()
+            .any(|c| c.upper_max > 0. && c.pivot_abs <= limit * c.upper_max)
     }
 
     pub fn update(
@@ -218,5 +340,37 @@ impl Panel {
     }
     pub fn minimum(&mut self) {
         self.ratio = self.state.iter().map(|c| c.ratio).fold(1., f64::min);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_plan_declines_oversized_storage_and_indices() {
+        let mut pattern = PanelPattern::default();
+        pattern.push(&[0], 0, 0, &[0], None);
+        let mut levels = [vec![pattern]];
+        let position = [(0, 0)];
+        assert!(FlatSolvePlan::new(&position, &levels, 1).is_some());
+        for fill in [0, FlatSolvePlan::MAX_BYTES / size_of::<u32>(), usize::MAX] {
+            assert!(FlatSolvePlan::new(&position, &levels, fill).is_none());
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let overflow = 1_usize << 32;
+            for pos in [(overflow, 0), (0, overflow)] {
+                assert!(FlatSolvePlan::new(&[pos], &levels, 1).is_none());
+            }
+            levels[0][0].rows[0] = overflow;
+            assert!(FlatSolvePlan::new(&position, &levels, 1).is_none());
+            levels[0][0].rows[0] = 0;
+            levels[0][0].cols[0].diagonal = overflow;
+            assert!(FlatSolvePlan::new(&position, &levels, 1).is_none());
+            levels[0][0].cols[0].diagonal = 0;
+            levels[0][0].cols[0].end = overflow;
+            assert!(FlatSolvePlan::new(&position, &levels, 1).is_none());
+        }
     }
 }

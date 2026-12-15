@@ -325,21 +325,27 @@ pub(in crate::analysis) fn scalar_sweep(
             )?;
             let trial = batch.session.bind(&decks, flags, false, 0)?;
             let result = batch.session.run(&batch.runner, trial, None)?;
-            let mut fields = vec![point.to_string()];
-            for (_, value) in result.values {
-                fields.push(match value {
-                    Some(v) if v.is_finite() => v.to_string(),
-                    Some(_) => {
-                        return Err(format!("non-finite scalar in sweep point {point}").into())
+            if result
+                .values
+                .iter()
+                .any(|(_, value)| value.is_some_and(|v| !v.is_finite()))
+            {
+                return Err(format!("non-finite scalar in sweep point {point}").into());
+            }
+            let missing = table.missing();
+            let quote = if json { "\"" } else { "" };
+            table.row_with(|out| {
+                write!(out, "{point}").unwrap();
+                for (_, value) in result.values {
+                    match value {
+                        Some(v) => write!(out, ",{v}").unwrap(),
+                        None => write!(out, ",{missing}").unwrap(),
                     }
-                    None => table.missing().to_owned(),
-                });
-            }
-            for hash in [result.trajectory_hash, result.event_hash] {
-                let hex = format!("{hash:016x}");
-                fields.push(if json { crate::quoted(&hex) } else { hex });
-            }
-            table.row(&fields.join(","));
+                }
+                for hash in [result.trajectory_hash, result.event_hash] {
+                    write!(out, ",{quote}{hash:016x}{quote}").unwrap();
+                }
+            });
             Ok(table)
         },
     )

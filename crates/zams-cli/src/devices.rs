@@ -87,6 +87,45 @@ pub(crate) fn eg_value(tail: &str) -> Option<&str> {
     lhs.trim().eq_ignore_ascii_case("value").then_some(rhs)
 }
 
+fn b_source(tail: &str) -> Result<(bool, Expr)> {
+    let expected = "expected V= or I= assignment";
+    let (mode, rhs) = tail
+        .split_once('=')
+        .filter(|(_, rhs)| !rhs.starts_with('='))
+        .ok_or(expected)?;
+    let mode = mode.trim();
+    let voltage = match mode {
+        "V" | "v" => true,
+        "I" | "i" => false,
+        _ => return Err(expected.into()),
+    };
+
+    // Check inside an outer SPICE quote, but pass the original law to Expr.
+    let rhs = rhs.trim();
+    let body = rhs
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(rhs);
+    // The field scanner checks nesting and keeps comparison operators intact.
+    let fields = crate::front::comma_fields(body)
+        .map_err(|_| format!("unbalanced braces, parentheses or quotes in {mode}={rhs}"))?;
+    for pair in fields.windows(2) {
+        if pair[1] == "=" && matches!(pair[0], "V" | "v" | "I" | "i") {
+            if pair[0].eq_ignore_ascii_case(mode) {
+                return Err(format!("duplicate {mode}= assignment").into());
+            }
+            return Err("cannot specify both V= and I=".into());
+        }
+    }
+    if body
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, '{' | '}' | '(' | ')'))
+    {
+        return Err(format!("empty expression after {mode}=").into());
+    }
+    Ok((voltage, Expr::parse(rhs)?))
+}
+
 impl Extra {
     pub(crate) fn branch_name(&self) -> Option<&String> {
         match self {
@@ -173,7 +212,7 @@ impl Extra {
             }
             return Ok(Self::Mutual(name.into(), a, b, k));
         }
-        if n.is_empty() || tail.is_empty() {
+        if n.is_empty() || (kind != b'b' && tail.is_empty()) {
             return Err(format!("missing fields on {name}").into());
         }
         let (p, n) = (node(p), node(n));
@@ -234,13 +273,7 @@ impl Extra {
                     .map(|expr| (kind == b'e', expr))
             }
         } else if kind == b'b' {
-            let (mode, rhs) = tail.split_once('=').ok_or("expected B source V= or I=")?;
-            let voltage = match mode.trim().to_ascii_lowercase().as_str() {
-                "v" => true,
-                "i" => false,
-                _ => return Err("expected B source V= or I=".into()),
-            };
-            Some((voltage, Expr::parse(rhs)?))
+            Some(b_source(tail).map_err(|e| format!("{name}: B source: {e}"))?)
         } else {
             None
         };
@@ -982,6 +1015,70 @@ impl DeviceEval for Behavior {
 #[cfg(test)]
 mod tests {
     use super::passive_rank;
+
+    #[test]
+    fn b_source_prefixes_preserve_voltage_and_current_laws() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("sources.sp");
+        std::fs::write(
+            &path,
+            "behavioral sources
+.param gain=2 i=3
+Vin in 0 3
+Bv1 a 0 V={gain * (v(in) + 1)}
+Bv2 b 0 v = i==v(in) ? 8 : 0
+Bi1 0 c I=v(a)/2k
+Bi2 0 d i = 'if(v(b)>=8, 4m, 0)'
+Rc c 0 1k
+Rd d 0 1k",
+        )?;
+        let deck = crate::deck::load_deck(&path, &Default::default())?;
+        let circuit = deck.circuit()?;
+        let point = circuit.dc(0., &zams_solve::linear::Backend::Auto)?;
+        for (node, expected) in [("a", 8.), ("b", 8.), ("c", 4.), ("d", 4.)] {
+            let voltage = point[circuit.node(node).unwrap().0];
+            assert!((voltage - expected).abs() < 1e-12, "{node}: {voltage}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn b_source_syntax_errors_are_located() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("sources.sp");
+        for (law, reason) in [
+            ("", "expected V= or I="),
+            ("v(in)", "expected V= or I="),
+            ("I 1m", "expected V= or I="),
+            ("V==1", "expected V= or I="),
+            ("value=1", "expected V= or I="),
+            ("V=1 I=2m", "both V= and I="),
+            ("i = {v(in) / 1k} v = 1", "both V= and I="),
+            ("V=1 v=2", "duplicate V= assignment"),
+            ("V=", "empty expression"),
+            ("i =   ", "empty expression"),
+            ("v={ }", "empty expression"),
+            ("I=()", "empty expression"),
+            ("V=' '", "empty expression"),
+            ("V={1 + 2", "unbalanced"),
+            ("i=1m}", "unbalanced"),
+            ("v=sin(time", "unbalanced"),
+            ("I=v(in))", "unbalanced"),
+            ("V={(1 + 2})", "unbalanced"),
+            ("I='v(in'", "unbalanced"),
+        ] {
+            std::fs::write(&path, format!("bad source\nBbad out 0 {law}\n.end"))?;
+            let err = crate::deck::load_deck(&path, &Default::default())
+                .err()
+                .unwrap_or_else(|| panic!("accepted Bbad out 0 {law}"))
+                .to_string();
+            assert!(
+                err.contains("sources.sp:2: bbad:") && err.contains(reason),
+                "{law:?}: {err}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn conditional_dc_residual_uses_literal_ties() -> crate::Result<()> {

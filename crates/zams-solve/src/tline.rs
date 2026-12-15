@@ -151,8 +151,12 @@ impl<T: Copy> Window<T> {
     }
 
     fn push(&mut self, value: T) {
+        let compact = self.range.start > self.range.len();
+        if compact && self.try_compact_and_push(value) {
+            return;
+        }
         let mut log = self.log.lock().unwrap();
-        if self.range.end != log.len() || self.range.start > self.range.len() {
+        if self.range.end != log.len() || compact {
             let mut live = log[self.range.clone()].to_vec();
             drop(log);
             live.push(value);
@@ -163,6 +167,37 @@ impl<T: Copy> Window<T> {
             self.range.end += 1;
         }
     }
+
+    fn try_compact_and_push(&mut self, value: T) -> bool {
+        #[cfg(test)]
+        if tests::BASELINE.get() {
+            return false;
+        }
+        // Only probe ownership at the compaction threshold. A snapshot may
+        // still need the expired prefix, or have appended beyond our end.
+        let Some(log) = Arc::get_mut(&mut self.log) else {
+            return false;
+        };
+        let log = log.get_mut().unwrap();
+        log.copy_within(self.range.clone(), 0);
+        log.truncate(self.range.len());
+        log.push(value);
+        self.range = 0..log.len();
+        true
+    }
+}
+
+// Pruning leaves the next arrival near the front. Larger time steps can
+// cross many arrivals, so keep the logarithmic search beyond the head.
+fn history_partition<T>(values: &[T], before: impl Fn(&T) -> bool) -> usize {
+    #[cfg(test)]
+    if tests::BASELINE.get() {
+        return values.partition_point(before);
+    }
+    let (head, tail) = values.split_at(values.len().min(3));
+    head.iter()
+        .position(|v| !before(v))
+        .unwrap_or_else(|| head.len() + tail.partition_point(before))
 }
 
 #[derive(Default, Clone, Debug)]
@@ -192,7 +227,7 @@ impl LineHistory {
             return (self.last, None);
         }
         self.samples.read(|samples| {
-            let (lo, hi) = samples.split_at(samples.partition_point(before));
+            let (lo, hi) = samples.split_at(history_partition(samples, before));
             (lo.last().copied(), hi.first().copied().or(self.last))
         })
     }
@@ -238,7 +273,7 @@ impl LineHistory {
     }
     pub fn next_break(&self, t: f64) -> Option<f64> {
         self.breaks
-            .read(|b| b.get(b.partition_point(|&v| v <= t)).copied())
+            .read(|b| b.get(history_partition(b, |&v| v <= t)).copied())
     }
     pub fn corner(&self, t: f64) -> bool {
         self.breaks
@@ -549,6 +584,139 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The baseline takes the original locked push and full partition search.
+    // Each serial history stays on one worker for the entire trace.
+    thread_local! {
+        pub(super) static BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn four_way(trace: fn(usize) -> Result<Vec<u64>>) -> Result<()> {
+        let run = |workers, baseline| -> Result<_> {
+            let mut traces = vec![Vec::new(); 20];
+            crate::linear::parallel(&mut traces, workers, 1, |i, bits| {
+                let previous = BASELINE.replace(baseline);
+                let result = trace(i);
+                BASELINE.set(previous);
+                *bits = result?;
+                Ok(())
+            })?;
+            Ok(traces)
+        };
+        let reference = run(1, true)?;
+        for (name, actual) in [
+            ("baseline 20T", run(20, true)?),
+            ("candidate 1T", run(1, false)?),
+            ("candidate 20T", run(20, false)?),
+        ] {
+            for (i, (expected, got)) in reference.iter().zip(actual).enumerate() {
+                assert!(!expected.is_empty());
+                assert_eq!(expected.len(), got.len(), "{name} case {i}");
+                for (j, (&a, b)) in expected.iter().zip(got).enumerate() {
+                    assert_eq!(a, b, "{name} case {i} word {j}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_line_reflections_four_way_zero_ulp() -> Result<()> {
+        four_way(|i| {
+            let circuit = crate::parse_netlist("V1 src 0 1\nT1 src 0 far 0 Z0=64 TD=1")?;
+            let far = circuit.node("far").unwrap();
+            let step = (i + 1) as f64 / 32.;
+            let mut sim = crate::Simulator::new(
+                circuit,
+                crate::Config {
+                    initial_step: step,
+                    max_step: step,
+                    adaptive: false,
+                    ..Default::default()
+                },
+                vec![],
+                false,
+            )?;
+            let mut bits = Vec::new();
+            let mut arrivals = 0;
+            while sim.time < 12. {
+                let s = sim.step(12.)?.0;
+                bits.extend([s.start, s.middle, s.end].map(f64::to_bits));
+                for x in [&*s.first, &s.stage, &*s.last, &*sim.x] {
+                    bits.extend(x.iter().map(|v| v.to_bits()));
+                }
+                // Open load and stiff source reflect at full amplitude forever.
+                if s.end.fract() == 0. {
+                    arrivals += 1;
+                    assert_eq!(s.end, f64::from(arrivals));
+                    assert_eq!(
+                        sim.x[far.0],
+                        if matches!(arrivals % 4, 1 | 2) {
+                            2.
+                        } else {
+                            0.
+                        }
+                    );
+                }
+            }
+            assert_eq!(arrivals, 12);
+            Ok(bits)
+        })
+    }
+
+    #[test]
+    fn history_lookups_four_way_zero_ulp() -> Result<()> {
+        four_way(|i| {
+            let mut h = LineHistory::default();
+            let mut bits = Vec::new();
+            let td = (i + 1) as f64;
+            let nan = f64::from_bits(0x7ff8_0000_0000_1234);
+            for n in 0..80 {
+                let t = f64::from(n);
+                let value = [-0., 0., nan, f64::INFINITY, f64::NEG_INFINITY, t][n as usize % 6];
+                // Each launch has distinct limits. Both windows repeatedly
+                // expire entries while queries cross the head/tail boundary.
+                for wave in [[-0., 0.], [value, -1. - t]] {
+                    h.accept(t, wave, td, [0.; 3], Corners::default());
+                }
+                for q in [
+                    t.next_down(),
+                    t,
+                    t.next_up(),
+                    t + 2.5,
+                    t + 3.,
+                    t + td,
+                    f64::INFINITY,
+                    nan,
+                ] {
+                    bits.extend(h.incoming(q, td).map(f64::to_bits));
+                    bits.push(h.tap_value(q, td).to_bits());
+                    bits.push(h.next_break(q).map_or(u64::MAX, f64::to_bits));
+                    bits.push(u64::from(h.jump_arrives(q, td)));
+                    bits.push(u64::from(h.corner(q)));
+                }
+            }
+            Ok(bits)
+        })
+    }
+
+    #[test]
+    fn compaction_reuses_unique_storage_and_preserves_snapshots() {
+        let mut window: Window<_> = vec![0, 1, 2, 3, 4].into();
+        let allocation = window.read(|s| s.as_ptr());
+        window.range.start = 3;
+        window.push(5);
+        window.read(|s| {
+            assert_eq!(s.as_ptr(), allocation);
+            assert_eq!(s, [3, 4, 5]);
+        });
+        let snapshot = window.clone();
+        window.range.start = 2;
+        window.push(6);
+        assert!(!Arc::ptr_eq(&window.log, &snapshot.log));
+        snapshot.read(|s| assert_eq!(s, [3, 4, 5]));
+        window.read(|s| assert_eq!(s, [5, 6]));
+    }
 
     #[test]
     fn nearby_smooth_arrivals_merge_but_a_step_lands_at_its_exact_time() {

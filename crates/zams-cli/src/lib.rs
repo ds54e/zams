@@ -13,8 +13,15 @@ pub const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;
 
 /// Quote a UTF-8 string for the JSON reports emitted by both CLI binaries.
 pub fn quote_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    append_json_string(&mut out, s);
+    out
+}
+
+/// Append one quoted JSON string without allocating a separate field.
+pub fn append_json_string(out: &mut String, s: &str) {
     use std::fmt::Write as _;
-    let mut out = String::from("\"");
+    out.push('"');
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -27,5 +34,4 @@ pub fn quote_json(s: &str) -> String {
         }
     }
     out.push('"');
-    out
 }

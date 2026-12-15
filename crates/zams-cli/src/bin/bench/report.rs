@@ -1,5 +1,6 @@
 use super::*;
 use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 use zams_cli::{quote_json, JSON_V1_PREFIX};
 
 pub fn hash(s: &str) -> String {
@@ -92,6 +93,60 @@ pub struct Report {
     warmup: usize,
     repeats: usize,
     pub vacask_absent: bool,
+}
+
+struct Provenance {
+    captured_date: String,
+    host_cpu: String,
+    os: String,
+    rustc: String,
+}
+
+// UTC calendar date without depending on a date utility in the runner's PATH.
+fn utc_date(mut days: u64) -> String {
+    for year in 1970..=9999 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let length = if leap { 366 } else { 365 };
+        if days >= length {
+            days -= length;
+            continue;
+        }
+        let feb = if leap { 29 } else { 28 };
+        let months = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (i, length) in months.into_iter().enumerate() {
+            if days < length {
+                return format!("{year:04}-{:02}-{:02}", i + 1, days + 1);
+            }
+            days -= length;
+        }
+    }
+    "unknown".into()
+}
+
+impl Provenance {
+    fn capture() -> Self {
+        let probe = |program: &str, arg: &str| -> Option<String> {
+            let output = Command::new(program).arg(arg).output().ok()?;
+            let banner = stdout(output).ok()?;
+            let line = banner.lines().next()?.trim();
+            (!line.is_empty()).then(|| line.to_owned())
+        };
+        let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let host_cpu = cpuinfo.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            let value = value.trim();
+            (key.trim() == "model name" && !value.is_empty()).then_some(value)
+        });
+        Self {
+            captured_date: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| utc_date(elapsed.as_secs() / 86_400))
+                .unwrap_or_else(|_| "unknown".into()),
+            host_cpu: host_cpu.unwrap_or(env::consts::ARCH).into(),
+            os: probe("uname", "-sr").unwrap_or_else(|| env::consts::OS.into()),
+            rustc: probe("rustc", "--version").unwrap_or_else(|| "unknown".into()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -386,7 +441,7 @@ impl Report {
         (all, summary, below)
     }
 
-    fn render(&self, faults: usize) -> (String, String) {
+    fn render(&self, faults: usize, provenance: &Provenance) -> (String, String) {
         let mut counts = Vec::new();
         let mut kits = String::new();
         let mut passed = 0;
@@ -486,6 +541,8 @@ impl Report {
             .join(",\n      ");
         let ok = self.passed(faults);
         let seed = mismatch::SEED;
+        let zams_version = env!("CARGO_PKG_VERSION");
+        let warmup = self.warmup;
         let repeats = self.repeats;
         let cases = self
             .rows
@@ -498,6 +555,15 @@ impl Report {
             r#"{{
   {JSON_V1_PREFIX}
   "schema":1,
+  "provenance":{{
+    "zams_version":{},
+    "captured_date":{},
+    "host_cpu":{},
+    "os":{},
+    "rustc":{},
+    "warmup":{warmup},
+    "repeats":{repeats}
+  }},
   "passed":{ok},
   "totals":{{"pass":{total_pass},"fail":{total_fail},"skip":{total_skip}}},
   "detected_deliberate_faults":{faults},
@@ -518,7 +584,12 @@ impl Report {
     {cases}
   ]
 }}
-"#
+"#,
+            quote_json(zams_version),
+            quote_json(&provenance.captured_date),
+            quote_json(&provenance.host_cpu),
+            quote_json(&provenance.os),
+            quote_json(&provenance.rustc),
         );
         let peak = if compared > 0 {
             format!(" Peak absolute error was {worst:.6e} V.")
@@ -545,8 +616,18 @@ impl Report {
         let vac_ok = [vac_pass, vac_fail, vac_skip] == [41, 0, 0];
         let accurate = compared == 40 && worst <= 0.002;
         let promote = ok && passed == 60 && speed_ok && vac_ok && accurate;
+        let cell = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('|', "\\|")
+                .replace('`', "\\`")
+        };
         let mut md = format!(
             include_str!("status.md.in"),
+            zams_version = zams_version,
+            captured_date = provenance.captured_date,
+            host_cpu = cell(&provenance.host_cpu),
+            os = cell(&provenance.os),
+            rustc = cell(&provenance.rustc),
             promotion = if promote { "passed" } else { "blocked" },
             complete = gate(passed == 60),
             speed_gates = speed_gates,
@@ -559,7 +640,7 @@ impl Report {
             vac_gate = gate(vac_ok),
             vac_peak = vac_peak,
             fault_gate = gate(faults == FAULTS),
-            warmup = self.warmup,
+            warmup = warmup,
             repeats = repeats,
             verdict = if ok { "PASS" } else { "FAIL" },
             total_pass = total_pass,
@@ -658,7 +739,7 @@ impl Report {
     }
 
     pub fn publish(&self, out: &Path, faults: usize) -> Result<(String, String)> {
-        let (json, md) = self.render(faults);
+        let (json, md) = self.render(faults, &Provenance::capture());
         let times = format!(
             "[\n  {}\n]\n",
             self.timings
@@ -706,6 +787,77 @@ pub fn verify(out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_provenance() -> Provenance {
+        Provenance {
+            captured_date: "2026-01-02".into(),
+            host_cpu: "Example CPU 3.0 GHz".into(),
+            os: "Linux 6.8".into(),
+            rustc: "rustc 1.90.0".into(),
+        }
+    }
+
+    #[test]
+    fn utc_date_handles_epoch_and_century_leap_years() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(11_016), "2000-02-29");
+        assert_eq!(utc_date(47_541), "2100-03-01");
+    }
+
+    #[test]
+    fn provenance_matches_in_json_and_markdown() -> Result<()> {
+        let report = Report::measure(2, 4, |_| Ok(()))?;
+        let (data, md) = report.render(6, &test_provenance());
+        let parsed = json::parse(&data);
+        let provenance = &parsed["provenance"];
+        for (key, value) in [
+            ("zams_version", env!("CARGO_PKG_VERSION")),
+            ("captured_date", "2026-01-02"),
+            ("host_cpu", "Example CPU 3.0 GHz"),
+            ("os", "Linux 6.8"),
+            ("rustc", "rustc 1.90.0"),
+        ] {
+            assert_eq!(provenance[key].string(), value);
+            let utc = if key == "captured_date" { " (UTC)" } else { "" };
+            assert!(md.contains(&format!("| `{key}`{utc} | {value} |")));
+        }
+        for (key, count) in [("warmup", 2), ("repeats", 4)] {
+            assert_eq!(provenance[key].number(), f64::from(count));
+            assert!(md.contains(&format!("| `{key}` | {count} |")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_escapes_host_text_for_each_format() {
+        let mut provenance = test_provenance();
+        provenance.host_cpu = r#"CPU "A" | B"#.into();
+        let (data, md) = fixture().render(6, &provenance);
+        assert!(data.contains(r#""host_cpu":"CPU \"A\" | B""#));
+        assert!(md.contains(r#"| `host_cpu` | CPU "A" \| B |"#));
+    }
+
+    #[test]
+    fn offline_verify_accepts_the_existing_published_seal() -> Result<()> {
+        verify(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs"))
+    }
+
+    #[test]
+    fn offline_verify_binds_provenance_to_the_markdown_report() -> Result<()> {
+        let dir = env::temp_dir().join(format!("zams-provenance-test-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let (data, _) = fixture().publish(&dir, 6)?;
+        verify(&dir)?;
+
+        // Refreshing the outer checksums cannot hide a change to the recorded run.
+        let changed = data.replace(r#""warmup":0"#, r#""warmup":1"#);
+        assert_ne!(data, changed);
+        fs::write(dir.join("status.json"), changed)?;
+        fs::write(dir.join("status.sha256"), seal(&dir)?)?;
+        assert!(verify(&dir).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     fn fixture() -> Report {
         let mut report = Report {
@@ -758,7 +910,7 @@ mod tests {
         }
         let mut report = fixture();
         report.rows[8].phase_counters = Some(read());
-        let (data, _) = report.render(6);
+        let (data, _) = report.render(6, &test_provenance());
         let doc = json::parse(&data);
         assert_eq!(doc["schema_version"].number(), 1.);
         assert_eq!(doc["schema"].number(), 1.);
@@ -784,7 +936,7 @@ mod tests {
     #[test]
     fn json_and_markdown_agree_and_exclude_predictive_data() {
         let mut report = fixture();
-        let (data, md) = report.render(6);
+        let (data, md) = report.render(6, &test_provenance());
         let parsed = json::parse(&data);
         assert_eq!(parsed["totals"]["pass"].number(), 67.);
         assert_eq!(parsed["counts"]["DC divider"]["skip"].number(), 1.);
@@ -813,7 +965,7 @@ mod tests {
             json::parse(&report.timings[0].json())["speedup"].number(),
             107.
         );
-        let (same_data, timed) = report.render(6);
+        let (same_data, timed) = report.render(6, &test_provenance());
         assert_eq!(same_data, data);
         assert!(timed.contains("107.000000× | pass |"));
     }
@@ -891,7 +1043,7 @@ mod tests {
         report.rows[11].state = State::Pass;
         report.rows[8].state = State::Fail;
         assert!(!report.passed(6));
-        assert!(report.render(6).1.contains("**FAIL**"));
+        assert!(report.render(6, &test_provenance()).1.contains("**FAIL**"));
     }
 
     #[test]
@@ -908,7 +1060,7 @@ mod tests {
         let mut skip = Row::new("bsim4_ecl.osdi", "SKY130/bandgap");
         skip.state = State::Skip;
         report.three_way(skip, Ok(()));
-        let (json, md) = report.render(6);
+        let (json, md) = report.render(6, &test_provenance());
         let data = json::parse(&json);
         assert!(report.passed(6));
         report.vacask_absent = false;
@@ -928,7 +1080,7 @@ mod tests {
             Err("/host/dir/dut.sim aborted".into()),
         );
         assert!(!report.passed(6));
-        let (json, md) = report.render(6);
+        let (json, md) = report.render(6, &test_provenance());
         assert!(!json.contains("/host/") && !md.contains("/host/"));
         assert_eq!(
             json::parse(&json)["three_way"]["counts"]["fail"].number(),
@@ -957,7 +1109,7 @@ mod tests {
         assert_eq!(t["zams_ns"].number(), 5.);
         assert_eq!(t["reference_ns"].number(), 600.);
         assert_eq!(t["speedup"].number(), 120.);
-        let (data, md) = report.render(6);
+        let (data, md) = report.render(6, &test_provenance());
         assert_eq!(json::parse(&data)["mismatch"]["repeats"].number(), 3.);
         for text in [
             "## Promotion gates",

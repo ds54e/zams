@@ -15,7 +15,7 @@ pub(super) fn hb_branch(
     let [cmd, p, n, r] = fields.as_slice() else {
         return None;
     };
-    let r = value(r, &scope.env, key).ok()? / scope.multiplier;
+    let r = scope.value(r, key).ok()? / scope.multiplier;
     if !(r > 0. && r < 1. && r.recip().is_finite()) {
         return None;
     }

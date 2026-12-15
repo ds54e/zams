@@ -1,12 +1,14 @@
 //! Probe-based periodic stability on the accepted shooting mesh.
 use super::{ForcedOrbit, PacPoint, ShootingMesh};
 use crate::{
+    complex::{product_tail, ComplexSum},
     error,
     linear::{parallel, Matrix},
-    sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend},
+    sparse_lu::{ComplexGpLu, CscPattern, NoiseAdjointScratch, SparseLuBackend},
     Complex64 as Z, Node, Result, Source, StabilityPoint,
 };
 use std::f64::consts::TAU;
+use std::sync::{Mutex, OnceLock};
 
 pub(super) const MAX_PSTB_UNKNOWNS: usize = 64;
 
@@ -16,6 +18,107 @@ pub(super) const MAX_PSTB_UNKNOWNS: usize = 64;
 pub(super) struct ConstantPencil {
     g: Matrix,
     c: Matrix,
+    reactive: bool,
+    // Recording can discard a pencil after observing a later stage. Defer
+    // analysis (and any structural error) until the first frequency solve.
+    pool: OnceLock<Result<Box<PencilPool>>>,
+    #[cfg(test)]
+    baseline: bool,
+}
+
+struct PencilPool {
+    dim: usize,
+    prototype: ComplexGpLu,
+    conductance: Vec<Z>,
+    capacitance: Vec<f64>,
+    active: Vec<u32>,
+    idle: Mutex<Vec<PencilWorkspace>>,
+}
+
+struct PencilWorkspace {
+    lu: Box<ComplexGpLu>,
+    values: Vec<Z>,
+    work: Vec<Z>,
+    noise: Option<Box<(Vec<Z>, NoiseAdjointScratch)>>,
+}
+
+impl PencilPool {
+    fn analyze(g: &Matrix, c: &Matrix) -> Result<Box<Self>> {
+        // The transient flow stamp reserves the full G + sC pattern.
+        let pattern = CscPattern::from_matrix(g)?.pattern;
+        let mut conductance = Vec::with_capacity(pattern.row_idx.len());
+        let mut capacitance = Vec::with_capacity(pattern.row_idx.len());
+        let mut active = Vec::new();
+        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+            for &i in &pattern.row_idx[col[0]..col[1]] {
+                let charge = c.get(i, j);
+                // Only positive zero can be left at the template value.
+                if charge.to_bits() != 0 {
+                    active.push(
+                        u32::try_from(capacitance.len())
+                            .map_err(|_| error("constant-pencil CSC slot exceeds u32"))?,
+                    );
+                }
+                conductance.push(Z::new(g.get(i, j), 0.));
+                capacitance.push(charge);
+            }
+        }
+        Ok(Box::new(Self {
+            dim: pattern.n,
+            prototype: ComplexGpLu::analyze(&pattern)?,
+            conductance,
+            capacitance,
+            active,
+            idle: Mutex::default(),
+        }))
+    }
+
+    fn stamp(&self, hz: f64, values: &mut [Z]) {
+        // At negative frequencies (including -0) or non-finite inputs even
+        // implicit +0 capacitances must participate in both multiplies.
+        if hz.is_sign_positive() && hz.is_finite() && self.active.len() < values.len() / 2 {
+            values.copy_from_slice(&self.conductance);
+            for &slot in &self.active {
+                let k = slot as usize;
+                values[k].im = (self.capacitance[k] * hz) * TAU;
+            }
+        } else {
+            for ((z, g), &c) in values
+                .iter_mut()
+                .zip(&self.conductance)
+                .zip(&self.capacitance)
+            {
+                *z = Z::new(g.re, (c * hz) * TAU);
+            }
+        }
+    }
+
+    fn with_factor<T>(
+        &self,
+        hz: f64,
+        solve: impl FnOnce(&mut PencilWorkspace) -> Result<T>,
+    ) -> Result<T> {
+        // Only checkout and return run under the lock. Concurrent solves
+        // share the symbolic analysis but own all numeric state.
+        let idle = self.idle.lock().unwrap().pop();
+        let mut ws = match idle {
+            Some(ws) => ws,
+            None => PencilWorkspace {
+                lu: Box::new(self.prototype.new_workspace()?),
+                values: vec![Z::default(); self.conductance.len()],
+                work: vec![Z::default(); self.dim],
+                noise: None,
+            },
+        };
+        self.stamp(hz, &mut ws.values);
+        // Search for fresh pivots regardless of which frequency last used ws.
+        let result = ws.lu.factor(&ws.values).and_then(|()| solve(&mut ws));
+        let mut idle = self.idle.lock().unwrap();
+        if idle.len() < 20 {
+            idle.push(ws);
+        }
+        result
+    }
 }
 
 impl ConstantPencil {
@@ -23,6 +126,10 @@ impl ConstantPencil {
         Self {
             g: g.clone(),
             c: c.clone(),
+            reactive: (0..c.dim()).any(|i| c.row(i).iter().any(|&(_, v)| v != 0.)),
+            pool: OnceLock::new(),
+            #[cfg(test)]
+            baseline: false,
         }
     }
 
@@ -52,43 +159,52 @@ impl ConstantPencil {
     }
 
     pub(super) fn reactive(&self) -> bool {
-        (0..self.c.dim()).any(|i| self.c.row(i).iter().any(|&(_, c)| c != 0.))
+        self.reactive
     }
 
-    fn factor(&self, hz: f64, mut record_c: impl FnMut(f64)) -> Result<ComplexGpLu> {
-        // The transient flow stamp reserves the full G + sC pattern.
-        let pattern = CscPattern::from_matrix(&self.g)?.pattern;
-        let mut values = Vec::with_capacity(pattern.row_idx.len());
-        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
-            for &i in &pattern.row_idx[col[0]..col[1]] {
-                let c = self.c.get(i, j);
-                record_c(c);
-                values.push(Z::new(self.g.get(i, j), (c * hz) * TAU));
-            }
+    fn pool(&self) -> Result<&PencilPool> {
+        self.pool
+            .get_or_init(|| PencilPool::analyze(&self.g, &self.c))
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn noise_adjoint(&self, hz: f64, probe: Node) -> Result<Vec<ComplexSum>> {
+        #[cfg(test)]
+        if self.baseline {
+            return tests::baseline_adjoint(self, hz, probe);
         }
-        let mut lu = ComplexGpLu::analyze(&pattern)?;
-        lu.factor(&values)?;
-        Ok(lu)
-    }
-
-    pub(super) fn noise_adjoint(
-        &self,
-        hz: f64,
-        probe: Node,
-    ) -> Result<Vec<crate::complex::ComplexSum>> {
-        let mut selector = vec![Z::default(); self.g.dim()];
-        selector[probe.0].re = 1.;
-        let mut tails = Vec::new();
-        let lu = self.factor(hz, |c| {
-            tails.push(Z::new(0., crate::complex::product_tail(c, hz, TAU)))
-        })?;
-        lu.noise_factor(tails.into_iter())
-            .refined_adjoint(&selector, &mut vec![Z::default(); selector.len()])
+        let pool = self.pool()?;
+        pool.with_factor(hz, |ws| {
+            let n = pool.dim;
+            let (selector, scratch) = ws
+                .noise
+                .get_or_insert_with(|| {
+                    Box::new((vec![Z::default(); n], NoiseAdjointScratch::new(n)))
+                })
+                .as_mut();
+            selector.fill(Z::default());
+            selector[probe.0].re = 1.;
+            // The LU consumes this iterator only when refinement is needed.
+            let tails = pool
+                .capacitance
+                .iter()
+                .map(|&c| Z::new(0., product_tail(c, hz, TAU)));
+            Ok(scratch
+                .solve(&ws.lu, tails, selector, &mut ws.work)?
+                .to_vec())
+        })
     }
 
     pub(super) fn solve(&self, hz: f64, rhs: &mut [Z]) -> Result<()> {
-        let lu = self.factor(hz, |_| {})?;
-        lu.solve(rhs, &mut vec![Z::default(); rhs.len()]);
+        #[cfg(test)]
+        if self.baseline {
+            return tests::baseline_solve(self, hz, rhs);
+        }
+        self.pool()?.with_factor(hz, |ws| {
+            ws.lu.solve(rhs, &mut ws.work);
+            Ok(())
+        })?;
         if rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite constant-pencil PAC response"));
         }
@@ -233,5 +349,252 @@ impl ShootingMesh {
             points,
             multipliers,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ForcedSolution, NoiseReadout, Shooting};
+    use super::*;
+    use crate::{CircuitBuilder, Config, Method, Simulator, GROUND};
+
+    // Independent, per-call CSC assembly and analysis from the original solver.
+    fn baseline_stamp(
+        pencil: &ConstantPencil,
+        hz: f64,
+        mut record_c: impl FnMut(f64),
+    ) -> Result<(CscPattern, Vec<Z>)> {
+        let pattern = CscPattern::from_matrix(&pencil.g)?.pattern;
+        let mut values = Vec::with_capacity(pattern.row_idx.len());
+        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+            for &i in &pattern.row_idx[col[0]..col[1]] {
+                let c = pencil.c.get(i, j);
+                record_c(c);
+                values.push(Z::new(pencil.g.get(i, j), (c * hz) * TAU));
+            }
+        }
+        Ok((pattern, values))
+    }
+
+    fn baseline_factor(
+        pencil: &ConstantPencil,
+        hz: f64,
+        record_c: impl FnMut(f64),
+    ) -> Result<ComplexGpLu> {
+        let (pattern, values) = baseline_stamp(pencil, hz, record_c)?;
+        let mut lu = ComplexGpLu::analyze(&pattern)?;
+        lu.factor(&values)?;
+        Ok(lu)
+    }
+
+    pub(super) fn baseline_solve(pencil: &ConstantPencil, hz: f64, rhs: &mut [Z]) -> Result<()> {
+        let lu = baseline_factor(pencil, hz, |_| {})?;
+        lu.solve(rhs, &mut vec![Z::default(); rhs.len()]);
+        if rhs.iter().any(|z| !z.is_finite()) {
+            return Err(error("non-finite constant-pencil PAC response"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn baseline_adjoint(
+        pencil: &ConstantPencil,
+        hz: f64,
+        probe: Node,
+    ) -> Result<Vec<ComplexSum>> {
+        let mut selector = vec![Z::default(); pencil.g.dim()];
+        selector[probe.0].re = 1.;
+        let mut tails = Vec::new();
+        let lu = baseline_factor(pencil, hz, |c| {
+            tails.push(Z::new(0., product_tail(c, hz, TAU)))
+        })?;
+        lu.noise_factor(tails.into_iter())
+            .refined_adjoint(&selector, &mut vec![Z::default(); selector.len()])
+    }
+
+    fn bits(z: Z) -> [u64; 2] {
+        [z.re.to_bits(), z.im.to_bits()]
+    }
+
+    fn four_way<T: std::fmt::Debug + PartialEq>(
+        run: impl Fn(bool, usize) -> Result<Vec<T>>,
+    ) -> Result<()> {
+        let reference = run(true, 1)?;
+        assert!(!reference.is_empty());
+        for (baseline, workers) in [(true, 20), (false, 1), (false, 20)] {
+            let actual = run(baseline, workers)?;
+            assert_eq!(reference.len(), actual.len());
+            for (i, (expected, got)) in reference.iter().zip(actual).enumerate() {
+                assert_eq!(*expected, got, "baseline={baseline}, {workers}T, item {i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pstb_pac_and_pnoise_four_way_zero_ulp() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, n] = ["p", "n"].map(|name| b.node(name));
+        b.resistor(p, GROUND, 2.);
+        b.resistor(n, GROUND, 1.);
+        b.capacitor(p, n, 0.12);
+        b.capacitor(n, GROUND, 0.3);
+        b.vccs(p, GROUND, n, GROUND, 0.75);
+        b.vccs(n, GROUND, p, GROUND, -0.125);
+        b.named_voltage("probe", p, n, Source::Dc(0.), Z::default())?;
+        let sim = Simulator::new(
+            b.build()?,
+            Config {
+                method: Method::TrBdf2,
+                initial_step: 1. / 32.,
+                max_step: 1. / 32.,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            false,
+        )?;
+        let grid = [3.5, -0., 0.0625, 8.3, 0., 1., 0.125].repeat(6);
+        four_way(|baseline, workers| {
+            let mut orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1.,
+                    atol: 1e-10,
+                    rtol: 1e-8,
+                    max_newton: 8,
+                },
+            )?;
+            let ForcedSolution::Mesh(mesh) = &mut orbit.0 else {
+                unreachable!()
+            };
+            // The selection belongs to the shared pencil, including on worker threads.
+            mesh.constant_pencil.as_mut().unwrap().baseline = baseline;
+            let report = orbit.pstb_with_workers(&grid, "probe", workers)?;
+            let mut words = vec![report.max_omega_h.to_bits()];
+            for point in report.points {
+                words.push(point.frequency_hz.to_bits());
+                words.extend(bits(point.return_ratio));
+            }
+            words.extend(report.multipliers.into_iter().flat_map(bits));
+            let mut responses = vec![[0; 5]; grid.len()];
+            parallel(&mut responses, workers, 1, |i, out| {
+                let hz = grid[i];
+                let probe = if i % 2 == 0 { p } else { n };
+                let drive = [Z::new(-0., 1.), Z::new(-0.3, 0.4), Z::default()];
+                let pac = orbit.pac(hz, &drive, probe, 0)?;
+                out[..2].copy_from_slice(&bits(pac.strobe));
+                out[2..4].copy_from_slice(&bits(pac.sideband));
+                out[4] = orbit
+                    .pnoise_devices(hz, probe, NoiseReadout::TimeAverage)?
+                    .to_bits();
+                Ok(())
+            })?;
+            words.extend(responses.into_iter().flatten());
+            let pencil = orbit.mesh()?.pac_pencil().unwrap();
+            assert_eq!(pencil.pool.get().is_none(), baseline);
+            Ok(words)
+        })
+    }
+
+    #[test]
+    fn pooled_solve_and_refined_adjoint_four_way_zero_ulp() -> Result<()> {
+        // A floating capacitance switches refinement on and off. Change the
+        // selector as well as the frequency across uses of the same scratch.
+        let mut g = Matrix::new(2);
+        g.replace_row(0, vec![(0, 1.), (1, -0.)]);
+        g.replace_row(1, vec![(0, 0.), (1, 1.)]);
+        let mut c = Matrix::new(2);
+        c.replace_row(0, vec![(0, 0.17), (1, -0.17)]);
+        c.replace_row(1, vec![(0, -0.17), (1, 0.17)]);
+        let grid = [1e6, 0., -0., 0.1, -1e5, 1., 1e6].repeat(12);
+        four_way(|baseline, workers| {
+            let mut pencil = ConstantPencil::new(&g, &c);
+            pencil.baseline = baseline;
+            let mut rows = vec![Vec::<u64>::new(); grid.len()];
+            parallel(&mut rows, workers, 1, |i, row| {
+                let mut rhs = [Z::new(1., -0.), Z::new(-0., -0.25)];
+                pencil.solve(grid[i], &mut rhs)?;
+                row.extend(rhs.into_iter().flat_map(bits));
+                for sum in pencil.noise_adjoint(grid[i], Node(i % 2))? {
+                    let value = sum.value();
+                    row.extend(bits(value));
+                    row.extend(bits(sum.difference(ComplexSum::from(value))));
+                }
+                Ok(())
+            })?;
+            if !baseline {
+                let idle = pencil.pool()?.idle.lock().unwrap();
+                assert!((1..=workers).contains(&idle.len()));
+                let calls: u64 = idle.iter().map(|ws| ws.lu.stats().factor_calls).sum();
+                assert_eq!(calls, 2 * grid.len() as u64);
+                assert!(idle.iter().all(|ws| ws.lu.stats().refactor_calls == 0));
+            }
+            Ok(rows.into_iter().flatten().collect())
+        })
+    }
+
+    #[test]
+    fn sparse_stamp_and_factor_errors_four_way_zero_ulp() -> Result<()> {
+        // A purely capacitive diagonal is singular at DC. Each serial run
+        // must recover from both singular and non-finite factors.
+        let mut g = Matrix::new(3);
+        g.replace_row(0, vec![(0, 1.), (1, -0.), (2, 0.)]);
+        g.replace_row(1, vec![(0, -0.), (1, -0.), (2, 0.)]);
+        g.replace_row(2, vec![(0, 0.), (1, 0.), (2, 1.)]);
+        g.freeze();
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        let grid = [
+            -0.,
+            0.,
+            -1.,
+            0.5,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            nan,
+            1.,
+        ]
+        .repeat(5);
+        for charge in [
+            0.,
+            f64::from_bits(1),
+            -0.3,
+            nan,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut c = Matrix::new(3);
+            c.replace_row(1, vec![(0, -0.), (1, charge)]);
+            c.freeze();
+            four_way(|baseline, workers| {
+                let mut pencil = ConstantPencil::new(&g, &c);
+                pencil.baseline = baseline;
+                let mut rows = vec![(vec![], Ok(()), [[0; 2]; 3]); grid.len()];
+                parallel(&mut rows, workers, 1, |i, row| {
+                    let hz = grid[i];
+                    let values = if baseline {
+                        baseline_stamp(&pencil, hz, |_| {})?.1
+                    } else {
+                        let mut values = vec![Z::default(); g.nnz()];
+                        pencil.pool()?.stamp(hz, &mut values);
+                        values
+                    };
+                    let mut rhs = [Z::new(1., -0.); 3];
+                    let result = pencil.solve(hz, &mut rhs);
+                    *row = (
+                        values.into_iter().map(bits).collect(),
+                        result,
+                        rhs.map(bits),
+                    );
+                    Ok(())
+                })?;
+                if charge == -0.3 {
+                    assert!(rows[0].1.is_err());
+                    assert!(rows.last().unwrap().1.is_ok());
+                }
+                Ok(rows)
+            })?;
+        }
+        Ok(())
     }
 }

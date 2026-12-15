@@ -45,5 +45,13 @@ The command-specific integration tests cover the remaining reports. Run
 `upset` for file and PVT corner reports, `prove` for stdout and file agreement,
 `rescue` for policy results, `wave` for postprocessing, and
 `pdk_certification offline_pdk_install_and_doctor` for PDK diagnostics.
-With the OSDI bundle, `cargo test -p zams-cli --test k12_core psp103_tables_match_ngspice47 -- --ignored`
-checks the `op` and `gm-id` tables.
+
+Run `cargo test -p zams-cli --bin zams analysis::op::tests` without a model bundle
+to check the `gm-id` header, signed values, escaping and missing cells for NaN
+and both infinities. With the OSDI bundle, run
+`cargo test -p zams-cli --test pdk_certification gm_id_bsim4_schema` to check
+[gm_id.sp](gm_id.sp) against the CLI in both formats. The test checks signed
+NMOS and PMOS currents, recomputes `gm / |Id|` and checks the below-tolerance
+point in sweep order. The separate
+`cargo test -p zams-cli --test k12_core psp103_tables_match_ngspice47 -- --ignored`
+test compares the PSP103 `op` and `gm-id` tables with ngspice.

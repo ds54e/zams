@@ -1532,3 +1532,140 @@ fn ideal_voltage_multiplier_only_senses_upstream_rc() -> Result<()> {
     assert!(err.to_string().contains("stable orbit"), "{err}");
     Ok(())
 }
+
+// Scalar row from the original adjoint synthesis. The two signed bands
+// are independent, including on the shifted verification grid.
+fn scalar_envelope_row(
+    lambda: &[Z],
+    dim: usize,
+    row: usize,
+    m: usize,
+    limit: usize,
+    offset: f64,
+) -> Vec<Z> {
+    let k = (lambda.len() / dim) / 2;
+    let mut bins = vec![Z::default(); m];
+    for j in k - limit..=k + limit {
+        bins[(j + m - k) % m] =
+            lambda[j * dim + row] * super::super::phase((j as f64 - k as f64) * offset);
+    }
+    fft(&mut bins, true);
+    bins
+}
+
+#[test]
+fn blocked_noise_envelopes_four_way_zero_ulp() -> Result<()> {
+    use super::super::pac::parity::{bits, four_way};
+    let dim = 263;
+    let k = 3;
+    let lambda: Vec<_> = (0..(2 * k + 1) * dim)
+        .map(|i| {
+            if i % dim % 3 == 1 {
+                Z::new(-0., 0.)
+            } else {
+                Z::new(i as f64 / 13., (7. - i as f64) / 19.)
+            }
+        })
+        .collect();
+    four_way(|workers, baseline| {
+        let mut grid = GridTransform::new(workers);
+        let mut words = Vec::new();
+        for (m, shift) in [(32, 0.), (33, FRAC_1_SQRT_2)] {
+            let offset = TAU * shift / m as f64;
+            for limit in [k, k / 2] {
+                let samples = if baseline {
+                    (0..dim)
+                        .flat_map(|row| scalar_envelope_row(&lambda, dim, row, m, limit, offset))
+                        .collect()
+                } else {
+                    envelope(&mut grid, &lambda, dim, m, limit, offset)?
+                };
+                words.extend(samples.into_iter().flat_map(bits));
+            }
+        }
+        Ok(words)
+    })
+}
+
+#[test]
+fn noise_transfers_and_cross_psd_four_way_zero_ulp() -> Result<()> {
+    use super::super::pac::parity::{bits, four_way, reference};
+    four_way(|workers, baseline| {
+        let mut b = CircuitBuilder::new();
+        let [pump, input, out] = ["pump", "in", "out"].map(|s| b.node(s));
+        b.voltage(pump, GROUND, tone(0., 1., 113.)?);
+        b.named_current("noise", GROUND, input, Source::Dc(0.), Z::default())?;
+        b.resistor(input, GROUND, 1.);
+        b.resistor(out, GROUND, 1.);
+        b.device(Box::new(Mixer([pump, input, out])));
+        let circuit = b.build()?;
+        circuit.set_osdi_workers(workers);
+        let orbit = circuit.harmonic_balance(F0, 1)?;
+        let hz = 0.3 * F0;
+        let probes = [(out, GROUND), (input, GROUND)];
+        let m = orbit.pnoise_sample_count();
+        let power = |t: f64| (1. - 0.8 * (TAU * F0 * t).sin()).powi(2);
+        let mut words = vec![];
+        let (points, matrices) = if baseline {
+            let system = reference(&circuit, &orbit, hz)?;
+            let selectors = probes
+                .map(|p| circuit.output_selector(p))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let (_, drives) = circuit.xf_drives();
+            let points = system.pxf(&selectors[0], &drives)?;
+            let dim = selectors[0].len();
+            let mut psds = Vec::new();
+            // Scalar envelopes for the single injected input row. Keep both
+            // signed sidebands independent and fold the two limits separately.
+            for limit in [1, 0] {
+                let mut bins = [Vec::new(), Vec::new()];
+                for (trace, selector) in bins.iter_mut().zip(&selectors) {
+                    let lambda = system.readout_adjoint(selector)?;
+                    *trace = scalar_envelope_row(&lambda, dim, input.0, m, limit, 0.);
+                    for (i, value) in trace.iter_mut().enumerate() {
+                        let t = (i as f64 / m as f64) / F0;
+                        *value = *value * power(t).sqrt();
+                    }
+                }
+                let mut band = Band::default();
+                band.fold(&mut bins, 1., hz, F0, 0.)?;
+                psds.push(band.total());
+            }
+            for (n, shift) in [(m, 0.), (m + 1, FRAC_1_SQRT_2)] {
+                let shifted =
+                    super::super::shifted_harmonics(&orbit.harmonics, TAU * shift / n as f64);
+                for (i, bias) in super::super::synthesize(&shifted, n)
+                    .into_iter()
+                    .enumerate()
+                {
+                    words.push((((i as f64 + shift) / n as f64) / F0).to_bits());
+                    words.extend(bias.into_iter().map(f64::to_bits));
+                }
+            }
+            (points, [psds[0], psds[1]])
+        } else {
+            let xf = circuit.hb_noise_transfers(&orbit, hz, probes[0])?;
+            let point = circuit.hb_pnoise_cross(&orbit, hz, probes[0], probes[1], |t, x| {
+                words.push(t.to_bits());
+                words.extend(x.iter().copied().map(f64::to_bits));
+                Ok(vec![NoiseSource::between(
+                    input,
+                    GROUND,
+                    NoiseSpectrum::PowerLaw(PowerLaw {
+                        pwr: power(t),
+                        exp: 1.,
+                    }),
+                )])
+            })?;
+            (xf.points, [point.output_psd, point.half_band_psd])
+        };
+        assert_ne!(matrices[0][0][1].im, 0.);
+        for point in points {
+            words.push(point.frequency_hz.to_bits());
+            words.extend(point.gains.into_iter().flat_map(bits));
+        }
+        words.extend(matrices.into_iter().flatten().flatten().flat_map(bits));
+        Ok(words)
+    })
+}

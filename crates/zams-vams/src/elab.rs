@@ -1,6 +1,8 @@
 //! Elaborator, Automatic Domain Inference, Connectmodule Insertion Engine, and `ams.toml` emitter.
 
 mod generate;
+#[cfg(test)]
+mod symbol_tests;
 
 use crate::ast::*;
 use crate::connect::{canonical_discipline, LogicConnectModule};
@@ -8,9 +10,12 @@ use crate::ir::{
     eval_with_params, lower_stmt, map_node, path_component, qualified, AnalogIr, EmitScope,
     ResolvedBranch,
 };
-use crate::lint::{lint_source_inner, LintConfig, NON_ELECTRICAL_DISCIPLINES};
+use crate::lint::{
+    lint_source_inner, ConnectModules, LintConfig, LintOutput, ModuleSymbols, Modules,
+    NON_ELECTRICAL_DISCIPLINES,
+};
 use crate::typed::constant::{fold_constant, Number, Parameters};
-use crate::typed::TypedAnalogIr;
+use crate::typed::{NodeIndex, TypedAnalogIr};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use zams_api::{A2dTick, AmsManifest, Boundary, Coupling, Direction};
@@ -276,7 +281,11 @@ pub(crate) fn elaborate_inner(
     if typed.is_some() {
         lint.strict_discontinuity = false;
     }
-    let mut diagnostics = lint_source_inner(
+    let LintOutput {
+        mut diagnostics,
+        modules,
+        connect_modules,
+    } = lint_source_inner(
         file,
         lint,
         terminal_code(typed.is_some()),
@@ -289,13 +298,11 @@ pub(crate) fn elaborate_inner(
     let mut nature_tolerances = BTreeMap::new();
     let disciplines = file.disciplines();
     let mut active_rules = None;
-    let mut connect_modules: BTreeMap<String, &ConnectModuleDecl> = BTreeMap::new();
-    let mut modules: BTreeMap<String, &ModuleDecl> = BTreeMap::new();
     let mut module_order: Vec<String> = Vec::new();
 
     for item in &file.items {
         match item {
-            TopItem::Discipline(_) => {}
+            TopItem::Discipline(_) | TopItem::ConnectModule(_) => {}
             TopItem::ConnectRules(cr) => {
                 // Visit declarations in source order. An explicit selector
                 // takes precedence over the first-declared default.
@@ -308,11 +315,7 @@ pub(crate) fn elaborate_inner(
                     active_rules = Some(cr);
                 }
             }
-            TopItem::ConnectModule(cm) => {
-                connect_modules.insert(cm.name.clone(), cm);
-            }
             TopItem::Module(m) => {
-                modules.insert(m.name.clone(), m);
                 module_order.push(m.name.clone());
             }
             TopItem::Nature(n) => {
@@ -342,7 +345,7 @@ pub(crate) fn elaborate_inner(
         })?,
     };
 
-    let Some(top_mod) = modules.get(&top_name).copied() else {
+    let Some(top_symbols) = modules.get(top_name.as_str()) else {
         return Err(vec![Diagnostic::error(
             "VAMS-ELAB002",
             Span::default(),
@@ -350,6 +353,7 @@ pub(crate) fn elaborate_inner(
         )]);
     };
 
+    let top_mod = top_symbols.decl;
     if let Err(cycle) = check_instance_cycles(top_mod, &modules) {
         diagnostics.push(cycle);
         return Err(diagnostics);
@@ -367,6 +371,7 @@ pub(crate) fn elaborate_inner(
 
     let mut ctx = ElabContext {
         typed,
+        typed_nodes: NodeIndex::default(),
         remaining_generated: generate::MAX_GENERATED_ITEMS,
         modules: &modules,
         disciplines: &disciplines,
@@ -408,7 +413,7 @@ pub(crate) fn elaborate_inner(
         prefix.push('$');
     }
     let mut pending = vec![ElabStep::Visit(Instance {
-        module: top_mod,
+        module: top_symbols,
         hier_prefix: top_name.clone(),
         flat_prefix: prefix,
         port_map: top_net_map,
@@ -428,8 +433,16 @@ pub(crate) fn elaborate_inner(
         }
     }
 
-    if diagnostics.iter().any(|d| d.severity == Severity::Error) {
+    if ctx
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
         return Err(diagnostics);
+    }
+
+    if let Some(ir) = ctx.typed {
+        ir.finish_nodes(ctx.typed_nodes);
     }
 
     boundaries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -484,7 +497,7 @@ fn terminal_code(typed: bool) -> &'static str {
 }
 
 pub(crate) type BranchResolver<'a> =
-    dyn Fn(&BranchAccess) -> Result<(String, String), Diagnostic> + 'a;
+    dyn Fn(&BranchAccess) -> Result<(String, String, Option<usize>), Diagnostic> + 'a;
 
 // Once aliases and port connections are resolved, V(a,a) is identically
 // zero. Only a provably zero voltage contribution is safe to discard.
@@ -535,9 +548,10 @@ impl InstanceDecl {
     // Otherwise a misspelled formal can also look like an unconnected terminal.
     fn bind_ports<'a>(
         &'a self,
-        child: &'a ModuleDecl,
+        symbols: &ModuleSymbols<'a>,
         hier: &str,
     ) -> Result<Vec<PortBinding<'a>>, Vec<Diagnostic>> {
+        let child = symbols.decl;
         let mut bindings = Vec::with_capacity(child.ports.len());
         let mut errors = Vec::new();
         let mut named = None;
@@ -563,7 +577,7 @@ impl InstanceDecl {
                 break;
             }
             let formal = if let Some(port) = port {
-                let Some(formal) = child.ports.iter().find(|p| p.name == *port) else {
+                let Some(formal) = symbols.ports.get(port.as_str()).copied() else {
                     errors.push(Diagnostic::error(
                         "VAMS-ELAB007",
                         span,
@@ -630,7 +644,7 @@ struct NetEndpoint<'a> {
 }
 
 struct Instance<'a> {
-    module: &'a ModuleDecl,
+    module: &'a ModuleSymbols<'a>,
     hier_prefix: String,
     flat_prefix: String,
     port_map: BTreeMap<String, String>,
@@ -647,12 +661,13 @@ enum ElabStep<'a> {
 
 struct ElabContext<'a> {
     typed: Option<&'a mut TypedAnalogIr>,
+    typed_nodes: NodeIndex,
     remaining_generated: i64,
-    modules: &'a BTreeMap<String, &'a ModuleDecl>,
+    modules: &'a Modules<'a>,
     disciplines: &'a Disciplines<'a>,
     nature_tolerances: &'a BTreeMap<String, Option<f64>>,
     active_rules: Option<&'a ConnectRulesDecl>,
-    connect_modules: &'a BTreeMap<String, &'a ConnectModuleDecl>,
+    connect_modules: &'a ConnectModules<'a>,
     opts: &'a ElaborateOptions,
     ir_nodes: &'a mut BTreeSet<String>,
     boundary_nodes: &'a mut BTreeSet<String>,
@@ -684,13 +699,14 @@ impl<'a> ElabContext<'a> {
 
     fn elaborate_module(&mut self, instance: Instance<'a>, pending: &mut Vec<ElabStep<'a>>) {
         let Instance {
-            module: m,
+            module,
             hier_prefix,
             flat_prefix,
             mut port_map,
             mut nets,
             overrides,
         } = instance;
+        let m = module.decl;
         let flat_prefix = flat_prefix.as_str();
         let top = hier_prefix == m.name;
         let local_prefix = if top { "" } else { flat_prefix };
@@ -699,7 +715,7 @@ impl<'a> ElabContext<'a> {
         for net in &m.nets {
             for name in &net.names {
                 if (net.ground || name.eq_ignore_ascii_case("gnd"))
-                    && ((top && net.ground) || !m.ports.iter().any(|p| p.name == *name))
+                    && ((top && net.ground) || !module.ports.contains_key(name.as_str()))
                 {
                     port_map.insert(name.clone(), "0".into());
                 }
@@ -710,7 +726,8 @@ impl<'a> ElabContext<'a> {
         let mut mod_params = Parameters::new();
         let nature_tolerances = self.nature_tolerances;
         for p in &m.params {
-            let resolved = match overrides.get(&p.name) {
+            let override_value = overrides.get(&p.name);
+            let resolved = match override_value {
                 Some((value, _, span)) => {
                     crate::typed::constant::check_constant(&p.default, &mod_params)
                         .map_err(|bad| {
@@ -730,7 +747,7 @@ impl<'a> ElabContext<'a> {
                     continue;
                 }
             };
-            let override_span = overrides.get(&p.name).map(|(_, _, span)| *span);
+            let override_span = override_value.map(|(_, _, span)| *span);
             if let Err(d) =
                 p.check_constraints(number.value, &mod_params, "VAMS-ELAB007", override_span)
             {
@@ -756,13 +773,14 @@ impl<'a> ElabContext<'a> {
                 // while defaults refer to earlier declarations here.
                 let scope = EmitScope {
                     conditional: false,
+                    active: true,
                     prefix: local_prefix,
                     instance: local_prefix,
                     genvar: None,
                     params: &mod_params,
                     nature_tolerances,
                 };
-                let default = match overrides.get(&p.name) {
+                let default = match override_value {
                     Some((_, expr, _)) => Ok(expr.clone()),
                     None => scope.constant(&p.default),
                 };
@@ -808,6 +826,7 @@ impl<'a> ElabContext<'a> {
         };
         let emit_scope = EmitScope {
             conditional: false,
+            active: true,
             prefix: local_prefix,
             instance: local_prefix,
             genvar: None,
@@ -820,7 +839,7 @@ impl<'a> ElabContext<'a> {
             // Check formals before ground aliases. An omitted child port
             // called gnd is still unconnected.
             if !parent_port_map.contains_key(name) {
-                if m.ports.iter().any(|p| p.name == name) {
+                if module.ports.contains_key(name) {
                     return Err(Diagnostic::error(
                         code,
                         span,
@@ -842,9 +861,9 @@ impl<'a> ElabContext<'a> {
                 node
             })
         };
-        let branches: BranchMap = m.branches.iter().flat_map(BranchDecl::bindings).collect();
         let analog_branch = |branch: &BranchAccess| {
-            let decl = branch.declaration(&branches);
+            let binding = branch.binding(&module.branches);
+            let decl = binding.map(|(decl, _)| decl);
             let (p, n, spans) = match decl {
                 Some(d) => (&d.p, &d.n, &d.spans),
                 None => (&branch.p, &branch.n, branch.spans.as_ref()),
@@ -862,7 +881,7 @@ impl<'a> ElabContext<'a> {
                 Some(n) => node(n, spans.n.unwrap_or(branch.span))?,
                 None => "0".into(),
             };
-            Ok((p, n))
+            Ok((p, n, binding.map(|(_, span)| span.start)))
         };
 
         // All blocks of an instance append their contributions contiguously.
@@ -885,7 +904,7 @@ impl<'a> ElabContext<'a> {
                     &ab.body,
                     instance,
                     &analog_branch,
-                    &branches,
+                    &self.typed_nodes,
                     scope.params,
                     self.nature_tolerances,
                 )
@@ -894,8 +913,8 @@ impl<'a> ElabContext<'a> {
                     scope,
                     &ab.body,
                     &mut |access| {
-                        let (p, n) = analog_branch(access)?;
-                        let name = access.declaration(&branches).map(|_| {
+                        let (p, n, name_offset) = analog_branch(access)?;
+                        let name = name_offset.map(|_| {
                             // A module-level branch is shared across generated
                             // statements, but distinct in each flattened instance.
                             let name = if top {
@@ -951,7 +970,7 @@ impl<'a> ElabContext<'a> {
             |b| &b.instances,
             |inst| inst.span,
         ) {
-            let Some(child) = self.modules.get(&inst.module_name).copied() else {
+            let Some(child) = self.modules.get(inst.module_name.as_str()) else {
                 self.diagnostics.push(Diagnostic::error(
                     "VAMS-ELAB003",
                     inst.span,
@@ -1030,7 +1049,7 @@ impl<'a> ElabContext<'a> {
             let scope = emit_scope.for_iteration(iteration, &mut iteration_params);
             let mut overrides = BTreeMap::new();
             for (name, expr) in &inst.param_overrides {
-                let Some(param) = child.params.iter().find(|p| p.name == *name) else {
+                let Some(param) = child.params.get(name.as_str()) else {
                     self.diagnostics.push(Diagnostic::error(
                         "VAMS-ELAB007",
                         expr.span(),
@@ -1271,11 +1290,12 @@ impl<'a> ElabContext<'a> {
                         && matches_discipline(to_discipline, to_disc);
                     let reverse = matches_discipline(from_discipline, to_disc)
                         && matches_discipline(to_discipline, from_disc);
-                    let cm = self.connect_modules.get(module_name);
+                    let cm = self.connect_modules.get(module_name.as_str());
                     // A discipline pair alone cannot distinguish a driver
                     // from an inout bridge. Either order is valid for inout.
                     let bidirectional = cm.is_some_and(|cm| {
-                        cm.bidirectional_by(from_disc, to_disc, &matches_discipline)
+                        cm.decl
+                            .bidirectional_by(from_disc, to_disc, &matches_discipline)
                     });
                     let matches = match direction {
                         Direction::Bidir => (forward || reverse) && bidirectional,
@@ -1283,8 +1303,7 @@ impl<'a> ElabContext<'a> {
                         Direction::L2e | Direction::E2l => forward && !bidirectional,
                     };
                     if matches {
-                        let declarations = cm.map_or(&[][..], |cm| cm.params.as_slice());
-                        let merged = crate::connect::parameters(declarations, params)?;
+                        let merged = crate::connect::parameters(cm, params)?;
                         return Ok((module_name.clone(), merged));
                     }
                 }
@@ -1323,10 +1342,7 @@ impl ModuleDecl {
 
 // Walk only the selected hierarchy, before expanding any instances. Use an
 // explicit stack so even a long cycle cannot exhaust the elaborator's stack.
-fn check_instance_cycles(
-    top: &ModuleDecl,
-    modules: &BTreeMap<String, &ModuleDecl>,
-) -> Result<(), Diagnostic> {
+fn check_instance_cycles(top: &ModuleDecl, modules: &Modules<'_>) -> Result<(), Diagnostic> {
     let mut visited = BTreeSet::from([top.name.as_str()]);
     let mut stack = vec![(top.name.as_str(), top.all_instances())];
     while let Some((_, instances)) = stack.last_mut() {
@@ -1334,13 +1350,13 @@ fn check_instance_cycles(
             stack.pop();
             continue;
         };
-        let Some(child) = modules.get(&inst.module_name) else {
+        let Some(child) = modules.get(inst.module_name.as_str()) else {
             // Elaboration diagnoses unknown modules at the instance site.
             continue;
         };
-        let name = child.name.as_str();
+        let name = child.decl.name.as_str();
         if visited.insert(name) {
-            stack.push((name, child.all_instances()));
+            stack.push((name, child.decl.all_instances()));
         } else if let Some(start) = stack.iter().position(|&(ancestor, _)| ancestor == name) {
             let mut cycle: Vec<_> = stack[start..].iter().map(|&(name, _)| name).collect();
             cycle.push(name);
@@ -1358,10 +1374,10 @@ fn check_instance_cycles(
     Ok(())
 }
 
-fn infer_top_module(modules: &BTreeMap<String, &ModuleDecl>, order: &[String]) -> Option<String> {
+fn infer_top_module(modules: &Modules<'_>, order: &[String]) -> Option<String> {
     let mut instantiated = BTreeSet::new();
     for m in modules.values() {
-        for inst in m.all_instances() {
+        for inst in m.decl.all_instances() {
             instantiated.insert(inst.module_name.as_str());
         }
     }

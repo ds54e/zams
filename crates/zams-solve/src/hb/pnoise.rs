@@ -1,5 +1,9 @@
 //! One-sided cyclostationary noise about a single-tone HB orbit.
-use super::{fft, pac::conversion_grid, synthesize, Circuit, HarmonicBalance, GROUND, Z};
+use super::{
+    fft,
+    pac::{conversion_grid, GridTransform},
+    Circuit, HarmonicBalance, GROUND, Z,
+};
 use crate::complex::ComplexSum;
 use crate::floquet::NoiseSource;
 use crate::{error, Node, PowerLaw, Result};
@@ -58,26 +62,27 @@ enum Adjoint {
 }
 
 impl Adjoint {
-    fn envelope(
-        &self,
+    fn envelope<'a>(
+        &'a self,
+        grid: &mut GridTransform,
         dim: usize,
         n: usize,
         limit: usize,
         offset: f64,
-    ) -> impl Fn(Node, usize) -> ComplexSum + '_ {
+    ) -> Result<impl Fn(Node, usize) -> ComplexSum + 'a> {
         let samples = match self {
             Self::Constant(_) => Vec::new(),
-            Self::Sidebands(bins) => envelope(bins, dim, n, limit, offset),
+            Self::Sidebands(bins) => envelope(grid, bins, dim, n, limit, offset)?,
         };
-        move |row, i| {
+        Ok(move |row: Node, i: usize| {
             if row == GROUND {
                 return ComplexSum::default();
             }
             match self {
                 Self::Constant(h) => h[row.0],
-                Self::Sidebands(_) => samples[row.0][i].into(),
+                Self::Sidebands(_) => samples[row.0 * n + i].into(),
             }
-        }
+        })
     }
 }
 
@@ -255,20 +260,23 @@ impl Circuit {
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
         let m = orbit.pnoise_sample_count();
+        let workers = self.workspace.lock().unwrap().workers;
+        let mut grid = GridTransform::new(workers);
         let mut laws = Vec::new();
         let mut average = |n: usize, shift: f64| -> Result<[Band; 2]> {
             let offset = TAU * shift / n as f64;
-            let weights = [k, k / 2].map(|limit| {
+            let [full, half] = [k, k / 2].map(|limit| {
                 adjoints
                     .iter()
-                    .map(|lambda| lambda.envelope(dim, n, limit, offset))
-                    .collect::<Vec<_>>()
+                    .map(|lambda| lambda.envelope(&mut grid, dim, n, limit, offset))
+                    .collect::<Result<Vec<_>>>()
             });
+            let weights = [full?, half?];
             let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
             let mut bands: [Band; 2] = Default::default();
             let mut pairs: Vec<Vec<[[crate::noise::PairGain; 2]; 2]>> = Vec::new();
             let mut traces: Vec<Trace> = Vec::new();
-            for (i, bias) in synthesize(&shifted, n).iter().enumerate() {
+            for (i, bias) in grid.synthesize(&shifted, n)?.iter().enumerate() {
                 let t = ((i as f64 + shift) / n as f64) / orbit.frequency_hz;
                 let mut index = 0;
                 let mut pair_index = 0;
@@ -527,19 +535,32 @@ impl Band {
 }
 
 // The adjoint envelope is complex. Negative and positive bins are independent.
-fn envelope(lambda: &[Z], dim: usize, m: usize, limit: usize, offset: f64) -> Vec<Vec<Z>> {
+fn envelope(
+    grid: &mut GridTransform,
+    lambda: &[Z],
+    dim: usize,
+    m: usize,
+    limit: usize,
+    offset: f64,
+) -> Result<Vec<Z>> {
     let k = (lambda.len() / dim) / 2;
-    (0..dim)
-        .map(|row| {
-            let mut bins = vec![Z::default(); m];
-            for j in k - limit..=k + limit {
-                bins[(j + m - k) % m] =
-                    lambda[j * dim + row] * super::phase((j as f64 - k as f64) * offset);
+    let rotations: Vec<_> = (k - limit..=k + limit)
+        .map(|j| (j, super::phase((j as f64 - k as f64) * offset)))
+        .collect();
+    let mut samples = vec![Z::default(); dim * m];
+    grid.inverse(
+        dim,
+        m,
+        |row, bins| {
+            for &(j, rotation) in &rotations {
+                bins[(j + m - k) % m] = lambda[j * dim + row] * rotation;
             }
-            fft(&mut bins, true);
-            bins
-        })
-        .collect()
+        },
+        |row, bins| {
+            samples[row * m..][..m].copy_from_slice(bins);
+        },
+    )?;
+    Ok(samples)
 }
 
 #[cfg(test)]

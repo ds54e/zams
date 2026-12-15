@@ -1,5 +1,6 @@
 //! Topological schedules for the triangular solves on BTF diagonal blocks.
 use super::helix::HelixLu;
+use super::panel::{Column, SolveRow};
 use super::NONE;
 use crate::linear::{parallel, parallel_chunks, parallel_jobs};
 
@@ -191,7 +192,13 @@ impl SolvePlan {
         true
     }
 
-    pub(super) fn dense(&self, lu: &HelixLu, rhs: &mut [f64], work: &mut [f64]) {
+    pub(super) fn dense<'a, I: SolveRow + 'a>(
+        &self,
+        lu: &HelixLu,
+        rhs: &mut [f64],
+        work: &mut [f64],
+        column: impl Fn(usize) -> Column<'a, I> + Sync,
+    ) {
         let mut offset = 0;
         for (level, segments) in self.levels.iter().zip(&self.reductions) {
             let (prev, mut rest) = work.split_at_mut(offset);
@@ -239,19 +246,18 @@ impl SolvePlan {
                     for k in b.first..b.end {
                         let v = x[k - b.first];
                         if v != 0. {
-                            let c = lu.column(k);
-                            let d = c.diagonal + 1;
-                            for (&i, &l) in c.rows[d..].iter().zip(&c.values[d..]) {
+                            let c = column(k);
+                            for (i, l) in c.lower() {
                                 x[i - b.first] -= l * v;
                             }
                         }
                     }
                     for k in (b.first..b.end).rev() {
-                        let c = lu.column(k);
+                        let c = column(k);
                         let v = x[k - b.first] / c.values[c.diagonal];
                         x[k - b.first] = v;
                         if v != 0. {
-                            for (&i, &u) in c.rows[..c.diagonal].iter().zip(c.values) {
+                            for (i, u) in c.upper() {
                                 x[i - b.first] -= u * v;
                             }
                         }
@@ -298,12 +304,13 @@ impl SolvePlan {
 
     /// A sparse Newton RHS only reaches a subset of the forward and backward
     /// substitutions. Event order reproduces the dense block solve exactly.
-    pub(super) fn sparse(
+    pub(super) fn sparse<'a, I: SolveRow + 'a>(
         &self,
         lu: &HelixLu,
         rhs: &mut [f64],
         work: &mut [f64],
         scratch: &mut Reach,
+        column: impl Fn(usize) -> Column<'a, I>,
     ) {
         for (k, &i) in lu.symbolic.row_perm.iter().enumerate() {
             work[k] = rhs[i] * lu.row_scale[i];
@@ -315,13 +322,12 @@ impl SolvePlan {
         while let Some(std::cmp::Reverse(event)) = scratch.pending.pop() {
             scratch.queued[event] = false;
             let k = self.events[event];
-            let c = lu.column(k);
+            let c = column(k);
             if event == self.forward[k] {
                 let v = work[k];
                 if v != 0. {
                     scratch.schedule(self.backward[k]);
-                    let d = c.diagonal + 1;
-                    for (&i, &l) in c.rows[d..].iter().zip(&c.values[d..]) {
+                    for (i, l) in c.lower() {
                         work[i] -= l * v;
                         if work[i] != 0. {
                             scratch.schedule(self.forward[i]);
@@ -333,7 +339,7 @@ impl SolvePlan {
                 let j = lu.symbolic.perm[k];
                 rhs[j] = v * lu.col_scale[j];
                 if v != 0. {
-                    for (&i, &u) in c.rows[..c.diagonal].iter().zip(c.values) {
+                    for (i, u) in c.upper() {
                         work[i] -= u * v;
                         if work[i] != 0. {
                             scratch.schedule(self.backward[i]);

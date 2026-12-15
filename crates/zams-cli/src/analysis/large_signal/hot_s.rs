@@ -199,17 +199,14 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
     }
     columns.extend(["phase_deg", "hot_s22_re", "hot_s22_im"].map(String::from));
     table.columns(columns)?;
-    let fixed = values
-        .iter()
-        .map(f64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+    let mut fixed = String::new();
+    super::super::write_numbers(&mut fixed, values.into_iter().map(Some), table.missing());
     for phase in phases {
         let hot = point.hot_s22((phase % 360.).to_radians())?;
         if !hot.is_finite() {
             return Err("non-finite phase-dependent Hot-S22".into());
         }
-        table.row(&format!("{fixed},{phase},{},{}", hot.re, hot.im));
+        table.row_fmt(format_args!("{fixed},{phase},{},{}", hot.re, hot.im));
     }
     Ok(())
 }

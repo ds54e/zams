@@ -2,6 +2,7 @@ use crate::deck::{DeckPlan, LoadedDeck, Probe};
 use crate::{number, parse_flags, Result};
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use zams_cli::phase_counters::PhaseCounters;
@@ -100,6 +101,7 @@ Positive DC gain denotes negative feedback. Each crossing is reported on the fir
 its frequency, with phase margin in degrees or gain margin in dB. Empty margins indicate no crossing.";
 const MC_HELP: &str = "Sample independent realizations of the deck parameters.
   --analysis dc|tran|ac|stb|hb|cosim  Emit one status row per trial. Default (flag omitted): legacy DC-OP.
+  --uic                 Skip DC initialization for --analysis tran, as in sim.
 DC (OP or one .dc axis) and tran report final probes and/or all matching .meas cards. AC reports the
 final probe magnitude and/or .meas ac. STB uses the deck injection probe and reports the first
 phase_margin_deg by default. --probe can select unity_gain_hz, phase_crossing_hz, gain_margin_db,
@@ -252,6 +254,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "mc" => (
             MC_HELP,
             &[
+                "--uic",
                 "--probe",
                 "--source",
                 "--mean",
@@ -421,6 +424,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             .iter()
             .any(|k| flags.contains_key(*k));
     let mc_analysis = flags.get("--analysis").map(String::as_str);
+    if flags.contains_key("--uic") && mc_analysis != Some("tran") {
+        return Err("--uic requires --analysis tran".into());
+    }
     if mc_analysis == Some("cosim") {
         return mc::cosim::run(&flags, json);
     }
@@ -602,7 +608,7 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
         .map(|r| crate::four::Reading::start(r, harmonics, fft, &deck, stop, &circuit, &mut config))
         .collect::<Result<Vec<_>>>()?;
     let resistances = deck.resistances(&circuit)?;
-    let mut sim = resistances.start(circuit, config, vec![])?;
+    let mut sim = crate::sim::start_transient(&deck, circuit, config, &resistances)?;
     let jumps = crate::sim::prepare_transient(&mut sim, &deck, &resistances)?;
     let initial = sim.snapshot()?;
     // Integrate up to the incoming limit at a delayed carrier edge, then
@@ -645,7 +651,7 @@ fn spectrum_table(spectrum: crate::four::Spectrum, table: &mut Table) -> Result<
         format!("\"{}\"", spectrum.label.replace('"', "\"\""))
     };
     for (k, hz, amplitude, phase) in spectrum.harmonics() {
-        table.row(&format!(
+        table.row_fmt(format_args!(
             "{probe},{},{k},{hz},{amplitude},{phase},{}",
             spectrum.hz, spectrum.thd
         ));
@@ -754,10 +760,20 @@ impl Table {
         }
     }
     pub(crate) fn row(&mut self, fields: &str) {
+        self.row_with(|out| out.push_str(fields));
+    }
+    pub(crate) fn row_fmt(&mut self, fields: std::fmt::Arguments<'_>) {
+        self.row_with(|out| out.write_fmt(fields).unwrap());
+    }
+    fn numeric_row(&mut self, values: impl IntoIterator<Item = Option<f64>>) {
+        let missing = self.missing();
+        self.row_with(|out| write_numbers(out, values, missing));
+    }
+    fn row_with(&mut self, fields: impl FnOnce(&mut String)) {
         let (open, close) = self.delimiters(self.rows.is_empty());
         self.rows.push_str(open);
         self.rows.push_str(&self.prefix);
-        self.rows.push_str(fields);
+        fields(&mut self.rows);
         self.rows.push_str(close);
         self.rows.push('\n');
     }
@@ -767,14 +783,21 @@ impl Table {
             if row.iter().any(|v| !v.is_finite()) {
                 return Err("non-finite analysis result".into());
             }
-            self.row(
-                &row.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
+            self.numeric_row(row.iter().copied().map(Some));
         }
         Ok(())
+    }
+}
+
+fn write_numbers(out: &mut String, values: impl IntoIterator<Item = Option<f64>>, missing: &str) {
+    for (i, value) in values.into_iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        match value {
+            Some(v) => write!(out, "{v}").unwrap(),
+            None => out.push_str(missing),
+        }
     }
 }
 
@@ -1138,7 +1161,7 @@ fn dc(
                     if !value.is_finite() {
                         return Err("non-finite analysis result".into());
                     }
-                    table.row(&format!("{},{},{value}", point.outer, point.inner));
+                    table.row_fmt(format_args!("{},{},{value}", point.outer, point.inner));
                     Ok(())
                 },
             );

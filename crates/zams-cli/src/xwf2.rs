@@ -1,9 +1,12 @@
 //! Lossless little-endian waveform blocks with a seekable min/max segment tree.
 //! See the binary layout in `examples/spice-front.md`.
+#![forbid(unsafe_code)]
 mod codec;
 mod crossings;
 pub(crate) mod lz4;
 mod prune;
+#[cfg(test)]
+mod regression;
 pub use prune::TreeSpan;
 
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -19,6 +22,11 @@ const MAX_COLUMNS: usize = 1 << 20;
 const SCHEMA_LIMIT: usize = 16 << 20;
 const ENTRY: usize = 28;
 const CHECKSUM: usize = 8;
+const WRITE_BUFFER: usize = 256 * 1024;
+const TILE_COLUMNS: usize = 16;
+const LEAF_BATCH: usize = 256;
+const SINGLE_GROUP_LIMIT: u64 = 2 * 1024 * 1024;
+const SAMPLE_RESERVE: usize = 128 * 1024;
 
 fn checksum(data: &[u8]) -> [u8; CHECKSUM] {
     zams_solve::fnv1a(zams_solve::FNV_OFFSET, data).to_le_bytes()
@@ -27,6 +35,25 @@ fn checksum(data: &[u8]) -> [u8; CHECKSUM] {
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid XWF2 data or range")
 }
+
+fn group_words(count: usize, group_size: usize) -> Result<usize> {
+    count.checked_mul(group_size).ok_or_else(invalid)
+}
+
+// A sparse or corrupt file can claim a huge range. Grow beyond this
+// reservation only as authenticated blocks are decoded.
+fn sample_buffer(len: u64) -> Result<Vec<f64>> {
+    let len = usize::try_from(len).map_err(|_| invalid())?;
+    if len > isize::MAX as usize / size_of::<f64>() {
+        return Err(invalid());
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len.min(SAMPLE_RESERVE))
+        .map_err(|_| invalid())?;
+    Ok(values)
+}
+
 fn bytes<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
     let mut b = [0; N];
     r.read_exact(&mut b)?;
@@ -64,13 +91,38 @@ struct Leaf {
     bounds: Bounds,
 }
 
+// Only the current group lives in row order. Stream one tile at a time to
+// the codec, keeping just 16 destination cache lines active in the inner loop.
+fn transpose_tile<'a>(
+    slab: &[f64],
+    count: usize,
+    start: usize,
+    tile: &'a mut Vec<u64>,
+) -> impl Iterator<Item = &'a [u64]> {
+    let rows = slab.len() / count;
+    let width = (count - start).min(TILE_COLUMNS);
+    // An odd number of cache lines avoids aliasing the 16 stores in one
+    // L1 set when the group has a power-of-two row count.
+    let stride = rows.next_multiple_of(8) | 8;
+    tile.resize(width * stride, 0);
+    for (i, row) in slab.chunks_exact(count).enumerate() {
+        for (column, value) in tile.chunks_exact_mut(stride).zip(&row[start..]) {
+            column[i] = value.to_bits();
+        }
+    }
+    tile.chunks_exact(stride).map(move |col| &col[..rows])
+}
+
 pub struct Writer<W: Write> {
     out: BufWriter<W>,
     write_failed: bool,
-    columns: Vec<Vec<u64>>,
+    row_slab: Vec<f64>,
+    tile: Vec<u64>,
+    block: Vec<u8>,
+    scratch: Box<codec::Scratch>,
     leaves: Vec<Vec<Leaf>>,
     all_finite: Vec<bool>,
-    group_size: usize,
+    group_words: usize,
     rows: u64,
     offset: u64,
     runs: Vec<u64>,
@@ -89,23 +141,35 @@ impl<W: Write> Writer<W> {
             return Err(invalid());
         }
         let group_size = (MAX_COLUMNS / count).min(MAX_ROWS);
+        let group_words = group_words(count, group_size)?;
         let mut header = MAGIC.to_vec();
-        header.extend((count as u32).to_le_bytes());
-        header.extend((group_size as u32).to_le_bytes());
+        header.extend(u32::try_from(count).map_err(|_| invalid())?.to_le_bytes());
+        header.extend(
+            u32::try_from(group_size)
+                .map_err(|_| invalid())?
+                .to_le_bytes(),
+        );
         for label in labels {
-            header.extend((label.len() as u32).to_le_bytes());
+            header.extend(
+                u32::try_from(label.len())
+                    .map_err(|_| invalid())?
+                    .to_le_bytes(),
+            );
             header.extend(label.as_bytes());
         }
-        let mut out = BufWriter::new(out);
+        let mut out = BufWriter::with_capacity(WRITE_BUFFER, out);
         out.write_all(&header)?;
         Ok(Self {
             out,
             write_failed: false,
-            group_size,
+            block: Vec::new(),
+            scratch: Box::default(),
+            group_words,
             rows: 0,
             schema_hash: u64::from_le_bytes(checksum(&header)),
             offset: header.len() as u64,
-            columns: (0..count).map(|_| Vec::with_capacity(group_size)).collect(),
+            row_slab: Vec::with_capacity(group_words),
+            tile: Vec::new(),
             leaves: vec![Vec::new(); count],
             all_finite: vec![true; count],
             runs: vec![0],
@@ -126,7 +190,7 @@ impl<W: Write> Writer<W> {
         if self.write_failed {
             return Err(io::Error::other("previous XWF2 block write failed"));
         }
-        if values.len() != self.columns.len() {
+        if values.len() != self.leaves.len() {
             return Err(invalid());
         }
         if let Some(i) = self.time_column {
@@ -139,11 +203,9 @@ impl<W: Write> Writer<W> {
             }
             self.last_time = t;
         }
-        for (column, v) in self.columns.iter_mut().zip(values) {
-            column.push(v.to_bits());
-        }
+        self.row_slab.extend_from_slice(values);
         self.rows += 1;
-        if self.columns[0].len() == self.group_size {
+        if self.row_slab.len() == self.group_words {
             self.flush_group()?;
         }
         Ok(())
@@ -153,55 +215,70 @@ impl<W: Write> Writer<W> {
         if self.write_failed {
             return Err(io::Error::other("previous XWF2 block write failed"));
         }
-        for ((words, leaves), finite) in self
-            .columns
-            .iter_mut()
-            .zip(&mut self.leaves)
-            .zip(&mut self.all_finite)
-        {
-            if words.is_empty() {
-                break;
-            }
-            let mut block = codec::encode(words);
-            block.extend(checksum(&block));
-            let bounds = if block[0] == codec::CONSTANT {
-                let value = f64::from_bits(words[0]);
-                *finite &= value.is_finite();
-                Bounds::scan(std::iter::once(value))
-            } else {
-                Bounds::scan(
-                    words
-                        .iter()
-                        .copied()
-                        .map(f64::from_bits)
-                        .inspect(|v| *finite &= v.is_finite()),
-                )
-            };
-            leaves.push(Leaf {
-                offset: self.offset,
-                size: block.len() as u32,
-                bounds,
-            });
-            if let Err(e) = self.out.write_all(&block) {
-                self.write_failed = true;
-                return Err(e);
-            }
-            self.offset += block.len() as u64;
-            words.clear();
+        if self.row_slab.is_empty() {
+            return Ok(());
         }
+        let count = self.leaves.len();
+        for start in (0..count).step_by(TILE_COLUMNS) {
+            for (j, words) in
+                transpose_tile(&self.row_slab, count, start, &mut self.tile).enumerate()
+            {
+                let leaves = &mut self.leaves[start + j];
+                let finite = &mut self.all_finite[start + j];
+                let block = &mut self.block;
+                codec::encode_into(words, block, &mut self.scratch);
+                block.extend(checksum(block));
+                let size = u32::try_from(block.len()).map_err(|_| invalid())?;
+                let end = self
+                    .offset
+                    .checked_add(u64::from(size))
+                    .ok_or_else(invalid)?;
+                let bounds = if block[0] == codec::CONSTANT {
+                    let value = f64::from_bits(words[0]);
+                    *finite &= value.is_finite();
+                    Bounds::scan(std::iter::once(value))
+                } else {
+                    Bounds::scan(
+                        words
+                            .iter()
+                            .copied()
+                            .map(f64::from_bits)
+                            .inspect(|v| *finite &= v.is_finite()),
+                    )
+                };
+                leaves.push(Leaf {
+                    offset: self.offset,
+                    size,
+                    bounds,
+                });
+                if let Err(e) = self.out.write_all(block) {
+                    self.write_failed = true;
+                    return Err(e);
+                }
+                self.offset = end;
+            }
+        }
+        self.row_slab.clear();
         Ok(())
     }
 
     /// Exact finished prefix size, including the encoded partial group and index.
     pub fn snapshot_len(&self) -> u64 {
-        let groups = self.leaves[0].len() + usize::from(!self.columns[0].is_empty());
-        let entries = (2 * groups).saturating_sub(1) as u64 * self.columns.len() as u64;
-        let partial: u64 = self
-            .columns
-            .iter()
-            .filter(|words| !words.is_empty())
-            .map(|words| (codec::encode(words).len() + CHECKSUM) as u64)
-            .sum();
+        let count = self.leaves.len();
+        let groups = self.leaves[0].len() + usize::from(!self.row_slab.is_empty());
+        let entries = (2 * groups).saturating_sub(1) as u64 * count as u64;
+        let mut scratch = codec::Scratch::default();
+        let mut block = Vec::new();
+        let mut partial = 0;
+        if !self.row_slab.is_empty() {
+            let mut tile = Vec::new();
+            for start in (0..count).step_by(TILE_COLUMNS) {
+                for words in transpose_tile(&self.row_slab, count, start, &mut tile) {
+                    codec::encode_into(words, &mut block, &mut scratch);
+                    partial += (block.len() + CHECKSUM) as u64;
+                }
+            }
+        }
         self.offset
             + partial
             + entries * (ENTRY + CHECKSUM) as u64
@@ -221,12 +298,15 @@ impl<W: Write> Writer<W> {
             return Err(invalid());
         }
         Writer {
-            out: BufWriter::new(dest),
+            out: BufWriter::with_capacity(WRITE_BUFFER, dest),
             write_failed: self.write_failed,
-            columns: self.columns.clone(),
+            block: Vec::new(),
+            scratch: Box::default(),
+            row_slab: self.row_slab.clone(),
+            tile: Vec::new(),
             leaves: self.leaves.clone(),
             all_finite: self.all_finite.clone(),
-            group_size: self.group_size,
+            group_words: self.group_words,
             rows: self.rows,
             offset: self.offset,
             runs: self.runs.clone(),
@@ -289,16 +369,41 @@ impl<W: Write> Writer<W> {
     }
 }
 
+// Small single-group recordings interleave queries across columns. Reuse
+// their contiguous payload and index only after the first sample request.
+struct Storage<R> {
+    input: R,
+    data: u64,
+    single_group: Box<[u8]>,
+}
+
+impl<R: Read + Seek> Storage<R> {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        if self.single_group.is_empty() {
+            self.input.seek(SeekFrom::Start(offset))?;
+            self.input.read_exact(dst)
+        } else {
+            let start = usize::try_from(offset.checked_sub(self.data).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            self.single_group
+                .get(start..)
+                .ok_or_else(invalid)?
+                .read_exact(dst)
+        }
+    }
+}
+
 /// Opening reads the schema and footer. Index nodes and data blocks stay on disk.
 pub struct Reader<R> {
-    input: R,
+    storage: Storage<R>,
+    block: Vec<u8>,
+    planes: Vec<u8>,
     labels: Vec<String>,
     physical_columns: Option<Vec<usize>>,
     group_size: u64,
     rows: u64,
     groups: u64,
     index: u64,
-    data: u64,
     runs_offset: u64,
     checksum_size: usize,
     runs: u64,
@@ -332,16 +437,22 @@ impl<R: Read + Seek> Reader<R> {
         if &bytes::<8>(&mut input)? != MAGIC {
             return Err(invalid());
         }
-        let columns = u32::from_le_bytes(bytes(&mut input)?) as usize;
-        let group_size = u32::from_le_bytes(bytes(&mut input)?) as u64;
-        if !(1..=MAX_COLUMNS).contains(&columns) || !(1..=MAX_ROWS as u64).contains(&group_size) {
+        let columns =
+            usize::try_from(u32::from_le_bytes(bytes(&mut input)?)).map_err(|_| invalid())?;
+        let group_size =
+            usize::try_from(u32::from_le_bytes(bytes(&mut input)?)).map_err(|_| invalid())?;
+        if !(1..=MAX_COLUMNS).contains(&columns) || !(1..=MAX_ROWS).contains(&group_size) {
             return Err(invalid());
         }
+        // Legacy files may choose the two dimensions independently.
+        group_words(columns, group_size)?;
+        let group_size = group_size as u64;
         let mut labels = Vec::new();
         let mut remaining = SCHEMA_LIMIT;
         let mut physical_columns = wanted.map(|_| Vec::new());
         for col in 0..columns {
-            let n = u32::from_le_bytes(bytes(&mut input)?) as usize;
+            let n =
+                usize::try_from(u32::from_le_bytes(bytes(&mut input)?)).map_err(|_| invalid())?;
             remaining = remaining.checked_sub(n).ok_or_else(invalid)?;
             let mut label = vec![0; n];
             input.read_exact(&mut label)?;
@@ -396,7 +507,8 @@ impl<R: Read + Seek> Reader<R> {
                 input.seek(SeekFrom::Start(offset))?;
                 let mut remaining = len;
                 while remaining > 0 {
-                    let n = remaining.min(buf.len() as u64) as usize;
+                    let n =
+                        usize::try_from(remaining.min(buf.len() as u64)).map_err(|_| invalid())?;
                     input.read_exact(&mut buf[..n])?;
                     hash = zams_solve::fnv1a(hash, &buf[..n]);
                     remaining -= n as u64;
@@ -410,14 +522,19 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         Ok(Self {
-            input,
+            storage: Storage {
+                input,
+                data,
+                single_group: Box::default(),
+            },
+            block: Vec::new(),
+            planes: Vec::new(),
             labels,
             physical_columns,
             group_size,
             rows,
             groups,
             index,
-            data,
             runs_offset,
             checksum_size,
             runs,
@@ -449,14 +566,44 @@ impl<R: Read + Seek> Reader<R> {
         Ok(self.checksum_size != 0 && self.groups > 1 && self.entry(column, 1)?.size == 1)
     }
 
-    fn entry(&mut self, column: usize, node: u64) -> Result<Leaf> {
+    fn read_entries(&mut self, column: usize, node: u64, dst: &mut [u8]) -> Result<()> {
         let column = self.physical_columns.as_ref().map_or(column, |m| m[column]);
-        let pos = self.index
-            + (ENTRY + self.checksum_size) as u64
-                * (column as u64 * (2 * self.groups - 1) + node - 1);
-        self.input.seek(SeekFrom::Start(pos))?;
-        let b: [u8; ENTRY] = bytes(&mut self.input)?;
-        if self.checksum_size != 0 && bytes::<CHECKSUM>(&mut self.input)? != checksum(&b) {
+        // open_columns checked the full tree extent. Keep the seek inside
+        // that extent even for a malformed node or projected column.
+        let entries = self
+            .groups
+            .checked_mul(2)
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(invalid)?;
+        let stride = ENTRY + self.checksum_size;
+        let count = (dst.len() / stride) as u64;
+        if node == 0
+            || node > entries
+            || count > entries - node + 1
+            || !dst.len().is_multiple_of(stride)
+        {
+            return Err(invalid());
+        }
+        let pos = (column as u64)
+            .checked_mul(entries)
+            .and_then(|n| n.checked_add(node - 1))
+            .and_then(|n| n.checked_mul(stride as u64))
+            .and_then(|n| self.index.checked_add(n))
+            .filter(|&pos| pos < self.runs_offset)
+            .ok_or_else(invalid)?;
+        self.storage.read_at(pos, dst)
+    }
+
+    fn entry(&mut self, column: usize, node: u64) -> Result<Leaf> {
+        let mut buf = [0; ENTRY + CHECKSUM];
+        let entry = &mut buf[..ENTRY + self.checksum_size];
+        self.read_entries(column, node, entry)?;
+        Self::parse_entry(entry)
+    }
+
+    fn parse_entry(entry: &[u8]) -> Result<Leaf> {
+        let (b, hash) = entry.split_at(ENTRY);
+        if !hash.is_empty() && hash != checksum(b) {
             return Err(invalid());
         }
         Ok(Leaf {
@@ -468,30 +615,35 @@ impl<R: Read + Seek> Reader<R> {
             ),
         })
     }
-    fn encoded(&mut self, column: usize, group: u64) -> Result<Vec<u8>> {
-        let leaf = self.entry(column, self.groups + group)?;
-        let rows = (self.rows - group * self.group_size).min(self.group_size) as usize;
-        if leaf.offset < self.data
+
+    fn read_encoded(&mut self, column: usize, group: u64) -> Result<usize> {
+        let node = self.groups.checked_add(group).ok_or_else(invalid)?;
+        let leaf = self.entry(column, node)?;
+        self.read_leaf(group, leaf)
+    }
+
+    /// Load and authenticate a whole block, returning its logical row count.
+    fn read_leaf(&mut self, group: u64, leaf: Leaf) -> Result<usize> {
+        let base = group.checked_mul(self.group_size).ok_or_else(invalid)?;
+        let remaining = self.rows.checked_sub(base).ok_or_else(invalid)?;
+        let rows = usize::try_from(remaining.min(self.group_size)).map_err(|_| invalid())?;
+        let len = usize::try_from(leaf.size).map_err(|_| invalid())?;
+        if leaf.offset < self.storage.data
             || u64::from(leaf.size) > self.index.saturating_sub(leaf.offset)
-            || leaf.size as usize > 1 + rows * 8 + self.checksum_size
-            || leaf.size as usize <= self.checksum_size
+            || len > 1 + rows * 8 + self.checksum_size
+            || len <= self.checksum_size
         {
             return Err(invalid());
         }
-        self.input.seek(SeekFrom::Start(leaf.offset))?;
-        let mut block = vec![0; leaf.size as usize];
-        self.input.read_exact(&mut block)?;
-        let (data, hash) = block.split_at(block.len() - self.checksum_size);
+        self.block.resize(len, 0);
+        self.storage.read_at(leaf.offset, &mut self.block)?;
+        let payload = len - self.checksum_size;
+        let (data, hash) = self.block.split_at(payload);
         if !hash.is_empty() && hash != checksum(data) {
             return Err(invalid());
         }
-        block.truncate(block.len() - self.checksum_size);
-        Ok(block)
-    }
-
-    fn block(&mut self, column: usize, group: u64) -> Result<Vec<f64>> {
-        let rows = (self.rows - group * self.group_size).min(self.group_size);
-        codec::decode(&self.encoded(column, group)?, rows as usize)
+        self.block.truncate(payload);
+        Ok(rows)
     }
 
     /// Exclusive end of the storage block containing this row.
@@ -517,13 +669,17 @@ impl<R: Read + Seek> Reader<R> {
         {
             return Err(invalid());
         }
-        Ok(self.checksum_size != 0
-            && other.checksum_size != 0
-            && self.group_size == other.group_size
-            && row % self.group_size == other_row % other.group_size
-            && self.block_end(row) - row == other.block_end(other_row) - other_row
-            && self.encoded(col, row / self.group_size)?
-                == other.encoded(other_col, other_row / other.group_size)?)
+        if self.checksum_size == 0
+            || other.checksum_size == 0
+            || self.group_size != other.group_size
+            || row % self.group_size != other_row % other.group_size
+            || self.block_end(row) - row != other.block_end(other_row) - other_row
+        {
+            return Ok(false);
+        }
+        self.read_encoded(col, row / self.group_size)?;
+        other.read_encoded(other_col, other_row / other.group_size)?;
+        Ok(self.block == other.block)
     }
 
     fn validate(&self, column: usize, range: &Range<u64>) -> Result<()> {
@@ -537,16 +693,56 @@ impl<R: Read + Seek> Reader<R> {
     /// Decode exactly the requested sample interval of one column.
     pub fn samples(&mut self, column: usize, range: Range<u64>) -> Result<Vec<f64>> {
         self.validate(column, &range)?;
-        let mut values = Vec::new();
-        let mut i = range.start;
-        while i < range.end {
-            let block = self.block(column, i / self.group_size)?;
-            let offset = (i % self.group_size) as usize;
-            let count = (range.end - i).min((block.len() - offset) as u64);
-            values.extend_from_slice(&block[offset..offset + count as usize]);
-            i += count;
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = sample_buffer(range.end - range.start)?;
+        if self.groups == 1 && self.storage.single_group.is_empty() {
+            let bytes = self.runs_offset - self.storage.data;
+            if bytes <= SINGLE_GROUP_LIMIT {
+                let mut group =
+                    vec![0; usize::try_from(bytes).map_err(|_| invalid())?].into_boxed_slice();
+                self.storage.read_at(self.storage.data, &mut group)?;
+                self.storage.single_group = group;
+            }
+        }
+        let mut group = range.start / self.group_size;
+        let end = range.end.div_ceil(self.group_size);
+        if end - group == 1 {
+            let leaf = self.entry(column, self.groups + group)?;
+            self.decode_leaf(group, leaf, &range, &mut values)?;
+            return Ok(values);
+        }
+
+        // Consecutive leaves of a column are contiguous even though their
+        // payloads may be separated by all the other columns of each group.
+        let stride = ENTRY + self.checksum_size;
+        let mut batch = [0; LEAF_BATCH * (ENTRY + CHECKSUM)];
+        while group < end {
+            let count = usize::try_from((end - group).min(LEAF_BATCH as u64)).unwrap();
+            let entries = &mut batch[..count * stride];
+            self.read_entries(column, self.groups + group, entries)?;
+            for entry in entries.chunks_exact(stride) {
+                self.decode_leaf(group, Self::parse_entry(entry)?, &range, &mut values)?;
+                group += 1;
+            }
         }
         Ok(values)
+    }
+
+    fn decode_leaf(
+        &mut self,
+        group: u64,
+        leaf: Leaf,
+        range: &Range<u64>,
+        values: &mut Vec<f64>,
+    ) -> Result<()> {
+        let rows = self.read_leaf(group, leaf)?;
+        let base = group * self.group_size;
+        let first = usize::try_from(range.start.saturating_sub(base)).map_err(|_| invalid())?;
+        let last =
+            usize::try_from((range.end - base).min(self.group_size)).map_err(|_| invalid())?;
+        codec::decode_range_into(&self.block, rows, first..last, values, &mut self.planes)
     }
 
     /// O(log groups) index reads and at most two bounded block decodes.
@@ -592,13 +788,13 @@ impl<R: Read + Seek> Reader<R> {
         if run >= self.runs {
             return Err(invalid());
         }
-        self.input
-            .seek(SeekFrom::Start(self.runs_offset + 8 * run))?;
-        let first = u64::from_le_bytes(bytes(&mut self.input)?);
+        let input = &mut self.storage.input;
+        input.seek(SeekFrom::Start(self.runs_offset + 8 * run))?;
+        let first = u64::from_le_bytes(bytes(input)?);
         let last = if run + 1 == self.runs {
             self.rows
         } else {
-            u64::from_le_bytes(bytes(&mut self.input)?)
+            u64::from_le_bytes(bytes(input)?)
         };
         if (self.rows != 0 && first >= last) || (run == 0 && first != 0) || last > self.rows {
             return Err(invalid());
@@ -627,7 +823,8 @@ impl<R: Read + Seek> Reader<R> {
                 let mid = lo + (hi - lo) / 2;
                 // A leaf spanning the previous sweep can include larger times.
                 let max = if mid == first / size && !first.is_multiple_of(size) {
-                    *self.block(col, mid)?.last().unwrap()
+                    let end = self.block_end(first);
+                    self.samples(col, end - 1..end)?[0]
                 } else {
                     self.entry(col, self.groups + mid)?.bounds.1
                 };
@@ -638,10 +835,10 @@ impl<R: Read + Seek> Reader<R> {
                 }
             }
             let base = lo * size;
-            let left = first.saturating_sub(base) as usize;
-            let right = (last - base).min(size) as usize;
-            let block = self.block(col, lo)?;
-            Ok(base + left as u64 + block[left..right].partition_point(|&v| before(v)) as u64)
+            let left = first.max(base);
+            let right = last.min(self.block_end(base));
+            let block = self.samples(col, left..right)?;
+            Ok(left + block.partition_point(|&v| before(v)) as u64)
         };
         Ok(bound(start, false)?..bound(end, true)?)
     }

@@ -223,7 +223,7 @@ impl EventKind {
 /// Split a dense, affine-in-voltage guard at its turning point, then refine
 /// each sign change with a bracketed secant. This also finds a pair of roots
 /// inside a step whose endpoints have the same sign.
-pub(crate) fn cuts(p: crate::Quadratic, tol: f64, cuts: &mut Vec<f64>) {
+pub(crate) fn cuts(p: crate::Quadratic, tol: f64, mut push: impl FnMut(f64)) {
     let vertex = -p.b / (2. * p.a);
     let mut lo = 0.;
     for hi in Some(vertex)
@@ -235,7 +235,7 @@ pub(crate) fn cuts(p: crate::Quadratic, tol: f64, cuts: &mut Vec<f64>) {
         lo = hi;
         let (mut fa, mut fb) = (p.at(a), p.at(b));
         if fb == 0. {
-            cuts.push(b);
+            push(b);
         }
         if fa == 0. || fb == 0. || fa.is_sign_positive() == fb.is_sign_positive() {
             continue;
@@ -247,7 +247,7 @@ pub(crate) fn cuts(p: crate::Quadratic, tol: f64, cuts: &mut Vec<f64>) {
             let secant = a - width * (fa / (fb - fa));
             let mid = a + width * 0.5;
             if mid == a || mid == b || width <= tol {
-                cuts.push(mid);
+                push(mid);
                 break;
             }
             let x = if !bisect && secant > a && secant < b {
@@ -257,7 +257,7 @@ pub(crate) fn cuts(p: crate::Quadratic, tol: f64, cuts: &mut Vec<f64>) {
             };
             let fx = p.at(x);
             if fx == 0. {
-                cuts.push(x);
+                push(x);
                 break;
             }
             if fx.is_sign_positive() == fa.is_sign_positive() {

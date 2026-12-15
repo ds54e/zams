@@ -10,7 +10,7 @@ pub(crate) const DISTO: &str =
 fn syntax(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         ".ac" | "ac" => ".ac LIN|DEC|OCT COUNT START STOP",
-        ".tran" | "tran" => ".tran TSTEP TSTOP [TSTART [TMAX]]",
+        ".tran" | "tran" => ".tran TSTEP TSTOP [TSTART [TMAX]] [UIC]",
         ".dc" | "dc" => ".dc SOURCE START STOP INCREMENT [SOURCE2 START STOP INCREMENT] or .dc SOURCE LIST VALUE ...",
         ".tf" | "tf" => ".tf V(out[,ref]) or I(branch) followed by the input source",
         ".sens" | "sens" => ".sens V(out[,ref]) or I(branch) optionally followed by DC or AC LIN|DEC|OCT COUNT START STOP",
@@ -38,21 +38,6 @@ pub(crate) fn check(line: &SpiceLine, cmd: &str, args: &str) -> Result<()> {
                         .map_err(|e| located(line, format!("{cmd}: {e}, expected {form}")))?;
                 }
             }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn check_top_level(lines: &[SpiceLine]) -> Result<()> {
-    let mut depth = 0usize;
-    for line in lines {
-        let (cmd, args) = split(&line.text);
-        if cmd.eq_ignore_ascii_case(".subckt") {
-            depth += 1;
-        } else if cmd.eq_ignore_ascii_case(".ends") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 {
-            check(line, cmd, args)?;
         }
     }
     Ok(())

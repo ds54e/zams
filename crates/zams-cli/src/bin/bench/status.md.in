@@ -17,6 +17,18 @@ Run `./scripts/zams-bench.sh --verify` from the workspace root to check the SHA-
 | `*match` vs naive Monte Carlo | 5/5 at least 100× | {match_pass}/5{match_min} | {match_gate} |
 | Deliberate faults | {FAULTS}/{FAULTS} detected | {faults}/{FAULTS} detected | {fault_gate} |
 {below}
+## Provenance
+
+| Field | Value |
+| --- | --- |
+| `zams_version` | {zams_version} |
+| `captured_date` (UTC) | {captured_date} |
+| `host_cpu` | {host_cpu} |
+| `os` | {os} |
+| `rustc` | {rustc} |
+| `warmup` | {warmup} |
+| `repeats` | {repeats} |
+
 ## Measurement procedure
 
 Run `./scripts/zams-bench.sh --warmup {warmup} --repeats {repeats}` with the two-kit bundle. Each run covers the full corpus and uses the same mismatch seed. The runner checks that case results and input hashes agree across runs. It excludes warm-up timings from the medians.

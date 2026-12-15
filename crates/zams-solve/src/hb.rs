@@ -2,10 +2,17 @@
 use super::{is_fatal_osdi_error, Circuit, DcTerms, LineHistory, Source, GROUND};
 use crate::floquet::{gmres, gmres_restarted};
 use crate::linear::{parallel, Backend, Matrix};
-use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
+use crate::sparse_lu::{ComplexGpLu, CscPattern, PatternMap, SparseLuBackend};
 use crate::{error, Complex64 as Z, Config, Result, Simulator};
-use std::{f64::consts::TAU, sync::Arc};
+use std::{cell::RefCell, f64::consts::TAU, sync::Arc};
 
+#[path = "hb/scratch.rs"]
+mod scratch;
+use scratch::{resize_rows, HbGmresScratch, PhaseGrid, TransformBuffers};
+
+#[path = "hb/fft.rs"]
+mod fft;
+pub(crate) use fft::fft;
 #[path = "hb/newton.rs"]
 mod newton;
 use newton::NewtonGuard;
@@ -104,64 +111,6 @@ fn phase(angle: f64) -> Z {
     Z::new(c, s)
 }
 
-// Fixed butterfly and reduction order. Forward coefficients include 1/N, so
-// synthesis is the unscaled positive-exponent transform.
-pub(crate) fn fft(x: &mut [Z], synthesis: bool) {
-    let n = x.len();
-    if !n.is_power_of_two() {
-        // The independent convergence grid is odd. Use the periodic roots
-        // directly, so the radix-two grid keeps its original butterflies.
-        let sign = if synthesis { 1. } else { -1. };
-        let roots: Vec<_> = (0..n)
-            .map(|i| phase(sign * TAU * i as f64 / n as f64))
-            .collect();
-        let input = x.to_vec();
-        for (k, output) in x.iter_mut().enumerate() {
-            let mut sum = Z::default();
-            // Remove the constant before extracting non-DC coefficients.
-            let dc = if !synthesis && k != 0 {
-                input[0]
-            } else {
-                Z::default()
-            };
-            for (j, &v) in input.iter().enumerate() {
-                sum += (v - dc) * roots[k * j % n];
-            }
-            *output = if synthesis {
-                sum
-            } else {
-                sum * (1. / n as f64)
-            };
-        }
-        return;
-    }
-    for i in 1..n {
-        let j = i.reverse_bits() >> (usize::BITS - n.trailing_zeros());
-        if i < j {
-            x.swap(i, j);
-        }
-    }
-    let mut width = 2;
-    while width <= n {
-        let half = width / 2;
-        for j in 0..half {
-            let angle = TAU * j as f64 / width as f64;
-            let w = phase(if synthesis { angle } else { -angle });
-            for block in x.chunks_exact_mut(width) {
-                let (a, b) = (block[j], w * block[j + half]);
-                block[j] = a + b;
-                block[j + half] = a - b;
-            }
-        }
-        width *= 2;
-    }
-    if !synthesis {
-        for v in x {
-            *v = *v * (1. / n as f64);
-        }
-    }
-}
-
 fn shifted_harmonics(x: &[Vec<Z>], offset: f64) -> Spectrum {
     let mut shifted = x.to_vec();
     for (h, column) in shifted.iter_mut().enumerate().skip(1) {
@@ -191,25 +140,30 @@ impl HarmonicBalance {
 }
 
 fn synthesize(x: &[Vec<Z>], n: usize) -> Vec<Vec<f64>> {
-    synthesize_prefix(x, n, x[0].len())
+    let mut samples = vec![vec![0.; x[0].len()]; n];
+    synthesize_into(x, &mut samples, &mut vec![Z::default(); n]);
+    samples
 }
 
-fn synthesize_prefix(x: &[Vec<Z>], n: usize, dim: usize) -> Vec<Vec<f64>> {
-    let mut samples = vec![vec![0.; dim]; n];
-    let mut bins = vec![Z::default(); n];
-    for row in 0..dim {
-        bins.fill(Z::default());
-        bins[0] = x[0][row];
-        for (h, column) in x.iter().enumerate().skip(1) {
-            bins[h] = column[row];
-            bins[n - h] = column[row].conj();
-        }
-        fft(&mut bins, true);
-        for (s, bin) in samples.iter_mut().zip(&bins) {
+// Always transform the row, including all-zero coefficients. Conjugation
+// and the butterflies can change the sign of zero.
+fn synthesize_row(x: &[Vec<Z>], row: usize, bins: &mut [Z]) {
+    bins.fill(Z::default());
+    bins[0] = x[0][row];
+    for (h, column) in x.iter().enumerate().skip(1) {
+        bins[h] = column[row];
+        bins[bins.len() - h] = column[row].conj();
+    }
+    fft(bins, true);
+}
+
+fn synthesize_into(x: &[Vec<Z>], samples: &mut [Vec<f64>], bins: &mut [Z]) {
+    for row in 0..samples[0].len() {
+        synthesize_row(x, row, bins);
+        for (s, bin) in samples.iter_mut().zip(bins.iter()) {
             s[row] = bin.re;
         }
     }
-    samples
 }
 
 // Transform flow and charge separately so small charges retain their precision.
@@ -223,25 +177,47 @@ fn balance_with_frequency_column(
     charge: &[Vec<f64>],
     highest: usize,
     omega: f64,
-    mut column: Option<&mut Spectrum>,
+    column: Option<&mut Spectrum>,
 ) -> Spectrum {
-    let mut residual = vec![vec![Z::default(); flow[0].len()]; highest + 1];
-    for row in 0..flow[0].len() {
-        let mut f: Vec<_> = flow.iter().map(|s| Z::new(s[row], 0.)).collect();
-        // A constant charge has exactly zero time derivative.
-        let q0 = charge[0][row];
-        let mut q: Vec<_> = charge.iter().map(|s| Z::new(s[row] - q0, 0.)).collect();
-        fft(&mut f, false);
-        fft(&mut q, false);
-        for (h, r) in residual.iter_mut().enumerate() {
-            let displacement = Z::new(0., omega * h as f64) * q[h];
-            r[row] = f[h] + displacement;
-            if let Some(column) = column.as_mut() {
-                column[h][row] = displacement;
+    let mut residual = Spectrum::new();
+    TransformBuffers::default().balance_into(flow, charge, highest, omega, column, &mut residual);
+    residual
+}
+
+impl TransformBuffers {
+    fn balance_into(
+        &mut self,
+        flow: &[Vec<f64>],
+        charge: &[Vec<f64>],
+        highest: usize,
+        omega: f64,
+        mut column: Option<&mut Spectrum>,
+        residual: &mut Spectrum,
+    ) {
+        resize_rows(residual, highest + 1, flow[0].len());
+        let (f, q) = (&mut self.f, &mut self.q);
+        f.resize(flow.len(), Z::default());
+        q.resize(charge.len(), Z::default());
+        for row in 0..flow[0].len() {
+            for (bin, s) in f.iter_mut().zip(flow) {
+                *bin = Z::new(s[row], 0.);
+            }
+            // A constant charge has exactly zero time derivative.
+            let q0 = charge[0][row];
+            for (bin, s) in q.iter_mut().zip(charge) {
+                *bin = Z::new(s[row] - q0, 0.);
+            }
+            fft(f, false);
+            fft(q, false);
+            for (h, r) in residual.iter_mut().enumerate() {
+                let displacement = Z::new(0., omega * h as f64) * q[h];
+                r[row] = f[h] + displacement;
+                if let Some(column) = column.as_mut() {
+                    column[h][row] = displacement;
+                }
             }
         }
     }
-    residual
 }
 
 // Real GMRES coordinates: no redundant imaginary DC or negative-frequency bins.
@@ -257,23 +233,24 @@ fn pack(x: &[Vec<Z>]) -> Vec<f64> {
 }
 
 fn unpack(v: &[f64], dim: usize) -> Spectrum {
-    let mut rows = v.chunks_exact(dim);
-    let dc = rows
-        .next()
-        .unwrap()
-        .iter()
-        .map(|&a| Z::new(a, 0.))
-        .collect();
-    let mut spectrum = vec![dc];
-    while let Some(re) = rows.next() {
-        spectrum.push(
-            re.iter()
-                .zip(rows.next().unwrap())
-                .map(|(&a, &b)| Z::new(a, b))
-                .collect(),
-        );
-    }
+    let mut spectrum = Spectrum::new();
+    unpack_into(v, dim, &mut spectrum);
     spectrum
+}
+
+fn unpack_into(v: &[f64], dim: usize, spectrum: &mut Spectrum) {
+    resize_rows(spectrum, (v.len() / dim).div_ceil(2), dim);
+    let mut rows = v.chunks_exact(dim);
+    for (dst, &a) in spectrum[0].iter_mut().zip(rows.next().unwrap()) {
+        *dst = Z::new(a, 0.);
+    }
+    for block in &mut spectrum[1..] {
+        let re = rows.next().unwrap();
+        let im = rows.next().unwrap();
+        for ((dst, &a), &b) in block.iter_mut().zip(re).zip(im) {
+            *dst = Z::new(a, b);
+        }
+    }
 }
 
 fn add_waves(waves: &[Vec<WaveTerm>], r: &mut [Vec<Z>], x: &[Vec<Z>]) {
@@ -918,10 +895,8 @@ fn sample_grid<B: Clone + Send>(
     Ok(batches)
 }
 
-#[derive(Clone)]
+#[derive(Default)]
 struct PhaseSamples {
-    flow: Vec<Vec<f64>>,
-    charge: Vec<Vec<f64>>,
     jacobians: Vec<Jacobian>,
     scale: Vec<Vec<f64>>,
     roundoff: Vec<(f64, f64)>,
@@ -935,38 +910,22 @@ impl PhaseSamples {
         mode: SampleMode,
         omega: f64,
         ac_magnitudes: &[f64],
+        outputs: (&mut Vec<f64>, &mut Vec<f64>),
     ) -> Result<()> {
-        let (f, magnitudes, _) = circuit.terminal_balance(0., s, DcTerms::CLEAN, true)?;
-        for (peak, value) in self.scale[0].iter_mut().zip(magnitudes) {
-            *peak = peak.max(value);
-        }
-        self.flow.push(f);
-        self.charge.push(circuit.charges(s)?);
+        circuit.hb_sample_phase(s, outputs.0, outputs.1, &mut self.scale[0])?;
         if mode != SampleMode::LineSearch {
             let (g, c) = circuit.transient_jacobians(0., s)?;
             let k = self.scale.len() - 2; // DC and the omitted-harmonic scale
             let mut flow_ac = [0.; MAX_HARMONICS];
             let mut charge_ac = [0.; MAX_HARMONICS];
-            // Accumulate a row in entry order, with independent harmonics
-            // contiguous so each sparse coefficient and column is read once.
-            let row_ac = |row: &[(usize, f64)], sums: &mut [f64]| {
-                // Preserve the signed identity of f64::sum for empty rows.
-                sums.fill(std::iter::empty::<f64>().sum());
-                for &(j, gain) in row {
-                    let inputs = &ac_magnitudes[j * k..][..k];
-                    for (sum, &v) in sums.iter_mut().zip(inputs) {
-                        *sum += (gain * v).abs();
-                    }
-                }
-            };
             for (i, (f_floor, q_floor)) in self.roundoff[..g.dim()].iter_mut().enumerate() {
                 let magnitude =
                     |row: &[(usize, f64)]| row.iter().map(|&(j, v)| (v * s[j]).abs()).sum::<f64>();
                 let (g, c) = (g.row(i), c.row(i));
                 *f_floor = f_floor.max(16. * f64::EPSILON * magnitude(g));
                 *q_floor = q_floor.max(16. * f64::EPSILON * magnitude(c));
-                row_ac(g, &mut flow_ac[..k]);
-                row_ac(c, &mut charge_ac[..k]);
+                scratch::row_ac(g, ac_magnitudes, &mut flow_ac[..k]);
+                scratch::row_ac(c, ac_magnitudes, &mut charge_ac[..k]);
                 for (index, scale) in self.scale[1..=k].iter_mut().enumerate() {
                     let current = flow_ac[index] + omega * (index + 1) as f64 * charge_ac[index];
                     scale[i] = scale[i].max(current);
@@ -979,19 +938,17 @@ impl PhaseSamples {
         Ok(())
     }
 
-    fn append(&mut self, mut batch: Self) {
-        self.flow.append(&mut batch.flow);
-        self.charge.append(&mut batch.charge);
+    fn append(&mut self, batch: &mut Self) {
         self.jacobians.append(&mut batch.jacobians);
-        for (peak, value) in self
+        for (peak, &value) in self
             .scale
             .iter_mut()
             .flatten()
-            .zip(batch.scale.into_iter().flatten())
+            .zip(batch.scale.iter().flatten())
         {
             *peak = peak.max(value);
         }
-        for ((f, q), (f_peak, q_peak)) in self.roundoff.iter_mut().zip(batch.roundoff) {
+        for ((f, q), &(f_peak, q_peak)) in self.roundoff.iter_mut().zip(&batch.roundoff) {
             *f = f.max(f_peak);
             *q = q.max(q_peak);
         }
@@ -1035,14 +992,16 @@ impl System {
         }
     }
 
-    fn evaluate(&self, x: &[Vec<Z>], amplitude: f64, mode: SampleMode) -> Result<Evaluation> {
-        let (n, highest) = if mode == SampleMode::Verify {
-            let n = verification_size(self.n);
-            (n, n / 2)
-        } else {
-            (self.n, x.len() - 1)
-        };
-        self.evaluate_grid(x, amplitude, mode, n, highest, None)
+    fn evaluate(
+        &self,
+        x: &[Vec<Z>],
+        amplitude: f64,
+        mode: SampleMode,
+        column: Option<&mut Spectrum>,
+        grid: &mut PhaseGrid,
+    ) -> Result<Evaluation> {
+        let samples = self.phase_samples(x, amplitude, mode, self.n, grid)?;
+        self.balance_samples(x, amplitude, x.len() - 1, column, samples, grid)
     }
 
     fn evaluate_grid(
@@ -1054,10 +1013,9 @@ impl System {
         highest: usize,
         eta_column: Option<&mut Spectrum>,
     ) -> Result<Evaluation> {
-        let samples = self.phase_samples(x, amplitude, mode, n)?;
-        Ok(self
-            .balance_samples(x, amplitude, highest, eta_column, samples)?
-            .0)
+        let mut grid = PhaseGrid::default();
+        let samples = self.phase_samples(x, amplitude, mode, n, &mut grid)?;
+        self.balance_samples(x, amplitude, highest, eta_column, samples, &mut grid)
     }
 
     fn phase_samples(
@@ -1066,10 +1024,14 @@ impl System {
         amplitude: f64,
         mode: SampleMode,
         n: usize,
+        grid: &mut PhaseGrid,
     ) -> Result<PhaseSamples> {
+        grid.synthesize(x, n, self.workers[0].core.init.len());
         let dim = self.drive.len();
         let mut scale = vec![vec![0_f64; dim]; x.len() + 1];
-        scale[0] = self.dc_drive.iter().map(|v| v.abs()).collect();
+        for (s, &dc) in scale[0].iter_mut().zip(&self.dc_drive) {
+            *s = dc.abs();
+        }
         for (s, &tone) in scale[self.drive_bin].iter_mut().zip(&self.drive) {
             *s = (tone * amplitude).abs();
         }
@@ -1082,24 +1044,57 @@ impl System {
                 }
             }
         }
-        let ac_magnitudes: Vec<_> = (0..dim)
-            .flat_map(|i| x[1..].iter().map(move |block| block[i].abs()))
-            .collect();
-        let mut batches = sample_grid(
-            &self.workers,
-            &synthesize_prefix(x, n, self.workers[0].core.init.len()),
-            PhaseSamples {
-                flow: Vec::with_capacity(n / self.workers.len()),
-                charge: Vec::with_capacity(n / self.workers.len()),
-                jacobians: Vec::new(),
-                scale,
-                roundoff,
-            },
-            |circuit, s, batch| batch.push(circuit, s, mode, self.omega, &ac_magnitudes),
-        )?
-        .into_iter();
-        let mut samples = batches.next().unwrap();
-        for batch in batches {
+        let ac_magnitudes = &mut grid.ac_magnitudes;
+        ac_magnitudes.clear();
+        if mode != SampleMode::LineSearch {
+            ac_magnitudes
+                .extend((0..dim).flat_map(|i| x[1..].iter().map(move |block| block[i].abs())));
+        }
+        // Partition preallocated output rows with the same contiguous ranges
+        // as sample_grid. Each worker writes its phases directly in grid order.
+        grid.flow.resize_with(n, Vec::new);
+        grid.charge.resize_with(n, Vec::new);
+        let mut flow = grid.flow.as_mut_slice();
+        let mut charge = grid.charge.as_mut_slice();
+        let count = self.workers.len();
+        let mut samples = PhaseSamples {
+            jacobians: Vec::new(),
+            scale,
+            roundoff,
+        };
+        // Worker zero accumulates directly into the returned sample. Retain
+        // the other workers' storage, resetting it even after a failed visit.
+        grid.batches.resize_with(count - 1, PhaseSamples::default);
+        for batch in &mut grid.batches {
+            batch.jacobians.clear();
+            batch.scale.clone_from(&samples.scale);
+            batch.roundoff.clone_from(&samples.roundoff);
+        }
+        let mut jobs = Vec::with_capacity(count);
+        let batches = std::iter::once(&mut samples).chain(&mut grid.batches);
+        for (i, batch) in batches.enumerate() {
+            let first = i * n / count;
+            let end = (i + 1) * n / count;
+            let (f, f_tail) = flow.split_at_mut(end - first);
+            let (q, q_tail) = charge.split_at_mut(end - first);
+            jobs.push((batch, &grid.states[first..end], f, q));
+            flow = f_tail;
+            charge = q_tail;
+        }
+        parallel(&mut jobs, count, 1, |i, (batch, states, f, q)| {
+            for ((s, flow), charge) in states.iter().zip(f.iter_mut()).zip(q.iter_mut()) {
+                batch.push(
+                    &self.workers[i],
+                    s,
+                    mode,
+                    self.omega,
+                    ac_magnitudes,
+                    (flow, charge),
+                )?;
+            }
+            Ok(())
+        })?;
+        for batch in &mut grid.batches {
             samples.append(batch);
         }
         Ok(samples)
@@ -1112,10 +1107,9 @@ impl System {
         highest: usize,
         eta_column: Option<&mut Spectrum>,
         samples: PhaseSamples,
-    ) -> Result<(Evaluation, Vec<Vec<f64>>)> {
+        grid: &mut PhaseGrid,
+    ) -> Result<Evaluation> {
         let PhaseSamples {
-            flow,
-            charge,
             jacobians,
             mut scale,
             roundoff,
@@ -1131,8 +1125,15 @@ impl System {
                 *peak = peak.max(value);
             }
         }
-        let mut residual =
-            balance_with_frequency_column(&flow, &charge, highest, self.omega, eta_column);
+        let mut residual = Spectrum::new();
+        grid.bins.balance_into(
+            &grid.flow,
+            &grid.charge,
+            highest,
+            self.omega,
+            eta_column,
+            &mut residual,
+        );
         self.add_spectral_terms(&mut residual, x);
         for (r, &dc) in residual[0].iter_mut().zip(&self.dc_drive) {
             r.re -= dc;
@@ -1148,15 +1149,12 @@ impl System {
         {
             return Err(error("non-finite harmonic balance residual"));
         }
-        Ok((
-            Evaluation {
-                residual,
-                scale,
-                jacobians,
-                roundoff,
-            },
-            charge,
-        ))
+        Ok(Evaluation {
+            residual,
+            scale,
+            jacobians,
+            roundoff,
+        })
     }
 }
 
@@ -1165,7 +1163,27 @@ impl DrivenSystem {
     // between the original mesh and its half-step shift. Inspect all bins so
     // short conduction pulses cannot fold solely into the retained band.
     fn verify(&self, x: &[Vec<Z>]) -> Result<()> {
-        let mut e = self.system.evaluate(x, 1., SampleMode::Verify)?;
+        let n = verification_size(self.system.n);
+        let mut grid = PhaseGrid::default();
+        let samples = self
+            .system
+            .phase_samples(x, 1., SampleMode::Verify, n, &mut grid)?;
+        let states = &grid.states;
+        // Reuse the fine grid before releasing it. Report a constant input
+        // only after the residual and coarse-grid checks, as before.
+        let mut inputs = self
+            .devices
+            .nonlinear_inputs
+            .iter()
+            .copied()
+            .filter(|&j| x[1][j] != Z::default());
+        let fine_constant = inputs
+            .clone()
+            .find(|&j| states.iter().all(|s| s[j] == states[0][j]));
+        grid.states.clear();
+        let mut e = self
+            .system
+            .balance_samples(x, 1., n / 2, None, samples, &mut grid)?;
         let bin = self.system.drive_bin;
         if !self.forced_balance(&x[bin], 1., &mut e.residual[bin], VERIFY_RTOL)? {
             return Err(error("HB forced fundamental exceeds residual tolerance"));
@@ -1183,17 +1201,16 @@ impl DrivenSystem {
                 x.len() - 1
             )));
         }
-        if !self.devices.nonlinear_inputs.is_empty() {
-            for n in [self.system.n, verification_size(self.system.n)] {
-                let states = synthesize_prefix(x, n, self.system.workers[0].core.init.len());
-                for &j in &self.devices.nonlinear_inputs {
-                    if x[1][j] != Z::default() && states.iter().all(|s| s[j] == states[0][j]) {
-                        return Err(error(format!(
-                            "HB retained AC rounds to a constant at nonlinear device input {j}"
-                        )));
-                    }
-                }
-            }
+        let mut bins = Vec::new();
+        let coarse_constant = inputs.find(|&j| {
+            bins.resize(self.system.n, Z::default());
+            synthesize_row(x, j, &mut bins);
+            bins.iter().all(|s| s.re == bins[0].re)
+        });
+        if let Some(j) = coarse_constant.or(fine_constant) {
+            return Err(error(format!(
+                "HB retained AC rounds to a constant at nonlinear device input {j}"
+            )));
         }
         Ok(())
     }
@@ -1244,8 +1261,15 @@ trait HbNewton {
         x: &[Vec<Z>],
         amplitude: Self::Gain,
         mode: SampleMode,
+        grid: &mut PhaseGrid,
     ) -> Result<NewtonSample>;
-    fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum;
+    fn product_into(
+        &self,
+        x: &[Vec<Z>],
+        jacobians: &[Jacobian],
+        grid: &mut PhaseGrid,
+        result: &mut Spectrum,
+    );
     fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()>;
 
     fn continue_drive(
@@ -1266,8 +1290,15 @@ trait HbNewton {
         blocks: &mut Blocks,
     ) -> Result<Spectrum> {
         let mut guard = NewtonGuard::default();
+        // GMRES accepts an Fn and calls it synchronously, one vector at a time.
+        let mut scratch = RefCell::new(HbGmresScratch::default());
         loop {
-            let e = self.newton_sample(&x, amplitude, SampleMode::Newton)?;
+            let e = self.newton_sample(
+                &x,
+                amplitude,
+                SampleMode::Newton,
+                &mut scratch.get_mut().grid,
+            )?;
             if e.converged {
                 return Ok(x);
             }
@@ -1279,12 +1310,21 @@ trait HbNewton {
                 guard.begin(&rhs)?;
                 blocks.linear_solves += 1;
                 let dx = gmres_restarted(&rhs, 1e-14, 1e-10, NEWTON_RESTART, |v| {
-                    blocks.solve(self.product(&unpack(v, x[0].len()), &e.jacobians))
+                    scratch
+                        .borrow_mut()
+                        .apply(v, blocks, |direction, grid, result| {
+                            self.product_into(direction, &e.jacobians, grid, result);
+                        })
                 })
                 .map_err(|e| guard.linear_failure(e))?;
                 let dx = unpack(&dx, x[0].len());
                 guard.backtrack(&x, &dx, |trial| {
-                    let next = self.newton_sample(trial, amplitude, SampleMode::LineSearch)?;
+                    let next = self.newton_sample(
+                        trial,
+                        amplitude,
+                        SampleMode::LineSearch,
+                        &mut scratch.get_mut().grid,
+                    )?;
                     Ok(blocks.solve(next.residual))
                 })
             })?;
@@ -1300,8 +1340,9 @@ impl HbNewton for DrivenSystem {
         x: &[Vec<Z>],
         amplitude: f64,
         mode: SampleMode,
+        grid: &mut PhaseGrid,
     ) -> Result<NewtonSample> {
-        let mut e = self.system.evaluate(x, amplitude, mode)?;
+        let mut e = self.system.evaluate(x, amplitude, mode, None, grid)?;
         let bin = self.system.drive_bin;
         let forced = self.forced_balance(&x[bin], amplitude, &mut e.residual[bin], 1e-11)?;
         let converged = mode == SampleMode::Newton
@@ -1318,8 +1359,14 @@ impl HbNewton for DrivenSystem {
         self.system.factor(blocks, jacobians)
     }
 
-    fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum {
-        self.system.product(x, jacobians)
+    fn product_into(
+        &self,
+        x: &[Vec<Z>],
+        jacobians: &[Jacobian],
+        grid: &mut PhaseGrid,
+        result: &mut Spectrum,
+    ) {
+        self.system.product_into(x, jacobians, grid, result)
     }
 }
 
@@ -1330,10 +1377,29 @@ impl System {
         })
     }
     fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum {
-        let states = synthesize_prefix(x, self.n, self.workers[0].core.init.len());
-        let mut r = tangent_product(&states, jacobians, x.len() - 1, self.omega);
-        self.add_spectral_terms(&mut r, x);
-        r
+        let mut result = Spectrum::new();
+        self.product_into(x, jacobians, &mut PhaseGrid::default(), &mut result);
+        result
+    }
+
+    fn product_into(
+        &self,
+        x: &[Vec<Z>],
+        jacobians: &[Jacobian],
+        grid: &mut PhaseGrid,
+        result: &mut Spectrum,
+    ) {
+        grid.synthesize(x, self.n, self.workers[0].core.init.len());
+        grid.multiply(jacobians);
+        grid.bins.balance_into(
+            &grid.flow,
+            &grid.charge,
+            x.len() - 1,
+            self.omega,
+            None,
+            result,
+        );
+        self.add_spectral_terms(result, x);
     }
 }
 
@@ -1373,8 +1439,47 @@ fn scaled_peak(
     peak
 }
 
+// The target pattern is fixed for the lifetime of Blocks. Flow and charge
+// may have different CSR layouts, and a nonlinear stamp can change either
+// layout between phases even when the total number of entries is unchanged.
+#[derive(Default)]
+struct CsrSlots {
+    csr_to_csc: Vec<usize>,
+}
+
+impl CsrSlots {
+    fn accumulate(
+        &mut self,
+        pattern: &CscPattern,
+        matrix: &Matrix,
+        mut add: impl FnMut(usize, f64),
+    ) {
+        self.csr_to_csc.resize(matrix.nnz(), usize::MAX);
+        let mut slots = self.csr_to_csc.iter_mut();
+        for i in 0..matrix.dim() {
+            for &(j, value) in matrix.row(i) {
+                let dst = slots.next().unwrap();
+                let start = pattern.col_ptr[j];
+                let end = pattern.col_ptr[j + 1];
+                // Validate both coordinates before using a cached slot.
+                if !(start..end).contains(dst) || pattern.row_idx[*dst] != i {
+                    let Ok(offset) = pattern.row_idx[start..end].binary_search(&i) else {
+                        // As in a gather over the fixed CSC pattern, a stamp
+                        // outside the preconditioner contributes no entry.
+                        continue;
+                    };
+                    *dst = start + offset;
+                }
+                add(*dst, value);
+            }
+        }
+    }
+}
+
 struct Blocks {
     linear_solves: usize,
+    flow_slots: CsrSlots,
+    charge_slots: CsrSlots,
     pattern: CscPattern,
     factors: Vec<ComplexGpLu>,
     probe: Option<auto::Probe>,
@@ -1385,25 +1490,54 @@ impl Blocks {
         Self::with_probe(g, count, None)
     }
     fn with_probe(g: &Matrix, count: usize, probe: Option<auto::Probe>) -> Result<Self> {
-        let pattern = match probe {
-            Some(probe) => probe.pattern(g)?,
-            None => CscPattern::from_matrix(g)?.pattern,
-        };
-        let factors = (0..count)
-            .map(|_| ComplexGpLu::analyze(&pattern))
-            .collect::<Result<_>>()?;
-        Ok(Self {
+        let PatternMap {
             pattern,
-            factors,
+            csr_to_csc,
+        } = match probe {
+            Some(probe) => probe.pattern(g)?,
+            None => CscPattern::from_matrix(g)?,
+        };
+        let mut blocks = Self {
+            pattern,
+            flow_slots: CsrSlots { csr_to_csc },
+            charge_slots: CsrSlots::default(),
+            factors: Vec::with_capacity(count),
             probe,
             linear_solves: 0,
-        })
+        };
+        if count > 0 {
+            blocks.extend(count - 1)?;
+        }
+        Ok(blocks)
     }
+
     fn extend(&mut self, k: usize) -> Result<()> {
         while self.factors.len() <= k {
-            self.factors.push(ComplexGpLu::analyze(&self.pattern)?);
+            // new_workspace shares the Arc<GpSymbolic> only. Each harmonic
+            // still performs its own numeric pivot search and factorization.
+            let lu = match self.factors.first() {
+                Some(first) => first.new_workspace()?,
+                None => ComplexGpLu::analyze(&self.pattern)?,
+            };
+            self.factors.push(lu);
         }
         Ok(())
+    }
+
+    fn mean_jacobian(&mut self, jacobians: &[Jacobian]) -> Vec<(f64, f64)> {
+        let mut mean = vec![(0., 0.); self.pattern.row_idx.len()];
+        // Scatter in sample order to preserve the reduction at every slot.
+        for (g, c) in jacobians {
+            self.flow_slots
+                .accumulate(&self.pattern, g, |s, v| mean[s].0 += v);
+            self.charge_slots
+                .accumulate(&self.pattern, c, |s, v| mean[s].1 += v);
+        }
+        for (g, c) in &mut mean {
+            *g /= jacobians.len() as f64;
+            *c /= jacobians.len() as f64;
+        }
+        mean
     }
 
     // Diagonal blocks of the exact Jacobian: the zeroth Fourier coefficients
@@ -1415,23 +1549,8 @@ impl Blocks {
         waves: &[Vec<WaveTerm>],
         omega: impl Fn(usize) -> f64 + Sync,
     ) -> Result<()> {
+        let mean = self.mean_jacobian(jacobians);
         let pattern = &self.pattern;
-        let mut mean = Vec::with_capacity(pattern.row_idx.len());
-        let circuit_dim = jacobians[0].0.dim();
-        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
-            for &i in &pattern.row_idx[col[0]..col[1]] {
-                if i >= circuit_dim || j >= circuit_dim {
-                    mean.push((0., 0.));
-                    continue;
-                }
-                let (mut g, mut c) = (0., 0.);
-                for (jf, jq) in jacobians {
-                    g += jf.get(i, j);
-                    c += jq.get(i, j);
-                }
-                mean.push((g / jacobians.len() as f64, c / jacobians.len() as f64));
-            }
-        }
         parallel(&mut self.factors, workers, 1, |h, lu| {
             let mut a: Vec<_> = mean.iter().map(|&(g, c)| Z::new(g, omega(h) * c)).collect();
             for &(i, j, gain) in &waves[h] {
@@ -1452,12 +1571,20 @@ impl Blocks {
 
     fn solve(&self, mut rhs: Spectrum) -> Vec<f64> {
         let mut work = vec![Z::default(); self.pattern.n];
-        for (lu, column) in self.factors.iter().zip(&mut rhs) {
-            lu.solve(column, &mut work);
-        }
+        self.solve_into(&mut rhs, &mut work);
         pack(&rhs)
     }
+
+    fn solve_into(&self, rhs: &mut [Vec<Z>], work: &mut [Z]) {
+        for (lu, column) in self.factors.iter().zip(rhs) {
+            lu.solve(column, work);
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "hb/core_tests.rs"]
+mod core_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1739,13 +1866,18 @@ mod tests {
                 .map(|i| 1. / (i as f64 + 1.3))
                 .collect();
             let mut batch = PhaseSamples {
-                flow: Vec::new(),
-                charge: Vec::new(),
                 jacobians: Vec::new(),
                 scale: vec![vec![0.; state.len()]; k + 2],
                 roundoff: vec![(0., 0.); state.len()],
             };
-            batch.push(&circuit, &state, SampleMode::Verify, omega, &amplitudes)?;
+            batch.push(
+                &circuit,
+                &state,
+                SampleMode::Verify,
+                omega,
+                &amplitudes,
+                (&mut Vec::new(), &mut Vec::new()),
+            )?;
             for (h, scale) in batch.scale.iter().enumerate().take(k + 1).skip(1) {
                 for (i, actual) in scale.iter().enumerate() {
                     let magnitude = |row: &[(usize, f64)]| {
@@ -1791,7 +1923,12 @@ mod tests {
             Z::new(0.2, -0.5),
         ]
         .map(|z| vec![z]);
-        let analytic = system.product(&v, &system.evaluate(&x, 1., SampleMode::Newton)?.jacobians);
+        let analytic = system.product(
+            &v,
+            &system
+                .evaluate(&x, 1., SampleMode::Newton, None, &mut PhaseGrid::default())?
+                .jacobians,
+        );
         let displaced = |eps| -> Result<_> {
             let trial: Spectrum = x
                 .iter()
@@ -1799,7 +1936,13 @@ mod tests {
                 .map(|(x, v)| vec![x[0] + v[0] * eps])
                 .collect();
             Ok(system
-                .evaluate(&trial, 1., SampleMode::LineSearch)?
+                .evaluate(
+                    &trial,
+                    1.,
+                    SampleMode::LineSearch,
+                    None,
+                    &mut PhaseGrid::default(),
+                )?
                 .residual)
         };
         let eps = 1e-6;

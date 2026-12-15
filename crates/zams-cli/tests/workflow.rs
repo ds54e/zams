@@ -372,6 +372,29 @@ fn checkpoint_image(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) -> String {
+    let path = f.0.join("state");
+    let mut image = checkpoint_image(hex);
+    fs::write(&path, &image).unwrap();
+    let failed = f.run(args);
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(err.contains("checkpoint startup mismatch"), "{err}");
+
+    // Keep the historical solver state and fingerprint. Replace the empty
+    // context with the known DC startup identity (no capacitor overrides).
+    let mut identity = b"ZAMSSTART1".to_vec();
+    identity.push(0);
+    identity.extend(0_u64.to_le_bytes());
+    assert_eq!(&image[image.len() - 16..image.len() - 8], &[0; 8]);
+    image.truncate(image.len() - 16);
+    image.extend((identity.len() as u64).to_le_bytes());
+    image.extend(identity);
+    image.extend(fnv1a(FNV_OFFSET, &image).to_le_bytes());
+    fs::write(path, image).unwrap();
+    f.success(args)
+}
+
 #[test]
 fn restart_opens_legacy_segmented_and_pure_delay_lines_before_fresh_initialization() {
     let f = Fixture::new();
@@ -390,16 +413,15 @@ O2 a 0 q 0 matched
 .end",
     )
     .unwrap();
-    fs::write(
-        f.0.join("state"),
-        checkpoint_image(include_str!("data/ecc83ce-restart.hex")),
-    )
-    .unwrap();
     let args = ["sim", "--netlist", "bench.sp", "--probe", "v(q)"];
     let fresh = f.run(&args);
     assert!(!fresh.status.success() && fresh.stdout.is_empty());
     assert!(String::from_utf8_lossy(&fresh.stderr).contains("out-of-band RLGC transient"));
-    let suffix = f.success(&[&args[..], &["--restart", "state"]].concat());
+    let suffix = check_legacy_restart(
+        &f,
+        &[&args[..], &["--restart", "state"]].concat(),
+        include_str!("data/ecc83ce-restart.hex"),
+    );
     let values: Vec<f64> = suffix
         .lines()
         .skip(1)
@@ -420,12 +442,6 @@ fn restart_checks_legacy_typed_fingerprint_against_the_bound_law() {
         "Typed restart\nVbias a 0 1\nRret b 0 1000\n.tran 1n 4n\n.end",
     )
     .unwrap();
-    // 9a094ef saved MODEL with --save-at 2e-9.
-    fs::write(
-        f.0.join("state"),
-        checkpoint_image(include_str!("data/9a094ef-restart.hex")),
-    )
-    .unwrap();
     let args = [
         "sim",
         "--netlist",
@@ -437,7 +453,8 @@ fn restart_checks_legacy_typed_fingerprint_against_the_bound_law() {
         "--restart",
         "state",
     ];
-    let suffix = f.success(&args);
+    // 9a094ef saved MODEL with --save-at 2e-9.
+    let suffix = check_legacy_restart(&f, &args, include_str!("data/9a094ef-restart.hex"));
     assert_eq!(suffix.lines().count(), 3);
     for row in suffix.lines().skip(1) {
         assert_eq!(row.split_once(',').unwrap().1.parse::<f64>().unwrap(), 0.5);

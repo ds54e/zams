@@ -356,9 +356,11 @@ pub(super) fn run(
     if n == 2 {
         columns.extend(["k", "delta_mag", "mu", "mu_prime"].map(String::from));
     }
+    let mut row = Vec::with_capacity(columns.len());
     table.columns(columns)?;
     for point in &points {
-        let mut row = vec![point.frequency_hz];
+        row.clear();
+        row.push(point.frequency_hz);
         for z in point.s.iter().flatten() {
             row.extend([z.re, z.im]);
         }
@@ -376,18 +378,8 @@ pub(super) fn run(
         if n == 2 {
             row.extend(stability(point));
         }
-        table.row(
-            &row.into_iter()
-                .map(|v| {
-                    if table.json && !v.is_finite() {
-                        "null".into()
-                    } else {
-                        v.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        let json = table.json;
+        table.numeric_row(row.iter().map(|&v| (!json || v.is_finite()).then_some(v)));
     }
     if let Some(file) = file {
         file.write(

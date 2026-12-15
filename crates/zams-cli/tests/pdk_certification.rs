@@ -745,6 +745,25 @@ mod gate1 {
     }
 
     #[test]
+    fn gm_id_bsim4_schema() {
+        let Some(b) = Bench::models() else { return };
+        success(
+            Command::new("python3")
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/schema_v1"))
+                .args([
+                    "-I",
+                    "-B",
+                    "contract.py",
+                    env!("CARGO_BIN_EXE_zams"),
+                    "gm-id",
+                ])
+                .arg(b.bsim4())
+                .output()
+                .unwrap(),
+        );
+    }
+
+    #[test]
     fn bsim4_zero_bias_junctions() {
         use zams_osdi::{abi::ANALYSIS_TRAN, OsdiLibrary, ParamScope};
         let Some(b) = Bench::installed() else { return };

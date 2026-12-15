@@ -198,6 +198,7 @@ impl Simulator {
                     channel.use_legacy_model(LegacyLines::HalfDelay, self.accepted.initial_dc)?;
                 }
                 circuit.refresh_line_bound();
+                circuit.legacy_line_model = true;
                 if key(&circuit, &self.config, &self.guards, true)? == expected {
                     return Ok((circuit, true));
                 }
@@ -207,6 +208,7 @@ impl Simulator {
                     channel.use_legacy_model(version, self.accepted.initial_dc)?;
                 }
                 circuit.refresh_line_bound();
+                circuit.legacy_line_model = true;
                 for queues in [true, false] {
                     if key(&circuit, &self.config, &self.guards, queues)? == expected {
                         return Ok((circuit, queues));

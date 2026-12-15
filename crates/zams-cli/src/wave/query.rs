@@ -13,6 +13,7 @@ type Recording = Reader<File>;
 type Flags = BTreeMap<String, String>;
 const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
   slice  FILE [--probe A,B] [--out FILE]           Write the selected rows as CSV
+  query  FILE --probe A,B [--out FILE]             Read named signals as CSV, requiring samples
   diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N]
                                                    Compare corresponding samples
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings
@@ -22,6 +23,7 @@ const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
   meas   FILE --meas '.meas tran NAME OP ...'      Evaluate a transient measurement
   four   FILE --probe LABEL --fundamental HZ [--harmonics N]
                                                    Project the last complete period
+  fft    FILE --probe LABEL --sample-rate HZ       Transform a power-of-two block of uniform samples
   soa    FILE --probe LABEL --limit X               Report the sampled absolute peak as JSON
   export FILE --format csv|raw [--probe A,B] [--out FILE]
                                                    Stream CSV or ngspice binary RAW
@@ -31,9 +33,9 @@ const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
                                                    Merge cosim voltages and four-state transitions at 1 fs
 
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
-Slice and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
+Slice, query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
 FST requires --run for multi-run recordings and a file destination.
-Meas, four and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
+Meas, four, fft and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
 Eye defaults to a fixed clock (ideal edge at --phase, default 0). Each run starts a fresh clock.
 PLL defaults: bandwidth 0.01/UI Hz, damping 1/sqrt(2), acquisition 128 UIs.
 Recovery and target-BER analysis require at least 64 qualifying transitions.
@@ -142,11 +144,26 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let command = args
         .next()
         .ok_or("missing wave command (see wave --help)")?;
+    run_command(&command, args).map_err(|err| {
+        if !matches!(command.as_str(), "eye" | "fft" | "query") {
+            return err;
+        }
+        if err
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+        {
+            return format!("[wave {command}] empty or truncated XWF2 recording").into();
+        }
+        format!("[wave {command}] {err}").into()
+    })
+}
+
+fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
     let mut allowed = vec!["--wave-in", "--start", "--end", "--run"];
     if command != "meas" {
         allowed.push("--probe");
     }
-    match command.as_str() {
+    match command {
         "meas" => allowed.extend(["--meas", "--no-prune"]),
         "eye" => allowed.extend([
             "--ui",
@@ -160,9 +177,10 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
             "--target-ber",
         ]),
         "four" => allowed.extend(["--fundamental", "--harmonics", "--no-prune"]),
+        "fft" => allowed.push("--sample-rate"),
         "soa" => allowed.extend(["--limit", "--no-prune"]),
         "diff" => allowed.extend(["--other", "--atol", "--rtol"]),
-        "slice" => allowed.push("--out"),
+        "slice" | "query" => allowed.push("--out"),
         "export" => allowed.extend(["--format", "--out", "--events", "--min-pulse-ps"]),
         "find" => allowed.push("--cross"),
         "-h" | "--help" => {
@@ -195,8 +213,11 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         end: flags.get("--end").map(|v| number("--end", v)).transpose()?,
     };
     let run = flags.get("--run").map(|s| crate::integer(s)).transpose()?;
-    if matches!(command.as_str(), "meas" | "four" | "soa" | "eye") {
-        return post::run(&command, &flags, path, &window, run);
+    if matches!(command, "eye" | "fft" | "query") && get("--probe")?.trim().is_empty() {
+        return Err("missing signal name for --probe".into());
+    }
+    if matches!(command, "meas" | "four" | "fft" | "soa" | "eye") {
+        return post::run(command, &flags, path, &window, run);
     }
     let run = run.unwrap_or(0);
     let mut r = Reader::open(File::open(path)?)?;
@@ -204,8 +225,8 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         return Err(format!("unknown waveform run {run}").into());
     }
     let mut stdout = io::stdout().lock();
-    if matches!(command.as_str(), "slice" | "export") {
-        return export(&mut stdout, &mut r, &flags, &window, run, &command, path);
+    if matches!(command, "slice" | "query" | "export") {
+        return export(&mut stdout, &mut r, &flags, &window, run, command, path);
     }
     let mut out = BufWriter::new(stdout);
     if command == "find" {
@@ -303,22 +324,26 @@ fn export(
                 (window.start, window.end),
             );
         }
-        if !raw {
-            for (i, &col) in cols.iter().enumerate() {
-                if i > 0 {
-                    write!(w, ",")?;
-                }
-                csv_field(w, &r.labels()[col])?;
-            }
-            writeln!(w)?;
-        }
         let mut buffer = RowBuffer::default();
         for run in runs.clone() {
             let (rows, raw_bytes) = if let Some(variables) = &variables {
                 let (rows, bytes) = raw_header(w, variables, r, window, run)?;
                 (rows, Some(bytes))
             } else {
-                (window.sampled_rows(r, run)?, None)
+                let rows = window.sampled_rows(r, run)?;
+                if command == "query" && rows.is_empty() {
+                    return Err("empty waveform window".into());
+                }
+                if run == runs.start {
+                    for (i, &col) in cols.iter().enumerate() {
+                        if i > 0 {
+                            w.write_all(b",")?;
+                        }
+                        csv_field(w, &r.labels()[col])?;
+                    }
+                    writeln!(w)?;
+                }
+                (rows, None)
             };
             write_rows(w, r, &cols, rows, raw_bytes, &mut buffer)?;
         }
@@ -410,11 +435,17 @@ fn write_fst(
 }
 
 fn csv_field(w: &mut dyn Write, label: &str) -> io::Result<()> {
-    if label.contains([',', '"', '\r', '\n']) {
-        write!(w, "\"{}\"", label.replace('"', "\"\""))
-    } else {
-        write!(w, "{label}")
+    if !label.contains([',', '"', '\r', '\n']) {
+        return w.write_all(label.as_bytes());
     }
+    w.write_all(b"\"")?;
+    for (i, part) in label.split('"').enumerate() {
+        if i != 0 {
+            w.write_all(b"\"\"")?;
+        }
+        w.write_all(part.as_bytes())?;
+    }
+    w.write_all(b"\"")
 }
 
 struct RawVariable {
@@ -636,6 +667,102 @@ fn write_csv_batch(w: &mut dyn Write, scratch: &mut RowBuffer) -> io::Result<()>
 mod tests {
     use super::*;
 
+    fn recording(values: &[f64]) -> Result<Scratch> {
+        let dir = Scratch::new()?;
+        let labels = ["time_s", "v(out)"].map(String::from);
+        let mut w = zams_cli::xwf2::Writer::new(File::create(dir.0.join("wave"))?, &labels)?;
+        for (i, value) in values.iter().enumerate() {
+            w.row(&[i as f64, *value])?;
+        }
+        w.finish()?;
+        Ok(dir)
+    }
+
+    fn rejects(dir: &Scratch, command: &str, flags: &[&str], reason: &str) {
+        let mut args = vec![command.to_owned(), dir.0.join("wave").display().to_string()];
+        args.extend(flags.iter().map(|s| s.to_string()));
+        let error = run(args).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("[wave {command}] ")), "{error}");
+        assert!(error.contains(reason), "{flags:?}: {error}");
+    }
+
+    const COMMANDS: [(&str, &[&str]); 3] = [
+        ("eye", &["--ui", "1"]),
+        ("fft", &["--sample-rate", "1"]),
+        ("query", &[]),
+    ];
+
+    #[test]
+    fn empty_recording_and_empty_window_are_diagnosed_before_output() -> Result<()> {
+        let empty = recording(&[])?;
+        let short = recording(&[1., -1.])?;
+        for (command, options) in COMMANDS {
+            let args = [options, &["--probe", "v(out)"]].concat();
+            rejects(&empty, command, &args, "empty waveform window");
+            let window = [&args[..], &["--start", "2"]].concat();
+            rejects(&short, command, &window, "empty waveform window");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flat_traces_do_not_produce_eye_or_fft_metrics() -> Result<()> {
+        let dir = recording(&[2.; 8])?;
+        for options in [&[][..], &["--no-prune"], &["--threshold", "0"]] {
+            let args = [&["--probe", "v(out)", "--ui", "1"][..], options].concat();
+            rejects(&dir, "eye", &args, "no finite threshold crossings");
+        }
+        rejects(
+            &dir,
+            "fft",
+            &["--probe", "v(out)", "--sample-rate", "1"],
+            "flat trace",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clocks_and_sample_rates_must_be_positive_and_finite() -> Result<()> {
+        let dir = recording(&[1., -1.])?;
+        for (cmd, flag) in [("eye", "--ui"), ("fft", "--sample-rate")] {
+            for value in ["0", "-0", "-1", "NaN", "inf"] {
+                let args = ["--probe", "v(out)", flag, value];
+                rejects(&dir, cmd, &args, flag);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_blank_and_unknown_probes_are_diagnosed() -> Result<()> {
+        let dir = recording(&[1., -1.])?;
+        for (command, options) in COMMANDS {
+            rejects(&dir, command, options, "missing --probe");
+            for name in ["", "  "] {
+                let args = [options, &["--probe", name]].concat();
+                rejects(&dir, command, &args, "--probe");
+            }
+            let args = [options, &["--probe", "missing"]].concat();
+            rejects(&dir, command, &args, "unknown waveform column \"missing\"");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fft_rejects_singletons_incomplete_blocks_and_nonfinite_samples() -> Result<()> {
+        let args = ["--probe", "v(out)", "--sample-rate", "1"];
+        for samples in [&[1.][..], &[0., 1., 2.]] {
+            rejects(&recording(samples)?, "fft", &args, "power-of-two");
+        }
+        rejects(
+            &recording(&[0., f64::NAN])?,
+            "fft",
+            &args,
+            "non-finite FFT sample",
+        );
+        Ok(())
+    }
+
     #[derive(Default)]
     struct Output {
         bytes: Vec<u8>,
@@ -678,6 +805,53 @@ mod tests {
         let mut out = Output::default();
         export(&mut out, &mut reader, &flags, &window, 0, "export", &path)?;
         Ok(out)
+    }
+
+    #[test]
+    fn csv_recording_bytes() -> Result<()> {
+        fn check<const N: usize>(
+            labels: [&str; N],
+            runs: &[&[[f64; N]]],
+            expected: &[u8],
+        ) -> Result<()> {
+            let dir = Scratch::new()?;
+            let path = dir.0.join("wave");
+            let mut writer =
+                zams_cli::xwf2::Writer::new(File::create(&path)?, &labels.map(String::from))?;
+            for run in runs {
+                writer.start_run();
+                for row in *run {
+                    writer.row(row)?;
+                }
+            }
+            writer.finish()?;
+            let mut reader = Reader::open(File::open(&path)?)?;
+            let flags = Flags::from([("--format".into(), "csv".into())]);
+            let window = Window {
+                start: None,
+                end: None,
+            };
+            let mut out = Vec::new();
+            export(&mut out, &mut reader, &flags, &window, 0, "export", &path)?;
+            assert_eq!(out, expected);
+            Ok(())
+        }
+
+        check(
+            ["time_s", "v(out)"],
+            &[&[[0., -0.]]],
+            b"time_s,v(out)\n0,-0\n",
+        )?;
+        check(
+            ["time_s", "v(a,b)", "i(\"src\")"],
+            &[&[[0., -0., 1.], [0.25, 0., 1.], [0.5, -0., -2.5]]],
+            b"time_s,\"v(a,b)\",\"i(\"\"src\"\")\"\n0,-0,1\n0.25,0,1\n0.5,-0,-2.5\n",
+        )?;
+        check(
+            ["step", "time_s", "v(out)"],
+            &[&[[-0., 0., 0.], [-0., 1., 2.]], &[[0., 0., -0.]]],
+            b"step,time_s,v(out)\n-0,0,0\n-0,1,2\n0,0,-0\n",
+        )
     }
 
     #[test]

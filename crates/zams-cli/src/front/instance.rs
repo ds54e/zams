@@ -1,14 +1,17 @@
 //! Render native device arguments and adapt the IHP four-terminal wrapper.
 use super::{
-    located, ordered_assignments, split, tokens, value, Block, DrawKey, Env, Frame, Model,
-    OrderedParams, Result, SpiceLine,
+    located, ordered_assignments, split, tokens, value, Block, DrawKey, Frame, Model,
+    OrderedParams, Result, ScopedEnv, SpiceLine,
 };
 use std::fmt::Write as _;
 
 // Only the leading terminal list uses parentheses as a separator. Preserve
 // grouped positional values (e.g. a BJT area expression) after the model.
 pub(super) fn device_header(args: &str) -> Result<(Vec<String>, OrderedParams)> {
-    let fields = tokens(args)?;
+    device_fields(&tokens(args)?)
+}
+
+pub(super) fn device_fields(fields: &[&str]) -> Result<(Vec<String>, OrderedParams)> {
     let end = fields
         .windows(2)
         .position(|w| w[1] == "=")
@@ -85,7 +88,7 @@ pub(super) fn instance_text(
     cmd: &str,
     pos: &[String],
     defs: OrderedParams,
-    env: &Env,
+    env: &ScopedEnv,
     seed: DrawKey,
 ) -> Result<String> {
     let mut text = format!("{cmd} {}", pos.join(" "));

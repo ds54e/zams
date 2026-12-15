@@ -3,7 +3,7 @@ use super::{error, fields, located};
 use crate::Result;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -190,8 +190,73 @@ pub(super) struct Flat {
     pub conditions: super::structural::Conditions,
 }
 
+// Keep one entry per physical line, including blanks, for source locations.
+// SPICE comment rules depend on the preceding card, so retain the raw text
+// alongside the end of the uncommented Spectre prefix.
+struct ParsedLine {
+    raw: Box<str>,
+    spectre_len: usize,
+}
+
+#[derive(Default)]
+struct IncludeCache {
+    files: BTreeMap<PathBuf, Arc<[ParsedLine]>>,
+    arguments: BTreeMap<String, (String, Option<String>)>,
+}
+
+impl IncludeCache {
+    fn lines(&mut self, path: &Path) -> Result<Arc<[ParsedLine]>> {
+        if let Some(lines) = self.files.get(path) {
+            return Ok(lines.clone());
+        }
+        let src =
+            std::fs::read_to_string(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+        let lines: Arc<[_]> = src
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(|raw| {
+                let raw = raw.trim();
+                ParsedLine {
+                    raw: raw.into(),
+                    spectre_len: uncomment(raw).len(),
+                }
+            })
+            .collect();
+        self.files.insert(path.into(), lines.clone());
+        Ok(lines)
+    }
+
+    fn target(&mut self, args: &str, dir: &Path) -> Result<crate::cards::IncludeTarget> {
+        // Only the tokens are shared. Identical directives in different
+        // directories can refer to different files.
+        let (name, section) = match self.arguments.entry(args.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let words = fields(args)?;
+                let (file, section) = match words.as_slice() {
+                    [file] => (file, None),
+                    [file, "section", "=", name] => (file, Some((*name).to_owned())),
+                    _ => return Err(error("expected include \"file\" [section=name]")),
+                };
+                let name = file
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(file)
+                    .trim_matches('\'');
+                entry.insert((name.to_owned(), section))
+            }
+        };
+        let path = dir.join(name);
+        let path = path
+            .canonicalize()
+            .map_err(|e| error(format!("{}: {e}", path.display())))?;
+        Ok((path, section.clone()))
+    }
+}
+
 struct Reader<'a> {
     inputs: &'a mut BTreeSet<PathBuf>,
+    cache: IncludeCache,
     stack: Vec<crate::cards::IncludeTarget>,
     flat: Flat,
     in_section_include: bool,
@@ -199,9 +264,9 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn read(
+    fn read<'a>(
         &mut self,
-        src: &str,
+        lines: impl Iterator<Item = (&'a str, Option<&'a str>)>,
         path: &Path,
         dir: &Path,
         section: Option<&str>,
@@ -217,8 +282,8 @@ impl Reader<'_> {
         let mut branches = super::structural::Branches::default();
         let mut pending = None::<(usize, String)>;
         let mut output = crate::cards::OutputCard::default();
-        let mut lines = src.trim_start_matches('\u{feff}').lines().enumerate();
-        while let Some((i, raw)) = lines.next() {
+        let mut lines = lines.enumerate();
+        while let Some((i, (raw, spectre))) = lines.next() {
             let text = if spice {
                 let clean = crate::cards::physical_card(
                     raw,
@@ -227,7 +292,7 @@ impl Reader<'_> {
                 self.flat.translated |= clean.len() != raw.trim().len();
                 clean
             } else {
-                uncomment(raw)
+                spectre.unwrap_or_else(|| uncomment(raw))
             };
             // After a Spectre backslash, a leading '*' is multiplication.
             if text.is_empty() || (text.starts_with('*') && (spice || pending.is_none())) {
@@ -366,8 +431,8 @@ impl Reader<'_> {
                 _ if spice && cmd.eq_ignore_ascii_case(".end") => break,
                 _ if spice && cmd.eq_ignore_ascii_case(".control") => {
                     self.flat.translated = true;
-                    let block =
-                        crate::cards::ControlBlock::read(&mut lines, line.origin, args, dir)?;
+                    let mut raw = lines.by_ref().map(|(i, (raw, _))| (i, raw));
+                    let block = crate::cards::ControlBlock::read(&mut raw, line.origin, args, dir)?;
                     self.flat.control.accept(&block)?;
                     let start = self.flat.lines.len();
                     for (text, origin) in block.cards {
@@ -430,38 +495,32 @@ impl Reader<'_> {
     }
 
     fn include(&mut self, args: &str, dir: &Path, spice: bool, origin: &SourceLine) -> Result<()> {
-        let words = fields(args)?;
-        let (file, section) = match words.as_slice() {
-            [file] => (file, None),
-            [file, "section", "=", name] => (file, Some(*name)),
-            _ => return Err(error("expected include \"file\" [section=name]")),
-        };
-        let name = file
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(file)
-            .trim_matches('\'');
-        let path = dir.join(name);
-        let path = path
-            .canonicalize()
-            .map_err(|e| error(format!("{}: {e}", path.display())))?;
-        let key = (path.clone(), section.map(str::to_owned));
+        let key = self.cache.target(args, dir)?;
         if let Some(message) = crate::cards::include_cycle(&self.stack, &key) {
             return Err(error(message));
         }
-        let src = std::fs::read_to_string(&path)
-            .map_err(|e| error(format!("{}: {e}", path.display())))?;
+        let (path, section) = &key;
+        let source = self.cache.lines(path)?;
         self.inputs.insert(path.clone());
         let owner = !self.in_section_include && !spice && section.is_some();
         let start = self.flat.lines.len();
         self.in_section_include |= owner;
-        self.stack.push(key);
-        self.read(&src, &path, path.parent().unwrap(), section, spice)?;
+        self.stack.push(key.clone());
+        let lines = source
+            .iter()
+            .map(|line| (line.raw.as_ref(), Some(&line.raw[..line.spectre_len])));
+        self.read(
+            lines,
+            path,
+            path.parent().unwrap(),
+            section.as_deref(),
+            spice,
+        )?;
         self.stack.pop();
         if owner {
             self.in_section_include = false;
             self.flat.sections.push(Section {
-                path,
+                path: key.0,
                 origin: origin.clone(),
                 span: start..self.flat.lines.len(),
             });
@@ -488,13 +547,18 @@ pub(super) fn read_bound(
 ) -> Result<Flat> {
     let mut reader = Reader {
         inputs,
+        cache: IncludeCache::default(),
         stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
         flat: Flat::default(),
         in_section_include: false,
         cells: 0,
     };
     reader.flat.conditions.bindings = bindings;
-    reader.read(src, path, dir, None, false)?;
+    let lines = src
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|raw| (raw, None));
+    reader.read(lines, path, dir, None, false)?;
     let mut depth = super::sweep::ScopeDepth::default();
     // A language switch can pair a SPICE boundary with a native one.
     // Leave those scopes to the mixed-language hierarchy parser.
@@ -576,6 +640,137 @@ pub(super) fn inline_cells(lines: &mut [Line]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn include_lines_are_shared_by_canonical_path_for_one_pass() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        let file = dir.join("part.scs");
+        std::fs::write(&file, "parameters x=1")?;
+        let mut cache = IncludeCache::default();
+        let first = cache.target("\"part.scs\"", dir)?;
+        let lines = cache.lines(&first.0)?;
+        std::fs::write(&file, "parameters x=2")?;
+        let alias = cache.target("\"./part.scs\" section=tt", dir)?;
+        assert!(Arc::ptr_eq(&lines, &cache.lines(&alias.0)?));
+
+        let flat = read(
+            "include \"part.scs\"",
+            &dir.join("deck.scs"),
+            dir,
+            &mut BTreeSet::new(),
+        )?;
+        assert_eq!(flat.lines[0].text, "parameters x=2");
+        Ok(())
+    }
+
+    #[test]
+    fn cached_lines_follow_the_including_language() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        std::fs::write(dir.join("part.inc"), "R1 p 0 1k ; comment // tail")?;
+        let src = "include \"part.inc\"\nsimulator lang=spice\n.inc \"part.inc\"";
+        let flat = read(src, &dir.join("deck.scs"), dir, &mut BTreeSet::new())?;
+        assert_eq!(flat.lines.len(), 2);
+        assert_eq!(flat.lines[0].text, "R1 p 0 1k ; comment");
+        assert_eq!(flat.lines[1].text, "R1 p 0 1k");
+        assert!(!flat.lines[0].spice && flat.lines[1].spice);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_includes_match_expanded_deck_and_keep_origins() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = scratch.0.canonicalize()?;
+        let deck = dir.join("deck.scs");
+        let lib = dir.join("models/lib.scs");
+        std::fs::create_dir(dir.join("models"))?;
+        std::fs::write(
+            &lib,
+            "\u{feff}section tt\n\n  include \"part.scs\" // local\nendsection\n\
+             section ff\nparameters x=2\nendsection\n",
+        )?;
+        let part = dir.join("models/part.scs");
+        std::fs::write(
+            &part,
+            "// model\r\n  parameters x=1 \\\r\n  y=3 // tail\r\n",
+        )?;
+        std::fs::write(dir.join("part.scs"), "parameters x=4")?;
+        let src = r#"include "models/lib.scs" section=tt
+include "models/./lib.scs" section=ff
+include "part.scs"
+include "models/lib.scs" section=tt"#;
+        let mut inputs = BTreeSet::new();
+        let flat = read(src, &deck, &dir, &mut inputs)?;
+        let expanded = read(
+            "parameters x=1  y=3\nparameters x=2\nparameters x=4\nparameters x=1  y=3",
+            &deck,
+            &dir,
+            &mut BTreeSet::new(),
+        )?;
+        let cards = |line: &Line| (line.spice, line.text.clone());
+        assert!(flat
+            .lines
+            .iter()
+            .map(cards)
+            .eq(expanded.lines.iter().map(cards)));
+        assert_eq!(
+            inputs,
+            BTreeSet::from([lib.clone(), part.clone(), dir.join("part.scs")])
+        );
+        assert_eq!(
+            flat.lines
+                .iter()
+                .map(|l| (l.origin.file.as_ref(), l.origin.line))
+                .collect::<Vec<_>>(),
+            [
+                (part.as_path(), 2),
+                (lib.as_path(), 6),
+                (dir.join("part.scs").as_path(), 1),
+                (part.as_path(), 2)
+            ]
+        );
+        assert_eq!(
+            flat.sections
+                .iter()
+                .map(|s| (s.origin.line, s.span.clone()))
+                .collect::<Vec<_>>(),
+            [(1, 0..1), (2, 1..2), (4, 3..4)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_include_reports_exact_section_cycle_and_line_numbers() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = scratch.0.canonicalize()?;
+        let deck = dir.join("deck.scs");
+        let lib = dir.join("lib.scs");
+        std::fs::write(
+            &lib,
+            r#"section ok
+endsection
+section A
+  include "./lib.scs" section=B
+endsection
+section B
+  // back edge
+  include "lib.scs" \
+    section=A
+endsection"#,
+        )?;
+        let src = "include \"lib.scs\" section=ok\n\ninclude \"lib.scs\" section=A";
+        let err = read(src, &deck, &dir, &mut BTreeSet::new()).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{}:3: {lib}:4: {lib}:8: cyclic include or .lib: lib.scs[A] -> lib.scs[B] -> lib.scs[A]",
+                deck.display(),
+                lib = lib.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn spice_continuations_keep_card_origins_and_control_range() -> Result<()> {

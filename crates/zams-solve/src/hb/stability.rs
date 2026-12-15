@@ -1,16 +1,13 @@
 //! Floquet test on the supplied Fourier orbit. Propagate charge perturbations
 //! so algebraic voltages and branch currents do not introduce unit multipliers.
 use super::{parallel, Circuit, HarmonicBalance, Jacobian, Z};
-use crate::{
-    adjoint::step_linearize,
-    error,
-    linear::Matrix,
-    passive::eigen,
-    sparse_lu::{CscPattern, SparseLuBackend},
-    Node, Result, GROUND,
-};
+use crate::{error, linear::Matrix, passive::eigen, sparse_lu::CscPattern, Node, Result, GROUND};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
+
+#[path = "floquet.rs"]
+mod floquet;
+use floquet::{propagate, StepScratch};
 
 struct WavePort {
     input: Node,
@@ -146,30 +143,6 @@ fn driven_rows(
     Ok(rows)
 }
 
-fn charge_step(
-    c: &crate::linear::Matrix,
-    lu: &crate::sparse_lu::GpLu,
-    rows: &[usize],
-    scale: f64,
-    rhs: &mut [f64],
-    work: &mut [f64],
-) -> Result<Vec<Vec<Z>>> {
-    let n = rows.len();
-    let mut step = vec![vec![Z::default(); n]; n];
-    for (j, &row) in rows.iter().enumerate() {
-        rhs.fill(0.);
-        rhs[row] = scale;
-        lu.solve(rhs, work);
-        for (i, &r) in rows.iter().enumerate() {
-            step[i][j].re = c.row(r).iter().map(|&(col, v)| v * rhs[col]).sum();
-        }
-    }
-    if step.iter().flatten().any(|z| !z.is_finite()) {
-        return Err(error("non-finite HB PNoise variational step"));
-    }
-    Ok(step)
-}
-
 fn check_resolved_step(step: &[Vec<Z>], count: usize) -> Result<()> {
     if eigen(step.to_vec())?.into_iter().any(|z| {
         z != Z::default()
@@ -182,51 +155,6 @@ fn check_resolved_step(step: &[Vec<Z>], count: usize) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-struct SampleStep {
-    charge: Vec<Vec<Z>>,
-    returns: Vec<Z>,
-}
-
-fn sample_step(
-    (g, c): &Jacobian,
-    rows: &[usize],
-    ports: &[WavePort],
-    alpha: f64,
-    scale: f64,
-) -> Result<SampleStep> {
-    let mut rhs = vec![0.; g.dim()];
-    let mut work = rhs.clone();
-    let lu = step_linearize(g, c, alpha, &[]).map_err(|err| {
-        error(format!(
-            "HB PNoise Floquet stability undecidable for singular variational pencil: {err}"
-        ))
-    })?;
-    // Delays have unit gain and the passive channels are contractive.
-    // If incoming waves excite no charge and the instantaneous return
-    // gain is strictly contractive, closing those loops preserves stability.
-    // Otherwise this local DAE cannot certify the distributed modes.
-    let mut returns = vec![Z::default(); ports.len().pow(2)];
-    for (j, port) in ports.iter().enumerate() {
-        rhs.fill(0.);
-        rhs[port.input.0] = 1.;
-        lu.solve(&mut rhs, &mut work);
-        if c.product(&rhs).iter().any(|&q| q != 0.) {
-            return Err(error(
-                "HB PNoise Floquet stability undecidable for dynamic wave feedback",
-            ));
-        }
-        for (i, output) in ports.iter().enumerate() {
-            returns[i * ports.len() + j].re =
-                output.launch.iter().map(|(p, gain)| rhs[p.0] * gain).sum();
-        }
-    }
-    if returns.iter().any(|z| !z.is_finite()) {
-        return Err(error("non-finite HB PNoise wave response"));
-    }
-    let charge = charge_step(c, &lu, rows, scale, &mut rhs, &mut work)?;
-    Ok(SampleStep { charge, returns })
 }
 
 // The union of directed charge transfers is block triangular on every phase
@@ -326,8 +254,8 @@ fn multipliers(
         samples.len() as f64 * f0
     };
     let mut phi = vec![vec![0.; n]; n];
-    for (i, col) in phi.iter_mut().enumerate() {
-        col[i] = 1.;
+    for (i, row) in phi.iter_mut().enumerate() {
+        row[i] = 1.;
     }
     let groups = ports.last().map_or(0, |p| p.group + 1);
     let mut bound = vec![vec![0_f64; groups]; groups];
@@ -336,47 +264,46 @@ fn multipliers(
     let workers = if ports.is_empty() { workers } else { 1 };
     let batch_size = batch_size(n.max(ports.len()), &samples[0], workers, samples.len())?;
     let scale = if constant { 1. } else { alpha };
+    let mut steps: Vec<_> = (0..batch_size)
+        .map(|_| StepScratch::new(samples[0].0.dim(), n, ports.len()))
+        .collect();
+    let mut next = vec![vec![0.; n]; n];
+    let mut wave_norms = vec![vec![0_f64; groups]; groups];
     for batch in samples.chunks(batch_size) {
-        let mut steps = Vec::with_capacity(batch.len());
-        steps.resize_with(batch.len(), || None);
-        parallel(&mut steps, batch_size, 1, |i, slot| {
-            *slot = Some(
-                sample_step(&batch[i], rows, ports, alpha, scale).and_then(|step| {
-                    // Backward Euler can damp a stiff growing pole. Reject unresolved
-                    // non-decaying frozen modes before composing the period map.
-                    if !constant {
-                        check_resolved_step(&step.charge, samples.len())?;
-                    }
-                    Ok(step)
-                }),
-            );
+        let steps = &mut steps[..batch.len()];
+        // One slot per phase. parallel joins and reports errors in slice order.
+        parallel(steps, batch_size, 1, |i, step| {
+            step.driven(&batch[i], rows, ports, alpha, scale)?;
+            // Backward Euler can damp a stiff growing pole. Reject unresolved
+            // non-decaying frozen modes before composing the period map.
+            if !constant {
+                check_resolved_step(&step.charge, samples.len())?;
+            }
             Ok(())
         })?;
-        // Report sample errors and multiply phi in phase order, including
-        // across batch boundaries. Only the variational solves are independent.
-        for slot in steps {
-            let SampleStep {
-                charge: step,
-                returns,
-            } = slot.unwrap()?;
+        // Only the variational solves are independent. Compose in phase order.
+        for scratch in steps {
             if !ports.is_empty() {
-                directly_contractive &= crate::passive::sigma(&returns, ports.len()) < 1. - 1e-12;
+                let returns = &scratch.returns;
+                directly_contractive &= crate::passive::sigma(returns, ports.len()) < 1. - 1e-12;
                 // The Frobenius norm bounds each block's induced power-wave gain.
                 // Take the maximum over the orbit before composing delayed blocks.
-                let mut blocks = vec![vec![0_f64; groups]; groups];
+                for row in &mut wave_norms {
+                    row.fill(0.);
+                }
                 for (row, out) in returns.chunks_exact(ports.len()).zip(ports) {
                     for (v, input) in row.iter().zip(ports) {
-                        let norm = &mut blocks[out.group][input.group];
+                        let norm = &mut wave_norms[out.group][input.group];
                         *norm = norm.hypot(v.re);
                     }
                 }
-                for (peak, sample) in bound.iter_mut().flatten().zip(blocks.iter().flatten()) {
+                for (peak, sample) in bound.iter_mut().flatten().zip(wave_norms.iter().flatten()) {
                     *peak = peak.max(*sample);
                 }
             }
 
             if constant {
-                for root in eigen(step)? {
+                for root in eigen(std::mem::take(&mut scratch.charge))? {
                     if !root.is_finite()
                         || (root != Z::default() && root.re <= 64. * f64::EPSILON * root.abs())
                     {
@@ -385,14 +312,9 @@ fn multipliers(
                 }
                 break;
             }
-            blocks.observe(&step);
-            for col in &mut phi {
-                let next = step
-                    .iter()
-                    .map(|r| r.iter().zip(col.iter()).map(|(a, b)| a.re * b).sum())
-                    .collect();
-                *col = next;
-            }
+            blocks.observe(&scratch.charge);
+            propagate(&scratch.charge, &phi, &mut next);
+            std::mem::swap(&mut phi, &mut next);
         }
     }
     if !directly_contractive && !wave_contraction(&bound) {
@@ -403,8 +325,9 @@ fn multipliers(
     if constant {
         return Ok((Vec::new(), true));
     }
-    let matrix: Vec<Vec<_>> = (0..n)
-        .map(|i| phi.iter().map(|col| Z::new(col[i], 0.)).collect())
+    let matrix: Vec<Vec<_>> = phi
+        .into_iter()
+        .map(|row| row.into_iter().map(|x| Z::new(x, 0.)).collect())
         .collect();
     if matrix.iter().flatten().any(|z| !z.is_finite()) {
         return Err(error("non-finite HB PNoise monodromy"));
@@ -463,43 +386,36 @@ fn autonomous_multipliers(
 ) -> Result<(Z, Vec<Z>)> {
     let n = rows.len();
     let mut phi = vec![vec![0.; n]; n];
-    for (i, col) in phi.iter_mut().enumerate() {
-        col[i] = 1.;
+    for (i, row) in phi.iter_mut().enumerate() {
+        row[i] = 1.;
     }
-    let mut rhs = vec![0.; dim];
-    let mut work = rhs.clone();
-    let mut step = |site: usize, alpha| -> Result<_> {
-        let theta = std::f64::consts::TAU * (site % (4 * count)) as f64 / (4 * count) as f64;
-        let (g, c) = sample(theta)?;
-        // The initial charge subspace must cover every sampled storage row.
-        if (0..dim)
-            .any(|i| rows.binary_search(&i).is_err() && c.row(i).iter().any(|&(_, v)| v != 0.))
-        {
-            return Err(error("unresolved autonomous Floquet charge subspace"));
-        }
-        let lu = step_linearize(&g, &c, alpha, &[])?;
-        let map = charge_step(&c, &lu, rows, alpha, &mut rhs, &mut work)?;
-        check_resolved_step(&map, count)?;
-        Ok(map)
-    };
-    let dot = |a: &[Z], b: &[f64]| a.iter().zip(b).map(|(z, x)| z.re * x).sum::<f64>();
-    let mut history = vec![0.; n];
+    let mut scratch = StepScratch::new(dim, n, 0);
+    let mut step =
+        |site: usize, alpha, input: &[Vec<f64>], output: &mut [Vec<f64>]| -> Result<()> {
+            let theta = std::f64::consts::TAU * (site % (4 * count)) as f64 / (4 * count) as f64;
+            let (g, c) = sample(theta)?;
+            // The initial charge subspace must cover every sampled storage row.
+            if (0..dim)
+                .any(|i| rows.binary_search(&i).is_err() && c.row(i).iter().any(|&(_, v)| v != 0.))
+            {
+                return Err(error("unresolved autonomous Floquet charge subspace"));
+            }
+            scratch.autonomous(&(g, c), rows, alpha)?;
+            check_resolved_step(&scratch.charge, count)?;
+            propagate(&scratch.charge, input, output);
+            Ok(())
+        };
+    let mut history = vec![vec![0.; n]; n];
     for i in 0..count {
-        let mid = step(4 * i + 1, 4. * count as f64 * f0)?;
-        let end = step(4 * i + 4, 3. * count as f64 * f0)?;
-        for col in &mut phi {
-            for ((h, row), x) in history.iter_mut().zip(&mid).zip(col.iter()) {
-                *h = (8. * dot(row, col) - 5. * x) / 3.;
-            }
-            for (v, row) in col.iter_mut().zip(&end) {
-                *v = dot(row, &history);
-            }
+        step(4 * i + 1, 4. * count as f64 * f0, &phi, &mut history)?;
+        for (h, x) in history.iter_mut().flatten().zip(phi.iter().flatten()) {
+            *h = (8. * *h - 5. * x) / 3.;
         }
+        step(4 * i + 4, 3. * count as f64 * f0, &history, &mut phi)?;
     }
-    // phi stores columns. Transposition preserves the spectrum.
-    let matrix: Vec<Vec<_>> = phi
-        .into_iter()
-        .map(|col| col.into_iter().map(|x| Z::new(x, 0.)).collect())
+    // Keep the original column-oriented input to the autonomous eigensolver.
+    let matrix: Vec<Vec<_>> = (0..n)
+        .map(|j| phi.iter().map(|row| Z::new(row[j], 0.)).collect())
         .collect();
     if matrix.iter().flatten().any(|z| !z.is_finite()) {
         return Err(error("non-finite autonomous Floquet monodromy"));

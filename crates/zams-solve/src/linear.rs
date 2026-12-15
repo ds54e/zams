@@ -1,7 +1,8 @@
 //! Sparse assembly, pivoted direct solves and bordered block elimination.
 use crate::sparse_lu::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::{error, Result};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -208,6 +209,62 @@ impl Matrix {
         self.residual_check(x, b, None, |_, v| v).eta
     }
 
+    // Certify only the no-refinement case. An inconclusive bound must go
+    // through the original compensated check before making any decision.
+    fn dense_residual_passes(&self, x: &[f64], b: &[f64]) -> bool {
+        let mut scaled_residual = 0_f64;
+        let mut scaled_rhs = 0_f64;
+        for (i, row) in self.rows().enumerate() {
+            let mut sum = b[i];
+            let mut scale = sum.abs();
+            let mut max = 0_u64;
+            for &(j, a) in row {
+                // Match the high part of the compensated recurrence exactly,
+                // including products with stored signed zeros.
+                let term = -a * x[j];
+                sum += term;
+                scale += term.abs();
+                max = max.max(a.abs().to_bits());
+            }
+            // Leave room for all intermediate subtractions in two_sum.
+            if !(0.0..=f64::MAX / 4.).contains(&scale) || row.len() > DENSE_MAX {
+                return false;
+            }
+            if scale == 0. {
+                // Every rounded term was zero. Its FMA remainder also
+                // rounds to zero, even for a product halfway to minsub.
+                continue;
+            }
+
+            // By monotonicity, scale bounds every rounded partial sum and
+            // product in magnitude. Each two_sum low part and rounded FMA
+            // remainder is at most eps * max(scale, MIN_POSITIVE), with a
+            // floor of one subnormal ulp. The factor 4 covers both errors
+            // and rounding their sums into the tail (at most 32 terms).
+            let factor = 4. * row.len() as f64 * f64::EPSILON;
+            let tail = (factor * scale.max(f64::MIN_POSITIVE)).next_up();
+            let upper = (sum.abs() + tail).next_up();
+            if upper > (REFINEMENT_GATE * scale).next_down() {
+                return false;
+            }
+            // Use the same monotone scaling and the same global RHS maximum
+            // as ResidualCheck, including division for extreme exponents.
+            let scaling = RowScale::new(row_divisor(f64::from_bits(max)));
+            scaled_residual = scaled_residual.max(scaling.apply(upper));
+            scaled_rhs = scaled_rhs.max(scaling.apply(b[i].abs()));
+        }
+        if !scaled_rhs.is_finite() || !scaled_residual.is_finite() {
+            return false;
+        }
+        // Apply outward rounding once to each maximum. Even a binary shift
+        // can round in the subnormal range. Only an actually homogeneous
+        // RHS can safely take the zero-denominator shortcut here.
+        if scaled_rhs == 0. {
+            return b.iter().all(|&rhs| rhs == 0.);
+        }
+        scaled_residual.next_up() <= (RELATIVE_LIMIT * scaled_rhs.next_down()).next_down()
+    }
+
     // With a residual buffer, accumulate b-Ax with error-free product and sum
     // residuals. The callback allows checking CSC updates against live values.
     fn residual_check(
@@ -277,6 +334,13 @@ pub(crate) fn schur_warning_threshold(n: usize) -> f64 {
     (2. * rank_threshold(n)).max(f64::EPSILON.sqrt())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RankPolicy {
+    Strict,
+    // The nonlinear solver independently checks KCL at the accepted state.
+    NonlinearNewton,
+}
+
 pub(crate) const RELATIVE_LIMIT: f64 = 1e-2;
 pub(crate) const BACKWARD_LIMIT: f64 = 1e-10;
 
@@ -289,12 +353,12 @@ impl ResidualCheck {
         if scale > 0. {
             self.eta = self.eta.max(r.abs() / scale);
         }
-        let d = row_divisor(max);
+        let scaling = RowScale::new(row_divisor(max));
         // An ordinary dot product may round the entire residual away. If
         // its error bound matters, repeat with compensation before deciding.
         let bound = rounded_ops as f64 * f64::EPSILON * scale;
-        self.scaled_residual = self.scaled_residual.max((r.abs() + bound) / d);
-        self.scaled_rhs = self.scaled_rhs.max(b.abs() / d);
+        self.scaled_residual = self.scaled_residual.max(scaling.apply(r.abs() + bound));
+        self.scaled_rhs = self.scaled_rhs.max(scaling.apply(b.abs()));
     }
 
     fn merge(self, other: Self) -> Self {
@@ -546,8 +610,18 @@ fn restore_island(a: &Matrix, b: &[f64], x: &mut [f64], island: &[usize]) -> boo
 
 #[cold]
 fn verify_live(live: &Matrix, b: &[f64], x: &mut [f64]) -> Result<f64> {
+    verify_live_with_policy(live, b, x, RankPolicy::Strict)
+}
+
+#[cold]
+fn verify_live_with_policy(
+    live: &Matrix,
+    b: &[f64],
+    x: &mut [f64],
+    policy: RankPolicy,
+) -> Result<f64> {
     let refs = restore_reference(live, b, x);
-    check_reference(live, b, x, &mut vec![0.; live.dim()], &refs, false)
+    check_reference(live, b, x, &mut vec![0.; live.dim()], &refs, false, policy)
 }
 
 // A large global condition estimate is only a warning. Verify the actual
@@ -570,7 +644,15 @@ pub(crate) fn verify_dc_adjoint(
     }
     let refs = restore_reference(&transpose, selector, lambda);
     let mut residual = vec![0.; a.dim()];
-    check_reference(&transpose, selector, lambda, &mut residual, &refs, true)?;
+    check_reference(
+        &transpose,
+        selector,
+        lambda,
+        &mut residual,
+        &refs,
+        true,
+        RankPolicy::Strict,
+    )?;
     Ok(())
 }
 
@@ -584,15 +666,16 @@ pub(crate) fn verify_refined(
     x: &mut [f64],
     r: &mut [f64],
     alternate: Option<Vec<f64>>,
+    policy: RankPolicy,
     solve: impl FnOnce(&[f64]) -> Result<Vec<f64>>,
 ) -> Result<f64> {
     let refs = restore_reference(live, b, x);
-    let err = match check_reference(live, b, x, r, &refs, false) {
+    let err = match check_reference(live, b, x, r, &refs, false, policy) {
         Ok(eta) => return Ok(eta),
         Err(err) => err,
     };
     if let Some(mut candidate) = alternate {
-        if let Ok(eta) = verify_live(live, b, &mut candidate) {
+        if let Ok(eta) = verify_live_with_policy(live, b, &mut candidate, policy) {
             x.copy_from_slice(&candidate);
             return Ok(eta);
         }
@@ -622,7 +705,7 @@ pub(crate) fn verify_refined(
     for (delta, &old) in trial.iter_mut().zip(x.iter()) {
         *delta += old;
     }
-    if let Ok(eta) = verify_live(live, b, &mut trial) {
+    if let Ok(eta) = verify_live_with_policy(live, b, &mut trial, policy) {
         x.copy_from_slice(&trial);
         return Ok(eta);
     }
@@ -654,7 +737,7 @@ pub(crate) fn verify_refined(
             }
         }
     }
-    let eta = verify_live(live, b, &mut trial).map_err(|_| err)?;
+    let eta = verify_live_with_policy(live, b, &mut trial, policy).map_err(|_| err)?;
     x.copy_from_slice(&trial);
     Ok(eta)
 }
@@ -667,6 +750,7 @@ fn check_reference(
     r: &mut [f64],
     referenced: &[Reference],
     require_rank: bool,
+    policy: RankPolicy,
 ) -> Result<f64> {
     let check = live.residual_check(x, b, Some(r), |_, v| v);
     if !check.eta.is_finite() || x.iter().any(|v| !v.is_finite()) {
@@ -696,11 +780,16 @@ fn check_reference(
             }
         }
     }
-    crate::sparse_lu::verify_blocks(live, b, x, r, referenced, require_rank)?;
+    crate::sparse_lu::verify_blocks(live, b, x, r, referenced, require_rank, policy)?;
     Ok(check.eta)
 }
 
-fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Result<Vec<f64>> {
+fn fresh_solve(
+    a: &Matrix,
+    b: &[f64],
+    policy: RankPolicy,
+    value: impl Fn(usize, f64) -> f64,
+) -> Result<Vec<f64>> {
     let live = live_matrix(a, &value);
     let mut lu = Lu::sparse(&live, 1)?;
     // Some compact-model currents decay into the subnormal range. Lift
@@ -739,16 +828,22 @@ fn fresh_solve(a: &Matrix, b: &[f64], value: impl Fn(usize, f64) -> f64) -> Resu
     }
     // Undoing the lift can lose significant bits. Validate the actual
     // correction that the caller will add, including subnormal rounding.
-    verify_refined(&live, b, &mut x, &mut scratch.residual, alternate, |r| {
-        solve(r, scratch.candidate)
-    })?;
+    verify_refined(
+        &live,
+        b,
+        &mut x,
+        &mut scratch.residual,
+        alternate,
+        policy,
+        |r| solve(r, scratch.candidate),
+    )?;
     Ok(x)
 }
 
 const REFINEMENT_GATE: f64 = 1e-13;
 
 // Lazily allocated only for stamps that need compensated refinement.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Refinement {
     residual: Vec<f64>,
     candidate: Vec<f64>,
@@ -846,6 +941,32 @@ pub(crate) fn row_divisor(max: f64) -> f64 {
     })
 }
 
+// A positive power of two and its reciprocal must both be normal.
+// In particular, exponent 2046 would encode the reciprocal as zero.
+enum RowScale {
+    Multiply(f64),
+    Divide(f64),
+}
+
+impl RowScale {
+    fn new(divisor: f64) -> Self {
+        let bits = divisor.to_bits();
+        let exp = bits >> 52;
+        if (1..=2045).contains(&exp) && bits == exp << 52 {
+            Self::Multiply(f64::from_bits((2046 - exp) << 52))
+        } else {
+            Self::Divide(divisor)
+        }
+    }
+
+    fn apply(&self, value: f64) -> f64 {
+        match *self {
+            Self::Multiply(reciprocal) => value * reciprocal,
+            Self::Divide(divisor) => value / divisor,
+        }
+    }
+}
+
 const DENSE_PIVOT_TOL: f64 = 1e-3;
 
 enum DenseOrder {
@@ -869,6 +990,20 @@ thread_local! {
     pub(crate) static DENSE_FACTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// A new bias or block must search for pivots from scratch. Only the
+// allocations of the previous direct dense solve can cross that boundary.
+#[derive(Debug, Default)]
+pub(crate) struct DenseScratch(Option<Dense>);
+
+impl DenseScratch {
+    pub(crate) fn recycle(&mut self, factor: Factorization) {
+        if let Factors::Direct(Lu::Dense(dense)) = factor.factors {
+            self.0 = Some(dense);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct Dense {
     rcond: f64,
     repivoted: bool,
@@ -876,43 +1011,38 @@ struct Dense {
     lu: Vec<f64>,
     piv: Vec<usize>,
     row_divisors: Vec<f64>,
+    refinement: Refinement,
 }
 impl Dense {
+    #[cfg(test)]
     fn factor(a: &Matrix, scaled_pivots: bool) -> Result<Self> {
-        Self::factor_ordered(a, DenseOrder::new(scaled_pivots))
+        Self::default().factor_ordered(a, DenseOrder::new(scaled_pivots))
     }
 
-    fn factor_ordered(a: &Matrix, order: DenseOrder) -> Result<Self> {
+    fn factor_ordered(mut self, a: &Matrix, order: DenseOrder) -> Result<Self> {
         #[cfg(test)]
         DENSE_FACTORS.set(DENSE_FACTORS.get() + 1);
-        let n = a.dim();
-        let mut factors = Self {
-            rcond: 0.,
-            repivoted: false,
-            n,
-            lu: vec![0.; n * n],
-            piv: (0..n).collect(),
-            row_divisors: Vec::with_capacity(n),
-        };
-        factors.numeric(a, order, None)?;
-        Ok(factors)
+        self.numeric(a, order, None)?;
+        Ok(self)
     }
 
     fn refactor(&mut self, a: &Matrix, order: DenseOrder) -> Result<()> {
         let mut rows = [0; DENSE_MAX];
         rows[..self.n].copy_from_slice(&self.piv);
-        self.lu.fill(0.);
-        for (i, p) in self.piv.iter_mut().enumerate() {
-            *p = i;
-        }
-        self.row_divisors.clear();
-        self.repivoted = false;
         self.numeric(a, order, Some(&rows[..self.n]))
     }
 
     fn numeric(&mut self, a: &Matrix, order: DenseOrder, locked: Option<&[usize]>) -> Result<()> {
-        let n = self.n;
+        let n = a.dim();
+        self.n = n;
+        self.repivoted = false;
         let (lu, piv, row_divisors) = (&mut self.lu, &mut self.piv, &mut self.row_divisors);
+        lu.clear();
+        lu.resize(n * n, 0.);
+        piv.clear();
+        piv.extend(0..n);
+        row_divisors.clear();
+        row_divisors.reserve(n);
         let mut column_max = [0_f64; DENSE_MAX];
         let mut column_sum = [0_f64; DENSE_MAX];
         for (i, r) in a.rows().enumerate() {
@@ -920,8 +1050,9 @@ impl Dense {
             pivot(max)?;
             let divisor = row_divisor(max);
             row_divisors.push(divisor);
+            let scaling = RowScale::new(divisor);
             for &(j, v) in r {
-                let scaled = v / divisor;
+                let scaled = scaling.apply(v);
                 lu[i * n + j] = scaled;
                 column_max[j] = column_max[j].max(scaled.abs());
                 column_sum[j] += scaled.abs();
@@ -1001,10 +1132,11 @@ impl Dense {
         // A roundoff pivot can clear the local column test. Estimate the
         // condition of B = D⁻¹ A in a bounded number of triangular solves.
         let norm = column_sum[..n].iter().copied().fold(0., f64::max);
-        let inverse =
-            crate::sparse_lu::inverse_norm_1(&mut [0.; DENSE_MAX][..n], |probe, transpose| {
-                self.solve_scaled(probe, transpose)
-            });
+        // Reuse the column buffers for the probe and permutation scratch.
+        // Each solve writes its scratch entries before reading them.
+        let inverse = crate::sparse_lu::inverse_norm_1(&mut column_sum[..n], |probe, transpose| {
+            self.solve_scaled(probe, transpose, &mut column_max[..n])
+        });
         self.rcond = (norm * inverse).recip();
         if n != 0 && self.rcond <= n as f64 * f64::EPSILON {
             return Err(error("ill-conditioned dense matrix"));
@@ -1013,15 +1145,18 @@ impl Dense {
     }
     fn solve_into(&self, b: &[f64], mut x: Vec<f64>) -> Vec<f64> {
         x.clear();
-        x.extend(self.piv.iter().map(|&i| b[i] / self.row_divisors[i]));
+        x.extend(
+            self.piv
+                .iter()
+                .map(|&i| RowScale::new(self.row_divisors[i]).apply(b[i])),
+        );
         self.triangular_solve(&mut x);
         x
     }
 
     // PB = LU. Apply B⁻¹ or B⁻ᵀ without scaling an already scaled probe.
-    fn solve_scaled(&self, x: &mut [f64], transpose: bool) {
+    fn solve_scaled(&self, x: &mut [f64], transpose: bool, work: &mut [f64]) {
         let n = self.n;
-        let mut work = [0.; DENSE_MAX];
         if transpose {
             for i in 0..n {
                 let mut v = x[i];
@@ -1037,7 +1172,7 @@ impl Dense {
                 x[self.piv[i]] = work[i];
             }
         } else {
-            work[..n].copy_from_slice(x);
+            work.copy_from_slice(x);
             for (v, &i) in x.iter_mut().zip(&self.piv) {
                 *v = work[i];
             }
@@ -1421,7 +1556,7 @@ impl SparseFactor {
         workers: usize,
     ) -> Result<Vec<f64>> {
         let mut x = Vec::new();
-        self.solve_csc_into(a, csc, b, workers, &mut x)?;
+        self.solve_csc_into(a, csc, b, workers, &mut x, RankPolicy::Strict)?;
         Ok(x)
     }
 
@@ -1434,6 +1569,7 @@ impl SparseFactor {
         b: &[f64],
         workers: usize,
         x: &mut Vec<f64>,
+        policy: RankPolicy,
     ) -> Result<()> {
         x.resize(b.len(), 0.);
         // The caller keeps the CSC stamp fixed until the next numeric
@@ -1521,9 +1657,10 @@ impl SparseFactor {
                 x,
                 &mut self.refinement.residual,
                 alternate,
+                policy,
                 |r| solve(r, std::mem::take(&mut self.refinement.candidate)),
             ) {
-                *x = fresh_solve(a, b, value).map_err(|_| e)?;
+                *x = fresh_solve(a, b, policy, value).map_err(|_| e)?;
             }
         }
         Ok(())
@@ -1692,13 +1829,23 @@ impl Lu {
     }
 
     fn new(a: &Matrix, sparse: bool) -> Result<Self> {
-        Self::with_workers(a, sparse, 1, true)
+        Self::with_workers(a, sparse, 1, true, &mut DenseScratch::default())
     }
-    fn with_workers(a: &Matrix, sparse: bool, workers: usize, scaled_pivots: bool) -> Result<Self> {
+    fn with_workers(
+        a: &Matrix,
+        sparse: bool,
+        workers: usize,
+        scaled_pivots: bool,
+        scratch: &mut DenseScratch,
+    ) -> Result<Self> {
         if a.dim() <= DENSE_MAX && !sparse {
             // Poor row-scaled conditioning alone does not imply rank loss.
             // Retry with independent row/column matching and BTF ordering.
-            Dense::factor(a, scaled_pivots)
+            scratch
+                .0
+                .take()
+                .unwrap_or_default()
+                .factor_ordered(a, DenseOrder::new(scaled_pivots))
                 .map(Self::Dense)
                 .or_else(|_| Self::sparse(a, workers))
         } else if let Some(star) = DirectStar::factor(a) {
@@ -1719,9 +1866,9 @@ impl Lu {
         match self {
             Self::Dense(f) => {
                 for (v, &divisor) in x.iter_mut().zip(&f.row_divisors) {
-                    *v /= divisor;
+                    *v = RowScale::new(divisor).apply(*v);
                 }
-                f.solve_scaled(x, false);
+                f.solve_scaled(x, false, &mut [0.; DENSE_MAX][..f.n]);
             }
             Self::Star(f) => f.solve_in_place(x),
             Self::Sparse(f) => f.backend.solve(x, &mut f.work),
@@ -1988,8 +2135,23 @@ impl Factorization {
     pub(crate) fn with_pivoting(
         a: &Matrix,
         backend: &Backend,
+        workers: usize,
+        scaled_pivots: bool,
+    ) -> Result<Self> {
+        Self::with_dense_scratch(
+            a,
+            backend,
+            workers,
+            scaled_pivots,
+            &mut DenseScratch::default(),
+        )
+    }
+    pub(crate) fn with_dense_scratch(
+        a: &Matrix,
+        backend: &Backend,
         mut workers: usize,
         scaled_pivots: bool,
+        scratch: &mut DenseScratch,
     ) -> Result<Self> {
         let mut m = Metrics {
             structural_nnz: a.nnz(),
@@ -2046,6 +2208,7 @@ impl Factorization {
                     matches!(backend, Backend::Sparse),
                     workers,
                     scaled_pivots,
+                    scratch,
                 )?;
                 m.sparse_fallback = matches!(backend, Backend::Auto)
                     && a.dim() <= DENSE_MAX
@@ -2122,6 +2285,14 @@ impl Factorization {
 
     pub(crate) fn is_dense(&self) -> bool {
         matches!(self.factors, Factors::Direct(Lu::Dense(_)))
+    }
+
+    fn refinement(&mut self) -> Option<&mut Refinement> {
+        match &mut self.factors {
+            Factors::Direct(Lu::Dense(f)) => Some(&mut f.refinement),
+            Factors::Direct(Lu::Sparse(f)) => Some(&mut f.refinement),
+            _ => None,
+        }
     }
 
     pub(crate) fn sparse_numeric(&mut self) -> Option<&mut SparseFactor> {
@@ -2499,15 +2670,35 @@ impl Factorization {
         }
     }
     pub(crate) fn solve(&mut self, a: &Matrix, b: &[f64]) -> Result<(Vec<f64>, Metrics)> {
-        self.solve_into(a, b, Vec::new())
+        self.solve_with_policy(a, b, RankPolicy::Strict)
     }
+
+    pub(crate) fn solve_with_policy(
+        &mut self,
+        a: &Matrix,
+        b: &[f64],
+        policy: RankPolicy,
+    ) -> Result<(Vec<f64>, Metrics)> {
+        self.solve_into_with_policy(a, b, Vec::new(), policy)
+    }
+
     pub(crate) fn solve_into(
         &mut self,
         a: &Matrix,
         b: &[f64],
         buffer: Vec<f64>,
     ) -> Result<(Vec<f64>, Metrics)> {
-        match self.solve_checked_into(a, b, buffer) {
+        self.solve_into_with_policy(a, b, buffer, RankPolicy::Strict)
+    }
+
+    pub(crate) fn solve_into_with_policy(
+        &mut self,
+        a: &Matrix,
+        b: &[f64],
+        buffer: Vec<f64>,
+        policy: RankPolicy,
+    ) -> Result<(Vec<f64>, Metrics)> {
+        match self.solve_checked_with_policy(a, b, buffer, policy) {
             // Dense pivoting can contaminate a homogeneous MNA block with
             // roundoff from the driven ports. Retry with block-triangular LU.
             Err(_) if !matches!(self.factors, Factors::Direct(Lu::Sparse(_))) => {
@@ -2518,7 +2709,7 @@ impl Factorization {
                 }
                 self.metrics.sparse_fallback = true;
                 self.factors = Factors::Direct(lu);
-                self.solve_checked(a, b)
+                self.solve_checked_with_policy(a, b, Vec::new(), policy)
             }
             result => result,
         }
@@ -2531,7 +2722,11 @@ impl Factorization {
         if !matches!(&self.factors, Factors::Direct(Lu::Dense(f)) if f.repivoted) {
             return None;
         }
-        let lu = Lu::Dense(Dense::factor_ordered(a, DenseOrder::BridgeReplay).ok()?);
+        let lu = Lu::Dense(
+            Dense::default()
+                .factor_ordered(a, DenseOrder::BridgeReplay)
+                .ok()?,
+        );
         Some(Self {
             metrics: Metrics {
                 factor_nnz: lu.nnz(),
@@ -2542,6 +2737,7 @@ impl Factorization {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn solve_checked(&mut self, a: &Matrix, b: &[f64]) -> Result<(Vec<f64>, Metrics)> {
         self.solve_checked_into(a, b, Vec::new())
     }
@@ -2552,13 +2748,29 @@ impl Factorization {
         b: &[f64],
         buffer: Vec<f64>,
     ) -> Result<(Vec<f64>, Metrics)> {
+        self.solve_checked_with_policy(a, b, buffer, RankPolicy::Strict)
+    }
+
+    pub(crate) fn solve_checked_with_policy(
+        &mut self,
+        a: &Matrix,
+        b: &[f64],
+        buffer: Vec<f64>,
+        policy: RankPolicy,
+    ) -> Result<(Vec<f64>, Metrics)> {
+        self.solve_checked_impl::<true>(a, b, buffer, policy)
+    }
+
+    fn solve_checked_impl<const PRESCREEN: bool>(
+        &mut self,
+        a: &Matrix,
+        b: &[f64],
+        buffer: Vec<f64>,
+        policy: RankPolicy,
+    ) -> Result<(Vec<f64>, Metrics)> {
         let start = Instant::now();
         let mut x = self.apply_into(a, b, buffer)?;
-        // Check dense solutions against the original stamp and RHS. A rounded
-        // dot product can hide the entire residual of a cancelling KCL row.
         let mut scratch = [0.; DENSE_MAX];
-        let mut residual =
-            a.residual_check(&x, b, self.is_dense().then_some(&mut scratch), |_, v| v);
         let n = a.dim();
         let (warning, weak_reference) = if let Some(f) = self.sparse_numeric() {
             f.row_warnings.expect("sparse apply checked this stamp")
@@ -2577,6 +2789,21 @@ impl Factorization {
                 };
             (rank, weak)
         };
+        let dense = self.is_dense();
+        if PRESCREEN
+            && dense
+            && !warning
+            && !weak_reference
+            && x.iter().all(|v| v.is_finite())
+            && a.dense_residual_passes(&x, b)
+        {
+            let mut m = self.metrics;
+            m.rail_solve = start.elapsed();
+            return Ok((x, m));
+        }
+        // Check dense solutions against the original stamp and RHS. A rounded
+        // dot product can hide the entire residual of a cancelling KCL row.
+        let mut residual = a.residual_check(&x, b, dense.then_some(&mut scratch), |_, v| v);
         // Schur cancellation can leave a small backward error but a
         // resolvable voltage offset. Try a compensated correction first.
         let refine = weak_reference
@@ -2587,12 +2814,13 @@ impl Factorization {
                 ));
         let mut alternate = None;
         let needs_refinement = residual.refine() || refine;
-        let mut refinement = Refinement::default();
-        if needs_refinement || warning {
-            if let Some(f) = self.sparse_numeric() {
-                refinement = std::mem::take(&mut f.refinement);
-            }
-        }
+        // Temporarily move the buffers out so correction solves can borrow
+        // the factor. Keep them across RHS changes and dense refactors.
+        let mut refinement = if needs_refinement || warning {
+            self.refinement().map(std::mem::take).unwrap_or_default()
+        } else {
+            Refinement::default()
+        };
         if needs_refinement {
             (residual, alternate) = refine_solution(
                 &mut x,
@@ -2602,33 +2830,39 @@ impl Factorization {
                 |r, buffer| self.apply_into(a, r, buffer),
             )?;
         }
-        if residual.score() > 1. || warning || weak_reference || x.iter().any(|v| !v.is_finite()) {
+        let verified = if residual.score() > 1.
+            || warning
+            || weak_reference
+            || x.iter().any(|v| !v.is_finite())
+        {
             refinement.residual.resize(b.len(), 0.);
-            let verified = verify_refined(
+            verify_refined(
                 &live_matrix(a, |_, v| v),
                 b,
                 &mut x,
                 &mut refinement.residual,
                 alternate,
+                policy,
                 |r| self.apply_into(a, r, std::mem::take(&mut refinement.candidate)),
-            );
-            if let Err(e) = verified {
-                if let Some(f) = self.sparse_numeric() {
-                    f.refinement = refinement;
-                    if let Ok(y) = fresh_solve(a, b, |_, v| v) {
-                        let mut metrics = self.metrics;
-                        metrics.sparse_fallback = true;
-                        metrics.rail_solve = start.elapsed();
-                        return Ok((y, metrics));
-                    }
-                }
-                return Err(e);
+            )
+        } else {
+            Ok(residual.eta)
+        };
+        if needs_refinement || warning {
+            if let Some(work) = self.refinement() {
+                *work = refinement;
             }
         }
-        if needs_refinement || warning {
-            if let Some(f) = self.sparse_numeric() {
-                f.refinement = refinement;
+        if let Err(e) = verified {
+            if self.sparse_numeric().is_some() {
+                if let Ok(y) = fresh_solve(a, b, policy, |_, v| v) {
+                    let mut metrics = self.metrics;
+                    metrics.sparse_fallback = true;
+                    metrics.rail_solve = start.elapsed();
+                    return Ok((y, metrics));
+                }
             }
+            return Err(e);
         }
         let mut m = self.metrics;
         m.rail_solve = start.elapsed();
@@ -2654,94 +2888,523 @@ pub(crate) fn constrained_state(
     constrained_solution(equations, 2 * n, 0..n, verify)
 }
 
+type ConstraintRow = (Vec<(usize, f64)>, f64, f64);
+type ConstraintPivot = (usize, usize, f64); // stable row ID, column, divisor
+
+// Back substitution must retain a resolved unit difference between
+// coefficients near 2^50, even when a slope is free.
+const ROUND_OFF: f64 = f64::EPSILON;
+const MARKOWITZ_ROW_TOL: f64 = 16. * ROUND_OFF;
+
+fn compact_constraints(
+    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    columns: usize,
+) -> (Vec<ConstraintRow>, Vec<Vec<usize>>) {
+    // Map iteration gives sorted rows. Structural zeros must not hide
+    // one-variable equations or enter the column index.
+    let mut col_rows = vec![Vec::new(); columns];
+    let mut rows = Vec::with_capacity(equations.len());
+    for (id, (row, b, floor)) in equations.into_iter().enumerate() {
+        let mut entries = Vec::with_capacity(row.len());
+        for (k, v) in row {
+            if v != 0. {
+                entries.push((k, v));
+                if k < columns {
+                    col_rows[k].push(id);
+                }
+            }
+        }
+        rows.push((entries, b, floor));
+    }
+    (rows, col_rows)
+}
+
 // The transposed startup projection also has free gauges. Only the
 // requested multipliers need to be unique in that system.
 pub(crate) fn constrained_solution(
-    mut equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
     columns: usize,
     required: std::ops::Range<usize>,
     verify: bool,
 ) -> Result<Vec<f64>> {
-    // Structural zeros must not hide one-variable equations.
-    for (row, _, _) in &mut equations {
-        row.retain(|_, v| *v != 0.);
+    if columns > 64 {
+        return constrained_solution_markowitz(equations, columns, required, verify);
     }
+    let (mut rows, mut col_rows) = compact_constraints(equations, columns);
     // Redundant nonlinear constraints need only agree at the root. Intermediate
     // Newton tangents can intersect different right-hand sides.
-    let original = verify.then(|| equations.clone());
-    // Allow one epsilon per cancelling term. A wider band can erase
-    // a resolved unit difference between coefficients near 2^50.
-    const ROUND_OFF: f64 = f64::EPSILON;
+    let original = verify.then(|| rows.clone());
+    // The index uses stable row IDs. Pivot ties follow the last slot in
+    // the current permutation, including all preceding pivot swaps.
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    let mut pos = order.clone();
+    let mut seen_stamp = vec![0_u32; rows.len()];
+    let mut stamp = 0_u32;
+    let mut scratch = Vec::new();
     let mut pivots = vec![];
     let mut free = vec![Vec::<(usize, f64)>::new(); columns];
     for (j, dependencies) in free.iter_mut().enumerate() {
         let start = pivots.len();
-        let p = equations[start..]
+        // Cancellation leaves stale IDs, and reinsertion can duplicate them.
+        // All earlier columns have been eliminated from every active row.
+        // Reserve zero for unseen rows, including after a stamp reset.
+        if stamp == u32::MAX {
+            seen_stamp.fill(0);
+            stamp = 0;
+        }
+        stamp += 1;
+        let mut incident = std::mem::take(&mut col_rows[j]);
+        incident.retain(|&id| {
+            if pos[id] < start || seen_stamp[id] == stamp {
+                return false;
+            }
+            seen_stamp[id] = stamp;
+            rows[id].0.first().is_some_and(|&(c, _)| c == j)
+        });
+        let candidate = incident
             .iter()
-            .enumerate()
-            .filter_map(|(i, (r, _, _))| {
+            .map(|&id| {
                 // A one-variable constraint fixes this state exactly. Pivot
                 // it before a larger KCL coefficient, or back substitution
                 // can recover a zero charge by cancelling noisy currents.
-                r.get(&j).map(|v| (start + i, r.len() == 1, v.abs()))
+                let r = &rows[id].0;
+                (id, r.len() == 1, r[0].1.abs())
             })
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
-        let Some((p, _, _)) = p else {
+            .max_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| pos[a.0].cmp(&pos[b.0]))
+            });
+        let Some((pivot_id, _, _)) = candidate else {
             dependencies.push((j, 1.));
             continue;
         };
-        equations.swap(start, p);
-        let (head, rest) = equations.split_at_mut(start + 1);
-        let (r, b, _) = &head[start];
-        let d = r[&j];
+        let p = pos[pivot_id];
+        pos.swap(order[start], pivot_id);
+        order.swap(start, p);
+        let (r, b, floor) = std::mem::take(&mut rows[pivot_id]);
+        let d = r[0].1;
         pivot(d)?;
-        for (other, rhs, _) in rest {
-            if let Some(v) = other.remove(&j) {
-                let m = v / d;
-                *rhs -= m * b;
-                for (&k, &a) in r.range(j + 1..) {
-                    let old = other.get(&k).copied().unwrap_or(0.);
-                    let z = old - m * a;
-                    if z.abs() <= 2. * ROUND_OFF * old.abs() {
-                        other.remove(&k);
-                    } else {
-                        other.insert(k, z);
-                    }
+        for id in incident {
+            if id == pivot_id {
+                continue;
+            }
+            let (other, rhs, _) = &mut rows[id];
+            let v = other[0].1;
+            let m = v / d;
+            *rhs -= m * b;
+            // Copy untouched entries verbatim. Only pivot columns take
+            // part in the subtraction, with +0 as the old value for fill.
+            scratch.clear();
+            let mut tail = other[1..].iter().copied().peekable();
+            for &(k, a) in &r[1..] {
+                while let Some(entry) = tail.next_if(|&(c, _)| c < k) {
+                    scratch.push(entry);
+                }
+                let previous = tail.next_if(|&(c, _)| c == k);
+                let old = previous.map_or(0., |(_, v)| v);
+                let z = old - m * a;
+                if z.abs() <= 2. * ROUND_OFF * old.abs() {
+                    continue;
+                }
+                scratch.push((k, z));
+                if previous.is_none() && k < columns {
+                    col_rows[k].push(id);
+                }
+            }
+            scratch.extend(tail);
+            std::mem::swap(other, &mut scratch);
+        }
+        rows[pivot_id] = (r, b, floor);
+        pivots.push((pivot_id, j, d));
+    }
+    constraint_back_substitution(&rows, &pivots, free, required, original)
+}
+
+type DegreeHeap = BinaryHeap<Reverse<(usize, usize)>>;
+
+// Entries can become current again after fill or cancellation. Equal keys
+// pop consecutively, so keep just one copy of each of the six minima.
+fn minimum_degrees(
+    heap: &mut DegreeHeap,
+    current: impl Fn(usize, usize) -> bool,
+) -> impl Iterator<Item = usize> {
+    let mut minima = [Reverse((0, 0)); 6];
+    let mut count = 0;
+    while count < minima.len() {
+        let Some(key @ Reverse((degree, id))) = heap.pop() else {
+            break;
+        };
+        if current(degree, id) && (count == 0 || minima[count - 1] != key) {
+            minima[count] = key;
+            count += 1;
+        }
+    }
+    heap.extend(&minima[..count]);
+    minima.into_iter().take(count).map(|Reverse((_, id))| id)
+}
+
+struct Markowitz {
+    active_row: Vec<bool>,
+    active_col: Vec<bool>,
+    // Incidence lists may contain stale or repeated IDs. Degrees count
+    // exactly the live entries, independently of those lists.
+    col_rows: Vec<Vec<usize>>,
+    col_deg: Vec<usize>,
+    row_max: Vec<f64>,
+    init_row_max: Vec<f64>,
+    singletons_row: Vec<usize>,
+    singletons_col: Vec<usize>,
+    row_heap: DegreeHeap,
+    col_heap: DegreeHeap,
+}
+
+impl Markowitz {
+    fn new(rows: &[ConstraintRow], col_rows: Vec<Vec<usize>>) -> Self {
+        let mut state = Self {
+            active_row: vec![false; rows.len()],
+            active_col: vec![true; col_rows.len()],
+            col_deg: col_rows.iter().map(Vec::len).collect(),
+            col_rows,
+            row_max: vec![0.; rows.len()],
+            init_row_max: Vec::new(),
+            singletons_row: Vec::new(),
+            singletons_col: Vec::new(),
+            row_heap: DegreeHeap::new(),
+            col_heap: DegreeHeap::new(),
+        };
+        for (id, (row, _, _)) in rows.iter().enumerate() {
+            state.update_row(id, row);
+        }
+        state.init_row_max = state.row_max.clone();
+        for j in 0..state.col_deg.len() {
+            state.update_column(j);
+        }
+        state
+    }
+
+    fn update_row(&mut self, id: usize, row: &[(usize, f64)]) {
+        self.active_row[id] = !row.is_empty();
+        if row.is_empty() {
+            return;
+        }
+        if row.len() == 1 {
+            self.singletons_row.push(id);
+        }
+        // Cache this for column searches through high-degree hub rows.
+        let max = row.iter().fold(0_f64, |m, &(_, v)| m.max(v.abs()));
+        if max < self.row_max[id] {
+            // A previously rejected leaf can now meet the threshold.
+            for &(k, v) in row {
+                if self.col_deg[k] == 1 && v.abs() >= 0.1 * max {
+                    self.singletons_col.push(k);
                 }
             }
         }
-        pivots.push(j);
+        self.row_max[id] = max;
+        self.row_heap.push(Reverse((row.len(), id)));
     }
-    let mut x = vec![0.; columns];
+
+    fn update_column(&mut self, j: usize) {
+        let degree = self.col_deg[j];
+        if degree == 1 {
+            self.singletons_col.push(j);
+        }
+        if degree > 0 {
+            self.col_heap.push(Reverse((degree, j)));
+        }
+    }
+
+    fn entry(&self, rows: &[ConstraintRow], id: usize, j: usize) -> Option<f64> {
+        if !self.active_row[id] {
+            return None;
+        }
+        let row = &rows[id].0;
+        let i = row.binary_search_by_key(&j, |p| p.0).ok()?;
+        Some(row[i].1)
+    }
+
+    fn deactivate_row(&mut self, id: usize, row: &[(usize, f64)]) {
+        self.active_row[id] = false;
+        for &(j, _) in row {
+            self.col_deg[j] -= 1;
+            if self.active_col[j] {
+                self.update_column(j);
+            }
+        }
+    }
+
+    fn select(&mut self, rows: &[ConstraintRow]) -> Option<ConstraintPivot> {
+        while let Some(pivot @ (id, _, d)) = self.candidate(rows) {
+            // A large pivot relative to the remaining row can still be
+            // just the rounding error of a dependent equation.
+            if !d.is_finite()
+                || !self.init_row_max[id].is_finite()
+                || self.row_max[id] > MARKOWITZ_ROW_TOL * self.init_row_max[id]
+            {
+                return Some(pivot);
+            }
+            self.deactivate_row(id, &rows[id].0);
+        }
+        None
+    }
+
+    fn candidate(&mut self, rows: &[ConstraintRow]) -> Option<ConstraintPivot> {
+        // Fix single-variable constraints before KCL, even if the KCL
+        // coefficient is larger. Pop the last initial singleton first.
+        while let Some(id) = self.singletons_row.pop() {
+            if self.active_row[id] && rows[id].0.len() == 1 {
+                let (j, v) = rows[id].0[0];
+                if self.active_col[j] {
+                    return Some((id, j, v));
+                }
+            }
+        }
+        while let Some(j) = self.singletons_col.pop() {
+            if !self.active_col[j] || self.col_deg[j] != 1 {
+                continue;
+            }
+            for &id in &self.col_rows[j] {
+                if let Some(v) = self.entry(rows, id, j) {
+                    if v.abs() >= 0.1 * self.row_max[id] {
+                        return Some((id, j, v));
+                    }
+                    break;
+                }
+            }
+        }
+
+        let row_ids = minimum_degrees(&mut self.row_heap, |n, id| {
+            self.active_row[id] && rows[id].0.len() == n
+        });
+        let columns = minimum_degrees(&mut self.col_heap, |n, j| {
+            self.active_col[j] && self.col_deg[j] == n
+        });
+        let mut best = None;
+        let mut consider = |id: usize, j: usize, v: f64| {
+            let max = self.row_max[id];
+            if v.abs() >= 0.1 * max {
+                let score = (rows[id].0.len() - 1) * (self.col_deg[j] - 1);
+                let ratio = v.abs() / max;
+                if best.is_none_or(|(s, r, c, i, _)| {
+                    score
+                        .cmp(&s)
+                        .then_with(|| ratio.total_cmp(&r).reverse())
+                        .then_with(|| (j, id).cmp(&(c, i)))
+                        .is_lt()
+                }) {
+                    best = Some((score, ratio, j, id, v));
+                }
+            }
+        };
+        // Every entry of a live row belongs to a live column. In the
+        // opposite direction, always check the stale incidence lists.
+        for id in row_ids {
+            for &(j, v) in &rows[id].0 {
+                consider(id, j, v);
+            }
+        }
+        for j in columns {
+            for &id in &self.col_rows[j] {
+                if let Some(v) = self.entry(rows, id, j) {
+                    consider(id, j, v);
+                }
+            }
+        }
+        if let Some((_, _, j, id, v)) = best {
+            return Some((id, j, v));
+        }
+
+        // A finite nonempty row always offers its maximum. Keep the
+        // exhaustive fallback so invalid pivots still reach pivot().
+        let entries = rows
+            .iter()
+            .enumerate()
+            .filter(|(id, _)| self.active_row[*id])
+            .flat_map(|(id, (row, _, _))| row.iter().map(move |&(j, v)| (id, j, v)));
+        for threshold in [0.1, 1e-6] {
+            if let Some(p) = entries
+                .clone()
+                .find(|&(id, _, v)| v.abs() >= threshold * self.row_max[id])
+            {
+                return Some(p);
+            }
+        }
+        entries.max_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
+    }
+
+    fn eliminate(&mut self, rows: &mut [ConstraintRow]) -> Result<Vec<ConstraintPivot>> {
+        let mut pivots = Vec::new();
+        let mut scratch = Vec::new();
+        let mut seen_stamp = vec![0_u32; rows.len()];
+        let mut stamp = 0_u32;
+        while let Some((pivot_id, j, d)) = self.select(rows) {
+            pivot(d)?;
+            self.active_col[j] = false;
+            let (r, b, floor) = std::mem::take(&mut rows[pivot_id]);
+            self.deactivate_row(pivot_id, &r);
+            if stamp == u32::MAX {
+                seen_stamp.fill(0);
+                stamp = 0;
+            }
+            stamp += 1;
+            for id in std::mem::take(&mut self.col_rows[j]) {
+                if seen_stamp[id] == stamp {
+                    continue;
+                }
+                seen_stamp[id] = stamp;
+                let Some(v) = self.entry(rows, id, j) else {
+                    continue;
+                };
+                self.col_deg[j] -= 1;
+                let (other, rhs, _) = &mut rows[id];
+                let m = v / d;
+                *rhs -= m * b;
+                scratch.clear();
+                let mut tail = other.iter().copied().filter(|&(k, _)| k != j).peekable();
+                for &(k, a) in &r {
+                    if k == j {
+                        continue;
+                    }
+                    while let Some(entry) = tail.next_if(|&(c, _)| c < k) {
+                        scratch.push(entry);
+                    }
+                    let previous = tail.next_if(|&(c, _)| c == k);
+                    let old = previous.map_or(0., |(_, v)| v);
+                    let z = old - m * a;
+                    if z.abs() <= 2. * ROUND_OFF * old.abs() {
+                        if previous.is_some() {
+                            self.col_deg[k] -= 1;
+                            self.update_column(k);
+                        }
+                    } else {
+                        scratch.push((k, z));
+                        if previous.is_none() {
+                            self.col_deg[k] += 1;
+                            self.col_rows[k].push(id);
+                            self.update_column(k);
+                        }
+                    }
+                }
+                scratch.extend(tail);
+                std::mem::swap(other, &mut scratch);
+                // Alternating hub and leaf updates can otherwise leave a
+                // hub-sized allocation attached to every tiny pivot row.
+                if other.capacity() > 4 * other.len().max(16) {
+                    other.shrink_to_fit();
+                }
+                self.update_row(id, other);
+            }
+            debug_assert_eq!(self.col_deg[j], 0);
+            rows[pivot_id] = (r, b, floor);
+            pivots.push((pivot_id, j, d));
+        }
+        Ok(pivots)
+    }
+}
+
+fn constrained_solution_markowitz(
+    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    columns: usize,
+    required: std::ops::Range<usize>,
+    verify: bool,
+) -> Result<Vec<f64>> {
+    let (mut rows, col_rows) = compact_constraints(equations, columns);
+    if rows
+        .iter()
+        .any(|(row, _, _)| row.last().is_some_and(|&(k, _)| k >= columns))
+    {
+        return Err(error("constraint column out of bounds"));
+    }
+    let original = verify.then(|| rows.clone());
+    // A state coefficient can be smaller than the cancellation threshold
+    // in every equation that contains it (e.g. unit state, 2^50 slope).
+    // Change units for those columns before measuring row rank. Powers of
+    // two preserve the low bits that distinguish nearly equal slopes.
+    let mut divisors = vec![0_f64; columns];
+    for (row, _, _) in &rows {
+        let peak = row.iter().map(|&(_, v)| v.abs()).fold(0., f64::max);
+        for &(j, v) in row {
+            divisors[j] = divisors[j].max(v.abs() / peak);
+        }
+    }
+    for d in &mut divisors {
+        *d = if *d <= MARKOWITZ_ROW_TOL {
+            row_divisor(*d)
+        } else {
+            1.
+        };
+    }
+    let scaled = divisors.iter().any(|&d| d != 1.);
+    if scaled {
+        for (row, _, _) in &mut rows {
+            for (j, v) in row {
+                *v /= divisors[*j];
+            }
+        }
+    }
+    let mut state = Markowitz::new(&rows, col_rows);
+    let mut pivots = state.eliminate(&mut rows)?;
+    let mut free = vec![Vec::new(); columns];
+    for (k, &active) in state.active_col.iter().enumerate() {
+        if active {
+            free[k].push((k, 1.));
+        }
+    }
+    drop(state);
+    // Back-substitute and verify in the original units.
+    if scaled {
+        for (id, j, pivot) in &mut pivots {
+            *pivot *= divisors[*j];
+            for (k, v) in &mut rows[*id].0 {
+                *v *= divisors[*k];
+            }
+        }
+    }
+    constraint_back_substitution(&rows, &pivots, free, required, original)
+}
+
+fn constraint_back_substitution(
+    rows: &[ConstraintRow],
+    pivots: &[ConstraintPivot],
+    mut free: Vec<Vec<(usize, f64)>>,
+    required: std::ops::Range<usize>,
+    original: Option<Vec<ConstraintRow>>,
+) -> Result<Vec<f64>> {
+    let mut x = vec![0.; free.len()];
     // Track the coefficient of each free variable. A state may depend on
     // several slopes whose free parts cancel (e.g. the shared flux rate
     // of perfectly coupled windings), even though neither slope is unique.
-    for (i, &j) in pivots.iter().enumerate().rev() {
-        let (r, b, _) = &equations[i];
-        let mut coefficients = BTreeMap::new();
-        for (&k, &v) in r.range(j + 1..) {
-            for &(gauge, weight) in &free[k] {
-                let (sum, scale) = coefficients.entry(gauge).or_insert((0., 0.));
-                *sum -= v * weight;
-                *scale += (v * weight).abs();
+    for &(id, j, d) in pivots.iter().rev() {
+        let (r, b, _) = &rows[id];
+        // A Markowitz pivot may be anywhere in its sorted row.
+        let tail = r.iter().filter(|&&(k, _)| k != j);
+        if tail.clone().any(|&(k, _)| !free[k].is_empty()) {
+            let mut coefficients = BTreeMap::new();
+            for &(k, v) in tail.clone() {
+                for &(gauge, weight) in &free[k] {
+                    let (sum, scale) = coefficients.entry(gauge).or_insert((0., 0.));
+                    *sum -= v * weight;
+                    *scale += (v * weight).abs();
+                }
+            }
+            for (gauge, (sum, scale)) in coefficients {
+                if !scale.is_finite() {
+                    return Err(error("non-finite constraint coefficient"));
+                }
+                if sum.abs() > ROUND_OFF * scale {
+                    free[j].push((gauge, sum / d));
+                }
             }
         }
-        for (gauge, (sum, scale)) in coefficients {
-            if !scale.is_finite() {
-                return Err(error("non-finite constraint coefficient"));
-            }
-            if sum.abs() > ROUND_OFF * scale {
-                free[j].push((gauge, sum / r[&j]));
-            }
-        }
-        x[j] = (b - r.range(j + 1..).map(|(&k, v)| x[k] * v).sum::<f64>()) / r[&j];
+        x[j] = (b - tail.map(|&(k, v)| x[k] * v).sum::<f64>()) / d;
     }
     if free[required.clone()].iter().any(|f| !f.is_empty()) {
         return Err(error("underdetermined jump state"));
     }
     for (r, b, absolute_floor) in original.into_iter().flatten() {
-        let residual = r.iter().map(|(&i, v)| v * x[i]).sum::<f64>() - b;
-        let scale = b.abs() + r.iter().map(|(&i, v)| (v * x[i]).abs()).sum::<f64>();
+        let residual = r.iter().map(|&(i, v)| v * x[i]).sum::<f64>() - b;
+        let scale = b.abs() + r.iter().map(|&(i, v)| (v * x[i]).abs()).sum::<f64>();
         if !residual.is_finite() || residual.abs() > absolute_floor + 1e-10 * scale.max(1e-30) {
             return Err(error("incompatible charge and algebraic constraints"));
         }
@@ -2755,11 +3418,435 @@ pub(crate) fn constrained_solution(
 mod worker_tests {
     use super::*;
 
+    // Keep the original map-based solver as a bitwise reference.
+    fn reference_constrained_solution(
+        mut equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+        columns: usize,
+        required: std::ops::Range<usize>,
+        verify: bool,
+    ) -> Result<Vec<f64>> {
+        // Structural zeros must not hide one-variable equations.
+        for (row, _, _) in &mut equations {
+            row.retain(|_, v| *v != 0.);
+        }
+        // Redundant nonlinear constraints need only agree at the root. Intermediate
+        // Newton tangents can intersect different right-hand sides.
+        let original = verify.then(|| equations.clone());
+        // Allow one epsilon per cancelling term. A wider band can erase
+        // a resolved unit difference between coefficients near 2^50.
+        const ROUND_OFF: f64 = f64::EPSILON;
+        let mut pivots = vec![];
+        let mut free = vec![Vec::<(usize, f64)>::new(); columns];
+        for (j, dependencies) in free.iter_mut().enumerate() {
+            let start = pivots.len();
+            let p = equations[start..]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (r, _, _))| {
+                    // A one-variable constraint fixes this state exactly. Pivot
+                    // it before a larger KCL coefficient, or back substitution
+                    // can recover a zero charge by cancelling noisy currents.
+                    r.get(&j).map(|v| (start + i, r.len() == 1, v.abs()))
+                })
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+            let Some((p, _, _)) = p else {
+                dependencies.push((j, 1.));
+                continue;
+            };
+            equations.swap(start, p);
+            let (head, rest) = equations.split_at_mut(start + 1);
+            let (r, b, _) = &head[start];
+            let d = r[&j];
+            pivot(d)?;
+            for (other, rhs, _) in rest {
+                if let Some(v) = other.remove(&j) {
+                    let m = v / d;
+                    *rhs -= m * b;
+                    for (&k, &a) in r.range(j + 1..) {
+                        let old = other.get(&k).copied().unwrap_or(0.);
+                        let z = old - m * a;
+                        if z.abs() <= 2. * ROUND_OFF * old.abs() {
+                            other.remove(&k);
+                        } else {
+                            other.insert(k, z);
+                        }
+                    }
+                }
+            }
+            pivots.push(j);
+        }
+        let mut x = vec![0.; columns];
+        // Track the coefficient of each free variable. A state may depend on
+        // several slopes whose free parts cancel (e.g. the shared flux rate
+        // of perfectly coupled windings), even though neither slope is unique.
+        for (i, &j) in pivots.iter().enumerate().rev() {
+            let (r, b, _) = &equations[i];
+            let mut coefficients = BTreeMap::new();
+            for (&k, &v) in r.range(j + 1..) {
+                for &(gauge, weight) in &free[k] {
+                    let (sum, scale) = coefficients.entry(gauge).or_insert((0., 0.));
+                    *sum -= v * weight;
+                    *scale += (v * weight).abs();
+                }
+            }
+            for (gauge, (sum, scale)) in coefficients {
+                if !scale.is_finite() {
+                    return Err(error("non-finite constraint coefficient"));
+                }
+                if sum.abs() > ROUND_OFF * scale {
+                    free[j].push((gauge, sum / r[&j]));
+                }
+            }
+            x[j] = (b - r.range(j + 1..).map(|(&k, v)| x[k] * v).sum::<f64>()) / r[&j];
+        }
+        if free[required.clone()].iter().any(|f| !f.is_empty()) {
+            return Err(error("underdetermined jump state"));
+        }
+        for (r, b, absolute_floor) in original.into_iter().flatten() {
+            let residual = r.iter().map(|(&i, v)| v * x[i]).sum::<f64>() - b;
+            let scale = b.abs() + r.iter().map(|(&i, v)| (v * x[i]).abs()).sum::<f64>();
+            if !residual.is_finite() || residual.abs() > absolute_floor + 1e-10 * scale.max(1e-30) {
+                return Err(error("incompatible charge and algebraic constraints"));
+            }
+        }
+        x.copy_within(required.clone(), 0);
+        x.truncate(required.len());
+        Ok(x)
+    }
+
+    fn check_constraints(
+        equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+        columns: usize,
+        required: std::ops::Range<usize>,
+        verify: bool,
+    ) -> Result<Vec<f64>> {
+        let expected =
+            reference_constrained_solution(equations.clone(), columns, required.clone(), verify);
+        let bits = |x: Vec<f64>| x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        let markowitz =
+            || constrained_solution_markowitz(equations.clone(), columns, required.clone(), verify);
+        let first = markowitz();
+        assert_eq!(first.clone().map(bits), markowitz().map(bits));
+        match (&first, &expected) {
+            (Ok(x), Ok(reference)) => {
+                assert_eq!(x.len(), reference.len());
+                for (a, b) in x.iter().zip(reference) {
+                    assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+                }
+            }
+            _ => assert_eq!(first, expected),
+        }
+        let actual = constrained_solution(equations, columns, required, verify);
+        assert_eq!(actual.clone().map(bits), expected.map(bits));
+        actual
+    }
+
+    #[test]
+    fn constraint_pivots_preserve_singletons_signed_zero_and_slot_ties() -> Result<()> {
+        let equations = vec![
+            (BTreeMap::from([(0, 1e4), (1, -1.)]), 1., 0.),
+            (BTreeMap::from([(0, 1.), (1, -0.), (2, 0.)]), 1e-20, 0.),
+            (BTreeMap::from([(2, -2.)]), 0., 0.),
+        ];
+        for x in [
+            check_constraints(equations.clone(), 3, 0..3, true)?,
+            constrained_solution_markowitz(equations, 3, 0..3, true)?,
+        ] {
+            assert_eq!(x[0].to_bits(), 1e-20_f64.to_bits());
+            assert_eq!(x[2].to_bits(), (-0.0_f64).to_bits());
+        }
+
+        // The column 0 swap puts row 0 last. Pivoting row 1 instead
+        // would recover x[1] as 7 * 0.2 - 1, with different low bits.
+        let equations = vec![
+            (BTreeMap::from([(1, 1.), (2, 3.)]), 1., 0.),
+            (BTreeMap::from([(1, -1.), (2, 7.)]), 1., 0.),
+            (BTreeMap::from([(0, 1.)]), 4., 0.),
+        ];
+        for columns in [3, 64] {
+            let x = check_constraints(equations.clone(), columns, 1..3, true)?;
+            assert_eq!(x[0].to_bits(), (1.0_f64 - 3. * 0.2).to_bits());
+        }
+        let x = constrained_solution(equations.clone(), 65, 1..3, true)?;
+        assert_eq!(
+            x,
+            constrained_solution_markowitz(equations, 65, 1..3, true)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_fill_and_reinsertion_eliminate_each_row_once() -> Result<()> {
+        // In row 0, pivot 0 cancels column 2, then pivot 1 restores it
+        // and introduces column 3. The singleton pivot 2 must update row
+        // 0 only once, leaving the only remaining entry in column 3.
+        let equations = vec![
+            (BTreeMap::from([(0, 1.), (1, 1.), (2, 1.)]), 6., 0.),
+            (BTreeMap::from([(0, 2.), (2, 2.)]), 8., 0.),
+            (BTreeMap::from([(1, 2.), (2, 2.), (3, 2.)]), 18., 0.),
+            (BTreeMap::from([(2, 1.)]), 3., 0.),
+            // This cancellation leaves a stale entry for an empty row.
+            (BTreeMap::from([(0, 1.), (2, 1.)]), 4., 0.),
+        ];
+        for verify in [false, true] {
+            let x = check_constraints(equations.clone(), 4, 0..4, verify)?;
+            assert_eq!(x, [1., 2., 3., 4.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_markowitz_reinserts_cancelled_entry() -> Result<()> {
+        // With no initial singletons, the first two pivots cancel and
+        // reinsert (3, 2). The third pivot must visit row 3 exactly once.
+        let equations = vec![
+            (BTreeMap::from([(0, 1.), (2, 1.)]), 4., 0.),
+            (BTreeMap::from([(1, 1.), (2, 1.)]), 5., 0.),
+            (BTreeMap::from([(2, 1.), (3, 1.)]), 7., 0.),
+            (
+                BTreeMap::from([(0, 1.), (1, 1.), (2, 1.), (3, 1.)]),
+                10.,
+                0.,
+            ),
+        ];
+        let (mut rows, col_rows) = compact_constraints(equations.clone(), 4);
+        let mut state = Markowitz::new(&rows, col_rows);
+        let pivots = state.eliminate(&mut rows)?;
+        assert_eq!(&pivots[..3], &[(0, 0, 1.), (1, 1, 1.), (2, 2, 1.)]);
+        assert_eq!(state.col_deg, [0; 4]);
+        assert_eq!(
+            check_constraints(equations, 4, 0..4, true)?,
+            [1., 2., 3., 4.]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_markowitz_preserves_unit_differences_in_large_slopes() {
+        let m = 2_f64.powi(50);
+        // In both systems the unit difference leaves x dependent on a free slope.
+        for equations in [
+            vec![
+                (BTreeMap::from([(0, 8.), (1, m), (2, m + 1.)]), 8., 0.),
+                (BTreeMap::from([(1, m), (2, m)]), 0., 0.),
+            ],
+            vec![
+                (BTreeMap::from([(0, 1024.), (1, 1.), (2, m)]), 3., 0.),
+                (BTreeMap::from([(0, 2048.), (1, 1.), (2, m + 1.)]), 5., 0.),
+            ],
+        ] {
+            assert_eq!(
+                check_constraints(equations, 80, 0..1, true).unwrap_err(),
+                error("underdetermined jump state")
+            );
+        }
+    }
+
+    #[test]
+    fn constraint_markowitz_rejects_roundoff_pivot_in_dependent_block() {
+        let equations = [[3., -1., -2.], [4., -1., -3.], [3., -2., -1.]]
+            .into_iter()
+            .map(|row| (row.into_iter().enumerate().collect(), 0., 0.))
+            .collect();
+        // The common offset is free. Only the three block columns are required.
+        assert_eq!(
+            check_constraints(equations, 80, 0..3, true).unwrap_err(),
+            error("underdetermined jump state")
+        );
+    }
+
+    #[test]
+    fn constraint_markowitz_retires_a_cancelled_row_before_its_singleton_pivot() -> Result<()> {
+        // This difference survives the entry cutoff but the whole row
+        // has fallen below the threshold relative to its initial norm.
+        let equations = vec![
+            (BTreeMap::from([(0, 1.), (1, 1.)]), 0., 0.),
+            (BTreeMap::from([(0, 1.), (1, 1. + 8. * ROUND_OFF)]), 0., 0.),
+        ];
+        let (mut rows, col_rows) = compact_constraints(equations, 2);
+        let mut state = Markowitz::new(&rows, col_rows);
+        assert_eq!(state.eliminate(&mut rows)?, [(0, 0, 1.)]);
+        assert_eq!(state.active_row, [false, false]);
+        assert_eq!(state.active_col, [false, true]);
+        assert_eq!(state.col_deg, [0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_markowitz_rejects_weak_leaves_and_pivots() -> Result<()> {
+        let tiny = 2_f64.powi(-44);
+        let mut equations = vec![(BTreeMap::from([(0, tiny), (1, 1.)]), 2. + tiny, 0.)];
+        // The only singleton column is too weak to peel.
+        equations.push((BTreeMap::from([(1, 1.), (2, 1.)]), 5., 0.));
+        equations.push((BTreeMap::from([(1, 1.), (2, -1.)]), -1., 0.));
+        let (rows, col_rows) = compact_constraints(equations.clone(), 3);
+        assert_eq!(
+            Markowitz::new(&rows, col_rows).select(&rows),
+            Some((1, 2, 1.))
+        );
+        assert_eq!(check_constraints(equations, 3, 0..3, true)?, [1., 2., 3.]);
+
+        // Near-singular block with equal structural scores. Pivot on
+        // column 1 first and recover the small difference exactly.
+        let equations = vec![
+            (BTreeMap::from([(0, tiny), (1, 1.)]), 2. + tiny, 0.),
+            (
+                BTreeMap::from([(0, 2. * tiny), (1, 1.)]),
+                2. + 2. * tiny,
+                0.,
+            ),
+        ];
+        let (rows, col_rows) = compact_constraints(equations.clone(), 2);
+        assert_eq!(
+            Markowitz::new(&rows, col_rows).select(&rows),
+            Some((0, 1, 1.))
+        );
+        assert_eq!(check_constraints(equations, 2, 0..2, true)?, [1., 2.]);
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_gauges_and_verification_match_reference() -> Result<()> {
+        // Two free gauges cancel in x[0], but x[1] still depends on both.
+        let gauges = vec![
+            (
+                BTreeMap::from([(0, 1.), (1, -1.), (2, -2.), (3, 3.)]),
+                0.,
+                0.,
+            ),
+            (BTreeMap::from([(1, 1.), (2, 2.), (3, -3.)]), 5., 0.),
+        ];
+        assert_eq!(check_constraints(gauges.clone(), 4, 0..1, true)?, [5.]);
+        assert_eq!(
+            check_constraints(gauges, 4, 1..2, false).unwrap_err(),
+            error("underdetermined jump state")
+        );
+        let mut conflicting = vec![
+            (BTreeMap::from([(0, 1.)]), 1., 0.),
+            (BTreeMap::from([(0, 1.)]), 2., 0.),
+        ];
+        assert_eq!(
+            check_constraints(conflicting.clone(), 1, 0..1, true).unwrap_err(),
+            error("incompatible charge and algebraic constraints")
+        );
+        assert_eq!(
+            check_constraints(conflicting.clone(), 1, 0..1, false)?,
+            [2.]
+        );
+        conflicting[0].2 = 1.;
+        assert_eq!(check_constraints(conflicting, 1, 0..1, true)?, [2.]);
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_independent_solves_match_reference_at_one_and_twenty_workers() -> Result<()> {
+        // Dispatch independent systems through the worker pool. Rotate
+        // the rows to exercise different pivot swaps with the same sparsity.
+        let run = |workers| -> Result<_> {
+            let mut results = vec![Vec::new(); 40];
+            parallel(&mut results, workers, 1, |i, bits| {
+                let n = 23;
+                let mut equations = Vec::new();
+                for j in 0..n {
+                    let row = BTreeMap::from([
+                        (j, 4.5),
+                        ((j + 1) % n, -1.1),
+                        ((j + 7) % n, 0.3),
+                        ((j + 13) % n, -0.5),
+                    ]);
+                    equations.push((row, (i + j + 1) as f64 / 7., 0.));
+                }
+                equations.rotate_left(i % n);
+                let x = check_constraints(equations, n, 0..n, true)?;
+                *bits = x.into_iter().map(f64::to_bits).collect();
+                Ok(())
+            })?;
+            Ok(results)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_sparse_rectangular_8000_columns() -> Result<()> {
+        // Each column has just three incident rows, even though a full
+        // scan would visit thousands of unrelated equations per pivot.
+        let columns = 8000;
+        let half = columns / 2;
+        let mut equations = Vec::with_capacity(3 * half);
+        for j in 0..half {
+            let k = j + half;
+            equations.push((BTreeMap::from([(j, 2.), (k, 1.)]), 4., 0.));
+            equations.push((BTreeMap::from([(j, 1.), (k, -1.)]), -1., 0.));
+            equations.push((BTreeMap::from([(j, 1.), (k, 0.5)]), 2., 0.));
+        }
+        let x = constrained_solution(equations, columns, 0..columns, true)?;
+        assert_eq!(x.len(), columns);
+        assert!(x[..half].iter().all(|&v| v == 1.));
+        assert!(x[half..].iter().all(|&v| v == 2.));
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_markowitz_capacitive_dac_hubs() -> Result<()> {
+        let columns = 20_000;
+        let mut cap = Matrix::new(columns);
+        for j in 0..columns {
+            cap.add(j, j, 2.);
+        }
+        let mut couple = |a, b, c: f64| {
+            cap.add(a, a, c);
+            cap.add(b, b, c);
+            cap.add(a, b, -c);
+            cap.add(b, a, -c);
+        };
+        couple(0, 1, 0.5);
+        // Each hub drives 1000 leaf pairs. Cross-couple the two banks
+        // and extend the leaves with short chains of parasitic nodes.
+        for i in 0..1000 {
+            let a = 2 + 4 * i;
+            couple(0, a, 1.);
+            couple(a, a + 1, 0.5);
+            couple(1, a + 2, 1.);
+            couple(a + 2, a + 3, 0.5);
+            couple(a + 1, a + 3, 0.25);
+        }
+        for j in 4002..columns {
+            couple(j - 4000, j, 0.25);
+        }
+        let expected: Vec<_> = (0..columns).map(|j| (j % 31) as f64 / 16. - 1.).collect();
+        let equations: Vec<_> = cap
+            .rows()
+            .zip(cap.product(&expected))
+            .map(|(row, b)| (row.iter().copied().collect(), b, 1e-12))
+            .collect();
+        let (mut rows, col_rows) = compact_constraints(equations.clone(), columns);
+        assert!(col_rows[0].len() > 1000 && col_rows[1].len() > 1000);
+        let pivots = Markowitz::new(&rows, col_rows).eliminate(&mut rows)?;
+        assert_eq!(pivots.len(), columns);
+        let total_entries_remaining: usize = rows.iter().map(|r| r.0.len()).sum();
+        assert!(
+            total_entries_remaining < 200_000,
+            "{total_entries_remaining}"
+        );
+        let retained_slots: usize = rows.iter().map(|r| r.0.capacity()).sum();
+        assert!(retained_slots < 400_000, "{retained_slots}");
+        let x = constrained_solution(equations, columns, 0..columns, true)?;
+        assert_eq!(x.len(), columns);
+        let max_abs_err = x
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0_f64, f64::max);
+        assert!(max_abs_err < 1e-10, "{max_abs_err}");
+        Ok(())
+    }
+
     #[test]
     fn jump_requires_unique_states_but_allows_free_slopes() -> Result<()> {
         // x = u + 2v and u + 2v = 3 fix x without fixing u or v.
         let solve = |weight: f64| {
-            constrained_solution(
+            check_constraints(
                 vec![
                     (BTreeMap::from([(0, 1.), (1, -1.), (2, -weight)]), 0., 0.),
                     (BTreeMap::from([(1, 1.), (2, 2.)]), 3., 0.),
@@ -2781,7 +3868,7 @@ mod worker_tests {
             // Both systems leave x = 3 + delta*v with v free. The first
             // subtracts the large terms in back substitution, the second
             // during elimination of u.
-            let back = constrained_solution(
+            let back = check_constraints(
                 vec![
                     (BTreeMap::from([(0, 1.), (1, -1.), (2, -m - delta)]), 0., 0.),
                     (BTreeMap::from([(1, 1.), (2, m)]), 3., 0.),
@@ -2790,7 +3877,7 @@ mod worker_tests {
                 0..1,
                 true,
             );
-            let forward = constrained_solution(
+            let forward = check_constraints(
                 vec![
                     (BTreeMap::from([(0, 1.), (1, 1.), (2, m)]), 3., 0.),
                     (BTreeMap::from([(0, 1.), (2, m + delta)]), 0., 0.),
@@ -3822,6 +4909,112 @@ mod worker_tests {
         Ok(())
     }
 
+    fn asymmetric_access_block() -> (Matrix, [f64; 2]) {
+        // A milliohm access path with an asymmetric controlled current
+        // and a 4 pS shunt. Reciprocal reference restoration cannot apply.
+        let mut a = Matrix::new(2);
+        a.replace_row(0, vec![(0, 1000. + 4e-12), (1, -1000.)]);
+        a.replace_row(1, vec![(0, -1001.), (1, 1001.)]);
+        a.freeze();
+        (a, [1., -1.001])
+    }
+
+    #[test]
+    fn gp_and_csc_refinement_apply_rank_policy_per_solve() -> Result<()> {
+        use crate::sparse_lu::{GpLu, SparseLuBackend};
+        let (a, b) = asymmetric_access_block();
+        let pattern = CscPattern::from_matrix(&a)?.pattern;
+        let values = Csc::from(&a).values;
+        let mut gp = GpLu::analyze(&pattern)?;
+        gp.factor(&values)?;
+        let mut x = [0.; 2];
+        let eta = gp.solve_refined(
+            &pattern,
+            &values,
+            &b,
+            &mut x,
+            &mut [0.; 2],
+            &mut [0.; 2],
+            RankPolicy::NonlinearNewton,
+        );
+        assert!(eta <= BACKWARD_LIMIT);
+        assert!(gp
+            .solve_with_refinement(&pattern, &values, &b, &mut x, &mut [0.; 2], &mut [0.; 2],)
+            .is_infinite());
+
+        let run = |workers| -> Result<_> {
+            let mut lu = SparseFactor::analyze(&a)?;
+            lu.factor_csc(&values)?;
+            let mut x = Vec::new();
+            lu.solve_csc_into(
+                &a,
+                &values,
+                &b,
+                workers,
+                &mut x,
+                RankPolicy::NonlinearNewton,
+            )?;
+            assert_eq!(lu.csc_warning, Some(true));
+            assert!(a.backward_error(&x, &b) <= BACKWARD_LIMIT);
+            let err = lu.solve_csc(&a, &values, &b, workers).unwrap_err();
+            assert!(err.to_string().contains("singular matrix block"), "{err}");
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn newton_accepts_an_accurate_asymmetric_access_block() -> Result<()> {
+        let (a, b) = asymmetric_access_block();
+        let rcond = Dense::factor(&a, true)?.rcond;
+        assert!((5e-16..2e-15).contains(&rcond), "{rcond:e}");
+
+        for backend in [Backend::Auto, Backend::Sparse] {
+            let run = |workers| -> Result<_> {
+                let mut f = Factorization::with_workers(&a, &backend, workers)?;
+                let (x, _) = f.solve_with_policy(&a, &b, RankPolicy::NonlinearNewton)?;
+                let check = a.residual_check(&x, &b, None, |_, v| v);
+                assert!(check.eta <= BACKWARD_LIMIT);
+                assert!(check.relative() < 1e-3);
+                // The policy belongs to the solve, even on a reused factor.
+                let err = f.solve(&a, &b).unwrap_err();
+                assert!(err.to_string().contains("singular matrix block"), "{err}");
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+
+        // Small backward error alone cannot certify a cancelling RHS.
+        let tiny = [1e-9, -1e-9];
+        let mut wrong = [1., 1.];
+        assert!(a.backward_error(&wrong, &tiny) <= BACKWARD_LIMIT);
+        assert!(
+            verify_live_with_policy(&a, &tiny, &mut wrong, RankPolicy::NonlinearNewton).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn newton_rejects_zero_rcond_and_unresolved_weak_ties() {
+        let mut singular = Matrix::new(2);
+        singular.replace_row(0, vec![(0, 1.), (1, -1.)]);
+        singular.replace_row(1, vec![(0, -2.), (1, 2.)]);
+        assert!(solve(&singular, &[1., 0.], &Backend::Auto).is_err());
+        // An exact homogeneous residual must not bypass Newton's rank check.
+        let policy = RankPolicy::NonlinearNewton;
+        let err = verify_live_with_policy(&singular, &[0.; 2], &mut [0.; 2], policy).unwrap_err();
+        assert!(err.to_string().contains("rcond=0e0"), "{err}");
+
+        let a = weak_tie_matrix(2_f64.powi(-44), 2_f64.powi(-23));
+        let mut x = [0.; 4];
+        let refs = restore_reference(&a, &[0.; 4], &mut x);
+        assert!(matches!(refs[0], Reference::WeakTie(_)));
+        let err = verify_live_with_policy(&a, &[0.; 4], &mut x, policy).unwrap_err();
+        assert!(err.to_string().contains("singular matrix block"), "{err}");
+        assert!(!err.to_string().contains("rcond=0e0"), "{err}");
+    }
+
     #[test]
     fn inconsistent_sum_of_rows_is_singular() {
         assert_inconsistent(
@@ -3938,7 +5131,7 @@ mod worker_tests {
         let mut a = Matrix::new(1);
         a.add(0, 0, 10000.);
         let b = [3e-320];
-        assert!(fresh_solve(&a, &b, |_, v| v).is_err());
+        assert!(fresh_solve(&a, &b, RankPolicy::Strict, |_, v| v).is_err());
         for backend in [Backend::Auto, Backend::Sparse] {
             assert!(solve(&a, &b, &backend).is_err());
         }
@@ -4156,6 +5349,130 @@ mod worker_tests {
     }
 
     #[test]
+    fn row_scaling_matches_division_bit_for_bit() {
+        let tiny = f64::from_bits(1);
+        let check = |divisor: f64, multiply: bool| {
+            let scaling = RowScale::new(divisor);
+            assert_eq!(matches!(scaling, RowScale::Multiply(_)), multiply);
+            for v in [
+                0.,
+                -0.,
+                tiny,
+                -tiny,
+                3. * tiny,
+                f64::MIN_POSITIVE.next_down(),
+                f64::MIN_POSITIVE,
+                -1.25,
+                f64::MAX,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::from_bits(0x7ff8_0000_0000_0042),
+            ] {
+                assert_eq!(
+                    scaling.apply(v).to_bits(),
+                    (v / divisor).to_bits(),
+                    "{v:e} / {divisor:e}"
+                );
+            }
+        };
+        for exp in 1..=2045 {
+            check(f64::from_bits(exp << 52), true);
+        }
+        for divisor in [
+            0.,
+            -0.,
+            tiny,
+            f64::from_bits(1 << 51),
+            f64::from_bits(2046 << 52),
+            1.5,
+            -2.,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            check(divisor, false);
+        }
+    }
+
+    #[test]
+    fn dense_elimination_applies_zero_multipliers_to_signed_zero() -> Result<()> {
+        let mut a = Matrix::new(3);
+        a.replace_row(1, vec![(1, 2.), (2, -0.)]);
+        a.add(2, 2, 2.);
+        for upper in [-1., 1.] {
+            a.replace_row(0, vec![(0, 2.), (2, upper)]);
+            let f = Dense::factor(&a, true)?;
+            let expected = -0.0_f64 - 0. * (upper / 2.);
+            assert_eq!(f.lu[5].to_bits(), expected.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_zero_coefficients_preserve_ieee_bits() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 2.);
+        a.add(1, 1, 4.);
+        let mut lu = Lu::Dense(Dense::factor(&a, true)?);
+        let mut x = Vec::new();
+        let zero = std::hint::black_box(0.);
+        for b in [
+            [-0., -4.],
+            [-2., -0.],
+            [-0., 4.],
+            [f64::from_bits(3), -f64::from_bits(5)],
+            [f64::INFINITY, 4.],
+            [2., f64::NEG_INFINITY],
+            [f64::from_bits(0x7ff8_0000_0000_0042), 0.],
+        ] {
+            // Both triangular passes must evaluate the off-diagonal product.
+            let first = b[0] / 2.;
+            let second = b[1] / 4. - zero * first;
+            let expected = [first - zero * second, second].map(f64::to_bits);
+            let Lu::Dense(f) = &lu else { unreachable!() };
+            x = f.solve_into(&b, x);
+            assert_eq!([x[0], x[1]].map(f64::to_bits), expected);
+            let mut probe = [first, b[1] / 4.];
+            f.solve_scaled(&mut probe, true, &mut [f64::NAN; 2]);
+            assert_eq!(probe.map(f64::to_bits), expected);
+            let mut in_place = b;
+            lu.solve_in_place(&mut in_place);
+            assert_eq!(in_place.map(f64::to_bits), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_refinement_reuses_residual_and_correction() -> Result<()> {
+        // Back substitution rounds the first unknown to zero before refinement.
+        let tiny = 2_f64.powi(-60);
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.5);
+        a.add(0, 1, 1.);
+        a.add(1, 0, 1.);
+        a.add(1, 1, tiny);
+        let mut f = Factorization::new(&a, &Backend::Auto)?;
+        assert!(f.is_dense());
+        let mut x = Vec::new();
+        let mut buffers = None;
+        for (drive, refactor) in [(1., false), (-2., false), (0.5, true)] {
+            if refactor {
+                f = f.refactor_dense_dc(&a, true).unwrap();
+            }
+            x = f.solve_checked_into(&a, &[drive, 0.], x)?.0;
+            assert_eq!(x[0].to_bits(), (-tiny * drive).to_bits());
+            assert_eq!(x[1].to_bits(), drive.to_bits());
+            let work = f.refinement().unwrap();
+            assert_eq!((work.residual.len(), work.candidate.len()), (2, 2));
+            // An accepted correction swaps the candidate and output.
+            let mut pair = [x.as_ptr(), work.candidate.as_ptr()];
+            pair.sort_unstable();
+            let current = (work.residual.as_ptr(), pair);
+            assert_eq!(*buffers.get_or_insert(current), current);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dense_radix_two_rows_scale_each_rhs_before_pivoting() -> Result<()> {
         let tiny = f64::from_bits(1);
         let mut a = Matrix::new(3);
@@ -4246,7 +5563,7 @@ mod worker_tests {
         f.factor_csc(&csc)?;
         let correction = f.solve_csc(&a, &csc, &rhs, 20)?;
         assert_eq!(correction, [0., rhs[1] / 37.]);
-        assert!(fresh_solve(&a, &rhs, |_, _| 0.).is_err());
+        assert!(fresh_solve(&a, &rhs, RankPolicy::Strict, |_, _| 0.).is_err());
         Ok(())
     }
 
@@ -4266,6 +5583,128 @@ mod worker_tests {
             |_, v| v,
         );
         assert_eq!(residual, [delta * delta, delta, 0.]);
+    }
+
+    #[test]
+    fn dense_prescreen_defers_uncertain_and_nonfinite_rows() {
+        let mut a = Matrix::new(2);
+        a.replace_row(0, vec![(0, 1.), (1, -1.)]);
+        // The high sum loses the entire RHS. Only the relative gate fires.
+        let b = [2_f64.powi(-60), 0.];
+        let x = [1., 1.];
+        let check = a.residual_check(&x, &b, Some(&mut [0.; 2]), |_, v| v);
+        assert!(check.eta < REFINEMENT_GATE && check.relative() > RELATIVE_LIMIT);
+        assert!(!a.dense_residual_passes(&x, &b));
+
+        // Dividing by the row scale rounds a nonzero RHS to zero.
+        let huge = 2_f64.powi(1023);
+        a.replace_row(0, vec![(0, huge), (1, -huge)]);
+        let tiny = f64::from_bits(1);
+        assert!(!a.dense_residual_passes(&[2_f64.powi(-1000); 2], &[tiny, 0.]));
+
+        for zero in [0., -0.] {
+            a.replace_row(0, vec![(0, 1.), (1, zero)]);
+            assert!(a.dense_residual_passes(&[1., -0.], &[1., 0.]));
+            for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                assert!(!a.dense_residual_passes(&[1., v], &[1., 0.]));
+            }
+        }
+        // The rounded gate product is one minsub, but the actual ratio
+        // exceeds the gate. An inward threshold must reject equality here.
+        let rhs = 4e12 * tiny;
+        let x = [rhs - tiny, 0.];
+        assert_eq!(REFINEMENT_GATE * (rhs + x[0]), tiny);
+        assert!(a.backward_error(&x, &[rhs, 0.]) > REFINEMENT_GATE);
+        assert!(!a.dense_residual_passes(&x, &[rhs, 0.]));
+        assert!(!a.dense_residual_passes(&[f64::MAX, 0.], &[f64::MAX, 0.]));
+    }
+
+    // A dense factor is serial. Dispatch independent systems so the 20T
+    // runs actually use twenty workers. The baseline always computes the
+    // original compensated residual, including on the easy systems.
+    fn dense_four_way_parity(cases: &[(Matrix, Vec<f64>)]) -> Result<Vec<Vec<u64>>> {
+        assert!(cases.len() >= 20);
+        let run = |workers, prescreen| -> Result<_> {
+            let mut bits = vec![Vec::new(); cases.len()];
+            parallel(&mut bits, workers, 1, |i, result| {
+                let (a, b) = &cases[i];
+                let mut f = Factorization::with_workers(a, &Backend::Auto, workers)?;
+                assert!(f.is_dense());
+                let (x, _) = if prescreen {
+                    f.solve_checked(a, b)?
+                } else {
+                    f.solve_checked_impl::<false>(a, b, Vec::new(), RankPolicy::Strict)?
+                };
+                *result = x.into_iter().map(f64::to_bits).collect();
+                Ok(())
+            })?;
+            Ok(bits)
+        };
+        let baseline = run(1, false)?;
+        assert_eq!(baseline, run(20, false)?, "baseline 20T");
+        assert_eq!(baseline, run(1, true)?, "candidate 1T");
+        assert_eq!(baseline, run(20, true)?, "candidate 20T");
+        Ok(baseline)
+    }
+
+    #[test]
+    fn dense_prescreen_four_way_scaled_solutions() -> Result<()> {
+        let mut cases = Vec::new();
+        for n in 1..=DENSE_MAX {
+            let mut a = Matrix::new(n);
+            for i in 0..n {
+                let scale = 2_f64.powi(60 * i as i32 - 900);
+                let row = (0..n)
+                    .map(|j| {
+                        let v = if i == j {
+                            3.7
+                        } else {
+                            ((i + 3 * j) % 7) as f64 / 64. - 3. / 64.
+                        };
+                        (j, scale * v)
+                    })
+                    .collect();
+                a.replace_row(i, row);
+            }
+            if n % 2 == 0 {
+                a.freeze();
+            }
+            let x: Vec<_> = (0..n).map(|j| (j as f64 + 1.) / 7.).collect();
+            let b = a.product(&x);
+            let trial = Dense::factor(&a, true)?.solve_into(&b, Vec::new());
+            assert!(a.dense_residual_passes(&trial, &b));
+            cases.push((a, b));
+        }
+        dense_four_way_parity(&cases)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dense_prescreen_four_way_signed_zero_subnormals_and_refinement() -> Result<()> {
+        let mut diagonal = Matrix::new(1);
+        diagonal.add(0, 0, 3.);
+        let mut cases = vec![(diagonal.clone(), vec![-0.])];
+        for k in 1..=10 {
+            let tiny = f64::from_bits(3 * k);
+            cases.push((diagonal.clone(), vec![tiny]));
+            cases.push((diagonal.clone(), vec![-tiny]));
+        }
+        // This initial solve rounds x[0] to zero and requires correction.
+        let mut a = Matrix::new(2);
+        let small = 2_f64.powi(-60);
+        a.replace_row(0, vec![(0, 1.5), (1, 1.)]);
+        a.replace_row(1, vec![(0, 1.), (1, small)]);
+        cases.push((a, vec![1., 0.]));
+        // A weak reference still requires verification with a tiny residual.
+        let mut weak = Matrix::new(2);
+        weak.replace_row(0, vec![(0, 3. + 2_f64.powi(-30)), (1, -3.)]);
+        weak.replace_row(1, vec![(0, -3.), (1, 3.)]);
+        cases.push((weak, vec![1., -1.]));
+        let bits = dense_four_way_parity(&cases)?;
+        assert_eq!(bits[0], [(-0.0_f64).to_bits()]);
+        assert_eq!(bits[1], [1]);
+        assert_eq!(bits[bits.len() - 2], [(-small).to_bits(), 1_f64.to_bits()]);
+        Ok(())
     }
 
     #[test]

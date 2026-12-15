@@ -215,3 +215,47 @@ fn psp103_forward_columns() -> std::result::Result<(), Box<dyn std::error::Error
     eprintln!("PSP103 all-source same-window forward check: max |ΔH| {worst:e}");
     Ok(())
 }
+
+#[test]
+fn pac_and_pxf_four_way_zero_ulp() -> Result<()> {
+    use super::parity::{bits, four_way, reference};
+    four_way(|workers, baseline| {
+        let Fixture {
+            circuit,
+            input,
+            out,
+            branch,
+        } = mixer()?;
+        circuit.set_osdi_workers(workers);
+        let orbit = circuit.harmonic_balance(F0, 10)?;
+        let mut rhs = vec![Z::new(-0., 0.); orbit.harmonics[0].len()];
+        rhs[branch.0] = Z::new(-0.25, 0.75);
+        rhs[input.0] = Z::new(0.1, -0.6);
+        let probe = (out, input);
+        let mut words = vec![];
+        for hz in [0.25, -1.25] {
+            let (response, points) = if baseline {
+                let system = reference(&circuit, &orbit, hz)?;
+                let (_, drives) = circuit.xf_drives();
+                (
+                    system.pac(&circuit, &rhs)?,
+                    system.pxf(&circuit.output_selector(probe)?, &drives)?,
+                )
+            } else {
+                (
+                    circuit.hb_pac(&orbit, hz, &rhs)?,
+                    circuit.hb_pxf(&orbit, hz, probe)?.points,
+                )
+            };
+            assert_eq!(response.len(), 21);
+            assert_eq!(points.len(), 21);
+            words.extend(response.into_iter().flatten().flat_map(bits));
+            for point in points {
+                words.push(point.frequency_hz.to_bits());
+                assert_eq!(point.gains.len(), 3);
+                words.extend(point.gains.into_iter().flat_map(bits));
+            }
+        }
+        Ok(words)
+    })
+}

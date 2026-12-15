@@ -48,6 +48,73 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn invalid_wave_inputs_fail_with_a_single_diagnostic_and_no_report() {
+    let f = Fixture::new();
+    let mut w = f.writer("flat", &["time_s", "rail"]);
+    for i in 0..4 {
+        w.row(&[f64::from(i), 1.]).unwrap();
+    }
+    w.finish().unwrap();
+    f.writer("empty", &["time_s", "rail"]).finish().unwrap();
+    fs::write(f.0.join("zero"), []).unwrap();
+    for (cmd, options) in [
+        ("eye", &["--ui", "1"][..]),
+        ("fft", &["--sample-rate", "1"]),
+        ("query", &[]),
+    ] {
+        let check = |file, flags: &[&str], reason: &str| {
+            let out = f.run(&[&[cmd, file][..], flags].concat());
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(err.lines().count(), 1, "{err}");
+            assert!(err.starts_with(&format!("zams: [wave {cmd}] ")), "{err}");
+            assert!(err.contains(reason), "{err}");
+        };
+        let flags = [options, &["--probe", "rail"]].concat();
+        check("empty", &flags, "empty waveform");
+        check("zero", &flags, "empty or truncated");
+        check("flat", options, "missing --probe");
+        check(
+            "flat",
+            &[options, &["--probe", "absent"]].concat(),
+            "absent",
+        );
+        if let Some(&clock) = options.first() {
+            check("flat", &flags, "flat trace");
+            check("flat", &[clock, "-1", "--probe", "rail"], "positive");
+        }
+    }
+}
+
+#[test]
+fn valid_wave_measurements_and_query_keep_exact_values() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["time_s", "rail", "v(out)"]);
+    for row in [[0.5, -1., 3.], [1.5, 1., 0.], [2.5, -1., 1.], [3.5, 1., 0.]] {
+        w.row(&row).unwrap();
+    }
+    w.finish().unwrap();
+    assert_eq!(
+        f.success(&["query", "a", "--probe", "V(OUT)"]),
+        f.success(&["slice", "a", "--probe", "v(out)"])
+    );
+    assert_eq!(
+        f.success(&["eye", "a", "--probe", "rail", "--ui", "1"]),
+        b"{\"schema_version\":1,\"probe\":\"rail\",\"ui\":1,\"phase\":0,\"threshold\":0,\"crossings\":3,\"eye_width\":1,\"eye_height\":2,\"jitter_pp\":0,\"jitter_rms\":0}\n"
+    );
+    let out = f.success(&["fft", "a", "--probe", "v(out)", "--sample-rate", "1"]);
+    let report = json::parse(std::str::from_utf8(&out).unwrap());
+    let bins = report["bins"].array();
+    assert_eq!(bins.len(), 3);
+    for (bin, hz) in bins.iter().zip([0., 0.25, 0.5]) {
+        assert_eq!(bin["frequency_hz"].number(), hz);
+        assert_eq!(bin["amplitude"].number().to_bits(), 1_f64.to_bits());
+        assert_eq!(bin["phase_deg"].number(), 0.);
+    }
+}
+
+#[test]
 fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
     let f = Fixture::new();
     let mut w = f.writer("a", &["time_s", "v(out)", "i(Vsrc)", "v(a,b)", "Bias"]);

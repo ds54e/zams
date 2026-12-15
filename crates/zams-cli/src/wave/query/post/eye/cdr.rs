@@ -6,6 +6,17 @@ const COAST_TOLERANCE: f64 = 1e-3;
 const HOLDOVER: f64 = 0.5 / COAST_TOLERANCE;
 const MIN_TRANSITIONS: u64 = 64;
 
+fn ambiguous_cycles(predicted: f64, m: f64) -> bool {
+    // Each perturbed count differs from m by at most
+    // (|predicted - m| + |m| * tolerance) / (1 - tolerance).
+    // Leave ample rounding margin below 0.5 * 0.999. Near a half-cycle
+    // the original divisions and round-to-nearest decisions are authoritative.
+    if (predicted - m).abs() + m.abs() * COAST_TOLERANCE < 0.49 {
+        return false;
+    }
+    (predicted / (1. + COAST_TOLERANCE)).round() != (predicted / (1. - COAST_TOLERANCE)).round()
+}
+
 impl Fold {
     fn elapsed(self, from: Fold, ui: f64) -> f64 {
         (self.edge - from.edge) as f64 + (self.tie - from.tie) / ui
@@ -72,6 +83,7 @@ impl Acquisition {
 struct Track {
     last: Fold,
     period: f64,
+    period_clock: Clock,
     post: f64, // observed minus corrected phase at last transition
     acquisition: Option<Acquisition>,
     first_interval: bool,
@@ -84,12 +96,18 @@ impl Track {
         Self {
             last: first,
             period: 1.,
+            period_clock: Clock::new(1., 0.),
             post: 0.,
             first_interval: true,
             measured: false,
             residual_range: (0., 0.),
             acquisition: acquire.then(|| Acquisition::new(first)),
         }
+    }
+
+    fn set_period(&mut self, period: f64) {
+        self.period = period;
+        self.period_clock = Clock::new(period, 0.);
     }
 
     // Sample the rails only while this clock can coast. A crossing can
@@ -106,15 +124,21 @@ impl Track {
         if self.acquisition.is_some() {
             return Ok(());
         }
+        let limit = HOLDOVER * self.period;
+        // With positive ui, a tie difference >= -ui contributes at least
+        // -1 to elapsed. Only skip when even this lower bound is too late.
+        if (a.edge - self.last.edge) as f64 - 1. + self.post > limit && a.tie - self.last.tie >= -ui
+        {
+            return Ok(());
+        }
         let left = a.elapsed(self.last, ui) + self.post;
         let right = b.elapsed(self.last, ui) + self.post;
-        let end = right.min(HOLDOVER * self.period);
+        let end = right.min(limit);
         if left > end {
             return Ok(());
         }
-        let clock = Clock::new(self.period, 0.);
-        let fa = clock.fold(left)?;
-        let fb = clock.fold(end)?;
+        let fa = self.period_clock.fold(left)?;
+        let fb = self.period_clock.fold(end)?;
         let v = if right > end {
             interpolate(x, y, (end - left) / (right - left))
         } else {
@@ -239,8 +263,7 @@ impl Timing {
         let predicted = (elapsed + track.post) / track.period;
         let m = predicted.round();
         // A cycle count must be unique throughout the holdover tolerance.
-        let ambiguous = (predicted / (1. + COAST_TOLERANCE)).round()
-            != (predicted / (1. - COAST_TOLERANCE)).round();
+        let ambiguous = ambiguous_cycles(predicted, m);
         let offset = ((c.edge - track.last.edge) as f64 - m) + (c.tie - track.last.tie) / ui;
         let error = (-m).mul_add(track.period - 1., offset) + track.post;
         // Check for phase wrap relative to the center of the observed jitter.
@@ -257,11 +280,13 @@ impl Timing {
         }
         track.last = c;
         if let Some(fit) = &mut track.acquisition {
-            (track.period, track.post) = fit.observe(c, m as u64, ui, pll.lock_ui);
+            let (period, post) = fit.observe(c, m as u64, ui, pll.lock_ui);
             if fit.bits >= pll.lock_ui {
                 self.segments += 1;
                 track.acquisition = None;
             }
+            track.set_period(period);
+            track.post = post;
             return;
         }
 
@@ -275,7 +300,7 @@ impl Timing {
         let ki = h * h;
         let divisor = 1. + kp + ki;
         track.post = error / divisor;
-        track.period += (ki / divisor) * error / m;
+        track.set_period(period + (ki / divisor) * error / m);
         eye.opening.include(&self.pending);
         self.pending = Opening::new(self.pending.threshold);
         eye.arrival(error * ui);
@@ -365,8 +390,136 @@ impl Timing {
         if let Some(target) = self.target {
             let (dj, rj) = bathtub::fit(&mut self.ties);
             let (tj, width) = bathtub::opening(dj, rj, period, rho, target)?;
-            fields += &format!(",\"target_ber\":{target},\"dj_pp\":{},\"rj_rms\":{},\"tj_at_ber\":{},\"eye_width_at_ber\":{}", dj * ui, rj * ui, tj * ui, width * ui);
+            let [dj, rj, tj, width] = [dj, rj, tj, width].map(|v| v * ui);
+            if ![dj, rj, tj, width].iter().all(|v| v.is_finite()) {
+                return Err("BER eye width or jitter exceeds the finite time range".into());
+            }
+            fields += &format!(",\"target_ber\":{target},\"dj_pp\":{dj},\"rj_rms\":{rj},\"tj_at_ber\":{tj},\"eye_width_at_ber\":{width}");
         }
         Ok((ui_hat, fields))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::tests::four_way;
+    use super::*;
+
+    #[test]
+    fn holdover_matches_baseline_at_rounding_boundaries() {
+        for k in -502..=502 {
+            let half = f64::from(k) + 0.5;
+            for value in [
+                f64::from(k),
+                half,
+                half * (1. + COAST_TOLERANCE),
+                half * (1. - COAST_TOLERANCE),
+            ] {
+                for predicted in [value.next_down(), value, value.next_up()] {
+                    let baseline = (predicted / (1. + COAST_TOLERANCE)).round()
+                        != (predicted / (1. - COAST_TOLERANCE)).round();
+                    assert_eq!(
+                        ambiguous_cycles(predicted, predicted.round()),
+                        baseline,
+                        "{predicted:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Original rail sampling with both elapsed divisions and a fresh clock.
+    fn baseline_rails(
+        track: &Track,
+        opening: &mut Opening,
+        ui: f64,
+        a: Fold,
+        b: Fold,
+        x: f64,
+        y: f64,
+    ) -> Result<()> {
+        if track.acquisition.is_some() {
+            return Ok(());
+        }
+        let left = a.elapsed(track.last, ui) + track.post;
+        let right = b.elapsed(track.last, ui) + track.post;
+        let end = right.min(HOLDOVER * track.period);
+        if left > end {
+            return Ok(());
+        }
+        let clock = Clock::new(track.period, 0.);
+        let fa = clock.fold(left)?;
+        let fb = clock.fold(end)?;
+        let v = if right > end {
+            interpolate(x, y, (end - left) / (right - left))
+        } else {
+            y
+        };
+        opening.center_rails(track.period, fa, fb, end - left, x, v);
+        if left < end && x == opening.threshold && y == opening.threshold {
+            opening.occupy(fa.tie * ui);
+            opening.occupy(fb.tie * ui);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn four_way_period_clock_and_rails_bits() {
+        four_way(|case, baseline| {
+            let ui = [1., 0.1, 97e-12, 1e-310, 1e290][case % 5];
+            let lock = [0, 1, 4, 8][case / 5];
+            let flags = Flags::from([
+                ("--cdr".into(), "pll".into()),
+                ("--cdr-lock-ui".into(), lock.to_string()),
+            ]);
+            let mut timing = Timing::new(&flags, ui, 0.).unwrap().unwrap();
+            let mut eye = Eye::new(Clock::new(ui, 0.), 0.);
+            let mut results = Vec::new();
+            let rails = if baseline {
+                baseline_rails
+            } else {
+                Track::rails
+            };
+            for i in 0..32 {
+                // Vary the fitted and locked periods, then force loss and reacquisition.
+                let edge = i + if i < 16 { 0 } else { 600 };
+                let tie = ui * (i as f64 * 0.00017 + [0., 0.013, -0.021][i as usize % 3]);
+                timing.advance(timing.pll.unwrap(), &mut eye, Fold { edge, tie });
+                let track = timing.track.as_ref().unwrap();
+                let fresh = Clock::new(track.period, 0.);
+                let clock = if baseline {
+                    &fresh
+                } else {
+                    &track.period_clock
+                };
+                results.push([clock.ui, clock.phase, clock.scale, track.post].map(f64::to_bits));
+
+                // An ordinary ramp, a clipped ramp and plateaus on either side
+                // of the last sample allowed while coasting.
+                let limit = HOLDOVER * track.period - track.post;
+                for (start, x, y) in [
+                    (0., -1., 0.8),
+                    (limit - 0.75, 0.7, -1.),
+                    (limit.next_down(), 0., 0.),
+                    (limit, 0., 0.),
+                    (limit.next_up(), 0., 0.),
+                    (limit + 3., 0., 0.),
+                ] {
+                    let a = Fold {
+                        edge: edge + start.round() as i64,
+                        tie: tie + (start - start.round()) * ui,
+                    };
+                    let b = Fold {
+                        edge: a.edge + 2,
+                        tie: a.tie,
+                    };
+                    let mut o = Opening::new(0.);
+                    rails(track, &mut o, ui, a, b, x, y).unwrap();
+                    results.push([o.low, o.high, o.occupied.0, o.occupied.1].map(f64::to_bits));
+                }
+            }
+            assert_eq!(timing.losses, 1);
+            results
+        });
     }
 }

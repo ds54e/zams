@@ -31,7 +31,7 @@ impl Fused {
         linear: &[(usize, usize, usize)],
         rc: &RcStamp,
         diodes: &[Slots],
-        prepared: &mut [PreparedDevice],
+        prepared: &[PreparedDevice],
         native: Option<&Native>,
     ) -> Self {
         let conductance = linear.iter().map(|&(i, j, s)| (i, j, s, map[s])).collect();
@@ -55,8 +55,6 @@ impl Fused {
             .zip(prepared)
             .map(|(dev, d)| {
                 let nodes = dev.0.nodes();
-                d.out.clear(nodes.len());
-                d.out.dq_dt.reserve(nodes.len());
                 // Shorted supernodes use the ordinary projection path.
                 debug_assert_eq!(d.jf, d.jq);
                 DeviceSlots {

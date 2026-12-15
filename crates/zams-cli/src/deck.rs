@@ -8,7 +8,7 @@ use std::{
     borrow::Cow,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 pub(crate) use typed::TypedLaw;
 use zams_solve::{linear::SparseFactor, Circuit, Node, SpiceDeck};
@@ -194,6 +194,7 @@ pub(super) struct DcList {
 
 pub(super) struct LoadedDeck {
     pub base: SpiceDeck,
+    pub uic: bool,
     pub(super) line_domain: crate::mtline::Domain,
     pub rf: crate::rf::Deck,
     pub(super) nports: Vec<crate::touchstone::Bound>,
@@ -208,6 +209,8 @@ pub(super) struct LoadedDeck {
     pub parasitics: Option<Arc<crate::rc::Network>>,
     cache: ModelCache,
     aliases: BTreeMap<String, String>,
+    display_names: OnceLock<BTreeMap<String, String>>,
+    probe_index: OnceLock<ProbeIndex>,
     pub grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
     pub coordinates: BTreeMap<String, f64>,
     pub dc_list: Option<DcList>,
@@ -250,10 +253,109 @@ pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> 
     }
 }
 
+/// Index names per elaboration. Solver row numbers belong to the individual
+/// circuit and can change across sweep points or worker builds.
+#[derive(Default)]
+struct ProbeIndex {
+    nodes: ProbePaths,
+    branches: ProbePaths,
+}
+
+impl ProbeIndex {
+    fn new(deck: &LoadedDeck) -> Self {
+        let mut index = Self::default();
+        for name in deck.aliases.keys() {
+            index.branches.insert(name);
+        }
+        for element in deck.elements() {
+            index.branches.insert(&element.name);
+            for node in &element.nodes {
+                index.nodes.insert(node);
+            }
+        }
+        // Extra stamps can introduce terminals absent from primitive cards.
+        for (device, _) in &deck.extra {
+            use crate::devices::Extra::*;
+            if let Some(name) = device.branch_name() {
+                index.branches.insert(name);
+            }
+            let pins = match device {
+                FileSource { pins: [p, n], .. }
+                | CurrentSwitch { pins: [p, n], .. }
+                | Linear { p, n, .. }
+                | Behavior { p, n, .. } => [Some(p), Some(n), None, None],
+                Laplace {
+                    p,
+                    n,
+                    input: [a, b],
+                    ..
+                } => [Some(p), Some(n), Some(a), Some(b)],
+                Mos1(pins, ..) => pins.each_ref().map(Some),
+                _ => continue,
+            };
+            for pin in pins.into_iter().flatten() {
+                index.nodes.insert(pin);
+            }
+        }
+        index
+    }
+}
+
+#[derive(Default)]
+struct ProbePaths {
+    canonical: BTreeSet<String>,
+    escaped: BTreeMap<String, Vec<String>>,
+}
+
+impl ProbePaths {
+    fn insert(&mut self, name: &str) {
+        if !name.contains(['.', '%']) || self.canonical.contains(name) {
+            return;
+        }
+        if name.contains('%') {
+            self.escaped
+                .entry(Self::key(name))
+                .or_default()
+                .push(name.to_owned());
+        }
+        self.canonical.insert(name.to_owned());
+    }
+
+    // A component may be printed or escaped, even when a literal percent
+    // introduces another escape (e.g. %252e). Fold all levels only to group
+    // candidates. spice_name still checks each component and diagnoses ties.
+    fn key(name: &str) -> String {
+        let mut parts = name.split('%');
+        let mut key = parts.next().unwrap().to_owned();
+        for part in parts {
+            let part = part.trim_start_matches("25");
+            if let Some(rest) = part.strip_prefix("2e") {
+                key.push('.');
+                key.push_str(rest);
+            } else {
+                key.push('%');
+                key.push_str(part);
+            }
+        }
+        key
+    }
+
+    fn lookup<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+        let requested = crate::cards::lowercase(name);
+        if let Some(path) = self.canonical.get(requested.as_ref()) {
+            return Ok(path);
+        }
+        if let Some(paths) = self.escaped.get(&Self::key(&requested)) {
+            return Ok(crate::spice_name(paths.iter(), &requested)?.unwrap_or(name));
+        }
+        Ok(name)
+    }
+}
+
 impl LoadedDeck {
     pub fn name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases
-            .get(&name.to_ascii_lowercase())
+            .get(crate::cards::lowercase(name).as_ref())
             .map_or(name, String::as_str)
     }
     fn element_names(&self) -> impl Iterator<Item = &String> {
@@ -263,14 +365,17 @@ impl LoadedDeck {
             .filter_map(|(device, _)| device.branch_name());
         self.elements().iter().map(|e| &e.name).chain(extra)
     }
-    // Branches and nodes have separate namespaces. Match the public path
-    // before mapping its leaf to the name stamped by the Spectre lowering.
+    // Keep compact hierarchies intact for simple names. Only paths need
+    // translation before the circuit's own node and branch lookups.
+    fn probe_index(&self) -> &ProbeIndex {
+        self.probe_index.get_or_init(|| ProbeIndex::new(self))
+    }
     pub fn element_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         if !name.contains(['.', '%']) {
             return Ok(self.name(name));
         }
-        let names = self.aliases.keys().chain(self.element_names());
-        Ok(self.name(crate::spice_name(names, name)?.unwrap_or(name)))
+        let public = self.probe_index().branches.lookup(name)?;
+        Ok(self.name(public))
     }
     pub fn save_currents(&self) -> bool {
         self.options
@@ -299,37 +404,22 @@ impl LoadedDeck {
         if !name.contains(['.', '%']) {
             return Ok(name);
         }
-        // File and behavioral sources can introduce a terminal that does
-        // not occur on any primitive card.
-        let extra = self
-            .extra
-            .iter()
-            .flat_map(|(device, _)| {
-                use crate::devices::Extra::*;
-                match device {
-                    FileSource { pins: [p, n], .. }
-                    | CurrentSwitch { pins: [p, n], .. }
-                    | Linear { p, n, .. }
-                    | Behavior { p, n, .. } => [Some(p), Some(n), None, None],
-                    Laplace {
-                        p,
-                        n,
-                        input: [a, b],
-                        ..
-                    } => [Some(p), Some(n), Some(a), Some(b)],
-                    Mos1(pins, ..) => pins.each_ref().map(Some),
-                    _ => [None; 4],
-                }
-            })
-            .flatten();
-        let names = self.elements().iter().flat_map(|e| &e.nodes).chain(extra);
-        Ok(crate::spice_name(names, name)?.unwrap_or(name))
+        self.probe_index().nodes.lookup(name)
     }
     pub fn display_name<'a>(&'a self, name: &'a str) -> &'a str {
-        self.aliases
-            .iter()
-            .find(|(_, v)| v.as_str() == name)
-            .map_or(name, |(k, _)| k.as_str())
+        self.display_names
+            .get_or_init(|| {
+                let mut names = BTreeMap::new();
+                for (public, internal) in &self.aliases {
+                    // Preserve the first public name in alias order.
+                    names
+                        .entry(internal.clone())
+                        .or_insert_with(|| public.clone());
+                }
+                names
+            })
+            .get(name)
+            .map_or(name, String::as_str)
     }
     pub fn resolve(&self, probe: &Probe, circuit: &Circuit) -> Result<Node> {
         match probe {
@@ -459,7 +549,9 @@ impl LoadedDeck {
         time: f64,
     ) -> Result<Circuit> {
         let mut circuit = builder.build()?;
-        self.validate_feedback_dc(&mut circuit, time)?;
+        if !self.uic {
+            self.validate_feedback_dc(&mut circuit, time)?;
+        }
         Ok(circuit)
     }
 
@@ -550,7 +642,8 @@ impl LoadedDeck {
             }
         }
         let (mut sim, context) =
-            match Simulator::from_analog_checkpoint(circuit, config.clone(), true, &mut image) {
+            match Simulator::from_analog_checkpoint(circuit, config.clone(), !self.uic, &mut image)
+            {
                 Err(zams_api::AmsError::ProtocolViolation(msg))
                     if !self.typed.is_empty()
                         && msg == "analog checkpoint circuit or configuration mismatch" =>
@@ -561,7 +654,7 @@ impl LoadedDeck {
                     Simulator::from_analog_checkpoint(
                         self.finish_circuit(builder)?,
                         config,
-                        true,
+                        !self.uic,
                         image,
                     )?
                 }
@@ -569,6 +662,7 @@ impl LoadedDeck {
             };
         sim.config.osdi_workers = workers;
         sim.circuit.set_osdi_workers(workers);
+        let context = self.restore_startup(&sim.circuit, context)?;
         Ok((sim, context))
     }
 
@@ -738,7 +832,23 @@ pub(super) fn load_analysis_deck(
         && flags.contains_key("--period")
         && flags.contains_key("--top-k")
         && !flags.contains_key("--autonomous");
-    let (cards, parasitics) = load_inputs(path, flags, meters, None)?;
+    load_single_deck(path, flags, meters, None)
+}
+
+pub(super) fn load_transient_deck(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+) -> Result<LoadedDeck> {
+    load_single_deck(path, flags, false, Some("tran"))
+}
+
+fn load_single_deck(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    meters: bool,
+    analysis: Option<&str>,
+) -> Result<LoadedDeck> {
+    let (cards, parasitics) = load_inputs(path, flags, meters, analysis)?;
     let plan = DeckPlan::new(&cards, flags, parasitics)?;
     if plan.template.point_count() != 1 {
         return Err("this command requires a single deck point".into());
@@ -751,6 +861,7 @@ pub(super) struct DeckPlan<'a> {
     pub resample_params: bool,
     pub line_domain: crate::mtline::Domain,
     use_sp_ports: bool,
+    transient: bool,
     mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
     variation: crate::spectre::statistics::Variation,
@@ -884,6 +995,7 @@ impl<'a> DeckPlan<'a> {
         Ok(Self {
             template,
             line_domain: crate::mtline::Domain::Transient,
+            transient: cards.analysis.as_deref() == Some("tran"),
             use_sp_ports: cards.analysis.as_deref() == Some("sp")
                 || (cards.analysis.as_deref() == Some("hb") && flags.contains_key("--sp")),
             resample_params: cards.statistics.is_some() || spice_draws,
@@ -989,7 +1101,7 @@ impl<'a> DeckPlan<'a> {
             (
                 (
                     mut deck,
-                    extra,
+                    mut extra,
                     measures,
                     mut four,
                     soa,
@@ -997,6 +1109,7 @@ impl<'a> DeckPlan<'a> {
                     mut rf,
                     mut dc_list,
                     mut current_multipliers,
+                    startup,
                 ),
                 coordinates,
             ),
@@ -1005,6 +1118,15 @@ impl<'a> DeckPlan<'a> {
             Some(trial) => trial.replay(elaborate)?,
             None => elaborate()?,
         };
+        let uic = startup.resolve(self.flags, self.transient)?;
+        if uic {
+            // Newton guesses must never supply stored charge in a UIC run.
+            extra.retain(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)));
+        } else {
+            for (name, volts) in &startup.capacitors {
+                eprintln!("{name}: capacitor ic={volts:e} is unused with DC operating-point initialization");
+            }
+        }
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
         let spectre = sampled.as_ref().or(spectre);
         if let Some(paths) = self.flags.get("--osdi") {
@@ -1044,7 +1166,9 @@ impl<'a> DeckPlan<'a> {
             crate::front::ModelRouter::libraries(paths, &self.routing_libraries)
         };
         let mut loaded_libraries = load(&deck.libraries)?;
-        if self.artifact.is_none() {
+        // PDK lookup scans the flat instance list for referenced models.
+        // A model-free hierarchy can go straight to the circuit builder.
+        if self.artifact.is_none() && !deck.models.is_empty() {
             let explicit = deck.libraries.len();
             crate::pdk::bind(
                 &mut deck,
@@ -1103,7 +1227,9 @@ impl<'a> DeckPlan<'a> {
                 }
             }
         }
+        deck.capacitor_ic = startup.capacitors;
         let mut loaded = LoadedDeck {
+            uic,
             dc_list: None,
             current_multipliers,
             dc_values,
@@ -1119,6 +1245,8 @@ impl<'a> DeckPlan<'a> {
                 .into_iter()
                 .collect(),
             aliases,
+            display_names: OnceLock::new(),
+            probe_index: OnceLock::new(),
             grids,
             base: deck,
             extra,
@@ -1184,6 +1312,89 @@ impl<'a> DeckPlan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_paths_match_spice_name_for_collisions_and_literal_escapes() {
+        let names = [
+            "x%2e1.a",
+            "x%2e1%2ea",
+            "x%2e1.a",
+            "x%2e1.b",
+            "x.1.b",
+            "x%2e1.p%252e",
+        ]
+        .map(str::to_owned);
+        let mut paths = ProbePaths::default();
+        for name in &names {
+            paths.insert(name);
+        }
+        for probe in [
+            "X.1.A",
+            "x%2E1.a",
+            "X.1.b",
+            "x.1.p%2E",
+            "x%2e1.p%252e",
+            "x.1.p.",
+            "x.1.missing",
+        ] {
+            let expected = crate::spice_name(names.iter(), probe).map(|path| path.unwrap_or(probe));
+            assert_eq!(
+                paths.lookup(probe).map_err(|e| e.to_string()),
+                expected.map_err(|e| e.to_string()),
+                "{probe}"
+            );
+        }
+    }
+
+    #[test]
+    fn validated_hierarchy_stays_compact_through_circuit_build() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("array.sp");
+        let body = "array
+.subckt cell p
+Rtop p mid 1k
+Rbase mid 0 2k
+.ends
+Vrail rail 0 1
+Xa rail cell
+Xb rail cell";
+        std::fs::write(&path, body)?;
+        let reference = zams_solve::SpiceTemplate::from_file(&path)?.point_flat(0)?;
+        let dc = |circuit: Circuit| -> Result<Vec<u64>> {
+            Ok(circuit
+                .dc(0., &zams_solve::linear::Backend::Auto)?
+                .into_iter()
+                .map(f64::to_bits)
+                .collect())
+        };
+        // The fixture contains only independent sources and resistors.
+        let expected = dc(unsafe { reference.build_circuit()? })?;
+        for suffix in ["", "\n.if 0\nVbad rail 0 SIN(0 1 -1)\n.endif"] {
+            std::fs::write(&path, format!("{body}{suffix}"))?;
+            let cards = crate::cards::Cards::load(&path)?;
+            let flags = BTreeMap::new();
+            let plan = DeckPlan::new(&cards, &flags, None)?;
+            let point = plan.point(0, &ModelCache::default())?;
+            assert_eq!(dc(point.circuit()?)?, expected);
+            let direct = crate::front::parse_spice_cards(&cards)?;
+            for deck in [&point.base, &direct] {
+                // The first explicit request for the flat view clones the
+                // physical source location of each expanded resistor.
+                let file = &cards.lines[1].source.as_ref().unwrap().file;
+                let before = Arc::strong_count(file);
+                let elements = deck.elements();
+                assert!(Arc::strong_count(file) > before);
+                assert_eq!(elements.len(), reference.elements().len());
+                for (a, b) in elements.iter().zip(reference.elements()) {
+                    assert_eq!(
+                        (&a.name, &a.nodes, &a.args, a.kind, a.ac, &a.location),
+                        (&b.name, &b.nodes, &b.args, b.kind, b.ac, &b.location)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn k_card_errors_are_located_during_deck_loading() -> Result<()> {

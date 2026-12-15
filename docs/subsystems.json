@@ -1,0 +1,200 @@
+{
+  "cases": [
+    {
+      "analysis": "sim",
+      "bundle": {
+        "design_ledger_sha256": "9f44d6c2e59007cd323f9921d2b993d13a6b85d3ca4f65e0ec2552b8f44960ef",
+        "manifest_sha256": "4cffef3ddc030435e4f149f5407fbdc4905825768bc0102265133ad4472f818f",
+        "ngspice_osdi_sha256": [],
+        "osdi_sha256": [],
+        "pdk_ledger_sha256": "7c9f5f497e2668d380c03d63d64f97040101ce6f7ed418ff46c7776811bf5a19",
+        "zams_osdi_sha256": [
+          "a6ec8846fa4eb93b687268e0eeec103367c06815880fe21b5ad6415eb3f5bf94"
+        ]
+      },
+      "case_id": "b01_sar",
+      "electrical_parity": {
+        "code_atol_lsb": 0,
+        "kind": "b01",
+        "max_code_error_lsb": 0.0,
+        "max_edge_error_s": 1.765821442204697e-11,
+        "ngspice": {
+          "conversions": 4,
+          "max_code": 1487,
+          "min_code": 1093,
+          "tstop_s": 9.765625e-07,
+          "waveform_rows": 38507
+        },
+        "ngspice_samples": 38507,
+        "passed": true,
+        "time_atol_s": 1e-09,
+        "zams": {
+          "conversions": 4,
+          "max_code": 1487,
+          "min_code": 1093,
+          "tstop_s": 9.765625e-07,
+          "waveform_rows": 19532
+        },
+        "zams_samples": 19532
+      },
+      "input_sha256": "47d1fca7dac15bb73d700629f2bdafbe6b29edc7336f9384763306ead5a3ee7d",
+      "matched_tolerances": true,
+      "measurement": "b01",
+      "ngspice_sha256": "cb344d2af74fdab73dcfb1a186a67c7e8b24ae10ec5c6d209bf6c2d483ef6b2c",
+      "output_sha256": "50dc627dc2736edf5af72003c42d0a7557e7e5ea893a8022ae7b10b12bc04ca1",
+      "tral": "off",
+      "zero_ulp_hash_match": true
+    },
+    {
+      "analysis": "sim",
+      "bundle": {
+        "design_ledger_sha256": "1b51aae16f0f9d1a9f9251406383bf5e4a91d1a93ab6de76fbb3f321abfbcdb3",
+        "manifest_sha256": "0047765ae65de2c2dfff8593114f8e715b334cbb74828e49fa89e571c122b11a",
+        "osdi_sha256": [
+          "8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48"
+        ],
+        "pdk_ledger_sha256": "24af39be7484aa3860938164807ed91370a5ce39cb59faebb5b368846b71a0e1"
+      },
+      "case_id": "b02_s1_dac_carry",
+      "electrical_parity": {
+        "atol": 0.001,
+        "kind": "dac_carry",
+        "max_metric_error_v": 0.000605450968807042,
+        "ngspice": {
+          "after_v": 0.06201287716859821,
+          "before_v": 0.0615284964881534,
+          "from_code": 127,
+          "overshoot_v": 0.025422148685378718,
+          "step_v": 0.00048438068044481114,
+          "to_code": 128,
+          "tstop_s": 4e-08,
+          "undershoot_v": 0.06572283746001921
+        },
+        "ngspice_samples": 1062,
+        "passed": true,
+        "rtol": 0.001,
+        "zams": {
+          "after_v": 0.06201287550875934,
+          "before_v": 0.06152849648816431,
+          "from_code": 127,
+          "overshoot_v": 0.025091840666762004,
+          "step_v": 0.0004843790205950327,
+          "to_code": 128,
+          "tstop_s": 4e-08,
+          "undershoot_v": 0.06511738649121217
+        },
+        "zams_samples": 1000
+      },
+      "input_sha256": "f59030de088cfa4aea8f5e6907b5f5548705f31eab0572d10c75ae1e39fa65cb",
+      "matched_tolerances": true,
+      "measurement": "dac_carry",
+      "ngspice_sha256": "3a8a711892a73175479a26477ccb0b68258b48b35bb1da6a4d46665551f6b053",
+      "output_sha256": "579cca4074fa405518429c1ef5e8bfa0f4ff9fc9a547b7799f2e44a466494bb1",
+      "zero_ulp_hash_match": true
+    },
+    {
+      "analysis": "dc",
+      "bundle": {
+        "design_ledger_sha256": "1b51aae16f0f9d1a9f9251406383bf5e4a91d1a93ab6de76fbb3f321abfbcdb3",
+        "manifest_sha256": "0047765ae65de2c2dfff8593114f8e715b334cbb74828e49fa89e571c122b11a",
+        "osdi_sha256": [
+          "8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48"
+        ],
+        "pdk_ledger_sha256": "24af39be7484aa3860938164807ed91370a5ce39cb59faebb5b368846b71a0e1"
+      },
+      "case_id": "b02_s1_dac_dc",
+      "electrical_parity": {
+        "atol": 0.001,
+        "kind": "dac_dc",
+        "max_code_error_v": 1.1245336606346967e-10,
+        "max_dnl_error_code": 165,
+        "max_dnl_error_lsb": 3.6146991533314576e-07,
+        "max_inl_error_code": 164,
+        "max_inl_error_lsb": 2.3217273792397464e-07,
+        "max_metric_error_v": 4.14419748517858e-11,
+        "ngspice": {
+          "code_count": 256,
+          "full_scale_v": 0.12351572666584813,
+          "lsb_v": 0.0004843640084646268,
+          "major_carry_v": 0.0004843789750860125,
+          "max_abs_dnl_lsb": 0.00044496742982058635,
+          "max_abs_inl_lsb": 0.02363836436671818,
+          "monotonic": true,
+          "zero_v": 2.904507368300951e-06
+        },
+        "ngspice_samples": 256,
+        "passed": true,
+        "rtol": 0.001,
+        "zams": {
+          "code_count": 256,
+          "full_scale_v": 0.12351572666585241,
+          "lsb_v": 0.0004843640084646436,
+          "major_carry_v": 0.00048437893364403767,
+          "max_abs_dnl_lsb": 0.00044496705486340993,
+          "max_abs_inl_lsb": 0.023638358517132474,
+          "monotonic": true,
+          "zero_v": 2.904507368300841e-06
+        },
+        "zams_samples": 256
+      },
+      "input_sha256": "e9013f88f8fb7524b01c623ec97d14911a891ba4afa5685d9818a41996ae9fce",
+      "matched_tolerances": true,
+      "measurement": "dac_dc",
+      "ngspice_sha256": "150d08dfb4ff984b2707a3961799b1cb4c1db81076e316673c515ea07862dd21",
+      "output_sha256": "cf17814b534b6539a36f54650a86c03bf738cbe3c018ce088b1896798c3ab984",
+      "zero_ulp_hash_match": true
+    },
+    {
+      "analysis": "sim",
+      "bundle": {
+        "design_ledger_sha256": "4a1cc587fc0bc7efcf57929230186b04050feec9631d0e86d5fd797a44a2dab5",
+        "manifest_sha256": "18db65e2848fc8f178f63047dc3c42e9a3d7a44f0de0d90131d93fc1c922b96c",
+        "osdi_sha256": [
+          "8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48",
+          "7a6bff2a6449f52593fa38b12f1d3adf35e56b0440693ba5b10992b74d371f25",
+          "58b4a69830844ee3abe013e2e9b597873926a375d5659cbd87fce812abf469aa",
+          "df9ae5c67265899d4af6b86a7f1b8ec378e073210aebb412b5c42695fc7d8687"
+        ],
+        "pdk_ledger_sha256": "24af39be7484aa3860938164807ed91370a5ce39cb59faebb5b368846b71a0e1"
+      },
+      "case_id": "b03_sstl2_eye",
+      "electrical_parity": {
+        "atol": 0.002,
+        "eye_width_error_s": 7.669572595410055e-15,
+        "kind": "sstl2_eye",
+        "max_center_error_v": 4.772314565748559e-08,
+        "max_crossing_error_s": 5.210403301013074e-14,
+        "max_metric_error_v": 1.3267101639513612e-08,
+        "ngspice": {
+          "eye_height_v": 1.1562441239325696,
+          "eye_width_s": 4.972109092970677e-09,
+          "high_min_v": 1.8138006038276064,
+          "low_max_v": 0.657556479895037,
+          "tstop_s": 3.4000000000000003e-07,
+          "ui_count": 64
+        },
+        "ngspice_samples": 69008,
+        "passed": true,
+        "rtol": 0.001,
+        "time_atol_s": 1e-10,
+        "zams": {
+          "eye_height_v": 1.1562441371996712,
+          "eye_width_s": 4.972116762543272e-09,
+          "high_min_v": 1.8138006170946674,
+          "low_max_v": 0.6575564798949961,
+          "tstop_s": 3.4e-07,
+          "ui_count": 64
+        },
+        "zams_samples": 68000
+      },
+      "input_sha256": "c95aa0024953fdd9bf86cf52dbb3c443398448dec67f61522ae44d8d63c4e066",
+      "matched_tolerances": true,
+      "measurement": "sstl2_eye",
+      "ngspice_sha256": "9e941bf11163875410a094707546677e7374ae630366dda1f89ccad6df6ff855",
+      "output_sha256": "ee89186d2399fa4edeb099d167d078ddc42253dcedb516d8a89c249fa38b31cd",
+      "zero_ulp_hash_match": true
+    }
+  ],
+  "comparison": "Comparisons against ngspice-47 KLU are simulation-to-simulation, not measured silicon.",
+  "schema": "zams.subsystems/1"
+}

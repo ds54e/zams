@@ -854,7 +854,7 @@ impl CrossingBatch {
 // Resolve changes at one physical time against the original conserved charge.
 fn settle_events(
     circuit: &mut Circuit,
-    guards: &mut [SsE2l],
+    guards: &mut SnapshotData<Vec<SsE2l>>,
     t: f64,
     seed: &crate::JumpSeed,
     config: &Config,
@@ -897,12 +897,13 @@ fn settle_events(
             cell = Some(frozen);
         }
         let mut assignments = vec![];
-        for g in guards.iter_mut() {
+        guards.try_update_memory(|g| {
             if let Some(edge) = g.jump(t, &x) {
                 assignments.extend_from_slice(g.actions());
                 events.extend(g, [edge]);
             }
-        }
+            Ok(())
+        })?;
         let changed = apply_assignments(circuit, &assignments, &x, t, config.min_step, false)?;
         let switched = cell.is_some() && circuit.update_switches(&x);
         if !switched && !changed {
@@ -1152,9 +1153,7 @@ impl Simulator {
         let (initial_charge, sources) = if dc {
             (Vec::new(), Default::default())
         } else {
-            // Sample capacitor Q(0-) from the ICs once, before applying
-            // the source step. Reuse it across all settling iterations.
-            (circuit.charges_at(0., &x)?, circuit.uic_sources()?)
+            (circuit.initial_charge()?, circuit.uic_sources()?)
         };
         // The seed can contain unsolved branch currents. Keep the declared
         // hysteresis state until the first DC or charge-constrained solution.
@@ -1449,13 +1448,14 @@ impl Simulator {
         let mut guards = self.guards.clone();
         let mut assignments = vec![];
         if let Some(dense) = dense {
-            for g in &mut guards {
+            guards.try_update_memory(|g| {
                 let e = g.observe_range(dense, dense.start, dense.start, false)?;
                 if !e.is_empty() {
                     assignments.extend_from_slice(g.actions());
                 }
                 events.extend(g, e);
-            }
+                Ok(())
+            })?;
         }
         if !assignments.is_empty() || !switches.is_empty() || self.releasing_ic() {
             self.circuit.native_restore(&self.accepted.native)?;
@@ -3382,7 +3382,7 @@ impl Simulator {
                 && self.circuit.next_break(self.time) != Some(end);
             let mut assignments = vec![];
             let mut at_start = false;
-            for g in &mut guards {
+            guards.try_update_memory(|g| {
                 let mut e = g.observe_interval(&s, smooth_end)?;
                 if g.invasive {
                     if let Some(e) = e.first() {
@@ -3404,8 +3404,9 @@ impl Simulator {
                         }
                     }
                 }
-                events.extend(g, e)
-            }
+                events.extend(g, e);
+                Ok(())
+            })?;
             if at_start {
                 cut = self.time;
             }

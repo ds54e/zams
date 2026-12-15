@@ -14,7 +14,12 @@ pub(super) struct Model {
 }
 
 impl Model {
-    pub fn read(line: &SpiceLine, env: &Env, seed: DrawKey, ngspice: bool) -> Result<Option<Self>> {
+    pub fn read(
+        line: &SpiceLine,
+        env: &ScopedEnv,
+        seed: DrawKey,
+        ngspice: bool,
+    ) -> Result<Option<Self>> {
         if !candidate(split(&line.text).1) {
             return Ok(None);
         }
@@ -111,7 +116,7 @@ impl Model {
         &self,
         params: &mut OrderedParams,
         positional_area: bool,
-        env: &Env,
+        env: &ScopedEnv,
         seed: DrawKey,
     ) -> Result<Option<Rectangle>> {
         let (mut w, mut l) = (None, None);

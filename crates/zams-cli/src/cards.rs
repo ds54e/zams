@@ -985,18 +985,14 @@ impl ParsedCards {
             }
             if cmd == ".endl" {
                 let origin = source();
-                let (name, opening) = active
+                let (_, opening) = active
                     .take()
                     .ok_or_else(|| format!("{origin}: unmatched .endl"))?;
-                if !args.is_empty()
-                    && !section_name(args)
-                        .map_err(|e| format!("{origin}: {e}"))?
-                        .eq_ignore_ascii_case(name)
-                {
-                    return Err(format!(
-                        "{origin}: .endl {args} does not match {name} (.lib opened at {opening})"
-                    )
-                    .into());
+                // Foundry libraries may use a different closing label. Only
+                // the opening .lib names the section for selection.
+                if !args.is_empty() {
+                    section_name(args)
+                        .map_err(|e| format!("{origin}: {e} (.lib opened at {opening})"))?;
                 }
                 previous = None;
                 continue;
@@ -1350,6 +1346,28 @@ V1 Out 0
     }
 
     #[test]
+    fn lib_selection_uses_the_opening_name_with_optional_endl_labels() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let lib = dir.0.join("models.lib");
+        std::fs::write(&deck, "title\n.lib models.lib mos_tt")?;
+        for label in ["", "mos_tt", "MOS_TT", "tt", "'mos_ss'"] {
+            std::fs::write(
+                &lib,
+                format!(
+                    ".lib mos_ss\n.param r=2\n.endl mos_tt\n\
+                     .LIB 'Mos_Tt' $ typical\n.param r=1\n.ENDL {label} $ end\n\
+                     .lib mos_ff\n.param r=3\n.endl mos_ff"
+                ),
+            )?;
+            let cards = super::Cards::load(&deck)?;
+            let lines: Vec<_> = cards.lines.iter().map(|line| line.text.as_str()).collect();
+            assert_eq!(lines, [".param r=1"], "closing label {label:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mismatched_endl_reports_closing_and_opening_lines() -> crate::Result<()> {
         let dir = crate::Scratch::new()?;
         let deck = dir.0.join("deck.sp");
@@ -1357,14 +1375,14 @@ V1 Out 0
         std::fs::write(&deck, "title\n.lib models.lib tt")?;
         std::fs::write(
             &lib,
-            "* corners\r\n\r\n.LIB 'Tt' $ typical\r\n* body\r\n.ENDL ss $ stale",
+            "* corners\r\n\r\n.LIB 'Tt' $ typical\r\n* body\r\n.ENDL ss extra $ stale",
         )?;
         let err = super::Cards::load(&deck).err().unwrap().to_string();
         let lib = lib.canonicalize()?;
         let path = lib.display();
         assert_eq!(
             err,
-            format!("{path}:5: .endl ss does not match Tt (.lib opened at {path}:3)")
+            format!("{path}:5: invalid .lib section ss extra (.lib opened at {path}:3)")
         );
         Ok(())
     }
@@ -1400,7 +1418,7 @@ V1 Out 0
             &caller,
             ".lib TT\n* devices\n\n.lib 'device models.lib' Fast\n.endl",
         )?;
-        std::fs::write(&target, ".lib slow\n.endl")?;
+        std::fs::write(&target, ".lib slow\n.endl Fast")?;
         let err = super::Cards::load(&deck).err().unwrap().to_string();
         assert_eq!(
             err,
@@ -1418,16 +1436,18 @@ V1 Out 0
         let dir = crate::Scratch::new()?;
         let deck = dir.0.join("deck.sp");
         let lib = dir.0.join("models.lib");
-        std::fs::write(&deck, "title\n.lib models.lib tt")?;
-        std::fs::write(&lib, ".lib ss\n.endl\n.lib tt\n.param r=1\n")?;
-        let err = super::Cards::load(&deck).err().unwrap().to_string();
-        assert_eq!(
-            err,
-            format!(
-                "{}:3: unclosed .lib section tt",
-                lib.canonicalize()?.display()
-            )
-        );
+        std::fs::write(&lib, ".lib ss\n.endl slow\n.lib tt\n.param r=1\n")?;
+        for requested in ["tt", "ss"] {
+            std::fs::write(&deck, format!("title\n.lib models.lib {requested}"))?;
+            let err = super::Cards::load(&deck).err().unwrap().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "{}:3: unclosed .lib section tt",
+                    lib.canonicalize()?.display()
+                )
+            );
+        }
         Ok(())
     }
 

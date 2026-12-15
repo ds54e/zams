@@ -386,11 +386,11 @@ pub(crate) type BranchMap<'a> = std::collections::BTreeMap<&'a str, (&'a BranchD
 
 impl BranchAccess {
     // Only a single argument can name a branch. Two arguments always denote nets.
-    pub(crate) fn declaration<'a>(&self, branches: &BranchMap<'a>) -> Option<&'a BranchDecl> {
+    pub(crate) fn binding<'a>(&self, branches: &BranchMap<'a>) -> Option<(&'a BranchDecl, Span)> {
         if self.n.is_some() {
             return None;
         }
-        branches.get(self.p.as_str()).map(|&(decl, _)| decl)
+        branches.get(self.p.as_str()).copied()
     }
 }
 
@@ -444,6 +444,8 @@ pub enum AnalogStmt {
         rhs: Expr,
         span: Span,
     },
+    /// A standalone system task, preserving bare and parenthesized forms.
+    SystemTask(Expr),
     If {
         cond: Expr,
         then_branch: Box<AnalogStmt>,
@@ -464,6 +466,7 @@ pub enum UnaryOp {
     Neg,
     Pos,
     Not,
+    BitNot,
 }
 
 /// Binary operator.
@@ -473,7 +476,16 @@ pub enum BinaryOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Pow,
+    Shl,
+    Shr,
+    Ashl,
+    Ashr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitXnor,
     Lt,
     Le,
     Gt,

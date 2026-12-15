@@ -1352,6 +1352,9 @@ fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
         .find_map(|(_, deck)| deck.tran)
         .ok_or("cosim requires a transient stop time")?;
     for (name, deck) in decks {
+        if deck.uic {
+            return Err("cosim requires DC initialization and does not support UIC".into());
+        }
         map.attach_laws(name, deck);
         if deck.tran.get_or_insert(tran).1 != tran.1 {
             return Err(format!("island {name:?} has a different transient stop time").into());

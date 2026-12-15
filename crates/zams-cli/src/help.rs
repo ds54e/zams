@@ -14,6 +14,7 @@ const DOMAINS: &[Domain] = &[
                 "sim",
                 "Simulate a SPICE transient and print a probe waveform",
             ),
+            ("tran", "Alias for sim"),
             (
                 "dc",
                 "Solve a SPICE operating point or independent-source sweep",

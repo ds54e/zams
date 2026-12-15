@@ -1,6 +1,6 @@
 //! A strobe error ledger and its device/window breakdown.
 mod device;
-use crate::deck::{load_deck, Probe};
+use crate::deck::{load_transient_deck, Probe};
 use crate::{expr::scalar, parse_flags, Result};
 use std::{io::Write, path::Path};
 use zams_solve::{
@@ -76,7 +76,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
-    let deck = load_deck(path, &flags)?;
+    let deck = load_transient_deck(path, &flags)?;
     crate::sim::noise::reject_unsupported(&deck, "ledger")?;
     let (_, stop) = deck.tran.ok_or("ledger requires a .tran deck")?;
     let strobe = flags.get("--strobe").map_or(Ok(stop), |v| scalar(v))?;
@@ -94,7 +94,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     refined.trtol = config.trtol.map(|v| 0.25 * v);
     let start = |config| {
         let circuit = deck.circuit()?;
-        deck.resistances(&circuit)?.start(circuit, config, vec![])
+        let resistances = deck.resistances(&circuit)?;
+        crate::sim::start_transient(&deck, circuit, config, &resistances)
     };
     let mut nominal = start(config)?;
     device::validate(&nominal.circuit)?;

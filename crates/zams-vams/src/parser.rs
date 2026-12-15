@@ -11,6 +11,7 @@ use std::ops::Bound;
 /// For cosimulation, point the connect map at the preprocessed file containing
 /// the selected module definition. Validation precedes module selection.
 /// Parameter ranges are checked against defaults before module selection.
+/// System calls are checked for supported names, context, arity and scalar arguments.
 /// Event argument counts and constant values are checked here. Arguments
 /// that depend on parameters or genvars are resolved per instance.
 pub fn parse_vams(src: &str) -> Result<SourceFile, Vec<Diagnostic>> {
@@ -40,7 +41,7 @@ fn parse_source(src: &str, typed: bool) -> Result<SourceFile, Vec<Diagnostic>> {
         let code = if typed { "VAMS-TYPE001" } else { "VAMS-PAR016" };
         return Err(vec![Diagnostic::error(code, token.span, message)]);
     }
-    let file = Parser::new(tokens).parse_file()?;
+    let file = Parser::new(tokens, typed).parse_file()?;
     let mut errors = Vec::new();
     for item in &file.items {
         let params = match item {
@@ -57,18 +58,39 @@ fn parse_source(src: &str, typed: bool) -> Result<SourceFile, Vec<Diagnostic>> {
     }
 }
 
+// Retain the first header occurrence for both duplicate diagnostics and
+// body declarations, whose direction or type may complete an existing port.
+#[derive(Default)]
+struct HeaderPorts {
+    decls: Vec<PortDecl>,
+    by_name: BTreeMap<String, (usize, Span)>,
+}
+
+impl HeaderPorts {
+    fn get_mut(&mut self, name: &str) -> Option<&mut PortDecl> {
+        let &(index, _) = self.by_name.get(name)?;
+        Some(&mut self.decls[index])
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     errors: Vec<Diagnostic>,
+    system_code: &'static str,
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
+    fn new(tokens: Vec<Token>, typed: bool) -> Self {
         Self {
             tokens,
             pos: 0,
             errors: Vec::new(),
+            system_code: if typed {
+                "VAMS-TYPE001"
+            } else {
+                "VAMS-ELAB007"
+            },
         }
     }
 
@@ -306,14 +328,13 @@ impl Parser {
                     self.bump();
                     self.expect(&TokenKind::Eq, "'='");
                     if let Some(expr) = self.parse_expr() {
-                        if let Some(v) = eval_const_expr(&expr) {
-                            decl.abstol = Some(v);
-                        } else {
-                            self.errors.push(Diagnostic::error(
+                        match crate::typed::constant::fold_constant::<f64>(&expr, &BTreeMap::new())
+                        {
+                            Ok(n) => decl.abstol = Some(n.value),
+                            Err(err) => self.errors.push(err.diagnostic(
                                 "VAMS-PAR006",
-                                expr.span(),
                                 "abstol must be a constant numeric expression",
-                            ));
+                            )),
                         }
                     }
                     self.expect(&TokenKind::Semi, "';'");
@@ -518,11 +539,7 @@ impl Parser {
         let start = self.bump().span;
         let (name, _) = self.expect_ident("connectmodule name")?;
         let mut params = self.parse_parameter_ports()?;
-        let mut ports = if self.eat(&TokenKind::LParen) {
-            self.parse_port_list()
-        } else {
-            Vec::new()
-        };
+        let mut ports = self.parse_port_list();
         self.expect(&TokenKind::Semi, "';'");
 
         let mut nets = Vec::new();
@@ -570,7 +587,7 @@ impl Parser {
         self.expect(&TokenKind::EndConnectModule, "'endconnectmodule'");
         Some(ConnectModuleDecl {
             name,
-            ports,
+            ports: ports.decls,
             params,
             nets,
             branches,
@@ -613,11 +630,7 @@ impl Parser {
         let start = self.bump().span;
         let (name, _) = self.expect_ident("module name")?;
         let mut params = self.parse_parameter_ports()?;
-        let mut ports = if self.eat(&TokenKind::LParen) {
-            self.parse_port_list()
-        } else {
-            Vec::new()
-        };
+        let mut ports = self.parse_port_list();
         self.expect(&TokenKind::Semi, "';'");
 
         let mut nets = Vec::new();
@@ -710,7 +723,7 @@ impl Parser {
         self.expect(&TokenKind::EndModule, "'endmodule'");
         Some(ModuleDecl {
             name,
-            ports,
+            ports: ports.decls,
             params,
             nets,
             branches,
@@ -829,7 +842,7 @@ impl Parser {
             return None;
         }
         let amount = if assignment {
-            self.parse_mul()?
+            self.parse_binary(Self::MULTIPLICATIVE)?
         } else if self.peek_kind() == &op.kind {
             op.span.end = self.bump().span.end;
             integer(1., op.span)
@@ -944,9 +957,11 @@ impl Parser {
         Some((discipline, self.bump().span))
     }
 
-    fn parse_port_list(&mut self) -> Vec<PortDecl> {
-        let mut ports = Vec::new();
-        let mut names = BTreeMap::new();
+    fn parse_port_list(&mut self) -> HeaderPorts {
+        let mut ports = HeaderPorts::default();
+        if !self.eat(&TokenKind::LParen) {
+            return ports;
+        }
         let mut dir = None;
         let mut discipline = None;
         let mut bit_range = None;
@@ -975,12 +990,12 @@ impl Parser {
             }
 
             if let Some((name, nspan)) = self.expect_ident("port name") {
-                match names.entry(name.clone()) {
+                match ports.by_name.entry(name.clone()) {
                     Entry::Vacant(entry) => {
-                        entry.insert(nspan);
+                        entry.insert((ports.decls.len(), nspan));
                     }
                     Entry::Occupied(entry) => {
-                        let first = entry.get();
+                        let (_, first) = entry.get();
                         self.errors.push(Diagnostic::error(
                             "VAMS-PAR002",
                             nspan,
@@ -991,7 +1006,7 @@ impl Parser {
                         ));
                     }
                 }
-                ports.push(PortDecl {
+                ports.decls.push(PortDecl {
                     name,
                     dir,
                     discipline: discipline.as_ref().map(|(d, _)| d.clone()),
@@ -1008,7 +1023,7 @@ impl Parser {
         ports
     }
 
-    fn parse_body_port_decl(&mut self, ports: &mut [PortDecl]) {
+    fn parse_body_port_decl(&mut self, ports: &mut HeaderPorts) {
         let start = self.peek().span;
         let dir = match self.bump().kind {
             TokenKind::Input => PortDir::Input,
@@ -1022,7 +1037,7 @@ impl Parser {
             None
         };
         while let Some((name, span)) = self.expect_ident("port name") {
-            match ports.iter_mut().find(|p| p.name == name) {
+            match ports.get_mut(&name) {
                 None => self.errors.push(Diagnostic::error(
                     "VAMS-PAR002",
                     span,
@@ -1070,7 +1085,7 @@ impl Parser {
         self.expect(&TokenKind::Semi, "';'");
     }
 
-    fn parse_net_decl_and_update_ports(&mut self, ports: &mut [PortDecl]) -> Option<NetDecl> {
+    fn parse_net_decl_and_update_ports(&mut self, ports: &mut HeaderPorts) -> Option<NetDecl> {
         let start = self.peek().span;
         let (discipline, ground) = match self.bump().kind {
             TokenKind::Ident(s) => (s, false),
@@ -1087,7 +1102,7 @@ impl Parser {
         let mut names = Vec::new();
         let mut name_spans = Vec::new();
         while let Some((name, span)) = self.expect_ident("net name") {
-            if let Some(p) = ports.iter_mut().find(|p| p.name == name) {
+            if let Some(p) = ports.get_mut(&name) {
                 if p.discipline.is_none() {
                     p.discipline = Some(discipline.clone());
                 }
@@ -1403,6 +1418,11 @@ impl Parser {
                 let span = self.bump().span;
                 Some(AnalogStmt::Empty(span))
             }
+            TokenKind::Ident(name) if name.starts_with('$') => {
+                let call = self.parse_named_expr(name, true)?;
+                self.expect(&TokenKind::Semi, "';' after system task")?;
+                Some(AnalogStmt::SystemTask(call))
+            }
             TokenKind::Ident(_) if self.peek_n(1).is_some_and(|t| t.kind == TokenKind::Eq) => {
                 let (lhs, span) = self.expect_ident("variable")?;
                 self.bump();
@@ -1633,7 +1653,7 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Option<Expr> {
-        let cond = self.parse_or()?;
+        let cond = self.parse_binary(0)?;
         if *self.peek_kind() == TokenKind::Question {
             let span = self.bump().span;
             let then_expr = self.parse_expr()?;
@@ -1650,125 +1670,44 @@ impl Parser {
         }
     }
 
-    fn parse_or(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_and()?;
-        while *self.peek_kind() == TokenKind::OrOr {
-            let span = self.bump().span;
-            let rhs = self.parse_and()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::Or,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Some(lhs)
-    }
+    const MULTIPLICATIVE: u8 = 10;
 
-    fn parse_and(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_equality()?;
-        while *self.peek_kind() == TokenKind::AndAnd {
-            let span = self.bump().span;
-            let rhs = self.parse_equality()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::And,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Some(lhs)
-    }
-
-    fn parse_equality(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_comparison()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::EqEq => BinaryOp::Eq,
-                TokenKind::NotEq => BinaryOp::Ne,
-                _ => break,
-            };
-            let span = self.bump().span;
-            let rhs = self.parse_comparison()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Some(lhs)
-    }
-
-    fn parse_comparison(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_add()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Lt => BinaryOp::Lt,
-                TokenKind::Le => BinaryOp::Le,
-                TokenKind::Gt => BinaryOp::Gt,
-                TokenKind::Ge => BinaryOp::Ge,
-                _ => break,
-            };
-            let span = self.bump().span;
-            let rhs = self.parse_add()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Some(lhs)
-    }
-
-    fn parse_add(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_mul()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Plus => BinaryOp::Add,
-                TokenKind::Minus => BinaryOp::Sub,
-                _ => break,
-            };
-            let span = self.bump().span;
-            let rhs = self.parse_mul()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Some(lhs)
-    }
-
-    fn parse_mul(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_pow()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Star => BinaryOp::Mul,
-                TokenKind::Slash => BinaryOp::Div,
-                _ => break,
-            };
-            let span = self.bump().span;
-            let rhs = self.parse_pow()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Some(lhs)
-    }
-
-    fn parse_pow(&mut self) -> Option<Expr> {
+    fn parse_binary(&mut self, minimum: u8) -> Option<Expr> {
         let mut lhs = self.parse_unary()?;
-        while *self.peek_kind() == TokenKind::Pow {
+        loop {
+            let (op, precedence) = match self.peek_kind() {
+                TokenKind::OrOr => (BinaryOp::Or, 1),
+                TokenKind::AndAnd => (BinaryOp::And, 2),
+                TokenKind::BitOr => (BinaryOp::BitOr, 3),
+                TokenKind::BitXor => (BinaryOp::BitXor, 4),
+                TokenKind::BitXnor => (BinaryOp::BitXnor, 4),
+                TokenKind::BitAnd => (BinaryOp::BitAnd, 5),
+                TokenKind::EqEq => (BinaryOp::Eq, 6),
+                TokenKind::NotEq => (BinaryOp::Ne, 6),
+                TokenKind::Lt => (BinaryOp::Lt, 7),
+                TokenKind::Le => (BinaryOp::Le, 7),
+                TokenKind::Gt => (BinaryOp::Gt, 7),
+                TokenKind::Ge => (BinaryOp::Ge, 7),
+                TokenKind::Shl => (BinaryOp::Shl, 8),
+                TokenKind::Shr => (BinaryOp::Shr, 8),
+                TokenKind::Ashl => (BinaryOp::Ashl, 8),
+                TokenKind::Ashr => (BinaryOp::Ashr, 8),
+                TokenKind::Plus => (BinaryOp::Add, 9),
+                TokenKind::Minus => (BinaryOp::Sub, 9),
+                TokenKind::Star => (BinaryOp::Mul, Self::MULTIPLICATIVE),
+                TokenKind::Slash => (BinaryOp::Div, Self::MULTIPLICATIVE),
+                TokenKind::Percent => (BinaryOp::Mod, Self::MULTIPLICATIVE),
+                TokenKind::Pow => (BinaryOp::Pow, 11),
+                _ => break,
+            };
+            if precedence < minimum {
+                break;
+            }
             let span = self.bump().span;
-            let rhs = self.parse_unary()?;
+            // All binary operators associate to the left.
+            let rhs = self.parse_binary(precedence + 1)?;
             lhs = Expr::Binary {
-                op: BinaryOp::Pow,
+                op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span,
@@ -1782,6 +1721,7 @@ impl Parser {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Plus => Some(UnaryOp::Pos),
             TokenKind::Bang => Some(UnaryOp::Not),
+            TokenKind::BitNot => Some(UnaryOp::BitNot),
             _ => None,
         };
         if let Some(op) = op {
@@ -1797,7 +1737,7 @@ impl Parser {
     }
 
     fn parse_call_arg(&mut self, name: &str, index: usize) -> Option<Expr> {
-        if matches!(index, 1 | 2) && crate::typed::is_laplace(name) {
+        if name.starts_with('$') || (matches!(index, 1 | 2) && crate::typed::is_laplace(name)) {
             if index == 1
                 && matches!(name, "laplace_zp" | "laplace_zd")
                 && *self.peek_kind() == TokenKind::Comma
@@ -1826,6 +1766,97 @@ impl Parser {
         self.parse_expr()
     }
 
+    fn parse_named_expr(&mut self, name: String, task: bool) -> Option<Expr> {
+        let span = self.bump().span;
+        let parenthesized = self.eat(&TokenKind::LParen);
+        let system = name.starts_with('$');
+        let mut missing = None;
+        let mut args = Vec::new();
+        if parenthesized {
+            if *self.peek_kind() != TokenKind::RParen {
+                loop {
+                    if system && matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RParen) {
+                        missing.get_or_insert((args.len() + 1, self.peek().span));
+                    } else {
+                        args.push(self.parse_call_arg(&name, args.len())?);
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+        }
+        if let Some((index, at)) = missing {
+            self.errors.push(Diagnostic::error(
+                self.system_code,
+                at,
+                format!("{name} missing argument {index}"),
+            ));
+        } else if system {
+            if let Err(err) = self.check_system_call(&name, &args, span, task) {
+                self.errors.push(err);
+            }
+        }
+        Some(if parenthesized {
+            Expr::Call { name, args, span }
+        } else {
+            Expr::Ident(name, span)
+        })
+    }
+
+    // Check signatures before constant folding or backend restrictions can
+    // obscure the offending call, including calls in inactive expressions.
+    fn check_system_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        task: bool,
+    ) -> Result<(), Diagnostic> {
+        let invalid = |message| Diagnostic::error(self.system_code, span, message);
+        let (is_task, counts, expected) = match name {
+            "$vt" => (false, 0..=1, "zero or one argument"),
+            "$temperature" | "$abstime" | "$mfactor" => (false, 0..=0, "no arguments"),
+            "$simparam" => (false, 1..=2, "one or two arguments"),
+            "$param_given" | "$port_connected" => (false, 1..=1, "one argument"),
+            "$bound_step" => (true, 1..=1, "one argument"),
+            "$discontinuity" => (true, 0..=1, "zero or one argument"),
+            _ => {
+                let kind = if task { "task" } else { "function" };
+                return Err(invalid(format!("unsupported system {kind} '{name}'")));
+            }
+        };
+        if !counts.contains(&args.len()) {
+            return Err(invalid(crate::typed::arity(name, expected, args.len())));
+        }
+        // $simparam takes a string key followed by an optional numeric default.
+        // A parameter reference can also supply the key.
+        let numeric = if name == "$simparam" {
+            if !matches!(args[0], Expr::StringLit(..) | Expr::Ident(..)) {
+                return Err(invalid("$simparam expects a string key".into()));
+            }
+            args.get(1)
+        } else {
+            args.first()
+        };
+        if let Some((span, kind)) = numeric.and_then(non_numeric_operand) {
+            return Err(Diagnostic::error(
+                self.system_code,
+                span,
+                format!("{name} expects a real scalar argument, got {kind}"),
+            ));
+        }
+        if is_task != task {
+            return Err(invalid(if task {
+                format!("system function '{name}' requires an expression context")
+            } else {
+                format!("system task '{name}' cannot be used as an expression")
+            }));
+        }
+        Ok(())
+    }
+
     fn parse_primary(&mut self) -> Option<Expr> {
         match self.peek_kind().clone() {
             TokenKind::Number(n, kind) => {
@@ -1848,22 +1879,7 @@ impl Parser {
                 {
                     return Some(Expr::Branch(self.parse_branch_access()?));
                 }
-                let span = self.bump().span;
-                if self.eat(&TokenKind::LParen) {
-                    let mut args = Vec::new();
-                    if *self.peek_kind() != TokenKind::RParen {
-                        loop {
-                            args.push(self.parse_call_arg(&name, args.len())?);
-                            if !self.eat(&TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(&TokenKind::RParen, "')'")?;
-                    Some(Expr::Call { name, args, span })
-                } else {
-                    Some(Expr::Ident(name, span))
-                }
+                self.parse_named_expr(name, false)
             }
             _ => {
                 let tok = self.bump();
@@ -1875,6 +1891,31 @@ impl Parser {
                 None
             }
         }
+    }
+}
+
+// Integer scalars promote to real. Nested calls have their own signatures
+// (for example a noise label can be a string).
+fn non_numeric_operand(expr: &Expr) -> Option<(Span, &'static str)> {
+    match expr {
+        Expr::StringLit(_, span) => Some((*span, "string")),
+        Expr::Array(_, span) => Some((*span, "array")),
+        Expr::Call { name, args, .. } if crate::typed::is_unary_math(name) || name == "pow" => {
+            args.iter().find_map(non_numeric_operand)
+        }
+        Expr::Unary { expr, .. } => non_numeric_operand(expr),
+        Expr::Binary { lhs, rhs, .. } => {
+            non_numeric_operand(lhs).or_else(|| non_numeric_operand(rhs))
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => non_numeric_operand(cond)
+            .or_else(|| non_numeric_operand(then_expr))
+            .or_else(|| non_numeric_operand(else_expr)),
+        _ => None,
     }
 }
 
@@ -1913,6 +1954,31 @@ fn parse_time_literal(raw: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_model_system_functions_parse_in_expressions() {
+        let source = r#"module model(inout electrical p);
+            parameter real width = 1;
+            analog I(p) <+ $mfactor * $simparam("gmin", 1e-12) * V(p)
+                + $mfactor() * $simparam("tnom") + $param_given(width)
+                + $port_connected(p) + $abstime + $temperature() + $vt($temperature);
+        endmodule"#;
+        for parse in [parse_vams, parse_typed_source] {
+            parse(source).unwrap();
+            for (call, reason) in [
+                ("$mfactor(1)", "no arguments"),
+                ("$param_given()", "one argument"),
+                ("$port_connected(p,p)", "one argument"),
+                ("$simparam()", "one or two arguments"),
+                (r#"$simparam("gmin", "bad")"#, "real scalar"),
+                ("$unknown()", "unsupported system function"),
+            ] {
+                let errors = parse(&source.replace("$mfactor()", call)).unwrap_err();
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].message.contains(reason), "{errors:?}");
+            }
+        }
+    }
 
     // Vertical bars mark the exact source range that should be diagnosed.
     fn assert_contribution_error(marked: &str, reason: &str) {

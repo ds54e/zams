@@ -59,7 +59,9 @@ use crate::{
     },
     driver_breaks::Drivers,
     error,
-    linear::{all_rows, Backend, Factorization, Matrix, Metrics, DENSE_MAX},
+    linear::{
+        all_rows, Backend, DenseScratch, Factorization, Matrix, Metrics, RankPolicy, DENSE_MAX,
+    },
     PortReports, Result, SsL2e,
 };
 pub(crate) use osdi::{is_fatal_osdi_error, native_error};
@@ -788,6 +790,46 @@ impl RfPort {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ChargeLaw {
+    Linear(f64),
+    Table(Arc<crate::TabulatedPassive>),
+}
+
+/// A flattened capacitor voltage override and the branch it initializes.
+#[derive(Clone, Debug)]
+pub struct CapacitorIc {
+    /// Zero-based ordinal among all SPICE capacitors, including tables.
+    pub ordinal: usize,
+    pub name: String,
+    pub p: Node,
+    pub n: Node,
+    pub volts: f64,
+    law: ChargeLaw,
+}
+
+impl CapacitorIc {
+    /// Fingerprint the resolved Q(V) law, independent of the voltage override.
+    pub fn charge_law_fingerprint(&self) -> Result<u64> {
+        let mut digest = crate::fingerprint::Digest::new();
+        match &self.law {
+            ChargeLaw::Linear(c) => {
+                digest.bytes(b"LinearQ");
+                digest.word(c.to_bits());
+            }
+            ChargeLaw::Table(table) => {
+                digest.bytes(b"TableQ");
+                digest.word(
+                    table
+                        .checkpoint_fingerprint()
+                        .ok_or_else(|| error("capacitor charge law has no portable fingerprint"))?,
+                );
+            }
+        }
+        Ok(digest.0)
+    }
+}
+
 #[derive(Default)]
 pub struct CircuitBuilder {
     tlines: Vec<Line>,
@@ -803,8 +845,8 @@ pub struct CircuitBuilder {
     arenas: Vec<zams_osdi::OsdiArena>,
     pub(crate) tnom: Option<f64>,
     pub(crate) temp_c: Option<f64>,
-    // MOS1 registration returns a device index. Report the first error at build.
-    invalid_mos1_junction: Option<String>,
+    // Device registration returns an index. Report the first error at build.
+    invalid_device: Option<crate::api::AmsError>,
     // Retain the original resistance until build knows the final matrix dimension.
     invalid_resistor: Option<usize>,
     invalid_ic: Option<crate::api::AmsError>,
@@ -816,6 +858,7 @@ pub struct CircuitBuilder {
     auxiliary_rows: Vec<Node>,
     pub(crate) nodeset: BTreeMap<String, f64>,
     pub(crate) initial_conditions: Vec<(String, f64, Option<SourceLine>)>,
+    capacitor_ic: Vec<CapacitorIc>,
     names: BTreeMap<String, Node>,
     init: Vec<f64>,
     g: Vec<(Node, Node, f64)>,
@@ -868,6 +911,40 @@ impl CircuitBuilder {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub(crate) fn reserve_spice(
+        &mut self,
+        counts: &crate::netlist::SpiceCounts,
+        branch_switch: bool,
+    ) {
+        let kvl = counts.voltages + counts.inductors + counts.vcvs;
+        let branches = kvl + if branch_switch { counts.switches } else { 0 };
+        // Estimate one new voltage node per primitive. Nodes and branches
+        // still share init and receive their row only at first use.
+        self.init.reserve(counts.elements + branches);
+        self.kvl.reserve(kvl);
+        self.voltage_terminals.reserve(2 * counts.voltages);
+        self.sources.reserve(counts.voltages + counts.currents);
+
+        // A conductance stamps one quad. KVL stamps two linear branches
+        // and four entries, plus the control term for a VCVS.
+        let conductances = counts.resistors + counts.vccs;
+        self.linear_branches
+            .reserve(conductances + 2 * kvl + counts.vcvs);
+        self.g.reserve(4 * (conductances + kvl) + 2 * counts.vcvs);
+        self.q.reserve(4 * counts.capacitors + counts.inductors);
+        self.resistors.reserve(counts.resistors);
+        self.inductors.reserve(counts.inductors);
+        self.capacitors.reserve(counts.capacitors);
+        self.caps.reserve(counts.capacitors);
+        self.switches.reserve(counts.switches);
+        self.diodes.reserve(counts.diodes);
+        self.diode_instances.reserve(counts.diodes);
+        self.bjts.reserve(counts.bjts);
+        self.devices.reserve(counts.bjts + counts.mos);
+        self.sens_devices.reserve(counts.elements - counts.bjts);
+    }
+
     pub fn set_newton_tolerances(&mut self, reltol: f64, abstol: f64, vntol: f64) -> Result<()> {
         if ![reltol, abstol, vntol]
             .iter()
@@ -1085,6 +1162,40 @@ impl CircuitBuilder {
         }
         self.stamp_capacitor(p, n, c);
         Ok(())
+    }
+    pub(crate) fn record_capacitor_ic(
+        &mut self,
+        p: Node,
+        n: Node,
+        c: f64,
+        (ordinal, name, volts): (usize, &str, f64),
+    ) {
+        self.capacitor_ic.push(CapacitorIc {
+            ordinal,
+            name: name.to_owned(),
+            p,
+            n,
+            volts,
+            law: ChargeLaw::Linear(c),
+        });
+    }
+    pub(crate) fn tabulated_passive(
+        &mut self,
+        device: crate::TabulatedPassive,
+        ic: Option<(usize, &str, f64)>,
+    ) {
+        let device = Arc::new(device);
+        if let Some((ordinal, name, volts)) = ic {
+            self.capacitor_ic.push(CapacitorIc {
+                ordinal,
+                name: name.to_owned(),
+                p: device.nodes()[0],
+                n: device.nodes()[1],
+                volts,
+                law: ChargeLaw::Table(device.clone()),
+            });
+        }
+        self.devices.push(Device(device));
     }
     // Netlist sensitivity registration needs to know whether a slot was added.
     pub(crate) fn stamp_capacitor(&mut self, p: Node, n: Node, c: f64) -> bool {
@@ -1514,7 +1625,7 @@ impl CircuitBuilder {
         copies: f64,
     ) -> Result<()> {
         let level_one = model.foundry.is_some();
-        let area = model.foundry.map_or(1., |p| p.area) * copies;
+        let area = crate::device::diode_area(model.foundry.map_or(1., |p| p.area), copies, false)?;
         let isat = model.isat * area * log_is_scale.exp();
         let vt = model.vt * (kelvin / nominal);
         let (cap, cap_scale) = model.capacitance.at_temperature(kelvin, nominal)?;
@@ -1717,26 +1828,44 @@ impl CircuitBuilder {
         self.drivers.len() - 1
     }
     pub fn device(&mut self, d: Box<dyn DeviceEval>) -> usize {
-        self.devices.push(Device(d.into()));
+        self.register_device(None, d.into())
+    }
+    fn register_device(&mut self, name: Option<&str>, d: Arc<dyn DeviceEval>) -> usize {
+        if let Err(e) = d.validate_parameters() {
+            self.invalid_device.get_or_insert_with(|| match (name, e) {
+                (Some(name), crate::api::AmsError::ProtocolViolation(msg)) => {
+                    error(format!("{name}: {msg}"))
+                }
+                (_, e) => e,
+            });
+        }
+        self.devices.push(Device(d));
         self.devices.len() - 1
     }
     /// Register a BJT and return its index in BJT assembly order.
     pub fn bjt(&mut self, bjt: Bjt) -> usize {
         let bjt = Arc::new(bjt);
-        self.devices.push(Device(bjt.clone()));
+        self.register_device(None, bjt.clone());
         self.bjts.push(bjt);
         self.bjts.len() - 1
     }
-    pub(crate) fn netlist_bjt(&mut self, bjt: Bjt, multiplier: f64, gmin: f64) {
+    pub(crate) fn netlist_bjt(&mut self, bjt: Bjt, multiplier: f64, gmin: f64) -> Result<()> {
+        let bjt = bjt.parallel(multiplier)?;
         // Noiseless leakage across each intrinsic junction, inside RB/RC/RE.
         let g = gmin * multiplier;
+        if !g.is_finite() {
+            return Err(error(format!(
+                "non-finite BJT conductance for gmin={gmin} m={multiplier}"
+            )));
+        }
         if g != 0. {
             let pins = bjt.nodes();
             for other in [pins[0], pins[2]] {
                 self.stamp_vccs(pins[1], other, pins[1], other, g);
             }
         }
-        self.bjt(bjt.parallel(multiplier));
+        self.bjt(bjt);
+        Ok(())
     }
     /// Unnamed front-end instances use the returned device index in sensitivity labels.
     pub fn mos1(&mut self, m: Mos1) -> usize {
@@ -1747,14 +1876,17 @@ impl CircuitBuilder {
         m.tnom = m.tnom.or(self.tnom);
         let temp = self.temp_c.or(m.tnom).unwrap_or(27.);
         if m.apply_temperature(temp).is_err() {
-            self.invalid_mos1_junction
-                .get_or_insert_with(|| name.into());
+            self.invalid_device.get_or_insert_with(|| {
+                error(format!(
+                    "invalid MOS1 junction capacitance for {name} after temperature scaling, \
+                     expected finite CJ >= 0, PB > 0 and MJ >= 0"
+                ))
+            });
         }
         let m = Arc::new(m);
         self.sens_devices
             .push((name.into(), sens::Device::Mos1(m.clone())));
-        self.devices.push(Device(m));
-        self.devices.len() - 1
+        self.register_device(Some(name), m)
     }
     pub fn nonlinear_diode(&mut self, d: NonlinearDiode) -> usize {
         if d.tt != 0. {
@@ -1781,11 +1913,8 @@ impl CircuitBuilder {
         self.smooth.push(SmoothCurrent(p, n, Arc::new(law)));
     }
     pub fn build(mut self) -> Result<Circuit> {
-        if let Some(name) = self.invalid_mos1_junction {
-            return Err(error(format!(
-                "invalid MOS1 junction capacitance for {name} after temperature scaling, \
-                 expected finite CJ >= 0, PB > 0 and MJ >= 0"
-            )));
+        if let Some(e) = self.invalid_device {
+            return Err(e);
         }
         for (name, value, source) in std::mem::take(&mut self.initial_conditions) {
             let node = self
@@ -2099,6 +2228,8 @@ impl CircuitBuilder {
                 }
             }
             gmin_nodes.retain(|n| !thermal[n.0]);
+            gmin_nodes.sort_unstable();
+            gmin_nodes.dedup();
             dc_voltage_rows.sort_unstable();
             dc_voltage_rows.dedup();
         }
@@ -2148,6 +2279,7 @@ impl CircuitBuilder {
             checkpoint_key: Default::default(),
             nodeset,
             ic_nodes: self.ic_nodes,
+            capacitor_ic: self.capacitor_ic,
             thermal,
             storage_rows,
             native_storage,
@@ -2258,6 +2390,7 @@ impl CircuitBuilder {
             line_history,
             active_clamps: None,
             channels: self.channels.into(),
+            legacy_line_model: false,
             topology: Arc::new(()),
             transaction: Default::default(),
             transitions: self.transitions.into(),
@@ -2339,6 +2472,7 @@ struct Core {
     native_stamps: std::sync::OnceLock<Arc<osdi::StampPlan>>,
     nodeset: Vec<(Node, f64)>,
     ic_nodes: Vec<Node>,
+    capacitor_ic: Vec<CapacitorIc>,
     stateful: bool,
     only_diode_charges: bool,
     pure_osdi_transient: bool,
@@ -2448,6 +2582,7 @@ pub struct Circuit {
     active_clamps: Option<Arc<[Node]>>,
     pub(crate) line_history: Arc<[LineHistory]>,
     pub(crate) channels: Arc<[crate::passive::Channel]>,
+    pub(crate) legacy_line_model: bool,
     transaction: Arc<std::sync::Mutex<()>>,
     pub(crate) topology: Arc<()>,
     pub(crate) transitions: Arc<[crate::vams::Transition]>,
@@ -2546,6 +2681,7 @@ enum FlowRequest<'a> {
 // seed stays live until its replacement has passed all convergence checks.
 #[derive(Default, Debug)]
 struct NewtonScratch {
+    dc_dense: DenseScratch,
     #[cfg(test)]
     dc_trace: Option<Vec<Vec<u64>>>,
     #[cfg(test)]
@@ -2561,6 +2697,25 @@ struct NewtonScratch {
 }
 
 impl NewtonScratch {
+    fn new(core: &Core) -> Self {
+        // Serial samples need their own unlimited stamp while the parallel
+        // Newton stamps and their limiting flags are still live.
+        let m = core
+            .devices
+            .iter()
+            .map(|d| d.0.nodes().len())
+            .max()
+            .unwrap_or(0);
+        Self {
+            flow: FlowScratch {
+                local: Vec::with_capacity(m),
+                out: LocalStamp::with_capacity(m),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     fn take_balance(
         &mut self,
         time: f64,
@@ -2603,6 +2758,13 @@ pub(crate) struct FlowScratch {
     tails: InjectionTails,
     local: Vec<f64>,
     out: LocalStamp,
+}
+
+impl FlowScratch {
+    fn sample(&mut self, dev: &dyn DeviceEval, t: f64, x: &[f64]) -> &LocalStamp {
+        evaluate(dev, t, x, EvalMode::SAMPLE, &mut self.local, &mut self.out);
+        &self.out
+    }
 }
 
 // Accumulate external currents per node before reducing a floating group.
@@ -2812,7 +2974,6 @@ impl std::fmt::Debug for CachedSchur {
 #[derive(Debug)]
 struct PreparedDevice {
     flags: crate::EvalFlags,
-    proposed: Vec<f64>,
     local: Vec<f64>,
     out: LocalStamp,
     jf: Vec<Option<usize>>,
@@ -2857,9 +3018,8 @@ impl PreparedDevice {
             .collect();
         Self {
             flags: Default::default(),
-            proposed: Vec::with_capacity(nodes.len()),
             local: Vec::with_capacity(nodes.len()),
-            out: Default::default(),
+            out: LocalStamp::with_capacity(nodes.len()),
             jf: slots(nodes, a),
             jq: slots(&rows, a),
             jump_jq,
@@ -2947,15 +3107,14 @@ impl CachedNewtonLu {
         rhs: &[f64],
         workers: usize,
         y: &mut Vec<f64>,
-        reused: bool,
+        policy: RankPolicy,
     ) -> Result<Metrics> {
         let start = Instant::now();
         self.factorization
             .sparse_numeric()
             .unwrap()
-            .solve_csc_into(matrix, values, rhs, workers, y)?;
+            .solve_csc_into(matrix, values, rhs, workers, y, policy)?;
         let mut metrics = self.factorization.metrics;
-        metrics.reused_factor = reused;
         metrics.rail_solve = start.elapsed();
         Ok(metrics)
     }
@@ -3100,6 +3259,8 @@ struct Workspace {
     full_newton: bool,
     linear_terms: Vec<(usize, usize, usize)>,
     dc_leaves: Vec<dc::Leaf>,
+    dc_contacts: Vec<dc::Leaf>,
+    dc_reduced: bool,
     voltage_slots: Vec<usize>,
     line_dc: Vec<(usize, f64)>,
     line_local: Vec<(usize, f64)>,
@@ -3241,6 +3402,13 @@ impl Core {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StampForm {
+    Raw,
+    Absolute,
+    Delta,
 }
 
 impl Workspace {
@@ -3392,11 +3560,17 @@ impl Workspace {
                 slots
             })
             .collect();
+        let (dc_leaves, dc_contacts) = dc::Leaf::find(core, &pattern);
         // Only delta-form Newton needs the G*x scatter. Linear RC stages
         // solve for absolute voltages, with history and sources on the RHS.
         let mut linear_terms = Vec::new();
         if core.traits.nonlinear() {
             let mut linear_mask: Vec<_> = rc.base.iter().map(|&v| v != 0.).collect();
+            // A passive stub can cancel a negative diagonal in the base
+            // matrix, leaving a nonzero term only after DC reduction.
+            for leaf in dc_leaves.iter().chain(&dc_contacts) {
+                linear_mask[leaf.diagonal] = true;
+            }
             // Include released ports and other currently zero dynamic stamps.
             for &slot in switches
                 .iter()
@@ -3446,7 +3620,9 @@ impl Workspace {
             line_local,
             line_dc,
             norton_stamps,
-            dc_leaves: dc::Leaf::find(core, &pattern),
+            dc_leaves,
+            dc_contacts,
+            dc_reduced: false,
             matrix: pattern,
             rc,
             stamped_coefficient: None,
@@ -3461,7 +3637,7 @@ impl Workspace {
             mode: EvalMode::SAMPLE,
             limited: false,
             dc_stats: Default::default(),
-            newton_scratch: Default::default(),
+            newton_scratch: NewtonScratch::new(core),
             sparse: [None, None],
             dense_promoted: [false; 2],
             lu_calls: (0, 0),
@@ -3498,14 +3674,18 @@ impl Workspace {
                 &self.linear_terms,
                 &self.rc,
                 &self.diodes,
-                &mut self.prepared,
+                &self.prepared,
                 self.native.as_ref(),
             ));
         }
     }
 
     fn stamp(&mut self, circuit: &Circuit, t: f64, x: &[f64], eq: Equation) {
-        self.stamp_locked(circuit, t, x, eq, None);
+        // Jacobian callers combine the raw MNA rows with independently
+        // assembled forcing or charge terms. Only Newton transforms both
+        // sides of the system together.
+        self.direct_csc = false;
+        self.stamp_system(circuit, t, x, eq, None, StampForm::Raw);
     }
     fn stamp_locked(
         &mut self,
@@ -3567,6 +3747,25 @@ impl Workspace {
         arenas: Option<&mut osdi::Arenas>,
         delta: bool,
     ) {
+        let form = if delta {
+            StampForm::Delta
+        } else {
+            StampForm::Absolute
+        };
+        self.stamp_system(circuit, t, x, eq, arenas, form);
+    }
+
+    fn stamp_system(
+        &mut self,
+        circuit: &Circuit,
+        t: f64,
+        x: &[f64],
+        eq: Equation,
+        arenas: Option<&mut osdi::Arenas>,
+        form: StampForm,
+    ) {
+        self.dc_reduced = false;
+        let delta = form == StampForm::Delta;
         let _assembly = crate::profiling::Stage::Assembly.enter();
         let perturb = eq.perturb();
         self.limited = false;
@@ -3722,19 +3921,20 @@ impl Workspace {
         }
         self.direct_csc = false;
         let entries = self.matrix.entries_mut();
-        if delta {
-            if matches!(eq, Equation::Dc(_))
-                && perturb.clean()
-                && circuit.switches.is_empty()
-                && circuit.drivers.is_empty()
-                && circuit.core.norton_ports.is_empty()
-                && !circuit.has_delay_history()
-                && circuit.channels.is_empty()
-            {
-                for leaf in &self.dc_leaves {
-                    leaf.reduce(entries, &mut self.rhs);
-                }
+        if matches!(eq, Equation::Dc(terms) if terms.g == 0. && !terms.clamp_ic)
+            && form != StampForm::Raw
+            && circuit.switches.is_empty()
+            && circuit.drivers.is_empty()
+            && circuit.core.norton_ports.is_empty()
+            && !circuit.has_delay_history()
+            && circuit.channels.is_empty()
+        {
+            for leaf in self.dc_leaves.iter().chain(&self.dc_contacts) {
+                leaf.reduce(entries, &mut self.rhs);
             }
+            self.dc_reduced = !self.dc_leaves.is_empty() || !self.dc_contacts.is_empty();
+        }
+        if delta {
             for &(i, j, slot) in &self.linear_terms {
                 self.rhs[i] -= entries[slot].1 * x[j];
             }
@@ -4122,7 +4322,7 @@ impl Workspace {
             &self.rhs,
             self.workers,
             &mut y,
-            true,
+            RankPolicy::Strict,
         );
         self.timing.lu_solve_time += start.elapsed();
         let Ok(mut metrics) = solved else {
@@ -4130,6 +4330,7 @@ impl Workspace {
             return Ok(None);
         };
         metrics.assembly = elapsed;
+        metrics.reused_factor = true;
         for (v, old) in y.iter_mut().zip(x) {
             *v += old;
             if !v.is_finite() {
@@ -4186,6 +4387,7 @@ impl Workspace {
             &self.rhs,
             self.workers,
             &mut delta,
+            RankPolicy::Strict,
         );
         self.timing.lu_solve_time += start.elapsed();
         let converged = solved.is_ok()
@@ -4208,6 +4410,12 @@ impl Workspace {
         factors: &mut Option<Factorization>,
     ) -> Result<(Vec<f64>, Metrics)> {
         let jump = matches!(eq, Equation::Jump(..));
+        // Only these Newton steps get an independent physical KCL check.
+        let policy = if nonlinear && matches!(eq, Equation::Dc(_) | Equation::Transient(..)) {
+            RankPolicy::NonlinearNewton
+        } else {
+            RankPolicy::Strict
+        };
         // At |K| = 1 the windings share one flux. Go straight to the
         // differentiated constraints even if rounding sqrt(L1)*sqrt(L2)
         // would leave a spurious pivot in the charge projection.
@@ -4336,10 +4544,15 @@ impl Workspace {
                 let mut y = self.newton_scratch.take_iterate();
                 let result = if let Some(csc) = csc {
                     cached
-                        .solve_csc(a, csc, &self.rhs, self.workers, &mut y, reused)
-                        .map(|metrics| (y, metrics))
+                        .solve_csc(a, csc, &self.rhs, self.workers, &mut y, policy)
+                        .map(|mut metrics| {
+                            metrics.reused_factor = reused;
+                            (y, metrics)
+                        })
                 } else {
-                    cached.factorization.solve_checked_into(a, &self.rhs, y)
+                    cached
+                        .factorization
+                        .solve_checked_with_policy(a, &self.rhs, y, policy)
                 };
                 self.timing.lu_solve_time += start.elapsed();
                 return result;
@@ -4389,11 +4602,12 @@ impl Workspace {
         if fresh {
             let start = Instant::now();
             let _stage = crate::profiling::Stage::Factor.enter();
-            *factors = Some(Factorization::with_pivoting(
+            *factors = Some(Factorization::with_dense_scratch(
                 a,
                 plan,
                 self.workers,
                 self.native.is_some(),
+                &mut self.newton_scratch.dc_dense,
             )?);
             self.timing.lu_factor_time += start.elapsed();
         }
@@ -4411,14 +4625,19 @@ impl Workspace {
                 let retry = &mut previous.factorization;
                 if retry.sparse_numeric().unwrap().same_values(a) {
                     let candidate = replay.as_mut().unwrap_or(fact);
-                    let result = candidate.solve_checked(a, &self.rhs).or_else(|_| {
-                        self.timing.dense_fallbacks += 1;
-                        retry.solve(a, &self.rhs)
-                    });
+                    let result = candidate
+                        .solve_checked_with_policy(a, &self.rhs, Vec::new(), policy)
+                        .or_else(|_| {
+                            self.timing.dense_fallbacks += 1;
+                            retry.solve_with_policy(a, &self.rhs, policy)
+                        });
                     // A cached retry must leave the same guarded alternative
                     // available as a freshly factored one.
                     let result = if replay.is_some() {
-                        result.or_else(|e| fact.solve_checked(a, &self.rhs).map_err(|_| e))
+                        result.or_else(|e| {
+                            fact.solve_checked_with_policy(a, &self.rhs, Vec::new(), policy)
+                                .map_err(|_| e)
+                        })
                     } else {
                         result
                     };
@@ -4430,17 +4649,19 @@ impl Workspace {
         // Preserve the bridge's sparse retry order as well as its dense one.
         // Cache the factor that actually produced the accepted correction.
         let solution = if let Some(mut candidate) = replay {
-            match candidate.solve(a, &self.rhs) {
+            match candidate.solve_with_policy(a, &self.rhs, policy) {
                 Ok(solution) => {
                     *fact = candidate;
                     solution
                 }
-                Err(e) => fact.solve_checked(a, &self.rhs).map_err(|_| e)?,
+                Err(e) => fact
+                    .solve_checked_with_policy(a, &self.rhs, Vec::new(), policy)
+                    .map_err(|_| e)?,
             }
-        } else if matches!(eq, Equation::Transient(..)) {
-            fact.solve_into(a, &self.rhs, self.newton_scratch.take_iterate())?
+        } else if matches!(eq, Equation::Transient(..)) || eq.perturb().swept.is_some() {
+            fact.solve_into_with_policy(a, &self.rhs, self.newton_scratch.take_iterate(), policy)?
         } else {
-            fact.solve(a, &self.rhs)?
+            fact.solve_with_policy(a, &self.rhs, policy)?
         };
         self.timing.lu_solve_time += start.elapsed();
         drop(_stage);
@@ -4862,6 +5083,7 @@ impl Circuit {
             return Err(error("invalid bias dimension"));
         }
         let mut w = self.workspace.lock().unwrap();
+        let w = &mut *w;
         // A static stamp omits the reactive Jacobian. Sample the dynamic
         // charge law at the same bias and history before forming the DC stamp.
         let dynamic_charge = if analysis == Analysis::Dc {
@@ -4870,7 +5092,7 @@ impl Circuit {
                 let result = native.eval(t, x, EvalMode::SAMPLE, self.core.gmin, true);
                 native.restore(&history)?;
                 result?;
-                Some(self.total_capacitance(t, x, Some(native), None))
+                Some(self.total_capacitance(t, x, Some(native), None, &mut w.newton_scratch.flow))
             } else {
                 None
             }
@@ -4890,8 +5112,15 @@ impl Circuit {
         let prepared = (analysis != Analysis::Dc).then_some(w.prepared.as_slice());
         Ok((
             w.matrix.clone(),
-            dynamic_charge
-                .unwrap_or_else(|| self.total_capacitance(t, x, w.native.as_ref(), prepared)),
+            dynamic_charge.unwrap_or_else(|| {
+                self.total_capacitance(
+                    t,
+                    x,
+                    w.native.as_ref(),
+                    prepared,
+                    &mut w.newton_scratch.flow,
+                )
+            }),
         ))
     }
     pub fn newton_timing(&self) -> NewtonTiming {
@@ -4986,7 +5215,7 @@ impl Circuit {
     }
     pub(crate) fn truncation_charges(&self, t: f64, x: &[f64]) -> Result<Arc<[f64]>> {
         let mut w = self.workspace.lock().unwrap();
-        let mut q = self.builtin_charge(t, x, w.workers)?;
+        let mut q = self.builtin_charge(t, x, &mut w)?;
         if let Some(n) = &mut w.native {
             n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, false)?;
             q.extend_from_slice(&n.local_charge);
@@ -5061,6 +5290,25 @@ impl Circuit {
                 ..DcTerms::CLEAN
             },
         )
+    }
+    /// Resolved overrides in the same order used to initialize stored charge.
+    pub fn capacitor_ics(&self) -> &[CapacitorIc] {
+        &self.core.capacitor_ic
+    }
+    pub(crate) fn initial_charge(&self) -> Result<Vec<f64>> {
+        let mut q = self.charges_at(0., &self.core.init)?;
+        // Resolve against the actual initial state after binding all .ic
+        // targets, including escaped node names and subcircuit ports.
+        for ic in &self.core.capacitor_ic {
+            let v0 = voltage(&self.core.init, ic.p) - voltage(&self.core.init, ic.n);
+            let delta = match &ic.law {
+                ChargeLaw::Linear(c) => c * (ic.volts - v0),
+                ChargeLaw::Table(table) => table.interpolate(ic.volts).0 - table.interpolate(v0).0,
+            };
+            inject(&mut q, ic.p, delta);
+            inject(&mut q, ic.n, -delta);
+        }
+        Ok(q)
     }
     pub fn initial(&self) -> Vec<f64> {
         self.core.init.clone()
@@ -5227,7 +5475,7 @@ impl Circuit {
     }
     pub fn charges_at(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
         let mut w = self.workspace.lock().unwrap();
-        let mut q = self.builtin_charge(t, x, w.workers)?;
+        let mut q = self.builtin_charge(t, x, &mut w)?;
         self.add_native_charge(t, x, &mut w.native, &mut q)?;
         finite_sample(q)
     }
@@ -5381,9 +5629,9 @@ impl Circuit {
         finite_sample(charge)?;
         Ok(())
     }
-    fn builtin_charge(&self, t: f64, x: &[f64], workers: usize) -> Result<Vec<f64>> {
+    fn builtin_charge(&self, t: f64, x: &[f64], w: &mut Workspace) -> Result<Vec<f64>> {
         let mut q = Vec::new();
-        self.builtin_charge_into(t, x, workers, &mut q, &mut FlowScratch::default())?;
+        self.builtin_charge_into(t, x, w.workers, &mut q, &mut w.newton_scratch.flow)?;
         Ok(q)
     }
 
@@ -5404,15 +5652,8 @@ impl Circuit {
                 if !dev.0.has_nonlinear_charge() {
                     continue;
                 }
-                evaluate(
-                    &*dev.0,
-                    t,
-                    x,
-                    EvalMode::SAMPLE,
-                    &mut scratch.local,
-                    &mut scratch.out,
-                );
-                for (&i, &v) in dev.0.nodes().iter().zip(&scratch.out.q) {
+                let stamp = scratch.sample(&*dev.0, t, x);
+                for (&i, &v) in dev.0.nodes().iter().zip(&stamp.q) {
                     inject(q, self.core.representative(i), v);
                 }
             }
@@ -5525,13 +5766,12 @@ impl Circuit {
         self.core.storage_rows[i]
     }
     pub(crate) fn capacitance(&self, t: f64, x: &[f64]) -> Result<Matrix> {
-        if self.traits().osdi {
-            let mut w = self.workspace.lock().unwrap();
-            let n = w.native.as_mut().unwrap();
+        let mut w = self.workspace.lock().unwrap();
+        let w = &mut *w;
+        if let Some(n) = &mut w.native {
             n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, true)?;
-            return Ok(self.total_capacitance(t, x, Some(n), None));
         }
-        Ok(self.total_capacitance(t, x, None, None))
+        Ok(self.total_capacitance(t, x, w.native.as_ref(), None, &mut w.newton_scratch.flow))
     }
     fn total_capacitance(
         &self,
@@ -5539,6 +5779,7 @@ impl Circuit {
         x: &[f64],
         native: Option<&Native>,
         prepared: Option<&[PreparedDevice]>,
+        scratch: &mut FlowScratch,
     ) -> Matrix {
         if self.core.devices.is_empty() {
             if let Some(n) = native {
@@ -5553,8 +5794,6 @@ impl Circuit {
                 }
             }
         }
-        let mut local = Vec::new();
-        let mut stamp = LocalStamp::default();
         for (index, dev) in self.core.devices.iter().enumerate() {
             if !dev.0.has_nonlinear_charge() {
                 continue;
@@ -5562,8 +5801,7 @@ impl Circuit {
             let jq = if let Some(devices) = prepared {
                 &devices[index].out.jq
             } else {
-                evaluate(&*dev.0, t, x, EvalMode::SAMPLE, &mut local, &mut stamp);
-                &stamp.jq
+                &scratch.sample(&*dev.0, t, x).jq
             };
             let nodes = dev.0.nodes();
             for (&i, row) in nodes.iter().zip(jq.chunks_exact(nodes.len())) {
@@ -5882,7 +6120,12 @@ impl Circuit {
             })
             .fold(f64::INFINITY, f64::min)
     }
+    /// True when disk restore matched a historical transmission line fingerprint.
+    pub fn uses_legacy_line_model(&self) -> bool {
+        self.legacy_line_model
+    }
     pub(crate) fn reset_channels(&mut self, dc: bool, prepare_band: bool) -> Result<()> {
+        self.legacy_line_model = false;
         if self.channels.is_empty() {
             return Ok(());
         }
@@ -6072,9 +6315,19 @@ impl Circuit {
         self.flow_with_bound(t, x).map(|(f, _)| f)
     }
     pub(crate) fn flow_with_bound(&self, t: f64, x: &[f64]) -> Result<(Vec<f64>, f64)> {
-        let mut flow = FlowScratch::default();
-        let bound = self.flow_into(t, x, &mut flow)?;
-        Ok((flow.r, bound))
+        let mut w = self.workspace.lock().unwrap();
+        let w = &mut *w;
+        let (r, bound) = if self.traits().osdi || !self.core.devices.is_empty() {
+            let flow = &mut w.newton_scratch.flow;
+            let bound =
+                self.terminal_balance_locked(t, x, DcTerms::CLEAN, true, w.native.as_mut(), flow)?;
+            (std::mem::take(&mut flow.r), bound)
+        } else {
+            let mut r = Vec::new();
+            self.linear_flow_into(t, x, w, &mut r)?;
+            (r, self.core.line_bound)
+        };
+        Ok((finite_sample(r)?, bound))
     }
     pub(crate) fn flow_into(&self, t: f64, x: &[f64], flow: &mut FlowScratch) -> Result<f64> {
         let bound = if self.traits().osdi || !self.core.devices.is_empty() {
@@ -6213,9 +6466,15 @@ impl Circuit {
         terms: DcTerms,
         tran: bool,
     ) -> Result<(Vec<f64>, Vec<f64>, f64)> {
-        let mut flow = FlowScratch::default();
-        let bound = self.terminal_balance_into(t, x, terms, tran, &mut flow)?;
-        Ok((flow.r, flow.scale, bound))
+        let mut w = self.workspace.lock().unwrap();
+        let w = &mut *w;
+        let flow = &mut w.newton_scratch.flow;
+        let bound = self.terminal_balance_locked(t, x, terms, tran, w.native.as_mut(), flow)?;
+        Ok((
+            std::mem::take(&mut flow.r),
+            std::mem::take(&mut flow.scale),
+            bound,
+        ))
     }
 
     fn terminal_balance_into(
@@ -6228,7 +6487,22 @@ impl Circuit {
     ) -> Result<f64> {
         if self.traits().osdi {
             let mut w = self.workspace.lock().unwrap();
-            let native = w.native.as_mut().unwrap();
+            self.terminal_balance_locked(t, x, terms, tran, w.native.as_mut(), flow)
+        } else {
+            Ok(self.physical_flow_into(t, x, terms, tran, None, None, flow))
+        }
+    }
+
+    fn terminal_balance_locked(
+        &self,
+        t: f64,
+        x: &[f64],
+        terms: DcTerms,
+        tran: bool,
+        native: Option<&mut Native>,
+        flow: &mut FlowScratch,
+    ) -> Result<f64> {
+        if let Some(native) = native {
             native.eval(
                 t,
                 x,
@@ -6257,15 +6531,19 @@ impl Circuit {
         for (i, qi) in q.iter_mut().enumerate().filter(|(i, _)| support[*i]) {
             *qi = self.core.q.linear_row(i, x);
         }
-        let (mut f, _, _) = self.physical_flow(
+        let mut w = self.workspace.lock().unwrap();
+        let flow = &mut w.newton_scratch.flow;
+        self.physical_flow_into(
             t,
             x,
             DcTerms::CLEAN,
             true,
             None,
             Some(FlowRequest::Defect(support, &mut q)),
+            flow,
         );
-        if let Some(native) = self.workspace.lock().unwrap().native.as_mut() {
+        let mut f = std::mem::take(&mut flow.r);
+        if let Some(native) = w.native.as_mut() {
             native.defect_sample(t, x, self.core.gmin, support, &mut f, &mut q)?;
         }
         Ok((finite_sample(f)?, finite_sample(q)?))
@@ -7322,6 +7600,11 @@ impl Circuit {
                 })),
             })
         })();
+        if nonlinear && matches!(eq, Equation::Dc(terms) if terms.swept.is_some()) {
+            if let Some(factor) = factors.take() {
+                w.newton_scratch.dc_dense.recycle(factor);
+            }
+        }
         if self.traits().osdi {
             w.timing.stage(count);
         }
@@ -7492,16 +7775,16 @@ impl Circuit {
 
     fn newton_damping(&self, x: &[f64], y: &[f64], w: &mut Workspace, watchdog: bool) -> f64 {
         let mut alpha = self.diode_damping(x, y);
+        // Damping visits one device at a time, after the parallel evaluation.
+        let proposed = &mut w.newton_scratch.flow.local;
         for (dev, prepared) in self.core.devices.iter().zip(&mut w.prepared) {
             prepared.local.clear();
             prepared
                 .local
                 .extend(dev.0.nodes().iter().map(|&i| voltage(x, i)));
-            prepared.proposed.clear();
-            prepared
-                .proposed
-                .extend(dev.0.nodes().iter().map(|&i| voltage(y, i)));
-            let damping = dev.0.damping(&prepared.local, &prepared.proposed);
+            proposed.clear();
+            proposed.extend(dev.0.nodes().iter().map(|&i| voltage(y, i)));
+            let damping = dev.0.damping(&prepared.local, proposed);
             // min ignores NaN. Preserve the full step's damping policy but
             // never let an invalid limiter result authorize a frozen tangent.
             w.limited |= !damping.is_finite();
@@ -7551,6 +7834,7 @@ impl Circuit {
         }
         let a = &mut w.projection.matrix;
         let mut changed = false;
+        let scratch = &mut w.newton_scratch;
         let mut v = x.to_vec();
         for &i in &w.projection.differential {
             if a.row(i).iter().any(|e| e.1 != 0.) {
@@ -7559,9 +7843,13 @@ impl Circuit {
             for &(j, _) in self.core.q.pat.row(i) {
                 let h = f64::EPSILON.cbrt() * x[j].abs().max(1.);
                 v[j] = x[j] + h;
-                let hi = self.builtin_charge(t, &v, w.workers).ok()?[i];
+                self.builtin_charge_into(t, &v, w.workers, &mut scratch.charge, &mut scratch.flow)
+                    .ok()?;
+                let hi = scratch.charge[i];
                 v[j] = x[j] - h;
-                let lo = self.builtin_charge(t, &v, w.workers).ok()?[i];
+                self.builtin_charge_into(t, &v, w.workers, &mut scratch.charge, &mut scratch.flow)
+                    .ok()?;
+                let lo = scratch.charge[i];
                 v[j] = x[j];
                 let chord = (hi - lo) / (2. * h);
                 if chord != 0. {
@@ -7586,15 +7874,17 @@ impl Circuit {
         t: f64,
         x: &[f64],
         target: JumpCharge,
-        workspace: &Workspace,
+        workspace: &mut Workspace,
         verify: bool,
     ) -> Result<Vec<f64>> {
         let g = &workspace.matrix;
         let b = &workspace.rhs;
         let native = workspace.native.as_ref();
         let n = x.len();
-        let q = self.total_capacitance(t, x, native, None);
-        let mut qx = self.builtin_charge(t, x, 1)?;
+        let scratch = &mut workspace.newton_scratch;
+        let q = self.total_capacitance(t, x, native, None, &mut scratch.flow);
+        let qx = &mut scratch.charge;
+        self.builtin_charge_into(t, x, 1, qx, &mut scratch.flow)?;
         if let Some(d) = native {
             for (v, b) in qx.iter_mut().zip(&d.q) {
                 *v += b;
@@ -7603,12 +7893,12 @@ impl Circuit {
         let mut dq_dt = vec![0.; n];
         let mut db = vec![0.; n];
         let mut tails = InjectionTails::new(&self.core);
-        let mut stamp = LocalStamp::default();
+        let stamp = &mut scratch.flow.out;
         let mut near = LocalStamp::default();
         let mut far = LocalStamp::default();
-        let mut local = Vec::new();
+        let local = &mut scratch.flow.local;
         for dev in &self.core.devices {
-            evaluate(&*dev.0, t, x, EvalMode::SAMPLE, &mut local, &mut stamp);
+            evaluate(&*dev.0, t, x, EvalMode::SAMPLE, local, stamp);
             for (&row, &value) in dev.0.nodes().iter().zip(&stamp.dq_dt) {
                 inject(&mut dq_dt, self.core.representative(row), value);
             }
@@ -7618,15 +7908,8 @@ impl Circuit {
             // so a breakpoint never samples the preceding segment.
             if !dev.0.is_time_invariant() {
                 let h = (t + t.abs().max(1e-12) * f64::EPSILON.cbrt()) - t;
-                evaluate(&*dev.0, t + h, x, EvalMode::SAMPLE, &mut local, &mut near);
-                evaluate(
-                    &*dev.0,
-                    t + 2. * h,
-                    x,
-                    EvalMode::SAMPLE,
-                    &mut local,
-                    &mut far,
-                );
+                evaluate(&*dev.0, t + h, x, EvalMode::SAMPLE, local, &mut near);
+                evaluate(&*dev.0, t + 2. * h, x, EvalMode::SAMPLE, local, &mut far);
                 for (i, &row) in dev.0.nodes().iter().enumerate() {
                     let slope =
                         (4. * (near.f[i] - stamp.f[i]) - (far.f[i] - stamp.f[i])) / (2. * h);
@@ -7697,7 +7980,7 @@ impl Circuit {
             }
             let mut rhs = summed_kcl(rows, target.charge, &[]);
             if self.traits().nl_charge {
-                rhs += summed_kcl(rows, &cx, &[]) - summed_kcl(rows, &qx, &[]);
+                rhs += summed_kcl(rows, &cx, &[]) - summed_kcl(rows, qx, &[]);
             }
             (r, rhs, atol)
         };
@@ -8383,6 +8666,131 @@ mod workspace_tests {
     }
 
     #[test]
+    fn level_three_sidewall_only_diode_requires_perimeter_and_sidewall_terms() -> Result<()> {
+        use crate::FoundryDiodeModel;
+        let sidewall = FoundryDiodeModel {
+            level: 3,
+            area: 0.,
+            pj: 2e-6,
+            multiplier: 3.,
+            jsw: 1e-9,
+            cjp: 2e-9,
+            mjsw: 0.,
+            ..Default::default()
+        };
+        let build = |process| {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("p");
+            b.diode_model(
+                p,
+                GROUND,
+                DiodeModel {
+                    foundry: Some(process),
+                    ..Default::default()
+                },
+            )?;
+            b.build()
+        };
+        let perimeter = sidewall.pj * sidewall.multiplier;
+        let v = 0.2;
+        for (jsw, cjp) in [
+            (sidewall.jsw, 0.),
+            (0., sidewall.cjp),
+            (sidewall.jsw, sidewall.cjp),
+        ] {
+            let c = build(FoundryDiodeModel {
+                jsw,
+                cjp,
+                ..sidewall
+            })?;
+            let expected = jsw * perimeter * (v / DiodeModel::default().vt).exp_m1();
+            let i = c.dc_residual(0., &[v])?[0];
+            assert!((i - expected).abs() <= 1e-12 * expected);
+            assert_eq!(c.charges(&[v])?[0], cjp * perimeter * v);
+        }
+        for value in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(build(FoundryDiodeModel {
+                pj: value,
+                ..sidewall
+            })
+            .is_err());
+            if value != 0. {
+                assert!(build(FoundryDiodeModel {
+                    area: value,
+                    ..sidewall
+                })
+                .is_err());
+            }
+            let err = build(FoundryDiodeModel {
+                multiplier: value,
+                ..sidewall
+            })
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("m="), "{err}");
+        }
+        assert!(build(FoundryDiodeModel {
+            jsw: 0.,
+            cjp: 0.,
+            ..sidewall
+        })
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_diode_area_and_multiplier_fail_before_stamping() {
+        let check = |area, multiplier, key| {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("p");
+            let model = DiodeModel {
+                rs: 1.,
+                foundry: Some(crate::FoundryDiodeModel {
+                    area,
+                    multiplier,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let err = b.diode_model(p, GROUND, model).unwrap_err();
+            assert!(err.to_string().contains(key), "{err}");
+            assert!(b.devices.is_empty() && b.resistors.is_empty());
+        };
+        for v in [0., -1., f64::NAN, f64::INFINITY] {
+            check(v, 1., "area=");
+            check(1., v, "m=");
+        }
+        check(f64::MAX, 2., "area*m=");
+        check(f64::MIN_POSITIVE, f64::MIN_POSITIVE, "area*m=");
+    }
+
+    #[test]
+    fn invalid_mos1_dimensions_fail_before_evaluation() {
+        for v in [0., -1., f64::NAN, f64::INFINITY] {
+            for key in ["w", "l"] {
+                for boxed in [false, true] {
+                    let mut b = CircuitBuilder::new();
+                    let d = b.node("d");
+                    let mut m = Mos1::new(crate::MosType::Nmos, d, GROUND, GROUND, GROUND);
+                    if key == "w" {
+                        m.w = v;
+                    } else {
+                        m.l = v;
+                    }
+                    if boxed {
+                        b.device(Box::new(m));
+                    } else {
+                        b.named_mos1("m_bad", m);
+                    }
+                    let err = b.build().unwrap_err().to_string();
+                    assert!(err.contains(&format!("MOS1 {key}")), "{err}");
+                    assert!(boxed || err.contains("m_bad"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shooting_limits_foundry_and_mos1_junctions() -> Result<()> {
         use crate::MosType::{Nmos, Pmos};
 
@@ -8835,7 +9243,7 @@ R out 0 1",
                     assert_eq!(raw[0], 0.);
                     ALLOCATIONS.set(Some(0));
                     if direct {
-                        lu.solve_csc_into(&a, &csc, &rhs, workers, &mut x)?;
+                        lu.solve_csc_into(&a, &csc, &rhs, workers, &mut x, RankPolicy::Strict)?;
                     } else {
                         x = factors.solve_checked_into(&a, &rhs, x)?.0;
                     }
@@ -9009,6 +9417,99 @@ R out 0 1",
             "{calls:?} vs {full:?}"
         );
         Ok(range)
+    }
+
+    fn switching_gate(b: &mut CircuitBuilder) -> Node {
+        let gate = b.node("gate");
+        b.voltage(
+            gate,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (1e-9, 1.2), (2e-9, 1.2), (3e-9, 0.)]),
+        );
+        gate
+    }
+
+    fn check_switching_trace(circuit: Circuit, out: Node, expected: u64) -> Result<()> {
+        use crate::{Config, Method, Simulator};
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method: Method::TrBdf2,
+                adaptive: false,
+                initial_step: 2.5e-10,
+                max_step: 2.5e-10,
+                backend: Backend::Sparse,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+            let mut bits = Vec::new();
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            while sim.time < 4e-9 {
+                let step = sim.step(4e-9)?.0;
+                low = low.min(step.last[out.0]);
+                high = high.max(step.last[out.0]);
+                bits.push(step.end.to_bits());
+                for values in [
+                    &step.stage[..],
+                    &step.last,
+                    sim.accepted_charge(),
+                    sim.accepted_qdot(),
+                ] {
+                    bits.extend(values.iter().map(|v| v.to_bits()));
+                }
+            }
+            assert!(low < 0.1 && high > 0.6);
+            Ok(bits)
+        };
+        let serial = run(1)?;
+        assert_eq!(serial, run(20)?);
+        // Pin the complete trajectory to the result before scratch reuse.
+        let mut digest = crate::fingerprint::Digest::new();
+        digest.words(&serial);
+        assert_eq!(digest.0, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_diode_transient_bits() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let gate = switching_gate(&mut b);
+        let out = b.node("out");
+        b.current(GROUND, out, Source::Dc(5e-4));
+        b.diode_with_capacitance(
+            out,
+            GROUND,
+            1e-14,
+            0.026,
+            DiodeCapacitance::new(2e-13, 0.8, 0.5, 0.5, 1e-10)?,
+        );
+        b.switch(Switch {
+            p: out,
+            n: GROUND,
+            control: Some((gate, GROUND)),
+            ron: 100.,
+            roff: 1e9,
+            threshold: 0.6,
+            hysteresis: 0.05,
+            on: false,
+        });
+        check_switching_trace(b.build()?, out, 0xd5e3_faff_fd69_f096)
+    }
+
+    #[test]
+    fn switching_mos1_transient_bits() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let gate = switching_gate(&mut b);
+        let out = b.node("out");
+        let dd = b.node("dd");
+        b.voltage(dd, GROUND, Source::Dc(1.2));
+        // Fill all 20 evaluation partitions, sharing the same output row.
+        for _ in 0..10 * 128 {
+            b.mos1(Mos1::new(crate::MosType::Pmos, out, gate, dd, dd));
+            b.mos1(Mos1::new(crate::MosType::Nmos, out, gate, GROUND, GROUND));
+        }
+        b.capacitor(out, GROUND, 1e-10);
+        check_switching_trace(b.build()?, out, 0xdd08_c31c_3043_4eed)
     }
 
     #[test]
@@ -9928,6 +10429,65 @@ R out 0 1",
             // The owned solution is the only allocation, even on the first RHS.
             assert_eq!(ALLOCATIONS.replace(None), Some(1));
             assert!(w.matrix.backward_error(&solved?.0, &w.rhs) < 1e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_stamps_reuse_terminal_buffers_from_first_iteration() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let gate = b.node("gate");
+        let out = b.node("out");
+        b.resistor(gate, GROUND, 1e3);
+        b.diode_with_capacitance(
+            out,
+            GROUND,
+            1e-14,
+            0.026,
+            DiodeCapacitance::new(2e-13, 0.8, 0.5, 0.5, 1e-10)?,
+        );
+        b.bjt(Bjt::new(
+            crate::BjtType::Npn,
+            [out, gate, GROUND, GROUND],
+            crate::BjtModel::default(),
+            300.15,
+        )?);
+        b.mos1(Mos1::new(crate::MosType::Nmos, out, gate, GROUND, GROUND));
+        b.switch(Switch {
+            p: out,
+            n: GROUND,
+            control: Some((gate, GROUND)),
+            on: false,
+            ron: 10.,
+            roff: 1e9,
+            threshold: 0.5,
+            hysteresis: 0.01,
+        });
+        let mut c = b.build()?;
+        let x = c.initial();
+        let mut y = x.clone();
+        for (iteration, v) in [1.2, 0., 0.9, 0.1].into_iter().enumerate() {
+            y[gate.0] = v;
+            y[out.0] = v;
+            assert!(c.update_switches(&y));
+            let mut w = c.workspace.lock().unwrap();
+            ALLOCATIONS.set(Some(0));
+            w.mode.limit = true;
+            w.stamp_newton(&c, 0., &x, Equation::Transient(1e9, &x), None, true);
+            let alpha = c.newton_damping(&x, &y, &mut w, false);
+            w.mode.limit = false;
+            w.stamp(&c, 0., &y, Equation::Transient(1e9, &x));
+            assert_eq!(ALLOCATIONS.take(), Some(0));
+            assert_eq!(alpha.to_bits(), c.junction_damping(&x, &y).to_bits());
+            assert_eq!(alpha < 1., v > 0.5);
+            drop(w);
+
+            ALLOCATIONS.set(Some(0));
+            let charge = c.charges_at(0., &y)?;
+            let flow = c.flow(0., &y)?;
+            // The first physical sample also sizes the row scale vector.
+            assert_eq!(ALLOCATIONS.take(), Some(2 + usize::from(iteration == 0)));
+            assert_eq!(charge.len(), flow.len());
         }
         Ok(())
     }

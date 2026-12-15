@@ -33,7 +33,7 @@ impl Probe {
     }
 
     // Union of the physical MNA pattern and the clamped differential minor.
-    pub(super) fn pattern(self, g: &Matrix) -> Result<CscPattern> {
+    pub(super) fn pattern(self, g: &Matrix) -> Result<PatternMap> {
         let mut m = Matrix::new(g.dim());
         for i in 0..g.dim() {
             for &(j, _) in g.row(i) {
@@ -45,7 +45,7 @@ impl Probe {
             }
         }
         m.add(self.p, self.p, 1.);
-        Ok(CscPattern::from_matrix(&m)?.pattern)
+        CscPattern::from_matrix(&m)
     }
 
     // At fixed differential voltage the two node perturbations coincide.
@@ -146,12 +146,11 @@ impl Probe {
         slope
     }
 
-    fn seed(self, jac: &Jacobian, band: (f64, f64)) -> Result<Seed> {
-        let pattern = self.pattern(&jac.0)?;
-        let mut lu = ComplexGpLu::analyze(&pattern)?;
-        let sample = |lu: &mut ComplexGpLu, omega| self.admittance(jac, &pattern, lu, omega);
+    fn seed(self, jac: &Jacobian, band: (f64, f64), blocks: &mut Blocks) -> Result<Seed> {
+        let lu = &mut blocks.factors[0];
+        let sample = |lu: &mut ComplexGpLu, omega| self.admittance(jac, &blocks.pattern, lu, omega);
         let mut lo = band.0;
-        let mut left = sample(&mut lu, lo)?.0;
+        let mut left = sample(lu, lo)?.0;
         // Scan in log frequency, then bisect the susceptance, not the narrow
         // peak of |Z| (whose width shrinks as 1/Q).
         for i in 1..=80 {
@@ -160,7 +159,7 @@ impl Probe {
             } else {
                 (band.0.ln() + (band.1.ln() - band.0.ln()) * i as f64 / 80.).exp()
             };
-            let right = sample(&mut lu, hi)?.0;
+            let right = sample(lu, hi)?.0;
             if left.im <= 0. && right.im >= 0. {
                 let (mut a, mut b) = (lo, hi);
                 for _ in 0..55 {
@@ -168,15 +167,15 @@ impl Probe {
                     if m == a || m == b {
                         break;
                     }
-                    if sample(&mut lu, m)?.0.im < 0. {
+                    if sample(lu, m)?.0.im < 0. {
                         a = m
                     } else {
                         b = m
                     }
                 }
                 let omega = a + (b - a) * 0.5;
-                let (y, shape) = sample(&mut lu, omega)?;
-                let slope = self.susceptance_slope(jac, &lu, omega, &shape);
+                let (y, shape) = sample(lu, omega)?;
+                let slope = self.susceptance_slope(jac, lu, omega, &shape);
                 if y.re < 0. && slope.is_finite() && slope > 0. && y.im.abs() <= 1e-9 * slope {
                     return Ok(Seed {
                         omega,
@@ -248,6 +247,7 @@ impl Oscillator {
         stage: Stage,
         mode: SampleMode,
         column: Option<&mut Spectrum>,
+        grid: &mut PhaseGrid,
     ) -> Result<(Evaluation, bool)> {
         let slot = x[1][self.probe.p];
         self.system.omega = self.seed.omega * slot.im.exp();
@@ -260,14 +260,9 @@ impl Oscillator {
                 return Err(error("oscillation amplitude left the conductance bracket"));
             }
         }
-        let mut e = self.system.evaluate_grid(
-            &self.physical(x, stage),
-            0.,
-            mode,
-            self.system.n,
-            x.len() - 1,
-            column,
-        )?;
+        let mut e = self
+            .system
+            .evaluate(&self.physical(x, stage), 0., mode, column, grid)?;
         let current = match stage {
             Stage::Ladder { .. } => half * slot.re,
             Stage::Free { .. } => 0.,
@@ -286,33 +281,19 @@ impl Oscillator {
         Ok((e, converged))
     }
 
-    fn tangent(
-        &self,
-        mut v: Spectrum,
-        stage: Stage,
-        jac: &[Jacobian],
-        column: &[Vec<Z>],
-    ) -> Spectrum {
-        let slot = v[1][self.probe.p];
-        let (dv, di) = match stage {
-            Stage::Ladder { half } => (0., half * slot.re),
-            Stage::Free { .. } => (slot.re, 0.),
-        };
-        self.probe.lift(&mut v[1], dv);
-        let mut r = self.system.product(&v, jac);
-        for (r, q) in r.iter_mut().flatten().zip(column.iter().flatten()) {
-            *r += *q * slot.im;
-        }
-        self.transform(&mut r[1], stage, di);
-        r
-    }
-
     fn newton(&mut self, mut x: Spectrum, stage: Stage, blocks: &mut Blocks) -> Result<Spectrum> {
         let dim = x[0].len();
         let mut column = vec![vec![Z::default(); dim]; x.len()];
         let mut guard = NewtonGuard::default();
+        let mut scratch = HbGmresScratch::default();
         loop {
-            let (e, done) = self.sample(&x, stage, SampleMode::Newton, Some(&mut column))?;
+            let (e, done) = self.sample(
+                &x,
+                stage,
+                SampleMode::Newton,
+                Some(&mut column),
+                &mut scratch.grid,
+            )?;
             if done {
                 return Ok(x);
             }
@@ -324,10 +305,16 @@ impl Oscillator {
             guard.begin(&rhs)?;
             blocks.linear_solves += 1;
             let dx = self
-                .solve_step(blocks, &rhs, stage, &e.jacobians, &column)
+                .solve_step(blocks, &rhs, stage, &e.jacobians, &column, &mut scratch)
                 .map_err(|e| guard.linear_failure(e))?;
             x = guard.backtrack(&x, &dx, |trial| {
-                let (next, _) = self.sample(trial, stage, SampleMode::LineSearch, None)?;
+                let (next, _) = self.sample(
+                    trial,
+                    stage,
+                    SampleMode::LineSearch,
+                    None,
+                    &mut scratch.grid,
+                )?;
                 Ok(blocks.solve(next.residual))
             })?;
         }
@@ -344,13 +331,26 @@ impl Oscillator {
         x[1][p].re = 0.;
         let mut direction = vec![vec![Z::default(); x[0].len()]; x.len()];
         let mut column = direction.clone();
-        let (e, _) = self.sample(&x, stage, SampleMode::Newton, Some(&mut column))?;
+        let mut scratch = HbGmresScratch::default();
+        let (e, _) = self.sample(
+            &x,
+            stage,
+            SampleMode::Newton,
+            Some(&mut column),
+            &mut scratch.grid,
+        )?;
         self.system.factor(blocks, &e.jacobians)?;
         direction[1][p].re = -1.;
         let mut rhs = self.system.product(&direction, &e.jacobians);
         self.transform(&mut rhs[1], stage, 0.);
-        let derivative =
-            self.solve_step(blocks, &blocks.solve(rhs), stage, &e.jacobians, &column)?;
+        let derivative = self.solve_step(
+            blocks,
+            &blocks.solve(rhs),
+            stage,
+            &e.jacobians,
+            &column,
+            &mut scratch,
+        )?;
         let slope = derivative[1][p].re;
         if !slope.is_finite() || slope <= 0. {
             return Err(error("unresolved or unstable Kurokawa conductance slope"));
@@ -365,6 +365,7 @@ impl Oscillator {
             stage,
             &e.jacobians,
             &column,
+            &mut scratch,
         )?;
         let db_deta = self.seed.slope / response[1][p].im;
         if !db_deta.is_finite() || db_deta <= 0. {
@@ -380,12 +381,26 @@ impl Oscillator {
         stage: Stage,
         jacobians: &[Jacobian],
         column: &[Vec<Z>],
+        scratch: &mut HbGmresScratch,
     ) -> Result<Spectrum> {
         let dim = column[0].len();
         // A high-Q motional branch loses significant digits in G + jωC.
         // Use inexact Newton corrections and test the full nonlinear residual.
+        let scratch = RefCell::new(scratch);
         let dx = crate::floquet::gmres_with_rtol(rhs, 1e-14, 1e-6, |v| {
-            blocks.solve(self.tangent(unpack(v, dim), stage, jacobians, column))
+            scratch.borrow_mut().apply(v, blocks, |v, grid, r| {
+                let slot = v[1][self.probe.p];
+                let (dv, di) = match stage {
+                    Stage::Ladder { half } => (0., half * slot.re),
+                    Stage::Free { .. } => (slot.re, 0.),
+                };
+                self.probe.lift(&mut v[1], dv);
+                self.system.product_into(v, jacobians, grid, r);
+                for (r, q) in r.iter_mut().flatten().zip(column.iter().flatten()) {
+                    *r += *q * slot.im;
+                }
+                self.transform(&mut r[1], stage, di);
+            })
         })?;
         Ok(unpack(&dx, dim))
     }
@@ -642,12 +657,12 @@ impl Circuit {
         let probe = Probe { p: p.0, n };
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let jac = circuit.transient_jacobians(0., &dc)?;
-        let seed = probe.seed(&jac, band)?;
         // Through the last intermediate order, preserve the rounding of
         // already convergent amplitude ladders (including phase noise).
         // Larger bases start with the fundamental to limit Krylov work.
         let first = if k <= 7 { k } else { 1 };
         let mut blocks = Blocks::with_probe(&jac.0, first + 1, Some(probe))?;
+        let seed = probe.seed(&jac, band, &mut blocks)?;
         let system = System {
             drive_bin: 1,
             load: None,

@@ -1,4 +1,4 @@
-use crate::deck::load_deck;
+use crate::deck::load_transient_deck;
 use crate::{number, parse_flags_with, quoted, Result};
 use std::path::Path;
 use zams_solve::SoaPeak;
@@ -71,7 +71,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
     if probes.len() != limits.len() {
         return Err("soa requires one --limit per --probe".into());
     }
-    let deck = load_deck(
+    let deck = load_transient_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         &flags,
     )?;
@@ -96,7 +96,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
         .map(|m| deck.resolve_pair(&m.probe, &c))
         .collect::<Result<Vec<_>>>()?;
     let resistances = deck.resistances(&c)?;
-    let mut sim = resistances.start(c, deck.transient_config()?, vec![])?;
+    let mut sim = crate::sim::start_transient(&deck, c, deck.transient_config()?, &resistances)?;
     // The solver owns the SOA step loop. Check its underlying trajectory
     // before reporting peaks, then replay from the same initial state.
     if !resistances.is_empty() {
