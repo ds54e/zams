@@ -68,6 +68,10 @@ impl<'a> Card<'a> {
         })
     }
 
+    pub(super) fn has_explicit_pins(&self) -> bool {
+        matches!(self.input, Input::Nodes(..))
+    }
+
     pub(crate) fn control_pins(&self) -> Vec<&'a str> {
         match self.input {
             Input::Nodes(p, n) => vec![p, n],
@@ -162,13 +166,13 @@ impl<'a> Card<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Shape {
     Linear { fraction: f64 },
     Pchip(Vec<Scaled>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Table {
     points: Vec<(f64, f64)>,
     secants: Vec<Scaled>,

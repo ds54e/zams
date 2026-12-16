@@ -156,9 +156,16 @@ impl<'a> ScalarRequest<'a> {
             }
             "dc" => {
                 let mut previous = None;
+                let mut prev_bias = None;
                 let mut observe = |value, source| -> Result<()> {
                     let x = counted_dc(&mut c, counters, |c| {
-                        resistances.operating_point(c, 0., previous.as_deref(), source)
+                        resistances.operating_point_with_prev_bias(
+                            c,
+                            0.,
+                            previous.as_deref(),
+                            source,
+                            prev_bias,
+                        )
                     })?;
                     deck.check_swept_bias(&c, &x)?;
                     for m in &mut measures {
@@ -168,6 +175,7 @@ impl<'a> ScalarRequest<'a> {
                         *v = Some(voltage(&x, n));
                     }
                     previous = Some(x);
+                    prev_bias = source.map(|(_, bias)| bias);
                     Ok(())
                 };
                 if let Some(list) = &deck.dc_list {
@@ -198,7 +206,7 @@ impl<'a> ScalarRequest<'a> {
                     for (&f, (values, samples)) in hz.iter().zip(points) {
                         probes = values;
                         for (m, y) in measures.iter_mut().zip(samples) {
-                            m.record(f, y);
+                            m.record_ac(f, y);
                         }
                     }
                     Ok(())

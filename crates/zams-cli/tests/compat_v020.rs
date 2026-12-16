@@ -1,4 +1,4 @@
-//! Replay the v0.2.0 quick-start inputs and frozen output bytes at both budgets.
+//! Replay the v0.2.0 quick-start inputs and frozen output bytes with the realized step cap at both budgets.
 use std::{fs, path::PathBuf, process::Command};
 
 #[test]
@@ -109,12 +109,12 @@ fn legacy_and_v1_maps_replay_the_same_icarus_sar() {
             assert!(out.status.success(), "{out:?}");
             let stdout = String::from_utf8(out.stdout).unwrap();
             assert!(stdout.contains("SAR code 101"));
-            assert!(stdout.contains("committed_trajectory_hash=0f5a169967ea81f4"));
-            assert!(stdout.contains("event_log_hash=c10db1986bc2e32f"));
+            assert!(stdout.contains("committed_trajectory_hash=c67bd01637ab2051"));
+            assert!(stdout.contains("event_log_hash=f207b4db324a7827"));
             let bytes = (fs::read(&wave).unwrap(), fs::read(&log).unwrap());
             assert_eq!(
                 zams_solve::fnv1a(zams_solve::FNV_OFFSET, &bytes.0),
-                0x751b9bfe62a2245f
+                0x5e4c5a02ca587b64
             );
             assert_eq!(baseline.get_or_insert_with(|| bytes.clone()), &bytes);
             fs::remove_file(&wave).unwrap();

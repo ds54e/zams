@@ -793,3 +793,172 @@ time tran stop=250u step=10u",
         }
     }
 }
+
+#[test]
+fn trial_and_corner_reports_are_bit_exact_at_one_and_twenty_threads() {
+    let deck = Deck::new();
+    let run = |report, format, threads| {
+        deck.run(
+            "mc",
+            &[
+                "--analysis",
+                "dc",
+                "--source",
+                "Vsrc",
+                "--mean",
+                "1",
+                "--sigma",
+                ".2",
+                "--seed",
+                "18446744073709551615",
+                "--param-seed",
+                "73",
+                "--runs",
+                "43",
+                "--probe",
+                "v(die),v(out)",
+                "--threads",
+                threads,
+                "--format",
+                format,
+                "--report",
+                report,
+                "--phase-counters",
+            ],
+        )
+    };
+    // First parallelize uneven trial ranges, then 21 corners. The same
+    // realization of both the source and the process must repeat at each point.
+    for grid in [
+        "",
+        ".step param supply list 1 2 3 4 5 6 7\n.temp -40 27 125",
+    ] {
+        deck.write(&format!(
+            "PVT draws
+.param supply=1 z=agauss(0,1,1)
+{grid}
+Vsrc in 0 0
+Vdie die 0 {{z}}
+R1 in out {{1000*supply}}
+R2 out 0 1k
+.end"
+        ));
+        let points = if grid.is_empty() { 1 } else { 21 };
+        let axes = if grid.is_empty() { 0 } else { 2 };
+        for report in ["full", "summary"] {
+            let csv = run(report, "csv", "1");
+            assert_eq!(csv, run(report, "csv", "20"));
+            let serial = run(report, "json", "1");
+            let parallel = run(report, "json", "20");
+            assert_eq!(serial, parallel);
+            let table = json::parse(&parallel);
+            let rows = table["rows"].array();
+            let stride = if report == "full" { 43 } else { 1 };
+            assert_eq!(rows.len(), points * stride);
+            for (i, row) in rows.iter().enumerate() {
+                let point = i / stride;
+                if axes != 0 {
+                    assert_eq!(row.at(0), (1 + point / 3) as f64);
+                    assert_eq!(row.at(1), [-40., 27., 125.][point % 3]);
+                }
+                if report == "full" {
+                    assert_eq!(row.at(axes), (i % stride) as f64);
+                    for field in [axes + 1, axes + 3] {
+                        assert_eq!(
+                            row.at(field).to_bits(),
+                            rows[i % stride].at(field).to_bits()
+                        );
+                    }
+                } else {
+                    // All seven fields, including interpolated quantiles, of
+                    // the first two distributions must replay across corners.
+                    assert_eq!(row.at(axes), 43.);
+                    assert!(row.at(axes + 2) > 0.);
+                    assert_eq!(row.at(axes + 6), 1.);
+                    for field in axes..axes + 14 {
+                        assert_eq!(row.at(field).to_bits(), rows[0].at(field).to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn summary_counts_partial_yield_and_preserves_negative_zero() {
+    let deck = Deck::new();
+    deck.write(
+        "conditional tap
+.param z=agauss(0,1,1)
+Vsrc in 0 1
+.if z >= 0
+Vtap tap 0 2
+.endif
+.end",
+    );
+    let run = |report, threads| {
+        deck.run(
+            "mc",
+            &[
+                "--analysis",
+                "dc",
+                "--source",
+                "Vsrc",
+                "--mean",
+                "-0",
+                "--sigma",
+                "0",
+                "--runs",
+                "47",
+                "--probe",
+                "v(tap)",
+                "--threads",
+                threads,
+                "--report",
+                report,
+            ],
+        )
+    };
+    let rows = run("full", "1");
+    assert_eq!(rows, run("full", "20"));
+    let mut valid = 0;
+    for row in rows.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        assert_eq!(
+            fields[1].parse::<f64>().unwrap().to_bits(),
+            (-0_f64).to_bits()
+        );
+        valid += usize::from(fields[2] == "ok");
+    }
+    assert!((1..47).contains(&valid));
+    let summary = run("summary", "1");
+    assert_eq!(summary, run("summary", "20"));
+    let bits: Vec<_> = summary
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .map(|x| x.parse::<f64>().unwrap().to_bits())
+        .collect();
+    let n = valid as f64;
+    assert_eq!(
+        bits,
+        [
+            47.,
+            -0.,
+            0.,
+            -0.,
+            -0.,
+            -0.,
+            1.,
+            n,
+            2.,
+            0.,
+            2.,
+            2.,
+            2.,
+            n / 47.
+        ]
+        .map(f64::to_bits)
+    );
+}

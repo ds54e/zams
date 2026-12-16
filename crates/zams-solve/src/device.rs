@@ -5,8 +5,8 @@ mod bjt;
 pub use bjt::{Bjt, BjtModel, BjtType};
 mod diode_charge;
 pub(crate) use diode_charge::{
-    diode_area, diode_limit, diode_tangent, junction_tangent, Breakdown, DepletionScale,
-    DiodeCharge,
+    diode_area, diode_limit, diode_tangent, junction_curvature, junction_tangent, Breakdown,
+    DepletionScale, DiodeCharge,
 };
 pub use diode_charge::{DiodeCapacitance, DiodeModel, FoundryDiodeModel};
 mod mos1;
@@ -158,6 +158,13 @@ impl PowerLaw {
 }
 
 pub trait DeviceEval: Send + Sync {
+    /// Diagnostic label for a behavioral V/I law that needs grounded supplies
+    /// established before its initial value and derivatives can be sampled.
+    /// These laws stamp the first two terminals and only read any others.
+    fn behavioral_source(&self) -> Option<&str> {
+        None
+    }
+
     /// Check instance parameters before the builder samples the device at its initial bias.
     fn validate_parameters(&self) -> crate::Result<()> {
         Ok(())
@@ -242,8 +249,17 @@ pub trait DeviceEval: Send + Sync {
     fn ac_charge_integrable(&self) -> bool {
         true
     }
+    /// Analytic d²Q/dV² for a pure two-terminal charge law, with V = V0 - V1.
+    fn ac_charge_curvature(&self, _v: f64) -> Option<f64> {
+        None
+    }
     /// Append branch voltages at which the differential capacitance jumps.
     fn charge_corners(&self, _corners: &mut Vec<(Node, Node, f64)>) {}
+    /// One-sided dQ/dV at a reported two-terminal corner. Only the
+    /// differentiated current projection uses this outgoing tangent.
+    fn outgoing_capacitance(&self, _knee: f64, _rising: bool) -> Option<f64> {
+        None
+    }
     /// For an HB tangent controlled by a branch voltage, append the voltage
     /// knots separating its smooth regions and return the controlling terminals.
     /// An empty knot list declares a smooth law over the full voltage range.

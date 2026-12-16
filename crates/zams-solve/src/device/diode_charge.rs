@@ -52,6 +52,7 @@ pub(crate) fn diode_area(area: f64, copies: f64, has_sidewall: bool) -> crate::R
 pub(crate) struct Breakdown {
     pub bv: f64,
     pub ibv: f64,
+    pub unshifted: bool,
     pub amplitude: f64,
     pub zero_exp: f64,
     pub normalization: f64,
@@ -66,17 +67,36 @@ impl Breakdown {
         }
         let u = -bv / vt;
         let normalization = -u.exp_m1();
-        let amplitude = ibv / normalization - isat;
+        // Below the resolvable test current, use BV itself as the
+        // onset and IS as the scale, as for the foundry junction.
+        let unshifted = isat > 0. && ibv <= isat * bv / vt && bv > 3. * vt;
+        let amplitude = if unshifted {
+            isat
+        } else {
+            ibv / normalization - isat
+        };
         if !amplitude.is_finite() || amplitude < 0. {
             return Err(crate::error("diode IBV must cover junction leakage at -BV"));
         }
         Ok(Self {
             bv,
             ibv,
+            unshifted,
             amplitude,
             zero_exp: u.exp(),
             normalization,
         })
+    }
+
+    // Positive overdrive, reverse current magnitude and slope. Share the
+    // exact onset and IS-dependent linear continuation with sensitivities.
+    pub fn unshifted_tangent(self, v: f64, vt: f64) -> Option<(f64, f64, f64)> {
+        if v >= -self.bv {
+            return None;
+        }
+        let over = -(self.bv + v);
+        let (knee, i, g) = diode_tangent(over, self.amplitude, vt);
+        Some((over, i + g * (over - knee), g))
     }
 
     // Return current per unit amplitude and its voltage derivative. Continue
@@ -366,6 +386,14 @@ pub(crate) fn junction_tangent(
     let Some(b) = breakdown else {
         return forward;
     };
+    if b.unshifted {
+        // Mirror the forward exp_m1 and its linear continuation about
+        // -BV. The forward branch already accounts for reverse leakage.
+        return match b.unshifted_tangent(v, vt) {
+            Some((_, i_rev, g_rev)) => (v, forward.1 - i_rev, forward.2 + g_rev),
+            None => forward,
+        };
+    }
     let (v0, i0, g) = forward;
     let (i_rev, g_rev) = b.shape(v, vt);
     (
@@ -373,6 +401,39 @@ pub(crate) fn junction_tangent(
         i0 + g * (v - v0) + b.amplitude * i_rev,
         g + b.amplitude * g_rev,
     )
+}
+
+// dG/dV for both the conduction stamp and the TT contribution to dC/dV.
+// Use the same branch boundaries as junction_tangent, including the
+// constant-slope continuations past the exponential limits.
+pub(crate) fn junction_curvature(
+    v: f64,
+    isat: f64,
+    vt: f64,
+    breakdown: Option<Breakdown>,
+    level_one: bool,
+) -> f64 {
+    if level_one && v < -3. * vt {
+        return -4. * reverse_leakage(v, isat, vt).1 / v;
+    }
+    let limit = diode_limit(isat);
+    let mut curvature = if v / vt < limit {
+        diode_tangent(v, isat, vt).2 / vt
+    } else {
+        0.
+    };
+    if let Some(b) = breakdown {
+        if b.unshifted {
+            if let Some((over, _, g)) = b.unshifted_tangent(v, vt) {
+                if over / vt < limit {
+                    curvature -= g / vt;
+                }
+            }
+        } else if -(b.bv + v) / vt < 80. {
+            curvature -= b.amplitude * b.shape(v, vt).1 / vt;
+        }
+    }
+    curvature
 }
 
 fn reverse_leakage(v: f64, isat: f64, vt: f64) -> (f64, f64) {
@@ -390,6 +451,24 @@ pub(crate) struct DiodeCharge {
 }
 
 impl DeviceEval for DiodeCharge {
+    fn ac_charge_curvature(&self, v: f64) -> Option<f64> {
+        let DiodeCapacitance { cjo, vj, m, fc, tt } = self.cap;
+        let mut dc = 0.;
+        if cjo != 0. && m != 0. {
+            // Above FC the capacitance follows the tangent at FC.
+            let base = super::depletion_curve(v, cjo, m, vj, fc).base.1;
+            dc = if v > fc * vj {
+                base * m / vj / (1. - fc)
+            } else {
+                base * m / (vj - v)
+            };
+        }
+        if tt != 0. {
+            dc += tt * junction_curvature(v, self.isat, self.vt, self.breakdown, self.level_one);
+        }
+        Some(dc)
+    }
+
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         if self.cap.tt != 0. {
             knots.push(diode_limit(self.isat) * self.vt);
@@ -696,7 +775,7 @@ impl FoundryDiodeModel {
                 p
             } else {
                 let j = builder.private_node();
-                builder.resistor(p, j, r);
+                builder.diode_series_resistor(p, j, r);
                 j
             }
         };
@@ -709,6 +788,9 @@ impl FoundryDiodeModel {
         };
         if !open {
             builder.diode_gmin(j, n, cap.tt);
+        }
+        if has_side && (open || js != j) {
+            builder.diode_gmin(js, n, side_cap.tt);
         }
         // A shared pair has one flicker source, but still stamps each
         // junction's charge, conduction and shot noise independently.
@@ -984,6 +1066,40 @@ impl DeviceEval for FoundryJunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_ibv_uses_unshifted_onset_and_the_is_continuation() {
+        let (bv, vt, isat) = (4., 0.03125, 1e-12);
+        let threshold = isat * bv / vt;
+        for ibv in [0.1 * isat, threshold] {
+            let b = Breakdown::new(bv, ibv, isat, vt).unwrap();
+            let tangent = |v| junction_tangent(v, isat, vt, Some(b), false);
+            for v in [-0., -bv + vt, -bv] {
+                let (k, i, g) = tangent(v);
+                let expected = diode_tangent(v, isat, vt);
+                assert_eq!(
+                    [k, i, g].map(f64::to_bits),
+                    [expected.0, expected.1, expected.2].map(f64::to_bits)
+                );
+            }
+            for z in [1., 80., 90.] {
+                let v = -bv - z * vt;
+                let (_, i, g) = tangent(v);
+                let e = isat * z.min(80.).exp();
+                assert!((i / e + 1. + (z - 80.).max(0.)).abs() < 1e-14);
+                assert!((g * vt / e - 1.).abs() < 1e-14);
+            }
+        }
+        for (bv, ibv, isat) in [
+            (bv, threshold.next_up(), isat),
+            (3. * vt, 2. * isat, isat),
+            (bv, 1e-9, 0.),
+        ] {
+            let b = Breakdown::new(bv, ibv, isat, vt).unwrap();
+            let (_, i, _) = junction_tangent(-bv, isat, vt, Some(b), false);
+            assert_eq!(i.to_bits(), (-ibv).to_bits());
+        }
+    }
 
     #[test]
     fn weak_bias_vj_charge_partial_retains_quadratic_term() {

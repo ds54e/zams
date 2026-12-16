@@ -997,6 +997,10 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
     assert!(profiled.status.success() && plain.status.success(), "{log}");
     assert_eq!(plain.stdout, profiled.stdout);
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile phase="));
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("startup_timings="));
+    let timings = json::parse(log_field(&log, "startup_timings="));
+    assert_eq!(timings["osdi_load_ns"].number(), 0.);
+    let mut solve_ns = 0.;
     for phase in ["initialization", "transient"] {
         let line = log
             .lines()
@@ -1019,6 +1023,7 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
             accounted += elapsed;
         }
         let wall = seconds("wall_s=");
+        solve_ns += (wall * 1e9).round();
         assert!(wall > 0. && accounted > 0.);
         assert!((wall - accounted - seconds("closure_error_s=")).abs() < 6e-9);
         if phase == "transient" {
@@ -1029,6 +1034,7 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
             assert!(seconds("Lte_s=") > 0.);
         }
     }
+    assert_eq!(timings["solve_ns"].number(), solve_ns);
     assert_eq!(log_field(&log, "trajectory_hash=").len(), 16);
 }
 
@@ -1071,6 +1077,78 @@ fn phase_counter_fixture() -> Fixture {
     f
 }
 
+const STARTUP_FIELDS: [&str; 5] = [
+    "parse_ns",
+    "osdi_load_ns",
+    "qualify_ns",
+    "build_ns",
+    "solve_ns",
+];
+
+// Remove only the exact timings emitted on stderr so every other byte can
+// still be compared to the deterministic report.
+fn without_startup_timings(report: &str, log: &str) -> String {
+    let record = log_field(log, "startup_timings=");
+    assert!(json::parse(report)["startup_timings"]["build_ns"].number() > 0.);
+    report.replacen(&format!(r#","startup_timings":{record}"#), "", 1)
+}
+
+#[test]
+fn startup_timings_and_phase_counters_have_separate_stderr_records() {
+    let f = phase_counter_fixture();
+    let args = [
+        SIM,
+        &["--osdi", "resistor.osdi", "--profile", "--phase-counters"],
+    ]
+    .concat();
+    let run = f.run(&args);
+    let log = String::from_utf8(run.stderr).unwrap();
+    assert!(run.status.success(), "{log}");
+    assert_eq!(log.matches("startup_timings=").count(), 1);
+    let timings = json::parse(log_field(&log, "startup_timings="));
+    for key in STARTUP_FIELDS {
+        assert!(timings[key].number() > 0., "{key} in {log}");
+    }
+    let counters = zams_cli::phase_counters::PhaseCounters::from_stderr(&log).unwrap();
+    assert_eq!(log_field(&log, "phase_counters="), counters.stderr_json());
+}
+
+#[test]
+fn profile_reports_startup_timings_per_sweep_point_without_counters() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "RC\n.step param r list 1000 5000\nVbias rail 0 1\nR1 rail out {r}\nC1 out 0 1p\n.tran 1n 4n",
+    )
+    .unwrap();
+    let args = [SIM, &["--json-out", "-"]].concat();
+    let plain = f.success(&args);
+    assert!(!plain.contains("startup_timings"));
+    let profiled = f.run(&[&args[..], &["--profile"]].concat());
+    let log = String::from_utf8(profiled.stderr).unwrap();
+    assert!(profiled.status.success(), "{log}");
+    let report = String::from_utf8(profiled.stdout).unwrap();
+    assert!(!report.contains("phase_counters"));
+    let doc = json::parse(&report);
+    let runs = doc["runs"].array();
+    assert_eq!(runs.len(), 2);
+    let mut records = log
+        .lines()
+        .filter_map(|s| s.strip_prefix("startup_timings="));
+    let mut stripped = report;
+    for run in runs {
+        let record = records.next().unwrap();
+        let timings = json::parse(record);
+        for key in STARTUP_FIELDS {
+            assert_eq!(run["startup_timings"][key].number(), timings[key].number());
+        }
+        assert_eq!(timings["osdi_load_ns"].number(), 0.);
+        stripped = stripped.replacen(&format!(r#","startup_timings":{record}"#), "", 1);
+    }
+    assert!(records.next().is_none());
+    assert_eq!(stripped, plain);
+}
+
 #[test]
 fn phase_counters_match_profile_and_preserve_waveform() {
     let f = phase_counter_fixture();
@@ -1088,7 +1166,8 @@ fn phase_counters_match_profile_and_preserve_waveform() {
     let log = String::from_utf8(profiled.stderr).unwrap();
     assert!(profiled.status.success(), "{log}");
     assert_eq!(csv.as_bytes(), profiled.stdout);
-    assert_eq!(report, fs::read_to_string(f.0.join("stats.json")).unwrap());
+    let stats = fs::read_to_string(f.0.join("stats.json")).unwrap();
+    assert_eq!(report, without_startup_timings(&stats, &log));
     let doc = json::parse(&report);
     let c = &doc["phase_counters"];
     for (key, label) in [
@@ -1246,6 +1325,138 @@ fn phase_counters_are_local_to_each_sweep_point() {
         assert!(expected > 0.);
         assert_eq!(point["phase_counters"]["lte_rejections"].number(), expected);
     }
+}
+
+fn restart_fixture() -> Fixture {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "RC restart
+Vbias rail 0 PWL(0 0 2n 1)
+R1 rail out 1k
+C1 out 0 1p
+.tran 1n 4n 0 100p
+.end",
+    )
+    .unwrap();
+    f
+}
+
+#[test]
+fn restart_reproduces_the_uninterrupted_waveform_suffix() {
+    let f = restart_fixture();
+    let baseline = f.success(SIM);
+    let saved = f.success(&[SIM, &["--save-state", "state", "--save-at", "1.5n"]].concat());
+    assert_eq!(saved, baseline);
+    assert!(fs::metadata(f.0.join("state")).unwrap().len() > 0);
+
+    // The 100 ps step limit places the checkpoint between the 1 and 2 ns samples.
+    let resumed = f.success(&[SIM, &["--restart", "state"]].concat());
+    let mut expected = baseline.lines().collect::<Vec<_>>();
+    assert_eq!(expected.len(), 5);
+    expected.remove(1); // Keep the header and the 2, 3 and 4 ns samples.
+    assert_eq!(resumed.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn restart_rejects_invalid_checkpoint_without_emitting_samples() {
+    let f = restart_fixture();
+    fs::write(f.0.join("state"), b"invalid checkpoint").unwrap();
+    let run = f.run(&[SIM, &["--restart", "state"]].concat());
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(run.stdout.is_empty());
+    assert!(err.contains("invalid analog disk checkpoint"), "{err}");
+}
+
+#[test]
+fn restart_binds_transient_solver_flags() {
+    let f = phase_counter_fixture();
+    let base = [SIM, &["--osdi", "resistor.osdi", "--tral"]].concat();
+    let flags: [&[&str]; 4] = [
+        &["--condense"],
+        &["--step-ladder"],
+        &["--chord-depth", "3"],
+        &["--tral-certify"],
+    ];
+    let save = ["--save-state", "state", "--save-at", "2n"];
+    let saved = f.success(&[&base[..], &flags.concat(), &save].concat());
+    let resume = [&base[..], &["--restart", "state"]].concat();
+    let resumed = f.success(&[&resume[..], &flags.concat()].concat());
+    let suffix = resumed.split_once('\n').unwrap().1;
+    assert!(!suffix.is_empty() && saved.ends_with(suffix));
+
+    // Each change must reach the solver's checkpoint compatibility check.
+    for (index, option) in flags.iter().enumerate() {
+        let flag = option[0];
+        let mut changed = flags;
+        changed[index] = &[];
+        let run = f.run(&[&resume[..], &changed.concat()].concat());
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(1), "{flag}: {err}");
+        assert!(err.contains("configuration mismatch"), "{flag}: {err}");
+    }
+}
+
+#[test]
+fn condense_notice_follows_effective_tral_once_per_sweep() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "RC\n.step param r list 1k 2k\nVbias rail 0 1\nR1 rail out {r}\nC1 out 0 1p\n.tran 1n 4n",
+    )
+    .unwrap();
+    for (condense, tral, expected) in [("on", "on", 1), ("on", "off", 0), ("off", "on", 0)] {
+        let run = f.run(
+            &[
+                SIM,
+                &["--condense", condense, "--tral", tral, "--phase-counters"],
+            ]
+            .concat(),
+        );
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{log}");
+        let notices: Vec<_> = log.lines().filter(|l| l.contains("private OSDI")).collect();
+        assert_eq!(notices.len(), expected, "{log}");
+        for line in notices {
+            assert!(line.contains("row condensation is inactive while TRAL is enabled"));
+            assert!(line.contains("passive condensation remains active"));
+        }
+        let records: Vec<_> = log
+            .lines()
+            .filter(|l| l.starts_with("phase_counters="))
+            .collect();
+        assert_eq!(records.len(), 2, "{log}");
+        for record in records {
+            zams_cli::phase_counters::PhaseCounters::from_stderr(record).unwrap();
+            assert_eq!(record.matches(':').count(), 7);
+        }
+    }
+}
+
+#[test]
+fn tral_certification_rejects_delay_history_before_samples() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "Delay\nVbias rail 0 1\nT1 rail 0 out 0 z0=50 td=1n\nRload out 0 50\n.tran 10p 2n",
+    )
+    .unwrap();
+    let base = [SIM, &["--condense", "on"]].concat();
+    let plain = f.run(&base);
+    let log = String::from_utf8(plain.stderr).unwrap();
+    assert!(
+        plain.status.success() && log.contains("tral_enabled=false"),
+        "{log}"
+    );
+    assert!(!log.contains("private OSDI"));
+    let run = f.run(&[&base[..], &["--tral-certify", "on"]].concat());
+    let err = String::from_utf8(run.stderr).unwrap();
+    assert!(!run.status.success() && run.stdout.is_empty(), "{err}");
+    assert!(
+        err.contains("--tral-certify") && err.contains("delay history"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -2942,9 +3153,12 @@ fn pvt_sim_forwards_profile_and_keeps_json_stdout_parseable() {
     assert!(String::from_utf8_lossy(&profile.stderr).contains("trajectory_hash="));
     assert!(profile.stdout.starts_with(b"[slow]\n"));
     let args = [&base[..], &["--profile", "--json-out", "-"]].concat();
-    let one = f.success(&args);
+    let run = f.run(&args);
+    let log = String::from_utf8(run.stderr).unwrap();
+    assert!(run.status.success(), "{log}");
+    let one = String::from_utf8(run.stdout).unwrap();
     assert_eq!(
-        one,
+        without_startup_timings(&one, &log),
         f.success(&[
             "sim",
             "--netlist",
@@ -3550,6 +3764,46 @@ fn typed_vams_nested_aliases_and_stateful_operators_are_thread_independent() {
     for row in serial.lines().skip(1) {
         let current: f64 = row.split_once(',').unwrap().1.parse().unwrap();
         assert!((current + 0.004).abs() < 1e-10, "{row}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ngspice_reference_resolves_global_tnom_and_preserves_model_defaults() {
+    let cell = ".subckt load p
+.option tnom=50
+.model local D(is=1p)
+.model fixed D(TNOM=33)
+D1 p 0 local
+.ends
+X1 x load";
+    for pvt in [false, true] {
+        for (local, expr, expected) in [
+            ("", "{nominal + 5}", 35_f64),
+            (cell, "{nominal + 5}", 35.),
+            ("", "-0.0", -0.0),
+        ] {
+            let directives = format!(
+                ".option tnom=10 reltol=1e-6\n.param nominal=30\n.options TNOM = {expr}\n{local}"
+            );
+            let deck = verification_deck(&directives, pvt).to_ascii_lowercase();
+            let options = deck
+                .lines()
+                .filter(|l| l.starts_with(".option"))
+                .map(|l| l.replace(' ', ""))
+                .collect::<Vec<_>>();
+            let nominal: Vec<_> = options
+                .iter()
+                .filter_map(|l| l.split_once("tnom="))
+                .map(|(_, v)| v.parse::<f64>().unwrap().to_bits())
+                .collect();
+            assert_eq!(nominal, [expected.to_bits()], "{deck}");
+            assert!(options.iter().any(|l| l.contains("reltol=1e-6")), "{deck}");
+            if !local.is_empty() {
+                assert!(deck.contains(".model local d is=1p tnom=5e1"), "{deck}");
+                assert!(deck.contains(".model fixed d tnom=33"), "{deck}");
+            }
+        }
     }
 }
 

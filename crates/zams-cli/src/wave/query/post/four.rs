@@ -12,7 +12,7 @@ use zams_solve::Complex64 as Z;
 
 pub(super) fn fft_report(
     r: &mut Recording,
-    mut rows: Range<u64>,
+    rows: Range<u64>,
     signal: Input,
     label: &str,
     rate: f64,
@@ -25,40 +25,9 @@ pub(super) fn fft_report(
     if n > crate::four::MAX_FFT_SAMPLES as u64 {
         return Err("FFT grid is too large".into());
     }
-    let mut bins = Vec::new();
-    bins.try_reserve_exact(n as usize)
-        .map_err(|_| "FFT grid is too large")?;
-    // Center before transforming, as in the transient FFT. Keep DC signed.
-    let mut offset = None;
-    while !rows.is_empty() {
-        let end = r.block_end(rows.start).min(rows.end);
-        for value in signal.samples(r, rows.start..end)? {
-            let ac = value - *offset.get_or_insert(value);
-            if !ac.is_finite() {
-                return Err("non-finite FFT sample or excursion".into());
-            }
-            bins.push(Z::new(ac, 0.));
-        }
-        rows.start = end;
-    }
-    if bins.iter().all(|z| z.re == 0.) {
-        return Err("flat trace has no AC spectrum".into());
-    }
-    crate::four::fft(&mut bins);
-    let nyquist = bins.len() / 2;
-    bins.truncate(nyquist + 1);
+    let bins =
+        fft_bins(r, rows, signal, false)?.ok_or("non-finite FFT sample, excursion or result")?;
     let scale = 1. / n as f64;
-    for (k, z) in bins.iter_mut().enumerate() {
-        *z = *z * scale;
-        if k == 0 {
-            z.re += offset.ok_or("empty FFT window")?;
-        } else if k != nyquist {
-            *z = *z * 2.;
-        }
-        if !z.abs().is_finite() {
-            return Err("non-finite FFT result".into());
-        }
-    }
     let mut out = io::BufWriter::new(io::stdout().lock());
     write!(
         out,
@@ -82,6 +51,77 @@ pub(super) fn fft_report(
     writeln!(out, "]}}")?;
     out.flush()?;
     Ok(())
+}
+
+// Share centering, normalization and the exact butterfly order with wave fft.
+// Non-finite spectra are unavailable for diff, but I/O errors must propagate.
+fn fft_bins(
+    r: &mut Recording,
+    mut rows: Range<u64>,
+    signal: Input,
+    allow_flat: bool,
+) -> Result<Option<Vec<Z>>> {
+    let n = rows.end - rows.start;
+    let mut bins = Vec::new();
+    bins.try_reserve_exact(n as usize)
+        .map_err(|_| "FFT grid is too large")?;
+    // Center before transforming, as in the transient FFT. Keep DC signed.
+    let mut offset = None;
+    while !rows.is_empty() {
+        let end = r.block_end(rows.start).min(rows.end);
+        for value in signal.samples(r, rows.start..end)? {
+            let ac = value - *offset.get_or_insert(value);
+            if !ac.is_finite() {
+                return Ok(None);
+            }
+            bins.push(Z::new(ac, 0.));
+        }
+        rows.start = end;
+    }
+    if !allow_flat && bins.iter().all(|z| z.re == 0.) {
+        return Err("flat trace has no AC spectrum".into());
+    }
+    crate::four::fft(&mut bins);
+    let nyquist = bins.len() / 2;
+    bins.truncate(nyquist + 1);
+    let scale = 1. / n as f64;
+    for (k, z) in bins.iter_mut().enumerate() {
+        *z = *z * scale;
+        if k == 0 {
+            z.re += offset.ok_or("empty FFT window")?;
+        } else if k != nyquist {
+            *z = *z * 2.;
+        }
+        if !z.abs().is_finite() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(bins))
+}
+
+pub(in crate::wave::query) fn spectral_delta(
+    left: &mut Recording,
+    a: Range<u64>,
+    c: usize,
+    right: &mut Recording,
+    b: Range<u64>,
+    d: usize,
+) -> Result<Option<f64>> {
+    let n = a.end - a.start;
+    if n < 2 || !n.is_power_of_two() || n > crate::four::MAX_FFT_SAMPLES as u64 {
+        return Ok(None);
+    }
+    let Some(x) = fft_bins(left, a, Input(Some(c), None), true)? else {
+        return Ok(None);
+    };
+    let Some(y) = fft_bins(right, b, Input(Some(d), None), true)? else {
+        return Ok(None);
+    };
+    let mut peak = (x[0].re - y[0].re).abs();
+    for (u, v) in x.iter().zip(&y).skip(1) {
+        peak = peak.max((u.abs() - v.abs()).abs());
+    }
+    Ok(Some(peak))
 }
 
 pub(super) fn report(

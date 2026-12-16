@@ -349,6 +349,85 @@ fn group_registered_after_stop_observes_the_same_corner_before_and_after_restore
     Ok(())
 }
 
+fn add_schur_loads(c: &mut CircuitBuilder, out: Node) -> Node {
+    // Each RC load is a separate Schur block behind the output sense node.
+    // Eighty loads provide work for all twenty workers during replay.
+    let sense = c.node("sense");
+    c.resistor(out, sense, 1.);
+    for i in 0..80 {
+        let load = c.node(&format!("load{i}"));
+        c.resistor(sense, load, 2. + f64::from(i));
+        c.capacitor(load, GROUND, 0.125);
+    }
+    sense
+}
+
+#[test]
+fn interrupted_transition_keeps_its_origin_across_bridge_restart() -> Result<()> {
+    let build = |workers| -> Result<_> {
+        let mut c = CircuitBuilder::new();
+        let clock = c.node("clock");
+        let out = c.node("out");
+        c.voltage(clock, GROUND, Source::Pwl(vec![(0., 0.), (12., 12.)]));
+        let id = c.transition_voltage(out, GROUND, 0., 1., 4., 8.)?;
+        let sense = add_schur_loads(&mut c, out);
+        let mut guards = Vec::new();
+        for (level, target) in [(1., 1.), (3., 0.), (5., -1.)] {
+            let mut guard = cross(
+                clock,
+                Threshold::Absolute {
+                    low: level,
+                    high: level,
+                },
+                0,
+                0,
+                driver(0),
+            )
+            .vams_event(vams::EventKind::Rising, 0.)?;
+            guard.drive_transition(id, target)?;
+            guards.push(guard);
+        }
+        let config = Config {
+            adaptive: false,
+            initial_step: 0.25,
+            max_step: 0.25,
+            backend: linear::Backend::Schur {
+                border: vec![sense.0],
+                num_workers: workers,
+            },
+            osdi_workers: workers,
+            ..Default::default()
+        };
+        let sim = Simulator::new(c.build()?, config, guards, true)?;
+        Ok((AnalogSolverBridge::new(sim, 1., 3)?, out, sense))
+    };
+    let run = |workers, restart| -> Result<_> {
+        let (mut b, out, sense) = build(workers)?;
+        let mut mesh = Vec::new();
+        // At 4 the rise reverses halfway to 1. At 6 the fall is retargeted
+        // from 0 to -1, still using 1 as its origin, giving slope -2/8.
+        for (k, expected) in [(4, 0.5), (6, 0.25), (7, 0.), (10, -0.75), (11, -1.)] {
+            let at = PhysTime::at(SvTick(k));
+            b.seal_with_mesh(at, 0, &[out, sense], |time, row| {
+                mesh.push((time, row[0].to_bits(), row[1].to_bits()));
+            })?;
+            assert_eq!(b.voltage_at(at, out)?, expected);
+            if restart && k == 4 {
+                let image = b.checkpoint()?;
+                b = build(workers)?.0;
+                b.restore_checkpoint(&BridgeCheckpoint::read_from(image.as_bytes())?)?;
+            }
+        }
+        Ok((mesh, b.committed_trajectory_hash()))
+    };
+    let reference = run(1, false)?;
+    for workers in [1, 20] {
+        assert_eq!(run(workers, false)?, reference);
+        assert_eq!(run(workers, true)?, reference);
+    }
+    Ok(())
+}
+
 fn vams_feedback(
     workers: usize,
     passive_receiver: bool,
@@ -367,15 +446,7 @@ fn vams_feedback(
     c.resistor(pad, GROUND, 1000.);
     c.l2e(SsL2e::new(dd, pad, GROUND, 1., Coupling::Pin4));
     let id = c.transition_voltage(out, GROUND, 0., 0.125, 0.25, 0.25)?;
-    // Each RC load is a separate Schur block behind the output sense node.
-    // Eighty loads provide work for all twenty workers during replay.
-    let sense = c.node("sense");
-    c.resistor(out, sense, 1.);
-    for i in 0..80 {
-        let load = c.node(&format!("load{i}"));
-        c.resistor(sense, load, 2. + f64::from(i));
-        c.capacitor(load, GROUND, 0.125);
-    }
+    let sense = add_schur_loads(&mut c, out);
     let guard = |node, level, part| {
         cross(
             node,

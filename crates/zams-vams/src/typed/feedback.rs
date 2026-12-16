@@ -92,21 +92,15 @@ impl TypedAnalogIr {
                     value: partials[a].value.map(|v| op.value(v)),
                     slope: match op {
                         Unary::Neg => partials[a].slope.map(|v| -v),
-                        Unary::Not => Some(0.),
+                        Unary::Not | Unary::Round { .. } => Some(0.),
                         _ => partials[a].slope.filter(|&v| v == 0.),
                     },
                 },
-                Op::IntegerDiv(a, b) => Partial::constant(
+                Op::Integer(op, a, b) => Partial::constant(
                     partials[a]
                         .value
                         .zip(partials[b].value)
-                        .map(|(a, b)| super::integer_div(a, b)),
-                ),
-                Op::IntegerPow(a, b) => Partial::constant(
-                    partials[a]
-                        .value
-                        .zip(partials[b].value)
-                        .map(|(a, b)| super::integer_pow(a, b)),
+                        .map(|(a, b)| op.value(a, b)),
                 ),
                 Op::Binary(op, a, b) => partials[a].binary(op, partials[b]),
                 Op::PowSlope(partial, a, b) => Partial {
@@ -152,7 +146,7 @@ impl TypedAnalogIr {
         let mut stamps = Vec::new();
         for branch in &self.contributions {
             if branch.kind == AccessKind::Voltage {
-                let key @ (_, (p, n)) = branch.voltage_branch();
+                let key @ (_, (p, n)) = branch.branch_key();
                 let row = *voltage_rows.entry(key).or_insert_with(|| {
                     let r = rows.len();
                     rows.push(Row::new());

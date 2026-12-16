@@ -87,12 +87,18 @@ pub(super) fn solve(
         [&initial, &initial],
         [&fine_prev, &fine_prev],
         gains[0],
+        None,
     )?;
     let mut state = grid.synthesize(&initial);
     let mut prev = grid.charges(&state)?;
     let mut older = prev.clone();
     let mut trace = vec![initial];
+    let mut last_active = None;
     for (i, &gain) in gains.iter().enumerate().skip(1) {
+        let magnitude = gains[i - 1].abs();
+        if magnitude != 0. {
+            last_active = Some((i - 1, magnitude));
+        }
         let charge = grid
             .step(&mut state, &prev, &older, gain)
             .map_err(|e| format!("IQ envelope step {i}: {e}"))?;
@@ -105,6 +111,7 @@ pub(super) fn solve(
                 [&trace[i - 1], &trace[i.saturating_sub(2)]],
                 [&fine_prev, &fine_older],
                 gain,
+                last_active.map(|(index, magnitude)| (&trace[index], magnitude)),
             )
             .map_err(|e| format!("IQ envelope step {i}: {e}"))?;
         fine_older = std::mem::replace(&mut fine_prev, charge);
@@ -201,13 +208,21 @@ impl<'a> Grid<'a> {
         history: [&HarmonicBalance; 2],
         prior_q: [&[Vec<f64>]; 2],
         gain: Z,
+        last_active: Option<(&HarmonicBalance, f64)>,
     ) -> Result<Vec<Vec<f64>>> {
-        let mut swing = vec![0.; self.drive.len()];
-        for block in &frame.harmonics[1..] {
-            for (peak, z) in swing.iter_mut().zip(block) {
-                *peak += 2. * z.abs();
+        let peaks = |frame: &HarmonicBalance| {
+            let mut swing = vec![0.; self.drive.len()];
+            for block in &frame.harmonics[1..] {
+                for (peak, z) in swing.iter_mut().zip(block) {
+                    *peak += 2. * z.abs();
+                }
             }
-        }
+            swing
+        };
+        let swing = peaks(frame);
+        let switched_off = last_active
+            .filter(|_| gain == Z::default())
+            .map(|(active, magnitude)| (peaks(active), magnitude));
         let rate = self.f * TAU * (frame.harmonics.len() - 1) as f64 + 4. * self.inv_two_dt;
         let check = |r: usize,
                      defect: f64,
@@ -223,6 +238,17 @@ impl<'a> Grid<'a> {
                 for &(col, v) in row {
                     scale += v.abs() * factor * swing[col];
                     roundoff += v.abs() * factor * state[col].abs();
+                }
+            }
+            // An algebraic row can retain cancellation error from the last
+            // active carrier, including through adjacent branch currents.
+            // Storage rows must still resolve the entire BDF decay.
+            if let Some((active, magnitude)) = &switched_off {
+                if jac[1].iter().all(|&(_, c)| c == 0.) {
+                    roundoff += self.drive[r].abs() * magnitude;
+                    for &(col, v) in jac[0] {
+                        roundoff += v.abs() * active[col];
+                    }
                 }
             }
             let tolerance = 1e-6 * scale + 64. * f64::EPSILON * roundoff;

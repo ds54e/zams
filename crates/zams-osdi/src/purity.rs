@@ -7,6 +7,33 @@ pub enum Purity {
     Stateful { reason: String },
 }
 
+impl Purity {
+    pub(crate) fn from_checks(
+        time_independent: bool,
+        repeatable: bool,
+        bias_independent: bool,
+        snapshot_replays: bool,
+        limiter_replays: bool,
+    ) -> Self {
+        let reason = [
+            (time_independent, "transient time dependence"),
+            (repeatable, "repeated bias"),
+            (bias_independent, "A after B"),
+            (snapshot_replays, "snapshot replay"),
+            (limiter_replays, "limiter replay"),
+        ]
+        .iter()
+        .filter_map(|&(ok, why)| (!ok).then_some(why))
+        .collect::<Vec<_>>()
+        .join(", ");
+        if reason.is_empty() {
+            Purity::Pure
+        } else {
+            Purity::Stateful { reason }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PurityReport {
     pub purity: Purity,
@@ -14,6 +41,8 @@ pub struct PurityReport {
     /// Compact potentials explicitly declared to share a global translation symmetry.
     /// Finite purity probes cannot establish this for an arbitrary native model.
     pub gauge_slots: Vec<usize>,
+    /// No declared or observed time dependence at the probe points. Cross-time
+    /// reuse also requires checking [OsdiArena::stamp_may_depend_on_time].
     pub time_independent: bool,
     pub repeatable: bool,
     /// Returning to A reproduces its output and B leaves no changed limiter state.
@@ -250,22 +279,13 @@ impl PurityReport {
             seq(arena, &mut saved)?;
             seq(arena, &mut sequence)?;
             let limiter_replays = sequence == saved;
-            let reason = [
-                (time_independent, "transient time dependence"),
-                (repeatable, "repeated bias"),
-                (bias_independent, "A after B"),
-                (snapshot_replays, "snapshot replay"),
-                (limiter_replays, "limiter replay"),
-            ]
-            .iter()
-            .filter_map(|&(ok, why)| (!ok).then_some(why))
-            .collect::<Vec<_>>()
-            .join(", ");
-            let purity = if reason.is_empty() {
-                Purity::Pure
-            } else {
-                Purity::Stateful { reason }
-            };
+            let purity = Purity::from_checks(
+                time_independent,
+                repeatable,
+                bias_independent,
+                snapshot_replays,
+                limiter_replays,
+            );
             Ok(Self {
                 purity,
                 num_states,
@@ -347,15 +367,43 @@ mod tests {
     }
 
     #[test]
+    fn delayed_resistive_stamp_needs_revalidation_after_purity_probes() {
+        let mut arena = fixture("mock_time_resistor.c", &[], "resistor")
+            .setup(300., &[0, 1], 2)
+            .unwrap();
+        assert!(!arena.reactive_entries().any(|active| active));
+        assert!(!arena.reactive_residuals().any(|active| active));
+        assert!(arena.purity_report().time_independent);
+        assert!(arena.stamp_may_depend_on_time());
+        let mut stamp = |time| {
+            let out = arena.eval(&[-0., 0.], time, ANALYSIS_TRAN).unwrap();
+            (out.f[0].to_bits(), out.jr[0].to_bits())
+        };
+        let initial = stamp(1.);
+        let slope = stamp(2.);
+        let current = stamp(3.);
+        assert_eq!(initial.0, slope.0);
+        assert_ne!(initial.1, slope.1);
+        assert_ne!(slope.0, current.0);
+        assert_eq!(slope.1, current.1);
+        assert_eq!(
+            arena.snapshot().prev_solve()[0].to_bits(),
+            (-0_f64).to_bits()
+        );
+    }
+
+    #[test]
     fn declared_abstime_outside_probe_window_report() {
         let mut arena = fixture(
             "mock_compat.c",
             &["-DMINOR=4", "-DSTRIDE=352", "-DFLAGS=1"],
             "resistor_2",
         )
-        .setup(300., &[0, 1], 2)
+        .setup_with_report(300., &[0, 1], 2, 300.15, Some(&PURE))
         .unwrap();
         assert!(arena.model_uses_abstime());
+        assert!(!arena.purity_report().time_independent);
+        assert!(arena.stamp_may_depend_on_time());
         let report = PurityReport::probe_at(&mut arena, &[0., 0.], &[1., 0.], 1e-9).unwrap();
         assert_eq!(
             report,

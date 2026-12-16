@@ -286,6 +286,7 @@ static uint32_t types[NN]={[BSIM4FLNOIZ]=NOISE_TYPE_FLICKER};
 // Quasi-static Q and dQ/dV use the instantaneous bias and setup
 // temperature only. The adapter never reads info->abstime.
 const uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE=1;
+const uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP=1;
 const uint32_t ZAMS_OSDI_EXPLICIT_RESIDUALS=1;
 // setup rejects both transient and AC NQS. All history is in OSDI states.
 const uint32_t ZAMS_OSDI_STATELESS_INSTANCE=1;

@@ -402,9 +402,54 @@ fn line_rejects_dc_and_ac_sensitivity_in_a_mixed_deck() -> Result<()> {
 }
 
 #[test]
+fn adaptive_line_leaves_room_for_pulse_corner() -> Result<()> {
+    let run = |osdi_workers| -> Result<_> {
+        let c = parse_netlist(
+            "V1 src 0 PULSE(0 1 1n 2n 2n 5n 20n)
+Rs src a 50
+T1 a 0 b 0 Z0=50 TD=0.5n
+Rl b 0 50
+D1 b 0 dmod
+.model dmod D(IS=1e-14)",
+        )?;
+        let out = c.node("b").unwrap();
+        let cfg = Config {
+            method: Method::TrBdf2,
+            initial_step: 0.1e-9,
+            max_step: 1e-9,
+            osdi_workers,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c, cfg, vec![], true)?;
+        // The line can reach 3 ns from 2.5 ns, but the computed pulse
+        // corner is one ulp later. Both steps must respect TD.
+        let corner = 1e-9 + 2e-9;
+        assert_eq!(corner, 3e-9_f64.next_up());
+        let mut landings = Vec::new();
+        while sim.time < 4e-9 {
+            let (step, _) = sim.step(4e-9)?;
+            let h = step.end - step.start;
+            assert!(
+                (sim.config.min_step..=0.5e-9).contains(&h),
+                "{h:e} at {:e}",
+                step.end
+            );
+            if (2.5e-9..=corner).contains(&step.end) {
+                landings.push(step.end);
+            }
+        }
+        assert_eq!(landings, [2.5e-9, 2.75e-9, corner]);
+        assert!((0.49..0.5).contains(&sim.voltage(out)));
+        Ok((sim.trajectory_hash, sim.voltage(out).to_bits()))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn matched_line_checkpoint_preserves_delayed_ramps_and_measurements() -> Result<()> {
-    // The 2 ns ramp and flight time coincide. Rounding the step down to
-    // respect TD can leave only one ulp of motion at the last launch.
+    // The 2 ns ramp and flight time coincide. The computed pulse edge is
+    // one ulp after the decimal stop, so only an explicit stop visits both.
     let deck = parse_spice_str(
         "matched
 V1 src 0 PULSE(0 -1 98n 2n 2n 5n 50n)
@@ -442,15 +487,28 @@ Rl b 0 50
         assert!((integral / 124e-9 + 3.5 / 124.).abs() < 1e-12);
         Ok((peak.to_bits(), integral.to_bits(), sim.trajectory_hash))
     };
-    let direct = measure(Simulator::new(build()?, config(1)?, vec![], true)?)?;
-    for workers in [1, 20] {
-        let mut prefix = Simulator::new(build()?, config(workers)?, vec![], true)?;
-        prefix.advance(100e-9)?;
-        let mut image = Vec::new();
-        prefix.save_analog(&mut image)?;
-        let (resumed, _) =
-            Simulator::from_analog_checkpoint(build()?, config(workers)?, true, image.as_slice())?;
-        assert_eq!(measure(resumed)?, direct);
+    let corner = 98e-9 + 2e-9;
+    assert_eq!(corner, 100e-9_f64.next_up());
+    for stop in [corner, 100e-9] {
+        let mut direct = Simulator::new(build()?, config(1)?, vec![], true)?;
+        if stop < corner {
+            direct.advance(stop)?;
+        }
+        let expected = measure(direct)?;
+        for workers in [1, 20] {
+            let mut prefix = Simulator::new(build()?, config(workers)?, vec![], true)?;
+            prefix.advance(stop)?;
+            assert_eq!(prefix.time, stop);
+            let mut image = Vec::new();
+            prefix.save_analog(&mut image)?;
+            let (resumed, _) = Simulator::from_analog_checkpoint(
+                build()?,
+                config(workers)?,
+                true,
+                image.as_slice(),
+            )?;
+            assert_eq!(measure(resumed)?, expected);
+        }
     }
     Ok(())
 }

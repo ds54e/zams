@@ -18,7 +18,7 @@ fn white_phase_diffusion_matches_512_spicetrap_seeds() -> Result<()> {
     let row: Vec<_> = report.lines().nth(1).unwrap().split(',').collect();
     let sigma: f64 = row[4].parse()?;
     let period = std::f64::consts::TAU * (50e-9_f64 * 200e-12).sqrt();
-    let deck = load_analysis_deck(&path, &flags, true)?;
+    let deck = load_transient_deck(&path, &flags)?;
     let mut config = deck.transient_config()?;
     config.method = Method::SpiceTrap;
     config.adaptive = false;

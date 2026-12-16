@@ -1027,3 +1027,71 @@ fn weak_im3_through_a_dc_block_is_independent_of_supply() -> Result<()> {
 fn weak_im3_with_dc_block_directly_on_nonlinear_drain() -> Result<()> {
     check_weak_im3(&[28., 48.], true)
 }
+
+#[test]
+fn two_tone_krylov_reuses_grid_and_matches_fresh_products_bitwise() -> Result<()> {
+    use super::super::{pack, scratch::HbMatvec, unpack};
+    let run = |workers| -> Result<_> {
+        let (c, _, _) = mixer(0.375, 1e-8, false)?;
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance_qp(F1, F2, BOX)?;
+        let grid = Torus::new(F1, F2, BOX)?;
+        let count = grid.indices.len();
+        let dim = c.core.init.len();
+        let (bias, _) = c.hb_drives([F1, F2])?;
+        let (local, dc, _) = c.hb_bias(bias)?;
+        let system = QpSystem {
+            dc_jacobian: local.transient_jacobians(0., &dc)?,
+            offset: vec![0.; dim],
+            devices: HbDevices::new(&local),
+            workers: local.into_phase_workers(grid.size.iter().product())?,
+            grid,
+            drive: vec![vec![Z::default(); dim]; count],
+            waves: vec![vec![]; count],
+        };
+        let x = orbit.harmonics;
+        let samples = system.sample(
+            &system.grid.synthesize_ac(&x),
+            &x[0],
+            SampleMode::Newton,
+            None,
+        )?;
+        let mut blocks = Blocks::new(&system.dc_jacobian.0, count)?;
+        system.factor(&mut blocks, &samples.jacobians)?;
+        let mut scratch = HbMatvec::default();
+        let mut out = vec![f64::NAN; (2 * count - 1) * dim];
+        let mut storage = None;
+        let mut words = Vec::new();
+        for v in [pack(&x), vec![-0.; out.len()], pack(&x)] {
+            scratch.apply_into(&v, &mut out, &blocks, |direction, grid, r| {
+                system.product_into(direction, &samples.jacobians, grid, r);
+            });
+            let grid = &scratch.grid;
+            let ptrs = (
+                scratch.input[0].as_ptr(),
+                grid.states[0].as_ptr(),
+                grid.flow[0].as_ptr(),
+                grid.charge[0].as_ptr(),
+                grid.bins.f.as_ptr(),
+                grid.bins.q.as_ptr(),
+                grid.bins.column.as_ptr(),
+            );
+            assert_eq!(*storage.get_or_insert(ptrs), ptrs);
+            let mut r = Spectrum::new();
+            system.product_into(
+                &unpack(&v, dim),
+                &samples.jacobians,
+                &mut PhaseGrid::default(),
+                &mut r,
+            );
+            let reference = blocks.solve(r);
+            for (actual, expected) in out.iter().zip(reference) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+                words.push(actual.to_bits());
+            }
+        }
+        Ok(words)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

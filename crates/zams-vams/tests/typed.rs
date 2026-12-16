@@ -9,6 +9,64 @@ fn compile(statements: &str) -> TypedAnalogIr {
     compile_typed_vams(&src, &Default::default()).unwrap()
 }
 
+#[test]
+fn conditional_kind_changes_reset_only_the_selected_path() {
+    for (body, off, on) in [
+        ("I(a) <+ 1; if (V(c)) V(a) <+ 2; I(a) <+ 3;", 4., 3.),
+        (
+            "I(a) <+ 1; if (V(c)) begin V(a) <+ 2; I(a) <+ 3; end",
+            1.,
+            3.,
+        ),
+        (
+            "I(a) <+ 1; if (V(c)) begin if (V(b)) V(a) <+ 2; end I(a) <+ 3;",
+            4.,
+            3.,
+        ),
+    ] {
+        let mut opts = zams_vams::ElaborateOptions::default();
+        opts.lint.strict_discontinuity = false;
+        let src = format!("module m(inout electrical a,b,c); analog begin {body} end endmodule");
+        let ir = compile_typed_vams(&src, &opts).unwrap();
+        assert!(ir
+            .contributions()
+            .iter()
+            .all(|r| r.kind == AccessKind::Current));
+        for (c, expected) in [(0., off), (1., on)] {
+            let bias: Vec<_> = ir
+                .nodes()
+                .iter()
+                .map(|node| if node == "c" { c } else { 1. })
+                .collect();
+            let result = ir.evaluate(&bias).unwrap();
+            assert_eq!(
+                result.branches.iter().map(|r| r.f).sum::<f64>(),
+                expected,
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conditional_state_reset_requires_replacement_on_every_path() {
+    for term in ["ddt(V(a))", "white_noise(1)", "flicker_noise(1, 1)"] {
+        let ir = compile(&format!(
+            "I(a) <+ {term}; if (V(c)) V(a) <+ 1; else V(a) <+ 2;"
+        ));
+        assert_eq!(ir.contributions().len(), 1);
+        assert_eq!(ir.contributions()[0].kind, AccessKind::Voltage);
+        assert!(!ir.capabilities().contains(Capabilities::DDT));
+        assert!(ir.noise_rows().is_empty() && ir.flicker_rows().is_empty());
+        let src = format!(
+            "module m(inout electrical a,c); analog begin
+            I(a) <+ {term}; if (V(c)) V(a) <+ 1; I(a) <+ 3; end endmodule"
+        );
+        let err = compile_typed_vams(&src, &Default::default()).unwrap_err();
+        assert!(err[0].message.contains("conditional reset"), "{err:?}");
+    }
+}
+
 fn close(actual: f64, expected: f64, tolerance: f64) {
     assert!(
         (actual - expected).abs() <= tolerance,

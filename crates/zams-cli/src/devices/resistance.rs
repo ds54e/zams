@@ -323,8 +323,19 @@ impl Resistances {
         guess: Option<&[f64]>,
         source: Option<(&str, f64)>,
     ) -> Result<Vec<f64>> {
+        self.operating_point_with_prev_bias(circuit, time, guess, source, None)
+    }
+
+    pub fn operating_point_with_prev_bias(
+        &self,
+        circuit: &mut Circuit,
+        time: f64,
+        guess: Option<&[f64]>,
+        source: Option<(&str, f64)>,
+        prev_bias: Option<f64>,
+    ) -> Result<Vec<f64>> {
         let x = circuit
-            .operating_point_at(time, guess, source, &Backend::Auto)
+            .operating_point_at_with_prev_bias(time, guess, source, prev_bias, &Backend::Auto)
             .map_err(|e| self.dc_failure(e, circuit, time, guess, source.is_none()))?;
         self.check(time, &x)?;
         Ok(x)

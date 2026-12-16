@@ -6,6 +6,7 @@ mod phase_noise;
 mod sensitivity;
 pub(super) use sensitivity::harmonics;
 mod sp;
+pub(super) mod summary;
 use super::{Flags, LoadedDeck, Result, Table};
 use crate::{expr::scalar, four::Spectrum, measure::Signal};
 pub(crate) use autonomous::{period_estimate, pss};
@@ -35,6 +36,7 @@ pub(super) const FLAGS: &[&str] = &[
     "--flicker",
     "--top-k",
     "--spectrum",
+    "--report",
     "--frequency",
     "--noise-truncation-tol",
     "--source",
@@ -110,6 +112,10 @@ phases are cosine-referenced to source time zero, and THD is in percent.
   --noise-truncation-tol X  Maximum relative difference between the full and half-band PSD
                   folds (default 0.01). Increase --harmonics to resolve the noise.
   --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
+  --report full|summary  For a single-tone spectrum, summary gives one row per probe
+                  with signed DC, fundamental peak and phase, THD (%) and HD2/HD3 (dBc).
+                  Zero or unretained harmonics give empty dBc fields (null in JSON).
+                  The default full report lists every retained harmonic.
   --source NAME   Apply a unit probe to this independent voltage or current source.
                   Without it, use Spectre pacmag/pacphase if present, else the AC phasors.
   --tones F1,F2 --pac FC | --pxf FC  Convert between FC and FC+k1*F1+k2*F2.
@@ -197,6 +203,10 @@ pub(super) fn differential(block: &[Complex64], p: Node, n: Node) -> Complex64 {
     at(p) - at(n)
 }
 
+pub(super) fn hd_dbc(amplitude: f64, carrier: f64) -> Option<f64> {
+    (amplitude > 0. && carrier > 0.).then(|| 20. * (amplitude.log10() - carrier.log10()))
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -221,6 +231,11 @@ pub(super) fn run(
     };
     let qp =
         flags.contains_key("--tones") || flags.contains_key("--fund2") || deck.rf.fund2.is_some();
+    let summary = summary::requested(flags)?;
+    if summary && (qp || mode.is_some_and(|m| m != "--spectrum")) {
+        return Err("--report summary requires a single-tone HB spectrum".into());
+    }
+    let mode = mode.or(summary.then_some("--spectrum"));
     let readouts = &deck.rf.hb_readouts;
     let pac_card = readouts.get("qpac");
     let xf_card = readouts.get(if qp { "qpxf" } else { "hbxf" });
@@ -321,7 +336,7 @@ pub(super) fn run(
             workers,
             &mut table.diagnostics,
         )?;
-        return spectrum(label, &hb, p, n, table);
+        return spectrum(label, &hb, p, n, summary, table);
     }
     if flags.contains_key("--cross-check") || flags.contains_key("--initial-amplitude") {
         return Err("--cross-check and --initial-amplitude require autonomous HB".into());
@@ -397,7 +412,7 @@ pub(super) fn run(
             return sensitivity::report(deck, &label, &harmonics, result, floor, table);
         }
         if mode == "--spectrum" {
-            return spectrum(label, &periodic, p, n, table);
+            return spectrum(label, &periodic, p, n, summary, table);
         }
         Orbit::One(periodic)
     };
@@ -413,6 +428,7 @@ fn spectrum(
     hb: &HarmonicBalance,
     p: Node,
     n: Node,
+    summary: bool,
     table: &mut Table,
 ) -> Result<()> {
     let bins: Vec<_> = hb
@@ -422,10 +438,12 @@ fn spectrum(
         .map(|(h, block)| differential(block, p, n) * if h == 0 { 1. } else { 2. })
         .collect();
     let ac_peak = bins[1..].iter().map(|z| z.abs()).fold(0., f64::max);
-    super::spectrum_table(
-        Spectrum::from_bins(label, hb.frequency_hz, bins, ac_peak)?,
-        table,
-    )
+    let spectrum = Spectrum::from_bins(label, hb.frequency_hz, bins, ac_peak)?;
+    if summary {
+        summary::distortion(table, &spectrum)
+    } else {
+        super::spectrum_table(spectrum, table)
+    }
 }
 
 fn tones(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, f64)> {
@@ -599,9 +617,9 @@ fn pac_table(
 }
 
 pub(super) fn parse_signal(deck: &LoadedDeck, label: &str) -> Result<Signal> {
-    Signal::parse(label, "tran", &str::to_owned, &|name| {
-        deck.name(name).to_owned()
-    })
+    let mut signal = Signal::parse(label, "tran", &str::to_owned, &str::to_owned)?;
+    signal.bind_names(deck)?;
+    Ok(signal)
 }
 
 fn frequencies(deck: &LoadedDeck, flags: &Flags, mode: &str, analysis: &str) -> Result<Vec<f64>> {
@@ -633,6 +651,14 @@ pub(crate) fn quoted(value: &str, json: bool) -> String {
     }
 }
 
+fn source_matches(deck: &LoadedDeck, source: &XfSource, selected: &str) -> bool {
+    let name = match source {
+        XfSource::Voltage(name) | XfSource::Current(name) => name,
+        XfSource::RfPort(i) => &deck.rf.ports[*i].name,
+    };
+    name.eq_ignore_ascii_case(selected)
+}
+
 fn source_name<'a>(deck: &'a LoadedDeck, source: &'a XfSource) -> (&'a str, &'static str) {
     use XfSource::*;
     match source {
@@ -662,7 +688,9 @@ fn pxf_table(
     let card = deck.rf.hb_readouts.get(analysis);
     let source = flags
         .get("--source")
-        .or_else(|| card.and_then(|c| c.source.as_ref()));
+        .or_else(|| card.and_then(|c| c.source.as_ref()))
+        .map(|s| deck.element_name(s))
+        .transpose()?;
     let bands = orbit.bands(flags, card, None)?;
     orbit.columns(
         table,
@@ -690,8 +718,8 @@ fn pxf_table(
             .filter(|(_, s)| {
                 !matches!(s, XfSource::Voltage(name) if deck.rf.line_meter_sources.contains(name))
             })
+            .filter(|(_, s)| source.is_none_or(|v| source_matches(deck, s, v)))
             .map(|(i, s)| (i, source_name(deck, s)))
-            .filter(|(_, (s, _))| source.is_none_or(|v| v.eq_ignore_ascii_case(s)))
             .collect();
         if source.is_some() && labels.is_empty() {
             return Err("unknown HB PXF source".into());

@@ -1,5 +1,5 @@
 use crate::{
-    cards::split,
+    cards::{positional, positional_pair},
     expr::{scalar, Expr},
     Result,
 };
@@ -24,12 +24,14 @@ pub enum Control {
 }
 pub type LocatedExtra = (Extra, Option<zams_solve::SourceLine>);
 
+#[derive(PartialEq)]
 pub enum BehaviorKind {
     Voltage,
     Current,
     Resistance { kelvin: f64 },
 }
 
+#[derive(PartialEq)]
 pub enum Extra {
     FileSource {
         name: String,
@@ -184,15 +186,14 @@ impl Extra {
 
     pub fn parse(
         name: &str,
-        cmd: &str,
-        args: &str,
+        (cmd, args): (&str, &str),
         node: impl Fn(&str) -> String,
         branch: impl Fn(&str) -> String,
+        probe: impl Fn(&Expr) -> Expr,
         value: impl Fn(&str) -> Result<f64>,
         coefficient: impl Fn(usize, &str) -> Result<f64>,
     ) -> Result<Self> {
-        let (p, tail) = split(args);
-        let (n, tail) = split(tail);
+        let (p, n, tail) = positional_pair(args);
         let kind = cmd.as_bytes()[0];
         if kind == b'k' {
             if n.is_empty() || tail.is_empty() {
@@ -231,6 +232,7 @@ impl Extra {
             (tail.into(), None)
         };
         let tail = tail.trim();
+        let mut explicit_pins = false;
         let behavior = if matches!(kind, b'e' | b'g') {
             if let Some(card) = laplace::Card::recognize(tail)? {
                 if td.is_some() {
@@ -267,7 +269,10 @@ impl Extra {
                 Some((kind == b'e', Expr::parse(rhs)?))
             } else {
                 table::Card::recognize(tail)
-                    .map(|card| card.expression(kind == b'g', &coefficient))
+                    .map(|card| {
+                        explicit_pins = card.has_explicit_pins();
+                        card.expression(kind == b'g', &coefficient)
+                    })
                     .transpose()
                     .map_err(|err| format!("{name} TABLE: {err}"))?
                     .map(|expr| (kind == b'e', expr))
@@ -279,8 +284,8 @@ impl Extra {
         };
         if let Some((voltage, mut expr)) = behavior {
             expr.bind(&mut |e| match e {
-                Expr::Voltage(p, n) => Ok(Expr::Voltage(node(p), node(n))),
-                Expr::Current(n) => Ok(Expr::Current(branch(n))),
+                Expr::Voltage(p, n) if explicit_pins => Ok(Expr::Voltage(node(p), node(n))),
+                Expr::Voltage(..) | Expr::Current(_) => Ok(probe(e)),
                 Expr::Name(k) => Ok(Expr::Number(value(k)?)),
                 _ => unreachable!(),
             })?;
@@ -297,9 +302,9 @@ impl Extra {
                 td,
             });
         }
-        let (a, tail) = split(tail);
+        let (a, tail) = positional(tail);
         let (control, gain) = if matches!(kind, b'e' | b'g') {
-            let (b, gain) = split(tail);
+            let (b, gain) = positional(tail);
             let gain = if kind == b'g' {
                 let (gain, m) = crate::cards::take_scalar_option(gain, "M")?;
                 let multiplier = m
@@ -779,7 +784,6 @@ pub fn stamp(
                     });
                     Some(PhysicalResistor {
                         resistance_row,
-                        name: name.clone(),
                         kelvin: *kelvin,
                     })
                 } else {
@@ -789,7 +793,7 @@ pub fn stamp(
                 let periodic = expr.forcing_tones(&mut tones);
                 if voltage
                     && (!delayed.is_empty()
-                        || (td.is_none() && expr.uses_time() && expr.independent(true)))
+                        || (delay.is_none() && expr.uses_time() && expr.independent(true)))
                 {
                     if let Some(drives) = drives.as_deref_mut() {
                         let (a, z) = (b.node(p), b.node(n));
@@ -807,6 +811,10 @@ pub fn stamp(
                     }
                 }
                 b.device(Box::new(Behavior {
+                    label: match (resistor.is_none(), loc) {
+                        (true, Some(loc)) => format!("{loc}: {name}"),
+                        _ => name.clone(),
+                    },
                     resistor,
                     time_delay: delay.filter(|_| !delayed.is_empty() && expr.uses_time()),
                     periodic,
@@ -903,10 +911,10 @@ impl DeviceEval for Mutual {
 }
 struct PhysicalResistor {
     resistance_row: Option<usize>,
-    name: String,
     kelvin: f64,
 }
 struct Behavior {
+    label: String,
     resistor: Option<PhysicalResistor>,
     time_delay: Option<f64>,
     tones: Vec<f64>,
@@ -916,6 +924,10 @@ struct Behavior {
     fingerprint: u64,
 }
 impl DeviceEval for Behavior {
+    fn behavioral_source(&self) -> Option<&str> {
+        self.resistor.is_none().then_some(&self.label)
+    }
+
     fn allows_dc_prediction(&self) -> bool {
         false
     }
@@ -935,7 +947,7 @@ impl DeviceEval for Behavior {
         Ok(vec![(
             self.nodes[0],
             self.nodes[1],
-            resistance::white_density(&resistor.name, resistor.kelvin, r)?,
+            resistance::white_density(&self.label, resistor.kelvin, r)?,
         )])
     }
 
@@ -972,6 +984,19 @@ impl DeviceEval for Behavior {
         // A directional derivative can come from a different branch at a tie.
         // Only the literal law belongs in the residual.
         let value = self.expr.value(p.x, time);
+        let Some(resistor) = &self.resistor else {
+            // A voltage law uses [ground, KVL row], a current law [p, n].
+            // Keep domain errors visible in both the residual and tangent.
+            s.f[0] = value;
+            s.f[1] = -value;
+            for j in 0..m {
+                let (_, d) = self.expr.eval(p.x, time, j);
+                s.jf[j] = d;
+                s.jf[m + j] = -d;
+            }
+            return EvalFlags::default();
+        };
+
         // Use a finite trial conductance at a pole so an independent
         // control can reach its bias. Check the actual law at acceptance.
         let trial = |r: f64, dr| {
@@ -981,30 +1006,22 @@ impl DeviceEval for Behavior {
                 (1., 0.)
             }
         };
-        let current = if let Some(resistor) = &self.resistor {
-            if let Some(row) = resistor.resistance_row {
-                // Zero also marks a nonfinite trial R for the noise validator.
-                s.f[row] = p.x[row] - if value.is_finite() { value } else { 0. };
-            }
-            (p.x[0] - p.x[1]) / trial(value, 0.).0
-        } else {
-            value
-        };
+        if let Some(row) = resistor.resistance_row {
+            // Zero also marks a nonfinite trial R for the noise validator.
+            s.f[row] = p.x[row] - if value.is_finite() { value } else { 0. };
+        }
+        let voltage = p.x[0] - p.x[1];
+        let current = voltage / trial(value, 0.).0;
         s.f[0] = current;
         s.f[1] = -current;
         for j in 0..m {
             let (v, d) = self.expr.eval(p.x, time, j);
-            let d = if let Some(resistor) = &self.resistor {
-                if let Some(row) = resistor.resistance_row {
-                    s.jf[row * m + j] = f64::from(j == row) - if v.is_finite() { d } else { 0. };
-                }
-                let (r, dr) = trial(v, d);
-                let branch_current = (p.x[0] - p.x[1]) / r;
-                let dv = f64::from(j == 0) - f64::from(j == 1);
-                (dv - branch_current * dr) / r
-            } else {
-                d
-            };
+            if let Some(row) = resistor.resistance_row {
+                s.jf[row * m + j] = f64::from(j == row) - if v.is_finite() { d } else { 0. };
+            }
+            let (r, dr) = trial(v, d);
+            let dv = f64::from(j == 0) - f64::from(j == 1);
+            let d = (dv - (voltage / r) * dr) / r;
             s.jf[j] = d;
             s.jf[m + j] = -d;
         }
@@ -1107,6 +1124,16 @@ R1 out 0 1k
             assert!((out - expected).abs() < 1e-12, "{law}: {out}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn abs_at_zero_respects_guard_direction_and_literal_bias() -> crate::Result<()> {
+        assert_guard_op_and_ac(&[
+            ("abs(v(a))", 0., 0.),
+            ("abs(-v(a))", 0., 0.),
+            ("v(a)<=0 ? abs(-2*v(a)) : 0", 0., -2.),
+            ("v(a)==0 ? 7 : abs(-2*v(a))", 7., 2.),
+        ])
     }
 
     #[test]
@@ -1307,6 +1334,7 @@ R1 out 0 1k
         let pins = [Node(0), Node(1)];
         assert_eq!(Mutual(pins, 0.5).noise_capability(), WhiteOnly);
         let device = Behavior {
+            label: "b1".into(),
             resistor: None,
             time_delay: None,
             tones: vec![],

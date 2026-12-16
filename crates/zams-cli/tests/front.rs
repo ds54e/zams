@@ -4,6 +4,8 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "front/behavioral.rs"]
+mod behavioral;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -44,6 +46,91 @@ fn output(run: Output) -> String {
 }
 fn close(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol, "{a} != {b}");
+}
+
+fn check_depth_error(src: &str, expected: &str) {
+    let deck = Deck::new(src);
+    let run = |threads| {
+        let result = deck.run("dc", &["--probe", "v(out)", "--threads", threads]);
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{threads} threads: {err}");
+        assert!(result.stdout.is_empty(), "{threads} threads: {result:?}");
+        assert!(err.contains(expected), "{threads} threads: {err}");
+        result.stderr
+    };
+    assert_eq!(run("1"), run("20"));
+}
+
+#[test]
+fn recursion_depth_bounds_parentheses_and_left_associative_trees() {
+    let groups = format!("{}1{}", "(".repeat(20_000), ")".repeat(20_000));
+    for value in [
+        format!("{{{groups}}}"),
+        format!("'{groups}'"),
+        format!("{{{}1}}", "1+".repeat(20_000)),
+    ] {
+        check_depth_error(
+            &format!("deep expression\nV1 out 0 {value}"),
+            "test.sp:2: expression depth exceeds",
+        );
+    }
+    check_depth_error(
+        &format!("deep parameter\n.param gain={{{groups}}}\nV1 out 0 {{gain}}"),
+        "test.sp:2: expression depth exceeds",
+    );
+}
+
+#[test]
+fn recursion_depth_bounds_nested_subcircuit_definitions() {
+    let src = format!(
+        "deep definitions\nV1 out 0 1\n{}{}",
+        ".subckt cell p\n".repeat(4096),
+        ".ends\n".repeat(4096),
+    );
+    check_depth_error(&src, "test.sp:131: subcircuit definition depth exceeds");
+}
+
+fn instance_chain() -> String {
+    let mut chain = String::new();
+    for i in 0..128 {
+        chain.push_str(&format!(".subckt c{i} p\nXnext p c{}\n.ends\n", i + 1));
+    }
+    chain.push_str(".subckt c128 p");
+    chain
+}
+
+#[test]
+fn recursion_depth_counts_shared_subcircuits_on_each_path() {
+    // The first call fits. Reusing its entire chain under another call doesn't.
+    check_depth_error(
+        &format!(
+            "shared\nV1 out 0 1\nX1 out c0\nX2 out wrapper\n.subckt wrapper p\nXagain p c0\n.ends\n{}\nR1 p 0 1\n.ends",
+            instance_chain(),
+        ),
+        "test.sp:6: xagain: subcircuit instance depth exceeds",
+    );
+}
+
+#[test]
+fn recursion_depth_on_step_workers() {
+    // Only point one, assigned to a scoped worker in parallel, selects the
+    // deep expression or the otherwise unreachable chain of X calls.
+    let sweep = "worker\n.step param k list 0 1\nV1 out 0 1\n.if k";
+    let expr = format!("{}1{}", "(".repeat(4096), ")".repeat(4096));
+    check_depth_error(
+        &format!("{sweep}\nR1 out 0 {{{expr}}}\n.endif"),
+        "test.sp:5: expression depth exceeds",
+    );
+
+    let src = format!("{sweep}\nXtop out c0\n.endif\n{}", instance_chain());
+    check_depth_error(
+        &format!("{src}\nXnext p leaf\n.ends\n.subckt leaf p\nR1 p 0 1\n.ends"),
+        "test.sp:392: xnext: subcircuit instance depth exceeds",
+    );
+    check_depth_error(
+        &format!("{src}\nXback p c127\n.ends"),
+        "test.sp:392: xback: recursive subcircuit cycle: c127 -> c128 -> c127",
+    );
 }
 
 #[test]
@@ -453,6 +540,35 @@ C2 out 0 1p
     let csv = output(deck.run("tf", &[]));
     let rin = csv.lines().nth(1).unwrap().split(',').nth(1).unwrap();
     close(rin.parse().unwrap(), 1e18, 256.);
+}
+
+#[test]
+fn zero_delay_time_laws_match_direct_sampling_for_either_grounded_terminal() {
+    let deck = Deck::new("");
+    let run = |delay: &str, threads: &str| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "direct time sampling
+E1 pos 0 VALUE={{sin(7e9*time)}}{delay}
+E2 0 neg VALUE={{sin(7e9*time)}}{delay}
+.tran 100p 2n"
+            ),
+        );
+        output(deck.run("sim", &["--probe", "v(pos),v(neg)", "--threads", threads]))
+    };
+    let reference = run("", "1");
+    for row in reference.lines().skip(1) {
+        let mut fields = row.split(',').map(|x| x.parse::<f64>().unwrap());
+        let expected = (7e9 * fields.next().unwrap()).sin();
+        assert_eq!(fields.next(), Some(expected));
+        assert_eq!(fields.next(), Some(-expected));
+    }
+    for threads in ["1", "20"] {
+        for delay in ["", " TD=0", " TD=-0.0"] {
+            assert_eq!(run(delay, threads), reference);
+        }
+    }
 }
 
 #[test]
@@ -1396,6 +1512,61 @@ M2 out 0 0 0 bin rd=0
 }
 
 #[test]
+fn op_skips_spice_mos1_cards_in_osdi_instance_order() {
+    let d = Deck::new("");
+    compile_mock_mos(&d.0.join("mos.osdi"));
+    d.write(
+        "mixed.scs",
+        "simulator lang=spectre
+model nch mos1 type=n vto=0.5 kp=200u lambda=0.02
+simulator lang=spice
+.model mm mos4
+Vdd d 0 1.8
+Vgs g 0 1.2
+M1 d g 0 0 nch W=10u L=1u
+M2 d g 0 0 mm
+.end",
+    );
+    let table = output(d.run_netlist("mixed.scs", "op", &["--osdi", "mos.osdi"]));
+    let mut lines = table.lines();
+    assert!(
+        lines.next().unwrap().starts_with("instance,gm_S,gds_S,"),
+        "{table}"
+    );
+    assert!(lines.next().unwrap().starts_with("\"m2\","), "{table}");
+    assert_eq!(lines.next(), None);
+
+    // A deck with only the native mos1-bound SPICE card has no OSDI instances,
+    // matching the Spectre-syntax control.
+    d.write(
+        "native.scs",
+        "simulator lang=spectre
+model nch mos1 type=n vto=0.5 kp=200u lambda=0.02
+simulator lang=spice
+Vdd d 0 1.8
+Vgs g 0 1.2
+M1 d g 0 0 nch W=10u L=1u
+.end",
+    );
+    let native = d.run_netlist("native.scs", "op", &[]);
+    let err = String::from_utf8_lossy(&native.stderr);
+    assert!(
+        !native.status.success() && err.contains("no OSDI instances for operating-point table"),
+        "{err}"
+    );
+    let selected = d.run_netlist(
+        "mixed.scs",
+        "op",
+        &["--osdi", "mos.osdi", "--instance", "M1"],
+    );
+    let err = String::from_utf8_lossy(&selected.stderr);
+    assert!(
+        !selected.status.success() && err.contains("unknown OSDI instance M1"),
+        "{err}"
+    );
+}
+
+#[test]
 fn savecurrents_sweep_checks_the_wave_header_and_respects_disable() {
     let src = "saved wave
 .option savecurrents
@@ -1870,6 +2041,10 @@ fn spectre_errors_name_the_input_file_and_one_based_line() {
         ("X (p 0) mystery", "mystery"),
         ("r (a b) resistor r=1k tc99=2", "tc99"),
         ("r (a b c) resistor r=1k", "terminals"),
+        ("r a gnd resistor r=1k", "ground"),
+        ("global vss vdd", "global ground vss"),
+        ("global gnd", "global ground gnd"),
+        ("global GND vdd", "global ground GND"),
         ("parameters scale=missing", "missing"),
         ("parameters x=1furlong", "furlong"),
         ("v (p 0) vsource type=noise", "noise"),
@@ -1930,6 +2105,143 @@ fn compile_mock_mos(lib: &Path) {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+fn op_info_skips_builtin_mos1_before_selecting_native_slots() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+Vd (d 0) vsource dc=0.2
+Vg (g 0) vsource dc=1
+mfirst (d g 0 0) builtin w=2um l=1um
+second (d g 0 0) native rd=10
+model builtin mos1 type=n vto=0.4 kp=200u
+model native mos4",
+    );
+    compile_mock_mos(&deck.0.join("mos.osdi"));
+    let rows = output(deck.run("op", &["--osdi", "mos.osdi", "--op-info"]));
+    assert_eq!(rows.lines().count(), 2);
+    assert!(rows
+        .starts_with("instance,model,descriptor,osdi_version,descriptor_size,opvar_count,gm_S,"));
+    assert!(rows.contains(r#""second","native","mos4","0.3",240,1,"#));
+    assert_eq!(
+        rows,
+        output(deck.run(
+            "op",
+            &["--osdi", "mos.osdi", "--op-info", "--instance", "second"]
+        ))
+    );
+}
+
+#[test]
+fn op_info_inspects_v5_outputs_and_orders_warnings_across_workers() {
+    let deck = Deck::new(
+        "OSDI 0.5 outputs
+pre_osdi hooks.osdi
+.step param r0 list 1000 2000 4000
+.model rm resistor_2 r={r0}
+V1 in 0 1
+N1 in 0 rm
+N2 in 0 rm
+.dc V1 list -0.0 0.25 -1",
+    );
+    let mocks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
+    // Only the second descriptor advertises optional hooks. Neither may run.
+    deck.write(
+        "hooks.c",
+        r#"
+#define STRIDE 400
+#include "mock_compat.c"
+static void unused(void *i, void *m, OsdiSimInfo *s) { abort(); }
+__attribute__((constructor)) static void outputs(void) {
+    static char *names[] = {"id", "drain_current"};
+    params[PARAMS].name = names;
+    params[PARAMS].num_alias = 1;
+    params[PARAMS].units = "A";
+    params[PARAMS].description = "Current, \"signed\"";
+    OSDI_DESCRIPTORS[1].jacobian_values = params;
+    OSDI_DESCRIPTORS[1].accept = unused;
+}
+"#,
+    );
+    for (source, flag, library) in [
+        ("hooks.c", "-DFLAGS=17", "hooks.osdi"),
+        ("hooks.c", "-DTRANSITION", "bad.osdi"),
+    ] {
+        assert!(Command::new("cc")
+            .current_dir(&deck.0)
+            .args(["-shared", "-fPIC", "-I"])
+            .arg(&mocks)
+            .args([source, flag, "-lm", "-o", library])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let inspect = |lib| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .args(["pdk", "inspect", "--format", "json", "--osdi", lib])
+            .output()
+            .unwrap()
+    };
+    let report = inspect("hooks.osdi,./hooks.osdi");
+    let warnings = report.stderr.clone();
+    let rows = output(report);
+    assert_eq!(rows.matches("hooks.osdi").count(), 2);
+    assert!(
+        rows.contains(r#""resistor","0.5",400,1,false,"id","A","Current, \"signed\"""#),
+        "{rows}"
+    );
+    assert!(rows.contains(r#""resistor_2","0.5",400,1,true,"id""#));
+    assert!(!rows.contains("drain_current"));
+    let warnings = String::from_utf8(warnings).unwrap();
+    assert_eq!(warnings.lines().count(), 2, "{warnings}");
+    assert!(warnings
+        .lines()
+        .next()
+        .unwrap()
+        .contains(r#""extension":"jacobian_values""#));
+    assert!(warnings
+        .lines()
+        .nth(1)
+        .unwrap()
+        .contains(r#""extension":"accept""#));
+
+    for format in ["csv", "json"] {
+        let run = |threads| {
+            deck.run(
+                "gm-id",
+                &["--op-info", "--threads", threads, "--format", format],
+            )
+        };
+        let one = run("1");
+        let many = run("20");
+        assert_eq!(one.stderr, many.stderr);
+        assert!(String::from_utf8_lossy(&one.stderr).starts_with(&warnings));
+        assert_eq!(
+            String::from_utf8_lossy(&one.stderr)
+                .matches("osdi_unsupported_extension")
+                .count(),
+            2
+        );
+        let rows = output(one);
+        assert_eq!(rows, output(many));
+        assert_eq!(
+            rows.matches(r#""rm","resistor_2","0.5",400,1"#).count(),
+            18,
+            "{rows}"
+        );
+        assert!(rows.contains(r#",-0,"n1""#), "{rows}");
+        assert!(rows.contains(",-0.001,"), "{rows}");
+    }
+    let bad = inspect("hooks.osdi,bad.osdi");
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    let err = String::from_utf8(bad.stderr).unwrap();
+    assert!(
+        err.contains(r#""extension":"transition","action":"rejected""#),
+        "{err}"
+    );
+    assert_eq!(err.matches("osdi_unsupported_extension").count(), 1);
 }
 
 #[test]
@@ -2129,6 +2441,30 @@ V1 out 0 0
         output(deck.run("dc", &["--probe", "v(out)"])),
         "alter,v(out)\n0,0\n1,1\n"
     );
+}
+
+#[test]
+fn temperature_sync_param_and_step_match_resistor_and_diode_at_explicit_temp() {
+    let run = |binding: &str, probe, threads| {
+        let deck = Deck::new(&format!(
+            "temperature binding
+{binding}
+Ir 0 r 1m
+R1 r 0 1k tc1=.01
+Id 0 d 1m
+D1 d 0 dm
+.model dm D(is=1e-14)"
+        ));
+        output(deck.run("dc", &["--probe", probe, "--threads", threads]))
+    };
+    for probe in ["v(r)", "v(d)"] {
+        let hot = run(".temp 85", probe, "1");
+        let sweep = run(".temp 27 85", probe, "1").replacen("temp,", "temper,", 1);
+        for threads in ["1", "20"] {
+            assert_eq!(run(".param temper=85", probe, threads), hot);
+            assert_eq!(run(".step param temper list 27 85", probe, threads), sweep);
+        }
+    }
 }
 
 #[test]
@@ -3130,6 +3466,14 @@ fn uic_consumers_use_the_cold_start_or_reject_it_explicitly() {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cosim/");
     let sv = format!("{fixtures}sar.sv");
     let map = format!("{fixtures}map.json");
+    let reject = |cmd: &str, failed: Output| {
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{cmd}: {err}"
+        );
+        assert!(err.contains(cmd) && err.contains("UIC"), "{err}");
+    };
     for (cmd, args) in [
         ("tranmatch", &["--probe", "v(x)", "--threshold", "1"][..]),
         (
@@ -3137,10 +3481,42 @@ fn uic_consumers_use_the_cold_start_or_reject_it_explicitly() {
             &["--sv", &sv, "--top", "sar", "--connect", &map][..],
         ),
     ] {
-        let failed = deck.run(cmd, args);
-        let err = String::from_utf8_lossy(&failed.stderr);
-        assert!(!failed.status.success() && failed.stdout.is_empty());
-        assert!(err.contains(cmd) && err.contains("UIC"), "{err}");
+        reject(cmd, deck.run(cmd, args));
+    }
+
+    deck.write(
+        "test.scs",
+        "simulator lang=spectre
+R1 (x 0) resistor r=1k
+C1 (x 0) capacitor c=1n
+tr tran step=1n stop=10n skipdc=yes",
+    );
+    for file in ["test.sp", "test.scs"] {
+        for (cmd, args) in [
+            ("pss", &["--probe", "v(x)", "--period", "5n"][..]),
+            ("pss", &["--probe", "v(x)", "--autonomous"][..]),
+            (
+                "pnoise",
+                &["--probe", "v(x)", "--autonomous", "--frequency", "1k"][..],
+            ),
+        ] {
+            reject(cmd, deck.run_netlist(file, cmd, args));
+        }
+        let pvt = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .args([
+                "pvt",
+                "pss",
+                "--corner",
+                &format!("TT={file}"),
+                "--probe",
+                "v(x)",
+                "--vctrl",
+                "1,2",
+            ])
+            .output()
+            .unwrap();
+        reject("pvt pss", pvt);
     }
 }
 
@@ -3272,6 +3648,59 @@ C1 x 0 1n ic=2
         let err = String::from_utf8_lossy(&failed.stderr);
         assert!(!failed.status.success() && failed.stdout.is_empty());
         assert!(err.contains("checkpoint startup mismatch"), "{err}");
+    }
+}
+
+#[test]
+fn temperature_sync_mixed_spice_inductors_use_scoped_tnom() {
+    // At 85 C the two deltas are 50 and 25 C, giving factors 2.5 and 1.5.
+    let deck = Deck::new(
+        "scaled coils
+I1 0 a AC 1
+I2 0 b AC 1
+L1 a 0 2.5m
+L2 b 0 1.5m
+.ac lin 3 1k 3k",
+    );
+    let response = |name, threads| {
+        ["v(a)", "v(b)"].map(|probe| {
+            output(deck.run_netlist(name, "ac", &["--probe", probe, "--threads", threads]))
+        })
+    };
+    let expected = response("test.sp", "1");
+    for (global, local) in [
+        (
+            "setup options temp=85 tnom=35",
+            "simulator lang=spice\n.option TNOM = {ref}",
+        ),
+        (
+            "simulator lang=spice\n.options temp=85 tnom=35",
+            "setup options tnom=ref",
+        ),
+    ] {
+        deck.write(
+            "test.scs",
+            &format!(
+                "simulator lang=spectre
+{global}
+simulator lang=spectre
+subckt coil (p) ref=60
+{local}
+simulator lang=spice
+L2 p 0 1m tc1=.01 tc2=.0004
+simulator lang=spectre
+ends coil
+X2 (b) coil
+simulator lang=spice
+I1 0 a AC 1
+I2 0 b AC 1
+L1 a 0 1m tc1=.01 tc2=.0004
+.ac lin 3 1k 3k"
+            ),
+        );
+        for threads in ["1", "20"] {
+            assert_eq!(response("test.scs", threads), expected);
+        }
     }
 }
 
@@ -3616,6 +4045,69 @@ V1 out 0 {temper}";
         output(deck.run("dc", &["--probe", "v(out)"])),
         "v(out)\n70\n"
     );
+}
+
+#[test]
+fn guarded_alter_scalar_replaces_only_the_selected_temperature_list() {
+    let deck = Deck::new(
+        "guarded replacement
+.temp 10 20
+.if temper > 50
+.param b=1
+.else
+.param b=2
+.endif
+.step param y list {b}
+V1 out 0 {y+temp}
+.alter hot
+.if 1
+.temp 85
+.endif
+.alter inherited
+.if 0
+.temp 90
+.endif
+.alter other
+.if 1
+.temp -40 -20
+.endif",
+    );
+    for threads in ["1", "20"] {
+        assert_eq!(
+            output(deck.run("dc", &["--probe", "v(out)", "--threads", threads])),
+            "alter,temp,y,v(out)\n0,10,2,12\n0,20,2,22\n1,,1,86\n2,10,2,12\n2,20,2,22\n3,-40,2,-38\n3,-20,2,-18\n"
+        );
+    }
+}
+
+#[test]
+fn selected_include_supplies_a_guarded_temperature_list() {
+    let src = "included corners
+.param enabled=1
+.if enabled
+.include corners.inc
+.else
+.include missing.inc
+.endif
+.step param gain list 1 2
+V1 out 0 {temper*gain}";
+    let deck = Deck::new(src);
+    deck.write("corners.inc", ".param cold=-40\n.temp {cold} 25");
+    for threads in ["1", "20"] {
+        assert_eq!(
+            output(deck.run("dc", &["--probe", "v(out)", "--threads", threads])),
+            "temp,gain,v(out)\n-40,1,-40\n-40,2,-80\n25,1,25\n25,2,50\n"
+        );
+    }
+    deck.write(
+        "test.sp",
+        &src.replace(".if enabled", ".if gain==1")
+            .replace("missing.inc", "other.inc"),
+    );
+    deck.write("other.inc", ".temp 30 40");
+    let run = deck.run("dc", &["--probe", "v(out)"]);
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("conditional .temp list changes"));
 }
 
 #[test]
@@ -5029,24 +5521,29 @@ C1 out 0 1p
 #[test]
 fn control_rejects_setplot_before_measuring_the_wrong_transient() {
     for header in ["two transients", "simulator lang=spice"] {
-        let deck = Deck::new(&format!(
-            "{header}
+        for command in ["SetPlot tran1", "Linearize v(x)", "LINEARIZE"] {
+            let deck = Deck::new(&format!(
+                "{header}
 V1 x 0 PWL(0 0 4n 4)
 .control
 tran 1n 2n
 tran 1n 4n
-SetPlot tran1
+{command}
 meas tran peak MAX v(x)
 .endc
 .end"
-        ));
-        let run = deck.run("sim", &["--json-out", "-"]);
-        let err = String::from_utf8_lossy(&run.stderr);
-        assert!(!run.status.success() && run.stdout.is_empty());
-        assert!(
-            err.contains("test.sp:6: unsupported .control command: setplot tran1"),
-            "{err}"
-        );
+            ));
+            let run = deck.run("sim", &["--json-out", "-"]);
+            let err = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success() && run.stdout.is_empty());
+            assert!(
+                err.contains(&format!(
+                    "test.sp:6: unsupported .control command: {}",
+                    command.to_ascii_lowercase()
+                )),
+                "{err}"
+            );
+        }
     }
 }
 
@@ -5576,6 +6073,57 @@ Xtest in out ret extracted
     d.write("global.dspf", &global);
     let reduced = reduce_extraction(&d, "global.dspf", "global-out.dspf", "1");
     assert!(reduced.contains(" out 0 ") || reduced.contains(" 0 out "));
+}
+
+#[test]
+fn spef_reduction_preserves_shorted_host_terminals() {
+    let d = Deck::new("shorts\nV1 in 0 2\nRload out ret 1k\nRreturn ret 0 1k");
+    for extra in ["", "6 in 0 500"] {
+        d.write(
+            "shorts.spef",
+            &format!(
+                "*R_UNIT 1 OHM *PORTS in I out O
+             *D_NET in 0 *CONN *P ret B
+             *RES 1 in tap 0 2 tap out 0 3 out in 0
+             4 ret GND 0 5 0 ret 0 {extra} *END"
+            ),
+        );
+        let dc = |file, threads| {
+            ["v(out)", "v(ret)"].map(|probe| {
+                output(d.run(
+                    "dc",
+                    &["--parasitics", file, "--probe", probe, "--threads", threads],
+                ))
+            })
+        };
+        let reference = dc("shorts.spef", "1");
+        assert_eq!(reference, ["v(out)\n2\n", "v(ret)\n0\n"]);
+        let mut baseline = None;
+        for (src, threads) in [
+            ("shorts.spef", "1"),
+            ("shorts.spef", "20"),
+            ("out.dspf", "1"),
+        ] {
+            let dest = if src == "out.dspf" {
+                "again.dspf"
+            } else {
+                "out.dspf"
+            };
+            output(d.run_netlist(
+                src,
+                "rc",
+                &["--reduce", dest, "--rtol", "0", "--threads", threads],
+            ));
+            let reduced = fs::read_to_string(d.0.join(dest)).unwrap();
+            assert!(reduced.contains("+ in out ret 0\n"), "{reduced}");
+            assert_eq!(dc(dest, threads), reference);
+            if let Some(first) = &baseline {
+                assert_eq!(first, &reduced);
+            } else {
+                baseline = Some(reduced);
+            }
+        }
+    }
 }
 
 #[test]
@@ -6144,6 +6692,43 @@ fn source_steps_rebind_every_point_without_stepping_same_named_parameters_or_loc
 }
 
 #[test]
+fn transient_crossings_count_from_print_start_and_keep_absolute_at() {
+    let deck = Deck::new(
+        "delayed crossings
+V1 trig 0 PWL(0 0 1 2 2 0 3 2 4 0)
+V2 out 0 PWL(0 0 2 2 4 8)
+.meas tran atstart when v(trig)=1 rise=1
+.meas tran picked find v(out) when v(trig)=1 td=1
+.meas tran slope deriv v(out) when v(trig)=1 rise=1
+.meas tran later when v(trig)=1 td=3
+.meas tran second when v(trig)=1 cross=2
+.meas tran dt trig v(trig) val=1 cross=1 targ v(trig) val=1 cross=1 td=3
+.meas tran fixed trig at=1 targ v(trig) val=1 rise=1
+.meas tran reverse trig v(trig) val=1 rise=1 targ at=1
+.tran 0.25 4 2.5",
+    );
+    let run = deck.run("sim", &["--probe", "v(out)"]);
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    for (name, expected) in [
+        ("atstart", 2.5),
+        ("picked", 3.5),
+        ("slope", 3.),
+        ("later", 3.5),
+        ("second", 3.5),
+        ("dt", 1.),
+        ("fixed", 1.5),
+        ("reverse", -1.5),
+    ] {
+        let value = log
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} = ")))
+            .unwrap();
+        close(value.parse().unwrap(), expected, 1e-12);
+    }
+}
+
+#[test]
 fn find_when_interpolates_the_requested_probe_at_the_selected_crossing() {
     let d = Deck::new(
         "find\nV1 trig 0 PWL(0 0 1m 2 2m 0 3m 2)\nV2 out 0 PWL(0 0 3m 12)
@@ -6235,6 +6820,45 @@ R1 in 0 1k
             .find_map(|line| line.strip_prefix(&prefix))
             .unwrap();
         close(value.parse().unwrap(), expected, 1e-10);
+    }
+}
+
+#[test]
+fn gm_id_accepts_only_dc_tables_as_unswept_operating_points() {
+    let deck = Deck::new("");
+    compile_mock_mos(&deck.0.join("mos.osdi"));
+    let circuit = "gate bias
+pre_osdi mos.osdi
+.model bin mos4
+M1 d g 0 0 bin rd=0
+Vd d 0 0.2
+Vg g 0 {bias}
+.data corners bias
+-0.0
+1
+1
+.enddata";
+    deck.write("test.sp", &format!("{circuit}\n.dc sweep data=corners"));
+    let run = |threads| output(deck.run("gm-id", &["--threads", threads, "--instance", "M1"]));
+    let csv = run("1");
+    assert_eq!(csv, run("20"));
+    assert_eq!(csv, output(deck.run("op", &[])));
+    assert!(csv.starts_with("corners,bias,instance,gm_S"), "{csv}");
+    assert_eq!(csv.lines().count(), 4);
+    assert!(csv.contains("\n0,-0,"), "{csv}");
+    let override_sweep = output(deck.run(
+        "gm-id",
+        &[
+            "--source", "Vg", "--start", "0", "--stop", "1", "--step", "1",
+        ],
+    ));
+    assert!(override_sweep.starts_with("corners,bias,source_value,"));
+    assert_eq!(override_sweep.lines().count(), 7);
+    for analysis in [".op", ".step param bias list 0 1\n.op"] {
+        deck.write("test.sp", &format!("{circuit}\n.param bias=1\n{analysis}"));
+        let bad = deck.run("gm-id", &[]);
+        assert!(!bad.status.success() && bad.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("gm-id requires a .dc"));
     }
 }
 
@@ -6331,6 +6955,70 @@ Vg g 0 0";
     let failed = deck.run("dc", &[]);
     assert!(!failed.status.success() && failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("measurement missing did not resolve"));
+}
+
+#[test]
+fn ac_phase_at_a_transmission_zero_is_unresolved_including_mc() {
+    let circuit = "high pass
+Vin in 0 dc 0 ac 1
+C1 in out 1u
+R1 out 0 1k
+.ac lin 3 0 200";
+    let deck = Deck::new(&format!(
+        "{circuit}
+.meas ac mid find vp(out) at=50
+.meas ac endphase find vp(out) at=100
+.meas ac meanphase avg vp(out) from=0 to=64
+.meas ac current find ip(vin) when vm(out)=0.1 rise=1
+.meas ac meancurrent avg ip(vin) from=32 to=64
+.meas ac endcurrent find ip(vin) at=100"
+    ));
+    let ac = |threads| deck.run("ac", &["--probe", "v(out)", "--threads", threads]);
+    let run = ac("1");
+    let parallel = ac("20");
+    assert_eq!(run.stdout, parallel.stdout);
+    assert_eq!(run.stderr, parallel.stderr);
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    let measured = |name: &str| {
+        log.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} = ")))
+            .unwrap()
+    };
+    assert_eq!(measured("mid"), measured("endphase"));
+    assert_eq!(measured("meanphase"), measured("endphase"));
+    assert_eq!(measured("current"), measured("endcurrent"));
+    assert_eq!(measured("meancurrent"), measured("endcurrent"));
+
+    deck.write(
+        "test.sp",
+        &format!(
+            "{circuit}
+.meas ac zero find vp(out) at=0
+.meas ac same find vp(out,out) at=50
+.meas ac falseedge when vp(out)=45 rise=1
+.meas ac valid find vp(out) at=50"
+        ),
+    );
+    let run = deck.run("ac", &["--probe", "v(out)"]);
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("measurement zero did not resolve"));
+    let mc = |threads| {
+        output(deck.run(
+            "mc",
+            &["--analysis", "ac", "--runs", "4", "--threads", threads],
+        ))
+    };
+    let csv = mc("1");
+    assert_eq!(csv, mc("20"));
+    assert_eq!(csv.lines().count(), 5);
+    for (i, row) in csv.lines().skip(1).enumerate() {
+        let phase = row.strip_prefix(&format!("{i},unresolved,,,,")).unwrap();
+        assert_eq!(
+            phase.parse::<f64>().unwrap(),
+            measured("mid").parse::<f64>().unwrap()
+        );
+    }
 }
 
 #[test]
@@ -7080,6 +7768,45 @@ x1 (supply) load",
         String::from_utf8_lossy(&run.stderr).contains("duplicate Spectre declaration load"),
         "{run:?}"
     );
+}
+
+#[test]
+fn spectre_ground_preserves_spice_aliases_and_global_supplies() {
+    let spice = Deck::new("SPICE ground\nV1 vdd GND 1\nR1 out gnd 1k\nR2 vdd out 1k");
+    let reference = output(spice.run("dc", &["--probe", "v(out)"]));
+    close(
+        reference.lines().nth(1).unwrap().parse().unwrap(),
+        0.5,
+        1e-12,
+    );
+    let deck = Deck::new(
+        "simulator lang=spectre
+global 0 vdd
+parameters gnd=1
+gnd (vdd 0) vsource dc=max(gnd,0)
+subckt load (p)
+r (vdd p) resistor r=1k
+ends
+x out load
+simulator lang=spice
+R1 out GND 1k",
+    );
+    let named = Deck::new(
+        "simulator lang=spectre
+drive (vdd 0) vsource dc=max(1,0)
+subckt load (gnd)
+r (vdd gnd) resistor r=1k
+r2 (gnd 0) resistor r=1k
+ends
+x out load
+global 0 vdd",
+    );
+    for threads in ["1", "20"] {
+        for circuit in [&deck, &named] {
+            let csv = output(circuit.run("dc", &["--probe", "v(out)", "--threads", threads]));
+            assert_eq!(csv, reference);
+        }
+    }
 }
 
 #[test]
@@ -8832,6 +9559,153 @@ C1 a b 1p
 }
 
 #[test]
+fn bsim4_wnflag_selects_sky130_bins_by_finger_and_preserves_device_geometry() {
+    let d = Deck::new("");
+    // Expose the mock's series resistance as NF so a lost or scaled finger
+    // count changes the measured current. W already controls its channel.
+    let mocks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
+    let source = fs::read_to_string(mocks.join("mock_mos4.c")).unwrap();
+    d.write(
+        "bsim.c",
+        &source
+            .replace("\"mos4\"", "\"bsim4_ecl\"")
+            .replace("\"rd\"", "\"nf\"")
+            .replace("\"stateful_mode\"", "\"type\""),
+    );
+    assert!(Command::new("cc")
+        .current_dir(&d.0)
+        .args(["-shared", "-fPIC", "-I"])
+        .arg(mocks)
+        .args(["bsim.c", "-lm", "-o", "bsim.osdi"])
+        .status()
+        .unwrap()
+        .success());
+
+    // SKY130 nfet_01v8 at L=150 nm. LEVEL follows the indexed bounds.
+    d.write(
+        "bins.inc",
+        ".model nch.8 nmos lmin=150n lmax=180n wmin=7u wmax=100u level=54 delvto=.05
+.model nch.26 nmos lmin=150n lmax=180n wmin=3u wmax=5u level=54 delvto=.1
+.model nch.62 nmos lmin=150n lmax=180n wmin=1u wmax=1.26u level=54 delvto=.15
+.model nch.71 nmos lmin=150n lmax=180n wmin=.84u wmax=1u level=54 delvto=.2",
+    );
+    let run = |four: &str, ten: &str, options: &str, threads: &str| {
+        d.write(
+            "test.sp",
+            &format!(
+                "multifinger
+pre_osdi bsim.osdi
+.include bins.inc
+.step param bias list .8 .9 1 1.1
+Vg g 0 {{bias}}
+V4 d4 0 .2
+V10 d10 0 .2
+M4 d4 g 0 0 {four} l=.15 width=4 nf={{2+2}}
+M10 d10 g 0 0 {ten} l=.15 w=9 nf=10
+.options scale=1u {options}"
+            ),
+        );
+        ["i(v4)", "i(v10)"]
+            .map(|probe| output(d.run("dc", &["--probe", probe, "--threads", threads])))
+    };
+    let fingers = run("nch.62", "nch.71", "", "1");
+    let total = run("nch.26", "nch.8", "", "1");
+    assert_ne!(fingers[0], total[0]);
+    assert_ne!(fingers[1], total[1]);
+    for threads in ["1", "20"] {
+        assert_eq!(run("nch", "nch", "", threads), fingers);
+        assert_eq!(run("nch", "nch", "WNFLAG=0", threads), total);
+        assert_eq!(
+            run("nch wnflag={1+0}", "nch WNFLAG=1", "wnflag=0", threads),
+            fingers
+        );
+        assert_eq!(
+            run("nch wnflag=0", "nch wnflag=0", "wnflag={2-1}", threads),
+            total
+        );
+    }
+}
+
+#[test]
+fn wnflag_only_accepts_zero_or_one_even_without_a_bin_lookup() {
+    for line in [
+        ".options wnflag=2",
+        ".option wnflag={1/2}",
+        "M1 d g 0 0 n wnflag=-1",
+    ] {
+        let d = Deck::new(&format!(
+            "invalid wnflag\n{line}\n.model n nmos level=54\nVd d 0 .2"
+        ));
+        let run = d.run("dc", &["--probe", "i(vd)"]);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success()
+                && err.contains("test.sp:2:")
+                && err.contains("wnflag")
+                && err.contains("0 or 1"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn level3_diode_rejects_active_fields_but_accepts_neutral_sky130_defaults() {
+    let d = Deck::new("");
+    let run = |params: &str, threads: &str| {
+        d.write(
+            "test.sp",
+            &format!(
+                "well diode
+.param zero=0
+.model well d(level=3 js=1p cj=2p tt=1n {params})
+V1 a 0 .1
+D1 a 0 well area=2 pj=3
+.step temp list 27 50 75"
+            ),
+        );
+        d.run("dc", &["--probe", "i(v1)", "--threads", threads])
+    };
+    let plain = run("", "1");
+    let sweep_log = plain.stderr.clone();
+    let baseline = output(plain);
+    let neutral = "ikr='0/1e-12' tm1=0 tm2=0 ttt1=0 ttt2=0 trise=0
++ jt=0 jtsw=0 jtun=0 jtunsw=0 ntun=30 xtitun=3 keg=1 shrink=1 scalm=1u
++ wm=0 lm=0 wp=0 lp=0 xm={zero} xp=0 xoi=10000 xom=10000";
+    for threads in ["1", "20"] {
+        let result = run(neutral, threads);
+        assert_eq!(result.stderr, sweep_log);
+        assert_eq!(output(result), baseline);
+        assert_eq!(output(run("wm=2u lm=0 lp=1u wp=0", threads)), baseline);
+    }
+    for (key, params) in [
+        ("ikr", "IKR={1m+zero}"),
+        ("tm1", "tm1=-1m"),
+        ("tm2", "tm2=1u"),
+        ("ttt1", "ttt1=1m"),
+        ("ttt2", "ttt2=-1u"),
+        ("trise", "trise=5"),
+        ("jt", "jt=1p"),
+        ("jtsw", "jtsw=1p"),
+        ("jtun", "jtun=1p"),
+        ("jtunsw", "jtunsw=1p"),
+        ("wm", "lm=1u wm=2u xom=10000"),
+        ("lp", "wp=2u lp=1u xoi=10000"),
+        ("xm", "wm=0 lm=0 xm=10n"),
+        ("xp", "xp=-10n wp=0 lp=0"),
+    ] {
+        let result = run(params, "1");
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success()
+                && err.contains("test.sp:3:")
+                && err.contains("unsupported Level-3 diode")
+                && err.contains(&format!("{key}=")),
+            "{params}: {err}"
+        );
+    }
+}
+
+#[test]
 fn scaled_mos_bins_include_the_last_edge_in_each_geometry_slice() {
     let d = Deck::new("");
     compile_mock_mos(&d.0.join("mos.osdi"));
@@ -9475,4 +10349,315 @@ x1 (in) cell testfreq=1k";
         !run.status.success() && err.contains("multiple instances of the ac analysis"),
         "{run:?}"
     );
+}
+
+#[test]
+fn cold_warm_binned_osdi_outputs_match_at_one_and_twenty_threads() {
+    let d = Deck::new(
+        "binned sweep
+pre_osdi mos.osdi
+.lib kit.lib tt
+.step param width list 1u 2u 3u
+Vd d 0 .2
+Vg g 0 1
+M1 d g 0 0 nch rd=0 l=1u w={width}
+.tran 1n 3n",
+    );
+    compile_mock_mos(&d.0.join("mos.osdi"));
+    d.write("kit.lib", ".lib tt\n.include models.inc\n.endl");
+    d.write("models.inc", ".model nch.1 mos4 lmin=0 lmax=2u wmin=0 wmax=2u\n+ delvto=.05\n.model nch.2 mos4(lmin=0 lmax=2u\n+ wmin=2u wmax=4u delvto=.125)");
+    for command in ["sim", "dc"] {
+        let mut baseline = None;
+        for threads in ["1", "20"] {
+            let cache = d.0.join(format!("cache-{command}-{threads}"));
+            for _ in 0..2 {
+                let actual = output(
+                    Command::new(env!("CARGO_BIN_EXE_zams"))
+                        .current_dir(&d.0)
+                        .env("ZAMS_CACHE_DIR", &cache)
+                        .args([
+                            command,
+                            "--netlist",
+                            "test.sp",
+                            "--probe",
+                            "i(vd)",
+                            "--threads",
+                            threads,
+                        ])
+                        .output()
+                        .unwrap(),
+                );
+                assert!(actual.lines().count() >= 4);
+                assert_eq!(&actual, baseline.get_or_insert_with(|| actual.clone()));
+                assert!(cache.join("spice-cards").read_dir().unwrap().any(|e| e
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "tree")));
+            }
+        }
+    }
+}
+
+#[test]
+fn mismatch_accepts_only_unchanged_auxiliary_laws() {
+    let fixed = "fixed auxiliary devices
+.param bias=agauss(0.4,0.01,1)
+V1 in 0 {bias}
+B1 buf 0 V=2*v(in)
+Etable out 0 TABLE {v(buf)} = (0,0) (1,2) (2,4) interp=pchip
+Vsense ctrl 0 0
+W1 out 0 Vsense contact
+.model contact CSW(ron=1 roff=1meg it=.5)
+Iwave out 0 PWL FILE=wave.txt AC 1 45";
+    let deck = Deck::new(fixed);
+    deck.write("wave.txt", "0 0\n1 1\n");
+    let run = |n| deck.run("dcmatch", &["--probe", "v(out)", "--threads", n]);
+    let csv = output(run("1"));
+    assert_eq!(csv, output(run("20")));
+    let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+    // The first PCHIP interval has y(x) = 4x² - 2x³, x = 2*bias.
+    close(row[1].parse().unwrap(), 1.536, 1e-12);
+    close(row[4].parse().unwrap(), 0.0512, 1e-12);
+    for (from, to, line) in [
+        ("2*v(in)", "bias*v(in)", 4),
+        ("(1,2)", "(1,{bias})", 5),
+        ("ron=1 ", "ron={bias} ", 7),
+        ("AC 1", "AC {bias}", 9),
+    ] {
+        deck.write("test.sp", &fixed.replace(from, to));
+        let failed = run("20");
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            err.contains("auxiliary device") && err.contains(&format!("test.sp:{line}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn oscillator_loaders_select_the_single_transient_data_row() {
+    let reference =
+        include_str!("analysis/leeson_rlc.sp").replace(".tran", "Vctrl ctrl 0 1\n.tran");
+    let swept = reference.replace(
+        ".tran 200p 400n",
+        ".dc data=other
+.data other dt
+300p
+400p
+.enddata
+.tran {dt} 400n sweep data=timing
+.data timing dt
+200p
+.enddata",
+    );
+    let deck = Deck::new(&reference);
+    let shoot = |n| {
+        deck.run(
+            "pss",
+            &["--autonomous", "--probe", "v(tank)", "--threads", n],
+        )
+    };
+    let noise = || {
+        deck.run(
+            "pnoise",
+            &["--autonomous", "--probe", "v(tank)", "--frequency", "10k"],
+        )
+    };
+    let tune = || {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .args([
+                "pvt",
+                "pss",
+                "--corner",
+                "TT=test.sp",
+                "--probe",
+                "v(tank)",
+                "--vctrl",
+                "1,2",
+            ])
+            .output()
+            .unwrap()
+    };
+    let expected = [output(shoot("1")), output(noise()), output(tune())];
+    deck.write("test.sp", &swept);
+    assert_eq!(
+        [output(shoot("20")), output(noise()), output(tune())],
+        expected
+    );
+    deck.write(
+        "test.sp",
+        &swept.replace("200p\n.enddata", "200p\n100p\n.enddata"),
+    );
+    for run in [shoot("1"), noise(), tune()] {
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains("single deck point"));
+    }
+}
+
+#[test]
+fn verified_branch_names_follow_lexical_expansion() {
+    let deck = Deck::new(
+        "lexical expansion
+X1 a b outer
+.subckt outer a b
+X2 a leaf
+X3 b shared
+.subckt leaf p
+Vs p 0 2
+.ends
+.ends
+.subckt shared p
+Vs p 0 3
+.ends
+R1 a 0 1k
+R2 b 0 1k
+.tran 1u 2u",
+    );
+    let args = ["--probe", "i(x1.x2.vs),i(x1.x3.vs)"];
+    let csv = output(deck.run("sim", &args));
+    assert!(csv.starts_with("time_s,i(x1.x2.vs),i(x1.x3.vs)\n"));
+    if Command::new("ngspice").arg("--version").output().is_ok() {
+        assert_eq!(
+            output(deck.run("sim", &[args[0], args[1], "--verify-ngspice"])),
+            csv
+        );
+    }
+}
+
+#[test]
+fn verified_ic_release_solves_the_first_positive_print_time() {
+    if Command::new("ngspice").arg("--version").output().is_err() {
+        return;
+    }
+    for times in ["1u 2u", "2u 3u 1u"] {
+        let deck = Deck::new(&format!(
+            "clamped RC\nR1 out 0 1k\nC1 out 0 1n\n.ic v(out)=1\n.tran {times}"
+        ));
+        let plain = output(deck.run("sim", &["--probe", "v(out)"]));
+        assert_eq!(
+            output(deck.run("sim", &["--probe", "v(out)", "--verify-ngspice"])),
+            plain
+        );
+    }
+}
+
+#[test]
+fn iq_turn_off_preserves_zero_and_the_next_carrier() {
+    let deck = Deck::new(
+        "IQ turn-off
+Vdrive src 0 SIN(0 1 1meg)
+R1 src out 1k
+R2 out 0 2k
+D1 nonlinear 0 1e-14 0.026
+R3 nonlinear 0 1k
+.hb 1meg 1",
+    );
+    let run = |workers| {
+        output(deck.run(
+            "rf",
+            &[
+                "--engine",
+                "envlp",
+                "--dtau",
+                "2u",
+                "--iq",
+                "0,1;-0,0;0,0;0,-1",
+                "--probe",
+                "v(out)",
+                "--threads",
+                workers,
+            ],
+        ))
+    };
+    let csv = run("1");
+    assert_eq!(csv, run("20"));
+    let rows: Vec<_> = csv.lines().skip(1).collect();
+    assert_eq!(rows.len(), 8);
+    for (row, expected) in rows
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .zip([2. / 3., 0., 0., -2. / 3.])
+    {
+        close(
+            row.split(',').nth(6).unwrap().parse().unwrap(),
+            expected,
+            1e-12,
+        );
+    }
+    assert_eq!(
+        rows[2]
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            .to_bits(),
+        (-0.0f64).to_bits()
+    );
+}
+
+#[test]
+fn analysis_source_selection_binds_literal_dots_and_percent() {
+    let deck = Deck::new(
+        "literal components
+.subckt cell p
+V.in% p 0 SIN(0 1 1k) AC 1
+Rload p 0 1k
+.ends
+X.a out cell
+.ac lin 2 1 10
+.noise v(out) X.a.V.in% lin 2 1 10
+.hb 1k 1",
+    );
+    for cmd in ["ac", "noise", "pz"] {
+        let run = |source, workers| {
+            output(deck.run(
+                cmd,
+                &[
+                    "--probe",
+                    "v(out)",
+                    "--source",
+                    source,
+                    "--threads",
+                    workers,
+                ],
+            ))
+        };
+        assert_eq!(run("X.a.V.in%", "1"), run("x%2ea.v%2ein%25", "20"));
+    }
+    let xf = output(deck.run("xf", &["--probe", "v(out)"]));
+    assert!(xf.contains("x.a.v.in%"), "{xf}");
+    let hb = output(deck.run("hb", &["--probe", "i(X.a.V%2ein%25)"]));
+    assert!(hb.contains("i(x.a.v%2ein%25)"), "{hb}");
+    let pxf = output(deck.run(
+        "hb",
+        &["--probe", "v(out)", "--pxf", "10", "--source", "X.a.V.in%"],
+    ));
+    assert!(pxf.contains("x.a.v.in%"), "{pxf}");
+}
+
+#[test]
+fn ambiguous_source_labels_keep_distinct_escaped_paths() {
+    let deck = Deck::new(
+        "two literal paths
+.subckt inner p
+V.s p 0 AC 1
+.ends
+.subckt outer p
+X.b p inner
+.ends
+X.a o outer
+X.a.X.b q inner
+.ac lin 1 1 1",
+    );
+    let bad = deck.run("ac", &["--source", "x.a.x.b.v.s", "--probe", "v(o)"]);
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("ambiguous SPICE name"));
+    let xf = output(deck.run("xf", &["--probe", "v(o)"]));
+    assert!(xf.contains("x%2ea.x%2eb.v%2es"), "{xf}");
+    assert!(xf.contains("x%2ea%2ex%2eb.v%2es"), "{xf}");
 }

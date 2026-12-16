@@ -9,6 +9,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 pub(crate) use typed::TypedLaw;
 use zams_solve::{linear::SparseFactor, Circuit, Node, SpiceDeck};
@@ -103,25 +104,18 @@ impl Probe {
     }
 
     /// Render a wrdata expression without changing the public probe label.
-    pub(super) fn ngspice_expression(&self, deck: &LoadedDeck, node: Node) -> Result<String> {
+    pub(super) fn ngspice_expression(
+        &self,
+        deck: &LoadedDeck,
+        node: Node,
+        hierarchy: &crate::front::ReferenceHierarchy,
+    ) -> Result<String> {
         if node == zams_solve::GROUND {
             return Ok("0*time".into());
         }
         let (kind, mut vector) = match self {
             Self::Voltage(name) => ('v', crate::spice_spelling(deck.node_name(name)?)),
-            Self::Current(name) => {
-                let name = deck.element_name(name)?;
-                // Only unescaped dots separate instances. ngspice prefixes a
-                // subcircuit branch with the leaf's device letter, e.g. v.x1.vs.
-                let designator = name
-                    .rsplit_once('.')
-                    .and_then(|(_, leaf)| leaf.chars().next());
-                let mut branch = crate::spice_spelling(name);
-                if let Some(letter) = designator {
-                    branch = format!("{letter}.{branch}");
-                }
-                ('i', branch)
-            }
+            Self::Current(name) => ('i', hierarchy.current(deck.element_name(name)?)),
         };
         if !vector
             .chars()
@@ -142,8 +136,14 @@ impl fmt::Display for Probe {
     }
 }
 
-// The worker and the decks it elaborates retain the same native model cache.
-pub(super) type ModelCache = Arc<Mutex<zams_solve::DeckModelCache>>;
+// Each worker retains its own verification, network and builder caches.
+// Only a cold library lookup needs the plan's shared native handles.
+#[derive(Default)]
+pub(super) struct ModelCache {
+    pub builder: Arc<Mutex<zams_solve::DeckModelCache>>,
+    verified: Mutex<BTreeSet<PathBuf>>,
+    networks: crate::touchstone::Cache,
+}
 
 // Assembly index and contributor names for the bound typed device.
 pub(super) struct TypedNoise {
@@ -194,6 +194,8 @@ pub(super) struct DcList {
 
 pub(super) struct LoadedDeck {
     pub base: SpiceDeck,
+    /// Library verification, PDK resolution and loading during elaboration.
+    pub osdi_load: Duration,
     pub uic: bool,
     pub(super) line_domain: crate::mtline::Domain,
     pub rf: crate::rf::Deck,
@@ -207,13 +209,15 @@ pub(super) struct LoadedDeck {
     coupled_windings: BTreeMap<String, f64>,
     periodic_stb: bool,
     pub parasitics: Option<Arc<crate::rc::Network>>,
-    cache: ModelCache,
+    cache: Arc<Mutex<zams_solve::DeckModelCache>>,
     aliases: BTreeMap<String, String>,
     display_names: OnceLock<BTreeMap<String, String>>,
+    spice_spellings: OnceLock<BTreeMap<String, String>>,
     probe_index: OnceLock<ProbeIndex>,
     pub grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
     pub coordinates: BTreeMap<String, f64>,
     pub dc_list: Option<DcList>,
+    pub standalone_dc_table: bool,
     current_multipliers: BTreeMap<String, f64>,
     pub dc_values: Option<Arc<crate::rows::RowAxis>>,
 }
@@ -393,7 +397,7 @@ impl LoadedDeck {
         self.element_names()
             .filter_map(|name| {
                 let node = circuit.branch(name)?;
-                Some((self.display_name(name).to_ascii_lowercase(), node))
+                Some((self.probe_name(name).to_ascii_lowercase(), node))
             })
             .collect::<BTreeMap<_, _>>()
             .into_iter()
@@ -406,7 +410,9 @@ impl LoadedDeck {
         }
         self.probe_index().nodes.lookup(name)
     }
-    pub fn display_name<'a>(&'a self, name: &'a str) -> &'a str {
+    // Fourier and waveform labels are probe expressions. Keep canonical
+    // component escapes in those labels, including for public aliases.
+    pub fn probe_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.display_names
             .get_or_init(|| {
                 let mut names = BTreeMap::new();
@@ -415,6 +421,27 @@ impl LoadedDeck {
                     names
                         .entry(internal.clone())
                         .or_insert_with(|| public.clone());
+                }
+                names
+            })
+            .get(name)
+            .map_or(name, String::as_str)
+    }
+    pub fn display_name<'a>(&'a self, name: &'a str) -> &'a str {
+        let label = self.probe_name(name);
+        if label != name || !name.contains('%') {
+            return label;
+        }
+        // Print literal SPICE components in reports only when the label
+        // still selects this element. Leave ambiguous paths escaped.
+        self.spice_spellings
+            .get_or_init(|| {
+                let mut names = BTreeMap::new();
+                for internal in self.element_names().filter(|s| s.contains('%')) {
+                    let public = crate::spice_spelling(internal);
+                    if self.element_name(&public).is_ok_and(|id| id == internal) {
+                        names.insert(internal.clone(), public);
+                    }
                 }
                 names
             })
@@ -689,13 +716,13 @@ impl LoadedDeck {
         self.base_builder_with_drives(base, channels, None)
     }
 
-    pub(super) fn circuit_with_drives(
+    pub(super) fn builder_with_drives(
         &self,
         drives: &mut BTreeMap<Node, crate::devices::VoltageDrive>,
-    ) -> Result<Circuit> {
+    ) -> Result<zams_solve::CircuitBuilder> {
         let mut builder = self.base_builder_with_drives(&self.base, None, Some(drives))?;
         self.stamp_typed(&mut builder, false, false)?;
-        self.finish_circuit(builder)
+        Ok(builder)
     }
 
     fn base_builder_with_drives(
@@ -807,7 +834,7 @@ impl LoadedDeck {
 }
 
 pub(super) fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
-    load_analysis_deck(path, flags, false)
+    load_single_deck(path, flags, false, None)
 }
 
 /// A standalone cosimulation uses the same die as trial zero of a batch.
@@ -820,19 +847,16 @@ pub(super) fn load_cosim_deck(path: &Path, flags: &BTreeMap<String, String>) -> 
                 .into(),
         );
     }
-    plan.point_for_run(0, 0, &ModelCache::default())
+    plan.point_for_run(0, 0, &plan.models)
 }
 
-pub(super) fn load_analysis_deck(
+pub(super) fn load_forced_deck(
     path: &Path,
     flags: &BTreeMap<String, String>,
     noise_analysis: bool,
 ) -> Result<LoadedDeck> {
-    let meters = noise_analysis
-        && flags.contains_key("--period")
-        && flags.contains_key("--top-k")
-        && !flags.contains_key("--autonomous");
-    load_single_deck(path, flags, meters, None)
+    let meters = noise_analysis && flags.contains_key("--top-k");
+    load_single_deck(path, flags, meters, Some("tran"))
 }
 
 pub(super) fn load_transient_deck(
@@ -853,7 +877,7 @@ fn load_single_deck(
     if plan.template.point_count() != 1 {
         return Err("this command requires a single deck point".into());
     }
-    plan.point(0, &ModelCache::default())
+    plan.point(0, &plan.models)
 }
 
 pub(super) struct DeckPlan<'a> {
@@ -861,14 +885,13 @@ pub(super) struct DeckPlan<'a> {
     pub resample_params: bool,
     pub line_domain: crate::mtline::Domain,
     use_sp_ports: bool,
+    standalone_dc_table: bool,
     transient: bool,
     mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
     variation: crate::spectre::statistics::Variation,
     inputs: BTreeSet<PathBuf>,
-    verified: Mutex<BTreeSet<PathBuf>>,
-    networks: crate::touchstone::Cache,
-    routing_libraries: Mutex<BTreeMap<PathBuf, Arc<zams_osdi::OsdiLibrary>>>,
+    pub models: ModelCache,
     parasitics: Option<Arc<crate::rc::Network>>,
     artifact: Option<compile::Artifact>,
     typed: Option<Arc<TypedLaw>>,
@@ -996,6 +1019,7 @@ impl<'a> DeckPlan<'a> {
             template,
             line_domain: crate::mtline::Domain::Transient,
             transient: cards.analysis.as_deref() == Some("tran"),
+            standalone_dc_table: cards.rows.as_ref().is_some_and(|r| r.standalone_dc_table),
             use_sp_ports: cards.analysis.as_deref() == Some("sp")
                 || (cards.analysis.as_deref() == Some("hb") && flags.contains_key("--sp")),
             resample_params: cards.statistics.is_some() || spice_draws,
@@ -1005,9 +1029,7 @@ impl<'a> DeckPlan<'a> {
                 flags.get("--variation").map_or("all", String::as_str),
             )?,
             inputs,
-            verified: Default::default(),
-            networks: Default::default(),
-            routing_libraries: Default::default(),
+            models: Default::default(),
             parasitics,
             artifact,
             typed,
@@ -1062,6 +1084,31 @@ impl<'a> DeckPlan<'a> {
             cache,
         )
     }
+    fn libraries(
+        &self,
+        paths: &[PathBuf],
+        cache: &ModelCache,
+        on_load: impl Fn(&Path, &zams_osdi::OsdiLibrary),
+    ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
+        if paths.is_empty() || std::ptr::eq(cache, &self.models) {
+            return crate::front::ModelRouter::libraries(paths, &self.models, on_load);
+        }
+        let mut worker = cache.builder.lock().unwrap();
+        if let Some(handles) = paths
+            .iter()
+            .map(|p| worker.library(p).cloned())
+            .collect::<Option<Vec<_>>>()
+        {
+            return Ok(handles);
+        }
+        // Preserve one loader and the exact handles shared with the router.
+        let handles = crate::front::ModelRouter::libraries(paths, &self.models, on_load)?;
+        for (path, handle) in paths.iter().zip(&handles) {
+            worker.register_library(path, handle);
+        }
+        Ok(handles)
+    }
+
     fn build_point(
         &self,
         index: usize,
@@ -1129,6 +1176,7 @@ impl<'a> DeckPlan<'a> {
         }
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
         let spectre = sampled.as_ref().or(spectre);
+        let osdi_start = self.flags.contains_key("--profile").then(Instant::now);
         if let Some(paths) = self.flags.get("--osdi") {
             deck.libraries
                 .splice(0..0, paths.split(',').map(PathBuf::from));
@@ -1138,7 +1186,7 @@ impl<'a> DeckPlan<'a> {
             *lib = lib
                 .canonicalize()
                 .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
-            let mut verified = self.verified.lock().unwrap();
+            let mut verified = cache.verified.lock().unwrap();
             if !verified.contains(lib) {
                 compile::verify_osdi_digest(lib, false)?;
                 verified.insert(lib.clone());
@@ -1162,21 +1210,25 @@ impl<'a> DeckPlan<'a> {
             deck.libraries.retain(|lib| lib != &artifact.path);
             deck.libraries.insert(0, artifact.path.clone());
         }
-        let load = |paths: &[PathBuf]| {
-            crate::front::ModelRouter::libraries(paths, &self.routing_libraries)
-        };
-        let mut loaded_libraries = load(&deck.libraries)?;
+        let mut loaded_libraries = self.libraries(&deck.libraries, cache, |_, _| {})?;
         // PDK lookup scans the flat instance list for referenced models.
         // A model-free hierarchy can go straight to the circuit builder.
         if self.artifact.is_none() && !deck.models.is_empty() {
             let explicit = deck.libraries.len();
             crate::pdk::bind(
                 &mut deck,
-                &mut self.verified.lock().unwrap(),
+                &mut cache.verified.lock().unwrap(),
                 &loaded_libraries,
             )?;
-            loaded_libraries.extend(load(&deck.libraries[explicit..])?);
+            loaded_libraries.extend(self.libraries(
+                &deck.libraries[explicit..],
+                cache,
+                crate::pdk::warn_if_stale,
+            )?);
         }
+        let osdi_load = osdi_start
+            .filter(|_| !deck.libraries.is_empty())
+            .map_or(Duration::ZERO, |start| start.elapsed());
         if deck.libraries.is_empty() {
             if let Some((name, origin)) = spectre.and_then(|s| s.osdi.as_ref()) {
                 return Err(
@@ -1213,7 +1265,7 @@ impl<'a> DeckPlan<'a> {
         let nports = rf
             .nports
             .drain(..)
-            .map(|instance| self.networks.bind(instance, &mut inputs))
+            .map(|instance| cache.networks.bind(instance, &mut inputs))
             .collect::<Result<_>>()?;
         // File sources are registered directly with named_current, outside
         // SpiceDeck. Their nominal samples and phasors already include M.
@@ -1229,8 +1281,10 @@ impl<'a> DeckPlan<'a> {
         }
         deck.capacitor_ic = startup.capacitors;
         let mut loaded = LoadedDeck {
+            osdi_load,
             uic,
             dc_list: None,
+            standalone_dc_table: self.standalone_dc_table,
             current_multipliers,
             dc_values,
             line_domain: self.line_domain,
@@ -1246,6 +1300,7 @@ impl<'a> DeckPlan<'a> {
                 .collect(),
             aliases,
             display_names: OnceLock::new(),
+            spice_spellings: OnceLock::new(),
             probe_index: OnceLock::new(),
             grids,
             base: deck,
@@ -1254,7 +1309,7 @@ impl<'a> DeckPlan<'a> {
             four,
             soa,
             parasitics: self.parasitics.clone(),
-            cache: cache.clone(),
+            cache: cache.builder.clone(),
             coordinates,
             inputs,
         };
@@ -1693,6 +1748,50 @@ X1 out cell";
     }
 
     #[test]
+    fn routing_and_worker_builders_use_the_same_loaded_library() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("resistor.osdi");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+        assert!(std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(source)
+            .args(["-lm", "-o"])
+            .arg(&path)
+            .status()?
+            .success());
+        let path = path.canonicalize()?;
+        let file = dir.0.join("test.sp");
+        std::fs::write(
+            &file,
+            "models\npre_osdi resistor.osdi\n.model rm resistor\nV1 in 0 1\nNr in 0 rm\n",
+        )?;
+        let cards = crate::cards::Cards::load(&file)?;
+        let flags = BTreeMap::new();
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let serial = plan.point(0, &plan.models)?;
+        let worker = ModelCache::default();
+        let parallel = plan.point(0, &worker)?;
+        let handle = plan
+            .models
+            .builder
+            .lock()
+            .unwrap()
+            .library(&path)
+            .unwrap()
+            .clone();
+        assert!(Arc::ptr_eq(
+            &handle,
+            worker.builder.lock().unwrap().library(&path).unwrap()
+        ));
+        // A second load from either builder would now fail.
+        std::fs::rename(&path, dir.0.join("moved.osdi"))?;
+        assert!(serial.circuit()?.traits().osdi);
+        assert!(parallel.circuit()?.traits().osdi);
+        Ok(())
+    }
+
+    #[test]
     fn multi_osdi_loads_both_models_in_cli_order_before_deck_duplicates() -> Result<()> {
         let dir = crate::Scratch::new()?;
         let mocks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
@@ -1916,11 +2015,18 @@ V1 out 0 {level+x}",
             ("v(x%252e.m)", r#"v("x%2e.m")"#),
         ] {
             let probe = Probe::parse(label)?;
-            assert_eq!(probe.ngspice_expression(&deck, Node(0))?, expected);
+            assert_eq!(
+                probe.ngspice_expression(&deck, Node(0), &Default::default())?,
+                expected
+            );
             assert_eq!(probe.to_string(), label);
         }
         assert_eq!(
-            Probe::parse("v(0)")?.ngspice_expression(&deck, zams_solve::GROUND)?,
+            Probe::parse("v(0)")?.ngspice_expression(
+                &deck,
+                zams_solve::GROUND,
+                &Default::default()
+            )?,
             "0*time"
         );
         Ok(())

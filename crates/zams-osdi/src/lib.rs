@@ -23,6 +23,7 @@ mod limiter;
 #[cfg(test)]
 #[path = "../tests/support/mock.rs"]
 mod mock;
+pub mod mos;
 mod noise;
 pub use noise::{
     Bsim4ChannelNoise, DrainGate, NoiseCapability, NoiseTape, WhiteNoiseSample, WhiteNoiseSource,
@@ -34,6 +35,6 @@ pub use arena::{
     OsdiStateSnapshot, ParamProbe, ParamScope, QualificationCache,
 };
 pub use error::{OsdiError, OsdiInitErrorReport, Result};
-pub use library::{AbiVersion, OsdiLibrary};
+pub use library::{AbiVersion, ModelInfo, OpvarInfo, OsdiLibrary};
 pub use purity::{Purity, PurityReport};
 pub use scatter::{ScatterMap, SlotClass};

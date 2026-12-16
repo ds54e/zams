@@ -135,6 +135,8 @@ impl Workspace {
                 inject(rhs, d.p, offset);
                 inject(rhs, d.n, -offset);
             }
+            #[cfg(any(test, feature = "profiling-counters"))]
+            let _phase = (!prepared.is_empty()).then(|| crate::profiling::Phase::Scatter.enter());
             for (d, slots) in prepared.iter().zip(&plan.devices) {
                 limited |= d.flags.limited;
                 if JACOBIAN {
@@ -208,6 +210,8 @@ impl Workspace {
         // Keep the CSR addition order even when several devices share a
         // terminal. Colored OSDI stamps have already folded k*JQ into JR.
         if k != 0. {
+            #[cfg(any(test, feature = "profiling-counters"))]
+            let scatter = (!prepared.is_empty()).then(|| crate::profiling::Phase::Scatter.enter());
             for (d, slots) in prepared.iter().zip(&plan.devices) {
                 if slots.charge {
                     if JACOBIAN {
@@ -220,6 +224,8 @@ impl Workspace {
                     }
                 }
             }
+            #[cfg(any(test, feature = "profiling-counters"))]
+            drop(scatter);
             if let Some(n) = &mut self.native {
                 if JACOBIAN && !n.combined_jacobian {
                     for &(src, dst) in &plan.reactive {

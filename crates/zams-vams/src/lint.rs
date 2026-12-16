@@ -8,7 +8,6 @@
 //! - Warn on `split` connectrules for bidirectional boundaries (`VAMS-L005`, RFC §1).
 
 use crate::ast::*;
-use crate::connect::canonical_discipline;
 use crate::elab::Disciplines;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
@@ -66,6 +65,7 @@ pub(crate) struct ModuleSymbols<'a> {
     pub ports: PortMap<'a>,
     pub params: ParamMap<'a>,
     pub branches: BranchMap<'a>,
+    pub variables: crate::analog::Variables,
 }
 
 pub(crate) struct ConnectModuleSymbols<'a> {
@@ -238,15 +238,18 @@ fn lint_discipline(
             ),
         ));
     } else if let Some(domain) = d.resolved_domain() {
-        let builtin = Disciplines::builtin_domain(&d.name);
-        if builtin.is_some_and(|expected| expected != domain) {
+        if let Some(expected) = Disciplines::builtin_domain(&d.name).filter(|&d| d != domain) {
             diags.push(Diagnostic::error(
                 "VAMS-L002",
                 d.domain_span
                     .or(d.potential_span)
                     .or(d.flow_span)
                     .unwrap_or(d.span),
-                format!("discipline '{}' conflicts with its built-in domain", d.name),
+                format!(
+                    "discipline '{}' conflicts with its built-in domain: \
+                     expected '{expected}', actual '{domain}'",
+                    d.name
+                ),
             ));
         } else if domain == DomainKind::Continuous && d.potential.is_none() && d.flow.is_none() {
             diags.push(Diagnostic::error(
@@ -315,7 +318,7 @@ fn lint_discipline(
 
 #[derive(Clone, Copy)]
 enum Terminal<'a> {
-    Declared(&'a str),
+    Declared(&'a str, Span),
     Untyped,
     // Keep the name in scope, but do not infer an accessor, bridge supply
     // or discontinuity from a malformed declaration.
@@ -348,11 +351,11 @@ fn lint_signals<'a>(
                 ));
                 Terminal::Invalid
             }
-            Some(d) if known.contains(d) => Terminal::Declared(d),
+            Some(d) if known.contains(d) => Terminal::Declared(d, port.discipline_location()),
             Some(d) => {
-                // Grouped ports share one type token. A bare formal filled in
-                // by a net declaration has no separate token to diagnose.
-                if let Some(span) = port.discipline_span.filter(|s| reported.insert(s.start)) {
+                // Grouped ports and the completing net share one type token.
+                let span = port.discipline_location();
+                if reported.insert(span.start) {
                     diags.push(Diagnostic::error(
                         "VAMS-L002",
                         span,
@@ -371,7 +374,7 @@ fn lint_signals<'a>(
     for net in nets {
         let disc = net.discipline.as_str();
         let valid = known.contains(disc);
-        if !valid {
+        if !valid && reported.insert(net.span.start) {
             diags.push(Diagnostic::error(
                 "VAMS-L002",
                 net.span,
@@ -379,21 +382,24 @@ fn lint_signals<'a>(
             ));
         }
         for (name, &span) in net.names.iter().zip(&net.name_spans) {
-            let binding = terminals.entry(name).or_insert(Terminal::Declared(disc));
+            let binding = terminals
+                .entry(name)
+                .or_insert(Terminal::Declared(disc, net.span));
             if !valid {
                 *binding = Terminal::Invalid;
                 continue;
             }
-            let Terminal::Declared(first) = *binding else {
+            let Terminal::Declared(first, first_span) = *binding else {
                 continue;
             };
-            if canonical_discipline(first) != canonical_discipline(disc)
-                && !(net.ground && known.is_electrical(first))
-            {
+            if !(known.same_discipline(first, disc) || net.ground && known.is_electrical(first)) {
                 diags.push(Diagnostic::error(
                     "VAMS-L002",
                     net.span,
-                    format!("{owner} signal '{name}' has conflicting disciplines '{first}' and '{disc}'"),
+                    format!(
+                        "{owner} signal '{name}' has conflicting disciplines '{first}' and '{disc}' \
+                         (expected at {first_span}, actual at {})", net.span
+                    ),
                 ));
                 *binding = Terminal::Invalid;
                 continue;
@@ -448,6 +454,7 @@ fn lint_connectmodule<'a>(
     let mut scope = AnalogScope::new(
         terminals,
         &symbols.params,
+        crate::analog::variables(&cm.nets, &cm.ports),
         known_disciplines,
         known_natures,
         terminal_code,
@@ -469,7 +476,7 @@ fn lint_connectmodule_parameters(
         .ports
         .iter()
         .filter_map(|p| match terminals.get(p.name.as_str()) {
-            Some(Terminal::Declared(d)) => Some(*d),
+            Some(Terminal::Declared(d, _)) => Some(*d),
             _ => None,
         });
     let has_logic = ports.clone().any(|d| disciplines.is_logic(d));
@@ -583,24 +590,56 @@ fn lint_connectrules(
                         format!("{reason} {name} on {module_name}"),
                     ));
                 }
-                for (discipline, location) in
-                    [(from_discipline, from_span), (to_discipline, to_span)]
-                {
+                let mismatch = |span, reason: String| {
+                    let expected = match cm {
+                        Some(cm) if !cm.decl.ports.is_empty() => cm.decl.port_signature(),
+                        _ => "declared or built-in disciplines".into(),
+                    };
+                    Diagnostic::error(
+                        "VAMS-L002",
+                        span,
+                        format!(
+                            "{reason} for connectmodule '{module_name}': expected {expected}, \
+                             actual rule '{from_discipline}' -> '{to_discipline}'. {}",
+                            cr.candidate_rules()
+                        ),
+                    )
+                };
+                let mut valid = true;
+                for (side, discipline, location) in [
+                    ("source", from_discipline, from_span),
+                    ("destination", to_discipline, to_span),
+                ] {
                     if !known_disciplines.contains(discipline) {
-                        diags.push(Diagnostic::error(
-                            "VAMS-L002",
+                        valid = false;
+                        diags.push(mismatch(
                             *location,
-                            format!(
-                                "connectrules '{}' references unknown discipline '{discipline}'",
-                                cr.name
-                            ),
+                            format!("unknown discipline '{discipline}' on the {side}"),
                         ));
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                if let Some(cm) = cm {
+                    if let Some((span, side)) = cm.decl.rule_mismatch(
+                        known_disciplines,
+                        (from_discipline, *from_span),
+                        (to_discipline, *to_span),
+                    ) {
+                        diags.push(mismatch(span, format!("{side} discipline mismatch")));
+                        continue;
                     }
                 }
                 if *mode == ConnectMode::Split {
                     let is_bidir = cm.map_or_else(
                         || module_name.to_ascii_lowercase().contains("bidir"),
-                        |cm| cm.decl.bidirectional(from_discipline, to_discipline),
+                        |cm| {
+                            cm.decl
+                                .bidirectional_by(from_discipline, to_discipline, |a, b| {
+                                    known_disciplines.compatible(a, b)
+                                })
+                        },
                     );
                     if is_bidir {
                         diags.push(Diagnostic::warning(
@@ -682,6 +721,7 @@ fn lint_module<'a>(
     let mut scope = AnalogScope::new(
         terminals,
         &params,
+        crate::analog::variables(&m.nets, &m.ports),
         known_disciplines,
         known_natures,
         terminal_code,
@@ -713,6 +753,7 @@ fn lint_module<'a>(
         decl: m,
         ports,
         branches: scope.branches,
+        variables: scope.variables,
         params,
     }
 }
@@ -736,6 +777,11 @@ struct AnalogScope<'a, 'ctx> {
     branches: BranchMap<'a>,
     params: &'ctx ParamMap<'a>,
     genvar: Option<&'a str>,
+    variables: crate::analog::Variables,
+    indices: BTreeSet<String>,
+    dependencies: BTreeMap<String, Dependency>,
+    control: Dependency,
+    in_event: bool,
     disciplines: &'ctx Disciplines<'ctx>,
     terminal_code: &'static str,
 }
@@ -744,6 +790,7 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
     fn new(
         terminals: Terminals<'a>,
         params: &'ctx ParamMap<'a>,
+        variables: crate::analog::Variables,
         disciplines: &'ctx Disciplines<'ctx>,
         natures: &'ctx BTreeSet<&'ctx str>,
         terminal_code: &'static str,
@@ -753,6 +800,11 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
             branches: BranchMap::new(),
             params,
             genvar: None,
+            variables,
+            indices: BTreeSet::new(),
+            dependencies: BTreeMap::new(),
+            control: Dependency::Constant,
+            in_event: false,
             disciplines,
             natures,
             terminal_code,
@@ -766,6 +818,21 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
         nets: &[NetDecl],
         diags: &mut Vec<Diagnostic>,
     ) {
+        for net in nets {
+            for (name, span) in net.names.iter().zip(&net.name_spans) {
+                if self.variables.contains_key(name)
+                    && (self.params.contains_key(name.as_str()) || net.bit_range.is_some())
+                {
+                    diags.push(Diagnostic::error(
+                        "VAMS-ELAB005",
+                        *span,
+                        format!(
+                            "analog variable '{name}' must be scalar and distinct from parameters"
+                        ),
+                    ));
+                }
+            }
+        }
         if declarations.is_empty() {
             return;
         }
@@ -792,17 +859,18 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
                     n_span,
                     format!("self-loop branch has identical endpoints ('{p}', '{n}')"),
                 ));
-            } else if let (Some(Terminal::Declared(a)), Some(Terminal::Declared(b))) =
-                (self.terminals.get(p), self.terminals.get(n))
+            } else if let (
+                Some(Terminal::Declared(a, a_span)),
+                Some(Terminal::Declared(b, b_span)),
+            ) = (self.terminals.get(p), self.terminals.get(n))
             {
-                if !ground(p) && !ground(n) && canonical_discipline(a) != canonical_discipline(b) {
-                    diags.push(Diagnostic::error(
-                        "VAMS-L002",
-                        n_span,
-                        format!(
-                            "branch endpoints '{p}' and '{n}' have mismatched disciplines '{a}' and '{b}'"
-                        ),
-                    ));
+                if !ground(p) && !ground(n) {
+                    if let Err(d) =
+                        self.disciplines
+                            .check_branch_pair((p, a, *a_span), (n, b, *b_span), n_span)
+                    {
+                        diags.push(d);
+                    }
                 }
             }
 
@@ -834,8 +902,38 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
         }
     }
 
-    fn check_blocks(&self, blocks: &[AnalogBlock], cfg: LintConfig, diags: &mut Vec<Diagnostic>) {
+    fn merge_dependencies(&mut self, other: BTreeMap<String, Dependency>) {
+        for (name, dep) in other {
+            self.dependencies
+                .entry(name)
+                .and_modify(|v| *v = (*v).max(dep))
+                .or_insert(dep);
+        }
+    }
+
+    fn check_blocks(
+        &mut self,
+        blocks: &[AnalogBlock],
+        cfg: LintConfig,
+        diags: &mut Vec<Diagnostic>,
+    ) {
         for block in blocks {
+            self.dependencies.clear();
+            // The standalone lint can already prove reads in ordinary blocks.
+            // Parameter-dependent loops are checked with their instance bindings.
+            if !self.variables.is_empty() && !matches!(block.body, AnalogStmt::Assign { .. }) {
+                let mut budget = crate::elab::MAX_GENERATED_ITEMS;
+                if let Err(d) = crate::analog::prepare(
+                    &mut block.body.clone(),
+                    &self.variables,
+                    None,
+                    &mut budget,
+                ) {
+                    if d.code == "VAMS-L006" {
+                        diags.push(d);
+                    }
+                }
+            }
             lint_analog_stmt(&block.body, false, self, cfg, diags);
         }
     }
@@ -844,11 +942,42 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
 fn lint_analog_stmt(
     stmt: &AnalogStmt,
     in_event_guard: bool,
-    scope: &AnalogScope<'_, '_>,
+    scope: &mut AnalogScope<'_, '_>,
     cfg: LintConfig,
     diags: &mut Vec<Diagnostic>,
 ) {
     match stmt {
+        AnalogStmt::For(header) => {
+            let index = &header.index;
+            if !header.local && scope.variables.get(index) != Some(&NumericKind::Integer) {
+                diags.push(Diagnostic::error(
+                    "VAMS-ELAB005",
+                    header.index_span,
+                    format!("analog for index '{index}' must be a declared integer or genvar"),
+                ));
+            }
+            for expr in [&header.start, &header.limit, &header.step] {
+                scope.check_operand(expr, Some("analog for"), diags);
+            }
+            if !scope.indices.insert(index.clone()) {
+                diags.push(Diagnostic::error(
+                    "VAMS-ELAB005",
+                    header.index_span,
+                    format!("nested analog for reuses active index '{index}'"),
+                ));
+                return;
+            }
+            let before = scope.dependencies.clone();
+            lint_analog_stmt(&header.body, in_event_guard, scope, cfg, diags);
+            // A zero-trip loop leaves the incoming dependency intact.
+            scope.merge_dependencies(before);
+            scope.indices.remove(index);
+            if !header.local {
+                scope
+                    .dependencies
+                    .insert(index.clone(), Dependency::Constant);
+            }
+        }
         AnalogStmt::Block { stmts, .. } => {
             // Track whether a sibling `@(cross(...))` or `@(above(...))` guards this block.
             let has_guard = in_event_guard
@@ -866,36 +995,47 @@ fn lint_analog_stmt(
             }
         }
         AnalogStmt::Event { event, body, .. } => {
-            let args = match event {
+            let mut check = |role, arg: Option<&Expr>| {
+                if let Some(expr) = arg {
+                    scope.check_operand(expr, Some(role), diags);
+                }
+            };
+            match event {
                 AnalogEvent::Cross {
                     expr,
                     dir,
                     time_tol,
                     expr_tol,
                     ..
-                } => [
-                    Some(expr),
-                    dir.as_deref(),
-                    time_tol.as_ref(),
-                    expr_tol.as_ref(),
-                ],
+                } => {
+                    check("cross expression", Some(expr));
+                    check("cross direction", dir.as_deref());
+                    check("cross time_tol", time_tol.as_ref());
+                    check("cross expr_tol", expr_tol.as_ref());
+                }
                 AnalogEvent::Above {
                     expr,
                     time_tol,
                     expr_tol,
                     ..
-                } => [Some(expr), time_tol.as_ref(), expr_tol.as_ref(), None],
-                AnalogEvent::Timer { start, period, .. } => {
-                    [Some(start), period.as_ref(), None, None]
+                } => {
+                    check("above expression", Some(expr));
+                    check("above time_tol", time_tol.as_ref());
+                    check("above expr_tol", expr_tol.as_ref());
                 }
-                AnalogEvent::InitialStep(_) | AnalogEvent::FinalStep(_) => [None; 4],
-            };
-            for arg in args.into_iter().flatten() {
-                scope.check_expr(arg, diags);
+                AnalogEvent::Timer { start, period, .. } => {
+                    check("timer start", Some(start));
+                    check("timer period", period.as_ref());
+                }
+                AnalogEvent::InitialStep(_) | AnalogEvent::FinalStep(_) => {}
             }
             let guarded = in_event_guard
                 || matches!(event, AnalogEvent::Cross { .. } | AnalogEvent::Above { .. });
+            let in_event = std::mem::replace(&mut scope.in_event, true);
+            let before = scope.dependencies.clone();
             lint_analog_stmt(body, guarded, scope, cfg, diags);
+            scope.in_event = in_event;
+            scope.merge_dependencies(before);
         }
         AnalogStmt::If {
             cond,
@@ -903,7 +1043,8 @@ fn lint_analog_stmt(
             else_branch,
             span,
         } => {
-            if scope.check_expr(cond, diags) == Dependency::Continuous && !in_event_guard {
+            let test = scope.check_operand(cond, Some("analog condition"), diags);
+            if test == Dependency::Continuous && !in_event_guard {
                 let msg = "unguarded if/else discontinuity on continuous signal inside analog block; \
                            add an explicit @(cross(...)) or @(above(...)) event guard (threshold crossings require explicit guards)";
                 let diag = if cfg.strict_discontinuity {
@@ -913,16 +1054,45 @@ fn lint_analog_stmt(
                 };
                 diags.push(diag);
             }
+            let parent = scope.control;
+            scope.control = parent.max(test);
+            let incoming = scope.dependencies.clone();
             lint_analog_stmt(then_branch, in_event_guard, scope, cfg, diags);
+            let yes = std::mem::replace(&mut scope.dependencies, incoming);
             if let Some(eb) = else_branch {
                 lint_analog_stmt(eb, in_event_guard, scope, cfg, diags);
             }
+            scope.merge_dependencies(yes);
+            scope.control = parent;
         }
         AnalogStmt::Contribute { lhs, rhs, .. } => {
             scope.check_branch(lhs, diags);
-            scope.check_expr(rhs, diags);
+            scope.check_operand(rhs, Some("branch contribution"), diags);
         }
-        AnalogStmt::Assign { rhs, .. } | AnalogStmt::SystemTask(rhs) => {
+        AnalogStmt::Assign { lhs, rhs, span } => {
+            let dep = scope.check_operand(rhs, Some("analog assignment"), diags);
+            if dep == Dependency::Invalid {
+                return;
+            }
+            if scope.indices.contains(lhs) {
+                diags.push(Diagnostic::error(
+                    "VAMS-ELAB005",
+                    *span,
+                    format!("cannot assign to active analog for index '{lhs}'"),
+                ));
+            } else if !scope.variables.contains_key(lhs) {
+                // Event arguments must be resolved before checking their body.
+                if !scope.in_event {
+                    diags.push(Diagnostic::error("VAMS-ELAB005", *span, format!(
+                        "invalid analog assignment to '{lhs}': expected a declared real or integer variable")));
+                }
+            } else {
+                scope
+                    .dependencies
+                    .insert(lhs.clone(), dep.max(scope.control));
+            }
+        }
+        AnalogStmt::SystemTask(rhs) => {
             scope.check_expr(rhs, diags);
         }
         AnalogStmt::Empty(_) => {}
@@ -977,7 +1147,7 @@ impl AnalogScope<'_, '_> {
         };
         for name in std::iter::once(p).chain(n) {
             let disc = match self.terminals.get(name.as_str()) {
-                Some(Terminal::Declared(disc)) => disc,
+                Some(Terminal::Declared(disc, span)) => (*disc, *span),
                 Some(Terminal::Untyped) => continue,
                 None if self.is_terminal(name) => continue, // implicit ground
                 _ => return Dependency::Invalid,
@@ -994,12 +1164,38 @@ impl AnalogScope<'_, '_> {
     }
 
     fn check_expr(&self, expr: &Expr, diags: &mut Vec<Diagnostic>) -> Dependency {
+        self.check_operand(expr, None, diags)
+    }
+
+    fn check_operand(
+        &self,
+        expr: &Expr,
+        numeric_for: Option<&str>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Dependency {
         use Dependency::*;
         match expr {
-            Expr::Number(_, _) | Expr::StringLit(_, _) => Constant,
-            Expr::Ident(name, span) => {
-                if self.genvar == Some(name.as_str()) || self.params.contains_key(name.as_str()) {
+            Expr::Number(_, _) => Constant,
+            Expr::StringLit(_, span) => {
+                let Some(operator) = numeric_for else {
                     return Constant;
+                };
+                diags.push(Diagnostic::error(
+                    self.terminal_code,
+                    *span,
+                    format!("{operator} expects a real scalar argument, got string"),
+                ));
+                Invalid
+            }
+            Expr::Ident(name, span) => {
+                if self.indices.contains(name)
+                    || self.genvar == Some(name.as_str())
+                    || self.params.contains_key(name.as_str())
+                {
+                    return Constant;
+                }
+                if let Some(&dep) = self.dependencies.get(name) {
+                    return dep;
                 }
                 match self.terminals.get(name.as_str()) {
                     Some(Terminal::Invalid) => Invalid,
@@ -1016,16 +1212,28 @@ impl AnalogScope<'_, '_> {
                 }
             }
             Expr::Branch(branch) => self.check_branch(branch, diags),
-            Expr::Call { name, args, .. } => {
+            Expr::Call { name, args, span } => {
+                if let Err(d) =
+                    crate::typed::check_analog_call(name, args, *span, self.terminal_code)
+                {
+                    diags.push(d);
+                    return Invalid;
+                }
                 let laplace = crate::typed::is_laplace(name);
-                let mut dependency = if laplace
-                    || matches!(
-                        name.as_str(),
-                        "V" | "I" | "ddt" | "idt" | "transition" | "slew"
-                    ) {
+                let stateful = crate::typed::is_stateful(name);
+                let mut dependency = if stateful || matches!(name.as_str(), "V" | "I") {
                     Continuous
                 } else {
                     Constant
+                };
+                // Math preserves the enclosing scalar requirement. Other
+                // calls may take strings of their own (e.g. noise labels).
+                let numeric_for = if stateful {
+                    Some(name.as_str())
+                } else if crate::typed::is_unary_math(name) || name == "pow" {
+                    numeric_for
+                } else {
+                    None
                 };
                 // Only a direct tolerance argument may name a nature.
                 let tolerance = matches!((name.as_str(), args.len()), ("ddt", 2) | ("idt", 4))
@@ -1037,28 +1245,35 @@ impl AnalogScope<'_, '_> {
                     {
                         continue;
                     }
-                    dependency = dependency.max(self.check_expr(arg, diags));
+                    dependency = dependency.max(self.check_operand(arg, numeric_for, diags));
                 }
                 dependency
             }
             Expr::Array(args, _) => args
                 .iter()
-                .map(|arg| self.check_expr(arg, diags))
+                .map(|arg| self.check_operand(arg, numeric_for, diags))
                 .max()
                 .unwrap_or(Constant),
-            Expr::Unary { expr, .. } => self.check_expr(expr, diags),
-            Expr::Binary { lhs, rhs, .. } => {
-                self.check_expr(lhs, diags).max(self.check_expr(rhs, diags))
-            }
+            Expr::Unary { expr, .. } => self.check_operand(expr, numeric_for, diags),
+            Expr::Binary { lhs, rhs, .. } => self
+                .check_operand(lhs, numeric_for, diags)
+                .max(self.check_operand(rhs, numeric_for, diags)),
             Expr::Ternary {
                 cond,
                 then_expr,
                 else_expr,
-                ..
-            } => self
-                .check_expr(cond, diags)
-                .max(self.check_expr(then_expr, diags))
-                .max(self.check_expr(else_expr, diags)),
+                span,
+            } => {
+                if numeric_for.is_some() {
+                    if let Err(msg) = crate::typed::constant::check_ternary(then_expr, else_expr) {
+                        diags.push(Diagnostic::error(self.terminal_code, *span, msg));
+                        return Invalid;
+                    }
+                }
+                self.check_operand(cond, numeric_for, diags)
+                    .max(self.check_operand(then_expr, numeric_for, diags))
+                    .max(self.check_operand(else_expr, numeric_for, diags))
+            }
         }
     }
 }
@@ -1419,6 +1634,57 @@ mod tests {
     }
 
     #[test]
+    fn malformed_analog_operands_point_to_the_string_in_both_lowerings() {
+        for (statement, operator) in [
+            (r#"I(p) <+ ddt(sqrt("bad"))"#, "ddt"),
+            (r#"I(p) <+ idt(V(p), 0, "bad")"#, "idt"),
+            (r#"I(p) <+ absdelay(V(p), 1 + "bad", 2)"#, "absdelay"),
+            (r#"I(p) <+ laplace_nd("bad", {1}, {1})"#, "laplace_nd"),
+            (r#"I(p) <+ laplace_nd(V(p), {1}, {1, "bad"})"#, "laplace_nd"),
+            (r#"@(cross(V(p) - "bad", 1))"#, "cross expression"),
+            (r#"@(timer("bad", 1n))"#, "timer start"),
+        ] {
+            let src = format!("module m(inout electrical p);\n analog {statement}; endmodule");
+            let opts = Default::default();
+            for (errors, code) in [
+                (compile_vams(&src, &opts).unwrap_err(), "VAMS-ELAB007"),
+                (compile_typed_vams(&src, &opts).unwrap_err(), "VAMS-TYPE001"),
+            ] {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_error(&src, &errors[0], code, r#""bad""#, operator);
+                assert!(errors[0].message.contains("real scalar"));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_calls_are_diagnosed_before_unsupported_assignments() {
+        for (call, detail) in [
+            ("ddt()", "got 0"),
+            ("idt(1,2,3,4,5)", "got 5"),
+            ("absdelay(1)", "got 1"),
+            ("laplace_nd(1,{1})", "got 2"),
+            ("cross()", "got 0"),
+            ("timer(0,1,2)", "got 3"),
+            ("cross(V(p))", "event guard"),
+            ("timer(0)", "event guard"),
+        ] {
+            let src = format!(
+                "module m(input electrical p); real sample; analog sample = {call}; endmodule"
+            );
+            let name = call.split_once('(').unwrap().0;
+            let errors = lint_source(&parse_vams(&src).unwrap(), Default::default());
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let d = &errors[0];
+            assert_eq!(&src[d.span.start..d.span.end], name);
+            assert!(
+                d.message.contains(name) && d.message.contains(detail),
+                "{d}"
+            );
+        }
+    }
+
+    #[test]
     fn event_assignment_and_array_operands_are_checked_even_in_connectmodules() {
         let src = "connectmodule c(input electrical p);
             real sample;
@@ -1535,6 +1801,56 @@ endmodule";
                 branch ({terminals}) shorted; endmodule"
             );
             assert_lint_error(&src, "VAMS-ELAB008", token, "self-loop branch");
+        }
+    }
+
+    #[test]
+    fn matching_natures_allow_forward_aliases_on_ports_and_named_branches() {
+        let src = "module m(inout pad p, inout sense n);
+            sense p;
+            branch (p,n) path;
+            analog I(path) <+ V(path);
+            endmodule
+            discipline pad; domain continuous; potential Voltage; flow Current; enddiscipline
+            discipline sense; flow Current; potential Voltage; enddiscipline";
+        let file = parse_vams(src).unwrap();
+        assert!(lint_source(&file, Default::default()).is_empty());
+        let out = compile_vams(src, &Default::default()).unwrap();
+        assert!(out.diagnostics.is_empty());
+        assert!(out.inserted_connectmodules.is_empty());
+        let va = out.analog_ir.emit_openvaf_va();
+        assert!(va.contains("branch (p, n) path;"), "{va}");
+        let ir = compile_typed_vams(src, &Default::default()).unwrap();
+        assert_eq!(ir.evaluate(&[3., 1.]).unwrap().branches[0].f, 2.);
+    }
+
+    #[test]
+    fn aliases_require_matching_domains_and_both_nature_roles() {
+        for binding in [
+            "domain discrete;",
+            "potential Temperature; flow Power;",
+            "potential Current; flow Voltage;",
+            "potential Voltage; flow Charge;",
+            "potential Voltage;",
+        ] {
+            let prefix = format!(
+                "discipline pad; potential Voltage; flow Current; enddiscipline
+                 discipline other; {binding} enddiscipline"
+            );
+            assert_lint_error(
+                &format!(
+                    "{prefix} module m(input pad p, input other q); branch (p,q) path; endmodule"
+                ),
+                "VAMS-L002",
+                "q",
+                "mismatched disciplines 'pad' and 'other'",
+            );
+            assert_lint_error(
+                &format!("{prefix} module m(input pad p); other p; endmodule"),
+                "VAMS-L002",
+                "other",
+                "conflicting disciplines 'pad' and 'other'",
+            );
         }
     }
 
@@ -1785,6 +2101,177 @@ module load(inout electrical missing); leaf n(missing); endmodule";
         assert!(d.message.contains("supply"));
         let valid = src.replace("endconnectmodule", "parameter real vdd=2; endconnectmodule");
         compile_vams(&valid, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn discipline_errors_distinguish_the_original_binding_from_the_conflict() {
+        assert_lint_error(
+            "discipline logic; potential Voltage; enddiscipline\nmodule top; endmodule",
+            "VAMS-L002",
+            "Voltage",
+            "expected 'discrete', actual 'continuous'",
+        );
+        assert_lint_error(
+            "module top(input electrical p);\n  logic p; endmodule",
+            "VAMS-L002",
+            "logic",
+            "conflicting disciplines 'electrical' and 'logic' (expected at 1:18, actual at 2:3)",
+        );
+        let src = "module top(p);\n  electrical p;\n  input logic p; endmodule";
+        let errors = parse_vams(src).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_error(
+            src,
+            &errors[0],
+            "VAMS-L002",
+            "logic",
+            "expected 'electrical' from 2:3, actual 'logic'",
+        );
+        let src = "module child(input p); analog I(p) <+ 1; endmodule
+module top; thermal junction; child u(junction); endmodule";
+        for errors in [
+            compile_vams(src, &Default::default()).unwrap_err(),
+            compile_typed_vams(src, &Default::default()).unwrap_err(),
+        ] {
+            assert_eq!(errors.len(), 1);
+            assert_error(
+                src,
+                &errors[0],
+                "VAMS-L002",
+                "I",
+                "expected an electrical discipline, actual discipline 'thermal' declared at 2:13",
+            );
+        }
+    }
+
+    #[test]
+    fn connectmodule_mismatch_points_to_the_wrong_side_of_the_rule() {
+        for (from, to, token, reason) in [
+            ("wreal", "electrical", "wreal", "source discipline mismatch"),
+            (
+                "wire",
+                "thermal",
+                "thermal",
+                "destination discipline mismatch",
+            ),
+            (
+                "electrical",
+                "logic",
+                "electrical",
+                "source discipline mismatch",
+            ),
+            (
+                "logic",
+                "electrcal",
+                "electrcal",
+                "unknown discipline 'electrcal' on the destination",
+            ),
+        ] {
+            let src = format!(
+                "connectmodule drive(a,d);
+  output a;
+  electrical a;
+  input logic d;
+  parameter real vsup=2;
+endconnectmodule
+connectrules config;
+  connect drive ({from}, /* destination */ {to});
+endconnectrules
+module top; endmodule"
+            );
+            let errors = lint_source(&parse_vams(&src).unwrap(), Default::default());
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_error(
+                &src,
+                &errors[0],
+                "VAMS-L002",
+                token,
+                &format!("{reason} for connectmodule 'drive'"),
+            );
+            let message = &errors[0].message;
+            assert!(
+                message.contains(
+                    "expected output 'electrical' on a at 3:3, input 'logic' on d at 4:9"
+                ),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("actual rule '{from}' -> '{to}'")),
+                "{message}"
+            );
+            assert!(message.ends_with(&format!(
+                "candidate rules in 'config': drive ({from} -> {to}) at 8:3"
+            )));
+            assert_eq!(compile_vams(&src, &Default::default()).unwrap_err(), errors);
+            assert_eq!(
+                compile_typed_vams(&src, &Default::default()).unwrap_err(),
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_conflict_lists_only_active_candidates_in_source_order() {
+        let src = "connectrules inactive; connect unused (logic,electrical); endconnectrules
+connectrules active;
+  connect z (logic,electrical);
+  resolve electrical;
+  connect a (wreal,electrical);
+  connect z (logic,electrical);
+endconnectrules
+module first(output logic d); endmodule
+module second(output wreal q); endmodule
+module top; electrical pad; first u(pad); second v(.q(pad)); endmodule";
+        let opts = crate::ElaborateOptions {
+            connectrules: Some("active".into()),
+            ..Default::default()
+        };
+        let errors = compile_vams(src, &opts).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_error(src, &errors[0], "VAMS-L002", "q", "top.pad");
+        let message = &errors[0].message;
+        assert!(
+            message.contains("expected 'logic' from 8:21, actual 'wreal' from 9:22"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(
+                "candidate rules in 'active': z (logic -> electrical) at 3:3, \
+                               a (wreal -> electrical) at 5:3, z (logic -> electrical) at 6:3"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("unused"));
+        assert_eq!(compile_vams(src, &opts).unwrap_err(), errors);
+        assert_eq!(compile_typed_vams(src, &opts).unwrap_err(), errors);
+    }
+
+    #[test]
+    fn rule_signatures_respect_custom_names_aliases_and_bidirectional_ports() {
+        let src = "discipline bitstream; domain discrete; enddiscipline
+            discipline other; domain discrete; enddiscipline
+            discipline pad; potential Voltage; enddiscipline
+            connectmodule bridge(input logic enable, inout bitstream d, inout pad a);
+                parameter real vsup=2;
+            endconnectmodule
+            connectrules config;
+                connect bridge (electrical,reg);
+                connect bridge (bitstream,pad);
+            endconnectrules
+            module cell(inout bitstream io); endmodule
+            module top; pad x; cell u(x); endmodule";
+        let out = compile_vams(src, &Default::default()).unwrap();
+        assert_eq!(out.inserted_connectmodules[0].connectmodule, "bridge");
+        let bad = src.replace("(bitstream,pad)", "(pad,other)");
+        let errors = compile_vams(&bad, &Default::default()).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_error(
+            &bad,
+            &errors[0],
+            "VAMS-L002",
+            "other",
+            "actual rule 'pad' -> 'other'",
+        );
     }
 
     #[test]

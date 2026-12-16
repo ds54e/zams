@@ -12,6 +12,13 @@ exclude = ["xezim", "xezim-core-patch"]
 
 [workspace.package]
 repository = "https://github.com/ds54e/zams"
+
 [profile.dev]
 opt-level = 1
 debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Solver thread pools rely on catch_unwind to handle worker panics.
+panic = "unwind"

@@ -36,6 +36,30 @@ fn couple(b: &mut CircuitBuilder, a: Node, c: Node, l: f64, k: f64) {
 }
 
 #[test]
+fn tight_and_loose_transformers_preserve_flux_bits() -> Result<()> {
+    let tight = f64::from_bits(1f64.to_bits() - 1);
+    for k in [1., tight, 0.125, -0.125, -tight, -1.] {
+        let mut b = CircuitBuilder::new();
+        let [p, s] = ["p", "s"].map(|name| b.node(name));
+        let ip = b.inductor(p, GROUND, 1.);
+        let is = b.inductor(s, GROUND, 4.);
+        couple(&mut b, ip, is, 1., k);
+        let circuit = b.build()?;
+        let mut x = circuit.initial();
+        x[ip.0] = 1.;
+        x[is.0] = -0.5;
+        let q = circuit.charges(&x)?;
+        let (_, jac) = circuit.transient_jacobians(0., &x)?;
+        // M = 2k. Opposing currents expose even one bit of lost leakage flux.
+        assert_eq!(q[ip.0].to_bits(), (k - 1.).to_bits());
+        assert_eq!(q[is.0].to_bits(), (2. - 2. * k).to_bits());
+        assert_eq!(jac.get(ip.0, is.0).to_bits(), (-2. * k).to_bits());
+        assert_eq!(jac.get(is.0, ip.0).to_bits(), (-2. * k).to_bits());
+    }
+    Ok(())
+}
+
+#[test]
 fn perfect_transformer_jump_with_both_windings_shunted_by_capacitors() -> Result<()> {
     let run = |workers, l, k| -> Result<_> {
         let mut b = CircuitBuilder::new();

@@ -1564,6 +1564,56 @@ E1 b 0 a 0 1";
 }
 
 #[test]
+fn waveform_bias_is_validated_only_in_the_active_instance_scope() -> Result<()> {
+    for wave in ["PULSE(0 1 0 .1 .1 .2 1)", "SIN(0 -1)", "PWL(0 0 1 1)"] {
+        let src = format!(
+            ".subckt child p divisor=0
+Vbias p 0 DC {{1/divisor}} {wave}
+.ends
+.tran .01 1"
+        );
+        elaborate(&src)?;
+        elaborate(&format!("{src}\nXgood a child divisor=2"))?;
+        let error = elaborate(&format!("{src}\nXbad b child"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("division by zero") || error.contains("non-finite"),
+            "{wave}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ac_before_signed_waveforms_keeps_the_default_phase() -> Result<()> {
+    for wave in ["SIN(0 -1)", "EXP(0 -1m)", "sin (0 -1)"] {
+        let expected = elaborate(&format!("V1 x 0 {wave} AC 2\n.tran .1 1"))?;
+        for rhs in [
+            format!("AC 2 {wave}"),
+            format!("DC 3 AC 2 {wave}"),
+            format!("AC 2 {wave} DC 3"),
+            format!("AC {{1+1}} {wave}"),
+        ] {
+            let deck = elaborate(&format!("V1 x 0 {rhs}\n.tran .1 1"))?;
+            assert_eq!(
+                deck.elements()[0].args,
+                expected.elements()[0].args,
+                "{rhs}"
+            );
+            assert_eq!(deck.ac_polar(0), Some((2., 0.)), "{rhs}");
+        }
+    }
+    let scalar = elaborate("V1 x 0 AC 2 sin(0 - 1)\nV2 y 0 2 + sin(0 -1)")?;
+    assert_eq!(
+        scalar.elements()[1].args[0].parse::<f64>()?,
+        2. + (-1_f64).sin()
+    );
+    assert_eq!(scalar.ac_polar(0), Some((2., (-1_f64).sin())));
+    Ok(())
+}
+
+#[test]
 fn reference_preserves_signed_source_fields_and_evaluates_scalar_calls() -> Result<()> {
     let input = cards(
         "V1 a 0 SIN(0 -1)
@@ -2250,6 +2300,88 @@ R1 a 0 film L={sheet} W=2
     for (r, expected) in deck.elements().iter().zip([200., 400.]) {
         assert_eq!(r.args.len(), 1);
         assert!((crate::expr::scalar(&r.args[0])? - expected).abs() < 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn sheet_resistor_per_side_offsets_follow_final_deck_options() -> Result<()> {
+    for (option, expected) in [
+        ("", 200.),
+        (".option res2dw=0", 200.),
+        (".options RES2DW=1", 225.),
+        (".options res2dw=1\n.option res2dw=0", 200.),
+    ] {
+        let input = cards(&format!(
+            ".model film R(rsh=100 dw=1 dlr=1 defw=6)
+R1 a 0 film l=5.5 w=3
+R2 b 0 film l=5.5
+R3 c 0 film r=50
+.options scale=2
+{option}"
+        ));
+        let template = Template::new(&input, 0)?;
+        let deck = template.elaborate(0, &mut BTreeSet::new())?.0;
+        let values: Vec<_> = deck
+            .elements()
+            .iter()
+            .map(|r| crate::expr::scalar(&r.args[0]).unwrap())
+            .collect();
+        assert_eq!(values, [expected, expected, 50.]);
+        let direct = parse_spice_cards(&input)?;
+        assert_eq!(
+            crate::expr::scalar(&direct.elements()[0].args[0])?,
+            expected
+        );
+        let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+        assert!(lines
+            .iter()
+            .any(|l| l.text == format!("r1 a 0 {expected:e}")));
+        assert!(!lines
+            .iter()
+            .any(|l| l.text.to_lowercase().contains("res2dw")));
+    }
+    Ok(())
+}
+
+#[test]
+fn sky130_sheet_resistor_accepts_quoted_negative_width_offset() -> Result<()> {
+    let deck = elaborate(
+        r#".options res2dw=1
+.param tol_m1=0.01u m1_dw=0.03u
+.model metal R(rsh=100 dlr=0.01u dw={"-tol_m1/2-m1_dw/2"})
+R1 a b metal l=3u w=1u"#,
+    )?;
+    let r = crate::expr::scalar(&deck.elements()[0].args[0])?;
+    assert!((r - 100. * 2.98 / 1.04).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn sheet_resistor_per_side_offsets_validate_mode_and_effective_dimensions() {
+    for (field, diagnostic) in [("dl", "effective length"), ("dw", "effective width")] {
+        let src = format!(".options res2dw=1\n.model film R(rsh=1 {field}=1)\nR1 a 0 film l=2 w=2");
+        let err = elaborate(&src).err().unwrap().to_string();
+        assert!(err.contains(diagnostic), "{err}");
+    }
+    let err = elaborate(".options res2dw=2\nR1 a 0 1")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("res2dw") && err.contains("0 or 1"), "{err}");
+}
+
+#[test]
+fn quoted_braced_expressions_reach_the_cli_parser_in_simple_decks() -> Result<()> {
+    let input = cards(
+        r#".param tol_m1=2 m1_dw=4 delta={"-tol_m1/2-m1_dw/2"}
+R1 a 0 { "10 + delta" }"#,
+    );
+    let deck = Template::new(&input, 0)?
+        .elaborate(0, &mut BTreeSet::new())?
+        .0;
+    for deck in [deck, parse_spice_cards(&input)?] {
+        assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 7.);
     }
     Ok(())
 }

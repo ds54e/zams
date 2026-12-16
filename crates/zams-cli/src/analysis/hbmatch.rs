@@ -108,7 +108,7 @@ impl Grid {
 }
 
 fn distortion(y: Complex64, carrier: Complex64) -> Option<f64> {
-    (y.abs() > 0. && carrier.abs() > 0.).then(|| 20. * (y.abs().log10() - carrier.abs().log10()))
+    hb::hd_dbc(y.abs(), carrier.abs())
 }
 
 pub(super) fn report(
@@ -189,19 +189,30 @@ pub(super) fn report(
     };
     for p in points {
         let [[rr, ri], [ir, ii]] = p.covariance;
-        let polar = p.polar.map_or_else(
-            || [table.missing(); 3].join(","),
-            |v| format!("{},{},{}", v.magnitude, v.db, v.phase_deg),
-        );
-        let number =
-            |x: Option<f64>| x.map_or_else(|| table.missing().to_owned(), |v| v.to_string());
-        let hd = number(p.hd_dbc);
-        let sigma = number(p.sigma_dbc);
-        for (draw, s) in draws.labels.iter().zip(p.sensitivities) {
-            table.row(&format!(
-                "{probe},{},{},{draw},{},{},{},{},{rr},{ri},{ir},{ii},{},{},{},{polar},{hd},{sigma}",
-                p.harmonic, p.frequency_hz, p.output.re, p.output.im, s.re, s.im, p.sigma_re, p.sigma_im, p.rms
-            ));
+        let polar = screening::polar(p.polar);
+        let hz = table.screening_fields([Some(p.frequency_hz)]);
+        let rows = draws.labels.iter().zip(p.sensitivities);
+        for (draw, s) in table.contributors(rows, |(_, s)| s.abs()) {
+            table.screening_row(
+                format_args!("{probe},{},{hz},{draw}", p.harmonic),
+                [
+                    p.output.re,
+                    p.output.im,
+                    s.re,
+                    s.im,
+                    rr,
+                    ri,
+                    ir,
+                    ii,
+                    p.sigma_re,
+                    p.sigma_im,
+                    p.rms,
+                ]
+                .into_iter()
+                .map(Some)
+                .chain(polar)
+                .chain([p.hd_dbc, p.sigma_dbc]),
+            );
         }
     }
     Ok(())

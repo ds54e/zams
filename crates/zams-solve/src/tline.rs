@@ -11,9 +11,9 @@ pub struct Tline {
     pub n1: Node,
     pub p2: Node,
     pub n2: Node,
-    /// Characteristic impedance in ohms.
+    /// Finite, positive characteristic impedance in ohms.
     pub z0: f64,
-    /// One-way propagation time in seconds.
+    /// Finite, positive one-way propagation time in seconds.
     pub td: f64,
 }
 
@@ -60,8 +60,15 @@ impl CircuitBuilder {
             z0,
             td,
         } = spec;
-        if !(z0.is_finite() && z0 > 0. && td.is_finite() && td > 0.) {
-            return Err(error("Tline requires finite positive Z0 and TD"));
+        if !z0.is_finite() || z0 <= 0. {
+            return Err(error(format!(
+                "TLINE-Z0 characteristic impedance must be finite and positive [Z0={z0:e}]"
+            )));
+        }
+        if !td.is_finite() || td <= 0. {
+            return Err(error(format!(
+                "TLINE-TD propagation delay must be finite and positive [TD={td:e}]"
+            )));
         }
         if [p1, n1, p2, n2]
             .iter()
@@ -584,6 +591,79 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::AmsError;
+
+    #[test]
+    fn invalid_line_parameters_fail_before_allocating_currents() {
+        let mut b = CircuitBuilder::new();
+        let line = Tline {
+            p1: b.node("near"),
+            n1: GROUND,
+            p2: b.node("far"),
+            n2: GROUND,
+            z0: 50.,
+            td: 1e-9,
+        };
+        let unknowns = b.init.len();
+        for v in [0., -0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (spec, key) in [
+                (Tline { z0: v, ..line }, "Z0"),
+                (Tline { td: v, ..line }, "TD"),
+            ] {
+                let err = b.tline(spec).unwrap_err();
+                assert!(
+                    matches!(&err, AmsError::ProtocolViolation(msg)
+                    if msg.starts_with(&format!("TLINE-{key} "))
+                        && msg.contains("finite and positive")
+                        && msg.contains(&format!("[{key}={v:e}]"))),
+                    "{err}"
+                );
+                assert_eq!(b.init.len(), unknowns);
+                assert!(b.tlines.is_empty());
+            }
+        }
+    }
+
+    fn assert_invalid_card(card: &str, reason: &str) {
+        let compact = crate::parse_netlist(card);
+        let spice = crate::parse_spice_str(&format!("line test\n{card}"), None)
+            .and_then(|deck| unsafe { deck.build_circuit() });
+        for result in [compact, spice] {
+            let err = result.expect_err("invalid line accepted");
+            assert!(
+                matches!(&err, AmsError::ProtocolViolation(msg) if msg.contains(reason)),
+                "{card}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_cards_identify_invalid_and_overflowed_delays_in_both_readers() {
+        for (args, reason) in [
+            ("Z0=0 TD=1n", "TLINE-Z0"),
+            ("Z0=50 TD=-1n", "TLINE-TD"),
+            ("Z0=50 TD=1e999", "td=1e999"),
+            ("Z0=50 NL=1e200 F=1e-200", "TLINE-TD"),
+        ] {
+            assert_invalid_card(&format!("Tbad a 0 b 0 {args}"), reason);
+        }
+    }
+
+    #[test]
+    fn mtl_cards_reject_invalid_parameters_in_both_readers() {
+        for (args, reason) in [
+            ("len=0", "RLGC-LENGTH"),
+            ("len=1 z0=0", "MTL-Z0"),
+            ("len=1 z0=-50", "MTL-Z0"),
+            ("len=1 l12=250n", "RLGC-DEFINITENESS L"),
+            ("len=1 c12=-120p", "RLGC-DEFINITENESS C"),
+        ] {
+            let card = format!(
+                "Obad (a 0 b 0 x 0 y 0) wire\n.model wire MTL({args} l11=250n l22=250n c11=100p c22=100p)"
+            );
+            assert_invalid_card(&card, reason);
+        }
+    }
 
     // The baseline takes the original locked push and full partition search.
     // Each serial history stays on one worker for the entire trace.
@@ -726,6 +806,27 @@ mod tests {
         h.breaks.read(|b| assert_eq!(b, [2.]));
         h.schedule(2_f64.next_up(), true);
         h.breaks.read(|b| assert_eq!(b, [2., 2_f64.next_up()]));
+    }
+
+    #[test]
+    fn adjacent_line_reflections_merge_only_when_the_first_is_smooth() -> Result<()> {
+        let mut c =
+            crate::parse_netlist("V1 src 0 1\nT1 src 0 a 0 Z0=50 TD=1\nT2 src 0 b 0 Z0=50 TD=1")?;
+        let first = 1_f64;
+        let second = first.next_up();
+        c.initialize_lines(true, &c.initial());
+        let histories = Arc::make_mut(&mut c.line_history);
+        histories[0].schedule(first, false);
+        histories[1].schedule(second, false);
+        assert_eq!(c.coincident_break_end(first, first), first);
+        assert_eq!(c.coincident_break_end(first, second), second);
+        Arc::make_mut(&mut c.line_history)[0]
+            .last
+            .as_mut()
+            .unwrap()
+            .right[0] = 1.;
+        assert_eq!(c.coincident_break_end(first, second), first);
+        Ok(())
     }
 
     #[test]

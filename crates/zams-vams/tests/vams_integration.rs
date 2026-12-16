@@ -2,6 +2,8 @@
 //! disciplines, connectrules/connectmodules, RC filter, SAR ADC, CP-PLL, Norton/Bidir,
 //! `ams.toml` round-trip, OpenVAF `.va` emission, and static lint diagnostics.
 
+#[path = "vams_integration/openvaf_roundtrip.rs"]
+mod openvaf_roundtrip;
 #[path = "../../zams-solve/tests/support/osdi_dir.rs"]
 mod osdi_dir;
 
@@ -825,28 +827,20 @@ fn openvaf_override_prefers_nonempty_zams_setting() {
     }
 }
 
-/// Tier 2 live `openvaf-r` round-trip proof:
-/// Compiles a Verilog-AMS behavioral module (RC network + `ddt()` capacitor + nonlinear branch)
-/// through `zams-vams` -> `AnalogIr::emit_openvaf_va()` -> live `openvaf-r` -> `.osdi`!
 #[test]
-#[ignore = "Tier 2: requires local openvaf-r binary"]
 fn live_openvaf_r_va_to_osdi_roundtrip() {
-    use std::process::Command;
-
-    let openvaf = openvaf_override(|key| std::env::var_os(key))
-        .unwrap_or_else(|| osdi_dir::osdi_dir().join("bin/openvaf-r"));
-    assert!(openvaf.is_absolute(), "expected an absolute compiler path");
-    assert!(
-        openvaf.exists(),
-        "openvaf-r binary not found at {}",
-        openvaf.display()
-    );
-
     let src = format!(
         r#"{STD_DISCIPLINES}
+module shunt #(parameter real resistance=1k)(inout electrical p, n);
+  analog I(p,n) <+ $param_given(resistance) * V(p,n) / resistance;
+endmodule
 module rc_nl_stage(inout electrical p, inout electrical n);
   parameter real R = 1k;
   parameter real C = 10p;
+  parameter integer copies = 2;
+  for (genvar i=0; i<copies; i++) begin : lane
+    shunt #(.resistance(R)) u(p,n);
+  end
   analog begin
     I(p, n) <+ V(p, n) / R;
     I(p, n) <+ C * ddt(V(p, n));
@@ -856,24 +850,83 @@ endmodule
 "#
     );
 
-    let out = compile_vams(&src, &ElaborateOptions::default()).expect("rc_nl_stage should compile");
-    let va_source = out.analog_ir.emit_openvaf_va();
+    let ir = compile_vams(&src, &Default::default()).unwrap().analog_ir;
+    assert_eq!(ir.nodes, ["p", "n"]);
+    assert_eq!(ir.elements.len(), 5);
+    let va = ir.emit_openvaf_va();
+    for lane in 0..2 {
+        let name = format!("rc$unl$ustage_lane$g{lane}_u");
+        assert_eq!(ir.params[&format!("{name}_resistance")], 1000.);
+        assert!(va.contains(&format!("branch (p, n) {name}_$b0;")), "{va}");
+    }
+    compile_osdi_if_available(&ir.module_name, &va);
+}
 
-    let tmp_dir = std::env::temp_dir().join(format!("zams_vams_openvaf_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-    let va_path = tmp_dir.join("rc_nl_stage.va");
-    let osdi_path = tmp_dir.join("rc_nl_stage.osdi");
-    std::fs::write(&va_path, &va_source).expect("write .va");
+#[test]
+fn live_openvaf_r_integer_helpers() {
+    let src = "module integer_ops(inout electrical p);
+        parameter integer N = -7, E = 3;
+        integer n;
+        analog begin
+            n = 2147483647;
+            n = n * (n * E);
+            I(p) <+ V(p) * n;
+            I(p) <+ V(p) * ((N ** E) / 2);
+            I(p) <+ V(p) * (N / E);
+            I(p) <+ V(p) * (N % E);
+            I(p) <+ V(p) * (-(n + E) - N);
+            I(p) <+ V(p) * (~(N ** E));
+            I(p) <+ V(p) * (1 << (2 ** 32));
+            I(p) <+ V(p) * (1 << (2 << E));
+            I(p) <+ V(p) * (N >> (2 ** E));
+            I(p) <+ V(p) * (N <<< (2 ** E));
+            I(p) <+ V(p) * (N >>> (2 ** E));
+            I(p) <+ V(p) * ((N >> E) << 1);
+            I(p) <+ V(p) * (~((N >> E) & (3 | (2 >> E))));
+            I(p) <+ V(p) * ((N >> E) ^ (2 ^~ (1 >> E)));
+        end endmodule";
+    let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+    assert_eq!(ir.variables["n"], zams_vams::NumericKind::Integer);
+    let va = ir.emit_openvaf_va();
+    assert!(va.contains("real n;"), "{va}");
+    assert!(
+        va.contains("n = integer$uops_$iint(integer$uops_$imul0(n, integer$uops_$imul1(n, E)));"),
+        "{va}"
+    );
+    compile_osdi_if_available(&ir.module_name, &va);
+}
 
-    let status = Command::new(&openvaf)
+// Call only after checking the IR. A missing PATH fallback is optional, but
+// an explicit compiler override or an installed compiler must work.
+fn compile_osdi_if_available(module: &str, va_source: &str) {
+    let configured = openvaf_override(|key| std::env::var_os(key)).or_else(|| {
+        let local = osdi_dir::osdi_dir().join("bin/openvaf-r");
+        local.is_file().then_some(local)
+    });
+    let openvaf = configured
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new("openvaf-r"));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zams_vams_openvaf_{module}_{}", std::process::id()));
+    std::fs::create_dir(&tmp_dir).expect("create temp dir");
+    let va_path = tmp_dir.join(format!("{module}.va"));
+    let osdi_path = tmp_dir.join(format!("{module}.osdi"));
+    std::fs::write(&va_path, va_source).expect("write .va");
+
+    let status = std::process::Command::new(openvaf)
         .arg(&va_path)
         .arg("-o")
         .arg(&osdi_path)
-        .output()
-        .expect("spawn openvaf-r");
+        .output();
 
     let osdi_len = std::fs::metadata(&osdi_path).map(|m| m.len()).unwrap_or(0);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::remove_dir_all(&tmp_dir).expect("remove OpenVAF temp dir");
+    if configured.is_none() && matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!("skipping OSDI compilation for {module}, openvaf-r is unavailable");
+        return;
+    }
+    let status = status.unwrap_or_else(|e| panic!("failed to run {}: {e}", openvaf.display()));
 
     assert!(
         status.status.success(),
@@ -935,11 +988,12 @@ fn event_constants_follow_instance_parameters_and_survive_emission() {
         AnalogElement::CrossEvent { dir: -1, .. }
     ));
     assert!(va.contains("localparam real top_u_DIR = (-SIGN);"), "{va}");
+    assert!(va.contains("branch (p) top_u_$b0;"), "{va}");
     assert!(
-        va.contains("@(cross(V(p), top_u_DIR, 2e-12, 2.5e-1))"),
+        va.contains("@(cross(V(top_u_$b0), top_u_DIR, 2e-12, 2.5e-1))"),
         "{va}"
     );
-    assert!(va.contains("@(above(V(p), 3e-12, 5e-1))"), "{va}");
+    assert!(va.contains("@(above(V(top_u_$b0), 3e-12, 5e-1))"), "{va}");
     for dir in ["2", "0.5", "V(p)", "1 / 0"] {
         let errors = compile_vams(&source.replace("-SIGN", dir), &opts).unwrap_err();
         assert!(
@@ -1031,9 +1085,16 @@ fn emitted_ground_access_preserves_orientation_through_hierarchy() {
     for bad in ["I(0", "V(0", ", 0)", "top_gnd", "top_GND"] {
         assert!(!va.contains(bad), "{va}");
     }
-    assert!(va.contains("I(a) <+ -((1e-3 * (-V(a))))"), "{va}");
-    assert!(va.contains("ddt((-V(a)))"), "{va}");
-    assert!(va.contains("V(a) <+ -(5e-1)"), "{va}");
+    assert!(va.contains("branch (a) top_u1_$b0;"), "{va}");
+    assert!(
+        va.contains("I(top_u1_$b0) <+ -((1e-3 * (-V(top_u1_$b0))))"),
+        "{va}"
+    );
+    assert!(
+        va.contains("I(top_u1_$b0) <+ (2e0 * ddt((-V(top_u1_$b0))))"),
+        "{va}"
+    );
+    assert!(va.contains("V(top_u1_$b0) <+ -(5e-1)"), "{va}");
 }
 
 #[test]
@@ -1062,7 +1123,8 @@ fn emitted_parameters_retain_overrides_and_local_dependencies() {
         "V(a) / r_load",
         "c * ddt(V(a))",
         "I(a) <+ g;",
-        "I(a) <+ top_u_x;",
+        "branch (a) top_u_$b0;",
+        "I(top_u_$b0) <+ top_u_x;",
     ] {
         assert!(va.contains(expected), "missing {expected} in {va}");
     }
@@ -1794,8 +1856,9 @@ fn emitted_operator_tolerances_resolve_natures_and_keep_parameter_references() {
         .unwrap()
         .analog_ir
         .emit_openvaf_va();
+    assert!(va.contains("branch (a) top_u_$b0;"), "{va}");
     assert!(
-        va.contains("ddt(V(a), 2e-12) + idt(V(a), 0, 0, top_u_tol)"),
+        va.contains("ddt(V(top_u_$b0), 2e-12) + idt(V(top_u_$b0), 0, 0, top_u_tol)"),
         "{va}"
     );
     for (expr, reason) in [

@@ -52,7 +52,9 @@ pub(crate) fn diagnostic(error: AmsError) -> Box<dyn std::error::Error> {
         // The native expression parser already knows the active declaration
         // and its source. Explain the bad token only after it selects that card.
         if let Some((context, token)) = message.rsplit_once("expression syntax: invalid number ") {
-            if let Err(reason) = zams_cli::numeric::parse_scale(token) {
+            if let Err(reason) = zams_cli::numeric::parse_scale(token)
+                .and_then(zams_cli::numeric::ParsedScale::unambiguous)
+            {
                 let context = context.trim_end_matches("AMS protocol violation: ");
                 return format!("{context}invalid number {token}: {reason}").into();
             }

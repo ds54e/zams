@@ -560,3 +560,36 @@ B1 x 0 I=1p*v(x)*v(x)
     close(rows[2].at(4), 50e-12);
     close(rows[2].at(6), 50.);
 }
+
+#[test]
+fn weak_fundamental_rejects_aliased_triangle_replays() {
+    // Three equal triangles have no H1, but their high harmonics alias
+    // into H1 on every power-of-two sampling grid.
+    let deck = Deck::new(
+        "aliased-h1",
+        "three triangles
+V1 a 0 SIN(0 100n 1)
+V2 out a PWL(0 0 .16666666666666666 1 .3333333333333333 0 .5 1 .6666666666666666 0 .8333333333333334 1 1 0)
+.tran .01 1 0 .0001
+.four 1 v(out)",
+    );
+    for cmd in ["four", "fft"] {
+        let report = deck
+            .run(cmd, &["--harmonics", "3", "--format", "json"])
+            .unwrap();
+        let table = json::parse(&report);
+        let h1 = &table["rows"].array()[1];
+        close(h1.at(4), 1e-7);
+        close(h1.at(5), -90.);
+    }
+    let run = |workers| {
+        deck.run("sim", &["--json-out", "-", "--threads", workers])
+            .unwrap()
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("20"));
+    let table = json::parse(&serial);
+    let h1 = &table["four"].array()[0]["harmonics"].array()[1];
+    close(h1["amplitude"].number(), 1e-7);
+    close(h1["phase_deg"].number(), -90.);
+}

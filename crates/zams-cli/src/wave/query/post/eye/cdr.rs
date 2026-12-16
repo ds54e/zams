@@ -251,7 +251,11 @@ impl Timing {
             return;
         };
         let elapsed = c.elapsed(track.last, ui);
+        let mut ambiguous = false;
         if std::mem::take(&mut track.first_interval) {
+            // A phase adjustment cannot recover an unknown coast count.
+            let raw = elapsed / track.period;
+            ambiguous = ambiguous_cycles(raw, raw.round());
             // The first crossing can be on an extreme of the jitter. If
             // centering between it and the nominal phase changes the nearest
             // cycle, use the nominal edge to disambiguate this first interval.
@@ -263,7 +267,7 @@ impl Timing {
         let predicted = (elapsed + track.post) / track.period;
         let m = predicted.round();
         // A cycle count must be unique throughout the holdover tolerance.
-        let ambiguous = ambiguous_cycles(predicted, m);
+        ambiguous |= ambiguous_cycles(predicted, m);
         let offset = ((c.edge - track.last.edge) as f64 - m) + (c.tie - track.last.tie) / ui;
         let error = (-m).mul_add(track.period - 1., offset) + track.post;
         // Check for phase wrap relative to the center of the observed jitter.
@@ -404,6 +408,51 @@ impl Timing {
 mod tests {
     use super::super::super::tests::four_way;
     use super::*;
+
+    #[test]
+    fn first_interval_ambiguity_survives_nominal_phase_compensation() {
+        for lock in [0, 8] {
+            let flags = Flags::from([
+                ("--cdr".into(), "pll".into()),
+                ("--cdr-lock-ui".into(), lock.to_string()),
+                ("--target-ber".into(), "1e-6".into()),
+            ]);
+            let mut timing = Timing::new(&flags, 1., 0.).unwrap().unwrap();
+            let mut eye = Eye::new(Clock::new(1., 0.), 0.);
+            let pll = timing.pll.unwrap();
+            timing.advance(
+                pll,
+                &mut eye,
+                Fold {
+                    edge: 0,
+                    tie: -0.25,
+                },
+            );
+            timing.pending.center(-0.5);
+            // Raw 10.5 UIs would become an apparently unique 10.25.
+            timing.advance(
+                pll,
+                &mut eye,
+                Fold {
+                    edge: 10,
+                    tie: 0.25,
+                },
+            );
+            let track = timing.track.as_ref().unwrap();
+            assert!(track.first_interval);
+            assert_eq!(track.last.edge, 10);
+            assert_eq!(timing.losses, u64::from(lock == 0));
+            assert_eq!(timing.segments, if lock == 0 { 2 } else { 0 });
+            assert_eq!(
+                (timing.intervals, timing.bits, timing.transitions),
+                (0, 0, 0)
+            );
+            assert_eq!(eye.arrivals, 0);
+            assert!(timing.ties.is_empty());
+            assert_eq!(timing.pending.low, f64::NEG_INFINITY);
+            assert_eq!(eye.opening.low, f64::NEG_INFINITY);
+        }
+    }
 
     #[test]
     fn holdover_matches_baseline_at_rounding_boundaries() {

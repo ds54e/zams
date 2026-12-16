@@ -13,8 +13,9 @@ type Recording = Reader<File>;
 type Flags = BTreeMap<String, String>;
 const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
   slice  FILE [--probe A,B] [--out FILE]           Write the selected rows as CSV
-  query  FILE --probe A,B [--out FILE]             Read named signals as CSV, requiring samples
-  diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N]
+  query  FILE --probe A,B [--format csv|json] [--out FILE]
+                                                   Read named signals, requiring samples
+  diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
                                                    Compare corresponding samples
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings
   eye    FILE --probe P[,N] --ui SEC [--phase SEC] [--threshold V] [--no-prune]
@@ -42,7 +43,13 @@ Recovery and target-BER analysis require at least 64 qualifying transitions.
 Height is measured half a UI after the edge. Width and jitter are in seconds, height in volts.
 The default threshold is mid-swing for one probe and zero for a differential pair.
 Use --wave-in FILE and --other FILE in place of positional input files.
-Output defaults to stdout. Diff requires equal time grids and defaults to zero tolerance.";
+Output defaults to stdout. Diff requires equal time grids and defaults to zero tolerance.
+Diff defaults to compact CSV. Select --format to include crossing counts, maximum absolute
+crossing time shift (--cross defaults to 0) and maximum one-sided FFT amplitude change.
+Crossings must match in order and direction within each run. FFT uses sample order and
+requires a power of two samples (2 to 2^24) per nonempty run. Unavailable metrics are
+blank in CSV and null in JSON. Query JSON contains columns and rows, with null for
+nonfinite samples.";
 
 pub(super) fn column(r: &Recording, name: &str) -> Result<usize> {
     if name == "time_s" {
@@ -145,7 +152,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         .next()
         .ok_or("missing wave command (see wave --help)")?;
     run_command(&command, args).map_err(|err| {
-        if !matches!(command.as_str(), "eye" | "fft" | "query") {
+        if !matches!(command.as_str(), "eye" | "fft" | "query" | "diff") {
             return err;
         }
         if err
@@ -179,8 +186,9 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         "four" => allowed.extend(["--fundamental", "--harmonics", "--no-prune"]),
         "fft" => allowed.push("--sample-rate"),
         "soa" => allowed.extend(["--limit", "--no-prune"]),
-        "diff" => allowed.extend(["--other", "--atol", "--rtol"]),
-        "slice" | "query" => allowed.push("--out"),
+        "diff" => allowed.extend(["--other", "--atol", "--rtol", "--format", "--cross"]),
+        "query" => allowed.extend(["--out", "--format"]),
+        "slice" => allowed.push("--out"),
         "export" => allowed.extend(["--format", "--out", "--events", "--min-pulse-ps"]),
         "find" => allowed.push("--cross"),
         "-h" | "--help" => {
@@ -204,6 +212,16 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         return Ok(());
     };
     let get = |flag| flags.get(flag).ok_or_else(|| format!("missing {flag}"));
+    if matches!(command, "diff" | "query") {
+        if let Some(format) = flags.get("--format") {
+            if !matches!(format.as_str(), "csv" | "json") {
+                return Err(format!("--format requires csv or json, got {format:?}").into());
+            }
+        }
+    }
+    let comparison = (command == "diff")
+        .then(|| diff::Options::parse(&flags))
+        .transpose()?;
     let path = Path::new(get("--wave-in")?);
     let window = Window {
         start: flags
@@ -237,7 +255,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         r.crossings(col, rows, level, |row, time, rising| {
             writeln!(out, "{row},{time},{}", if rising { "rise" } else { "fall" })
         })?;
-    } else {
+    } else if let Some(options) = comparison {
         let mut other = Reader::open(File::open(get("--other")?)?)?;
         if r.run_count() != other.run_count() {
             return Err("waveform run counts differ".into());
@@ -247,7 +265,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         } else {
             0..r.run_count()
         };
-        diff::compare(&mut out, &mut r, &mut other, runs, &window, &flags)?;
+        diff::compare(&mut out, &mut r, &mut other, runs, &window, options)?;
     }
     out.flush()?;
     Ok(())
@@ -262,6 +280,7 @@ fn export(
     command: &str,
     path: &Path,
 ) -> Result<()> {
+    let json = flags.get("--format").is_some_and(|f| f == "json");
     let events = flags.get("--events").map(Path::new);
     let is_vcd = flags.get("--format").is_some_and(|f| f == "vcd");
     let is_fst = flags.get("--format").is_some_and(|f| f == "fst");
@@ -324,7 +343,10 @@ fn export(
                 (window.start, window.end),
             );
         }
-        let mut buffer = RowBuffer::default();
+        let mut buffer = RowBuffer {
+            json,
+            ..RowBuffer::default()
+        };
         for run in runs.clone() {
             let (rows, raw_bytes) = if let Some(variables) = &variables {
                 let (rows, bytes) = raw_header(w, variables, r, window, run)?;
@@ -335,17 +357,31 @@ fn export(
                     return Err("empty waveform window".into());
                 }
                 if run == runs.start {
+                    if json {
+                        write!(w, "{{{}\"columns\":[", crate::JSON_V1_PREFIX)?;
+                    }
                     for (i, &col) in cols.iter().enumerate() {
                         if i > 0 {
                             w.write_all(b",")?;
                         }
-                        csv_field(w, &r.labels()[col])?;
+                        if json {
+                            w.write_all(crate::quoted(&r.labels()[col]).as_bytes())?;
+                        } else {
+                            csv_field(w, &r.labels()[col])?;
+                        }
                     }
-                    writeln!(w)?;
+                    if json {
+                        w.write_all(b"],\"rows\":[")?;
+                    } else {
+                        writeln!(w)?;
+                    }
                 }
                 (rows, None)
             };
             write_rows(w, r, &cols, rows, raw_bytes, &mut buffer)?;
+        }
+        if json {
+            writeln!(w, "]}}")?;
         }
         w.flush()?;
         Ok(())
@@ -566,6 +602,7 @@ fn raw_header(
 
 #[derive(Default)]
 struct RowBuffer {
+    json: bool,
     bytes: Vec<u8>,
     batch: Vec<Vec<f64>>,
     previous: Vec<Range<usize>>,
@@ -617,7 +654,23 @@ fn write_rows(
             for &col in cols {
                 scratch.batch.push(r.samples(col, row..end)?);
             }
-            write_csv_batch(w, scratch)?;
+            if scratch.json {
+                for i in 0..(end - row) as usize {
+                    if row != range.start || i != 0 {
+                        w.write_all(b",")?;
+                    }
+                    w.write_all(b"[")?;
+                    for (j, values) in scratch.batch.iter().enumerate() {
+                        if j > 0 {
+                            w.write_all(b",")?;
+                        }
+                        write!(w, "{}", JsonNumber(values[i]))?;
+                    }
+                    w.write_all(b"]")?;
+                }
+            } else {
+                write_csv_batch(w, scratch)?;
+            }
         }
         row = end;
     }
@@ -627,11 +680,33 @@ fn write_rows(
     Ok(())
 }
 
+struct JsonNumber(f64);
+
+impl JsonNumber {
+    fn optional(value: Option<f64>) -> Self {
+        Self(value.unwrap_or(f64::NAN))
+    }
+}
+
+impl std::fmt::Display for JsonNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.0.is_finite() {
+            f.write_str("null")
+        } else if self.0.to_bits() == (-0.0_f64).to_bits() {
+            // JSON consumers commonly parse -0 as an integer and lose its sign.
+            f.write_str("-0.0")
+        } else {
+            self.0.fmt(f)
+        }
+    }
+}
+
 fn write_csv_batch(w: &mut dyn Write, scratch: &mut RowBuffer) -> io::Result<()> {
     let RowBuffer {
         bytes: buffer,
         batch,
         previous,
+        ..
     } = scratch;
     // Leave room for one final field, even a subnormal in decimal notation.
     buffer.reserve(WRITE_BUFFER_BYTES + 512);
@@ -684,6 +759,198 @@ mod tests {
         let error = run(args).unwrap_err().to_string();
         assert!(error.starts_with(&format!("[wave {command}] ")), "{error}");
         assert!(error.contains(reason), "{flags:?}: {error}");
+    }
+
+    #[test]
+    fn diff_tolerances_are_strict_and_located_before_file_access() -> Result<()> {
+        for flag in ["--atol", "--rtol"] {
+            let reject = |args: &[&str]| {
+                let error = run(["diff", "missing-left", "missing-right"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .map(str::to_owned)
+                    .collect())
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.starts_with("[wave diff] ") && error.contains(flag),
+                    "{error}"
+                );
+                assert_eq!(error.lines().count(), 1);
+                error
+            };
+            for bad in [
+                "-1n", "-1e-999", "NaN", "inf", "1e308k", "1e+", "1.2.3", "1Megjunk", "1mAv",
+                "1milV", "1kHz2", "1\n2", "  ", ".5A", "1e-3a",
+            ] {
+                let error = reject(&[flag, bad]);
+                assert!(error.contains(&format!("{bad:?}")), "{error}");
+                if bad.starts_with('-') {
+                    assert!(error.contains("nonnegative"), "{error}");
+                }
+                if matches!(bad, ".5A" | "1e-3a") {
+                    for hint in ["ambiguous", "1e-18", "1amp"] {
+                        assert!(error.contains(hint), "{error}");
+                    }
+                }
+            }
+            for args in [
+                &[flag][..],
+                &[flag, ""],
+                &[flag, "--probe", "a"],
+                &[flag, "1", flag, "2"],
+            ] {
+                reject(args);
+            }
+            for (literal, expected) in [
+                ("-0.0", -0.0_f64),
+                ("1e-18", 1e-18),
+                ("1mA", 0.001),
+                ("1amp", 1.),
+                ("+1e310m", 1e307),
+            ] {
+                let flags = Flags::from([(flag.to_owned(), literal.to_owned())]);
+                assert_eq!(diff::tolerance(&flags, flag)?.to_bits(), expected.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    fn diff_output(left: &Path, right: &Path, flags: &Flags) -> Result<(String, bool)> {
+        let mut a = Reader::open(File::open(left)?)?;
+        let mut b = Reader::open(File::open(right)?)?;
+        let mut out = Vec::new();
+        let runs = 0..a.run_count();
+        let result = diff::compare(
+            &mut out,
+            &mut a,
+            &mut b,
+            runs,
+            &Window {
+                start: None,
+                end: None,
+            },
+            diff::Options::parse(flags)?,
+        );
+        if let Err(e) = &result {
+            assert_eq!(e.to_string(), "waveform difference exceeds tolerance");
+        }
+        Ok((String::from_utf8(out)?, result.is_ok()))
+    }
+
+    #[test]
+    fn diff_json_and_csv_metrics_are_exact_across_worker_counts() -> Result<()> {
+        let dir = Scratch::new()?;
+        let a = dir.0.join("left");
+        let b = dir.0.join("right");
+        let labels = ["time_s", "v(a,b)", "flat\"line"].map(String::from);
+        for (path, gain) in [(&a, 1.), (&b, 2.)] {
+            let mut writer = zams_cli::xwf2::Writer::new(File::create(path)?, &labels)?;
+            for (i, value) in [-0., 1., 0., -1.].into_iter().enumerate() {
+                writer.row(&[i as f64, gain * value, -0.])?;
+            }
+            writer.finish()?;
+        }
+        let check = || {
+            let mut flags = Flags::from([
+                ("--format".into(), "json".into()),
+                ("--cross".into(), "500m".into()),
+            ]);
+            let (json, ok) = diff_output(&a, &b, &flags).unwrap();
+            assert!(!ok);
+            assert_eq!(json, concat!(
+                "{\"schema_version\":1,\"atol\":0,\"rtol\":0,\"cross\":0.5,\"probes\":[",
+                "{\"probe\":\"v(a,b)\",\"samples\":4,\"mismatches\":2,\"max_abs\":1,",
+                "\"rms\":0.7071067811865476,\"time_s\":1,\"crossings_left\":2,\"crossings_right\":2,",
+                "\"crossing_delta_s\":0.25,\"spectral_delta\":1},",
+                "{\"probe\":\"flat\\\"line\",\"samples\":4,\"mismatches\":0,\"max_abs\":0,\"rms\":0,",
+                "\"time_s\":null,\"crossings_left\":0,\"crossings_right\":0,",
+                "\"crossing_delta_s\":null,\"spectral_delta\":0}]}\n"));
+            flags.insert("--format".into(), "csv".into());
+            flags.insert("--rtol".into(), "0.5".into());
+            let (csv, ok) = diff_output(&a, &b, &flags).unwrap();
+            assert!(ok);
+            assert_eq!(csv, concat!(
+                "probe,samples,mismatches,max_abs,rms,time_s,crossings_left,crossings_right,crossing_delta_s,spectral_delta\n",
+                "\"v(a,b)\",4,0,1,0.7071067811865476,1,2,2,0.25,1\n",
+                "\"flat\"\"line\",4,0,0,0,,0,0,,0\n"));
+        };
+        for workers in [1, 20] {
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(check);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diff_keeps_crossings_and_spectra_within_runs_and_preserves_peak_time_sign() -> Result<()> {
+        let dir = Scratch::new()?;
+        let a = dir.0.join("left");
+        let b = dir.0.join("right");
+        let labels = ["time_s", "x"].map(String::from);
+        for (path, value) in [(&a, 1.), (&b, 1_f64.next_up())] {
+            let mut writer = zams_cli::xwf2::Writer::new(File::create(path)?, &labels)?;
+            for v in [-1., value] {
+                writer.start_run();
+                writer.row(&[-0., v])?;
+                writer.row(&[1., v])?;
+            }
+            writer.finish()?;
+        }
+        let flags = Flags::from([("--format".into(), "json".into())]);
+        let (json, ok) = diff_output(&a, &b, &flags)?;
+        assert!(!ok);
+        let ulp = f64::EPSILON;
+        let rms = ulp * 0.5_f64.sqrt();
+        assert!(json.ends_with(&format!(
+            "\"samples\":4,\"mismatches\":2,\"max_abs\":{ulp},\"rms\":{rms},\"time_s\":-0.0,\
+             \"crossings_left\":0,\"crossings_right\":0,\"crossing_delta_s\":null,\"spectral_delta\":{ulp}}}]}}\n"
+        )), "{json}");
+        Ok(())
+    }
+
+    #[test]
+    fn diff_unmatched_edges_and_nonfinite_samples_keep_reports_parseable() -> Result<()> {
+        let left = recording(&[-1., 1., 1., -1.])?;
+        let right = recording(&[1., -1., -1., f64::INFINITY])?;
+        let a = left.0.join("wave");
+        let b = right.0.join("wave");
+        let mut flags = Flags::from([("--format".into(), "json".into())]);
+        let (json, ok) = diff_output(&a, &b, &flags)?;
+        assert!(!ok);
+        assert!(json.ends_with(concat!(
+            "\"max_abs\":null,\"rms\":null,\"time_s\":3,\"crossings_left\":2,\"crossings_right\":1,",
+            "\"crossing_delta_s\":null,\"spectral_delta\":null}]}\n")), "{json}");
+        flags.insert("--format".into(), "csv".into());
+        assert!(diff_output(&a, &b, &flags)?
+            .0
+            .ends_with("v(out),4,4,inf,inf,3,2,1,,\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn query_json_and_csv_preserve_signed_zero_and_one_ulp() -> Result<()> {
+        let dir = recording(&[-0., 0., 1_f64.next_up(), f64::NAN])?;
+        let path = dir.0.join("wave");
+        for (format, expected) in [
+            ("csv", "time_s,v(out)\n0,-0\n1,0\n2,1.0000000000000002\n3,NaN\n"),
+            ("json", "{\"schema_version\":1,\"columns\":[\"time_s\",\"v(out)\"],\"rows\":[[0,-0.0],[1,0],[2,1.0000000000000002],[3,null]]}\n"),
+        ] {
+            let dest = dir.0.join(format);
+            run(vec!["query".into(), path.display().to_string(), "--probe".into(), "V(OUT),v(out)".into(),
+                "--format".into(), format.into(), "--out".into(), dest.display().to_string()])?;
+            assert_eq!(fs::read_to_string(dest)?, expected);
+        }
+        rejects(
+            &dir,
+            "query",
+            &["--probe", "v(out)", "--format", "raw"],
+            "--format",
+        );
+        Ok(())
     }
 
     const COMMANDS: [(&str, &[&str]); 3] = [

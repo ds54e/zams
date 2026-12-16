@@ -1,13 +1,13 @@
 //! File-backed waveforms. One numeric buffer per selected file and dialect
 //! lives for the entire plan. The solver owns its copy at circuit build time.
-use crate::{cards::split, expr::scalar, front::tokens, Result};
+use crate::{cards::split, expr::scalar, front::comma_fields, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
 use zams_solve::{SourceLine, SpiceLine};
 
@@ -27,8 +27,9 @@ pub(crate) fn scaled(mut points: Points, m: f64) -> Result<Points> {
 
 #[derive(Default)]
 pub(crate) struct Files {
-    data: Mutex<BTreeMap<(PathBuf, bool), Points>>,
-    sources: BTreeMap<(Arc<Path>, usize), PathBuf>,
+    data: RwLock<BTreeMap<(PathBuf, bool), Points>>,
+    // Prebound cards can read immutable waveform data directly on every die.
+    sources: BTreeMap<(Arc<Path>, usize), Points>,
 }
 impl Files {
     pub fn load(
@@ -52,7 +53,11 @@ impl Files {
 
     fn read(&self, path: &Path, spectre: bool) -> Result<Points> {
         let key = (path.to_owned(), spectre);
-        let mut data = self.data.lock().unwrap();
+        if let Some(points) = self.data.read().unwrap().get(&key) {
+            return Ok(points.clone());
+        }
+        // Only a first encounter with a deferred file needs exclusive access.
+        let mut data = self.data.write().unwrap();
         if let Some(points) = data.get(&key) {
             return Ok(points.clone());
         }
@@ -117,7 +122,7 @@ impl Files {
     pub fn is_empty(&self) -> bool {
         self.sources.is_empty()
     }
-    fn path(&self, line: &SpiceLine) -> Option<&PathBuf> {
+    fn points(&self, line: &SpiceLine) -> Option<&Points> {
         let loc = line.source.as_ref()?;
         self.sources.get(&(loc.file.clone(), loc.line))
     }
@@ -125,9 +130,9 @@ impl Files {
         &self,
         line: &SpiceLine,
         inputs: &mut BTreeSet<PathBuf>,
-    ) -> Result<Option<(String, Points)>> {
-        if let Some(path) = self.path(line) {
-            return Ok(Some((line.text.clone(), self.read(path, false)?)));
+    ) -> Result<Option<(SpiceLine, Points)>> {
+        if let Some(points) = self.points(line) {
+            return Ok(Some((line.clone(), points.clone())));
         }
         let Some((path, text)) = Self::file_card(line)? else {
             return Ok(None);
@@ -137,7 +142,13 @@ impl Files {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let points = self.read(&path, false)?;
         inputs.insert(path);
-        Ok(Some((text, points)))
+        Ok(Some((
+            SpiceLine {
+                text,
+                source: line.source.clone(),
+            },
+            points,
+        )))
     }
     /// Keep the source name, terminals and DC/AC fields available for hierarchy
     /// and parasitic pin binding. Associate the samples with the physical card.
@@ -148,9 +159,9 @@ impl Files {
         let loc = line.source.as_ref().ok_or("missing PWL origin")?;
         let key = (loc.file.clone(), loc.line);
         let path = path.canonicalize().unwrap_or(path);
-        self.read(&path, false)?;
-        inputs.insert(path.clone());
-        self.sources.insert(key, path);
+        let points = self.read(&path, false)?;
+        inputs.insert(path);
+        self.sources.insert(key, points);
         line.text = text;
         Ok(())
     }
@@ -165,7 +176,12 @@ impl Files {
         {
             return Ok(None);
         }
-        let fields = tokens(args)?;
+        let mut fields = comma_fields(args)?;
+        // Only the terminal pair may be unpacked. Keep grouped DC/AC
+        // expressions and the PWL argument list intact.
+        if let Some(&pins) = fields.first().filter(|s| s.starts_with('(')) {
+            fields.splice(..1, crate::front::terminal_fields(pins));
+        }
         let Some(i) = fields.iter().position(|s| {
             s.eq_ignore_ascii_case("pwl")
                 || s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("pwl("))
@@ -177,7 +193,7 @@ impl Files {
         let grouped = attached.or(separate);
         let group;
         let rest = if let Some(s) = grouped {
-            group = tokens(
+            group = comma_fields(
                 s.strip_prefix('(')
                     .and_then(|s| s.strip_suffix(')'))
                     .ok_or("invalid PWL group")?,
@@ -214,11 +230,7 @@ impl Files {
         )))
     }
     pub fn render_reference(&self, line: &SpiceLine) -> Result<String> {
-        if let Some(path) = self.path(line) {
-            let cache = self.data.lock().unwrap();
-            let Some(points) = cache.get(&(path.clone(), false)) else {
-                return Ok(format!("{} PWL FILE=\"{}\"", line.text, path.display()));
-            };
+        if let Some(points) = self.points(line) {
             Self::inline(&line.text, points)
         } else {
             Ok(line.text.clone())

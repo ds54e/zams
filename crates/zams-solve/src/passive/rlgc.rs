@@ -44,7 +44,7 @@ impl DjordjevicSarkar {
                 "expected finite dielectric corners 0 < f_low < f_high",
             ));
         }
-        validate_matrix(&self.delta_c, m, false)
+        validate_matrix("delta_c", &self.delta_c, m, false)
     }
 
     fn dispersion(&self, f: f64) -> C {
@@ -75,27 +75,60 @@ impl DjordjevicSarkar {
     }
 }
 
-fn validate_matrix(a: &[f64], m: usize, strict: bool) -> Result<()> {
-    if a.len() != m * m || a.iter().any(|v| !v.is_finite()) {
-        return Err(error("invalid RLGC matrix dimensions or coefficient"));
+fn validate_matrix(name: &str, a: &[f64], m: usize, strict: bool) -> Result<()> {
+    if a.len() != m * m {
+        return Err(error(format!(
+            "RLGC-SHAPE {name} matrix must be {m}x{m} [entries={}]",
+            a.len()
+        )));
     }
+    // Use one-based conductor indices, as on MTL model cards.
+    if let Some(k) = a.iter().position(|v| !v.is_finite()) {
+        return Err(error(format!(
+            "RLGC-COEFFICIENT {name} matrix must be finite [{name}{}{}={:e}]",
+            k / m + 1,
+            k % m + 1,
+            a[k]
+        )));
+    }
+    let requirement = if strict {
+        "positive definite"
+    } else {
+        "positive semidefinite"
+    };
     let mut coupled = false;
     for i in 0..m {
         let d = a[i * m + i];
+        let row = i + 1;
         if d < 0. || (strict && d == 0.) {
-            return Err(error("invalid RLGC diagonal"));
+            return Err(error(format!(
+                "RLGC-DEFINITENESS {name} matrix must be {requirement} [{name}{row}{row}={d:e}]"
+            )));
         }
         for j in 0..i {
-            if a[i * m + j] != a[j * m + i] {
-                return Err(error("expected symmetric RLGC matrices"));
+            let (lower, upper) = (a[i * m + j], a[j * m + i]);
+            if lower != upper {
+                let col = j + 1;
+                return Err(error(format!(
+                    "RLGC-SYMMETRY {name} matrix must be symmetric [{name}{row}{col}={lower:e}, {name}{col}{row}={upper:e}]"
+                )));
             }
-            coupled |= a[i * m + j] != 0.;
+            coupled |= lower != 0.;
         }
     }
     if coupled && !minors::definite(a, m, strict) {
-        return Err(error(
-            "expected positive definite L,C and positive semidefinite loss matrices",
-        ));
+        return Err(error(format!(
+            "RLGC-DEFINITENESS {name} matrix must be {requirement} [conductors={m}]"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_reference(z0: f64) -> Result<()> {
+    if !z0.is_finite() || z0 <= 0. {
+        return Err(error(format!(
+            "RLGC-Z0 reference impedance must be finite and positive [Z0={z0:e}]"
+        )));
     }
     Ok(())
 }
@@ -118,23 +151,25 @@ impl RlgcLine {
             .find(|m| m * m == self.r.len())
             .ok_or_else(|| error("expected one to four RLGC conductors"))?;
         if !self.length.is_finite() || self.length <= 0. {
-            return Err(error("RLGC length must be finite and positive"));
+            return Err(error(format!(
+                "RLGC-LENGTH line length must be finite and positive [length={:e}]",
+                self.length
+            )));
         }
-        for (a, strict) in [
-            (&self.r, false),
-            (&self.l, true),
-            (&self.g, false),
-            (&self.c, true),
-        ]
-        .into_iter()
-        .chain(self.rs.iter().chain(&self.gd).map(|a| (a, false)))
-        {
-            validate_matrix(a, m, strict)?;
+        validate_matrix("R", &self.r, m, false)?;
+        validate_matrix("L", &self.l, m, true)?;
+        validate_matrix("G", &self.g, m, false)?;
+        validate_matrix("C", &self.c, m, true)?;
+        if let Some(rs) = &self.rs {
+            validate_matrix("Rs", rs, m, false)?;
+        }
+        if let Some(gd) = &self.gd {
+            validate_matrix("Gd", gd, m, false)?;
         }
         Ok(m)
     }
 
-    fn scalar_impedance_delay(&self) -> (f64, f64) {
+    fn scalar_impedance_delay(&self) -> Result<(f64, f64)> {
         // Neither L*C nor L/C need be representable. Apply a large length
         // to the smaller root first, and a small length to the larger one.
         let l = self.l[0].sqrt();
@@ -144,7 +179,18 @@ impl RlgcLine {
         } else {
             (self.length * l.max(c)) * l.min(c)
         };
-        (l / c, td)
+        let z0 = l / c;
+        if !z0.is_finite() || z0 <= 0. {
+            return Err(error(format!(
+                "RLGC-Z0 derived characteristic impedance must be finite and positive [Z0={z0:e}]"
+            )));
+        }
+        if !td.is_finite() || td <= 0. {
+            return Err(error(format!(
+                "RLGC-TD derived propagation delay must be finite and positive [TD={td:e}]"
+            )));
+        }
+        Ok((z0, td))
     }
 
     /// Realize a transient line at native modal impedances. Each scalar
@@ -162,7 +208,7 @@ impl RlgcLine {
     }
 
     fn automatic_scalar(&self, ds: Option<&DjordjevicSarkar>) -> Result<RlgcModel> {
-        let (z0, td) = self.scalar_impedance_delay();
+        let (z0, td) = self.scalar_impedance_delay()?;
         let band = 2. / td;
         let mut hz: Vec<_> = (0..=96).map(|k| band * (f64::from(k) / 96.)).collect();
         if self.rs.as_ref().is_some_and(|v| v[0] > 0.) {
@@ -206,8 +252,9 @@ impl RlgcLine {
         z0: f64,
         ds: Option<&DjordjevicSarkar>,
     ) -> Result<Vec<C>> {
-        if !hz.is_finite() || !z0.is_finite() || z0 <= 0. {
-            return Err(error("invalid RLGC frequency or reference impedance"));
+        validate_reference(z0)?;
+        if !hz.is_finite() {
+            return Err(error("invalid RLGC frequency"));
         }
         let negative = hz < 0.;
         let hz = hz.abs();
@@ -670,7 +717,7 @@ impl PassiveModel {
                 .flatten()
                 .all(|&v| v == 0.)
         {
-            let (z0, td) = p.line.scalar_impedance_delay();
+            let (z0, td) = p.line.scalar_impedance_delay()?;
             let Some(line) = Segmented::legacy(&p.line, z0, td, p.reference)? else {
                 return Ok(None);
             };
@@ -777,10 +824,7 @@ impl RlgcLine {
     }
 
     fn scalar_model(&self, reference: f64, hz: &[f64]) -> Result<Option<RlgcModel>> {
-        let (z0, td) = self.scalar_impedance_delay();
-        if !td.is_finite() || td <= 0. || !z0.is_finite() || z0 <= 0. {
-            return Err(error("unrepresentable RLGC impedance or delay"));
-        }
+        let (z0, td) = self.scalar_impedance_delay()?;
         if self.rs.iter().chain(&self.gd).flatten().any(|&v| v != 0.) {
             return Ok(None);
         }
@@ -822,18 +866,17 @@ impl RlgcLine {
 
     fn synthesize(&self, z0: f64, hz: &[f64], orders: RangeInclusive<usize>) -> Result<RlgcModel> {
         let m = self.validate()?;
-        if !z0.is_finite()
-            || z0 <= 0.
-            || hz.len() < 2
+        validate_reference(z0)?;
+        if hz.len() < 2
             || hz[0] != 0.
             || hz.iter().any(|f| !f.is_finite())
             || hz.windows(2).any(|p| p[1] <= p[0])
         {
-            return Err(error("invalid RLGC reference impedance or synthesis grid"));
+            return Err(error("invalid RLGC synthesis grid"));
         }
         if m > 1 {
             return ModalLine::synthesize(self, None, m, |mode, _| {
-                let (_, td) = mode.scalar_impedance_delay();
+                let (_, td) = mode.scalar_impedance_delay()?;
                 if hz.windows(2).any(|p| (p[1] - p[0]) * td >= 0.5) {
                     return Err(error("frequency grid does not resolve RLGC flight times"));
                 }
@@ -869,13 +912,10 @@ impl RlgcLine {
         let dispersive = ds.is_some_and(|d| d.delta_c[0] != 0.)
             || self.rs.iter().chain(&self.gd).any(|v| v[0] != 0.);
         let (native, td) = if dispersive {
-            self.scalar_impedance_delay()
+            self.scalar_impedance_delay()?
         } else {
             (z0, 0.)
         };
-        if dispersive && !(td > 0. && td.is_finite() && native > 0. && native.is_finite()) {
-            return Err(error("unrepresentable RLGC impedance or delay"));
-        }
         // Fit at native impedance so the rational core need not approximate
         // the repeated round trips caused by a reference mismatch.
         let n = 2;
@@ -1044,6 +1084,92 @@ mod tests {
         }
     }
 
+    fn assert_invalid_line(line: &RlgcLine, reason: &str) {
+        let err = line.transient_model(None).unwrap_err();
+        assert!(
+            matches!(&err, crate::api::AmsError::ProtocolViolation(msg)
+            if msg.contains(reason)),
+            "{err}"
+        );
+        // A rejected physical line must also fail the MTL frequency fallback.
+        assert_eq!(
+            PassiveModel::from_rlgc_frequency(line, 50., None).unwrap_err(),
+            err
+        );
+    }
+
+    #[test]
+    fn invalid_length_and_reference_impedance() {
+        for v in [0., -0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut line = RlgcLine::single(v, 0., 1., 0., 1.);
+            assert_invalid_line(&line, &format!("[length={v:e}]"));
+            line.length = 1.;
+            let err = line.scattering(0., v).unwrap_err();
+            assert!(
+                matches!(&err, crate::api::AmsError::ProtocolViolation(msg)
+                if msg.contains(&format!("[Z0={v:e}]"))),
+                "{err}"
+            );
+            assert_eq!(
+                PassiveModel::from_rlgc(&line, v, &[0., 1.], 0).unwrap_err(),
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn unrepresentable_impedance_or_delay_fails_before_band_selection() {
+        for (length, l, c, reason) in [
+            (f64::MAX, 4., 1., "RLGC-TD"),
+            (f64::from_bits(1), 0.25, 0.25, "RLGC-TD"),
+            (1., f64::MAX, f64::from_bits(1), "RLGC-Z0"),
+        ] {
+            let line = RlgcLine::single(length, 0., l, 0., c);
+            let err = line.transient_model(None).unwrap_err();
+            assert!(
+                matches!(&err, crate::api::AmsError::ProtocolViolation(msg)
+                if msg.starts_with(reason)),
+                "{err}"
+            );
+            assert_eq!(
+                PassiveModel::from_rlgc(&line, 50., &[0., 1.], 0).unwrap_err(),
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn coupled_storage_matrices_must_be_symmetric_and_positive_definite() {
+        for name in ["L", "C"] {
+            let check = |matrix: Vec<f64>, reason: &str| {
+                let mut line = three_conductors();
+                if name == "L" {
+                    line.l = matrix;
+                } else {
+                    line.c = matrix;
+                }
+                assert_invalid_line(&line, reason);
+            };
+            let mut matrix = three_conductors().l;
+            matrix[1] = 0.25;
+            check(matrix, &format!("{name} matrix must be symmetric"));
+
+            // All 2x2 principal minors are positive. The full determinant
+            // vanishes at -1/2 and goes negative below it.
+            for k in [-0.5, -0.75] {
+                check(
+                    vec![1., k, k, k, 1., k, k, k, 1.],
+                    &format!("{name} matrix must be positive definite"),
+                );
+            }
+            for d in [0., -1., f64::NAN, f64::INFINITY] {
+                let mut matrix = three_conductors().l;
+                matrix[4] = d;
+                check(matrix, &format!("[{name}22={d:e}]"));
+            }
+        }
+    }
+
     #[test]
     fn independent_blocks_preserve_weak_attenuation_and_bosma_noise() -> Result<()> {
         let mut line = three_conductors();
@@ -1116,7 +1242,7 @@ mod tests {
     #[test]
     fn sections_adapt_to_the_grid_and_report_the_bragg_frequency() -> Result<()> {
         let line = RlgcLine::single(1., 10., 250e-9, 0., 100e-12);
-        let (reference, td) = line.scalar_impedance_delay();
+        let (reference, td) = line.scalar_impedance_delay()?;
         let mut bragg_frequencies = vec![];
         for cycles in [2., 48.] {
             let grid: Vec<_> = (0..=96)

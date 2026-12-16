@@ -1,6 +1,7 @@
 //! Expand file-relative SPICE includes and selected library sections.
 mod control;
-use crate::Result;
+pub(crate) mod disk;
+use crate::{front::bins, Result};
 pub(crate) use control::{ControlBlock, ControlState};
 use std::{
     borrow::Cow,
@@ -61,8 +62,7 @@ pub struct Cards {
     pub lines: Vec<SpiceLine>,
     pub(crate) mixed_functions: bool,
     pub(crate) control: ControlState,
-    pub(crate) control_blocks: Vec<std::ops::Range<usize>>,
-    pub control_runs: Vec<Vec<SpiceLine>>,
+    pub(crate) control_sites: BTreeSet<IncludeSite>,
     pub has_control_output: bool,
     pub inputs: BTreeSet<PathBuf>,
     // A deferred directive may select a file already loaded at the top level.
@@ -71,43 +71,61 @@ pub struct Cards {
     pub(crate) include_paths: Option<IncludePaths>,
 }
 
-// A control measurement reads the most recent transient plot. Keep ordinary
-// dot cards and non-transient commands common to every run.
-pub(crate) fn take_control_runs<T>(
-    lines: &mut Vec<T>,
-    blocks: &[std::ops::Range<usize>],
-    text: impl Fn(&T) -> &str,
-) -> Vec<Vec<T>> {
-    let count = blocks
-        .iter()
-        .flat_map(|range| &lines[range.clone()])
-        .filter(|l| split(text(l)).0 == ".tran")
-        .count();
-    if count < 2 {
-        return Vec::new();
+pub(crate) const RUN: &str = ".control run";
+
+pub(crate) struct ControlRun {
+    deck_analysis: bool,
+    pub indices: Vec<usize>,
+}
+
+impl ControlRun {
+    pub fn has_output(&self) -> bool {
+        self.indices.len() > 1
     }
-    let mut runs = Vec::with_capacity(count);
-    // Count across the whole deck, including separate control blocks.
-    // Leave single-plot decks in their original lexical order.
-    let mut indices = blocks.iter().cloned().flatten().peekable();
-    for (i, line) in std::mem::take(lines).into_iter().enumerate() {
-        if indices.next_if_eq(&i).is_none() {
-            lines.push(line);
-            continue;
-        }
-        let (cmd, args) = split(text(&line));
-        if cmd == ".tran" {
-            runs.push(vec![line]);
+}
+
+// Index occurrences within a lexical section. Even a single plot stays at
+// its original position, and a repeated include can contribute several plots.
+pub(crate) fn take_control_runs<'a>(
+    commands: impl Iterator<Item = (usize, &'a str)>,
+) -> Vec<ControlRun> {
+    let mut runs = Vec::new();
+    for (index, text) in commands {
+        let (cmd, args) = split(text);
+        if cmd == ".tran" || text == RUN {
+            runs.push(ControlRun {
+                deck_analysis: text == RUN,
+                indices: vec![index],
+            });
         } else if let Some(run) = runs.last_mut().filter(|_| {
             cmd == ".four"
                 || matches!(cmd, ".meas" | ".measure") && split(args).0.eq_ignore_ascii_case("tran")
         }) {
-            run.push(line);
-        } else {
-            lines.push(line);
+            run.indices.push(index);
         }
     }
     runs
+}
+
+// A bare run uses the deck's transient window. An explicit tran supplies
+// its own, including its own startup mode. Ordinary output cards are shared.
+pub(crate) fn control_mask<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    runs: &[ControlRun],
+    plot: usize,
+) -> Vec<bool> {
+    let mut keep: Vec<_> = lines
+        .map(|line| runs[plot].deck_analysis || !split(line).0.eq_ignore_ascii_case(".tran"))
+        .collect();
+    for (i, run) in runs.iter().enumerate() {
+        for &index in &run.indices {
+            keep[index] = i == plot;
+        }
+        if run.deck_analysis {
+            keep[run.indices[0]] = false;
+        }
+    }
+    keep
 }
 
 fn file_arg(s: &str) -> Result<(&str, &str)> {
@@ -205,6 +223,21 @@ pub fn split(s: &str) -> (&str, &str) {
     s.split_once(char::is_whitespace)
         .map(|(a, b)| (a, b.trim_start()))
         .unwrap_or((s, ""))
+}
+
+// Consume one positional operand. Only separators at the boundary belong
+// to the prefix, so commas in the remaining expression stay intact.
+pub(crate) fn positional(s: &str) -> (&str, &str) {
+    let separator = |c: char| c.is_whitespace() || c == ',';
+    let s = s.trim_start_matches(separator);
+    let (field, rest) = s.split_at(s.find(separator).unwrap_or(s.len()));
+    (field, rest.trim_start_matches(separator))
+}
+
+pub(crate) fn positional_pair(s: &str) -> (&str, &str, &str) {
+    let (p, rest) = positional(s);
+    let (n, tail) = positional(rest);
+    (p, n, tail)
 }
 
 pub(crate) fn lowercase(s: &str) -> Cow<'_, str> {
@@ -391,7 +424,11 @@ pub(crate) fn take_scalar_option<'a>(
     let Some((before, value, after)) = scalar_option(text, key)? else {
         return Ok((text.into(), None));
     };
-    let remaining = match (before.trim_end(), after.trim_start()) {
+    let separator = |c: char| c.is_whitespace() || c == ',';
+    let remaining = match (
+        before.trim_end_matches(separator),
+        after.trim_start_matches(separator),
+    ) {
         ("", rest) | (rest, "") => rest.into(),
         (left, right) => format!("{left} {right}").into(),
     };
@@ -406,7 +443,7 @@ pub(crate) fn scalar_option<'a>(
     if !text.contains('=') {
         return Ok(None);
     }
-    let fields = crate::front::tokens(text)?;
+    let fields = crate::front::comma_fields(text)?;
     let mut assignments = fields
         .windows(2)
         .enumerate()
@@ -559,7 +596,7 @@ fn spice_function_header(path: &Path, cache: &mut CardCache) -> Option<usize> {
         // and mixed-language syntax to the mixed reader.
         let mut parsed = ParsedCards::default();
         parsed
-            .parse(path, src.lines().enumerate().skip(index + 1), None)
+            .parse(path, src, src.lines().enumerate().skip(index + 1), None)
             .ok()?;
         let mut cards = Cards::default();
         cards
@@ -615,8 +652,8 @@ impl Cards {
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(include, &mut stack, cache)?;
         for line in &mut cards.lines {
-            // A deferred include is selected inside a guard or a cell, after
-            // the invocation's cases and axes have already been scheduled.
+            // Only the top-level deck may declare cases and explicit steps.
+            // The grid planner checks selected .temp lists separately.
             let cmd = split(&line.text).0;
             if cmd.eq_ignore_ascii_case(".alter") || cmd.eq_ignore_ascii_case(".step") {
                 return Err(crate::front::located(
@@ -667,15 +704,16 @@ impl Cards {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let mut cache = CardCache::default();
         cards.read_root(&path, &mut cache)?;
-        if cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
-            cards.preloaded = cache;
+        if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
+            cache = CardCache {
+                bins: cache.bins,
+                ..Default::default()
+            };
         }
-        if analysis == Some("tran") && !cards.control_blocks.is_empty() {
-            cards.control_runs =
-                take_control_runs(&mut cards.lines, &cards.control_blocks, |l| &l.text);
-            cards.has_control_output = cards.control_runs.iter().any(|run| run.len() > 1);
-        }
-        if cards.control.present && !cards.has_deferred_cards() {
+        cards.preloaded = cache;
+        // Even one explicit control tran overrides ordinary windows. Keep
+        // its markers until guards, includes and .alter sections are known.
+        if cards.control.present && analysis != Some("tran") && !cards.has_deferred_cards() {
             cards.lines.retain(|l| split(&l.text).0 != ".control");
         }
         for line in &mut cards.lines {
@@ -684,7 +722,7 @@ impl Cards {
         }
         if cards.spectre.is_empty() && cards.rows.is_none() {
             let spice_analysis = analysis.map(|k| match k {
-                "dcmatch" => "dc",
+                "sens" | "dcmatch" => "dc",
                 "acmatch" => "ac",
                 "hbmatch" => "hb",
                 _ => k,
@@ -701,10 +739,11 @@ impl Cards {
         Ok(cards)
     }
     pub fn has_spice_draws(&self) -> bool {
-        self.lines.iter().any(|line| {
-            let (cmd, args) = split(&line.text);
-            is_include(cmd) || crate::front::statistical_expression(args)
-        })
+        self.preloaded.bins.values().any(|b| b.random)
+            || self.lines.iter().any(|line| {
+                let (cmd, args) = split(&line.text);
+                is_include(cmd) || crate::front::statistical_expression(args)
+            })
     }
     pub fn has_deferred_cards(&self) -> bool {
         // The native parser collects globals from every definition and
@@ -752,13 +791,19 @@ impl Cards {
         }
         stack.push(include.target.clone());
         self.inputs.insert(path.clone());
+        // Cache each selected tree once, including nested eager sections.
+        // Always re-read and hash its source before consulting disk.
+        let publish = stack.len() == 2 && !cache.sections.contains_key(&include.target) && {
+            cache.source(path)?;
+            cache.restore(&include.target).is_none()
+        };
         let parsed = if let Some(parsed) = cache.sections.get(&include.target) {
             parsed.clone()
         } else {
             let src = cache.source(path)?;
             let mut parsed = ParsedCards::default();
             let selection = include.section.map(|name| (name, origin));
-            if let Err(error) = parsed.parse(path, src.lines().enumerate(), selection) {
+            if let Err(error) = parsed.parse(path, src, src.lines().enumerate(), selection) {
                 // An earlier include can fail before this file's syntax error.
                 self.append(&parsed, stack, cache)?;
                 return Err(error);
@@ -769,7 +814,18 @@ impl Cards {
                 .insert(include.target.clone(), parsed.clone());
             parsed
         };
+        if include.section.is_none() && !parsed.has_content() {
+            if let Some(name) = &parsed.first_section {
+                return Err(format!(
+                    "{origin}: {} contains only named .lib sections, select a section with .lib \"{}\" {name}",
+                    path.display(), path.display()
+                ).into());
+            }
+        }
         self.append(&parsed, stack, cache)?;
+        if publish {
+            cache.publish(&include.target);
+        }
         stack.pop();
         Ok(())
     }
@@ -780,6 +836,10 @@ impl Cards {
         stack: &mut Vec<IncludeTarget>,
         cache: &mut CardCache,
     ) -> Result<()> {
+        if !parsed.bins.is_empty() {
+            Arc::make_mut(&mut cache.bins)
+                .extend(parsed.bins.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         let mut start = 0;
         for (end, action) in &parsed.actions {
             self.lines.extend_from_slice(&parsed.lines[start..*end]);
@@ -800,11 +860,7 @@ impl Cards {
                     } else {
                         self.control.accept(block)?;
                     }
-                    let start = self.lines.len();
-                    block.append(&mut self.lines);
-                    if self.analysis.as_deref() == Some("tran") {
-                        self.control_blocks.push(start..self.lines.len());
-                    }
+                    block.append(&mut self.lines, &mut self.control_sites);
                 }
             }
         }
@@ -825,8 +881,9 @@ impl Cards {
         }
         self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         let mut parsed = ParsedCards::default();
-        let result = parsed.parse(path, lines, None);
+        let result = parsed.parse(path, src, lines, None);
         if parsed.actions.is_empty() {
+            cache.bins = Arc::new(parsed.bins);
             self.lines = parsed.lines;
         } else {
             self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
@@ -865,18 +922,23 @@ impl<'a> Include<'a> {
 // current stack preserves cycle traces, depth limits and deferred origins.
 #[derive(Clone, Default)]
 pub(crate) struct CardCache {
+    disk: disk::Disk,
+    pub(crate) bins: Arc<bins::Index>,
     sources: BTreeMap<PathBuf, Arc<String>>,
     sections: BTreeMap<IncludeTarget, Arc<ParsedCards>>,
 }
 
 impl CardCache {
-    fn source(&mut self, path: &Path) -> Result<&str> {
+    fn source(&mut self, path: &Path) -> Result<&Arc<String>> {
         let entry = self.sources.entry(path.to_owned());
         Ok(match entry {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 // Some foundry libraries use Latin-1 in their comments.
                 let mut bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                self.disk
+                    .hashes
+                    .insert(path.to_owned(), crate::compile::digest(&bytes[..])?);
                 if bytes.starts_with(b"\xef\xbb\xbf") {
                     bytes.drain(..3);
                 }
@@ -890,6 +952,8 @@ impl CardCache {
 
 #[derive(Default)]
 struct ParsedCards {
+    first_section: Option<String>,
+    bins: bins::Index,
     lines: Vec<SpiceLine>,
     actions: Vec<(usize, Action)>,
 }
@@ -901,6 +965,16 @@ enum Action {
 }
 
 impl ParsedCards {
+    // For an unselected file these are exactly the effective unsectioned
+    // cards. Includes and control commands can contribute without a line.
+    fn has_content(&self) -> bool {
+        !self.lines.is_empty()
+            || self.actions.iter().any(|(_, action)| match action {
+                Action::Control(block, _) => !block.cards.is_empty(),
+                Action::Include(..) | Action::Deferred(_) => true,
+            })
+    }
+
     fn record(&mut self, action: Action) {
         self.actions.push((self.lines.len(), action));
     }
@@ -908,9 +982,11 @@ impl ParsedCards {
     fn parse<'a>(
         &mut self,
         path: &Path,
-        mut lines: impl Iterator<Item = (usize, &'a str)>,
+        src: &Arc<String>,
+        lines: impl Iterator<Item = (usize, &'a str)>,
         selection: Option<(&str, &SourceLine)>,
     ) -> Result<()> {
+        let mut lines = lines.peekable();
         let file: Arc<Path> = path.into();
         let section = selection.map(|(name, _)| name);
         let mut active = None;
@@ -978,6 +1054,7 @@ impl ParsedCards {
                             .into());
                         }
                     }
+                    self.first_section.get_or_insert_with(|| name.to_owned());
                     active = Some((name, origin));
                     previous = None;
                     continue;
@@ -1047,6 +1124,26 @@ impl ParsedCards {
                 }
                 ".endc" => {
                     return Err(format!("{}:{}: invalid {raw}", path.display(), i + 1).into())
+                }
+                ".model" if bins::base(split(args).0).is_some() => {
+                    // Keep a contiguous physical span, including any comments
+                    // between continuations. Retain the folded payload only on demand.
+                    let offset = |s: &str| s.as_ptr() as usize - src.as_ptr() as usize;
+                    let start = offset(raw);
+                    let mut end = start + raw.len();
+                    while let Some((_, next)) = lines.next_if(|(_, next)| {
+                        next.trim_start().starts_with(['*', '+'])
+                            || physical_card(next, Some(raw)).is_empty()
+                    }) {
+                        if next.trim_start().starts_with('+') {
+                            end = offset(next) + next.len();
+                        }
+                    }
+                    let (line, indexed) = bins::Card::index(src, start..end, source());
+                    if let Some(entry) = indexed {
+                        self.bins.insert((file.clone(), i + 1), entry);
+                    }
+                    self.lines.push(line);
                 }
                 _ if cmd.eq_ignore_ascii_case("pre_osdi") => self.lines.push(card(format!(
                     "pre_osdi {}",

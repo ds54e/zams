@@ -102,6 +102,8 @@ impl Circuit {
         let mut arenas = std::mem::take(&mut native.pool.lock().unwrap().devices);
         Self::worker_arenas(&mut self.core, edited, &mut arenas)?;
         native.replace_dc_arenas(&self.core, arenas);
+        w.condense = None;
+        w.full_direct_solved = false;
         w.constant_devices = None;
         // Keep only pattern-based LU analysis. Iteration zero always factors
         // the new values with fresh pivots.
@@ -138,6 +140,24 @@ impl Circuit {
         )))
     }
 
+    pub(crate) fn snapshot_replay(&self, promoted: [bool; 2]) -> Self {
+        // A speculative solve can promote a small nonlinear system even if
+        // both paths currently use dense LU. Keep that decision local while
+        // retaining the original topology and native arena for rollback.
+        if (self.core.g.dim() <= DENSE_MAX && self.traits().nonlinear())
+            || promoted != self.dense_promoted()
+        {
+            let replay = Self {
+                workspace: self.fresh_workspace(),
+                ..self.clone()
+            };
+            replay.set_osdi_workers(self.workspace.lock().unwrap().workers);
+            replay
+        } else {
+            self.clone()
+        }
+    }
+
     pub(crate) fn replay_circuit(&self) -> Result<Self> {
         if self.stateful() {
             // Stateful OSDI snapshots are bound to their originating arena.
@@ -157,6 +177,11 @@ impl Circuit {
         // A failed trial or a restored snapshot can change G, kC and the
         // matching. Keep the compact schedule for the frozen normal matrix,
         // but force a complete numeric load before it can solve again.
+        w.stage_tangent = None;
+        w.full_direct_solved = false;
+        if let Some(state) = &mut w.condense {
+            state.reset();
+        }
         if let Some(cached) = &mut w.sparse[0] {
             let factor = cached.factorization.sparse_numeric().unwrap();
             if cached.frozen_pattern && factor.is_compact() {
@@ -174,8 +199,28 @@ impl Circuit {
         }
     }
 
+    pub(crate) fn dense_promoted(&self) -> [bool; 2] {
+        self.workspace.lock().unwrap().dense_promoted
+    }
+
+    pub(crate) fn set_dense_promoted(&self, flags: [bool; 2]) {
+        let mut w = self.workspace.lock().unwrap();
+        w.dense_promoted = flags;
+        if flags[0] {
+            w.full_direct_solved = false;
+            w.condense = None;
+        }
+        // Rebuild promoted patterns independently of the destination's pivot history.
+        for (cache, promoted) in w.sparse.iter_mut().zip(flags) {
+            if promoted {
+                *cache = None;
+            }
+        }
+    }
+
     pub(crate) fn prepare_branch(&self, osdi_workers: usize) {
         let mut w = self.workspace.lock().unwrap();
+        w.stage_tangent = None;
         w.workers = osdi_workers.max(1);
         if let Some(native) = &mut w.native {
             native.discard_trial();

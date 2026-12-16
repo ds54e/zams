@@ -54,6 +54,19 @@ impl ScatterMap {
         flags: &[u8],
     ) -> Result<Self> {
         let n = m.nodes.len();
+        if term.len() > m.terminals {
+            return Err(OsdiError::InvalidNodeIndex {
+                index: term.len(),
+                count: m.terminals,
+            });
+        }
+        if flags.len() != m.pairs.len() {
+            return Err(OsdiError::LayoutMismatch(format!(
+                "{} collapse flags for {} pairs",
+                flags.len(),
+                m.pairs.len()
+            )));
+        }
         let mut parent: Vec<_> = (0..=n).collect();
         let mut external = vec![None; n + 1];
         external[n] = Some(GROUND);
@@ -76,25 +89,57 @@ impl ScatterMap {
         }
         let mut pairs = Vec::new();
         for (p, &flag) in m.pairs.iter().zip(flags) {
+            let (left, right) = p.collapse_indices(n)?;
             if flag == 0 {
                 continue;
             }
-            let a = root(&mut parent, p.node_1 as usize);
-            let b = root(
-                &mut parent,
-                if p.node_2 == GROUND {
-                    n
-                } else {
-                    p.node_2 as usize
-                },
-            );
-            // A collapse hint cannot short two distinct circuit terminals.
-            if external[a].is_some() && external[b].is_some() && external[a] != external[b] {
+            let a = root(&mut parent, left);
+            let b = root(&mut parent, right);
+            // Only the circuit can merge distinct external nets. Ignoring an
+            // ideal short here would leave an open circuit. Check the roots
+            // because earlier collapses may have connected internal nodes.
+            if let (Some(left), Some(right)) = (external[a], external[b])
+                && left != right
+            {
+                // With self-heating disabled, models such as BSIM-BULK
+                // ground an optional temperature port. Keep an explicitly
+                // wired thermal port when the other end is the ABI sentinel.
+                if p.node_2 == GROUND
+                    && (p.node_1 as usize) < term.len()
+                    && m.node_class[p.node_1 as usize] == SlotClass::Thermal
+                {
+                    continue;
+                }
+                let node = |id: u32| {
+                    if id == GROUND {
+                        "ground".into()
+                    } else {
+                        id.to_string()
+                    }
+                };
+                return Err(OsdiError::UnsupportedFeature(format!(
+                    "{}: terminal collapse ({}, {}) would short distinct circuit nodes {} and {}",
+                    m.name,
+                    p.node_1,
+                    node(p.node_2),
+                    node(left),
+                    node(right)
+                )));
+            }
+            // Report every accepted request in ABI order, including ties,
+            // self-pairs and repeats. Only distinct roots need a union.
+            pairs.push((p.node_1, p.node_2));
+            if a == b {
                 continue;
             }
-            parent[a] = b;
-            external[b] = external[b].or(external[a]);
-            pairs.push((p.node_1, p.node_2))
+            // Keep a wired pin or ground as the root. For two unwired
+            // components the lowest descriptor index wins in either order.
+            let priority = |r: usize| (external[r].is_none(), r);
+            if priority(a) < priority(b) {
+                parent[b] = a;
+            } else {
+                parent[a] = b;
+            }
         }
         let mut local_to_external = Vec::with_capacity(n);
         let mut slot_class: Vec<SlotClass> = Vec::with_capacity(n);
@@ -104,6 +149,7 @@ impl ScatterMap {
         let mut terminal_columns = Vec::with_capacity(term.len());
         let mut charge_columns = vec![false; n];
         let mut next = first_internal;
+        // Assign slots on first descriptor encounter, independent of union order.
         for (i, &class) in m.node_class.iter().enumerate() {
             let r = root(&mut parent, i);
             if external[r] == Some(GROUND) {
@@ -159,9 +205,11 @@ impl ScatterMap {
                 charge_entries.push(i);
             }
         }
-        charge_entries.sort_by_key(|&i| {
+        // An explicit descriptor tie-break keeps the reduction order
+        // even with the allocation-free unstable sort.
+        charge_entries.sort_unstable_by_key(|&i| {
             let (row, col) = jacobian[i];
-            (col, row)
+            (col, row, i)
         });
         Ok(Self {
             terminals: term.to_vec(),
@@ -178,6 +226,15 @@ impl ScatterMap {
             node_mapping,
             pairs,
         })
+    }
+
+    /// Descriptor indices with both a live row and a live column, in
+    /// loader order. Tied pins can contribute several times to one slot.
+    pub fn active_jacobian_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.jacobian
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &(r, c))| (r != GROUND && c != GROUND).then_some(k))
     }
 
     pub fn external_node(&self, descriptor_node: usize) -> Result<u32> {
@@ -210,6 +267,128 @@ mod tests {
     fn mos() -> &'static Arc<OsdiLibrary> {
         static LIB: OnceLock<Arc<OsdiLibrary>> = OnceLock::new();
         LIB.get_or_init(|| fixture("mos4"))
+    }
+
+    // Only the Rust scatter builder sees these synthetic descriptors.
+    fn collapse_pairs<const N: usize>(pairs: [(u32, u32); N]) -> Vec<OsdiNodePair> {
+        pairs
+            .map(|(node_1, node_2)| OsdiNodePair { node_1, node_2 })
+            .to_vec()
+    }
+
+    #[test]
+    fn self_collapses_preserve_slots_and_charge_rows() {
+        let mut lib = Arc::into_inner(fixture("mos4")).unwrap();
+        let m = &mut lib.models[0];
+        m.pairs = collapse_pairs([(0, 0), (4, 4)]);
+        let pins = [9, 2, GROUND, 2];
+        let baseline = ScatterMap::build(m, &pins, 10, &[0, 0]).unwrap();
+        let map = ScatterMap::build(m, &pins, 10, &[1, 1]).unwrap();
+        assert_eq!(map.pairs, [(0, 0), (4, 4)]);
+        assert_eq!(map.node_mapping, [0, 1, GROUND, 1, 2]);
+        assert_eq!(map.local_to_external, [9, 2, 10]);
+        assert_eq!(map.jacobian, baseline.jacobian);
+        assert_eq!(map.charge_entries, baseline.charge_entries);
+    }
+
+    #[test]
+    fn identical_pairs_have_independent_flags_and_one_merge() {
+        let mut lib = Arc::into_inner(fixture("mos4")).unwrap();
+        let m = &mut lib.models[0];
+        m.pairs = collapse_pairs([(0, 4); 2]);
+        let pins = [8, GROUND, GROUND, GROUND];
+        for bits in [[1, 0], [0, 1], [1, 1]] {
+            let map = ScatterMap::build(m, &pins, 10, &bits).unwrap();
+            assert_eq!(map.collapse_bits, bits);
+            assert_eq!(map.pairs, vec![(0, 4); (bits[0] + bits[1]) as usize]);
+            assert_eq!(map.node_mapping, [0, GROUND, GROUND, GROUND, 0]);
+            assert_eq!(map.local_to_external, [8]);
+            assert_eq!(map.terminal_columns, [0]);
+            assert_eq!(map.charge_entries, [0, 4, 20, 24, 5, 9, 10, 14, 15, 19]);
+        }
+    }
+
+    #[test]
+    fn invalid_collapse_inputs_return_errors_before_indexing() {
+        let mut lib = Arc::into_inner(fixture("mos4")).unwrap();
+        let m = &mut lib.models[0];
+        assert!(matches!(
+            ScatterMap::build(m, &[0; 5], 10, &[1]),
+            Err(OsdiError::InvalidNodeIndex { index: 5, count: 4 })
+        ));
+        for bits in [&[][..], &[1, 1]] {
+            assert!(matches!(
+                ScatterMap::build(m, &[], 10, bits),
+                Err(OsdiError::LayoutMismatch(_))
+            ));
+        }
+        // Index 5 is the private ground slot, never a valid descriptor ID.
+        for pair in [(0, 5), (5, 5), (GROUND, 0), (0, 6)] {
+            m.pairs = collapse_pairs([pair]);
+            for flag in [0, 1] {
+                assert!(matches!(
+                    ScatterMap::build(m, &[], 10, &[flag]),
+                    Err(OsdiError::InvalidNodeIndex { count: 5, .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn grounding_all_terminals_retains_charge_only_in_live_columns() {
+        let mut lib = Arc::into_inner(fixture("mos4")).unwrap();
+        let m = &mut lib.models[0];
+        m.pairs = collapse_pairs([(0, GROUND), (1, GROUND), (2, GROUND), (3, GROUND), (2, 4)]);
+        // Ground through collapse alone, then repeat with already grounded pins.
+        for pins in [&[][..], &[GROUND; 4]] {
+            let map = ScatterMap::build(m, pins, 7, &[1, 1, 1, 1, 0]).unwrap();
+            assert_eq!(map.node_mapping, [GROUND, GROUND, GROUND, GROUND, 0]);
+            assert_eq!(map.local_to_external, [7]);
+            assert!(map.terminal_columns.is_empty());
+            assert!(map.grounded_terminal);
+            assert!(map.active_jacobian_indices().eq([24]));
+            assert_eq!(map.charge_entries, [24, 4, 9, 14, 19]);
+            let mut jq = [0.; 25];
+            jq[24] = 1.;
+            jq[4] = -1.;
+            assert_eq!(crate::purity::conservation(&map, &jq, 0.), (true, 0.));
+            jq[19] = 1.;
+            assert_eq!(crate::purity::conservation(&map, &jq, 0.), (false, 1.));
+
+            let empty = ScatterMap::build(m, pins, GROUND, &[1; 5]).unwrap();
+            assert_eq!(empty.node_mapping, [GROUND; 5]);
+            assert!(empty.local_to_external.is_empty());
+            assert!(empty.terminal_columns.is_empty());
+            assert!(empty.grounded_terminal);
+            assert!(empty.active_jacobian_indices().next().is_none());
+            assert!(empty.charge_entries.is_empty());
+            assert_eq!(crate::purity::conservation(&empty, &jq, 0.), (true, 0.));
+        }
+    }
+
+    #[test]
+    fn multi_hop_collapses_preserve_electrical_rows_in_either_order() {
+        let mut lib = Arc::into_inner(fixture("domains")).unwrap();
+        let m = &mut lib.models[0];
+        // Join a pin, noise drive, flow and internal potential. Closing
+        // the cycle must not duplicate any of the electrical contributions.
+        for pairs in [
+            [(0, 5), (5, 4), (4, 3), (3, 0)],
+            [(4, 3), (5, 4), (0, 5), (3, 0)],
+        ] {
+            m.pairs = collapse_pairs(pairs);
+            for bits in [[1, 1, 1, 0], [1; 4]] {
+                let map = ScatterMap::build(m, &[13, 7, GROUND], 20, &bits).unwrap();
+                assert_eq!(map.node_mapping, [0, 1, GROUND, 0, 0, 0]);
+                assert_eq!(map.local_to_external, [13, 7]);
+                assert_eq!(map.slot_class, [Flow, Terminal]);
+                assert_eq!(map.terminal_columns, [0, 1]);
+                assert_eq!(
+                    map.charge_entries,
+                    [0, 3, 4, 5, 18, 21, 22, 23, 6, 9, 10, 11, 1, 19, 7]
+                );
+            }
+        }
     }
 
     #[test]
@@ -252,6 +431,8 @@ mod tests {
             // groups independently, retaining duplicate entries in ABI order.
             let jac: Vec<_> = slots.iter().flat_map(|&r| slots.map(|c| (r, c))).collect();
             assert_eq!(map.jacobian, jac);
+            let indices = (0..25).filter(|&k| slots[k / 5] != GROUND && slots[k % 5] != GROUND);
+            assert!(map.active_jacobian_indices().eq(indices));
             let active = 0..rows.len() as u32;
             let mut entries = Vec::new();
             for col in active.clone() {
@@ -285,15 +466,37 @@ mod tests {
     }
 
     #[test]
+    fn configured_terminal_short_requires_already_tied_nets() {
+        let mut lib = Arc::into_inner(fixture("domains")).unwrap();
+        let m = &mut lib.models[0];
+        m.pairs = collapse_pairs([(0, 1), (0, 3), (3, 1), (0, GROUND)]);
+        for pins in [[7, 9], [7, GROUND], [GROUND, 9]] {
+            for bits in [[1, 0, 0, 0], [0, 1, 1, 0]] {
+                assert!(matches!(
+                    ScatterMap::build(m, &pins, 10, &bits),
+                    Err(OsdiError::UnsupportedFeature(reason)) if reason.contains("terminal collapse")
+                ));
+            }
+            let map = ScatterMap::build(m, &pins, 10, &[0; 4]).unwrap();
+            assert_ne!(map.node_mapping[0], map.node_mapping[1]);
+        }
+        for id in [7, GROUND] {
+            let map = ScatterMap::build(m, &[id, id], 10, &[1, 1, 1, 0]).unwrap();
+            assert_eq!(map.external_node(3), Ok(id));
+        }
+        assert!(matches!(
+            ScatterMap::build(m, &[7], 10, &[0, 0, 0, 1]),
+            Err(OsdiError::UnsupportedFeature(_))
+        ));
+    }
+
+    #[test]
     fn mixed_slots_preserve_terminal_precedence_and_electrical_charge() {
-        let mut lib = fixture("domains");
-        let m = &mut Arc::get_mut(&mut lib).unwrap().models[0];
-        // Exercise additional collapse hints in the Rust builder only.
-        m.pairs = [(0, 2), (2, 1), (3, 4), (0, GROUND)]
-            .map(|(node_1, node_2)| OsdiNodePair { node_1, node_2 })
-            .to_vec();
+        let mut lib = Arc::into_inner(fixture("domains")).unwrap();
+        let m = &mut lib.models[0];
+        m.pairs = collapse_pairs([(0, 2), (3, 4), (2, GROUND)]);
         let pins = [GROUND - 1, GROUND, GROUND - 1];
-        let map = ScatterMap::build(m, &pins, 7, &[1; 4]).unwrap();
+        let map = ScatterMap::build(m, &pins, 7, &[1; 3]).unwrap();
         assert_eq!(map.pairs, [(0, 2), (3, 4)]);
         assert_eq!(map.node_mapping, [0, GROUND, 0, 1, 1, 2]);
         assert_eq!(map.local_to_external, [GROUND - 1, 7, 8]);

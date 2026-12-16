@@ -1,20 +1,29 @@
-use super::Network;
+use super::{underflowed, BranchId, Import, Network};
 use crate::{expr::scalar, output_path, parse_flags, Result, Scratch};
 use std::{
     borrow::Cow,
+    collections::HashMap,
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
 };
 use zams_solve::ticer::{reduce, Branch};
 
-const HELP: &str = "Usage: zams rc --netlist FILE.dspf|FILE.spef
+const HELP: &str = "Usage: zams rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
+Without --reduce, report node, resistor and capacitor counts.
+
   --reduce FILE.dspf  Write a port-preserving reduced extraction
   --ports A,B,...     Additional terminals to preserve (required for unannotated RC)
-  --fmax HZ           Band edge (default 1e9 Hz)
-  --rtol VALUE        Maximum relative port admittance error (default 0.01)
+  --fmax HZ           Positive band edge (default 1e9 Hz)
+  --rtol VALUE        Maximum row-relative port admittance error (>= 0, default 0.01)
   --threads N         Reduction workers, 1 through 20 (default 20)
-The four port checks run at fmax times 0.001, 0.01, 0.1 and 1.";
+
+Use --rtol 0 for exact structural reduction (mode=exact_structural).
+This mode merges parallel branches and eliminates internal nodes only when
+the measured relative error is zero at 0.001, 0.01, 0.1 and 1 times fmax.
+Positive tolerances (mode=ticer) allow up to --rtol error at each check.
+If no candidate passes, TICER keeps the original network with parallel
+branches merged. The summary includes the worst checked error (max_relative_error).";
 
 fn escape(name: &str) -> Cow<'_, str> {
     if !name.contains(['\\', '$', ';']) {
@@ -30,7 +39,218 @@ fn escape(name: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+// Group zero holds records preceding the first *|NET. Owner names are
+// metadata, so declaring a net alone never allocates an electrical unknown.
+#[derive(Default)]
+pub(super) struct Dspf {
+    groups: Vec<Net>,
+    indices: HashMap<String, usize>,
+    current: usize,
+    pub(super) records: usize,
+}
+
+#[derive(Default)]
+struct Net {
+    name: String,
+    capacitance: String,
+    annotations: Vec<Annotation>,
+    branches: Vec<BranchId>,
+}
+
+enum Annotation {
+    // Keep the declared spelling even if a late ground declaration maps
+    // the electrical endpoint to zero. Instance pins use the resolved node.
+    Port(u32, String),
+    Pin(usize, String),
+}
+
+impl Dspf {
+    pub(super) fn new() -> Self {
+        Self {
+            groups: vec![Net::default()],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn begin(&mut self, name: &str, capacitance: &str) {
+        if let Some(&index) = self.indices.get(name) {
+            self.current = index;
+            return;
+        }
+        self.current = self.groups.len();
+        self.indices.insert(name.into(), self.current);
+        self.groups.push(Net {
+            name: name.into(),
+            capacitance: capacitance.into(),
+            ..Net::default()
+        });
+        self.records += 1;
+    }
+
+    pub(super) fn port(&mut self, node: u32, fields: String) {
+        self.groups[self.current]
+            .annotations
+            .push(Annotation::Port(node, fields));
+        self.records += 1;
+    }
+
+    pub(super) fn pin(&mut self, index: usize, fields: String) {
+        self.groups[self.current]
+            .annotations
+            .push(Annotation::Pin(index, fields));
+    }
+
+    pub(super) fn branch(&mut self, branch: BranchId) {
+        if self.current != 0 {
+            self.groups[self.current].branches.push(branch);
+        }
+    }
+
+    fn write(&self, n: &Network, mut out: impl Write, names: &[Cow<'_, str>]) -> Result<()> {
+        for group in &self.groups {
+            if !group.name.is_empty() {
+                writeln!(
+                    out,
+                    "*|NET {} {}",
+                    escape(&group.name),
+                    escape(&group.capacitance)
+                )?;
+            }
+            for record in &group.annotations {
+                let fields = match record {
+                    Annotation::Port(node, fields) => {
+                        write!(out, "*|P ({}", names[*node as usize])?;
+                        fields
+                    }
+                    Annotation::Pin(index, fields) => {
+                        let pin = &n.pins[*index];
+                        write!(
+                            out,
+                            "*|I ({} {} {}",
+                            names[pin.node as usize],
+                            escape(&pin.instance),
+                            escape(&pin.terminal)
+                        )?;
+                        fields
+                    }
+                };
+                if !fields.is_empty() {
+                    write!(out, " {}", escape(fields))?;
+                }
+                writeln!(out, ")")?;
+            }
+            for &branch in &group.branches {
+                n.write_branch(&mut out, names, super::BOUNDARY_SHORT, branch)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Resolve ownership against the canonical graph, after ground aliases but
+// before merging parallels. New fill edges inherit a non-ground endpoint.
+#[derive(Default)]
+struct Owners {
+    edges: HashMap<(char, u32, u32), usize>,
+    nodes: Vec<usize>,
+}
+
+impl Owners {
+    fn collect(layout: &mut Dspf, n: &Network) -> Self {
+        let mut owners = Self {
+            nodes: vec![0; n.names.len()],
+            ..Self::default()
+        };
+        let canonical = Network::canonical_node(&n.aliases);
+        let ground = n.names.get("0").copied();
+        for (index, group) in layout.groups.iter().enumerate().skip(1) {
+            if let Some(&id) = n.names.get(&group.name) {
+                owners.nodes[canonical(id) as usize] = index;
+            }
+            for annotation in &group.annotations {
+                let id = match annotation {
+                    Annotation::Port(id, _) => canonical(*id),
+                    Annotation::Pin(i, _) => n.pins[*i].node,
+                };
+                owners.nodes[id as usize] = index;
+            }
+        }
+        for (index, group) in layout.groups.iter_mut().enumerate().skip(1) {
+            for branch in group.branches.drain(..) {
+                let key @ (_, i, j) = branch.key(n);
+                owners.edges.entry(key).or_insert(index);
+                for id in [i, j] {
+                    if owners.nodes[id as usize] == 0 {
+                        owners.nodes[id as usize] = index;
+                    }
+                }
+            }
+        }
+        if let Some(id) = ground {
+            owners.nodes[id as usize] = 0;
+        }
+        owners
+    }
+
+    fn assign(self, layout: &mut Dspf, n: &Network) {
+        for branch in n.branches() {
+            let key @ (_, i, j) = branch.key(n);
+            let owner = self.edges.get(&key).copied().unwrap_or_else(|| {
+                let a = self.nodes[i as usize];
+                if a != 0 {
+                    a
+                } else {
+                    self.nodes[j as usize]
+                }
+            });
+            layout.groups[owner].branches.push(branch);
+        }
+    }
+}
+
+impl BranchId {
+    fn key(self, n: &Network) -> (char, u32, u32) {
+        let (kind, (p, q)) = match self {
+            Self::Short(i) => ('S', n.boundary_shorts[i]),
+            Self::Resistor(i) => ('R', (n.resistors[i].0, n.resistors[i].1)),
+            Self::Capacitor(i) => ('C', (n.capacitors[i].0, n.capacitors[i].1)),
+        };
+        (kind, p.min(q), p.max(q))
+    }
+}
+
+impl Network {
+    pub(super) fn add_reduction_ports(&mut self, ports: &str) -> Result<()> {
+        let mut exported: std::collections::BTreeSet<_> =
+            self.formal_ports.iter().flatten().copied().collect();
+        for name in ports.split(',') {
+            let name = name.trim();
+            let name = if name.eq_ignore_ascii_case("gnd") && !self.names.contains_key("gnd") {
+                "0"
+            } else {
+                name
+            };
+            let id = self
+                .names
+                .get(&name.to_ascii_lowercase())
+                .ok_or_else(|| format!("--ports: unknown reduction port {name}"))?;
+            let id = self.aliases.get(id).unwrap_or(id);
+            self.ports.insert(*id);
+            if let Some(formals) = &mut self.formal_ports {
+                if exported.insert(*id) {
+                    formals.push(*id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
+    run_to(args, std::io::stdout())
+}
+
+fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     let Some(flags) = parse_flags(
         args,
         &[
@@ -43,27 +263,71 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         ],
     )?
     else {
-        println!("{HELP}");
+        writeln!(report, "{HELP}")?;
         return Ok(());
     };
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
     let Some(dest) = flags.get("--reduce") else {
-        if flags.len() != 1 {
-            return Err("reduction options require --reduce".into());
+        if let Some(option) = flags.keys().find(|key| *key != "--netlist") {
+            return Err(format!("{option} requires --reduce").into());
         }
-        let n = Network::load(path)?;
+        let n = Network::read(path, Import::Inspect)?;
         // Aliases retain their spelling for lookup, but share an electrical node.
         let aliases = n.aliases.iter().filter(|(id, target)| id != target).count();
-        println!(
+        writeln!(
+            report,
             "nodes={} resistors={} capacitors={}",
             n.names.len() - aliases,
             n.resistors.len(),
             n.capacitors.len()
-        );
+        )?;
         return Ok(());
     };
+    let rtol = match flags.get("--rtol") {
+        None => 0.01,
+        Some(raw) => {
+            let value = scalar(raw).map_err(|e| format!("--rtol: {e}"))?;
+            if value < 0. {
+                return Err(
+                    format!("--rtol requires a finite, nonnegative tolerance, got {raw}").into(),
+                );
+            }
+            if underflowed(raw, value) {
+                return Err(format!(
+                    "--rtol {raw} underflows to zero, use --rtol 0 for exact structural reduction"
+                )
+                .into());
+            }
+            value.abs() // Print signed zero as rtol=0.
+        }
+    };
+    let fmax = flags
+        .get("--fmax")
+        .map(|s| scalar(s).map_err(|e| format!("--fmax: {e}")))
+        .transpose()?
+        .unwrap_or(1e9);
+    if fmax * 0.001 <= 0. || !(std::f64::consts::TAU * fmax).is_finite() {
+        return Err(
+            format!("--fmax requires a positive, finite frequency in range, got {fmax}").into(),
+        );
+    }
+    let threads = match flags.get("--threads") {
+        None => 20,
+        Some(raw) => crate::integer(raw)
+            .ok()
+            .filter(|n| (1..=20).contains(n))
+            .ok_or_else(|| format!("--threads requires an integer from 1 through 20, got {raw}"))?,
+    };
+    let ports = flags.get("--ports").map(String::as_str);
+    if ports.is_some_and(|s| s.split(',').any(|name| name.trim().is_empty())) {
+        return Err("--ports requires a comma-separated list of nonempty names".into());
+    }
     let dest = output_path(Path::new(dest))?;
-    if dest == path.canonicalize()? {
+    if dest
+        == path
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+    {
         return Err("reduction would overwrite the input".into());
     }
     if dest
@@ -72,45 +336,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     {
         return Err("reduced output is DSPF, use a .dspf path".into());
     }
-    let fmax = flags
-        .get("--fmax")
-        .map(|s| scalar(s))
-        .transpose()?
-        .unwrap_or(1e9);
-    let rtol = flags
-        .get("--rtol")
-        .map(|s| scalar(s))
-        .transpose()?
-        .unwrap_or(0.01);
-    let threads = flags
-        .get("--threads")
-        .map(|s| crate::integer(s))
-        .transpose()?
-        .unwrap_or(20);
-    let mut n = Network::load_for_reduction(path)?;
-    if let Some(ports) = flags.get("--ports") {
-        let mut exported: std::collections::BTreeSet<_> =
-            n.formal_ports.iter().flatten().copied().collect();
-        for name in ports.split(',') {
-            let name = name.trim();
-            let name = if name.eq_ignore_ascii_case("gnd") && !n.names.contains_key("gnd") {
-                "0"
-            } else {
-                name
-            };
-            let id = n
-                .names
-                .get(&name.to_ascii_lowercase())
-                .ok_or_else(|| format!("unknown reduction port {name}"))?;
-            let id = n.aliases.get(id).unwrap_or(id);
-            n.ports.insert(*id);
-            if let Some(formals) = &mut n.formal_ports {
-                if exported.insert(*id) {
-                    formals.push(*id);
-                }
+    let mut n = Network::read(path, Import::Reduce(ports))?;
+    let mut layout = n.dspf.take().unwrap();
+    // SPEF pins and private hierarchical owners also need one DSPF group
+    // per owner. They have no DSPF annotation payload to reproduce.
+    if layout.indices.is_empty() {
+        for owner in &n.hierarchical_owners {
+            if n.names.contains_key(owner) {
+                layout.begin(owner, "0");
             }
         }
+        for (i, pin) in n.pins.iter().enumerate() {
+            layout.begin(&pin.net, "0");
+            layout.pin(i, "B 0 0 0".into());
+        }
     }
+    let owners = (!layout.indices.is_empty()).then(|| Owners::collect(&mut layout, &n));
     let mut edges = Vec::with_capacity(n.resistors.len() + n.capacitors.len());
     // A double reciprocal can change even an untouched resistor by one ULP.
     // Keep only those exceptions for exact export, keyed by undirected edge.
@@ -157,12 +398,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     // Owners without a pin or public port still connect to the host. Keep
     // their net declarations in the DSPF so reloading recovers the path.
-    let mut private_owners = Vec::new();
     for owner in &n.hierarchical_owners {
         if let Some(&id) = n.names.get(owner) {
-            if n.ports.insert(id) {
-                private_owners.push(id);
-            }
+            n.ports.insert(id);
         }
     }
     let fixed: Vec<_> = std::mem::take(&mut n.ports).into_iter().collect();
@@ -210,33 +448,68 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if let Some(ground) = &n.dspf_ground {
         writeln!(out, "*|GROUND_NET {}", escape(ground))?;
     }
-    for id in private_owners {
-        writeln!(out, "*|NET {} 0", names[id as usize])?;
+    if let Some(owners) = owners {
+        owners.assign(&mut layout, &n);
     }
-    for pin in &n.pins {
-        writeln!(
-            out,
-            "*|NET {} 0\n*|I ({} {} {} B 0 0 0)",
-            escape(&pin.net),
-            names[pin.node as usize],
-            escape(&pin.instance),
-            escape(&pin.terminal)
-        )?;
+    layout.write(&n, &mut out, &names)?;
+    if layout.indices.is_empty() {
+        n.write_branches(&mut out, &names, super::BOUNDARY_SHORT)?;
     }
-    n.write_branches(&mut out, &names)?;
     writeln!(out, ".ends")?;
     out.flush()?;
     drop(out);
     fs::rename(stage, dest)?;
+    let mut max_relative_error = 0.0_f64;
     for (hz, delta, relative) in reduced.delta_y {
-        println!("frequency_hz={hz:e} delta_y_s={delta:e} relative_delta_y={relative:e}");
+        max_relative_error = max_relative_error.max(relative);
+        writeln!(
+            report,
+            "frequency_hz={hz:e} delta_y_s={delta:e} relative_delta_y={relative:e}"
+        )?;
     }
-    println!(
-        "eliminated={} resistors={} capacitors={}",
+    let mode = if rtol == 0. {
+        "exact_structural"
+    } else {
+        "ticer"
+    };
+    writeln!(
+        report,
+        "eliminated={} resistors={} capacitors={} mode={mode} rtol={rtol} fmax_hz={fmax:e} max_relative_error={max_relative_error:e}",
         reduced.eliminated,
         n.resistors.len(),
         n.capacitors.len()
-    );
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_ports_of_an_unannotated_short_survive_reduction() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let src = scratch.0.join("input.spef");
+    let dest = scratch.0.join("reduced.dspf");
+    fs::write(
+        &src,
+        "*R_UNIT 1 OHM *D_NET a 0 *RES 1 a tap 0 2 tap b 0 *END",
+    )?;
+    run_to(
+        vec![
+            "--netlist".into(),
+            src.display().to_string(),
+            "--reduce".into(),
+            dest.display().to_string(),
+            "--ports".into(),
+            "a,b".into(),
+            "--rtol".into(),
+            "0".into(),
+        ],
+        std::io::sink(),
+    )?;
+    let net = Network::load(&dest)?;
+    let mut spice = Vec::new();
+    net.write_spice(&mut spice)?;
+    assert_eq!(spice, b"V__zams_parasitic_0 b a 0\n");
+    assert_eq!(net.formal_ports, Some(vec![net.names["a"], net.names["b"]]));
     Ok(())
 }
 
@@ -248,5 +521,313 @@ fn dspf_names_round_trip_before_comments() {
             let line = format!("{}{comment}", escape(name));
             assert_eq!(super::dspf_record(&line).trim(), name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(src: &Path, dest: &Path, options: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "--netlist".into(),
+            src.display().to_string(),
+            "--reduce".into(),
+            dest.display().to_string(),
+        ];
+        args.extend(options.iter().map(|s| s.to_string()));
+        args
+    }
+
+    #[test]
+    fn explicit_ports_survive_aliases_without_changing_formals() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let src = scratch.0.join("ports.dspf");
+        let dest = scratch.0.join("out.dspf");
+        fs::write(
+            &src,
+            r".subckt cell b a
+*|NET BUS\$0 2p
+*|P (T\;1 O 3f -0.0 4 tag\$1)
+*|I (tap Rload 1 I 0 1 2)
+R1 a T\;1 49
+R2 T\;1 tap 2
+*|NET return 0
+*|P (VSS B 0 2 3)
+R3 b VSS 4
+*|GROUND_NET VSS
+.ends",
+        )?;
+        for _ in 0..2 {
+            run_to(args(&src, &dest, &["--rtol", "0"]), std::io::sink())?;
+            let out = fs::read_to_string(&dest)?;
+            assert!(out.starts_with(".subckt extracted\n+ b a\n"), "{out}");
+            assert_eq!(out.matches("*|P ").count(), 2);
+            assert!(
+                out.contains(
+                    r"*|NET bus\$0 2p
+*|P (t\;1 O 3f -0.0 4 tag\$1)
+*|I (tap rload 1 I 0 1 2)"
+                ),
+                "{out}"
+            );
+            assert!(out.contains("*|NET return 0\n*|P (vss B 0 2 3)"), "{out}");
+            let reloaded = Network::load(&dest)?;
+            assert!(reloaded.ports.contains(&reloaded.names["t;1"]));
+            assert!(reloaded.ports.contains(&reloaded.names["0"]));
+            assert_eq!(reloaded.resistors.len(), 3);
+            fs::copy(&dest, &src)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_nets_preserve_capacitance_pins_and_reduced_branches() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let src = scratch.0.join("groups.dspf");
+        let dest = scratch.0.join("out.dspf");
+        fs::write(
+            &src,
+            ".subckt cell a b
+*|DIVIDER /
+*|NET z 7.50p
+*|I (p M1 d I 0 0 1)
+R1 a mid 1
+R2 mid p 1
+*|NET X1/hidden 1f
+R3 X1/hidden 0 49
+*|NET bare -0.0
+C1 b 0 1p
+*|NET Z 7.50p
+*|I (q M2 g O 0 0 2)
+R4 q a 3
+*|NET unused 9f
+.ends",
+        )?;
+        let reduce = |threads| -> Result<String> {
+            run_to(
+                args(&src, &dest, &["--rtol", "0", "--threads", threads]),
+                std::io::sink(),
+            )?;
+            Ok(fs::read_to_string(&dest)?)
+        };
+        let out = reduce("1")?;
+        assert_eq!(out, reduce("20")?);
+        assert!(out.starts_with(".subckt extracted\n+ a b\n"));
+        let groups: Vec<_> = out.split("*|NET ").skip(1).collect();
+        assert_eq!(groups.len(), 4, "{out}");
+        assert!(groups[0].starts_with("z 7.50p\n*|I (p m1 d I 0 0 1)\n*|I (q m2 g O 0 0 2)"));
+        assert_eq!(groups[0].matches("R__").count(), 2, "{out}");
+        assert!(!out.contains("mid"));
+        assert!(groups[1].starts_with("x1/hidden 1f\nR__"));
+        assert!(groups[2].starts_with("bare -0.0\nC__"));
+        assert!(groups[3].starts_with("unused 9f\n"));
+        let reloaded = Network::load(&dest)?;
+        assert_eq!(reloaded.pins.len(), 2);
+        assert_eq!(reloaded.resistors.len(), 3);
+        assert_eq!(reloaded.capacitors.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn help_explains_zero_tolerance_and_the_scope_of_the_checks() -> Result<()> {
+        let mut report = Vec::new();
+        run_to(vec!["--help".into()], &mut report)?;
+        let help = String::from_utf8(report)?.to_ascii_lowercase();
+        for phrase in [
+            "--rtol 0 for exact structural reduction",
+            "default 0.01",
+            "0.001, 0.01, 0.1 and 1 times fmax",
+            "parallel branches",
+        ] {
+            assert!(help.contains(phrase), "{help}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_options_are_diagnosed_before_io() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let src = scratch.0.join("missing.dspf");
+        let dest = scratch.0.join("out.dspf");
+        for (flag, value) in [
+            ("--rtol", "-0.01"),
+            ("--rtol", "-1m"),
+            ("--rtol", "-1e-999"),
+            ("--rtol", "1e-999"),
+            ("--rtol", "NaN"),
+            ("--rtol", "inf"),
+            ("--fmax", "0"),
+            ("--fmax", "1e308"),
+            ("--threads", "0"),
+            ("--threads", "21"),
+            ("--ports", "a,,b"),
+        ] {
+            let mut report = Vec::new();
+            let err = run_to(args(&src, &dest, &[flag, value]), &mut report)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(flag), "{flag} {value}: {err}");
+            if flag == "--rtol" {
+                assert!(err.contains(value), "{err}");
+            }
+            assert!(report.is_empty());
+            assert!(!dest.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_extractions_are_located_and_leave_output_untouched() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let dest = scratch.0.join("out.dspf");
+        fs::write(&dest, "previous output")?;
+        for (ext, input, line, reason) in [
+            ("spef", "", 1, "no RC records"),
+            ("dspf", "", 1, "no RC records"),
+            ("spef", "// comment\n*PORTS a I\n", 2, "no RC records"),
+            ("dspf", ".subckt cell a b\n.ends\n", 2, "no RC records"),
+            (
+                "dspf",
+                "*|DSPF 1.0\n.subckt\nR1 a b 1",
+                2,
+                "missing DSPF subcircuit name",
+            ),
+            ("dspf", "*|NET a 0\nR1 a b 1\nC1 a 0", 3, "missing RC value"),
+            (
+                "dspf",
+                "\nR1 a b -2 ; comment",
+                2,
+                "invalid parasitic RC value",
+            ),
+            (
+                "spef",
+                "*R_UNIT 1 OHM\n*D_NET a 0\n*RES\n1 a b bad\n*END",
+                4,
+                "invalid SPEF value",
+            ),
+            (
+                "spef",
+                "*R_UNIT 1 OHM\n*D_NET a 0\n*RES 1 a b 1",
+                3,
+                "missing *END",
+            ),
+        ] {
+            let src = scratch.0.join(format!("input.{ext}"));
+            fs::write(&src, input)?;
+            for argv in [
+                vec!["--netlist".into(), src.display().to_string()],
+                args(&src, &dest, &["--rtol", "0"]),
+            ] {
+                let mut report = Vec::new();
+                let err = run_to(argv, &mut report).unwrap_err().to_string();
+                assert!(
+                    err.starts_with(&format!("{}:{line}: {reason}", src.display())),
+                    "{err}"
+                );
+                assert!(report.is_empty());
+                assert_eq!(fs::read_to_string(&dest)?, "previous output");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_records_identify_the_physical_line() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let dest = scratch.0.join("out.dspf");
+        for ext in ["spef", "dspf"] {
+            let src = scratch.0.join(format!("bad.{ext}"));
+            fs::write(&src, b"\n\n\xff\n")?;
+            let err = run_to(args(&src, &dest, &[]), std::io::sink()).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("{}:3:", src.display())),
+                "{err}"
+            );
+            assert!(!dest.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_reduction_is_bit_identical_across_workers() -> Result<()> {
+        use std::fmt::Write as _;
+        let scratch = Scratch::new()?;
+        let dest = scratch.0.join("out.dspf");
+        // Fill 20 TICER blocks. Each path contributes exactly 0.5 S.
+        // The separate 49-ohm branch would lose one ULP on a double reciprocal.
+        let mut dspf = String::from(".subckt mesh a b c\nRkeep c 0 49\nCkeep c 0 1p\n");
+        let mut spef = String::from(
+            "*R_UNIT 1 OHM *C_UNIT 1 PF *PORTS a I b O c B\n\
+             *D_NET c 1 *CAP 1 c 1 *RES 1 c 0 49 *END\n*D_NET a 0 *RES\n",
+        );
+        for i in 0..20480 {
+            writeln!(dspf, "Ra{i} a x{i} 1\nRb{i} x{i} b 1")?;
+            writeln!(spef, "{} a x{i} 1\n{} x{i} b 1", 2 * i + 1, 2 * i + 2)?;
+        }
+        dspf.push_str(".ends\n");
+        spef.push_str("*END\n");
+        for (ext, input) in [("dspf", dspf), ("spef", spef)] {
+            let src = scratch.0.join(format!("mesh.{ext}"));
+            fs::write(&src, input)?;
+            let reduce = |workers| -> Result<_> {
+                let mut report = Vec::new();
+                run_to(
+                    args(&src, &dest, &["--rtol", "0", "--threads", workers]),
+                    &mut report,
+                )?;
+                Ok((String::from_utf8(report)?, fs::read_to_string(&dest)?))
+            };
+            let serial = reduce("1")?;
+            assert_eq!(serial, reduce("20")?);
+            let (report, _) = serial;
+            assert_eq!(
+                report.matches("delta_y_s=0e0 relative_delta_y=0e0").count(),
+                4,
+                "{report}"
+            );
+            assert!(
+                report.ends_with(
+                    "eliminated=20480 resistors=2 capacitors=1 mode=exact_structural \
+                 rtol=0 fmax_hz=1e9 max_relative_error=0e0\n"
+                ),
+                "{report}"
+            );
+            let net = Network::load(&dest)?;
+            let mut values: Vec<_> = net.resistors.iter().map(|r| r.2.to_bits()).collect();
+            values.sort_unstable();
+            assert_eq!(values, [(1.0_f64 / 10240.).to_bits(), 49_f64.to_bits()]);
+            assert_eq!(net.capacitors[0].2.to_bits(), 1e-12_f64.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_tolerance_reports_the_largest_checked_error() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let src = scratch.0.join("input.dspf");
+        let dest = scratch.0.join("out.dspf");
+        fs::write(&src, ".subckt cell a\nR1 a x 1\nC1 x 0 1p\n.ends")?;
+        let mut report = Vec::new();
+        run_to(args(&src, &dest, &[]), &mut report)?;
+        let report = String::from_utf8(report)?;
+        let mut lines = report.lines();
+        let summary = lines.next_back().unwrap();
+        assert!(summary.contains("mode=ticer rtol=0.01"), "{report}");
+        let errors = lines.map(|line| {
+            line.split_once("relative_delta_y=")
+                .unwrap()
+                .1
+                .parse::<f64>()
+                .unwrap()
+        });
+        let worst = errors.fold(0.0, f64::max);
+        assert!(worst > 0. && worst <= 0.01, "{report}");
+        assert!(
+            summary.ends_with(&format!("max_relative_error={worst:e}")),
+            "{report}"
+        );
+        Ok(())
     }
 }

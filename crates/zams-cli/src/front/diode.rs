@@ -43,6 +43,23 @@ impl Model {
         }
 
         let variable_gap = numeric("tlev")? == Some(2.);
+        if !ngspice {
+            // ngspice adds the mask offset to BOTH scaled dimensions.
+            // Even a zero-by-zero drawing then has an offset-squared area.
+            for (layer, width, length, mask) in [
+                ("metal", "wm", "lm", "xm"),
+                ("polysilicon", "wp", "lp", "xp"),
+            ] {
+                let w = numeric(width)?.unwrap_or(0.);
+                let l = numeric(length)?.unwrap_or(0.);
+                let offset = numeric(mask)?.unwrap_or(0.);
+                if offset != 0. || (w != 0. && l != 0.) {
+                    return Err(format!(
+                        "unsupported Level-3 diode {layer} overlap capacitance ({width}={w}, {length}={l}, {mask}={offset})"
+                    ).into());
+                }
+            }
+        }
         let mut text = format!(".model {} d", split(args).0);
         let tnom = fields.iter().any(|(k, _)| k == "tnom");
         let has_tnom = tnom || fields.iter().any(|(k, _)| k == "tref");
@@ -63,7 +80,10 @@ impl Model {
                     xw = value(&expr, env, seed.named(&name))?;
                     continue;
                 }
-                "shrink" | "gap1" | "gap2" if !ngspice => {
+                "shrink" | "gap1" | "gap2" | "jt" | "jtsw" | "jtun" | "jtunsw" | "ikr"
+                | "trise" | "ttt1" | "ttt2" | "tm1" | "tm2"
+                    if !ngspice =>
+                {
                     let x = value(&expr, env, seed.named(&name))?;
                     // ngspice-47 only uses GAP1/GAP2 for TLEV=2. The native
                     // bandgap law fixes both coefficients at their defaults.
@@ -71,7 +91,8 @@ impl Model {
                         "shrink" => 1.,
                         "gap1" if variable_gap => 7.02e-4,
                         "gap2" if variable_gap => 1108.,
-                        _ => continue,
+                        "gap1" | "gap2" => continue,
+                        _ => 0.,
                     };
                     if x != supported {
                         return Err(format!(
@@ -81,13 +102,10 @@ impl Model {
                     }
                     continue;
                 }
-                // Recognized PDK fields outside the native junction laws.
-                // Validate their expressions without treating tunneling,
-                // reverse knee or overlay parameters as junction densities.
-                "jt" | "jtsw" | "ikr" | "trise" | "lm" | "lp" | "wm" | "wp" | "xoi" | "xom"
-                | "xm" | "xp" | "ttt1" | "ttt2" | "tm1" | "tm2" | "scalm"
-                    if !ngspice =>
-                {
+                "lm" | "lp" | "wm" | "wp" | "xm" | "xp" if !ngspice => continue,
+                // Oxide and tunneling coefficients have no effect without
+                // overlap area or tunneling current, respectively.
+                "xoi" | "xom" | "scalm" | "ntun" | "xtitun" | "keg" if !ngspice => {
                     value(&expr, env, seed.named(&name))?;
                     continue;
                 }

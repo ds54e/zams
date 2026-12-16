@@ -101,7 +101,7 @@ parsed = [tuple(int(x) for x in h.split(".")) for h in headings]
 for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
-required_versions = {"0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.5.0"}
+required_versions = {"0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.5.0", "0.5.1"}
 missing = required_versions - set(headings)
 if missing:
     fail(f"CHANGELOG.md missing required stable versions: {sorted(missing)}")

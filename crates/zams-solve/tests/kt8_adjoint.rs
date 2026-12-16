@@ -101,10 +101,13 @@ fn last_legal_twenty_ps_pulse_changes_the_leading_node() -> Result<()> {
     b.resistor(slow, GROUND, 100e-12 / 7e-15);
     let circuit = b.build()?;
     let run = |osdi_workers| -> Result<_> {
+        let strobe = 1.5e-9_f64;
         let mut cfg = fixed(Method::BackwardEuler, PS);
+        // Allow rounded 1 ps additions to drift just beyond the last legal
+        // center so the adjoint still exercises its endpoint clamp.
+        cfg.max_step = PS + (strobe.next_up() - strobe);
         cfg.osdi_workers = osdi_workers;
         let mut sim = Simulator::new(circuit.clone(), cfg, vec![], true)?;
-        let strobe = 1.5e-9;
         let width = 20. * PS;
         let tape = AdjointTape::record(&mut sim, strobe)?;
         let heat = tape.backward(&objective(&sim, fast, slow))?;

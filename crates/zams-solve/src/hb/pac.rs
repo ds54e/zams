@@ -625,9 +625,16 @@ impl Conversion {
         Ok(points)
     }
 
+    #[cfg(test)]
     fn mixing_product(&self, x: &[Z], op: Operator) -> Vec<Z> {
-        let n = self.dim;
         let mut y = vec![Z::default(); x.len()];
+        self.mixing_into(x, op, &mut y);
+        y
+    }
+
+    fn mixing_into(&self, x: &[Z], op: Operator, y: &mut [Z]) {
+        let n = self.dim;
+        y.fill(Z::default());
         for shift in &self.terms.shifts {
             for term in &shift.terms {
                 for &(lo, hi) in &shift.pairs {
@@ -648,20 +655,23 @@ impl Conversion {
                 }
             }
         }
-        y
     }
 
+    #[cfg(test)]
     fn precondition(&self, v: &mut [Z], op: Operator) {
-        let mut work = vec![Z::default(); self.dim];
+        self.precondition_into(v, op, &mut vec![Z::default(); self.dim]);
+    }
+
+    fn precondition_into(&self, v: &mut [Z], op: Operator, work: &mut [Z]) {
         for (band, block) in self.bands.iter().zip(v.chunks_exact_mut(self.dim)) {
             match op {
-                Operator::Forward => band.lu.solve(block, &mut work),
+                Operator::Forward => band.lu.solve(block, work),
                 Operator::Adjoint => {
                     // D⁻ᴴ v = conj(D⁻ᵀ conj(v)), including all wave stamps.
                     for z in block.iter_mut() {
                         *z = z.conj();
                     }
-                    band.lu.solve_transpose(block, &mut work);
+                    band.lu.solve_transpose(block, work);
                     for z in block {
                         *z = z.conj();
                     }
@@ -674,25 +684,23 @@ impl Conversion {
         // Write J = D + E. The diagonal solution x0 = D^-1 b leaves only
         // -E x0 as the residual. This resolves even weak conversion relative
         // to the sidebands themselves rather than the much larger carrier.
-        self.precondition(&mut x, op);
-        let mut residual = self.mixing_product(&x, op);
-        self.precondition(&mut residual, op);
-        let rhs: Vec<_> = residual.iter().flat_map(|z| [-z.re, -z.im]).collect();
+        let mut work = vec![Z::default(); self.dim];
+        let mut mixed = vec![Z::default(); x.len()];
+        self.precondition_into(&mut x, op, &mut work);
+        self.mixing_into(&x, op, &mut mixed);
+        self.precondition_into(&mut mixed, op, &mut work);
+        let rhs: Vec<_> = mixed.iter().flat_map(|z| [-z.re, -z.im]).collect();
         // In real GMRES coordinates each unknown has both quadratures,
         // including h=0. Apply D^-1 J = I + D^-1 E without assembling J.
-        let dx = gmres(&rhs, 1e-14, |v| {
-            let z: Vec<_> = v
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[re, im]| Z::new(re, im))
-                .collect();
-            let mut ez = self.mixing_product(&z, op);
-            self.precondition(&mut ez, op);
-            z.iter()
-                .zip(ez)
-                .flat_map(|(a, b)| [a.re + b.re, a.im + b.im])
-                .collect()
+        let mut z = Vec::with_capacity(x.len());
+        let dx = gmres(&rhs, 1e-14, |v, out| {
+            z.clear();
+            z.extend(v.as_chunks::<2>().0.iter().map(|&[re, im]| Z::new(re, im)));
+            self.mixing_into(&z, op, &mut mixed);
+            self.precondition_into(&mut mixed, op, &mut work);
+            for ((a, b), dst) in z.iter().zip(&mixed).zip(out.as_chunks_mut::<2>().0) {
+                *dst = [a.re + b.re, a.im + b.im];
+            }
         })?;
         for (v, &[re, im]) in x.iter_mut().zip(dx.as_chunks::<2>().0) {
             *v += Z::new(re, im);

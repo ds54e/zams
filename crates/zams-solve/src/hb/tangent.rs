@@ -92,57 +92,52 @@ impl Tangent {
     }
 
     pub(super) fn solve(&self, rhs: Spectrum) -> Result<Spectrum> {
-        let dim = self.blocks.pattern.n;
-        let rhs = self.blocks.solve(rhs);
-        let scratch = RefCell::new(HbGmresScratch::default());
-        let x = gmres(&rhs, 1e-14, |v| {
-            scratch
-                .borrow_mut()
-                .apply(v, &self.blocks, |direction, grid, result| {
-                    self.system
-                        .product_into(direction, &self.samples, grid, result);
-                })
+        let mut scratch = HbGmresScratch::default();
+        scratch.precondition(&self.blocks, rhs);
+        scratch.solve(&self.blocks, 1e-10, 32, |direction, grid, result| {
+            self.system
+                .product_into(direction, &self.samples, grid, result);
         })?;
-        let x = unpack(&x, dim);
+        let x = scratch.matvec.input;
         self.check_tail(&x)?;
         Ok(x)
     }
 
     /// Adjoint for the real waveform inner product (DC weight 1, AC weight 2).
     /// The readout is already expressed in this metric.
-    pub(super) fn solve_adjoint(&self, rhs: Spectrum) -> Result<Spectrum> {
+    pub(super) fn solve_adjoint(&self, mut rhs: Spectrum) -> Result<Spectrum> {
         let dim = self.blocks.pattern.n;
-        let precondition = |mut columns: Spectrum| {
-            let mut work = vec![Z::default(); dim];
-            for (lu, column) in self.blocks.factors.iter().zip(&mut columns) {
+        let mut work = vec![Z::default(); dim];
+        let mut precondition = |columns: &mut Spectrum| {
+            for (block, column) in self.blocks.factors.iter().zip(columns) {
                 // The sparse factors expose a plain transpose. Conjugating both
                 // sides gives the Hermitian transpose of each complex block.
                 for z in column.iter_mut() {
                     *z = z.conj();
                 }
-                lu.solve_transpose(column, &mut work);
+                block.lu.solve_transpose(column, &mut work);
                 for z in column {
                     *z = z.conj();
                 }
             }
-            pack(&columns)
         };
-        let x = gmres(&precondition(rhs), 1e-14, |v| {
-            precondition(self.adjoint_product(&unpack(v, dim)))
+        precondition(&mut rhs);
+        let mut x = Spectrum::new();
+        let mut grid = PhaseGrid::default();
+        let dx = gmres(&pack(&rhs), 1e-14, |v, out| {
+            unpack_into(v, dim, &mut x);
+            self.adjoint_spectrum(&x, &self.samples, None, &mut grid, &mut rhs);
+            for ((block, weights), terms) in rhs.iter_mut().zip(&x).zip(&self.system.waves) {
+                for &(i, j, gain) in terms {
+                    block[j] += gain.conj() * weights[i];
+                }
+            }
+            precondition(&mut rhs);
+            pack_into(&rhs, out);
         })?;
-        let x = unpack(&x, dim);
+        unpack_into(&dx, dim, &mut x);
         self.check_adjoint_tail(&x)?;
         Ok(x)
-    }
-
-    fn adjoint_product(&self, x: &Spectrum) -> Spectrum {
-        let mut result = self.adjoint_spectrum(x, &self.samples, x.len(), None);
-        for ((block, weights), terms) in result.iter_mut().zip(x).zip(&self.system.waves) {
-            for &(i, j, gain) in terms {
-                block[j] += gain.conj() * weights[i];
-            }
-        }
-        result
     }
 
     // J* lambda = G^T lambda - C^T lambda_dot. Differentiate before
@@ -151,17 +146,25 @@ impl Tangent {
         &self,
         x: &Spectrum,
         jacobians: &[Jacobian],
-        bands: usize,
         mut scale: Option<&mut [f64]>,
-    ) -> Spectrum {
+        grid: &mut PhaseGrid,
+        result: &mut Spectrum,
+    ) {
         let n = jacobians.len();
         let dim = self.blocks.pattern.n;
-        let lambda = synthesize(x, n);
-        let rate = synthesize(&time_derivative(x, self.system.omega), n);
-        let mut samples = vec![vec![0.; dim]; n];
+        grid.synthesize(x, n, dim);
+        let lambda = &grid.states;
+        let rate = &mut grid.charge;
+        let samples = &mut grid.flow;
+        resize_rows(rate, n, dim);
+        resize_rows(samples, n, dim);
+        // Use the output bands temporarily for the derivative spectrum.
+        time_derivative_into(x, self.system.omega, result);
+        synthesize_into(&result[..x.len()], rate, &mut grid.bins.f);
         let max_rate = self.system.omega * (x.len() - 1) as f64;
         let mut magnitudes = scale.as_ref().map(|_| vec![[0.; 3]; dim]);
         for (i, (g, c)) in jacobians.iter().enumerate() {
+            samples[i].fill(0.);
             if let Some(m) = &mut magnitudes {
                 m.fill([0.; 3]);
             }
@@ -188,26 +191,29 @@ impl Tangent {
                 }
             }
         }
-        let mut result = vec![vec![Z::default(); dim]; bands];
+        let bins = &mut grid.bins.f;
         for col in 0..dim {
-            let mut bins: Vec<_> = samples.iter().map(|s| Z::new(s[col], 0.)).collect();
-            fft(&mut bins, false);
-            for (block, z) in result.iter_mut().zip(bins) {
+            for (bin, sample) in bins.iter_mut().zip(&*samples) {
+                *bin = Z::new(sample[col], 0.);
+            }
+            fft(bins, false);
+            for (block, &z) in result.iter_mut().zip(&*bins) {
                 block[col] = z;
             }
         }
-        result
     }
 
     fn check_adjoint_tail(&self, x: &Spectrum) -> Result<()> {
         let k = x.len() - 1;
         let shifted = shifted_harmonics(x, self.shift);
         let mut scale = vec![0.; self.blocks.pattern.n];
-        let r = self.adjoint_spectrum(
+        let mut r = vec![vec![Z::default(); scale.len()]; self.check.len() / 2 + 1];
+        self.adjoint_spectrum(
             &shifted,
             &self.check,
-            self.check.len() / 2 + 1,
             Some(&mut scale),
+            &mut PhaseGrid::default(),
+            &mut r,
         );
         for (h, band) in r.iter().enumerate().skip(k + 1) {
             for (col, (&v, &s)) in band.iter().zip(&scale).enumerate() {

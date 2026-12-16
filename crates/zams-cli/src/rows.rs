@@ -11,6 +11,8 @@ pub(crate) struct RowAxis {
     // Spectre device rows replace this source's DC value during lowering.
     pub dc_source: Option<String>,
     pub dc_operating_points: bool,
+    // HSPICE .dc data=NAME supplies the entire sweep, one .op per row.
+    pub standalone_dc_table: bool,
     pub swept_analyses: BTreeSet<String>,
 }
 
@@ -42,6 +44,7 @@ impl RowAxis {
             origin: origin.clone(),
             dc_source: None,
             dc_operating_points: false,
+            standalone_dc_table: false,
             swept_analyses: BTreeSet::new(),
         })
     }
@@ -113,6 +116,7 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
     }
     let mut tables = BTreeMap::new();
     let mut selected = None;
+    let mut standalone_dc_table = false;
     let mut swept_analyses = BTreeSet::new();
     let mut ordinary = Vec::with_capacity(lines.len());
     let mut cards = std::mem::take(lines).into_iter();
@@ -235,6 +239,7 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
                 _ => args,
             };
             line.text = if cmd == ".dc" && args.is_empty() {
+                standalone_dc_table = true;
                 swept_analyses.insert(".op".into());
                 ".op".into()
             } else {
@@ -249,6 +254,7 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
             let mut axis = tables
                 .remove(&name)
                 .ok_or_else(|| format!("{at}: unknown .data table {name}"))?;
+            axis.standalone_dc_table = standalone_dc_table;
             axis.swept_analyses = swept_analyses;
             Ok(axis)
         })

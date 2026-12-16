@@ -4,6 +4,32 @@ use std::sync::Arc;
 use zams_osdi::{abi, InstanceBuilder, OsdiArena, OsdiError, OsdiLibrary, ParamScope};
 use zams_solve::{SpiceDeck, SpiceElement};
 
+// A rejected descriptor has no library handle. In particular, absdelay and
+// module flags can also come from 0.4, so don't infer an ABI from the error.
+pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> String {
+    if let OsdiError::UnsupportedFeature(feature) = &error {
+        if matches!(
+            feature.as_str(),
+            "hidden_state"
+                | "initial_step"
+                | "final_step"
+                | "absdelay"
+                | "transition"
+                | "discontinuity"
+        ) || feature.starts_with("module flags ")
+        {
+            let library = crate::quoted(&path.to_string_lossy());
+            let warning = format!(
+                r#"{{{}"severity":"warning","code":"osdi_unsupported_extension","library":{library},"extension":{},"action":"rejected"}}"#,
+                crate::JSON_V1_PREFIX,
+                crate::quoted(feature)
+            );
+            return format!("{library}: unsupported OSDI extension {feature}\n{warning}");
+        }
+    }
+    format!("{}: {error}", path.display())
+}
+
 pub(super) fn instance(libs: &[Arc<OsdiLibrary>], descriptor: &str) -> Result<InstanceBuilder> {
     let lib = libs
         .iter()

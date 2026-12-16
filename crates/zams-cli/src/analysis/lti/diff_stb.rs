@@ -12,7 +12,10 @@ pub(super) fn run(
     table: &mut Table,
 ) -> Result<()> {
     let (plus, minus) = pair.split_once(',').ok_or("--diff-probes requires Vp,Vn")?;
-    let probes = [plus, minus].map(|s| deck.name(s.trim()));
+    let probes = [
+        deck.element_name(plus.trim())?,
+        deck.element_name(minus.trim())?,
+    ];
     if probes.iter().any(|s| s.is_empty() || s.contains(','))
         || probes[0].eq_ignore_ascii_case(probes[1])
     {

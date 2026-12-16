@@ -24,6 +24,10 @@ In SPICE mode the case-insensitive suffix `mil` means one thousandth of an inch.
 For example, `1mil` and `25.4u` both give `25.4e-6`, while `1m` gives `1e-3`.
 Spectre uses its own case-sensitive scale factors. Write `25.4um` in Spectre.
 
+Outside measurements, SPICE rejects the [ambiguous suffix `a` or `A`](../../../docs/spice-front.md).
+Write `1e-18` for atto or `1amp` for one ampere. Scaled currents such as
+`1mA` still mean `0.001` ampere. In Spectre, `1000a` means `1e-15`.
+
 In xschem netlists, `tran` inside `.control` and `.endc` supplies the same analysis as a `.tran` card. If the deck already has an analysis card, `run` uses it without adding another analysis. Put `meas tran` or `measure tran` after the `tran` it measures. Each run has its own measurement names.
 
 Put solver settings such as `option reltol=1e-5` or `options method=gear` before the first `run` or analysis command. They apply to the whole deck. Zams accepts output settings such as `set filetype=ascii`, `set numdgt=17` and `set wr_singlescale wr_vecnames`. Use CLI probes and output flags to select the results. Zams skips `save`, `write`, `wrdata`, `plot`, `print` and `quit` without executing them.
@@ -75,6 +79,16 @@ With `--phase-counters`, JSON reports from `sim`, `dc`, `mc` and transient bench
 | `lte` | `rejections` | Transient steps rejected for local truncation error |
 
 `sim` reports each sweep point separately. Tables sum the work across runs and keep the nonzero counts from the run with the largest final fill. With CSV output, the `phase_counters=` line on stderr keeps its original seven-key format.
+
+`zams sim --profile` writes a `startup_timings=` JSON line to stderr for each run. With `--json-out FILE` or `--json-out -`, the same object appears as `startup_timings` in the single run report or in each entry of `runs` for a sweep. These wall times are integer nanoseconds and stay separate from `phase_counters` and waveform samples.
+
+| Field | Work measured |
+| --- | --- |
+| `parse_ns` | Deck elaboration, excluding OSDI loading. The first point also includes reading inputs and building the sweep plan. |
+| `osdi_load_ns` | Library verification, PDK lookup and loading during elaboration. Zero when no OSDI libraries are used. |
+| `qualify_ns` | Device stamping, including instance setup and model qualification. |
+| `build_ns` | Final circuit construction and any DC feedback validation. |
+| `solve_ns` | Initialization or restart plus transient advancement, including sample callbacks. |
 
 Transient noise defaults to white noise. A diode with nonzero model `KF` requires `.trannoise flicker=yes` with a noise bandwidth or the corresponding CLI options. With `flicker=no`, such a diode stops the run before simulation.
 
@@ -323,6 +337,11 @@ run tran step=1n stop=10n
 ```sh
 zams sim --netlist ratio.scs --probe 'v(out),i(supply)'
 ```
+
+Spectre ground is `0`. If you declare top-level globals, start the first
+`global` card with `0`. For example, `global 0 vdd` shares `vdd` across cells.
+The CLI rejects `global gnd` and ordinary nets named `gnd` in any case.
+A subcircuit formal named `gnd` binds to the terminal supplied by the caller.
 
 The reader accepts R/C/L primitives, diode models, and independent voltage
 and current sources with DC, pulse, sine, or PWL waveforms. A named `dc`
@@ -903,11 +922,30 @@ These examples use a deck that loads its model library with `pre_osdi`. You can 
 
 ```sh
 zams op --netlist inverter.sp --format json
+zams op --netlist inverter.sp --instance Mn --op-info
+zams pdk inspect --osdi osdi/psp103.osdi --format json
 zams gm-id --netlist inverter.sp --source Vin --start 0 --stop 1.2 --step 0.05
 zams soa --netlist inverter.sp --probe 'v(in,out)' --limit 1.3
 ```
 
 The operating-point table has one row per flattened native instance. Use `--instance NAME` to select a device. `gm-id` also accepts the deck's `.dc` sweep. For a `.op` deck, `dc` without a probe defaults to the operating-point table unless `.option savecurrents` is enabled.
+
+On `op`, `gm-id` and unprobed `dc`, `--op-info` selects the device table even with
+`.option savecurrents`. It inserts `model`, `descriptor`, `osdi_version`,
+`descriptor_size` (bytes) and `opvar_count` after `instance`. The model is the
+selected card, including the geometry bin. The descriptor is the native model
+that the solver actually bound. The count includes each declared output once.
+
+`pdk inspect` loads trusted native code without a netlist. It lists the primary
+output names, units and descriptions in library and descriptor order. A descriptor
+with no outputs has one row with empty output fields. Missing text appears as
+an empty CSV field or JSON `null`. Repeat `--osdi` to inspect several libraries.
+
+Inspection and device tables report unsupported extensions as individual JSON
+warnings on stderr with code `osdi_unsupported_extension`. An `ignored` warning
+identifies an unused `jacobian_values` or `accept` hook in a 400-byte OSDI 0.5
+descriptor. A `rejected` warning identifies a feature that prevents loading,
+such as `transition`. The command then exits with an error and no partial table.
 
 For a single SPICE source sweep, `gm-id` uses the following CSV header and the same ordered JSON `columns` array. A nested sweep replaces `source_value` with `outer_value,inner_value`.
 
@@ -931,6 +969,17 @@ R1 a b strip l=7u w=2.5u
 ```
 
 An explicit instance `r=` expression takes precedence over model `res`, followed by `rsh * (l - dl) / (w - dw)`. The deck scale applies to drawn dimensions before subtracting offsets. The temperature multiplier is `1 + tc1 * ΔT + tc2 * ΔT²`, with ΔT measured from `tnom` or `tref`. Instance coefficients override model coefficients. Instance `scale` multiplies the resistance and `m` divides it.
+
+For ngspice/SKY130 HSA models that specify offsets per side, add `.options res2dw=1` to the deck. All sheet resistors then use `rsh * (l - 2*dl) / (w - 2*dw)`. Omit the option or set `res2dw=0` to subtract each offset once. In either mode, `dlr` is an alias for `dl`, and both effective dimensions must be positive.
+
+One pair of double quotes can enclose the entire expression inside braces. In this example, `dw` evaluates to −0.02 µm, so the effective width is 1.04 µm.
+
+```spice
+.options res2dw=1
+.param tol_m1=0.01u m1_dw=0.03u
+.model metal R(rsh=100 dlr=0.01u dw={"-tol_m1/2-m1_dw/2"})
+R1 a b metal l=3u w=1u
+```
 
 Capacitor models accept `cox`, `capsw` and `w` as aliases for area density `cj`, perimeter density `cjsw` and default width `defw`.
 
@@ -1003,6 +1052,8 @@ zams sim --netlist driver.sp --parasitics chip.spef --probe 'v(out)'
 The `rc` command reports the number of nodes, resistors and capacitors loaded. `--parasitics` connects extracted nodes and instance pins to the circuit. DSPF uses SPICE R/C values and its declared ground net. SPEF import expands the name map, scales resistance and capacitance units, reads grounded and coupling capacitors, and selects the typical value in a min:typ:max triplet.
 
 Use `zams rc --netlist chip.spef --reduce reduced.dspf --fmax 1g --rtol 0.01` to reduce internal nodes. TICER keeps a pivot when elimination would produce a negative capacitance. It checks the worst row-relative admittance error at four frequencies and halves the elimination time-constant cutoff if a check exceeds tolerance. After 16 unsuccessful attempts it exports the original branches. DSPF output retains the declared positional port order. If the declared ground is a named subcircuit port, reduction preserves that return separately from global node `0`. Flat `--parasitics` imports ground the declared net.
+
+Reduction keeps each terminal tied by an ideal SPEF short, including terminals supplied with `--ports`. The reduced DSPF uses zero-ohm `R__zams_short_` branches for these connections. On reload, `--parasitics` stamps each tie as a zero-volt source.
 
 DSPF `*|GROUND_NET` applies to the whole extraction, including earlier pins and RC cards. Repeated declarations must name the same net, ignoring case.
 
@@ -1106,6 +1157,11 @@ FST export requires a file destination and a `time_s` column. Select `--run N` f
 VCD and FST encode whitespace, backslashes, percent signs and bytes outside printable ASCII as `%HH` using the UTF-8 bytes of the recorded name. For example, `v(a b)` appears as `v(a%20b)` and `v(a%20b)` appears as `v(a%2520b)`. Use the original label with `--probe`.
 
 Diff compares each pair of samples on the same time grid. Its CSV gives the sample count, count outside tolerance, maximum absolute error, RMS error, and the first time of maximum error (blank for identical values). The tolerance is `atol + rtol * max(abs(a), abs(b))`. Both tolerances default to zero. Signed zeros compare equal. Nonfinite values match when their bits agree. A grid mismatch or any sample outside tolerance gives a failing exit status.
+
+`wave diff` rejects a standalone `a` or `A` suffix on `--atol` and `--rtol`
+because it could mean atto or ampere. For an absolute tolerance of one
+attovolt on a voltage probe, write `--atol 1e-18`. For a current probe,
+`--atol 1amp` and `--atol 1mA` mean one ampere and one milliampere.
 
 Find emits the absolute right-hand row, interpolated crossing time, and direction. A rising edge arrives at or passes the level from below. A falling edge arrives from above. Both samples must be finite and inside the selected window. A plateau on the level counts once on arrival. The segment tree skips intervals wholly on one side of the threshold and checks transitions between blocks.
 

@@ -172,7 +172,10 @@ pub(super) fn run(
             let mut measures = crate::measure::start(&deck.measures, "ac", &c)?;
             let points = c.map_ac_frequencies(
                 &freqs,
-                flags.get("--source").map(|s| deck.name(s)),
+                flags
+                    .get("--source")
+                    .map(|s| deck.element_name(s))
+                    .transpose()?,
                 workers,
                 &Backend::Auto,
                 |point| {
@@ -185,7 +188,7 @@ pub(super) fn run(
             let mut rows = Vec::with_capacity(points.len());
             for (row, readings) in points {
                 for (m, y) in measures.iter_mut().zip(readings) {
-                    m.record(row[0], y);
+                    m.record_ac(row[0], y);
                 }
                 rows.push(row);
             }
@@ -221,7 +224,8 @@ pub(super) fn run(
             };
             let source = flags
                 .get("--source")
-                .map(|s| deck.name(s))
+                .map(|s| deck.element_name(s))
+                .transpose()?
                 .or_else(|| card.map(|s| s.input.as_str()))
                 .ok_or("missing noise input source")?;
             let node = |name: &str| {
@@ -306,11 +310,11 @@ pub(super) fn ac_value(point: &zams_solve::AcPoint, node: Node) -> Complex64 {
 pub(super) fn ac_readings(
     point: &zams_solve::AcPoint,
     measures: &[crate::measure::Reading],
-) -> Vec<[f64; 2]> {
+) -> Vec<[Option<f64>; 2]> {
     measures
         .iter()
         .map(|m| {
-            m.values(|n| {
+            m.ac_values(|n| {
                 let z = ac_value(point, n);
                 (z.re, z.im)
             })

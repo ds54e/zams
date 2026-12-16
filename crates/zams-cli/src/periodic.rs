@@ -3,7 +3,7 @@ pub(super) mod autonomous;
 pub(crate) mod noise;
 mod phase_noise;
 use crate::{
-    deck::{load_analysis_deck, LoadedDeck, Probe},
+    deck::{load_deck, load_forced_deck, load_transient_deck, LoadedDeck, Probe},
     devices::Extra,
     expr::scalar,
     parse_flags, Result,
@@ -63,7 +63,7 @@ PAC declaration (even pacmag=0) selects PAC phasors for the entire deck. Only de
 without PAC declarations use AC phasors. At least one drive must be nonzero.
 The output sideband is HZ + K/T. PNoise uses
 thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds to [0, 1/(2T)].
-For native T and O lines, forced time-average PNoise uses single-tone HB at 1/T.
+For T, O, W and Spectre mtline devices, forced time-average PNoise uses single-tone HB at 1/T.
 The HB card sets the order (default 9). --top-k ranks device/sideband pairs.";
 
 fn node(c: &Circuit, name: &str) -> Result<Node> {
@@ -135,7 +135,7 @@ pub(super) fn drive(
     source: Option<&str>,
 ) -> Result<PacDrive> {
     let mut rhs = vec![Complex64::default(); dim];
-    let selected = source.map(|s| deck.name(s));
+    let selected = source.map(|s| deck.element_name(s)).transpose()?;
     let mut found = false;
     let mut active = 0;
     let mut magnitude = 0.;
@@ -214,6 +214,13 @@ pub(super) fn drive(
     })
 }
 
+pub(super) fn require_dc_start(deck: &LoadedDeck, cmd: &str) -> Result<()> {
+    if deck.uic {
+        return Err(format!("{cmd} requires DC initialization and does not support UIC").into());
+    }
+    Ok(())
+}
+
 pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let mut allowed = vec![
         "--netlist",
@@ -280,7 +287,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 crate::analysis::hb::period_estimate(&mut flags)?;
                 return crate::analysis::hb_pnoise(flags);
             }
-            let deck = load_analysis_deck(Path::new(get("--netlist")?), &flags, false)?;
+            let deck = load_deck(Path::new(get("--netlist")?), &flags)?;
             return crate::analysis::hb::pss(&deck, flags);
         }
         Some("hb") => return Err("--engine hb requires --autonomous".into()),
@@ -308,7 +315,8 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             return phase_noise::run(&flags, std::io::stdout().lock());
         }
         let options = autonomous::Options::parse(&flags)?;
-        let deck = load_analysis_deck(Path::new(get("--netlist")?), &flags, false)?;
+        let deck = load_transient_deck(Path::new(get("--netlist")?), &flags)?;
+        require_dc_start(&deck, cmd)?;
         let (orbit, output) = options.shoot(&deck)?;
         let swing = autonomous::swing(&orbit, output);
         eprintln!(
@@ -323,10 +331,14 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     let period = forced_period(get("--period")?)?;
     let start = autonomous::start(&flags)?;
-    let mut deck = load_analysis_deck(Path::new(get("--netlist")?), &flags, cmd == "pnoise")?;
+    let mut deck = load_forced_deck(Path::new(get("--netlist")?), &flags, cmd == "pnoise")?;
+    require_dc_start(&deck, cmd)?;
     let card = deck.rf.hb_readouts.get("pnoise");
     let flicker = cmd == "pnoise" && noise::flicker(&deck, &flags, "pnoise")?;
-    if cmd == "pnoise" && deck.elements().iter().any(|e| matches!(e.kind, 'o' | 't')) {
+    if cmd == "pnoise"
+        && (!deck.rf.lines.is_empty()
+            || deck.elements().iter().any(|e| matches!(e.kind, 'o' | 't')))
+    {
         if flags.get("--readout").is_some_and(|mode| mode != "average") {
             return Err("native-line PNoise supports the time-average HB readout".into());
         }

@@ -49,3 +49,10 @@ which live checks you ran and which inputs you used. See
 - List the checks you ran and update affected examples or
   [documented limits](docs/limits.md). The project uses [Apache-2.0](LICENSE)
   with [third-party notices](THIRD_PARTY_NOTICES.md).
+- Before starting on an issue, check for the `fixed-pending-release` label (a
+  quick comment helps avoid duplicate work too).
+- Releases land on `main` as single snapshots, so accepted pull requests are
+  credited via `Co-authored-by:` and [CHANGELOG.md](CHANGELOG.md) and closed
+  with a link to the release.
+- AI-assisted patches are welcome—just note the tool used, run the checks
+  yourself, and keep all code cleanroom Apache-2.0.

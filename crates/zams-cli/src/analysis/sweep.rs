@@ -1,11 +1,10 @@
 use super::{run_point, DeckPlan, Flags, PhaseCounters, Result, Table};
 use crate::deck::ModelCache;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::{self, Write as _},
-    sync::Mutex,
-    thread,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 struct Point {
@@ -17,6 +16,7 @@ struct Point {
 #[derive(Default)]
 struct Output {
     counters: Option<PhaseCounters>,
+    osdi_warnings: BTreeSet<String>,
     columns: Vec<String>,
     rows: Vec<String>,
     mc_files: Vec<std::path::PathBuf>,
@@ -56,6 +56,12 @@ impl Output {
         let table = point.table;
         let (before, after) = table.diagnostics.split_at(table.columns_at);
         let mut err = io::stderr().lock();
+        // Commit once per descriptor and extension, in the first point's order.
+        for warning in table.osdi_warnings {
+            if self.osdi_warnings.insert(warning.clone()) {
+                writeln!(err, "{warning}")?;
+            }
+        }
         err.write_all(before)?;
         if self.columns.is_empty() {
             self.columns = table.columns;
@@ -75,8 +81,11 @@ impl Output {
         if let Some(counts) = table.counters {
             self.counters.get_or_insert_default().merge(counts);
         }
-        self.mc_files.extend(table.mc_files);
-        if !table.rows.is_empty() {
+        if table.rows.is_empty() {
+            self.mc_files.extend(table.mc_files);
+        } else {
+            // Summary rows live in the table. Its worker files supply only
+            // the ordered diagnostics copied above.
             self.rows.push(table.rows);
         }
         Ok(())
@@ -92,13 +101,43 @@ impl Output {
         Ok(spool.write_all(rows.as_bytes())?)
     }
 
+    fn qualify_axes(&self, axes: &mut [String]) {
+        if axes.is_empty() {
+            return;
+        }
+        // Prefixes already use the original coordinate keys. Reserve every
+        // unchanged header before allocating display names for conflicts.
+        let mut used: BTreeSet<_> = self
+            .columns
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let mut conflicts = Vec::new();
+        for axis in axes {
+            if !used.insert(axis.to_ascii_lowercase()) {
+                conflicts.push(axis);
+            }
+        }
+        for axis in conflicts {
+            let base = format!("step_{axis}");
+            let mut label = base.clone();
+            let mut suffix = 2;
+            while !used.insert(label.to_ascii_lowercase()) {
+                label = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            *axis = label;
+        }
+    }
+
     fn finish(
         self,
-        axes: Vec<String>,
+        mut axes: Vec<String>,
         json: bool,
         envelope_files: impl Iterator<Item = std::path::PathBuf>,
         writer: impl io::Write,
     ) -> Result<()> {
+        self.qualify_axes(&mut axes);
         let mut out = io::BufWriter::new(writer);
         if json {
             let schema = crate::JSON_V1_PREFIX;
@@ -188,11 +227,17 @@ pub(super) fn run(
     budget: usize,
 ) -> Result<()> {
     let mismatch = super::mismatch(command);
+    let screening = mismatch || command == "sens";
+    let screening_limit = if screening && flags.contains_key("--top-k") {
+        Some(usize::try_from(super::count(flags, "--top-k")?)?)
+    } else {
+        None
+    };
     let writer = crate::result_output()?;
     let count = plan.template.point_count();
     let (outer, inner) = worker_counts(count, budget);
     let spool = (command == "mc")
-        .then(|| super::mc::Spool::new(inner))
+        .then(|| super::mc::Spool::new(inner, flags))
         .transpose()?;
     // Stage one envelope table per deck point until the whole sweep succeeds.
     let envelope_dir = (command == "envlp").then(crate::Scratch::new).transpose()?;
@@ -200,6 +245,7 @@ pub(super) fn run(
     let point = |i, cache: &ModelCache| {
         let mut table = Table {
             json,
+            screening_limit,
             counters: flags
                 .contains_key("--phase-counters")
                 .then(PhaseCounters::default),
@@ -214,7 +260,13 @@ pub(super) fn run(
             plan.point(i, cache)
         };
         let result = deck.and_then(|mut deck| {
-            table.prefix = table.coordinate_prefix(&axes, &deck.coordinates);
+            if screening && !axes.is_empty() {
+                table.prefix =
+                    table.screening_fields(axes.iter().map(|k| deck.coordinates.get(k).copied()));
+                table.prefix.push(',');
+            } else {
+                table.prefix = table.coordinate_prefix(&axes, &deck.coordinates);
+            }
             if !axes.is_empty() {
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }
@@ -257,9 +309,8 @@ pub(super) fn run(
 
     let mut output = Output::default();
     if outer <= 1 {
-        let cache = ModelCache::default();
         for i in 0..count {
-            output.commit(point(i, &cache))?;
+            output.commit(point(i, &plan.models))?;
         }
     } else {
         run_parallel(count, outer, point, &mut output)?;
@@ -276,64 +327,28 @@ fn run_parallel(
     point: impl Fn(usize, &ModelCache) -> Point + Sync,
     output: &mut Output,
 ) -> Result<()> {
-    // A worker claims its next index after finishing a point. Only claiming
-    // work and committing consecutive results need the lock.
-    struct Queue<'a> {
-        remaining: std::ops::Range<usize>,
-        next_commit: usize,
-        ready: BTreeMap<usize, Point>,
-        output: &'a mut Output,
-        error: Option<String>,
-    }
-    let queue = Mutex::new(Queue {
-        remaining: workers..count,
-        next_commit: 0,
-        ready: BTreeMap::new(),
-        output,
-        error: None,
-    });
-    let work = |mut index| {
+    // Each worker owns a contiguous deck range and its cache. Only the
+    // caller commits diagnostics, counters and rows, in deck order. A
+    // failure can suppress later work, never an earlier diagnostic.
+    let stop = AtomicUsize::new(count);
+    let batches = super::mc::trial_batches(count as u64, workers, |range| {
         let cache = ModelCache::default();
-        loop {
+        let mut points = Vec::new();
+        for index in range {
+            let index = index as usize;
+            if index >= stop.load(Ordering::Relaxed) {
+                break;
+            }
             let result = point(index, &cache);
-            let mut q = queue.lock().unwrap();
-            if q.error.is_some() {
-                return;
-            }
             if result.error.is_some() {
-                // All earlier indices are already assigned. Let them finish
-                // so the first error in deck order wins.
-                q.remaining = count..count;
+                stop.fetch_min(index, Ordering::Relaxed);
             }
-            q.ready.insert(index, result);
-            let mut next = q.next_commit;
-            while let Some(result) = q.ready.remove(&next) {
-                if let Err(e) = q.output.commit(result) {
-                    q.error = Some(e.to_string());
-                    return;
-                }
-                next += 1;
-            }
-            q.next_commit = next;
-            match q.remaining.next() {
-                Some(i) => index = i,
-                None => return,
-            }
+            points.push(result);
         }
-    };
-    thread::scope(|scope| -> Result<()> {
-        for worker in 1..workers {
-            let work = &work;
-            if let Err(e) = thread::Builder::new().spawn_scoped(scope, move || work(worker)) {
-                queue.lock().unwrap().remaining = count..count;
-                return Err(e.into());
-            }
-        }
-        work(0);
-        Ok(())
+        Ok(points)
     })?;
-    if let Some(error) = queue.into_inner().unwrap().error {
-        return Err(error.into());
+    for result in batches.into_iter().flatten() {
+        output.commit(result)?;
     }
     Ok(())
 }
@@ -376,6 +391,47 @@ fn swept_table_bytes() -> Result<()> {
             b"temp,step,time_s,v(\"a\")\n-0,,0,-0\n-0,,0.125,0\n25,,0,-0\n25,,0.125,0\n"
         };
         assert_eq!(bytes, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn ac_sweep_reserves_result_and_coordinate_names_before_qualification() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("ac.sp");
+    std::fs::write(
+        &path,
+        "AC sweep
+.step param frequency_hz list -0
+.step param magnitude list 3
+.step param step_magnitude list 4
+V1 out 0 AC {magnitude}
+R1 out 0 1k
+.ac lin 1 10 10
+.end",
+    )?;
+    let flags = Flags::from([("--probe".into(), "v(out)".into())]);
+    let (cards, rc) = crate::deck::load_inputs(&path, &flags, false, Some("ac"))?;
+    let plan = DeckPlan::new(&cards, &flags, rc)?;
+    let deck = plan.point(0, &plan.models)?;
+    for json in [false, true] {
+        let axes = plan.template.axes();
+        let mut table = Table {
+            json,
+            ..Default::default()
+        };
+        table.prefix = table.coordinate_prefix(&axes, &deck.coordinates);
+        super::lti::run("ac", &deck, &flags, &mut table, 1)?;
+        let mut output = Output::default();
+        output.commit(Point { table, error: None })?;
+        let mut bytes = Vec::new();
+        output.finish(axes, json, std::iter::empty(), &mut bytes)?;
+        let text = String::from_utf8(bytes)?;
+        if json {
+            assert!(text.contains(r#""columns":["step_frequency_hz","step_magnitude_2","step_magnitude","frequency_hz","real(v(out))","imag(v(out))","magnitude","phase_deg"],"rows":[[-0,3,4,10,3,"#), "{text}");
+        } else {
+            assert!(text.starts_with("step_frequency_hz,step_magnitude_2,step_magnitude,frequency_hz,real(v(out)),imag(v(out)),magnitude,phase_deg\n-0,3,4,10,3,"), "{text}");
+        }
     }
     Ok(())
 }

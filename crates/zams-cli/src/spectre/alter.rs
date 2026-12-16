@@ -302,6 +302,19 @@ pub(super) fn epochs(
         return Err(format!("{open}: missing closing brace for sweep").into());
     }
     steps.push(step);
+    // A probe can request sensitivities at the scheduled DC bias points.
+    // Explicit sensitivity cards instead own their own epochs, even if a
+    // probe overrides their output.
+    let wanted = if wanted == Some("sens")
+        && !steps
+            .iter()
+            .flat_map(|step| &step.analyses)
+            .any(|line| analysis(line, &scope.cells) == Some("sens"))
+    {
+        Some("dc")
+    } else {
+        wanted
+    };
     let base_analyses = steps
         .first()
         .map(|s| s.analyses.clone())

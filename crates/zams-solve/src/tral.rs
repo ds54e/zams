@@ -13,6 +13,8 @@ pub struct TralConfig {
     pub rho_v: f64,
     pub max_latent_steps: u32,
     pub enable_incremental_scatter: bool,
+    /// Use native residuals and check the charge defect before accepting a latent stage.
+    pub certify: bool,
 }
 
 impl Default for TralConfig {
@@ -21,6 +23,7 @@ impl Default for TralConfig {
             rho_v: 1e-3,
             max_latent_steps: 64,
             enable_incremental_scatter: true,
+            certify: false,
         }
     }
 }
@@ -33,6 +36,10 @@ pub struct TralStats {
     pub active_evals: u64,
     pub latent_hits: u64,
     pub wake_events: u64,
+    /// Native residual requests for latent devices, included in active_evals.
+    pub certify_evals: u64,
+    /// Failed stage checks that woke at least one device.
+    pub defect_wakes: u64,
 }
 
 /// Work attributed to one OSDI instance, including rejected and speculative trials.
@@ -118,13 +125,13 @@ impl Anchor {
         !out.limited
             && self.bound == out.bound_step
             && self.rows.iter().zip(out.f).zip(out.q)
-                .all(|((row, &f), &q)| row[1] == f && row[2] == q)
+                .all(|((row, &f), &q)| row[1].to_bits() == f.to_bits() && row[2].to_bits() == q.to_bits())
             // Capture omits zero terms. Compare in descriptor order so a
             // previously zero coefficient becoming nonzero also wakes us.
-            && self.terms.iter().map(|t| (t.static_slot, t.jr, t.jq)).eq(
+            && self.terms.iter().map(|t| (t.static_slot, t.jr.to_bits(), t.jq.to_bits())).eq(
                 static_slots.iter().filter_map(|&(k, slot)| {
                     let (g, c) = (out.jr[k], out.jq[k]);
-                    (g != 0. || c != 0.).then_some((slot, g, c))
+                    (g != 0. || c != 0.).then_some((slot, g.to_bits(), c.to_bits()))
                 })
             )
     }

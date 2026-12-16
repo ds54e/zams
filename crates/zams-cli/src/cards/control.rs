@@ -1,5 +1,5 @@
 //! SPICE batch commands shared by the plain and mixed-language readers.
-use super::{append_continuation, lowercase, split};
+use super::{append_continuation, lowercase, split, BTreeSet, IncludeSite};
 use crate::Result;
 use std::path::Path;
 use zams_solve::{SourceLine, SpiceLine};
@@ -7,7 +7,7 @@ use zams_solve::{SourceLine, SpiceLine};
 #[derive(Default)]
 pub(crate) struct ControlBlock {
     pub cards: Vec<(String, SourceLine)>,
-    first_run: Option<usize>,
+    pub(super) first_run: Option<usize>,
 }
 
 // Check order when replaying cached includes, in expanded deck order. Options
@@ -41,7 +41,7 @@ impl ControlState {
 
     pub(crate) fn replay(&mut self, line: &SpiceLine) -> Result<()> {
         let (_, command) = split(&line.text);
-        if command == "run" {
+        if matches!(command, "run" | "analysis") {
             self.started = true;
         } else if let Some(origin) = &line.source {
             self.check_option(command, origin)?;
@@ -51,16 +51,21 @@ impl ControlState {
 }
 
 impl ControlBlock {
-    // A bare run emits no analysis card. Keep its position and distinguish
-    // control options from ordinary .options until guarded includes are selected.
-    pub(super) fn append(&self, lines: &mut Vec<SpiceLine>) {
-        let run = || SpiceLine {
-            text: ".control run".into(),
-            source: None,
-        };
+    // Keep option-order markers until guarded includes have been selected.
+    pub(super) fn append(&self, lines: &mut Vec<SpiceLine>, sites: &mut BTreeSet<IncludeSite>) {
         for (i, (card, source)) in self.cards.iter().enumerate() {
-            if self.first_run == Some(i) {
-                lines.push(run());
+            // Physical provenance survives row lowering, guard selection and
+            // repeated expansion of the same include at different positions.
+            if card == super::RUN
+                || matches!(split(card).0, ".tran" | ".meas" | ".measure" | ".four")
+            {
+                sites.insert((source.file.clone(), source.line));
+            }
+            if self.first_run == Some(i) && card != super::RUN {
+                lines.push(SpiceLine {
+                    text: ".control analysis".into(),
+                    source: Some(source.clone()),
+                });
             }
             if matches!(split(card).0, ".option" | ".options") {
                 lines.push(SpiceLine {
@@ -72,9 +77,6 @@ impl ControlBlock {
                 text: card.clone(),
                 source: Some(source.clone()),
             });
-        }
-        if self.first_run == Some(self.cards.len()) {
-            lines.push(run());
         }
     }
 
@@ -149,9 +151,8 @@ impl ControlBlock {
         let cmd = lowercase(cmd);
         let card = match cmd.as_ref() {
             "run" if args.is_empty() => {
-                // The CLI already runs the requested dot-card analysis.
                 self.first_run.get_or_insert(self.cards.len());
-                return Ok(());
+                super::RUN.into()
             }
             "op" | "dc" | "tf" | "xf" | "pz" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp"
             | "hb" => {
@@ -169,7 +170,7 @@ impl ControlBlock {
             ),
             // UI and output commands must never write files or choose CLI probes.
             "save" | "write" | "wrdata" | "plot" | "print" | "quit" | "echo" | "display"
-            | "remzerovec" | "linearize" | "rusage" => return Ok(()),
+            | "remzerovec" | "rusage" => return Ok(()),
             "set" | "option" | "options" => {
                 let settings = solver_settings(args).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")
@@ -406,6 +407,220 @@ V1 out 0 1
                 err.contains("late.inc:2: unsupported .control command: option temp=50"),
                 "{err}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_plots_follow_expanded_guards_and_keep_dot_measurements() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("plots.sp");
+        fs::write(
+            &path,
+            "title
+V1 x 0 1
+.step param enable list 0 1
+.meas tran common max v(x)
+.control
+tran 1n 2n
+.endc
+.if 1
+.include outer.inc
+.endif
+.if 0
+.control
+tran 1n 9n
+meas tran inactive max v(x)
+.endc
+.endif",
+        )?;
+        fs::write(
+            dir.0.join("outer.inc"),
+            ".control
+meas tran early max v(x)
+.endc
+.if enable
+.include inner.inc
+.endif",
+        )?;
+        fs::write(
+            dir.0.join("inner.inc"),
+            ".control
+tran 1n 4n
+measure tran late max v(x)
+.endc",
+        )?;
+        let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
+        let plan = crate::front::Template::new(&cards, 0)?;
+        assert_eq!(plan.point_count(), 3);
+        assert_eq!(plan.axes(), ["alter", "enable"]);
+        assert!(plan.has_control_output());
+        for (point, (stop, name)) in [(2e-9, "early"), (2e-9, "early"), (4e-9, "late")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut inputs = Default::default();
+            let (deck, _, measures, ..) = plan.elaborate(point, &mut inputs)?;
+            assert_eq!(deck.tran, Some((1e-9, stop)));
+            assert_eq!(
+                measures.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+                ["common", name]
+            );
+            assert_eq!(
+                inputs.contains(&dir.0.join("inner.inc").canonicalize()?),
+                point != 0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_control_window_overrides_later_deck_window_without_an_axis() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("single.sp");
+        let commands = ".control
+tran 1n 4n uic
+measure tran local max v(x)
+fourier 1g v(x)
+.endc";
+        fs::write(dir.0.join("single.inc"), commands)?;
+        for (header, body) in [
+            ("plain", commands),
+            ("simulator lang=spice", commands),
+            ("guarded", ".if 1\n.include single.inc\n.endif"),
+        ] {
+            fs::write(
+                &path,
+                format!("{header}\nV1 x 0 1\n{body}\n.TRAN 2n 8n\n.meas tran common max v(x)"),
+            )?;
+            let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
+            let plan = crate::front::Template::new(&cards, 0)?;
+            assert_eq!(plan.point_count(), 1);
+            assert!(plan.axes().is_empty());
+            let (deck, _, measures, four, ..) = plan.elaborate(0, &mut Default::default())?;
+            assert_eq!(deck.tran, Some((1e-9, 4e-9)), "{header}");
+            assert_eq!(
+                measures.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+                ["local", "common"]
+            );
+            assert_eq!(four.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bare_runs_use_the_deck_window_and_own_their_outputs() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("runs.sp");
+        let commands = ".control
+run
+meas tran first max v(x)
+four 1g v(x)
+tran 1n 2n
+measure tran short max v(x)
+.endc
+.control
+RuN
+meas tran last max v(x)
+fourier 2g v(x)
+.endc";
+        fs::write(dir.0.join("runs.inc"), commands)?;
+        for (header, body) in [
+            ("plain", commands),
+            ("simulator lang=spice", commands),
+            ("guarded", ".if 1\n.include runs.inc\n.endif"),
+        ] {
+            fs::write(
+                &path,
+                format!("{header}\nV1 x 0 1\n.tran 1n 4n\n.meas tran common max v(x)\n{body}"),
+            )?;
+            let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
+            let plan = crate::front::Template::new(&cards, 0)?;
+            assert_eq!(plan.point_count(), 3, "{header}");
+            for (point, (name, stop, requests)) in
+                [("first", 4e-9, 1), ("short", 2e-9, 0), ("last", 4e-9, 1)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let (deck, _, measures, four, ..) =
+                    plan.elaborate(point, &mut Default::default())?;
+                assert_eq!(deck.tran, Some((1e-9, stop)), "{header}");
+                assert_eq!(
+                    measures.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+                    ["common", name]
+                );
+                assert_eq!(four.len(), requests, "plot {point}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_control_plots_replace_or_inherit_the_base_schedule() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("epochs.sp");
+        for guard in ["", ".if 1\n"] {
+            let end = if guard.is_empty() { "" } else { ".endif" };
+            fs::write(
+                &path,
+                format!(
+                    "plots
+V1 x 0 1
+.control
+tran 1n 2n
+meas tran first max v(x)
+four 1g v(x)
+tran 1n 3n
+meas tran second max v(x)
+.endc
+.alter own
+{guard}.control
+tran 1n 4n
+meas tran third max v(x)
+tran 1n 5n
+meas tran fourth max v(x)
+fourier 1g v(x)
+.endc
+{end}
+.alter single
+.control
+tran 1n 6n
+meas tran fifth max v(x)
+.endc
+.meas tran after max v(x)
+.alter inherit
+V1 x 0 2"
+                ),
+            )?;
+            let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
+            let plan = crate::front::Template::new(&cards, 0)?;
+            assert_eq!(plan.point_count(), 7);
+            for (point, (epoch, stop, names, requests)) in [
+                (0., 2e-9, "first", 1),
+                (0., 3e-9, "second", 0),
+                (1., 4e-9, "third", 0),
+                (1., 5e-9, "fourth", 1),
+                (2., 6e-9, "fifth after", 0),
+                (3., 2e-9, "first", 1),
+                (3., 3e-9, "second", 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (deck, _, measures, four, ..) =
+                    plan.elaborate(point, &mut Default::default())?;
+                assert_eq!(plan.trial_coordinates(point, 0)?["alter"], epoch);
+                assert_eq!(deck.tran, Some((1e-9, stop)));
+                assert_eq!(
+                    measures
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    names
+                );
+                assert_eq!(four.len(), requests, "plot {point}");
+            }
         }
         Ok(())
     }

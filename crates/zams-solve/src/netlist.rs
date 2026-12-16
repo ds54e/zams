@@ -1,5 +1,6 @@
 //! Line-oriented SPICE subset. S accepts Ron Roff Vt Vh inline or a SW
 //! model. W senses a branch current with a CSW model.
+//! Linear E/G sources sense a voltage difference. F/H sense a named branch current.
 //! D accepts IS and thermal voltage inline or a named junction model
 //! with area and sidewall geometry. A named semiconductor C model combines
 //! area and perimeter capacitance at the deck temperature.
@@ -20,7 +21,7 @@
 //! L accepts an optional IC=current, positive from the first pin to the second.
 use crate::{
     error, AcScale, AcSweep, Bjt, BjtModel, BjtType, Circuit, CircuitBuilder, Complex64,
-    DiodeModel, Result, Source, SourceLine, Switch, GROUND,
+    DiodeModel, Node, Result, Source, SourceLine, Switch, GROUND,
 };
 use std::collections::BTreeMap;
 
@@ -234,6 +235,80 @@ fn split_ac<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, Option<&'a [&'a str]>) {
         bias.push("0");
     }
     (bias, Some(&tail[..end]))
+}
+
+fn stamp_voltage_gain(
+    b: &mut CircuitBuilder,
+    name: &str,
+    (p, n): (Node, Node),
+    (c, d): (Node, Node),
+    gain: f64,
+    voltage: bool,
+) -> Result<()> {
+    let rows = if voltage {
+        let branch = b.vcvs(p, n, c, d, gain);
+        b.branches.insert(name.to_owned(), branch);
+        (branch, GROUND)
+    } else {
+        b.vccs(p, n, c, d, gain);
+        (p, n)
+    };
+    b.record_sens_gain(name, rows, (c, d), gain, voltage)
+}
+
+// Allocate output branches in card order, then bind controls in the same
+// order once all branch names (including later E and H cards) are known.
+enum BranchControl {
+    Switch(usize),
+    Gain {
+        name: String,
+        rows: (Node, Node),
+        gain: f64,
+        voltage: bool,
+    },
+}
+
+impl BranchControl {
+    fn gain(
+        b: &mut CircuitBuilder,
+        name: &str,
+        (p, n): (Node, Node),
+        gain: f64,
+        voltage: bool,
+    ) -> Result<Self> {
+        let rows = if voltage {
+            (b.dependent_voltage(name, p, n)?, GROUND)
+        } else {
+            (p, n)
+        };
+        Ok(Self::Gain {
+            name: name.into(),
+            rows,
+            gain,
+            voltage,
+        })
+    }
+
+    fn bind(self, b: &mut CircuitBuilder, control: &str) -> Result<()> {
+        match self {
+            Self::Switch(index) => b.bind_switch_current(index, control),
+            Self::Gain {
+                name,
+                rows,
+                gain,
+                voltage,
+            } => {
+                let branch = b.lookup_branch(control)?;
+                b.record_sens_gain(&name, rows, (branch, GROUND), gain, voltage)?;
+                if voltage {
+                    b.add_voltage_control(rows.0, branch, GROUND, gain)?;
+                } else {
+                    b.vccs(rows.0, rows.1, branch, GROUND, gain);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 fn branch_switch_option(value: &str) -> Result<bool> {
@@ -497,12 +572,12 @@ fn stamp_diode<'a>(
     (p, n): (crate::Node, crate::Node),
     name: &str,
     params: &[&str],
+    mut copies: f64,
     lookup: impl Fn(&str) -> Option<&'a ModelCard>,
     temperatures: Option<(f64, f64)>,
 ) -> Result<()> {
     const K_OVER_Q: f64 = 1.380649e-23 / 1.602176634e-19;
     let card = params.first().and_then(|name| lookup(name));
-    let mut copies = 1.;
     if let Some(card) = card {
         if card.model_type != "d" {
             return Err(error("expected diode model"));
@@ -511,7 +586,7 @@ fn stamp_diode<'a>(
         if instance.get("off").is_some_and(|v| !matches!(*v, 0. | 1.)) {
             return Err(error("diode OFF must be zero or one"));
         }
-        copies = instance.get("m").copied().unwrap_or(1.);
+        copies *= instance.get("m").copied().unwrap_or(1.);
         // M replicates the unit device. Only geometry and model parameters
         // select the foundry current law and its reverse continuation.
         let extended = instance.get("area").is_some_and(|&v| v != 1.)
@@ -711,7 +786,7 @@ pub(crate) struct SpiceCounts {
     pub vccs: usize,
     pub vcvs: usize,
     pub switches: usize,
-    pub current_switches: usize,
+    pub branch_controls: usize,
     pub diodes: usize,
     pub bjts: usize,
     pub mos: usize,
@@ -727,10 +802,18 @@ impl SpiceCounts {
             'i' => self.currents += 1,
             'g' => self.vccs += 1,
             'e' => self.vcvs += 1,
+            'f' => {
+                self.vccs += 1;
+                self.branch_controls += 1;
+            }
+            'h' => {
+                self.vcvs += 1;
+                self.branch_controls += 1;
+            }
             's' => self.switches += 1,
             'w' => {
                 self.switches += 1;
-                self.current_switches += 1;
+                self.branch_controls += 1;
             }
             'd' => self.diodes += 1,
             'q' => self.bjts += 1,
@@ -770,7 +853,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut b = CircuitBuilder::new();
     let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
     let mut ic = vec![];
-    let grouped_cards = ['q', 't', 'o', 'd', 'c', 'l'];
+    let grouped_cards = ['q', 't', 'o', 'd', 'c', 'l', 'e', 'g', 'f', 'h'];
     let mut control = false;
     let lines: Vec<_> = input
         .lines()
@@ -914,7 +997,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     b.set_netlist_gmin(gmin)?;
     b.set_newton_tolerances(1e-4, abstol, 1e-6)?;
     b.reserve_spice(&counts, branch_switch);
-    let mut current_switches = Vec::with_capacity(counts.current_switches);
+    let mut branch_controls = Vec::with_capacity(counts.branch_controls);
     for (line, s) in lines.iter().enumerate() {
         let mut grouped = None;
         let w: Vec<_> = if s.starts_with(grouped_cards) {
@@ -978,19 +1061,23 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     }
                     let mut nodes = vec![p, n];
                     nodes.extend(rest.iter().map(|s| b.node_at(s, Some(&location))));
-                    add_line(&mut b, &nodes, models.get(model), w[0], Some(&location))?;
+                    add_line(&mut b, &nodes, models.get(model), 1., w[0], Some(&location))?;
                 }
                 (b't', [p2, n2, opts @ ..]) => {
                     let q = b.node_at(p2, Some(&location));
                     let m = b.node_at(n2, Some(&location));
                     let fields = hierarchy::assignments(opts)?;
-                    let params = fields
-                        .iter()
-                        .map(|(k, v)| Ok((k.as_str(), expr::definition_value(v, &params)?)));
-                    add_tline(&mut b, [p, n, q, m], params, w[0], Some(&location))?;
+                    let params = fields.iter().map(|(k, v)| {
+                        let value = expr::definition_value(v, &params)
+                            .map_err(|e| parameter_error(k, v, e))?;
+                        Ok((k.as_str(), value))
+                    });
+                    add_tline(&mut b, [p, n, q, m], params, 1., w[0], Some(&location))?;
                 }
                 (b'r', [r]) => b.resistor(p, n, stamp_number(r)?),
-                (b'c' | b'd', [model, rest @ ..]) if models.contains_key(model) => {
+                (b'c' | b'd', [model, rest @ ..])
+                    if models.contains_key(model) && rest.first() != Some(&"=") =>
+                {
                     let kind = w[0].as_bytes()[0];
                     let mut values = vec![(*model).to_owned()];
                     hierarchy::model_instance_args(kind, rest, &mut values, |s| {
@@ -1003,6 +1090,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                             (p, n),
                             w[0],
                             &fields,
+                            1.,
                             |k| models.get(k),
                             temperatures,
                         )?;
@@ -1068,15 +1156,13 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 (k @ (b'g' | b'e'), [cp, cn, g]) => {
                     let c = b.node_at(cp, Some(&location));
                     let d = b.node_at(cn, Some(&location));
-                    let gain = number(g)?;
-                    if k == b'g' {
-                        b.vccs(p, n, c, d, gain);
-                        b.record_sens_gain(w[0], (p, n), (c, d), gain, false)?;
-                    } else {
-                        let k = b.vcvs(p, n, c, d, gain);
-                        b.record_sens_gain(w[0], (k, GROUND), (c, d), gain, true)?;
-                        b.branches.insert(w[0].to_owned(), k);
-                    }
+                    let gain = expr::definition_value(g, &params)?;
+                    stamp_voltage_gain(&mut b, w[0], (p, n), (c, d), gain, k == b'e')?;
+                }
+                (k @ (b'f' | b'h'), [control, g]) => {
+                    let gain = expr::definition_value(g, &params)?;
+                    let source = BranchControl::gain(&mut b, w[0], (p, n), gain, k == b'h')?;
+                    branch_controls.push((source, *control, location.clone()));
                 }
                 (b'q', _) => {
                     let scalar = |s: &str| expr::definition_value(s, &params);
@@ -1104,12 +1190,30 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     b.netlist_bjt(device, multiplier, explicit_gmin.unwrap_or(0.))?;
                 }
                 (b'd', args) => {
-                    stamp_diode(&mut b, (p, n), w[0], args, |k| models.get(k), temperatures)?;
+                    let (args, copies) = match args {
+                        [rest @ .., "m", "=", value] => {
+                            (rest, expr::definition_value(value, &params)?)
+                        }
+                        _ => (args, 1.),
+                    };
+                    stamp_diode(
+                        &mut b,
+                        (p, n),
+                        w[0],
+                        args,
+                        copies,
+                        |k| models.get(k),
+                        temperatures,
+                    )?;
                 }
                 (b'w', [control, model, state @ ..]) => {
                     let switch = current_switch(&b, models.get(model), p, n, state)?;
                     let index = add_switch(&mut b, w[0], branch_switch, switch);
-                    current_switches.push((index, *control, location.clone()));
+                    branch_controls.push((
+                        BranchControl::Switch(index),
+                        *control,
+                        location.clone(),
+                    ));
                 }
                 (b's', [cp, cn, params @ ..]) => {
                     let (ron, roff, threshold, hysteresis) = match params {
@@ -1161,8 +1265,9 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         let mut parse = parse;
         parse().map_err(|e| error(format!("line {}: {e}", line + 1)))?;
     }
-    for (index, control, loc) in current_switches {
-        b.bind_switch_current(index, control)
+    for (device, control, loc) in branch_controls {
+        device
+            .bind(&mut b, control)
             .map_err(|e| located(Some(&loc), e))?;
     }
     let mut assigned = BTreeMap::new();
@@ -1237,6 +1342,14 @@ pub struct ModelCard {
     pub strings: Vec<(String, String)>,
 }
 
+fn mos_geometry_factor(key: &str, scale: f64) -> f64 {
+    match key {
+        "w" | "l" | "ps" | "pd" | "sa" | "sb" | "sd" | "sc" => scale,
+        "as" | "ad" => scale * scale,
+        _ => 1.,
+    }
+}
+
 // Keep the first spelling of a repeated diode parameter. Distinct
 // aliases still reach numeric_parameter for conflict checking, as do
 // repeated fields on strict cards such as BJT and LTRA.
@@ -1252,6 +1365,13 @@ fn model_assignments(
 }
 
 impl ModelCard {
+    // SPICE level cards use the deck scale. Direct native descriptors
+    // receive SI geometry, as supplied by front ends that already scaled it.
+    fn scaled_mos(&self) -> bool {
+        matches!(self.model_type.as_str(), "nmos" | "pmos")
+            && crate::circuit::Bsim::from_card(&self.model_type, &self.numeric).is_some()
+    }
+
     fn is_mos1(&self) -> bool {
         matches!(self.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")
     }
@@ -1356,7 +1476,7 @@ pub struct SpiceElement {
     pub name: String,
     pub nodes: Vec<String>,
     pub args: Vec<String>,
-    /// Parallel copies for Q and I. Current arguments already include this
+    /// Parallel copies for Q, bare D, S, T, O and I. Current arguments already include this
     /// factor, but replacement DC biases are expressed per copy.
     pub multiplier: f64,
     /// Small-signal excitation of an independent voltage or current source.
@@ -1551,7 +1671,9 @@ fn add_mtl(builder: &mut CircuitBuilder, nodes: &[crate::Node], card: &ModelCard
     };
     let z0 = card.get("z0", 50.);
     if !z0.is_finite() || z0 <= 0. || !z0.recip().is_finite() {
-        return Err(error("invalid MTL reference impedance"));
+        return Err(error(format!(
+            "MTL-Z0 reference impedance must be finite and positive with a finite reciprocal [Z0={z0:e}]"
+        )));
     }
     let ports: Vec<_> = nodes
         .as_chunks::<2>()
@@ -1579,11 +1701,15 @@ fn add_line(
     builder: &mut CircuitBuilder,
     nodes: &[crate::Node],
     card: Option<&ModelCard>,
+    copies: f64,
     name: &str,
     loc: Option<&SourceLine>,
 ) -> Result<()> {
     use crate::passive::RlgcLine;
     if let Some(card) = card.filter(|c| c.model_type == "mtl") {
+        if copies != 1. {
+            return Err(error("MTL does not support an instance multiplier m != 1"));
+        }
         return add_mtl(builder, nodes, card);
     }
     let &[p, n, q, m] = nodes else {
@@ -1598,13 +1724,13 @@ fn add_line(
     };
     let mut line = RlgcLine::single(
         required("len")?,
-        card.get("r", 0.),
-        required("l")?,
-        card.get("g", 0.),
-        required("c")?,
+        card.get("r", 0.) / copies,
+        required("l")? / copies,
+        card.get("g", 0.) * copies,
+        required("c")? * copies,
     );
-    line.rs = card.value("rs").map(|v| vec![v]);
-    line.gd = card.value("gd").map(|v| vec![v]);
+    line.rs = card.value("rs").map(|v| vec![v / copies]);
+    line.gd = card.value("gd").map(|v| vec![v * copies]);
     let model = line.ltra_model()?;
     if let Some([i1, i2]) = model.stamp(builder, &[(p, n), (q, m)])? {
         builder.branches.insert(name.to_owned(), i1);
@@ -1619,6 +1745,7 @@ fn add_tline<'a>(
     b: &mut CircuitBuilder,
     [p1, n1, p2, n2]: [crate::Node; 4],
     opts: impl Iterator<Item = Result<(&'a str, f64)>>,
+    copies: f64,
     name: &str,
     loc: Option<&SourceLine>,
 ) -> Result<()> {
@@ -1632,8 +1759,14 @@ fn add_tline<'a>(
             "nl" => &mut nl,
             _ => return Err(error(format!("unknown Tline parameter {key}"))),
         };
-        if !value.is_finite() || value <= 0. || field.replace(value).is_some() {
-            return Err(error(format!("invalid or repeated Tline parameter {key}")));
+        // The builder checks Z0 and TD after multiplier scaling and F/NL conversion.
+        if matches!(key, "f" | "nl") && (!value.is_finite() || value <= 0.) {
+            return Err(error(format!(
+                "Tline {key} must be finite and positive [{key}={value:e}]"
+            )));
+        }
+        if field.replace(value).is_some() {
+            return Err(error(format!("repeated Tline parameter {key}")));
         }
     }
     let z0 = z0.ok_or_else(|| error("Tline requires Z0"))?;
@@ -1647,7 +1780,7 @@ fn add_tline<'a>(
         n1,
         p2,
         n2,
-        z0,
+        z0: z0 / copies,
         td,
     })?;
     b.branches.insert(name.to_owned(), i1);
@@ -1693,7 +1826,7 @@ impl SpiceDeck {
     /// # Safety
     /// The native-library contract of `build_circuit` applies.
     pub unsafe fn element_circuit(&self, element: &SpiceElement) -> Result<Circuit> {
-        let min_nodes = if matches!(element.kind, 's' | 'q' | 't' | 'o') {
+        let min_nodes = if matches!(element.kind, 's' | 'q' | 't' | 'o' | 'e' | 'g') {
             4
         } else {
             2
@@ -1795,6 +1928,65 @@ impl SpiceDeck {
     fn option(&self, k: &str, default: f64) -> Result<f64> {
         self.options.get(k).map_or(Ok(default), |v| number(v))
     }
+
+    fn switch_parameters(
+        &self,
+        params: &[impl AsRef<str>],
+        multiplier: f64,
+        gmin: f64,
+    ) -> Result<[f64; 4]> {
+        let (ron, roff, vt, vh) = match params {
+            [a, off, c, d] => (
+                number(a.as_ref())?,
+                if off.as_ref().is_empty() {
+                    Switch::default_roff(gmin)
+                } else {
+                    number(off.as_ref())?
+                },
+                number(c.as_ref())?,
+                number(d.as_ref())?,
+            ),
+            [model] => {
+                let card = self
+                    .models
+                    .get(model.as_ref())
+                    .filter(|c| c.model_type == "sw")
+                    .ok_or_else(|| error("unknown switch model"))?;
+                (
+                    card.get("ron", 1.),
+                    card.get("roff", Switch::default_roff(gmin)),
+                    card.get("vt", 0.),
+                    card.get("vh", 0.),
+                )
+            }
+            _ => return Err(error("expected switch parameters")),
+        };
+        Ok([ron / multiplier, roff / multiplier, vt, vh])
+    }
+
+    /// Resolve a flattened voltage switch into a standalone SW model with
+    /// the same parallel resistances and thresholds as the circuit stamp.
+    pub fn switch_model(&self, element: &SpiceElement) -> Result<ModelCard> {
+        if element.kind != 's' {
+            return Err(error("expected a voltage-controlled switch"));
+        }
+        crate::device::positive_parameter("instance multiplier", "m", element.multiplier)?;
+        let values = self.switch_parameters(
+            &element.args,
+            element.multiplier,
+            self.option("gmin", 1e-12)?,
+        )?;
+        Ok(ModelCard {
+            model_type: "sw".into(),
+            numeric: ["ron", "roff", "vt", "vh"]
+                .into_iter()
+                .map(String::from)
+                .zip(values)
+                .collect(),
+            strings: Vec::new(),
+        })
+    }
+
     pub fn transient_config(&self) -> Result<crate::Config> {
         let (step, stop) = self.tran.ok_or_else(|| error("missing .tran"))?;
         validate_tran_window(step, stop, self.tran_start, self.tran_max_step)?;
@@ -1898,7 +2090,7 @@ impl SpiceDeck {
         b.initial_conditions.reserve(self.ic.len());
         let mut ordinal = 0;
         let mut capacitor_count = 0;
-        let mut current_switches = Vec::with_capacity(counts.current_switches);
+        let mut branch_controls = Vec::with_capacity(counts.branch_controls);
         self.expansion.stamp(
             &self.elements,
             &mut b,
@@ -1909,6 +2101,14 @@ impl SpiceDeck {
                 let loc = element.location;
                 let p = element.nodes[0];
                 let n = element.nodes[1];
+                if matches!(element.kind, 's' | 't' | 'o') {
+                    crate::device::positive_parameter(
+                        "instance multiplier",
+                        "m",
+                        element.multiplier,
+                    )
+                    .map_err(|e| located(loc, e))?;
+                }
                 let cap_ic = if element.kind == 'c' {
                     let index = capacitor_count;
                     capacitor_count += 1;
@@ -1939,15 +2139,22 @@ impl SpiceDeck {
                         return Ok(());
                     }
                     ('o', [model]) => {
-                        add_line(b, element.nodes, self.models.get(*model), name, loc)
-                            .map_err(|e| located(loc, e))?;
+                        add_line(
+                            b,
+                            element.nodes,
+                            self.models.get(*model),
+                            element.multiplier,
+                            name,
+                            loc,
+                        )
+                        .map_err(|e| located(loc, e))?;
                     }
                     ('t', opts) => {
                         let &[_, _, q, m] = element.nodes else {
                             return Err(error("Tline requires four terminals"));
                         };
                         let params = pairs(opts)?.map(|(k, v)| Ok((k, number(v)?)));
-                        add_tline(b, [p, n, q, m], params, name, loc)
+                        add_tline(b, [p, n, q, m], params, element.multiplier, name, loc)
                             .map_err(|e| located(loc, e))?;
                     }
                     ('r', [r]) => b.resistor(p, n, stamp_number(r)?),
@@ -1996,6 +2203,16 @@ impl SpiceDeck {
                             )?;
                         }
                     }
+                    (kind @ ('e' | 'g'), [g]) => {
+                        let control = (element.nodes[2], element.nodes[3]);
+                        stamp_voltage_gain(b, name, (p, n), control, number(g)?, kind == 'e')
+                            .map_err(|e| located(loc, e))?;
+                    }
+                    (kind @ ('f' | 'h'), [control, g]) => {
+                        let source = BranchControl::gain(b, name, (p, n), number(g)?, kind == 'h')
+                            .map_err(|e| located(loc, e))?;
+                        branch_controls.push((source, control.to_string(), loc.cloned()));
+                    }
                     ('q', [model, args @ ..]) if args.len() <= 1 => {
                         let card = self
                             .models
@@ -2021,6 +2238,7 @@ impl SpiceDeck {
                             (p, n),
                             name,
                             params,
+                            element.multiplier,
                             |k| self.models.get(k),
                             Some((temp, tnom)),
                         )
@@ -2030,35 +2248,15 @@ impl SpiceDeck {
                         let switch = current_switch(b, self.models.get(*model), p, n, state)
                             .map_err(|e| located(loc, e))?;
                         let index = add_switch(b, name, branch_switch, switch);
-                        current_switches.push((index, control.to_string(), loc.cloned()));
+                        branch_controls.push((
+                            BranchControl::Switch(index),
+                            control.to_string(),
+                            loc.cloned(),
+                        ));
                     }
                     ('s', params) => {
-                        let (ron, roff, threshold, hysteresis) = match params {
-                            [a, off, c, d] => (
-                                number(a)?,
-                                if off.is_empty() {
-                                    b.switch_roff(None)
-                                } else {
-                                    number(off)?
-                                },
-                                number(c)?,
-                                number(d)?,
-                            ),
-                            [model] => {
-                                let card = self
-                                    .models
-                                    .get(*model)
-                                    .filter(|c| c.model_type == "sw")
-                                    .ok_or_else(|| error("unknown switch model"))?;
-                                (
-                                    card.get("ron", 1.),
-                                    b.switch_roff(card.value("roff")),
-                                    card.get("vt", 0.),
-                                    card.get("vh", 0.),
-                                )
-                            }
-                            _ => return Err(error("expected switch parameters")),
-                        };
+                        let [ron, roff, threshold, hysteresis] =
+                            self.switch_parameters(params, element.multiplier, gmin)?;
                         let control = Some((element.nodes[2], element.nodes[3]));
                         add_switch(
                             b,
@@ -2088,8 +2286,15 @@ impl SpiceDeck {
                             b.named_mos1(name, mos);
                             return Ok(());
                         }
+                        let scale = if card.scaled_mos() {
+                            geometry_scale
+                        } else {
+                            1.
+                        };
                         let ip = pairs(params)?
-                            .map(|(k, v)| Ok((k.into(), number(v)?)))
+                            .map(|(k, v)| {
+                                Ok((k.into(), number(v)? * mos_geometry_factor(k, scale)))
+                            })
                             .collect::<Result<Vec<_>>>()?;
                         let nominal = self.osdi_tnom.get(*model).copied().or(b.tnom);
                         b.add_osdi_instance_at(
@@ -2110,9 +2315,9 @@ impl SpiceDeck {
                 Ok(())
             },
         )?;
-        // Allocate switches in card order even for forward branch references.
-        for (index, control, loc) in current_switches {
-            b.bind_switch_current(index, &control)
+        for (device, control, loc) in branch_controls {
+            device
+                .bind(&mut b, &control)
                 .map_err(|e| located(loc.as_ref(), e))?;
         }
         b.nodeset.clone_from(&self.nodeset);
@@ -2251,6 +2456,145 @@ mod geometry_tests {
     use super::*;
     use crate::api::AmsError;
 
+    #[test]
+    fn inherited_switch_multiplier_scales_only_resistances() -> Result<()> {
+        let mut circuit = parse_netlist(
+            ".model sw1 sw(ron=8 roff=4k vt=2 vh=0.5)
+             .subckt leaf a g
+             S1 a 0 g 0 sw1
+             S2 a 0 g 0 vt=-0.0
+             .ends
+             .subckt pair a g
+             X1 a g leaf m=2
+             .ends
+             X2 a g pair m=2
+             X3 b g leaf
+             .options gmin=1u",
+        )?;
+        for (index, copies) in [(0, 4.), (2, 1.)] {
+            let named = circuit.switch_mut(index);
+            assert_eq!((named.ron, named.roff), (8. / copies, 4000. / copies));
+            assert_eq!((named.threshold, named.hysteresis), (2., 0.5));
+            let inline = circuit.switch_mut(index + 1);
+            assert_eq!((inline.ron, inline.roff), (1. / copies, 1e6 / copies));
+            assert_eq!(inline.threshold.to_bits(), (-0.0_f64).to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exported_switch_models_preserve_multiplicity_and_defaults() -> Result<()> {
+        let deck = parse_spice_str(
+            "switch export
+             .model contact sw(ron=8 vt=-0.0 vh=0.5)
+             .subckt cell a g
+             S1 a 0 g 0 contact
+             S2 a 0 g 0 roff=4k vt=-0.0 vh=0.5
+             .ends
+             X1 a g cell m=4
+             .options gmin=1u",
+            None,
+        )?;
+        assert_eq!(deck.elements().len(), 2);
+        for (e, (ron, roff)) in deck.elements().iter().zip([(2., 250_000.), (0.25, 1000.)]) {
+            let card = deck.switch_model(e)?;
+            assert_eq!(card.value("ron"), Some(ron));
+            assert_eq!(card.value("roff"), Some(roff));
+            assert_eq!(card.value("vt").unwrap().to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(card.value("vh"), Some(0.5));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_line_multiplier_matches_scaled_ac_response() -> Result<()> {
+        let response = |line: &str, copies, workers| {
+            let circuit = parse_netlist(&format!(
+                ".subckt cable a b\n{line}\n.ends\nX1 a b cable m={copies}
+                 V1 src 0 AC 1\nR1 src a 32\nR2 b 0 90"
+            ))?;
+            let out = circuit.node("b").unwrap();
+            circuit.map_ac_frequencies(
+                &[1e6, 50e6, 125e6],
+                None,
+                workers,
+                &crate::linear::Backend::Auto,
+                |point| {
+                    let v = point.x[out.0];
+                    [v.re.to_bits(), v.im.to_bits()]
+                },
+            )
+        };
+        for (parallel, equivalent) in [
+            ("T1 a 0 b 0 z0=200 td=5n", "T1 a 0 b 0 z0=50 td=5n"),
+            ("T1 a 0 b 0 z0=200 f=50meg nl=.25", "T1 a 0 b 0 z0=50 td=5n"),
+            (
+                "O1 a 0 b 0 w\n.model w ltra(len=1 r=40 l=1u g=0.5m c=25p rs=40u gd=2.5e-15)",
+                "O1 a 0 b 0 w\n.model w ltra(len=1 r=10 l=250n g=2m c=100p rs=10u gd=1e-14)",
+            ),
+        ] {
+            let expected = response(equivalent, 1, 1)?;
+            assert_ne!(expected, response(parallel, 1, 1)?);
+            for workers in [1, 20] {
+                assert_eq!(response(parallel, 4, workers)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_mtl_multiplier_is_rejected() {
+        let result = parse_netlist(
+            ".subckt cable a b\nO1 a 0 b 0 w\n.model w mtl(len=1 l11=250n c11=100p)
+             .ends\nX1 a b cable m=2",
+        );
+        let message = result.err().unwrap().to_string();
+        assert!(
+            message.contains("MTL") && message.contains("multiplier"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn bare_diode_multiplier_preserves_temperature_scaling() -> Result<()> {
+        let instances = "D1 a 0\nD2 b 0 m=4\n.subckt cell p\nD3 p 0 m=2\n.ends\nX1 c cell m=2";
+        let deck = parse_spice_str(&format!("bare diodes\n{instances}"), None)?;
+        for (diode, copies) in deck.elements().iter().zip([1., 4., 4.]) {
+            assert!(diode.args.is_empty());
+            assert_eq!(diode.multiplier, copies);
+        }
+        for temp in [-40, 27, 85] {
+            // Exclude the per-instance GMIN shunt from the junction current.
+            let options = format!(".temp {temp}\n.options gmin=0");
+            let circuit = parse_netlist(&format!("{options}\n{instances}"))?;
+            let compact = parse_netlist(&format!("{options}\nD1 a 0 m=4"))?;
+            let current = |c: &Circuit, node: &str| -> Result<f64> {
+                let mut x = c.initial();
+                let i = c.node(node).unwrap().0;
+                x[i] = 0.45;
+                Ok(c.dc_residual(0., &x)?[i])
+            };
+            let expected = 4. * current(&circuit, "a")?;
+            assert!(expected > 0.);
+            for workers in [1, 20] {
+                circuit.set_osdi_workers(workers);
+                compact.set_osdi_workers(workers);
+                for actual in [
+                    current(&circuit, "b")?,
+                    current(&circuit, "c")?,
+                    current(&compact, "a")?,
+                ] {
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "temp={temp} workers={workers}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_error<T>(result: Result<T>, key: &str) {
         let Some(AmsError::ProtocolViolation(msg)) = result.err() else {
             panic!("expected a build error for {key}");
@@ -2302,6 +2646,83 @@ mod lowering_tests {
     use super::*;
     use crate::{linear::Backend, Config, Node, Simulator};
     use std::fmt::Write;
+
+    #[test]
+    fn controlled_source_upset_adjoint_bitwise_1t_20t() -> Result<()> {
+        // Each stage gives V(out) = 2 * (V(stored) - V(ref)). The two
+        // current-controlled variants refer forward to the local probe.
+        for source in [
+            "E1 out 0 stored ref {factor}",
+            "G1 0 out stored ref {factor * 1m}",
+            "F1 out 0 Vsense {-factor}",
+            "H1 out 0 Vsense {factor * 1k}",
+        ] {
+            let stage = format!("{source}\nVsense stored tap 0\nRs tap ref 1k\nRload out 0 1k");
+            let input = ".param factor=2\nVin rail 0 0.4\nVref ref 0 0.1\nRin rail stored 1k\nC1 stored 0 10f";
+            let flat = format!("{input}\n{stage}");
+            let nested = format!(
+                "{input}\n.subckt cell stored ref out\n{stage}\n.ends\nX1 stored ref out cell"
+            );
+            let mut reference = None;
+            for cards in [flat, nested] {
+                for osdi_workers in [1, 20] {
+                    let circuit = parse_netlist(&cards)?;
+                    let stored = circuit.node("stored").unwrap();
+                    let out = circuit.node("out").unwrap();
+                    let config = Config {
+                        method: crate::Method::BackwardEuler,
+                        initial_step: 1e-12,
+                        max_step: 1e-12,
+                        adaptive: false,
+                        osdi_workers,
+                        ..Config::default()
+                    };
+                    let mut sim = Simulator::new(circuit, config, vec![], true)?;
+                    let mut objective = vec![0.; sim.x.len()];
+                    objective[out.0] = 1.;
+                    let tape = crate::adjoint::AdjointTape::record(&mut sim, 40e-12)?;
+                    assert!((sim.voltage(out) - 0.3).abs() < 1e-9, "{source}");
+                    let heat = tape.backward(&objective)?;
+                    let peaks = heat.top_node_peaks(&[stored], 20e-12, 1)?;
+                    assert_eq!(peaks.len(), 1, "{source}");
+                    assert!(peaks[0].signed_lambda > 0., "{source}");
+                    let bits: Vec<_> = heat
+                        .samples
+                        .iter()
+                        .flat_map(|s| s.state.iter().chain(&s.lambda))
+                        .map(|v| v.to_bits())
+                        .collect();
+                    assert_eq!(
+                        &bits,
+                        reference.get_or_insert_with(|| bits.clone()),
+                        "{source}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn controlled_source_sensitivities_preserve_negative_zero() -> Result<()> {
+        let circuit = parse_netlist(
+            ".subckt cell input
+             E1 a 0 input 0 -0.0
+             G1 a 0 input 0 -0.0
+             F1 b 0 E1 -0.0
+             H1 b 0 E1 -0.0
+             .ends
+             Vin in 0 1
+             X1 in cell m=2",
+        )?;
+        let output = (circuit.branch("x1.h1").unwrap(), GROUND);
+        let table = circuit.dc_sensitivity(output, &Backend::Auto)?;
+        for name in ["x1.e1", "x1.g1", "x1.f1", "x1.h1"] {
+            let (_, gain) = table.parameters.iter().find(|(n, _)| n == name).unwrap();
+            assert_eq!(gain.to_bits(), (-0.0_f64).to_bits(), "{name}");
+        }
+        Ok(())
+    }
 
     const STAGES: usize = 12;
 

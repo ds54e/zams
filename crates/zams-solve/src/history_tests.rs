@@ -9,7 +9,7 @@ const METHODS: [Method; 5] = [
     Method::Gear2,
 ];
 
-// Digests recorded before buffer rotation, in METHODS order. Compare the
+// Digests with the realized step cap, in METHODS order. Compare the
 // complete traces directly across workers, including every accepted LTE.
 fn check_transient(c: Circuit, dc: bool, stop: f64, baseline: [u64; 5]) -> Result<()> {
     for (method, expected) in METHODS.into_iter().zip(baseline) {
@@ -26,6 +26,7 @@ fn check_transient(c: Circuit, dc: bool, stop: f64, baseline: [u64; 5]) -> Resul
             let mut trace = Vec::new();
             while sim.time < stop {
                 let (s, _) = sim.step(stop)?;
+                assert!(s.end - s.start <= sim.config.max_step, "{method:?}");
                 trace.extend([
                     s.method as u64,
                     s.start.to_bits(),
@@ -78,7 +79,7 @@ fn nonlinear_lc_history_matches_bit_for_bit() -> Result<()> {
             0x9715ca614aae1068,
             0x101de37e993cc8ba,
             0x90d416a9475ce7e5,
-            0x50d09711e34b75d1,
+            0x4564be605cbfa082,
             0x6f1dc911e2b68635,
         ],
     )
@@ -98,10 +99,10 @@ S1 cap 0 ctl 0 500 1meg 0.5 0.05",
         true,
         8e-9,
         [
-            0x620fb23b1082ed63,
-            0xc42d922d045f773b,
-            0xe9d436131c6ccf24,
-            0x4231d0c58e698d41,
+            0x832f80d7f6fd7c96,
+            0xd0e8a6d98d52b519,
+            0xfa47d5821d5c5897,
+            0x87b681d2c2125a04,
             0x532cd2a8ea96a86e,
         ],
     )

@@ -203,9 +203,7 @@ pub(super) fn osdi_sha256(path: &Path) -> Result<String> {
     if !meta.is_file() || meta.len() == 0 {
         return Err(format!("invalid OSDI artifact {}", path.display()).into());
     }
-    Ok(sha256::digest(std::io::BufReader::new(fs::File::open(
-        path,
-    )?))?)
+    Ok(zams_osdi::OsdiLibrary::file_sha256(path)?)
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {

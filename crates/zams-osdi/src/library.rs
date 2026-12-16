@@ -5,8 +5,202 @@ use libloading::Library;
 use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+
+// Share the receipt verifier's SHA-NI dispatch and portable implementation.
+#[path = "../../zams-cli/src/compile/sha256.rs"]
+pub(crate) mod sha256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(meta: fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+
+    fn check(&self, meta: fs::Metadata) -> io::Result<()> {
+        if *self != Self::read(meta)? {
+            return Err(io::Error::other("OSDI file changed during load"));
+        }
+        Ok(())
+    }
+
+    // A separate dlopen user or DF_1_NODELETE can keep an image resident
+    // past our last dlclose. Compare the mapping containing an initialized
+    // ABI symbol with the file we hashed, ignoring the mapping's pathname.
+    #[cfg(target_os = "linux")]
+    fn check_mapping(&self, address: usize, expected_sha256: &str) -> io::Result<()> {
+        let maps = fs::read("/proc/self/maps")?;
+        self.verify_mapping(
+            &String::from_utf8_lossy(&maps),
+            address,
+            expected_sha256,
+            |path| File::open(path),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_mapping<R: Read>(
+        &self,
+        maps: &str,
+        address: usize,
+        expected_sha256: &str,
+        open: impl FnOnce(&str) -> io::Result<R>,
+    ) -> io::Result<()> {
+        let mapped = maps.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let (lo, hi) = fields.next()?.split_once('-')?;
+            let range = usize::from_str_radix(lo, 16).ok()?..usize::from_str_radix(hi, 16).ok()?;
+            if !range.contains(&address) {
+                return None;
+            }
+            // Skip permissions and file offset.
+            let (major, minor) = fields.nth(2)?.split_once(':')?;
+            Some((
+                range,
+                u64::from_str_radix(major, 16).ok()?,
+                u64::from_str_radix(minor, 16).ok()?,
+                fields.next()?.parse::<u64>().ok()?,
+            ))
+        });
+        let (dev, ino, ..) = self.identity;
+        let mismatch = || io::Error::other("OSDI loaded image differs from verified file");
+        let (range, major, minor, mapped_ino) = mapped.ok_or_else(mismatch)?;
+        if mapped_ino != ino {
+            return Err(mismatch());
+        }
+        // Linux dev_t interleaves both 32-bit numbers (gnu_dev_major/minor).
+        let stat_major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+        let stat_minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+        if (major, minor) != (stat_major, stat_minor) {
+            // btrfs subvolumes and overlayfs can expose different device
+            // numbers in maps and stat. Hash the mapping's backing file
+            // when procfs permits it. A device mismatch alone is inconclusive.
+            let path = format!("/proc/self/map_files/{:x}-{:x}", range.start, range.end);
+            let file = match open(&path) {
+                Ok(file) => file,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            if sha256::digest(BufReader::new(file))? != expected_sha256 {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Digests {
+    sha256: String,
+    fnv1a64: u64,
+}
+
+// Fold the same chunks into the legacy archive fingerprint as the SHA reader
+// fills its buffer. Neither digest needs a second pass or a file-sized Vec.
+struct Fingerprint<R> {
+    reader: R,
+    fnv1a64: u64,
+}
+
+impl<R: Read> Read for Fingerprint<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        for &byte in &buf[..n] {
+            self.fnv1a64 = (self.fnv1a64 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+        Ok(n)
+    }
+}
+
+impl Digests {
+    fn read(reader: impl Read) -> io::Result<Self> {
+        let mut input = Fingerprint {
+            reader,
+            fnv1a64: 0xcbf29ce484222325,
+        };
+        let sha256 = sha256::digest(BufReader::new(&mut input))?;
+        Ok(Self {
+            sha256,
+            fnv1a64: input.fnv1a64,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RegistryEntry {
+    verified: Option<(FileStamp, Digests)>,
+    library: Weak<OsdiLibrary>,
+    // Arc::into_inner can invalidate the wrapper's Weak while dlopen still
+    // owns the image. All handles for this path share a separate lifetime.
+    resident: Weak<Digests>,
+}
+
+// Serialize first loads of one canonical path only. Never hold the map lock
+// over I/O, dlopen, or native callbacks. A receipt check can precede dlopen.
+fn registry_entry(path: &Path) -> Arc<Mutex<RegistryEntry>> {
+    static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<RegistryEntry>>>>> =
+        LazyLock::new(Mutex::default);
+    let mut entries = REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = entries.get(path) {
+        return entry.clone();
+    }
+    if entries.len() >= 128 {
+        entries.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.try_lock().is_ok_and(|e| e.resident.strong_count() > 0)
+        });
+    }
+    let entry = Arc::new(Mutex::new(RegistryEntry::default()));
+    entries.insert(path.to_owned(), entry.clone());
+    entry
+}
+
+impl RegistryEntry {
+    fn verify(&mut self, path: &Path) -> io::Result<&Digests> {
+        let stamp = FileStamp::read(fs::metadata(path)?)?;
+        if !self.verified.as_ref().is_some_and(|(old, _)| old == &stamp) {
+            let file = File::open(path)?;
+            stamp.check(file.metadata()?)?;
+            let hashes = Digests::read(&file)?;
+            stamp.check(file.metadata()?)?;
+            stamp.check(fs::metadata(path)?)?;
+            // Rebuilding identical bytes is fine. For a changed image,
+            // dlopen could return the old mapping under the new digest.
+            if let Some(live) = self.resident.upgrade()
+                && live.sha256 != hashes.sha256
+            {
+                return Err(io::Error::other("OSDI file changed while still loaded"));
+            }
+            self.verified = Some((stamp, hashes));
+        }
+        Ok(&self.verified.as_ref().unwrap().1)
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn preload_libm() -> Result<()> {
@@ -29,6 +223,36 @@ pub enum AbiVersion {
     V0_3,
     V0_4,
     V0_5,
+}
+
+impl std::fmt::Display for AbiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::V0_3 => "0.3",
+            Self::V0_4 => "0.4",
+            Self::V0_5 => "0.5",
+        })
+    }
+}
+
+/// One declared output, independent of aliases and of any particular bias.
+#[derive(Debug)]
+pub struct OpvarInfo {
+    pub name: String,
+    pub units: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Read-only descriptor metadata in library order. No instance evaluation is needed.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelInfo<'a> {
+    pub name: &'a str,
+    pub version: AbiVersion,
+    pub descriptor_size: usize,
+    pub uses_abstime: bool,
+    pub opvars: &'a [OpvarInfo],
+    /// Optional hooks present but unused by the simulator, in ABI order.
+    pub unsupported_extensions: &'a [&'static str],
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +283,8 @@ pub(crate) struct Model {
     pub jac: Vec<OsdiJacobianEntry>,
     pub pairs: Vec<OsdiNodePair>,
     pub params: HashMap<String, Parameter>,
+    opvars: Vec<OpvarInfo>,
+    unsupported_extensions: Vec<&'static str>,
     pub strings: Vec<Parameter>,
     pub last_scatter: Mutex<Weak<ScatterMap>>,
     pub numeric_ranges: OnceLock<Vec<std::ops::Range<usize>>>,
@@ -81,15 +307,22 @@ pub(crate) struct Model {
     pub jq: JacobianScaled,
 }
 
+// Keep the shared descriptor reads off the Arc refcount's cache line.
+// Independent deck builders now acquire references to the same library.
+#[repr(align(64))]
 pub struct OsdiLibrary {
     pub(crate) explicit_residuals: bool,
     pub(crate) stateless_instance: bool,
     pub(crate) time_independent_charge: bool,
+    pub(crate) time_independent_stamp: bool,
     version: AbiVersion,
-    file_hash: Option<u64>,
+    pub(crate) descriptor_stride: usize,
     pub(crate) models: Vec<Model>,
     pub(crate) configured: Mutex<crate::arena::ModelCache>,
     _library: Library,
+    // Fields drop in declaration order. Keep the registry guard alive
+    // through dlclose, even when this value moves out of its Arc.
+    digests: Option<Arc<Digests>>,
 }
 
 pub(crate) fn invalid(s: impl Into<String>) -> OsdiError {
@@ -177,7 +410,11 @@ fn check_module_flags(flags: u32) -> Result<()> {
     Ok(())
 }
 
-unsafe fn read_models(lib: &Library, version: AbiVersion, count: usize) -> Result<Vec<Model>> {
+unsafe fn read_models(
+    lib: &Library,
+    version: AbiVersion,
+    count: usize,
+) -> Result<(usize, Vec<Model>)> {
     let stride = unsafe { descriptor_stride(lib, version)? };
     // symbol rejects null. All allowed strides preserve 8-byte alignment.
     let base_ptr = unsafe { symbol::<u8>(lib, "OSDI_DESCRIPTORS")? };
@@ -221,6 +458,7 @@ unsafe fn read_models(lib: &Library, version: AbiVersion, count: usize) -> Resul
             if absdelay_count != 0 {
                 return Err(OsdiError::UnsupportedFeature("absdelay".into()));
             }
+            let mut unsupported_extensions = Vec::new();
             if version == AbiVersion::V0_5 && stride == size_of::<OsdiDescriptor05Ext>() {
                 let ext = &*ptr.cast::<OsdiDescriptor05Ext>();
                 if ext.transition_count != 0 {
@@ -229,30 +467,54 @@ unsafe fn read_models(lib: &Library, version: AbiVersion, count: usize) -> Resul
                 if ext.discontinuity_offset != u32::MAX {
                     return Err(OsdiError::UnsupportedFeature("discontinuity".into()));
                 }
+                if !ext.jacobian_values.is_null() {
+                    unsupported_extensions.push("jacobian_values");
+                }
+                if ext.accept.is_some() {
+                    unsupported_extensions.push("accept");
+                }
             }
             let mut model = Model::read(&prefix.base)?;
+            model.unsupported_extensions = unsupported_extensions;
             model.uses_abstime = flags & MODULEFLAG_ABSTIME != 0;
             model.read_noise(prefix)?;
             models.push(model);
         }
     }
-    Ok(models)
+    Ok((stride, models))
 }
 
 impl OsdiLibrary {
     /// FNV-1a of the library file, if loaded from a readable path.
     pub fn file_hash(&self) -> Option<u64> {
-        self.file_hash
+        self.digests.as_ref().map(|d| d.fnv1a64)
+    }
+
+    /// SHA-256 of the same file bytes used for [Self::file_hash].
+    pub fn sha256(&self) -> Option<&str> {
+        self.digests.as_ref().map(|d| d.sha256.as_str())
+    }
+
+    /// Hash a receipt's artifact before running any native code. A subsequent
+    /// load reuses both digests only while the file identity remains unchanged.
+    pub fn file_sha256(path: &Path) -> io::Result<String> {
+        let path = path.canonicalize()?;
+        let slot = registry_entry(&path);
+        let mut entry = slot.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(entry.verify(&path)?.sha256.clone())
     }
 
     /// Identify the PSP103VA descriptor in the pinned SG13G2 toolchain image.
     pub fn is_pinned_psp103(&self, descriptor: &str) -> bool {
-        self.file_hash == Some(0x5b00_515a_9aa0_55ba) && descriptor.eq_ignore_ascii_case("PSP103VA")
+        self.file_hash() == Some(0x5b00_515a_9aa0_55ba)
+            && descriptor.eq_ignore_ascii_case("PSP103VA")
     }
 
     /// Load native code, validate its metadata and qualify every default model at
     /// 300.15 K with distinct terminals. Configured instances can run full
     /// qualification or use a post-setup qualification cache.
+    /// On Linux, loading a new image from a canonical path requires readable
+    /// `/proc/self/maps` to verify that its mapping matches the hashed file.
     ///
     /// # Safety
     /// The caller trusts the DSO, including its constructors, native pointer extents,
@@ -268,61 +530,114 @@ impl OsdiLibrary {
     /// describe private pointers, external mutable state, or an instance destructor.
     /// Native code may not retain temporary arguments or change registered callbacks.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Arc<Self>> {
+        let supplied = path.as_ref();
+        // A bare loader search name need not refer to the file in cwd.
+        let canonical = supplied
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|_| supplied.canonicalize().ok());
+        let path = canonical.as_deref().unwrap_or(supplied);
+        let slot = canonical.as_ref().map(|p| registry_entry(p));
+        let mut entry = slot
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()));
+        let load_error = |e: io::Error| OsdiError::LoadFailed(e.to_string());
+        let digests = if let Some(entry) = &mut entry {
+            if let Some(library) = entry.library.upgrade() {
+                entry.verify(path).map_err(load_error)?;
+                return Ok(library);
+            }
+            let resident = entry.resident.upgrade();
+            let hashes = entry.verify(path).map_err(load_error)?;
+            Some(resident.unwrap_or_else(|| Arc::new(hashes.clone())))
+        } else {
+            None
+        };
         #[cfg(target_os = "linux")]
         preload_libm()?;
         #[cfg(unix)]
-        let lib = unsafe { UnixLibrary::open(Some(path.as_ref()), RTLD_NOW | RTLD_LOCAL) }
-            .map(Library::from);
+        let lib =
+            unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map(Library::from);
         #[cfg(not(unix))]
-        let lib = unsafe { Library::new(path.as_ref()) };
+        let lib = unsafe { Library::new(path) };
         let lib = lib.map_err(|e| OsdiError::LoadFailed(e.to_string()))?;
         unsafe {
             let major = *symbol::<u32>(&lib, "OSDI_VERSION_MAJOR")?;
-            let minor = *symbol::<u32>(&lib, "OSDI_VERSION_MINOR")?;
+            let minor_ptr = symbol::<u32>(&lib, "OSDI_VERSION_MINOR")?;
+            let minor = *minor_ptr;
             let version = match (major, minor) {
                 (0, 3) => AbiVersion::V0_3,
                 (0, 4) => AbiVersion::V0_4,
                 (0, 5) => AbiVersion::V0_5,
                 _ => return Err(OsdiError::UnsupportedVersion { major, minor }),
             };
+            #[cfg(target_os = "linux")]
+            if let Some(entry) = &entry
+                && entry.resident.strong_count() == 0
+            {
+                let (stamp, hashes) = entry.verified.as_ref().unwrap();
+                stamp
+                    .check_mapping(minor_ptr.addr(), &hashes.sha256)
+                    .map_err(load_error)?;
+            }
             let count = *symbol::<u32>(&lib, "OSDI_NUM_DESCRIPTORS")?;
             if count == 0 {
                 return Err(OsdiError::NullDescriptor);
             }
-            let models = read_models(&lib, version, count as usize)?;
+            let (descriptor_stride, models) = read_models(&lib, version, count as usize)?;
             static REGISTER: Mutex<()> = Mutex::new(());
             {
                 let _lock = REGISTER.lock().unwrap_or_else(|p| p.into_inner());
                 crate::limiter::register(&lib)?;
             }
+            let declares = |symbol: &[u8]| {
+                lib.get::<*const u32>(symbol)
+                    .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p == 1)
+            };
             let library = Arc::new(Self {
                 version,
                 // Opt-in for DSOs whose F and Q are independent of Jacobian flags.
                 explicit_residuals: lib.get::<Data>(b"ZAMS_OSDI_EXPLICIT_RESIDUALS").is_ok(),
-                time_independent_charge: lib
-                    .get::<*const u32>(b"ZAMS_OSDI_TIME_INDEPENDENT_CHARGE")
-                    .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p == 1),
+                time_independent_charge: declares(b"ZAMS_OSDI_TIME_INDEPENDENT_CHARGE"),
+                time_independent_stamp: declares(b"ZAMS_OSDI_TIME_INDEPENDENT_STAMP"),
                 stateless_instance: lib
                     .get::<*const u32>(b"ZAMS_OSDI_STATELESS_INSTANCE")
                     .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p != 0),
-                file_hash: path
-                    .as_ref()
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .and_then(|_| std::fs::read(path.as_ref()).ok())
-                    .map(|bytes| {
-                        bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
-                            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-                        })
-                    }),
+                digests,
+                descriptor_stride,
                 models,
                 configured: Mutex::default(),
                 _library: lib,
             });
+            if let Some(entry) = &entry {
+                entry
+                    .verified
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .check(fs::metadata(path).map_err(load_error)?)
+                    .map_err(load_error)?;
+            }
+            let cache = crate::QualificationCache::default();
             for (id, model) in library.models.iter().enumerate() {
                 let terminals: Vec<_> = (0..model.terminals as u32).collect();
                 let builder = InstanceBuilder::allocate(&library, &[id])?.pop().unwrap();
-                builder.setup(300.15, &terminals, terminals.len() as u32)?;
+                if cache.disk_enabled() {
+                    builder.setup_cached(
+                        300.15,
+                        &terminals,
+                        terminals.len() as u32,
+                        300.15,
+                        1e-12,
+                        &cache,
+                    )?;
+                } else {
+                    builder.setup(300.15, &terminals, terminals.len() as u32)?;
+                }
+            }
+            if let Some(entry) = &mut entry {
+                entry.resident = Arc::downgrade(library.digests.as_ref().unwrap());
+                entry.library = Arc::downgrade(&library);
             }
             Ok(library)
         }
@@ -331,8 +646,27 @@ impl OsdiLibrary {
     pub fn version(&self) -> AbiVersion {
         self.version
     }
+    /// Whether the adapter guarantees time independence of the full stamp.
+    pub fn has_time_independent_stamp(&self) -> bool {
+        self.time_independent_stamp
+    }
+    /// Recognize both adapter markers for diagnostics. Solver eligibility
+    /// still requires the explicit charge guarantee and purity checks.
+    pub fn has_time_independence_marker(&self) -> bool {
+        self.time_independent_stamp || self.time_independent_charge
+    }
     pub fn model_names(&self) -> impl Iterator<Item = &str> {
         self.models.iter().map(|m| m.name.as_str())
+    }
+    pub fn model_info(&self) -> impl Iterator<Item = ModelInfo<'_>> {
+        self.models.iter().map(|m| ModelInfo {
+            name: &m.name,
+            version: self.version,
+            descriptor_size: self.descriptor_stride,
+            uses_abstime: m.uses_abstime,
+            opvars: &m.opvars,
+            unsupported_extensions: &m.unsupported_extensions,
+        })
     }
     pub fn instance(self: &Arc<Self>, name: &str) -> Result<InstanceBuilder> {
         Ok(self
@@ -374,6 +708,28 @@ fn region<T>(off: u32, count: usize, size: usize) -> Result<std::ops::Range<usiz
     Ok(start..end.unwrap())
 }
 
+fn node_index(node: u32, count: usize) -> Result<usize> {
+    let index = node as usize;
+    if index >= count {
+        return Err(OsdiError::InvalidNodeIndex { index, count });
+    }
+    Ok(index)
+}
+
+impl OsdiNodePair {
+    /// Only the second endpoint may name ground, represented by the extra
+    /// union-find element just beyond the descriptor nodes.
+    pub(crate) fn collapse_indices(self, count: usize) -> Result<(usize, usize)> {
+        let a = node_index(self.node_1, count)?;
+        let b = if self.node_2 == GROUND {
+            count
+        } else {
+            node_index(self.node_2, count)?
+        };
+        Ok((a, b))
+    }
+}
+
 impl Model {
     unsafe fn read<N>(d: &DescriptorFields<N>) -> Result<Self> {
         macro_rules! required {
@@ -404,16 +760,6 @@ impl Model {
         if d.bound_step_offset != u32::MAX {
             value_slots.push(region::<f64>(d.bound_step_offset, 1, size)?)
         }
-        let check_node = |n: u32| {
-            if n >= d.num_nodes {
-                Err(OsdiError::InvalidNodeIndex {
-                    index: n as usize,
-                    count,
-                })
-            } else {
-                Ok(())
-            }
-        };
         unsafe {
             let model_name = name(d.name)?;
             let mut nodes = Vec::new();
@@ -435,7 +781,13 @@ impl Model {
                     && node_name == "tnode"
                     && potential_units == Some(b"V")
                     && residual_units == Some(b"A");
-                let class = if n.is_flow {
+                if n.is_flow > 1 {
+                    return Err(invalid(format!(
+                        "invalid is_flow {} for {node_name}",
+                        n.is_flow
+                    )));
+                }
+                let class = if n.is_flow == 1 {
                     SlotClass::Flow
                 } else if potential_units == Some(b"K")
                     || residual_units == Some(b"W")
@@ -504,8 +856,8 @@ impl Model {
             )?
             .to_vec();
             for j in &jac {
-                check_node(j.nodes.node_1)?;
-                check_node(j.nodes.node_2)?;
+                node_index(j.nodes.node_1, count)?;
+                node_index(j.nodes.node_2, count)?;
                 if j.react_ptr_off != u32::MAX {
                     slots.push(region::<Data>(j.react_ptr_off, 1, size)?);
                 } else if j.flags & JACOBIAN_ENTRY_REACT != 0 {
@@ -524,21 +876,20 @@ impl Model {
                     "overlapping control fields".into(),
                 ));
             }
-            let pairs = array(d.collapsible, d.num_collapsible, "collapse pairs")?.to_vec();
-            for p in &pairs {
-                check_node(p.node_1)?;
-                if p.node_2 != GROUND {
-                    check_node(p.node_2)?
-                }
+            // Self-pairs and duplicates each have their own setup flag.
+            // Validate every endpoint without changing descriptor order.
+            let pairs = array(d.collapsible, d.num_collapsible, "collapse pairs")?;
+            for p in pairs {
+                p.collapse_indices(count)?;
             }
+            let pairs = pairs.to_vec();
             let mut noise_nodes = Vec::new();
             let mut noise_sources = Vec::new();
             for source in array(d.noise_sources, d.num_noise_src, "noise sources")? {
                 noise_sources.push((name(source.name)?, source.nodes));
                 for node in [source.nodes.node_1, source.nodes.node_2] {
                     if node != GROUND {
-                        check_node(node)?;
-                        let i = node as usize;
+                        let i = node_index(node, count)?;
                         let n = &descriptor_nodes[i];
                         if node_class[i] == SlotClass::Internal
                             && (source.nodes.node_1 == GROUND || source.nodes.node_2 == GROUND)
@@ -590,6 +941,7 @@ impl Model {
                 .checked_add(d.num_opvars)
                 .ok_or_else(|| invalid("parameter count overflow"))?;
             let mut params = HashMap::new();
+            let mut opvars = Vec::new();
             let mut strings = Vec::new();
             let mut non_real_instance_params = Vec::new();
             for (i, p) in array(d.param_opvar, total, "parameters")?
@@ -621,8 +973,18 @@ impl Model {
                         .ok_or_else(|| invalid("alias count overflow"))?,
                     "parameter names",
                 )?;
-                for n in names {
-                    params.insert(name(*n)?.to_ascii_lowercase(), par);
+                for (alias, n) in names.iter().enumerate() {
+                    let key = name(*n)?;
+                    params.insert(key.to_ascii_lowercase(), par);
+                    if alias == 0 && p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR {
+                        // Missing or invalid optional text must not disqualify a model.
+                        let text = |ptr| name(ptr).ok().filter(|s| !s.trim().is_empty());
+                        opvars.push(OpvarInfo {
+                            name: key,
+                            units: text(p.units),
+                            description: text(p.description),
+                        });
+                    }
                 }
             }
             Ok(Self {
@@ -646,6 +1008,8 @@ impl Model {
                 jac,
                 pairs,
                 params,
+                opvars,
+                unsupported_extensions: Vec::new(),
                 strings,
                 last_scatter: Mutex::default(),
                 numeric_ranges: OnceLock::new(),
@@ -672,4 +1036,68 @@ impl Model {
             })
         }
     }
+}
+
+#[test]
+fn collapse_indices_reserve_ground_for_the_second_endpoint() {
+    let indices = |node_1, node_2| OsdiNodePair { node_1, node_2 }.collapse_indices(3);
+    assert_eq!(indices(2, 2), Ok((2, 2)));
+    assert_eq!(indices(2, GROUND), Ok((2, 3)));
+    for (a, b, bad) in [
+        (3, 3, 3),
+        (0, 3, 3),
+        (GROUND, 0, GROUND),
+        (GROUND, GROUND, GROUND),
+    ] {
+        assert_eq!(
+            indices(a, b),
+            Err(OsdiError::InvalidNodeIndex {
+                index: bad as usize,
+                count: 3,
+            })
+        );
+    }
+}
+
+#[test]
+fn fingerprints_match_the_sha256_and_fnv1a64_vectors() {
+    let d = Digests::read(&b"abc"[..]).unwrap();
+    assert_eq!(d.fnv1a64, 0xe71fa2190541574b);
+    assert_eq!(
+        d.sha256,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mapping_verifies_device_aliases_against_the_backing_file() -> io::Result<()> {
+    let stamp = FileStamp {
+        len: 3,
+        modified: std::time::UNIX_EPOCH,
+        // major 0x12345, minor 0x6789abcd
+        identity: (0x0001_2678_9ab3_45cd, 42, 0, 0),
+    };
+    let sha = sha256::digest(&b"abc"[..])?;
+    let exact = "00001000-00002000 r--p 00000000 12345:6789abcd 42 /model";
+    let no_open = |_: &str| -> io::Result<&[u8]> { panic!("unexpected map_files access") };
+    stamp.verify_mapping(exact, 0x1000, &sha, no_open)?;
+    assert!(stamp.verify_mapping(exact, 0x2000, &sha, no_open).is_err());
+    let other = "1000-2000 r--p 00000000 00:3c 43 /model";
+    assert!(stamp.verify_mapping(other, 0x1fff, &sha, no_open).is_err());
+
+    let alias = "00001000-00002000 r--p 00000000 00:3c 42 /model (deleted)";
+    stamp.verify_mapping(alias, 0x1fff, &sha, |path| {
+        assert_eq!(path, "/proc/self/map_files/1000-2000");
+        Ok(&b"abc"[..])
+    })?;
+    assert!(
+        stamp
+            .verify_mapping(alias, 0x1000, &sha, |_| Ok(&b"xyz"[..]))
+            .is_err()
+    );
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound] {
+        stamp.verify_mapping(alias, 0x1000, &sha, |_| Err::<File, _>(kind.into()))?;
+    }
+    Ok(())
 }

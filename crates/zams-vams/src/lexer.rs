@@ -48,6 +48,9 @@ pub enum TokenKind {
     End,
     If,
     Else,
+    Case,
+    EndCase,
+    Default,
     From,
     Exclude,
 
@@ -369,6 +372,9 @@ impl<'a> Lexer<'a> {
                         "end" => TokenKind::End,
                         "if" => TokenKind::If,
                         "else" => TokenKind::Else,
+                        "case" => TokenKind::Case,
+                        "endcase" => TokenKind::EndCase,
+                        "default" => TokenKind::Default,
                         "from" => TokenKind::From,
                         "exclude" => TokenKind::Exclude,
                         _ => TokenKind::Ident(text.to_string()),
@@ -465,8 +471,9 @@ impl<'a> Lexer<'a> {
         };
 
         let raw = self.src[start_pos..num_end].replace('_', "");
-        // A decimal part, exponent or consumed scale suffix makes a real.
-        let kind = if self.pos == integer_end {
+        // Only unsuffixed decimal words within the signed range take
+        // part in wrapping integer arithmetic.
+        let kind = if self.pos == integer_end && raw.parse::<i32>().is_ok() {
             NumericKind::Integer
         } else {
             NumericKind::Real

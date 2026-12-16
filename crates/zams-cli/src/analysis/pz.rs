@@ -83,7 +83,7 @@ impl Card {
 }
 
 fn named(deck: &LoadedDeck, label: &str) -> Result<XfSource> {
-    let name = deck.name(label);
+    let name = deck.element_name(label)?;
     if let Some((id, volts, _)) = deck
         .independent_sources()
         .find(|(s, _, _)| s.eq_ignore_ascii_case(name))

@@ -1,5 +1,5 @@
 //! Device-resolved timing variance on an autonomous shooting orbit.
-use super::{autonomous, load_analysis_deck, noise, Result};
+use super::{autonomous, load_transient_deck, noise, Result};
 use std::{collections::BTreeMap, io::Write, path::Path};
 use zams_solve::{
     adjoint::step_linearize,
@@ -13,11 +13,11 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     if flags.contains_key("--readout") {
         return Err("--readout is only supported for forced PNoise".into());
     }
-    let deck = load_analysis_deck(
+    let deck = load_transient_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         flags,
-        true,
     )?;
+    super::require_dc_start(&deck, "pnoise")?;
     let probe = deck
         .rf
         .hb_readouts
@@ -95,8 +95,8 @@ fn rank(
     ranked.retain(|(_, v)| *v > 0.);
     ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
     let (top, rest) = ranked.split_at(k.min(ranked.len()));
-    let shown: f64 = top.iter().map(|(_, v)| v).sum();
-    let others: f64 = rest.iter().map(|(_, v)| v).sum();
+    let shown = top.iter().fold(0.0, |acc, &(_, v)| acc + v);
+    let others = rest.iter().fold(0.0, |acc, &(_, v)| acc + v);
     let sum = shown + others;
     if !sum.is_finite() || (sum - total).abs() > 1e-3 * total {
         return Err(format!(

@@ -317,7 +317,14 @@ impl Circuit {
             }
         }
         for d in &core.devices {
-            excluded.extend(d.0.nodes());
+            // Behavioral laws stamp only their output pair. Later terminals
+            // can read a branch current without changing its voltage law.
+            let nodes = d.0.nodes();
+            if d.0.behavioral_source().is_some() {
+                excluded.extend(nodes.iter().take(2));
+            } else {
+                excluded.extend(nodes);
+            }
         }
         for d in &core.diodes {
             excluded.extend([d.p, d.n]);
@@ -732,6 +739,48 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensing_source_current_preserves_capacitive_drive() -> Result<()> {
+        struct Sense([Node; 3]);
+        impl DeviceEval for Sense {
+            fn behavioral_source(&self) -> Option<&str> {
+                Some("B1")
+            }
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+                s.clear(3);
+                s.f[0] = p.x[2];
+                s.f[1] = -p.x[2];
+                s.jf[2] = 1.;
+                s.jf[5] = -1.;
+                Default::default()
+            }
+        }
+
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let output = b.node("out");
+        let ramp = Source::Pwl(vec![(0., 0.), (1., 1.), (2., 1.)]);
+        let drive = b.named_voltage("V1", input, GROUND, ramp, Default::default())?;
+        b.capacitor(input, GROUND, 1.);
+        let law = b.dependent_voltage("B1", output, GROUND)?;
+        b.device(Box::new(Sense([GROUND, law, drive])));
+        let c = b.build()?;
+        let supplies: Vec<_> = c.startup_voltage_sources().map(|(k, _)| k.row).collect();
+        assert_eq!(supplies, [drive]);
+        assert_eq!(c.capacitive_drives(), [0]);
+        assert!(c.capacitive_source_corner(1.));
+        Ok(())
+    }
 
     #[test]
     fn transient_failure_uses_the_failed_substage_after_ic_release() -> Result<()> {

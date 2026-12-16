@@ -66,7 +66,7 @@ impl EvalScratch {
 }
 
 // Keep the low 32 bits of integer expressions, including unsigned masks.
-fn word(x: f64) -> i32 {
+pub(super) fn word(x: f64) -> i32 {
     (x % 4_294_967_296.) as i64 as i32
 }
 
@@ -124,7 +124,11 @@ impl Dual {
             Binary::And => (f64::from(a != 0. && b != 0.), 0.),
             Binary::Or => (f64::from(a != 0. || b != 0.), 0.),
             // Floating remainder also handles MIN % -1 and returns NaN on zero.
-            Binary::Mod => (a % b, 0.),
+            Binary::Mod if a.is_finite() && b.is_finite() => {
+                let remainder = a % b;
+                (if remainder == 0. { 0. } else { remainder }, 0.)
+            }
+            Binary::Mod => (f64::NAN, 0.),
             Binary::BitAnd => (f64::from(word(a) & word(b)), 0.),
             Binary::BitOr => (f64::from(word(a) | word(b)), 0.),
             Binary::BitXor => (f64::from(word(a) ^ word(b)), 0.),
@@ -199,7 +203,19 @@ impl Unary {
     fn value_slope(self, x: f64) -> (f64, Option<f64>) {
         match self {
             Self::Not => (f64::from(x == 0.), None),
+            Self::Round { .. } => (
+                if x.is_finite() {
+                    f64::from(word(x.round()))
+                } else {
+                    f64::NAN
+                },
+                None,
+            ),
             Self::BitNot => (f64::from(!word(x)), None),
+            // Preserve a signed zero for subsequent real promotion or power.
+            Self::IntegerNeg if x == 0. => (-x, None),
+            Self::IntegerNeg if x.is_finite() => (f64::from(word(x).wrapping_neg()), None),
+            Self::IntegerNeg => (f64::NAN, None),
             Self::Neg => (-x, Some(-1.)),
             Self::Exp => {
                 let y = x.exp();
@@ -286,7 +302,9 @@ impl Op {
                 format!("limexp derivative overflow at argument {:?}", arg(a))
             }
             Op::LimExp { arg: a, .. } => format!("limexp overflow at argument {:?}", arg(a)),
-            Op::Binary(Binary::Pow, a, b) | Op::IntegerPow(a, b) if !result.value.is_finite() => {
+            Op::Binary(Binary::Pow, a, b) | Op::Integer(super::IntegerOp::Pow, a, b)
+                if !result.value.is_finite() =>
+            {
                 super::diagnostics::power_domain_error(arg(a), arg(b))
             }
             Op::Binary(Binary::Pow, a, b) | Op::PowSlope(_, a, b) => {
@@ -296,7 +314,7 @@ impl Op {
                     arg(b)
                 )
             }
-            Op::IntegerDiv(_, b) if arg(b) == 0. => "division by zero".into(),
+            Op::Integer(super::IntegerOp::Div, _, b) if arg(b) == 0. => "division by zero".into(),
             Op::Binary(op, _, b) => op
                 .domain_error(arg(b))
                 .unwrap_or("non-finite expression value or derivative")
@@ -360,12 +378,7 @@ impl Vm<'_> {
                 Op::Laplace(_) => return Err(super::error(span, "unbound Laplace output")),
                 Op::Delayed(site) => input(Some(self.delay_offset + site)),
                 Op::Unary(op, arg) => registers[arg].unary(op),
-                Op::IntegerDiv(a, b) => {
-                    super::integer_div(registers[a].value, registers[b].value).into()
-                }
-                Op::IntegerPow(a, b) => {
-                    super::integer_pow(registers[a].value, registers[b].value).into()
-                }
+                Op::Integer(op, a, b) => op.value(registers[a].value, registers[b].value).into(),
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
                 Op::PowSlope(partial, a, b) => partial.eval(registers[a], registers[b]),
                 Op::LimExp { arg, site } => limexp(site, registers[arg]),
@@ -631,6 +644,119 @@ mod tests {
         crate::compile_typed_vams(&src, &Default::default()).unwrap()
     }
 
+    #[test]
+    fn integer_stores_only_mark_bias_dependent_rounding_piecewise() {
+        use crate::typed::Capabilities;
+        let mut options = crate::ElaborateOptions::default();
+        options.lint.strict_discontinuity = false;
+        let build = |rhs: &str| {
+            let src = format!(
+                "module m(inout electrical p); integer n;
+                analog begin n={rhs}; I(p)<+n*absdelay(V(p),0); end endmodule"
+            );
+            crate::compile_typed_vams(&src, &options).unwrap()
+        };
+        for rhs in ["2", "1+1", "2.5", "$temperature"] {
+            let ir = build(rhs);
+            if rhs == "2" {
+                assert!(!ir
+                    .ops
+                    .iter()
+                    .any(|(op, _)| matches!(op, Op::Unary(Unary::Round { .. }, _))));
+            }
+            let caps = ir.capabilities();
+            assert!(!caps.contains(Capabilities::PIECEWISE));
+            assert!(caps.contains(Capabilities::ADJOINT));
+            assert!(caps.contains(Capabilities::CHECKPOINT));
+        }
+        let caps = build("V(p)").capabilities();
+        assert!(caps.contains(Capabilities::PIECEWISE));
+        assert!(!caps.contains(Capabilities::ADJOINT));
+        assert!(!caps.contains(Capabilities::CHECKPOINT));
+    }
+
+    #[test]
+    fn integer_sums_differences_and_negation_wrap_before_promotion() {
+        let src = "module m(inout electrical p);
+            localparam integer lo=2147483647+1;
+            localparam integer hi=lo-1;
+            localparam integer neg=-lo;
+            integer n;
+            analog begin
+                n=V(p);
+                I(p)<+n+1;
+                I(p)<+n-1;
+                I(p)<+-n;
+                I(p)<+n+1.0;
+                I(p)<+-(2**31);
+                I(p)<+(2**60)+1;
+            end endmodule";
+        let mut opts = crate::ElaborateOptions::default();
+        opts.lint.strict_discontinuity = false;
+        let flat = crate::compile_vams(src, &opts).unwrap().analog_ir;
+        assert_eq!(flat.params["lo"], f64::from(i32::MIN));
+        assert_eq!(flat.params["hi"], f64::from(i32::MAX));
+        assert_eq!(flat.params["neg"], f64::from(i32::MIN));
+        let ir = crate::compile_typed_vams(src, &opts).unwrap();
+        for n in [i32::MIN, i32::MAX] {
+            let rows = ir.evaluate(&[f64::from(n)]).unwrap().branches;
+            let values = [
+                f64::from(n.wrapping_add(1)),
+                f64::from(n.wrapping_sub(1)),
+                f64::from(n.wrapping_neg()),
+                f64::from(n) + 1.,
+                f64::from(i32::MIN),
+                1.,
+            ];
+            assert_eq!(rows.iter().map(|r| r.f).collect::<Vec<_>>(), values);
+        }
+        let va = flat.emit_openvaf_va();
+        for expr in ["m_$iadd0(n, 1)", "m_$isub0(n, 1)", "m_$ineg(n)"] {
+            assert!(va.contains(expr), "{va}");
+        }
+        for invalid in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(Unary::IntegerNeg.value(invalid).is_nan());
+            for op in [super::super::IntegerOp::Add, super::super::IntegerOp::Sub] {
+                assert!(op.value(invalid, 1.).is_nan());
+                assert!(op.value(1., invalid).is_nan());
+            }
+        }
+    }
+
+    #[test]
+    fn integer_products_wrap_before_real_promotion() {
+        let src = "module m(inout electrical p);
+            parameter integer k=2147483647;
+            localparam integer square=k*k;
+            integer n;
+            analog begin
+                n=V(p);
+                I(p)<+square;
+                I(p)<+n*(n*k);
+                n=n*n;
+                I(p)<+n;
+                I(p)<+n*(-0.0);
+            end endmodule";
+        let mut opts = crate::ElaborateOptions::default();
+        opts.lint.strict_discontinuity = false;
+        let ir = crate::compile_typed_vams(src, &opts).unwrap();
+        for x in [i32::MAX, -i32::MAX, i32::MIN, 65537] {
+            let rows = ir.evaluate(&[f64::from(x)]).unwrap().branches;
+            let square = x.wrapping_mul(x);
+            assert_eq!(rows[0].f, 1.);
+            assert_eq!(rows[1].f, f64::from(square.wrapping_mul(i32::MAX)));
+            assert_eq!(rows[2].f, f64::from(square));
+            assert_eq!(rows[2].df_dv, [0.]);
+            assert_eq!(rows[3].f.to_bits(), (-0.0_f64).to_bits());
+        }
+        let va = crate::compile_vams(src, &opts)
+            .unwrap()
+            .analog_ir
+            .emit_openvaf_va();
+        assert!(va.contains("m_$imul0(n, m_$imul1(n, k))"), "{va}");
+        assert!(va.contains("m_$iword(x) * m_$iword(y)"), "{va}");
+    }
+
     fn assert_bits(actual: &Evaluation, expected: &Evaluation) {
         let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(actual.limited, expected.limited);
@@ -689,6 +815,7 @@ mod tests {
                      I(n0) <+ V(n0)*(-2.0);
                      I(n0) <+ V(n0) > 0 ? sqrt(V(n0)) : 0;
                      I(n0) <+ limexp(47+V(n0));
+                     I(n0) <+ 2147483647 * 2147483647;
                      I(n0) <+ ddx(pow(2+V(n0), 3+V(n{last})), V(n0));
                      I(n0) <+ ddt(ddx(pow(2+V(n0), 3+V(n{last})), V(n{last})));
                      {extra}"

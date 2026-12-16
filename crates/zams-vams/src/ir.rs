@@ -1,5 +1,8 @@
 //! Lowered Analog IR ready for `zams-solve` or OpenVAF `.va` emission.
 
+mod integer;
+pub(crate) use integer::IntegerHelpers;
+
 use crate::ast::*;
 use crate::typed::arity;
 use crate::typed::constant::{check_constant, fold_constant, Number, Parameters};
@@ -15,10 +18,13 @@ pub struct AnalogIr {
     pub internal_nodes: Vec<String>,
     /// Nominal values of all parameters, including flattened localparams.
     pub params: BTreeMap<String, f64>,
-    /// Symbolic parameter and localparam declarations in dependency order.
+    /// Arithmetic helpers followed by symbolic declarations in dependency order.
+    /// Top-level parameters that affect generate expansion are frozen as localparams.
     pub parameter_declarations: Vec<String>,
-    /// Flattened branch identifiers and their oriented terminal pairs.
+    /// Named branches and instance-local unnamed branches with their oriented terminals.
     pub branches: BTreeMap<String, (String, String)>,
+    /// Scalar temporaries scoped to their flattened module instance.
+    pub variables: BTreeMap<String, NumericKind>,
     pub elements: Vec<AnalogElement>,
 }
 
@@ -28,6 +34,10 @@ pub struct AnalogIr {
 /// A named contribution retains both its branch identity and physical terminals.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalogElement {
+    Assign {
+        lhs: String,
+        rhs: String,
+    },
     SystemTask {
         call: String,
     },
@@ -153,8 +163,13 @@ impl AnalogIr {
         for declaration in &self.parameter_declarations {
             let _ = writeln!(out, "  {declaration}");
         }
+        // Keep integer stores in real slots so OpenVAF's implicit lround
+        // cannot turn an invalid result into a valid zero.
+        for name in self.variables.keys() {
+            let _ = writeln!(out, "  real {name};");
+        }
         let _ = writeln!(out, "  analog begin");
-        emit_elements(&mut out, &self.elements, 2);
+        emit_elements(self, &mut out, &self.elements, 2);
         let _ = writeln!(out, "  end");
         let _ = writeln!(out, "endmodule");
         out
@@ -163,9 +178,9 @@ impl AnalogIr {
 
 // Verilog-A uses an omitted negative terminal for the reference. Reversing
 // a branch negates both reads and contributions, including voltage sources.
-fn branch_terminals(p: &str, n: &str, name: Option<&str>) -> Option<(String, bool)> {
-    if let Some(name) = name {
-        return Some((name.to_owned(), p == "0" && n != "0"));
+fn branch_terminals(p: &str, n: &str, name: Option<(&str, bool)>) -> Option<(String, bool)> {
+    if let Some((name, reversed)) = name {
+        return Some((name.to_owned(), reversed));
     }
     match (p, n) {
         _ if p == n => None,
@@ -176,15 +191,22 @@ fn branch_terminals(p: &str, n: &str, name: Option<&str>) -> Option<(String, boo
 }
 
 fn emit_contribution(
+    ir: &AnalogIr,
     out: &mut String,
     indent: &str,
     kind: AccessKind,
     branch: Option<&str>,
-    p: &str,
-    n: &str,
+    (p, n): (&str, &str),
     rhs: &str,
 ) {
-    if let Some((terminals, reversed)) = branch_terminals(p, n, branch) {
+    let named = branch.map(|id| {
+        let reversed = ir
+            .branches
+            .get(id)
+            .map_or(p == "0" && n != "0", |pair| is_reversed(pair, p));
+        (id, reversed)
+    });
+    if let Some((terminals, reversed)) = branch_terminals(p, n, named) {
         let acc = kind.accessor();
         if reversed {
             let _ = writeln!(out, "{indent}{acc}({terminals}) <+ -({rhs});");
@@ -194,10 +216,13 @@ fn emit_contribution(
     }
 }
 
-fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
+fn emit_elements(ir: &AnalogIr, out: &mut String, elements: &[AnalogElement], depth: usize) {
     let indent = "  ".repeat(depth);
     for elem in elements {
         match elem {
+            AnalogElement::Assign { lhs, rhs } => {
+                let _ = writeln!(out, "{indent}{lhs} = {rhs};");
+            }
             AnalogElement::SystemTask { call } => {
                 let _ = writeln!(out, "{indent}{call};");
             }
@@ -207,10 +232,10 @@ fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
                 else_branch,
             } => {
                 let _ = writeln!(out, "{indent}if ({condition}) begin");
-                emit_elements(out, then_branch, depth + 1);
+                emit_elements(ir, out, then_branch, depth + 1);
                 if !else_branch.is_empty() {
                     let _ = writeln!(out, "{indent}end else begin");
-                    emit_elements(out, else_branch, depth + 1);
+                    emit_elements(ir, out, else_branch, depth + 1);
                 }
                 let _ = writeln!(out, "{indent}end");
             }
@@ -227,12 +252,12 @@ fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
                 branch, p, n, rhs, ..
             } => {
                 emit_contribution(
+                    ir,
                     out,
                     &indent,
                     AccessKind::Current,
                     branch.as_deref(),
-                    p,
-                    n,
+                    (p, n),
                     rhs,
                 );
             }
@@ -243,12 +268,12 @@ fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
                 branch, p, n, rhs, ..
             } => {
                 emit_contribution(
+                    ir,
                     out,
                     &indent,
                     AccessKind::Voltage,
                     branch.as_deref(),
-                    p,
-                    n,
+                    (p, n),
                     rhs,
                 );
             }
@@ -260,7 +285,7 @@ fn emit_elements(out: &mut String, elements: &[AnalogElement], depth: usize) {
                 rhs,
                 ..
             } => {
-                emit_contribution(out, &indent, *kind, branch.as_deref(), p, n, rhs);
+                emit_contribution(ir, out, &indent, *kind, branch.as_deref(), (p, n), rhs);
             }
             AnalogElement::CrossEvent {
                 expr, arguments, ..
@@ -286,6 +311,11 @@ fn emit_event(out: &mut String, indent: &str, name: &str, expr: &str, arguments:
 
 #[derive(Clone, Copy)]
 pub(crate) struct EmitScope<'a> {
+    pub integers: &'a IntegerHelpers,
+    pub variables: &'a crate::analog::Variables,
+    pub wide_params: &'a BTreeSet<&'a str>,
+    pub exponent_depth: usize,
+    pub word_depth: usize,
     pub conditional: bool,
     pub active: bool,
     pub prefix: &'a str,
@@ -321,10 +351,41 @@ pub(crate) fn map_node(
     }
 }
 
+// An unnamed pair can be accessed in either direction. A branch declaration
+// always puts the non-reference terminal first.
+fn is_reversed((positive, negative): &(String, String), p: &str) -> bool {
+    let first = if positive == "0" { negative } else { positive };
+    p != first
+}
+
 pub(crate) struct ResolvedBranch {
     pub p: String,
     pub n: String,
     pub name: Option<String>,
+    reversed: bool,
+}
+
+impl ResolvedBranch {
+    pub fn new(
+        branches: &mut BTreeMap<String, (String, String)>,
+        p: String,
+        n: String,
+        name: Option<String>,
+        reversed: bool,
+    ) -> Self {
+        let ground_first = name.as_ref().is_some_and(|id| {
+            let pair = branches
+                .entry(id.clone())
+                .or_insert_with(|| (p.clone(), n.clone()));
+            pair.0 == "0" && pair.1 != "0"
+        });
+        Self {
+            p,
+            n,
+            name,
+            reversed: reversed ^ ground_first,
+        }
+    }
 }
 
 pub(crate) fn lower_stmt(
@@ -438,10 +499,22 @@ pub(crate) fn lower_stmt(
         }
         AnalogStmt::Contribute { lhs, rhs, .. } => {
             let target = node(lhs)?;
+            let negated;
+            let mut rhs = rhs;
             if target.p == target.n {
                 crate::elab::check_shorted_branch(lhs, rhs, params)?;
                 if lhs.kind == AccessKind::Voltage {
                     return Ok(());
+                }
+                // Emission normally recovers direction from the endpoints.
+                // On a tie, fold the local direction into the contribution now.
+                if target.reversed {
+                    negated = Expr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(rhs.clone()),
+                        span: rhs.span(),
+                    };
+                    rhs = &negated;
                 }
             }
             let rendered = format_expr(rhs, &mut node, scope)?;
@@ -489,12 +562,22 @@ pub(crate) fn lower_stmt(
                 call: format_expr(call, &mut node, scope)?,
             });
         }
-        AnalogStmt::Assign { lhs, span, .. } => {
+        AnalogStmt::Assign { lhs, rhs, .. } => {
+            let mut value = format_expr(rhs, &mut node, scope)?;
+            if scope.variables[lhs] == NumericKind::Integer && !rhs.is_i32_literal() {
+                value = scope.integers.store(&value);
+            }
+            elements.push(AnalogElement::Assign {
+                lhs: scope.variable_name(lhs),
+                rhs: value,
+            });
+        }
+        AnalogStmt::For(header) => {
             return Err(Diagnostic::error(
-                "VAMS-ELAB005",
-                *span,
-                format!("analog IR does not support assignment to variable '{lhs}'"),
-            ));
+                "VAMS-ELAB014",
+                header.span,
+                "unexpanded analog for",
+            ))
         }
         AnalogStmt::Empty(_) => {}
     }
@@ -716,7 +799,7 @@ fn try_lower_primitive(
     node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     params: &Parameters,
 ) -> Option<AnalogElement> {
-    let ResolvedBranch { p, n, name } = target;
+    let ResolvedBranch { p, n, name, .. } = target;
     // Constant voltage / current source
     if let Some(val) = eval_with_params(rhs, params) {
         return Some(match kind {
@@ -855,6 +938,14 @@ pub(crate) fn eval_with_params<T: Copy + Into<Number>>(
 }
 
 impl EmitScope<'_> {
+    pub fn variable_name(self, name: &str) -> String {
+        if self.prefix.is_empty() {
+            name.to_owned()
+        } else {
+            qualified(self.prefix, name)
+        }
+    }
+
     fn guarded_by(self, test: &Expr, when: bool) -> Self {
         Self {
             active: self.active
@@ -964,7 +1055,11 @@ impl EmitScope<'_> {
     }
 
     pub fn constant(self, expr: &Expr) -> Result<String, Diagnostic> {
-        format_expr(
+        self.constant_operand(expr).map(|operand| operand.text)
+    }
+
+    pub fn constant_operand(self, expr: &Expr) -> Result<Operand, Diagnostic> {
+        render_operand(
             expr,
             &mut |branch| {
                 Err(Diagnostic::error(
@@ -983,17 +1078,26 @@ fn format_expr(
     node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     scope: EmitScope<'_>,
 ) -> Result<String, Diagnostic> {
-    render_operand(expr, node, scope).map(|(text, _)| text)
+    render_operand(expr, node, scope).map(|operand| operand.text)
+}
+
+pub(crate) struct Operand {
+    pub text: String,
+    kind: NumericKind,
+    // Integer in the source, represented as real in the emitted expression.
+    pub wide: bool,
 }
 
 fn render_operand(
     expr: &Expr,
     node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     scope: EmitScope<'_>,
-) -> Result<(String, NumericKind), Diagnostic> {
+) -> Result<Operand, Diagnostic> {
     let (inst, params) = (scope.prefix, scope.params);
     let invalid = |msg| Diagnostic::error("VAMS-ELAB007", expr.span(), msg);
     let mut kind = NumericKind::Real;
+    let mut wide = false;
+    let helpers = scope.integers;
     let text = match expr {
         Expr::Array(values, _) => {
             let elements: Vec<_> = values
@@ -1004,17 +1108,26 @@ fn render_operand(
         }
         Expr::Number(n, literal) if literal.kind == NumericKind::Integer => {
             kind = literal.kind;
-            format!("{n}")
+            // OpenVAF rejects the magnitude of i32::MIN even under unary minus.
+            wide = *n > f64::from(i32::MAX);
+            if wide {
+                format!("{n:e}")
+            } else {
+                format!("{n}")
+            }
         }
         Expr::Number(n, _) => format!("{n:e}"),
         Expr::StringLit(s, _) => format!("{s:?}"),
         Expr::Ident(s, span) => {
             let parameter = params.get(s);
             kind = parameter.map_or(NumericKind::Real, |n| n.kind);
+            wide = scope.genvar != Some(s) && scope.wide_params.contains(s.as_str());
             match parameter {
                 Some(index) if scope.genvar == Some(s) => {
                     // Keep a surrounding unary minus from turning -k into --1.
-                    if index.value < 0.0 {
+                    if index.value == f64::from(i32::MIN) {
+                        "(-2147483647 - 1)".into()
+                    } else if index.value < 0.0 {
                         format!("({})", index.value)
                     } else {
                         index.value.to_string()
@@ -1022,6 +1135,11 @@ fn render_operand(
                 }
                 Some(_) if !inst.is_empty() => qualified(inst, s),
                 Some(_) => s.clone(),
+                None if scope.variables.contains_key(s) => {
+                    kind = scope.variables[s];
+                    wide = kind == NumericKind::Integer;
+                    scope.variable_name(s)
+                }
                 None if s.starts_with('$') => s.clone(),
                 None => {
                     return Err(Diagnostic::error(
@@ -1034,11 +1152,30 @@ fn render_operand(
         }
         Expr::Branch(b) => {
             let acc = b.kind.accessor();
-            let ResolvedBranch { p, n, name } = node(b)?;
-            match branch_terminals(&p, &n, name.as_deref()) {
+            let ResolvedBranch {
+                p,
+                n,
+                name,
+                reversed,
+            } = node(b)?;
+            match branch_terminals(&p, &n, name.as_deref().map(|id| (id, reversed))) {
                 Some((terminals, true)) => format!("(-{acc}({terminals}))"),
                 Some((terminals, false)) => format!("{acc}({terminals})"),
                 None => "0.0".into(),
+            }
+        }
+        Expr::Call { name, args, .. } if name == "$param_given" => {
+            let [Expr::Ident(id, _)] = args.as_slice() else {
+                return Err(invalid("$param_given requires a parameter name"));
+            };
+            let param = params
+                .get(id)
+                .filter(|_| scope.genvar != Some(id))
+                .ok_or_else(|| invalid("$param_given requires a parameter name"))?;
+            kind = NumericKind::Integer;
+            match param.given {
+                Some(given) => u8::from(given).to_string(),
+                None => format!("$param_given({id})"),
             }
         }
         Expr::Call { name, args, span } => {
@@ -1072,15 +1209,20 @@ fn render_operand(
             format!("{name}({})", rendered.join(", "))
         }
         Expr::Unary { op, expr, .. } => {
-            let sym = match op {
-                UnaryOp::Neg => "-",
-                UnaryOp::Pos => "+",
-                UnaryOp::Not => "!",
-                UnaryOp::BitNot => "~",
-            };
-            let (arg, operand) = render_operand(expr, node, scope)?;
-            kind = operand.unary(*op).map_err(invalid)?;
-            format!("({sym}{arg})")
+            let arg = render_operand(expr, node, scope)?;
+            kind = arg.kind.unary(*op).map_err(invalid)?;
+            wide = arg.wide && matches!(op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot);
+            match op {
+                UnaryOp::Neg if wide => helpers.negate(&arg.text),
+                UnaryOp::Neg => format!("(-{})", arg.text),
+                UnaryOp::Pos => format!("(+{})", arg.text),
+                UnaryOp::Not => format!("(!{})", arg.text),
+                // OpenVAF lowers unary ~ to arithmetic negation.
+                UnaryOp::BitNot if wide => {
+                    helpers.word_op(scope.word_depth, BinaryOp::BitXnor, &arg.text, "0")
+                }
+                UnaryOp::BitNot => format!("({} ^~ 0)", arg.text),
+            }
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             let sym = match op {
@@ -1089,10 +1231,8 @@ fn render_operand(
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
                 BinaryOp::Mod => "%",
-                BinaryOp::Shl => "<<",
-                BinaryOp::Shr => ">>",
-                BinaryOp::Ashl => "<<<",
-                BinaryOp::Ashr => ">>>",
+                BinaryOp::Shl | BinaryOp::Ashl => "<<",
+                BinaryOp::Shr | BinaryOp::Ashr => ">>",
                 BinaryOp::BitAnd => "&",
                 BinaryOp::BitOr => "|",
                 BinaryOp::BitXor => "^",
@@ -1107,13 +1247,35 @@ fn render_operand(
                 BinaryOp::And => "&&",
                 BinaryOp::Or => "||",
             };
-            let (left, a) = render_operand(lhs, node, scope)?;
+            let left = render_operand(lhs, node, scope)?;
             let rhs_scope = match op {
                 BinaryOp::And => scope.guarded_by(lhs, true),
                 BinaryOp::Or => scope.guarded_by(lhs, false),
+                // OpenVAF binds function arguments in order. Calling the same
+                // function inside its second argument overwrites the first.
+                BinaryOp::Pow if left.kind == NumericKind::Integer => EmitScope {
+                    exponent_depth: scope.exponent_depth + 1,
+                    ..scope
+                },
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+                | BinaryOp::Ashl
+                | BinaryOp::Ashr
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::BitXnor => EmitScope {
+                    word_depth: scope.word_depth + 1,
+                    ..scope
+                },
                 _ => scope,
             };
-            let (right, b) = render_operand(rhs, node, rhs_scope)?;
+            let right = render_operand(rhs, node, rhs_scope)?;
             if scope.active
                 && matches!(
                     op,
@@ -1129,8 +1291,42 @@ fn render_operand(
                     return Err(invalid(msg));
                 }
             }
-            kind = a.binary(*op, b).map_err(invalid)?;
-            format!("({left} {sym} {right})")
+            kind = left.kind.binary(*op, right.kind).map_err(invalid)?;
+            let wide_operand = left.wide || right.wide;
+            match op {
+                BinaryOp::Pow if kind == NumericKind::Integer => {
+                    wide = true;
+                    helpers.power(scope.exponent_depth, &left.text, &right.text)
+                }
+                BinaryOp::Div | BinaryOp::Mod if kind == NumericKind::Integer => {
+                    wide = true;
+                    helpers.division(scope.word_depth, *op, &left.text, &right.text)
+                }
+                BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ashl | BinaryOp::Ashr => {
+                    if !left.wide
+                        && sym == "<<"
+                        && matches!(rhs.as_ref(), Expr::Number(n, _) if (0.0..32.0).contains(n))
+                    {
+                        format!("({} {sym} {})", left.text, right.text)
+                    } else {
+                        wide = true;
+                        helpers.shift(scope.word_depth, *op, &left.text, &right.text)
+                    }
+                }
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::BitXnor
+                    if kind == NumericKind::Integer && wide_operand =>
+                {
+                    wide = true;
+                    helpers.word_op(scope.word_depth, *op, &left.text, &right.text)
+                }
+                _ => format!("({} {sym} {})", left.text, right.text),
+            }
         }
         Expr::Ternary {
             cond,
@@ -1141,18 +1337,116 @@ fn render_operand(
             crate::typed::constant::check_ternary(then_expr, else_expr)
                 .map_err(|msg| Diagnostic::error("VAMS-ELAB007", *span, msg))?;
             let test = format_expr(cond, node, scope)?;
-            let (yes, a) = render_operand(then_expr, node, scope.guarded_by(cond, true))?;
-            let (no, b) = render_operand(else_expr, node, scope.guarded_by(cond, false))?;
-            kind = a.promote(b);
-            format!("({test} ? {yes} : {no})")
+            let yes = render_operand(then_expr, node, scope.guarded_by(cond, true))?;
+            let no = render_operand(else_expr, node, scope.guarded_by(cond, false))?;
+            kind = yes.kind.promote(no.kind);
+            wide = kind == NumericKind::Integer && (yes.wide || no.wide);
+            format!("({test} ? {} : {})", yes.text, no.text)
         }
     };
-    Ok((text, kind))
+    Ok(Operand { text, kind, wide })
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{compile_typed_vams, compile_vams, AnalogElement};
+
+    #[test]
+    fn unnamed_branches_are_shared_within_an_instance_and_private_between_instances() {
+        let src = "module leaf(inout electrical p,n);
+                analog V(p,n) <+ 2 * I(n,p);
+                analog V(n,p) <+ 1;
+            endmodule
+            module top(inout electrical a,b);
+                analog I(a,b) <+ V(a,b);
+                leaf u(a,b);
+                for (genvar i=0; i<2; i++) begin : lane
+                    leaf u(b,a);
+                end
+            endmodule";
+        let compile = || compile_vams(src, &Default::default()).unwrap().analog_ir;
+        let ir = compile();
+        assert_eq!(ir, compile());
+        let va = ir.emit_openvaf_va();
+        assert_eq!(ir.branches.len(), 3);
+        assert!(va.contains("I(a, b) <+ V(a, b);"), "{va}");
+        for (instance, pair) in [
+            ("top_u", "a, b"),
+            ("top_lane$g0_u", "b, a"),
+            ("top_lane$g1_u", "b, a"),
+        ] {
+            let branch = format!("{instance}_$b0");
+            for line in [
+                format!("branch ({pair}) {branch};"),
+                format!("V({branch}) <+ (2 * (-I({branch})));"),
+                format!("V({branch}) <+ -(1);"),
+            ] {
+                assert_eq!(va.matches(&line).count(), 1, "{va}");
+            }
+        }
+        crate::parse_vams(&va).unwrap();
+    }
+
+    #[test]
+    fn flattened_param_given_uses_explicit_binding_even_at_the_default_value() {
+        let src = "module leaf #(parameter integer P=3, Q=P)(inout electrical p);
+                analog I(p) <+ 10*$param_given(P) + $param_given(Q);
+                analog if ($param_given(P)) I(p) <+ P; else I(p) <+ -1;
+            endmodule
+            module top #(parameter integer value=3)(inout electrical a);
+                analog I(a) <+ $param_given(value);
+                leaf #(.P(value)) explicit(a);
+                leaf implicit(a);
+            endmodule";
+        let opts = Default::default();
+        let ir = compile_vams(src, &opts).unwrap().analog_ir;
+        let va = ir.emit_openvaf_va();
+        assert_eq!(va.matches("$param_given").count(), 1, "{va}");
+        for line in [
+            "I(a) <+ $param_given(value);",
+            "I(top_explicit_$b0) <+ ((10 * 1) + 0);",
+            "if (1) begin",
+            "I(top_implicit_$b0) <+ ((10 * 0) + 0);",
+            "if (0) begin",
+        ] {
+            assert!(va.contains(line), "{va}");
+        }
+        let typed = compile_typed_vams(src, &opts).unwrap();
+        let point = typed.evaluate(&[0.]).unwrap();
+        let currents: Vec<_> = point.branches.iter().map(|row| row.f).collect();
+        assert_eq!(currents, [0., 10., 3., 0., -1.]);
+    }
+
+    #[test]
+    fn externally_tied_unnamed_branch_keeps_local_orientation() {
+        for actual in ["a", "0"] {
+            let src = format!(
+                "module leaf(inout electrical p,n,o);
+                    analog begin
+                        I(p,n) <+ 1;
+                        I(n,p) <+ 2;
+                        I(o) <+ I(p,n) - I(n,p);
+                        I(o) <+ I(p) + I(n);
+                    end
+                endmodule
+                module top(inout electrical a,out);
+                    leaf u({actual},{actual},out);
+                endmodule"
+            );
+            let ir = compile_vams(&src, &Default::default()).unwrap().analog_ir;
+            let va = ir.emit_openvaf_va();
+            assert_eq!(ir.branches.len(), 4, "{va}");
+            for line in [
+                "I(top_u_$b0) <+ 1;",
+                "I(top_u_$b0) <+ (-2);",
+                "I(top_u_$b1) <+ (I(top_u_$b0) - (-I(top_u_$b0)));",
+                "I(top_u_$b1) <+ (I(top_u_$b2) + I(top_u_$b3));",
+            ] {
+                assert!(va.contains(line), "{va}");
+            }
+            crate::parse_vams(&va).unwrap();
+        }
+    }
 
     #[test]
     fn externally_tied_named_branch_preserves_its_current() {
@@ -1181,7 +1475,8 @@ mod tests {
                 "{va}"
             );
             assert!(va.contains("I(top_u_tap) <+ 1;"), "{va}");
-            assert!(va.contains("I(out) <+ I(top_u_tap);"), "{va}");
+            assert!(va.contains("branch (out) top_u_$b0;"), "{va}");
+            assert!(va.contains("I(top_u_$b0) <+ I(top_u_tap);"), "{va}");
         }
     }
 

@@ -53,7 +53,7 @@ Choose the inputs for the check you want to run.
   See the [corpus](../crates/zams-cli/tests/silicon_corpus/README.md) for
   the selected cells, grids and tolerances.
 
-## v0.5.0 open-PDK qualification
+## v0.5.1 open-PDK qualification
 
 Use an absolute `ZAMS_OSDI_DIR` pointing to a trusted certification bundle.
 Keep the pinned `osdi.h` and `tarballs/ngspice-47.tar.gz` for the independent

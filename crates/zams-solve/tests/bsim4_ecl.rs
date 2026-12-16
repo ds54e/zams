@@ -78,8 +78,13 @@ M1 d g 0 0 dut w=4u l=0.5u nf=2 m=2 rgatemod={gate_resistance} dtemp=5
     Ok(())
 }
 
-fn evaluate(deck: &SpiceDeck, workers: usize) -> Result<Vec<u64>> {
+fn build_fixture(deck: &SpiceDeck) -> Result<zams_solve::Circuit> {
     let c = unsafe { deck.build_circuit()? };
+    Ok(c)
+}
+
+fn evaluate(deck: &SpiceDeck, workers: usize) -> Result<Vec<u64>> {
+    let c = build_fixture(deck)?;
     c.set_osdi_workers(workers);
     let left = c.node("left").unwrap().0;
     let right = c.node("right").unwrap().0;
@@ -237,3 +242,108 @@ M5 d g 0 0 dut l=500n w=2u",
 
 #[path = "bsim4_ecl/noise.rs"]
 mod noise;
+
+fn mos_currents(src: &str, library: PathBuf, drains: &[&str]) -> Result<Vec<f64>> {
+    let mut deck = parse_spice_str(src, None)?;
+    assert!(deck.libraries.is_empty());
+    deck.libraries.push(library);
+    let run = |workers| -> Result<_> {
+        let c = build_fixture(&deck)?;
+        c.set_osdi_workers(workers);
+        let x = c.dc(0., &Backend::Sparse)?;
+        assert!(x.iter().all(|v| v.is_finite()));
+        let currents = drains.iter().map(|d| -x[c.branch(d).unwrap().0]).collect();
+        Ok((
+            currents,
+            x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+        ))
+    };
+    let (currents, serial) = run(1)?;
+    assert_eq!(serial, run(20)?.1);
+    Ok(currents)
+}
+
+// Set ZAMS_GF180_MODEL_FILE to sm141064.ngspice to exercise the foundry
+// wrappers as well as the standalone fixture. Only the pinned DSO is loaded.
+#[test]
+fn gf180_primitive_dc_1t_20t_zero_ulp() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/gf180_bins.lib");
+    let foundry = std::env::var_os("ZAMS_GF180_MODEL_FILE").map(PathBuf::from);
+    for model in std::iter::once(fixture).chain(foundry) {
+        let cards = format!(".lib '{}' typical", model.display());
+        let mut src = format!(
+            "GF180 nominal
+.param fnoicor=0 sw_stat_global=0 sw_stat_mismatch=0
+{cards}
+Vn3 n3 0 3.3
+Vp3 p3 0 -3.3
+Vn6 n6 0 6
+Vp6 p6 0 -6
+Vnat nat 0 6
+Rn3 n3 dn3 2
+Rp3 p3 dp3 2
+Rn6 n6 dn6 2
+Rp6 p6 dp6 2
+Rnat nat dnat 2
+.subckt row dn3 dp3 dn6 dp6 dnat n3 p3 n6 p6 nat
+Xn3 dn3 n3 0 0 gf180mcu_fd_pr__nfet_03v3 w=2u l=.28u nf=2
+Xp3 dp3 p3 0 0 gf180mcu_fd_pr__pfet_03v3 w=2u l=.28u nf=2
+Xn6 dn6 n6 0 0 gf180mcu_fd_pr__nfet_06v0 w=2u l=.6u
+Xp6 dp6 p6 0 0 gf180mcu_fd_pr__pfet_06v0 w=2u l=.5u
+Xnat dnat nat 0 0 gf180mcu_fd_pr__nfet_06v0_nvt w=2u l=1.8u
+.ends
+"
+        );
+        // 20 batches of 64 devices share the five free drain voltages.
+        for i in 0..256 {
+            writeln!(src, "X{i} dn3 dp3 dn6 dp6 dnat n3 p3 n6 p6 nat row").unwrap();
+        }
+        let ids = mos_currents(&src, path.clone(), &["vn3", "vp3", "vn6", "vp6", "vnat"])?;
+        for (id, rail) in ids.iter().zip([3.3, -3.3, 6., -6., 6.]) {
+            assert!((1e-6..1.).contains(&(2. * id / rail)), "{ids:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim3v3_native_geometry_bins() -> Result<()> {
+    let mut src = String::from("BSIM3 native binning
+.model nb.1 nmos level=8 version=3.3.0 binunit=1 tox=8n vtho=.5 lvtho=.1 wvtho=.08 pvtho=.04 lmin=.2u lmax=1u wmin=.2u wmax=5u
+.model nb.2 nmos level=49 version=3.3 binunit=1 tox=8n vth0=.5 lmin=1u lmax=2u wmin=.2u wmax=5u
+.model reference nmos level=49 tox=8n vth0=.78
+.model pb pmos level=53 tox=8n vth0=-.5
+Vd d 0 1.5
+Vr r 0 1.5
+Vg g 0 2
+Vp p 0 -1.5
+Vb b 0 1.5
+Vsi si 0 1.5
+.model metric nmos level=49 binunit=2 tox=8n vth0=.5 lvth0=1e-7 wvth0=8e-8 pvth0=4e-14
+.subckt devices d g r p b si
+M1 d g 0 0 nb l=.5u w=2u
+M2 r g 0 0 reference l=.5u w=2u
+M3 p p 0 0 pb l=1u w=2u
+M4 b g 0 0 nb l=1u w=2u
+M5 si g 0 0 metric l=.5u w=2u
+.ends
+");
+    for i in 0..256 {
+        writeln!(src, "X{i} d g r p b si devices").unwrap();
+    }
+    let deck = parse_spice_str(&src, None)?;
+    let elements = deck.elements();
+    let elements: Vec<_> = elements.iter().filter(|e| e.kind == 'm').collect();
+    assert_eq!(elements.len(), 1280);
+    assert_eq!(elements[0].args[0], "nb%2e1");
+    assert_eq!(elements[3].args[0], "nb%2e2");
+    let Some(path) = std::env::var_os("ZAMS_BSIM3_OSDI") else {
+        return Ok(());
+    };
+    let ids = mos_currents(&src, path.into(), &["vd", "vr", "vp", "vb", "vsi"])?;
+    assert!(ids[0] > 1e-6 && ids[2] < -1e-6 && ids[3] > 1e-6, "{ids:?}");
+    close(ids[0], ids[1]);
+    close(ids[4], ids[1]);
+    Ok(())
+}

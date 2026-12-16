@@ -74,6 +74,15 @@ struct DriveWeights {
     tr: Vec<f64>,
 }
 
+// One set of stage buffers suffices for a complete forward or transpose
+// sweep, including both quadratures of a complex boundary product.
+#[derive(Default)]
+struct StepWorkspace {
+    work: Vec<f64>,
+    next: Vec<f64>,
+    tr: Vec<f64>,
+}
+
 struct Step {
     start: f64,
     end: f64,
@@ -158,30 +167,36 @@ impl Step {
     // Drive adds an independent source to the residual RHS at the indicated time.
     fn forward(
         &self,
-        x: &[f64],
-        work: &mut [f64],
+        x: &mut [f64],
+        scratch: &mut StepWorkspace,
         mut drive: impl FnMut(f64, &mut [f64]),
-    ) -> Vec<f64> {
-        let mut rhs = self.last.left.product(x);
+    ) {
+        let StepWorkspace { work, next, tr } = scratch;
+        work.resize(x.len(), 0.);
+        next.clear();
+        next.extend(self.last.left.product_rows(x));
         if let Some(m) = &self.middle {
-            let mut stage = m.stage.left.product(x);
-            drive(self.start, &mut stage);
-            drive(m.time, &mut stage);
-            m.stage.lu.solve(&mut stage, work);
-            axpy(&mut rhs, 1., &m.to_end.product(&stage));
+            tr.clear();
+            tr.extend(m.stage.left.product_rows(x));
+            drive(self.start, tr);
+            drive(m.time, tr);
+            m.stage.lu.solve(tr, work);
+            for (v, delta) in next.iter_mut().zip(m.to_end.product_rows(tr)) {
+                *v += delta;
+            }
         }
-        drive(self.end, &mut rhs);
-        self.last.lu.solve(&mut rhs, work);
-        rhs
+        drive(self.end, next);
+        self.last.lu.solve(next, work);
+        x.copy_from_slice(next);
     }
 
-    // Transpose of forward. 'current' is the response to a constant RHS
-    // over this interval, including both quadrature terms of the TR stage.
-    fn reverse(&self, bar: Vec<f64>, work: &mut [f64], current: &mut [f64]) -> Vec<f64> {
-        let (left, weights) = self.reverse_stages(bar, work, None);
-        current.copy_from_slice(&weights.end);
-        axpy(current, 2., &weights.tr);
-        left
+    // When only the transpose product is needed the drive weights can be
+    // overwritten immediately, without materializing an output per step.
+    fn reverse(&self, bar: &mut [f64], scratch: &mut StepWorkspace) {
+        let StepWorkspace { work, next, tr } = scratch;
+        work.resize(bar.len(), 0.);
+        self.reverse_into(bar, work, None, next, tr);
+        bar.copy_from_slice(next);
     }
 
     fn reverse_stages(
@@ -190,20 +205,34 @@ impl Step {
         work: &mut [f64],
         middle_readout: Option<(Node, f64)>,
     ) -> (Vec<f64>, DriveWeights) {
-        self.last.lu.solve_transpose(&mut bar, work);
-        let mut left = vec![0.; bar.len()];
-        transpose_add(&self.last.left, &bar, &mut left);
+        let mut left = Vec::new();
         let mut tr = Vec::new();
+        self.reverse_into(&mut bar, work, middle_readout, &mut left, &mut tr);
+        (left, DriveWeights { end: bar, tr })
+    }
+
+    fn reverse_into(
+        &self,
+        bar: &mut [f64],
+        work: &mut [f64],
+        middle_readout: Option<(Node, f64)>,
+        left: &mut Vec<f64>,
+        tr: &mut Vec<f64>,
+    ) {
+        self.last.lu.solve_transpose(bar, work);
+        left.clear();
+        left.resize(bar.len(), 0.);
+        transpose_add(&self.last.left, bar, left);
+        tr.clear();
         if let Some(m) = &self.middle {
             tr.resize(bar.len(), 0.);
-            transpose_add(&m.to_end, &bar, &mut tr);
+            transpose_add(&m.to_end, bar, tr);
             if let Some((probe, weight)) = middle_readout {
                 tr[probe.0] += weight;
             }
-            m.stage.lu.solve_transpose(&mut tr, work);
-            transpose_add(&m.stage.left, &tr, &mut left);
+            m.stage.lu.solve_transpose(tr, work);
+            transpose_add(&m.stage.left, tr, left);
         }
-        (left, DriveWeights { end: bar, tr })
     }
 }
 
@@ -217,97 +246,129 @@ fn norm(x: &[f64]) -> f64 {
     x.iter().fold(0., |n, &v| n.hypot(v))
 }
 
-// Restarted real GMRES with reorthogonalization and incremental Givens QR.
-// Only the Krylov projection is dense. Verify each candidate with a fresh product.
+// Reserve a contiguous basis for each restart width, writing only the
+// directions actually used. All buffers survive subsequent corrections.
+#[derive(Default)]
+pub(crate) struct GmresWorkspace {
+    x: Vec<f64>,
+    residual: Vec<f64>,
+    product: Vec<f64>,
+    basis: Vec<f64>,
+    columns: Vec<f64>,
+    rotations: Vec<(f64, f64)>,
+    g: Vec<f64>,
+}
+
 pub(crate) fn gmres(
     b: &[f64],
     product_roundoff: f64,
-    apply: impl Fn(&[f64]) -> Vec<f64>,
+    apply: impl FnMut(&[f64], &mut [f64]),
 ) -> Result<Vec<f64>> {
-    gmres_with_rtol(b, product_roundoff, 1e-10, apply)
+    let mut workspace = GmresWorkspace::default();
+    workspace.solve(b, product_roundoff, 1e-10, 32, apply)?;
+    Ok(workspace.x)
 }
 
-pub(crate) fn gmres_with_rtol(
-    b: &[f64],
-    product_roundoff: f64,
-    rtol: f64,
-    apply: impl Fn(&[f64]) -> Vec<f64>,
-) -> Result<Vec<f64>> {
-    gmres_restarted(b, product_roundoff, rtol, 32, apply)
-}
-
-pub(crate) fn gmres_restarted(
-    b: &[f64],
-    product_roundoff: f64,
-    rtol: f64,
-    max_restart: usize,
-    apply: impl Fn(&[f64]) -> Vec<f64>,
-) -> Result<Vec<f64>> {
-    let mut x = vec![0.; b.len()];
-    let mut residual = b.to_vec();
-    let target = rtol * norm(b);
-    for cycle in 0..16 {
-        let m = b.len().min(if cycle == 0 { 32 } else { max_restart });
-        let beta = norm(&residual);
-        if !beta.is_finite() {
-            return Err(error("non-finite GMRES residual"));
-        }
-        if beta <= target {
-            return Ok(x);
-        }
-        let mut basis = vec![residual.iter().map(|v| v / beta).collect::<Vec<_>>()];
-        let mut columns = Vec::<Vec<f64>>::new();
-        let mut rotations = Vec::<(f64, f64)>::new();
-        let mut g = vec![0.; m + 1];
-        g[0] = beta;
-        for j in 0..m {
-            let mut v = apply(&basis[j]);
-            let mut h = vec![0.; j + 2];
-            for _ in 0..2 {
-                for (i, q) in basis.iter().enumerate() {
-                    let a: f64 = v.iter().zip(q).map(|(v, q)| v * q).sum();
-                    h[i] += a;
-                    axpy(&mut v, -a, q);
+impl GmresWorkspace {
+    // Restarted real GMRES with reorthogonalization and incremental Givens QR.
+    // The operator overwrites the entire output, including on the fresh
+    // product used to check each candidate.
+    pub(crate) fn solve(
+        &mut self,
+        b: &[f64],
+        product_roundoff: f64,
+        rtol: f64,
+        max_restart: usize,
+        mut apply: impl FnMut(&[f64], &mut [f64]),
+    ) -> Result<&mut [f64]> {
+        let Self {
+            x,
+            residual,
+            product,
+            basis,
+            columns,
+            rotations,
+            g,
+        } = self;
+        x.clear();
+        x.resize(b.len(), 0.);
+        residual.clear();
+        residual.extend_from_slice(b);
+        let target = rtol * norm(b);
+        for cycle in 0..16 {
+            let m = b.len().min(if cycle == 0 { 32 } else { max_restart });
+            let beta = norm(residual);
+            if !beta.is_finite() {
+                return Err(error("non-finite GMRES residual"));
+            }
+            if beta <= target {
+                return Ok(x);
+            }
+            product.resize(b.len(), 0.);
+            let stride = m + 1;
+            basis.clear();
+            basis.reserve_exact(m * b.len());
+            columns.resize(m * stride, 0.);
+            rotations.clear();
+            rotations.reserve_exact(m);
+            g.resize(stride, 0.);
+            g[0] = beta;
+            // The next basis vector comes from the previous product. Only
+            // the active prefix of the basis belongs to this restart.
+            let mut divisor = beta;
+            for j in 0..m {
+                let source = if j == 0 { &*residual } else { &*product };
+                basis.extend(source.iter().map(|v| v / divisor));
+                apply(&basis[j * b.len()..], product);
+                let h = &mut columns[j * stride..][..j + 2];
+                h.fill(0.);
+                for _ in 0..2 {
+                    for (i, q) in basis.chunks_exact(b.len()).enumerate() {
+                        let a: f64 = product.iter().zip(q).map(|(v, q)| v * q).sum();
+                        h[i] += a;
+                        axpy(product, -a, q);
+                    }
                 }
+                let next = norm(product);
+                h[j + 1] = next;
+                for (i, &(c, s)) in rotations.iter().enumerate() {
+                    (h[i], h[i + 1]) = (c * h[i] + s * h[i + 1], -s * h[i] + c * h[i + 1]);
+                }
+                let diag = h[j].hypot(next);
+                if diag == 0. || !diag.is_finite() {
+                    return Err(error("singular or non-finite periodic GMRES system"));
+                }
+                let (c, s) = (h[j] / diag, next / diag);
+                rotations.push((c, s));
+                h[j] = diag;
+                (g[j], g[j + 1]) = (c * g[j], -s * g[j]);
+                if g[j + 1].abs() <= target {
+                    break;
+                }
+                divisor = next;
             }
-            let next = norm(&v);
-            h[j + 1] = next;
-            for (i, &(c, s)) in rotations.iter().enumerate() {
-                (h[i], h[i + 1]) = (c * h[i] + s * h[i + 1], -s * h[i] + c * h[i + 1]);
+            for j in (0..rotations.len()).rev() {
+                let h = &columns[j * stride..];
+                let y = g[j] / h[j];
+                axpy(x, y, &basis[j * b.len()..][..b.len()]);
+                axpy(&mut g[..j], -y, &h[..j]);
             }
-            let diag = h[j].hypot(next);
-            if diag == 0. || !diag.is_finite() {
-                return Err(error("singular or non-finite periodic GMRES system"));
+            residual.copy_from_slice(b);
+            apply(x, product);
+            axpy(residual, -1., product);
+            // I-Phi loses digits in a slow mode. Its matrix-free residual has
+            // absolute roundoff proportional to the propagated state correction.
+            let tolerance = target + product_roundoff * norm(x);
+            let defect = norm(residual);
+            if !tolerance.is_finite() || !defect.is_finite() {
+                return Err(error("non-finite periodic GMRES correction or residual"));
             }
-            let (c, s) = (h[j] / diag, next / diag);
-            rotations.push((c, s));
-            h[j] = diag;
-            columns.push(h);
-            (g[j], g[j + 1]) = (c * g[j], -s * g[j]);
-            if g[j + 1].abs() <= target || j + 1 == m {
-                break;
+            if defect <= tolerance {
+                return Ok(x);
             }
-            basis.push(v.iter().map(|v| v / next).collect());
         }
-        for j in (0..columns.len()).rev() {
-            let y = g[j] / columns[j][j];
-            axpy(&mut x, y, &basis[j]);
-            axpy(&mut g[..j], -y, &columns[j][..j]);
-        }
-        residual.copy_from_slice(b);
-        axpy(&mut residual, -1., &apply(&x));
-        // I-Phi loses digits in a slow mode. Its matrix-free residual has
-        // absolute roundoff proportional to the propagated state correction.
-        let tolerance = target + product_roundoff * norm(&x);
-        let defect = norm(&residual);
-        if !tolerance.is_finite() || !defect.is_finite() {
-            return Err(error("non-finite periodic GMRES correction or residual"));
-        }
-        if defect <= tolerance {
-            return Ok(x);
-        }
+        Err(error("periodic GMRES failed to converge"))
     }
-    Err(error("periodic GMRES failed to converge"))
 }
 
 fn with_native_entry<T>(sim: &Simulator, shoot: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -454,7 +515,7 @@ impl ShootingMesh {
         let mark = sim.snapshot()?;
         let record = |initial: Arc<[f64]>, iterations| -> Result<Self> {
             let mut trial = sim.replay(&mark)?;
-            trial.config.adaptive = false;
+            trial.prepare_forced_shooting(end);
             trial.x = initial.clone();
             let mut steps = Vec::new();
             let mut pencil = None;
@@ -498,6 +559,8 @@ impl ShootingMesh {
             })
         };
         let mut orbit = record(seed, 0)?;
+        let mut krylov = GmresWorkspace::default();
+        let mut sweep = StepWorkspace::default();
         loop {
             let endpoint = &orbit.steps.last().unwrap().state;
             let scale: Vec<_> = endpoint
@@ -516,14 +579,21 @@ impl ShootingMesh {
             for (v, s) in rhs.iter_mut().zip(&scale) {
                 *v /= s;
             }
-            let dx = gmres(&rhs, 8. * f64::EPSILON * orbit.steps.len() as f64, |v| {
-                let scaled: Vec<_> = v.iter().zip(&scale).map(|(v, s)| v * s).collect();
-                v.iter()
-                    .zip(orbit.product(&scaled, false))
-                    .zip(&scale)
-                    .map(|((&v, p), s)| v - p / s)
-                    .collect()
-            })?;
+            let dx = krylov.solve(
+                &rhs,
+                8. * f64::EPSILON * orbit.steps.len() as f64,
+                1e-10,
+                32,
+                |v, out| {
+                    for ((x, v), s) in out.iter_mut().zip(v).zip(&scale) {
+                        *x = v * s;
+                    }
+                    orbit.product_into(out, false, &mut sweep);
+                    for ((p, &v), s) in out.iter_mut().zip(v).zip(&scale) {
+                        *p = v - *p / s;
+                    }
+                },
+            )?;
             // Slow modes have arbitrarily small endpoint drift far from the
             // fixed point. Check the scaled state correction on every trial.
             if orbit.closure_error <= 1. && dx.iter().all(|v| v.abs() <= 1.) {
@@ -532,9 +602,8 @@ impl ShootingMesh {
                 // quarter cycle later. Test the propagated correction at
                 // each output sample in that sample's own units.
                 let mut delta: Vec<_> = dx.iter().zip(&scale).map(|(d, s)| d * s).collect();
-                let mut work = vec![0.; delta.len()];
                 if orbit.steps.iter().all(|step| {
-                    delta = step.forward(&delta, &mut work, |_, _| {});
+                    step.forward(&mut delta, &mut sweep, |_, _| {});
                     delta
                         .iter()
                         .zip(step.state.iter())
@@ -569,7 +638,7 @@ impl ShootingMesh {
                 let initial: Arc<[f64]> = orbit
                     .initial
                     .iter()
-                    .zip(&dx)
+                    .zip(dx.iter())
                     .zip(&scale)
                     .map(|((&a, &d), &s)| a + damping * d * s)
                     .collect();
@@ -655,19 +724,21 @@ impl ShootingMesh {
     }
 
     fn product(&self, v: &[f64], transpose: bool) -> Vec<f64> {
-        let mut work = vec![0.; v.len()];
         let mut x = v.to_vec();
+        self.product_into(&mut x, transpose, &mut StepWorkspace::default());
+        x
+    }
+
+    fn product_into(&self, x: &mut [f64], transpose: bool, scratch: &mut StepWorkspace) {
         if transpose {
-            let mut current = vec![0.; v.len()];
             for step in self.steps.iter().rev() {
-                x = step.reverse(x, &mut work, &mut current);
+                step.reverse(x, scratch);
             }
         } else {
             for step in &self.steps {
-                x = step.forward(&x, &mut work, |_, _| {});
+                step.forward(x, scratch, |_, _| {});
             }
         }
-        x
     }
 
     // Solve (exp(i*w*T) I - Phi) on packed real and imaginary components.
@@ -680,16 +751,17 @@ impl ShootingMesh {
         } else {
             8. * f64::EPSILON * self.steps.len() as f64
         };
-        gmres(rhs, roundoff, |v| {
+        let mut sweep = StepWorkspace::default();
+        gmres(rhs, roundoff, |v, out| {
             let (r, i) = v.split_at(self.initial.len());
-            let mut real = self.product(r, transpose);
-            let mut imag = self.product(i, transpose);
+            out.copy_from_slice(v);
+            let (real, imag) = out.split_at_mut(r.len());
+            self.product_into(real, transpose, &mut sweep);
+            self.product_into(imag, transpose, &mut sweep);
             for k in 0..r.len() {
                 real[k] = z.re * r[k] - z.im * i[k] - real[k];
                 imag[k] = z.im * r[k] + z.re * i[k] - imag[k];
             }
-            real.extend(imag);
-            real
         })
     }
 }
@@ -824,6 +896,9 @@ fn march(
     sim.config.adaptive = false;
     for m in 1..=intervals {
         let end = interval_end(start, sim.time, period, m, intervals)?;
+        // Autonomous shooting prescribes its own mesh on an isolated replay.
+        // Its limit is the actual interval between successive mesh nodes.
+        sim.config.max_step = end - sim.time;
         let step = sim.fixed_mesh_step(end)?;
         check_finite(&step.stage, "TR-BDF2 stage state", period)?;
         check_finite(&step.last, "endpoint state", period)?;
@@ -841,7 +916,7 @@ impl Shot {
     ) -> Result<Self> {
         check_finite(&initial, "trial state", period)?;
         let n = initial.len();
-        let mut work = vec![0.; n];
+        let mut work = StepWorkspace::default();
         let mut column = vec![0.; n];
         let mut steps = Vec::new();
         let mut q0 = sim.circuit.charges_at(sim.time, &initial)?;
@@ -855,7 +930,7 @@ impl Shot {
             // to the respective tangent RHS, including nonlinear storage.
             let k = 2. / (GAMMA * (step.end - step.start));
             let w = 1. / (GAMMA * (2. - GAMMA));
-            column = step.forward(&column, &mut work, |time, rhs| {
+            step.forward(&mut column, &mut work, |time, rhs| {
                 if time == tm {
                     for i in 0..n {
                         rhs[i] += k * (qm[i] - q0[i]);
@@ -908,11 +983,13 @@ impl Shot {
     ) -> Result<(Self, usize, f64)> {
         let tol = cfg.shooting;
         let mut shot = record(seed, period)?;
+        let mut krylov = GmresWorkspace::default();
+        let mut sweep = StepWorkspace::default();
         for iter in 0..=tol.max_newton {
             let p = cfg.probe.0;
             *open = shot.error > 1.;
             let closed = shot.error <= 1. && shot.initial[p] == cfg.v_cross;
-            let dx = shot.correction(p)?;
+            let dx = shot.correction(p, &mut krylov, &mut sweep)?;
             // Even a small endpoint mismatch can require a large correction
             // in a slow amplitude mode. Verify the section on a settled state.
             if closed && dx.iter().zip(&shot.scale).all(|(d, s)| d.abs() <= *s) {
@@ -927,7 +1004,7 @@ impl Shot {
             let mut damping = 1.;
             shot = loop {
                 let mut x = shot.initial.to_vec();
-                axpy(&mut x, damping, &dx);
+                axpy(&mut x, damping, dx);
                 if damping == 1. {
                     x[p] = cfg.v_cross;
                 }
@@ -974,25 +1051,33 @@ impl Shot {
         Ok(sensitivity)
     }
 
-    fn correction(&self, p: usize) -> Result<Vec<f64>> {
+    fn correction<'a>(
+        &self,
+        p: usize,
+        krylov: &'a mut GmresWorkspace,
+        sweep: &mut StepWorkspace,
+    ) -> Result<&'a [f64]> {
         let n = self.initial.len();
         let sensitivity = self.period_sensitivity_scale()?;
-        let mut dx = gmres(
+        let dx = krylov.solve(
             &self.residual,
             8. * f64::EPSILON * self.steps.len() as f64,
-            |v| {
-                let mut tangent: Vec<_> = self.scale.iter().zip(v).map(|(s, x)| s * x).collect();
-                let mut work = vec![0.; n];
+            1e-10,
+            32,
+            |v, out| {
+                let tangent = &mut out[..n];
+                for ((t, s), x) in tangent.iter_mut().zip(&self.scale).zip(v) {
+                    *t = s * x;
+                }
                 for step in &self.steps {
-                    tangent = step.forward(&tangent, &mut work, |_, _| {});
+                    step.forward(tangent, sweep, |_, _| {});
                 }
                 for i in 0..n {
                     tangent[i] = v[i]
                         - (tangent[i] + self.period_column[i] * (v[n] / sensitivity))
                             / self.scale[i];
                 }
-                tangent.push(v[p]);
-                tangent
+                out[n] = v[p];
             },
         )?;
         for (x, s) in dx.iter_mut().zip(&self.scale) {
@@ -1023,12 +1108,13 @@ impl Shot {
         }
         let transverse: Vec<_> = (0..n).filter(|&i| i != p).collect();
         let mut phi = vec![vec![Complex64::default(); n - 1]; n - 1];
-        let mut work = vec![0.; n];
+        let mut work = StepWorkspace::default();
+        let mut column = vec![0.; n];
         for (j, &input) in transverse.iter().enumerate() {
-            let mut column = vec![0.; n];
+            column.fill(0.);
             column[input] = 1.;
             for step in &self.steps {
-                column = step.forward(&column, &mut work, |_, _| {});
+                step.forward(&mut column, &mut work, |_, _| {});
             }
             let dt = column[p] / speed;
             for (row, &i) in phi.iter_mut().zip(&transverse) {
@@ -1058,26 +1144,31 @@ impl Shot {
         let a = self.period_sensitivity_scale()?;
         let mut rhs = vec![0.; n + 1];
         rhs[n] = -1.;
-        let z = gmres(&rhs, 8. * f64::EPSILON * self.steps.len() as f64, |v| {
-            let mut bar: Vec<_> = v.iter().zip(&self.scale).map(|(x, s)| x / s).collect();
-            let border = -self
-                .period_column
-                .iter()
-                .zip(&bar)
-                .map(|(col, x)| (col / a) * x)
-                .sum::<f64>();
-            let mut work = vec![0.; n];
-            let mut current = vec![0.; n];
-            for step in self.steps.iter().rev() {
-                bar = step.reverse(bar, &mut work, &mut current);
-            }
-            for i in 0..n {
-                bar[i] = v[i] - self.scale[i] * bar[i];
-            }
-            bar[probe.0] += v[n];
-            bar.push(border);
-            bar
-        })?;
+        let mut sweep = StepWorkspace::default();
+        let z = gmres(
+            &rhs,
+            8. * f64::EPSILON * self.steps.len() as f64,
+            |v, out| {
+                let bar = &mut out[..n];
+                for ((b, x), s) in bar.iter_mut().zip(v).zip(&self.scale) {
+                    *b = x / s;
+                }
+                let border = -self
+                    .period_column
+                    .iter()
+                    .zip(bar.iter())
+                    .map(|(col, x)| (col / a) * x)
+                    .sum::<f64>();
+                for step in self.steps.iter().rev() {
+                    step.reverse(bar, &mut sweep);
+                }
+                for i in 0..n {
+                    bar[i] = v[i] - self.scale[i] * bar[i];
+                }
+                bar[probe.0] += v[n];
+                out[n] = border;
+            },
+        )?;
         Ok(z.iter()
             .zip(&self.scale)
             .map(|(v, s)| (v / s) * (self.period / a))
@@ -1308,11 +1399,21 @@ impl AutonomousOrbit {
         let shot = &self.fine;
         shot.check_transverse_stability(self.probe)?;
         let mut bar = shot.phase_adjoint(self.probe)?;
-        let mut work = vec![0.; bar.len()];
+        let mut sweep = StepWorkspace::default();
+        sweep.work.resize(bar.len(), 0.);
         let mut current = vec![0.; bar.len()];
         let mut variance = 0.;
         for step in shot.steps.iter().rev() {
-            bar = step.reverse(bar, &mut work, &mut current);
+            step.reverse_into(
+                &mut bar,
+                &mut sweep.work,
+                None,
+                &mut sweep.next,
+                &mut sweep.tr,
+            );
+            current.copy_from_slice(&bar);
+            axpy(&mut current, 2., &sweep.tr);
+            std::mem::swap(&mut bar, &mut sweep.next);
             let t = step.middle.as_ref().expect("autonomous TR-BDF2 stage").time;
             let power = self.circuit.phase_noise_power(t, &step.bias, &current)?;
             // reverse already integrated a constant current through both stages.
@@ -1480,11 +1581,11 @@ impl ShootingMesh {
                 .collect());
         }
         let sweep = |initial: &[f64], imaginary: bool, visit: &mut dyn FnMut(f64, &[f64])| {
-            let mut work = vec![0.; n];
+            let mut work = StepWorkspace::default();
             let mut x = initial.to_vec();
             visit(self.start, &x);
             for step in &self.steps {
-                x = step.forward(&x, &mut work, |t, b| {
+                step.forward(&mut x, &mut work, |t, b| {
                     let p = phase(hz, t - self.start);
                     for (b, &v) in b.iter_mut().zip(&drive) {
                         let v = v * p;
@@ -1927,6 +2028,47 @@ mod tests {
     use crate::{CircuitBuilder, Config, NonlinearCapacitor};
 
     #[test]
+    fn forced_shooting_merges_adjacent_pulse_clocks_on_fixed_steps() -> Result<()> {
+        let late = 1_f64.next_up();
+        let c = crate::parse_netlist(&format!(
+            "I1 0 p PULSE(0 1 1 1 1 1 8)\nI2 0 p PULSE(0 1 {late} 1 1 1 8)\nR1 p 0 1"
+        ))?;
+        for method in [Method::BackwardEuler, Method::TrBdf2] {
+            let run = |osdi_workers| -> Result<_> {
+                let cfg = Config {
+                    method,
+                    osdi_workers,
+                    adaptive: false,
+                    initial_step: 0.75,
+                    max_step: 0.75,
+                    ..Default::default()
+                };
+                let sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+                let orbit = ForcedOrbit::shoot(
+                    &sim,
+                    Shooting {
+                        period: 8.,
+                        max_newton: 2,
+                        atol: 1e-10,
+                        rtol: 1e-8,
+                    },
+                )?;
+                let steps = &orbit.mesh()?.steps;
+                assert_eq!(steps[1].end, late);
+                assert!(steps
+                    .iter()
+                    .all(|s| (0.01..=0.75).contains(&(s.end - s.start))));
+                Ok(steps
+                    .iter()
+                    .map(|s| (s.end.to_bits(), s.state[0].to_bits()))
+                    .collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stiff_reactive_noise_at_and_near_series_resonance() -> Result<()> {
         let run = |method, steps: f64, osdi_workers, tabulated| -> Result<_> {
             let mut b = CircuitBuilder::new();
@@ -2037,10 +2179,60 @@ mod tests {
     }
 
     #[test]
+    fn gmres_reuses_storage_across_restarts_errors_and_rhs_changes() -> Result<()> {
+        fn buffers(w: &GmresWorkspace) -> [*const f64; 7] {
+            [
+                w.x.as_ptr(),
+                w.residual.as_ptr(),
+                w.product.as_ptr(),
+                w.basis.as_ptr(),
+                w.columns.as_ptr(),
+                w.rotations.as_ptr().cast(),
+                w.g.as_ptr(),
+            ]
+        }
+
+        // I - 0.75 S, with a nilpotent downshift S. Starting at e0
+        // forces a restart after 32 directions and a wider second cycle.
+        let solve = |w: &mut GmresWorkspace, sign: f64| -> Result<_> {
+            let mut b = [0.; 48];
+            b[0] = sign;
+            b[7] = -0.;
+            let mut calls = 0;
+            let mut output = None;
+            let x = w.solve(&b, 1e-14, 1e-10, 64, |v, out| {
+                calls += 1;
+                assert_eq!(*output.get_or_insert(out.as_ptr()), out.as_ptr());
+                out[0] = v[0];
+                for i in 1..out.len() {
+                    out[i] = v[i] - 0.75 * v[i - 1];
+                }
+            })?;
+            assert!(calls > 33);
+            Ok((calls, x.iter().map(|v| v.to_bits()).collect::<Vec<_>>()))
+        };
+        let mut w = GmresWorkspace::default();
+        let first = solve(&mut w, 1.)?;
+        let storage = buffers(&w);
+        assert!(w
+            .solve(&[1.], 1e-14, 1e-10, 32, |_, out| out.fill(0.))
+            .is_err());
+        let zero = w.solve(&[-0.; 48], 1e-14, 1e-10, 32, |_, _| panic!("zero RHS"))?;
+        assert!(zero.iter().all(|v| v.to_bits() == 0));
+        assert_eq!(
+            solve(&mut w, -1.)?,
+            solve(&mut GmresWorkspace::default(), -1.)?
+        );
+        assert_eq!(solve(&mut w, 1.)?, first);
+        assert_eq!(buffers(&w), storage);
+        Ok(())
+    }
+
+    #[test]
     fn gmres_rejects_an_overflowing_correction() {
         // Both the fresh residual and roundoff bound overflow. Comparing
         // infinity <= infinity would otherwise certify an infinite state.
-        assert!(gmres(&[1.], 1e-14, |x| vec![1e-310 * x[0]]).is_err());
+        assert!(gmres(&[1.], 1e-14, |x, out| out[0] = 1e-310 * x[0]).is_err());
     }
 
     // Unit-radius attracting cycle with angular frequency 1 rad/s. Capacitors
@@ -2206,7 +2398,13 @@ mod tests {
             residual: vec![1., 0.],
             error: 1.,
         };
-        let err = shot.correction(0).unwrap_err();
+        let err = shot
+            .correction(
+                0,
+                &mut GmresWorkspace::default(),
+                &mut StepWorkspace::default(),
+            )
+            .unwrap_err();
         assert!(
             err.to_string().contains("Newton period correction"),
             "{err}"
@@ -2337,9 +2535,9 @@ mod tests {
         assert!((normalization - 1.).abs() < 1e-9);
         // Test against forward products independently of Step::reverse.
         let mut tangent = vec![1., 0.];
-        let mut work = vec![0.; 2];
+        let mut work = StepWorkspace::default();
         for step in &shot.steps {
-            tangent = step.forward(&tangent, &mut work, |_, _| {});
+            step.forward(&mut tangent, &mut work, |_, _| {});
         }
         let phi_t_p0_0: f64 = tangent.iter().zip(&p0).map(|(v, p)| v * p).sum();
         assert!((p0[0] - phi_t_p0_0).abs() < 1e-9);

@@ -1,6 +1,6 @@
 //! Binary scaling for intermediate products and ratios outside the f64 range.
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Scaled {
     pub mantissa: f64,
     pub exponent: i32,

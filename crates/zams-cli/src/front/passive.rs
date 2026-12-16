@@ -12,7 +12,10 @@ pub(super) fn model_kind(kind: &str) -> Option<&'static str> {
 }
 
 #[derive(Default)]
-pub(super) struct Models(BTreeMap<String, BTreeMap<String, Geometry>>);
+pub(super) struct Models {
+    devices: BTreeMap<String, BTreeMap<String, Geometry>>,
+    pub(super) resistor_offsets_per_side: bool,
+}
 
 enum Geometry {
     C(capacitor::Geometry),
@@ -22,7 +25,7 @@ enum Geometry {
 
 impl Models {
     pub fn diode(&mut self, definition: &str, cmd: &str, rect: diode::Rectangle) {
-        self.0
+        self.devices
             .entry(definition.into())
             .or_default()
             .insert(cmd.into(), Geometry::D(rect));
@@ -132,7 +135,7 @@ impl Models {
                 ic,
             )?)
         };
-        self.0
+        self.devices
             .entry(scope.definition.clone())
             .or_default()
             .insert(cmd.into(), geometry);
@@ -140,7 +143,7 @@ impl Models {
     }
 
     pub fn finish(&self, lines: &mut [SpiceLine], scale: f64, reference: bool) -> Result<()> {
-        if self.0.is_empty() {
+        if self.devices.is_empty() {
             return Ok(());
         }
         let mut scopes = vec![String::new()];
@@ -153,7 +156,7 @@ impl Models {
                 }
                 _ if cmd.starts_with(['c', 'd', 'r']) => {
                     let Some(geometry) = self
-                        .0
+                        .devices
                         .get(scopes.last().unwrap())
                         .and_then(|map| map.get(cmd))
                     else {
@@ -162,7 +165,7 @@ impl Models {
                     match geometry {
                         Geometry::R(g) => {
                             let r = g
-                                .resistance(scale)
+                                .resistance(scale, self.resistor_offsets_per_side)
                                 .map_err(|e| located(line, format!("{cmd}: {e}")))?;
                             write!(line.text, " {r:e}")?;
                         }

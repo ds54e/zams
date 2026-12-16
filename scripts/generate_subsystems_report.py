@@ -12,6 +12,10 @@ bundle runs with --summary-json. For paired runs, verify ngspice-47 KLU
 beforehand. The summary records the solver but cannot attest its version.
 With no arguments, read the sealed public docs/status.json circuit baseline.
 You can also specify that file explicitly.
+
+For SAR runs, supply --sar-parity with the detailed JSON from verify_sar_fft.py
+to publish signed Zams minus ngspice differences in conversion order. This
+requires a matching paired summary from the same captures.
 """
 
 import argparse
@@ -41,7 +45,8 @@ PROBES = {f"v(d{i})" for i in range(16)} | {
 }
 METRICS = {
     "b01": "conversions waveform_rows tstop_s min_code max_code",
-    "sar_fft": "samples bin sndr_db enob waveform_rows min_code max_code ngspice_enob enob_error_bits",
+    "sar_fft": "samples bin sndr_db enob sfdr_dbc thd_dbc waveform_rows min_code max_code "
+               "ngspice_enob enob_error_bits",
     "sstl2_eye": "ui_count tstop_s low_max_v high_min_v eye_height_v eye_width_s",
     "dac_dc": "code_count zero_v full_scale_v lsb_v major_carry_v monotonic max_abs_dnl_lsb max_abs_inl_lsb",
     "dac_carry": "from_code to_code tstop_s before_v after_v step_v overshoot_v undershoot_v",
@@ -59,12 +64,17 @@ ERRORS = {
     "waveform": "max_abs_error",
 }
 ERROR_LIMITS = {
+    # A compact waveform has no reference values with which to justify
+    # relative slack. Only the declared absolute bound can be verified.
+    "max_abs_error": "atol",
+    "stop_error_s": "time_atol_s",
     "max_code_error_lsb": "code_atol_lsb",
     "max_edge_error_s": "time_atol_s",
     "max_crossing_error_s": "time_atol_s",
     "eye_width_error_s": "time_atol_s",
     "sndr_error_db": "sndr_atol_db",
 }
+SAR_DIFFERENCES = {"enob_error_bits": "enob", "sfdr_error_db": "sfdr_dbc", "thd_error_db": "thd_dbc"}
 LIMITS = ("atol rtol zams_samples ngspice_samples samples time_atol_s code_atol_lsb "
           "sndr_atol_db max_axis_error stop_error_s max_inl_error_code max_dnl_error_code")
 PINS = "design_ledger_sha256 pdk_ledger_sha256 manifest_sha256"
@@ -113,17 +123,68 @@ def check_limits(errors, limits):
     for error, limit in ERROR_LIMITS.items():
         if error in errors and limit in limits:
             require(errors[error] <= limits[limit], "comparison error exceeds tolerance")
+    if "atol" in limits and not limits.get("rtol"):
+        for error in ("max_code_error_v", "max_center_error_v", "max_metric_error_v"):
+            if error in errors:
+                require(errors[error] <= limits["atol"], "comparison error exceeds tolerance")
+
+
+def check_sar_comparison(data):
+    actual, reference = data["zams"], data["ngspice"]
+    n, tone = actual.get("samples"), actual.get("bin")
+    require(n is not None and 8 <= n <= 65536 and (n & (n - 1)) == 0
+            and tone is not None and 0 < tone < n // 2 and tone % 2 == 1
+            and n == reference.get("samples") and tone == reference.get("bin"),
+            "expected matching coherent SAR apertures")
+    require("sndr_db" in actual and "sndr_db" in reference, "missing SAR SNDR")
+    if n == 256 or "code_deltas_lsb" in data:
+        require({"time_atol_s", "code_atol_lsb", "sndr_atol_db"} <= data.keys(),
+                "missing SAR comparison tolerance")
+        for engine in (actual, reference):
+            require(set(SAR_DIFFERENCES.values()) <= engine.keys(), "incomplete SAR spectrum")
+    sndr_error = abs(actual["sndr_db"] - reference["sndr_db"])
+    if "sndr_atol_db" in data:
+        require(sndr_error <= data["sndr_atol_db"], "SAR SNDR difference exceeds tolerance")
+    require(sndr_error <= data["sndr_error_db"], "understated SAR SNDR difference")
+    for error, metric in SAR_DIFFERENCES.items():
+        if error in data:
+            require(metric in actual and metric in reference and
+                    math.isclose(data[error], abs(actual[metric] - reference[metric]), abs_tol=1e-12),
+                    "inconsistent SAR metric difference")
+    if "code_deltas_lsb" in data:
+        deltas = data["code_deltas_lsb"]
+        require(isinstance(deltas, list) and len(deltas) == n
+                and all(type(d) is int and -2047 <= d <= 2047 for d in deltas)
+                and max(map(abs, deltas)) == data["max_code_error_lsb"],
+                "invalid SAR code differences")
+
+
+def attach_sar_parity(rows, replay):
+    """Only supplement a verified paired result, never replace its measurements."""
+    matches = [row for row in rows if row["measurement"] == "sar_fft" and "electrical_parity" in row]
+    require(len(matches) == 1, "expected one paired SAR summary")
+    parity = matches[0]["electrical_parity"]
+    comparison(replay, "sar_fft", [])
+    details = {"code_deltas_lsb", *SAR_DIFFERENCES}
+    require(replay.keys() == parity.keys() | details
+            and all(replay[key] == value for key, value in parity.items()),
+            "SAR replay does not match the paired summary")
+    parity.update({key: replay[key] for key in details})
 
 
 def comparison(data, kind, probes):
     errors = ERRORS[kind]
-    fields(data, "passed kind", f"zams ngspice per_probe {errors} {LIMITS}")
+    allowed = f"{errors} {LIMITS}"
+    if kind == "sar_fft":
+        allowed += " " + " ".join(SAR_DIFFERENCES)
+    vectors = "code_deltas_lsb" if kind == "sar_fft" else ""
+    fields(data, "passed kind", f"zams ngspice per_probe {allowed} {vectors}")
     require(data["passed"] is True and data["kind"] == kind, "unverified comparison")
     if kind == "sstl2_eye":
         require("v(dq)" in probes, "missing SSTL-2 eye probe")
     scalars = {k: v for k, v in data.items()
-               if k not in ("passed", "kind", "zams", "ngspice", "per_probe")}
-    require(all(v >= 0 for v in numbers(scalars, f"{errors} {LIMITS}").values()))
+               if k not in ("passed", "kind", "zams", "ngspice", "per_probe", "code_deltas_lsb")}
+    require(all(v >= 0 for v in numbers(scalars, allowed).values()))
     check_limits(scalars, scalars)
     if "per_probe" in data:
         require(kind in ("sstl2_eye", "waveform"))
@@ -133,13 +194,19 @@ def comparison(data, kind, probes):
         for probe, item in by_probe.items():
             comparison(item, kind if probe == "v(dq)" else "waveform", [probe])
             check_limits(item, scalars)
+        if kind == "waveform" and "max_abs_error" in data:
+            require(data["max_abs_error"] == max(item["max_abs_error"] for item in by_probe.values()),
+                    "inconsistent waveform maximum")
     else:
         require(set(errors.split()) <= data.keys(), "missing comparison errors")
         if kind == "waveform":
+            require(len(probes) == 1, "missing per-probe waveform comparisons")
             require("zams" not in data and "ngspice" not in data)
         else:
             for engine in ("zams", "ngspice"):
                 require(numbers(data.get(engine), METRICS[kind]), "missing solver metrics")
+            if kind == "sar_fft":
+                check_sar_comparison(data)
     return data
 
 
@@ -187,6 +254,17 @@ def public_case(case, bundle):
         if key in case:
             require(kind in kinds and ("ngspice" not in case or kind == "sar_fft"))
             row["metrics"] = numbers(case[key], METRICS[kind])
+    if kind == "sar_fft" and "metrics" in row and "electrical_parity" in row:
+        metrics, parity = row["metrics"], row["electrical_parity"]
+        actual, reference = parity["zams"], parity["ngspice"]
+        require(all(metrics[k] == actual[k] for k in metrics.keys() & actual.keys()),
+                "inconsistent Zams SAR metrics")
+        if "ngspice_enob" in metrics:
+            require(metrics["ngspice_enob"] == reference.get("enob"), "inconsistent ngspice ENOB")
+        if "enob_error_bits" in metrics:
+            require("enob" in actual and "enob" in reference and
+                    math.isclose(metrics["enob_error_bits"], abs(actual["enob"] - reference["enob"]),
+                                 abs_tol=1e-12), "inconsistent SAR ENOB")
     require(kind == "waveform" or row.get("metrics") or "electrical_parity" in row, "missing metrics")
     return row
 
@@ -236,10 +314,10 @@ def circuit_baseline(raw, status):
 def measurement_text(row):
     parity = row.get("electrical_parity", {})
     eye = parity.get("per_probe", {}).get("v(dq)", {})
-    metrics = row.get("metrics") or parity.get("zams") or eye.get("zams", {})
+    metrics = {**eye.get("zams", {}), **parity.get("zams", {}), **row.get("metrics", {})}
     highlights = {
         "b01": ("conversions", "min_code", "max_code"),
-        "sar_fft": ("sndr_db", "enob"),
+        "sar_fft": ("samples", "bin", "sndr_db", "enob", "sfdr_dbc", "thd_dbc"),
         "dac_dc": ("code_count", "lsb_v", "max_abs_inl_lsb", "max_abs_dnl_lsb"),
         "dac_carry": ("step_v", "overshoot_v", "undershoot_v"),
         "sstl2_eye": ("eye_height_v", "eye_width_s"),
@@ -260,8 +338,18 @@ def markdown(report):
         for row in report["cases"]:
             name = row["case_id"]
             result = "Passed" if "electrical_parity" in row else "Not run"
+            if row["measurement"] == "sar_fft" and "electrical_parity" in row:
+                parity = row["electrical_parity"]
+                reference = parity["ngspice"]
+                result += ", " + ", ".join(f"`{key}` {reference[key]:.6g}"
+                                           for key in ("sndr_db", *SAR_DIFFERENCES.values()) if key in reference)
+                result += f", peak code difference {parity['max_code_error_lsb']:.6g} LSB"
             analysis = "DC" if row["analysis"] == "dc" else "Transient"
             lines.append(f"| {CASES[name][0]} | `{name}` | {analysis} | {measurement_text(row)} | {result} |")
+        if any("code_deltas_lsb" in row.get("electrical_parity", {}) for row in report["cases"]):
+            lines.extend(["", "The JSON field `code_deltas_lsb` lists Zams minus ngspice in conversion "
+                          "order after startup. To include these values from a separate replay, pass "
+                          "`--sar-parity` with the matching `verify_sar_fft.py` output."])
     if "circuit_baseline" in report:
         lines.extend(["", "## Circuit-block baseline", "",
                       "These individual blocks from the [public benchmark](status.md) provide context. "
@@ -280,7 +368,7 @@ def markdown(report):
     return "\n".join(lines)
 
 
-def generate(paths, destination):
+def generate(paths, destination, *, sar_parity=None):
     rows = []
     report = dict(schema="zams.subsystems/1", comparison=SCOPE)
     for path in paths or [DOCS / "status.json"]:
@@ -292,6 +380,8 @@ def generate(paths, destination):
         else:
             rows.extend(verified_cases(summary))
     require(len({row["case_id"] for row in rows}) == len(rows), "duplicate case")
+    if sar_parity is not None:
+        attach_sar_parity(rows, json.loads(sar_parity.read_text("utf-8"), object_pairs_hook=unique_object))
     report["cases"] = sorted(rows, key=lambda row: row["case_id"])
     files = {
         "subsystems.md": markdown(report).encode(),
@@ -308,11 +398,12 @@ def generate(paths, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("summaries", type=Path, nargs="*")
+    parser.add_argument("--sar-parity", type=Path, help="matching detailed verify_sar_fft.py JSON")
     parser.add_argument("--out-dir", type=Path, default=Path("docs"),
                         help="destination docs directory (seal names are relative to the repository root)")
     args = parser.parse_args()
     try:
-        generate(args.summaries, args.out_dir)
+        generate(args.summaries, args.out_dir, sar_parity=args.sar_parity)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError, OverflowError, KeyError, TypeError):
         parser.error("cannot read verified summaries or write report")
     except ValueError as error:

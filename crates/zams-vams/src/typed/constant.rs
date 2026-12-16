@@ -8,11 +8,22 @@ use std::collections::BTreeMap;
 pub(crate) struct Number {
     pub value: f64,
     pub kind: NumericKind,
+    // Bound at each declaration, independently of the expression's value.
+    // Public model parameters leave this to the simulator.
+    pub given: Option<bool>,
 }
 
 pub(crate) type Parameters = BTreeMap<String, Number>;
 
 impl Number {
+    pub(crate) fn new(value: f64, kind: NumericKind) -> Self {
+        Self {
+            value,
+            kind,
+            given: None,
+        }
+    }
+
     pub(crate) fn declared(
         mut self,
         ty: Option<&str>,
@@ -44,10 +55,7 @@ impl Number {
 
 impl From<f64> for Number {
     fn from(value: f64) -> Self {
-        Self {
-            value,
-            kind: NumericKind::Real,
-        }
+        Self::new(value, NumericKind::Real)
     }
 }
 
@@ -118,8 +126,49 @@ pub(crate) fn check_ternary(yes: &Expr, no: &Expr) -> Result<(), String> {
     Ok(())
 }
 
+// The same discrete operations run in parameter folding and both evaluator paths.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IntegerOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+}
+
+impl IntegerOp {
+    pub(super) fn for_binary(op: Binary, kind: NumericKind) -> Option<Self> {
+        match (op, kind) {
+            (Binary::Add, NumericKind::Integer) => Some(Self::Add),
+            (Binary::Sub, NumericKind::Integer) => Some(Self::Sub),
+            (Binary::Mul, NumericKind::Integer) => Some(Self::Mul),
+            (Binary::Div, NumericKind::Integer) => Some(Self::Div),
+            (Binary::Pow, NumericKind::Integer) => Some(Self::Pow),
+            _ => None,
+        }
+    }
+
+    pub(super) fn value(self, a: f64, b: f64) -> f64 {
+        use super::eval::word;
+        if !a.is_finite() || !b.is_finite() {
+            return f64::NAN;
+        }
+        // Reduce each operand first, before a large power can absorb low bits.
+        match self {
+            Self::Add => f64::from(word(a).wrapping_add(word(b))),
+            Self::Sub => f64::from(word(a).wrapping_sub(word(b))),
+            Self::Mul => f64::from(word(a).wrapping_mul(word(b))),
+            Self::Div => integer_div(a, b),
+            Self::Pow => integer_pow(a, b),
+        }
+    }
+}
+
 // Keep division by zero non-finite for the caller's source-located domain check.
 pub(super) fn integer_div(a: f64, b: f64) -> f64 {
+    if a == f64::from(i32::MIN) && b == -1. {
+        return a;
+    }
     let quotient = (a / b).trunc();
     // An integer quotient of zero has no sign when promoted back to real.
     if quotient == 0. {
@@ -167,6 +216,24 @@ impl ParamDecl {
         params: &Parameters,
         typed: bool,
     ) -> Result<Number, Diagnostic> {
+        // A directly signed literal must fit the declared type even though
+        // negation within an integer expression is a wrapping operation.
+        if self.ty.as_deref() == Some("integer") {
+            if let Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } = &self.default
+            {
+                if let Expr::Number(value, literal) = expr.as_ref() {
+                    return Number::new(-value, literal.kind).declared(
+                        self.ty.as_deref(),
+                        &self.name,
+                        self.default.span(),
+                    );
+                }
+            }
+        }
         let number = fold_constant(&self.default, params).map_err(|err| {
             let integer = self.ty.as_deref() == Some("integer");
             let code = if typed && !integer {
@@ -239,14 +306,14 @@ impl ParameterValues {
             ));
         }
         let value = if kind == NumericKind::Integer {
-            value.round()
+            Unary::Round {
+                bias_dependent: false,
+            }
+            .value(value)
         } else {
             value
         };
-        if !value.is_finite()
-            || (kind == NumericKind::Integer
-                && !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value))
-        {
+        if !value.is_finite() {
             return Err(Diagnostic::error(
                 "VAMS-ELAB007",
                 span,
@@ -254,7 +321,7 @@ impl ParameterValues {
             ));
         }
         let mut result = self.clone();
-        result.0.insert(name.to_owned(), Number { value, kind });
+        result.0.insert(name.to_owned(), Number::new(value, kind));
         Ok(result)
     }
 }
@@ -269,10 +336,7 @@ fn fold<T: Copy + Into<Number>>(
     let span = expr.span();
     let invalid = |reason| FoldError { span, reason };
     let result = match expr {
-        Expr::Number(value, literal) => Number {
-            value: *value,
-            kind: literal.kind,
-        },
+        Expr::Number(value, literal) => Number::new(*value, literal.kind),
         Expr::Ident(name, _) => (*params
             .get(name)
             .ok_or_else(|| invalid("unresolved parameter".into()))?)
@@ -282,11 +346,12 @@ fn fold<T: Copy + Into<Number>>(
             let kind = n.kind.unary(*op).map_err(|msg| invalid(msg.into()))?;
             let value = match op {
                 UnaryOp::Pos => n.value,
+                UnaryOp::Neg if kind == NumericKind::Integer => Unary::IntegerNeg.value(n.value),
                 UnaryOp::Neg => -n.value,
                 UnaryOp::Not => f64::from(n.value == 0.),
                 UnaryOp::BitNot => Unary::BitNot.value(n.value),
             };
-            Number { value, kind }
+            Number::new(value, kind)
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             let a = eval(lhs)?;
@@ -302,12 +367,21 @@ fn fold<T: Copy + Into<Number>>(
                 .kind
                 .binary(*op, b.kind)
                 .map_err(|msg| invalid(msg.into()))?;
-            let value = match (op, kind) {
-                (Binary::Div, NumericKind::Integer) => integer_div(a.value, b.value),
-                (Binary::Pow, NumericKind::Integer) => integer_pow(a.value, b.value),
-                _ => op.value(a.value, b.value),
+            let value = match IntegerOp::for_binary(*op, kind) {
+                Some(integer) => integer.value(a.value, b.value),
+                None => op.value(a.value, b.value),
             };
-            Number { value, kind }
+            Number::new(value, kind)
+        }
+        Expr::Call { name, args, .. } if name == "$param_given" => {
+            let [Expr::Ident(id, _)] = args.as_slice() else {
+                return Err(invalid("$param_given requires a parameter name".into()));
+            };
+            let given = params
+                .get(id)
+                .and_then(|n| (*n).into().given)
+                .ok_or_else(|| invalid(format!("$param_given({id}) is not constant")))?;
+            Number::new(f64::from(given), NumericKind::Integer)
         }
         Expr::Call { name, args, .. } => {
             let non_finite = |detail: String| invalid(format!("non-finite result — {detail}"));
@@ -351,10 +425,10 @@ fn fold<T: Copy + Into<Number>>(
             let select = eval(cond)?.value != 0.;
             let yes = fold(then_expr, params, active && select)?;
             let no = fold(else_expr, params, active && !select)?;
-            Number {
-                value: if select { yes.value } else { no.value },
-                kind: yes.kind.promote(no.kind),
-            }
+            Number::new(
+                if select { yes.value } else { no.value },
+                yes.kind.promote(no.kind),
+            )
         }
         Expr::Branch(_) => return Err(invalid("branch access in constant expression".into())),
         _ => return Err(invalid("expected a numeric scalar".into())),

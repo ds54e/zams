@@ -1,35 +1,58 @@
 pub(super) mod cosim;
 mod scalar;
+mod summary;
 use super::*;
 use scalar::ScalarRequest;
 
-use std::{
-    fs::File,
-    io::BufWriter,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{fs::File, io::BufWriter, path::PathBuf};
 
 pub(super) struct Spool {
     directory: crate::Scratch,
     workers: usize,
+    summary: bool,
+}
+
+#[derive(Default)]
+struct Batches {
+    paths: Vec<PathBuf>,
+    bound: bool,
+    binding_error: bool,
+}
+
+enum Report {
+    Rows(BufWriter<File>),
+    Summary(summary::Samples),
 }
 
 struct Writer<'a> {
     table: &'a Table,
     counters: Option<PhaseCounters>,
     trial_prefix: Option<String>,
-    rows: BufWriter<File>,
+    report: Report,
     diagnostics: BufWriter<File>,
     first: bool,
+    bound: bool,
+    binding_error: bool,
 }
 
 impl Writer<'_> {
-    fn row(&mut self, fields: impl std::fmt::Display) -> std::result::Result<(), String> {
+    fn row(
+        &mut self,
+        draw: Option<f64>,
+        values: &[Option<f64>],
+        fields: impl std::fmt::Display,
+    ) -> std::result::Result<(), String> {
+        let rows = match &mut self.report {
+            Report::Rows(rows) => rows,
+            Report::Summary(samples) => {
+                samples.record(draw, values);
+                return Ok(());
+            }
+        };
         let (open, close) = self.table.delimiters(self.first);
         let prefix = self.trial_prefix.take();
         let prefix = prefix.as_ref().unwrap_or(&self.table.prefix);
-        writeln!(self.rows, "{open}{prefix}{fields}{close}").map_err(|e| e.to_string())?;
+        writeln!(rows, "{open}{prefix}{fields}{close}").map_err(|e| e.to_string())?;
         self.first = false;
         Ok(())
     }
@@ -59,7 +82,7 @@ impl Writer<'_> {
         };
         let width = self.table.columns.len();
         let quote = if self.table.json { "\"" } else { "" };
-        self.row(std::fmt::from_fn(|out| {
+        let fields = std::fmt::from_fn(|out| {
             write!(out, "{run}")?;
             if let Some(v) = draw {
                 if v.is_finite() {
@@ -88,27 +111,32 @@ impl Writer<'_> {
                 }
             }
             Ok(())
-        }))
+        });
+        self.row(draw, &values, fields)
     }
 }
 
 impl Spool {
-    pub(super) fn new(workers: usize) -> Result<Self> {
+    pub(super) fn new(workers: usize, flags: &Flags) -> Result<Self> {
         Ok(Self {
+            summary: hb::summary::requested(flags)?,
             directory: crate::Scratch::new()?,
             workers,
         })
     }
 
     // Stage ordered worker ranges on disk so even a late schema failure
-    // leaves stdout empty. Each worker buffers only the current scalar row.
+    // leaves stdout empty. Only an explicit summary retains samples for
+    // exact quantiles. Never round a partial sum at a worker boundary.
     fn batches(
         &self,
         point: usize,
         runs: u64,
         table: &mut Table,
+        metrics: &[String],
         solve: impl Fn(std::ops::Range<u64>, &mut Writer<'_>) -> std::result::Result<(), String> + Sync,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<Batches> {
+        let mut samples: Option<summary::Samples> = None;
         let batches = trial_batches(runs, self.workers, |trials| {
             let path = self.directory.0.join(format!("{point}-{}", trials.start));
             let file = |p| {
@@ -121,25 +149,51 @@ impl Spool {
                 counters: table.counters.as_ref().map(|_| PhaseCounters::default()),
                 trial_prefix: None,
                 first: true,
-                rows: file(path.clone())?,
+                report: if self.summary {
+                    Report::Summary(summary::Samples::new(metrics.len()))
+                } else {
+                    Report::Rows(file(path.clone())?)
+                },
+                bound: false,
+                binding_error: false,
                 diagnostics: file(path.with_extension("err"))?,
             };
             solve(trials, &mut writer)?;
-            writer
-                .rows
-                .flush()
-                .and_then(|()| writer.diagnostics.flush())
-                .map_err(|e| e.to_string())?;
-            Ok((path, writer.counters))
+            let samples = match writer.report {
+                Report::Rows(mut rows) => {
+                    rows.flush().map_err(|e| e.to_string())?;
+                    None
+                }
+                Report::Summary(samples) => Some(samples),
+            };
+            writer.diagnostics.flush().map_err(|e| e.to_string())?;
+            Ok((
+                path,
+                writer.counters,
+                samples,
+                writer.bound,
+                writer.binding_error,
+            ))
         })?;
-        let mut paths = Vec::with_capacity(batches.len());
-        for (path, counters) in batches {
+        let mut result = Batches::default();
+        for (path, counters, batch, bound, binding_error) in batches {
+            result.bound |= bound;
+            result.binding_error |= binding_error;
+            if let Some(batch) = batch {
+                match &mut samples {
+                    Some(all) => all.append(batch),
+                    None => samples = Some(batch),
+                }
+            }
             if let Some(counts) = counters {
                 table.counters.get_or_insert_default().merge(counts);
             }
-            paths.push(path);
+            result.paths.push(path);
         }
-        Ok(paths)
+        if let Some(samples) = samples {
+            samples.write(table, metrics, runs)?;
+        }
+        Ok(result)
     }
 }
 
@@ -175,9 +229,15 @@ impl Distribution {
     }
 
     fn draw(&self, run: u64) -> Option<f64> {
-        self.source
-            .as_ref()
-            .map(|(_, mean, sigma)| sigma.mul_add(normal_at(self.seed, run), *mean))
+        self.source.as_ref().map(|(_, mean, sigma)| {
+            // The absolute run addresses the same two SplitMix counters at
+            // every corner. A point mass keeps even the sign of its mean.
+            if *sigma == 0. {
+                *mean
+            } else {
+                sigma.mul_add(normal_at(self.seed, run), *mean)
+            }
+        })
     }
 }
 
@@ -194,6 +254,17 @@ pub(super) fn schema_deck(
             .find_map(|run| plan.point_for_run(point, run, cache).ok())
             .ok_or(nominal_error)
     })
+}
+
+fn mc_columns(table: &mut Table, mut columns: Vec<String>) -> Result<()> {
+    if !table.json {
+        for label in &mut columns {
+            if label.contains([',', '"', '\r', '\n']) {
+                *label = hb::quoted(label, false);
+            }
+        }
+    }
+    table.columns(columns)
 }
 
 pub(super) fn run(
@@ -219,7 +290,11 @@ pub(super) fn run(
             .spectre_at(point)?
             .and_then(|t| t.rows.as_ref())
             .and_then(|rows| rows.dc_source.as_deref());
-        if swept.is_some_and(|axis| name.eq_ignore_ascii_case(deck.name(axis))) {
+        if swept
+            .map(|axis| deck.element_name(axis))
+            .transpose()?
+            .is_some_and(|axis| name.eq_ignore_ascii_case(axis))
+        {
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
     }
@@ -241,7 +316,7 @@ pub(super) fn run(
                 return Err(format!("duplicate MC output column {name:?}").into());
             }
         }
-        table.columns(columns)?;
+        mc_columns(table, columns)?;
         let set_sample = |die: &mut LoadedDeck, name: &str, value| -> Result<()> {
             if analysis == "dc"
                 && die
@@ -268,12 +343,11 @@ pub(super) fn run(
             && (source.is_none()
                 || (unswept(&deck) && deck.typed.is_empty() && deck.libraries.is_empty()))
             && (analysis != "dc" || deck.set_dc_start().is_ok());
-        let template = crate::deck::TrialCircuit::new(&deck);
-        let bound = AtomicBool::new(false);
-        let binding_error = AtomicBool::new(false);
-        let paths = spool.batches(point, runs, table, |trials, batch| {
+        let batches = spool.batches(point, runs, table, &labels, |trials, batch| {
+            // Forking a circuit reads its mutable workspace. Keep even the
+            // recipe template private to this range, including lazy setup.
+            let template = crate::deck::TrialCircuit::new(&deck);
             let cache = crate::deck::ModelCache::default();
-            let mut worker_bound = false;
             // Other source-only analyses need a real card edit. Keep the
             // mutable deck local to this range and overwrite the bias in full.
             let mut reusable = None;
@@ -317,11 +391,11 @@ pub(super) fn run(
                         // probe without changing the requested columns.
                         let result = match request.bind(die, &c) {
                             Ok((nodes, measures)) => {
-                                worker_bound = true;
+                                batch.bound = true;
                                 request.solve(die, c, nodes, measures, bias, &mut batch.counters)
                             }
                             Err(e) if plan.resample_params => {
-                                binding_error.store(true, Ordering::Relaxed);
+                                batch.binding_error = true;
                                 Err(e)
                             }
                             Err(e) => return Err(format!("MC run {i}: {e}")),
@@ -335,19 +409,16 @@ pub(super) fn run(
                 };
                 batch.scalar_row(i, draw.map(|(_, v)| v), result, None)?;
             }
-            if worker_bound {
-                bound.store(true, Ordering::Relaxed);
-            }
             Ok(())
         })?;
         // A typo that binds neither on the schema deck nor on any sampled
         // topology is a request error. Keep stdout empty in that case.
-        if binding_error.into_inner() && !bound.into_inner() {
-            if let Ok((c, _)) = template.build(&deck, false) {
+        if batches.binding_error && !batches.bound {
+            if let Ok(c) = deck.circuit() {
                 request.bind(&deck, &c)?;
             }
         }
-        return Ok(paths);
+        return Ok(batches.paths);
     }
     let probe = Probe::parse(required(flags, "--probe")?)?;
     let fixed = if plan.resample_params {
@@ -359,19 +430,21 @@ pub(super) fn run(
         let resistances = deck.resistances(&template)?;
         Some((template, node, resistances))
     };
-    columns.push(probe.to_string());
-    table.columns(columns)?;
+    let labels = [probe.to_string()];
+    columns.extend_from_slice(&labels);
+    mc_columns(table, columns)?;
 
-    let template = crate::deck::TrialCircuit::new(&deck);
-    spool.batches(point, runs, table, |trials, batch| {
-        // Linear DC solves can reuse the worker's assembly buffers. Keep the
-        // original copy-on-write switch settings for the start of each trial.
-        let linear_worker = fixed
+    let batches = spool.batches(point, runs, table, &labels, |trials, batch| {
+        let template = crate::deck::TrialCircuit::new(&deck);
+        // Only the initial fork reads the shared circuit workspace. Linear
+        // trials can reuse private assembly buffers with the original switches.
+        let worker = fixed
             .as_ref()
-            .and_then(|(c, _, _)| {
+            .map(|(c, node, checks)| {
                 let traits = c.traits();
-                (!(traits.nl_static || traits.nl_charge || traits.osdi || traits.smooth_src))
-                    .then(|| c.worker_clone())
+                let linear =
+                    !(traits.nl_static || traits.nl_charge || traits.osdi || traits.smooth_src);
+                c.worker_clone().map(|c| (c, linear, *node, checks))
             })
             .transpose()
             .map_err(|e| e.to_string())?;
@@ -381,13 +454,14 @@ pub(super) fn run(
             let sampled_checks;
             let applied =
                 |die: &LoadedDeck| sampled.map(|(name, value)| die.source_bias(name, value));
-            let (mut trial, node, checks, bias) = match &fixed {
-                Some((template, node, checks)) => {
-                    let c = match &linear_worker {
-                        Some(worker) => worker.clone(),
-                        None => template.worker_clone().map_err(|e| e.to_string())?,
+            let (mut trial, node, checks, bias) = match &worker {
+                Some((local, linear, node, checks)) => {
+                    let c = if *linear {
+                        local.clone()
+                    } else {
+                        local.worker_clone().map_err(|e| e.to_string())?
                     };
-                    (c, *node, checks, applied(&deck))
+                    (c, *node, *checks, applied(&deck))
                 }
                 None => {
                     let mut build = || -> Result<_> {
@@ -417,21 +491,34 @@ pub(super) fn run(
                 return Err(format!("non-finite analysis result at MC run {i}"));
             }
             if let Some((_, value)) = sampled {
-                batch.row(format_args!("{i},{value},{result}"))?;
+                batch.row(
+                    Some(value),
+                    &[Some(result)],
+                    format_args!("{i},{value},{result}"),
+                )?;
             } else {
-                batch.row(format_args!("{i},{result}"))?;
+                batch.row(None, &[Some(result)], format_args!("{i},{result}"))?;
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(batches.paths)
 }
 
+// Worker ranges and joins both follow absolute index order. No callback
+// depends on a worker ID, the number of workers or completion order.
 pub(super) fn trial_batches<T: Send>(
     runs: u64,
     budget: usize,
     solve: impl Fn(std::ops::Range<u64>) -> std::result::Result<T, String> + Sync,
 ) -> Result<Vec<T>> {
-    let workers = runs.min(budget as u64);
+    if runs == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = runs.min(budget.max(1) as u64);
+    if workers == 1 {
+        return Ok(vec![solve(0..runs)?]);
+    }
     let boundary = |worker: u64| worker * (runs / workers) + worker.min(runs % workers);
     let work = |worker| solve(boundary(worker)..boundary(worker + 1));
     std::thread::scope(|scope| {
@@ -452,6 +539,84 @@ pub(super) fn trial_batches<T: Send>(
 mod tests {
     use super::*;
     use crate::deck::load_deck;
+
+    #[test]
+    fn ordinary_mc_escapes_csv_headers_only() -> Result<()> {
+        let labels = ["run", "a,b", "say\"hi", "a\rb", "x\ny"].map(String::from);
+        for json in [false, true] {
+            let mut table = Table {
+                json,
+                ..Default::default()
+            };
+            mc_columns(&mut table, labels.to_vec())?;
+            if json {
+                assert_eq!(table.columns, labels);
+            } else {
+                assert_eq!(
+                    table.columns,
+                    ["run", "\"a,b\"", "\"say\"\"hi\"", "\"a\rb\"", "\"x\ny\""]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mc_measurement_draws_and_headers_replay_across_workers() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("delay.sp");
+        let sample = |workers, json, expression: &str| -> Result<String> {
+            std::fs::write(
+                &path,
+                format!(
+                    "random delay
+V1 out 0 1
+R1 out 0 1k
+.dc V1 0 10 1
+.meas dc delay(a,b) trig at={expression} targ at={expression}
+.end"
+                ),
+            )?;
+            let flags = Flags::from([
+                ("--analysis".into(), "dc".into()),
+                ("--runs".into(), "21".into()),
+            ]);
+            let (cards, rc) = crate::deck::load_inputs(&path, &flags, false, Some("dc"))?;
+            let plan = DeckPlan::new(&cards, &flags, rc)?;
+            let spool = Spool::new(workers, &flags)?;
+            let mut table = Table {
+                json,
+                ..Default::default()
+            };
+            table.mc_files = run(
+                &plan,
+                0,
+                plan.point(0, &plan.models)?,
+                &flags,
+                &mut table,
+                &spool,
+            )?;
+            let mut bytes = Vec::new();
+            table.write(&mut bytes)?;
+            Ok(String::from_utf8(bytes)?)
+        };
+        for json in [false, true] {
+            let serial = sample(1, json, "{agauss(5,1,3)}")?;
+            assert_eq!(serial, sample(20, json, "{ AGAUSS(5.0, 1, 3) }")?);
+            if json {
+                assert!(serial.contains(r#""columns":["run","status","delay(a,b)"]"#));
+            } else {
+                let mut rows = serial.lines();
+                assert_eq!(rows.next(), Some("run,status,\"delay(a,b)\""));
+                let delays = rows
+                    .map(|row| row.split_once(",ok,").unwrap().1.parse::<f64>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                assert_eq!(delays.len(), 21);
+                assert!(delays[0] != 0. && delays[0] != delays[1]);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn correlation_65536_trials() -> Result<()> {
@@ -579,7 +744,7 @@ C1 out 0 1p
                 plan.point(0, &Default::default())?,
                 &flags,
                 &mut table,
-                &Spool::new(workers)?,
+                &Spool::new(workers, &flags)?,
             )?;
             Ok(table.counters.unwrap())
         };
@@ -659,7 +824,7 @@ N1 out gate 0 0 dut rd={if(z < -0.5,10,0)} delvto={0.02*z}
         }
         assert_eq!(sizes.len(), 3);
         for workers in [1, 20] {
-            let spool = Spool::new(workers)?;
+            let spool = Spool::new(workers, &flags)?;
             let paths = run(
                 &plan,
                 0,
@@ -710,7 +875,7 @@ N1 out gate 0 0 dut rd={if(z < -0.5,10,0)} delvto={0.02*z}
                 let mut table = Table::default();
                 let (cards, rc) = crate::deck::load_inputs(&path, &flags, false, None)?;
                 let plan = DeckPlan::new(&cards, &flags, rc)?;
-                let spool = Spool::new(threads)?;
+                let spool = Spool::new(threads, &flags)?;
                 let batches = run(
                     &plan,
                     0,

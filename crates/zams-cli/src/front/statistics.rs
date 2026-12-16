@@ -138,10 +138,11 @@ struct Bindings<'a> {
     expressions: &'a ExprCache,
     defs: &'a Defs,
     env: ProcessValues,
-    inherited: Option<&'a ScopedEnv>,
+    inherited: Option<ScopedEnv>,
     overrides: &'a Env,
     process_args: &'a BTreeMap<String, String>,
     process: &'a ProcessValues,
+    coefficient_samples: Option<ProcessValues>,
     key: DrawKey<'a>,
     path: &'a str,
     trial: &'a Trial<'a>,
@@ -154,7 +155,7 @@ impl Bindings<'_> {
         if let Some(v) = self.env.get(name) {
             return Ok(v.clone()?);
         }
-        if let Some(&value) = self.inherited.and_then(|env| env.get(name)) {
+        if let Some(&value) = self.inherited.as_ref().and_then(|env| env.get(name)) {
             let process = self
                 .process
                 .get(name)
@@ -175,7 +176,21 @@ impl Bindings<'_> {
     }
 
     fn evaluate(&mut self, name: &str) -> Result<Binding> {
-        let mut binding = if let Some(&value) = self.overrides.get(name) {
+        // A process law used by a mismatch coefficient has already been
+        // evaluated without any device-local noise. Reuse that exact center.
+        let center = self
+            .coefficient_samples
+            .as_ref()
+            .and_then(|values| values.get(name))
+            .filter(|_| {
+                self.trial
+                    .stats
+                    .laws(name)
+                    .is_some_and(|l| l.process.is_some())
+            });
+        let mut binding = if let Some(center) = center {
+            center.clone()?
+        } else if let Some(&value) = self.overrides.get(name) {
             Binding {
                 value,
                 process: self.process_args.get(name).cloned(),
@@ -214,10 +229,120 @@ impl Bindings<'_> {
         Ok(binding)
     }
 }
+
+// A predicate sees the declarations available at that point in source order.
+// Keep its memoized expressions private. Later declarations can change their
+// dependencies, while the trial retains the same underlying draw coordinates.
+pub(super) struct TrialBindings<'a> {
+    targets: Vec<&'a String>,
+    devices: Bindings<'a>,
+    process: Bindings<'a>,
+}
+
+impl<'a> TrialBindings<'a> {
+    pub(super) fn new(
+        scope: &'a Scope,
+        defs: &'a Defs,
+        seed: DrawKey<'a>,
+        trial: &'a Trial<'a>,
+    ) -> Result<Self> {
+        // Statistical bindings can follow nominal definitions recursively
+        // before the ordinary resolver sees them.
+        parameters::check_cycles(defs, &scope.overrides)?;
+        if scope.path.is_empty() {
+            trial.bind_process(|expr| {
+                let mut env = scope.env.child();
+                for (name, &value) in &scope.overrides {
+                    env.insert(name.clone(), value);
+                }
+                constant(expr, None, &mut |name| {
+                    resolve(name, defs, &mut env, seed.named(""))
+                })
+            })?;
+        }
+        let defines = |name: &str| defs.contains_key(name) || scope.overrides.contains_key(name);
+        // An inherited process-only parameter already contains the sampled
+        // dependencies of its defining scope. Only mismatch needs a new site.
+        let targets = trial
+            .stats
+            .names()
+            .filter(|k| {
+                defines(k)
+                    || (scope.process_values.contains_key(k)
+                        && trial
+                            .stats
+                            .laws(k)
+                            .is_some_and(|laws| laws.mismatch.is_some()))
+            })
+            .collect::<Vec<_>>();
+        // Inherit device samples and process-only aliases lazily. Only local
+        // declarations, overrides and fresh mismatch sites need rebinding.
+        let mut inherited = scope.env.child();
+        let mut process_values = scope.process_values.child();
+        for name in targets
+            .iter()
+            .copied()
+            .chain(defs.keys())
+            .chain(scope.overrides.keys())
+        {
+            inherited.hide(name);
+            process_values.hide(name);
+        }
+        let binder = |env, inherited, draw_mismatch: bool| Bindings {
+            expressions: &scope.expressions,
+            defs,
+            env,
+            inherited,
+            overrides: &scope.overrides,
+            process_args: &scope.process_args,
+            process: &scope.process_values,
+            coefficient_samples: None,
+            key: seed,
+            path: &scope.path,
+            trial,
+            draw_process: trial.variation != Variation::Mismatch,
+            mismatch_multiplier: draw_mismatch
+                .then(|| scope.multiplier * scope.pending_m.as_ref().map_or(1., |m| m.value)),
+            active: Default::default(),
+        };
+        let mut devices = binder(
+            ProcessValues::default(),
+            Some(inherited),
+            trial.variation != Variation::Process,
+        );
+        let mut process = binder(process_values, None, false);
+        if scope.path.is_empty() {
+            // Mismatch-only coefficients see nominal values. Do not reuse
+            // those evaluations as centers for mismatch-dependent definitions.
+            let mut nominal = binder(ProcessValues::default(), None, false);
+            let coefficients = if trial.variation == Variation::Mismatch {
+                &mut nominal
+            } else {
+                &mut process
+            };
+            trial.bind_mismatch(|expr| {
+                constant(expr, None, &mut |name| Ok(coefficients.get(name)?.value))
+            })?;
+            if trial.variation != Variation::Mismatch {
+                devices.coefficient_samples = Some(process.env.clone());
+            }
+        }
+        Ok(Self {
+            targets,
+            devices,
+            process,
+        })
+    }
+
+    pub(super) fn value(&mut self, name: &str) -> Result<f64> {
+        Ok(self.devices.get(name)?.value)
+    }
+}
+
 impl Expansion<'_> {
     pub(super) fn check_statistics(&self) -> Result<()> {
         if let Some(trial) = self.statistics {
-            for (path, names) in trial.required() {
+            for (path, names) in trial.required().iter() {
                 for (name, origin) in names {
                     if !self
                         .bound_devices
@@ -249,20 +374,8 @@ impl Expansion<'_> {
         trial: &Trial,
         parent: Option<&str>,
     ) -> Result<()> {
-        // Statistical bindings can follow nominal definitions recursively
-        // before the ordinary resolver sees them.
-        parameters::check_cycles(defs, &scope.overrides)?;
-        if scope.path.is_empty() {
-            trial.bind_coefficients(|expr| {
-                let mut env = scope.env.child();
-                for (name, &value) in &scope.overrides {
-                    env.insert(name.clone(), value);
-                }
-                constant(expr, None, &mut |name| {
-                    resolve(name, defs, &mut env, self.seed.named(""))
-                })
-            })?;
-        }
+        // Only the selected scope can bind shared cutoffs. A predicate
+        // may still be about to shadow an inherited limit.
         // A sweep coordinate and an unvaried constant definition stay fixed
         // across rejection retries. A call argument can depend on a draw.
         let defines = |name: &str| defs.contains_key(name) || scope.overrides.contains_key(name);
@@ -297,60 +410,17 @@ impl Expansion<'_> {
             })
             .ok()
         });
-        // An inherited process-only parameter already contains the sampled
-        // dependencies of its defining scope. Only mismatch needs a new site.
-        let targets = trial
-            .stats
-            .names()
-            .filter(|k| {
-                defines(k)
-                    || (scope.process_values.contains_key(k)
-                        && trial
-                            .stats
-                            .laws(k)
-                            .is_some_and(|laws| laws.mismatch.is_some()))
-            })
-            .collect::<Vec<_>>();
+        let TrialBindings {
+            targets,
+            mut devices,
+            mut process,
+        } = TrialBindings::new(scope, defs, self.seed, trial)?;
         if trial.required().contains_key(&scope.path) {
             self.bound_devices
                 .entry(scope.path.clone())
                 .or_default()
                 .extend(targets.iter().map(|n| (*n).clone()));
         }
-        // Inherit device samples and process-only aliases lazily. Only local
-        // declarations, overrides and fresh mismatch sites need rebinding.
-        let mut inherited = scope.env.child();
-        let mut process_values = scope.process_values.child();
-        for name in targets
-            .iter()
-            .copied()
-            .chain(defs.keys())
-            .chain(scope.overrides.keys())
-        {
-            inherited.hide(name);
-            process_values.hide(name);
-        }
-        let binder = |env, inherited, draw_mismatch: bool| Bindings {
-            expressions: &scope.expressions,
-            defs,
-            env,
-            inherited,
-            overrides: &scope.overrides,
-            process_args: &scope.process_args,
-            process: &scope.process_values,
-            key: self.seed,
-            path: &scope.path,
-            trial,
-            draw_process: trial.variation != Variation::Mismatch,
-            mismatch_multiplier: draw_mismatch.then_some(scope.multiplier),
-            active: Default::default(),
-        };
-        let mut devices = binder(
-            ProcessValues::default(),
-            Some(&inherited),
-            trial.variation != Variation::Process,
-        );
-        let mut process = binder(process_values, None, false);
         let mut sampled = Env::new();
         for name in &targets {
             let binding = devices.get(name)?;

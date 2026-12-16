@@ -41,7 +41,7 @@ fn parse_source(src: &str, typed: bool) -> Result<SourceFile, Vec<Diagnostic>> {
         let code = if typed { "VAMS-TYPE001" } else { "VAMS-PAR016" };
         return Err(vec![Diagnostic::error(code, token.span, message)]);
     }
-    let file = Parser::new(tokens, typed).parse_file()?;
+    let file = Parser::new(src, tokens, typed).parse_file()?;
     let mut errors = Vec::new();
     for item in &file.items {
         let params = match item {
@@ -73,18 +73,22 @@ impl HeaderPorts {
     }
 }
 
-struct Parser {
+struct Parser<'a> {
+    src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
     errors: Vec<Diagnostic>,
     system_code: &'static str,
+    genvars: BTreeSet<String>,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>, typed: bool) -> Self {
+impl<'a> Parser<'a> {
+    fn new(src: &'a str, tokens: Vec<Token>, typed: bool) -> Self {
         Self {
+            src,
             tokens,
             pos: 0,
+            genvars: BTreeSet::new(),
             errors: Vec::new(),
             system_code: if typed {
                 "VAMS-TYPE001"
@@ -536,6 +540,7 @@ impl Parser {
     }
 
     fn parse_connectmodule(&mut self) -> Option<ConnectModuleDecl> {
+        self.genvars.clear();
         let start = self.bump().span;
         let (name, _) = self.expect_ident("connectmodule name")?;
         let mut params = self.parse_parameter_ports()?;
@@ -638,7 +643,7 @@ impl Parser {
         let mut instances = Vec::new();
         let mut analog_blocks = Vec::new();
         let mut generate_loops = Vec::new();
-        let mut genvars = BTreeSet::new();
+        self.genvars.clear();
         let mut in_generate = false;
 
         while !matches!(self.peek_kind(), TokenKind::EndModule | TokenKind::Eof) {
@@ -655,7 +660,7 @@ impl Parser {
                     self.bump();
                     loop {
                         let (var, _) = self.expect_ident("genvar")?;
-                        genvars.insert(var);
+                        self.genvars.insert(var);
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
@@ -663,7 +668,7 @@ impl Parser {
                     self.expect(&TokenKind::Semi, "';'")?;
                 }
                 TokenKind::For => {
-                    if let Some(block) = self.parse_generate_for(&genvars) {
+                    if let Some(block) = self.parse_generate_for() {
                         generate_loops.push(block);
                     } else {
                         // A malformed header leaves the body outside any valid scope.
@@ -734,12 +739,12 @@ impl Parser {
         })
     }
 
-    fn parse_generate_for(&mut self, genvars: &BTreeSet<String>) -> Option<GenerateFor> {
+    fn parse_generate_for(&mut self) -> Option<GenerateFor> {
         let span = self.bump().span;
         self.expect(&TokenKind::LParen, "'('")?;
         let inline = self.eat(&TokenKind::Genvar);
         let (genvar, var_span) = self.expect_ident("generate-for variable")?;
-        if !inline && !genvars.contains(&genvar) {
+        if !inline && !self.genvars.contains(&genvar) {
             self.errors.push(Diagnostic::error(
                 "VAMS-PAR017",
                 var_span,
@@ -762,7 +767,7 @@ impl Parser {
         }
         let limit = self.parse_expr()?;
         self.expect(&TokenKind::Semi, "';'")?;
-        let step = self.parse_generate_step(&genvar)?;
+        let step = self.parse_loop_step(&genvar, "generate-for")?;
         self.expect(&TokenKind::RParen, "')'")?;
         self.expect(&TokenKind::Begin, "'begin'")?;
         self.expect(&TokenKind::Colon, "':' before generate block label")?;
@@ -812,9 +817,9 @@ impl Parser {
 
     // Normalize the update to a signed increment. Never execute an arbitrary
     // assignment as a loop update during elaboration.
-    fn parse_generate_step(&mut self, genvar: &str) -> Option<Expr> {
+    fn parse_loop_step(&mut self, genvar: &str, context: &str) -> Option<Expr> {
         let var = TokenKind::Ident(genvar.to_string());
-        let expected = format!("genvar '{genvar}' in generate-for step");
+        let expected = format!("index '{genvar}' in {context} step");
         let mut update = self.expect(&var, &expected)?.span;
         let integer = |value, span| {
             Expr::Number(
@@ -837,7 +842,7 @@ impl Parser {
             self.errors.push(Diagnostic::error(
                 "VAMS-PAR017",
                 op.span,
-                "expected a constant increment in generate-for step",
+                format!("expected a constant increment in {context} step"),
             ));
             return None;
         }
@@ -848,7 +853,7 @@ impl Parser {
             integer(1., op.span)
         } else {
             op.span.end = self
-                .expect(&TokenKind::Eq, "'=' in generate-for step")?
+                .expect(&TokenKind::Eq, &format!("'=' in {context} step"))?
                 .span
                 .end;
             self.parse_expr()?
@@ -1063,7 +1068,11 @@ impl Parser {
                             self.errors.push(Diagnostic::error(
                                 "VAMS-L002",
                                 *disc_span,
-                                format!("port '{name}' has conflicting disciplines '{old}' and '{disc}'"),
+                                format!(
+                                    "port '{name}' has conflicting disciplines: \
+                                     expected '{old}' from {}, actual '{disc}'",
+                                    p.discipline_location()
+                                ),
                             ));
                         }
                         (None, Some((disc, disc_span))) => {
@@ -1105,6 +1114,7 @@ impl Parser {
             if let Some(p) = ports.get_mut(&name) {
                 if p.discipline.is_none() {
                     p.discipline = Some(discipline.clone());
+                    p.discipline_span = Some(start);
                 }
                 if p.bit_range.is_none() && bit_range.is_some() {
                     p.bit_range = bit_range;
@@ -1381,6 +1391,8 @@ impl Parser {
                 self.expect(&TokenKind::End, "'end'");
                 Some(AnalogStmt::Block { stmts, span })
             }
+            TokenKind::Case => self.parse_analog_case(),
+            TokenKind::For => self.parse_analog_for(),
             TokenKind::If => {
                 let span = self.bump().span;
                 self.expect(&TokenKind::LParen, "'('")?;
@@ -1426,12 +1438,205 @@ impl Parser {
             TokenKind::Ident(_) if self.peek_n(1).is_some_and(|t| t.kind == TokenKind::Eq) => {
                 let (lhs, span) = self.expect_ident("variable")?;
                 self.bump();
+                if self.at_statement_end() {
+                    self.errors.push(Diagnostic::error(
+                        "VAMS-PAR019",
+                        self.peek().span,
+                        format!("missing right-hand side of analog assignment to '{lhs}'"),
+                    ));
+                    self.eat(&TokenKind::Semi);
+                    return None;
+                }
                 let rhs = self.parse_expr()?;
-                self.expect(&TokenKind::Semi, "';'");
+                self.expect(&TokenKind::Semi, "';' after analog assignment");
                 Some(AnalogStmt::Assign { lhs, rhs, span })
             }
             _ => self.parse_contribution(),
         }
+    }
+
+    fn parse_analog_for(&mut self) -> Option<AnalogStmt> {
+        let span = self.bump().span;
+        self.expect(&TokenKind::LParen, "'(' after analog for")?;
+        let inline = self.eat(&TokenKind::Integer) || self.eat(&TokenKind::Genvar);
+        let (index, index_span) = self.expect_ident("analog for index")?;
+        let local = inline || self.genvars.contains(&index);
+        self.expect(&TokenKind::Eq, "'=' in analog for initializer")?;
+        let start = self.parse_expr()?;
+        self.expect(&TokenKind::Semi, "';' after analog for initializer")?;
+        self.expect(
+            &TokenKind::Ident(index.clone()),
+            &format!("index '{index}' in analog for condition"),
+        )?;
+        let op = self.bump();
+        let comparison = match op.kind {
+            TokenKind::Lt => BinaryOp::Lt,
+            TokenKind::Le => BinaryOp::Le,
+            TokenKind::Gt => BinaryOp::Gt,
+            TokenKind::Ge => BinaryOp::Ge,
+            _ => {
+                self.errors.push(Diagnostic::error(
+                    "VAMS-PAR019",
+                    op.span,
+                    "expected '<', '<=', '>' or '>=' in analog for condition",
+                ));
+                return None;
+            }
+        };
+        let limit = self.parse_expr()?;
+        self.expect(&TokenKind::Semi, "';' after analog for condition")?;
+        let step = self.parse_loop_step(&index, "analog for")?;
+        self.expect(&TokenKind::RParen, "')' after analog for step")?;
+        let body = self.parse_analog_stmt()?;
+        Some(AnalogStmt::For(Box::new(AnalogFor {
+            index,
+            index_span,
+            local,
+            start,
+            comparison,
+            limit,
+            step,
+            body,
+            span,
+        })))
+    }
+
+    // Numeric case is a first-match chain. The default is the fallback even
+    // when written before an explicit item. A missing default falls through.
+    fn parse_analog_case(&mut self) -> Option<AnalogStmt> {
+        let span = self.bump().span;
+        self.expect(&TokenKind::LParen, "'(' after case")?;
+        let selector = self.parse_expr()?;
+        self.expect(&TokenKind::RParen, "')' after case selector")?;
+        let mut items = Vec::new();
+        let mut fallback = None;
+        while !matches!(
+            self.peek_kind(),
+            TokenKind::EndCase
+                | TokenKind::End
+                | TokenKind::EndModule
+                | TokenKind::EndConnectModule
+                | TokenKind::Eof
+        ) {
+            let label = self.peek().span;
+            if self.eat(&TokenKind::Default) {
+                if fallback.is_some() {
+                    self.errors.push(Diagnostic::error(
+                        "VAMS-PAR019",
+                        label,
+                        "duplicate default in analog case",
+                    ));
+                }
+                self.eat(&TokenKind::Colon);
+                fallback = Some(self.parse_analog_stmt().unwrap_or(AnalogStmt::Empty(label)));
+                continue;
+            }
+            // Bound the depth of the resulting recursive statement tree.
+            if items.len() >= 64 {
+                self.errors.push(Diagnostic::error(
+                    "VAMS-PAR019",
+                    label,
+                    "analog case exceeds 64 items",
+                ));
+                return None;
+            }
+            let mut cond = None;
+            let mut labels = 0;
+            loop {
+                labels += 1;
+                if labels > 64 {
+                    self.errors.push(Diagnostic::error(
+                        "VAMS-PAR019",
+                        self.peek().span,
+                        "analog case item exceeds 64 labels",
+                    ));
+                    return None;
+                }
+                let value = self.parse_expr()?;
+                let test = Expr::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(selector.clone()),
+                    rhs: Box::new(value),
+                    span: label,
+                };
+                cond = Some(match cond {
+                    None => test,
+                    Some(prev) => Expr::Binary {
+                        op: BinaryOp::Or,
+                        lhs: Box::new(prev),
+                        rhs: Box::new(test),
+                        span: label,
+                    },
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Colon, "':' after case label")?;
+            items.push((
+                cond?,
+                self.parse_analog_stmt().unwrap_or(AnalogStmt::Empty(label)),
+            ));
+        }
+        self.expect(&TokenKind::EndCase, "'endcase'")?;
+        if items.is_empty() {
+            if let Some(body) = fallback {
+                // Keep the selector visible to expression validation.
+                return Some(AnalogStmt::Block {
+                    stmts: vec![
+                        AnalogStmt::If {
+                            cond: selector,
+                            then_branch: Box::new(AnalogStmt::Empty(span)),
+                            else_branch: None,
+                            span,
+                        },
+                        body,
+                    ],
+                    span,
+                });
+            }
+            self.errors
+                .push(Diagnostic::error("VAMS-PAR019", span, "empty analog case"));
+        }
+        for (cond, body) in items.into_iter().rev() {
+            fallback = Some(AnalogStmt::If {
+                cond,
+                then_branch: Box::new(body),
+                else_branch: fallback.map(Box::new),
+                span,
+            });
+        }
+        fallback
+    }
+
+    fn at_statement_end(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Semi
+                | TokenKind::End
+                | TokenKind::Else
+                | TokenKind::EndCase
+                | TokenKind::EndModule
+                | TokenKind::EndConnectModule
+                | TokenKind::Eof
+        )
+    }
+
+    // The rest of a malformed contribution is not a new statement. Keep
+    // the enclosing end/else available to the caller during recovery.
+    fn recover_contribution(&mut self) {
+        while !self.at_statement_end() {
+            self.bump();
+        }
+        self.eat(&TokenKind::Semi);
+    }
+
+    fn contribution_operand(&mut self) -> Option<Expr> {
+        let expr = self.parse_expr();
+        if expr.is_none() && self.tokens[self.pos.saturating_sub(1)].kind != TokenKind::Semi {
+            self.recover_contribution();
+        }
+        expr
     }
 
     fn parse_contribution(&mut self) -> Option<AnalogStmt> {
@@ -1440,11 +1645,19 @@ impl Parser {
         let lhs = if *self.peek_kind() == TokenKind::Contribute {
             None
         } else {
-            let expr = self.parse_expr()?;
+            let expr = self.contribution_operand()?;
             lhs_span.end = self.tokens[self.pos - 1].span.end;
             Some(expr)
         };
-        self.expect(&TokenKind::Contribute, "'<+'")?;
+        if !self.eat(&TokenKind::Contribute) {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR014",
+                self.peek().span,
+                "expected '<+' after branch access for an analog contribution",
+            ));
+            self.recover_contribution();
+            return None;
+        }
         let lhs = match lhs {
             // Parentheses are erased by parse_expr, so also require the
             // accessor itself to start the statement.
@@ -1458,7 +1671,25 @@ impl Parser {
                 None
             }
         };
-        let rhs = self.parse_expr()?;
+        if self.at_statement_end() || *self.peek_kind() == TokenKind::Contribute {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR014",
+                self.peek().span,
+                "expected a numeric right-hand side after '<+' in branch contribution",
+            ));
+            self.recover_contribution();
+            return None;
+        }
+        let rhs = self.contribution_operand()?;
+        if *self.peek_kind() == TokenKind::Contribute {
+            self.errors.push(Diagnostic::error(
+                "VAMS-PAR014",
+                self.peek().span,
+                "chained '<+' operators are invalid; write each branch contribution separately",
+            ));
+            self.recover_contribution();
+            return None;
+        }
         self.expect(&TokenKind::Semi, "';' after analog contribution")?;
         Some(AnalogStmt::Contribute {
             lhs: lhs?,
@@ -1628,14 +1859,32 @@ impl Parser {
         span: Span,
     ) -> Option<(String, Option<String>, BranchSpans)> {
         self.expect(&TokenKind::LParen, "'('")?;
-        let (p, p_span) = self.terminal("positive node")?;
+        let terminal = |parser: &mut Self, position: &str| {
+            if matches!(
+                parser.peek_kind(),
+                TokenKind::Ident(_) | TokenKind::Number(0., _)
+            ) {
+                parser.terminal(position)
+            } else {
+                parser.errors.push(Diagnostic::error(
+                    "VAMS-PAR014",
+                    parser.peek().span,
+                    format!("expected {position} branch terminal (identifier or ground 0)"),
+                ));
+                None
+            }
+        };
+        let (p, p_span) = terminal(self, "positive")?;
         let (n, n_span) = if self.eat(&TokenKind::Comma) {
-            let (name, span) = self.terminal("negative node")?;
+            let (name, span) = terminal(self, "negative")?;
             (Some(name), Some(span))
         } else {
             (None, None)
         };
-        let end = self.expect(&TokenKind::RParen, "')'")?.span.end;
+        let end = self
+            .expect(&TokenKind::RParen, "')' after one or two branch terminals")?
+            .span
+            .end;
         Some((
             p,
             n,
@@ -1726,7 +1975,25 @@ impl Parser {
         };
         if let Some(op) = op {
             let span = self.bump().span;
-            let expr = self.parse_unary()?;
+            let mut expr = self.parse_unary()?;
+            // The sign is a separate token. Recover the exact signed minimum
+            // and preserve explicit word complements such as ~4294967295.
+            // A decimal point, suffix or exponent still denotes a real.
+            if let Expr::Number(n, literal) = &mut expr {
+                let word = match op {
+                    UnaryOp::Neg => *n == -f64::from(i32::MIN),
+                    UnaryOp::BitNot => *n <= f64::from(u32::MAX),
+                    _ => false,
+                };
+                if word
+                    && literal.kind == NumericKind::Real
+                    && self.src[literal.span.start..literal.span.end]
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || c == b'_')
+                {
+                    literal.kind = NumericKind::Integer;
+                }
+            }
             return Some(Expr::Unary {
                 op,
                 expr: Box::new(expr),
@@ -2058,6 +2325,25 @@ mod tests {
             "module m; analog if (1) V(p) <+ 1 |else| I(p) <+ 2; endmodule",
         ] {
             assert_contribution_error(src, "expected ';' after analog contribution");
+        }
+    }
+
+    #[test]
+    fn malformed_branch_contributions_report_one_located_error() {
+        for (statement, reason) in [
+            ("I(|)| <+ 0;", "positive branch terminal"),
+            ("V(p,|)| <+ 1;", "negative branch terminal"),
+            ("I(p,n|,|q) <+ 2;", "one or two branch terminals"),
+            ("V(|3|) <+ 4;", "positive branch terminal"),
+            ("I(p) <+ V(p,|)|;", "negative branch terminal"),
+            ("V(p) |=| 3;", "expected '<+'"),
+            ("I(p) <+ |;|", "right-hand side"),
+            ("I(p) <+ V(p) |<+| 2;", "chained"),
+        ] {
+            assert_contribution_error(
+                &format!("module m; analog begin\n  {statement} I(p) <+ 0; end endmodule"),
+                reason,
+            );
         }
     }
 

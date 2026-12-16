@@ -127,6 +127,39 @@ fn open(name: &str) -> zams_osdi::Result<Arc<OsdiLibrary>> {
 fn builder(name: &str) -> InstanceBuilder {
     open(name).unwrap().instance(name).unwrap()
 }
+
+#[test]
+fn bsim_versions_follow_the_descriptor_type() -> zams_osdi::Result<()> {
+    let dir = mock::build_dir();
+    for (model, dotted, numeric) in [("bsim3v3", "3.2.4", 3.24), ("bsim4va", "4.8.3", 4.83)] {
+        let define = format!(r#"-DMODEL_NAME="{model}""#);
+        for real in [true, false] {
+            let mut flags = vec![define.as_str()];
+            if real {
+                flags.push("-DREAL_VERSION");
+            }
+            let name = format!("{model}-{real}");
+            gcc(&dir, "mock_bsim.c", &name, &flags, true);
+            // The fixture exposes the same card with either scalar version type.
+            let lib = unsafe { OsdiLibrary::load(dir.join(format!("{name}.osdi")))? };
+            let mut b = lib.instance(model)?;
+            b.set_string_param(Model, "VERSION", dotted)?;
+            if real {
+                assert_eq!(b.get_real_param(Model, "version")?, numeric);
+                b.set_string_param(Model, "version", "3.3.0")?;
+                assert_eq!(b.get_real_param(Model, "version")?, 3.3);
+                assert!(b.set_string_param(Model, "version", "3..4").is_err());
+            } else {
+                assert_eq!(b.get_string_param(Model, "version")?, dotted);
+                b.set_param_numeric(Model, "version", numeric)?;
+                assert_eq!(b.get_string_param(Model, "version")?, numeric.to_string());
+                assert!(b.set_param_numeric(Model, "version", f64::NAN).is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mos(rd: f64, mode: i32, term: &[u32]) -> OsdiArena {
     let mut b = builder("mos4");
     b.set_real_param(Instance, "rd", rd).unwrap();

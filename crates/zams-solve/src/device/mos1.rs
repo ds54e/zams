@@ -195,27 +195,32 @@ impl Mos1 {
         &self,
         x: &[f64],
         (drain, source): (usize, usize),
-        von: f64,
-        body: f64,
+        von_s: f64,
+        body_s: f64,
         out: &mut LocalStamp,
     ) {
         let sign = self.sign();
         let c = self.cox * self.w * self.l;
-        let overdrive = |i: usize| sign * (x[1] - x[i]) - von;
-        let u = overdrive(source);
-        let v = overdrive(drain);
-        // The active source switches at Vds = 0. Use the mean of the
-        // two one-sided slopes there to preserve drain/source symmetry.
-        let source_partials = |slope: f64| {
-            if x[drain] == x[source] {
-                (0.5 * slope, 0.5 * slope)
-            } else {
-                (0., slope)
-            }
+        let (von_d, body_d) = self.threshold(sign * (x[3] - x[drain]));
+        let u = sign * (x[1] - x[source]) - von_s;
+        let v = sign * (x[1] - x[drain]) - von_d;
+
+        // Smooth the change of active source, with no offset at Vds = 0.
+        // The weights are the partials of the smooth maximum w.r.t. u and v.
+        let (u_dep, ws, wd) = if self.gamma == 0. {
+            (sign * (x[1] - x[3]) - von_s, 0., 0.)
+        } else if self.phi > 0. {
+            let span = (u - v).hypot(MEYER_MIN_VDSAT);
+            let skew = (u - v) / span;
+            (
+                0.5 * (u + v + span - MEYER_MIN_VDSAT),
+                0.5 * (1. + skew),
+                0.5 * (1. - skew),
+            )
+        } else {
+            (u, 1., 0.)
         };
-        // With body effect the depletion ramp follows the same active
-        // overdrive as Meyer. Keep the two-terminal law for zero gamma.
-        let depletion = if self.gamma == 0. { overdrive(3) } else { u }.min(0.);
+        let depletion = u_dep.min(0.);
         let depth = (-depletion / self.phi).min(1.);
         let qgb = sign * c * (depletion * depth + 0.5 * self.phi * depth * depth);
         out.q[1] += qgb;
@@ -223,9 +228,12 @@ impl Mos1 {
         if self.gamma == 0. {
             pair(&mut out.jq, 1, 3, cap);
         } else {
-            // du = sign * (dVgs + body * dVbs).
-            let (cd, cs) = source_partials(-cap * (1. + body));
-            for (col, value) in [(1, cap), (drain, cd), (source, cs), (3, cap * body)] {
+            for (col, value) in [
+                (1, cap),
+                (drain, -cap * wd * (1. + body_d)),
+                (source, -cap * ws * (1. + body_s)),
+                (3, cap * (ws * body_s + wd * body_d)),
+            ] {
                 out.jq[4 + col] += value;
                 out.jq[12 + col] -= value;
             }
@@ -239,43 +247,114 @@ impl Mos1 {
         if s == 0. {
             return;
         }
-        // The integrated inversion ramp has a constant phi/4 offset.
-        // Taper that offset to zero at drain pinch-off. A quadratic in
-        // Vds preserves the symmetric first derivative at Vds=0.
-        let sat = u.max(MEYER_MIN_VDSAT);
-        let ratio = ((u - v) / sat).min(1.);
-        let (end, slope) = ramp(v);
-        let d = (end - 0.25 * self.phi * ratio * ratio).max(0.);
-        // Derivatives of the drain endpoint with respect to v and u.
-        let (dd, cross) = if d == 0. {
-            (0., 0.)
-        } else {
-            let k = 0.5 * self.phi * ratio / sat;
-            (
-                slope + k,
-                -k * if u > MEYER_MIN_VDSAT { 1. - ratio } else { 1. },
-            )
+        let scale = (2. / 3.) * c;
+        // Split the homogeneous sheet integral by endpoint. Each triple
+        // contains the charge and its partials with respect to v and u.
+        let sheet = |s: f64, d: f64, ds: f64, dd: f64, cross: f64| {
+            let sum = d + s;
+            [(d, s, [dd, cross], [0., ds]), (s, d, [0., ds], [dd, cross])].map(|(a, b, da, db)| {
+                let weight = 1. - (b / sum).powi(2);
+                let product = 2. * (a / sum) * (b / sum);
+                let qa = scale * (weight + product * (b / sum));
+                let qb = -scale * product * (a / sum);
+                (
+                    scale * a * weight,
+                    qa * da[0] + qb * db[0],
+                    qa * da[1] + qb * db[1],
+                )
+            })
         };
-        let sum = d + s;
-        // Split the homogeneous integral by each endpoint's contribution.
-        for (i, a, b, da, db) in [
-            (drain, d, s, [dd, cross], [0., ds]),
-            (source, s, d, [0., ds], [dd, cross]),
-        ] {
-            let weight = 1. - (b / sum).powi(2);
-            let scale = (2. / 3.) * c;
-            let q = sign * scale * a * weight;
-            out.q[1] += q;
-            out.q[i] -= q;
-            let product = 2. * (a / sum) * (b / sum);
-            let qa = scale * (weight + product * (b / sum));
-            let qb = -scale * product * (a / sum);
-            let ci = qa * da[0] + qb * db[0];
-            let cj = qa * da[1] + qb * db[1];
-            // Both endpoint overdrives contain the same -Von(Vbs).
-            let cb = (ci + cj) * body;
-            let (cd, cs) = source_partials(cb);
-            for (col, value) in [(drain, ci + cd), (source, cj + cs), (1, -ci - cj), (3, -cb)] {
+        let phi = self.phi;
+        let drop = u - v;
+        let channel = if self.gamma == 0. {
+            let floor = MEYER_MIN_VDSAT;
+            let weak = |u: f64, v: f64| {
+                let (s, ds) = ramp(u);
+                let (d, dd) = ramp(v);
+                sheet(s, d, ds, dd, 0.)
+            };
+            let physical = |u: f64, v: f64| sheet(u, v.max(0.), 1., 1., 0.);
+            // At fixed Vds the weak and physical sheets differ by an
+            // offset. Its gate derivative is the difference of their slopes.
+            let offset = |bias: f64| {
+                let low = weak(bias, bias - drop);
+                let high = physical(bias, bias - drop);
+                [0, 1].map(|i| {
+                    let (a, av, au) = low[i];
+                    let (b, bv, bu) = high[i];
+                    (a - b, av - bv, au + av - bu - bv)
+                })
+            };
+            let reference = ramp(floor).0;
+            let span = 0.5 * floor;
+            if u >= span {
+                let mut q = physical(u, v);
+                for (term, (value, dv, _)) in q.iter_mut().zip(offset(reference)) {
+                    term.0 += value;
+                    term.1 += dv;
+                    term.2 -= dv;
+                }
+                q
+            } else if drop >= reference + 0.5 * phi {
+                // Both drain endpoints vanish, so the offsets cancel exactly.
+                weak(u, v)
+            } else {
+                // Accumulate the offset over the full depletion ramp to
+                // avoid a large dQ/dV at threshold. Integrate a smoothstep
+                // so the matching bias joins u at unit slope in inversion.
+                let t = u.max(0.) / span;
+                let bias = span * (0.5 + t.powi(3) * (1. - 0.5 * t));
+                let slope = t * t * (3. - 2. * t);
+                let weight = ds * ds * (3. - 2. * ds);
+                let derivative = 12. * ds * (1. - ds) / phi;
+                let mut q = weak(u, v);
+                for ((term, target), local) in q.iter_mut().zip(offset(reference)).zip(offset(bias))
+                {
+                    let value = target.0 - local.0;
+                    let dv = target.1 - local.1;
+                    term.0 += weight * value;
+                    term.1 += weight * dv;
+                    term.2 += derivative * value - weight * (dv + slope * local.2);
+                }
+                q
+            }
+        } else {
+            // With body effect the two thresholds differ. Keep the smooth
+            // taper until the drain endpoint charge vanishes.
+            let (amp, damp, sat, dsat) = if u <= 0. {
+                (0., 0., 0.5 * phi, 0.)
+            } else if u >= 0.5 * phi {
+                (0.25 * phi, 0., u, 1.)
+            } else {
+                let t = 2. * u / phi;
+                (
+                    0.25 * phi * t * t * (3. - 2. * t),
+                    3. * t * (1. - t),
+                    0.25 * phi + u * u / phi,
+                    t,
+                )
+            };
+            let (end, slope) = ramp(v);
+            let ratio = drop / sat;
+            let d = (end - amp * ratio * ratio).max(0.);
+            let (dd, cross) = if d == 0. {
+                (0., 0.)
+            } else {
+                let k = 2. * amp * ratio / sat;
+                (slope + k, -damp * ratio * ratio - k * (1. - ratio * dsat))
+            };
+            sheet(s, d, ds, dd, cross)
+        };
+        for (i, (q, ci, cj)) in [drain, source].into_iter().zip(channel) {
+            out.q[1] += sign * q;
+            out.q[i] -= sign * q;
+            // Each endpoint has its own threshold and bulk derivative.
+            for (col, value) in [
+                (drain, ci * (1. + body_d)),
+                (source, cj * (1. + body_s)),
+                (1, -ci - cj),
+                (3, -(ci * body_d + cj * body_s)),
+            ] {
                 out.jq[4 * i + col] += value;
                 out.jq[4 + col] -= value;
             }
@@ -305,6 +384,8 @@ impl DeviceEval for Mos1 {
             h.bytes(b"pinch-off charge");
             if self.gamma != 0. {
                 h.bytes(b"body-biased charge");
+            } else {
+                h.bytes(b"moving inversion match");
             }
         }
         h.word(self.kind as u64);
@@ -455,6 +536,126 @@ impl DeviceEval for Mos1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_gate_charge_partials_across_reversal_and_inversion() {
+        for kind in [MosType::Nmos, MosType::Pmos] {
+            let mut m = Mos1::new(kind, Node(0), Node(1), Node(2), Node(3));
+            m.cgdo = 0.;
+            m.cgso = 0.;
+            m.cgbo = 0.;
+            m.cj = 0.;
+            for gamma in [0., 0.2, 0.5] {
+                m.gamma = gamma;
+                let stamp = |x: [f64; 4]| {
+                    let mut out = LocalStamp::default();
+                    m.evaluate(
+                        &EvalPoint {
+                            x: &x,
+                            time: 0.,
+                            init_lim: false,
+                            enable_lim: false,
+                            tran: true,
+                        },
+                        &mut out,
+                    );
+                    assert_eq!(out.q.iter().sum::<f64>(), 0.);
+                    out
+                };
+                let von = m.threshold(-0.4).0;
+                for u in [-0.4, -0.1, 0., 0.006, 0.0125, 0.025, 0.15, 0.3, 0.55] {
+                    for vd in [0., 0.012, 0.1875, 0.8] {
+                        let mut x = [vd, u + von, -0., -0.4].map(|v| m.sign() * v);
+                        for _ in 0..2 {
+                            let out = stamp(x);
+                            for j in 0..4 {
+                                let h = 1.5e-8;
+                                let [lo2, lo, hi, hi2] = [-2., -1., 1., 2.].map(|k| {
+                                    let mut y = x;
+                                    y[j] += k * h;
+                                    stamp(y).q
+                                });
+                                for i in 0..4 {
+                                    let fd = (8. * (hi[i] - lo[i]) - (hi2[i] - lo2[i])) / (12. * h);
+                                    let got = out.jq[4 * i + j];
+                                    assert!(
+                                        (got - fd).abs() < 2e-21,
+                                        "gamma={gamma} x={x:?} ({i},{j}) {got:e} vs {fd:e}"
+                                    );
+                                }
+                            }
+                            x.swap(0, 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inversion_blend_does_not_overshoot_saturation_capacitance() {
+        let mut m = Mos1::new(MosType::Nmos, Node(0), Node(1), Node(2), Node(3));
+        m.cgso = 0.;
+        m.cgdo = 0.;
+        m.cgbo = 0.;
+        let stamp = |vg| {
+            let mut out = LocalStamp::default();
+            m.evaluate(
+                &EvalPoint {
+                    x: &[0.15, vg, 0., 0.],
+                    time: 0.,
+                    init_lim: false,
+                    enable_lim: false,
+                    tran: true,
+                },
+                &mut out,
+            );
+            out
+        };
+        let vg = 0.4625;
+        let h = 1e-7;
+        let fd = (stamp(vg + h).q[1] - stamp(vg - h).q[1]) / (2. * h);
+        assert!((stamp(vg).jq[5] - 20e-15).abs() < 1e-26);
+        assert!((fd - 20e-15).abs() < 2e-21);
+        for mv in 0..=25 {
+            let cgg = stamp(m.vth + f64::from(mv) * 1e-3).jq[5];
+            assert!(cgg >= 0. && cgg <= m.cox * m.w * m.l);
+        }
+    }
+
+    #[test]
+    fn inversion_gate_slope_matches_meyer_through_pinch_off() {
+        for kind in [MosType::Nmos, MosType::Pmos] {
+            let mut m = Mos1::new(kind, Node(0), Node(1), Node(2), Node(3));
+            m.cgso = 0.;
+            m.cgdo = 0.;
+            m.cgbo = 0.;
+            m.cj = 0.;
+            for u in [0.03, 0.1, 0.5] {
+                for ratio in [0., 0.25, 0.8, 0.999, 1., 1.1] {
+                    let vd = u * ratio;
+                    let mut x = [vd, m.vth + u, -0., 0.].map(|v| v * m.sign());
+                    let expected = m.meyer(u, vd).iter().sum::<f64>();
+                    for _ in 0..2 {
+                        let mut out = LocalStamp::default();
+                        m.evaluate(
+                            &EvalPoint {
+                                x: &x,
+                                time: 0.,
+                                init_lim: false,
+                                enable_lim: false,
+                                tran: true,
+                            },
+                            &mut out,
+                        );
+                        assert!((out.jq[5] - expected).abs() < 1e-26, "{x:?}");
+                        assert_eq!(out.q.iter().sum::<f64>(), 0.);
+                        x.swap(0, 2);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn mos1_infallible_temperature_scaling_disables_invalid_cold_junctions() {

@@ -1,10 +1,10 @@
 //! Alternating frequency/time harmonic balance for F + dQ/dt = 0.
 use super::{is_fatal_osdi_error, Circuit, DcTerms, LineHistory, Source, GROUND};
-use crate::floquet::{gmres, gmres_restarted};
+use crate::floquet::{gmres, GmresWorkspace};
 use crate::linear::{parallel, Backend, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, PatternMap, SparseLuBackend};
 use crate::{error, Complex64 as Z, Config, Result, Simulator};
-use std::{cell::RefCell, f64::consts::TAU, sync::Arc};
+use std::{f64::consts::TAU, sync::Arc};
 
 #[path = "hb/scratch.rs"]
 mod scratch;
@@ -123,14 +123,17 @@ fn shifted_harmonics(x: &[Vec<Z>], offset: f64) -> Spectrum {
 }
 
 fn time_derivative(x: &[Vec<Z>], omega: f64) -> Spectrum {
-    x.iter()
-        .enumerate()
-        .map(|(h, band)| {
-            band.iter()
-                .map(|&z| Z::new(0., h as f64 * omega) * z)
-                .collect()
-        })
-        .collect()
+    let mut rate = vec![vec![Z::default(); x[0].len()]; x.len()];
+    time_derivative_into(x, omega, &mut rate);
+    rate
+}
+
+fn time_derivative_into(x: &[Vec<Z>], omega: f64, rate: &mut [Vec<Z>]) {
+    for (h, (block, band)) in rate.iter_mut().zip(x).enumerate() {
+        for (dst, &z) in block.iter_mut().zip(band) {
+            *dst = Z::new(0., h as f64 * omega) * z;
+        }
+    }
 }
 
 impl HarmonicBalance {
@@ -222,14 +225,24 @@ impl TransformBuffers {
 
 // Real GMRES coordinates: no redundant imaginary DC or negative-frequency bins.
 fn pack(x: &[Vec<Z>]) -> Vec<f64> {
-    let mut v = Vec::with_capacity((2 * x.len() - 1) * x[0].len());
+    let mut v = vec![0.; (2 * x.len() - 1) * x[0].len()];
+    pack_into(x, &mut v);
+    v
+}
+
+fn pack_into(x: &[Vec<Z>], v: &mut [f64]) {
+    let mut rows = v.chunks_exact_mut(x[0].len());
     for (h, block) in x.iter().enumerate() {
-        v.extend(block.iter().map(|z| z.re));
+        for (dst, z) in rows.next().unwrap().iter_mut().zip(block) {
+            *dst = z.re;
+        }
         if h > 0 {
-            v.extend(block.iter().map(|z| z.im));
+            for (dst, z) in rows.next().unwrap().iter_mut().zip(block) {
+                *dst = z.im;
+            }
         }
     }
-    v
+    debug_assert!(rows.next().is_none());
 }
 
 fn unpack(v: &[f64], dim: usize) -> Spectrum {
@@ -766,7 +779,7 @@ impl DrivenSystem {
         let mut tone = self.system.drive.clone();
         let mut work = vec![Z::default(); tone.len()];
         blocks.linear_solves += 1;
-        blocks.factors[1].solve(&mut tone, &mut work);
+        blocks.factors[1].lu.solve(&mut tone, &mut work);
         self.forced_balance(&tone, 1., &mut work, 1e-11)?
             .then_some(tone)
             .ok_or_else(|| error("linear HB fundamental exceeds residual tolerance"))
@@ -1278,27 +1291,27 @@ trait HbNewton {
         blocks: &mut Blocks,
         gain: impl Fn(f64) -> Self::Gain,
     ) -> Result<Spectrum> {
+        let mut scratch = HbGmresScratch::default();
         continue_from(x, "source amplitude", |seed, target| {
-            self.newton(seed, gain(target), blocks)
+            self.newton_into(seed, gain(target), blocks, &mut scratch)
         })
     }
 
-    fn newton(
+    fn newton(&self, x: Spectrum, amplitude: Self::Gain, blocks: &mut Blocks) -> Result<Spectrum> {
+        self.newton_into(x, amplitude, blocks, &mut HbGmresScratch::default())
+    }
+
+    fn newton_into(
         &self,
         mut x: Spectrum,
         amplitude: Self::Gain,
         blocks: &mut Blocks,
+        scratch: &mut HbGmresScratch,
     ) -> Result<Spectrum> {
         let mut guard = NewtonGuard::default();
-        // GMRES accepts an Fn and calls it synchronously, one vector at a time.
-        let mut scratch = RefCell::new(HbGmresScratch::default());
         loop {
-            let e = self.newton_sample(
-                &x,
-                amplitude,
-                SampleMode::Newton,
-                &mut scratch.get_mut().grid,
-            )?;
+            let e =
+                self.newton_sample(&x, amplitude, SampleMode::Newton, &mut scratch.matvec.grid)?;
             if e.converged {
                 return Ok(x);
             }
@@ -1306,26 +1319,18 @@ trait HbNewton {
                 if !reuse {
                     self.factor(blocks, &e.jacobians)?;
                 }
-                let rhs = blocks.solve(residual);
-                guard.begin(&rhs)?;
+                scratch.precondition(blocks, residual);
+                guard.begin(&scratch.rhs)?;
                 blocks.linear_solves += 1;
-                let dx = gmres_restarted(&rhs, 1e-14, 1e-10, NEWTON_RESTART, |v| {
-                    scratch
-                        .borrow_mut()
-                        .apply(v, blocks, |direction, grid, result| {
-                            self.product_into(direction, &e.jacobians, grid, result);
-                        })
-                })
-                .map_err(|e| guard.linear_failure(e))?;
-                let dx = unpack(&dx, x[0].len());
-                guard.backtrack(&x, &dx, |trial| {
-                    let next = self.newton_sample(
-                        trial,
-                        amplitude,
-                        SampleMode::LineSearch,
-                        &mut scratch.get_mut().grid,
-                    )?;
-                    Ok(blocks.solve(next.residual))
+                scratch
+                    .solve(blocks, 1e-10, NEWTON_RESTART, |direction, grid, result| {
+                        self.product_into(direction, &e.jacobians, grid, result);
+                    })
+                    .map_err(|e| guard.linear_failure(e))?;
+                scratch.backtrack(guard, blocks, &x, |trial, grid| {
+                    Ok(self
+                        .newton_sample(trial, amplitude, SampleMode::LineSearch, grid)?
+                        .residual)
                 })
             })?;
         }
@@ -1376,6 +1381,7 @@ impl System {
             self.omega * h as f64
         })
     }
+    #[cfg(test)]
     fn product(&self, x: &[Vec<Z>], jacobians: &[Jacobian]) -> Spectrum {
         let mut result = Spectrum::new();
         self.product_into(x, jacobians, &mut PhaseGrid::default(), &mut result);
@@ -1476,12 +1482,19 @@ impl CsrSlots {
     }
 }
 
+struct HarmonicBlock {
+    lu: ComplexGpLu,
+    values: Vec<Z>,
+    minor: Vec<Z>,
+}
+
 struct Blocks {
     linear_solves: usize,
     flow_slots: CsrSlots,
     charge_slots: CsrSlots,
     pattern: CscPattern,
-    factors: Vec<ComplexGpLu>,
+    factors: Vec<HarmonicBlock>,
+    mean: Vec<(f64, f64)>,
     probe: Option<auto::Probe>,
 }
 
@@ -1502,6 +1515,7 @@ impl Blocks {
             flow_slots: CsrSlots { csr_to_csc },
             charge_slots: CsrSlots::default(),
             factors: Vec::with_capacity(count),
+            mean: Vec::new(),
             probe,
             linear_solves: 0,
         };
@@ -1516,16 +1530,22 @@ impl Blocks {
             // new_workspace shares the Arc<GpSymbolic> only. Each harmonic
             // still performs its own numeric pivot search and factorization.
             let lu = match self.factors.first() {
-                Some(first) => first.new_workspace()?,
+                Some(first) => first.lu.new_workspace()?,
                 None => ComplexGpLu::analyze(&self.pattern)?,
             };
-            self.factors.push(lu);
+            self.factors.push(HarmonicBlock {
+                lu,
+                values: Vec::new(),
+                minor: Vec::new(),
+            });
         }
         Ok(())
     }
 
-    fn mean_jacobian(&mut self, jacobians: &[Jacobian]) -> Vec<(f64, f64)> {
-        let mut mean = vec![(0., 0.); self.pattern.row_idx.len()];
+    fn mean_jacobian(&mut self, jacobians: &[Jacobian]) {
+        let mean = &mut self.mean;
+        mean.clear();
+        mean.resize(self.pattern.row_idx.len(), (0., 0.));
         // Scatter in sample order to preserve the reduction at every slot.
         for (g, c) in jacobians {
             self.flow_slots
@@ -1533,11 +1553,10 @@ impl Blocks {
             self.charge_slots
                 .accumulate(&self.pattern, c, |s, v| mean[s].1 += v);
         }
-        for (g, c) in &mut mean {
+        for (g, c) in mean {
             *g /= jacobians.len() as f64;
             *c /= jacobians.len() as f64;
         }
-        mean
     }
 
     // Diagonal blocks of the exact Jacobian: the zeroth Fourier coefficients
@@ -1549,10 +1568,13 @@ impl Blocks {
         waves: &[Vec<WaveTerm>],
         omega: impl Fn(usize) -> f64 + Sync,
     ) -> Result<()> {
-        let mean = self.mean_jacobian(jacobians);
+        self.mean_jacobian(jacobians);
         let pattern = &self.pattern;
-        parallel(&mut self.factors, workers, 1, |h, lu| {
-            let mut a: Vec<_> = mean.iter().map(|&(g, c)| Z::new(g, omega(h) * c)).collect();
+        parallel(&mut self.factors, workers, 1, |h, block| {
+            let w = omega(h);
+            let a = &mut block.values;
+            a.clear();
+            a.extend(self.mean.iter().map(|&(g, c)| Z::new(g, w * c)));
             for &(i, j, gain) in &waves[h] {
                 let start = pattern.col_ptr[j];
                 let slot = pattern.row_idx[start..pattern.col_ptr[j + 1]]
@@ -1560,15 +1582,21 @@ impl Blocks {
                     .map_err(|_| error("missing harmonic wave stamp slot"))?;
                 a[start + slot] += gain;
             }
-            if let (1, Some(probe)) = (h, self.probe) {
-                a = probe.clamp(pattern, &a);
-            }
-            lu.factor(&a)
+            let values = if let (1, Some(probe)) = (h, self.probe) {
+                probe.clamp_into(pattern, a, &mut block.minor);
+                &block.minor
+            } else {
+                &block.values
+            };
+            block
+                .lu
+                .factor_if_changed(values)
                 .map_err(|e| error(format!("harmonic {h} preconditioner: {e}")))
         })?;
         Ok(())
     }
 
+    #[cfg(test)]
     fn solve(&self, mut rhs: Spectrum) -> Vec<f64> {
         let mut work = vec![Z::default(); self.pattern.n];
         self.solve_into(&mut rhs, &mut work);
@@ -1576,8 +1604,8 @@ impl Blocks {
     }
 
     fn solve_into(&self, rhs: &mut [Vec<Z>], work: &mut [Z]) {
-        for (lu, column) in self.factors.iter().zip(rhs) {
-            lu.solve(column, work);
+        for (block, column) in self.factors.iter().zip(rhs) {
+            block.lu.solve(column, work);
         }
     }
 }
@@ -1752,10 +1780,10 @@ mod tests {
             let mut blocks = Blocks::new(&driven.jacobian.0, seed.len())?;
             let x = driven.newton(seed, 1., &mut blocks)?;
             driven.verify(&x)?;
-            let factorizations = blocks.factors[0].stats().factor_calls;
+            let factorizations = blocks.factors[0].lu.stats().factor_calls;
             assert!(factorizations > 0 && factorizations < blocks.linear_solves as u64);
-            for lu in &blocks.factors {
-                assert_eq!(lu.stats().factor_calls, factorizations);
+            for block in &blocks.factors {
+                assert_eq!(block.lu.stats().factor_calls, factorizations);
             }
             let bits = x
                 .iter()

@@ -244,7 +244,11 @@ struct SpAnalysis {
 
 pub struct Template {
     pub(super) epoch: Option<usize>,
-    variant_by_row: Vec<usize>,
+    variant_by_point: Vec<usize>,
+    // Later control plots can cover a subset of the Cartesian grid.
+    pub(super) grid_points: Vec<usize>,
+    // Inner axis values in plot point order, frozen at structural selection.
+    structural_coordinates: Vec<f64>,
     variants: Vec<Template>,
     pub(super) statistics: Option<std::sync::Arc<statistics::Statistics>>,
     pub(super) rows: Option<crate::rows::RowAxis>,
@@ -253,6 +257,7 @@ pub struct Template {
     pub(super) sampling: Option<sampling::Layout>,
     pub(super) dc_list: Option<(String, String, SourceLine)>,
     noise_origin: Option<SourceLine>,
+    pub(super) four: Vec<(String, SourceLine)>,
     pub(super) measurements: Vec<(String, SourceLine, crate::expr::NumberParser)>,
     pub(super) spice_devices: Option<sampling::Hierarchy>,
     pub(super) startup: crate::front::Startup,
@@ -263,6 +268,7 @@ pub struct Template {
     pac_sources: BTreeMap<String, String>,
     line_meters: BTreeSet<String>,
     grids: Vec<(String, FrequencyGrid<String>, String)>,
+    pub(super) dynamic_grid: Option<crate::front::StepGrid>,
     row_text: Option<RowText>,
     inner: SpiceTemplate,
     devices: Option<SpiceTemplate>,
@@ -326,22 +332,20 @@ impl Template {
             }
             other => other,
         };
-        let runs =
-            crate::cards::take_control_runs(&mut flat.lines, &flat.control_blocks, |l| &l.text);
-        if wanted == Some("tran") && !runs.is_empty() {
+        let runs = flat.control_runs(wanted);
+        cards.has_control_output = runs.iter().any(crate::cards::ControlRun::has_output);
+        if runs.len() > 1 {
             parameters::validate(&flat.lines)?;
-            cards.has_control_output = runs.iter().any(|run| run.len() > 1);
-            for (ordinal, run) in runs.into_iter().enumerate() {
-                let mut lines = flat.lines.clone();
-                lines.extend(run);
-                Self::read_lines(lines, dir, None, Some(ordinal), wanted, false, cards)?;
-            }
-            return Ok(true);
+        } else {
+            flat.select_control(&runs, 0)?;
         }
-        flat.lines.extend(runs.into_iter().flatten());
         let has_alters = flat.lines.iter().any(alter::is_alter);
         if !flat.conditions.path.is_empty() {
-            structural::compile(src, path, dir, wanted, flat, cards)?;
+            structural::compile(src, path, dir, wanted, flat, &runs, cards)?;
+        } else if runs.len() > 1 {
+            for (plot, lines) in input::plots(flat.lines, &runs) {
+                Self::read_lines(lines, dir, None, plot, wanted, false, cards)?;
+            }
         } else if has_alters {
             alter::epochs(flat, wanted, None, |ordinal, lines, _| {
                 Self::read_lines(lines, dir, None, Some(ordinal), wanted, false, cards)
@@ -377,13 +381,13 @@ impl Template {
         if epoch.is_none() {
             parameters::validate(&lines)?;
         }
-        let row_analysis = if epoch.is_some() || wanted == Some("pz") {
-            wanted
-        } else {
-            crate::cards::Cards::row_analysis(wanted)
-        };
-        let (rows, mut changed) = sweep::take(&mut lines, row_analysis)?;
+        let (rows, mut changed) = sweep::take(
+            &mut lines,
+            sweep::row_analysis(wanted, epoch),
+            cards.use_waveform(),
+        )?;
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
+        changed |= front::rename_ground_formals(&mut lines)?;
         let (mismatch, has_match) = dcmatch::take(&mut lines, wanted)?;
         changed |= has_match;
         // Use the ordinary SPICE elaborator when the circuit is entirely SPICE.
@@ -410,7 +414,14 @@ impl Template {
         // A structural arm can leave just parameters and SPICE cards. Keep
         // its Spectre layout so a process draw can select a different arm.
         if epoch.is_none()
-            && !(structural && cards.statistics.is_some())
+            && !(structural
+                && (cards.statistics.is_some()
+                    || lines.iter().any(|l| {
+                        let cmd = split(&l.text).0;
+                        l.spice
+                            && (cmd.eq_ignore_ascii_case(".step")
+                                || cmd.eq_ignore_ascii_case(".temp"))
+                    })))
             && (cards.statistics.is_some() || has_match || spice_extension)
             && lines.iter().any(|l| l.spice)
             && lines.iter().all(|l| l.spice || is_parameters(&l.text))
@@ -433,6 +444,24 @@ impl Template {
             }
             return Ok(());
         }
+        // Keep dependent and structural LISTs in the front end and bind
+        // their selected values as singleton axes, even for one structural step.
+        let dynamic_grid = if lines
+            .iter()
+            .filter(|line| {
+                let cmd = split(&line.text).0;
+                line.spice
+                    && (cmd.eq_ignore_ascii_case(".step") || cmd.eq_ignore_ascii_case(".temp"))
+            })
+            .nth(if structural { 0 } else { 1 })
+            .is_some()
+        {
+            let defs = sweep::top_defaults(&lines)?;
+            let grid = sweep::inner_grid(&lines, &defs, rows.as_ref(), structural)?;
+            grid.has_lists().then_some(grid)
+        } else {
+            None
+        };
         let sources = crate::front::Sources::new(
             lines
                 .iter()
@@ -492,14 +521,27 @@ impl Template {
         } else {
             input::inline_cells(&mut lines)?;
         }
+        if let Some(grid) = &dynamic_grid {
+            let temp = grid.shape.axes().iter().any(|(k, _)| k == "temp");
+            let mut scope = sweep::ScopeDepth::default();
+            lines.retain(|line| {
+                let cmd = split(&line.text).0;
+                !(scope.top_level(line)
+                    && line.spice
+                    && (cmd.eq_ignore_ascii_case(".step")
+                        || (temp && cmd.eq_ignore_ascii_case(".temp"))))
+            });
+            changed = true;
+        }
         let mut template = Self::compile_lines(
             &lines,
             &mut cards.inputs,
             dir,
             original.filter(|_| !changed && sampling.is_none()),
-            rows.is_some(),
+            rows.is_some() || dynamic_grid.is_some(),
             sources.use_waveform,
         )?;
+        template.dynamic_grid = dynamic_grid;
         template.line_meters = line_meters;
         template.statistics = cards.statistics.clone();
         template.sampling = sampling.filter(|_| {
@@ -532,6 +574,7 @@ impl Template {
         let mut dc_list = None;
         let mut noise_origin = None;
         let mut measurements = Vec::new();
+        let mut four = Vec::new();
         let mut spice_devices = BTreeSet::new();
         let mut device_lines = std::borrow::Cow::Borrowed(lines);
         let shadowed_dc = declarations.shadowed_dc(lines)?;
@@ -551,6 +594,11 @@ impl Template {
                     return Err(format!("{}: multiple .dc analysis cards", line.origin).into());
                 }
                 dc_list = Some((source.to_owned(), fields.to_owned(), line.origin.clone()));
+                changed = true;
+                continue;
+            }
+            if line.spice && name.eq_ignore_ascii_case(".four") && declarations.top_level(index) {
+                four.push((args.to_owned(), line.origin.clone()));
                 changed = true;
                 continue;
             }
@@ -595,7 +643,7 @@ impl Template {
                         continue;
                     }
                 }
-                crate::front::normalize_spice_units(&mut card);
+                crate::front::normalize_spice_units(&mut card)?;
                 changed |= card.text != line.text;
                 changed |= crate::cards::normalize_dc_voltage_unit(&mut card.text);
                 if crate::front::normalize_noise(name).eq_ignore_ascii_case(".noise") {
@@ -799,11 +847,14 @@ impl Template {
         };
         Ok(Self {
             epoch: None,
-            variant_by_row: vec![],
+            variant_by_point: vec![],
+            grid_points: vec![],
+            structural_coordinates: vec![],
             variants: vec![],
             statistics: None,
             rows: None,
             dc_values: None,
+            dynamic_grid: None,
             row_text: rows.then(|| RowText {
                 inner: text,
                 devices: device_text,
@@ -813,6 +864,7 @@ impl Template {
             dc_list,
             noise_origin,
             measurements,
+            four,
             startup: declarations.startup,
             spice_devices: (!spice_devices.is_empty())
                 .then(|| sampling::Hierarchy::new(&device_lines, Some(&spice_devices)))
@@ -834,13 +886,37 @@ impl Template {
         })
     }
     pub(super) fn at_point(&self, point: usize) -> &Self {
-        match self.variant_by_row.get(point / self.grid().point_count()) {
+        match self.variant_by_point.get(point) {
             Some(&index) if index > 0 => &self.variants[index - 1],
             _ => self,
         }
     }
     pub fn grid(&self) -> &SweepGrid {
-        self.inner.grid()
+        self.dynamic_grid
+            .as_ref()
+            .map_or_else(|| self.inner.grid(), |g| &g.shape)
+    }
+    pub(super) fn coordinates(
+        &self,
+        point: usize,
+        index: usize,
+        mut bindings: BTreeMap<String, f64>,
+    ) -> Result<BTreeMap<String, f64>> {
+        if !self.structural_coordinates.is_empty() {
+            let axes = self.grid().axes();
+            let offset = point * axes.len();
+            bindings.extend(
+                axes.iter()
+                    .zip(&self.structural_coordinates[offset..])
+                    .map(|((name, _), &value)| (name.clone(), value)),
+            );
+            return Ok(bindings);
+        }
+        if let Some(grid) = &self.dynamic_grid {
+            return grid.spectre_coordinates(index, bindings);
+        }
+        bindings.extend(self.inner.grid().coordinates(index)?);
+        Ok(bindings)
     }
     pub fn point(
         &self,
@@ -855,7 +931,16 @@ impl Template {
             use std::fmt::Write;
             suffix.push_str("\nsimulator lang=spice\n");
             for (name, value) in bindings {
-                writeln!(suffix, ".step param {name} list {value:e}")?;
+                let prefix = if self
+                    .dynamic_grid
+                    .as_ref()
+                    .is_some_and(|g| g.source_steps.contains(name))
+                {
+                    ""
+                } else {
+                    "param "
+                };
+                writeln!(suffix, ".step {prefix}{name} list {value:e}")?;
             }
             // Resolve aliases of temper against the row before evaluating
             // parameters, just as the sampled hierarchy does.

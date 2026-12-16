@@ -87,16 +87,39 @@ fn log_intervals(span: f64) -> Result<(usize, bool)> {
 }
 
 impl DcSweep {
+    fn invalid(&self, reason: &str) -> crate::api::AmsError {
+        // Parameter .step grids have no DC source. Their callers translate
+        // this exact error into a directive-specific diagnostic.
+        if self.source.is_empty() {
+            return error("invalid DC sweep");
+        }
+        error(format!(
+            "invalid DC sweep: {reason} (source={}, start={:?}, stop={:?}, step={:?})",
+            self.source, self.start, self.stop, self.step
+        ))
+    }
+
     pub(crate) fn intervals(&self) -> Result<(usize, bool)> {
         let Self {
             start, stop, step, ..
         } = *self;
-        if ![start, stop, step].iter().all(|x| x.is_finite())
-            || step == 0.
-            || (stop > start && step < 0.)
-            || (stop < start && step > 0.)
-        {
-            return Err(error("invalid DC sweep"));
+        if !start.is_finite() {
+            return Err(self.invalid("start must be finite"));
+        }
+        if !stop.is_finite() {
+            return Err(self.invalid("stop must be finite"));
+        }
+        if !step.is_finite() {
+            return Err(self.invalid("step must be finite"));
+        }
+        if step == 0. {
+            return Err(self.invalid("step must be nonzero"));
+        }
+        if stop > start && step < 0. {
+            return Err(self.invalid("step must be positive for an ascending sweep"));
+        }
+        if stop < start && step > 0. {
+            return Err(self.invalid("step must be negative for a descending sweep"));
         }
         let delta = stop - start;
         let span = if delta.is_finite() {
@@ -346,6 +369,7 @@ fn retryable_prediction_error(msg: &str) -> bool {
             | "DC line search exhausted"
             | "ill-conditioned dense matrix"
             | "invalid HELIX-LU input values"
+            | "non-finite linear solution"
             | "non-finite CSC residual"
             | "fresh LU failed backward error check"
     ) || msg.starts_with("singular ")
@@ -413,30 +437,35 @@ impl Circuit {
         self.predicted_bias(seed, backend, terms)
     }
 
+    // A purity probe may never have visited a speculative bias. Save
+    // every instance, including private data written only on overshoot.
+    pub(super) fn sweep_snapshot(&self) -> Option<crate::integrate::NativeImage> {
+        let workspace = self.workspace.lock().unwrap();
+        workspace.native.as_ref().map(|native| {
+            native
+                .pool
+                .lock()
+                .unwrap()
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(i, device)| (i, device.snapshot()))
+                .collect()
+        })
+    }
+
     fn predicted_bias(
         &self,
         seed: &[f64],
         backend: &Backend,
         terms: DcTerms,
     ) -> Result<Option<Vec<f64>>> {
-        // A purity probe may never have visited the extrapolated bias.
-        // Save every instance, including private data written only on overshoot.
-        let image = {
-            let mut workspace = self.workspace.lock().unwrap();
-            workspace.dc_stats = Default::default();
-            workspace.native.as_ref().map(|native| {
-                native
-                    .pool
-                    .lock()
-                    .unwrap()
-                    .devices
-                    .iter()
-                    .enumerate()
-                    .map(|(i, device)| (i, device.snapshot()))
-                    .collect()
-            })
-        };
-        match self.dc_newton(0., seed, backend, terms, &AtomicBool::new(false)) {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _profile = self.profile_dc();
+        self.workspace.lock().unwrap().dc_stats = Default::default();
+        let image = self.sweep_snapshot();
+        let probe = terms.sweep_probe();
+        match self.dc_newton(0., seed, backend, probe, &AtomicBool::new(false)) {
             Ok(x) => Ok(Some(x)),
             Err(e) => {
                 self.native_restore(&image)?;
@@ -458,6 +487,7 @@ impl Circuit {
         seed: Option<&[f64]>,
         backend: &Backend,
         mut terms: DcTerms,
+        prev_bias: Option<f64>,
         scratch: &mut DcScratch,
     ) -> Result<Vec<f64>> {
         // Try one direct solve before continuation. An overshoot must not
@@ -468,7 +498,7 @@ impl Circuit {
         };
         let mut x = match predicted {
             Some(x) => x,
-            None => self.dc_op_with_scratch(0., guess, backend, terms, scratch)?,
+            None => self.dc_op_with_scratch(0., guess, backend, terms, prev_bias, scratch)?,
         };
         if self.switches.is_empty() {
             return Ok(x);
@@ -478,7 +508,7 @@ impl Circuit {
             if !self.update_switches(&x) {
                 return Ok(x);
             }
-            let next = self.dc_op_with_scratch(0., &x, backend, terms, scratch)?;
+            let next = self.dc_op_with_scratch(0., &x, backend, terms, None, scratch)?;
             self.recycle_solution(x);
             x = next;
         }
@@ -486,7 +516,8 @@ impl Circuit {
     }
 
     /// Sweep a named independent source at time zero on the assembled circuit.
-    /// Predict from recent accepted biases, falling back to the last point.
+    /// Try a bounded prediction where allowed, then the last accepted
+    /// solution. Subdivide and continue warm before restarting cold.
     pub fn dc_sweep(&self, sweep: &DcSweep, backend: &Backend) -> Result<Vec<DcPoint>> {
         self.dc_sweep_values(&sweep.source, &sweep.values()?, backend)
     }
@@ -510,20 +541,25 @@ impl Circuit {
                 .map_err(|_| error("sweep exceeds available storage"))?;
             let mut predictor = DcPredictor::default();
             let mut scratch = DcScratch::new();
+            let mut prev_bias = None;
+            // Keep bias order independent of the worker count. Parallelism
+            // is inside each Newton solve, so no chunk needs a new seed.
             for &value in values {
                 let guess = points
                     .last()
                     .map_or(self.core.init.as_slice(), |p| p.x.as_slice());
                 let history = points.iter().rev().map(|p| (p.value, p.x.as_slice()));
                 let seed = predictor.predict(circuit, value, history);
+                let swept = source.swept(value)?;
                 let terms = DcTerms {
-                    swept: Some(source.swept(value)?),
+                    swept: Some(swept),
                     cold_init: points.is_empty(),
                     ..DcTerms::CLEAN
                 };
                 let x = circuit
-                    .sweep_bias(guess, seed, backend, terms, &mut scratch)
+                    .sweep_bias(guess, seed, backend, terms, prev_bias, &mut scratch)
                     .map_err(|e| error(format!("DC sweep {name}={value}: {e}")))?;
+                prev_bias = Some(swept.1);
                 points.push(DcPoint { value, x });
             }
             Ok(points)
@@ -541,7 +577,10 @@ impl Circuit {
         let inner_source = self.sweep_source(&inner.source)?;
         let outer_source = self.sweep_source(&outer.source)?;
         if inner_source.index == outer_source.index {
-            return Err(error("nested DC sweep requires distinct sources"));
+            return Err(error(format!(
+                "nested DC sweep requires distinct sources: duplicate source axes (inner={}, outer={})",
+                inner.source, outer.source
+            )));
         }
         let count = (inner.intervals()?.0 + 1)
             .checked_mul(outer.intervals()?.0 + 1)
@@ -596,7 +635,7 @@ impl Circuit {
                         predictor.predict(c, x, history)
                     };
                     let solution = c
-                        .sweep_bias(guess, seed, backend, terms, &mut scratch)
+                        .sweep_bias(guess, seed, backend, terms, None, &mut scratch)
                         .map_err(|e| {
                             error(format!(
                                 "DC sweep {}={x}, {}={y}: {e}",
@@ -1176,6 +1215,111 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_sparse_biases_share_one_analysis_and_reduce_newton_work() -> Result<()> {
+        use crate::linear::SPARSE_ANALYSES;
+        use crate::{CircuitBuilder, Source, GROUND};
+
+        let build = || -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("out");
+            b.diode(p, GROUND, 1e-15, 0.025);
+            b.named_current("code", GROUND, p, Source::Dc(0.), Default::default())?;
+            b.resistor(p, GROUND, 1e4);
+            let mut previous = p;
+            for _ in 1..48 {
+                let next = b.private_node();
+                b.resistor(previous, next, 10.);
+                b.resistor(next, GROUND, 1e6);
+                previous = next;
+            }
+            // A downstream block disables secants and would normally
+            // trigger a separate sparse analysis of the ladder per bias.
+            let sense = b.node("sense");
+            b.vccs(sense, GROUND, previous, GROUND, 1e-4);
+            b.resistor(sense, GROUND, 1e4);
+            b.build()
+        };
+        let values: Vec<_> = (0..256).map(|i| 1e-6 * i as f64).collect();
+        let mut cold = build()?;
+        cold.set_osdi_workers(1);
+        let mut cold_iterations = 0;
+        for &value in &values {
+            cold.operating_point(None, Some(("code", value)), &Backend::Sparse)?;
+            cold_iterations += cold.dc_stats().iterations;
+        }
+        let run = |workers| -> Result<_> {
+            let c = build()?;
+            assert!(!c.can_predict_dc());
+            c.set_osdi_workers(workers);
+            let before = SPARSE_ANALYSES.get();
+            let points = c.dc_sweep_values("code", &values, &Backend::Sparse)?;
+            assert_eq!(points.len(), values.len());
+            assert_eq!(SPARSE_ANALYSES.get() - before, 1);
+            // At zero bias every block is already balanced. From there
+            // each Newton iteration uses one full-system sparse solve.
+            let (full, updates) = c.sparse_calls();
+            assert_eq!(full, 1);
+            assert!(updates >= values.len() as u64);
+            assert!(
+                full + updates < cold_iterations as u64,
+                "{} warm iterations vs {cold_iterations} cold",
+                full + updates
+            );
+            let mut bits = Vec::new();
+            let source = c.sweep_source("code")?;
+            for (point, &value) in points.iter().zip(&values) {
+                assert_eq!(point.value.to_bits(), value.to_bits());
+                let terms = DcTerms {
+                    swept: Some(source.swept(value)?),
+                    ..DcTerms::CLEAN
+                };
+                assert!(c.dc_balanced(0., &point.x, terms)?);
+                bits.extend(point.x.iter().map(|x| x.to_bits()));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn hysteretic_jump_restarts_cold_with_the_accepted_switch_state() -> Result<()> {
+        let build = || {
+            parse_netlist("Vctl ctl 0 0\nI1 0 out 1m\nS1 out 0 ctl 0 2 20 0.5 0.2\nD1 out 0 1p 25m")
+        };
+        let mut cold = build()?;
+        cold.switch_mut(0).on = true;
+        let expected = cold.operating_point(None, Some(("vctl", 0.5)), &Backend::Sparse)?;
+        let run = |workers| -> Result<_> {
+            let c = build()?;
+            c.set_osdi_workers(workers);
+            // The 15.5 V jump takes fifteen 1 V corrections, one half-volt
+            // correction and a final convergence check on the warm path.
+            // Resetting the switch in the deadband would change the branch.
+            let points = c.dc_sweep_values("vctl", &[16., 0.5], &Backend::Sparse)?;
+            assert_eq!(c.dc_stats().iterations, 17);
+            assert_eq!(c.dc_stats().stage, 0);
+            assert!(points[1]
+                .x
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            let cycle = c.dc_sweep_values("vctl", &[16., 0.5, -0., 0., 0.5], &Backend::Sparse)?;
+            assert_eq!(cycle[2].value.to_bits(), (-0_f64).to_bits());
+            assert_eq!(cycle[3].value.to_bits(), 0_f64.to_bits());
+            let out = c.node("out").unwrap().0;
+            assert!(cycle[1].x[out] < 0.003 && cycle[4].x[out] > 0.019);
+            Ok(cycle
+                .into_iter()
+                .flat_map(|p| p.x)
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn smooth_diode_sweeps_reduce_newton_work_on_both_axes() -> Result<()> {
         use crate::{CircuitBuilder, Source, GROUND};
         let run = |workers| -> Result<_> {
@@ -1208,10 +1352,12 @@ mod tests {
                 let two_point = c.dc_stats().iterations;
                 let points = c.dc_sweep(&sweep, &Backend::Auto)?;
                 assert!(c.dc_stats().iterations < two_point);
-                for point in &points {
+                assert_eq!(points.len(), values.len());
+                for (point, value) in points.iter().zip(values) {
+                    assert_eq!(point.value.to_bits(), value.to_bits());
                     let expected = 0.025 * (point.value / 1e-15).ln_1p();
                     assert!((point.x[p.0] - expected).abs() < 1e-12);
-                    bits.push(point.x[p.0].to_bits());
+                    bits.push((point.value.to_bits(), point.x[p.0].to_bits()));
                 }
                 for (inner, outer) in [(&fixed, &sweep), (&sweep, &fixed)] {
                     let nested = c.dc_sweep_nested(inner, outer, &Backend::Auto)?;
@@ -1234,6 +1380,7 @@ mod tests {
             "singular dense matrix pivot",
             "singular sparse pivot at ordered column 0",
             "singular matrix: excessive row-scaled CSC residual",
+            "non-finite linear solution",
             "non-finite CSC residual",
             "non-finite sparse factor entry at ordered column 17",
             "linear solve failed backward error check",
@@ -1377,23 +1524,84 @@ point dc
 
     #[test]
     fn dc_grid_supports_signed_steps_and_exact_decimal_endpoints() {
-        let values = |start, stop, step| {
-            DcSweep {
-                source: "v".into(),
-                start,
-                stop,
-                step,
-            }
-            .values()
-        };
+        let values = |start, stop, step| axis("v", start, stop, step).values();
         assert_eq!(values(0., 0.3, 0.1).unwrap(), [0., 0.1, 0.2, 0.3]);
         assert_eq!(values(1., 0., -0.3).unwrap().len(), 4);
-        assert_eq!(values(3., 3., -1.).unwrap(), [3.]);
+        for step in [-1., 1.] {
+            assert_eq!(values(3., 3., step).unwrap(), [3.]);
+        }
         assert_eq!(values(-1e308, 1e308, 1e308).unwrap(), [-1e308, 0., 1e308]);
-        assert!(values(0., 1., -0.1).is_err());
-        assert!(values(0., 1., 0.).is_err());
-        assert!(values(0., f64::NAN, 1.).is_err());
         assert!(values(1e16, 1e16 + 4., 1.).is_err());
+    }
+
+    fn assert_invalid_dc_grid(c: &Circuit, sweep: DcSweep, reason: &str) {
+        let err = sweep.values().unwrap_err();
+        let context = format!(
+            "source={}, start={:?}, stop={:?}, step={:?}",
+            sweep.source, sweep.start, sweep.stop, sweep.step
+        );
+        assert!(
+            matches!(&err, AmsError::ProtocolViolation(msg)
+                if msg.contains("invalid DC sweep") && msg.contains(reason) && msg.contains(&context)),
+            "{sweep:?}: {err}"
+        );
+        assert_eq!(c.dc_sweep(&sweep, &Backend::Auto).unwrap_err(), err);
+        let valid = axis("v2", 0., 1., 1.);
+        for (inner, outer) in [(&sweep, &valid), (&valid, &sweep)] {
+            assert_eq!(
+                c.dc_sweep_nested(inner, outer, &Backend::Auto).unwrap_err(),
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn dc_rejects_zero_steps_even_at_equal_bounds() -> Result<()> {
+        let c = parse_netlist("V1 x 0 0\nV2 y 0 0")?;
+        for step in [0., -0.] {
+            for stop in [1., 0., -1.] {
+                assert_invalid_dc_grid(&c, axis("V1", 0., stop, step), "step must be nonzero");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_rejects_steps_away_from_stop_in_both_directions() -> Result<()> {
+        let c = parse_netlist("V1 x 0 0\nV2 y 0 0")?;
+        assert_invalid_dc_grid(&c, axis("V1", 0., 1., -0.1), "step must be positive");
+        assert_invalid_dc_grid(&c, axis("V1", 1., 0., 0.1), "step must be negative");
+        Ok(())
+    }
+
+    #[test]
+    fn dc_rejects_nonfinite_start_stop_and_step() -> Result<()> {
+        let c = parse_netlist("V1 x 0 0\nV2 y 0 0")?;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_invalid_dc_grid(&c, axis("V1", bad, 1., 1.), "start must be finite");
+            assert_invalid_dc_grid(&c, axis("V1", 0., bad, 1.), "stop must be finite");
+            assert_invalid_dc_grid(&c, axis("V1", 0., 0., bad), "step must be finite");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_dc_rejects_duplicate_sources_case_insensitively() -> Result<()> {
+        let c = parse_netlist("V1 x 0 0")?;
+        let inner = axis("V1", 0., 1., 1.);
+        for name in ["V1", "v1"] {
+            let outer = axis(name, 1., 0., -1.);
+            let err = c
+                .dc_sweep_nested(&inner, &outer, &Backend::Auto)
+                .unwrap_err();
+            assert!(
+                matches!(&err, AmsError::ProtocolViolation(msg)
+                    if msg.contains("duplicate source") && msg.contains("inner=V1")
+                        && msg.contains(&format!("outer={name}"))),
+                "{err}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

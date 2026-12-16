@@ -308,7 +308,20 @@ fn take_tables(
     Ok(tables)
 }
 
-pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Option<RowAxis>, bool)> {
+pub(super) fn row_analysis(wanted: Option<&str>, epoch: Option<usize>) -> Option<&str> {
+    match wanted {
+        Some("sens") => Some("dc"),
+        Some("pz") => wanted,
+        _ if epoch.is_some() => wanted,
+        _ => crate::cards::Cards::row_analysis(wanted),
+    }
+}
+
+pub(super) fn take(
+    lines: &mut Vec<Line>,
+    wanted: Option<&str>,
+    use_waveform: bool,
+) -> Result<(Option<RowAxis>, bool)> {
     let has_blocks = lines.iter().any(|l| {
         !l.spice
             && l.text.ends_with('{')
@@ -323,12 +336,13 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
     let defs = top_defaults(lines)?;
     let original_len = lines.len();
     let mut tables = take_tables(lines, &defs)?;
+    let sources = super::front::SweepSources::collect(lines)?;
     let mut changed = original_len != lines.len();
     let mut selected = None;
     let mut device = None;
     let mut scope = ScopeDepth::default();
-    let mut iter = std::mem::take(lines).into_iter();
-    while let Some(line) = iter.next() {
+    let mut iter = std::mem::take(lines).into_iter().enumerate();
+    while let Some((index, line)) = iter.next() {
         let Some(header) = header(&line) else {
             scope.top_level(&line);
             lines.push(line);
@@ -339,7 +353,10 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
         let mut p = fields(header)
             .and_then(|w| Params::read(&w))
             .map_err(|e| located(Some(at), e))?;
-        let legacy_dc = p.contains("dev")
+        let source =
+            p.0.get("dev")
+                .is_some_and(|name| sources.contains(index, name));
+        let legacy_dc = source
             && ["values", "dec", "oct", "log"]
                 .iter()
                 .all(|k| !p.contains(k))
@@ -349,7 +366,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
         let mut active = false;
         let mut dc_operating_points = false;
         loop {
-            let mut child = iter
+            let (_, mut child) = iter
                 .next()
                 .ok_or_else(|| format!("{at}: missing closing brace for sweep"))?;
             if !child.spice && child.text == "}" {
@@ -364,7 +381,7 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
                 child.outer = Some(Box::new((header.trim().into(), at.clone())));
             } else {
                 active = true;
-                if name == "dc" && p.contains("dev") && p.contains("values") {
+                if name == "dc" && source && p.contains("values") {
                     // A nested DC scan needs its own history for every outer row.
                     dc_operating_points = fields(&child.text)
                         .and_then(|words| Params::dc_params(&words[2..]))
@@ -406,14 +423,21 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
                     if defs.contains_key(&key) {
                         return Err(format!("duplicate sweep parameter {key}").into());
                     }
-                    device = Some((name, param, key.clone(), at.clone(), dc_operating_points));
+                    device = Some((name, param, key.clone(), at.clone()));
                     key
                 } else {
                     let key = p.raw("param")?.to_ascii_lowercase();
                     design_parameter(&key, &defs)?;
                     key
                 };
-                scalar_axis(&mut p, &key, &defs, at)?
+                let mut axis = scalar_axis(&mut p, &key, &defs, at)?;
+                if let Some((name, param, ..)) = &device {
+                    if source && param.eq_ignore_ascii_case("dc") {
+                        axis.dc_source = Some(name.clone());
+                        axis.dc_operating_points = dc_operating_points;
+                    }
+                }
+                axis
             };
             p.finish()?;
             Ok(axis)
@@ -435,22 +459,31 @@ pub(super) fn take(lines: &mut Vec<Line>, wanted: Option<&str>) -> Result<(Optio
             ));
         }
         // Mixed-language decks can also carry an inner SPICE grid.
-        let mut scope = ScopeDepth::default();
-        let spice = lines
-            .iter()
-            .filter(|l| scope.top_level(l) && l.spice)
-            .map(|l| (l.text.as_str(), Some(&l.origin)));
-        crate::front::GridPlan::read(&defs, spice, Default::default())?.validate_rows(rows)?;
+        inner_grid(lines, &defs, Some(rows), false)?;
     }
-    if let Some((name, param, key, at, dc_operating_points)) = device {
-        let source = bind_device(lines, &name, &param, &key, &at)?;
-        if param.eq_ignore_ascii_case("dc") {
-            let axis = selected.as_mut().unwrap();
-            axis.dc_source = Some(name);
-            axis.dc_operating_points = source && dc_operating_points;
-        }
+    if let Some((name, param, key, at)) = device {
+        bind_device(lines, &name, &param, &key, &at, use_waveform)?;
     }
     Ok((selected, changed))
+}
+
+pub(super) fn inner_grid(
+    lines: &[Line],
+    defs: &BTreeMap<String, String>,
+    rows: Option<&RowAxis>,
+    structural: bool,
+) -> Result<crate::front::StepGrid> {
+    let sources = crate::front::Sources::from_steps(
+        lines.iter().filter(|l| l.spice).map(|l| l.text.as_str()),
+    );
+    let targets = super::sampling::source_steps(lines, &sources)?;
+    let mut scope = ScopeDepth::default();
+    let spice = lines
+        .iter()
+        .filter(|l| scope.top_level(l) && l.spice)
+        .map(|l| (l.text.as_str(), Some(&l.origin)));
+    crate::front::GridPlan::read(defs, spice, Default::default())?
+        .sweep_grid(rows, targets, structural)
 }
 
 fn bind_device(
@@ -459,12 +492,29 @@ fn bind_device(
     param: &str,
     key: &str,
     at: &SourceLine,
-) -> Result<bool> {
+    use_waveform: bool,
+) -> Result<()> {
     let cells = super::front::top_masters(lines)?;
     let mut scope = ScopeDepth::default();
-    let mut found = None;
+    let mut found = false;
     for line in lines {
-        if !scope.top_level(line) || line.spice || !line.text.starts_with(name) {
+        if !scope.top_level(line) {
+            continue;
+        }
+        if line.spice {
+            // List sweeps bind the bias before elaboration, like a SPICE .step.
+            if param.eq_ignore_ascii_case("dc") && split(&line.text).0.eq_ignore_ascii_case(name) {
+                if let Some(text) =
+                    crate::front::Sources::lower_swept_dc(&line.text, key, use_waveform)
+                        .map_err(|e| located(Some(&line.origin), e))?
+                {
+                    line.text = text;
+                    found = true;
+                }
+            }
+            continue;
+        }
+        if !line.text.starts_with(name) {
             continue;
         }
         let words = fields(&line.text).map_err(|e| located(Some(&line.origin), e))?;
@@ -476,10 +526,12 @@ fn bind_device(
         };
         let mut params = Params::read(header.args).map_err(|e| located(Some(&line.origin), e))?;
         params.0.insert(param.to_ascii_lowercase(), key.into());
-        found = Some(matches!(header.master, "vsource" | "isource"));
+        found = true;
         line.text = format!("{} {}", header.grouped(name), params.assignments());
     }
-    found.ok_or_else(|| format!("{at}: unknown sweep device {name}").into())
+    found
+        .then_some(())
+        .ok_or_else(|| format!("{at}: unknown sweep device {name}").into())
 }
 
 #[cfg(test)]
@@ -494,6 +546,34 @@ mod tests {
         assert_eq!(grid[0], 1e300);
         assert!((grid[400] / 1e-100 - 1.).abs() < 1e-12);
         assert_eq!(grid[600], 1e-300);
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_source_case_follows_the_declaration_language() -> Result<()> {
+        let deck = "simulator lang=spectre
+Drive (in 0) vsource dc=1
+simulator lang=spice
+V1 out 0 1
+iBias 0 out 2
+simulator lang=spectre
+s sweep dev=v1 start=0 stop=2 step=1 {
+op1 dc
+}";
+        let mut lines = super::super::input::read(
+            deck,
+            Path::new("mixed.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?
+        .lines;
+        let sources = super::super::front::SweepSources::collect(&lines)?;
+        assert!(sources.contains(0, "IBIAS"));
+        assert!(sources.contains(0, "Drive"));
+        assert!(!sources.contains(0, "drive"));
+        let (axis, _) = take(&mut lines, Some("dc"), false)?;
+        assert!(axis.is_none());
+        assert!(lines.last().unwrap().outer.is_some());
         Ok(())
     }
 
@@ -514,7 +594,7 @@ op1 dc
             &mut Default::default(),
         )?
         .lines;
-        let (axis, _) = take(&mut lines, Some("dc"))?;
+        let (axis, _) = take(&mut lines, Some("dc"), false)?;
         let axis = axis.unwrap();
         assert_eq!(axis.columns, ["bias"]);
         assert_eq!(axis.rows, [[2.], [3.]]);

@@ -1,6 +1,106 @@
-use super::{column, columns, csv_field, Flags, Recording, Window};
-use crate::{number, Result};
+use super::{column, columns, csv_field, post, Flags, JsonNumber, Recording, Window};
+use crate::{expr, number, quoted, Result, JSON_V1_PREFIX};
 use std::{io::Write, ops::Range};
+use zams_cli::numeric::{parse_scale, ParsedScale};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Compact,
+    Csv,
+    Json,
+}
+
+pub(super) struct Options<'a> {
+    probes: Option<&'a String>,
+    format: Format,
+    atol: f64,
+    rtol: f64,
+    level: f64,
+}
+
+pub(super) fn tolerance(flags: &Flags, flag: &str) -> Result<f64> {
+    let Some(raw) = flags.get(flag) else {
+        return Ok(0.);
+    };
+    // The measurement parser checks the entire unit, but permits bare A.
+    // Require the same explicit disambiguation as other SPICE scalars first.
+    let (literal, ..) = parse_scale(raw)
+        .and_then(ParsedScale::unambiguous)
+        .map_err(|reason| format!("{flag} requires a finite number, got {raw:?}: {reason}"))?;
+    let value = expr::measurement_scalar(raw)
+        .map_err(|_| format!("{flag} requires a finite number with a valid suffix, got {raw:?}"))?;
+    // Also reject negative nonzero literals that round to -0 on input.
+    let mantissa = literal.split(['e', 'E']).next().unwrap_or_default();
+    if value < 0.
+        || (mantissa.starts_with('-') && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9')))
+    {
+        return Err(format!("{flag} must be nonnegative, got {raw:?}").into());
+    }
+    Ok(value)
+}
+
+impl<'a> Options<'a> {
+    pub(super) fn parse(flags: &'a Flags) -> Result<Self> {
+        let format = match flags.get("--format").map(String::as_str) {
+            Some("json") => Format::Json,
+            Some("csv") => Format::Csv,
+            _ if flags.contains_key("--cross") => Format::Csv,
+            _ => Format::Compact,
+        };
+        Ok(Self {
+            probes: flags.get("--probe"),
+            format,
+            atol: tolerance(flags, "--atol")?,
+            rtol: tolerance(flags, "--rtol")?,
+            level: flags
+                .get("--cross")
+                .map(|v| number("--cross", v))
+                .transpose()?
+                .unwrap_or(0.),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Crossings {
+    left: u64,
+    right: u64,
+    peak: Option<f64>,
+    unmatched: bool,
+}
+
+impl Crossings {
+    fn observe_run(
+        &mut self,
+        left: &mut Recording,
+        right: &mut Recording,
+        columns: (usize, usize),
+        rows: (Range<u64>, Range<u64>),
+        level: f64,
+    ) -> Result<()> {
+        // Pair only within a run. An insertion or reversed edge makes a
+        // time shift ambiguous, even when the aggregate counts agree.
+        let mut edges = Vec::new();
+        left.crossings(columns.0, rows.0, level, |_, time, rising| {
+            edges.push((time, rising));
+            Ok(())
+        })?;
+        self.left += edges.len() as u64;
+        let mut edges = edges.into_iter();
+        right.crossings(columns.1, rows.1, level, |_, time, rising| {
+            self.right += 1;
+            match edges.next() {
+                Some((t, up)) if up == rising => {
+                    self.peak = Some(self.peak.unwrap_or(0.).max((time - t).abs()));
+                }
+                _ => self.unmatched = true,
+            }
+            Ok(())
+        })?;
+        self.unmatched |= edges.len() != 0;
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Errors {
@@ -11,6 +111,8 @@ struct Errors {
     squares: f64,
     // Once a finite difference overflows, store the peak in half units.
     half: bool,
+    crossings: Crossings,
+    spectral: Option<f64>,
 }
 impl Errors {
     fn observe(&mut self, a: f64, b: f64, time: f64, atol: f64, rtol: f64) {
@@ -58,29 +160,21 @@ pub(super) fn compare(
     right: &mut Recording,
     runs: Range<u64>,
     window: &Window,
-    flags: &Flags,
+    options: Options<'_>,
 ) -> Result<()> {
-    let tolerance = |flag| -> Result<f64> {
-        let v = flags
-            .get(flag)
-            .map(|s| number(flag, s))
-            .transpose()?
-            .unwrap_or(0.);
-        if v < 0. {
-            return Err(format!("{flag} must be nonnegative").into());
-        }
-        Ok(v)
-    };
-    let (atol, rtol) = (tolerance("--atol")?, tolerance("--rtol")?);
+    let Options {
+        probes,
+        format,
+        atol,
+        rtol,
+        level,
+    } = options;
     let times = [left.time_column()?, right.time_column()?];
-    let probes = flags.get("--probe");
     let mut cols = columns(left, probes)?;
     if probes.is_none() {
         if left.labels().len() != right.labels().len()
             || left.labels().iter().zip(right.labels()).any(|(a, b)| {
-                a != b
-                    && super::post::canonical_label(a.clone())
-                        != super::post::canonical_label(b.clone())
+                a != b && post::canonical_label(a.clone()) != post::canonical_label(b.clone())
             })
         {
             return Err("waveform schemas differ (select a common --probe)".into());
@@ -94,7 +188,14 @@ pub(super) fn compare(
         } else {
             column(right, &left.labels()[c])?
         };
-        pairs.push((c, d, Errors::default()));
+        pairs.push((
+            c,
+            d,
+            Errors {
+                spectral: Some(0.),
+                ..Errors::default()
+            },
+        ));
     }
     let mut samples = 0;
     for run in runs {
@@ -139,29 +240,116 @@ pub(super) fn compare(
             }
             offset += n;
         }
+        if format != Format::Compact && count > 0 {
+            for (c, d, errors) in &mut pairs {
+                errors.crossings.observe_run(
+                    left,
+                    right,
+                    (*c, *d),
+                    (a.clone(), b.clone()),
+                    level,
+                )?;
+                if let Some(peak) = errors.spectral {
+                    errors.spectral =
+                        post::spectral_delta(left, a.clone(), *c, right, b.clone(), *d)?
+                            .map(|delta| peak.max(delta));
+                }
+            }
+        }
     }
     if samples == 0 {
         return Err("empty waveform diff window".into());
     }
-    writeln!(out, "probe,samples,mismatches,max_abs,rms,time_s")?;
+    write_report(out, left.labels(), pairs, samples, options)
+}
+
+fn write_report(
+    out: &mut dyn Write,
+    labels: &[String],
+    pairs: Vec<(usize, usize, Errors)>,
+    samples: u64,
+    options: Options<'_>,
+) -> Result<()> {
+    let Options {
+        format,
+        atol,
+        rtol,
+        level,
+        ..
+    } = options;
+    let json = format == Format::Json;
+    if json {
+        write!(
+            out,
+            "{{{JSON_V1_PREFIX}\"atol\":{},\"rtol\":{},\"cross\":{},\"probes\":[",
+            JsonNumber(atol),
+            JsonNumber(rtol),
+            JsonNumber(level)
+        )?;
+    } else {
+        write!(out, "probe,samples,mismatches,max_abs,rms,time_s")?;
+        if format == Format::Csv {
+            write!(
+                out,
+                ",crossings_left,crossings_right,crossing_delta_s,spectral_delta"
+            )?;
+        }
+        writeln!(out)?;
+    }
     let mut mismatch = false;
-    for (c, _, errors) in pairs {
-        mismatch |= errors.outside > 0;
+    for (i, (c, _, errors)) in pairs.into_iter().enumerate() {
+        let label = &labels[c];
+        let outside = errors.outside;
+        mismatch |= outside > 0;
         let rms = if errors.peak == 0. || errors.peak.is_infinite() {
             errors.peak
         } else {
             errors.peak * (errors.squares / samples as f64).sqrt()
         };
         let units = if errors.half { 2. } else { 1. };
-        let rms = rms * units;
-        csv_field(out, &left.labels()[c])?;
-        writeln!(
-            out,
-            ",{samples},{},{},{rms},{}",
-            errors.outside,
-            errors.peak * units,
-            errors.at.map(|v| v.to_string()).unwrap_or_default()
-        )?;
+        let (peak, rms) = (errors.peak * units, rms * units);
+        let crossings = errors.crossings;
+        let shift = crossings.peak.filter(|_| !crossings.unmatched);
+        if json {
+            if i != 0 {
+                write!(out, ",")?;
+            }
+            write!(
+                out,
+                "{{\"probe\":{},\"samples\":{samples},\"mismatches\":{outside},\
+                 \"max_abs\":{},\"rms\":{},\"time_s\":{},\
+                 \"crossings_left\":{},\"crossings_right\":{},\
+                 \"crossing_delta_s\":{},\"spectral_delta\":{}}}",
+                quoted(label),
+                JsonNumber(peak),
+                JsonNumber(rms),
+                JsonNumber::optional(errors.at),
+                crossings.left,
+                crossings.right,
+                JsonNumber::optional(shift),
+                JsonNumber::optional(errors.spectral),
+            )?;
+        } else {
+            csv_field(out, label)?;
+            write!(out, ",{samples},{outside},{peak},{rms},")?;
+            if let Some(at) = errors.at {
+                write!(out, "{at}")?;
+            }
+            if format == Format::Csv {
+                write!(out, ",{},{},", crossings.left, crossings.right)?;
+                if let Some(delta) = shift {
+                    write!(out, "{delta}")?;
+                }
+                write!(out, ",")?;
+                if let Some(delta) = errors.spectral {
+                    write!(out, "{delta}")?;
+                }
+            }
+            writeln!(out)?;
+        }
+    }
+    if json {
+        writeln!(out, "]}}")?;
     }
     out.flush()?;
     if mismatch {

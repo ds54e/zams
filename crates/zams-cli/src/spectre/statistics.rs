@@ -342,9 +342,10 @@ impl Vary {
         multiplier: f64,
         key: DrawKey,
         eval: &mut impl FnMut(&str) -> Result<f64>,
+        defer_cutoff: bool,
         normal: impl FnOnce(f64) -> Result<f64>,
     ) -> Result<f64> {
-        self.sample(nominal, multiplier, key, eval, normal)
+        self.sample(nominal, multiplier, key, eval, defer_cutoff, normal)
             .map_err(|e| located(Some(&self.origin), e))
     }
 
@@ -354,6 +355,7 @@ impl Vary {
         multiplier: f64,
         key: DrawKey,
         eval: &mut impl FnMut(&str) -> Result<f64>,
+        defer_cutoff: bool,
         normal: impl FnOnce(f64) -> Result<f64>,
     ) -> Result<f64> {
         let width = eval(&self.width)?;
@@ -377,7 +379,11 @@ impl Vary {
                 width.mul_add(u, nominal)
             }
             Dist::Gauss | Dist::Lnorm => {
-                let limit = eval(&self.truncate)?;
+                let limit = if defer_cutoff {
+                    f64::INFINITY
+                } else {
+                    eval(&self.truncate)?
+                };
                 if limit == 0. {
                     return Err("zero truncation limit".into());
                 }

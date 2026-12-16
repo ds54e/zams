@@ -6,10 +6,14 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use zams_osdi::OsdiLibrary;
 
 const HELP: &str = "Usage: zams pdk doctor [--format json]
+       zams pdk inspect --osdi FILE [--format csv|json]
        zams pdk install {sg13g2,sky130,bsim4-ecl} [--from DIR]
 
+Inspect loads trusted native libraries and lists their operating-point outputs
+in descriptor order. Repeat --osdi to inspect multiple libraries.
 Install from a trusted offline bundle (default ZAMS_OSDI_DIR). Python 3 stages
 prebuilt OSDI (requires pdk_manifest.json or .osdi.sha256) or builds PSP103
 with pinned OpenVAF-R and Berkeley BSIM4 with a C compiler.
@@ -142,13 +146,37 @@ pub(super) fn bind(
     Ok(())
 }
 
+fn stale_warning(path: &Path, lib: &OsdiLibrary) -> Option<String> {
+    if lib.has_time_independent_stamp()
+        || !lib
+            .model_names()
+            .any(|name| name.eq_ignore_ascii_case("bsim4_ecl"))
+    {
+        return None;
+    }
+    Some(format!(
+        "warning: {} does not export ZAMS_OSDI_TIME_INDEPENDENT_STAMP=1. \
+         Transient optimizations (pure_osdi_transient) may be disabled. \
+         Run `zams pdk install bsim4-ecl` with an updated bundle.",
+        path.display()
+    ))
+}
+
+pub(super) fn warn_if_stale(path: &Path, lib: &OsdiLibrary) {
+    if let Some(warning) = stale_warning(path, lib) {
+        eprintln!("{warning}");
+    }
+}
+
 fn check_descriptor(path: &Path, kit: &str) -> Result<()> {
-    // SAFETY: installing a native model requires the same trust as --osdi.
-    let lib = unsafe { zams_osdi::OsdiLibrary::load(path) }?;
+    let libraries =
+        crate::front::ModelRouter::libraries(&[path.to_owned()], &Default::default(), |_, _| {})?;
+    let lib = &libraries[0];
     let expected = model(kit).1;
     if !lib.model_names().any(|s| s.eq_ignore_ascii_case(expected)) {
         return Err(format!("{}: expected OSDI descriptor {expected}", path.display()).into());
     }
+    warn_if_stale(path, lib);
     Ok(())
 }
 
@@ -402,7 +430,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
         [] => return Err("missing pdk command (see pdk --help)".into()),
-        ["--help" | "-h"] | ["install" | "doctor", "--help" | "-h"] => println!("{HELP}"),
+        ["--help" | "-h"] | ["install" | "doctor" | "inspect", "--help" | "-h"] => {
+            println!("{HELP}")
+        }
+        ["inspect", rest @ ..] => {
+            let flags =
+                crate::parse_flags(rest.iter().map(|s| s.to_string()), &["--osdi", "--format"])?
+                    .ok_or(HELP)?;
+            return crate::analysis::op::inspect(&flags);
+        }
         ["doctor"] => return doctor(false),
         ["doctor", "--format", "json"] => return doctor(true),
         ["install", kit, rest @ ..] if KITS.contains(kit) => {
@@ -416,4 +452,51 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         _ => return Err(HELP.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_bsim4_warning_checks_exported_symbols() -> Result<()> {
+        let dir = Scratch::new()?;
+        let source = dir.0.join("marker.c");
+        let path = dir.0.join("bsim4_ecl.osdi");
+        let warning = |model: &str, marker: &str| -> Result<_> {
+            fs::write(&source, marker)?;
+            let status = Command::new("cc")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["-shared", "-fPIC", "-I../zams-osdi/tests/osdi_mock"])
+                .arg(format!("-DMODEL_NAME=\"{model}\""))
+                .arg("tests/pdk/router_model.c")
+                .arg(&source)
+                .arg("-o")
+                .arg(&path)
+                .status()?;
+            assert!(status.success());
+            let libs = crate::front::ModelRouter::libraries(
+                std::slice::from_ref(&path),
+                &Default::default(),
+                |_, _| {},
+            )?;
+            Ok(stale_warning(&path, &libs[0]))
+        };
+        let message = warning("bsim4_ecl", "")?.unwrap();
+        assert!(message.contains("bsim4_ecl.osdi"));
+        assert!(message.contains("ZAMS_OSDI_TIME_INDEPENDENT_STAMP"));
+        assert!(message.contains("pure_osdi_transient"));
+        assert!(message.contains("zams pdk install bsim4-ecl"));
+        for (suffix, value, stale) in [
+            ("CHARGE", 1, true),
+            ("STAMP", 0, true),
+            ("STAMP", 2, true),
+            ("STAMP", 1, false),
+        ] {
+            let marker = format!("const unsigned ZAMS_OSDI_TIME_INDEPENDENT_{suffix} = {value};");
+            assert_eq!(warning("bsim4_ecl", &marker)?.is_some(), stale, "{marker}");
+        }
+        assert!(warning("PSP103VA", "")?.is_none());
+        Ok(())
+    }
 }

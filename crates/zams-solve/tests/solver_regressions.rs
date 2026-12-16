@@ -567,7 +567,7 @@ fn trbdf2_am_mixer_white_noise_with_a_short_final_step() -> Result<()> {
 fn trbdf2_uniform_noise_keeps_interval_averaging() -> Result<()> {
     use zams_solve::floquet::{ForcedOrbit, NoiseReadout, Shooting};
 
-    let run = |text, h, hz| -> Result<_> {
+    let run = |text, h, max_step, hz, intervals: usize| -> Result<_> {
         let c = spice(text)?;
         let out = c.node("out").unwrap();
         let sim = Simulator::new(
@@ -575,7 +575,7 @@ fn trbdf2_uniform_noise_keeps_interval_averaging() -> Result<()> {
             Config {
                 method: Method::TrBdf2,
                 initial_step: h,
-                max_step: h,
+                max_step,
                 adaptive: false,
                 ..Default::default()
             },
@@ -591,6 +591,12 @@ fn trbdf2_uniform_noise_keeps_interval_averaging() -> Result<()> {
                 rtol: 1e-7,
             },
         )?;
+        let mut previous = 0.;
+        assert_eq!(orbit.samples().count(), intervals + 1);
+        for (time, _) in orbit.samples().skip(1) {
+            assert!(time - previous <= max_step);
+            previous = time;
+        }
         orbit.pnoise_devices(hz, out, NoiseReadout::TimeAverage)
     };
 
@@ -608,17 +614,96 @@ D1 out 0 junction
 .model junction d(is=1p kf=1e-20 af=1)
 .tran 1m 1";
     let actual = [
-        run(divider, 1. / 32., 0.1)?,
-        run(diode, 1e-3, 0.1)?,
-        run(diode, 1e-3, 0.2)?,
+        run(divider, 1. / 32., 1. / 32., 0.1, 32)?,
+        run(diode, 1e-3, 1e-3 + f64::EPSILON, 0.1, 1000)?,
+        run(diode, 1e-3, 1e-3 + f64::EPSILON, 0.2, 1000)?,
+        // Without room for upward rounding the uniform mesh needs one more interval.
+        run(diode, 1e-3, 1e-3, 0.1, 1001)?,
     ];
     assert_eq!(
         actual,
         [
             8.288834744525538e-18,
             2.812688938716819e-19,
-            2.478192381141991e-19
+            2.478192381141991e-19,
+            2.812688938294403e-19,
         ]
     );
     Ok(())
+}
+
+fn pulse_charge_jump(width: usize, height: usize, diode: bool) -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let branch = b.voltage(
+        input,
+        GROUND,
+        Source::Pulse(PulseWaveform {
+            lo: 0.,
+            hi: 1.,
+            delay: 0.,
+            rise: 1e-9,
+            width: 1e-9,
+            fall: 1e-9,
+            period: 5e-9,
+        }),
+    );
+    let nodes: Vec<_> = (0..width * height).map(|_| b.private_node()).collect();
+    for (i, &node) in nodes.iter().enumerate() {
+        if i == 0 {
+            b.capacitor(input, node, 1e-12);
+        } else if i % width != 0 {
+            b.capacitor(nodes[i - 1], node, 1e-12);
+        }
+        b.capacitor(node, GROUND, 1e-9);
+        if i >= width {
+            b.capacitor(nodes[i - width], node, 1e-12);
+        }
+    }
+    if diode {
+        b.diode(nodes[0], GROUND, 1e-14, 0.026);
+    }
+    let c = b.build()?;
+    // At the start of the falling edge the source changes slope, so
+    // the branch current jumps while the precharged nodes retain voltage.
+    let mut old = c.initial();
+    old[input.0] = 1.;
+    for (i, &node) in nodes.iter().enumerate() {
+        old[node.0] = 0.13 / (i + 1) as f64;
+    }
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let x = c.solve_consistent_ic_at_jump(2e-9, &old, &Backend::Auto)?;
+        for &node in &nodes {
+            close(x[node.0], old[node.0], 1e-10);
+        }
+        close(x[input.0], 1., 1e-12);
+        // A 1 pF coupling capacitor feeds at least 1 nF to ground.
+        // The effective capacitance lies between 1000/1001 pF and 1 pF.
+        assert!((0.999e-3..1e-3).contains(&x[branch.0]));
+        if height == 1 {
+            // Reduce the series/shunt ladder from the far end, in pF.
+            let load = (1..width).fold(1000., |c, _| 1000. + c / (1. + c));
+            let leakage = if diode { 1e-14 * 5_f64.exp_m1() } else { 0. };
+            close(x[branch.0], (1e-3 * load - leakage) / (1. + load), 1e-16);
+        }
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn pulse_capacitive_ladders() {
+    for stages in [4, 10, 33, 100] {
+        for diode in [false, true] {
+            pulse_charge_jump(stages, 1, diode)
+                .unwrap_or_else(|e| panic!("{stages} stages, diode={diode}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn pulse_capacitive_grid() -> Result<()> {
+    pulse_charge_jump(4, 4, false)
 }

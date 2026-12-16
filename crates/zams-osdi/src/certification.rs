@@ -1,9 +1,14 @@
-//! Sweep-local certificates contain only the numerical classification. Native storage,
+//! In-memory and optional disk certificates contain only the numerical classification. Native storage,
 //! snapshot owners and caller-declared common-mode symmetries belong to each arena.
 use super::*;
+use crate::library::sha256;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(PartialEq, Eq, Hash)]
 enum NonReal {
@@ -13,7 +18,7 @@ enum NonReal {
 
 #[derive(Default, PartialEq, Eq, Hash)]
 struct Class {
-    library_hash: u64,
+    library_sha256: String,
     descriptor: usize,
     model_param_hash: u64,
     non_real_instance_params: Vec<(u32, Option<Value>, NonReal)>,
@@ -31,9 +36,26 @@ const MAX_CERTIFICATES: usize = 1024;
 
 /// Successful full qualifications shared by deck builders and their worker forks.
 /// At capacity, admitting a new class evicts the oldest certificate.
-#[derive(Default)]
+///
+/// By default, setting `ZAMS_OSDI_CACHE_DIR` to a nonempty path also enables
+/// reuse across processes, including default models in [OsdiLibrary::load].
+/// Use a private, trusted directory. Checksums detect corruption, not forgery.
+/// Disk failures fall back to ordinary qualification.
 pub struct QualificationCache {
     entries: Mutex<Certificates>,
+    directory: Option<PathBuf>,
+}
+
+impl Default for QualificationCache {
+    fn default() -> Self {
+        let directory = std::env::var_os("ZAMS_OSDI_CACHE_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Self {
+            directory,
+            entries: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -60,7 +82,255 @@ thread_local! {
     static WITNESS: RefCell<WitnessScratch> = Default::default();
 }
 
+// Increment when the probes, class equivalence rules or record encoding change.
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x02";
+
+// Fixed-width little-endian integers, length-prefixed sequences, tagged values.
+// No pointer widths, randomized hashers, Debug formatting or decimal rounding.
+#[derive(Default)]
+struct Encoding(Vec<u8>);
+
+impl Encoding {
+    fn count(&mut self, n: usize) {
+        self.0.extend((n as u64).to_le_bytes());
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.count(bytes.len());
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn value(&mut self, value: Option<&Value>) {
+        match value {
+            None => self.0.push(0),
+            Some(Value::Real(bits)) => {
+                self.0.push(1);
+                self.0.extend(bits.to_le_bytes());
+            }
+            Some(Value::Int(i)) => {
+                self.0.push(2);
+                self.0.extend(i.to_le_bytes());
+            }
+            Some(Value::String(s)) => {
+                self.0.push(3);
+                self.bytes(s.as_bytes());
+            }
+        }
+    }
+
+    fn model(&mut self, key: &ModelKey) {
+        self.count(key.descriptor);
+        self.0.extend(key.tnom.to_le_bytes());
+        self.0.extend(key.gmin.to_le_bytes());
+        self.count(key.settings.len());
+        for (id, value) in &key.settings {
+            self.0.extend(id.to_le_bytes());
+            self.value(Some(value));
+        }
+    }
+
+    fn instance(&mut self, class: &Class) {
+        self.0.extend(class.temperature.to_le_bytes());
+        self.count(class.num_connected_terminals);
+        self.count(class.num_states);
+        self.count(class.node_mapping.len());
+        for node in &class.node_mapping {
+            self.0.extend(node.to_le_bytes());
+        }
+        self.bytes(&class.collapse_bits);
+        self.count(class.real_instance_settings.len());
+        for (id, bits) in &class.real_instance_settings {
+            self.0.extend(id.to_le_bytes());
+            self.0.extend(bits.to_le_bytes());
+        }
+        self.count(class.non_real_instance_params.len());
+        for (id, given, resolved) in &class.non_real_instance_params {
+            self.0.extend(id.to_le_bytes());
+            self.value(given.as_ref());
+            match resolved {
+                NonReal::Int(i) => {
+                    self.0.push(1);
+                    self.0.extend(i.to_le_bytes());
+                }
+                NonReal::String(None) => self.0.push(2),
+                NonReal::String(Some(s)) => {
+                    self.0.push(3);
+                    self.bytes(s.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+struct DiskRecord {
+    path: PathBuf,
+    header: Vec<u8>,
+    num_states: usize,
+}
+
+impl DiskRecord {
+    fn new(dir: &Path, arena: &OsdiArena, class: &Class) -> Option<Self> {
+        let lib = &arena.lib;
+        let mut key = Encoding::default();
+        key.0.extend(CERTIFICATION_SCHEMA);
+        key.0.extend(class.library_sha256.as_bytes());
+        key.0.extend(lib.file_hash()?.to_le_bytes());
+        key.0.push(match lib.version() {
+            crate::AbiVersion::V0_3 => 3,
+            crate::AbiVersion::V0_4 => 4,
+            crate::AbiVersion::V0_5 => 5,
+        });
+        key.count(lib.descriptor_stride);
+        let mut header = key.0.clone();
+        let model = arena.model();
+        key.bytes(model.name.as_bytes());
+        key.count(model.inst_bytes);
+        key.count(model.model_bytes);
+        // Recreate the actual canonical card only on a memory miss. The
+        // process-local model_param_hash is deliberately absent on disk.
+        let mut card = ModelKey::default();
+        card.normalize(
+            arena.id,
+            arena.tnom,
+            arena.gmin,
+            &arena.configured_model.settings,
+            &mut Vec::new(),
+        );
+        key.model(&card);
+        key.instance(class);
+        let digest = sha256::digest(&key.0[..]).ok()?;
+        header.extend(digest.as_bytes());
+        Some(Self {
+            path: dir.join(format!("{digest}.qual")),
+            header,
+            num_states: class.num_states,
+        })
+    }
+
+    fn read(&self) -> Option<PurityReport> {
+        // Limit reads even for malformed files. The checksum covers the
+        // expected image, ABI, schema, exact configuration and report.
+        let size = self.header.len() + 7 + 8 + 64;
+        let mut bytes = Vec::with_capacity(size + 1);
+        let meta = self.path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() != size as u64 {
+            return None;
+        }
+        File::open(&self.path)
+            .ok()?
+            .take((size + 1) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() != size || !bytes.starts_with(&self.header) {
+            return None;
+        }
+        let (body, checksum) = bytes.split_at(size - 64);
+        if sha256::digest(body).ok()?.as_bytes() != checksum {
+            return None;
+        }
+        let (flags, bits) = body[self.header.len()..].split_at(7);
+        let max_col_sum = f64::from_le_bytes(bits.try_into().ok()?);
+        if flags.iter().any(|&v| v > 1)
+            || !max_col_sum.is_finite()
+            || max_col_sum.is_sign_negative()
+        {
+            return None;
+        }
+        let flags: [u8; 7] = flags.try_into().ok()?;
+        let [
+            time_independent,
+            repeatable,
+            bias_independent,
+            unlimited_pure,
+            snapshot_replays,
+            limiter_replays,
+            charge_conserved,
+        ] = flags.map(|b| b != 0);
+        if !snapshot_replays || !charge_conserved {
+            return None;
+        }
+        Some(PurityReport {
+            purity: crate::Purity::from_checks(
+                time_independent,
+                repeatable,
+                bias_independent,
+                snapshot_replays,
+                limiter_replays,
+            ),
+            num_states: self.num_states,
+            gauge_slots: Vec::new(),
+            time_independent,
+            repeatable,
+            bias_independent,
+            unlimited_pure,
+            snapshot_replays,
+            limiter_replays,
+            charge_conserved,
+            max_col_sum,
+        })
+    }
+
+    fn publish(mut self, report: &PurityReport, mut temp: TempFile) -> io::Result<()> {
+        self.header.extend(
+            [
+                report.time_independent,
+                report.repeatable,
+                report.bias_independent,
+                report.unlimited_pure,
+                report.snapshot_replays,
+                report.limiter_replays,
+                report.charge_conserved,
+            ]
+            .map(u8::from),
+        );
+        self.header.extend(report.max_col_sum.to_le_bytes());
+        let checksum = sha256::digest(&self.header[..])?;
+        self.header.extend(checksum.as_bytes());
+        temp.file.write_all(&self.header)?;
+        fs::rename(&temp.path, self.path)
+    }
+}
+
+// A successful create also establishes that this process can write here
+// (including on read-only mounts and with ACLs). Never use a read-only hit.
+struct TempFile {
+    file: File,
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn create(dir: &Path) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(dir).ok()?;
+        if dir.metadata().ok()?.permissions().readonly() {
+            return None;
+        }
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".{}-{id}.tmp", std::process::id()));
+        let file = File::create_new(&path).ok()?;
+        Some(Self { file, path })
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl QualificationCache {
+    /// Share successful qualifications in a trusted, writable directory.
+    pub fn with_disk_cache(directory: impl Into<PathBuf>) -> Self {
+        Self {
+            directory: Some(directory.into()),
+            entries: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn disk_enabled(&self) -> bool {
+        self.directory.is_some()
+    }
+
     pub(super) fn certify(&self, arena: &mut OsdiArena) -> Result<Arc<PurityReport>> {
         // Keep the lookup buffers on a hit. Only a newly published certificate
         // takes ownership of them, and each arena still supplies its own values.
@@ -74,26 +344,39 @@ impl QualificationCache {
         let cacheable = arena.qualification_class(class)?;
         // Apply the same transient stamp and replay checks on first use and reuse.
         let max = arena.qualification_witness()?;
-        if cacheable {
-            let hit = self.entries.lock().unwrap().reports.get(&*class).cloned();
-            if let Some(mut report) = hit {
-                // A larger witness maximum belongs to this arena alone.
-                let combined = report.max_col_sum.max(max);
-                if combined.to_bits() != report.max_col_sum.to_bits() {
-                    Arc::make_mut(&mut report).max_col_sum = combined;
-                }
-                return Ok(report);
-            }
+        if cacheable && let Some(hit) = self.entries.lock().unwrap().reports.get(&*class).cloned() {
+            return Ok(Self::with_witness(hit, max));
         }
 
-        // Run native callbacks outside the lock. Concurrent first users may both
-        // qualify, but a failed or partially probed report is never published.
-        let mut report = arena.full_report()?;
-        report.max_col_sum = report.max_col_sum.max(max);
-        report.require_charge_conservation()?;
-        if !report.snapshot_replays {
-            return Err(invalid("OSDI instance cannot replay a snapshot"));
-        }
+        self.qualify_miss(arena, class, cacheable, max)
+    }
+
+    fn qualify_miss(
+        &self,
+        arena: &mut OsdiArena,
+        class: &mut Class,
+        cacheable: bool,
+        max: f64,
+    ) -> Result<Arc<PurityReport>> {
+        // No native callbacks or filesystem operations under the sweep lock.
+        let disk = self
+            .directory
+            .as_deref()
+            .filter(|_| cacheable)
+            .and_then(|dir| Some((DiskRecord::new(dir, arena, class)?, TempFile::create(dir)?)));
+        let report = if let Some(hit) = disk.as_ref().and_then(|(record, _)| record.read()) {
+            hit
+        } else {
+            let report = arena.full_report()?;
+            report.require_charge_conservation()?;
+            if !report.snapshot_replays {
+                return Err(invalid("OSDI instance cannot replay a snapshot"));
+            }
+            if let Some((record, temp)) = disk {
+                let _ = record.publish(&report, temp);
+            }
+            report
+        };
         let report = Arc::new(report);
         if cacheable {
             let mut entries = self.entries.lock().unwrap();
@@ -107,7 +390,17 @@ impl QualificationCache {
                 entries.reports.insert(key, report.clone());
             }
         }
-        Ok(report)
+        Ok(Self::with_witness(report, max))
+    }
+
+    // Both caches own only the full probe. The witness maximum belongs to
+    // this arena, even when it is the first arena to populate the class.
+    fn with_witness(mut report: Arc<PurityReport>, max: f64) -> Arc<PurityReport> {
+        let combined = report.max_col_sum.max(max);
+        if combined.to_bits() != report.max_col_sum.to_bits() {
+            Arc::make_mut(&mut report).max_col_sum = combined;
+        }
+        report
     }
 }
 
@@ -122,16 +415,17 @@ impl OsdiArena {
     fn qualification_class(&mut self, class: &mut Class) -> Result<bool> {
         // No possible nonzero bias, or a non-scalar/unknown discrete input
         // we cannot represent exactly: qualify the individual instance.
-        let Some(library_hash) = self.lib.file_hash() else {
+        let Some(library_sha256) = self.lib.sha256() else {
             return Ok(false);
         };
         if self.active_nodes() == 0 {
             return Ok(false);
         }
-        let lib = self.lib.clone();
-        let m = &lib.models[self.id];
+        class.library_sha256.clear();
+        class.library_sha256.push_str(library_sha256);
         class.non_real_instance_params.clear();
-        for &p in &m.non_real_instance_params {
+        for index in 0..self.model().non_real_instance_params.len() {
+            let p = self.model().non_real_instance_params[index];
             if p.len != 0 {
                 return Ok(false);
             }
@@ -159,6 +453,7 @@ impl OsdiArena {
         // topology nor callback implementations. Share its threshold-offset
         // class only for small mismatch draws on this specific model image.
         // Other descriptors can branch on any real input, even one named DELVTO.
+        let m = self.model();
         let threshold_shift = self
             .lib
             .is_pinned_psp103(&m.name)
@@ -177,7 +472,6 @@ impl OsdiArena {
                 Value::Real(bits) => Some((s.param.id, bits)),
                 _ => None,
             }));
-        class.library_hash = library_hash;
         class.descriptor = self.id;
         class.model_param_hash = self.configured_model.param_hash;
         class.num_connected_terminals = self.scatter.terminals.len();
@@ -257,5 +551,215 @@ impl OsdiArena {
             self.state_values(),
             self.storage.values(self.prev_solve()),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::setup_tests::load_mos4;
+    use crate::mock;
+
+    fn fixture() -> PathBuf {
+        let dir = mock::build_dir();
+        mock::gcc(&dir, "mock_mos4.c", "mos4", &[], true);
+        dir
+    }
+
+    // Every call starts with a fresh memory cache and fresh native storage.
+    fn build(lib: &Arc<OsdiLibrary>, dir: &Path, width: f64, reverse: bool) -> OsdiArena {
+        let mut b = lib.instance("mos4").unwrap();
+        let mut inputs = [("w", width), ("l", 1e-6)];
+        if reverse {
+            b.set_real_param(ParamScope::Model, "w", 42.).unwrap();
+            inputs.reverse();
+        }
+        for (name, value) in inputs {
+            b.set_real_param(ParamScope::Model, name, value).unwrap();
+        }
+        b.setup_cached(
+            300.,
+            &[0, 1, GROUND, GROUND],
+            2,
+            300.15,
+            1e-12,
+            &QualificationCache::with_disk_cache(dir),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn verified_hit_uses_one_eval_and_canonical_model_inputs() {
+        let dir = fixture();
+        let lib = load_mos4(&dir);
+        let cache = dir.join("cache");
+        let mut cold = build(&lib, &cache, 1e-6, false);
+        let mut warm = build(&lib, &cache, 1e-6, true);
+        assert!(cold.last_issued_epoch > 1);
+        assert_eq!(warm.last_issued_epoch, 1);
+        assert_eq!(cold.purity_report(), warm.purity_report());
+        let stamp = |arena: &mut OsdiArena| {
+            mock::fingerprint(
+                arena
+                    .eval(&[0.8, 0.9], 1e-9, ANALYSIS_TRAN | ENABLE_LIM)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(stamp(&mut cold), stamp(&mut warm));
+        assert!(build(&lib, &cache, 1e-6_f64.next_up(), false).last_issued_epoch > 1);
+    }
+
+    #[test]
+    fn first_witness_maximum_stays_out_of_both_caches() {
+        let dir = fixture();
+        let lib = load_mos4(&dir);
+        let cache_dir = dir.join("cache");
+        let cache = QualificationCache::with_disk_cache(&cache_dir);
+        let pins = &[0, 1, GROUND, GROUND];
+        let mut arena = lib.instance("mos4").unwrap().setup(300., pins, 2).unwrap();
+        let raw = arena.purity_report().max_col_sum;
+        let mut class = Class::default();
+        assert!(arena.qualification_class(&mut class).unwrap());
+        // Model the first member of a shared class with a larger witness.
+        let large = raw.next_up();
+        let first = cache
+            .qualify_miss(&mut arena, &mut class, true, large)
+            .unwrap();
+        assert_eq!(first.max_col_sum.to_bits(), large.to_bits());
+        for cache in [&cache, &QualificationCache::with_disk_cache(cache_dir)] {
+            let next = lib
+                .instance("mos4")
+                .unwrap()
+                .setup_cached(300., pins, 2, 300.15, 1e-12, cache)
+                .unwrap();
+            assert_eq!(next.last_issued_epoch, 1);
+            assert_eq!(next.purity_report().max_col_sum.to_bits(), raw.to_bits());
+        }
+    }
+
+    #[test]
+    fn loader_seeds_and_reuses_default_model_certificate() {
+        // Configure the environment before process start, isolated from all
+        // other unit tests. Rebuild the same fixture in each fresh process.
+        const CHILD: &str = "ZAMS_TEST_DEFAULT_QUALIFICATION";
+        if std::env::var_os(CHILD).is_some() {
+            let lib = load_mos4(&fixture());
+            let arena = lib
+                .instance("mos4")
+                .unwrap()
+                .setup_cached(
+                    300.15,
+                    &[0, 1, 2, 3],
+                    4,
+                    300.15,
+                    1e-12,
+                    &QualificationCache::default(),
+                )
+                .unwrap();
+            assert_eq!(arena.last_issued_epoch, 1);
+            return;
+        }
+        let cache = mock::build_dir();
+        let run = || {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("ZAMS_OSDI_CACHE_DIR", &cache)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let paths = fs::read_dir(&cache)
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(paths.len(), 1);
+            paths[0].metadata().unwrap().modified().unwrap()
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn concurrent_loads_share_one_live_image_and_replacement_invalidates_disk() {
+        let dir = fixture();
+        let path = dir.join("mos4.osdi");
+        let before = OsdiLibrary::file_sha256(&path).unwrap();
+        let cache = dir.join("cache");
+        let libs = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..20).map(|_| scope.spawn(|| load_mos4(&dir))).collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let lib = &libs[0];
+        assert!(libs.iter().all(|other| Arc::ptr_eq(lib, other)));
+        assert!(Arc::ptr_eq(lib, &load_mos4(&dir.join("."))));
+        assert_eq!(lib.sha256(), Some(before.as_str()));
+        assert!(build(lib, &cache, 1e-6, false).last_issued_epoch > 1);
+        // An atomic rebuild can change the inode without changing any bytes.
+        let rebuilt = dir.join("rebuilt.osdi");
+        fs::copy(&path, &rebuilt).unwrap();
+        fs::rename(&rebuilt, &path).unwrap();
+        assert!(Arc::ptr_eq(lib, &load_mos4(&dir)));
+        let weak = Arc::downgrade(lib);
+        drop(libs);
+        assert!(weak.upgrade().is_none());
+        // Keep the ABI and card identical, change only the image bytes.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(0);
+        fs::write(&path, bytes).unwrap();
+        let new = load_mos4(&dir);
+        assert_ne!(new.sha256(), Some(before.as_str()));
+        assert!(build(&new, &cache, 1e-6, false).last_issued_epoch > 1);
+        assert_eq!(build(&new, &cache, 1e-6, false).last_issued_epoch, 1);
+        assert_eq!(fs::read_dir(cache).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn invalid_records_are_requalified_and_atomically_replaced() {
+        let dir = fixture();
+        let lib = load_mos4(&dir);
+        let cache = dir.join("cache");
+        let evals = || build(&lib, &cache, 1e-6, false).last_issued_epoch;
+        let full = evals();
+        assert!(full > 1);
+        let path = fs::read_dir(&cache)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let valid = fs::read(&path).unwrap();
+        assert!(
+            valid
+                .windows(8)
+                .any(|w| w == lib.file_hash().unwrap().to_le_bytes())
+        );
+        let mut corrupt = valid.clone();
+        let payload = corrupt.len() - 65;
+        corrupt[payload] ^= 1;
+        let mut stale = valid.clone();
+        stale[CERTIFICATION_SCHEMA.len() - 1] ^= 1;
+        let end = stale.len() - 64;
+        let checksum = sha256::digest(&stale[..end]).unwrap();
+        stale[end..].copy_from_slice(checksum.as_bytes());
+        for bad in [
+            corrupt,
+            stale,
+            valid[..10].to_vec(),
+            [valid.as_slice(), b"!"].concat(),
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(evals(), full);
+            assert_eq!(fs::read(&path).unwrap(), valid);
+            assert_eq!(evals(), 1);
+        }
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+        let original = cache.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&cache, readonly).unwrap();
+        let fallback = evals();
+        fs::set_permissions(cache, original).unwrap();
+        assert_eq!(fallback, full);
     }
 }

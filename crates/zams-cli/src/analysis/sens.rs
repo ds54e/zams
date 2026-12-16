@@ -1,4 +1,4 @@
-use super::{circuit, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
+use super::{circuit, hb, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
 use zams_solve::{SensOutput, GROUND};
 
 pub(super) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
@@ -11,12 +11,18 @@ pub(super) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
     label.to_owned()
 }
 
-pub(super) fn run(deck: &LoadedDeck, flags: &Flags, table: &mut Table) -> Result<()> {
+pub(super) fn run(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut Table,
+    workers: usize,
+) -> Result<()> {
     let ac = deck.sens.as_ref().and_then(|s| s.sweep).is_some() || lti::sweep_override(flags);
     let grid = ac
         .then(|| lti::prepare_sweep(deck, "sens", flags))
         .transpose()?;
     let c = circuit(deck)?;
+    c.set_osdi_workers(workers);
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     let card = deck.sens.as_ref();
     let output = if let Some(expr) = flags.get("--probe") {
@@ -44,32 +50,21 @@ pub(super) fn run(deck: &LoadedDeck, flags: &Flags, table: &mut Table) -> Result
         &["parameter", "value", "derivative"]
     };
     table.columns(cols.iter().map(|s| s.to_string()))?;
-    let json = table.json;
-    let number = |x: f64| {
-        if json && !x.is_finite() {
-            "null".into()
-        } else {
-            x.to_string()
-        }
-    };
+    let parameters: Vec<_> = result
+        .parameters
+        .iter()
+        .map(|(name, value)| (hb::quoted(&parameter_label(deck, name), table.json), *value))
+        .collect();
     for point in result.points {
-        for ((name, value), d) in result.parameters.iter().zip(point.derivatives) {
-            let label = parameter_label(deck, name);
-            let name = if json {
-                crate::quoted(&label)
+        let hz = point
+            .frequency_hz
+            .map(|hz| table.screening_fields([Some(hz)]));
+        let rows = parameters.iter().zip(point.derivatives);
+        for ((name, value), d) in table.contributors(rows, |(_, d)| d.abs()) {
+            if let Some(hz) = &hz {
+                table.screening_row(format_args!("{hz},{name}"), [*value, d.re, d.im].map(Some));
             } else {
-                format!("\"{}\"", label.replace('"', "\"\""))
-            };
-            let value = number(*value);
-            let real = number(d.re);
-            if let Some(hz) = point.frequency_hz {
-                table.row(&format!(
-                    "{},{name},{value},{real},{}",
-                    number(hz),
-                    number(d.im)
-                ));
-            } else {
-                table.row(&format!("{name},{value},{real}"));
+                table.screening_row(format_args!("{name}"), [*value, d.re].map(Some));
             }
         }
     }
@@ -100,7 +95,7 @@ R1 out 0 1
         .numeric
         .push(("roff".into(), f64::INFINITY));
     let mut table = Table::for_flags(&flags)?;
-    run(&deck, &flags, &mut table)?;
+    run(&deck, &flags, &mut table, 1)?;
     let mut output = Vec::new();
     table.write(&mut output)?;
     assert_eq!(

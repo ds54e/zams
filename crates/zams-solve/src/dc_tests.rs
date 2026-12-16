@@ -74,6 +74,103 @@ fn trace_dc(c: &Circuit, workers: usize, backend: &Backend) -> Result<Vec<Vec<u6
     Ok(trace)
 }
 
+#[test]
+fn profiling_dc_snapshots_are_per_solve_and_sessions_accumulate() -> Result<()> {
+    use crate::profiling::{Counters, StageTimings};
+
+    // Use enough independent rows to accumulate even the shortest phases
+    // across multiple ticks of a 100 ns clock.
+    const ROWS: u64 = 32;
+    let mut b = CircuitBuilder::new();
+    for _ in 0..ROWS {
+        let p = b.private_node();
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |x| (x - 0.5, 1.),
+        }));
+    }
+    let c = b.build()?;
+    let mut timings = StageTimings::default();
+    let mut expected = Counters::default();
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        let reference = c
+            .dc(0., &Backend::Sparse)?
+            .into_iter()
+            .map(f64::to_bits)
+            .collect::<Vec<_>>();
+        assert_eq!(c.dc_stats().counters, Counters::default());
+        timings.measure(|| -> Result<()> {
+            for _ in 0..2 {
+                let x = c.dc(0., &Backend::Sparse)?;
+                assert_eq!(
+                    x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                    reference
+                );
+                let work = c.dc_stats().counters;
+                // One initial SCC sample and a trial per row.
+                assert_eq!(work.scc_evals, ROWS + 1);
+                assert!(work.eval_ns > 0 && work.scatter_ns > 0);
+                assert!(work.lu_factor_ns > 0 && work.lu_solve_ns > 0);
+                assert!(work.residual_check_ns > 0);
+                expected.scc_evals += work.scc_evals;
+                expected.eval_ns += work.eval_ns;
+                expected.scatter_ns += work.scatter_ns;
+                expected.lu_factor_ns += work.lu_factor_ns;
+                expected.lu_solve_ns += work.lu_solve_ns;
+                expected.residual_check_ns += work.residual_check_ns;
+            }
+            Ok(())
+        })?;
+        assert_eq!(timings.counters, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn profiling_preserves_every_parallel_newton_iterate() -> Result<()> {
+    let load = |b: &mut CircuitBuilder, out| {
+        b.mos1(Mos1::new(crate::MosType::Nmos, out, out, GROUND, GROUND));
+    };
+    let reference = dc_trajectory(1, load)?;
+    for workers in [1, 20] {
+        let mut timings = crate::profiling::StageTimings::default();
+        let trace = timings.measure(|| dc_trajectory(workers, load))?;
+        assert_eq!(trace, reference);
+        assert!(timings.counters.eval_ns > 0);
+        assert!(timings.counters.lu_solve_ns > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn profiling_counts_chords_and_watchdog_rejections_without_changing_bits() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        // The full Newton step overshoots, and the first half step is exact.
+        let dc = one_port(|x| (x + 4. * x.powi(3) - 1., 1. + 12. * x * x))?;
+        dc.set_osdi_workers(workers);
+        let root = dc.dc(0., &Backend::Sparse)?;
+        // The quadratic contracts fast enough to reuse both fresh tangents
+        // (Newton iterations zero and two), once each.
+        let tran = one_port(|x| (x + x * x, 1. + 2. * x))?;
+        tran.set_osdi_workers(workers);
+        let (x, _) = tran.stage(1., &[-0.], 1., &[0.001], &Backend::Sparse)?;
+        Ok(([root[0].to_bits(), x[0].to_bits()], dc.dc_stats().counters))
+    };
+    let reference = run(1)?.0;
+    let mut timings = crate::profiling::StageTimings::default();
+    for (i, workers) in [1, 20].into_iter().enumerate() {
+        assert_eq!(run(workers)?.0, reference);
+        let (bits, dc) = timings.measure(|| run(workers))?;
+        assert_eq!(bits, reference);
+        assert_eq!(dc.watchdog_backtracks, 1);
+        assert_eq!(dc.chord_hits, 0);
+        assert_eq!(timings.counters.watchdog_backtracks, i as u64 + 1);
+        assert_eq!(timings.counters.chord_hits, 2 * (i as u64 + 1));
+    }
+    Ok(())
+}
+
 fn check_dense_dc_pivots(load: fn(&mut CircuitBuilder, Node)) -> Result<()> {
     use crate::linear::DENSE_FACTORS;
 
@@ -1016,6 +1113,55 @@ fn probe_builder() -> Result<CircuitBuilder> {
     let mut b = CircuitBuilder::new();
     unsafe { b.load_osdi_library(control_probe::library(false))? };
     Ok(b)
+}
+
+#[test]
+fn simultaneous_osdi_failures_select_the_lowest_device_index() -> Result<()> {
+    for fatal_first in [true, false] {
+        let mut b = probe_builder()?;
+        let first = b.private_node();
+        let second = b.private_node();
+        let other = b.private_node();
+        // Devices 0 and 16 start separate evaluation jobs in the same scatter batch.
+        for i in 0..320 {
+            let (pin, size) = match i {
+                0 => (first, if fatal_first { -2. } else { -4. }),
+                16 => (second, if fatal_first { -4. } else { -2. }),
+                _ => (other, 1.),
+            };
+            b.add_osdi_instance(
+                "control_probe",
+                &[],
+                &[],
+                &[("size".into(), size)],
+                &[pin, GROUND],
+                27.,
+            )?;
+        }
+        let c = b.build()?;
+        let mut x = c.initial();
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let mut run = |workers, a, b| {
+            n.set_workers(workers);
+            x[first.0] = a;
+            x[second.0] = b;
+            n.eval(0., &x, DC_MODE, c.core.gmin, true)
+        };
+        let early = run(1, -1., 0.).unwrap_err();
+        let late = run(1, 0., -1.).unwrap_err();
+        assert_eq!(is_fatal_osdi_error(&early), fatal_first);
+        assert_eq!(is_fatal_osdi_error(&late), !fatal_first);
+        assert!(if fatal_first { &late } else { &early }
+            .to_string()
+            .contains("bound_step"));
+        assert_eq!(run(1, -1., -1.).unwrap_err(), early);
+        for _ in 0..32 {
+            assert_eq!(run(20, -1., -1.).unwrap_err(), early);
+        }
+        run(20, 0., 0.)?;
+    }
+    Ok(())
 }
 
 fn probe_bank_dc(rows: usize, blocks: usize) -> Result<u64> {
@@ -2682,5 +2828,220 @@ fn nodeset_selects_alternating_cmos_latches_without_reseeding_warm_solves() -> R
             .collect::<Vec<_>>();
         assert_eq!(bits.get_or_insert_with(|| actual.clone()), &actual);
     }
+    Ok(())
+}
+
+#[test]
+fn smooth_warm_sweep_uses_one_unlimited_native_check() -> Result<()> {
+    let mut b = probe_builder()?;
+    let p = b.node("out");
+    b.add_osdi_instance(
+        "control_probe",
+        &[],
+        &[],
+        &[("size".into(), 1.)],
+        &[p, GROUND],
+        27.,
+    )?;
+    b.diode(p, GROUND, 1e-15, 0.025);
+    b.named_current("bias", GROUND, p, Source::Dc(0.), Default::default())?;
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        let mut c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        let start = c.operating_point(None, Some(("bias", 0.6e-3)), &Backend::Sparse)?;
+        let before = c.newton_timing();
+        let target = 0.601e-3;
+        let x = c.operating_point_at_with_prev_bias(
+            0.,
+            Some(&start),
+            Some(("bias", target)),
+            Some(0.6e-3),
+            &Backend::Sparse,
+        )?;
+        let after = c.newton_timing();
+        let stats = c.dc_stats();
+        assert_eq!(stats.stage, 0);
+        assert!((1..=20).contains(&stats.iterations));
+        assert_eq!(after.osdi_residual_evals - before.osdi_residual_evals, 1);
+        let terms = DcTerms {
+            swept: Some(c.sweep_source("bias")?.swept(target)?),
+            ..DcTerms::CLEAN
+        };
+        assert!(c.dc_balanced(0., &x, terms)?);
+        let cold = c.operating_point(None, Some(("bias", target)), &Backend::Sparse)?;
+        assert!((x[p.0] - cold[p.0]).abs() <= 1e-9);
+        Ok(x[p.0].to_bits())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn warm_sweep_bisects_a_step_across_a_resistance_knee_before_cold_init() -> Result<()> {
+    // The full step cycles between 1 and 0.25 V. The table's slope
+    // changes abruptly at 0.5 V, which the subdivided path reaches exactly.
+    let mut b = CircuitBuilder::new();
+    let p = b.node("out");
+    b.device(Box::new(crate::TabulatedPassive::resistor(
+        [p, GROUND],
+        300.,
+        &[0.5, 0.75],
+        &[300.],
+        &[1., 0.25],
+    )?));
+    b.named_current_scaled("bias", GROUND, p, Source::Dc(0.), Default::default(), 2.)?;
+    let mut c = b.build()?;
+    assert!(c.can_predict_dc());
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        let points = c.dc_sweep_values("bias", &[-0.5, 0.5], &Backend::Auto)?;
+        let stats = c.dc_stats();
+        assert_eq!(stats.steps.sources, 4);
+        assert_eq!(stats.stage, 2);
+        assert!(stats.portfolio_index.is_none());
+        assert_eq!(points[1].x[p.0].to_bits(), 0.625_f64.to_bits());
+
+        // A larger jump cycles even on the fourth substep. The standard
+        // watchdog must resume from -7 V, not the last trial or cold zero.
+        let start = c.operating_point(None, Some(("bias", -3.5)), &Backend::Auto)?;
+        c.workspace.lock().unwrap().newton_scratch.dc_trace = Some(Vec::new());
+        let x = c.operating_point_at_with_prev_bias(
+            0.,
+            Some(&start),
+            Some(("bias", 0.5)),
+            Some(-3.5),
+            &Backend::Auto,
+        )?;
+        let trace = c
+            .workspace
+            .lock()
+            .unwrap()
+            .newton_scratch
+            .dc_trace
+            .take()
+            .unwrap();
+        // Two 20-iteration cycles separated by three two-iteration solves.
+        for step in [0, 20, 20 + 6 + 20] {
+            assert_eq!(trace[step][p.0], (-7_f64).to_bits());
+        }
+        assert_eq!(c.dc_stats().stage, 0);
+        assert_eq!(x[p.0].to_bits(), points[1].x[p.0].to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn warm_sweep_bounds_later_tangents_before_a_turning_point() -> Result<()> {
+    // This continuous PWL one-port has stable zero-current roots at 2 and
+    // 3.5 V. From 0 V the first bounded step reaches 1 V, where the tangent
+    // still points to 3.5 V, past the current maximum at 2.25 V.
+    let mut b = CircuitBuilder::new();
+    let p = b.node("p");
+    b.device(Box::new(Polynomial {
+        node: [p],
+        law: |v| {
+            if v < 1.5 {
+                (v - 3.5, 1.)
+            } else if v < 2.25 {
+                (4. * (v - 2.), 4.)
+            } else if v < 3. {
+                (1. - 2. * (v - 2.25), -2.)
+            } else {
+                (v - 3.5, 1.)
+            }
+        },
+    }));
+    b.named_current("drive", GROUND, p, Source::Dc(0.), Default::default())?;
+    let c = b.build()?;
+    assert!(!c.can_predict_dc());
+    // Drive past the maximum and return to zero on the upper branch.
+    let values = [-3.5, -0., 4., 0.];
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        let points = c.dc_sweep_values("drive", &values, &Backend::Sparse)?;
+        for ((point, bias), voltage) in points.iter().zip(values).zip([0., 2., 7.5, 3.5]) {
+            assert_eq!(point.value.to_bits(), bias.to_bits());
+            assert_eq!(point.x[p.0].to_bits(), f64::to_bits(voltage));
+        }
+
+        // From -18.5 V the direct pass runs out of its 20 iterations.
+        // The last quarter-step again needs the bound after iteration zero.
+        let points = c.dc_sweep_values("drive", &[-22., -0.], &Backend::Sparse)?;
+        assert_eq!(c.dc_stats().steps.sources, 4);
+        assert_eq!(points[1].value.to_bits(), (-0_f64).to_bits());
+        assert_eq!(points[1].x[p.0].to_bits(), 2_f64.to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn hysteretic_latch_sweep_tracks_both_branches_bit_exactly() -> Result<()> {
+    // Regenerative feedback between the two knees gives two stable
+    // equilibria at zero input. The nodeset favors only the low one.
+    let mut b = CircuitBuilder::new();
+    let q = b.node("q");
+    b.nodeset("q", -1.);
+    b.device(Box::new(Polynomial {
+        node: [q],
+        law: |v| {
+            if v < -0.5 {
+                (v + 1., 1.)
+            } else if v > 0.5 {
+                (v - 1., 1.)
+            } else {
+                (-v, -1.)
+            }
+        },
+    }));
+    b.named_current("drive", GROUND, q, Source::Dc(0.), Default::default())?;
+    let c = b.build()?;
+    assert!(!c.can_predict_dc());
+    let values = [-2., -0., 0.25, 2., 0., -0., -0.25, -2., 0.];
+    let expected = [-3., -1., -0.75, 3., 1., 1., 0.75, -3., -1.];
+    for workers in [1, 20] {
+        c.set_osdi_workers(workers);
+        let points = c.dc_sweep_values("drive", &values, &Backend::Sparse)?;
+        for ((point, bias), voltage) in points.iter().zip(values).zip(expected) {
+            assert_eq!(point.value.to_bits(), bias.to_bits());
+            assert_eq!(point.x[q.0].to_bits(), f64::to_bits(voltage));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_warm_sweep_restores_the_native_entry_image() -> Result<()> {
+    let mut b = probe_builder()?;
+    let p = b.node("p");
+    // Beyond 1 V this probe adds 10 mA. No root exists in the gap,
+    // even though the first three subdivision points are reachable.
+    b.add_osdi_instance(
+        "control_probe",
+        &[],
+        &[],
+        &[("size".into(), -1.)],
+        &[p, GROUND],
+        27.,
+    )?;
+    b.named_current("bias", GROUND, p, Source::Dc(0.), Default::default())?;
+    let mut c = b.build()?;
+    let guess = c.operating_point(None, Some(("bias", -0.)), &Backend::Auto)?;
+    let terms = DcTerms {
+        swept: Some(c.sweep_source("bias")?.swept(1.2e-3)?),
+        ..DcTerms::CLEAN
+    };
+    let stop = AtomicBool::new(false);
+    let entry = c.sweep_snapshot().unwrap();
+    let path = DcSearch::with_history(&c, 0., &Backend::Auto, terms, &stop, Some(entry.clone()));
+    assert!(path.sweep_newton(&guess, Some(-0.))?.is_none());
+    let after = c.sweep_snapshot().unwrap();
+    assert_eq!(after[0].1.epoch(), entry[0].1.epoch());
+    let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(after[0].1.prev_solve()), bits(entry[0].1.prev_solve()));
+    assert_eq!(
+        bits(after[0].1.state_values()),
+        bits(entry[0].1.state_values())
+    );
     Ok(())
 }

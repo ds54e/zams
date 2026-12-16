@@ -6,7 +6,7 @@ use crate::{error, voltage, DenseStep, Method, Node, Quadratic, Result, Simulato
 pub struct SoaPeak {
     pub time: f64,
     pub value: f64,
-    /// False when explicit forcing could have unresolved peaks between samples.
+    /// False when forcing or a nonlinear response could hide peaks between samples.
     pub time_resolved: bool,
 }
 
@@ -80,7 +80,12 @@ impl Simulator {
             self.advance(stop)?;
             return Ok(Vec::new());
         }
-        let time_resolved = stop == self.time || !self.circuit.has_opaque_time_law();
+        // A memoryless nonlinearity can turn even a linear ramp into an
+        // arbitrarily narrow peak. Refinement can prove an excess, but
+        // missing one on both meshes cannot certify a safe upper bound.
+        let time_resolved = stop == self.time
+            || !(self.circuit.has_opaque_time_law()
+                || self.circuit.has_driven_memoryless_nonlinearity(self.time));
         let mut monitors = Vec::with_capacity(probes.len());
         for &(p, n) in probes {
             let stress = Stress(p, n);

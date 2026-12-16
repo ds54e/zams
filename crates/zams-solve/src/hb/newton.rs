@@ -72,7 +72,7 @@ impl HbNewtonDiagnostic {
 
 // Keep reduction order independent of phase partitioning. hypot avoids
 // overflow from squaring a large but representable junction residual.
-fn norm(v: &[f64]) -> f64 {
+pub(super) fn norm(v: &[f64]) -> f64 {
     v.iter().fold(0_f64, |r, &a| r.hypot(a))
 }
 
@@ -184,7 +184,7 @@ impl NewtonGuard {
         &mut self,
         x: &[Vec<Z>],
         dx: &[Vec<Z>],
-        mut residual: impl FnMut(&[Vec<Z>]) -> Result<Vec<f64>>,
+        mut residual_norm: impl FnMut(&[Vec<Z>]) -> Result<f64>,
     ) -> Result<Spectrum> {
         use HbNewtonFailure::*;
         if dx.iter().flatten().any(|z| !z.is_finite()) {
@@ -209,8 +209,8 @@ impl NewtonGuard {
             if trial.iter().flatten().any(|z| !z.is_finite()) {
                 continue;
             }
-            let after = match residual(&trial) {
-                Ok(r) => norm(&r),
+            let after = match residual_norm(&trial) {
+                Ok(norm) => norm,
                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                 Err(e) if halving == MAX_HALVINGS => {
                     return Err(error(format!("{}: {e}", self.message(LineSearch))));
@@ -318,9 +318,9 @@ mod tests {
             trials.push(t[0][0].re);
             match trials.len() {
                 1 => Err(error("trial outside device domain")),
-                2 => Ok(vec![f64::NAN]),
-                3 => Ok(vec![5. - 1e-14]),
-                _ => Ok(vec![4.]),
+                2 => Ok(f64::NAN),
+                3 => Ok(5. - 1e-14),
+                _ => Ok(4.),
             }
         })?;
         assert_eq!(trials, [-7., -3., -1., 0.]);
@@ -343,7 +343,7 @@ mod tests {
             let before = 2_f64.powi(i as i32);
             guard.begin(&[before])?;
             let ratio = if i == STALL_WINDOW - 1 { 0.5 } else { 0.9998 };
-            guard.backtrack(&scalar(2.), &scalar(1.), |_| Ok(vec![before * ratio]))?;
+            guard.backtrack(&scalar(2.), &scalar(1.), |_| Ok(before * ratio))?;
         }
         let err = guard.begin(&[1.]).unwrap_err();
         let d = HbNewtonDiagnostic::from_error(&err).unwrap();
@@ -361,9 +361,7 @@ mod tests {
         let mut x = scalar(1.);
         for _ in 0..MAX_STEPS {
             guard.begin(&[x[0][0].re])?;
-            x = guard.backtrack(&x, &scalar(x[0][0].re * 0.5), |trial| {
-                Ok(vec![trial[0][0].re])
-            })?;
+            x = guard.backtrack(&x, &scalar(x[0][0].re * 0.5), |trial| Ok(trial[0][0].re))?;
         }
         let err = guard.begin(&[x[0][0].re]).unwrap_err();
         let d = HbNewtonDiagnostic::from_error(&err).unwrap();

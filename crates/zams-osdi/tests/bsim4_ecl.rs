@@ -38,13 +38,45 @@ fn measurements(lib: &Arc<OsdiLibrary>, gate: f64) -> Result<Vec<u64>> {
     Ok(values.into_iter().map(f64::to_bits).collect())
 }
 
-#[test]
-fn bsim4_ecl_dc_ac_tran_noise_1t_20t_zero_ulp() -> Result<()> {
+fn load_berkeley() -> Result<Option<Arc<OsdiLibrary>>> {
     let Some(path) = berkeley::library() else {
-        return Ok(());
+        return Ok(None);
     };
     // SAFETY: built from the digest-checked sources with the local wrapper.
     let lib = unsafe { OsdiLibrary::load(path)? };
+    Ok(Some(lib))
+}
+
+#[test]
+fn grounded_drain_qualifies_both_mos_polarities() -> Result<()> {
+    use zams_osdi::abi::GROUND;
+    let Some(lib) = load_berkeley()? else {
+        return Ok(());
+    };
+    // Exercise grounded, source-tied and independent bulk terminals.
+    for sign in [1, -1] {
+        for body in [GROUND, 1, 2] {
+            for temperature in [233.15, 300.15, 398.15] {
+                for w in [0.5e-6, 1e-6, 2e-6, 5e-6, 10e-6] {
+                    for l in [0.18e-6, 0.5e-6, 1e-6] {
+                        let mut card = lib.instance("bsim4_ecl")?;
+                        card.set_int_param(Model, "type", sign)?;
+                        card.set_real_param(zams_osdi::ParamScope::Instance, "w", w)?;
+                        card.set_real_param(zams_osdi::ParamScope::Instance, "l", l)?;
+                        card.setup(temperature, &[GROUND, 0, 1, body], 3)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim4_ecl_dc_ac_tran_noise_1t_20t_zero_ulp() -> Result<()> {
+    let Some(lib) = load_berkeley()? else {
+        return Ok(());
+    };
     let gates = (0..20).map(|i| 0.9 + f64::from(i) * 0.02);
     let serial = gates
         .clone()
@@ -210,11 +242,16 @@ fn quasi_static_charge_and_tangent_do_not_depend_on_time() -> Result<()> {
     let lib = unsafe { OsdiLibrary::load(path)? };
     let mut device = lib.instance("bsim4_ecl")?.setup(300.15, &[0, 1, 2, 3], 4)?;
     assert!(!device.charge_may_depend_on_time());
+    assert!(!device.stamp_may_depend_on_time());
     let mut sample = |v: &[f64], t| -> Result<Vec<u64>> {
         let out = device.eval_dae_with_gmin(v, t, ANALYSIS_TRAN, 1e-12, true)?;
         assert!(out.q.iter().any(|&v| v != 0.));
         assert!(out.jq.iter().any(|&v| v != 0.));
-        Ok(out.q.iter().chain(out.jq).map(|v| v.to_bits()).collect())
+        Ok([out.f, out.q, out.jr, out.jq]
+            .into_iter()
+            .flatten()
+            .map(|v| v.to_bits())
+            .collect())
     };
     let bias = [0.8, 1., 0., 0.];
     let first = sample(&bias, 0.)?;

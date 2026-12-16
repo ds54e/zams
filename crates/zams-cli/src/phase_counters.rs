@@ -133,6 +133,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stderr_keeps_exactly_seven_counters_alongside_startup_timings() {
+        let counters = PhaseCounters::default();
+        let record = counters.stderr_json();
+        assert_eq!(
+            record,
+            r#"{"newton_iterations":0,"lu_factorizations":0,"lu_refactorizations":0,"structural_nnz":0,"factor_nnz":0,"lte_rejections":0,"fill_in":0}"#
+        );
+        let timings = r#"{"parse_ns":1,"osdi_load_ns":2,"qualify_ns":3,"build_ns":4,"solve_ns":5}"#;
+        let log = format!("startup_timings={timings}\nphase_counters={record}");
+        assert_eq!(PhaseCounters::from_stderr(&log).unwrap(), counters);
+    }
+
+    #[test]
+    fn timing_fields_are_rejected_inside_phase_counters() {
+        let counters = PhaseCounters::default();
+        for record in [counters.stderr_json(), counters.json()] {
+            for phase in ["parse", "osdi_load", "qualify", "build", "solve"] {
+                let fields = record.strip_suffix('}').unwrap();
+                let log = format!(r#"phase_counters={fields},"{phase}_ns":4}}"#);
+                assert!(PhaseCounters::from_stderr(&log).is_err(), "{log}");
+            }
+        }
+    }
+
+    #[test]
     fn versioned_phases_preserve_legacy_keys_and_validate_derived_counts() {
         let legacy = r#"{"newton_iterations":11,"lu_factorizations":2,"lu_refactorizations":5,"structural_nnz":13,"factor_nnz":17,"lte_rejections":3,"fill_in":4}"#;
         let read = |record: &str| PhaseCounters::from_stderr(&format!("phase_counters={record}"));

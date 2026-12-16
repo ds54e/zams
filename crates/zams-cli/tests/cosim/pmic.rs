@@ -39,8 +39,8 @@ fn buck_ldo_pulse_skipping_regulates_through_a_load_step() {
         for expected in [
             "ipc_exchanges=324",
             "mesh_evictions=0",
-            "committed_trajectory_hash=bdbeb4b2e848511a",
-            "event_log_hash=6c2c91516db7c380",
+            "committed_trajectory_hash=8e2fa47b996abdc3",
+            "event_log_hash=c499bf20395f7dfd",
         ] {
             assert!(stdout.lines().any(|line| line == expected), "{stdout}");
         }

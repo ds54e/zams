@@ -35,6 +35,8 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
         return EVAL_RET_FLAG_FATAL;
     i->bound = 1e-12;
     const double v = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
+    // A recoverable failure at the same bias as the size -2 fatal error.
+    if (i->rd == -4.0 && v < -0.5) i->bound = 0.;
     if (s->flags & ANALYSIS_AC) {
         // Distinguish the small-signal callback from a cached DC evaluation.
         branch(i->q, i->c, 0, 1, 1e-9 * v, 1e-9);

@@ -11,20 +11,20 @@ Run `./scripts/zams-bench.sh --verify` from the workspace root to check the SHA-
 | Check | Required | Measured | Result |
 | --- | --- | --- | --- |
 | Tier-A convergence | 60/60 | 60/60 | Pass |
-| SG13G2 vs ngspice-47 KLU | 20/20 above 1.00× | 20/20, minimum 1.538047× on `ring_vco` | Pass |
-| SKY130 vs ngspice-47 KLU | 20/20 at least 1.20× | 20/20, minimum 1.395373× on `ring_vco` | Pass |
-| Peak error vs ngspice-47 KLU | ≤ 2.0 mV | 0.018117069176870615 mV on `SKY130/buffer` | Pass |
+| SG13G2 vs ngspice-47 KLU | 20/20 above 1.00× | 20/20, minimum 1.483331× on `ring_vco` | Pass |
+| SKY130 vs ngspice-47 KLU | 20/20 at least 1.20× | 20/20, minimum 1.431984× on `ring_vco` | Pass |
+| Peak error vs ngspice-47 KLU | ≤ 2.0 mV | 0.01811706917199951 mV on `SKY130/buffer` | Pass |
 | 1 vs 20 threads | 0 ULP | 60/60 byte-identical successful outputs | Pass |
 | VACASK 0.3.4 | No skips | 41/41 passed, 0 skipped | Pass |
-| `*match` vs naive Monte Carlo | 5/5 at least 100× | 5/5, minimum 542.474832× | Pass |
+| `*match` vs naive Monte Carlo | 5/5 at least 100× | 5/5, minimum 416.938288× | Pass |
 | Deliberate faults | 6/6 detected | 6/6 detected | Pass |
 
 ## Provenance
 
 | Field | Value |
 | --- | --- |
-| `zams_version` | 0.5.0 |
-| `captured_date` (UTC) | 2026-12-15 |
+| `zams_version` | 0.5.1 |
+| `captured_date` (UTC) | 2026-12-16 |
 | `host_cpu` | 12th Gen Intel(R) Core(TM) i7-12700 |
 | `os` | Linux 6.18.58.1-microsoft-standard-WSL2 |
 | `rustc` | rustc 1.100.0 (0ef1bc386 2026-11-09) |
@@ -55,7 +55,7 @@ The table shows peak absolute voltage differences from Zams on the same grid (2 
 
 On the foundry decks, Zams and ngspice use `reltol=1e-6`, `abstol=1e-14` and `vntol=1e-9`. VACASK uses the same settings for SG13G2. For SKY130, VACASK uses `abstol=1e-12` to accommodate roundoff in the access resistances, DC `reltol=1e-6` and transient `reltol=5e-5` to prevent time step collapse. The voltage tolerance and transient step limits are unchanged.
 
-Only an absent VACASK executable skips comparisons. A failed probe or simulation fails the benchmark. These comparisons leave the Tier-A count unchanged. Peak error vs VACASK was 0.030881959760122035 mV on `SKY130/transmission_gate`.
+Only an absent VACASK executable skips comparisons. A failed probe or simulation fails the benchmark. These comparisons leave the Tier-A count unchanged. Peak error vs VACASK was 0.03088195975995897 mV on `SKY130/transmission_gate`.
 
 | Circuit | Model | Points | ngspice (V) | VACASK (V) | VACASK result |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -64,10 +64,10 @@ Only an absent VACASK executable skips comparisons. A failed probe or simulation
 | `SG13G2/n_mirror` | psp103.osdi | 9 | 5.871523e-9 | 5.871521e-9 | pass |
 | `SG13G2/p_mirror` | psp103.osdi | 9 | 2.343958e-8 | 3.168570e-8 | pass |
 | `SG13G2/widlar` | psp103.osdi | 9 | 1.612186e-8 | 1.612186e-8 | pass |
-| `SG13G2/cascode_mirror` | psp103.osdi | 9 | 1.989275e-9 | 1.555431e-10 | pass |
+| `SG13G2/cascode_mirror` | psp103.osdi | 9 | 1.989275e-9 | 1.555434e-10 | pass |
 | `SG13G2/source_follower` | psp103.osdi | 9 | 4.548314e-8 | 4.548314e-8 | pass |
 | `SG13G2/diode_load` | psp103.osdi | 9 | 5.584244e-8 | 3.267174e-8 | pass |
-| `SG13G2/comparator` | psp103.osdi | 9 | 2.194254e-9 | 2.236412e-9 | pass |
+| `SG13G2/comparator` | psp103.osdi | 9 | 2.194239e-9 | 2.236397e-9 | pass |
 | `SG13G2/bandgap` | psp103.osdi | 9 | 2.362187e-9 | 2.901192e-9 | pass |
 | `SG13G2/ldo` | psp103.osdi | 9 | 4.857631e-8 | 3.050666e-8 | pass |
 | `SG13G2/buffer` | psp103.osdi | 200 | 1.187220e-5 | 1.001190e-5 | pass |
@@ -88,7 +88,7 @@ Only an absent VACASK executable skips comparisons. A failed probe or simulation
 | `SKY130/source_follower` | bsim4_ecl.osdi | 9 | 3.591953e-8 | 8.059639e-8 | pass |
 | `SKY130/diode_load` | bsim4_ecl.osdi | 9 | 4.614554e-7 | 8.179709e-7 | pass |
 | `SKY130/comparator` | bsim4_ecl.osdi | 9 | 1.049864e-7 | 1.458513e-10 | pass |
-| `SKY130/bandgap` | bsim4_ecl.osdi | 9 | 9.436561e-9 | 6.219526e-8 | pass |
+| `SKY130/bandgap` | bsim4_ecl.osdi | 9 | 9.436563e-9 | 6.219526e-8 | pass |
 | `SKY130/ldo` | bsim4_ecl.osdi | 9 | 2.996131e-8 | 7.667814e-9 | pass |
 | `SKY130/buffer` | bsim4_ecl.osdi | 200 | 1.811707e-5 | 1.904264e-5 | pass |
 | `SKY130/nand` | bsim4_ecl.osdi | 200 | 5.916301e-6 | 1.326451e-5 | pass |
@@ -97,7 +97,7 @@ Only an absent VACASK executable skips comparisons. A failed probe or simulation
 | `SKY130/transmission_gate` | bsim4_ecl.osdi | 200 | 6.312909e-6 | 3.088196e-5 | pass |
 | `SKY130/mux` | bsim4_ecl.osdi | 200 | 8.064392e-6 | 2.645310e-5 | pass |
 | `SKY130/tristate` | bsim4_ecl.osdi | 200 | 2.940211e-6 | 8.721313e-6 | pass |
-| `SKY130/current_starved` | bsim4_ecl.osdi | 200 | 1.656627e-6 | 1.042562e-5 | pass |
+| `SKY130/current_starved` | bsim4_ecl.osdi | 200 | 1.656626e-6 | 1.042562e-5 | pass |
 | `SKY130/differential_switch` | bsim4_ecl.osdi | 200 | 1.347706e-6 | 7.112479e-6 | pass |
 | `SKY130/ring_vco` | bsim4_ecl.osdi | 200 | 1.326496e-5 | 2.630342e-5 | pass |
 
@@ -107,11 +107,11 @@ Each `*match` command must reach at least 100× speedup over naive Monte Carlo (
 
 | Command | Trials | Projected σ | MC σ | Speedup | Gate |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `dcmatch` | 65536 | 2.500000e-3 | 2.488944e-3 | 543.294616× | pass |
-| `acmatch` | 65536 | 3.535534e-3 | 3.519354e-3 | 777.122881× | pass |
-| `tranmatch` | 16384 | 3.000000e-3 | 2.992620e-3 | 542.474832× | pass |
-| `stbmatch` | 8192 | 1.837763e-3 | 1.875774e-3 | 1308.318410× | pass |
-| `hbmatch` | 4096 | 2.500000e-3 | 2.518184e-3 | 708.363674× | pass |
+| `dcmatch` | 65536 | 2.500000e-3 | 2.488944e-3 | 416.938288× | pass |
+| `acmatch` | 65536 | 3.535534e-3 | 3.519354e-3 | 687.266380× | pass |
+| `tranmatch` | 16384 | 3.000000e-3 | 2.992620e-3 | 480.797049× | pass |
+| `stbmatch` | 8192 | 1.837763e-3 | 1.875774e-3 | 1256.167664× | pass |
+| `hbmatch` | 4096 | 2.500000e-3 | 2.518184e-3 | 582.975341× | pass |
 
 ## Tier-A foundry results
 
@@ -125,6 +125,6 @@ Both kits use TT at 27 °C. At least 57 of 60 circuits must converge. Only solve
 60/60 passed. 40/40 DC and transient circuits passed against ngspice-47 KLU across 4180 samples (2 mV absolute limit). Peak absolute error was 1.811707e-5 V.
 AC and noise use five-point gain and power spectral density checks.
 
-SHA-256 of `status.json` is `785de5d371695b9bee4143ec7e926bd65122e8957614233f0ffb7b473d75a432`.
+SHA-256 of `status.json` is `e86103fd2853f929a5a5e3a4427ca5d7170beb475f330bc0467bb756cba90242`.
 
-<!-- sha256: f5948049d920dfb9b68d3fe4d25f7a864f369a7aa619d0678260bf04d602e138 -->
+<!-- sha256: 7e1462b68c59f2a399268afaa76a965206b8854c051d0f32fd67aa0f80e9543e -->

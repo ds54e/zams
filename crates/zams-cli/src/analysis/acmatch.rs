@@ -70,7 +70,7 @@ pub(super) type Ratio = [Vec<Drive>; 2];
 
 pub(super) fn ratio(deck: &LoadedDeck, flags: &Flags) -> Result<Option<Ratio>> {
     let drive = |name: &str, weight| -> Result<Drive> {
-        let name = deck.name(name.trim());
+        let name = deck.element_name(name.trim())?;
         let e = deck
             .elements()
             .iter()
@@ -189,20 +189,34 @@ pub(super) fn stability(
     )?;
     let names = ["unity_gain_hz", "phase_margin_deg", "gain_margin_db"];
     for (name, metric) in names.into_iter().zip(metrics) {
-        for (i, label) in draws.labels.iter().enumerate() {
+        let Some(m) = metric else {
             let missing = table.missing();
-            let fields = if let Some(m) = &metric {
-                let s = m.sensitivities[i];
-                let share = contribution(&m.sensitivities, correlation, i);
-                let variance = m.sigma * m.sigma;
-                if !share.is_finite() || !variance.is_finite() {
-                    return Err("non-finite STB variance contribution".into());
-                }
-                format!("{},{},{label},{variance},{s},{share}", m.value, m.sigma)
-            } else {
-                format!("{missing},{missing},{label},{missing},{missing},{missing}")
-            };
-            table.row(&format!("\"{name}\",{fields}"));
+            for label in draws
+                .labels
+                .iter()
+                .take(table.screening_limit.unwrap_or(usize::MAX))
+            {
+                table.screening_row(
+                    format_args!(r#""{name}",{missing},{missing},{label}"#),
+                    [None; 3],
+                );
+            }
+            continue;
+        };
+        let variance = m.sigma * m.sigma;
+        let shares: Vec<_> = (0..m.sensitivities.len())
+            .map(|i| contribution(&m.sensitivities, correlation, i))
+            .collect();
+        if !variance.is_finite() || shares.iter().any(|s| !s.is_finite()) {
+            return Err("non-finite STB variance contribution".into());
+        }
+        let totals = table.screening_fields([m.value, m.sigma].map(Some));
+        let rows = draws.labels.iter().zip(m.sensitivities).zip(shares);
+        for ((label, s), share) in table.contributors(rows, |(_, share)| *share) {
+            table.screening_row(
+                format_args!(r#""{name}",{totals},{label}"#),
+                [variance, s, share].map(Some),
+            );
         }
     }
     Ok(())
@@ -313,7 +327,7 @@ pub(super) fn report(
         };
         for mut p in points {
             merge(&mut p)?;
-            rows(table, &draws.labels, p, "");
+            rows(table, &draws.labels, p, &[]);
         }
     }
     Ok(())
@@ -445,25 +459,28 @@ fn ratio_rows(
     floor: Option<f64>,
     iq: Option<IqImbalance>,
 ) {
-    let floor = floor.map_or_else(|| table.missing().to_owned(), |x| x.to_string());
-    let iq = iq.map_or_else(
-        || [table.missing(); 2].join(","),
-        |v| format!("{},{}", v.gain_db, v.phase_error_deg),
-    );
-    rows(table, labels, ratio, &format!(",{floor},{iq}"));
+    let extra = [
+        floor,
+        iq.as_ref().map(|v| v.gain_db),
+        iq.map(|v| v.phase_error_deg),
+    ];
+    rows(table, labels, ratio, &extra);
 }
 
-fn rows(table: &mut Table, labels: &[String], p: AcMismatchPoint, extra: &str) {
-    let polar = p.polar.map_or_else(
-        || [table.missing(); 3].join(","),
-        |v| format!("{},{},{}", v.magnitude, v.db, v.phase_deg),
-    );
+fn rows(table: &mut Table, labels: &[String], p: AcMismatchPoint, extra: &[Option<f64>]) {
+    let hz = table.screening_fields([Some(p.frequency_hz)]);
+    let polar = screening::polar(p.polar);
     let [[rr, ri], [ir, ii]] = p.covariance;
-    for (label, s) in labels.iter().zip(p.sensitivities) {
-        table.row(&format!(
-            "{},{label},{},{},{},{},{rr},{ri},{ir},{ii},{},{polar}{extra}",
-            p.frequency_hz, p.output.re, p.output.im, s.re, s.im, p.rms
-        ));
+    let rows = labels.iter().zip(p.sensitivities);
+    for (label, s) in table.contributors(rows, |(_, s)| s.abs()) {
+        table.screening_row(
+            format_args!("{hz},{label}"),
+            [p.output.re, p.output.im, s.re, s.im, rr, ri, ir, ii, p.rms]
+                .into_iter()
+                .map(Some)
+                .chain(polar)
+                .chain(extra.iter().copied()),
+        );
     }
 }
 
@@ -481,4 +498,35 @@ fn nominal_null_preserves_draws_without_polar_sigmas() {
     assert_eq!(p.sensitivities, [Complex64::default(); 2]);
     assert_eq!(p.rms, 0.);
     assert!(p.polar.is_none());
+}
+
+#[test]
+fn ratio_export_handles_each_optional_field_independently() {
+    for (json, expected) in [
+        (false, "0,\"q\",0,1,0,-1,0,0,0,0,0,0,,2,,,0\n"),
+        (true, "[0,\"q\",0,1,0,-1,0,0,0,0,0,0,null,2,null,null,0]\n"),
+    ] {
+        let mut table = Table {
+            json,
+            ..Table::default()
+        };
+        let mut point = nominal(-0., Complex64::new(-0., 1.), 1);
+        point.sensitivities[0] = Complex64::new(-0., -1.);
+        point.polar = Some(AcMismatchPolar {
+            magnitude: -0.,
+            db: f64::INFINITY,
+            phase_deg: 2.,
+        });
+        ratio_rows(
+            &mut table,
+            &["\"q\"".into()],
+            point,
+            Some(f64::NAN),
+            Some(IqImbalance {
+                gain_db: f64::NEG_INFINITY,
+                phase_error_deg: -0.,
+            }),
+        );
+        assert_eq!(table.rows, expected);
+    }
 }

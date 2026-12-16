@@ -7,7 +7,13 @@ pub(super) fn needs_expansion(lines: &[SpiceLine]) -> bool {
     let mut scopes = vec![Defs::new()];
     for line in lines {
         let (cmd, args) = split(&line.text);
+        if may_exceed_expression_depth(args) {
+            return true;
+        }
         if cmd.eq_ignore_ascii_case(".subckt") {
+            if scopes.len() > MAX_DEFINITION_DEPTH {
+                return true;
+            }
             scopes.push(
                 subckt_header(args)
                     .map(|(_, _, defs)| defs)

@@ -133,6 +133,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transition_origin_round_trips_signed_zero_and_rejects_nonfinite_values() -> Result<()> {
+        let fresh = || Transition::new(Node(0), 1., 0., 4., 8.);
+        let mut ramp = fresh();
+        ramp.drive(0., -0., 0.01, true, None)?;
+        ramp.drive(1., 1., 0.01, false, None)?;
+        let mut bytes = Encoder(Vec::new());
+        ramp.encode(&mut bytes)?;
+        let mut fields = Decoder(&bytes.0);
+        assert_eq!(fields.float()?, 1.);
+        assert_eq!(fields.float()?.to_bits(), (-0.0_f64).to_bits());
+
+        let mut restored = fresh();
+        restored.decode(&mut Decoder(&bytes.0))?;
+        let mut encoded = Encoder(Vec::new());
+        restored.encode(&mut encoded)?;
+        assert_eq!(encoded.0, bytes.0);
+
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            bytes.0[8..16].copy_from_slice(&invalid.to_le_bytes());
+            assert!(fresh().decode(&mut Decoder(&bytes.0)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ramp_time_and_conductances_must_be_finite_and_nonnegative() {
         let mut driver = SsL2e::new(
             Node(0),

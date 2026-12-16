@@ -9,6 +9,27 @@ use std::sync::atomic::Ordering;
 
 pub(super) type Blocks = Vec<Vec<(usize, usize)>>;
 
+// Match the lifetime of the DC statistics, including early returns on failure.
+#[cfg(any(test, feature = "profiling-counters"))]
+pub(super) struct DcProfile<'a>(&'a Circuit, crate::profiling::Counters);
+
+#[cfg(any(test, feature = "profiling-counters"))]
+impl Drop for DcProfile<'_> {
+    fn drop(&mut self) {
+        let counters = self.1.restore();
+        if let Ok(mut w) = self.0.workspace.lock() {
+            w.dc_stats.counters = counters;
+        }
+    }
+}
+
+#[cfg(any(test, feature = "profiling-counters"))]
+impl Circuit {
+    pub(super) fn profile_dc(&self) -> Option<DcProfile<'_>> {
+        crate::profiling::Counters::take().map(|previous| DcProfile(self, previous))
+    }
+}
+
 // Retain storage across biases, never the previous topology or tangent.
 pub(super) struct DcScratch {
     components: circuit_components::Components,
@@ -417,6 +438,19 @@ const DC_MODE: EvalMode = EvalMode {
     ..EvalMode::SAMPLE
 };
 
+// Absolute ceiling for a stalled update outside the usual small-step
+// test. This only permits a refinement attempt, never acceptance.
+pub(super) const REFINEMENT_LIMIT: f64 = 1e-9;
+
+// A zero correction must preserve the sign of an existing zero.
+fn corrected(value: f64, delta: f64) -> f64 {
+    if delta == 0. {
+        value
+    } else {
+        value - delta
+    }
+}
+
 fn norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |s, a| a.hypot(s))
 }
@@ -535,6 +569,22 @@ impl Circuit {
         Ok(self.dc_converged(t, x, terms, &mut w, ResidualCheck::Standard))
     }
 
+    // The physical KVL scale sees gain * (Vc - Vd). A high-gain feedback
+    // law can lose the low bits of that difference when storing Vc and Vd.
+    // Use the original operands even when a control is also an output.
+    fn control_roundoff(&self, row: usize, x: &[f64]) -> Option<f64> {
+        let core = &self.core;
+        let i = core
+            .kvl
+            .binary_search_by_key(&Node(row), |law| law.row)
+            .ok()?;
+        let (_, _, p, n, gain) = core.linear_branches[core.kvl[i].control_term?];
+        let magnitude = (gain * voltage(x, p)).abs() + (gain * voltage(x, n)).abs();
+        magnitude
+            .is_finite()
+            .then(|| (8. * f64::EPSILON * magnitude).min(core.tolerances[2].min(1e-6)))
+    }
+
     pub(super) fn dc_converged(
         &self,
         t: f64,
@@ -543,6 +593,8 @@ impl Circuit {
         w: &mut Workspace,
         check: ResidualCheck,
     ) -> bool {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Residual.enter();
         let abstol = match check {
             ResidualCheck::Standard => self.current_tolerance(),
             ResidualCheck::Strict if w.native.as_ref().is_some_and(|n| n.limited) => return false,
@@ -569,8 +621,13 @@ impl Circuit {
                 if r.abs() <= tol {
                     return true;
                 }
-                if matches!(check, ResidualCheck::Strict) || self.source_branch(i) {
+                if matches!(check, ResidualCheck::Strict) {
                     return false;
+                }
+                if self.source_branch(i) {
+                    return self
+                        .control_roundoff(i, x)
+                        .is_some_and(|bound| r.abs() <= tol + bound);
                 }
                 // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.
                 let cap = self.residual_atol(i, 1e-9) + 1e-6 * s;
@@ -597,12 +654,17 @@ impl Circuit {
         self.excursion_by(|i| d[i])
     }
 
-    fn excursion_by(&self, step: impl Fn(usize) -> f64 + Copy) -> f64 {
+    pub(super) fn excursion_by(&self, step: impl Fn(usize) -> f64 + Copy) -> f64 {
         self.core
             .layouts
             .iter()
             .map(|l| l.voltage_excursion(step, &self.core.thermal))
-            .chain(self.core.dc_voltage_rows.iter().map(|&i| step(i).abs()))
+            .chain(
+                self.core
+                    .nonlinear_voltage_rows
+                    .iter()
+                    .map(|&i| step(i).abs()),
+            )
             .chain(
                 self.core
                     .temperature_rows
@@ -629,6 +691,8 @@ impl Circuit {
         check_stop(stop)?;
         // The solve has consumed the RHS. Keep the undamped correction
         // there across backtracks until the next stamp resets it.
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Residual.enter();
         let step = &mut w.rhs;
         for ((d, &b), &a) in step.iter_mut().zip(trial.iter()).zip(x) {
             *d = b - a;
@@ -667,6 +731,8 @@ impl Circuit {
                         Ok(()) => (),
                         Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                         Err(_) => {
+                            #[cfg(any(test, feature = "profiling-counters"))]
+                            crate::profiling::count(|c| &mut c.watchdog_backtracks);
                             alpha *= 0.5;
                             continue;
                         }
@@ -686,6 +752,15 @@ impl Circuit {
                             && self.search_balanced(&flow.r, &flow.scale))
                     {
                         if !self.traits().osdi {
+                            // Behavioral voltages and their loads can span kilovolts.
+                            // Grow only after a radius-limited step succeeds without
+                            // backtracking. Device damping and residual checks still apply.
+                            if self.core.has_behavioral_sources
+                                && size > radius
+                                && alpha == radius / size
+                            {
+                                return Ok(2. * radius);
+                            }
                             return Ok(radius);
                         }
                         let predicted = r
@@ -703,6 +778,8 @@ impl Circuit {
                         return Ok(radius);
                     }
                 }
+                #[cfg(any(test, feature = "profiling-counters"))]
+                crate::profiling::count(|c| &mut c.watchdog_backtracks);
                 alpha *= 0.5;
             }
             Err(error("DC line search exhausted"))
@@ -756,41 +833,100 @@ impl Circuit {
             .map_err(|e| e.cause)
     }
 
-    // A weak shunt can lose significant bits when added to the series
-    // conductance on the diagonal. Refine with currents evaluated from
-    // the original branches, keeping the strict factor and error checks.
+    // Summing many ordinary branches can lose as many bits on the
+    // diagonal as a weak shunt in parallel with a large conductance.
+    // Start from the failed physical check and retain the strict LU checks.
     #[cold]
-    fn refine_linear_dc(
+    pub(super) fn refine_linear_dc(
         &self,
         t: f64,
-        guess: &[f64],
+        x: &mut [f64],
         backend: &Backend,
         terms: DcTerms,
-    ) -> Option<Vec<f64>> {
-        let mut w = self.workspace.lock().unwrap();
+        w: &mut Workspace,
+    ) -> Result<bool> {
+        // Use the original rows for both the physical RHS and backward error.
         w.mode = DC_MODE;
-        w.stamp(self, t, guess, Equation::Dc(terms));
-        if w.native_error.take().is_some() {
-            return None;
+        w.stamp(self, t, x, Equation::Dc(terms));
+        if let Some(e) = w.native_error.take() {
+            return Err(e);
         }
-        let mut factor = Factorization::with_workers(&w.matrix, backend, w.workers).ok()?;
-        let (mut x, _) = factor.solve(&w.matrix, &w.rhs).ok()?;
+        let mut factor = Factorization::with_workers(&w.matrix, backend, w.workers)?;
         for _ in 0..8 {
-            self.physical_flow_into(t, &x, terms, false, None, None, &mut w.newton_scratch.flow);
-            let (delta, _) = factor.solve(&w.matrix, &w.newton_scratch.flow.r).ok()?;
+            let (delta, _) = factor.solve(&w.matrix, &w.newton_scratch.flow.r)?;
             let mut changed = false;
             for (v, d) in x.iter_mut().zip(delta) {
-                let next = *v - d;
+                let next = corrected(*v, d);
                 changed |= next != *v;
                 *v = next;
             }
             if !changed {
                 break;
             }
+            self.physical_flow_into(t, x, terms, false, None, None, &mut w.newton_scratch.flow);
         }
-        (w.matrix.backward_error(&x, &w.rhs) <= crate::linear::BACKWARD_LIMIT
-            && self.dc_converged(t, &x, terms, &mut w, ResidualCheck::Standard))
-        .then_some(x)
+        Ok(
+            w.matrix.backward_error(x, &w.rhs) <= crate::linear::BACKWARD_LIMIT
+                && self.dc_converged(t, x, terms, w, ResidualCheck::Standard),
+        )
+    }
+
+    // The assembled Newton RHS can stall at a roundoff floor even when
+    // the branch currents resolve a smaller correction. Start at the last
+    // accepted iterate with an unlimited, unreduced Jacobian.
+    #[cold]
+    pub(super) fn refine_nonlinear_dc(
+        &self,
+        t: f64,
+        candidate: &[f64],
+        backend: &Backend,
+        terms: DcTerms,
+        w: &mut Workspace,
+        check: ResidualCheck,
+    ) -> Result<Option<Vec<f64>>> {
+        let mut x = candidate.to_vec();
+        w.mode = DC_MODE;
+        w.stamp(self, t, &x, Equation::Dc(terms));
+        if let Some(e) = w.native_error.take() {
+            return Err(e);
+        }
+        if w.limited {
+            return Ok(None);
+        }
+        self.physical_flow_into(t, &x, terms, false, None, None, &mut w.newton_scratch.flow);
+        for _ in 0..3 {
+            let Ok((mut trial, _)) = Factorization::with_workers(&w.matrix, backend, w.workers)
+                .and_then(|mut f| f.solve(&w.matrix, &w.newton_scratch.flow.r))
+            else {
+                break;
+            };
+            for (d, &v) in trial.iter_mut().zip(&x) {
+                *d = corrected(v, *d);
+            }
+            // Bound the total displacement from the accepted iterate.
+            if !candidate
+                .iter()
+                .zip(&trial)
+                .all(|(a, b)| (a - b).abs() <= REFINEMENT_LIMIT)
+            {
+                break;
+            }
+            w.stamp(self, t, &trial, Equation::Dc(terms));
+            if let Some(e) = w.native_error.take() {
+                return Err(e);
+            }
+            if w.limited {
+                break;
+            }
+            if self.dc_converged(t, &trial, terms, w, check) && self.small_update(&x, &trial) {
+                return Ok(Some(trial));
+            }
+            if x == trial {
+                break;
+            }
+            x = trial;
+        }
+        Ok(None)
     }
 
     // The assembled diagonal can round a sum of branch conductances
@@ -986,16 +1122,26 @@ impl Circuit {
         }
     }
 
-    fn cold_dc_seed(&self, t: f64, guess: &[f64], terms: DcTerms) -> Result<Option<Vec<f64>>> {
-        if !terms.cold_init
-            || (self.core.nodeset.is_empty()
-                && self.core.dc_voltage_rows.iter().all(|&i| guess[i] == 0.))
-        {
+    pub(super) fn cold_dc_seed(
+        &self,
+        t: f64,
+        guess: &[f64],
+        terms: DcTerms,
+    ) -> Result<Option<Vec<f64>>> {
+        if !terms.cold_init {
             return Ok(None);
         }
-        let mut x = guess.to_vec();
-        for &(node, value) in &self.core.nodeset {
-            x[node.0] = value;
+        let hinted = self.core.has_behavioral_sources
+            || !self.core.nodeset.is_empty()
+            || self.core.dc_voltage_rows.iter().any(|&i| guess[i] != 0.);
+        if !hinted && self.core.diode_supplies.is_empty() {
+            return Ok(None);
+        }
+        let mut seed = hinted.then(|| guess.to_vec());
+        if let Some(x) = &mut seed {
+            for &(node, value) in &self.core.nodeset {
+                x[node.0] = value;
+            }
         }
         // Establish grounded supplies before judging a drain-to-well drop.
         // A high latch node with an uninitialized PMOS bulk looks forward biased.
@@ -1008,8 +1154,14 @@ impl Circuit {
             if let Some(tr) = self.transitions.iter().find(|tr| tr.branch == law.row) {
                 bias += terms.alpha * tr.value(t);
             }
-            x[rail.0] = sign * bias;
+            // A reverse-biased diode may sit directly on a high-voltage
+            // supply. Avoid walking the known rail one volt at a time.
+            if hinted || (bias.abs() > 1. && self.core.diode_supplies.binary_search(&index).is_ok())
+            {
+                seed.get_or_insert_with(|| guess.to_vec())[rail.0] = sign * bias;
+            }
         }
+        let Some(mut x) = seed else { return Ok(None) };
         // A limiter could otherwise turn an infinite supply into a finite hint.
         self.validate_dc_guess(&x, "cold")?;
         self.limit_dc_seed(&mut x);
@@ -1023,7 +1175,7 @@ impl Circuit {
         backend: &Backend,
         terms: DcTerms,
     ) -> Result<Vec<f64>> {
-        self.dc_op_with_scratch(t, guess, backend, terms, &mut DcScratch::new())
+        self.dc_op_with_scratch(t, guess, backend, terms, None, &mut DcScratch::new())
     }
 
     pub(super) fn dc_op_with_scratch(
@@ -1032,6 +1184,7 @@ impl Circuit {
         guess: &[f64],
         backend: &Backend,
         terms: DcTerms,
+        prev_bias: Option<f64>,
         scratch: &mut DcScratch,
     ) -> Result<Vec<f64>> {
         if !t.is_finite() {
@@ -1043,11 +1196,35 @@ impl Circuit {
             "warmstart"
         };
         self.validate_dc_guess(guess, origin)?;
-        let cold = self.cold_dc_seed(t, guess, terms)?;
-        let guess = cold.as_deref().unwrap_or(guess);
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _profile = self.profile_dc();
         self.workspace.lock().unwrap().dc_stats = DcStats::default();
         let stop = AtomicBool::new(false);
-        let search = DcSearch::new(self, t, backend, terms, &stop);
+        let warm = terms.swept.is_some() && !terms.cold_init && self.traits().nonlinear();
+        let mut search = if warm {
+            DcSearch::with_history(self, t, backend, terms, &stop, self.sweep_snapshot())
+        } else {
+            DcSearch::new(self, t, backend, terms, &stop)
+        };
+        let result = self.dc_attempt(guess, &search, prev_bias, scratch);
+        if warm && result.as_ref().is_err_and(|e| !is_fatal_osdi_error(e)) {
+            // Only restart initialization and nodesets after exhausting the
+            // warm portfolio. Never reset the accepted switch configuration.
+            search.resume()?;
+            search.terms.cold_init = true;
+            return self.dc_attempt(&self.core.init, &search, None, scratch);
+        }
+        result
+    }
+
+    fn dc_attempt(
+        &self,
+        guess: &[f64],
+        search: &DcSearch<'_>,
+        prev_bias: Option<f64>,
+        scratch: &mut DcScratch,
+    ) -> Result<Vec<f64>> {
+        let (t, backend, terms, stop) = (search.t, search.backend, search.terms, search.stop);
         let history = &search.history;
         let mut check_reference = |direct: &Result<Vec<f64>>| -> Result<()> {
             if let Some(names) = self.floating_dc_nodes(terms, &mut scratch.components) {
@@ -1060,10 +1237,28 @@ impl Circuit {
             }
             Ok(())
         };
+        // Small dense nested sweeps use the block ordering below for
+        // reproducible rounding. Single-axis sweeps always try full Newton.
+        let nested_blocks = terms.swept2.is_some()
+            && guess.len() <= DENSE_MAX
+            && !matches!(backend, Backend::Sparse)
+            && !self.traits().osdi
+            && self.traits().nl_static
+            && self.dc_blocks().is_ok_and(|blocks| blocks.len() > 1);
+        if terms.swept.is_some() && !terms.cold_init && self.traits().nonlinear() && !nested_blocks
+        {
+            if let Some(x) = search.sweep_newton(guess, prev_bias)? {
+                let direct = Ok(x);
+                check_reference(&direct)?;
+                return direct;
+            }
+        }
+        let cold = self.cold_dc_seed(t, guess, terms)?;
+        let guess = cold.as_deref().unwrap_or(guess);
         // On a reducible MNA pattern settle upstream SCCs before downstream loads.
         // A failed local tangent can still be recovered by the full-system paths.
         let direct_newton = |x: &[f64]| {
-            let mut result = self.dc_newton(t, x, backend, terms, &stop);
+            let mut result = self.dc_newton(t, x, backend, terms, stop);
             if let Err(cause) = &mut result {
                 // SCC work can overwrite the failed tangent.
                 self.describe_dc_tangent(cause);
@@ -1102,7 +1297,7 @@ impl Circuit {
                 // during continuation or the final Newton polish.
                 deferred_cold_scc = terms.cold_init;
             } else {
-                match search.scc_into(guess, &mut scratch.block, terms.cold_init) {
+                match search.scc_into(guess, &mut scratch.block, terms.cold_init, usize::MAX) {
                     Ok(()) => seed = Some(scratch.block.x.as_slice()),
                     Err(e) if is_fatal_osdi_error(&e) => {
                         self.native_restore(history)?;
@@ -1127,16 +1322,6 @@ impl Circuit {
         };
         self.native_restore(history)?;
         if !self.traits().nonlinear() {
-            if self
-                .core
-                .resistors
-                .iter()
-                .any(|&(p, n, r)| p != GROUND && n != GROUND && 1. / r >= STIFF_CONDUCTANCE)
-            {
-                if let Some(x) = self.refine_linear_dc(t, guess, backend, terms) {
-                    return Ok(x);
-                }
-            }
             return Err(self.diagnose_dc_failure(t, terms, cause));
         }
         let cold_sweep = terms.cold_init && terms.swept.is_some() && self.traits().osdi;
@@ -1230,7 +1415,7 @@ impl Circuit {
                         }
                         _ if self.stateful() => {
                             self.native_restore(history)?;
-                            match run(self, index, &stop, Instant::now()) {
+                            match run(self, index, stop, Instant::now()) {
                                 Ok((root, steps)) => {
                                     self.native_restore(history)?;
                                     self.dc_balanced(t, &root, terms)?
@@ -1288,13 +1473,24 @@ impl<'a> DcSearch<'a> {
         terms: DcTerms,
         stop: &'a AtomicBool,
     ) -> Self {
+        Self::with_history(circuit, t, backend, terms, stop, circuit.native_snapshot())
+    }
+
+    fn with_history(
+        circuit: &'a Circuit,
+        t: f64,
+        backend: &'a Backend,
+        terms: DcTerms,
+        stop: &'a AtomicBool,
+        history: Option<NativeImage>,
+    ) -> Self {
         let workers = circuit.workspace.lock().unwrap().workers;
         Self {
             circuit,
             t,
             backend,
             terms,
-            history: circuit.native_snapshot(),
+            history,
             stop,
             workers,
             steps: DcSteps::default(),
@@ -1360,6 +1556,60 @@ impl<'a> DcSearch<'a> {
             .dc_newton(self.t, x, self.backend, terms, self.stop)
     }
 
+    fn sweep_newton(&self, guess: &[f64], prev_bias: Option<f64>) -> Result<Option<Vec<f64>>> {
+        // Use the same warm iteration and excursion bounds at the target
+        // and at every intermediate bias.
+        let probe = self.terms.sweep_probe();
+        let attempt = |seed: &[f64], terms| match self.circuit.dc_newton(
+            self.t,
+            seed,
+            self.backend,
+            terms,
+            self.stop,
+        ) {
+            Ok(root) => Ok(Some(root)),
+            Err(e) => {
+                self.resume()?;
+                if is_fatal_osdi_error(&e) {
+                    return Err(e);
+                }
+                Ok(None)
+            }
+        };
+        if let Some(root) = attempt(guess, probe)? {
+            return Ok(Some(root));
+        }
+        let (Some(start), Some((index, target))) = (prev_bias, probe.swept) else {
+            return Ok(None);
+        };
+        if start == target {
+            return Ok(None);
+        }
+        // Bisect twice, changing only this source. Keep the exact target
+        // (including signed zero) and use intermediate roots only as seeds.
+        let mid = start.midpoint(target);
+        let mut seed = std::borrow::Cow::Borrowed(guess);
+        for value in [start.midpoint(mid), mid, mid.midpoint(target)] {
+            let step = DcTerms {
+                swept: Some((index, value)),
+                ..probe
+            };
+            let Some(next) = attempt(&seed, step)? else {
+                return Ok(None);
+            };
+            seed = std::borrow::Cow::Owned(next);
+            // Each substep solves against the original callback history.
+            self.resume()?;
+        }
+        let Some(root) = attempt(&seed, probe)? else {
+            return Ok(None);
+        };
+        let mut w = self.circuit.workspace.lock().unwrap();
+        w.dc_stats.stage = 2;
+        w.dc_stats.steps.sources = 4;
+        Ok(Some(root))
+    }
+
     // Retry from the accepted point and original native history. A wide
     // radius can get a flat junction stack moving before we subdivide.
     fn continuation_step(
@@ -1418,6 +1668,8 @@ impl<'a> DcSearch<'a> {
     }
 
     fn sample_into(&self, x: &[f64], flow: &mut FlowScratch) -> Result<()> {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Residual.enter();
         self.circuit.validate_dc_guess(x, "continuation")?;
         self.resume()?;
         self.circuit
@@ -1451,7 +1703,7 @@ impl<'a> DcSearch<'a> {
         match self.newton(
             x,
             DcTerms {
-                endpoint_probe: true,
+                pass: DcPass::Endpoint,
                 ..terms
             },
         ) {
@@ -1747,11 +1999,17 @@ impl<'a> DcSearch<'a> {
 
     fn scc(&self, seed: &[f64], cold_init: bool) -> Result<Vec<f64>> {
         let mut scratch = BlockScratch::new();
-        self.scc_into(seed, &mut scratch, cold_init)?;
+        self.scc_into(seed, &mut scratch, cold_init, usize::MAX)?;
         Ok(scratch.x)
     }
 
-    fn scc_into(&self, seed: &[f64], scratch: &mut BlockScratch, cold_init: bool) -> Result<()> {
+    fn scc_into(
+        &self,
+        seed: &[f64],
+        scratch: &mut BlockScratch,
+        cold_init: bool,
+        mut remaining: usize,
+    ) -> Result<()> {
         let BlockScratch {
             dense,
             x,
@@ -1764,6 +2022,8 @@ impl<'a> DcSearch<'a> {
         } = scratch;
         let blocks = self.circuit.dc_blocks()?;
         seed.clone_into(x);
+        #[cfg(any(test, feature = "profiling-counters"))]
+        crate::profiling::count(|c| &mut c.scc_evals);
         self.sample_into(x, flow)?;
         // An earlier block solve may have failed with a partial column map.
         local.clear();
@@ -1783,9 +2043,10 @@ impl<'a> DcSearch<'a> {
                 }) {
                     break;
                 }
-                if iter == 99 {
+                if iter == 99 || remaining == 0 {
                     return Err(error("DC block Newton iteration limit"));
                 }
+                remaining -= 1;
                 // Extract only this block while the stamped tangent is locked.
                 // Reinsert entries in row order, still omitting numeric zeros.
                 a.reset_rows(block.len());
@@ -1864,6 +2125,8 @@ impl<'a> DcSearch<'a> {
                     update(trial, alpha);
                     // The accepted residual is already in rhs. Trial samples
                     // can overwrite the previous one, even after a cutback.
+                    #[cfg(any(test, feature = "profiling-counters"))]
+                    crate::profiling::count(|c| &mut c.scc_evals);
                     self.sample_into(trial, flow)?;
                     let residual = block.iter().fold(0.0_f64, |s, &(i, _)| s.hypot(flow.r[i]));
                     if residual < initial {

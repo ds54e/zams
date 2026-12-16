@@ -15,11 +15,18 @@ use bins::{Bin, BinFamily};
 use expansion::{Compiler, Paths};
 pub(super) use expansion::{ElementView, Expansion};
 
+// Reading and dropping nested definitions uses the worker stack. Instance
+// expansion uses a heap stack and can accommodate longer chains of flat cells.
+// Neither limit counts the top-level deck.
+const MAX_DEFINITION_DEPTH: usize = 64;
+const MAX_EXPANSION_DEPTH: usize = 256;
+
 #[derive(Default)]
 struct Block {
     formal_m: bool,
     local_tnom: Option<(String, Option<SourceLine>)>,
     geometry_scale: Option<(String, Option<SourceLine>)>,
+    wnflag: Option<(String, Option<SourceLine>)>,
     ports: Vec<String>,
     params: Definitions,
     origins: BTreeMap<String, SourceLine>,
@@ -65,7 +72,7 @@ fn logical_lines(src: &str, path: &Path, title: bool) -> Result<Vec<SpiceLine>> 
 fn read(
     lines: Vec<SpiceLine>,
     dir: &Path,
-    stack: &mut Vec<PathBuf>,
+    stack: &mut Vec<(PathBuf, Option<String>)>,
     cards: &mut Vec<Card>,
 ) -> Result<()> {
     let mut control = false;
@@ -98,8 +105,20 @@ fn read(
                 continue
             }
             ".end" => break,
-            ".include" | "pre_osdi" => {
-                let path = dir.join(args.trim_matches(['"', '\'']));
+            ".include" | ".lib" | "pre_osdi" => {
+                let (file, section) = if cmd == ".lib" {
+                    let words = fields(args)?;
+                    let [file, section] = words.as_slice() else {
+                        return Err(super::located(
+                            source.as_ref(),
+                            error("expected .lib file section"),
+                        ));
+                    };
+                    (*file, Some(section.to_ascii_lowercase()))
+                } else {
+                    (args, None)
+                };
+                let path = dir.join(file.trim_matches(['"', '\'']));
                 if cmd == "pre_osdi" {
                     cards.push(Card {
                         kind: None,
@@ -112,18 +131,48 @@ fn read(
                 let path = path
                     .canonicalize()
                     .map_err(|e| error(format!("{}: {e}", path.display())))?;
-                if stack.contains(&path) {
+                // Foundry corners commonly include other sections of the same file.
+                let key = (path.clone(), section);
+                if stack.contains(&key) {
                     return Err(error(format!("cyclic include {}", path.display())));
                 }
                 let src = std::fs::read_to_string(&path)
                     .map_err(|e| error(format!("{}: {e}", path.display())))?;
-                stack.push(path.clone());
-                read(
-                    logical_lines(&src, &path, false)?,
-                    path.parent().unwrap(),
-                    stack,
-                    cards,
-                )?;
+                let mut lines = logical_lines(&src, &path, false)?;
+                if let Some(section) = &key.1 {
+                    let start = lines
+                        .iter()
+                        .position(|line| {
+                            let mut words = line.text.split_whitespace();
+                            words.next().is_some_and(|w| w.eq_ignore_ascii_case(".lib"))
+                                && words
+                                    .next()
+                                    .is_some_and(|w| w.eq_ignore_ascii_case(section))
+                                && words.next().is_none()
+                        })
+                        .ok_or_else(|| {
+                            error(format!(
+                                "{}: missing .lib section {section}",
+                                path.display()
+                            ))
+                        })?
+                        + 1;
+                    let count = lines[start..]
+                        .iter()
+                        .position(|line| {
+                            line.text
+                                .split_whitespace()
+                                .next()
+                                .is_some_and(|w| w.eq_ignore_ascii_case(".endl"))
+                        })
+                        .ok_or_else(|| {
+                            error(format!("{}: missing .endl for {section}", path.display()))
+                        })?;
+                    lines.truncate(start + count);
+                    lines.drain(..start);
+                }
+                stack.push(key);
+                read(lines, path.parent().unwrap(), stack, cards)?;
                 stack.pop();
             }
             _ => cards.push(Card {
@@ -251,6 +300,7 @@ fn block(
     cards: &mut impl Iterator<Item = Card>,
     name: Option<&str>,
     globals: &mut BTreeSet<String>,
+    depth: usize,
 ) -> Result<Block> {
     let mut body = Block::default();
     let mut instances = BTreeSet::new();
@@ -258,12 +308,20 @@ fn block(
         let Card { cmd, args, .. } = &card;
         match cmd.as_str() {
             ".subckt" => {
+                if depth >= MAX_DEFINITION_DEPTH {
+                    return Err(super::located(
+                        card.source.as_ref(),
+                        error(format!(
+                            "subcircuit definition nesting exceeds maximum depth {MAX_DEFINITION_DEPTH}"
+                        )),
+                    ));
+                }
                 let (mut names, mut params) = header(&fields(args)?)?;
                 if names.is_empty() {
                     return Err(error("missing subcircuit name"));
                 }
                 let child = names.remove(0);
-                let mut inner = block(cards, Some(&child), globals)?;
+                let mut inner = block(cards, Some(&child), globals, depth + 1)?;
                 if let Some(loc) = &card.source {
                     for key in params.keys() {
                         inner
@@ -294,7 +352,7 @@ fn block(
             }
             ".global" => globals.extend(args.split_whitespace().map(str::to_ascii_lowercase)),
             ".option" | ".options" => {
-                // Local TNOM and the deck's geometry scale also apply to
+                // Temperature and binning options also apply to
                 // models and bin selections preceding the option card.
                 let at = |e| super::located(card.source.as_ref(), e);
                 let fields = fields(args).map_err(at)?;
@@ -303,6 +361,7 @@ fn block(
                     let slot = match key.as_str() {
                         "tnom" if name.is_some() => &mut body.local_tnom,
                         "scale" if name.is_none() => &mut body.geometry_scale,
+                        "wnflag" => &mut body.wnflag,
                         _ => continue,
                     };
                     let expr = value.ok_or_else(|| at(error(format!("missing {key} value"))))?;
@@ -330,16 +389,41 @@ fn block(
 
 struct Declarations<'a> {
     local_tnom: Option<f64>,
+    wnflag: bool,
     prefix: u32,
     families: BTreeMap<String, BinFamily>,
     block: &'a Block,
     values: ScopedValues,
     models: BTreeMap<String, String>,
 }
+// Foundry schematic symbols and the corresponding sm141064 model names.
+// Resolve these aliases only after trying the spelling declared in the deck.
+fn gf180_model(name: &str) -> Option<&'static str> {
+    match name.strip_prefix("gf180mcu_fd_pr__").unwrap_or(name) {
+        "nfet_03v3" | "nmos_3p3" => Some("nmos_3p3"),
+        "pfet_03v3" | "pmos_3p3" => Some("pmos_3p3"),
+        "nfet_06v0" | "nmos_6p0" => Some("nmos_6p0"),
+        "pfet_06v0" | "pmos_6p0" => Some("pmos_6p0"),
+        "nfet_06v0_nvt" | "nmos_6p0_nat" => Some("nmos_6p0_nat"),
+        _ => None,
+    }
+}
+
 enum MosModel<'a> {
     Exact(&'a str),
     Family(&'a BinFamily),
 }
+
+// Resolve SPICE's alias while the card language is known. In Spectre a
+// terminal called gnd can be a port bound to an arbitrary actual node.
+fn terminal_name(name: &str, spectre: bool) -> &str {
+    if !spectre && name.eq_ignore_ascii_case("gnd") {
+        "0"
+    } else {
+        name
+    }
+}
+
 #[derive(Default)]
 struct Scope<'a> {
     source_steps: Definitions,
@@ -357,7 +441,7 @@ impl Scope<'_> {
     // A formal shadows a declared global only in this scope. Its actual may
     // refer to a local node several levels up, so retain the defining path.
     fn terminal<'a>(&'a self, name: &'a str, globals: &BTreeSet<String>) -> (u32, &'a str) {
-        if name == "0" || name == "gnd" {
+        if name == "0" {
             (0, "0")
         } else if let Some((path, label)) = self.ports.get(name) {
             (*path, label)
@@ -389,21 +473,28 @@ impl Scope<'_> {
         {
             self.probe(&lower, paths)
         } else {
-            self.node(name, globals, paths)
+            self.node(terminal_name(name, false), globals, paths)
         }
     }
     fn num(&self, s: &str) -> Result<f64> {
         value(s, &self.values)
     }
+    fn wnflag(&self) -> bool {
+        // BSIM4 bins use finger width unless a lexical option requests total width.
+        self.lexical.last().is_none_or(|frame| frame.wnflag)
+    }
     fn mos_model(&self, name: &str) -> Option<MosModel<'_>> {
         let key = name.to_ascii_lowercase();
-        self.lexical.iter().rev().find_map(|frame| {
-            frame
-                .models
-                .get(&key)
-                .map(|name| MosModel::Exact(name))
-                .or_else(|| frame.families.get(&key).map(MosModel::Family))
-        })
+        let find = |key: &str| {
+            self.lexical.iter().rev().find_map(|frame| {
+                frame
+                    .models
+                    .get(key)
+                    .map(|name| MosModel::Exact(name))
+                    .or_else(|| frame.families.get(key).map(MosModel::Family))
+            })
+        };
+        find(&key).or_else(|| gf180_model(&key).and_then(find))
     }
     fn model(&self, name: &str) -> Result<&str> {
         let key = name.to_ascii_lowercase();
@@ -471,7 +562,7 @@ impl SpiceTemplate {
 
     pub(super) fn from_cards(cards: Vec<Card>) -> Result<Self> {
         let mut globals = BTreeSet::new();
-        let mut root = block(&mut cards.into_iter(), None, &mut globals)?;
+        let mut root = block(&mut cards.into_iter(), None, &mut globals, 0)?;
         let mut grid = super::SweepGrid::default();
         let mut ordinary = Vec::new();
         let mut temp_source = None;
@@ -559,7 +650,6 @@ impl SpiceTemplate {
             compact,
             globals: &self.globals,
             compiler: Compiler::default(),
-            active: Vec::new(),
         };
         expansion.expand(&mut deck, &self.root, scope)?;
         if deck.expansion.is_empty() {
@@ -577,18 +667,21 @@ struct Elaborator<'a> {
     compact: bool,
     globals: &'a BTreeSet<String>,
     compiler: Compiler,
-    active: Vec<&'a Block>,
+}
+
+struct Call<'a> {
+    body: &'a Block,
+    scope: Scope<'a>,
+    remaining: &'a [Card],
 }
 
 impl<'a> Elaborator<'a> {
-    fn expand(
-        &mut self,
+    fn enter(
+        &self,
         deck: &mut SpiceDeck,
         body: &'a Block,
         mut scope: Scope<'a>,
-    ) -> Result<()> {
-        let globals = self.globals;
-        self.active.push(body);
+    ) -> Result<Call<'a>> {
         // A library subcircuit inherits the nominal temperature where it
         // was declared. A caller's local option applies only in its own scope.
         let local_tnom = match &body.local_tnom {
@@ -598,6 +691,13 @@ impl<'a> Elaborator<'a> {
                     .map_err(|e| super::located(source.as_ref(), e))?,
             ),
             None => scope.lexical.last().and_then(|frame| frame.local_tnom),
+        };
+        let wnflag = match &body.wnflag {
+            Some((expr, source)) => scope
+                .num(expr)
+                .and_then(parse_wnflag)
+                .map_err(|e| super::located(source.as_ref(), e))?,
+            None => scope.wnflag(),
         };
         let mut declarations = BTreeMap::new();
         for Card {
@@ -626,8 +726,8 @@ impl<'a> Elaborator<'a> {
                     card.model_type.as_str(),
                     "d" | "c" | "sw" | "csw" | "npn" | "pnp" | "ltra" | "mtl"
                 );
-                let bin = if native {
-                    Bin::take(name, &qualified, &mut params, &scope)
+                let bounds = if native {
+                    Bin::take_bounds(name, &mut params, &scope)
                         .map_err(|e| super::located(source.as_ref(), e))?
                 } else {
                     None
@@ -639,7 +739,10 @@ impl<'a> Elaborator<'a> {
                         .to_owned();
                     match scope.num(&v) {
                         Ok(n) => card.numeric.push((k, n)),
-                        Err(_) if native && model_string(&v) => {
+                        Err(_)
+                            if native
+                                && (model_string(&v) || (k == "version" && dotted_release(&v))) =>
+                        {
                             card.strings.push((k, v.trim_matches(['"', '\'']).into()))
                         }
                         Err(e) => {
@@ -666,6 +769,8 @@ impl<'a> Elaborator<'a> {
                     card.bjt_model()
                         .map_err(|e| super::located(source.as_ref(), e))?;
                 }
+                let bin =
+                    bounds.map(|bounds| Bin::new(&qualified, bounds, &card, self.geometry_scale));
                 declarations.insert(key, (qualified.clone(), bin));
                 deck.models.insert(qualified, card);
             }
@@ -685,9 +790,6 @@ impl<'a> Elaborator<'a> {
                     let family = families
                         .entry(base.to_owned())
                         .or_insert_with(|| parent.cloned().unwrap_or_default());
-                    if bin.is_some() && deck.models[&qualified].is_mos1() {
-                        family.mos1_scale = Some(self.geometry_scale);
-                    }
                     family.replace(&name, bin, scope.lexical.len());
                 }
             }
@@ -695,23 +797,39 @@ impl<'a> Elaborator<'a> {
         }
         scope.lexical.push(Arc::new(Declarations {
             local_tnom,
+            wnflag,
             prefix: scope.prefix,
             families,
             block: body,
             values: scope.values.clone(),
             models,
         }));
-        let mut remaining = body.cards.as_slice();
-        while let Some((first, rest)) = remaining.split_first() {
-            // Keep directives and recursive calls at their exact position. Every
+        Ok(Call {
+            body,
+            scope,
+            remaining: &body.cards,
+        })
+    }
+
+    fn expand(&mut self, deck: &mut SpiceDeck, body: &'a Block, scope: Scope<'a>) -> Result<()> {
+        let globals = self.globals;
+        let mut active = vec![self.enter(deck, body, scope)?];
+        while let Some((current, parents)) = active.split_last_mut() {
+            let scope = &current.scope;
+            let remaining = current.remaining;
+            let Some((first, rest)) = remaining.split_first() else {
+                active.pop();
+                continue;
+            };
+            // Keep directives and instance calls at their exact position. Every
             // contiguous primitive run has one ordered template per parameter point.
             if self.compact && scope.prefix != 0 && primitive_card(first) {
                 let n = 1 + rest.iter().take_while(|c| primitive_card(c)).count();
-                self.compiler.emit(deck, &scope, &remaining[..n], globals)?;
-                remaining = &remaining[n..];
+                self.compiler.emit(deck, scope, &remaining[..n], globals)?;
+                current.remaining = &remaining[n..];
                 continue;
             }
-            remaining = rest;
+            current.remaining = rest;
             let Card {
                 cmd,
                 args,
@@ -731,35 +849,54 @@ impl<'a> Elaborator<'a> {
             let w = fields(args)?;
             let at = |e| super::located(source.as_ref(), e);
             let explicit = kind.is_some();
-            let kind = kind.unwrap_or(cmd.as_bytes()[0]);
-            if kind == b'x' {
+            if kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
                 let (mut names, mut params) = header(&w)?;
                 let sub = names
                     .pop()
                     .ok_or_else(|| error("missing subcircuit name"))?;
-                let (frame, inner) = scope
-                    .lexical
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(i, frame)| frame.block.children.get(&sub).map(|b| (i, b)))
-                    .ok_or_else(|| {
-                        if let Some(name) = names.iter().find(|n| {
-                            scope
-                                .lexical
-                                .iter()
-                                .any(|f| f.block.children.contains_key(*n))
-                        }) {
-                            error(format!(
+                let find = |key: &str| {
+                    scope
+                        .lexical
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(i, frame)| frame.block.children.get(key).map(|b| (i, b)))
+                };
+                let definition = find(&sub).or_else(|| gf180_model(&sub).and_then(find));
+                if !explicit
+                    && definition.is_none()
+                    && names.len() == 4
+                    && gf180_model(&sub).is_some()
+                    && scope.mos_model(&sub).is_some()
+                {
+                    // A flattened PDK can supply only .model bins for an X symbol.
+                    element(deck, scope, cmd, None, &w, globals, source.as_ref()).map_err(at)?;
+                    continue;
+                }
+                let (frame, inner) = definition.ok_or_else(|| {
+                    if let Some(name) = names.iter().find(|n| {
+                        scope
+                            .lexical
+                            .iter()
+                            .any(|f| f.block.children.contains_key(*n))
+                    }) {
+                        error(format!(
                             "{cmd}: port count mismatch or extra positional argument after {name}"
                         ))
-                        } else {
-                            error(format!("{cmd}: unknown subcircuit {sub}"))
-                        }
-                    })?;
-                if self.active.iter().any(|b| std::ptr::eq(*b, inner)) {
+                    } else {
+                        error(format!("{cmd}: unknown subcircuit {sub}"))
+                    }
+                })?;
+                if std::ptr::eq(current.body, inner)
+                    || parents.iter().any(|call| std::ptr::eq(call.body, inner))
+                {
                     return Err(at(error(format!(
                         "recursive subcircuit cycle at {cmd} ({sub})"
+                    ))));
+                }
+                if parents.len() >= MAX_EXPANSION_DEPTH {
+                    return Err(at(error(format!(
+                        "subcircuit expansion at {cmd} ({sub}) exceeds maximum depth {MAX_EXPANSION_DEPTH}"
                     ))));
                 }
                 if names.len() != inner.ports.len() {
@@ -796,7 +933,7 @@ impl<'a> Elaborator<'a> {
                         .iter()
                         .cloned()
                         .zip(names.iter().map(|n| {
-                            let (path, label) = scope.terminal(n, globals);
+                            let (path, label) = scope.terminal(terminal_name(n, explicit), globals);
                             (path, label.into())
                         }))
                         .collect(),
@@ -810,15 +947,14 @@ impl<'a> Elaborator<'a> {
                     .map_err(at)?,
                     lexical: scope.lexical[..=frame].to_vec(),
                 };
-                self.expand(deck, inner, child)?;
+                active.push(self.enter(deck, inner, child)?);
             } else if explicit {
-                element(deck, &scope, cmd, kind, &w, globals, source.as_ref()).map_err(at)?;
+                element(deck, scope, cmd, *kind, &w, globals, source.as_ref()).map_err(at)?;
             } else {
-                card(deck, &scope, cmd, &w, globals, source.as_ref())
+                card(deck, scope, cmd, &w, globals, source.as_ref())
                     .map_err(|e| at(error(format!("{cmd} {args}: {e}"))))?;
             }
         }
-        self.active.pop();
         Ok(())
     }
 }
@@ -826,12 +962,34 @@ impl<'a> Elaborator<'a> {
 fn primitive_card(card: &Card) -> bool {
     matches!(
         card.kind.unwrap_or(card.cmd.as_bytes()[0]),
-        b'r' | b'c' | b'l' | b'v' | b'i' | b'd' | b'q' | b's' | b'n' | b'm' | b't' | b'o'
+        b'r' | b'c'
+            | b'l'
+            | b'v'
+            | b'i'
+            | b'e'
+            | b'g'
+            | b'd'
+            | b'q'
+            | b's'
+            | b'n'
+            | b'm'
+            | b't'
+            | b'o'
     ) && (card.kind.is_some()
         || !matches!(
             card.cmd.as_str(),
             "noise" | "dc" | "sens" | "stb" | "tran" | "tf" | "op"
         ))
+}
+
+// Keep bare release identifiers identical to the quoted strings emitted by
+// front ends and their compiled bin caches. OSDI knows the descriptor type.
+fn dotted_release(value: &str) -> bool {
+    let text = value.trim_matches('\'');
+    text.matches('.').count() == 2
+        && text
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // An opaque native model can declare string-valued fields. Preserve literal
@@ -1056,7 +1214,7 @@ fn card(
         }
         (".option" | ".options", mut w) => {
             while let Some((key, value)) = next_option(&mut w)? {
-                if key == "tnom" && scope.prefix != 0 {
+                if matches!(key.as_str(), "tnom" | "wnflag") && scope.prefix != 0 {
                     continue;
                 }
                 let v = if let Some(v) = value {
@@ -1268,7 +1426,7 @@ fn card(
             deck.dc = Some(inner);
         }
         _ if cmd.starts_with('.') => return Err(error("invalid SPICE statement")),
-        _ => element(deck, scope, cmd, cmd.as_bytes()[0], w, globals, source)?,
+        _ => element(deck, scope, cmd, None, w, globals, source)?,
     }
     Ok(())
 }
@@ -1345,7 +1503,7 @@ fn element(
     deck: &mut SpiceDeck,
     scope: &Scope,
     cmd: &str,
-    kind: u8,
+    kind: Option<u8>,
     w: &[&str],
     globals: &BTreeSet<String>,
     source: Option<&SourceLine>,
@@ -1416,6 +1574,14 @@ pub(super) fn combined_multiplier(inherited: f64, local: f64) -> Result<f64> {
     Ok(m)
 }
 
+fn parse_wnflag(value: f64) -> Result<bool> {
+    match value {
+        0. => Ok(false),
+        1. => Ok(true),
+        _ => Err(error(format!("wnflag must be 0 or 1, got {value}"))),
+    }
+}
+
 /// Split at the IC assignment, since both values can span multiple fields.
 pub(super) fn inductor_args(args: &[&str]) -> (String, Option<String>) {
     if let Some(i) = args
@@ -1452,17 +1618,22 @@ pub(super) fn multiplied_current(w: &[&str], multiplier: f64) -> Result<ParsedPr
         multiplier,
         ..Default::default()
     };
-    primitive(&scope, w[0], b'i', &w[1..], None, None)
+    primitive(&scope, w[0], None, &w[1..], None, None)
 }
 
 fn primitive(
     scope: &Scope,
     cmd: &str,
-    kind: u8,
+    explicit_kind: Option<u8>,
     w: &[&str],
     source: Option<&SourceLine>,
     flat: Option<(&Paths, &BTreeSet<String>)>,
 ) -> Result<ParsedPrimitive> {
+    // Only four-pin GF180 X symbols resolved to a model reach this reader.
+    let kind = explicit_kind.unwrap_or_else(|| match cmd.as_bytes()[0].to_ascii_lowercase() {
+        b'x' => b'm',
+        other => other,
+    });
     let (expanded, grouped) = ungroup_pins(w)?;
     let mut w = expanded.as_ref();
     let mut m = scope.multiplier;
@@ -1472,8 +1643,9 @@ fn primitive(
         (q_fields, m) = super::bjt_fields(w, m, |v| scope.num(v))?;
         w = &q_fields;
     }
-    if matches!(kind, b'r' | b'l' | b'i')
-        || (matches!(kind, b'c' | b'd') && w.get(2).is_some_and(|v| scope.model(v).is_err()))
+    if matches!(kind, b'r' | b'l' | b'i' | b'g')
+        || (matches!(kind, b'c' | b'd')
+            && (w.get(3) == Some(&"=") || w.get(2).is_some_and(|v| scope.model(v).is_err())))
     {
         if let [rest @ .., key, "=", value] = w {
             if key.eq_ignore_ascii_case("m") {
@@ -1497,7 +1669,7 @@ fn primitive(
         None
     };
     let count = match kind {
-        b's' | b't' => 4,
+        b's' | b't' | b'e' | b'g' => 4,
         b'o' => w.len().saturating_sub(1),
         b'q' => super::bjt_pin_count(
             w,
@@ -1515,6 +1687,7 @@ fn primitive(
     }
     let mut nodes: Vec<_> = w[..count]
         .iter()
+        .map(|n| terminal_name(n, explicit_kind.is_some()))
         .map(|n| match flat {
             Some((paths, globals)) => scope.node(n, globals, paths),
             None => n.to_ascii_lowercase(),
@@ -1524,7 +1697,7 @@ fn primitive(
         nodes.push("0".into());
     }
     let scaled = |value: f64| {
-        if matches!(kind, b'r' | b'l') {
+        if matches!(kind, b'r' | b'l' | b'h') {
             value / m
         } else {
             value * m
@@ -1609,6 +1782,20 @@ fn primitive(
                 e.push(format!("({text})"));
             }
         }
+        (b'f' | b'h', [control, gain @ ..]) => {
+            // Like W, the branch name is local to this instance and cannot be
+            // shared by compact runs. Its current already sums parallel copies,
+            // so F keeps its gain and H divides its transresistance by m.
+            let (paths, _) = flat.ok_or_else(|| error("missing controlling branch path"))?;
+            e.push(scope.qualify(control, paths));
+            let gain = gain.join(" ");
+            e.push(if kind == b'h' {
+                scaled_text(&gain)?
+            } else {
+                numeric_text(&gain, scope)?
+            });
+        }
+        (b'f' | b'h', []) => return Err(error("expected controlling branch and gain")),
         (b'w', [control, model, state @ ..]) => {
             // W stays outside compact primitive runs because the branch
             // reference belongs to this particular instance path.
@@ -1618,21 +1805,30 @@ fn primitive(
         }
         (b't', params) => {
             for (key, value) in assignments(params)? {
-                e.extend([key, numeric_text(&value, scope)?]);
+                let text = numeric_text(&value, scope)
+                    .map_err(|e| super::parameter_error(&key, &value, e))?;
+                e.extend([key, text]);
             }
         }
         (b'm' | b'n', [model, rest @ ..]) => {
             let mut params = model_params(rest)?;
+            let mut wnflag = scope.wnflag();
             for (key, v) in &mut params {
                 *v = numeric_text(v, scope).map_err(|e| super::parameter_error(key, v, e))?;
+                if key == "wnflag" {
+                    wnflag = parse_wnflag(super::number(v)?)?;
+                }
             }
             let selected = match mos.unwrap().1 {
                 MosModel::Exact(name) => name,
-                MosModel::Family(family) => family.select(model, &params)?,
+                MosModel::Family(family) => family.select(model, &mut params, wnflag)?,
             };
             e.push(selected.into());
             for (k, v) in params {
-                e.extend([k, v]);
+                // WNFLAG controls model selection, not the native device law.
+                if k != "wnflag" {
+                    e.extend([k, v]);
+                }
             }
             model_multiplier(&mut e, m, "$mfactor")?;
         }
@@ -1725,8 +1921,8 @@ fn primitive(
             }
         }
         (b'v' | b'i', _) => e.push(amplitude_text(&args.join(" "))?),
-        (b'r' | b'c', _) => e.push(scaled_text(&args.join(" "))?),
-        (b'd', []) if m != 1. => e.extend([(1e-14 * m).to_string(), "0.02585".into()]),
+        (b'e', _) => e.push(numeric_text(&args.join(" "), scope)?),
+        (b'r' | b'c' | b'g', _) => e.push(scaled_text(&args.join(" "))?),
         _ => {
             let mut fields = args;
             while !fields.is_empty() {
@@ -1739,6 +1935,15 @@ fn primitive(
             }
         }
     }
+    // A bare diode must retain its implicit thermal voltage until stamping.
+    // Exporters must write its separate multiplier. Named diodes carry M in args.
+    // Resolve switch defaults and line models per instance at stamp time.
+    let multiplier =
+        if matches!(kind, b'i' | b'q' | b's' | b't' | b'o') || (kind == b'd' && e.is_empty()) {
+            m
+        } else {
+            1.
+        };
     Ok((
         SpiceElement {
             location: source.cloned(),
@@ -1747,7 +1952,7 @@ fn primitive(
                 None => cmd.to_ascii_lowercase(),
             },
             kind: char::from(kind),
-            multiplier: if matches!(kind, b'i' | b'q') { m } else { 1. },
+            multiplier,
             nodes,
             args: e,
             ac: excitation.map(ac_phasor),
@@ -1758,7 +1963,68 @@ fn primitive(
 
 #[cfg(test)]
 mod tests {
+    use super::{MAX_DEFINITION_DEPTH, MAX_EXPANSION_DEPTH};
     use crate::{linear::Backend, parse_spice_str, Result};
+    use std::fmt::Write;
+
+    #[test]
+    fn deeply_nested_definitions_report_the_opening_card() {
+        let mut text = String::from("definitions\n");
+        for i in 0..1000 {
+            writeln!(text, ".subckt c{i} p").unwrap();
+        }
+        text.push_str(&".ends\n".repeat(1000));
+        let err = parse_spice_str(&text, None).unwrap_err().to_string();
+        let line = MAX_DEFINITION_DEPTH + 2;
+        assert!(
+            err.contains(&format!(
+                "<input>:{line}: subcircuit definition nesting exceeds maximum depth"
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forward_calls_resume_in_card_order_after_129_levels() -> Result<()> {
+        let mut text = String::from("chain\nXtop n c0\nRafter n 0 2\n");
+        for i in 0..128 {
+            writeln!(text, ".subckt c{i} p\nXnext p c{}\n.ends", i + 1).unwrap();
+        }
+        text.push_str(".subckt c128 p\nR1 p 0 1\n.ends");
+        let deck = parse_spice_str(&text, None)?;
+        let elements = deck.elements();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].name, format!("xtop.{}r1", "xnext.".repeat(128)));
+        assert_eq!(elements[1].name, "rafter");
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_checks_cycles_before_the_depth_limit() -> Result<()> {
+        // Sibling definitions keep the definition depth at one.
+        let mut text = String::from("instances\nXroot p c0\n");
+        for i in 0..MAX_EXPANSION_DEPTH - 1 {
+            writeln!(text, ".subckt c{i} p\nXnext p c{}\n.ends", i + 1).unwrap();
+        }
+        writeln!(text, ".subckt c{} p", MAX_EXPANSION_DEPTH - 1).unwrap();
+        let line = text.lines().count() + 1;
+        let depth = super::super::expr::MAX_EXPRESSION_DEPTH;
+        let expr = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let deck = parse_spice_str(&format!("{text}R1 p 0 {expr}\n.ends"), None)?;
+        assert_eq!(deck.elements().len(), 1);
+        for (target, reason) in [
+            ("c0", "recursive subcircuit cycle at xlast (c0)"),
+            (
+                "leaf",
+                "subcircuit expansion at xlast (leaf) exceeds maximum depth",
+            ),
+        ] {
+            let deck = format!("{text}Xlast p {target}\n.ends\n.subckt leaf p\n.ends");
+            let err = parse_spice_str(&deck, None).unwrap_err().to_string();
+            assert!(err.contains(&format!("<input>:{line}: {reason}")), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn unresolved_shadow_and_override_errors_preserve_source_lines() {

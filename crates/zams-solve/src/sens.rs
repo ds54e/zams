@@ -19,6 +19,9 @@ pub use ac_ratio::*;
 mod dc_mismatch;
 pub use dc_mismatch::*;
 
+#[path = "sens/mutual.rs"]
+mod mutual;
+
 #[path = "sens/stb_mismatch.rs"]
 mod stb_mismatch;
 pub use stb_mismatch::*;
@@ -200,6 +203,7 @@ impl CircuitBuilder {
     }
 
     /// Register M = k sqrt(L1 L2) for both coupled branch equations.
+    /// Build checks each K card and the complete winding groups before assembly.
     pub fn record_sens_mutual(
         &mut self,
         name: &str,
@@ -424,21 +428,35 @@ pub(super) fn diode_partials(
     let mut rhs_vt = (g * dv + current * d.log_is_scale) / d.nominal_vt;
     let stored = |v| if tt == 0. { 0. } else { tt * v };
     let (mut conductance_is, mut conductance_vt) = (dg_dis, dg_dvt);
-    if let Some(b) = d.breakdown {
-        // Differentiate the calibrated amplitude as well as the
-        // avalanche exponential before forming the TT charge derivatives.
-        let (shape, slope) = b.shape(dv, d.vt);
-        let u = -b.bv / d.vt;
-        let z = -(b.bv + dv) / d.vt;
-        let amplitude_is = -d.isat / d.nominal_is;
-        let amplitude_log_vt =
-            d.isat * d.log_is_scale - b.ibv / b.normalization * (u * b.zero_exp / b.normalization);
-        let shape_log_vt = -u * b.zero_exp + z * (slope * d.vt);
-        let slope_log_vt = -slope * (1. + if z < 80. { z } else { 0. });
-        rhs_is -= shape * amplitude_is;
-        conductance_is += slope * amplitude_is;
-        rhs_vt -= (amplitude_log_vt * shape + b.amplitude * shape_log_vt) / d.nominal_vt;
-        conductance_vt += (amplitude_log_vt * slope + b.amplitude * slope_log_vt) / d.nominal_vt;
+    if let Some(b) = d.breakdown.filter(|_| !reverse) {
+        if b.unshifted {
+            // I = I_forward - I_rev(over), G = G_forward + G_rev(over).
+            // Both branches scale with IS, including the linear tail.
+            if let Some((over, i_rev, g_rev)) = b.unshifted_tangent(dv, d.vt) {
+                let z = over / d.vt;
+                let exponent = if z < limit { z } else { 0. };
+                rhs_is += i_rev / d.nominal_is;
+                conductance_is += g_rev / d.nominal_is;
+                rhs_vt -= (g_rev * over + i_rev * d.log_is_scale) / d.nominal_vt;
+                conductance_vt -= g_rev * (1. + exponent + d.log_is_scale) / d.nominal_vt;
+            }
+        } else {
+            // Differentiate the calibrated amplitude as well as the
+            // avalanche exponential before forming the TT charge derivatives.
+            let (shape, slope) = b.shape(dv, d.vt);
+            let u = -b.bv / d.vt;
+            let z = -(b.bv + dv) / d.vt;
+            let amplitude_is = -d.isat / d.nominal_is;
+            let amplitude_log_vt = d.isat * d.log_is_scale
+                - b.ibv / b.normalization * (u * b.zero_exp / b.normalization);
+            let shape_log_vt = -u * b.zero_exp + z * (slope * d.vt);
+            let slope_log_vt = -slope * (1. + if z < 80. { z } else { 0. });
+            rhs_is -= shape * amplitude_is;
+            conductance_is += slope * amplitude_is;
+            rhs_vt -= (amplitude_log_vt * shape + b.amplitude * shape_log_vt) / d.nominal_vt;
+            conductance_vt +=
+                (amplitude_log_vt * slope + b.amplitude * slope_log_vt) / d.nominal_vt;
+        }
     }
     [
         (
@@ -895,7 +913,13 @@ impl Circuit {
                         _ => 1.,
                     };
                     let j = parts.label(name, r * area);
-                    parts.resistance(j, (p, n), (p, n), v(p, n), r)?;
+                    if let Some(&row) = self.core.resistor_branches.get(&i) {
+                        // Differentiate -I * RS / area in the KVL equation.
+                        let branch = (row, GROUND);
+                        parts.stamp(j, branch, branch, bias[row.0] / area, -1. / area, 0.);
+                    } else {
+                        parts.resistance(j, (p, n), (p, n), v(p, n), r)?;
+                    }
                 }
                 Device::Capacitor(i) => {
                     let (p, n, c) = self.core.capacitors[i];
@@ -1253,42 +1277,40 @@ impl Circuit {
         omega: f64,
     ) -> Result<Vec<Z>> {
         let mut gradient = vec![Z::default(); bias.len()];
+        let pair = |gradient: &mut [Z], p: Node, n: Node, curvature: Z| {
+            if curvature == Z::default() {
+                return;
+            }
+            let weight =
+                difference(h, (self.residual_row(p), self.residual_row(n))) * difference(x, (p, n));
+            let weighted = if curvature.im == 0. {
+                weight * curvature.re
+            } else {
+                weight * curvature
+            };
+            if p != GROUND {
+                gradient[p.0] -= weighted;
+            }
+            if n != GROUND {
+                gradient[n.0] += weighted;
+            }
+        };
         for d in &self.core.diodes {
             let v = voltage(bias, d.p) - voltage(bias, d.n);
-            let mut curvature = if d.level_one && v < -3. * d.vt {
-                -4. * d.tangent(v).2 / v
-            } else if v / d.vt < crate::device::diode_limit(d.isat) {
-                crate::device::diode_tangent(v, d.isat, d.vt).2 / d.vt
-            } else {
-                0.
-            };
-            if let Some(b) = d.breakdown {
-                if -(b.bv + v) / d.vt < 80. {
-                    curvature -= b.amplitude * b.shape(v, d.vt).1 / d.vt;
-                }
-            }
-            if curvature == 0. {
-                continue;
-            }
-            let weighted = difference(h, (self.residual_row(d.p), self.residual_row(d.n)))
-                * difference(x, (d.p, d.n))
-                * curvature;
-            if d.p != GROUND {
-                gradient[d.p.0] -= weighted;
-            }
-            if d.n != GROUND {
-                gradient[d.n.0] += weighted;
-            }
+            let curvature =
+                crate::device::junction_curvature(v, d.isat, d.vt, d.breakdown, d.level_one);
+            pair(&mut gradient, d.p, d.n, Z::new(curvature, 0.));
         }
 
         // Normalize and difference each device before scattering. An unrelated
         // large AC signal can otherwise round both samples to the same bias.
         type Jacobians = (Vec<f64>, Vec<f64>);
-        let mut accumulate = |nodes: &[Node],
-                              entries: &[(usize, usize)],
-                              integrable: bool,
-                              relative_step: f64,
-                              eval: &mut dyn FnMut(&[f64]) -> Result<Jacobians>|
+        let accumulate = |gradient: &mut [Z],
+                          nodes: &[Node],
+                          entries: &[(usize, usize)],
+                          integrable: bool,
+                          relative_step: f64,
+                          eval: &mut dyn FnMut(&[f64]) -> Result<Jacobians>|
          -> Result<()> {
             let dual: Vec<_> = nodes
                 .iter()
@@ -1447,9 +1469,19 @@ impl Circuit {
                 continue;
             }
             let nodes = dev.nodes();
+            if let &[p, n] = nodes {
+                if !dev.has_nonlinear_resist() {
+                    let v = voltage(bias, p) - voltage(bias, n);
+                    if let Some(dc) = dev.ac_charge_curvature(v) {
+                        pair(&mut gradient, p, n, Z::new(0., omega * dc));
+                        continue;
+                    }
+                }
+            }
             let n = nodes.len();
             let entries: Vec<_> = (0..n).flat_map(|r| (0..n).map(move |c| (r, c))).collect();
             accumulate(
+                &mut gradient,
                 nodes,
                 &entries,
                 dev.ac_charge_integrable(),
@@ -1486,8 +1518,13 @@ impl Circuit {
                     .map(|&(r, c)| (r as usize, c as usize))
                     .collect();
                 let history = super::osdi::needs_snapshot(arena).then(|| arena.snapshot());
-                let result =
-                    accumulate(&nodes, &entries, true, f64::EPSILON.powf(0.2), &mut |at| {
+                let result = accumulate(
+                    &mut gradient,
+                    &nodes,
+                    &entries,
+                    true,
+                    f64::EPSILON.powf(0.2),
+                    &mut |at| {
                         if let Some(image) = &history {
                             arena.restore(image).map_err(super::native_error)?;
                         }
@@ -1495,7 +1532,8 @@ impl Circuit {
                             .eval_dae_with_gmin(at, 0., abi::ANALYSIS_AC, self.core.gmin, true)
                             .map_err(super::native_error)?;
                         Ok((stamp.jr.to_vec(), stamp.jq.to_vec()))
-                    });
+                    },
+                );
                 if let Some(image) = &history {
                     arena.restore(image).map_err(super::native_error)?;
                 }
@@ -1637,6 +1675,95 @@ mod tests {
             assert_eq!(t.points[0].output.re, -0.5);
             assert_eq!(t.points[0].derivatives[1].re, 0.25);
             assert_eq!(t.points[0].derivatives[2], Z::default());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ac_diffusion_uses_the_conduction_branch_at_breakdown_onset() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        let branch = b.named_voltage("v", a, GROUND, Source::Dc(-1.), Z::new(1., 0.))?;
+        b.record_sens_primitive("v", 'v', None);
+        let tt = 1e-6;
+        let cjo = 1e-9;
+        b.diode_model(
+            a,
+            GROUND,
+            crate::DiodeModel {
+                isat: 1e-4,
+                vt: 0.25,
+                breakdown: Some((1., 1e-5)),
+                capacitance: DiodeCapacitance::new(cjo, 1., 1., 0.5, tt)?,
+                ..Default::default()
+            },
+        )?;
+        let c = b.build()?;
+        // At -BV the unshifted avalanche is still off. Centered
+        // differences would sample its discontinuous conductance.
+        let curvature = 1e-4 * (-4_f64).exp() / 0.25_f64.powi(2);
+        let grid = (1..=41).map(|i| f64::from(i) * 1e6).collect::<Vec<_>>();
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let table = c.ac_sensitivity(&grid, (branch, GROUND), &Backend::Sparse)?;
+            let mut bits = vec![];
+            for (point, hz) in table.points.iter().zip(&grid) {
+                let got = point.derivatives[0];
+                let expected = Z::new(-curvature, -TAU * hz * (tt * curvature + cjo / 4.));
+                assert!((got - expected).abs() < 1e-12 * expected.abs(), "{got:?}");
+                bits.push((got.re.to_bits(), got.im.to_bits()));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn unshifted_breakdown_partials_follow_the_junction_tangent() -> Result<()> {
+        let cap = DiodeCapacitance::new(0., 1., 0.5, 0.5, 2e-9)?;
+        let build = |[isat, vt]: [f64; 2]| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            b.diode_model(
+                a,
+                GROUND,
+                crate::DiodeModel {
+                    isat,
+                    vt,
+                    breakdown: Some((4., 2e-12)),
+                    capacitance: cap,
+                    ..Default::default()
+                },
+            )?;
+            Ok(b.diodes.pop().unwrap())
+        };
+        let params = [1e-12, 0.03125];
+        let d = build(params)?;
+        assert_eq!(d.tangent(-0.).1.to_bits(), (-0_f64).to_bits());
+        // Include the onset (still forward only) and the reverse linear tail.
+        for v in [-4.03125, -4., -3.96875, -7.] {
+            for (j, (name, value, part)) in diode_partials(&d, v, cap).enumerate() {
+                let mut hi = params;
+                let mut lo = params;
+                hi[j] += value * 1e-6;
+                lo[j] -= value * 1e-6;
+                let (_, ih, gh) = build(hi)?.tangent(v);
+                let (_, il, gl) = build(lo)?.tangent(v);
+                let di = (ih - il) / (hi[j] - lo[j]);
+                let dg = (gh - gl) / (hi[j] - lo[j]);
+                for (got, expected) in [
+                    (part.rhs, -di),
+                    (part.g, dg),
+                    (part.q, cap.tt * di),
+                    (part.c, cap.tt * dg),
+                ] {
+                    assert!(
+                        (got - expected).abs() <= 1e-7 * expected.abs() + 1e-60,
+                        "{name} at {v}: {got:e} vs {expected:e}"
+                    );
+                }
+            }
         }
         Ok(())
     }

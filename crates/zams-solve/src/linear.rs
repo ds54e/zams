@@ -3,6 +3,7 @@ use crate::sparse_lu::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::{error, Result};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -212,6 +213,8 @@ impl Matrix {
     // Certify only the no-refinement case. An inconclusive bound must go
     // through the original compensated check before making any decision.
     fn dense_residual_passes(&self, x: &[f64], b: &[f64]) -> bool {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Residual.enter();
         let mut scaled_residual = 0_f64;
         let mut scaled_rhs = 0_f64;
         for (i, row) in self.rows().enumerate() {
@@ -274,6 +277,8 @@ impl Matrix {
         mut residual: Option<&mut [f64]>,
         value: impl Fn(usize, f64) -> f64,
     ) -> ResidualCheck {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Residual.enter();
         let mut check = ResidualCheck::default();
         let mut slot = 0;
         for (i, row) in self.rows().enumerate() {
@@ -494,7 +499,7 @@ where
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Reference {
     Ordinary,
-    Restored,
+    Restored { shift_allow: f64 },
     // Root of the strong component, shared by all nodes on this side of the cut.
     WeakTie(usize),
 }
@@ -529,25 +534,23 @@ fn restore_reference(a: &Matrix, b: &[f64], x: &mut [f64]) -> Vec<Reference> {
                 return false;
             }
             island.clear();
-            island.extend(rows.iter().map(|&i| i as usize));
-            for &i in &island {
-                component[i] = island[0];
+            island.extend(rows.iter().map(|&i| (i as usize, 0.)));
+            let root = island[0].0;
+            for &(i, _) in &island {
+                component[i] = root;
             }
             // A single common shift cannot repair a second near-null mode
             // across a weak tie. A strong parallel path keeps both ends in
             // the same component and allows normal reference restoration.
             let cut = island
                 .iter()
-                .any(|&i| a.row(i).iter().any(|&(j, _)| component[j] != component[i]));
-            let status = if cut {
-                Reference::WeakTie(island[0])
-            } else if restore_island(a, b, x, &island) {
-                Reference::Restored
+                .any(|&(i, _)| a.row(i).iter().any(|&(j, _)| component[j] != root));
+            if cut {
+                for &(i, _) in &island {
+                    referenced[i] = Reference::WeakTie(root);
+                }
             } else {
-                Reference::Ordinary
-            };
-            for &i in &island {
-                referenced[i] = status;
+                restore_island(a, b, x, &mut island, &mut referenced);
             }
             false
         },
@@ -557,13 +560,20 @@ fn restore_reference(a: &Matrix, b: &[f64], x: &mut [f64]) -> Vec<Reference> {
 
 // A resolved shunt makes this reciprocal, diagonally dominant island
 // nonsingular. Certify its reference even when no shift is needed.
-fn restore_island(a: &Matrix, b: &[f64], x: &mut [f64], island: &[usize]) -> bool {
-    let peak = island.iter().map(|&i| a.get(i, i)).fold(0., f64::max);
+fn restore_island(
+    a: &Matrix,
+    b: &[f64],
+    x: &mut [f64],
+    island: &mut [(usize, f64)],
+    referenced: &mut [Reference],
+) {
+    let peak = island.iter().map(|&(i, _)| a.get(i, i)).fold(0., f64::max);
     let mut reference = None;
     let mut conductance = 0.;
     let mut total = 0.;
     let mut tail = 0.;
-    for &i in island {
+    for (i, row_shunt) in island.iter_mut() {
+        let i = *i;
         let diagonal = a.get(i, i);
         let mut branches = 0.;
         for &(j, v) in a.row(i) {
@@ -571,7 +581,7 @@ fn restore_island(a: &Matrix, b: &[f64], x: &mut [f64], island: &[usize]) -> boo
                 let (sum, low) = two_sum(branches, -v);
                 // Use this identity only when the shunts are known exactly.
                 if low != 0. {
-                    return false;
+                    return;
                 }
                 branches = sum;
             }
@@ -580,8 +590,9 @@ fn restore_island(a: &Matrix, b: &[f64], x: &mut [f64], island: &[usize]) -> boo
         // much smaller branch. Still require its recovery to be exact.
         let (shunt, low) = two_sum(diagonal, -branches);
         if diagonal <= 0. || low != 0. || shunt < 0. || shunt > weak_shunt_limit(peak) {
-            return false;
+            return;
         }
+        *row_shunt = shunt;
         let (sum, low) = two_sum(total, b[i]);
         total = sum;
         tail += low;
@@ -594,18 +605,44 @@ fn restore_island(a: &Matrix, b: &[f64], x: &mut [f64], island: &[usize]) -> boo
         }
     }
     let Some(offset) = reference else {
-        return false;
+        return;
     };
     let voltage = (total + tail) / conductance;
     if !voltage.is_finite() || !conductance.is_finite() {
-        return false;
+        return;
     }
-    if voltage != offset {
-        for &i in island {
-            x[i] = (x[i] - offset) + voltage;
+    if voltage == offset {
+        for &(i, _) in island.iter() {
+            referenced[i] = Reference::Restored { shift_allow: 0. };
         }
+        return;
     }
-    true
+    for &(i, _) in island.iter() {
+        x[i] = (x[i] - offset) + voltage;
+    }
+
+    // A shift changes only the shunt current in exact arithmetic. The
+    // subtraction and addition can also leave roundoff on a quiet branch.
+    // Bound both in the original units of this island after the shift.
+    let island_scale = island
+        .iter()
+        .map(|&(i, _)| {
+            a.row(i)
+                .iter()
+                .fold(b[i].abs(), |scale, &(j, v)| scale + (v * x[j]).abs())
+        })
+        .fold(0., f64::max);
+    for &(i, shunt) in island.iter() {
+        let roundoff = 2.
+            * f64::EPSILON
+            * a.row(i)
+                .iter()
+                .map(|&(j, v)| v.abs() * (x[j].abs() + offset.abs() + voltage.abs()))
+                .sum::<f64>();
+        let shift_allow =
+            ((offset - voltage).abs() * shunt + roundoff).min(BACKWARD_LIMIT * island_scale);
+        referenced[i] = Reference::Restored { shift_allow };
+    }
 }
 
 #[cold]
@@ -622,6 +659,16 @@ fn verify_live_with_policy(
 ) -> Result<f64> {
     let refs = restore_reference(live, b, x);
     check_reference(live, b, x, &mut vec![0.; live.dim()], &refs, false, policy)
+}
+
+// Check uniqueness independently of the Newton RHS. As for adjoints,
+// retain the exemption for reciprocal islands with a resolved shunt.
+#[cold]
+pub(crate) fn verify_csc_rank(a: &Matrix, slots: &[usize], values: &[f64]) -> Result<()> {
+    let live = live_matrix(a, |s, _| values[slots[s]]);
+    let zero = vec![0.; a.dim()];
+    let refs = restore_reference(&live, &zero, &mut vec![0.; a.dim()]);
+    crate::sparse_lu::verify_blocks(&live, &zero, &zero, &zero, &refs, true, RankPolicy::Strict)
 }
 
 // A large global condition estimate is only a warning. Verify the actual
@@ -757,22 +804,34 @@ fn check_reference(
         return Err(error("non-finite linear solution"));
     }
     if check.eta > BACKWARD_LIMIT {
-        // A correctly rounded subnormal correction can have fewer than
-        // 33 significant bits. Allow only unavoidable quantization error,
-        // still bounded relative to the original (unlifted) RHS.
         for (i, row) in live.rows().enumerate() {
             let mut scale = b[i].abs();
-            let mut quantum = 0.;
+            let mut subnormal_floor = 0.;
             for &(j, v) in row {
-                scale += (v * x[j]).abs();
-                if x[j].is_subnormal() {
-                    quantum += v.abs() * f64::from_bits(1);
+                let term = (v * x[j]).abs();
+                scale += term;
+                // A neighbor may round all the way to zero. Bound its
+                // half-ulp error and that of a tiny product separately.
+                let mut quanta = 0.;
+                if x[j].abs() < f64::MIN_POSITIVE {
+                    quanta += 0.5 * v.abs();
                 }
+                if term < f64::MIN_POSITIVE && x[j] != 0. {
+                    quanta += 0.5;
+                }
+                // Round up before scaling so |v| < 0.5 still contributes.
+                // Scale before summing to avoid overflowing on large |v|.
+                subnormal_floor += quanta.ceil() * f64::from_bits(1);
             }
-            if r[i].abs() > BACKWARD_LIMIT * scale
-                && (!b[i].is_subnormal()
-                    || r[i].abs() / b[i].abs() > RELATIVE_LIMIT
-                    || 2. * r[i].abs() > quantum)
+            let shift_allow = match referenced[i] {
+                Reference::Restored { shift_allow } => shift_allow,
+                _ => 0.,
+            };
+            let tol = BACKWARD_LIMIT * scale + shift_allow;
+            if !tol.is_finite()
+                || (r[i].abs() > tol
+                    && (r[i].abs() > subnormal_floor
+                        || (b[i] != 0. && r[i].abs() > RELATIVE_LIMIT * b[i].abs())))
             {
                 return Err(error(
                     "singular or inaccurate linear solve failed backward error check",
@@ -789,7 +848,7 @@ fn fresh_solve(
     b: &[f64],
     policy: RankPolicy,
     value: impl Fn(usize, f64) -> f64,
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, f64)> {
     let live = live_matrix(a, &value);
     let mut lu = Lu::sparse(&live, 1)?;
     // Some compact-model currents decay into the subnormal range. Lift
@@ -828,7 +887,7 @@ fn fresh_solve(
     }
     // Undoing the lift can lose significant bits. Validate the actual
     // correction that the caller will add, including subnormal rounding.
-    verify_refined(
+    let eta = verify_refined(
         &live,
         b,
         &mut x,
@@ -837,7 +896,7 @@ fn fresh_solve(
         policy,
         |r| solve(r, scratch.candidate),
     )?;
-    Ok(x)
+    Ok((x, eta))
 }
 
 const REFINEMENT_GATE: f64 = 1e-13;
@@ -1296,7 +1355,12 @@ impl std::fmt::Debug for NewtonPlan {
 }
 
 impl NewtonPlan {
-    fn analyze(a: &Matrix) -> Result<Self> {
+    /// Frozen CSC structure and the slot of each entry in the assembled CSR rows.
+    pub(crate) fn slots(&self) -> (&CscPattern, &[usize]) {
+        (&self.slots.pattern, &self.slots.csr_to_csc)
+    }
+
+    pub(crate) fn analyze(a: &Matrix) -> Result<Self> {
         let slots = SparseSlots::analyze(a)?;
         let symbolic = HelixLu::newton_plan(&slots.pattern)?;
         Ok(Self { slots, symbolic })
@@ -1308,6 +1372,7 @@ impl NewtonPlan {
 /// refactor on later iterations. Matrix slots may cross through numeric zero.
 pub struct SparseFactor {
     backend: HelixLu,
+    stage_k: Option<u64>,
     // Only matrix-dependent checks can be reused for another RHS.
     // Keep the CSR rank and weak-reference flags separate because
     // they trigger different refinement policies.
@@ -1401,7 +1466,8 @@ impl SparseFactor {
             refinement: Refinement::default(),
             work: vec![0.; a.dim()],
             chunk_errors: vec![ResidualCheck::default(); a.dim().div_ceil(512)],
-            changed_columns: if numeric_matching && backend.is_compact() {
+            // Both panel and compact schedules accept certified BDF changes.
+            changed_columns: if numeric_matching {
                 Vec::with_capacity(a.dim() / 4)
             } else {
                 Vec::new()
@@ -1409,6 +1475,7 @@ impl SparseFactor {
             long_rows,
             residual_segments,
             backend,
+            stage_k: None,
             slots,
             values,
         }
@@ -1432,8 +1499,31 @@ impl SparseFactor {
                 .all(|((_, v), &s)| v.to_bits() == self.values[s].to_bits())
     }
 
-    pub(crate) fn reuse_stage(&self, values: &[f64], iter: usize) -> bool {
-        self.backend.matches_unscaled(values, iter)
+    // Record only a successfully factored direct transient stamp. Pivoted
+    // factors need a separate copy for a chord within the same stage.
+    pub(crate) fn record_stage(&mut self, k: f64, values: &[f64]) {
+        self.stage_k = Some(k.to_bits());
+        if !self.backend.has_unscaled_input() {
+            self.values.copy_from_slice(values);
+        }
+    }
+
+    pub(crate) fn reuse_stage(&self, k: f64, values: &[f64], iter: usize) -> bool {
+        self.stage_k == Some(k.to_bits()) && self.backend.matches_unscaled(values, iter)
+    }
+
+    pub(crate) fn matches_chord(&self, k: f64, values: &[f64]) -> bool {
+        if self.backend.has_unscaled_input() {
+            return self.reuse_stage(k, values, 0);
+        }
+        self.stage_k == Some(k.to_bits())
+            && self.backend.is_valid()
+            && self.values.len() == values.len()
+            && self
+                .values
+                .iter()
+                .zip(values)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     pub(crate) fn is_compact(&self) -> bool {
@@ -1446,6 +1536,7 @@ impl SparseFactor {
     }
 
     fn invalidate_warnings(&mut self) {
+        self.stage_k = None;
         self.row_warnings = None;
         self.csc_warning = None;
     }
@@ -1590,6 +1681,8 @@ impl SparseFactor {
         x.copy_from_slice(b);
         self.backend
             .solve_activity(x, &mut self.work, &mut self.reach);
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let residual = crate::profiling::Phase::Residual.enter();
         let flat = a.flat.as_ref().unwrap();
         let map = &self.slots.csr_to_csc;
         let sum = |slots: std::ops::Range<usize>, scale: f64| {
@@ -1618,6 +1711,8 @@ impl SparseFactor {
                 &self.long_rows,
             )?
         };
+        #[cfg(any(test, feature = "profiling-counters"))]
+        drop(residual);
         if check.refine() || warning {
             let map = &self.slots.csr_to_csc;
             let value = |s: usize, _| csc[map[s]];
@@ -1660,7 +1755,7 @@ impl SparseFactor {
                 policy,
                 |r| solve(r, std::mem::take(&mut self.refinement.candidate)),
             ) {
-                *x = fresh_solve(a, b, policy, value).map_err(|_| e)?;
+                *x = fresh_solve(a, b, policy, value).map_err(|_| e)?.0;
             }
         }
         Ok(())
@@ -1858,7 +1953,8 @@ impl Lu {
     fn sparse(a: &Matrix, workers: usize) -> Result<Self> {
         let mut factor = SparseFactor::analyze(a)?;
         factor.backend.set_workers(workers);
-        factor.factor(a)?;
+        // Analysis just assembled this exact CSC stamp for numeric matching.
+        factor.backend.factor(&factor.values)?;
         Ok(Self::Sparse(Box::new(factor)))
     }
 
@@ -1901,29 +1997,57 @@ struct Job {
 unsafe impl Send for Job {}
 // One producer and one consumer, alternating strictly. A condvar avoids
 // allocating channel waiter records when a worker (or its caller) parks.
-struct Mailbox<T>(std::sync::Mutex<Option<T>>, std::sync::Condvar);
+struct MailboxState<T> {
+    value: Option<T>,
+    parked: bool,
+}
+struct Mailbox<T> {
+    state: std::sync::Mutex<MailboxState<T>>,
+    wake: std::sync::Condvar,
+    ready: AtomicBool,
+}
 
 impl<T> Mailbox<T> {
-    fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self(Default::default(), Default::default()))
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(MailboxState {
+                value: None,
+                parked: false,
+            }),
+            wake: Default::default(),
+            ready: AtomicBool::new(false),
+        })
     }
     fn put(&self, value: T) {
-        *self.0.lock().unwrap() = Some(value);
-        self.1.notify_one();
+        let mut state = self.state.lock().unwrap();
+        state.value = Some(value);
+        self.ready.store(true, Ordering::Relaxed);
+        if state.parked {
+            self.wake.notify_one();
+        }
     }
     fn take(&self) -> T {
-        let mut slot = self.0.lock().unwrap();
-        loop {
-            if let Some(value) = slot.take() {
-                return value;
+        // A hint only. The mutex publishes the job and protects the
+        // check-to-park transition even if the spin misses a delivery.
+        for _ in 0..128 {
+            if self.ready.load(Ordering::Relaxed) {
+                break;
             }
-            slot = self.1.wait(slot).unwrap();
+            std::hint::spin_loop();
         }
+        let mut state = self.state.lock().unwrap();
+        while state.value.is_none() {
+            state.parked = true;
+            state = self.wake.wait(state).unwrap();
+            state.parked = false;
+        }
+        self.ready.store(false, Ordering::Relaxed);
+        state.value.take().unwrap()
     }
 }
 struct Worker {
     send: std::sync::Arc<Mailbox<Option<Job>>>,
-    done: std::sync::Arc<Mailbox<Result<()>>>,
+    done: std::sync::Arc<Mailbox<(usize, Result<()>)>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -1942,7 +2066,7 @@ impl Worker {
                     unsafe { (job.run)(&job) }
                 }))
                 .unwrap_or_else(|_| Err(error("local block worker panicked")));
-                reply.put(outcome);
+                reply.put((job.offset, outcome));
             }
         });
         Self { send, done }
@@ -1951,6 +2075,12 @@ impl Worker {
 thread_local! {
     static WORKERS: std::cell::RefCell<Vec<Worker>> = const {std::cell::RefCell::new(Vec::new())};
 }
+// Budget lanes from the actual work in this pass. Require two full
+// grains before waking even one helper, regardless of the configured cap.
+pub(crate) fn workers_for(budget: usize, work: usize, grain: usize) -> usize {
+    budget.min(work / grain).max(1)
+}
+
 // The matrix dimensions determine chunk boundaries. The pool only decides
 // which worker owns each complete chunk, including a short final chunk.
 pub(crate) fn parallel_chunks<T: Send>(
@@ -1959,36 +2089,50 @@ pub(crate) fn parallel_chunks<T: Send>(
     workers: usize,
     op: impl Fn(usize, &mut [T]) + Sync,
 ) -> Result<()> {
-    parallel_jobs(
-        values.chunks_mut(size).enumerate(),
-        workers,
-        |(chunk, part)| {
-            op(chunk * size, part);
-            Ok(())
-        },
-    )
+    let workers = workers_for(workers, values.len(), size);
+    parallel_indexed_jobs(values.chunks_mut(size), workers, |chunk, part| {
+        op(chunk * size, part);
+        Ok(())
+    })
 }
 
-// Claim disjoint borrows lazily. Only iterator advancement is serialized,
-// and the worker tokens are zero-sized even on a many-core host.
 pub(crate) fn parallel_jobs<I: Iterator + Send>(
-    mut jobs: I,
+    jobs: I,
     workers: usize,
     op: impl Fn(I::Item) -> Result<()> + Sync,
 ) -> Result<()> {
+    parallel_indexed_jobs(jobs, workers, |_, job| op(job))
+}
+
+// Assign indices when claiming disjoint borrows. A worker can stop at its
+// first error because every earlier job has already been claimed.
+pub(crate) fn parallel_indexed_jobs<I: Iterator + Send>(
+    jobs: I,
+    workers: usize,
+    op: impl Fn(usize, I::Item) -> Result<()> + Sync,
+) -> Result<()> {
     let count = workers.min(jobs.size_hint().1.unwrap_or(workers));
     if count <= 1 {
-        return jobs.try_for_each(op);
+        return jobs.enumerate().try_for_each(|(i, job)| op(i, job));
     }
-    let pending = std::sync::Mutex::new(jobs);
+    let pending = std::sync::Mutex::new(jobs.enumerate());
+    // Store only failures, keeping successful dispatches allocation-free.
+    let failures = std::sync::Mutex::new(BTreeMap::new());
     parallel(&mut vec![(); count], count, 1, |_, ()| loop {
-        let job = pending.lock().unwrap().next();
-        match job {
-            Some(job) => op(job)?,
-            None => return Ok(()),
+        let Some((i, job)) = pending.lock().unwrap().next() else {
+            return Ok(());
+        };
+        if let Err(err) = op(i, job) {
+            failures.lock().unwrap().insert(i, err);
+            return Ok(());
         }
     })?;
-    Ok(())
+    failures
+        .into_inner()
+        .unwrap()
+        .into_values()
+        .next()
+        .map_or(Ok(()), Err)
 }
 
 pub(crate) fn all_rows(
@@ -1996,10 +2140,10 @@ pub(crate) fn all_rows(
     workers: usize,
     predicate: impl Fn(usize) -> bool + Sync,
 ) -> Result<bool> {
-    if workers <= 1 || rows <= CHUNK_ROWS {
+    let workers = workers_for(workers, rows, CHUNK_ROWS);
+    if workers == 1 {
         return Ok((0..rows).all(predicate));
     }
-    use std::sync::atomic::{AtomicBool, Ordering};
     let passed = AtomicBool::new(true);
     parallel_jobs((0..rows).step_by(CHUNK_ROWS), workers, |start| {
         if !(start..rows.min(start + CHUNK_ROWS)).all(&predicate) {
@@ -2025,7 +2169,7 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
             .enumerate()
             .try_for_each(|(i, v)| op(job.offset + i, v))
     }
-    let count = workers.min((items.len() / min_chunk).max(1));
+    let count = workers_for(workers, items.len(), min_chunk);
     if count <= 1 {
         items
             .iter_mut()
@@ -2043,7 +2187,6 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
         let extra = items.len() % count;
         let (first, mut tail) = items.split_at_mut(chunk + usize::from(extra > 0));
         let mut offset = first.len();
-        let mut result = Ok(());
         for (i, worker) in pool[..count - 1].iter().enumerate() {
             let (part, rest) = tail.split_at_mut(chunk + usize::from(i + 1 < extra));
             tail = rest;
@@ -2061,11 +2204,18 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
             first.iter_mut().enumerate().try_for_each(|(i, v)| op(i, v))
         }));
         let wait = Instant::now();
-        for worker in &pool[..count - 1] {
-            result = result.and(worker.done.take());
-        }
+        // Each contiguous partition visits items in order. Drain every
+        // mailbox before propagating any error, prioritizing the first
+        // partition (the caller) and then the lowest failing offset.
+        let failure = pool[..count - 1]
+            .iter()
+            .filter_map(|worker| {
+                let (offset, result) = worker.done.take();
+                result.err().map(|err| (offset, err))
+            })
+            .min_by_key(|&(offset, _)| offset);
         main.unwrap_or_else(|p| std::panic::resume_unwind(p))?;
-        result.map(|()| wait.elapsed())
+        failure.map_or_else(|| Ok(wait.elapsed()), |(_, err)| Err(err))
     })
 }
 
@@ -2153,6 +2303,8 @@ impl Factorization {
         scaled_pivots: bool,
         scratch: &mut DenseScratch,
     ) -> Result<Self> {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Factor.enter();
         let mut m = Metrics {
             structural_nnz: a.nnz(),
             ..Default::default()
@@ -2252,6 +2404,8 @@ impl Factorization {
     // Consume the old factor so a failed partial update can never be solved.
     // Only the permutation and storage survive a change of Newton tangent.
     pub(crate) fn refactor_dense_dc(mut self, a: &Matrix, scaled_pivots: bool) -> Option<Self> {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Factor.enter();
         let Factors::Direct(lu) = &mut self.factors else {
             return None;
         };
@@ -2271,6 +2425,8 @@ impl Factorization {
     // A local DC block is reassembled without numeric zeros. Revalidate
     // every slot and the weighted matching before reusing its schedule.
     pub(crate) fn update_block(&mut self, a: &Matrix) -> Result<bool> {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Factor.enter();
         let Some(f) = self.sparse_numeric() else {
             return Ok(false);
         };
@@ -2769,6 +2925,8 @@ impl Factorization {
         policy: RankPolicy,
     ) -> Result<(Vec<f64>, Metrics)> {
         let start = Instant::now();
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Solve.enter();
         let mut x = self.apply_into(a, b, buffer)?;
         let mut scratch = [0.; DENSE_MAX];
         let n = a.dim();
@@ -2806,12 +2964,11 @@ impl Factorization {
         let mut residual = a.residual_check(&x, b, dense.then_some(&mut scratch), |_, v| v);
         // Schur cancellation can leave a small backward error but a
         // resolvable voltage offset. Try a compensated correction first.
-        let refine = weak_reference
-            || (warning
-                && matches!(
-                    self.factors,
-                    Factors::Bordered(_) | Factors::Star(_) | Factors::Direct(Lu::Star(_))
-                ));
+        let schur = matches!(
+            self.factors,
+            Factors::Bordered(_) | Factors::Star(_) | Factors::Direct(Lu::Star(_))
+        );
+        let refine = weak_reference || (warning && schur);
         let mut alternate = None;
         let needs_refinement = residual.refine() || refine;
         // Temporarily move the buffers out so correction solves can borrow
@@ -2853,17 +3010,21 @@ impl Factorization {
                 *work = refinement;
             }
         }
-        if let Err(e) = verified {
-            if self.sparse_numeric().is_some() {
-                if let Ok(y) = fresh_solve(a, b, policy, |_, v| v) {
+        // A Schur pivot can leave a resolvable drop across a weak branch
+        // even when restoration bounds the shunt current. Prefer a fresh
+        // sparse solution if it passes without the extra allowance.
+        let retry_schur = schur && refine && matches!(verified, Ok(eta) if eta > BACKWARD_LIMIT);
+        if retry_schur || (verified.is_err() && self.sparse_numeric().is_some()) {
+            if let Ok((y, eta)) = fresh_solve(a, b, policy, |_, v| v) {
+                if !retry_schur || eta <= BACKWARD_LIMIT {
                     let mut metrics = self.metrics;
                     metrics.sparse_fallback = true;
                     metrics.rail_solve = start.elapsed();
                     return Ok((y, metrics));
                 }
             }
-            return Err(e);
         }
+        verified?;
         let mut m = self.metrics;
         m.rail_solve = start.elapsed();
         Ok((x, m))
@@ -2880,12 +3041,12 @@ pub fn solve(a: &Matrix, b: &[f64], backend: &Backend) -> Result<(Vec<f64>, Metr
 /// Rectangular sparse elimination for differentiated constraints at a jump.
 /// State columns precede derivative columns. Derivative gauges can be free;
 /// a free state or an incompatible constraint is an initialization error.
-pub(crate) fn constrained_state(
+pub(crate) fn constrained_state_and_rates(
     equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
     n: usize,
     verify: bool,
 ) -> Result<Vec<f64>> {
-    constrained_solution(equations, 2 * n, 0..n, verify)
+    full_constrained_solution(equations, 2 * n, 0..n, verify)
 }
 
 type ConstraintRow = (Vec<(usize, f64)>, f64, f64);
@@ -2927,13 +3088,101 @@ pub(crate) fn constrained_solution(
     required: std::ops::Range<usize>,
     verify: bool,
 ) -> Result<Vec<f64>> {
-    if columns > 64 {
-        return constrained_solution_markowitz(equations, columns, required, verify);
+    let mut x = full_constrained_solution(equations, columns, required.clone(), verify)?;
+    x.copy_within(required.clone(), 0);
+    x.truncate(required.len());
+    Ok(x)
+}
+
+fn full_constrained_solution(
+    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    columns: usize,
+    required: std::ops::Range<usize>,
+    verify: bool,
+) -> Result<Vec<f64>> {
+    let eliminate = if columns > 64 {
+        eliminate_markowitz
+    } else {
+        eliminate_ordered
+    };
+    solve_constraints(equations, columns, required, verify, eliminate)
+}
+
+fn solve_constraints(
+    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    columns: usize,
+    required: std::ops::Range<usize>,
+    verify: bool,
+    eliminate: impl Fn(
+        Vec<ConstraintRow>,
+        Vec<Vec<usize>>,
+        std::ops::Range<usize>,
+        bool,
+    ) -> Result<Vec<f64>>,
+) -> Result<Vec<f64>> {
+    let (original, col_rows) = compact_constraints(equations, columns);
+    if original
+        .iter()
+        .any(|(row, _, _)| row.last().is_some_and(|&(k, _)| k >= columns))
+    {
+        return Err(error("constraint column out of bounds"));
     }
-    let (mut rows, mut col_rows) = compact_constraints(equations, columns);
-    // Redundant nonlinear constraints need only agree at the root. Intermediate
-    // Newton tangents can intersect different right-hand sides.
-    let original = verify.then(|| rows.clone());
+
+    // Check all columns in the original units, including unrequested slopes.
+    // Keep the original pivot order and its exact bits whenever it succeeds.
+    let mut x = eliminate(original.clone(), col_rows, required.clone(), false)?;
+    let first = constraint_error(&original, &x);
+    if first > 0. {
+        // Rebuild incidence only on failure. Elimination consumes the lists
+        // and may have inserted fill or left stale entries in them.
+        let mut col_rows = vec![Vec::new(); columns];
+        for (id, (row, _, _)) in original.iter().enumerate() {
+            for &(j, _) in row {
+                col_rows[j].push(id);
+            }
+        }
+        let retry = eliminate(original.clone(), col_rows, required.clone(), true);
+        // Redundant nonlinear constraints need only agree at the root.
+        // Intermediate Newton tangents may have conflicting right-hand sides.
+        if let Some(y) = retry.ok().filter(|y| {
+            let second = constraint_error(&original, y);
+            second == 0. || (!verify && second < first)
+        }) {
+            x = y;
+        } else if verify {
+            return Err(error("incompatible charge and algebraic constraints"));
+        }
+    }
+    Ok(x)
+}
+
+// Zero means every row passed the original tolerance comparison.
+fn constraint_error(original: &[ConstraintRow], x: &[f64]) -> f64 {
+    let mut worst = 0_f64;
+    for (r, b, absolute_floor) in original {
+        let residual = r.iter().map(|&(i, v)| v * x[i]).sum::<f64>() - b;
+        let scale = b.abs() + r.iter().map(|&(i, v)| (v * x[i]).abs()).sum::<f64>();
+        let tolerance = absolute_floor + 1e-10 * scale.max(1e-30);
+        if !residual.is_finite() {
+            return f64::INFINITY;
+        }
+        if residual.abs() > tolerance {
+            worst = worst.max(residual.abs() / tolerance);
+        }
+    }
+    worst
+}
+
+fn eliminate_ordered(
+    mut rows: Vec<ConstraintRow>,
+    mut col_rows: Vec<Vec<usize>>,
+    required: std::ops::Range<usize>,
+    retry: bool,
+) -> Result<Vec<f64>> {
+    let columns = col_rows.len();
+    // A singleton created by elimination can amplify the preceding
+    // cancellation at every stage of a capacitive ladder.
+    let orig_singleton = retry.then(|| rows.iter().map(|r| r.0.len() == 1).collect::<Vec<_>>());
     // The index uses stable row IDs. Pivot ties follow the last slot in
     // the current permutation, including all preceding pivot swaps.
     let mut order: Vec<_> = (0..rows.len()).collect();
@@ -2968,7 +3217,9 @@ pub(crate) fn constrained_solution(
                 // it before a larger KCL coefficient, or back substitution
                 // can recover a zero charge by cancelling noisy currents.
                 let r = &rows[id].0;
-                (id, r.len() == 1, r[0].1.abs())
+                let singleton =
+                    r.len() == 1 && orig_singleton.as_ref().is_none_or(|initial| initial[id]);
+                (id, singleton, r[0].1.abs())
             })
             .max_by(|a, b| {
                 a.1.cmp(&b.1)
@@ -3018,7 +3269,7 @@ pub(crate) fn constrained_solution(
         rows[pivot_id] = (r, b, floor);
         pivots.push((pivot_id, j, d));
     }
-    constraint_back_substitution(&rows, &pivots, free, required, original)
+    constraint_back_substitution(&rows, &pivots, free, required)
 }
 
 type DegreeHeap = BinaryHeap<Reverse<(usize, usize)>>;
@@ -3045,6 +3296,7 @@ fn minimum_degrees(
 }
 
 struct Markowitz {
+    retry: bool,
     active_row: Vec<bool>,
     active_col: Vec<bool>,
     // Incidence lists may contain stale or repeated IDs. Degrees count
@@ -3062,6 +3314,7 @@ struct Markowitz {
 impl Markowitz {
     fn new(rows: &[ConstraintRow], col_rows: Vec<Vec<usize>>) -> Self {
         let mut state = Self {
+            retry: false,
             active_row: vec![false; rows.len()],
             active_col: vec![true; col_rows.len()],
             col_deg: col_rows.iter().map(Vec::len).collect(),
@@ -3088,11 +3341,20 @@ impl Markowitz {
         if row.is_empty() {
             return;
         }
-        if row.len() == 1 {
+        if !self.retry && row.len() == 1 {
             self.singletons_row.push(id);
         }
         // Cache this for column searches through high-degree hub rows.
         let max = row.iter().fold(0_f64, |m, &(_, v)| m.max(v.abs()));
+        // Retire cancellation immediately on retry so it cannot set a
+        // column maximum or inflate a degree in the next pivot search.
+        if self.retry
+            && self.init_row_max[id].is_finite()
+            && max <= MARKOWITZ_ROW_TOL * self.init_row_max[id]
+        {
+            self.deactivate_row(id, row);
+            return;
+        }
         if max < self.row_max[id] {
             // A previously rejected leaf can now meet the threshold.
             for &(k, v) in row {
@@ -3102,7 +3364,9 @@ impl Markowitz {
             }
         }
         self.row_max[id] = max;
-        self.row_heap.push(Reverse((row.len(), id)));
+        if !self.retry {
+            self.row_heap.push(Reverse((row.len(), id)));
+        }
     }
 
     fn update_column(&mut self, j: usize) {
@@ -3172,6 +3436,31 @@ impl Markowitz {
                     break;
                 }
             }
+        }
+
+        if self.retry {
+            // Only a column maximum bounds all elimination multipliers by
+            // one. Among equal maxima prefer less fill, then stable IDs.
+            let columns = minimum_degrees(&mut self.col_heap, |n, j| {
+                self.active_col[j] && self.col_deg[j] == n
+            });
+            return columns
+                .filter_map(|j| {
+                    self.col_rows[j]
+                        .iter()
+                        .filter_map(|&id| {
+                            let v = self.entry(rows, id, j)?;
+                            let score = (rows[id].0.len() - 1) * (self.col_deg[j] - 1);
+                            Some((score, j, id, v))
+                        })
+                        .max_by(|a, b| {
+                            a.3.abs()
+                                .total_cmp(&b.3.abs())
+                                .then_with(|| (b.0, b.2).cmp(&(a.0, a.2)))
+                        })
+                })
+                .min_by_key(|&(score, j, id, _)| (score, j, id))
+                .map(|(_, j, id, v)| (id, j, v));
         }
 
         let row_ids = minimum_degrees(&mut self.row_heap, |n, id| {
@@ -3303,20 +3592,13 @@ impl Markowitz {
     }
 }
 
-fn constrained_solution_markowitz(
-    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
-    columns: usize,
+fn eliminate_markowitz(
+    mut rows: Vec<ConstraintRow>,
+    col_rows: Vec<Vec<usize>>,
     required: std::ops::Range<usize>,
-    verify: bool,
+    retry: bool,
 ) -> Result<Vec<f64>> {
-    let (mut rows, col_rows) = compact_constraints(equations, columns);
-    if rows
-        .iter()
-        .any(|(row, _, _)| row.last().is_some_and(|&(k, _)| k >= columns))
-    {
-        return Err(error("constraint column out of bounds"));
-    }
-    let original = verify.then(|| rows.clone());
+    let columns = col_rows.len();
     // A state coefficient can be smaller than the cancellation threshold
     // in every equation that contains it (e.g. unit state, 2^50 slope).
     // Change units for those columns before measuring row rank. Powers of
@@ -3344,6 +3626,9 @@ fn constrained_solution_markowitz(
         }
     }
     let mut state = Markowitz::new(&rows, col_rows);
+    // Both passes peel initial singleton rows, but only the first pass
+    // gives priority to new singletons produced by elimination.
+    state.retry = retry;
     let mut pivots = state.eliminate(&mut rows)?;
     let mut free = vec![Vec::new(); columns];
     for (k, &active) in state.active_col.iter().enumerate() {
@@ -3361,7 +3646,7 @@ fn constrained_solution_markowitz(
             }
         }
     }
-    constraint_back_substitution(&rows, &pivots, free, required, original)
+    constraint_back_substitution(&rows, &pivots, free, required)
 }
 
 fn constraint_back_substitution(
@@ -3369,7 +3654,6 @@ fn constraint_back_substitution(
     pivots: &[ConstraintPivot],
     mut free: Vec<Vec<(usize, f64)>>,
     required: std::ops::Range<usize>,
-    original: Option<Vec<ConstraintRow>>,
 ) -> Result<Vec<f64>> {
     let mut x = vec![0.; free.len()];
     // Track the coefficient of each free variable. A state may depend on
@@ -3399,24 +3683,31 @@ fn constraint_back_substitution(
         }
         x[j] = (b - tail.map(|&(k, v)| x[k] * v).sum::<f64>()) / d;
     }
-    if free[required.clone()].iter().any(|f| !f.is_empty()) {
+    if free[required].iter().any(|f| !f.is_empty()) {
         return Err(error("underdetermined jump state"));
     }
-    for (r, b, absolute_floor) in original.into_iter().flatten() {
-        let residual = r.iter().map(|&(i, v)| v * x[i]).sum::<f64>() - b;
-        let scale = b.abs() + r.iter().map(|&(i, v)| (v * x[i]).abs()).sum::<f64>();
-        if !residual.is_finite() || residual.abs() > absolute_floor + 1e-10 * scale.max(1e-30) {
-            return Err(error("incompatible charge and algebraic constraints"));
-        }
-    }
-    x.copy_within(required.clone(), 0);
-    x.truncate(required.len());
     Ok(x)
 }
 
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    fn constrained_solution_markowitz(
+        equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+        columns: usize,
+        required: std::ops::Range<usize>,
+        verify: bool,
+    ) -> Result<Vec<f64>> {
+        let x = solve_constraints(
+            equations,
+            columns,
+            required.clone(),
+            verify,
+            eliminate_markowitz,
+        )?;
+        Ok(x[required].to_vec())
+    }
 
     // Keep the original map-based solver as a bitwise reference.
     fn reference_constrained_solution(
@@ -3539,6 +3830,44 @@ mod worker_tests {
         let actual = constrained_solution(equations, columns, required, verify);
         assert_eq!(actual.clone().map(bits), expected.map(bits));
         actual
+    }
+
+    #[test]
+    fn constraint_rejects_out_of_bounds_columns_before_elimination() {
+        for columns in [64, 65] {
+            for verify in [false, true] {
+                let equations = vec![(BTreeMap::from([(0, 1.), (columns, -1.)]), 0., 0.)];
+                assert_eq!(
+                    constrained_solution(equations, columns, 0..1, verify).unwrap_err(),
+                    error("constraint column out of bounds")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn constraint_newton_retry_minimizes_worst_normalized_residual() -> Result<()> {
+        // Eliminating x creates y = 1. The retry instead solves the last
+        // two rows for y = 2. Both answers violate at least one equation.
+        for columns in [64, 65] {
+            for (floor_y, floor_z, expected) in [(0.01, 0., 2.), (0., 0.01, 1.)] {
+                let equations = vec![
+                    (BTreeMap::from([(0, 1.)]), 1., 0.),
+                    (BTreeMap::from([(0, 1.), (1, 1.)]), 2., floor_y),
+                    (BTreeMap::from([(1, 2.), (2, 1.)]), 4., floor_z),
+                    (BTreeMap::from([(1, 4.), (2, 1.)]), 8., floor_z),
+                ];
+                assert_eq!(
+                    constrained_solution(equations.clone(), columns, 1..2, false)?,
+                    [expected]
+                );
+                assert_eq!(
+                    constrained_solution(equations, columns, 1..2, true).unwrap_err(),
+                    error("incompatible charge and algebraic constraints")
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -4232,6 +4561,75 @@ mod worker_tests {
                 assert_eq!(run(1)?, run(20)?);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn panel_bdf_workspace_matches_fresh_solves_at_one_and_twenty_threads() -> Result<()> {
+        // Enough independent two-column blocks for parallel panel updates.
+        // Vary G + kC in one column, including two successive stamps that
+        // need weighted matching and a return to independent column maxima.
+        let n = 4096;
+        let mut base = Matrix::new(n);
+        for j in (0..n).step_by(2) {
+            base.add(j, j, 4.);
+            base.add(j + 1, j, 2.);
+            base.add(j, j + 1, 1.);
+            base.add(j + 1, j + 1, 4.);
+        }
+        base.freeze();
+        let run = |workers, reuse| -> Result<Vec<u64>> {
+            let mut a = base.clone();
+            let mut f = Factorization::with_workers(&a, &Backend::Sparse, workers)?;
+            let lu = f.sparse_numeric().unwrap();
+            assert!(!lu.is_compact());
+            let buffers = (
+                lu.values.as_ptr(),
+                lu.changed_columns.as_ptr(),
+                lu.work.as_ptr(),
+            );
+            let mut rhs = vec![0.7; n];
+            let mut x = Vec::new();
+            let mut trace = Vec::new();
+            for k in [3., 3.5, 1., 1.5, 4., 3.75] {
+                *a.checked_entry_mut(0, 0).unwrap() = k;
+                rhs[1] = -0.3 * k;
+                if reuse {
+                    let lu = f.sparse_numeric().unwrap();
+                    let partial = lu.backend.can_refresh_columns();
+                    assert!(lu.update_linear(&a)?);
+                    assert_eq!(lu.backend.can_refresh_columns(), k >= 2.);
+                    if partial {
+                        assert_eq!(lu.changed_columns, [0]);
+                    }
+                    assert_eq!(
+                        buffers,
+                        (
+                            lu.values.as_ptr(),
+                            lu.changed_columns.as_ptr(),
+                            lu.work.as_ptr()
+                        )
+                    );
+                } else {
+                    f = Factorization::with_workers(&a, &Backend::Sparse, workers)?;
+                }
+                x = f.solve_checked_into(&a, &rhs, x)?.0;
+                trace.push(
+                    f.sparse_numeric()
+                        .unwrap()
+                        .stats()
+                        .min_pivot_ratio
+                        .to_bits(),
+                );
+                trace.push(a.backward_error(&x, &rhs).to_bits());
+                trace.extend(x.iter().map(|x| x.to_bits()));
+            }
+            Ok(trace)
+        };
+        let expected = run(1, false)?;
+        assert_eq!(expected, run(20, false)?);
+        assert_eq!(expected, run(1, true)?);
+        assert_eq!(expected, run(20, true)?);
         Ok(())
     }
 
@@ -5127,6 +5525,104 @@ mod worker_tests {
     }
 
     #[test]
+    fn zero_state_ladders_step_through_subnormal_attenuation() -> Result<()> {
+        use crate::{CircuitBuilder, Config, Method, Simulator, Source, GROUND};
+        for (stages, dt) in [(45, 1e-14), (500, 1e-7)] {
+            for lr in [false, true] {
+                let run = |osdi_workers| -> Result<_> {
+                    let mut b = CircuitBuilder::new();
+                    let mut previous = b.private_node();
+                    b.voltage(previous, GROUND, Source::Pwl(vec![(0., 0.), (dt, 1.)]));
+                    let mut nodes = Vec::new();
+                    for _ in 0..stages {
+                        let node = b.private_node();
+                        if lr {
+                            b.inductor(previous, node, 1e-6);
+                            b.resistor(node, GROUND, 1.);
+                        } else {
+                            b.resistor(previous, node, 64.);
+                            b.capacitor(node, GROUND, 1e-6 / 64.);
+                        }
+                        nodes.push(node);
+                        previous = node;
+                    }
+                    let config = Config {
+                        method: Method::BackwardEuler,
+                        initial_step: dt,
+                        max_step: dt,
+                        adaptive: false,
+                        osdi_workers,
+                        ..Config::default()
+                    };
+                    let mut sim = Simulator::new(b.build()?, config, vec![], false)?;
+                    let (step, _) = sim.step(dt)?;
+                    assert_eq!(step.end, dt);
+                    assert!(step.first.iter().all(|&v| v == 0.));
+                    let x = &step.last;
+                    // Both ladders have a 1 us time constant per stage.
+                    // The remote end is below the representable range.
+                    let d = 2. + 1e-6 / dt;
+                    let ratio = 2. / (d + (d * d - 4.).sqrt());
+                    assert!((x[nodes[0].0] / ratio - 1.).abs() < 1e-12);
+                    assert!(nodes.iter().any(|n| x[n.0].is_subnormal()));
+                    assert_eq!(x[previous.0], 0.);
+                    Ok(x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+                };
+                assert_eq!(run(1)?, run(20)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn high_resistance_tied_dc_islands() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        for n in [3, 4] {
+            for power in 7..=13 {
+                let mut b = CircuitBuilder::new();
+                let nodes: Vec<_> = (0..n).map(|_| b.private_node()).collect();
+                for pair in nodes.windows(2) {
+                    b.resistor(pair[0], pair[1], 0.1);
+                }
+                // The left branch carries no current. Both its endpoints
+                // should be at zero after restoring the common voltage.
+                b.current(nodes[2], nodes[1], Source::Dc(1e-3));
+                let tie = if n == 3 { nodes[1] } else { nodes[0] };
+                b.resistor(tie, GROUND, 10_f64.powi(power));
+                let circuit = b.build()?;
+                let run = |workers| -> Result<_> {
+                    circuit.set_osdi_workers(workers);
+                    let x = circuit.dc(0., &Backend::Sparse)?;
+                    for (i, node) in nodes.iter().enumerate() {
+                        let expected = if i < 2 { 0. } else { -1e-4 };
+                        assert!((x[node.0] - expected).abs() < 1e-18, "{x:?}");
+                    }
+                    Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+                };
+                assert_eq!(run(1)?, run(20)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shift_allowance_is_capped_by_the_restored_island() {
+        let mut a = Matrix::new(4);
+        a.replace_row(0, vec![(0, 1.), (1, -1.)]);
+        a.replace_row(1, vec![(0, -1.), (1, 2. + 2_f64.powi(-30)), (2, -1.)]);
+        a.replace_row(2, vec![(1, -1.), (2, 1.)]);
+        a.add(3, 3, 1.);
+        let b = [0., 1., -1., 1e9];
+        // One ulp at this offset exceeds the island's error budget.
+        // The independent large load must not increase it.
+        let offset = 2_f64.powi(22);
+        let mut x = [offset.next_up(), offset, offset - 1., b[3]];
+        let err = verify_live(&a, &b, &mut x).unwrap_err();
+        assert_eq!(x[1], 0.);
+        assert!(err.to_string().contains("backward error"));
+    }
+
+    #[test]
     fn subnormal_lift_checks_returned_solution() {
         let mut a = Matrix::new(1);
         a.add(0, 0, 10000.);
@@ -5537,16 +6033,19 @@ mod worker_tests {
         let mut lu = Factorization::symbolic_sparse(&a, 1, &OnceLock::new())?;
         let f = lu.sparse_numeric().unwrap();
         let stamp = [2., 0., 4.];
-        assert!(!f.reuse_stage(&stamp, 0));
+        let k = 3_f64;
+        assert!(!f.reuse_stage(k, &stamp, 0));
         f.factor_csc(&stamp)?;
+        f.record_stage(k, &stamp);
         assert_eq!(f.solve_csc(&a, &stamp, &[2., 8.], 1)?, [1., 2.]);
-        assert!(f.reuse_stage(&stamp, 0));
+        assert!(f.reuse_stage(k, &stamp, 0));
+        assert!(!f.reuse_stage(k.next_up(), &stamp, 0));
         assert_eq!(f.solve_csc(&a, &stamp, &[4., -4.], 20)?, [2., -1.]);
-        assert!(!f.reuse_stage(&stamp, 4));
-        assert!(!f.reuse_stage(&[2., -0., 4.], 1));
-        assert!(!f.reuse_stage(&[2., 0., 4_f64.next_up()], 0));
+        assert!(!f.reuse_stage(k, &stamp, 4));
+        assert!(!f.reuse_stage(k, &[2., -0., 4.], 1));
+        assert!(!f.reuse_stage(k, &[2., 0., 4_f64.next_up()], 0));
         assert!(f.factor_csc(&[0., 0., 4.]).is_err());
-        assert!(!f.reuse_stage(&stamp, 0));
+        assert!(!f.reuse_stage(k, &stamp, 0));
         Ok(())
     }
 
@@ -5839,6 +6338,53 @@ mod worker_tests {
         check(&a, &mut out)?;
         a.freeze();
         check(&a, &mut out)
+    }
+
+    #[test]
+    fn parallel_jobs_select_errors_by_claim_index_even_when_the_caller_fails() {
+        let caller = std::thread::current().id();
+        let barrier = std::sync::Barrier::new(20);
+        let mut failed = [false; 21];
+        let result = parallel_jobs(failed.iter_mut().enumerate(), 20, |(i, flag)| {
+            // Each helper fails on its first claim. Only the caller can
+            // reach job 20, so its failure must lose to an earlier one.
+            if i < 20 {
+                barrier.wait();
+                if std::thread::current().id() == caller {
+                    return Ok(());
+                }
+            }
+            *flag = true;
+            Err(error(format!("job {i}")))
+        });
+        assert!(failed[20]);
+        let first = failed.iter().position(|&v| v).unwrap();
+        assert_eq!(result, Err(error(format!("job {first}"))));
+    }
+
+    #[test]
+    fn small_chunks_stay_on_caller_without_changing_signed_zero_bits() -> Result<()> {
+        let caller = std::thread::current().id();
+        let run = |workers, n| -> Result<Vec<u64>> {
+            let mut values = vec![-0.; n];
+            parallel_chunks(&mut values, CHUNK_ROWS, workers, |start, rows| {
+                if n < 2 * CHUNK_ROWS {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                for (i, v) in rows.iter_mut().enumerate() {
+                    if (start + i) % 5 != 0 {
+                        *v -= (start + i) as f64 / 13.;
+                    }
+                }
+            })?;
+            Ok(values.into_iter().map(f64::to_bits).collect())
+        };
+        for n in [2 * CHUNK_ROWS - 1, 2 * CHUNK_ROWS, 20 * CHUNK_ROWS + 1] {
+            let expected = run(1, n)?;
+            assert_eq!(expected[0], (-0_f64).to_bits());
+            assert_eq!(run(20, n)?, expected);
+        }
+        Ok(())
     }
 
     #[test]

@@ -116,7 +116,7 @@ impl SubcktTemplate {
                 } else {
                     let slot = index(t.terminals.len())?;
                     slots.insert(name.as_str(), slot);
-                    let terminal = if name == "0" || name == "gnd" {
+                    let terminal = if name == "0" {
                         Terminal::Global("0".into())
                     } else if scope.ports.contains_key(name) {
                         let binding = index(t.ports.len())?;
@@ -178,7 +178,6 @@ impl Compiler {
             std::collections::hash_map::Entry::Vacant(e) => {
                 let mut elements = Vec::with_capacity(cards.len());
                 for card in cards {
-                    let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
                     let w = fields(&card.args)?;
                     let at = |e| {
                         let e = if card.kind.is_none() {
@@ -188,8 +187,9 @@ impl Compiler {
                         };
                         super::super::located(card.source.as_ref(), e)
                     };
-                    let parsed = primitive(scope, &card.cmd, kind, &w, card.source.as_ref(), None)
-                        .map_err(at)?;
+                    let parsed =
+                        primitive(scope, &card.cmd, card.kind, &w, card.source.as_ref(), None)
+                            .map_err(at)?;
                     elements.push(parsed);
                 }
                 // In a five-field Q card a parameter can select the area form,

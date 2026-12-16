@@ -151,6 +151,122 @@ pair!(
 );
 
 #[test]
+fn spectre_rejects_named_ground_at_the_first_global_even_after_use() {
+    for name in ["vss!", "gnd", "GND"] {
+        let src = format!(
+            "simulator lang=spectre
+drive (out {name}) vsource dc=1
+global {name} 0
+global 0 rail"
+        );
+        let err = parse_spice_str(&src, None).unwrap_err().to_string();
+        assert!(
+            err.contains("<input>:3:") && err.contains("ground") && err.contains(name),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn spectre_rejects_ordinary_gnd_nets_at_their_source() {
+    for (body, line, name) in [
+        ("load (out gnd) resistor r=1k", 2, "gnd"),
+        ("global 0 GND", 2, "GND"),
+        ("global 0\ncall (GnD) cell\nsubckt cell p\nends", 3, "GnD"),
+        ("subckt cell p\nload (p Gnd) resistor r=1k\nends", 3, "Gnd"),
+    ] {
+        let src = format!("simulator lang=spectre\n{body}");
+        let err = parse_spice_str(&src, None).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("<input>:{line}:"))
+                && err.contains("ground")
+                && err.contains(name),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn spectre_gnd_formal_binds_through_nested_calls_and_primitives() {
+    let src = "simulator lang=spectre
+parameters offset=-0.0
+drive (rail 0) vsource dc=1
+top (out) divider
+subckt divider (gnd)
+upper (rail gnd) resistor r=1k
+bottom (gnd) leg
+ends divider
+subckt leg (gnd)
+lower (gnd 0) resistor r=1k
+ends leg
+global 0
+global rail";
+    let template = zams_solve::SpiceTemplate::spectre(
+        src,
+        "<input>".as_ref(),
+        ".".as_ref(),
+        &mut Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    for deck in [template.point(0).unwrap(), template.point_flat(0).unwrap()] {
+        assert_eq!(deck.parameters["offset"].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(deck.elements()[1].nodes, ["rail", "out"]);
+        assert_eq!(deck.elements()[2].nodes, ["out", "0"]);
+    }
+    let circuit = zams_solve::parse_netlist(src).unwrap();
+    let solve = |workers| {
+        circuit.set_osdi_workers(workers);
+        let x = circuit.dc(0., &Backend::Auto).unwrap();
+        assert_eq!(x[circuit.node("out").unwrap().0], 0.5);
+        x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+    };
+    assert_eq!(solve(1), solve(20));
+}
+
+#[test]
+fn spice_gnd_alias_and_global_do_not_select_a_spectre_ground() {
+    let spice = ".GLOBAL rail
+V1 rail GND 1
+X1 out cell
+.subckt cell gnd
+R1 rail gnd 1k
+.ends";
+    for header in [
+        "native SPICE",
+        "simulator lang=spectre\nsimulator lang=spice",
+    ] {
+        let deck = parse_spice_str(&format!("{header}\n{spice}"), None).unwrap();
+        assert_eq!(deck.elements().len(), 2);
+        for element in deck.elements() {
+            assert_eq!(element.nodes, ["rail", "0"]);
+        }
+    }
+
+    let src = format!("{spice}\nsimulator lang=spectre\nglobal vss!");
+    let err = parse_spice_str(&format!("simulator lang=spice\n{src}"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("<input>:9:") && err.contains("vss!"), "{err}");
+}
+
+#[test]
+fn mixed_subcircuit_resolves_gnd_by_card_language() {
+    let src = "simulator lang=spectre
+subckt cell (GND)
+upper (rail GND) resistor r=1k
+simulator lang=spice
+Rlower rail GND 1k
+simulator lang=spectre
+ends cell
+call (out) cell
+global 0 rail";
+    let deck = parse_spice_str(src, None).unwrap();
+    assert_eq!(deck.elements()[0].nodes, ["rail", "out"]);
+    assert_eq!(deck.elements()[1].nodes, ["rail", "0"]);
+}
+
+#[test]
 fn pwl_at_the_circuit_entry_point() {
     let c = zams_solve::parse_netlist("simulator lang=spectre\nfeed (out 0) vsource type=pwl wave=[0 0 1ns 2V 2ns 0]\nload (out 0) resistor r=1kOhm").unwrap();
     let out = c.node("out").unwrap();

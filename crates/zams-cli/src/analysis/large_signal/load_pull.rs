@@ -98,14 +98,17 @@ impl BiasPower {
         Ok(Self { sources, ports })
     }
 
-    fn supplied(&self, dc: &[Z]) -> f64 {
-        let sources: f64 = self
+    fn supplied(&self, dc: &[Z]) -> (f64, f64) {
+        let sources = self
             .sources
             .iter()
-            .map(|&(value, p, n)| value * differential(dc, p, n).re)
-            .sum();
-        self.ports.iter().fold(sources, |power, &(bias, r, p, n)| {
-            power + bias * ((bias - differential(dc, p, n).re) / r)
+            .map(|&(value, p, n)| value * differential(dc, p, n).re);
+        let ports = self
+            .ports
+            .iter()
+            .map(|&(bias, r, p, n)| bias * ((bias - differential(dc, p, n).re) / r));
+        sources.chain(ports).fold((0., 0.), |(net, gross), power| {
+            (net + power, gross + power.abs())
         })
     }
 }
@@ -159,22 +162,24 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
         // The positive-frequency coefficient of the open-circuit sine is -j Vpeak/2.
         let iin = (Z::new(0., -0.5 * peak) - vin) * sweep.rs.recip();
         let pin = 2. * (vin * iin.conj()).re;
-        let dc = bias.supplied(&bins[0]);
-        if [pin, pout, dc].iter().any(|v| !v.is_finite()) {
+        let (net_dc, gross_dc) = bias.supplied(&bins[0]);
+        if [pin, pout, net_dc, gross_dc].iter().any(|v| !v.is_finite()) {
             return Err("non-finite load-pull power".into());
         }
+        // A floating reference or cancelling supplies can leave only roundoff in net DC.
+        let dc_floor = 64.0 * f64::EPSILON * gross_dc.max(pout.abs()).max(pin.abs()).max(available);
         let pae = |input| -> Result<String> {
-            if dc <= 0. {
-                return Ok(if table.json { "null" } else { "" }.into());
+            if net_dc <= dc_floor {
+                return Ok(table.missing().into());
             }
-            let percent: f64 = ((pout - input) / dc) * 100.;
+            let percent: f64 = ((pout - input) / net_dc) * 100.;
             if !percent.is_finite() {
                 return Err("non-finite load-pull PAE".into());
             }
             Ok(percent.to_string())
         };
         table.row(&format!(
-            "{},{},{pout},{pin},{available},{dc},{},{}",
+            "{},{},{pout},{pin},{available},{net_dc},{},{}",
             g.re,
             g.im,
             pae(pin)?,
@@ -205,6 +210,17 @@ mod tests {
         }
         assert_eq!(reflection("500m").unwrap(), Z::new(0.5, 0.));
         assert!(reflection("1e308k,0").is_err());
+    }
+
+    #[test]
+    fn gross_dc_counts_absorbed_and_supplied_power_before_cancellation() {
+        let bias = BiasPower {
+            sources: vec![(2., Node(0), GROUND), (-1., Node(1), GROUND)],
+            ports: vec![(2., 1., Node(1), GROUND)],
+        };
+        let dc = [Z::new(3., 0.), Z::new(3., 0.)];
+        // Source powers +6 W and -3 W, port power -2 W.
+        assert_eq!(bias.supplied(&dc), (1., 11.));
     }
 
     #[test]

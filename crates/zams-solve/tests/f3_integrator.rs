@@ -270,12 +270,22 @@ fn adaptive_gear_retries_preserve_nonlinear_charge_and_land_on_corners() -> Resu
 #[test]
 fn fixed_steps_snap_only_roundoff_sized_endpoint_gaps() -> Result<()> {
     let h = 1e-9;
-    for (gap, snap) in [(1e-13, true), (1e-9, false)] {
+    for (gap, max_step, expected) in [
+        (1e-13, 2. * h, h * (1. + 1e-13)),
+        (1e-13, h, 0.5 * h),
+        (1e-9, h, h),
+        (1e-9, 2. * h, h),
+    ] {
         let c = zams_solve::parse_netlist("V1 in 0 1\nR1 in 0 1k")?;
-        let mut sim = Simulator::new(c, fixed(Method::BackwardEuler, h), vec![], true)?;
+        let config = Config {
+            max_step,
+            ..fixed(Method::BackwardEuler, h)
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
         let limit = h * (1. + gap);
         let (step, _) = sim.step(limit)?;
-        assert_eq!(step.end, if snap { limit } else { h });
+        assert!(step.end - step.start <= max_step);
+        assert_eq!(step.end, expected);
     }
     Ok(())
 }

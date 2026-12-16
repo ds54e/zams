@@ -37,6 +37,34 @@ fn fixture() -> Result<AnalogSolverBridge> {
     Ok(b)
 }
 
+#[test]
+fn checkpoint_replays_anchor_promotion_independently_of_lookahead() -> Result<()> {
+    for flags in [[true, false], [false, true]] {
+        let mut source = fixture()?;
+        let group = &mut source.groups[0];
+        group.sim.circuit.set_dense_promoted(flags);
+        group.anchor.state = group.sim.snapshot()?;
+        group.sim.circuit.set_dense_promoted([true; 2]);
+
+        let image = source.checkpoint()?;
+        let mut resumed = fixture()?;
+        resumed.restore_checkpoint(&image)?;
+        assert_eq!(resumed.groups[0].sim.circuit.dense_promoted(), flags);
+        assert_eq!(
+            source.committed_trajectory_hash(),
+            resumed.committed_trajectory_hash()
+        );
+
+        let group = &mut source.groups[0];
+        let replay = group.sim.replay(&group.anchor.state)?;
+        assert_eq!(replay.circuit.dense_promoted(), flags);
+        assert_eq!(group.sim.circuit.dense_promoted(), [true; 2]);
+        group.sim.restore(&group.anchor.state)?;
+        assert_eq!(group.sim.circuit.dense_promoted(), flags);
+    }
+    Ok(())
+}
+
 // Binary64 encodings of one host tick in seconds.
 const TICK_QUANTA: [(f64, u64); 3] = [
     (1e-12, 0x3d71_9799_812d_ea11),

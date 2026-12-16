@@ -11,6 +11,7 @@ use zams_cli::xwf2::TreeSpan;
 
 mod eye;
 mod four;
+pub(super) use four::spectral_delta;
 
 // Prefer an explicitly recorded differential column. Otherwise subtract its
 // two terminals at each endpoint, as the online measurement reader does.

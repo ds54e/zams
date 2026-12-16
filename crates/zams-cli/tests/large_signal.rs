@@ -100,7 +100,9 @@ fn requires_explicit_terminations_and_a_compression_bracket() {
 #[test]
 fn linear_tank_rejects_an_underresolved_carrier_and_has_no_cubic_intercept() {
     for (samples, error) in [
-        ("20", "N and 2N"),
+        // At exactly 20 the source's period/20 cap forces subdivision.
+        ("20", "solver subdivided the 20-step RF mesh"),
+        ("21", "N and 2N"),
         ("512", "no resolved small-signal cubic"),
     ] {
         let out = run(

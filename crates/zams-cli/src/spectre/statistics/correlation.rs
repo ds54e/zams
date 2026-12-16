@@ -2,8 +2,9 @@
 //! Each component owns a canonical coordinate order and one joint rejection stream.
 use super::*;
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::BTreeSet,
+    sync::Arc,
 };
 
 pub(super) struct Correlation {
@@ -146,15 +147,10 @@ impl Correlation {
     }
 }
 
-pub(super) enum Correlations {
-    Fixed(Plans),
-    Parameterized(Vec<Correlation>),
-}
-
-impl Default for Correlations {
-    fn default() -> Self {
-        Self::Fixed(Plans::default())
-    }
+#[derive(Default)]
+pub(super) struct Correlations {
+    process: Plan,
+    mismatch: Plan,
 }
 
 impl Correlations {
@@ -162,38 +158,81 @@ impl Correlations {
         laws: &BTreeMap<String, Laws>,
         declarations: Vec<Correlation>,
     ) -> Result<Self> {
+        let (mismatch, process) = declarations.into_iter().partition(|c| c.mismatch);
+        Ok(Self {
+            process: Plan::compile(laws, process)?,
+            mismatch: Plan::compile(laws, mismatch)?,
+        })
+    }
+}
+
+enum Plan {
+    Fixed(Arc<Compiled>),
+    Parameterized(Vec<Correlation>),
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self::Fixed(Arc::default())
+    }
+}
+
+impl Plan {
+    fn compile(laws: &BTreeMap<String, Laws>, declarations: Vec<Correlation>) -> Result<Self> {
         if declarations
             .iter()
             .any(|d| matches!(d.cc, Coefficient::Expression(_)))
         {
             Ok(Self::Parameterized(declarations))
         } else {
-            Ok(Self::Fixed(Plans::compile(
+            Ok(Self::Fixed(Arc::new(Compiled::compile(
                 laws,
                 &declarations,
                 |_| unreachable!(),
-            )?))
+            )?)))
         }
+    }
+
+    fn bind(
+        &self,
+        laws: &BTreeMap<String, Laws>,
+        bound: &RefCell<Option<Arc<Compiled>>>,
+        eval: impl FnMut(&str) -> Result<f64>,
+    ) -> Result<()> {
+        if let Self::Parameterized(declarations) = self {
+            if bound.borrow().is_none() {
+                let compiled = Compiled::compile(laws, declarations, eval)?;
+                *bound.borrow_mut() = Some(Arc::new(compiled));
+            }
+        }
+        Ok(())
+    }
+
+    fn initial(&self) -> RefCell<Option<Arc<Compiled>>> {
+        RefCell::new(match self {
+            Self::Fixed(plan) => Some(plan.clone()),
+            Self::Parameterized(_) => None,
+        })
     }
 }
 
+type Required = BTreeMap<String, BTreeMap<String, SourceLine>>;
+
 #[derive(Default)]
-pub(super) struct Plans {
-    process: Groups,
-    mismatch: Groups,
+struct Compiled {
+    groups: Groups,
     // Check selectors against the instantiated hierarchy after elaboration.
-    required: BTreeMap<String, BTreeMap<String, SourceLine>>,
+    required: Required,
 }
 
-impl Plans {
-    pub(super) fn compile(
+impl Compiled {
+    fn compile(
         laws: &BTreeMap<String, Laws>,
         declarations: &[Correlation],
         mut eval: impl FnMut(&str) -> Result<f64>,
     ) -> Result<Self> {
-        let mut plans = Self::default();
-        let mut process = Graph::new();
-        let mut mismatch = Graph::new();
+        let mut required = Required::new();
+        let mut graph = Graph::new();
         let paths: BTreeSet<_> = declarations
             .iter()
             .filter_map(|c| c.devices.as_ref())
@@ -251,37 +290,29 @@ impl Plans {
                     let members = devices
                         .iter()
                         .map(|path| {
-                            plans
-                                .required
+                            required
                                 .entry(path.clone())
                                 .or_default()
                                 .insert(name.clone(), c.origin.clone());
                             (path.clone(), name.clone())
                         })
                         .collect::<Vec<_>>();
-                    c.connect(&mut mismatch, &members, cc)?;
+                    c.connect(&mut graph, &members, cc)?;
                 }
             } else {
-                let graph = if c.mismatch {
-                    &mut mismatch
-                } else {
-                    &mut process
-                };
                 for path in std::iter::once("").chain(paths.iter().map(|p| p.as_str())) {
                     let members = params
                         .iter()
                         .map(|p| (path.to_owned(), (*p).clone()))
                         .collect::<Vec<_>>();
-                    c.connect(graph, &members, cc)?;
-                    if !c.mismatch {
-                        break;
-                    }
+                    c.connect(&mut graph, &members, cc)?;
                 }
             }
         }
-        plans.process = Groups::compile(process)?;
-        plans.mismatch = Groups::compile(mismatch)?;
-        Ok(plans)
+        Ok(Self {
+            groups: Groups::compile(graph)?,
+            required,
+        })
     }
 }
 
@@ -421,6 +452,7 @@ pub(crate) fn cholesky(
 
 #[derive(Default)]
 struct Draw {
+    mismatch: bool,
     next_retry: u64,
     values: Vec<f64>,
 }
@@ -461,11 +493,13 @@ impl Vector {
 pub(crate) struct Trial<'a> {
     pub(crate) stats: &'a Statistics,
     pub(crate) variation: Variation,
-    bound: OnceCell<Plans>,
+    process: RefCell<Option<Arc<Compiled>>>,
+    mismatch: RefCell<Option<Arc<Compiled>>>,
     cutoffs: RefCell<BTreeMap<String, BTreeMap<String, f64>>>,
     process_cutoffs: RefCell<BTreeMap<String, f64>>,
     draws: RefCell<BTreeMap<u64, Draw>>,
-    rejected: Cell<bool>,
+    rejected: Cell<Option<Variation>>,
+    selecting: Cell<bool>,
 }
 
 impl<'a> Trial<'a> {
@@ -473,11 +507,13 @@ impl<'a> Trial<'a> {
         Self {
             stats,
             variation,
-            bound: OnceCell::new(),
+            process: stats.correlations.process.initial(),
+            mismatch: stats.correlations.mismatch.initial(),
             cutoffs: RefCell::default(),
             process_cutoffs: RefCell::default(),
             draws: Default::default(),
-            rejected: Cell::new(false),
+            rejected: Cell::new(None),
+            selecting: Cell::new(false),
         }
     }
 
@@ -487,20 +523,44 @@ impl<'a> Trial<'a> {
         // cutoffs that cannot be evaluated until after a draw.
         loop {
             let result = elaborate();
-            if !self.rejected.replace(false) {
+            let Some(rejected) = self.rejected.take() else {
                 return result;
+            };
+            // A new candidate may select different local declarations.
+            self.cutoffs.borrow_mut().clear();
+            self.process_cutoffs.borrow_mut().clear();
+            // Even a fixed mismatch matrix can have process-dependent
+            // cutoffs. Restart its rejection stream with the new process.
+            if rejected == Variation::Process {
+                if matches!(self.stats.correlations.mismatch, Plan::Parameterized(_)) {
+                    self.mismatch.take();
+                }
+                self.draws.borrow_mut().retain(|_, draw| !draw.mismatch);
             }
         }
     }
 
-    pub(crate) fn bind_coefficients(&self, eval: impl FnMut(&str) -> Result<f64>) -> Result<()> {
-        if let Correlations::Parameterized(declarations) = &self.stats.correlations {
-            if self.bound.get().is_none() {
-                let plans = Plans::compile(&self.stats.laws, declarations, eval)?;
-                self.bound.get_or_init(|| plans);
-            }
-        }
-        Ok(())
+    // A guard can itself read a correlated coordinate. Keep its candidate
+    // for the selected scope, where the local cutoff is finally available.
+    pub(crate) fn guard<T>(&self, select: impl FnOnce() -> Result<T>) -> Result<T> {
+        let previous = self.selecting.replace(true);
+        let result = select();
+        self.selecting.set(previous);
+        result
+    }
+
+    pub(crate) fn bind_process(&self, eval: impl FnMut(&str) -> Result<f64>) -> Result<()> {
+        self.stats
+            .correlations
+            .process
+            .bind(&self.stats.laws, &self.process, eval)
+    }
+
+    pub(crate) fn bind_mismatch(&self, eval: impl FnMut(&str) -> Result<f64>) -> Result<()> {
+        self.stats
+            .correlations
+            .mismatch
+            .bind(&self.stats.laws, &self.mismatch, eval)
     }
 
     // Bind only cutoffs known to be independent of the random candidate.
@@ -514,7 +574,12 @@ impl<'a> Trial<'a> {
     ) {
         let mut cutoffs = self.cutoffs.borrow_mut();
         if cutoffs.contains_key(path)
-            || (self.plans().process.vectors.is_empty() && self.plans().mismatch.vectors.is_empty())
+            || [
+                &self.stats.correlations.process,
+                &self.stats.correlations.mismatch,
+            ]
+            .iter()
+            .all(|plan| matches!(plan, Plan::Fixed(p) if p.groups.vectors.is_empty()))
         {
             return;
         }
@@ -549,15 +614,13 @@ impl<'a> Trial<'a> {
         cutoffs.insert(path.into(), bound);
     }
 
-    fn plans(&self) -> &Plans {
-        match &self.stats.correlations {
-            Correlations::Fixed(plans) => plans,
-            Correlations::Parameterized(_) => self.bound.get().expect("coefficients bound at root"),
-        }
-    }
-
-    pub(crate) fn required(&self) -> &BTreeMap<String, BTreeMap<String, SourceLine>> {
-        &self.plans().required
+    pub(crate) fn required(&self) -> Ref<'_, Required> {
+        Ref::map(self.mismatch.borrow(), |plan| {
+            &plan
+                .as_ref()
+                .expect("mismatch coefficients bound at root")
+                .required
+        })
     }
 
     fn check_limit(&self, draw: &mut Draw, row: usize, limit: f64) -> Result<f64> {
@@ -565,7 +628,11 @@ impl<'a> Trial<'a> {
             // The limit may depend on the candidate. Re-evaluate it when
             // replaying the hierarchy with the next joint draw.
             draw.values.clear();
-            self.rejected.set(true);
+            self.rejected.set(Some(if draw.mismatch {
+                Variation::Mismatch
+            } else {
+                Variation::Process
+            }));
             return Err("retry correlated vector".into());
         }
         Ok(draw.values[row])
@@ -581,7 +648,11 @@ impl<'a> Trial<'a> {
         sampled: &BTreeMap<String, f64>,
         mut eval: impl FnMut(&str) -> Option<f64>,
     ) -> Result<()> {
-        let groups = &self.plans().mismatch;
+        let plan = self.mismatch.borrow();
+        let groups = &plan
+            .as_ref()
+            .expect("mismatch coefficients bound at root")
+            .groups;
         if groups.vectors.is_empty() || self.draws.borrow().is_empty() {
             return Ok(());
         }
@@ -626,17 +697,21 @@ impl<'a> Trial<'a> {
         seed: DrawKey,
         eval: &mut impl FnMut(&str) -> Result<f64>,
     ) -> Result<f64> {
-        if self.rejected.get() {
+        if self.rejected.get().is_some() {
             return Err("retry correlated vector".into());
         }
         let (path, multiplier) = instance.map_or((None, 1.), |(p, m)| (Some(p), m));
-        let (groups, base) = match path {
-            Some(_) => (&self.plans().mismatch, seed.named("mismatch")),
-            None => (&self.plans().process, seed.named("process")),
+        let (plan, base) = match path {
+            Some(_) => (self.mismatch.borrow(), seed.named("mismatch")),
+            None => (self.process.borrow(), seed.named("process")),
         };
         let scalar = path.map_or(base, |p| base.named(p)).named(name);
         let path_name = path.unwrap_or("");
-        let coordinate = groups.coordinate(path_name, name);
+        let coordinate = plan
+            .as_ref()
+            .expect("coefficients bound at root")
+            .groups
+            .coordinate(path_name, name);
         if let Some(z) = scalar.frozen_value() {
             if let Some((vector, row)) = coordinate {
                 for ((p, n), cc) in &vector.correlations[row] {
@@ -648,15 +723,16 @@ impl<'a> Trial<'a> {
                     scalar.correlate(peer, *cc);
                 }
             }
-            return law.draw(nominal, multiplier, scalar, eval, |_| Ok(z));
+            return law.draw(nominal, multiplier, scalar, eval, false, |_| Ok(z));
         }
         let Some((vector, row)) = coordinate else {
-            return law.draw(nominal, multiplier, scalar, eval, |limit| {
+            return law.draw(nominal, multiplier, scalar, eval, false, |limit| {
                 Ok(normal::truncated(scalar.uniform(), limit))
             });
         };
         let key = |member: &Member| member_key(base, path, member);
-        law.draw(nominal, multiplier, scalar, eval, |limit| {
+        let defer = self.selecting.get() && law.truncate.parse::<f64>().is_err();
+        law.draw(nominal, multiplier, scalar, eval, defer, |limit| {
             let mut draws = self.draws.borrow_mut();
             let draw = draws.entry(key(&vector.members[0]).0).or_default();
             if draw.values.is_empty() {
@@ -686,6 +762,7 @@ impl<'a> Trial<'a> {
                             .unwrap_or(f64::INFINITY)
                     })
                     .collect::<Vec<_>>();
+                draw.mismatch = path.is_some();
                 vector.redraw(draw, &keys, &limits)?;
             }
             self.check_limit(draw, row, limit)
@@ -710,6 +787,149 @@ mod tests {
             outer: None,
         }];
         Ok(Statistics::take(&mut lines)?.unwrap())
+    }
+
+    #[test]
+    fn mismatch_coefficients_use_the_shared_process_sample() -> Result<()> {
+        let source = "statistics {
+            process { vary p dist=gauss std=.1 vary q dist=gauss std=.1
+                      correlate param=[p q] cc=sweep }
+            mismatch { vary p dist=gauss std=2 vary a dist=gauss std=1 vary b dist=gauss std=1
+                       correlate param=[a b] cc=alias }
+        }";
+        let stats = statistics(source)?;
+        let defs = BTreeMap::from([
+            ("p".into(), "0".into()),
+            ("q".into(), "0".into()),
+            ("a".into(), "0".into()),
+            ("b".into(), "0".into()),
+            ("alias".into(), "p+q".into()),
+            ("sweep".into(), "-1".into()),
+        ]);
+        let coordinates = BTreeMap::from([("sweep".into(), 1.), ("zero".into(), -0.)]);
+        for run in 0..32 {
+            let key = DrawKey::new(42, run);
+            let sample = |stats: &Statistics, mode| {
+                let trial = Trial::new(stats, mode);
+                trial.replay(|| crate::front::sampled_overrides(&defs, &coordinates, key, &trial))
+            };
+            let process = sample(&stats, Variation::Process)?;
+            assert_eq!(process["p"].to_bits(), process["q"].to_bits());
+            for mode in [Variation::All, Variation::Mismatch] {
+                let cc = if mode == Variation::All {
+                    process["p"] + process["q"]
+                } else {
+                    0.
+                };
+                let fixed = statistics(&source.replace("cc=alias", &format!("cc={cc}")))?;
+                let actual = sample(&stats, mode)?;
+                let expected = sample(&fixed, mode)?;
+                for name in ["a", "b", "p", "q", "zero"] {
+                    assert_eq!(actual[name].to_bits(), expected[name].to_bits(), "{name}");
+                }
+                assert_eq!(actual["zero"].to_bits(), (-0.0f64).to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mismatch_only_coefficient_does_not_freeze_dependent_center() -> Result<()> {
+        let source = "statistics {
+            process { vary p dist=gauss std=1 }
+            mismatch { vary x dist=gauss std=1 vary p dist=gauss std=1
+                       correlate param=[x p] cc=(p-p)+0.5 }
+        }";
+        let defs = BTreeMap::from([("x".into(), "0".into()), ("p".into(), "2*x".into())]);
+        let sample = |source| -> Result<_> {
+            let stats = statistics(source)?;
+            let trial = Trial::new(&stats, Variation::Mismatch);
+            trial.replay(|| {
+                crate::front::sampled_overrides(
+                    &defs,
+                    &BTreeMap::new(),
+                    DrawKey::new(42, 0),
+                    &trial,
+                )
+            })
+        };
+        assert_eq!(
+            sample(source)?,
+            sample(&source.replace("(p-p)+0.5", "0.5"))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn process_rejection_restarts_mismatch_retries() -> Result<()> {
+        check_mismatch_retries("cc=rho truncate tr=.5")
+    }
+
+    #[test]
+    fn process_rejection_restarts_fixed_mismatch_with_new_cutoff() -> Result<()> {
+        check_mismatch_retries("cc=.5 truncate tr=cut")
+    }
+
+    fn check_mismatch_retries(mismatch_options: &str) -> Result<()> {
+        let stats = statistics(&format!(
+            "statistics {{
+            process {{ vary p dist=gauss std=1 vary q dist=gauss std=1
+                      correlate param=[p q] cc=0 truncate tr=limit }}
+            mismatch {{ vary a dist=gauss std=1 vary b dist=gauss std=1
+                       correlate param=[a b] {mismatch_options} }}
+        }}"
+        ))?;
+        let mut retried = false;
+        for run in 0..32 {
+            let seed = DrawKey::new(42, run);
+            let mismatch = |trial: &Trial, rho| {
+                trial.bind_mismatch(|_| Ok(rho))?;
+                trial.draw(
+                    "a",
+                    Some(("cell", 1.)),
+                    stats.laws("a").unwrap().mismatch.as_ref().unwrap(),
+                    0.,
+                    seed,
+                    &mut |s| {
+                        if s == "cut" {
+                            Ok(0.5 + rho * 4.)
+                        } else {
+                            Ok(s.parse()?)
+                        }
+                    },
+                )
+            };
+            let trial = Trial::new(&stats, Variation::All);
+            let mut rho = 0.;
+            let actual = trial.replay(|| {
+                let a = mismatch(&trial, rho)?;
+                // A later process row can reject after several mismatch retries.
+                let p = trial.draw(
+                    "p",
+                    None,
+                    stats.laws("p").unwrap().process.as_ref().unwrap(),
+                    0.,
+                    seed,
+                    &mut |s| {
+                        if s == "limit" {
+                            Ok(0.5)
+                        } else {
+                            Ok(s.parse()?)
+                        }
+                    },
+                );
+                if p.is_err() {
+                    retried = true;
+                    rho = 1.;
+                }
+                p?;
+                Ok(a)
+            })?;
+            let fresh = Trial::new(&stats, Variation::All);
+            assert_eq!(actual, fresh.replay(|| mismatch(&fresh, rho))?);
+        }
+        assert!(retried);
+        Ok(())
     }
 
     #[test]

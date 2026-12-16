@@ -83,19 +83,10 @@ impl<'a> TrialCircuit<'a> {
         let polar =
             |deck: &LoadedDeck, i| deck.ac_polar(i).map(|(m, p)| (m.to_bits(), p.to_bits()));
         for (i, (a, b)) in base.elements().iter().zip(die.elements()).enumerate() {
-            // Current source arguments already include M. Replaying them as
-            // a replacement bias can apply the multiplier a second time.
-            let multiplier = |deck: &LoadedDeck| {
-                if a.kind == 'i' {
-                    deck.current_multiplier(&a.name).unwrap_or(1.)
-                } else {
-                    1.
-                }
-            };
-            let m = multiplier(base);
+            // Parallel copies can change a stamp without changing any arguments.
             if a.kind != b.kind
                 || a.name != b.name
-                || m.to_bits() != multiplier(die).to_bits()
+                || a.multiplier.to_bits() != b.multiplier.to_bits()
                 || a.location != b.location
                 || a.nodes != b.nodes
                 || a.ac != b.ac
@@ -140,7 +131,8 @@ impl<'a> TrialCircuit<'a> {
                         edits.instance.push((instance, key, value));
                     }
                 } else if allow_bias
-                    && m == 1.0
+                    // Current arguments already include M, unlike replacement biases.
+                    && a.multiplier == 1.0
                     && edits.bias.is_none()
                     && matches!(a.kind, 'v' | 'i')
                 {
@@ -187,6 +179,44 @@ mod tests {
             .edits(&load(3, 1)?, true)
             .unwrap();
         assert_eq!(edits.bias, Some(("i1", 3.)));
+        Ok(())
+    }
+
+    #[test]
+    fn statistical_subcircuit_multiplier_rebuilds_switch_resistances() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("switch.sp");
+        std::fs::write(
+            &file,
+            "trial
+.param z=agauss(0,1,1)
+.model contact sw(ron=8 roff=4k)
+.subckt cell out gate
+S1 out 0 gate 0 contact
+.ends
+V1 gate 0 1
+X1 out gate cell m={if(z>0,4,1)}
+.end",
+        )?;
+        let flags = BTreeMap::new();
+        let (cards, _) = load_inputs(&file, &flags, false, Some("dc"))?;
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let base = plan.nominal_point(0, &plan.models)?;
+        let template = TrialCircuit::new(&base);
+        let switch = &base.elements()[1];
+        assert_eq!(switch.multiplier, 1.);
+        let mut saw_four = false;
+        for run in 0..16 {
+            let die = plan.point_for_run(0, run, &plan.models)?;
+            let copies = die.elements()[1].multiplier;
+            assert_eq!(switch.args, die.elements()[1].args);
+            assert_eq!(template.edits(&die, true).is_some(), copies == 1.);
+            let (mut circuit, _) = template.build(&die, true)?;
+            let sw = circuit.switch_mut(0);
+            assert_eq!((sw.ron, sw.roff), (8. / copies, 4000. / copies));
+            saw_four |= copies == 4.;
+        }
+        assert!(saw_four);
         Ok(())
     }
 

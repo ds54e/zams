@@ -5,27 +5,77 @@ use crate::circuit::finite_sample;
 
 #[derive(Default)]
 pub(super) struct HbGmresScratch {
-    input: Spectrum,
+    krylov: GmresWorkspace,
+    pub(super) rhs: Vec<f64>,
+    pub(super) matvec: HbMatvec,
+}
+
+#[derive(Default)]
+pub(super) struct HbMatvec {
+    pub(super) input: Spectrum,
     product: Spectrum,
     work: Vec<Z>,
     pub(super) grid: PhaseGrid,
 }
 
-impl HbGmresScratch {
-    // The shared GMRES interface owns the returned real vector. Everything
-    // between unpacking and packing stays here for the next application.
-    pub(super) fn apply(
+impl HbMatvec {
+    pub(super) fn apply_into(
         &mut self,
         v: &[f64],
+        out: &mut [f64],
         blocks: &Blocks,
-        product: impl FnOnce(&mut Spectrum, &mut PhaseGrid, &mut Spectrum),
-    ) -> Vec<f64> {
+        multiply: impl FnOnce(&mut Spectrum, &mut PhaseGrid, &mut Spectrum),
+    ) {
         let dim = blocks.pattern.n;
         unpack_into(v, dim, &mut self.input);
-        product(&mut self.input, &mut self.grid, &mut self.product);
+        multiply(&mut self.input, &mut self.grid, &mut self.product);
         self.work.resize(dim, Z::default());
         blocks.solve_into(&mut self.product, &mut self.work);
-        pack(&self.product)
+        pack_into(&self.product, out);
+    }
+}
+
+impl HbGmresScratch {
+    pub(super) fn precondition(&mut self, blocks: &Blocks, mut residual: Spectrum) {
+        let dim = blocks.pattern.n;
+        self.matvec.work.resize(dim, Z::default());
+        blocks.solve_into(&mut residual, &mut self.matvec.work);
+        self.rhs.resize((2 * residual.len() - 1) * dim, 0.);
+        pack_into(&residual, &mut self.rhs);
+    }
+
+    // The last input direction is dead once GMRES finishes. Reuse its
+    // spectrum for the Newton correction throughout the line search.
+    pub(super) fn solve(
+        &mut self,
+        blocks: &Blocks,
+        rtol: f64,
+        restart: usize,
+        mut multiply: impl FnMut(&mut Spectrum, &mut PhaseGrid, &mut Spectrum),
+    ) -> Result<()> {
+        let dim = blocks.pattern.n;
+        let dx = self
+            .krylov
+            .solve(&self.rhs, 1e-14, rtol, restart, |v, out| {
+                self.matvec.apply_into(v, out, blocks, &mut multiply);
+            })?;
+        unpack_into(dx, dim, &mut self.matvec.input);
+        Ok(())
+    }
+
+    pub(super) fn backtrack(
+        &mut self,
+        guard: &mut NewtonGuard,
+        blocks: &Blocks,
+        x: &[Vec<Z>],
+        mut sample: impl FnMut(&[Vec<Z>], &mut PhaseGrid) -> Result<Spectrum>,
+    ) -> Result<Spectrum> {
+        guard.backtrack(x, &self.matvec.input, |trial| {
+            let mut residual = sample(trial, &mut self.matvec.grid)?;
+            blocks.solve_into(&mut residual, &mut self.matvec.work);
+            pack_into(&residual, &mut self.rhs);
+            Ok(newton::norm(&self.rhs))
+        })
     }
 }
 

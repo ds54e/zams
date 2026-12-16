@@ -41,13 +41,31 @@ pub(crate) struct Assignment {
     pub source: Option<SourceLine>,
 }
 
+// Multiple event rounds at one input time can replace the same delayed edge.
+// Keep the interrupted swing even if an intermediate write cancels the ramp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InterruptedRamp {
+    time: f64,
+    from: f64,
+    origin: f64,
+    target: f64,
+}
+
+// Optional record before the point count, which cannot be this large.
+const INTERRUPTED_RAMP: &[u8; 8] = b"VAMSRMP1";
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Transition {
     pub(crate) branch: Node,
     delay: f64,
     rise: f64,
     fall: f64,
+    initial: f64,
+    // Full-swing endpoints of the last scheduled ramp. Its first PWL
+    // point can be an interruption partway through that swing.
+    origin: f64,
     target: f64,
+    interrupted: Option<InterruptedRamp>,
     // The active ramp and all transport-delayed changes still in flight.
     points: Vec<(f64, f64)>,
     // An assignment starts driving after its transport delay.
@@ -57,6 +75,14 @@ pub(crate) struct Transition {
 impl Transition {
     pub(crate) fn encode(&self, w: &mut crate::disk_io::Encoder) -> Result<()> {
         w.float(self.target);
+        w.float(self.origin);
+        if let Some(ramp) = self.interrupted {
+            w.0.extend_from_slice(INTERRUPTED_RAMP);
+            w.float(ramp.time);
+            w.float(ramp.from);
+            w.float(ramp.origin);
+            w.float(ramp.target);
+        }
         w.word(self.points.len() as u64);
         for &(time, value) in &self.points {
             w.float(time);
@@ -82,6 +108,18 @@ impl Transition {
     pub(crate) fn decode(&mut self, r: &mut crate::disk_io::Decoder) -> Result<()> {
         use crate::disk_io::invalid;
         self.target = r.finite()?;
+        self.origin = r.finite()?;
+        self.interrupted = if let Some(rest) = r.0.strip_prefix(INTERRUPTED_RAMP) {
+            r.0 = rest;
+            Some(InterruptedRamp {
+                time: r.nonnegative()?,
+                from: r.finite()?,
+                origin: r.finite()?,
+                target: r.finite()?,
+            })
+        } else {
+            None
+        };
         self.points = (0..r.count(16)?)
             .map(|_| Ok((r.float()?, r.float()?)))
             .collect::<Result<_>>()?;
@@ -117,7 +155,9 @@ impl Transition {
         0.35 / self.rise.min(self.fall)
     }
     pub(crate) fn hash_params(&self, h: &mut crate::fingerprint::Digest) {
-        h.numbers(&[self.delay, self.rise, self.fall]);
+        // Including the declared origin versions the checkpoint layout while
+        // keeping the key independent of the ramp in flight.
+        h.numbers(&[self.delay, self.rise, self.fall, self.initial]);
     }
     pub(crate) fn point_bytes(&self) -> usize {
         self.points.capacity() * std::mem::size_of::<(f64, f64)>()
@@ -129,7 +169,10 @@ impl Transition {
             delay,
             rise,
             fall,
+            initial,
+            origin: initial,
             target: initial,
+            interrupted: None,
             points: vec![(0., initial)],
             writers: Vec::new(),
         }
@@ -162,38 +205,78 @@ impl Transition {
         initial: bool,
         writer: Option<&SourceLine>,
     ) -> Result<bool> {
-        if self.target == target {
+        if self.target.to_bits() == target.to_bits() {
             return Ok(false);
         }
         if initial {
+            self.origin = target;
+            self.interrupted = None;
             self.points = vec![(0., target)];
         } else {
             let start = t + self.delay;
-            let from = self.value(start);
+            let interrupted = match self.interrupted {
+                Some(ramp) if ramp.time == t => Some(ramp),
+                _ => match self.points.as_slice() {
+                    [.., (begin, _), (end, _)] if *begin < start && start < *end => {
+                        Some(InterruptedRamp {
+                            time: t,
+                            from: self.value(start),
+                            origin: self.origin,
+                            target: self.target,
+                        })
+                    }
+                    _ => None,
+                },
+            };
+            let from = interrupted.map_or_else(|| self.value(start), |ramp| ramp.from);
+            let changes_level = from.to_bits() != target.to_bits();
             let duration = if target >= from { self.rise } else { self.fall };
-            let end =
-                (start + if duration == 0. { min_step } else { duration }).max(start.next_up());
+            let duration = if duration == 0. { min_step } else { duration };
+
+            // With a fixed delay only the last queued ramp can be interrupted.
+            // LRM 2.4 §4.5.8 keeps its origin while moving in the same
+            // direction and uses its destination as the origin on reversal.
+            let origin = match interrupted {
+                Some(ramp) if changes_level => {
+                    if (target > from) == (ramp.target > ramp.origin) {
+                        ramp.origin
+                    } else {
+                        ramp.target
+                    }
+                }
+                _ => from,
+            };
+            let remaining = if origin.to_bits() == from.to_bits() {
+                duration
+            } else {
+                duration * (target - from) / (target - origin)
+            };
+            let end = (start + remaining).max(start.next_up());
             if !end.is_finite() {
                 return Err(error("transition time overflow"));
             }
 
             // Preserve earlier queued edges. A new ramp interrupts the old one
             // at its interpolated value, even when both changes are delayed.
-            let expired = self.points.partition_point(|p| p.0 <= t).saturating_sub(1);
-            self.points.drain(..expired);
+            self.origin = origin;
+            self.interrupted = interrupted;
+            // Remove superseded points first so a zero-delay rewrite cannot
+            // evict the sample immediately before this timestamp.
             self.points
                 .truncate(self.points.partition_point(|p| p.0 < start));
+            let expired = self.points.partition_point(|p| p.0 <= t).saturating_sub(1);
+            self.points.drain(..expired);
             self.points.push((start, from));
-            if from != target {
+            if changes_level {
                 self.points.push((end, target));
             }
         }
         if writer.is_some() || !self.writers.is_empty() {
             let start = if initial { 0. } else { t + self.delay };
-            let expired = self.writers.partition_point(|p| p.0 <= t).saturating_sub(1);
-            self.writers.drain(..expired);
             self.writers
                 .truncate(self.writers.partition_point(|p| p.0 < start));
+            let expired = self.writers.partition_point(|p| p.0 <= t).saturating_sub(1);
+            self.writers.drain(..expired);
             self.writers.push((start, writer.cloned()));
         }
         self.target = target;
@@ -329,6 +412,33 @@ mod tests {
     }
 
     #[test]
+    fn transition_distinguishes_signed_zero_targets() -> Result<()> {
+        let mut tr = Transition::new(Node(0), 0., 0., 2., 2.);
+        assert!(tr.drive(0., -0., 0.01, true, None)?);
+        assert_eq!(tr.value(0.).to_bits(), (-0.0_f64).to_bits());
+        for (time, target) in [(1., 0.), (3., -0.)] {
+            assert!(tr.drive(time, target, 0.01, false, None)?);
+            assert!(!tr.drive(time, target, 0.01, false, None)?);
+            assert_eq!(tr.value(time).to_bits(), (-target).to_bits());
+            assert_eq!(tr.value(time + 2.).to_bits(), target.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_transition_preserves_negative_zero_at_interior_knots_and_holds() -> Result<()> {
+        let mut tr = Transition::new(Node(0), -0., 10., 2., 2.);
+        tr.drive(0., 1., 0.01, false, None)?;
+        tr.drive(2., -0., 0.01, false, None)?;
+        tr.drive(6., 1., 0.01, false, None)?;
+        assert_eq!(tr.value(12.), 1.);
+        for t in [0., 5., 10., 14., 15., 16.] {
+            assert_eq!(tr.value(t).to_bits(), (-0.0_f64).to_bits(), "t={t}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delayed_reversal_preserves_the_queued_pulse() -> Result<()> {
         let mut tr = Transition::new(Node(0), 0., 10., 4., 8.);
         tr.drive(1., 1., 0.01, false, None)?;
@@ -336,8 +446,69 @@ mod tests {
         assert_eq!(tr.next_break(3.), Some(11.));
         assert_eq!(tr.value(12.), 0.25);
         assert_eq!(tr.value(13.), 0.5);
-        assert_eq!(tr.value(17.), 0.25);
+        assert_eq!(tr.slope(13.), -0.125);
+        assert_eq!(tr.next_break(13.), Some(17.));
+        assert_eq!(tr.value(17.), 0.);
         assert_eq!(tr.value(21.), 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn same_time_reversal_survives_cancellation_and_checkpoint() -> Result<()> {
+        use crate::disk_io::{Decoder, Encoder};
+        let fresh = || Transition::new(Node(0), -0., 3., 8., 4.);
+        let mut tr = fresh();
+        tr.drive(0., 4., 0.01, false, None)?;
+        tr.drive(2., 1., 0.01, false, None)?;
+        assert_eq!(tr.next_break(5.), None);
+        let mut bytes = Encoder(Vec::new());
+        tr.encode(&mut bytes)?;
+        let mut restored = fresh();
+        restored.decode(&mut Decoder(&bytes.0))?;
+        assert_eq!(
+            restored.interrupted.unwrap().origin.to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        restored.drive(2., 0., 0.01, false, None)?;
+        assert_eq!(restored.next_break(5.), Some(6.));
+        restored.drive(2.5, 8., 0.01, false, None)?;
+        assert_eq!(restored.value(5.5), 0.5);
+        assert_eq!(restored.slope(5.5), 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn successive_retargets_preserve_the_full_swing_until_completion() -> Result<()> {
+        let mut tr = Transition::new(Node(0), 0., 0., 8., 4.);
+        tr.drive(0., 4., 0.01, false, None)?;
+        tr.drive(2., 8., 0.01, false, None)?;
+        assert_eq!(tr.value(2.), 1.);
+        assert_eq!(tr.slope(2.), 1.);
+        tr.drive(3., 16., 0.01, false, None)?;
+        assert_eq!(tr.value(3.), 2.);
+        assert_eq!(tr.slope(3.), 2.);
+        tr.drive(4., 0., 0.01, false, None)?;
+        assert_eq!(tr.value(4.), 4.);
+        assert_eq!(tr.slope(4.), -4.);
+        tr.drive(4.5, 8., 0.01, false, None)?;
+        assert_eq!(tr.value(4.5), 2.);
+        assert_eq!(tr.slope(4.5), 1.);
+        assert_eq!(tr.next_break(4.5), Some(10.5));
+        tr.drive(10.5, 12., 0.01, false, None)?;
+        assert_eq!(tr.next_break(10.5), Some(18.5));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupting_at_the_current_level_cancels_the_ramp() -> Result<()> {
+        let mut tr = Transition::new(Node(0), 0., 0., 4., 8.);
+        tr.drive(0., 1., 0.01, false, None)?;
+        tr.drive(2., 0.5, 0.01, false, None)?;
+        assert_eq!(tr.next_break(2.), None);
+        assert_eq!(tr.value(3.), 0.5);
+        tr.drive(3., -0., 0.01, false, None)?;
+        assert_eq!(tr.next_break(3.), Some(11.));
+        assert_eq!(tr.value(11.).to_bits(), (-0.0_f64).to_bits());
         Ok(())
     }
 

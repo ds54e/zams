@@ -289,6 +289,19 @@ to same-named deck nodes. A `driver` entry selects a flat event-driven module
 with `module`. Its `cross` and `above` events update local transition drivers.
 The command-line `--top` selects the SV DUT.
 
+For `transition(target, delay, rise, fall)`, a changed target takes effect
+after the transport delay. Earlier queued changes still run. If a ramp is
+in progress when the new target takes effect, the driver interpolates the
+voltage at that instant and scales the remaining duration proportionally to
+the remaining fraction of the ramp (preserving constant slope per Verilog-AMS
+LRM 2.4 §4.5.8). Repeating the same target leaves the ramp unchanged.
+
+For example, with a 15 ps delay, a 20 ps rise and a 10 ps fall, a request
+for 1 V at 10 ps starts a rise from 0 V at 25 ps. A request for 0 V at
+20 ps interrupts the rise at 35 ps, when the output is 0.5 V. The output
+then falls continuously to 0 V over 5 ps (reaching 0 V at 40 ps) unless
+another change intervenes.
+
 ```json
 {
   "vams": [

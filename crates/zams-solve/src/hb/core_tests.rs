@@ -183,11 +183,12 @@ fn changing_csr_slots_and_shared_factors_match_fresh_gathers_bitwise() -> Result
                 expected.push(Z::new(g / samples.len() as f64, c / samples.len() as f64));
             }
         }
-        for ((g, c), &z) in blocks.mean_jacobian(&samples).into_iter().zip(&expected) {
+        blocks.mean_jacobian(&samples);
+        for (&(g, c), &z) in blocks.mean.iter().zip(&expected) {
             assert_eq!(bits(Z::new(g, c)), bits(z));
         }
         blocks.factor(2, &samples, &waves, omega)?;
-        for (h, lu) in blocks.factors.iter().enumerate() {
+        for (h, block) in blocks.factors.iter().enumerate() {
             let mut a: Vec<_> = expected
                 .iter()
                 .map(|z| Z::new(z.re, omega(h) * z.im))
@@ -198,7 +199,7 @@ fn changing_csr_slots_and_shared_factors_match_fresh_gathers_bitwise() -> Result
             let mut rhs = [Z::new(-1., 0.25); 4];
             let mut reference = rhs;
             fresh.solve(&mut reference, &mut [Z::default(); 4]);
-            lu.solve(&mut rhs, &mut [Z::default(); 4]);
+            block.lu.solve(&mut rhs, &mut [Z::default(); 4]);
             assert_eq!(rhs.map(bits), reference.map(bits));
         }
         samples.rotate_left(1);
@@ -400,18 +401,15 @@ fn hb_gmres_scratch_four_way_zero_ulp() -> Result<()> {
             .collect();
         let mut blocks = Blocks::new(&driven.jacobian.0, x.len())?;
         system.factor(&mut blocks, &jacobians)?;
-        let scratch = RefCell::new(HbGmresScratch::default());
-        let words = RefCell::new(Vec::new());
-        let apply = |v: &[f64]| {
-            let mut words = words.borrow_mut();
-            let result = if reuse {
-                scratch
-                    .borrow_mut()
-                    .apply(v, &blocks, |direction, grid, result| {
-                        system.product_into(direction, &jacobians, grid, result);
-                        words.extend(grid_bits(grid));
-                        words.extend(result.iter().flatten().flat_map(|&z| bits(z)));
-                    })
+        let mut scratch = scratch::HbMatvec::default();
+        let mut words = Vec::new();
+        let mut apply = |v: &[f64], out: &mut [f64]| {
+            if reuse {
+                scratch.apply_into(v, out, &blocks, |direction, grid, result| {
+                    system.product_into(direction, &jacobians, grid, result);
+                    words.extend(grid_bits(grid));
+                    words.extend(result.iter().flatten().flat_map(|&z| bits(z)));
+                });
             } else {
                 let direction = unpack(v, x[0].len());
                 let states = reference_states(&direction, system.n);
@@ -426,16 +424,16 @@ fn hb_gmres_scratch_four_way_zero_ulp() -> Result<()> {
                     words.extend(rows.iter().flatten().map(|v| v.to_bits()));
                 }
                 words.extend(r.iter().flatten().flat_map(|&z| bits(z)));
-                blocks.solve(r)
-            };
-            words.extend(result.iter().map(|v| v.to_bits()));
-            result
+                out.copy_from_slice(&blocks.solve(r));
+            }
+            words.extend(out.iter().map(|v| v.to_bits()));
         };
         let rhs = pack(&x);
-        apply(&rhs);
-        apply(&vec![-0.0; rhs.len()]);
-        let correction = gmres_restarted(&rhs, 1e-14, 1e-10, NEWTON_RESTART, apply)?;
-        let mut words = words.into_inner();
+        let mut out = vec![f64::NAN; rhs.len()];
+        apply(&rhs, &mut out);
+        apply(&vec![-0.0; rhs.len()], &mut out);
+        let mut krylov = GmresWorkspace::default();
+        let correction = krylov.solve(&rhs, 1e-14, 1e-10, NEWTON_RESTART, apply)?;
         words.extend(correction.iter().map(|v| v.to_bits()));
         Ok(words)
     })
@@ -481,15 +479,18 @@ fn reference_newton(
             let rhs = blocks.solve(residual);
             guard.begin(&rhs)?;
             blocks.linear_solves += 1;
-            let dx = gmres_restarted(&rhs, 1e-14, 1e-10, NEWTON_RESTART, |v| {
+            let mut krylov = GmresWorkspace::default();
+            let dx = krylov.solve(&rhs, 1e-14, 1e-10, NEWTON_RESTART, |v, out| {
                 let direction = unpack(v, x[0].len());
                 let states = reference_states(&direction, system.n);
                 let mut r = tangent_product(&states, &e.jacobians, x.len() - 1, system.omega);
                 system.add_spectral_terms(&mut r, &direction);
-                blocks.solve(r)
+                out.copy_from_slice(&blocks.solve(r));
             })?;
-            guard.backtrack(&x, &unpack(&dx, x[0].len()), |trial| {
-                Ok(blocks.solve(evaluate(trial, SampleMode::LineSearch)?.0.residual))
+            guard.backtrack(&x, &unpack(dx, x[0].len()), |trial| {
+                Ok(newton::norm(&blocks.solve(
+                    evaluate(trial, SampleMode::LineSearch)?.0.residual,
+                )))
             })
         })?;
     }
@@ -509,4 +510,58 @@ fn hb_newton_scratch_four_way_zero_ulp() -> Result<()> {
         words.extend(solution.iter().flatten().flat_map(|&z| bits(z)));
         Ok(words)
     })
+}
+
+#[test]
+fn harmonic_factors_reuse_only_valid_bit_identical_stamps() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let g = matrix(1, &[(0, 0, 2.)]);
+        let mut blocks = Blocks::new(&g, 20)?;
+        let samples = [(g, Matrix::new(1))];
+        let mut waves = vec![vec![]; 21];
+        let calls = |b: &Blocks, i: usize| b.factors[i].lu.stats().factor_calls;
+        let storage = |b: &Blocks| {
+            (
+                b.mean.as_ptr(),
+                b.factors
+                    .iter()
+                    .map(|h| h.values.as_ptr())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        blocks.factor(workers, &samples, &waves, |_| 0.)?;
+        let first = storage(&blocks);
+        blocks.factor(workers, &samples, &waves, |_| 0.)?;
+        assert_eq!(storage(&blocks), first);
+        assert!((0..20).all(|i| calls(&blocks, i) == 1));
+
+        // Only one imaginary word changes, from +0 to -0. A floating
+        // equality check would silently keep the positive-zero factor.
+        let omega = |i| if i == 3 { -0. } else { 0. };
+        blocks.extend(20)?;
+        blocks.factor(workers, &samples, &waves, omega)?;
+        assert_eq!(bits(blocks.factors[3].values[0]), bits(Z::new(2., -0.)));
+        assert!((0..21).all(|i| calls(&blocks, i) == 1 + u64::from(i == 3)));
+
+        waves[1].push((0, 0, Z::new(0.25, -0.5)));
+        blocks.factor(workers, &samples, &waves, omega)?;
+        assert_eq!(calls(&blocks, 1), 2);
+        waves[1][0].2 = Z::new(-2., 0.);
+        for _ in 0..2 {
+            assert!(blocks.factor(workers, &samples, &waves, omega).is_err());
+        }
+        waves[1][0].2 = Z::new(0.25, -0.5);
+        blocks.factor(workers, &samples, &waves, omega)?;
+        assert_eq!(calls(&blocks, 1), 3);
+        assert_eq!(calls(&blocks, 3), 2);
+        let rhs = vec![vec![Z::new(-0., 1.)]; 21];
+        let actual = blocks.solve(rhs.clone());
+        let mut fresh = Blocks::new(&samples[0].0, 21)?;
+        fresh.factor(workers, &samples, &waves, omega)?;
+        let words = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        assert_eq!(words(fresh.solve(rhs)), words(actual.clone()));
+        Ok(words(actual))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
 }

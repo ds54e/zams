@@ -155,10 +155,41 @@ fn star_totals(star: &[(u32, Branch)]) -> (f64, f64) {
     (g, c)
 }
 
+#[derive(Clone, Copy)]
+enum PivotRule {
+    Exact,
+    MaxTau(f64),
+}
+
+// Compare positive cross products by exponent, rounded product and exact
+// residual. Normalizing first keeps even the residual clear of underflow.
+fn exact_product(a: f64, b: f64) -> (i32, f64, f64) {
+    fn split(x: f64) -> (i32, f64) {
+        let (x, shift) = if x.is_subnormal() {
+            (x * (1_u64 << 52) as f64, 52)
+        } else {
+            (x, 0)
+        };
+        let exponent = (x.to_bits() >> 52) as i32 - 1023 - shift;
+        let fraction = x.to_bits() & ((1 << 52) - 1);
+        (exponent, f64::from_bits(1.0_f64.to_bits() | fraction))
+    }
+
+    let (ea, a) = split(a);
+    let (eb, b) = split(b);
+    let hi = a * b;
+    let lo = a.mul_add(b, -hi);
+    if hi >= 2. {
+        (ea + eb + 1, hi * 0.5, lo * 0.5)
+    } else {
+        (ea + eb, hi, lo)
+    }
+}
+
 fn eliminate(
     graph: &mut Graph,
     k: u32,
-    max_tau: f64,
+    rule: PivotRule,
     spare_edges: &mut usize,
     updates: &mut Vec<Edge>,
 ) -> Option<Vec<(u32, Branch)>> {
@@ -172,8 +203,19 @@ fn eliminate(
         return None;
     }
     let (g, c) = star_totals(star);
-    if g == 0. || !g.is_finite() || !c.is_finite() || c / g > max_tau {
+    if g == 0. || !g.is_finite() || !c.is_finite() {
         return None;
+    }
+    match rule {
+        PivotRule::MaxTau(max_tau) if c / g > max_tau => return None,
+        PivotRule::Exact if c > 0. => {
+            for &(_, b) in star {
+                if b.g == 0. || b.c == 0. || exact_product(b.c, g) != exact_product(b.g, c) {
+                    return None;
+                }
+            }
+        }
+        _ => {}
     }
 
     updates.clear();
@@ -195,10 +237,21 @@ fn eliminate(
         for (right, &(j, b)) in star.iter().enumerate().skip(index + 1) {
             let old = other.get(j).unwrap_or_default();
             let (wi, wj) = (weights[index], weights[right]);
-            // First two coefficients of (gi+s ci)(gj+s cj)/(G+s C).
             let series_g = a.g.min(b.g) * if a.g >= b.g { wi } else { wj };
             let next_g = old.g + series_g;
-            let next_c = old.c + wi * b.c + wj * a.c - (wi * wj) * c;
+            let next_c = match rule {
+                PivotRule::Exact => {
+                    // The common (1+s C/G) factor cancels. Scale the smaller
+                    // arm by the larger weight, just as for conductance.
+                    let series_c = if a.g >= b.g { wi * b.c } else { wj * a.c };
+                    if c > 0. && series_c == 0. {
+                        return None;
+                    }
+                    old.c + series_c
+                }
+                // First-order coefficient of (gi+s ci)(gj+s cj)/(G+s C).
+                PivotRule::MaxTau(_) => old.c + wi * b.c + wj * a.c - (wi * wj) * c,
+            };
             if !next_g.is_finite()
                 || !next_c.is_finite()
                 || next_c < 0.
@@ -250,7 +303,7 @@ fn eliminate(
     Some(star)
 }
 
-fn sweep(graph: &mut Graph, protected: &[bool], max_tau: f64) -> usize {
+fn sweep(graph: &mut Graph, protected: &[bool], rule: PivotRule) -> usize {
     // FIFO within degree buckets preserves the established chain sweep.
     // Only the neighbors of a successful pivot can change eligibility.
     let mut queues: [VecDeque<u32>; MAX_STAR + 1] = Default::default();
@@ -271,7 +324,7 @@ fn sweep(graph: &mut Graph, protected: &[bool], max_tau: f64) -> usize {
         if graph.get(&k).is_none_or(|row| row.len().max(2) != d) {
             continue;
         }
-        if let Some(neighbors) = eliminate(graph, k, max_tau, &mut spare_edges, &mut updates) {
+        if let Some(neighbors) = eliminate(graph, k, rule, &mut spare_edges, &mut updates) {
             count += 1;
             for (i, _) in neighbors {
                 if !protected[i as usize] {
@@ -295,6 +348,8 @@ pub const MAX_RECORDS: usize = 6 * 1024 * 1024;
 /// Reduce internal nodes with omega_max * C/G <= 0.1 and check Y at fmax
 /// times [0.001, 0.01, 0.1, 1]. All declared ports (and ground) are fixed.
 /// Without ground the admittance is that of a floating multiport.
+/// With zero rtol, make one pass over resistive and exact common-C/G stars
+/// regardless of frequency, allowing 1e-9 relative roundoff in the Y check.
 pub fn reduce(
     nodes: usize,
     input: &[Edge],
@@ -330,15 +385,17 @@ pub fn reduce(
     if !ports.iter().any(|&p| Some(p) != ground) {
         return Err(error("TICER requires a signal port"));
     }
-    let mut tau = 0.1 / omega;
+    let (mut rule, attempts, check_rtol) = if rtol == 0. {
+        (PivotRule::Exact, 1, 1e-9)
+    } else {
+        (PivotRule::MaxTau(0.1 / omega), 16, rtol)
+    };
     let factors = [0.001, 0.01, 0.1, 1.];
     // A failed check can skip later frequencies. Cache only the prefix reached.
     let mut originals = Vec::with_capacity(factors.len());
     let mut original_order = check::Order::default();
-    // Bound retries on ill-conditioned or roundoff-limited networks. The input
-    // itself is an exact fallback even when rtol is zero.
-    'retry: for _ in 0..16 {
-        let (edges, block_eliminated, eliminated) = candidate(input, &fixed, tau, threads)?;
+    'retry: for _ in 0..attempts {
+        let (edges, block_eliminated, eliminated) = candidate(input, &fixed, rule, threads)?;
         let mut reduced_order = check::Order::default();
         let mut delta_y = [(0., 0., 0.); 4];
         for (index, factor) in factors.into_iter().enumerate() {
@@ -353,6 +410,11 @@ pub fn reduce(
                     &mut original_order,
                 )?);
             }
+            // With no exact pivots, keep the input and its first-frequency
+            // statistics without evaluating redundant higher frequencies.
+            if matches!(rule, PivotRule::Exact) && eliminated == 0 {
+                break 'retry;
+            }
             let (delta, rel) = check::compare(
                 &originals[index],
                 &edges,
@@ -362,8 +424,10 @@ pub fn reduce(
                 &mut reduced_order,
             )?;
             delta_y[index] = (freq, delta, rel);
-            if rel > rtol {
-                tau *= 0.5;
+            if rel > check_rtol {
+                if let PivotRule::MaxTau(tau) = &mut rule {
+                    *tau *= 0.5;
+                }
                 continue 'retry;
             }
         }
@@ -389,7 +453,7 @@ pub fn reduce(
 fn candidate(
     input: &[Edge],
     fixed: &[bool],
-    tau: f64,
+    rule: PivotRule,
     threads: usize,
 ) -> Result<(Vec<Edge>, usize, usize)> {
     let nodes = fixed.len();
@@ -420,7 +484,7 @@ fn candidate(
     let mut counts = vec![0; blocks.len()];
     let jobs = blocks.iter_mut().zip(&mut counts);
     crate::linear::parallel_jobs(jobs, threads, |(graph, count)| {
-        *count = sweep(graph, &boundary, tau);
+        *count = sweep(graph, &boundary, rule);
         Ok(())
     })?;
     let local: usize = counts.iter().sum();
@@ -436,7 +500,7 @@ fn candidate(
             }
         }
     }
-    let total = local + sweep(&mut graph, fixed, tau);
+    let total = local + sweep(&mut graph, fixed, rule);
     Ok((edges(graph), local, total))
 }
 
@@ -670,7 +734,14 @@ mod differential {
         let mut updates = Vec::new();
         for available in [0, 1] {
             let (mut actual, mut expected) = (available, available);
-            let accepted = eliminate(&mut graph, 7, 1., &mut actual, &mut updates).is_some();
+            let accepted = eliminate(
+                &mut graph,
+                7,
+                PivotRule::MaxTau(1.),
+                &mut actual,
+                &mut updates,
+            )
+            .is_some();
             assert_eq!(
                 accepted,
                 pivot(&mut reference, 7, 1., &mut expected).is_some()
@@ -694,6 +765,77 @@ mod differential {
         }
         let bits = |(hz, abs, rel)| [hz, abs, rel].map(f64::to_bits);
         assert_eq!(a.delta_y.map(bits), b.delta_y.map(bits));
+    }
+
+    #[test]
+    fn zero_rtol_reduces_resistive_star_and_keeps_parallel_capacitance() {
+        let input = [
+            (0, 3, Branch { g: 1., c: 0. }),
+            (1, 3, Branch { g: 2., c: 0. }),
+            (2, 3, Branch { g: 3., c: 0. }),
+            (1, 2, Branch { g: 0., c: 1e-9 }),
+        ];
+        let r = reduce(4, &input, &[1, 2], Some(0), FMAX, 0., 1).unwrap();
+        assert_eq!(r.eliminated, 1);
+        assert_eq!(
+            r.edges,
+            [
+                (0, 1, Branch { g: 1. / 3., c: 0. }),
+                (0, 2, Branch { g: 0.5, c: 0. }),
+                (1, 2, Branch { g: 1., c: 1e-9 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_rtol_reduces_slow_common_tau_stars_despite_roundoff() {
+        // Each pair of cross products has matching, nonzero FMA residuals.
+        let mut input = Vec::new();
+        for block in 0..20 {
+            let center = (block * BLOCK + 3) as u32;
+            for (port, g) in [(0, 1.1), (1, 2.2), (2, 4.4)] {
+                input.push((port, center, Branch { g, c: g * 0.125 }));
+            }
+        }
+        let run = |threads| reduce(NODES, &input, &[1, 2], Some(0), FMAX, 0., threads).unwrap();
+        let r = run(1);
+        assert_same(&r, &run(20));
+        assert_eq!((r.block_eliminated, r.eliminated), (20, 20));
+        assert_eq!(r.edges.len(), 3);
+        for (&(i, j, b), (p, q, product)) in
+            r.edges.iter().zip([(0, 1, 2.), (0, 2, 4.), (1, 2, 8.)])
+        {
+            assert_eq!((i, j), (p, q));
+            assert!((b.g - 20. * 1.1 * product / 7.).abs() < 1e-13);
+            assert_eq!(b.c, b.g * 0.125);
+        }
+        assert!(r.delta_y.iter().any(|&(_, _, rel)| rel > 0.));
+        assert!(r.delta_y.iter().all(|&(_, _, rel)| rel <= 1e-9));
+    }
+
+    #[test]
+    fn exact_products_distinguish_underflow_and_overflow() {
+        let tiny = f64::from_bits(1);
+        let large = f64::MAX;
+        assert_ne!(exact_product(tiny, tiny), exact_product(tiny, 2. * tiny));
+        assert_ne!(exact_product(large, 2.), exact_product(large, 3.));
+        assert_eq!(
+            exact_product(tiny, large),
+            exact_product(2. * tiny, large / 2.)
+        );
+    }
+
+    #[test]
+    fn zero_rtol_rejects_unequal_cross_products_that_round_equal() {
+        // Both rounded products agree on each arm, but 0.1 and 0.9 are
+        // not exactly proportional to 1 and 9 in binary64.
+        let input = [
+            (0, 2, Branch { g: 1., c: 0.1 }),
+            (1, 2, Branch { g: 9., c: 0.9 }),
+        ];
+        let r = reduce(3, &input, &[1], Some(0), 0.01, 0., 1).unwrap();
+        assert_eq!(r.eliminated, 0);
+        assert_eq!(r.edges, input);
     }
 
     fn four_way(mut input: Vec<Edge>, ports: u32, ground: Option<u32>) -> Reduction {

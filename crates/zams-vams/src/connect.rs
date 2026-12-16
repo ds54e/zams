@@ -6,10 +6,14 @@
 //! | 0 | 0 | s0 / (6 Rlo) |
 //! | X with drive | s1 / (6 Rhi) | s0 / (6 Rlo) |
 //! | Z or undriven X | 0 | 1 / Rz |
-use crate::ast::{ConnectModuleDecl, Diagnostic, Expr, PortDir};
+use crate::ast::{
+    ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic, Expr, PortDecl, PortDir, Span,
+};
+use crate::elab::Disciplines;
 use crate::lint::ConnectModuleSymbols;
 use crate::typed::constant::{fold_constant, Parameters};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use zams_api::AmsValue;
 
 // Use the same built-in domain names for endpoints, rules and bridge ports.
@@ -22,11 +26,105 @@ pub(crate) fn canonical_discipline(name: &str) -> &str {
     }
 }
 
+impl Disciplines<'_> {
+    // Generic bridge ports and rules may also stand for specialized
+    // disciplines, even if only one electrical nature is bound.
+    pub(crate) fn compatible(&self, a: &str, b: &str) -> bool {
+        self.same_discipline(a, b)
+            || match (canonical_discipline(a), canonical_discipline(b)) {
+                ("logic", d) | (d, "logic") => self.is_logic(d),
+                ("electrical", d) | (d, "electrical") => self.is_electrical(d),
+                _ => false,
+            }
+    }
+}
+
+impl ConnectRulesDecl {
+    // Keep the same priority as insertion. Locations distinguish repeated
+    // rules for the same module and pair with different overrides.
+    pub(crate) fn candidate_rules(&self) -> String {
+        let mut list = String::new();
+        for rule in &self.rules {
+            if let ConnectRule::Connect {
+                module_name,
+                from_discipline,
+                to_discipline,
+                span,
+                ..
+            } = rule
+            {
+                if !list.is_empty() {
+                    list.push_str(", ");
+                }
+                let _ = write!(
+                    list,
+                    "{module_name} ({from_discipline} -> {to_discipline}) at {span}"
+                );
+            }
+        }
+        if list.is_empty() {
+            list.push_str("none");
+        }
+        format!("candidate rules in '{}': {list}", self.name)
+    }
+}
+
 impl ConnectModuleDecl {
-    pub(crate) fn bidirectional(&self, from: &str, to: &str) -> bool {
-        self.bidirectional_by(from, to, |a, b| {
-            canonical_discipline(a) == canonical_discipline(b)
-        })
+    pub(crate) fn rule_mismatch(
+        &self,
+        disciplines: &Disciplines<'_>,
+        (from, from_span): (&str, Span),
+        (to, to_span): (&str, Span),
+    ) -> Option<(Span, &'static str)> {
+        // A parameter-only model has no signature to check. Don't cascade
+        // an unknown port discipline into a second error at every rule.
+        if self.ports.is_empty()
+            || self.ports.iter().any(|p| {
+                p.discipline
+                    .as_deref()
+                    .is_some_and(|d| !disciplines.contains(d))
+            })
+        {
+            return None;
+        }
+        let accepts = |port: &PortDecl, disc| {
+            port.discipline
+                .as_deref()
+                .is_none_or(|d| disciplines.compatible(d, disc))
+        };
+        // Ports may be reordered and a bridge can have additional inputs.
+        // An inout may serve either end, but cannot serve both at once.
+        let mut mismatch = (from_span, "source");
+        for source in &self.ports {
+            if source.endpoint_dir() == Some(PortDir::Output) || !accepts(source, from) {
+                continue;
+            }
+            mismatch = (to_span, "destination");
+            if self.ports.iter().any(|sink| {
+                sink.name != source.name
+                    && sink.endpoint_dir() != Some(PortDir::Input)
+                    && accepts(sink, to)
+            }) {
+                return None;
+            }
+        }
+        Some(mismatch)
+    }
+
+    pub(crate) fn port_signature(&self) -> String {
+        self.ports
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} '{}' on {} at {}",
+                    p.endpoint_dir().unwrap_or(PortDir::Inout),
+                    p.discipline.as_deref().unwrap_or("untyped"),
+                    p.name,
+                    p.discipline_location()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     pub(crate) fn bidirectional_by(
@@ -222,6 +320,54 @@ mod tests {
         module top; analog_wire net_a; digital u(net_a); endmodule";
 
     #[test]
+    fn missing_selector_lists_blocks_at_their_declarations() {
+        let src = "connectrules z; endconnectrules\n  connectrules a; endconnectrules\nmodule top; endmodule";
+        let opts = crate::ElaborateOptions {
+            connectrules: Some("missing".into()),
+            ..Default::default()
+        };
+        let errors = compile_vams(src, &opts).unwrap_err();
+        assert_eq!(errors[0].code, "VAMS-ELAB010");
+        assert_eq!(
+            errors[0].span,
+            crate::Span::new(1, 1, 0, "connectrules".len())
+        );
+        assert!(errors[0]
+            .message
+            .ends_with("available connectrules: 'z' at 1:1, 'a' at 2:3"));
+    }
+
+    #[test]
+    fn bridge_signatures_and_rule_selection_use_the_same_nature_pair() {
+        let src = "discipline pin; potential Level; flow Current; enddiscipline
+            discipline pad; domain continuous; flow Current; potential Level; enddiscipline
+            discipline other; potential Voltage; flow Current; enddiscipline
+            nature Level; access=Read; endnature
+            connectmodule driver(input logic d, output pin a);
+                parameter real vsup=2;
+            endconnectmodule
+            connectrules rules;
+                connect different (logic, other);
+                connect driver (logic, pad);
+                connect generic (logic, electrical);
+            endconnectrules
+            module source(output logic d); endmodule
+            module top; pin x; source u(x); endmodule";
+        let out = compile_vams(src, &Default::default()).unwrap();
+        assert!(out.diagnostics.is_empty());
+        assert_eq!(out.inserted_connectmodules[0].connectmodule, "driver");
+
+        let bad = src.replace("driver (logic, pad)", "driver (logic, other)");
+        let errors = compile_vams(&bad, &Default::default()).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "VAMS-L002");
+        assert!(errors[0]
+            .message
+            .contains("destination discipline mismatch"));
+        assert_eq!(errors[0].span.start, bad.rfind("other").unwrap());
+    }
+
+    #[test]
     fn nature_bindings_infer_continuous_domain_and_rules_recompute_defaults() {
         for binding in [
             "potential Voltage; flow Current;",
@@ -295,6 +441,39 @@ mod tests {
                 .replace(".rout(20)", bad);
             let errors = compile_vams(&src, &Default::default()).unwrap_err();
             assert_eq!(errors[0].code, "VAMS-L004");
+        }
+    }
+
+    #[test]
+    fn invalid_override_identifies_the_selected_rule_and_preserves_the_net_and_model() {
+        let src = "connectmodule drive(input logic d, output electrical a);
+  parameter real vsup=1.8, rout=50;
+endconnectmodule
+connectrules z_first;
+  connect drive #(.rout(0)) (logic,electrical);
+endconnectrules
+connectrules a_last; connect drive (logic,electrical); endconnectrules
+module load(input electrical x); endmodule
+module tap(input logic x); endmodule
+module top(input logic din); load u(din); tap monitor(din); endmodule";
+        let start = src.find("connect drive").unwrap();
+        for errors in [
+            compile_vams(src, &Default::default()).unwrap_err(),
+            crate::compile_typed_vams_for_circuit(src, &Default::default()).unwrap_err(),
+        ] {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let error = &errors[0];
+            assert_eq!(error.code, "VAMS-L004");
+            assert_eq!(
+                error.span,
+                crate::Span::new(5, 3, start, start + "connect".len())
+            );
+            assert!(
+                error
+                    .message
+                    .contains("top.din (drive) for logic -> electrical"),
+                "{error}"
+            );
         }
     }
 

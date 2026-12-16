@@ -232,6 +232,21 @@ pub struct Bjt {
 }
 
 impl Bjt {
+    // The first three rows are intrinsic even when series resistors
+    // move the external terminals to additional rows.
+    pub(crate) fn diffusion_terminals(&self) -> impl Iterator<Item = Node> {
+        let [c, b, e] = [self.nodes[0], self.nodes[1], self.nodes[2]];
+        let forward = self.model.tf != 0.;
+        let reverse = self.model.tr != 0.;
+        [
+            (forward || reverse).then_some(b),
+            forward.then_some(e),
+            reverse.then_some(c),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     /// Unit-area intrinsic device. Use `with_prime_nodes` for series resistances.
     pub fn new(kind: BjtType, terminals: [Node; 4], model: BjtModel, kelvin: f64) -> Result<Self> {
         if model.rb != 0. || model.rc != 0. || model.re != 0. {

@@ -441,7 +441,8 @@ impl Timeline {
         let left = &self.anchor;
         w.time(left.at);
         w.word(self.committed_hash());
-        // A failed capture must also leave the live solver's caches intact.
+        // Capture the anchor's LU promotion flags, even if lookahead has
+        // since promoted another pattern. Leave the live caches intact.
         let disk = self.sim.disk_replay(&left.state)?.save_bridge_group()?;
         w.blob(&disk);
         // A tag distinct from either legacy successor flag introduces the

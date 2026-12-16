@@ -79,7 +79,7 @@
       "json": {
         "schema_version": 1,
         "columns": ["frequency_hz", "output_psd"],
-        "rows": [[0.1, 2.812688938716819e-19], [0.2, 2.478192381141991e-19]]
+        "rows": [[0.1, 2.812688938294403e-19], [0.2, 2.478192379451956e-19]]
       }
     },
     {
@@ -135,18 +135,18 @@
         "tstop": 1, "t_last": 1, "tral_enabled": true, "latent_hits": 0, "active_evals": 0,
         "measurements": {"half": 2},
         "four": [{
-          "probe": "v(out)", "fundamental_hz": 1, "thd_percent": 5.117050813101447e-14,
+          "probe": "v(out)", "fundamental_hz": 1, "thd_percent": 1.745811730546951e-10,
           "harmonics": [
-            {"harmonic": 0, "frequency_hz": 0, "amplitude": 2.000000000000001, "phase_deg": 0},
-            {"harmonic": 1, "frequency_hz": 1, "amplitude": 0.9999999999988504, "phase_deg": -90.00000004841756},
-            {"harmonic": 2, "frequency_hz": 2, "amplitude": 4.688077809065051e-16, "phase_deg": -123.37574639325715},
-            {"harmonic": 3, "frequency_hz": 3, "amplitude": 1.339081696695694e-16, "phase_deg": 110.09413102162827},
-            {"harmonic": 4, "frequency_hz": 4, "amplitude": 1.003085202611282e-16, "phase_deg": -64.9072858240925},
-            {"harmonic": 5, "frequency_hz": 5, "amplitude": 9.118030682970583e-17, "phase_deg": 149.11439840168114},
-            {"harmonic": 6, "frequency_hz": 6, "amplitude": 1.2588844945944257e-17, "phase_deg": 99.61929722854072},
-            {"harmonic": 7, "frequency_hz": 7, "amplitude": 3.038649758530659e-17, "phase_deg": -99.33539212237734},
-            {"harmonic": 8, "frequency_hz": 8, "amplitude": 6.201298550489958e-17, "phase_deg": 2.460748975267008},
-            {"harmonic": 9, "frequency_hz": 9, "amplitude": 2.8755533049162926e-17, "phase_deg": -38.37689805722442}
+            {"harmonic": 0, "frequency_hz": 0, "amplitude": 2.0000000000003055, "phase_deg": 0},
+            {"harmonic": 1, "frequency_hz": 1, "amplitude": 0.9999999999988483, "phase_deg": -90.0000000483825},
+            {"harmonic": 2, "frequency_hz": 2, "amplitude": 6.111893605002124e-13, "phase_deg": 0.396500232310513},
+            {"harmonic": 3, "frequency_hz": 3, "amplitude": 6.113048392702182e-13, "phase_deg": 0.8266840230408073},
+            {"harmonic": 4, "frequency_hz": 4, "amplitude": 6.115866113416014e-13, "phase_deg": 1.7818301757122361},
+            {"harmonic": 5, "frequency_hz": 5, "amplitude": 6.119706632681863e-13, "phase_deg": 3.2702692553287713},
+            {"harmonic": 6, "frequency_hz": 6, "amplitude": 6.134638425616703e-13, "phase_deg": 5.480988239298094},
+            {"harmonic": 7, "frequency_hz": 7, "amplitude": 6.169933914261087e-13, "phase_deg": 8.484872111623774},
+            {"harmonic": 8, "frequency_hz": 8, "amplitude": 6.23883336972524e-13, "phase_deg": 12.389523767676584},
+            {"harmonic": 9, "frequency_hz": 9, "amplitude": 6.370377794018758e-13, "phase_deg": 17.260912927974708}
           ]
         }]
       },
@@ -444,8 +444,8 @@
         "schema_version": 1,
         "columns": ["offset_hz", "l_dbc_per_hz", "f0_hz", "diffusion_s", "sigma_dT_s", "rank", "device",
                     "period_variance_s2", "coverage", "others_variance_s2"],
-        "rows": [[10000, -138.7325465504426, 50327986.04334548, 5.285988834859105e-22,
-                  3.240845629475472e-15, 1, "rloss", 7.002053596060165e-30, 0.6666666666666666, 3.501026798030083e-30]]
+        "rows": [[10000, -138.7325465504426, 50327986.04334548, 5.285988834859099e-22,
+                  3.24084562947547e-15, 1, "rloss", 7.002053596060172e-30, 0.6666666666666667, 3.501026798030086e-30]]
       }
     },
     {

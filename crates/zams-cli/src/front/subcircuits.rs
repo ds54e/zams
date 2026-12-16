@@ -37,16 +37,22 @@ struct Cell<'a> {
     calls: Vec<&'a SpiceLine>,
     active: Option<usize>,
     done: bool,
+    // Longest chain of calls below this cell, including shared descendants.
+    depth: usize,
 }
 
-// Check reachable calls before either recursive elaborator starts expanding
-// instances. Leave instance-dependent guards and late binding to Expansion::render.
-pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
+fn resolve_master(cells: &[Cell<'_>], scope: usize, name: &str) -> Option<usize> {
+    std::iter::successors(Some(scope), |&i| cells[i].parent)
+        .find_map(|i| cells[i].children.get(name).copied())
+}
+
+// Collect definitions before looking up calls, including forward references.
+fn index_calls(lines: &[SpiceLine]) -> Result<Option<Vec<Cell<'_>>>> {
     if !lines
         .iter()
         .any(|l| split(&l.text).0.starts_with(['x', 'X']))
     {
-        return Ok(());
+        return Ok(None);
     }
     let mut cells = vec![Cell::default()];
     let mut scope = 0;
@@ -56,7 +62,7 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
         let (cmd, args) = split(&line.text);
         if crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case(".alter") {
             // Selection can introduce a closer definition or replace a call.
-            return Ok(());
+            return Ok(None);
         }
         if cmd.eq_ignore_ascii_case(".subckt") {
             let name = lowercase(subckt_name(args));
@@ -93,15 +99,105 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
         }
     }
 
+    Ok(Some(cells))
+}
+
+// Each resolved call records both its target and the scope that owns the
+// definition. Generated reference wrappers can have different owners from
+// the original source, so index the actual lines passed to ngspice.
+#[derive(Default)]
+pub(crate) struct ReferenceHierarchy {
+    calls: Vec<HashMap<String, (usize, usize)>>,
+}
+
+impl ReferenceHierarchy {
+    pub(crate) fn new(lines: &[SpiceLine]) -> Result<Self> {
+        let Some(cells) = index_calls(lines)? else {
+            return Ok(Self::default());
+        };
+        let mut calls = Vec::with_capacity(cells.len());
+        for (scope, cell) in cells.iter().enumerate() {
+            let mut instances = HashMap::new();
+            for line in &cell.calls {
+                let (cmd, args) = split(&line.text);
+                let (mut pos, _) = parse_header(args, lowercase, false)?;
+                if let Some(target) = pos
+                    .pop()
+                    .and_then(|name| resolve_master(&cells, scope, &name))
+                {
+                    let name = zams_solve::escape_spice_name(&lowercase(cmd)).into_owned();
+                    instances.insert(name, (target, cells[target].parent.unwrap()));
+                }
+            }
+            calls.push(instances);
+        }
+        Ok(Self { calls })
+    }
+
+    pub(crate) fn current(&self, name: &str) -> String {
+        let Some((path, leaf)) = name.rsplit_once('.') else {
+            return crate::spice_spelling(name);
+        };
+        let Some(letter) = leaf.chars().next() else {
+            return crate::spice_spelling(name);
+        };
+        // ngspice expands locally defined masters before their owners.
+        // Keep one prefix per enclosing definition. Calling a sibling or a
+        // global master collapses the intervening calls into a single path.
+        let mut scopes = vec![(0, 0)];
+        let mut offset = 0;
+        for instance in path.split('.') {
+            let scope = scopes.last().unwrap().0;
+            let Some(&(target, owner)) = self.calls.get(scope).and_then(|c| c.get(instance)) else {
+                // Retain the conventional single prefix for unknown paths.
+                scopes.truncate(1);
+                break;
+            };
+            while scopes.last().unwrap().0 != owner {
+                scopes.pop();
+            }
+            offset += instance.len() + 1;
+            scopes.push((target, offset));
+        }
+        let mut branch = String::new();
+        let mut start = 0;
+        for &(_, end) in scopes.iter().skip(1) {
+            branch.push(letter);
+            branch.push('.');
+            branch.push_str(&name[start..end]);
+            start = end;
+        }
+        if start == 0 {
+            branch.push(letter);
+            branch.push('.');
+        }
+        branch.push_str(&name[start..]);
+        crate::spice_spelling(&branch)
+    }
+}
+
+// Check reachable calls before either recursive elaborator starts expanding
+// instances. Leave instance-dependent guards and late binding to Expansion::render.
+pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
+    let Some(mut cells) = index_calls(lines)? else {
+        return Ok(());
+    };
     // Finish a definition once, even if many siblings share it. Only an
     // edge to a definition on the current path closes a cycle.
+    // The native reader also expands recursively. Remember the first depth
+    // violation, but finish the iterative walk so a cycle takes precedence.
+    let mut too_deep = None;
     let mut path = vec![(0usize, Cow::Borrowed(""), 0usize)];
     while let Some((scope, _, next)) = path.last_mut() {
         let cell = &mut cells[*scope];
         let Some(&line) = cell.calls.get(*next) else {
             cell.active = None;
             cell.done = true;
+            let depth = cell.depth;
             path.pop();
+            if let Some(&(parent, _, _)) = path.last() {
+                cells[parent].depth = cells[parent].depth.max(depth + 1);
+            }
             continue;
         };
         *next += 1;
@@ -112,10 +208,7 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
         let sub = pos
             .pop()
             .ok_or_else(|| error("missing subcircuit name".into()))?;
-        let find = |name: &str| {
-            std::iter::successors(Some(*scope), |&i| cells[i].parent)
-                .find_map(|i| cells[i].children.get(name).copied())
-        };
+        let find = |name: &str| resolve_master(&cells, *scope, name);
         let child = find(&sub).ok_or_else(|| {
             error(unknown(&sub, &pos, |name| {
                 let header = cells[find(name)?].opening?;
@@ -126,12 +219,191 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
             let names = path[start..].iter().map(|(_, name, _)| name.as_ref());
             return Err(error(cycle(names, &sub)).into());
         }
-        if !cells[child].done {
+        let parent = *scope;
+        if path.len() + cells[child].depth > MAX_INSTANCE_DEPTH && too_deep.is_none() {
+            too_deep = Some(error(instance_depth_error()));
+        }
+        if cells[child].done {
+            cells[parent].depth = cells[parent].depth.max(cells[child].depth + 1);
+        } else {
             cells[child].active = Some(path.len());
             path.push((child, sub, 0));
         }
     }
+    if let Some(error) = too_deep {
+        return Err(error.into());
+    }
     Ok(())
+}
+
+// A frame owns exactly one set of lexical parameters, functions and child
+// definitions. Its canonical master name therefore identifies the definition
+// even when a sibling caller shadows that name. Keep call-specific options
+// and the active include chain (cycle diagnostics) in the key.
+#[derive(Hash, PartialEq, Eq)]
+struct WrapperKey {
+    master: String,
+    arguments: Vec<(String, u64)>,
+    pending_m: Option<u64>,
+    multiplier: u64,
+    tnom: u64,
+    local_tnom: bool,
+    includes: Vec<IncludeSite>,
+}
+
+struct Wrapper {
+    id: String,
+    path: String,
+    body: std::ops::Range<usize>,
+    multiplier: Option<f64>,
+}
+
+#[derive(Default)]
+pub(super) struct Definitions {
+    pub lines: Vec<SpiceLine>,
+    wrappers: HashMap<WrapperKey, Wrapper>,
+}
+
+pub(super) struct Rendered {
+    pub multiplier: Option<f64>,
+    pub reusable: bool,
+}
+
+// Test the selected body, including any deferred includes. Only MOS cards
+// and model declarations have no other instance-specific effects to replay.
+pub(super) fn mos_wrapper(lines: &[&SpiceLine]) -> bool {
+    let mut mos = false;
+    for line in lines {
+        let cmd = normalize_noise(split(&line.text).0);
+        if cmd.starts_with(['m', 'M', 'n', 'N']) {
+            mos = true;
+        } else if !cmd.eq_ignore_ascii_case(".model") {
+            return false;
+        }
+    }
+    mos
+}
+
+impl Expansion<'_> {
+    pub(super) fn render_instance(
+        &mut self,
+        child: &Block<'_>,
+        outer: &[Frame<'_, '_>],
+        scope: Scope,
+        definition: &mut Vec<SpiceLine>,
+    ) -> Result<Option<f64>> {
+        if self.model_cache.is_none()
+            || self.pins.is_some()
+            || !scope.alter_targets.is_empty()
+            || !child.children.is_empty()
+            || child.used_random_draw
+        {
+            return Ok(self.render(child, outer, scope, definition)?.multiplier);
+        }
+        let parent = outer.last().unwrap().definitions;
+        let key = WrapperKey {
+            master: child.name.to_ascii_lowercase(),
+            arguments: scope
+                .overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_bits()))
+                .collect(),
+            pending_m: scope.pending_m.as_ref().map(|m| m.value.to_bits()),
+            multiplier: scope.multiplier.to_bits(),
+            tnom: scope.tnom.to_bits(),
+            local_tnom: scope.local_tnom,
+            includes: self.includes.iter().map(|(site, _)| site.clone()).collect(),
+        };
+        {
+            let defs = parent.borrow();
+            if let Some(first) = defs.wrappers.get(&key) {
+                #[cfg(test)]
+                {
+                    self.router.wrapper_hits += 1;
+                }
+                let body = &defs.lines[first.body.clone()];
+                self.router.repeat_models(
+                    self.model_cache.as_mut(),
+                    &first.id,
+                    &first.path,
+                    &scope.definition,
+                    &scope.path,
+                    body,
+                );
+                self.bins.repeat(&first.id, scope.definition, scope.path);
+                definition.extend_from_slice(body);
+                return Ok(first.multiplier);
+            }
+        }
+
+        let id = scope.definition.clone();
+        let path = scope.path.clone();
+        let rendered = self.render(child, outer, scope, definition)?;
+        if rendered.reusable {
+            // The caller appends this definition next. Borrow just its body
+            // on hits so the header and .ends always retain the new call site.
+            let mut defs = parent.borrow_mut();
+            let start = defs.lines.len();
+            defs.wrappers.insert(
+                key,
+                Wrapper {
+                    id,
+                    path,
+                    body: start + 1..start + definition.len(),
+                    multiplier: rendered.multiplier,
+                },
+            );
+        }
+        Ok(rendered.multiplier)
+    }
+}
+
+impl ModelRouter {
+    // Both inline and late-selected models keep their original source.
+    // Qualify only model keys, never substitute names in the rendered text.
+    pub(super) fn repeat_models(
+        &mut self,
+        mut cache: Option<&mut ModelCache>,
+        first: &str,
+        prefix: &str,
+        id: &str,
+        path: &str,
+        lines: &[SpiceLine],
+    ) {
+        let new_prefix = OnceCell::new();
+        for line in lines {
+            let (cmd, args) = split(&line.text);
+            if !cmd.eq_ignore_ascii_case(".model") {
+                continue;
+            }
+            let name = lowercase(split(args).0);
+            let local = zams_solve::escape_spice_name(&name);
+            let original = format!("{prefix}.{local}");
+            if let Some(card) = self.cards.get(&original) {
+                let qualified = format!("{path}.{local}");
+                if let Some(compiled) = self.compiled.get(&original) {
+                    self.compiled.insert(qualified.clone(), compiled.clone());
+                }
+                self.cards.insert(qualified, card.clone());
+            }
+            if let Some(cache) = &mut cache {
+                if let Some(mut inputs) = cache
+                    .definitions
+                    .get(first)
+                    .and_then(|m| m.get(name.as_ref()))
+                    .cloned()
+                {
+                    inputs.name.prefix =
+                        Some(new_prefix.get_or_init(|| Rc::<str>::from(path)).clone());
+                    cache
+                        .definitions
+                        .entry(id.into())
+                        .or_default()
+                        .insert(inputs.name.local.clone(), inputs);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

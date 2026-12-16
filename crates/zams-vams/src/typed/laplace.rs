@@ -182,7 +182,7 @@ impl TypedAnalogIr {
                 continue;
             }
             let (p, n, span) = (row.positive, row.negative, row.span);
-            let key @ (id, pair) = row.voltage_branch();
+            let key @ (id, pair) = row.branch_key();
             let branch = if let Some(&branch) = branches.get(&key) {
                 branch
             } else {

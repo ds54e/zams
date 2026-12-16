@@ -114,7 +114,7 @@ impl Batch<'_> {
             .flags
             .contains_key("--phase-counters")
             .then(PhaseCounters::default);
-        table.mc_files = spool.batches(point, runs, &mut table, |trials, writer| {
+        let batches = spool.batches(point, runs, &mut table, &scalars, |trials, writer| {
             let cache = ModelCache::default();
             // Workers share the compiled image but own their peer stop arguments.
             let mut worker = self.clone();
@@ -163,6 +163,7 @@ impl Batch<'_> {
             }
             Ok(())
         })?;
+        table.mc_files = batches.paths;
         Ok(table)
     }
 }
@@ -291,7 +292,7 @@ fn grid(
 }
 
 pub(in crate::analysis) fn run(flags: &Flags, json: bool) -> Result<()> {
-    let spool = Spool::new(threads(flags)?)?;
+    let spool = Spool::new(threads(flags)?, flags)?;
     let runs = count(flags, "--runs")?;
     let distribution = Distribution::new(flags, true)?;
     // The thread budget is spent on independent digital/analog trials.

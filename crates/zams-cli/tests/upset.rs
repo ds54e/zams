@@ -145,6 +145,36 @@ fn rc_table_and_runnable_witness_at_decision_strobe() {
 }
 
 #[test]
+fn linear_controlled_sources_carry_the_upset_through_to_the_decision() {
+    let f = Fixture::new();
+    // E and G convert the stored voltage to a sense current. H drives
+    // p at half that voltage and F mirrors H's load current to drive n.
+    fs::write(
+        f.0.join("src.sp"),
+        "Controlled RC threshold
+Vrail rail 0 0.3
+R1 rail stored 1k
+C1 stored 0 10f
+Ecopy copy 0 stored 0 1
+Gdrive 0 sense copy 0 1m
+Fmirror 0 n Hhalf 1
+Hhalf p 0 Vsense 500
+Vsense sense 0 0
+Rp p 0 1k
+Rn n 0 1k
+.end
+",
+    )
+    .unwrap();
+    let run = f.cmd().output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+    assert!((report["clean_vdiff"].number() - 0.3).abs() < 1e-7);
+    assert_eq!(report["winner"]["node"].string(), "stored");
+    assert!(String::from_utf8_lossy(&run.stdout).contains("Zams bit 0 -> 1"));
+}
+
+#[test]
 fn internal_winner_witness_injects_only_the_selected_instance() {
     let f = Fixture::new();
     for (terminal, winner, sibling, ng_probe) in [
@@ -458,4 +488,44 @@ fn twenty_ps_upset_keeps_the_last_legal_center() {
         let peak = report["winner"]["t_peak_s"].number();
         assert!((peak - (end - 10e-12)).abs() < 1e-24);
     }
+}
+
+#[test]
+fn upset_binds_only_the_single_transient_row_in_clean_and_witness_decks() {
+    let f = Fixture::new();
+    let deck = "Row-driven RC
+.param supply=0.1
+Vrail rail 0 {supply}
+R1 rail p 1k
+C1 p 0 10f
+R2 0 n 1k
+C2 n 0 25f
+.dc data=other
+.data other supply
+0.6
+0.7
+.enddata
+.tran 1p 220p sweep data=timing
+.data timing supply
+0.3
+.enddata
+.end";
+    fs::write(f.0.join("src.sp"), deck).unwrap();
+    let run = f.cmd().output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report = json::parse(&fs::read_to_string(f.0.join("r.json")).unwrap());
+    assert!((report["clean_vdiff"].number() - 0.3).abs() < 1e-7);
+    let witness = fs::read_to_string(f.0.join("w.sp")).unwrap();
+    assert!(!witness.contains(".data"));
+    let parsed = parse_spice_str(&witness, None).unwrap();
+    let rail = parsed
+        .elements()
+        .iter()
+        .find(|e| e.name == "vrail")
+        .unwrap();
+    assert_eq!(rail.args[0].parse::<f64>().unwrap(), 0.3);
+    fs::write(f.0.join("src.sp"), deck.replace("0.3\n", "0.3\n0.4\n")).unwrap();
+    let error = f.cmd().output().unwrap();
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("single deck point"));
 }

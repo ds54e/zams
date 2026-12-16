@@ -469,9 +469,12 @@ mod tests {
             endmodule
             module top(inout electrical a); leaf #(.n(-3)) u(a); endmodule";
         let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
-        assert!(ir
-            .emit_openvaf_va()
-            .contains("slew(V(a), 1, (top_u_n / 2))"));
+        let va = ir.emit_openvaf_va();
+        assert!(va.contains("branch (a) top_u_$b0;"), "{va}");
+        assert!(
+            va.contains("slew(V(top_u_$b0), 1, top_$idiv0(top_u_n, 2))"),
+            "{va}"
+        );
 
         let bad = src.replace(".n(-3)", ".n(-1)");
         let errors = compile_vams(&bad, &Default::default()).unwrap_err();
@@ -507,7 +510,8 @@ mod tests {
             );
             let ir = compile_vams(&src, &Default::default()).unwrap().analog_ir;
             let va = ir.emit_openvaf_va();
-            assert!(va.contains(&format!("V(p) <+ {call};")), "{va}");
+            let emitted = call.replace("(k / (-2))", "m_$idiv0(k, (-2))");
+            assert!(va.contains(&format!("V(p) <+ {emitted};")), "{va}");
         }
     }
 

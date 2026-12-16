@@ -1800,6 +1800,27 @@ simulator lang=spice
 }
 
 #[test]
+fn diff_locates_ambiguous_tolerance_suffixes() {
+    let f = Fixture::new();
+    let mut w = f.writer("a", &["time_s", "v(out)"]);
+    w.row(&[0., 1.]).unwrap();
+    w.finish().unwrap();
+    for flag in ["--atol", "--rtol"] {
+        for literal in ["1a", ".5A", "1e-3a"] {
+            let out = f.run(&["diff", "a", "a", flag, literal]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            for hint in [flag, literal, "ambiguous", "1e-18"] {
+                assert!(err.contains(hint), "{err}");
+            }
+        }
+        for literal in ["1e-18", "1mA", "1amp"] {
+            f.success(&["diff", "a", "a", flag, literal]);
+        }
+    }
+}
+
+#[test]
 fn diff_keeps_differential_columns_together_and_validates_scaled_tolerances() {
     let f = Fixture::new();
     for (name, voltage, branch, y) in [

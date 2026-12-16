@@ -8,7 +8,7 @@ use crate::{
     Result,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use zams_solve::{escape_spice_name, SpiceLine};
 
 // Prefer the declared divider over literal dots or slashes within a
@@ -33,6 +33,23 @@ fn hierarchy_path(name: &str, divider: char) -> Cow<'_, str> {
         path.push_str(&escape_spice_name(part));
     }
     path.into()
+}
+
+// Only a subcircuit call can introduce a hierarchy. A bare device such
+// as R.a or R%2ea is a single literal component, even at the root.
+fn instance_path<'a>(name: &'a str, divider: char, roots: &BTreeSet<String>) -> Cow<'a, str> {
+    if !name.starts_with('x') {
+        return escape_spice_name(name);
+    }
+    if name.contains(divider) {
+        return hierarchy_path(name, divider);
+    }
+    // Without the declared divider, prefer an exact call over interpreting
+    // its literal dots or slashes as legacy path separators.
+    if name.contains(['.', '/']) && !roots.contains(name) {
+        return hierarchy_path(name, divider);
+    }
+    escape_spice_name(name)
 }
 
 pub(super) struct Pin {
@@ -67,17 +84,21 @@ pub(crate) struct PinBindings<'a> {
 }
 
 impl Network {
+    pub(super) fn canonical_node(aliases: &HashMap<u32, u32>) -> impl Fn(u32) -> u32 + '_ {
+        |id| aliases.get(&id).copied().unwrap_or(id)
+    }
+
     // An RC endpoint can reference a lumped pin before its *D_NET has appeared.
     // Rewrite endpoints only after matching mirrored SPEF coupling records.
     pub(super) fn resolve_aliases(&mut self, spef: bool) {
         if self.aliases.is_empty() {
             return;
         }
-        let canonical = |id| self.aliases.get(&id).copied().unwrap_or(id);
+        let canonical = Self::canonical_node(&self.aliases);
         for pin in &mut self.pins {
             pin.node = canonical(pin.node);
         }
-        self.ports = self.ports.iter().copied().map(canonical).collect();
+        self.ports = self.ports.iter().copied().map(&canonical).collect();
         for port in self.formal_ports.iter_mut().flatten() {
             *port = canonical(*port);
         }
@@ -155,13 +176,19 @@ impl Network {
         !self.pins.is_empty()
     }
 
-    pub(crate) fn pin_bindings(&self) -> PinBindings<'_> {
+    pub(crate) fn pin_bindings(&self, lines: &[&SpiceLine]) -> PinBindings<'_> {
         let divider = self.divider.unwrap_or('/');
+        let roots = lines
+            .iter()
+            .map(|line| split(&line.text).0)
+            .filter(|name| name.starts_with(['x', 'X']) && name.contains(['.', '/']))
+            .map(str::to_ascii_lowercase)
+            .collect();
         let mut pins = BTreeMap::<String, Vec<&Pin>>::new();
         let mut taps = BTreeMap::<String, BTreeMap<u32, String>>::new();
         let mut has_bjt = false;
         for pin in &self.pins {
-            let path = hierarchy_path(&pin.instance, divider).into_owned();
+            let path = instance_path(&pin.instance, divider, &roots).into_owned();
             if !pin.internal_net(divider) || self.names.get(&pin.net) != Some(&pin.node) {
                 let mut parent = path.as_str();
                 while let Some((scope, _)) = parent.rsplit_once('.') {
@@ -263,22 +290,17 @@ impl PinBindings<'_> {
     pub(crate) fn bind<'a>(
         &mut self,
         line: &SpiceLine,
-        path: &str,
+        instance: &str,
         resolve: impl Fn(&str) -> String,
         ports: impl FnOnce(&str) -> Option<&'a [String]>,
         mos_terminals: impl FnOnce(&str) -> Result<usize>,
         model_and_area: impl FnOnce(&str, &str) -> bool,
     ) -> Result<Option<SpiceLine>> {
-        let (cmd, args) = split(&line.text);
-        let local = cmd.to_ascii_lowercase();
-        let instance = if path.is_empty() {
-            local
-        } else {
-            format!("{path}.{}", escape_spice_name(&local))
-        };
-        let Some(bindings) = self.pins.remove(instance.as_str()) else {
+        let Some(bindings) = self.pins.remove(instance) else {
             return Ok(None);
         };
+        let (cmd, args) = split(&line.text);
+        let path = instance.rsplit_once('.').map_or("", |(path, _)| path);
         let kind = cmd
             .as_bytes()
             .first()
@@ -342,16 +364,12 @@ impl PinBindings<'_> {
         };
         let mut terminals: Vec<_> = words.by_ref().take(count).collect();
         if matches!(kind, b'e' | b'g') {
-            let (p, tail) = split(args);
-            let (n, tail) = split(tail);
+            let (p, n, tail) = crate::cards::positional_pair(args);
             // Recognition and replacement offsets must both refer to line.text.
-            let tail = match crate::cards::scalar_option(tail, "TD")? {
+            let delay = crate::cards::scalar_option(tail, "TD")?;
+            let tail = match delay {
                 Some((before, _, after)) if before.trim().is_empty() => {
-                    let tail = after.trim_start();
-                    let (cp, rest) = split(tail);
-                    let (cn, _) = split(rest);
-                    terminals = vec![p, n, cp, cn];
-                    tail
+                    after.trim_start_matches(|c: char| c.is_whitespace() || c == ',')
                 }
                 _ => tail,
             };
@@ -365,6 +383,20 @@ impl PinBindings<'_> {
             } else if let Some(card) = table::Card::recognize(tail) {
                 terminals = vec![p, n];
                 terminals.extend(card.control_pins());
+            } else {
+                let (cp, rest) = crate::cards::positional(tail);
+                // A TD assignment can also sit between the two control pins.
+                let rest = match delay {
+                    Some((before, _, after))
+                        if crate::cards::positional(before).1.is_empty()
+                            && !before.trim().is_empty() =>
+                    {
+                        after
+                    }
+                    _ => rest,
+                };
+                let (cn, _) = crate::cards::positional(rest);
+                terminals = vec![p, n, cp, cn];
             }
         }
         let divider = self.divider;
@@ -550,11 +582,11 @@ mod tests {
                     text: card(&nodes),
                     source: None,
                 };
-                let mut bindings = network.pin_bindings();
+                let mut bindings = network.pin_bindings(&[&line]);
                 let bound = bindings
                     .bind(
                         &line,
-                        "",
+                        "o1",
                         str::to_owned,
                         |_| None,
                         |_| unreachable!(),

@@ -149,12 +149,7 @@ impl Vm<'_> {
                         None => value.into(),
                     }
                 }
-                Op::IntegerDiv(a, b) => {
-                    crate::typed::integer_div(registers[a].value, registers[b].value).into()
-                }
-                Op::IntegerPow(a, b) => {
-                    crate::typed::integer_pow(registers[a].value, registers[b].value).into()
-                }
+                Op::Integer(op, a, b) => op.value(registers[a].value, registers[b].value).into(),
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
                 Op::PowSlope(partial, a, b) => registers[a].pow_slope(partial, registers[b])?,
                 Op::LimExp { arg, site } => {

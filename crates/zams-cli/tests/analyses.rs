@@ -426,3 +426,17 @@ fn hbmatch_correlated_and_sg13g2_mc_ngspice() {
         .unwrap();
     eprint!("{}", success(out));
 }
+
+#[test]
+fn screening_exports_are_bit_exact_at_one_and_twenty_threads() {
+    let out = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/analysis/screening.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .output()
+        .unwrap();
+    success(out);
+}

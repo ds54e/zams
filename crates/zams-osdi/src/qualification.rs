@@ -72,7 +72,15 @@ impl OsdiArena {
                 .iter()
                 .all(|t| terminals.iter().any(|n| n.eq_ignore_ascii_case(t)))
             {
-                for (source, body) in [(0.025, -0.05), (0., 0.)] {
+                let grounded_drain = terminals
+                    .iter()
+                    .zip(&self.scatter().node_mapping)
+                    .any(|(name, &slot)| name.eq_ignore_ascii_case("d") && slot == GROUND);
+                // With D grounded, probing S at zero straddles the MOS
+                // forward/reverse boundary. Shift S and B together so the
+                // second probe also works when they share a slot.
+                let common = if grounded_drain { -0.025 } else { 0. };
+                for (source, body) in [(0.025, -0.05), (common, common)] {
                     for polarity in [-1., 1.] {
                         let mut bias = vec![0.; n];
                         for (name, &slot) in
@@ -287,6 +295,31 @@ impl OsdiArena {
         Ok(Some((col, transfer)))
     }
 
+    // At Vbs=0 BSIM3 switches charge equations. A centered difference
+    // averages two different derivatives. Only consider a one-sided check
+    // when this column actually separates the intrinsic source and bulk.
+    fn bsim3_charge_boundary(&self, bias: &[f64], col: usize) -> bool {
+        if !crate::mos::is_bsim3(&self.model().name) {
+            return false;
+        }
+        let slot = |names: &[&str]| {
+            names.iter().find_map(|name| {
+                self.node_names()
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(name))
+                    .map(|i| self.scatter().node_mapping[i] as usize)
+            })
+        };
+        let (Some(s), Some(b)) = (
+            slot(&["si", "s_int", "s", "source"]),
+            slot(&["b", "bulk", "body", "substrate"]),
+        ) else {
+            return false;
+        };
+        let voltage = |i| bias.get(i).copied().unwrap_or(0.);
+        s != b && (col == s || col == b) && voltage(s) == voltage(b)
+    }
+
     fn check_jacobians(
         &mut self,
         bias: &[f64],
@@ -376,6 +409,12 @@ impl OsdiArena {
                     let roundoff = 16. * f64::EPSILON * plus.abs().max(minus.abs()) / step;
                     let tol = floor + 1e-3 * fd.abs().max(expected.abs()) + roundoff;
                     if !fd.is_finite() || !expected.is_finite() || (fd - expected).abs() > tol {
+                        if kind == 1
+                            && self.bsim3_charge_boundary(bias, col)
+                            && charge_branch_matches(&nominal[1], upper, lower, &jac, h, floor)
+                        {
+                            break;
+                        }
                         let which = ["dF/dV", "dQ/dV"][kind];
                         return Err(invalid(format!(
                             "{which} row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
@@ -387,6 +426,51 @@ impl OsdiArena {
         }
         Ok(())
     }
+}
+
+// Either branch can own the equality, depending on the descriptor. Require
+// one consistent side for the whole column, including the ground return.
+fn charge_branch_matches(
+    center: &[f64],
+    upper: &[f64],
+    lower: &[f64],
+    jac: &[[f64; 2]],
+    h: f64,
+    floor: f64,
+) -> bool {
+    if !upper.iter().chain(lower).all(|v| v.is_finite()) {
+        return false;
+    }
+    [(upper, h), (lower, -h)].into_iter().any(|(sample, step)| {
+        sample
+            .iter()
+            .zip(center)
+            .zip(jac)
+            .all(|((&y, &y0), &[_, expected])| {
+                let fd = (y - y0) / step;
+                let roundoff = 16. * f64::EPSILON * y.abs().max(y0.abs()) / h;
+                let tol = floor + 1e-3 * fd.abs().max(expected.abs()) + roundoff;
+                fd.is_finite() && expected.is_finite() && (fd - expected).abs() <= tol
+            })
+    })
+}
+
+#[test]
+fn bsim3_charge_kink_requires_a_consistent_column() {
+    let check = |column: [f64; 3]| {
+        charge_branch_matches(
+            &[0.; 3],
+            &[1e-21, 2e-21, -3e-21],
+            &[-2e-21, -4e-21, 6e-21],
+            &column.map(|q| [0., q * 1e-15]),
+            1e-6,
+            1e-19,
+        )
+    };
+    assert!(check([1., 2., -3.]));
+    assert!(check([2., 4., -6.]));
+    assert!(!check([1., 4., -3.]));
+    assert!(!check([3., 6., -9.]));
 }
 
 fn balance(values: impl Iterator<Item = f64>, what: &str) -> Result<()> {

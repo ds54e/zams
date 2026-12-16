@@ -20,6 +20,7 @@ pub struct PortableCheckpoint {
     q: Arc<[f64]>,
     qdot: Arc<[f64]>,
     initial_dc: bool,
+    dense_promoted: [bool; 2],
     bound_step: f64,
     truncation: Option<Arc<[f64]>>,
     tral: Option<Arc<[u8]>>,
@@ -126,6 +127,7 @@ impl PortableCheckpoint {
         lineage: Arc<()>,
         tral: Option<crate::TralImage>,
     ) -> Simulator {
+        circuit.set_dense_promoted(self.dense_promoted);
         circuit.transitions = self.transitions.clone();
         // The portable image stores driver values. Rebuild their derived index on attach.
         circuit.drivers = crate::driver_breaks::Drivers::new(self.drivers.clone());
@@ -244,6 +246,19 @@ fn key(
             t.enable_incremental_scatter as u64,
         ]);
     }
+    if config.step_ladder {
+        params.words(&[u64::from_le_bytes(*b"STEPGRID"), 8]);
+    }
+    // These settings may be checkpointed before the step copies them to the circuit.
+    if config.chord_depth != 1 {
+        params.words(&[u64::from_le_bytes(*b"CHORDDEP"), config.chord_depth.into()]);
+    }
+    if circuit.tral.is_some_and(|t| t.certify) {
+        params.words(&[u64::from_le_bytes(*b"TRALCERT"), 1]);
+    }
+    if config.condense {
+        params.words(&[u64::from_le_bytes(*b"CONDENSE"), 1]);
+    }
     Ok((layout.0, params.0))
 }
 
@@ -281,6 +296,7 @@ impl Simulator {
             path_word: path_word.into(),
             trajectory_hash: self.trajectory_hash,
             initial_dc: a.initial_dc,
+            dense_promoted: self.circuit.dense_promoted(),
             bound_step: a.bound_step,
             q: a.q.clone(),
             qdot: a.qdot.clone(),

@@ -82,6 +82,63 @@ fn flat_driver_ground_is_the_reference_for_events_and_contributions() -> Result<
 }
 
 #[test]
+fn interrupted_transition_ramps_restart_at_the_delayed_voltage_and_replay() -> Result<()> {
+    for delay in [0, 15] {
+        let mut builder = CircuitBuilder::new();
+        let input = builder.node("in");
+        let out = builder.node("out");
+        builder.voltage(input, GROUND, Source::Pwl(vec![(0., 0.), (40e-12, 1.)]));
+        builder.resistor(out, GROUND, 1e3);
+        // Changes at 10, 20 and 25 ps reverse both slopes. Reasserting
+        // the last target at 30 ps must leave its completion time alone.
+        let driver = format!(
+            "module drive(input electrical in, output electrical out);
+             integer level;
+             analog begin
+               @(cross(V(in) - 0.25, +1)) level = 1;
+               @(cross(V(in) - 0.50, +1)) level = 0;
+               @(cross(V(in) - 0.625, +1)) level = 1;
+               @(cross(V(in) - 0.75, +1)) level = 1;
+               V(out) <+ transition(level, {delay}p, 20p, 10p);
+             end endmodule"
+        );
+        let (builder, guards) = bind_module(builder, &driver, "drive", 1)?;
+        let mut sim = Simulator::new(builder.build()?, Config::default(), guards, true)?;
+        let sample = |sim: &mut Simulator, ps, expected: f64| -> Result<()> {
+            sim.advance((ps + f64::from(delay)) * 1e-12)?;
+            let v = sim.voltage(out);
+            assert!(
+                (v - expected).abs() < 1e-9,
+                "delay={delay} ps, offset={ps} ps: {v}"
+            );
+            Ok(())
+        };
+        sample(&mut sim, 9., 0.)?;
+        sample(&mut sim, 15., 0.25)?;
+        // With transport delay both reversals are already queued here.
+        let checkpoint = sim.snapshot()?;
+        let finish = |sim: &mut Simulator| -> Result<_> {
+            for (ps, expected) in [
+                (20., 0.5),
+                (22., 0.3),
+                (25., 0.),
+                (30., 0.25),
+                (35., 0.5),
+                (45., 1.),
+                (55., 1.),
+            ] {
+                sample(sim, ps, expected)?;
+            }
+            Ok(sim.trajectory_hash)
+        };
+        let hash = finish(&mut sim)?;
+        sim.restore(&checkpoint)?;
+        assert_eq!(finish(&mut sim)?, hash);
+    }
+    Ok(())
+}
+
+#[test]
 fn directional_events_and_delayed_asymmetric_ramps_replay() -> Result<()> {
     let mut sim = comparator()?;
     assert_eq!(

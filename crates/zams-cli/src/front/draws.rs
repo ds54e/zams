@@ -49,6 +49,14 @@ impl<'a> DrawKey<'a> {
         key
     }
 
+    // Direct operands own sites even when several entries spell the same
+    // expression. Named parameters keep their ordinary scope keys.
+    pub(super) fn grid_operand(self, axis: &str, position: usize) -> Self {
+        self.named("sweep")
+            .named(&axis.to_ascii_lowercase())
+            .indexed(position as u64)
+    }
+
     pub(crate) fn frozen(self, ledger: &'a DrawLedger) -> Self {
         Self(self.0, Some(ledger))
     }

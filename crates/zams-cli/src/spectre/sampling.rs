@@ -74,6 +74,20 @@ pub(super) fn needs_binding(line: &Line) -> bool {
     spice_inductor(line) || (!line.spice && binary_calls(&line.text).next().is_some())
 }
 
+fn nominal_temperature(line: &Line) -> Result<Option<String>> {
+    let (cmd, args) = split(&line.text);
+    if line.spice {
+        if cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options") {
+            return Ok(front::take_options(args, &["tnom"])?.0.remove("tnom"));
+        }
+    } else if let ("options", params) = split(args) {
+        if let Some(tnom) = Params::read(&fields(params)?)?.0.remove("tnom") {
+            return Ok(Some(super::front::expression(&tnom)?));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) struct Layout {
     pub(crate) conditional: bool,
     hierarchy: Hierarchy,
@@ -85,6 +99,8 @@ pub(crate) struct Layout {
 
 pub(crate) struct Hierarchy {
     pub(crate) lines: Vec<SpiceLine>,
+    // These markers replay an explicit temperature after parameter binding.
+    pub(crate) temperature_cards: BTreeSet<usize>,
     cards: Vec<Line>,
     sources: front::Sources,
 }
@@ -100,14 +116,27 @@ impl Hierarchy {
                 guards.guarded(line) && !line.spice && super::is_parameters(&line.text)
             });
         let mut hierarchy = Vec::new();
+        let mut temperature_cards = BTreeSet::new();
         for (index, line) in lines.iter().enumerate() {
             let (cmd, args) = split(&line.text);
             // Options are otherwise opaque markers until after the draws.
-            // Bind their temperature expression alongside the sampled parameters.
+            // Bind both temperatures before lowering SPICE inductors in this scope.
             if selected.is_none() {
-                if let Some(temp) = super::sweep::operating_temperature(line)? {
+                let temp = super::sweep::operating_temperature(line)?;
+                if temp.is_some() || (line.spice && cmd.eq_ignore_ascii_case(".temp")) {
+                    temperature_cards.insert(index);
+                }
+                if let Some(temp) = temp {
                     hierarchy.push(SpiceLine {
                         text: format!(".param temper={temp}"),
+                        source: Some(line.origin.clone()),
+                    });
+                }
+                if let Some(tnom) =
+                    nominal_temperature(line).map_err(|e| super::located(Some(&line.origin), e))?
+                {
+                    hierarchy.push(SpiceLine {
+                        text: format!(".options tnom={tnom}"),
                         source: Some(line.origin.clone()),
                     });
                 }
@@ -200,6 +229,7 @@ impl Hierarchy {
         }
         Ok(Self {
             lines: hierarchy,
+            temperature_cards,
             sources: Default::default(),
             cards: if selected.is_none() {
                 lines.to_vec()
@@ -273,6 +303,38 @@ impl Hierarchy {
     }
 }
 
+pub(super) fn source_steps(lines: &[Line], sources: &front::Sources) -> Result<BTreeSet<String>> {
+    // Bare V/I axes name parameters unless a top-level source matches.
+    // Resolve that distinction before sampling hides devices behind markers.
+    let mut source_steps = BTreeSet::new();
+    if sources.has_steps() {
+        let mut scope = super::sweep::ScopeDepth::default();
+        for line in lines {
+            if !scope.top_level(line) {
+                continue;
+            }
+            let cmd = split(&line.text).0;
+            let name = cmd
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if sources.is_stepped(&name)
+                && (line.spice
+                    || matches!(
+                        fields(&line.text)?
+                            .get(1..)
+                            .and_then(super::front::instance_parts),
+                        Some((_, "vsource" | "isource", _))
+                    ))
+            {
+                source_steps.insert(name);
+            }
+        }
+    }
+    Ok(source_steps)
+}
+
 impl Layout {
     pub(super) fn new(
         lines: &[Line],
@@ -280,34 +342,7 @@ impl Layout {
         conditional: bool,
         sources: &front::Sources,
     ) -> Result<Self> {
-        // Bare V/I axes name parameters unless a top-level source matches.
-        // Resolve that distinction before sampling hides devices behind markers.
-        let mut source_steps = BTreeSet::new();
-        if sources.has_steps() {
-            let mut scope = super::sweep::ScopeDepth::default();
-            for line in lines {
-                if !scope.top_level(line) {
-                    continue;
-                }
-                let cmd = split(&line.text).0;
-                let name = cmd
-                    .split('(')
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if sources.is_stepped(&name)
-                    && (line.spice
-                        || matches!(
-                            fields(&line.text)?
-                                .get(1..)
-                                .and_then(super::front::instance_parts),
-                            Some((_, "vsource" | "isource", _))
-                        ))
-                {
-                    source_steps.insert(name);
-                }
-            }
-        }
+        let source_steps = source_steps(lines, sources)?;
         let mut hierarchy = Hierarchy::new(lines, None)?;
         hierarchy.sources = sources.clone();
         Ok(Self {
@@ -335,9 +370,14 @@ impl Layout {
             coordinates.insert("temper".into(), temp);
         }
         let selected = match (&self.replay, trial) {
-            (Some(replay), Some(trial)) => {
-                replay.expand_selected(&self.directory, &coordinates, key, trial, inputs)?
-            }
+            (Some(replay), Some(trial)) => replay.expand_selected(
+                &self.directory,
+                &coordinates,
+                &self.source_steps,
+                key,
+                trial,
+                inputs,
+            )?,
             _ => None,
         };
         let lines = match selected {
@@ -409,11 +449,24 @@ impl Layout {
                     line.text = bound_text.into();
                 }
                 if line.spice {
-                    let command = split(&line.text).0;
+                    let (command, args) = split(&line.text);
                     if (bound && command.eq_ignore_ascii_case(".step"))
                         || (temperature.is_some() && command.eq_ignore_ascii_case(".temp"))
                     {
                         continue;
+                    }
+                    if temperature.is_some()
+                        && (command.eq_ignore_ascii_case(".option")
+                            || command.eq_ignore_ascii_case(".options"))
+                    {
+                        let (removed, remaining) = front::take_options(args, &["temp"])
+                            .map_err(|e| super::located(Some(&line.origin), e))?;
+                        if !removed.is_empty() {
+                            if remaining.is_empty() {
+                                continue;
+                            }
+                            line.text = format!("{command} {remaining}");
+                        }
                     }
                 }
                 if temperature.is_some() && !line.spice && split(split(&line.text).1).0 == "options"
@@ -476,6 +529,92 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_parameters_follow_each_instances_sample() -> Result<()> {
+        use super::super::statistics::{Statistics, Variation};
+        let src = "simulator lang=spectre
+statistics {
+    process { vary offset dist=gauss std=0.5 }
+    mismatch { vary offset dist=gauss std=1 }
+}
+parameters offset=2
+subckt cell (p) offset=100
+parameters alias=offset-2.25
+if (alias > 0) { parameters branch=1 }
+else { parameters branch=-1 }
+ends
+a (x) cell offset=offset
+b (y) cell offset=offset m=4";
+        let dir = Path::new(".");
+        let mut lines =
+            super::super::input::read(src, Path::new("trial.scs"), dir, &mut BTreeSet::new())?
+                .lines;
+        let stats = Statistics::take(&mut lines)?.unwrap();
+        let layout = Layout::new(&lines, dir, true, &Default::default())?;
+        for mode in [Variation::Process, Variation::Mismatch, Variation::All] {
+            let mut opposite = false;
+            for run in 0..16 {
+                let trial = Trial::new(&stats, mode);
+                let expanded = trial.replay(|| {
+                    layout.expand(BTreeMap::new(), DrawKey::new(42, run), Some(&trial))
+                })?;
+                let values = |key: &str| -> Result<Vec<f64>> {
+                    let prefix = format!(".param {key}=");
+                    expanded
+                        .iter()
+                        .filter_map(|line| line.text.strip_prefix(&prefix))
+                        .map(|v| Ok(v.parse()?))
+                        .collect()
+                };
+                let offsets = values("offset")?;
+                let branches = values("branch")?;
+                assert_eq!(branches.len(), 2);
+                assert_eq!(offsets.len(), 3);
+                for (&branch, &offset) in branches.iter().zip(&offsets[1..]) {
+                    assert_eq!(branch, if offset > 2.25 { 1. } else { -1. });
+                    if mode == Variation::Process {
+                        assert_eq!(offset.to_bits(), offsets[0].to_bits());
+                    }
+                }
+                opposite |= branches[0] != branches[1];
+            }
+            assert_eq!(opposite, mode != Variation::Process);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_temperature_replaces_only_spice_operating_temperature() -> Result<()> {
+        let dir = Path::new(".");
+        let src = "simulator lang=spectre
+setup options temp=10
+simulator lang=spice
+.temp 15
+.OPTION TEMP = 20
+.options tnom=45 Temp={20 + 5} reltol=1e-4";
+        let lines =
+            super::super::input::read(src, Path::new("case.scs"), dir, &mut BTreeSet::new())?.lines;
+        let layout = Layout::new(&lines, dir, true, &Default::default())?;
+        let swept = layout.expand(
+            BTreeMap::from([("temp".into(), 85.), ("temper".into(), 85.)]),
+            Default::default(),
+            None,
+        )?;
+        let cards: Vec<_> = swept.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            cards,
+            [
+                ".temp 8.5e1",
+                ".param temp=8.5e1",
+                ".param temper=8.5e1",
+                ".options tnom = 45 reltol = 1e-4",
+            ]
+        );
+        let fixed = layout.expand(BTreeMap::new(), Default::default(), None)?;
+        assert_eq!(fixed.last().unwrap().text, lines.last().unwrap().text);
+        Ok(())
+    }
 
     #[test]
     fn temperature_override_rejects_a_missing_options_name() -> Result<()> {

@@ -152,7 +152,8 @@ pub struct OsdiNode {
     pub react_residual_off: u32,
     pub resist_limit_rhs_off: u32,
     pub react_limit_rhs_off: u32,
-    pub is_flow: bool,
+    /// C bool wire byte. Validate before interpreting it as a Rust bool.
+    pub is_flow: u8,
 }
 
 #[repr(C)]

@@ -1851,6 +1851,58 @@ Bmix mix 0 V=v(lo)*(v(c)-v(d))
 }
 
 #[test]
+fn forced_pnoise_uses_the_hb_noise_channel_for_w_lines() {
+    let b = Bench::new();
+    let deck = format!(
+        "coupled lossy line\n{PAIR} Ro=3 1 4
+P1 a 0 port=1
+P2 b 0 port=2
+P3 c 0 port=3
+P4 d 0 port=4
+Vlo lo 0 SIN(0 1 1meg)
+.hb 1meg 2
+.pnoise V(c) LIN 2 10k 20k"
+    );
+    let spectre = "simulator lang=spectre
+p1 (a 0) port num=1
+p2 (b 0) port num=2
+p3 (c 0) port num=3
+p4 (d 0) port num=4
+vlo (lo 0) vsource type=sine ampl=1 freq=1M
+w1 (a c b d 0 0) mtline len=0.1 r=[3 1 4] l=[250n 40n 250n] c=[100p -10p 100p]
+tone hb fund=1M harms=2
+pn (c 0) pnoise start=10k stop=20k lin=1";
+    let run = |file, src, args: &[&str]| {
+        b.analysis(
+            "pnoise",
+            file,
+            src,
+            &[&["--period", "1u", "--top-k", "1"][..], args].concat(),
+        )
+    };
+    for (file, src, name) in [("w.sp", deck.as_str(), "w1"), ("mt.scs", spectre, "n__w1")] {
+        let hb = success(run(file, src, &["--engine", "hb", "--threads", "1"]));
+        assert!(hb.contains(&format!("\"{name}\",0,")), "{hb}");
+        assert_eq!(hb.lines().count(), 3);
+        for threads in ["1", "20"] {
+            let args = ["--readout", "average", "--threads", threads];
+            assert_eq!(success(run(file, src, &args)), hb);
+        }
+    }
+    for (args, reason) in [
+        (["--readout", "sampled"], "time-average HB readout"),
+        (["--method", "be"], "cannot apply shooting options"),
+    ] {
+        let out = run("w.sp", &deck, &args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
 fn hb_noise_accepts_thermal_roundoff_for_a_lossless_coupled_channel() {
     let b = Bench::new();
     let deck = format!(

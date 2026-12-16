@@ -1002,7 +1002,6 @@ impl Circuit {
         mut labels: Option<&mut Vec<Arc<str>>>,
         model_flicker: bool,
     ) -> Result<Vec<BiasNoise>> {
-        let thermal = |r| crate::device::thermal_noise(self.core.temperature, r);
         let mut sources = Vec::new();
         let mut push = |p: Node,
                         n: Node,
@@ -1029,11 +1028,12 @@ impl Circuit {
             }
             Ok(())
         };
-        for (i, &(p, n, r)) in self.core.resistors.iter().enumerate() {
+        for i in 0..self.core.resistors.len() {
+            let (p, n, density) = self.resistor_noise(i);
             push(
                 p,
                 n,
-                thermal(r),
+                density,
                 PowerLaw::default(),
                 format_args!("resistor[{i}]"),
             )?;

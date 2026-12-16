@@ -39,6 +39,51 @@ pub(super) fn instance_parts<'a, 's>(
     (!pins.is_empty()).then_some((pins, *master, &tail[end..]))
 }
 
+// Collect declarations before checking uses, including forward references.
+fn global_nodes(lines: &[Line]) -> Result<BTreeSet<String>> {
+    let mut globals = BTreeSet::new();
+    let mut seen_reference = false;
+    let mut depth = super::sweep::ScopeDepth::default();
+    for line in lines {
+        let top = depth.top_level(line);
+        let (cmd, args) = split(&line.text);
+        if line.spice {
+            if cmd.eq_ignore_ascii_case(".global") {
+                globals.extend(args.split_whitespace().map(str::to_ascii_lowercase));
+            }
+        } else if cmd == "global" {
+            let nodes = tokens(args).map_err(|e| super::located(Some(&line.origin), e))?;
+            let Some(&first) = nodes.first() else {
+                return Err(format!("{}: expected a node after global", line.origin).into());
+            };
+            // Only the first top-level Spectre global selects the reference.
+            // A selected subcircuit can still add shared supply nets.
+            if top && !seen_reference {
+                if first != "0" {
+                    return Err(format!(
+                        "{}: unsupported Spectre global ground {first}, use global 0",
+                        line.origin
+                    )
+                    .into());
+                }
+                seen_reference = true;
+            }
+            globals.extend(nodes.iter().map(|n| n.to_ascii_lowercase()));
+        }
+    }
+    Ok(globals)
+}
+
+fn check_ground(node: &str) -> Result<()> {
+    if node.eq_ignore_ascii_case("gnd") {
+        return Err(format!(
+            "Spectre net {node} would be shorted to ground by SPICE. Rename the net or use 0 for ground"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn pin_names(pins: &str) -> impl Iterator<Item = &str> {
     pins.split(|c: char| c.is_whitespace() || c == ',')
         .filter(|pin| !pin.is_empty())
@@ -62,6 +107,88 @@ pub(super) fn normalize_pins(text: &str) -> Result<Option<String>> {
     Ok(pin_group(&tokens(text)?)
         .filter(|group| group.contains(','))
         .map(|group| text.replacen(group, &group.replace(',', " "), 1)))
+}
+
+// SPICE resolves gnd before looking up formal bindings. Give a Spectre
+// formal a private spelling before either native or sampled elaboration.
+// Only rewrite terminals in the declaring cell, never parameters or masters.
+pub(super) fn rename_ground_formals(lines: &mut [Line]) -> Result<bool> {
+    let mentions_gnd = |line: &Line| line.text.to_ascii_lowercase().contains("gnd");
+    if !lines
+        .iter()
+        .any(|l| !l.spice && l.opens_cell() && mentions_gnd(l))
+    {
+        return Ok(false);
+    }
+    let mut alias = String::from("__zams_formal_gnd");
+    while lines
+        .iter()
+        .any(|l| l.text.to_ascii_lowercase().contains(&alias))
+    {
+        alias.push('_');
+    }
+    let mut scopes: Vec<Option<String>> = Vec::new();
+    let mut changed = false;
+    for line in lines {
+        if line.closes_cell() {
+            scopes.pop();
+            continue;
+        }
+        let header = line.opens_cell();
+        if header {
+            scopes.push(None);
+        }
+        let Some(formal) = scopes.last_mut() else {
+            continue;
+        };
+        if line.spice || (!header && formal.is_none()) || !mentions_gnd(line) {
+            continue;
+        }
+        let words = tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
+        let ic_nodes;
+        let pins = match words.as_slice() {
+            ["ic", args @ ..] if matches!(args, [_, "=", ..]) => {
+                ic_nodes = args
+                    .windows(2)
+                    .filter(|pair| pair[1] == "=")
+                    .map(|pair| pair[0])
+                    .collect::<Vec<_>>();
+                &ic_nodes[..]
+            }
+            ["subckt", _, tail @ ..] => {
+                let end = tail
+                    .windows(2)
+                    .position(|w| w[1] == "=")
+                    .unwrap_or(tail.len());
+                &tail[..end]
+            }
+            ["model" | "parameters" | "global", ..] => continue,
+            [_, tail @ ..] if let Some((pins, _, _)) = instance_parts(tail) => pins,
+            _ => continue,
+        };
+        // Check the original spelling before the private alias hides it.
+        let mut offsets = Vec::new();
+        for pin in pins
+            .iter()
+            .flat_map(|p| crate::front::terminal_fields(p))
+            .filter(|p| p.eq_ignore_ascii_case("gnd"))
+        {
+            let prior = formal.get_or_insert_with(|| pin.to_owned());
+            if prior != pin {
+                return Err(format!(
+                    "{}: case-distinct Spectre nets {prior} and {pin}",
+                    line.origin
+                )
+                .into());
+            }
+            offsets.push(pin.as_ptr() as usize - line.text.as_ptr() as usize);
+        }
+        for start in offsets.into_iter().rev() {
+            line.text.replace_range(start..start + 3, &alias);
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 fn primitive(master: &str) -> bool {
@@ -158,6 +285,54 @@ pub(super) fn device_header<'a, 's>(
         _ => pins.to_vec(),
     };
     Some(DeviceHeader { pins, master, args })
+}
+
+// A source sweep can be local to a cell. Resolve its device in that cell
+// after collecting forward declarations, including cells named vsource.
+pub(super) struct SweepSources {
+    scope_at: Vec<usize>,
+    names: Vec<SourceNames>,
+}
+
+#[derive(Clone, Default)]
+struct SourceNames {
+    spectre: BTreeSet<String>,
+    spice: BTreeSet<String>,
+}
+
+impl SweepSources {
+    pub(super) fn collect(lines: &[Line]) -> Result<Self> {
+        let declarations = Declarations::collect(lines, true)?;
+        let mut names = vec![SourceNames::default(); declarations.scopes.len()];
+        let primitives_only = BTreeSet::new();
+        for (i, line) in lines.iter().enumerate() {
+            let (name, tail) = split(&line.text);
+            let scope = &mut names[declarations.scope_at[i]];
+            if line.spice {
+                if name.starts_with(['v', 'V', 'i', 'I']) {
+                    scope.spice.insert(name.to_ascii_lowercase());
+                }
+            } else if tail.contains("vsource") || tail.contains("isource") {
+                let words =
+                    tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
+                if device_header(&words, &primitives_only).is_some_and(|header| {
+                    matches!(header.master, "vsource" | "isource")
+                        && !declarations.declared(i, header.master)
+                }) {
+                    scope.spectre.insert(name.to_owned());
+                }
+            }
+        }
+        Ok(Self {
+            scope_at: declarations.scope_at,
+            names,
+        })
+    }
+
+    pub(super) fn contains(&self, index: usize, name: &str) -> bool {
+        let scope = &self.names[self.scope_at[index]];
+        scope.spectre.contains(name) || scope.spice.contains(&name.to_ascii_lowercase())
+    }
 }
 
 // Only convert numeric literals. Parameter names (including embedded digits)
@@ -546,18 +721,11 @@ impl Declarations {
         let mut dc_cards = Vec::new();
         let mut top_dc = None;
         let mut candidates = Vec::new();
-        // SPICE folds node names. Check the original spellings before any
-        // extended instance is lowered to a SPICE card.
-        let globals: BTreeSet<_> = lines
-            .iter()
-            .filter_map(|l| {
-                let (cmd, args) = split(&l.text);
-                (cmd == "global" || (l.spice && cmd.eq_ignore_ascii_case(".global")))
-                    .then_some(args)
-            })
-            .flat_map(str::split_whitespace)
-            .map(str::to_ascii_lowercase)
-            .collect();
+        let globals = if cells_only {
+            BTreeSet::new()
+        } else {
+            global_nodes(lines)?
+        };
         let mut spellings = BTreeMap::new();
         for (index, line) in lines.iter().enumerate() {
             scope_at.push(current);
@@ -625,15 +793,28 @@ impl Declarations {
                         .windows(2)
                         .position(|w| w[1] == "=")
                         .unwrap_or(words.len());
+                    // Specialization emits a SPICE header with folded ports.
+                    // Check formals here while the original line is available.
+                    let mut dotted_ports = BTreeSet::new();
+                    for port in words[..positional]
+                        .iter()
+                        .skip(2)
+                        .flat_map(|word| crate::front::terminal_fields(word))
+                    {
+                        if !line.spice && port == "0" {
+                            return Err(format!(
+                                "{}: SPICE binds Spectre formal pin {port} to ground. Rename the pin",
+                                line.origin
+                            )
+                            .into());
+                        }
+                        if port.contains(['.', '%']) {
+                            dotted_ports.insert(port.to_ascii_lowercase());
+                        }
+                    }
                     scopes.push(Scope {
                         parent: Some(current),
-                        dotted_ports: words[..positional]
-                            .iter()
-                            .skip(2)
-                            .flat_map(|word| pin_names(word.trim_matches(['(', ')'])))
-                            .filter(|pin| pin.contains(['.', '%']))
-                            .map(str::to_ascii_lowercase)
-                            .collect(),
+                        dotted_ports,
                         ..Default::default()
                     });
                     current = scopes.len() - 1;
@@ -699,6 +880,7 @@ impl Declarations {
             }
             if !line.spice {
                 let mut check = |n: &str| -> Result<()> {
+                    check_ground(n).map_err(|e| super::located(Some(&line.origin), e))?;
                     if n.is_empty()
                         || !n
                             .bytes()
@@ -1072,6 +1254,9 @@ impl Declarations {
                 if let Some((pins, master, rest)) = instance_parts(tail)
                     && let Some(kind) = self.master(self.scope, master) =>
             {
+                for pin in pins {
+                    check_ground(pin)?;
+                }
                 let group = pins.join(" ");
                 let nodes = group
                     .strip_prefix('(')
@@ -1123,6 +1308,9 @@ impl Declarations {
                     && !pins[0].starts_with('(')
                     && primitive(master) =>
             {
+                for pin in pins {
+                    check_ground(pin)?;
+                }
                 let mut grouped = line.clone();
                 grouped.text = format!("{name} ({}) {master} {}", pins.join(" "), rest.join(" "));
                 Ok(self
@@ -1132,6 +1320,7 @@ impl Declarations {
             ["ic", args @ ..] if matches!(args, [_, "=", ..]) => {
                 let mut card = String::from(".ic");
                 for (node, value) in super::parameters::assignments(args)? {
+                    check_ground(node)?;
                     card.push_str(&format!(" v({node})={{{}}}", expression(&value)?));
                 }
                 spice(card)
@@ -1237,6 +1426,9 @@ impl Declarations {
                 let analysis = &words[i];
                 let rest = &words[i + 1..];
                 let terminals = &words[1..i];
+                for pin in terminals {
+                    check_ground(pin)?;
+                }
                 let pins = (!terminals.is_empty()).then(|| terminals.join(" "));
                 let sweep_error = |e| {
                     if *analysis == "sp" {
@@ -1622,6 +1814,65 @@ impl Declarations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectre_ground_reference_and_formal_have_distinct_scopes() -> Result<()> {
+        let card = |text: &str| Line {
+            spice: false,
+            ..Line::directive(
+                text.into(),
+                zams_solve::SourceLine {
+                    file: std::path::Path::new("ground.scs").into(),
+                    line: 1,
+                },
+            )
+        };
+        for name in ["gnd", "GND", "vss"] {
+            let err = global_nodes(&[card(&format!("global {name}"))]).unwrap_err();
+            assert!(err.to_string().contains("use global 0"));
+        }
+        let mut lines = [
+            "global 0 __zams_formal_gnd",
+            "subckt load (gnd)",
+            "parameters gnd=1",
+            "r gnd 0 resistor r=gnd",
+            "ic gnd=gnd",
+            "ends",
+            "x (out) load",
+        ]
+        .map(card);
+        assert!(rename_ground_formals(&mut lines)?);
+        Declarations::new(&lines)?;
+        assert_eq!(lines[1].text, "subckt load (__zams_formal_gnd_)");
+        assert_eq!(lines[2].text, "parameters gnd=1");
+        assert_eq!(lines[3].text, "r __zams_formal_gnd_ 0 resistor r=gnd");
+        assert_eq!(lines[4].text, "ic __zams_formal_gnd_=gnd");
+        Ok(())
+    }
+
+    #[test]
+    fn ground_alias_preserves_case_checks_in_each_cell() -> Result<()> {
+        for body in [
+            "r (p gnd) resistor r=1k",
+            "r p gnd resistor r=1k",
+            "ic gnd=1",
+        ] {
+            let src = format!("subckt cell (p Gnd)\n{body}\nends");
+            let mut lines = super::super::input::read(
+                &src,
+                std::path::Path::new("ground.scs"),
+                std::path::Path::new("."),
+                &mut BTreeSet::new(),
+            )?
+            .lines;
+            let err = rename_ground_formals(&mut lines).unwrap_err().to_string();
+            assert!(
+                err.contains("ground.scs:2: case-distinct Spectre nets Gnd and gnd"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn forward_masters_and_dc_analysis_have_distinct_positions() -> Result<()> {

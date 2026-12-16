@@ -4,7 +4,7 @@ use super::*;
 
 // Bound the total work across the hierarchy, including loops inside generated
 // children. Count empty bodies too, so a huge empty loop never needs walking.
-pub(super) const MAX_GENERATED_ITEMS: i64 = 65_536;
+pub(crate) const MAX_GENERATED_ITEMS: i64 = 65_536;
 
 #[derive(Clone, Copy)]
 pub(super) struct Iteration<'a> {
@@ -27,12 +27,141 @@ impl Iteration<'_> {
     fn bind(self, params: &mut Parameters) {
         params.insert(
             self.block.genvar.clone(),
-            Number {
-                value: self.index as f64,
-                kind: NumericKind::Integer,
-            },
+            Number::new(self.index as f64, NumericKind::Integer),
         );
     }
+}
+
+// Each flattened declaration gets an index in elaboration order. Edges point
+// backwards, to earlier defaults in this instance or actuals in its caller.
+#[derive(Default)]
+pub(super) struct Structure {
+    declarations: Vec<Declaration>,
+}
+
+struct Declaration {
+    text: String,
+    dependencies: Vec<usize>,
+    public: bool,
+    structural: bool,
+}
+
+impl Structure {
+    pub(super) fn declare(
+        &mut self,
+        text: String,
+        dependencies: Vec<usize>,
+        public: bool,
+    ) -> usize {
+        let index = self.declarations.len();
+        self.declarations.push(Declaration {
+            text,
+            dependencies,
+            public,
+            structural: false,
+        });
+        index
+    }
+
+    pub(super) fn mark_bounds(&mut self, module: &ModuleDecl, bindings: &Bindings<'_>) {
+        let mut pending: Vec<_> = module
+            .analog_blocks
+            .iter()
+            .chain(module.generate_loops.iter().flat_map(|g| &g.analog_blocks))
+            .map(|block| &block.body)
+            .collect();
+        while let Some(stmt) = pending.pop() {
+            match stmt {
+                AnalogStmt::For(header) => {
+                    for expr in [&header.start, &header.limit, &header.step] {
+                        for index in dependencies(expr, bindings, None) {
+                            self.declarations[index].structural = true;
+                        }
+                    }
+                    pending.push(&header.body);
+                }
+                AnalogStmt::Block { stmts, .. } => pending.extend(stmts),
+                AnalogStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    pending.push(then_branch);
+                    pending.extend(else_branch.as_deref());
+                }
+                AnalogStmt::Event { body, .. } => pending.push(body),
+                _ => {}
+            }
+        }
+        // Include zero-trip loops. A changed bound could make them nonempty.
+        for block in &module.generate_loops {
+            for expr in [&block.start, &block.limit, &block.step] {
+                for index in dependencies(expr, bindings, None) {
+                    self.declarations[index].structural = true;
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Vec<String> {
+        for index in (0..self.declarations.len()).rev() {
+            let (earlier, rest) = self.declarations.split_at_mut(index);
+            let decl = &rest[0];
+            if decl.structural {
+                for &dependency in &decl.dependencies {
+                    earlier[dependency].structural = true;
+                }
+            }
+        }
+        self.declarations
+            .into_iter()
+            .map(|decl| {
+                let keyword = if decl.public && !decl.structural {
+                    "parameter"
+                } else {
+                    "localparam"
+                };
+                format!("{keyword} {}", decl.text)
+            })
+            .collect()
+    }
+}
+
+pub(super) type Bindings<'a> = BTreeMap<&'a str, usize>;
+
+pub(super) fn dependencies(
+    expr: &Expr,
+    bindings: &Bindings<'_>,
+    genvar: Option<&str>,
+) -> Vec<usize> {
+    let mut result = Vec::new();
+    if bindings.is_empty() {
+        return result;
+    }
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::Ident(id, _) if genvar != Some(id) => {
+                if let Some(&index) = bindings.get(id.as_str()) {
+                    result.push(index);
+                }
+            }
+            Expr::Unary { expr, .. } => pending.push(expr),
+            Expr::Binary { lhs, rhs, .. } => pending.extend([lhs.as_ref(), rhs.as_ref()]),
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                pending.extend([cond.as_ref(), then_expr.as_ref(), else_expr.as_ref()]);
+            }
+            // An instance's override status is independent of its value.
+            Expr::Call { name, args, .. } if name != "$param_given" => pending.extend(args),
+            _ => {}
+        }
+    }
+    result
 }
 
 fn integer(expr: &Expr, params: &Parameters, part: &str) -> Result<i64, Diagnostic> {
@@ -157,6 +286,64 @@ mod tests {
             expected
         );
         ir
+    }
+
+    #[test]
+    fn generate_bounds_freeze_only_their_dependencies_even_for_empty_loops() {
+        let src = "module top #(parameter integer first=1, N=4, step=2, empty=0, gain=3)
+                    (inout electrical p);
+                for (genvar i=first; i<N; i+=step) begin : lane
+                    analog I(p) <+ gain*i;
+                end
+                for (genvar j=0; j<empty; j++) begin : disabled
+                    analog I(p) <+ 100;
+                end
+            endmodule";
+        let ir = check_currents(src, &[3., 9.]);
+        let va = ir.emit_openvaf_va();
+        for name in ["first", "N", "step", "empty"] {
+            assert!(
+                va.contains(&format!("localparam integer {name} = ")),
+                "{va}"
+            );
+        }
+        assert!(va.contains("parameter integer gain = 3;"), "{va}");
+        let wrapped =
+            format!("{va}\nmodule test(inout electrical p); top_analog #(.N(8)) u(p); endmodule");
+        let errors = compile_vams(&wrapped, &Default::default()).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.message.contains("cannot override localparam N")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn structural_dependencies_follow_overrides_across_instances_and_replace_defaults() {
+        let src = "module bank #(parameter integer fallback=1, size=fallback)(inout electrical p);
+                localparam integer limit=size+1;
+                for (genvar i=1; i<limit; i++) begin : lane
+                    analog I(p) <+ i;
+                end
+            endmodule
+            module wrap #(parameter integer width=2, unused=1)(inout electrical p);
+                bank #(.fallback(unused), .size(width+1)) b(p);
+            endmodule
+            module top #(parameter integer base=1, count=base+1, other=1)(inout electrical p);
+                wrap #(.width(count), .unused(other)) w(p);
+            endmodule";
+        let ir = check_currents(src, &[1., 2., 3.]);
+        let va = ir.emit_openvaf_va();
+        for declaration in [
+            "localparam integer base = 1;",
+            "localparam integer count = (base + 1);",
+            "parameter integer other = 1;",
+            "localparam integer top_w_width = count;",
+            "localparam integer top_w_b_size = (top_w_width + 1);",
+        ] {
+            assert!(va.contains(declaration), "{va}");
+        }
     }
 
     #[test]

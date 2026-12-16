@@ -60,7 +60,13 @@ pub(super) fn identity(
     let mut files = deck
         .inputs
         .iter()
-        .map(|path| digest(BufReader::new(File::open(path)?)))
+        .map(|path| {
+            if deck.base.libraries.contains(path) {
+                zams_osdi::OsdiLibrary::file_sha256(path)
+            } else {
+                digest(BufReader::new(File::open(path)?))
+            }
+        })
         .collect::<io::Result<Vec<_>>>()?;
     files.sort(); // Identity follows the inputs when they move to another machine.
     let mut key = format!(

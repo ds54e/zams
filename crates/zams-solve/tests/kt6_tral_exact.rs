@@ -503,6 +503,7 @@ fn affine_charge_wakes_at_age_radius_and_final_sync() {
                 rho_v: rho,
                 max_latent_steps: age,
                 enable_incremental_scatter: incremental,
+                certify: false,
             }),
             ..Default::default()
         };
@@ -837,6 +838,8 @@ fn scaling_run(
             total_device_evals: after.total_device_evals - before.total_device_evals,
             latent_hits: after.latent_hits - before.latent_hits,
             wake_events: after.wake_events - before.wake_events,
+            certify_evals: after.certify_evals - before.certify_evals,
+            defect_wakes: after.defect_wakes - before.defect_wakes,
         }
     } else {
         // Without TRAL every native assembly pass evaluates every MOS.

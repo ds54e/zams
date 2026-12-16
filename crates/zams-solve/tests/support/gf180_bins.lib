@@ -1,0 +1,28 @@
+* Synthetic GF180-style cards for deterministic corner and geometry tests.
+.lib typical
+.lib 'gf180_bins.lib' mos
+.param corner='(fnoicor==0)*.6+(fnoicor==1)*.7'
+.subckt nmos_3p3 d g s b w=1u l=.28u nf=1
+.param offset=agauss(0,.002,1)
+M0 d g s b nmos_3p3 w=w l=l nf=nf delvto='offset*sw_stat_mismatch'
+.ends
+.endl typical
+
+.lib mos
+.model nmos_3p3.0 nmos level=54 version=4.5.0 binunit=2 vth0=corner
++ lmin=.28u lmax=.5u wmin=.5u wmax=1.5u
+.model pmos_3p3.0 pmos level=54 version=4.5.0 binunit=2 vth0=-.6
++ lmin=.28u lmax=.5u wmin=.5u wmax=1.5u
+.model nmos_6p0.0 nmos level=54 binunit=1 toxe=15n vth0=.7
++ lmin=.7u lmax=50u wmin=.3u wmax=100u
+.model nmos_6p0.1 nmos level=54 binunit=1 toxe=15n vth0=.8
++ lmin=.6u lmax=.7u wmin=.3u wmax=100u
+.model pmos_6p0.0 pmos level=54 version=4.6 toxe=15n vth0=-.7
++ lmin=.5u lmax=50u wmin=.3u wmax=100u
+.model nmos_6p0_nat.0 nmos level=54 version=4.6 toxe=15n vth0=-.04
++ lmin=1.8u lmax=50u wmin=.8u wmax=100u
+.endl mos
+
+.lib cyclic
+.lib 'gf180_bins.lib' cyclic
+.endl

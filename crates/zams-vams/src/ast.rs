@@ -22,6 +22,12 @@ impl Span {
     }
 }
 
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.line, self.col)
+    }
+}
+
 /// Severity of a frontend or elaboration diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Severity {
@@ -66,8 +72,8 @@ impl fmt::Display for Diagnostic {
         };
         write!(
             f,
-            "{}[{}] ({}:{}): {}",
-            level, self.code, self.span.line, self.span.col, self.message
+            "{}[{}] ({}): {}",
+            level, self.code, self.span, self.message
         )
     }
 }
@@ -116,6 +122,15 @@ pub struct NatureDecl {
 pub enum DomainKind {
     Continuous,
     Discrete,
+}
+
+impl fmt::Display for DomainKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Continuous => "continuous",
+            Self::Discrete => "discrete",
+        })
+    }
 }
 
 /// `discipline <name>; ... enddiscipline`
@@ -199,13 +214,17 @@ pub struct PortDecl {
     pub name: String,
     pub dir: Option<PortDir>,
     pub discipline: Option<String>,
-    /// Shared by grouped ports. A discipline supplied by a net is linted at the net.
+    /// Shared by grouped ports, including a type supplied by a net declaration.
     pub discipline_span: Option<Span>,
     pub bit_range: Option<BitRange>,
     pub span: Span,
 }
 
 impl PortDecl {
+    pub(crate) fn discipline_location(&self) -> Span {
+        self.discipline_span.unwrap_or(self.span)
+    }
+
     // A bare wrapper formal forwards its actual's direction. A declared
     // discipline defaults to inout in both modules and connectmodules.
     pub(crate) fn endpoint_dir(&self) -> Option<PortDir> {
@@ -427,9 +446,24 @@ pub enum AnalogEvent {
     FinalStep(Span),
 }
 
+/// A counted analog loop. Its bounds are resolved per instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalogFor {
+    pub index: String,
+    pub index_span: Span,
+    pub local: bool,
+    pub start: Expr,
+    pub comparison: BinaryOp,
+    pub limit: Expr,
+    pub step: Expr,
+    pub body: AnalogStmt,
+    pub span: Span,
+}
+
 /// Statement inside an `analog` block.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalogStmt {
+    For(Box<AnalogFor>),
     Block {
         stmts: Vec<AnalogStmt>,
         span: Span,
@@ -542,6 +576,11 @@ pub enum Expr {
 }
 
 impl Expr {
+    pub(crate) fn is_i32_literal(&self) -> bool {
+        matches!(self, Self::Number(n, _) if n.fract() == 0.
+            && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(n))
+    }
+
     pub fn span(&self) -> Span {
         match self {
             Expr::Number(_, literal) => literal.span,

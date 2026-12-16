@@ -340,7 +340,9 @@ pub(super) fn run(
     let card = deck.rf.hb_readouts.get("hbnoise");
     let source = flags
         .get("--source")
-        .or_else(|| card.and_then(|c| c.source.as_ref()));
+        .or_else(|| card.and_then(|c| c.source.as_ref()))
+        .map(|s| deck.element_name(s))
+        .transpose()?;
     let top = flags
         .get("--top-k")
         .map(|v| crate::integer::<usize>(v))
@@ -520,13 +522,13 @@ pub(super) fn run(
             let mut row = format!("{hz},{total},\"{units}\",{}", point.half_band_psd);
             if let (Some(source), Some(reference)) = (source, reference) {
                 let xf = xf.as_ref().unwrap();
-                let (i, (_, unit)) = xf
+                let (i, selected) = xf
                     .sources
                     .iter()
-                    .map(|s| source_name(deck, s))
                     .enumerate()
-                    .find(|(_, (name, _))| name.eq_ignore_ascii_case(source))
+                    .find(|(_, s)| source_matches(deck, s, source))
                     .ok_or("unknown HB noise reference source")?;
+                let (source, unit) = source_name(deck, selected);
                 let gain = xf.points[reference].gains[i].abs().powi(2);
                 if gain == 0. {
                     return Err("zero HB noise reference gain".into());

@@ -141,6 +141,9 @@ impl TabulatedPassive {
         if self.quantity == Quantity::Resistance && (v < self.voltage[0] || v > self.voltage[last])
         {
             (self.values[anchor], 0.)
+        } else if v == self.voltage[anchor] {
+            // Adding a zero interpolation offset can erase a stored -0.0.
+            (self.values[anchor], slope)
         } else {
             (
                 slope.mul_add(v - self.voltage[anchor], self.values[anchor]),
@@ -169,6 +172,17 @@ impl DeviceEval for TabulatedPassive {
                 corners.push((p, n, self.voltage[i + 1]));
             }
         }
+    }
+    fn outgoing_capacitance(&self, knee: f64, rising: bool) -> Option<f64> {
+        let i = self.voltage.partition_point(|&v| v < knee);
+        if self.quantity != Quantity::Charge
+            || i == 0
+            || i >= self.slopes.len()
+            || self.voltage[i] != knee
+        {
+            return None;
+        }
+        Some(self.slopes[if rising { i } else { i - 1 }])
     }
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
         knots.extend_from_slice(&self.voltage);
@@ -299,6 +313,24 @@ mod tests {
         assert!((x[source.0] + 0.5 / 15.).abs() < 1e-12);
         assert_eq!(&circuit.charges(&x).unwrap()[..2], &[1.5, -1.5]);
     }
+    #[test]
+    fn outgoing_tangent_keeps_the_signed_knot_charge() -> Result<()> {
+        let device = TabulatedPassive::capacitor(
+            [Node(0), Node(1)],
+            300.,
+            &[-1., 0., 1.],
+            &[300.],
+            &[-2., -0., 3.],
+        )?;
+        for (rising, slope) in [(false, 2.), (true, 3.)] {
+            assert_eq!(device.outgoing_capacitance(-0., rising), Some(slope));
+            let stamp = stamp(&device, 0.);
+            assert_eq!(stamp.q[0].to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(stamp.jq[0], 3.);
+        }
+        Ok(())
+    }
+
     #[test]
     fn table_knots_and_temperature_endpoints_reproduce_measurements() {
         let nodes = [Node(0), Node(1)];

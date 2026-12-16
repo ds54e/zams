@@ -1,5 +1,5 @@
 //! Finite-amplitude, equal-tone intercepts and fixed-wanted blocker sweeps.
-use super::{cubic_slope, Flags, Result, Sweep, Table};
+use super::{cubic_slope, summary, Flags, Result, Sweep, Table};
 use crate::{deck::LoadedDeck, devices::Extra, expr::Expr};
 use std::collections::{BTreeMap, BTreeSet};
 use zams_solve::{QpLattice, SpiceDeck, GROUND};
@@ -161,6 +161,7 @@ pub(super) fn run(
     table: &mut Table,
     ip3: Option<f64>,
     powers: impl Iterator<Item = Result<f64>>,
+    summary: bool,
 ) -> Result<()> {
     let blocker = flags.get("--blocker");
     let blocker_hz = blocker
@@ -235,7 +236,9 @@ pub(super) fn run(
         ]);
     }
     let mut fields = Vec::with_capacity(columns.len());
-    table.columns(columns.into_iter().map(str::to_owned))?;
+    if !summary {
+        table.columns(columns.into_iter().map(str::to_owned))?;
+    }
     let mut previous: Option<EqualPoint> = None;
     let mut intercepts = [None; 2];
     for pin in powers {
@@ -245,10 +248,6 @@ pub(super) fn run(
         if equal {
             let powers = sweep.qp_output(base, f2, pin, Some(pin), lattice)?;
             let current = EqualPoint { pin, powers };
-            fields.extend([powers[0], powers[1]]);
-            for order in [2, 4] {
-                fields.extend(sides.map(|side| powers[order + side]));
-            }
             for side in sides {
                 let result = &mut intercepts[side];
                 if result.is_none() {
@@ -256,9 +255,19 @@ pub(super) fn run(
                         .as_ref()
                         .and_then(|p| current.intercept(p, side, gains[side]));
                 }
-                fields.extend([result.map(|r| r.0), result.map(|r| r.1)]);
             }
             previous = Some(current);
+            if summary {
+                continue;
+            }
+            fields.extend([powers[0], powers[1]]);
+            for order in [2, 4] {
+                fields.extend(sides.map(|side| powers[order + side]));
+            }
+            for side in sides {
+                let result = intercepts[side];
+                fields.extend([result.map(|r| r.0), result.map(|r| r.1)]);
+            }
         }
         if let (Some(wanted), Some(baseline)) = (wanted, baseline) {
             let output = sweep.qp_output(base, f2, wanted, Some(pin), lattice)?[0]
@@ -267,10 +276,15 @@ pub(super) fn run(
         }
         table.numeric_row(fields.iter().copied());
     }
-    if equal && intercepts.contains(&None) {
-        return Err(
-            "no resolved small-signal cubic IM3 region on both sides in QPHB power sweep".into(),
-        );
+    if equal {
+        for side in sides {
+            let intercept = intercepts[side].ok_or(
+                "no resolved small-signal cubic IM3 region on both sides in QPHB power sweep",
+            )?;
+            if summary {
+                summary::ip3(table, [sweep.f1, f2], side, gains[side], intercept)?;
+            }
+        }
     }
     Ok(())
 }

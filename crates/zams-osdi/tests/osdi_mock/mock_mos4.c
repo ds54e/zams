@@ -18,8 +18,8 @@
 #define STATES 1
 #define BOUND X
 #ifdef CERTIFICATE_FAULTS
-// Two wired external terminals can suppress this collapse request.
-#define COLLAPSE_TO 1
+// A redundant collapse changes the raw flag without changing the wiring.
+#define COLLAPSE_TO 0
 #endif
 #include "device.h"
 

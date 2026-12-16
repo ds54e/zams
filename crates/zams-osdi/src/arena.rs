@@ -319,6 +319,7 @@ enum Value {
 }
 
 /// Fixed-address native model data and the strings referenced by its parameter slots.
+#[repr(align(64))]
 pub struct OsdiModel {
     setup_conditions: Option<(u64, u64)>,
     param_hash: u64,
@@ -665,6 +666,15 @@ impl InstanceBuilder {
     pub fn num_terminals(&self) -> usize {
         self.0.model().terminals
     }
+    fn is_bsim_version(&self, scope: ParamScope, name: &str) -> bool {
+        let model = &self.0.model().name;
+        scope == ParamScope::Model
+            && name.eq_ignore_ascii_case("version")
+            && (crate::mos::is_bsim3(model)
+                || model.eq_ignore_ascii_case("bsim4")
+                || model.eq_ignore_ascii_case("bsim4va")
+                || model.eq_ignore_ascii_case("bsim4_ecl"))
+    }
     pub fn set_param_numeric(&mut self, scope: ParamScope, name: &str, value: f64) -> Result<()> {
         let param = self.0.scalar_parameter(scope, name)?;
         let value = if param.flags & PARA_TY_MASK != PARA_TY_INT {
@@ -699,12 +709,23 @@ impl InstanceBuilder {
             bsim4::numeric(name, value, param, false)?
         } else if self.0.model().name.eq_ignore_ascii_case("bsim4va") {
             bsim4::numeric(name, value, param, true)?
+        } else if crate::mos::is_bsim3(&self.0.model().name) {
+            match name.to_ascii_lowercase().as_str() {
+                "type" if value.abs() != 1. => return Err(invalid("BSIM3 type must be +1 or -1")),
+                "l" | "w" | "m" | "$mfactor" if value <= 0. => {
+                    return Err(invalid(format!("nonpositive BSIM3 {name}")));
+                }
+                _ => value,
+            }
         } else {
             value
         };
         let value = match param.flags & PARA_TY_MASK {
             PARA_TY_REAL if value.is_finite() => Value::Real(value.to_bits()),
             PARA_TY_INT if value == f64::from(value as i32) => Value::Int(value as i32),
+            PARA_TY_STR if value.is_finite() && self.is_bsim_version(scope, name) => {
+                return self.set_string_param(scope, name, &value.to_string());
+            }
             _ => return Err(invalid(format!("invalid numeric value for {name}"))),
         };
         self.apply(Setting {
@@ -720,6 +741,24 @@ impl InstanceBuilder {
         self.set(scope, name, Value::Int(value))
     }
     pub fn set_string_param(&mut self, scope: ParamScope, name: &str, value: &str) -> Result<()> {
+        if self.is_bsim_version(scope, name)
+            && self.0.scalar_parameter(scope, name)?.flags & PARA_TY_MASK == PARA_TY_REAL
+        {
+            // Numeric BSIM descriptors concatenate the minor and patch digits
+            // after the decimal point (3.2.4 -> 3.24, 4.8.0 -> 4.8).
+            let number = if let Some((release, patch)) = value.rsplit_once('.')
+                && let Some((major, minor)) = release.split_once('.')
+                && [major, minor, patch]
+                    .iter()
+                    .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                format!("{release}{patch}").parse()
+            } else {
+                value.parse()
+            }
+            .map_err(|_| invalid(format!("invalid BSIM version {value}")))?;
+            return self.set_param_numeric(scope, name, number);
+        }
         let value = CString::new(value).map_err(|err| OsdiError::ParamStringNul {
             scope,
             name: name.into(),
@@ -810,7 +849,7 @@ impl InstanceBuilder {
         let mut arena = self.setup_native(temperature, terminals, first_internal, tnom, gmin)?;
         arena.report = Some(Arc::new(if let Some(report) = report {
             let max = arena.qualification_witness()?;
-            let mut report = if arena.settings.is_empty() {
+            let mut report = if arena.settings.is_empty() && !arena.model_uses_abstime() {
                 report.clone()
             } else {
                 arena.full_report()?
@@ -1053,12 +1092,20 @@ impl OsdiArena {
             .iter()
             .map(|&off| off != u32::MAX)
     }
-    /// A reactive Jacobian describes bias dependence, not independence
-    /// from absolute time. Require the pinned PSP103 equations or an explicit
-    /// library declaration for both Q and dQ/dV. Finite probes cannot prove it.
+    /// Whether a cached transient stamp needs revalidation at a new time.
+    /// Older descriptors have no module flags and a delayed current or slope
+    /// can evade every finite purity probe, even with no charge slots.
+    /// ZAMS_OSDI_TIME_INDEPENDENT_STAMP=1 covers both residuals, both
+    /// Jacobians and the step bound for all models in the library.
+    pub fn stamp_may_depend_on_time(&self) -> bool {
+        self.model_uses_abstime()
+            || !(self.lib.time_independent_stamp || self.lib.is_pinned_psp103(&self.model().name))
+    }
+
+    /// Covers only Q and dQ/dV. Use [Self::stamp_may_depend_on_time] for TRAL.
     pub fn charge_may_depend_on_time(&self) -> bool {
         !self.lib.time_independent_charge
-            && !self.lib.is_pinned_psp103(&self.model().name)
+            && self.stamp_may_depend_on_time()
             && (self.reactive_entries().any(|react| react)
                 || self.reactive_residuals().any(|react| react))
     }
@@ -1225,7 +1272,6 @@ impl OsdiArena {
         Ok(slot)
     }
     fn scalar_parameter(&self, scope: ParamScope, name: &str) -> Result<Parameter> {
-        let params = &self.model().params;
         let name = if self.is_berkeley_bsim4() {
             match bsim4::alias(name) {
                 "$mfactor" => "m",
@@ -1237,11 +1283,7 @@ impl OsdiArena {
         } else {
             name
         };
-        let lookup = |key: &str| {
-            params
-                .get(key)
-                .or_else(|| params.get(&key.to_ascii_lowercase()))
-        };
+        let lookup = |key: &str| self.model().input_parameter(key);
         // Literal descriptor names take precedence over bracket syntax.
         let p = if let Some(&p) = lookup(name) {
             p
@@ -2320,16 +2362,54 @@ mod setup_tests {
     use crate::mock;
     use std::sync::OnceLock;
 
+    fn setup_fixture(flags: &[&str]) -> Result<Arc<OsdiLibrary>> {
+        let dir = mock::build_dir();
+        mock::gcc(&dir, "mock_setup.c", "setup", flags, true);
+        // SAFETY: the resistor fixture only injects malformed metadata,
+        // without accessing invalid pointers or reading invalid bools.
+        unsafe { OsdiLibrary::load(dir.join("setup.osdi")) }
+    }
+
     fn resistor() -> InstanceBuilder {
         static LIB: OnceLock<Arc<OsdiLibrary>> = OnceLock::new();
-        let lib = LIB.get_or_init(|| {
-            let dir = mock::build_dir();
-            mock::gcc(&dir, "mock_setup.c", "setup", &[], true);
-            // SAFETY: the resistor fixture only injects malformed metadata
-            // for explicit labels, without accessing the invalid pointers.
-            unsafe { OsdiLibrary::load(dir.join("setup.osdi")) }.unwrap()
-        });
+        let lib = LIB.get_or_init(|| setup_fixture(&[]).unwrap());
         lib.instance("resistor").unwrap()
+    }
+
+    #[test]
+    fn invalid_is_flow_bytes_are_rejected_at_load() {
+        for byte in [2, 255] {
+            assert_eq!(
+                setup_fixture(&[&format!("-DBAD_IS_FLOW={byte}")]).err(),
+                Some(OsdiError::InvalidDescriptor(format!(
+                    "invalid is_flow {byte} for n"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn setup_rejects_a_configured_short_across_distinct_terminals() {
+        let setup = |pins: &[u32]| {
+            let mut b = resistor();
+            b.set_string_param(ParamScope::Instance, "label", "short")
+                .unwrap();
+            b.setup(300., pins, 2)
+        };
+        let tied = setup(&[0, 0]).unwrap();
+        assert_eq!(tied.collapsed_pairs(), [(0, 1)]);
+        assert!(matches!(
+            setup(&[0, 1]),
+            Err(OsdiError::UnsupportedFeature(_))
+        ));
+        assert!(matches!(
+            setup(&[0, GROUND]),
+            Err(OsdiError::UnsupportedFeature(_))
+        ));
+        assert_eq!(
+            resistor().setup(300., &[0, 1], 2).unwrap().active_nodes(),
+            2
+        );
     }
 
     fn setup_error(scope: ParamScope, label: &str) -> OsdiError {
@@ -2346,8 +2426,56 @@ mod setup_tests {
     fn mos4() -> Arc<OsdiLibrary> {
         let dir = mock::build_dir();
         mock::gcc(&dir, "mock_mos4.c", "mos4", &[], true);
+        load_mos4(&dir)
+    }
+
+    pub(super) fn load_mos4(dir: &std::path::Path) -> Arc<OsdiLibrary> {
+        try_load_mos4(dir).unwrap()
+    }
+
+    fn try_load_mos4(dir: &std::path::Path) -> Result<Arc<OsdiLibrary>> {
         // SAFETY: the fixture uses scalar state and descriptor-declared pointers.
-        unsafe { OsdiLibrary::load(dir.join("mos4.osdi")) }.unwrap()
+        unsafe { OsdiLibrary::load(dir.join("mos4.osdi")) }
+    }
+
+    #[test]
+    fn unwrapped_library_blocks_atomic_replacement_until_unloaded() {
+        let dir = mock::build_dir();
+        mock::gcc(&dir, "mock_mos4.c", "mos4", &[], true);
+        let path = dir.join("mos4.osdi");
+        let resident = Arc::into_inner(load_mos4(&dir)).unwrap();
+        // A second wrapper can come and go while the first handle is resident.
+        drop(load_mos4(&dir));
+        mock::gcc(
+            &dir,
+            "mock_mos4.c",
+            "new",
+            &["-DPSP_MISMATCH_FIXTURE"],
+            true,
+        );
+        std::fs::rename(dir.join("new.osdi"), &path).unwrap();
+        assert!(matches!(try_load_mos4(&dir), Err(OsdiError::LoadFailed(_))));
+        assert!(OsdiLibrary::file_sha256(&path).is_err());
+        let old = resident.sha256().unwrap().to_owned();
+        drop(resident);
+        let new = load_mos4(&dir);
+        assert_ne!(new.sha256(), Some(old.as_str()));
+        assert_eq!(new.model_names().next(), Some("psp103va"));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn nodelete_image_cannot_acquire_replacement_digests() {
+        let dir = mock::build_dir();
+        mock::gcc(&dir, "mock_mos4.c", "mos4", &["-Wl,-z,nodelete"], true);
+        let path = dir.join("mos4.osdi");
+        let old = load_mos4(&dir);
+        let digest = old.sha256().unwrap().to_owned();
+        drop(old); // glibc retains this mapping even after the last dlclose.
+        mock::gcc(&dir, "mock_mos4.c", "new", &[], true);
+        std::fs::rename(dir.join("new.osdi"), &path).unwrap();
+        assert_ne!(OsdiLibrary::file_sha256(&path).unwrap(), digest);
+        assert!(matches!(try_load_mos4(&dir), Err(OsdiError::LoadFailed(_))));
     }
 
     #[test]
@@ -2399,9 +2527,9 @@ mod setup_tests {
 
     #[test]
     fn vector_indices_are_checked_before_scalar_access() {
-        let mut lib = mos4();
+        let mut lib = Arc::into_inner(mos4()).unwrap();
         // Give the scalar rd slot a vector alias in Rust metadata only.
-        let params = &mut Arc::get_mut(&mut lib).unwrap().models[0].params;
+        let params = &mut lib.models[0].params;
         params.insert(
             "weights".into(),
             Parameter {
@@ -2409,7 +2537,7 @@ mod setup_tests {
                 ..params["rd"]
             },
         );
-        let mut b = lib.instance("mos4").unwrap();
+        let mut b = Arc::new(lib).instance("mos4").unwrap();
         for (scope, _) in STAGES {
             b.set_real_param(scope, "rd", -0.).unwrap();
             for index in ["2", "-1", "4294967296"] {

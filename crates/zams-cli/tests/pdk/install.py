@@ -9,13 +9,17 @@ import sys
 import tempfile
 
 
-def run(*args, error=None, **overrides):
+def run(*args, error=None, stale=None, **overrides):
     result = subprocess.run([sys.argv[1], *args], cwd=work, capture_output=True,
                             env={**env, **overrides})
     if error:
         assert result.returncode == 1 and not result.stdout and error in result.stderr, result
     else:
         assert result.returncode == 0, result
+    if stale is not None:
+        assert result.stderr.count(b"ZAMS_OSDI_TIME_INDEPENDENT_STAMP") == int(stale), result
+        if stale:
+            assert b"zams pdk install bsim4-ecl" in result.stderr, result
     return result.stdout
 
 
@@ -159,7 +163,8 @@ with tempfile.TemporaryDirectory() as tmp:
     other = work / "other.osdi"
     subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-I", "../../../zams-osdi/tests/osdi_mock",
                     '-DMODEL_NAME="other"', "router_model.c", "-o", other], check=True)
-    expected = run(*dc)
+    expected = run(*dc, stale=True)
+    assert run(*dc, "--osdi", src, stale=False) == expected
     assert run(*dc, "--osdi", other) == expected
     dut = work / "dut.sp"
     original = dut.read_text()

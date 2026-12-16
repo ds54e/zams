@@ -3,7 +3,7 @@ mod bounds;
 pub(crate) mod knots;
 use crate::{front::DrawKey, Result};
 pub(crate) use bounds::Bounds;
-use zams_cli::numeric::{parse_scale, UNITS};
+use zams_cli::numeric::{parse_scale, ParsedScale, UNITS};
 
 pub(super) type NumberParser = fn(&str) -> Result<f64>;
 
@@ -11,8 +11,9 @@ pub fn scalar(s: &str) -> Result<f64> {
     let x = if let Ok(x) = s.parse::<f64>() {
         x
     } else {
-        let (number, power, multiplier) =
-            parse_scale(s).map_err(|reason| format!("invalid scalar {s}: {reason}"))?;
+        let (number, power, multiplier) = parse_scale(s)
+            .and_then(ParsedScale::unambiguous)
+            .map_err(|reason| format!("invalid scalar {s}: {reason}"))?;
         engineering_literal(s, number, power, multiplier)
             .ok_or_else(|| format!("invalid scalar {s}"))?
     };
@@ -25,8 +26,12 @@ pub fn scalar(s: &str) -> Result<f64> {
 /// Check the entire suffix here. The general SPICE reader ignores arbitrary
 /// letters after a scale, which can silently turn a typo into a different bound.
 pub(super) fn measurement_scalar(s: &str) -> Result<f64> {
-    let (number, _, _) =
-        parse_scale(s).map_err(|reason| format!("invalid measurement scalar {s}: {reason}"))?;
+    let number = match parse_scale(s)
+        .map_err(|reason| format!("invalid measurement scalar {s}: {reason}"))?
+    {
+        ParsedScale::AmbiguousA(number) => return scalar(number),
+        ParsedScale::Scaled(number, ..) => number,
+    };
     if number.len() == s.len() {
         return scalar(s);
     }
@@ -45,6 +50,33 @@ pub(super) fn measurement_scalar(s: &str) -> Result<f64> {
         return Err(format!("invalid measurement suffix in {s}").into());
     }
     scalar(s)
+}
+
+#[test]
+fn standalone_a_depends_on_the_numeric_context() -> Result<()> {
+    for literal in ["1000a", "1A", "1E-3A", ".5a"] {
+        for error in [
+            scalar(literal).unwrap_err(),
+            Expr::parse(literal).unwrap_err(),
+            normalize_literals(literal, true).unwrap_err(),
+            decimal_bindings(&format!("x={{2+{literal}}}")).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            for hint in [literal, "ambiguous", "1e-18 (atto)", "1amp (ampere)"] {
+                assert!(message.contains(hint), "{message}");
+            }
+        }
+    }
+    assert_eq!(measurement_scalar("1000a")?, 1000.);
+    assert_eq!(measurement_scalar("1E-3A")?, 0.001);
+    assert_eq!(crate::spectre::number("1000a")?, 1e-15);
+    assert_eq!(crate::spectre::number("1A")?, 1.);
+    for (literal, value) in [("1amp", 1.), ("1mA", 0.001), ("1e-18", 1e-18)] {
+        assert_eq!(scalar(literal)?, value);
+        assert_eq!(measurement_scalar(literal)?, value);
+        assert_eq!(Expr::parse(literal)?.constant_value()?, value);
+    }
+    Ok(())
 }
 
 #[test]
@@ -114,7 +146,7 @@ fn numeric_token_len(s: &str) -> usize {
 
 // Normalize only numeric tokens in parameter declarations and sweep axes.
 // Names containing digits and the surrounding expression syntax stay intact.
-pub(super) fn decimal_bindings(rest: &str) -> String {
+pub(super) fn decimal_bindings(rest: &str) -> Result<String> {
     normalize_literals(rest, false)
 }
 
@@ -143,7 +175,7 @@ fn identifier_or_probe_len(s: &str) -> usize {
     n
 }
 
-pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> String {
+pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Result<String> {
     use std::fmt::Write;
     let mut out = String::with_capacity(rest.len());
     while let Some(ch) = rest.chars().next() {
@@ -151,7 +183,10 @@ pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Strin
             let (token, tail) = rest.split_at(numeric_token_len(rest));
             // Leave malformed tokens intact for the selected card's located
             // diagnostic. Never normalize a valid prefix of a bad literal.
-            if let Ok((number, power, multiplier)) = parse_scale(token) {
+            if let Ok(parsed) = parse_scale(token) {
+                let (number, power, multiplier) = parsed
+                    .unambiguous()
+                    .map_err(|reason| format!("invalid scalar {token}: {reason}"))?;
                 if preserve_scales && multiplier == 1 {
                     // Raw stamps and PWL knots rely on native scale rounding.
                     // Drop only the unit letters following the scale.
@@ -186,11 +221,11 @@ pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Strin
             rest = &rest[n..];
         }
     }
-    out
+    Ok(out)
 }
 
 #[test]
-fn normalize_literals_preserves_probe_names_and_scales_surrounding_values() {
+fn normalize_literals_preserves_probe_names_and_scales_surrounding_values() -> Result<()> {
     for (input, expected) in [
         (".ic V(a)=0 V(3V)=1.2V", ".ic V(a)=0 V(3V)=1.2"),
         (".nodeset V (3V)=1V", ".nodeset V (3V)=1"),
@@ -200,9 +235,10 @@ fn normalize_literals_preserves_probe_names_and_scales_surrounding_values() {
         ("C={max(V(3V),2V)*1pF}", "C={max(V(3V),2)*1p}"),
         ("I=IdB\t(x(3V).1A)+2mA", "I=IdB\t(x(3V).1A)+2m"),
     ] {
-        assert_eq!(normalize_literals(input, true), expected, "{input}");
+        assert_eq!(normalize_literals(input, true)?, expected, "{input}");
     }
-    assert_eq!(decimal_bindings("x=V(3V)+100mV"), "x=V(3V)+1e-1");
+    assert_eq!(decimal_bindings("x=V(3V)+100mV")?, "x=V(3V)+1e-1");
+    Ok(())
 }
 
 #[test]
@@ -244,7 +280,7 @@ fn spice_literals_round_once_for_every_scale() -> Result<()> {
         }
     }
     assert_eq!(Expr::parse("1ampere+2e-3k-1V")?.constant_value()?, 2.);
-    assert_eq!(decimal_bindings("x={1ampere+2e-3k-1V}"), "x={1e0+2e0-1e0}");
+    assert_eq!(decimal_bindings("x={1ampere+2e-3k-1V}")?, "x={1e0+2e0-1e0}");
     Ok(())
 }
 
@@ -266,7 +302,7 @@ fn malformed_literals_are_never_partially_scaled() {
     ] {
         assert!(scalar(literal).is_err(), "{literal}");
         assert!(Expr::parse(literal).is_err(), "{literal}");
-        assert_eq!(decimal_bindings(literal), literal);
+        assert_eq!(decimal_bindings(literal).unwrap(), literal);
     }
 }
 
@@ -274,7 +310,7 @@ fn malformed_literals_are_never_partially_scaled() {
 #[test]
 fn engineering_literals_scale_before_rounding_and_reject_nonfinite_results() {
     assert_eq!(
-        decimal_bindings("ref3ns={1.8mV+3000ps}+3ns"),
+        decimal_bindings("ref3ns={1.8mV+3000ps}+3ns").unwrap(),
         "ref3ns={1.8e-3+3e-9}+3e-9"
     );
     for literal in ["3n", "3000p", "30E-1ns"] {
@@ -305,12 +341,12 @@ fn spice_mil_is_a_thousandth_of_an_inch() -> Result<()> {
     assert_eq!(scalar("1m")?, 1e-3);
     assert_eq!(scalar("1meg")?, 1e6);
     assert_eq!(Expr::parse("2 * 1Mil")?.constant_value()?, 50.8e-6);
-    assert_eq!(decimal_bindings("a1mil={1MIL}"), "a1mil={2.54e-5}");
+    assert_eq!(decimal_bindings("a1mil={1MIL}")?, "a1mil={2.54e-5}");
     assert!(crate::spectre::number("1mil").is_err());
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Number(f64),
     Name(String),
@@ -378,10 +414,7 @@ impl Expr {
             number,
             draw: 0,
         };
-        let e = p.expression(0)?;
-        if !p.rest.trim().is_empty() {
-            return Err(format!("unexpected expression suffix {:?}", p.rest).into());
-        }
+        let (e, _) = p.complete_expression(MAX_EXPR_DEPTH)?;
         Ok(e)
     }
     pub fn constant_value(&self) -> Result<f64> {
@@ -816,6 +849,9 @@ impl Expr {
                             (a, d)
                         }
                     }
+                    // At either signed zero the symmetric slope is zero. A
+                    // tied guard can select a side of the input perturbation.
+                    "abs" if a == 0. => (a.abs(), mode.direction().unwrap_or(0.) * d.abs()),
                     "abs" => (a.abs(), d * a.signum()),
                     "int" => (a.trunc(), 0.),
                     "floor" => (a.floor(), 0.),
@@ -838,8 +874,11 @@ impl Expr {
                     "sin" => (a.sin(), a.cos() * d),
                     "cos" => (a.cos(), -a.sin() * d),
                     "tanh" => {
-                        let v = a.tanh();
-                        (v, (1. - v * v) * d)
+                        // tanh rounds to ±1 while its slope is still representable.
+                        // Form the bounded factor before scaling the chain derivative.
+                        let q = (-2. * a.abs()).exp();
+                        let denom = 1. + q;
+                        (a.tanh(), d * (4. * q / (denom * denom)).min(1.))
                     }
                     _ => unreachable!(),
                 }
@@ -865,6 +904,19 @@ fn compare(op: &str, a: f64, b: f64) -> bool {
     }
 }
 
+pub(super) const MAX_EXPR_DEPTH: usize = 128;
+
+#[derive(Debug)]
+pub(super) struct ExpressionTooDeep;
+
+impl std::fmt::Display for ExpressionTooDeep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "expression depth exceeds limit of {MAX_EXPR_DEPTH}")
+    }
+}
+
+impl std::error::Error for ExpressionTooDeep {}
+
 struct Parser<'a> {
     rest: &'a str,
     seed: Option<DrawKey<'a>>,
@@ -881,26 +933,47 @@ impl Parser<'_> {
             false
         }
     }
-    fn expression(&mut self, prec: u8) -> Result<Expr> {
+    fn complete_expression(&mut self, remaining: usize) -> Result<(Expr, usize)> {
+        let expr = self.expression(0, remaining)?;
+        if !self.rest.trim().is_empty() {
+            return Err(format!("unexpected expression suffix {:?}", self.rest).into());
+        }
+        Ok(expr)
+    }
+    // Bound parser recursion, including groups that leave no AST node. Return
+    // tree height too, since left-associative operators grow it in a loop.
+    fn expression(&mut self, prec: u8, remaining: usize) -> Result<(Expr, usize)> {
+        let child = remaining.checked_sub(1).ok_or(ExpressionTooDeep)?;
         self.rest = self.rest.trim_start();
-        let mut a = if self.eat("-") {
-            Expr::Neg(Box::new(self.expression(6)?))
+        let (mut a, mut height) = if self.eat("-") {
+            let (arg, height) = self.expression(6, child)?;
+            (Expr::Neg(Box::new(arg)), height + 1)
         } else if self.eat("+") {
-            self.expression(6)?
+            self.expression(6, child)?
         } else if self.eat("(") {
-            let a = self.expression(0)?;
+            let a = self.expression(0, child)?;
             if !self.eat(")") {
                 return Err("missing )".into());
             }
             a
         } else if self.eat("{") {
-            let a = self.expression(0)?;
+            // SKY130 quotes the entire expression inside the braces. Limit
+            // the same parser to that body, preserving depth and draw order.
+            let a = if self.eat("\"") {
+                let (body, suffix) = self.rest.split_once('"').ok_or("missing closing quote")?;
+                self.rest = body;
+                let expr = self.complete_expression(child)?;
+                self.rest = suffix;
+                expr
+            } else {
+                self.expression(0, child)?
+            };
             if !self.eat("}") {
                 return Err("missing }".into());
             }
             a
         } else {
-            self.atom()?
+            self.atom(child)?
         };
         loop {
             self.rest = self.rest.trim_start();
@@ -928,25 +1001,34 @@ impl Parser<'_> {
                 break;
             }
             self.rest = &self.rest[op.len()..];
-            let b = self.expression(if matches!(op, "^" | "**") { p } else { p + 1 })?;
+            if height > child {
+                return Err(ExpressionTooDeep.into());
+            }
+            let rhs_prec = if matches!(op, "^" | "**") { p } else { p + 1 };
+            let (b, rhs_height) = self.expression(rhs_prec, child)?;
+            height = 1 + height.max(rhs_height);
             a = Expr::Op(op.into(), Box::new(a), Box::new(b));
         }
         if prec == 0 && self.eat("?") {
-            let yes = self.expression(0)?;
+            if height > child {
+                return Err(ExpressionTooDeep.into());
+            }
+            let (yes, yes_height) = self.expression(0, child)?;
             if !self.eat(":") {
                 return Err("missing : in conditional".into());
             }
-            let no = self.expression(0)?;
-            return Ok(Expr::Call("if".into(), vec![a, yes, no]));
+            let (no, no_height) = self.expression(0, child)?;
+            height = 1 + height.max(yes_height).max(no_height);
+            a = Expr::Call("if".into(), vec![a, yes, no]);
         }
-        Ok(a)
+        Ok((a, height))
     }
-    fn atom(&mut self) -> Result<Expr> {
+    fn atom(&mut self, child: usize) -> Result<(Expr, usize)> {
         let s = self.rest;
         if s.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
             let n = numeric_token_len(s);
             self.rest = &s[n..];
-            return Ok(Expr::Number((self.number)(&s[..n])?));
+            return Ok((Expr::Number((self.number)(&s[..n])?), 1));
         }
         let n = s
             .bytes()
@@ -958,11 +1040,12 @@ impl Parser<'_> {
         let name = s[..n].to_ascii_lowercase();
         self.rest = &s[n..];
         if !self.eat("(") {
-            return Ok(if name == "time" {
+            let expr = if name == "time" {
                 Expr::Time
             } else {
                 Expr::Name(name)
-            });
+            };
+            return Ok((expr, 1));
         }
         if name == "v" || name == "i" {
             let (raw, rest) = self
@@ -980,16 +1063,20 @@ impl Parser<'_> {
             {
                 return Err("invalid probe".into());
             }
-            return match (name.as_str(), names.as_slice()) {
-                ("v", [p]) => Ok(Expr::Voltage(p.clone(), "0".into())),
-                ("v", [p, n]) => Ok(Expr::Voltage(p.clone(), n.clone())),
-                ("i", [i]) => Ok(Expr::Current(i.clone())),
-                _ => Err("invalid probe expression".into()),
+            let probe = match (name.as_str(), names.as_slice()) {
+                ("v", [p]) => Expr::Voltage(p.clone(), "0".into()),
+                ("v", [p, n]) => Expr::Voltage(p.clone(), n.clone()),
+                ("i", [i]) => Expr::Current(i.clone()),
+                _ => return Err("invalid probe expression".into()),
             };
+            return Ok((probe, 1));
         }
-        let mut args = vec![self.expression(0)?];
+        let (first, mut height) = self.expression(0, child)?;
+        let mut args = vec![first];
         while self.eat(",") {
-            args.push(self.expression(0)?);
+            let (arg, arg_height) = self.expression(0, child)?;
+            height = height.max(arg_height);
+            args.push(arg);
         }
         if !self.eat(")")
             || !matches!(
@@ -1023,14 +1110,73 @@ impl Parser<'_> {
         }
         if name == "pow" {
             let exponent = args.pop().unwrap();
-            return Ok(Expr::Op(
-                "^".into(),
-                Box::new(args.pop().unwrap()),
-                Box::new(exponent),
+            return Ok((
+                Expr::Op(
+                    "^".into(),
+                    Box::new(args.pop().unwrap()),
+                    Box::new(exponent),
+                ),
+                height + 1,
             ));
         }
-        Ok(Expr::Call(name, args))
+        Ok((Expr::Call(name, args), height + 1))
     }
+}
+
+#[test]
+fn quoted_braced_expression_keeps_precedence_and_draw_order() -> Result<()> {
+    let expr = Expr::parse(r#"2 * { "1 + 3" } ^ 2"#)?;
+    assert_eq!(expr.constant_value()?, 32.);
+    let eval = |s| Expr::parse_with_seed(s, Some(DrawKey::default()))?.constant_value();
+    assert_eq!(
+        eval(r#"gauss(1,1,1) + {"agauss(2,1,1)"}"#)?,
+        eval("gauss(1,1,1) + {agauss(2,1,1)}")?
+    );
+    Ok(())
+}
+
+#[test]
+fn quoted_braced_expression_requires_one_complete_expression() {
+    for invalid in [
+        r#""1+2""#,
+        r#"{""}"#,
+        r#"{"1+2}"#,
+        r#"{1+2"}"#,
+        r#"{"1" + 2}"#,
+        r#"{"1" "2"}"#,
+        r#"{"1 2"}"#,
+        r#"{"1 + {"2"}"}"#,
+        r#"{"1+2""#,
+    ] {
+        assert!(Expr::parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn expression_depth_covers_recursive_operands_and_tree_height() -> Result<()> {
+    for (prefix, suffix) in [
+        ("(", ")"),
+        ("{", "}"),
+        ("+", ""),
+        ("-", ""),
+        ("1^", ""),
+        ("max(1,", ")"),
+        ("1?", ":1"),
+        ("1?1:", ""),
+        ("", "+1"),
+    ] {
+        let nested = |n| format!("{}1{}", prefix.repeat(n), suffix.repeat(n));
+        Expr::parse(&nested(MAX_EXPR_DEPTH - 1))?;
+        let err = Expr::parse(&nested(MAX_EXPR_DEPTH)).unwrap_err();
+        assert!(err.is::<ExpressionTooDeep>(), "{prefix}...{suffix}: {err}");
+    }
+    // A wide, balanced tree uses only a few levels of the budget.
+    let mut balanced = "1".to_string();
+    for _ in 0..9 {
+        balanced = format!("({balanced}+{balanced})");
+    }
+    assert_eq!(Expr::parse(&balanced)?.constant_value()?, 512.);
+    Ok(())
 }
 
 #[test]
@@ -1068,6 +1214,24 @@ fn zero_base_has_zero_exponent_derivative_for_positive_exponents() -> Result<()>
     // The base contribution still matters if both operands vary.
     let expr = Expr::parse("time^(1+time)")?;
     assert_eq!(expr.eval_path(&[], 0., 1., &|_| 0.), (0., 1.));
+    Ok(())
+}
+
+#[test]
+fn tanh_slope_survives_saturation_and_large_chain_derivatives() -> Result<()> {
+    let expr = Expr::parse("tanh(time)")?;
+    for a in [0_f64, -0., 1e-9, -1e-9, 0.5, 19., -19., 25., -50., 350.] {
+        for d in [1., -3.5, f64::MAX, -0.] {
+            let (value, slope) = expr.eval_path(&[], a, d, &|_| 0.);
+            assert_eq!(value.to_bits(), a.tanh().to_bits());
+            let expected = d / a.cosh() / a.cosh();
+            if expected == 0. {
+                assert_eq!(slope.to_bits(), expected.to_bits());
+            } else {
+                assert!((slope / expected - 1.).abs() < 2e-15, "{a} {d}: {slope}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1160,6 +1324,22 @@ fn comparisons_share_precedence_and_associate_left() -> Result<()> {
         ("2**3^2", 512.),
     ] {
         assert_eq!(Expr::parse(expr)?.constant_value()?, expected, "{expr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn abs_linearization_is_symmetric_at_both_signed_zeros() -> Result<()> {
+    let expr = Expr::parse("abs(time)")?;
+    for zero in [0., -0.] {
+        for seed in [-2., 3.] {
+            let (value, slope) = expr.eval_path(&[], zero, seed, &|_| 0.);
+            assert_eq!(value.to_bits(), 0_f64.to_bits());
+            assert_eq!(slope.to_bits(), 0_f64.to_bits());
+        }
+    }
+    for x in [f64::MIN_POSITIVE, -f64::MIN_POSITIVE] {
+        assert_eq!(expr.eval_path(&[], x, -2., &|_| 0.).1, -2. * x.signum());
     }
     Ok(())
 }

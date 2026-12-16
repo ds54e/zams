@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zams_solve::{
     linear::Backend, AnalyticWaveform, CircuitBuilder, Config, Method, Node, Result, Simulator,
-    SoaPeak, Source, GROUND,
+    SoaPeak, Source, TabulatedPassive, GROUND,
 };
 
 const H: f64 = 1. / 64.;
@@ -292,6 +292,60 @@ fn soa_retains_accepted_peak_missed_by_opaque_replay() -> Result<()> {
 }
 
 #[test]
+fn nonlinear_window_only_refines_time_driven_memoryless_stress() -> Result<()> {
+    let run = |width: f64, cap, dc, osdi_workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let drive = if dc {
+            Source::Dc(0.25)
+        } else {
+            Source::Pwl(vec![(0., 0.), (1e-9, 1.)])
+        };
+        let src = b.voltage(input, GROUND, drive);
+        // A resistance dip at 250 mV is invisible at both endpoints and
+        // the midpoint of the nominal step, even for the wider window.
+        b.device(Box::new(TabulatedPassive::resistor(
+            [input, GROUND],
+            300.,
+            &[0.25 - width / 2., 0.25, 0.25 + width / 2.],
+            &[300.],
+            &[1e6, 100., 1e6],
+        )?));
+        if cap {
+            b.capacitor(input, GROUND, 10e-15);
+        }
+        let cfg = Config {
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            osdi_workers,
+            ..config(Method::BackwardEuler)
+        };
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        assert!(sim.peak_soa(src, GROUND, 0.)?.time_resolved);
+        let mark = sim.snapshot()?;
+        let peak = sim.peak_soa(src, GROUND, 1e-9)?;
+        assert_eq!(peak.time_resolved, cap || dc, "{peak:?}");
+        if cap {
+            // The original mesh sees only the ramp current and the 1 MΩ load.
+            assert!((peak.value + 11e-6).abs() < 1e-14, "{peak:?}");
+        } else {
+            assert!((peak.value + 2.5e-3).abs() < 1e-11, "{peak:?}");
+        }
+        let hash = sim.trajectory_hash;
+        sim.restore(&mark)?;
+        sim.advance(1e-9)?;
+        assert_eq!(sim.trajectory_hash, hash);
+        Ok((bits(peak), hash))
+    };
+    for width in [0.2, 0.01] {
+        for (cap, dc) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(run(width, cap, dc, 1)?, run(width, cap, dc, 20)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn soa_diode_clamp_resolves_the_drive_peak_between_samples() -> Result<()> {
     let run = |workers| -> Result<_> {
         let mut b = CircuitBuilder::new();
@@ -313,7 +367,7 @@ fn soa_diode_clamp_resolves_the_drive_peak_between_samples() -> Result<()> {
         let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
         let mark = sim.snapshot()?;
         let peak = sim.peak_soa(src, GROUND, 1e-6)?;
-        assert!(peak.time_resolved && peak.value.abs() > 2e-3, "{peak:?}");
+        assert!(!peak.time_resolved && peak.value.abs() > 2e-3, "{peak:?}");
         assert!((peak.value + current).abs() < 1e-12, "{peak:?}");
         assert!((peak.time - 250e-9).abs() < 1e-15, "{peak:?}");
         let hash = sim.trajectory_hash;

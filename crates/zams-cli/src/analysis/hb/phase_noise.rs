@@ -202,7 +202,7 @@ fn sensitivity_fields(
     list.split(',')
         .map(|source| {
             let label = source.trim().to_ascii_lowercase();
-            let name = deck.name(&label);
+            let name = deck.element_name(&label)?;
             let gain = adjoint
                 .source_sensitivities
                 .get(name)

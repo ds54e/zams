@@ -265,6 +265,81 @@ fn bound_nested_current_reads_outputs_and_stamps_negative_inputs() {
 }
 
 #[test]
+fn kind_changes_reset_only_the_affected_instance_and_named_branch() {
+    let src = "module leaf(inout electrical p,n);
+        branch (p,n) drive, load;
+        analog begin
+            I(drive) <+ white_noise(1) + ddt(V(p,n));
+            I(load) <+ 2;
+            V(drive) <+ 3;
+            I(p,n) <+ 4;
+            V(n,p) <+ 5;
+        end
+        analog begin
+            I(drive) <+ 6;
+            I(n,p) <+ 7;
+            I(p,n) <+ 8;
+        end
+        endmodule
+        module top(inout electrical a,b);
+            leaf x(a,b);
+            leaf y(b,a);
+            analog V(a,b) <+ 9;
+        endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    assert!(ir.noise_rows().is_empty());
+    assert!(!ir.capabilities().contains(Capabilities::DDT));
+    let values = ir.evaluate(&[1., 2.]).unwrap();
+    let rows: Vec<_> = ir
+        .contributions()
+        .iter()
+        .zip(values.branches)
+        .map(|(r, v)| (r.kind, r.positive, v.f))
+        .collect();
+    use AccessKind::{Current, Voltage};
+    assert_eq!(
+        rows,
+        [
+            (Voltage, Some(0), 9.),
+            (Current, Some(0), 2.),
+            (Current, Some(0), 6.),
+            (Current, Some(1), 7.),
+            (Current, Some(0), 8.),
+            (Current, Some(1), 2.),
+            (Current, Some(1), 6.),
+            (Current, Some(0), 7.),
+            (Current, Some(1), 8.),
+        ]
+    );
+}
+
+#[test]
+fn source_kind_is_resolved_before_voltage_and_origin_pole_checks() {
+    let ir = bind(compile(
+        "if (V(b)) V(a) <+ 1;
+         I(a) <+ laplace_nd(V(a), {1}, {0,1});",
+    ));
+    ir.validate_current_law().unwrap();
+    assert_eq!(ir.nodes().len(), 4);
+    assert_eq!(ir.contributions().len(), 2);
+    let ir = bind(compile(
+        "V(a) <+ 1; I(a) <+ 2; V(a) <+ 3; V(a) <+ 4;
+         I(b) <+ laplace_nd(V(a), {1}, {1});",
+    ));
+    let values = ir.evaluate(&[7., 0., 0., 0., 1.]).unwrap();
+    let mut kvl = 0.;
+    for (row, value) in ir.contributions().iter().zip(values.branches) {
+        if row.positive == Some(4) {
+            kvl += value.f;
+        }
+        if row.negative == Some(4) {
+            kvl -= value.f;
+        }
+    }
+    assert_eq!(kvl, 0.);
+}
+
+#[test]
 fn parallel_named_branches_keep_independent_voltage_constraints() {
     let circuit = |laws: &str| {
         let src = format!(
@@ -497,42 +572,49 @@ fn constant_guards_allocate_only_selected_voltage_branches() {
         (0, "if (!en && sqrt(4)==2) V(out) <+ 1;", true),
         (0, "if (en) V(unused) <+ limexp(V(unused));", false),
     ] {
-        let src = format!(
-            "module m(inout electrical out,inp,unused);
+        for filter in ["out", "sink"] {
+            let src = format!(
+                "module m(inout electrical out,inp,unused);
             parameter integer en={en};
+            branch (out) sink;
             analog begin
-                I(out) <+ laplace_nd(V(inp), {{500u}}, {{1,1}});
+                I({filter}) <+ laplace_nd(V(inp), {{500u}}, {{1,1}});
                 {statement}
             end endmodule"
-        );
-        let ir = compile_typed_vams(&src, &Default::default()).unwrap();
-        assert_eq!(ir.nodes(), ["out", "inp"]);
-        assert_eq!(
-            ir.capabilities().bits(),
-            Capabilities::LAPLACE | Capabilities::CHECKPOINT
-        );
-        let (ir, nodes) = ir.bind_laplace_sites(vec![(); 2], |_| Ok(())).unwrap();
-        ir.validate_current_law().unwrap();
-        assert_eq!(nodes.len(), 4 + usize::from(enabled), "{statement}");
-        // At DC, 1 V in gives a 500 uA sink. The 1 kOhm pull-up
-        // balances that current at 0.5 V unless the buffer drives 1 V.
-        let x = [0.5, 1., 1., 500e-6, 0.25];
-        let values = ir.evaluate(&x[..nodes.len()]).unwrap();
-        let mut residual = vec![0.; nodes.len()];
-        for (row, value) in ir.contributions().iter().zip(values.branches) {
-            if let Some(i) = row.positive {
-                residual[i] += value.f;
+            );
+            let ir = compile_typed_vams(&src, &Default::default()).unwrap();
+            assert_eq!(ir.nodes(), ["out", "inp"]);
+            assert_eq!(
+                ir.capabilities().bits(),
+                Capabilities::LAPLACE | Capabilities::CHECKPOINT
+            );
+            let (ir, nodes) = ir.bind_laplace_sites(vec![(); 2], |_| Ok(())).unwrap();
+            ir.validate_current_law().unwrap();
+            assert_eq!(nodes.len(), 4 + usize::from(enabled), "{statement}");
+            // At DC, 1 V in gives a 500 uA sink. The 1 kOhm pull-up
+            // balances that current at 0.5 V unless the buffer drives 1 V.
+            let x = [0.5, 1., 1., 500e-6, 0.25];
+            let values = ir.evaluate(&x[..nodes.len()]).unwrap();
+            let mut residual = vec![0.; nodes.len()];
+            for (row, value) in ir.contributions().iter().zip(values.branches) {
+                if let Some(i) = row.positive {
+                    residual[i] += value.f;
+                }
+                if let Some(i) = row.negative {
+                    residual[i] -= value.f;
+                }
             }
-            if let Some(i) = row.negative {
-                residual[i] -= value.f;
+            residual[0] += (x[0] - x[1]) / 1000.;
+            residual[2] += x[2]; // Solver's launch diagonal.
+            if enabled && filter == "out" {
+                // The voltage drive supersedes the implicit current sink. Only
+                // the branch current and external pull-up remain in output KCL.
+                assert_eq!(residual, [0.2495, 0., 0., 0., -0.5]);
+            } else if enabled {
+                assert_eq!(residual, [0.25, 0., 0., 0., -0.5]);
+            } else {
+                assert_eq!(residual, [0.; 4]);
             }
-        }
-        residual[0] += (x[0] - x[1]) / 1000.;
-        residual[2] += x[2]; // Solver's launch diagonal.
-        if enabled {
-            assert_eq!(residual, [0.25, 0., 0., 0., -0.5]);
-        } else {
-            assert_eq!(residual, [0.; 4]);
         }
     }
 }

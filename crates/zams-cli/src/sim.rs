@@ -53,9 +53,9 @@ With .option savecurrents, omitting --probe selects all available named branch c
   --openvaf-bin FILE   Select the compiler when compiling --vams
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
-  --tral on|off        Enable transient device latency (default on)
   --threads N          Analog solver worker budget, 1..20 (default 1)
   --profile            Report initialization and transient stage times and trajectory hash on stderr
+                       plus a startup_timings= JSON record in nanoseconds per run.
   --phase-counters     Include transient phase_counters per run in JSON, or on stderr without
                        --json-out. Counts OSDI Newton iterations, cached sparse LU factors and refactors,
                        last-step fill-in (extra factor nonzeros) and LTE rejections.
@@ -64,7 +64,37 @@ With .option savecurrents, omitting --probe selects all available named branch c
   --verify-ngspice     Compare every emitted sample with ngspice
   --atol VALUE         Absolute verification tolerance (default 2e-3 V or 1e-9 A)
   --rtol VALUE         Relative verification tolerance (default 1e-3)
-Native model paths in the deck and on the command line must point to trusted libraries.";
+Native model paths in the deck and on the command line must point to trusted libraries.
+
+Transient solver options (omit on|off to enable a switch)
+  --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
+  --step-ladder [on|off]   Round adaptive steps to eight levels per octave (default off)
+  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1)
+  --tral [on|off]          Enable transient device latency (default on where supported)
+  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)";
+
+/// Per-run wall times are separate from deterministic solver counters.
+#[derive(Default)]
+struct StartupTimings {
+    parse: Duration,
+    osdi_load: Duration,
+    qualify: Duration,
+    build: Duration,
+    solve: Duration,
+}
+
+impl StartupTimings {
+    fn json(&self) -> String {
+        format!(
+            r#"{{"parse_ns":{},"osdi_load_ns":{},"qualify_ns":{},"build_ns":{},"solve_ns":{}}}"#,
+            self.parse.as_nanos(),
+            self.osdi_load.as_nanos(),
+            self.qualify.as_nanos(),
+            self.build.as_nanos(),
+            self.solve.as_nanos(),
+        )
+    }
+}
 
 /// Capture the baseline after initialization or restart. Solver workspace
 /// counters are cumulative, while the linear metrics describe just one step.
@@ -130,7 +160,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--openvaf-bin",
             "--osdi-dir",
             "--errpreset",
+            "--condense",
+            "--step-ladder",
+            "--chord-depth",
             "--tral",
+            "--tral-certify",
             "--threads",
             "--profile",
             "--phase-counters",
@@ -183,22 +217,46 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let json = flags.get("--json-out").map(String::as_str);
     let mut result =
         io::BufWriter::with_capacity(crate::wave::WRITE_BUFFER_BYTES, crate::result_output()?);
-    let load_start = flags.contains_key("--profile").then(Instant::now);
+    let profile = flags.contains_key("--profile");
+    let load_start = profile.then(Instant::now);
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
     let plan = DeckPlan::new(&cards, &flags, parasitics)?;
-    let supports = |bit| {
-        plan.typed_ir()
-            .is_none_or(|ir| ir.capabilities().contains(bit))
-    };
-    let tral = match flags.get("--tral").map(String::as_str) {
-        Some("on") if !supports(Capabilities::TRAL) => {
-            return Err("--tral on requires typed device TRAL support".into())
+    let mut shared_parse = load_start.map(|start| start.elapsed());
+    let mode = |flag: &str, default: bool| -> Result<bool> {
+        match flags.get(flag).map(String::as_str) {
+            None => Ok(default),
+            Some("" | "on") => Ok(true),
+            Some("off") => Ok(false),
+            Some(value) => Err(format!("{flag} requires on or off, got {value:?}").into()),
         }
-        Some("on") => Some(TralConfig::default()),
-        Some("off") => None,
-        None => supports(Capabilities::TRAL).then(TralConfig::default),
-        Some(value) => return Err(format!("--tral requires on or off, got {value:?}").into()),
     };
+    let condense = mode("--condense", false)?;
+    let step_ladder = mode("--step-ladder", false)?;
+    let chord_depth = flags
+        .get("--chord-depth")
+        .map(|s| {
+            crate::integer::<usize>(s)
+                .ok()
+                .filter(|n| (1..=4).contains(n))
+                .map(|n| n as u8)
+                .ok_or("--chord-depth requires an integer from 1 through 4")
+        })
+        .transpose()?;
+    let supports_tral = plan
+        .typed_ir()
+        .is_none_or(|ir| ir.capabilities().contains(Capabilities::TRAL));
+    let tral_enabled = mode("--tral", supports_tral)?;
+    let certify = mode("--tral-certify", false)?;
+    if tral_enabled && !supports_tral {
+        return Err("--tral on requires typed device TRAL support".into());
+    }
+    if certify && !tral_enabled {
+        return Err("--tral-certify requires --tral on".into());
+    }
+    let tral = tral_enabled.then_some(TralConfig {
+        certify,
+        ..TralConfig::default()
+    });
     if plan
         .typed_ir()
         .is_some_and(|ir| !zams_cli::vams::TypedDevice::supports_checkpoint(ir))
@@ -227,8 +285,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Some("accepted") => true,
         _ => return Err("--wave-grid requires print or accepted".into()),
     };
-    let mut labels = axes.clone();
-    labels.push("time_s".into());
+    let mut labels = waveform_labels(&axes);
     let mut outputs = cards.inputs.clone();
     if let Some(path) = flags.get("--restart") {
         outputs.insert(fs::canonicalize(path)?);
@@ -274,14 +331,32 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         (json != Some("-") && destination.is_none()).then(|| TransientCsv::new(&mut result));
     let mut coordinate_json = String::new();
     let mut reports = Vec::new();
-    let cache = crate::deck::ModelCache::default();
+    let mut condense_notice_emitted = false;
     for point in 0..plan.template.point_count() {
-        let deck = plan.point(point, &cache)?;
+        let mut timings = StartupTimings::default();
+        let point_start = profile.then(Instant::now);
+        let deck = plan.point(point, &plan.models)?;
+        if let Some(start) = point_start {
+            // Charge shared input and plan work only to the first sweep point.
+            timings.osdi_load = deck.osdi_load;
+            timings.parse = shared_parse.take().unwrap_or_default()
+                + start.elapsed().saturating_sub(deck.osdi_load);
+        }
         if let Some(p) = destinations.iter().find(|p| deck.inputs.contains(*p)) {
             return Err(format!("output would overwrite input {}", p.display()).into());
         }
         let mut drives = std::collections::BTreeMap::new();
-        let circuit = deck.circuit_with_drives(&mut drives)?;
+        // Stamping sets up and qualifies model instances before the final build.
+        let qualify_start = profile.then(Instant::now);
+        let builder = deck.builder_with_drives(&mut drives)?;
+        if let Some(start) = qualify_start {
+            timings.qualify = start.elapsed();
+        }
+        let build_start = profile.then(Instant::now);
+        let circuit = deck.finish_circuit(builder)?;
+        if let Some(start) = build_start {
+            timings.build = start.elapsed();
+        }
         let nodes = if explicit_probes {
             probes
                 .iter()
@@ -311,7 +386,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             if format == "xwf2" && explicit_probes {
                 for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
                     if let Probe::Current(name) = probe {
-                        *label = format!("i({})", deck.display_name(deck.element_name(name)?));
+                        *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
                     }
                 }
             }
@@ -337,7 +412,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             eprintln!("sweep {point} {{{coordinate_json}}}");
         }
         if probes.is_empty()
-            && ((!cards.has_control_output
+            && ((!plan.template.has_control_output()
                 && !deck.measures.iter().any(|m| m.analysis == "tran")
                 && deck.four.is_empty()
                 && checkpoint.is_none()
@@ -376,16 +451,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if let Some(preset) = flags.get("--errpreset") {
             config.errpreset = preset.parse()?;
         }
+        config.condense = condense;
+        config.step_ladder = step_ladder;
+        if let Some(depth) = chord_depth {
+            config.chord_depth = depth;
+        }
         config.tral = tral;
         config.osdi_workers = workers;
         let resistances = deck.resistances(&circuit)?;
-        let profile = flags.contains_key("--profile");
         if point == 0 {
             if let Some(start) = load_start {
                 eprintln!("profile deck_s={:.9}", start.elapsed().as_secs_f64());
             }
         }
-        let ((mut sim, saved), _) = timed(profile, "initialization", || {
+        let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
             if let Some(path) = flags.get("--restart") {
                 let (sim, context) = deck.restart(circuit, config, Path::new(path))?;
                 Ok((sim, Some(context)))
@@ -393,6 +472,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 Ok((start_transient(&deck, circuit, config, &resistances)?, None))
             }
         })?;
+        // Initialization can disable TRAL for an individual sweep point.
+        let tral_enabled = sim.config.tral.is_some();
+        if certify && !tral_enabled {
+            return Err("--tral-certify on requires TRAL, which is disabled for circuits with delay history".into());
+        }
+        if condense && tral_enabled && !condense_notice_emitted {
+            eprintln!("With --condense on, private OSDI row condensation is inactive while TRAL is enabled (passive condensation remains active)");
+            condense_notice_emitted = true;
+        }
         let mut measurements = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
         if let Some(saved) = saved {
             if sim.time > stop {
@@ -418,10 +506,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         pending.save(&sim, &measurements)?;
         let run_reference =
             |sim: &Simulator, lines: &[zams_solve::SpiceLine], times: &[(f64, bool)]| {
+                let hierarchy = crate::front::ReferenceHierarchy::new(lines)?;
                 let expressions = probes
                     .iter()
                     .zip(&nodes)
-                    .map(|(p, &n)| p.ngspice_expression(&deck, n))
+                    .map(|(p, &n)| p.ngspice_expression(&deck, n, &hierarchy))
                     .collect::<Result<Vec<_>>>()?;
                 ng_waveform(
                     &deck,
@@ -525,34 +614,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
         let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
-        // Sample the solver's accepted trajectory without forcing a Newton step at
-        // each print time (which can fall just before a source breakpoint).
-        // Equivalent decimal and computed print intervals can differ by an
-        // ulp. Use the closing cell's value consistently, including on replay.
-        let print_time = |index: u64, sim: &Simulator| {
-            let time = sim
-                .config
-                .noise_sample_time(deck.tran_start + dt * index as f64);
-            // A decimal TD and the product index * dt can round to adjacent
-            // floats. Select the edge before deciding which step owns the row.
-            let i = jumps.partition_point(|&td| td < time);
-            if let Some(&td) = jumps.get(i).filter(|&&td| td <= time.next_up()) {
-                td
-            } else if i > 0 && jumps[i - 1] == time.next_down() {
-                jumps[i - 1]
-            } else {
-                time
-            }
+        let grid = PrintGrid {
+            start: deck.tran_start,
+            dt,
+            stop,
         };
+        let print_time = |index, sim: &Simulator| grid.time(index, &sim.config, &jumps);
         // A rounded tstop just past a cell boundary can leave a one-ulp
         // final step. Keep the requested label and sample the closing cell.
-        let print_stop = sim.config.noise_sample_time(stop).min(stop);
+        let print_stop = grid.end(&sim.config);
         if !accepted_grid && sim.time == print_stop && print_stop < stop {
             endpoint(&mut row, stop, &sim.x);
             emit(&row, false)?;
             last_sample = Some(stop);
         }
-        let mut index = u64::from(deck.tran_start == 0.);
+        let mut index = grid.first_index();
         if !accepted_grid && sim.time > 0. && sim.time >= print_time(index, &sim) {
             // Locate the first unprinted point with the same multiply/add as the
             // uninterrupted writer, including when the endpoint is exactly on-grid.
@@ -610,12 +686,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                             .iter()
                             .any(|&n| voltage(&step.last, n) != voltage(&sim.x, n));
                     while last_sample != Some(stop) {
-                        let sample = print_time(index, sim);
-                        let (time, label) = if stop - sample <= 8. * f64::EPSILON * stop {
-                            (print_stop, stop)
-                        } else {
-                            (sample, sample)
-                        };
+                        let (time, label) = grid.sample(index, &sim.config, &jumps);
                         if record_jump && time >= step.end {
                             endpoint(&mut row, step.end, &step.last);
                             emit(&row, true)?;
@@ -658,17 +729,23 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 },
             )
         })?;
-        let mut counters = String::new();
+        let mut diagnostics = String::new();
         if let Some((init, accepted, rejected)) = initial_counts {
             let counts = init.counts(&sim);
             if export_counters {
                 if json.is_some() {
-                    write!(counters, r#","phase_counters":{}"#, counts.json())?;
+                    write!(diagnostics, r#","phase_counters":{}"#, counts.json())?;
                 } else {
                     eprintln!("phase_counters={}", counts.stderr_json());
                 }
             }
             if let Some(elapsed) = transient {
+                timings.solve = initialization.unwrap_or_default() + elapsed;
+                let record = timings.json();
+                eprintln!("startup_timings={record}");
+                if json.is_some() {
+                    write!(diagnostics, r#","startup_timings":{record}"#)?;
+                }
                 let stats = sim.circuit.newton_timing();
                 eprintln!(
                     "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
@@ -705,7 +782,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         }
         let stats = sim.tral_stats();
-        let tral_enabled = sim.config.tral.is_some();
         let latent_hits = stats.latent_hits;
         let active_evals = stats.active_evals;
         let mut results = Vec::new();
@@ -768,7 +844,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 ""
             };
             reports.push(format!(
-                "{{{schema}\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{counters}{measures}{four}}}"
+                "{{{schema}\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{diagnostics}{measures}{four}}}"
             ));
         }
         eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
@@ -802,6 +878,28 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Only the waveform header needs aliases. Coordinate lookup and JSON use
+// the original axis names, even when an axis is named like the sample clock.
+fn waveform_labels(axes: &[String]) -> Vec<String> {
+    let mut labels = axes.to_vec();
+    if axes.iter().any(|axis| axis.eq_ignore_ascii_case("time_s")) {
+        let mut reserved: std::collections::BTreeSet<_> =
+            axes.iter().map(|axis| axis.to_ascii_lowercase()).collect();
+        for label in &mut labels {
+            if label.eq_ignore_ascii_case("time_s") {
+                *label = "sweep_time_s".into();
+                let mut suffix = 2;
+                while !reserved.insert(label.clone()) {
+                    *label = format!("sweep_time_s_{suffix}");
+                    suffix += 1;
+                }
+            }
+        }
+    }
+    labels.push("time_s".into());
+    labels
 }
 
 struct TransientCsv<W> {
@@ -1017,6 +1115,46 @@ fn verify_endpoint(last_sample: Option<f64>, stop: f64) -> Result<f64> {
     }
 }
 
+// Both the dense writer and the reference breakpoints must use the same
+// multiply/add, edge snapping and final partial interval.
+struct PrintGrid {
+    start: f64,
+    dt: f64,
+    stop: f64,
+}
+
+impl PrintGrid {
+    fn first_index(&self) -> u64 {
+        u64::from(self.start == 0.)
+    }
+
+    fn end(&self, config: &zams_solve::Config) -> f64 {
+        config.noise_sample_time(self.stop).min(self.stop)
+    }
+
+    fn time(&self, index: u64, config: &zams_solve::Config, jumps: &[f64]) -> f64 {
+        let time = config.noise_sample_time(self.start + self.dt * index as f64);
+        // A decimal TD and index * dt can round to adjacent floats.
+        let i = jumps.partition_point(|&td| td < time);
+        if let Some(&td) = jumps.get(i).filter(|&&td| td <= time.next_up()) {
+            td
+        } else if i > 0 && jumps[i - 1] == time.next_down() {
+            jumps[i - 1]
+        } else {
+            time
+        }
+    }
+
+    fn sample(&self, index: u64, config: &zams_solve::Config, jumps: &[f64]) -> (f64, f64) {
+        let time = self.time(index, config, jumps);
+        if self.stop - time <= 8. * f64::EPSILON * self.stop {
+            (self.end(config), self.stop)
+        } else {
+            (time, time)
+        }
+    }
+}
+
 fn ng_waveform(
     deck: &crate::deck::LoadedDeck,
     sim: &Simulator,
@@ -1054,9 +1192,10 @@ fn ng_waveform(
             continue;
         }
         if matches!(cmd.as_str(), ".option" | ".options") {
-            // The selected point supplies one global operating temperature,
-            // including overrides from .step, .temp and nested options.
-            let (selected, rest) = crate::front::take_options(args, &["method", "maxord", "temp"])?;
+            // Emit the selected point's global temperatures once. Local
+            // nominal temperatures are already on the specialized models.
+            let (selected, rest) =
+                crate::front::take_options(args, &["method", "maxord", "temp", "tnom"])?;
             if !selected.is_empty() {
                 if !rest.is_empty() {
                     writeln!(body, "{cmd} {rest}")?;
@@ -1083,6 +1222,9 @@ fn ng_waveform(
     if let Some(temp) = deck.options.get("temp") {
         writeln!(body, ".temp {temp}")?;
     }
+    if let Some(tnom) = deck.options.get("tnom") {
+        writeln!(body, ".options tnom={}", crate::expr::scalar(tnom)?)?;
+    }
     if let Some(rc) = &deck.parasitics {
         let mut file = io::BufWriter::new(fs::File::create(scratch.0.join("parasitics.inc"))?);
         rc.write_spice(&mut file)?;
@@ -1093,6 +1235,16 @@ fn ng_waveform(
     // Include the effective .meas and .four limits as well as explicit TMAX.
     let mut config = sim.config.clone();
     let mut jumps = crate::measure::modulation_jumps(deck)?;
+    // The DC solution still contains .ic clamps. Request a solved first
+    // print sample after release instead of interpolating across startup.
+    let release = (!deck.uic && !deck.ic.is_empty()).then(|| {
+        let grid = PrintGrid {
+            start: deck.tran_start,
+            dt,
+            stop,
+        };
+        grid.sample(grid.first_index(), &config, &jumps).0
+    });
     // Switches and line arrivals are known only after the accepted run.
     jumps.extend(
         accepted
@@ -1124,7 +1276,7 @@ fn ng_waveform(
         .iter()
         .flat_map(|&(l, _, r)| [l, r])
         .collect::<Vec<_>>();
-    for &(time, _) in accepted {
+    for time in accepted.iter().map(|&(t, _)| t).chain(release) {
         let i = edges.partition_point(|&(_, _, right)| right < time);
         if time > 0. && time < stop && edges.get(i).is_none_or(|&(left, _, _)| time < left) {
             breaks.push(time);
@@ -1148,7 +1300,9 @@ fn ng_waveform(
                 "{name} 0 0 PWL(0 0 {dt:e} 0) r=0 td={:e}",
                 deck.tran_start
             )?;
-        } else {
+            name.push('_');
+        }
+        if !breaks.is_empty() {
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
             write!(body, "{name} 0 0 PWL(0 0")?;
@@ -1265,6 +1419,36 @@ impl<R: BufRead> Reference<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_timings_preserve_integer_nanoseconds() {
+        let timings = StartupTimings {
+            parse: Duration::from_nanos(1),
+            osdi_load: Duration::ZERO,
+            qualify: Duration::from_micros(2),
+            build: Duration::from_nanos(3),
+            solve: Duration::from_nanos((1 << 53) + 1),
+        };
+        assert_eq!(
+            timings.json(),
+            r#"{"parse_ns":1,"osdi_load_ns":0,"qualify_ns":2000,"build_ns":3,"solve_ns":9007199254740993}"#
+        );
+    }
+
+    #[test]
+    fn sweep_time_labels_reserve_later_axes_and_keep_sample_time_unique() {
+        assert_eq!(
+            waveform_labels(&["time_s".into()]),
+            ["sweep_time_s", "time_s"]
+        );
+        let axes = ["time_s", "sweep_time_s_2", "sweep_time_s"].map(String::from);
+        let labels = waveform_labels(&axes);
+        assert_eq!(axes[0], "time_s");
+        assert_eq!(
+            labels,
+            ["sweep_time_s_3", "sweep_time_s_2", "sweep_time_s", "time_s"]
+        );
+    }
 
     #[test]
     fn transient_csv_bytes() -> io::Result<()> {

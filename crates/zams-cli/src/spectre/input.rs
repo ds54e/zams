@@ -190,6 +190,63 @@ pub(super) struct Flat {
     pub conditions: super::structural::Conditions,
 }
 
+impl Flat {
+    pub(super) fn control_runs(&self, wanted: Option<&str>) -> Vec<crate::cards::ControlRun> {
+        if wanted != Some("tran") {
+            return Vec::new();
+        }
+        crate::cards::take_control_runs(
+            self.control_blocks
+                .iter()
+                .cloned()
+                .flatten()
+                .map(|i| (i, self.lines[i].text.as_str())),
+        )
+    }
+
+    pub(super) fn select_control(
+        &mut self,
+        runs: &[crate::cards::ControlRun],
+        ordinal: usize,
+    ) -> Result<()> {
+        if runs.is_empty() && ordinal == 0 {
+            self.lines.retain(|l| l.text != crate::cards::RUN);
+        } else if ordinal < runs.len() {
+            let mut keep = crate::cards::control_mask(
+                self.lines.iter().map(|l| l.text.as_str()),
+                runs,
+                ordinal,
+            )
+            .into_iter();
+            self.lines.retain(|_| keep.next().unwrap());
+        } else {
+            return Err("structural condition changes the control schedule".into());
+        }
+        Ok(())
+    }
+}
+
+// Zero or one run has already been selected in place. Multiple runs
+// still refer to indices in the unfiltered input.
+pub(super) fn plots(
+    mut lines: Vec<Line>,
+    runs: &[crate::cards::ControlRun],
+) -> impl Iterator<Item = (Option<usize>, Vec<Line>)> + '_ {
+    (0..runs.len().max(1)).map(move |ordinal| {
+        if runs.len() <= 1 {
+            return (None, std::mem::take(&mut lines));
+        }
+        let keep = crate::cards::control_mask(lines.iter().map(|l| l.text.as_str()), runs, ordinal);
+        let selected = lines
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| *keep)
+            .map(|(line, _)| line.clone())
+            .collect();
+        (Some(ordinal), selected)
+    })
+}
+
 // Keep one entry per physical line, including blanks, for source locations.
 // SPICE comment rules depend on the preceding card, so retain the raw text
 // alongside the end of the uncommented Spectre prefix.

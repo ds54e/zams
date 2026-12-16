@@ -53,6 +53,7 @@ fn leeson_rlc_and_ranked_period_variance() {
             assert!((number(4).powi(2) * number(2) / number(3) - 1.).abs() < 1e-12);
             assert_eq!((row[5], row[6]), (rank, device));
             assert!((number(7) / number(4).powi(2) - fraction).abs() < 1e-6);
+            assert_eq!(number(9).to_bits(), 0.0_f64.to_bits());
         }
     }
     assert_eq!(lines.next(), None);
@@ -95,7 +96,7 @@ fn zero_diffusion_has_zero_jitter_and_no_ranked_devices() {
     assert_eq!(row[4].parse::<f64>().unwrap(), 0.);
     assert_eq!(&row[5..8], &["", "", ""]);
     assert_eq!(row[8].parse::<f64>().unwrap(), 1.);
-    assert_eq!(row[9].parse::<f64>().unwrap(), 0.);
+    assert_eq!(row[9].parse::<f64>().unwrap().to_bits(), 0.0_f64.to_bits());
 }
 
 #[test]

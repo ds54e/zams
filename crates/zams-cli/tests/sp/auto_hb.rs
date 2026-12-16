@@ -122,6 +122,28 @@ fn psp103_ngspice47_shooting_and_floquet() {
 }
 
 #[test]
+fn van_der_pol_cross_check_ignores_unresolved_harmonics() {
+    // v'' + 0.1 (v² - 1) v' + v = 0. Harmonic 15 is below shooting resolution.
+    let bench = Bench::new();
+    for k in [15, 17, 21] {
+        let deck = format!(
+            "Van der Pol
+C1 x 0 1
+L1 x 0 1
+B1 x 0 I=-0.1*v(x)+0.03333333333333333*v(x)*v(x)*v(x)
+.hb auto 0.16 {k} v(x)"
+        );
+        let out = bench.analysis("hb", "vdp.sp", &deck, &["--cross-check"]);
+        let diagnostics = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            diagnostics.contains("max_harmonic_error_db="),
+            "K={k}: {diagnostics}"
+        );
+        assert_eq!(success(out).lines().skip(1).count(), k + 1);
+    }
+}
+
+#[test]
 fn cross_check_rejects_an_unstable_transverse_mode() {
     // Unit-radius Stuart–Landau orbit in x,y. The decoupled z equation has
     // multiplier exp(0.1*T), invisible in the probe's Fourier spectrum.

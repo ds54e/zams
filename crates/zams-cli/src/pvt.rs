@@ -187,9 +187,12 @@ fn check_output_paths(analysis: &str, args: &[String], corners: &[(String, Strin
         }
         // Inspect the same sweeps as the child. Other Spectre analyses
         // can have independent axes in the same corner file.
-        let selected = (analysis == "sim").then_some("tran");
-        let cards =
-            crate::cards::Cards::load_with_line_meters(Path::new(file), false, selected, false)?;
+        let cards = crate::cards::Cards::load_with_line_meters(
+            Path::new(file),
+            false,
+            Some("tran"),
+            false,
+        )?;
         inputs.extend(cards.inputs.iter().cloned());
         // Spectre keeps embedded SPICE cards in its templates, outside cards.lines.
         if cards.has_deferred_cards() || !cards.spectre.is_empty() {

@@ -1,5 +1,5 @@
 //! Bind and validate independent sources and their AC and transient clauses.
-use super::{comma_fields, located_at, split, tokens, Block, DrawKey, Env, Expr, Result, Scope};
+use super::{comma_fields, located_at, split, Block, DrawKey, Env, Expr, Result, Scope};
 use std::collections::BTreeMap;
 use zams_solve::{AnalyticWaveform, SpiceDeck};
 
@@ -106,37 +106,53 @@ fn check_waveform(wave: &str, params: &[String], step: f64, stop: f64) -> Result
 
 // SIN and EXP also name unary functions. Check the source fields before
 // trying a scalar parse, which would read SIN(0 -1) as subtraction.
-pub(super) fn positional_waveform(rhs: &str) -> Result<bool> {
-    let Some((name, _)) = rhs.split_once('(') else {
-        return Ok(false);
+fn positional_waveform(fields: &[&str], i: usize) -> bool {
+    let word = fields[i];
+    let (name, call) = match word.find('(') {
+        Some(start) => (&word[..start], Some(&word[start..])),
+        None => (word, None),
     };
-    if !["sin", "exp"]
-        .iter()
-        .any(|k| name.trim_end().eq_ignore_ascii_case(k))
+    if !is_waveform(name) {
+        return false;
+    }
+    if !name.eq_ignore_ascii_case("sin") && !name.eq_ignore_ascii_case("exp") {
+        return true;
+    }
+    // A function immediately after DC is its operand. A parenthesized
+    // waveform must end at a clause boundary, not in a scalar sum.
+    if let Some(prev) = fields[..i].last() {
+        if prev.eq_ignore_ascii_case("dc")
+            || prev.ends_with(['+', '-', '*', '/', '^', '?', ':', '<', '>', '=', '&', '|'])
+        {
+            return false;
+        }
+    }
+    let (call, end) = match call {
+        Some(call) => (call, i + 1),
+        None => match fields.get(i + 1) {
+            Some(args) if args.starts_with('(') => (*args, i + 2),
+            _ => return true,
+        },
+    };
+    if fields
+        .get(end)
+        .is_some_and(|s| !s.eq_ignore_ascii_case("ac") && !s.eq_ignore_ascii_case("dc"))
     {
-        return Ok(false);
+        return false;
     }
-    // Isolate the argument list from any following AC or DC clause.
-    let fields = tokens(&rhs[name.len()..])?;
-    if fields.get(1).is_some_and(|s| !s.eq_ignore_ascii_case("ac")) {
-        return Ok(false);
-    }
-    let Some(args) = fields[0]
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-    else {
-        return Ok(false);
+    let Some(args) = call.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
     };
     let Ok(params) = comma_fields(args) else {
         // The outer parentheses can belong to different calls in a sum.
-        return Ok(false);
+        return false;
     };
     // A standalone operator in sin(0 - 1) is not a positional argument.
     // Probe syntax without recording any draws against the source's key.
-    Ok(params.len() >= 2
+    params.len() >= 2
         && params
             .iter()
-            .all(|s| Expr::parse_with_seed(s, Some(DrawKey::default())).is_ok()))
+            .all(|s| Expr::parse_with_seed(s, Some(DrawKey::default())).is_ok())
 }
 
 fn voltage_literal(s: &str) -> Option<&str> {
@@ -212,6 +228,142 @@ fn take_pwl_options<'a>(name: &str, fields: &mut Vec<&'a str>) -> Result<Vec<&'a
     Ok(options)
 }
 
+// A parenthesized pin list occupies one grouped field. Keep the original
+// suffix for scalar evaluation, including commas inside function arguments.
+pub(super) fn prefix(args: &str) -> Result<([&str; 2], &str)> {
+    let fields = super::scan_fields(args, super::Fields::SourcePins)?;
+    let mut pins = fields
+        .iter()
+        .flat_map(|field| super::terminal_fields(field));
+    let (Some(p), Some(n), None) = (pins.next(), pins.next(), pins.next()) else {
+        return Err("expected two source terminals".into());
+    };
+    let last = fields.last().unwrap();
+    let end = last.as_ptr() as usize - args.as_ptr() as usize + last.len();
+    Ok((
+        [p, n],
+        args[end..].trim_start_matches(|c: char| c.is_whitespace() || c == ','),
+    ))
+}
+
+// Only top-level fields delimit clauses. In particular, expressions and
+// parenthesized waveform parameters can themselves contain the word AC.
+struct Clauses<'a> {
+    pins: [&'a str; 2],
+    dc: Vec<&'a str>,
+    transient: Vec<&'a str>,
+    ac: Vec<&'a str>,
+    pwl_options: Vec<&'a str>,
+    modifiers: Vec<&'a str>,
+}
+
+impl<'a> Clauses<'a> {
+    fn parse(name: &str, args: &'a str) -> Result<Self> {
+        let (pins, rhs) = prefix(args)?;
+        let mut components = comma_fields(rhs)?;
+        let pwl_options = take_pwl_options(name, &mut components)?;
+        // FILE= belongs to the PWL clause in mixed-language decks. Other
+        // top-level assignments start the trailing instance options.
+        let options = components
+            .windows(2)
+            .position(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("file"))
+            .unwrap_or(components.len());
+        let modifiers = components.split_off(options);
+        let mut wave = (0..components.len()).find(|&i| positional_waveform(&components, i));
+        let mut ac = Vec::new();
+        if let Some(i) = components
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case("ac"))
+        {
+            let end = (i + 1..components.len())
+                .find(|&j| wave == Some(j) || components[j].eq_ignore_ascii_case("dc"))
+                .unwrap_or(components.len());
+            ac.extend(components.drain(i..end));
+            if let Some(start) = &mut wave {
+                if *start >= end {
+                    *start -= end - i;
+                }
+            }
+        }
+        let (dc, transient) = match wave {
+            Some(0) => {
+                let end = components
+                    .iter()
+                    .position(|word| word.eq_ignore_ascii_case("dc"))
+                    .unwrap_or(components.len());
+                (components.split_off(end), components)
+            }
+            Some(start) => {
+                let transient = components.split_off(start);
+                (components, transient)
+            }
+            None => (components, Vec::new()),
+        };
+        Ok(Self {
+            pins,
+            dc,
+            transient,
+            ac,
+            pwl_options,
+            modifiers,
+        })
+    }
+}
+
+// Bind independent clauses in the active instance. AC and DC operands
+// have their own keys and must not shift the waveform's group indices.
+pub(super) fn scoped_waveform(text: &str, scope: &Scope, key: DrawKey) -> Result<Option<String>> {
+    let (name, args) = split(text);
+    let clauses = Clauses::parse(name, args)?;
+    if clauses.transient.is_empty() {
+        return Ok(None);
+    }
+    let ac = clauses.ac.get(1..).unwrap_or_default();
+    let literal_ac = ac.iter().all(|s| crate::expr::scalar(s).is_ok());
+    if clauses.dc.is_empty() && literal_ac {
+        return Ok(Some(scope.group_values(text, key)?));
+    }
+    let mut result = format!("{name} {}", clauses.pins.join(" "));
+    if !clauses.dc.is_empty() {
+        let bias = dc_value(name, &clauses.dc, scope, key)?;
+        result.push_str(&format!(" DC {bias:e}"));
+    }
+    let wave = clauses
+        .transient
+        .iter()
+        .chain(&clauses.pwl_options)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    result.push(' ');
+    result.push_str(&scope.group_values(&wave, key)?);
+    if !literal_ac {
+        let (mag, phase) = super::ac_values(ac, &scope.env, key)?;
+        result.push_str(&format!(" AC {mag:e} {phase:e}"));
+    } else if !clauses.ac.is_empty() {
+        result.push(' ');
+        result.push_str(&clauses.ac.join(" "));
+    }
+    if !clauses.modifiers.is_empty() {
+        result.push(' ');
+        result.push_str(&clauses.modifiers.join(" "));
+    }
+    Ok(Some(result))
+}
+
+fn dc_value(name: &str, fields: &[&str], scope: &Scope, key: DrawKey) -> Result<f64> {
+    let fields = match fields {
+        [dc, rest @ ..] if dc.eq_ignore_ascii_case("dc") => rest,
+        other => other,
+    };
+    let bias = match fields {
+        [] => return Err("missing DC source value".into()),
+        [v] if name.starts_with(['v', 'V']) => voltage_literal(v).unwrap_or(v).to_owned(),
+        _ => fields.join(" "),
+    };
+    scope.value(&bias, key)
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Sources {
     // Symbolic for decks lowered before grid expansion, numeric at a point.
@@ -259,6 +411,14 @@ pub(super) fn step_target(block: &Block<'_>, name: &str) -> StepTarget {
 
 impl Sources {
     pub(crate) fn new<'a>(lines: impl Iterator<Item = &'a str>, cards: &super::Cards) -> Self {
+        Self {
+            use_waveform: cards.use_waveform(),
+            sampled: cards.sampled_source.clone(),
+            ..Self::from_steps(lines)
+        }
+    }
+
+    pub(crate) fn from_steps<'a>(lines: impl Iterator<Item = &'a str>) -> Self {
         let mut steps = BTreeMap::new();
         for line in lines {
             let (cmd, args) = split(line);
@@ -271,8 +431,7 @@ impl Sources {
         }
         Self {
             steps,
-            use_waveform: cards.use_waveform(),
-            sampled: cards.sampled_source.clone(),
+            ..Self::default()
         }
     }
 
@@ -369,23 +528,11 @@ impl Sources {
                 return Ok(Some(scope.value(bias, key)?));
             }
         }
-        let fields = match fields {
-            [dc, rest @ ..] if dc.eq_ignore_ascii_case("dc") => rest,
-            [] => return Ok(None),
-            other => other,
-        };
         if fields.is_empty() {
-            return Err("missing DC source value".into());
-        }
-        let bias = match fields {
-            [v] if name.starts_with('v') => voltage_literal(v).unwrap_or(v).to_owned(),
-            _ => fields.join(" "),
-        };
-        if self.use_waveform {
-            Expr::parse(&bias)?;
             return Ok(None);
         }
-        Ok(Some(scope.value(&bias, key)?))
+        let bias = dc_value(name, fields, scope, key)?;
+        Ok((!self.use_waveform).then_some(bias))
     }
 
     pub(crate) fn samples(&self, path: &str, name: &str) -> bool {
@@ -404,74 +551,61 @@ impl Sources {
     }
 
     pub(crate) fn lower_sampled(&self, text: &str) -> Result<Option<String>> {
-        self.lower_source(text, false, true)
+        self.lower_source(text, None, true)
     }
 
     pub(crate) fn lower(&self, text: &str, top_level: bool) -> Result<Option<String>> {
+        let name = split(text).0;
+        let bias = (top_level && !self.steps.is_empty())
+            .then(|| self.steps.get(&name.to_ascii_lowercase()))
+            .flatten();
         self.lower_source(
             text,
-            top_level,
-            top_level && self.samples("", split(text).0),
+            bias.map(String::as_str),
+            top_level && self.samples("", name),
         )
     }
 
-    fn lower_source(&self, text: &str, top_level: bool, sampled: bool) -> Result<Option<String>> {
+    pub(crate) fn lower_swept_dc(
+        text: &str,
+        key: &str,
+        use_waveform: bool,
+    ) -> Result<Option<String>> {
+        Self {
+            use_waveform,
+            ..Self::default()
+        }
+        .lower_source(text, Some(&format!("{{{key}}}")), false)
+    }
+
+    fn lower_source(
+        &self,
+        text: &str,
+        bias: Option<&str>,
+        sampled: bool,
+    ) -> Result<Option<String>> {
         let (name, args) = split(text);
         if !name.starts_with(['v', 'V', 'i', 'I']) {
             return Ok(None);
         }
-        let bias = top_level
-            .then(|| self.steps.get(&name.to_ascii_lowercase()))
-            .flatten();
         let stepped = bias.is_some();
-        let fields = tokens(args)?;
-        let pins = if fields.first().is_some_and(|s| s.starts_with('(')) {
-            1
-        } else {
-            2
-        };
-        let Some(rhs) = fields.get(pins..) else {
-            return Ok(None);
-        };
-        let is_wave = |word: &str| is_waveform(word.split_once('(').map_or(word, |(k, _)| k));
-        let mut components = rhs.to_vec();
-        let pwl_options = take_pwl_options(name, &mut components)?;
-        // FILE= belongs to the PWL clause in mixed-language decks. Other
-        // top-level assignments start the trailing instance options.
-        let options = components
-            .windows(2)
-            .position(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("file"))
-            .unwrap_or(components.len());
-        let modifiers = components.split_off(options);
-        let mut ac = Vec::new();
-        if let Some(i) = components
-            .iter()
-            .position(|word| word.eq_ignore_ascii_case("ac"))
-        {
-            let end = components[i + 1..]
-                .iter()
-                .position(|word| is_wave(word) || word.eq_ignore_ascii_case("dc"))
-                .map_or(components.len(), |n| i + 1 + n);
-            ac.extend(components.drain(i..end));
-        }
-        let wave = components.iter().position(|word| is_wave(word));
+        let Clauses {
+            pins,
+            dc,
+            mut transient,
+            ac,
+            pwl_options,
+            modifiers,
+        } = Clauses::parse(name, args)?;
         let voltage_source = name.starts_with(['V', 'v']);
-        let normalized = wave
+        let normalized = transient
+            .first()
             .filter(|_| voltage_source)
-            .and_then(|i| voltage_waveform(components[i]));
-        if let (Some(i), Some(call)) = (wave, &normalized) {
-            components[i] = call;
+            .and_then(|call| voltage_waveform(call));
+        if let Some(call) = &normalized {
+            transient[0] = call;
         }
-        let (dc, transient) = match wave {
-            Some(0) => {
-                let end = components
-                    .iter()
-                    .position(|word| word.eq_ignore_ascii_case("dc"))
-                    .unwrap_or(components.len());
-                (&components[end..], &components[..end])
-            }
-            _ => components.split_at(wave.unwrap_or(components.len())),
-        };
+        let dc = dc.as_slice();
         let has_dc = !dc.is_empty();
         let dc = match dc {
             [keyword, rest @ ..] if keyword.eq_ignore_ascii_case("dc") => rest,
@@ -500,30 +634,32 @@ impl Sources {
         } else {
             dc
         };
-        if !stepped && has_dc {
-            if dc.is_empty() {
-                return Err("missing DC source value".into());
-            }
-            crate::expr::Expr::parse(&dc.join(" "))?;
+        if !stepped && has_dc && dc.is_empty() {
+            return Err("missing DC source value".into());
         }
-        // The solver accepts one time-domain source and an optional AC phasor.
-        // Keep the selected expression in its original scope for evaluation.
+        // A native template can still have symbolic operands. Keep the
+        // bias until the reader binds it in each instantiated subcircuit.
         let use_waveform =
             !sampled && (self.use_waveform || (!stepped && !has_dc)) && !transient.is_empty();
+        let bind_dc = use_waveform
+            && !stepped
+            && has_dc
+            && !matches!(dc, [v] if crate::expr::scalar(v).is_ok());
         let selected = if sampled {
             &["0"][..]
         } else if use_waveform {
-            transient
+            transient.as_slice()
         } else if let Some(bias) = bias {
-            &[bias.as_str()][..]
+            &[bias][..]
         } else {
             dc
         };
         Ok(Some(format!(
             "{name} {} {}",
-            fields[..pins].join(" "),
-            selected
-                .iter()
+            pins.join(" "),
+            dc.iter()
+                .filter(|_| bind_dc)
+                .chain(selected)
                 .chain(pwl_options.iter().filter(|_| use_waveform))
                 .chain(&ac)
                 .chain(&modifiers)

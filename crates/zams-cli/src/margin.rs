@@ -542,6 +542,71 @@ C1 outp 0 cmod w=2u l=3u m=4
     }
 
     #[test]
+    fn witness_preserves_switch_multiplicity_on_a_shared_model() -> Result<()> {
+        let source = "shared switches
+.model margin_model_0 sw(ron=8 roff=4k vt=0.5 vh=0.1)
+.subckt cell p g
+S1 p 0 g 0 margin_model_0
+.ends
+V1 rail 0 1
+R1 rail p 8
+R2 rail q 8
+X1 p rail cell m=4
+X2 q rail cell
+.tran 1p 20p
+.end";
+        let settings = Settings {
+            p: "p".into(),
+            n: "q".into(),
+            strobe: 10e-12,
+            threshold: 0.,
+            mismatch: Mismatch::psp103(0., 0.),
+            workers: 1,
+        };
+        let deck = parse_spice_str(source, None)?;
+        let template = WitnessDeck::new(&deck, &settings)?;
+        let text = template.render(&[], 1.);
+        let replay = parse_spice_str(&text, None)?;
+        let switches: Vec<_> = replay.elements().iter().filter(|e| e.kind == 's').collect();
+        assert_eq!(switches.len(), 2);
+        for (i, e) in switches.iter().enumerate() {
+            assert_eq!(e.multiplier, 1., "{text}");
+            assert_eq!(e.args, [format!("margin_model_{}", i + 1)]);
+            let original = &deck.elements()[3 + i];
+            assert_eq!(
+                replay.switch_model(e)?.numeric,
+                deck.switch_model(original)?.numeric
+            );
+        }
+        let expected = settings.evaluate(source, &template, false)?.0;
+        let actual = settings.evaluate(&text, &template, false)?.0;
+        assert_eq!(expected.to_bits(), actual.to_bits(), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn witness_round_trips_bare_diode_multiplicity() -> Result<()> {
+        let settings = Settings {
+            p: "p".into(),
+            n: "0".into(),
+            strobe: 10e-12,
+            threshold: 0.,
+            mismatch: Mismatch::psp103(0., 0.),
+            workers: 1,
+        };
+        for diode in ["D1 p 0 m=3", "D1 p 0 1e-13 .03 m=3"] {
+            let source = format!("diode\nV1 rail 0 .6\nR1 rail p 1k\n{diode}\n.tran 1p 20p\n.end");
+            let deck = parse_spice_str(&source, None)?;
+            let template = WitnessDeck::new(&deck, &settings)?;
+            let text = template.render(&[], 1.);
+            let expected = settings.evaluate(&source, &template, false)?.0;
+            let actual = settings.evaluate(&text, &template, false)?.0;
+            assert_eq!(expected.to_bits(), actual.to_bits(), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn witness_round_trips_diode_instance_parameters() -> Result<()> {
         let source = "diode
 .param a=2

@@ -5,9 +5,13 @@ use super::{
     statistics::Trial,
     sweep, Template,
 };
-use crate::{cards::Cards, front::DrawKey, Result};
+use crate::{
+    cards::{Cards, ControlRun},
+    front::DrawKey,
+    Result,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -22,12 +26,14 @@ pub(super) struct Conditions {
     pub path: Vec<bool>,
 }
 
-// A sweep selects a nominal path per row. A trial can select another
+// A sweep selects a nominal path per point. A trial can select another
 // path, including a different set of declarations and file-relative includes.
 pub(super) struct Replay {
     src: Arc<str>,
     file: PathBuf,
     wanted: Option<String>,
+    plot: Option<usize>,
+    plot_count: usize,
     meter_native_lines: bool,
     periodic_stb: bool,
     nominal: Vec<bool>,
@@ -39,15 +45,25 @@ impl Replay {
         &self,
         dir: &Path,
         coordinates: &BTreeMap<String, f64>,
+        source_steps: &BTreeSet<String>,
         key: DrawKey,
         trial: &Trial,
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Option<Vec<Line>>> {
-        let select = |defaults, trial: &Trial, inputs: &mut _| {
-            let values = crate::front::sampled_overrides(defaults, coordinates, key, trial)?;
+        let mut parameters = coordinates.clone();
+        parameters.retain(|k, _| !source_steps.contains(k));
+        let select = |defaults, trial: &Trial, inputs: &mut _| -> Result<_> {
+            let values = crate::front::sampled_overrides(defaults, &parameters, key, trial)?;
             let mut bindings = BTreeMap::new();
             bind_coordinates(&mut bindings, values.iter().map(|(k, &v)| (k, v)));
-            input::read_bound(&self.src, &self.file, dir, inputs, bindings)
+            let mut flat = input::read_bound(&self.src, &self.file, dir, inputs, bindings)?;
+            let runs = flat.control_runs(self.wanted.as_deref());
+            // A statistical draw must fit the already scheduled sweep point.
+            if runs.len().max(1) != self.plot_count {
+                return Err("statistical draw changes the control schedule".into());
+            }
+            flat.select_control(&runs, self.plot.unwrap_or(0))?;
+            Ok(flat)
         };
         let flat = select(&self.defaults, trial, inputs)?;
         if flat.conditions.path == self.nominal {
@@ -66,7 +82,7 @@ impl Replay {
             flat.lines,
             dir,
             None,
-            None,
+            self.plot,
             self.wanted.as_deref(),
             true,
             &mut branch,
@@ -114,6 +130,7 @@ pub(super) fn compile(
     dir: &Path,
     wanted: Option<&str>,
     flat: input::Flat,
+    runs: &[ControlRun],
     cards: &mut Cards,
 ) -> Result<()> {
     let source = Source {
@@ -124,11 +141,11 @@ pub(super) fn compile(
         wanted,
         alters: schedule(&flat.lines),
     };
-    if source.alters.is_empty() {
-        source.compile_epoch(None, flat.lines, &[], cards)
+    if source.alters.is_empty() || runs.len() > 1 {
+        source.compile_epoch(None, flat.lines, runs, &[], cards)
     } else {
         alter::epochs(flat, wanted, None, |index, lines, changes| {
-            source.compile_epoch(Some(index), lines, changes, cards)
+            source.compile_epoch(Some(index), lines, &[], changes, cards)
         })
     }
 }
@@ -150,24 +167,64 @@ struct Source<'a> {
     alters: Vec<(SourceLine, String)>,
 }
 
+// Each plot contains only the grid points whose selected arm runs it.
+#[derive(Default)]
+struct Plot {
+    variants: Vec<Template>,
+    indices: Vec<usize>,
+    grid_points: Vec<usize>,
+    coordinates: Vec<f64>,
+}
+
+fn validate_grid(
+    template: &Template,
+    grid: &crate::front::StepGrid,
+    rows: Option<&crate::rows::RowAxis>,
+) -> Result<()> {
+    let same_rows = match (&template.rows, rows) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.columns == b.columns
+                && a.name == b.name
+                && a.rows.len() == b.rows.len()
+                && a.rows
+                    .iter()
+                    .zip(&b.rows)
+                    .all(|(x, y)| crate::front::same_coordinates(x, y))
+        }
+        _ => false,
+    };
+    if !same_rows || !grid.matches_structural_grid(template) {
+        return Err("structural condition changes the sweep grid".into());
+    }
+    Ok(())
+}
+
 impl Source<'_> {
     fn compile_epoch(
         &self,
         epoch: Option<usize>,
         lines: Vec<Line>,
+        runs: &[ControlRun],
         overrides: &[Line],
         cards: &mut Cards,
     ) -> Result<()> {
         let (dir, wanted) = (self.dir, self.wanted);
         let defaults = sweep::top_defaults(overrides)?;
         let select = |bindings, inputs: &mut _| -> Result<_> {
-            let flat = input::read_bound(self.src, self.path, dir, inputs, bindings)?;
+            let mut flat = input::read_bound(self.src, self.path, dir, inputs, bindings)?;
+            let runs = flat.control_runs(wanted);
+            if runs.len() <= 1 {
+                flat.select_control(&runs, 0)?;
+            } else if epoch.is_some() {
+                return Err("multiple control runs cannot share an alter epoch".into());
+            }
             if schedule(&flat.lines) != self.alters {
                 return Err("structural condition changes the alter schedule".into());
             }
             let path = flat.conditions.path.clone();
             let Some(index) = epoch else {
-                return Ok((path, Some(flat.lines)));
+                return Ok((path, Some(flat.lines), runs));
             };
             // Apply the same overlays to the newly selected declarations.
             let mut selected = None;
@@ -178,7 +235,7 @@ impl Source<'_> {
                 selected = Some(lines);
                 Ok(())
             })?;
-            Ok((path, selected))
+            Ok((path, selected, runs))
         };
         let lines = if overrides.is_empty() {
             lines
@@ -189,80 +246,141 @@ impl Source<'_> {
             };
             selected
         };
-        let analysis = if epoch.is_some() || wanted == Some("pz") {
-            wanted
-        } else {
-            Cards::row_analysis(wanted)
-        };
+        let analysis = sweep::row_analysis(wanted, epoch);
         let mut src: Option<Arc<str>> = None;
-        let mut compile = |lines, nominal, cards: &mut Cards| -> Result<()> {
-            Template::read_lines(lines, dir, None, epoch, wanted, true, cards)?;
-            let Some(template) = cards.spectre.last_mut() else {
-                return Ok(());
-            };
-            let (Some(stats), Some(layout)) = (&template.statistics, &mut template.sampling) else {
-                return Ok(());
-            };
-            let defaults = layout.top_defaults()?;
-            if stats.names().any(|k| defaults.contains_key(k)) {
-                layout.replay = Some(Box::new(Replay {
-                    src: src.get_or_insert_with(|| Arc::from(self.src)).clone(),
-                    file: self.path.into(),
-                    wanted: wanted.map(str::to_owned),
-                    meter_native_lines: cards.meter_native_lines,
-                    periodic_stb: cards.periodic_stb,
-                    nominal,
-                    defaults,
-                }));
-            }
-            Ok(())
-        };
-        let Some(rows) = sweep::take(&mut lines.clone(), analysis)?.0 else {
-            return compile(lines, self.nominal.clone(), cards);
-        };
-        // Re-select before declaration lookup so each row sees only
-        // its active models, includes and instances. Share compiled
-        // templates between rows that took the same branches.
-        let mut paths = BTreeMap::new();
-        let mut variants = Vec::<Template>::new();
-        let mut indices = Vec::new();
-        for i in 0..rows.rows.len() {
-            let mut bindings = defaults.clone();
-            bind_coordinates(&mut bindings, rows.bindings(i));
-            let (path, lines) = select(bindings, &mut cards.inputs)?;
-            let lines = lines.ok_or("structural condition changes the alter analyses")?;
-            let index = *paths.entry(path.clone()).or_insert(variants.len());
-            if index == variants.len() {
-                let mut branch = Cards {
-                    meter_native_lines: cards.meter_native_lines,
-                    analysis: cards.analysis.clone(),
-                    periodic_stb: cards.periodic_stb,
-                    ..Default::default()
+        let mut compile =
+            |lines, nominal, plot: Option<usize>, plot_count, cards: &mut Cards| -> Result<()> {
+                Template::read_lines(lines, dir, None, plot.or(epoch), wanted, true, cards)?;
+                let Some(template) = cards.spectre.last_mut() else {
+                    return Ok(());
                 };
-                compile(lines, path, &mut branch)?;
-                let template = branch
-                    .spectre
-                    .pop()
-                    .ok_or("conditional sweep requires a Spectre circuit")?;
-                if template.rows.as_ref().is_none_or(|r| {
-                    r.columns != rows.columns || r.rows != rows.rows || r.name != rows.name
-                }) || variants
-                    .first()
-                    .is_some_and(|t| t.grid().axes() != template.grid().axes())
-                {
-                    return Err("structural condition changes the sweep grid".into());
+                let (Some(stats), Some(layout)) = (&template.statistics, &mut template.sampling)
+                else {
+                    return Ok(());
+                };
+                let defaults = layout.top_defaults()?;
+                if stats.names().any(|k| defaults.contains_key(k)) {
+                    layout.replay = Some(Box::new(Replay {
+                        src: src.get_or_insert_with(|| Arc::from(self.src)).clone(),
+                        file: self.path.into(),
+                        wanted: wanted.map(str::to_owned),
+                        plot,
+                        plot_count,
+                        meter_native_lines: cards.meter_native_lines,
+                        periodic_stb: cards.periodic_stb,
+                        nominal,
+                        defaults,
+                    }));
                 }
-                cards.inputs.append(&mut branch.inputs);
-                cards.statistics = cards.statistics.take().or(branch.statistics);
-                variants.push(template);
+                Ok(())
+            };
+        let mut schedule_lines = lines.clone();
+        let (rows, _) = sweep::take(&mut schedule_lines, analysis, cards.use_waveform())?;
+        let defs = sweep::top_defaults(&schedule_lines)?;
+        let grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
+        if rows.is_none() && grid.shape.axes().is_empty() {
+            for (plot, lines) in input::plots(lines, runs) {
+                compile(lines, self.nominal.clone(), plot, runs.len().max(1), cards)?;
             }
-            indices.push(index);
+            return Ok(());
         }
-        let mut variants = variants.into_iter();
-        let mut first = variants.next().ok_or("empty sweep")?;
-        first.variant_by_row = indices;
-        first.variants = variants.collect();
-        cards.spectre.push(first);
+        // Match Template::row_point: the inner SPICE grid varies fastest.
+        // Select before declaration lookup, compiling each path just once.
+        let inner = grid.shape.point_count();
+        let count = inner
+            .checked_mul(rows.as_ref().map_or(1, |r| r.rows.len()))
+            .ok_or("row sweep size overflow")?;
+        let mut plots = Vec::<Plot>::new();
+        let mut paths = BTreeMap::new();
+        for point in 0..count {
+            let bindings = rows
+                .iter()
+                .flat_map(|r| r.bindings(point / inner))
+                .map(|(name, value)| (name.clone(), value))
+                .collect();
+            let mut select_prefix = |prefix: &BTreeMap<String, f64>| {
+                let mut active = defaults.clone();
+                bind_coordinates(
+                    &mut active,
+                    prefix
+                        .iter()
+                        .filter(|(k, _)| !grid.source_steps.contains(*k))
+                        .map(|(k, &v)| (k, v)),
+                );
+                select(active, &mut cards.inputs)
+            };
+            let coordinates = grid.structural_coordinates(point % inner, bindings, |prefix| {
+                let (_, lines, _) = select_prefix(prefix)?;
+                let lines = lines.ok_or("structural condition changes the alter analyses")?;
+                sweep::top_defaults(&lines)
+            })?;
+            let (path, lines, runs) = select_prefix(&coordinates)?;
+            let lines = lines.ok_or("structural condition changes the alter analyses")?;
+            let indices = match paths.entry(path) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    cards.has_control_output |= runs.iter().any(ControlRun::has_output);
+                    if runs.len() > 1 {
+                        super::parameters::validate(&lines)?;
+                    }
+                    let mut indices = Vec::new();
+                    for (plot, lines) in input::plots(lines, &runs) {
+                        let mut branch = Cards {
+                            meter_native_lines: cards.meter_native_lines,
+                            analysis: cards.analysis.clone(),
+                            periodic_stb: cards.periodic_stb,
+                            ..Default::default()
+                        };
+                        compile(
+                            lines,
+                            entry.key().clone(),
+                            plot,
+                            runs.len().max(1),
+                            &mut branch,
+                        )?;
+                        let template = branch
+                            .spectre
+                            .pop()
+                            .ok_or("conditional sweep requires a Spectre circuit")?;
+                        validate_grid(&template, &grid, rows.as_ref())?;
+                        cards.inputs.append(&mut branch.inputs);
+                        cards.statistics = cards.statistics.take().or(branch.statistics);
+                        if plots.len() == indices.len() {
+                            plots.push(Plot::default());
+                        }
+                        let variants = &mut plots[indices.len()].variants;
+                        indices.push(variants.len());
+                        variants.push(template);
+                    }
+                    entry.insert(indices)
+                }
+            };
+            for (ordinal, (plot, &index)) in plots.iter_mut().zip(indices.iter()).enumerate() {
+                plot.indices.push(index);
+                if ordinal > 0 {
+                    plot.grid_points.push(point);
+                }
+                // Freeze LIST values from their own prefixes. A later axis can
+                // select an arm with different definitions for the same aliases.
+                if grid.has_lists() {
+                    plot.coordinates
+                        .extend(grid.shape.axes().iter().map(|(name, _)| coordinates[name]));
+                }
+            }
+        }
+        let multiple = plots.len() > 1;
+        for (ordinal, plot) in plots.into_iter().enumerate() {
+            let mut variants = plot.variants.into_iter();
+            let mut first = variants.next().ok_or("empty sweep")?;
+            if multiple {
+                first.epoch = Some(ordinal);
+            }
+            first.variant_by_point = plot.indices;
+            first.grid_points = plot.grid_points;
+            first.structural_coordinates = plot.coordinates;
+            first.variants = variants.collect();
+            cards.spectre.push(first);
+        }
         Ok(())
     }
 }
@@ -468,5 +586,306 @@ if (0) { if (missing) { bad '}' } } else { b (p n) resistor r={1+{2}} }"#,
             "b (p n) resistor r={1+{2}}"
         ]
     );
+    Ok(())
+}
+
+#[cfg(test)]
+fn sweep_cards(src: &str) -> Result<Cards> {
+    let mut cards = Cards::default();
+    Template::read(src, Path::new("test.scs"), Path::new("."), &mut cards)?;
+    Ok(cards)
+}
+
+#[test]
+fn structural_source_steps_preserve_same_named_parameters() -> Result<()> {
+    for (name, device) in [
+        ("Vdd", "Vdd (rail 0) vsource dc=5\nsimulator lang=spice"),
+        ("Ib", "simulator lang=spice\nIb rail 0 5"),
+    ] {
+        let key = name.to_ascii_lowercase();
+        for (prefix, expected) in [("", 3.), ("param ", 1.)] {
+            let cards = sweep_cards(&format!(
+                "simulator lang=spectre
+parameters {key}=3
+if ({key} > 2) {{ copy (out 0) vsource dc={key} }}
+else {{ copy (out 0) vsource dc=1 }}
+{device}
+.step {prefix}{name} list 0.8 1"
+            ))?;
+            let template = crate::front::Template::new(&cards, 0)?;
+            for (i, bias) in [0.8, 1.].into_iter().enumerate() {
+                let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+                let values = deck
+                    .elements()
+                    .iter()
+                    .map(|e| crate::deck::dc_source_value(&e.args))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    values,
+                    [
+                        Some(expected),
+                        Some(if prefix.is_empty() { bias } else { 5. })
+                    ]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_single_list_preserves_signed_zero_before_arm_selection() -> Result<()> {
+    let cards = sweep_cards(
+        "simulator lang=spectre
+parameters x=1
+if (x) { parameters zero=-0.0 }
+else { parameters zero=0.0 }
+drive (out 0) vsource dc=x
+simulator lang=spice
+.step param x list {zero} 0",
+    )?;
+    let template = crate::front::Template::new(&cards, 0)?;
+    for (i, expected) in [-0.0_f64, 0.0].into_iter().enumerate() {
+        assert_eq!(
+            template.point_parameters(i)?["x"].to_bits(),
+            expected.to_bits()
+        );
+        let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!(deck.parameters["x"].to_bits(), expected.to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_nested_lists_bind_each_prefix_before_selection_and_elaboration() -> Result<()> {
+    let cards = sweep_cards(
+        "simulator lang=spectre
+parameters x=0 y=0
+if (y > 1) { drive (out 0) vsource dc=y+10 }
+else { drive (out 0) vsource dc=y }
+simulator lang=spice
+.step param x list 0 1
+.step param y list {x} {x+1}",
+    )?;
+    let template = crate::front::Template::new(&cards, 0)?;
+    assert_eq!(template.point_count(), 4);
+    for (i, (x, y, dc)) in [(0., 0., 0.), (0., 1., 1.), (1., 1., 1.), (1., 2., 12.)]
+        .into_iter()
+        .enumerate()
+    {
+        let point = template.point_parameters(i)?;
+        assert_eq!((point["x"], point["y"]), (x, y));
+        let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!(
+            crate::deck::dc_source_value(&deck.elements()[0].args),
+            Some(dc)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_list_aliases_follow_each_selected_arm() -> Result<()> {
+    let cards = sweep_cards(
+        "simulator lang=spectre
+parameters x=0 y=0 z=0
+if (x > 0) { parameters gain=10 }
+else { parameters gain=2 }
+if (y > 5) { parameters offset=100 }
+else { parameters offset=1 }
+if (z > 50) { drive (out 0) vsource dc=z+1000 }
+else { drive (out 0) vsource dc=z }
+simulator lang=spice
+.step param x list 0 1
+.step param y list {gain} {gain+x}
+.step param z list {offset+y}",
+    )?;
+    let template = crate::front::Template::new(&cards, 0)?;
+    for (i, (y, z, dc)) in [
+        (2., 3., 3.),
+        (2., 3., 3.),
+        (10., 110., 1110.),
+        (11., 111., 1111.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let point = template.point_parameters(i)?;
+        assert_eq!((point["y"], point["z"]), (y, z));
+        let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!(
+            crate::deck::dc_source_value(&deck.elements()[0].args),
+            Some(dc)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_list_skips_inactive_zero_prefix() -> Result<()> {
+    let cards = sweep_cards(
+        "simulator lang=spectre
+parameters x=0 y=0
+if (x > 0) { parameters gain=10/x }
+else { parameters gain=2 }
+drive (out 0) vsource dc=y
+simulator lang=spice
+.step param x list 0 1 2
+.step param y list {gain}",
+    )?;
+    let template = crate::front::Template::new(&cards, 0)?;
+    for (i, expected) in [2., 10., 5.].into_iter().enumerate() {
+        assert_eq!(template.point_parameters(i)?["y"], expected);
+        let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!(
+            crate::deck::dc_source_value(&deck.elements()[0].args),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn outer_spectre_rows_bind_nested_lists_and_structural_guards() -> Result<()> {
+    for structural in [false, true] {
+        let device = if structural {
+            "if (y > 10) { drive (out 0) vsource dc=100+y }
+else { drive (out 0) vsource dc=y }"
+        } else {
+            "drive (out 0) vsource dc=y"
+        };
+        let cards = sweep_cards(&format!(
+            "simulator lang=spectre
+parameters bias=1 x=0 y=0 gain=bias*2
+{device}
+s sweep param=bias values=[2 6] {{
+ op1 dc
+}}
+simulator lang=spice
+.step param x list 0 1
+.step param y list {{gain+x}}"
+        ))?;
+        let template = crate::front::Template::new(&cards, 0)?;
+        assert_eq!(template.point_count(), 4);
+        for (i, y) in [4., 5., 12., 13.].into_iter().enumerate() {
+            let point = template.point_parameters(i)?;
+            assert_eq!(point["y"], y);
+            let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+            let dc = if structural && y > 10. { y + 100. } else { y };
+            assert_eq!(
+                crate::deck::dc_source_value(&deck.elements()[0].args),
+                Some(dc)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn control_steps(commands: &str) -> Result<Cards> {
+    let src = format!(
+        "simulator lang=spectre
+parameters x=0
+if (x) {{ drive (out 0) vsource dc=7 }}
+else {{ drive (out 0) vsource dc=2 }}
+simulator lang=spice
+.step param x list 0 1
+.control
+{commands}
+.endc
+.tran 2n 8n"
+    );
+    let mut cards = Cards {
+        analysis: Some("tran".into()),
+        ..Default::default()
+    };
+    Template::read(&src, Path::new("test.scs"), Path::new("."), &mut cards)?;
+    Ok(cards)
+}
+
+#[test]
+fn structural_extra_control_runs_only_use_their_selected_points() -> Result<()> {
+    for nominal in [0, 1] {
+        let src = format!(
+            "simulator lang=spectre
+parameters x={nominal}
+drive (out 0) vsource dc=x
+if (x) {{
+ simulator lang=spice
+ .control
+ run
+ meas tran first max v(out)
+ run
+ meas tran second max v(out)
+ .endc
+ simulator lang=spectre
+}} else {{
+ simulator lang=spice
+ .control
+ run
+ .endc
+ simulator lang=spectre
+}}
+simulator lang=spice
+.step param x list 0 1 2
+.tran 2n 8n"
+        );
+        let mut cards = Cards {
+            analysis: Some("tran".into()),
+            ..Default::default()
+        };
+        Template::read(&src, Path::new("test.scs"), Path::new("."), &mut cards)?;
+        let template = crate::front::Template::new(&cards, 0)?;
+        assert_eq!(template.point_count(), 5);
+        assert_eq!(template.axes(), ["alter", "x"]);
+        assert!(template.has_control_output());
+        for (i, (plot, x)) in [(0, 0.), (0, 1.), (0, 2.), (1, 1.), (1, 2.)]
+            .into_iter()
+            .enumerate()
+        {
+            let coords = template.trial_coordinates(i, 0)?;
+            assert_eq!((coords["alter"], coords["x"]), (plot as f64, x));
+            let (deck, _, measures, ..) = template.elaborate(i, &mut BTreeSet::new())?;
+            assert_eq!(
+                crate::deck::dc_source_value(&deck.elements()[0].args),
+                Some(x)
+            );
+            assert_eq!(measures.len(), usize::from(x != 0.));
+            if x != 0. {
+                assert_eq!(measures[0].name, ["first", "second"][plot]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_steps_reselect_each_control_run() -> Result<()> {
+    let cards = control_steps("run\nmeas tran first max v(out)\nrun\nmeas tran second max v(out)")?;
+    let template = crate::front::Template::new(&cards, 0)?;
+    assert_eq!(template.point_count(), 4);
+    assert_eq!(template.axes(), ["alter", "x"]);
+    for (i, expected) in [2., 7., 2., 7.].into_iter().enumerate() {
+        let (deck, _, measures, ..) = template.elaborate(i, &mut BTreeSet::new())?;
+        assert_eq!(deck.tran, Some((2e-9, 8e-9)));
+        assert_eq!(
+            crate::deck::dc_source_value(&deck.elements()[0].args),
+            Some(expected)
+        );
+        assert_eq!(measures.len(), 1);
+        assert_eq!(measures[0].name, ["first", "second"][i / 2]);
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_replay_keeps_single_control_window() -> Result<()> {
+    let cards = control_steps("tran 1n 4n")?;
+    let template = crate::front::Template::new(&cards, 0)?;
+    assert_eq!(template.axes(), ["x"]);
+    for i in 0..2 {
+        let deck = template.elaborate(i, &mut BTreeSet::new())?.0;
+        assert_eq!(deck.tran, Some((1e-9, 4e-9)));
+    }
     Ok(())
 }

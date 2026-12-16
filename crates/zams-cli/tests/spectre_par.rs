@@ -338,6 +338,26 @@ path (in out) resistor r=2";
 }
 
 #[test]
+fn spectre_sweeps_bind_embedded_spice_sources_case_insensitively() {
+    for axis in ["start=0 stop=2 step=1", "values=[0 1 2]"] {
+        let deck = format!(
+            "simulator lang=spectre
+simulator lang=spice
+V1 out 0 1
+simulator lang=spectre
+s sweep dev=v1 {axis} {{
+op1 dc
+}}"
+        );
+        let csv = deterministic("dc", &deck, &["--probe", "v(out)"]);
+        assert_eq!(
+            csv.lines().skip(1).collect::<Vec<_>>(),
+            ["0,0", "1,1", "2,2"]
+        );
+    }
+}
+
+#[test]
 fn dc_override_replaces_spectre_device_values_once() {
     let deck = "simulator lang=spectre
 vin (out 0) vsource dc=0
@@ -918,6 +938,33 @@ sum (out 0) vsource dc=a+b+c+d+e";
 }
 
 #[test]
+fn correlated_cutoff_uses_declarations_selected_by_statistical_guard() {
+    let deck = "simulator lang=spectre
+parameters cut=.1
+statistics {
+  mismatch { vary gate dist=gauss std=.01 }
+  mismatch { vary a dist=gauss std=1 vary b dist=gauss std=1
+             truncate tr=cut correlate param=[a b] cc=.5 }
+}
+subckt cell (p) gate=1 a=0 b=0
+if (gate > 0) { parameters cut=4 }
+Va (p 0) vsource dc=a
+ends cell
+X1 (out) cell";
+    let correlated_guard = deck
+        .replace("std=.01 }\n  mismatch {", "std=.01")
+        .replace("[a b]", "[gate a b]");
+    for deck in [deck, &correlated_guard] {
+        for mode in ["mismatch", "process"] {
+            let scoped = deck.replace("mismatch", mode);
+            let expected = mc(&scoped.replace("tr=cut", "tr=4"), "v(out)", mode, "16", "1");
+            assert!(samples(&expected).iter().any(|v| v.abs() > 0.1));
+            assert_eq!(mc(&scoped, "v(out)", mode, "16", "1"), expected);
+        }
+    }
+}
+
+#[test]
 fn correlated_mismatch_uses_local_expression_cutoff_for_absent_member() {
     let deck = "simulator lang=spectre
 parameters base=4
@@ -1402,6 +1449,68 @@ fn assert_dc_error(deck: &str, line: usize, message: &str) {
             && err.contains(message),
         "{err}"
     );
+}
+
+#[test]
+fn spectre_ground_is_checked_before_pin_lowering() {
+    for card in [
+        "load (out,gnd) resistor r=1k",
+        "load out Gnd resistor r=1k",
+        "load out out 0 GND nf w=1u l=1u\nmodel nf nmos",
+        "load (out gnd) port r=50",
+        "load out gnd divider\nsubckt divider (p n)\nr (p n) resistor r=1k\nends",
+    ] {
+        let deck = format!("simulator lang=spectre\ndrive (out 0) vsource dc=1\n{card}");
+        assert_dc_error(&deck, 3, "ground");
+    }
+    for (declaration, name) in [
+        ("global vss vdd", "vss"),
+        ("global gnd", "gnd"),
+        ("global GND vdd", "GND"),
+        ("global 0 gnd", "gnd"),
+    ] {
+        let deck = format!("simulator lang=spectre\n{declaration}\ndrive (out 0) vsource dc=1");
+        assert_dc_error(&deck, 2, name);
+    }
+}
+
+#[test]
+fn spectre_ground_checks_preserve_selected_instance_locations() {
+    for pins in ["(out Gnd)", "out Gnd"] {
+        let deck = format!(
+            "simulator lang=spectre
+drive (out 0) vsource dc=max(1,0)
+dut {pins} load
+subckt load (p n)
+r (p n) resistor r=1k
+ends"
+        );
+        assert_dc_error(&deck, 3, "Gnd");
+    }
+    for pins in ["(p Gnd)", "p Gnd"] {
+        for value in ["1", "max(1,0)"] {
+            let deck = format!(
+                "simulator lang=spectre
+subckt load {pins}
+r (p Gnd) resistor r=1k
+ends
+drive (in 0) vsource dc={value}
+dut (in out) load
+sink (out 0) resistor r=1k"
+            );
+            let csv = success(run("dc", &deck, &["--probe", "v(out)"]));
+            assert_eq!(csv.lines().nth(1).unwrap().parse::<f64>().unwrap(), 0.5);
+        }
+    }
+    let deck = "simulator lang=spectre
+subckt load (p) flag=0
+if (flag) { r (p gnd) resistor r=1k }
+else { r (p 0) resistor r=1k }
+ends
+drive (out 0) vsource dc=1
+dut (out) load";
+    success(run("dc", deck, &["--probe", "v(out)"]));
+    assert_dc_error(&format!("{deck} flag=1"), 3, "gnd");
 }
 
 #[test]
@@ -2705,6 +2814,10 @@ corners sweep param=temp values=[-10 85] {{
  op1 dc
 }}"
     );
+    let mixed = swept.replace(
+        "setup options temp=27 tnom=45\nagain options temp=30",
+        "simulator lang=spice\n.options TEMP=27 tnom=45\n.option temp=30\nsimulator lang=spectre",
+    );
     for command in ["mc", "dcmatch"] {
         let report = |deck: &str| match command {
             "mc" => mc(deck, "v(out)", "mismatch", "2", "2"),
@@ -2718,6 +2831,12 @@ corners sweep param=temp values=[-10 85] {{
             expected.extend(manual.lines().skip(1).map(|line| format!("{t},{line}")));
         }
         let output = report(&swept);
+        assert_eq!(report(&mixed), output, "{command}");
+        if command == "mc" {
+            for threads in ["1", "20"] {
+                assert_eq!(mc(&mixed, "v(out)", "mismatch", "2", threads), output);
+            }
+        }
         assert!(output.starts_with("temp,"), "{output}");
         assert_eq!(
             output.lines().skip(1).collect::<Vec<_>>(),
@@ -3005,6 +3124,48 @@ setup options temp=125
 {branch}\nop1 dc"
         )),
         "v(out)\n5\n"
+    );
+}
+
+#[test]
+fn structural_list_coordinates_keep_alias_values_from_their_prefix() {
+    for (prefix, expected) in [
+        ("", "y,z,v(out)\n2,0,2\n2,1,2\n12,0,112\n12,1,112\n"),
+        (
+            ".step param x list 0\n",
+            "x,y,z,v(out)\n0,2,0,2\n0,2,1,2\n0,12,0,112\n0,12,1,112\n",
+        ),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+parameters y=0 z=0
+if (z) {{ parameters gain=20 }}
+else {{ parameters gain=2 }}
+if (y > 10) {{ drive (out 0) vsource dc=100+y }}
+else {{ drive (out 0) vsource dc=y }}
+simulator lang=spice
+{prefix}.step param y list {{gain}} {{gain+10}}
+.step param z list 0 1"
+        );
+        let csv = deterministic("dc", &deck, &["--probe", "v(out)"]);
+        assert_eq!(csv, expected);
+    }
+}
+
+#[test]
+fn structural_source_and_dependent_lists_agree_across_threads() {
+    let deck = "simulator lang=spectre
+parameters vdd=3 y=0
+Vdd (rail 0) vsource dc=5
+if (vdd > 2 && y > 1) { drive (out 0) vsource dc=vdd+y }
+else { drive (out 0) vsource dc=y }
+simulator lang=spice
+.step Vdd list 0.8 1
+.step param x list 0 1
+.step param y list {x} {x+1}";
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "v(out)"]),
+        "vdd,x,y,v(out)\n0.8,0,0,0\n0.8,0,1,1\n0.8,1,1,1\n0.8,1,2,5\n1,0,0,0\n1,0,1,1\n1,1,1,1\n1,1,2,5\n"
     );
 }
 
@@ -4060,4 +4221,102 @@ right (r rd re) pair limit=.25";
             }
         }
     }
+}
+
+#[test]
+fn sensitivity_selects_explicit_epochs_and_falls_back_to_dc_for_probes() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+drive (out 0) vsource dc=bias
+initial dc
+a alter param=bias value=2
+simulator lang=spice
+.SENS V(out)
+simulator lang=spectre
+b alter param=bias value=3
+final dc";
+    let probe = ["--probe", "v(out)"];
+    let explicit = deterministic("sens", deck, &[]);
+    assert_eq!(explicit, deterministic("sens", deck, &probe));
+    assert_eq!(
+        explicit,
+        "alter,parameter,value,derivative\n1,\"drive.dc\",2,1\n"
+    );
+    let implicit = deck.replace(".SENS V(out)", ".tran 1n 2n");
+    assert_eq!(
+        deterministic("sens", &implicit, &probe),
+        "alter,parameter,value,derivative\n0,\"drive.dc\",1,1\n2,\"drive.dc\",3,1\n"
+    );
+    let swept = implicit.replace(
+        "initial dc",
+        "s sweep param=bias values=[4 5] {\ninitial dc\n}",
+    );
+    assert_eq!(
+        deterministic(
+            "sens",
+            &swept.replace("final dc", "final ac freq=1k"),
+            &probe
+        ),
+        "alter,bias,parameter,value,derivative\n0,4,\"drive.dc\",4,1\n0,5,\"drive.dc\",5,1\n"
+    );
+}
+
+#[test]
+fn sweep_binds_dc_argument_of_forward_declared_cells() {
+    for (pins, master) in [
+        ("out 0", "driver"),
+        ("(out 0)", "vsource"),
+        ("out 0", "isource"),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+s sweep dev=X1 param=dc start=1 stop=3 lin=2 {{
+op1 dc
+}}
+X1 {pins} {master} dc=9
+subckt {master} (p n) dc=0
+simulator lang=spice
+Vinner p n {{2*dc}}
+simulator lang=spectre
+ends {master}"
+        );
+        let solve = |deck: &str| deterministic("dc", deck, &["--probe", "v(out)"]);
+        let expected = "x1_dc,v(out)\n1,2\n2,4\n3,6\n";
+        assert_eq!(solve(&deck), expected);
+        assert_eq!(
+            solve(&deck.replace("param=dc start=1 stop=3 lin=2", "values=[-0.0 2 2]")),
+            "x1_dc,v(out)\n-0,0\n2,4\n2,4\n"
+        );
+    }
+}
+
+#[test]
+fn structural_selection_uses_every_inner_coordinate() {
+    let deck = "simulator lang=spectre
+parameters pick=0 row=0 mode=pick+row
+if (mode == 1) { drive (out 0) vsource dc=11 }
+else { drive (out 0) vsource dc=22 }
+simulator lang=spice
+.step param pick list 0 1 0
+simulator lang=spectre";
+    let probe = ["--probe", "v(out)"];
+    assert_eq!(
+        deterministic("dc", &format!("{deck}\nop1 dc"), &probe),
+        "pick,v(out)\n0,22\n1,11\n0,22\n"
+    );
+    assert_eq!(
+        deterministic(
+            "dc",
+            &format!("{deck}\ns sweep param=row values=[0 1] {{\nop1 dc\n}}"),
+            &probe
+        ),
+        "row,pick,v(out)\n0,0,22\n0,1,11\n0,0,22\n1,0,11\n1,1,22\n1,0,11\n"
+    );
+    let temperatures = deck
+        .replace("mode == 1", "temper > 80 && pick == 1")
+        .replace("0 1 0", "-0.0 1\n.temp 25 100");
+    assert_eq!(
+        deterministic("dc", &format!("{temperatures}\nop1 dc"), &probe),
+        "pick,temp,v(out)\n-0,25,22\n-0,100,22\n1,25,22\n1,100,11\n"
+    );
 }

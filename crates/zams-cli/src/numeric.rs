@@ -6,15 +6,33 @@ pub const UNITS: &[&str] = &[
     "amperes", "hz", "ohm", "ohms", "w", "h", "db", "deg",
 ];
 
-/// Return the number, decimal shift, and integer multiplier. In particular,
-/// SPICE M means milli. One mil is exactly 254 * 10^-7 metres.
+/// Return the number, decimal shift, and integer multiplier for an unambiguous
+/// SPICE literal. SPICE M means milli. One mil is exactly 254 * 10^-7 metres.
 pub fn scale(s: &str) -> Option<(&str, i64, u16)> {
-    parse_scale(s).ok()
+    parse_scale(s).and_then(ParsedScale::unambiguous).ok()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ParsedScale<'a> {
+    Scaled(&'a str, i64, u16),
+    /// A standalone a/A can mean atto or ampere. Only measurements assume amperes.
+    AmbiguousA(&'a str),
+}
+
+impl<'a> ParsedScale<'a> {
+    pub fn unambiguous(self) -> Result<(&'a str, i64, u16), &'static str> {
+        match self {
+            Self::Scaled(number, power, multiplier) => Ok((number, power, multiplier)),
+            Self::AmbiguousA(_) => {
+                Err("ambiguous standalone a/A suffix in SPICE. Use 1e-18 (atto) or 1amp (ampere)")
+            }
+        }
+    }
 }
 
 /// Scan the decimal first. An E immediately after the mantissa always
 /// introduces an exponent, even if a unit or the end of input follows it.
-pub fn parse_scale(s: &str) -> Result<(&str, i64, u16), &'static str> {
+pub fn parse_scale(s: &str) -> Result<ParsedScale<'_>, &'static str> {
     let bytes = s.as_bytes();
     let mut i = usize::from(s.starts_with(['+', '-']));
     let digits = |i: usize| bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
@@ -43,9 +61,14 @@ pub fn parse_scale(s: &str) -> Result<(&str, i64, u16), &'static str> {
     if !suffix.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err("unexpected characters after the number");
     }
+    // Test the entire suffix before accepting physical units. A tolerance
+    // like 1a is ambiguous, while the A following a scale in 1mA is a unit.
+    if suffix.eq_ignore_ascii_case("a") {
+        return Ok(ParsedScale::AmbiguousA(number));
+    }
     let suffix = suffix.to_ascii_lowercase();
     let power = if suffix.starts_with("mil") {
-        return Ok((number, -7, 254));
+        return Ok(ParsedScale::Scaled(number, -7, 254));
     } else if suffix.starts_with("meg") {
         6
     } else {
@@ -63,7 +86,7 @@ pub fn parse_scale(s: &str) -> Result<(&str, i64, u16), &'static str> {
             _ => return Err("unknown SPICE suffix"),
         }
     };
-    Ok((number, power, 1))
+    Ok(ParsedScale::Scaled(number, power, 1))
 }
 
 // Unsigned decimal significand, without leading or trailing zeros, and its
@@ -147,6 +170,23 @@ fn whole<T: FromStr>(sign: &str, digits: String, power: i64) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_standalone_a_is_ambiguous() {
+        for (s, number) in [
+            ("1a", "1"),
+            ("1000a", "1000"),
+            ("-1E-3A", "-1E-3"),
+            (".5A", ".5"),
+        ] {
+            let parsed = parse_scale(s).unwrap();
+            assert_eq!(parsed, ParsedScale::AmbiguousA(number));
+            assert!(parsed.unambiguous().unwrap_err().contains("1e-18"));
+            assert_eq!(scale(s), None);
+        }
+        assert_eq!(scale("1amp"), Some(("1", 0, 1)));
+        assert_eq!(scale("1mA"), Some(("1", -3, 1)));
+    }
 
     #[test]
     fn whole_picoseconds_accept_explicit_time_units() {

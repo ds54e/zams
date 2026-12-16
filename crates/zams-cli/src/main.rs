@@ -160,7 +160,16 @@ fn parse_flags_with(
         // These analysis modes accept an optional operand.
         let bare_mode = matches!(
             flag.as_str(),
-            "--pac" | "--pxf" | "--pnoise" | "--nf" | "--blocker" | "--load-pull"
+            "--pac"
+                | "--pxf"
+                | "--pnoise"
+                | "--nf"
+                | "--blocker"
+                | "--load-pull"
+                | "--condense"
+                | "--step-ladder"
+                | "--tral"
+                | "--tral-certify"
         ) && args
             .peek()
             .is_none_or(|next| next.starts_with("--") || next == "-h");
@@ -176,6 +185,7 @@ fn parse_flags_with(
                     | "--spectrum"
                     | "--profile"
                     | "--phase-counters"
+                    | "--op-info"
                     | "--islands"
                     | "--envelope"
                     | "--adaptive"
@@ -360,7 +370,9 @@ fn render_cards(
     // Resolve statistical expressions with the same trial-zero keys as
     // load_deck before ngspice can draw fresh values for each cold replay.
     let lines = if scope.is_some()
+        || cards.rows.is_some()
         || cards.has_deferred_cards()
+        || !cards.preloaded.bins.is_empty()
         || sine_hz.is_some()
         || cards.has_spice_draws()
     {
@@ -1001,7 +1013,7 @@ impl Report {
 }
 
 fn upset(mut opts: Options) -> Result<()> {
-    let cards = cards::Cards::load(&opts.netlist)?;
+    let cards = cards::Cards::load_with_line_meters(&opts.netlist, false, Some("tran"), false)?;
     let mut deck = Deck::load(&opts, &cards)?;
     let parsed = parse_spice_str(&deck.render(""), None)?;
     let mut sim = simulator(&parsed, parsed.transient_config()?, None)?;

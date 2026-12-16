@@ -41,7 +41,7 @@ pub(super) fn model_field(field: &str) -> Result<&str> {
         "tc2r" => "tc2",
         "tref" => "tnom",
         "narrow" => "dw",
-        "short" => "dl",
+        "short" | "dlr" => "dl",
         "w" => "defw",
         "r" => "res",
         "rsh" | "res" | "dw" | "dl" | "defw" | "tc1" | "tc2" | "tnom" => field,
@@ -87,7 +87,7 @@ impl Geometry {
         })
     }
 
-    pub fn resistance(&self, scale: f64) -> Result<f64> {
+    pub fn resistance(&self, scale: f64, per_side: bool) -> Result<f64> {
         let r = match *self {
             Self::Fixed(r) => r,
             Self::Sheet {
@@ -100,8 +100,9 @@ impl Geometry {
             } => {
                 // Only drawn dimensions are in deck units. Model offsets and
                 // the model's default width are already in metres.
-                let l = length * scale - dl;
-                let w = width.map_or(default_width, |drawn| drawn * scale) - dw;
+                let sides = if per_side { 2. } else { 1. };
+                let l = length * scale - sides * dl;
+                let w = width.map_or(default_width, |drawn| drawn * scale) - sides * dw;
                 for (field, x) in [("effective length", l), ("effective width", w)] {
                     if !x.is_finite() || x <= 0. {
                         return Err(format!("{field} must be finite and positive").into());

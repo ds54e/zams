@@ -268,25 +268,41 @@ fn compare_spectrum(
         )
         .into());
     }
-    // Apply each solver's resolution only to its own coefficient. In
-    // particular a small but resolved HB harmonic still has to pass in dB.
     let hb_floor = 2e-13 * voltage_scale + 64. * f64::EPSILON * bins[0].abs();
     let shooting_floor = tolerance.atol + tolerance.rtol * (bins[0].abs() + reference);
     let mut worst_db = 0.0_f64;
     for (h, z) in bins.iter().enumerate().skip(2) {
         let other = samples[h].abs() / count as f64;
-        if z.abs() <= hb_floor && other <= shooting_floor {
-            continue;
-        }
-        let db = (20. * (z.abs() / other).log10()).abs();
-        if !db.is_finite() || db > 0.5 {
-            return Err(
-                format!("HB/shooting harmonic {h} differs by {db:.4} dB (limit 0.5 dB): HB {:e}, shooting {other:e}", z.abs()).into(),
-            );
-        }
-        worst_db = worst_db.max(db);
+        worst_db = worst_db.max(harmonic_error_db(
+            h,
+            z.abs(),
+            other,
+            hb_floor,
+            shooting_floor,
+        )?);
     }
     Ok((freq_error, fundamental_error, worst_db))
+}
+
+fn harmonic_error_db(
+    h: usize,
+    hb: f64,
+    shooting: f64,
+    hb_floor: f64,
+    shooting_floor: f64,
+) -> Result<f64> {
+    // Shooting cannot verify an HB coefficient buried below its truncation floor.
+    if hb <= hb_floor.max(shooting_floor) && shooting <= shooting_floor {
+        return Ok(0.);
+    }
+    let db = (20. * (hb / shooting).log10()).abs();
+    if !db.is_finite() || db > 0.5 {
+        return Err(format!(
+            "HB/shooting harmonic {h} differs by {db:.4} dB (limit 0.5 dB): HB {hb:e}, shooting {shooting:e}"
+        )
+        .into());
+    }
+    Ok(db)
 }
 
 fn floquet(circuit: Circuit, orbit: &AutonomousOrbit) -> Result<(Complex64, f64)> {
@@ -300,7 +316,9 @@ fn floquet(circuit: Circuit, orbit: &AutonomousOrbit) -> Result<(Complex64, f64)
         method: Method::TrBdf2,
         adaptive: false,
         initial_step: h,
-        max_step: h,
+        // Replay the uniform mesh over up to two periods, including
+        // roundoff in the last interval at each period boundary.
+        max_step: h + 1024. * f64::EPSILON * (2. * orbit.period),
         ..Config::default()
     };
     let mut sim = Simulator::new(circuit, config, vec![], true)?;
@@ -333,4 +351,13 @@ fn floquet(circuit: Circuit, orbit: &AutonomousOrbit) -> Result<(Complex64, f64)
         return Err(format!("autonomous Floquet check failed: phase multiplier {phase_mu:?}, transverse radius {radius:e}").into());
     }
     Ok((phase_mu, radius))
+}
+
+#[test]
+fn rejects_mismatch_when_either_harmonic_exceeds_shooting_floor() {
+    let floor = SHOOT_RTOL;
+    for (hb, shooting) in [(2. * floor, floor), (floor, 2. * floor)] {
+        let err = harmonic_error_db(15, hb, shooting, 2e-13, floor).unwrap_err();
+        assert!(err.to_string().contains("harmonic 15 differs"), "{err}");
+    }
 }

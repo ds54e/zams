@@ -218,7 +218,9 @@ Iin 0 out SIN(0 1m 1meg)
     ];
     let pss = b.report(&[&["pss", "--period", "1u", "--probe", "v(out)"][..], &common].concat());
     let samples: Vec<_> = pss.lines().skip(1).map(numbers).collect();
-    assert_eq!(samples.len(), 201);
+    // A uniform mesh under a hard 5 ns cap needs 201 intervals after rounding.
+    assert_eq!(samples.len(), 202);
+    assert!(samples.windows(2).all(|w| w[1][0] - w[0][0] <= 5e-9));
     let tau = 500. * 100e-12;
     let w = TAU * 1e6;
     let x = w * tau;
@@ -450,12 +452,13 @@ C1 out 0 1p
             .collect::<Vec<_>>()
     };
     let reference = run(0.);
-    assert_eq!(reference.len(), 513);
+    // Rounded endpoints require an extra interval to stay under the step cap.
+    assert_eq!(reference.len(), 514);
     assert!(reference[0].abs() > 1e-5);
     for dc in [0.5, 1.] {
         let biased = run(dc);
         assert_eq!(biased.len(), reference.len());
-        close(biased[0], biased[512], 1e-9);
+        close(biased[0], *biased.last().unwrap(), 1e-9);
         for (&actual, &ripple) in biased.iter().zip(&reference) {
             close(actual - dc, ripple, 1e-9);
         }

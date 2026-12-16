@@ -2,7 +2,7 @@
 mod hot_s;
 mod load_pull;
 mod qp;
-use super::{required, Backend, Flags, LoadedDeck, Result, Table};
+use super::{hb::summary, required, Backend, Flags, LoadedDeck, Result, Table};
 use crate::{devices::Extra, expr::scalar};
 use std::{f64::consts::TAU, sync::Arc};
 use zams_solve::{
@@ -31,6 +31,7 @@ pub(super) const FLAGS: &[&str] = &[
     "--scale",
     "--p1db",
     "--ip3",
+    "--report",
     "--blocker",
     "--wanted-dbm",
     "--f1",
@@ -83,6 +84,10 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
   --stop-dbm P    Last input power (default +20 dBm)
   --step-db D     Power increment (default 3 dB). P1dB is refined within the bracket.
   --engine shooting|hb   Orbit solver (default shooting). Both engines support P1dB and IP3.
+  --report full|summary  With --ip3 alone, summary gives carrier and IM3 frequencies,
+                  small-signal gain and per-tone IIP3/OIP3 in dBm. Shooting and HB
+                  report the F1 side. QPHB reports both sides in ascending carrier
+                  order. The default full report retains the QPHB power sweep.
   --engine qphb --ip3 F2   Sweep equal per-tone powers, reporting both fundamentals,
                   IM3 and IM5 products and intercepts on the lower and upper carrier sides.
                   --harmonics K selects total mixing order (default 5, RF IP3 needs 5..7).
@@ -151,7 +156,9 @@ impl Tone {
         let config = Config {
             adaptive: false,
             osdi_workers: workers,
-            max_step: h,
+            // The sample count prescribes a nominal spacing. Allow for
+            // rounding the individual times and snapping the final sample.
+            max_step: h + 1024. * f64::EPSILON * period,
             initial_step: h,
             ..Default::default()
         };
@@ -424,6 +431,15 @@ pub(super) fn run(
 ) -> Result<()> {
     let load_pull = flags.contains_key("--load-pull");
     let hot_s = flags.contains_key("--hot-s");
+    let summary = summary::requested(flags)?;
+    if summary
+        && (!flags.contains_key("--ip3")
+            || ["--p1db", "--blocker", "--nf", "--hot-s", "--load-pull"]
+                .iter()
+                .any(|key| flags.contains_key(*key)))
+    {
+        return Err("--report summary requires --ip3 F2 alone".into());
+    }
     if hot_s && load_pull {
         return Err("--hot-s is incompatible with --load-pull".into());
     }
@@ -597,7 +613,7 @@ pub(super) fn run(
     }
     let powers = power_sweep(start, stop, step);
     if qphb {
-        return qp::run(&sweep, flags, table, f2, powers);
+        return qp::run(&sweep, flags, table, f2, powers, summary);
     }
     let gain = sweep.reference_gain(f1)?;
     let mut p1db = None;
@@ -655,6 +671,9 @@ pub(super) fn run(
         values.extend([input, output]);
     }
     if let (Some(f2), Some(input)) = (f2, iip3) {
+        if summary {
+            return summary::ip3(table, [f1, f2], 0, gain, (input, input + gain));
+        }
         columns.extend(["f2_hz", "iip3_dbm", "oip3_dbm"]);
         values.extend([f2, input, input + gain]);
     }

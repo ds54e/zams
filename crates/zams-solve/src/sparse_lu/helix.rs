@@ -6,7 +6,11 @@ use super::{
     check_offsets, inverse, ordering, CscPattern, GpLu, LuStats, RefactorStatus, SparseLuBackend,
     NONE,
 };
-use crate::{error, linear::parallel_batches, Result};
+use crate::{
+    error,
+    linear::{parallel_batches, workers_for},
+    Result,
+};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
@@ -30,6 +34,8 @@ pub(crate) struct Symbolic {
     position: Vec<(usize, usize)>,
     successors: Vec<Vec<usize>>,
     solve_plan: super::solve_plan::SolvePlan,
+    branches: Option<Branches>,
+    level_work: Vec<usize>,
     flat: Option<FlatSolvePlan>,
     block_ends: Vec<usize>,
     pub(super) off_block: Vec<Vec<(usize, usize)>>,
@@ -56,6 +62,8 @@ pub struct HelixLu {
     pub(super) input: Vec<f64>,
     scale: Vec<f64>,
     unit_scaling: bool,
+    // Only linear stamps with competing column maxima need augmenting paths.
+    matching: Option<Box<ordering::MatchingScratch>>,
     // Every matched row was certified by match_column_maxima. Only then
     // are the column scales independent of changes to other columns.
     column_maxima: bool,
@@ -68,6 +76,122 @@ pub struct HelixLu {
     valid: bool,
     fallback: bool,
     stats: LuStats,
+}
+
+// A prefix of the largest diagonal block is a forest of complete, independent
+// subtrees. Store each group's panels in consecutive levels so a single
+// exclusive slice covers its whole elimination, including deep narrow levels.
+struct Branches {
+    levels: Vec<usize>,
+    local_position: Vec<(usize, usize)>,
+}
+
+impl Branches {
+    fn partition(
+        a: &CscPattern,
+        perm: &[usize],
+        row_order: &[usize],
+        ends: &[usize],
+        position: &mut [(usize, usize)],
+    ) -> Option<(Self, super::solve_plan::Subtrees)> {
+        let (first, end) = std::iter::once(0)
+            .chain(ends.iter().copied())
+            .zip(ends.iter().copied())
+            .max_by_key(|&(lo, hi)| hi - lo)?;
+        let n = end - first;
+        if n < 4096 {
+            return None;
+        }
+        // Elimination tree of the symmetrized matched block. Including both
+        // triangles certifies independence for L and U even on asymmetric
+        // stamps. Every fill edge also joins a descendant to an ancestor.
+        let mut earlier = vec![Vec::new(); n];
+        for (j, &col) in perm[first..end].iter().enumerate() {
+            for s in a.column(col) {
+                let row = row_order[a.row_idx[s]];
+                if row >= first && row < end {
+                    let i = row - first;
+                    if i != j {
+                        earlier[i.max(j)].push(i.min(j));
+                    }
+                }
+            }
+        }
+        // Link each previously separate component to its next pivot.
+        // Stop before a large component would serialize the other branches.
+        let grain = (n / 32).max(128);
+        let mut ancestor = vec![NONE; n];
+        let mut parent = vec![NONE; n];
+        let mut size = vec![1; n];
+        let mut height = vec![0; n];
+        let mut cut = n;
+        for (k, neighbors) in earlier.iter().enumerate() {
+            for &i in neighbors {
+                let mut p = i;
+                while p < k {
+                    let next = std::mem::replace(&mut ancestor[p], k);
+                    if next == NONE {
+                        parent[p] = k;
+                        size[k] += size[p];
+                        height[k] = height[k].max(height[p] + 1);
+                    }
+                    p = next;
+                }
+            }
+            if size[k] > grain {
+                cut = k;
+                break;
+            }
+        }
+        if cut < n / 2 {
+            return None;
+        }
+        // Pack small roots together. Reverse traversal assigns every child
+        // its parent's group. Within a group retain ascending pivot order.
+        let mut group = vec![0; cut];
+        let mut groups = Vec::new();
+        let mut count = grain;
+        for k in (0..cut).rev() {
+            if parent[k] >= cut {
+                if count >= grain {
+                    groups.push(Vec::new());
+                    count = 0;
+                }
+                count += size[k];
+                group[k] = groups.len() - 1;
+            } else {
+                group[k] = group[parent[k]];
+            }
+        }
+        for (k, &id) in group.iter().enumerate() {
+            groups[id].push(first + k);
+        }
+        let mut levels = Vec::with_capacity(groups.len());
+        let mut local_position = vec![(0, 0); a.n];
+        let mut start = 0;
+        for cols in &groups {
+            let mut depth = 0;
+            for &k in cols {
+                let h = height[k - first];
+                depth = depth.max(h + 1);
+                position[k].0 = start + h;
+                local_position[k].0 = h;
+            }
+            levels.push(depth);
+            start += depth;
+        }
+        // Other blocks and the shared suffix use ordinary elimination
+        // levels after the forest, with global predecessor coordinates.
+        position[..first].fill((start, 0));
+        position[first + cut..].fill((start, 0));
+        Some((
+            Self {
+                levels,
+                local_position,
+            },
+            super::solve_plan::Subtrees::new(first, groups),
+        ))
+    }
 }
 
 impl Symbolic {
@@ -111,7 +235,11 @@ impl Symbolic {
         let row_perm: Vec<_> = perm.iter().map(|&j| matched[j]).collect();
         let row_order = inverse(&row_perm);
         let mut position = vec![(0, 0); n];
-        let mut levels: Vec<Vec<PanelPattern>> = Vec::new();
+        let (mut branches, tree) =
+            Branches::partition(a, &perm, &row_order, &block_ends, &mut position).unzip();
+        let trunk = branches.as_ref().map_or(0, |b| b.levels.iter().sum());
+        let mut levels: Vec<Vec<PanelPattern>> = (0..trunk).map(|_| Vec::new()).collect();
+        let mut level_work = vec![0; trunk];
         let mut off_block = vec![Vec::new(); n];
         let mut successors = vec![Vec::new(); n];
         let mut queue = BinaryHeap::new();
@@ -141,7 +269,7 @@ impl Symbolic {
                         }
                     }
                 }
-                let mut level = 0;
+                let mut level = position[k].0;
                 while let Some(Reverse(p)) = queue.pop() {
                     successors[p].push(k);
                     let (l, j) = position[p];
@@ -185,7 +313,9 @@ impl Symbolic {
                 sizes.1 += diagonal;
                 if level == levels.len() {
                     levels.push(Vec::new());
+                    level_work.push(0);
                 }
+                level_work[level] += rows.len() + products.len();
                 let group = &mut levels[level];
                 if group.last().is_none_or(|p| p.len() == WIDTH) {
                     group.push(PanelPattern::default());
@@ -209,16 +339,23 @@ impl Symbolic {
         for (i, p) in levels.iter_mut().flatten().enumerate() {
             p.tree_index = leaf + i;
         }
-        let solve_plan = super::solve_plan::SolvePlan::new(&block_ends, &off_block, &perm, |k| {
-            let (l, p) = position[k];
-            levels[l][p / WIDTH].column(p % WIDTH)
-        });
+        if let Some(b) = &mut branches {
+            for (local, global) in b.local_position.iter_mut().zip(&position) {
+                local.1 = global.1;
+            }
+        }
+        let solve_plan =
+            super::solve_plan::SolvePlan::new(&block_ends, &off_block, &perm, tree, |k| {
+                let (l, p) = position[k];
+                levels[l][p / WIDTH].column(p % WIDTH)
+            });
         let off_count = off_block.iter().map(Vec::len).sum();
         let fill = sizes.1.checked_sub(n).and_then(|u| sizes.0.checked_add(u));
         // Narrow elimination levels rarely amortize a barrier. Flatten
         // these factors when all offsets fit, leaving wide levels and
         // segmented BTF reductions on the panel schedule.
-        let compact = (fill.is_some_and(|size| size <= u16::MAX as usize + 1)
+        let compact = (branches.is_none()
+            && fill.is_some_and(|size| size <= u16::MAX as usize + 1)
             && (n <= 64 || (off_count < 2048 && panels <= 4 * levels.len())))
         .then(|| {
             CompactPattern::new(&perm, a.row_idx.len(), |k| {
@@ -244,6 +381,8 @@ impl Symbolic {
             position,
             successors,
             solve_plan,
+            branches,
+            level_work,
             block_ends,
             off_block,
             off_count,
@@ -354,6 +493,7 @@ impl HelixLu {
             segment_sums: Default::default(),
             scale,
             unit_scaling,
+            matching: None,
             column_maxima: false,
             bad_input: Default::default(),
             ratios: vec![1.; 2 * symbolic.leaf],
@@ -431,7 +571,7 @@ impl HelixLu {
     }
 
     pub(crate) fn can_refresh_columns(&self) -> bool {
-        self.is_compact() && self.valid && !self.fallback && self.column_maxima
+        self.valid && !self.fallback && self.column_maxima
     }
 
     // The elimination graph and solve plan depend on the matched rows,
@@ -447,14 +587,16 @@ impl HelixLu {
         if !values.iter().all(|v| v.is_finite()) {
             return false;
         }
-        let Some(m) = ordering::weighted(&self.symbolic.pattern, values) else {
+        let scratch = self.matching.get_or_insert_with(Box::default);
+        if ordering::weighted_into(&self.symbolic.pattern, values, scratch).is_none() {
             return false;
-        };
+        }
+        let m = &mut scratch.assignment;
         if !self.symbolic.matches_rows(&m.rows) {
             return false;
         }
-        self.row_scale = m.row_scale;
-        self.col_scale = m.col_scale;
+        std::mem::swap(&mut self.row_scale, &mut m.row_scale);
+        std::mem::swap(&mut self.col_scale, &mut m.col_scale);
         for (j, &col) in self.col_scale.iter().enumerate() {
             for s in self.symbolic.pattern.column(j) {
                 self.scale[s] = self.row_scale[self.symbolic.pattern.row_idx[s]] * col;
@@ -485,10 +627,13 @@ impl HelixLu {
     // A symbolic Newton plan stores the original CSC values verbatim,
     // followed by a zero fill sentinel. During fallback the static input
     // can be stale and stage entry must still check the pivot choices.
+    pub(crate) fn has_unscaled_input(&self) -> bool {
+        !self.fallback && self.unit_scaling
+    }
+
     pub(crate) fn matches_unscaled(&self, values: &[f64], iter: usize) -> bool {
         !self.force_factor(iter)
-            && !self.fallback
-            && self.unit_scaling
+            && self.has_unscaled_input()
             && values.len() + 1 == self.input.len()
             && values
                 .iter()
@@ -514,6 +659,20 @@ impl HelixLu {
         }
     }
 
+    // Only skip a stage-entry probe if a fresh static factor must fail.
+    // A zero first pivot has no predecessors that could fill it in.
+    // Otherwise an identical failed stamp is conclusive only with fixed
+    // unit scales (linear stages can refresh the equilibration).
+    fn static_still_fails(&self, value: &impl Fn(usize) -> f64) -> bool {
+        let pattern = &self.symbolic.pattern;
+        pattern
+            .column(self.symbolic.perm[0])
+            .any(|s| pattern.row_idx[s] == self.symbolic.row_perm[0] && value(s) == 0.)
+            || (self.unit_scaling
+                && (0..pattern.row_idx.len())
+                    .all(|s| self.input[s].to_bits() == value(s).to_bits()))
+    }
+
     fn numeric(
         &mut self,
         value: impl Fn(usize) -> f64 + Sync,
@@ -524,13 +683,19 @@ impl HelixLu {
     ) -> Result<()> {
         let _factor = factor.then(|| crate::profiling::Stage::Factor.enter());
         let partial = partial && self.valid && !self.fallback;
+        // Lock GP only within Newton. Even a small stamp change can restore
+        // the static order that a replay with empty numeric caches will use.
+        let probe_static = !self.valid
+            || !self.fallback
+            || ((stage_entry || factor) && !self.static_still_fails(&value));
         self.valid = false;
-        // Once the static pivots fail, stay with GP for this Newton stage.
-        // Retry the full static plan at stage entry or an explicit factor.
-        let probe_static = !self.fallback || stage_entry || factor;
         if probe_static && self.try_static(&value, partial, factor, columns)? {
             self.fallback = false;
         } else {
+            #[cfg(any(test, feature = "profiling-counters"))]
+            if probe_static {
+                crate::profiling::count(|c| &mut c.helix_gp_fallbacks);
+            }
             if self.pivoted.is_none() {
                 let lu = if let Some(gp) = self.symbolic.gp.get() {
                     GpLu::from_symbolic(Arc::clone(gp))?
@@ -554,6 +719,13 @@ impl HelixLu {
                 1
             };
             lu.update_stage(gp_iter, |s| value(src[s]))?;
+            if probe_static {
+                // GP has refreshed even slots omitted by Newton activity.
+                // A later static retry always reloads all scaled entries.
+                for (&s, &v) in src.iter().zip(&lu.values) {
+                    self.input[s] = v;
+                }
+            }
             self.stats.nnz_off_block = 0;
             self.stats.factor_calls += lu.stats.factor_calls - before.factor_calls;
             self.stats.refactor_calls += lu.stats.refactor_calls - before.refactor_calls;
@@ -668,7 +840,8 @@ impl HelixLu {
                     *f = load(j, &mut data[ptr[j] - offset..ptr[j + 1] - offset]);
                 }
             };
-            if self.workers > 1 && n >= 2048 {
+            let lanes = workers_for(self.workers, row.len(), crate::linear::CHUNK_CSC);
+            if lanes > 1 && n >= 2048 {
                 let mut rest = &mut self.input[..];
                 let jobs =
                     self.scaled_input_changed
@@ -681,7 +854,7 @@ impl HelixLu {
                             rest = tail;
                             (first, flags, data)
                         });
-                crate::linear::parallel_jobs(jobs, self.workers, |(j, flags, data)| {
+                crate::linear::parallel_jobs(jobs, lanes, |(j, flags, data)| {
                     group(j, flags, data);
                     Ok(())
                 })?;
@@ -748,9 +921,43 @@ impl HelixLu {
             }
         } else {
             let workers = self.panel_workers();
-            for l in 0..self.levels.len() {
+            let mut trunk = 0;
+            if let Some(branches) = &self.symbolic.branches {
+                let mut rest = &mut self.levels[..];
+                let jobs = branches.levels.iter().map(|&depth| {
+                    let (levels, tail) = std::mem::take(&mut rest).split_at_mut(depth);
+                    rest = tail;
+                    trunk += depth;
+                    levels
+                });
+                crate::linear::parallel_jobs(jobs, workers, |levels| {
+                    for l in 0..levels.len() {
+                        let (prev, cur) = levels.split_at_mut(l);
+                        for panel in &mut cur[0] {
+                            panel.update(
+                                prev,
+                                &branches.local_position,
+                                &self.input,
+                                partial,
+                                &self.scaled_input_changed,
+                            );
+                        }
+                    }
+                    Ok(())
+                })?;
+                for panel in self.levels[..trunk].iter().flatten() {
+                    self.ratios[panel.pattern.tree_index] = panel.ratio;
+                    ok &= panel.ratio != 0.;
+                    updated += panel.updated as u64;
+                }
+            }
+            for l in trunk..self.levels.len() {
+                if !ok {
+                    break;
+                }
                 let (prev, cur) = self.levels.split_at_mut(l);
-                parallel_batches(&mut cur[0], workers, |panel| {
+                let lanes = workers_for(workers, self.symbolic.level_work[l], 1024);
+                parallel_batches(&mut cur[0], lanes, |panel| {
                     panel.update(
                         prev,
                         &self.symbolic.position,
@@ -764,9 +971,6 @@ impl HelixLu {
                     self.ratios[panel.pattern.tree_index] = panel.ratio;
                     ok &= panel.ratio != 0.;
                     updated += panel.updated as u64;
-                }
-                if !ok {
-                    break;
                 }
             }
         }
@@ -1667,6 +1871,77 @@ mod tests {
     }
 
     #[test]
+    fn fallback_sticks_across_stages_until_a_large_stamp_change() -> Result<()> {
+        use crate::profiling::StageTimings;
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let run = |workers| -> Result<_> {
+            let mut lu = HelixLu::analyze_pattern(&pattern, None, workers)?;
+            let mut timings = StageTimings::default();
+            let mut bits = Vec::new();
+            timings.measure(|| -> Result<()> {
+                lu.factor(&[0., 2., 3., 0.])?;
+                for step in 0..16 {
+                    let stamp = [-0., 2. + step as f64 / 64., 3., 0.];
+                    lu.update(0, Some(&[]), |s| stamp[s])?;
+                    assert!(lu.fallback);
+                    let mut rhs = [-0., 2.];
+                    lu.solve(&mut rhs, &mut [0.; 2]);
+                    bits.extend(rhs.map(f64::to_bits));
+                }
+                // The new diagonal makes the original order viable.
+                lu.update(0, Some(&[]), |s| [2., 2., 3., 0.][s])?;
+                assert!(!lu.fallback);
+                let mut rhs = [8., 2.];
+                lu.solve(&mut rhs, &mut [0.; 2]);
+                assert_eq!(rhs, [1., 2.]);
+                bits.extend(rhs.map(f64::to_bits));
+                Ok(())
+            })?;
+            assert_eq!(timings.counters.helix_gp_fallbacks, 1);
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn small_pivot_recovery_matches_fresh_static_factor() -> Result<()> {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let run = |workers| -> Result<_> {
+            let mut lu = HelixLu::analyze(&pattern, &[3., 0., 0., 7.], workers)?;
+            let stamp = [0.25, 2., 3., 1.];
+            let solve = |lu: &HelixLu| {
+                let mut rhs = [0.7, 0.3];
+                lu.solve(&mut rhs, &mut [0.; 2]);
+                rhs.map(f64::to_bits)
+            };
+            lu.factor(&stamp)?;
+            assert!(!lu.fallback);
+            let expected = solve(&lu);
+            for iter in [0, 4] {
+                lu.factor(&[0., 2., 3., 1.])?;
+                assert!(lu.fallback);
+                lu.update(1, None, |s| stamp[s])?;
+                assert!(lu.fallback);
+                lu.update(iter, None, |s| stamp[s])?;
+                assert!(!lu.fallback);
+                assert_eq!(solve(&lu), expected);
+            }
+            Ok(expected)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn fallback_rechecks_locked_pivot_ties_on_stage_entry() -> Result<()> {
         let pattern = CscPattern {
             n: 3,
@@ -1833,6 +2108,109 @@ mod tests {
                 rhs.into_iter().map(f64::to_bits).collect::<Vec<_>>()
             };
             assert_eq!(solve(&serial), solve(&parallel));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_refactor_and_solve_match_serial_pivot_order_at_one_and_twenty_threads() -> Result<()>
+    {
+        // Four-node branches share a hub. One-way coupling into and out of
+        // the block exercises both mappings of the reordered solve storage.
+        let hub = 4 * 2560 + 1;
+        let n = hub + 2;
+        let mut pattern = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: vec![],
+        };
+        let mut values = Vec::new();
+        for j in 0..n {
+            let mut rows = vec![j];
+            if j == hub {
+                rows.extend((4..hub).step_by(4));
+            } else if j == hub + 1 {
+                rows.push(1);
+            } else if j != 0 {
+                if j == 1 {
+                    rows.push(0);
+                }
+                if j % 4 != 1 {
+                    rows.push(j - 1);
+                }
+                rows.push(if j % 4 == 0 { hub } else { j + 1 });
+                if j % 4 == 2 {
+                    rows.push(j + 2);
+                }
+            }
+            rows.sort_unstable();
+            for i in rows {
+                pattern.row_idx.push(i);
+                values.push(if i == j {
+                    if j == hub {
+                        1024.
+                    } else {
+                        5.1
+                    }
+                } else {
+                    -0.007 * ((i + j) % 19) as f64
+                });
+            }
+            pattern.col_ptr.push(values.len());
+        }
+        let mut one = HelixLu::analyze_pattern(&pattern, None, 1)?;
+        let mut many = HelixLu::analyze_pattern(&pattern, None, 20)?;
+        let plan = &one.symbolic;
+        let branches = plan.branches.as_ref().unwrap();
+        assert!(branches.levels.len() >= 20);
+        assert!(branches.levels.iter().any(|&d| d > 1));
+        assert_eq!(plan.off_count, 2);
+        // Flatten the same symbolic columns for an independent serial
+        // reference with no branch grouping or reordered RHS storage.
+        let compact = CompactPattern::new(&plan.perm, values.len(), |k| {
+            let (l, p) = plan.position[k];
+            let panel = &plan.levels[l][p / WIDTH];
+            (panel.column(p % WIDTH), panel.sources(p % WIDTH))
+        })
+        .unwrap();
+        let mut reference = HelixLu::from_newton_plan(plan.clone(), 1);
+        reference.compact = Some(Box::new(Compact::new(&Arc::new(compact))));
+        for step in 0..3 {
+            if step == 1 {
+                for v in &mut values {
+                    *v *= 1.03125;
+                }
+            } else if step == 2 {
+                values[pattern.col_ptr[17]] += 0.031;
+            }
+            reference.factor(&values)?;
+            assert!(!reference.fallback);
+            let rhs: Vec<_> = (0..n).map(|i| [1., -0., 0.7, -3.1, 0.][i % 5]).collect();
+            let solve = |lu: &HelixLu| {
+                let mut x = rhs.clone();
+                lu.solve(&mut x, &mut vec![0.; n]);
+                x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            let expected = solve(&reference);
+            for lu in [&mut one, &mut many] {
+                match step {
+                    0 => lu.factor(&values)?,
+                    1 => assert_eq!(lu.refactor(&values)?, RefactorStatus::Reused),
+                    _ => lu.update(step, Some(&[17]), |s| values[s])?,
+                }
+                assert!(!lu.fallback);
+                for k in 0..n {
+                    assert!(
+                        lu.column(k).values.iter().map(|x| x.to_bits()).eq(reference
+                            .column(k)
+                            .values
+                            .iter()
+                            .map(|x| x.to_bits())),
+                        "step {step} column {k}"
+                    );
+                }
+                assert_eq!(solve(lu), expected);
+            }
         }
         Ok(())
     }

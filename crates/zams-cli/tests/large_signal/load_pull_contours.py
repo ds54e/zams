@@ -104,6 +104,25 @@ Raux aux 0 75
             close(row, "pae_available", 100 * (pout - pavail) / pdc)
 
 
+def zero_current_reference():
+    # Vcm sets the floating output reference, with no DC return path.
+    path = Path(__file__).parents[1] / "sp" / "cubic.sp"
+    for dbm in [20, -60]:
+        args = ["--f1", "1meg", "--harmonics", "17", "--pin-dbm", str(dbm)]
+        row, = sweep(path, [0], *args)
+        available = 1e-3 * 10**(dbm / 10)
+        close(row, "p_avail_w", available, available)
+        close(row, "p_dc_w", 0, available)
+        assert row["pae_delivered"] == row["pae_available"] == "", row
+
+        cmd = [zams, "rf", "--netlist", path, "--engine", "hb", "--load-pull", "0",
+               *args, "--format", "json"]
+        result = json.loads(subprocess.check_output(cmd))
+        values, = result["rows"]
+        row = dict(zip(result["columns"], values, strict=True))
+        assert row["pae_delivered"] is None and row["pae_available"] is None, row
+
+
 def absent_pae(path):
     # A dependent generator back-drives the independent DC rail.
     path.write_text("""Absorbing bias supply
@@ -129,4 +148,5 @@ with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "stage.sp"
     thevenin(path)
     class_f(path)
+    zero_current_reference()
     absent_pae(path)

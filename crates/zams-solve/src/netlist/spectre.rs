@@ -26,6 +26,7 @@ impl SpiceTemplate {
         let mut active = 0;
         let mut statements = Vec::new();
         let mut global_nodes = BTreeSet::new();
+        let mut ground = None;
         let mut input = lines.iter();
         while let Some(line) = input.next() {
             let at = |e| located(Some(&line.origin), e);
@@ -83,7 +84,12 @@ impl SpiceTemplate {
                     active = parent;
                 }
                 ["global" | ".global", nodes @ ..] => {
-                    global_nodes.extend(nodes.iter().map(|n| n.to_ascii_lowercase()))
+                    // Only the first deck-level Spectre global selects ground.
+                    // SPICE .global and subsequent globals just share nets.
+                    if !line.spice && active == 0 && ground.is_none() {
+                        ground = nodes.first().map(|&name| (name, &line.origin));
+                    }
+                    global_nodes.extend(nodes.iter().map(|n| n.to_ascii_lowercase()));
                 }
                 [".model", name, ty, ..] if ty.eq_ignore_ascii_case("d") => {
                     scopes[active].declare(name, Master::Diode).map_err(at)?
@@ -127,6 +133,13 @@ impl SpiceTemplate {
         if let Some((_, name, loc)) = scopes[active].parent {
             return Err(error(format!("{loc}: missing ends {name}")));
         }
+        // With no declaration Spectre uses 0. A named reference would also
+        // make 0 an ordinary net, which the shared circuit cannot represent.
+        if let Some((name, origin)) = ground.filter(|&(name, _)| name != "0") {
+            return Err(error(format!(
+                "{origin}: unsupported Spectre reference ground {name}. The first global node must be 0"
+            )));
+        }
         // The SPICE evaluator folds inherited names too. A differently cased
         // local would hide the outer declaration even at uses of its exact name.
         for ns in &scopes {
@@ -145,15 +158,29 @@ impl SpiceTemplate {
         }
         let mut cards = Vec::new();
         let mut spellings = BTreeMap::new();
+        let mut gnd_ports = BTreeSet::new();
         let mut instances = BTreeSet::new();
         let mut analyses = BTreeSet::new();
         for (scope, words, line) in statements {
             let origin = &line.origin;
             // Nets shared by separate instances can have independent local spellings.
             // Within one scope the common IR cannot represent case-distinct names.
-            let check_node = |name: &str| {
+            let check_node = |name: &str, role: NodeRole| {
                 identifier(name)?;
                 let key = name.to_ascii_lowercase();
+                // A formal is replaced by its actual before circuit building.
+                // An ordinary net would collide with the builder's SPICE alias.
+                if key == "gnd" {
+                    match role {
+                        NodeRole::Port => {
+                            gnd_ports.insert(scope);
+                        }
+                        NodeRole::Terminal if gnd_ports.contains(&scope) => (),
+                        _ => return Err(error(format!(
+                            "unsupported ordinary Spectre net {name}. SPICE treats it as ground. Rename the net or use 0 for ground"
+                        ))),
+                    }
+                }
                 let ns = if global_nodes.contains(&key) {
                     0
                 } else {
@@ -200,6 +227,12 @@ impl SpiceTemplate {
         }
         Self::from_cards(cards).map(Some)
     }
+}
+
+enum NodeRole {
+    Port,
+    Global,
+    Terminal,
 }
 
 #[derive(Clone, Copy)]
@@ -433,7 +466,7 @@ fn lower(
     words: &[&str],
     scopes: &[Namespace],
     mut scope: usize,
-    mut check_node: impl FnMut(&str) -> Result<()>,
+    mut check_node: impl FnMut(&str, NodeRole) -> Result<()>,
 ) -> Result<(String, Option<u8>, String)> {
     let directive = |cmd: &str, args: String| Ok((cmd.into(), None, args));
     match words {
@@ -451,7 +484,7 @@ fn lower(
                 &rest[..i].join(" ")
             };
             for node in pins.split_whitespace() {
-                check_node(node)?;
+                check_node(node, NodeRole::Port)?;
             }
             let defaults = Params::read(&rest[i..])?.render(None)?;
             directive(".subckt", format!("{name} {pins} {defaults}"))
@@ -462,7 +495,7 @@ fn lower(
         }
         ["global", nodes @ ..] if !nodes.is_empty() => {
             for node in nodes {
-                check_node(node)?;
+                check_node(node, NodeRole::Global)?;
             }
             directive(".global", nodes.join(" "))
         }
@@ -570,7 +603,7 @@ fn lower(
             let pins = &group[1..group.len() - 1];
             let nodes: Vec<_> = pins.split_whitespace().collect();
             for n in &nodes {
-                check_node(n)?;
+                check_node(n, NodeRole::Terminal)?;
             }
             let mut p = Params::read(rest)?;
             let key = master.to_ascii_lowercase();

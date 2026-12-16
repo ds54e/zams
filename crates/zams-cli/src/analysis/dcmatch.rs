@@ -94,17 +94,23 @@ pub(super) struct Changes {
 // flattened instance and selected model bin must also stay fixed.
 #[derive(PartialEq)]
 enum FixedDevice<'a> {
+    // These devices have no mismatch axes. Their entire elaborated law
+    // must stay fixed, including waveform samples and table contents.
+    Unchanged(&'a crate::devices::Extra),
     Linear(&'a str, &'a str, &'a str, bool, &'a crate::devices::Control),
-    Nodeset(&'a str, f64),
     Mutual(&'a str, &'a str, &'a str),
     Mos1(&'a [String; 4], zams_solve::MosType, &'a str, &'a str),
     Resistor(&'a [String; 2]),
     Laplace(&'a str, &'a str, &'a str, bool, &'a [String; 2], usize),
 }
 
-fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
+fn fixed_device(extra: &crate::devices::Extra) -> FixedDevice<'_> {
     use crate::devices::Extra;
-    Some(match extra {
+    match extra {
+        Extra::Behavior { .. }
+        | Extra::CurrentSwitch { .. }
+        | Extra::FileSource { .. }
+        | Extra::Nodeset(..) => FixedDevice::Unchanged(extra),
         Extra::Linear {
             name,
             p,
@@ -113,7 +119,6 @@ fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
             control,
             ..
         } => FixedDevice::Linear(name, p, n, *voltage, control),
-        Extra::Nodeset(node, v) => FixedDevice::Nodeset(node, *v),
         Extra::Mutual(name, a, b, _) => FixedDevice::Mutual(name, a, b),
         Extra::Mos1(pins, m, name, model) => FixedDevice::Mos1(pins, m.kind, name, model),
         Extra::Resistor(pins, _) => FixedDevice::Resistor(pins),
@@ -125,8 +130,7 @@ fn fixed_device(extra: &crate::devices::Extra) -> Option<FixedDevice<'_>> {
             input,
             transfer,
         } => FixedDevice::Laplace(name, p, n, *voltage, input, transfer.order()),
-        _ => return None,
-    })
+    }
 }
 
 // Only immutable layout data crosses worker boundaries. Native arenas and
@@ -174,7 +178,7 @@ fn changes(
     }
     let mut changes = Changes::default();
     for ((a, loc), (b, other)) in center.extra.iter().zip(&side.extra) {
-        if loc != other || fixed_device(a).is_none_or(|device| Some(device) != fixed_device(b)) {
+        if loc != other || fixed_device(a) != fixed_device(b) {
             let at = loc.as_ref().map(|l| format!(" at {l}")).unwrap_or_default();
             return Err(format!("changed or unsupported mismatch auxiliary device{at}").into());
         }
@@ -675,13 +679,7 @@ pub(super) fn run(
     }
     let labels = ordered
         .into_iter()
-        .map(|(_, label)| {
-            if table.json {
-                crate::quoted(label)
-            } else {
-                format!("\"{}\"", label.replace('"', "\"\""))
-            }
-        })
+        .map(|(_, label)| hb::quoted(label, table.json))
         .collect::<Vec<_>>();
     let paired: Vec<_> = paired.into_iter().flatten().collect();
     let lower = match &correlation {
@@ -735,7 +733,10 @@ pub(super) fn run(
     scalar_points(deck, dc.as_ref(), |d, y, x| {
         table.prefix.truncate(prefix);
         for value in [y, x].into_iter().flatten() {
-            table.prefix.push_str(&format!("{value},"));
+            table
+                .prefix
+                .push_str(&table.screening_fields([Some(value)]));
+            table.prefix.push(',');
         }
         let circuit = match first.take() {
             Some(c) => c,
@@ -863,10 +864,12 @@ fn scalar_rows(
     factors: impl Iterator<Item = (f64, f64)>,
 ) -> Result<()> {
     let sigma = variance.sqrt();
-    for (label, (s, contribution)) in labels.iter().zip(factors) {
-        table.row(&format!(
-            "{label},{nominal},{variance},{sigma},{s},{contribution}"
-        ));
+    let rows = labels.iter().zip(factors);
+    for (label, (s, contribution)) in table.contributors(rows, |(_, (_, share))| *share) {
+        table.screening_row(
+            format_args!("{label}"),
+            [nominal, variance, sigma, s, contribution].map(Some),
+        );
     }
     Ok(())
 }

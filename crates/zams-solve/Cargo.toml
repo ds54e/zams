@@ -1,11 +1,13 @@
 [package]
 repository.workspace = true
 name = "zams-solve"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "Apache-2.0"
 
 [features]
+# Collect solver sub-phases and events inside StageTimings::measure.
+profiling-counters = []
 # Compare every indexed driver breakpoint query with the original linear scan.
 verify-driver-breaks = []
 

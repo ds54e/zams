@@ -80,6 +80,21 @@ impl Request {
     }
 }
 
+#[derive(Default)]
+struct Compensated {
+    sum: Z,
+    correction: Z,
+}
+
+impl Compensated {
+    fn add(&mut self, term: Z) {
+        let corrected = term - self.correction;
+        let next = self.sum + corrected;
+        self.correction = (next - self.sum) - corrected;
+        self.sum = next;
+    }
+}
+
 enum Projection {
     Hermite(Vec<Z>),
     Fft { samples: Vec<Z>, length: usize },
@@ -96,7 +111,9 @@ pub(super) struct Reading {
     harmonics: usize,
     nodes: (Node, Node),
     offset: Option<f64>,
-    excursion: f64,
+    minimum: f64,
+    maximum: f64,
+    dense: Compensated,
     projection: Projection,
 }
 impl Reading {
@@ -155,7 +172,9 @@ impl Reading {
             harmonics,
             nodes: signal.nodes(circuit)?,
             offset: None,
-            excursion: 0.,
+            minimum: 0.,
+            maximum: 0.,
+            dense: Compensated::default(),
             projection,
         })
     }
@@ -185,35 +204,48 @@ impl Reading {
         // Center first so a large DC bias cannot leak through the quadrature.
         let offset = *self.offset.get_or_insert_with(|| signal(u));
         for u in [u, step.middle.max(u), 1.] {
-            self.excursion = self.excursion.max((signal(u) - offset).abs());
+            let centered = signal(u) - offset;
+            self.minimum = self.minimum.min(centered);
+            self.maximum = self.maximum.max(centered);
         }
+        // Keep an independent, centered H1 integral even when the FFT
+        // grid aliases out-of-band energy into the fundamental.
+        let poly = Quadratic::through(
+            signal(0.) - offset,
+            signal(step.middle) - offset,
+            signal(1.) - offset,
+            step.middle,
+        );
+        let (y0, y1) = (signal(u) - offset, signal(1.) - offset);
+        let width = (step.end - left) / self.span;
+        let phase = (left - self.start) / self.span;
+        // Slopes of the dense polynomial times the clipped interval length.
+        let dy0 = (1. - u) * (2. * poly.a * u + poly.b);
+        let dy1 = (1. - u) * (2. * poly.a + poly.b);
+        let left_root = unit(-TAU * phase);
+        let right_root = unit(-TAU * ((step.end - self.start) / self.span));
+        let integral = |k: usize, l: Z, r: Z| {
+            // Hermite quadrature of y exp(-i wt), including the phase
+            // derivative at both ends.
+            let angle = TAU * k as f64 * width;
+            let a = Z::new(0.5 * y0 + dy0 / 12., -angle * y0 / 12.);
+            let b = Z::new(0.5 * y1 - dy1 / 12., angle * y1 / 12.);
+            (l * a + r * b) * width
+        };
+        let fundamental = integral(1, left_root, right_root);
+        self.dense.add(fundamental);
         match &mut self.projection {
             Projection::Hermite(bins) => {
-                let poly = Quadratic::through(
-                    signal(0.) - offset,
-                    signal(step.middle) - offset,
-                    signal(1.) - offset,
-                    step.middle,
-                );
-                let (y0, y1) = (signal(u) - offset, signal(1.) - offset);
-                let width = (step.end - left) / self.span;
-                let phase = (left - self.start) / self.span;
-                // Slopes of the dense polynomial times the clipped interval length.
-                let dy0 = (1. - u) * (2. * poly.a * u + poly.b);
-                let dy1 = (1. - u) * (2. * poly.a + poly.b);
-                let left_root = unit(-TAU * phase);
-                let right_root = unit(-TAU * ((step.end - self.start) / self.span));
-                let mut l = Z::new(1., 0.);
-                let mut r = l;
-                for (k, bin) in bins.iter_mut().enumerate() {
-                    // Integral of the cubic Hermite interpolant of y exp(-i wt).
-                    // The product rule includes the phase derivative at both ends.
-                    let angle = TAU * k as f64 * width;
-                    let a = Z::new(0.5 * y0 + dy0 / 12., -angle * y0 / 12.);
-                    let b = Z::new(0.5 * y1 - dy1 / 12., angle * y1 / 12.);
-                    *bin += (l * a + r * b) * width;
+                let one = Z::new(1., 0.);
+                bins[0] += integral(0, one, one);
+                // Preserve the original summation order for the reported
+                // bins unless the weak-tone check selects a replacement.
+                bins[1] += fundamental;
+                let (mut l, mut r) = (left_root, right_root);
+                for (k, bin) in bins.iter_mut().enumerate().skip(2) {
                     l = l * left_root;
                     r = r * right_root;
+                    *bin += integral(k, l, r);
                 }
             }
             Projection::Fft { samples, length } => {
@@ -258,10 +290,9 @@ impl Reading {
         // uniformly spaced phases on an independent replay of this run.
         // A new sampling mesh can change the bias at which stochastic
         // sources were frozen. Use the observed trajectory for noisy runs.
-        if sim.config.noise_fmax.is_none()
-            && self.excursion > 0.
-            && bins[1].abs() <= 1e-6 * self.excursion
-        {
+        let dense = self.dense.sum * 2.;
+        let mut excursion = self.maximum.max(-self.minimum);
+        if sim.config.noise_fmax.is_none() && excursion > 0. && dense.abs() <= 1e-6 * excursion {
             let count = grid_length(
                 &sim.circuit,
                 self.harmonics,
@@ -270,14 +301,48 @@ impl Reading {
                 sim.time,
                 None,
             )?;
+            let stop = sim.time;
             let end = sim.snapshot()?;
-            sim.restore(initial)?;
-            let result = sampled_fundamental(sim, self.start, self.span, self.nodes, count);
+            let result = (|| -> Result<Option<Z>> {
+                let mut previous = None;
+                for n in [count, count * 2, count * 4] {
+                    if n > MAX_FFT_SAMPLES || stop - self.span / n as f64 == stop {
+                        break;
+                    }
+                    sim.restore(initial)?;
+                    let estimate = sampled_fundamental(sim, self.start, self.span, self.nodes, n)?;
+                    if previous
+                        .is_some_and(|coarse| reliable_replay(coarse, estimate, dense, excursion))
+                    {
+                        return Ok(Some(estimate));
+                    }
+                    previous = Some(estimate);
+                }
+                Ok(None)
+            })();
             sim.restore(&end)?;
-            bins[1] = result?;
+            if let Some(confirmed) = result? {
+                bins[1] = confirmed;
+            } else {
+                // The sampled grids disagree. Use the compensated integral
+                // and its AC half-range, independent of the starting phase.
+                bins[1] = dense;
+                excursion = self.maximum * 0.5 - self.minimum * 0.5;
+            }
         }
-        Spectrum::from_bins(self.label, self.hz, bins, self.excursion)
+        Spectrum::from_bins(self.label, self.hz, bins, excursion)
     }
+}
+
+fn reliable_replay(coarse: Z, fine: Z, dense: Z, excursion: f64) -> bool {
+    // Compare phasors: identical magnitudes can hide a rotating alias.
+    let floor = 64. * f64::EPSILON * excursion;
+    let drift = (fine - coarse).abs();
+    let error = (fine - dense).abs();
+    // A uniform solve can remove interpolation leakage completely, even
+    // for a missing tone. Require agreement to roundoff in that case.
+    (drift <= floor && error <= dense.abs() + floor && fine.abs() <= dense.abs())
+        || (drift <= floor + 1e-4 * fine.abs() && error <= floor + 0.125 * dense.abs())
 }
 
 fn grid_length(
@@ -330,18 +395,14 @@ fn sampled_fundamental(
 ) -> Result<Z> {
     sim.advance(start)?;
     let offset = sim.voltage(p) - sim.voltage(n);
-    let mut bin = Z::default();
-    let mut compensation = Z::default();
+    let mut bin = Compensated::default();
     for i in 1..count {
         let phase = i as f64 / count as f64;
         sim.advance(span.mul_add(phase, start))?;
         let term = unit(-TAU * phase) * (sim.voltage(p) - sim.voltage(n) - offset);
-        let corrected = term - compensation;
-        let next = bin + corrected;
-        compensation = (next - bin) - corrected;
-        bin = next;
+        bin.add(term);
     }
-    Ok(bin * (2. / count as f64))
+    Ok(bin.sum * (2. / count as f64))
 }
 
 pub(super) struct Spectrum {

@@ -31,6 +31,32 @@ struct Writer {
 }
 
 impl Writer {
+    fn switch_model(&mut self, name: &str, deck: &SpiceDeck, e: &SpiceElement) -> Result<()> {
+        // SPICE switch instances have no M parameter. Resolve defaults and
+        // parallel resistances per instance without changing the shared model.
+        let card = deck.switch_model(e)?;
+        write!(self.text, ".model {name} sw(")?;
+        for (i, (key, value)) in card.numeric.iter().enumerate() {
+            if i != 0 {
+                self.text.push(' ');
+            }
+            write!(self.text, "{key}={value:e}")?;
+        }
+        writeln!(self.text, ")")?;
+        Ok(())
+    }
+
+    fn bare_diode(&mut self, e: &SpiceElement) -> Result<()> {
+        for arg in &e.args {
+            write!(self.text, " {arg}")?;
+        }
+        // A folded multiplier is already reflected in IS and leaves this at unity.
+        if e.multiplier != 1. {
+            write!(self.text, " m={}", e.multiplier)?;
+        }
+        Ok(())
+    }
+
     fn model(&mut self, name: &str, card: &ModelCard, shifts: Vec<Axis>) -> Result<()> {
         // The same level-54 card selects native BSIM4 in ngspice and ECL in zams.
         let ecl = card.model_type == "bsim4_ecl";
@@ -186,6 +212,13 @@ impl WitnessDeck {
         let mut matched = vec![false; mismatch.requests.len()];
         let mut instance = 0;
         let mut private_id = 0;
+        let mut private_model = || loop {
+            let candidate = format!("margin_model_{private_id}");
+            private_id += 1;
+            if !model_names.contains(&candidate) {
+                break candidate;
+            }
+        };
         // A flattened terminal is one SPICE identifier. Decode each path
         // component once, without shorting distinct paths that print alike.
         let mut terminals = BTreeMap::new();
@@ -225,13 +258,7 @@ impl WitnessDeck {
                 let name = if model_shifts.is_empty() {
                     spice_spelling(model)
                 } else {
-                    let private = loop {
-                        let candidate = format!("margin_model_{private_id}");
-                        private_id += 1;
-                        if !model_names.contains(&candidate) {
-                            break candidate;
-                        }
-                    };
+                    let private = private_model();
                     w.model(&private, card, model_shifts)?;
                     private
                 };
@@ -251,6 +278,10 @@ impl WitnessDeck {
                     w.shift(axis)?;
                 }
                 instance += 1;
+            } else if e.kind == 's' {
+                let name = private_model();
+                w.switch_model(&name, deck, e)?;
+                write!(w.text, "s.{device} {nodes} {name}")?;
             } else {
                 write!(w.text, "{}.{device} {nodes}", e.kind)?;
                 match (e.kind, e.args.as_slice()) {
@@ -304,10 +335,8 @@ impl WitnessDeck {
                     ('c', [value]) if cap_scale != 1. => {
                         write!(w.text, " {:e}", crate::expr::scalar(value)? * cap_scale)?
                     }
-                    ('s', [model]) => write!(w.text, " {}", spice_spelling(model))?,
-                    ('d', [] | [_, _]) | ('r' | 'c' | 'l' | 'v' | 'i', _) => {
-                        write!(w.text, " {}", e.args.join(" "))?
-                    }
+                    ('d', [] | [_, _]) => w.bare_diode(e)?,
+                    ('r' | 'c' | 'l' | 'v' | 'i', _) => write!(w.text, " {}", e.args.join(" "))?,
                     _ => {
                         return Err(
                             format!("cannot export {} as a standalone SPICE card", e.name).into(),
@@ -375,5 +404,44 @@ impl WitnessDeck {
         }
         out.push_str(&self.analysis);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_writes_nonunit_multiplier_after_model() -> Result<()> {
+        let deck = zams_solve::parse_spice_str(
+            "inline\nS1 p 0 g 0 ron=5 vt=1 vh=0.5\n.option gmin=1u\n.end",
+            None,
+        )?;
+        for (m, ron, roff) in [(1., 5., 1e6), (2.5, 2., 4e5)] {
+            let mut switch = deck.elements()[0].clone();
+            switch.multiplier = m;
+            let mut writer = Writer::default();
+            writer.switch_model("gate", &deck, &switch)?;
+            assert_eq!(
+                writer.text,
+                format!(".model gate sw(ron={ron:e} roff={roff:e} vt=1e0 vh=5e-1)\n")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bare_diode_writes_separate_multiplier_after_positional_fields() -> Result<()> {
+        let deck = zams_solve::parse_spice_str("bare\nD1 p 0\nD2 p 0 1e-13 .03\n.end", None)?;
+        for e in deck.elements() {
+            let mut diode = e.clone();
+            diode.multiplier = 3.5;
+            let mut writer = Writer::default();
+            writer.bare_diode(&diode)?;
+            let mut fields = writer.text.split_whitespace().collect::<Vec<_>>();
+            assert_eq!(fields.pop(), Some("m=3.5"));
+            assert_eq!(fields, e.args);
+        }
+        Ok(())
     }
 }

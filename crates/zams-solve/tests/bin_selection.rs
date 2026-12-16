@@ -209,3 +209,60 @@ fn outer_edges_follow_the_active_length_and_width_ranges() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn gf180_section_aliases_and_scaled_bin_edges() -> Result<()> {
+    let src = "GF180 bins
+.param fnoicor=1 sw_stat_mismatch=0
+.lib 'tests/support/gf180_bins.lib' TYPICAL
+.options scale=1u
+Xn d g gnd 0 GF180MCU_FD_PR__NFET_03V3 w=2 l=.28 nf=2
+Xp d g gnd 0 pfet_03v3 w=2 l=.28 nf=2
+Mshort d g 0 0 nfet_06v0 l=.6 w=1
+Mlong d g 0 0 nmos_6p0 l=.7 w=1";
+    let deck = parse_spice_str(src, None)?;
+    let elements = deck.elements();
+    assert_eq!(elements[0].name, "xn.m0");
+    assert_eq!(elements[0].args[0], "nmos_3p3%2e0");
+    assert_eq!(elements[1].nodes, ["d", "g", "0", "0"]);
+    assert_eq!(elements[1].args[0], "pmos_3p3%2e0");
+    assert_eq!(elements[2].args[0], "nmos_6p0%2e1");
+    assert_eq!(elements[3].args[0], "nmos_6p0%2e0");
+    assert!(deck.models["nmos_3p3%2e0"]
+        .numeric
+        .contains(&("vth0".into(), 0.7)));
+    for (section, reason) in [
+        ("cyclic", "cyclic include"),
+        ("missing", "missing .lib section"),
+    ] {
+        let err = parse_spice_str(&src.replace("TYPICAL", section), None).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dotted_release_is_preserved_when_rebinding_a_compiled_bsim4_bin() -> Result<()> {
+    for release in ["4.5.0", "\"4.5.0\""] {
+        let cards = template(&format!(
+            ".step param z list -1 1
+             .model dut.1 bsim4_ecl level=54 version={release} lmin=0 lmax=2u wmin=0 wmax={{2u+z*1n}} vth0={{0.4+z*0.01}} type=1
+             .model dut.2 bsim4_ecl level=54 lmin=0 lmax=2u wmin={{2u+z*1n}} wmax=4u type=1
+             M1 d g 0 0 dut l=1u w=2u"
+        ))?;
+        assert_eq!(cards.point(0)?.elements()[0].args[0], "dut%2e2");
+        let deck = cards.point(1)?;
+        assert_eq!(deck.elements()[0].args[0], "dut%2e1");
+        let card = &deck.models["dut%2e1"];
+        assert_eq!(card.strings, [("version".into(), "4.5.0".into())]);
+        assert_eq!(
+            card.numeric,
+            [
+                ("level".into(), 54.),
+                ("vth0".into(), 0.4 + 0.01),
+                ("type".into(), 1.)
+            ]
+        );
+    }
+    Ok(())
+}

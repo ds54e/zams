@@ -1,5 +1,5 @@
 use crate::{
-    deck::{load_analysis_deck, Probe},
+    deck::{load_transient_deck, Probe},
     expr::scalar,
     parse_flags,
     periodic::autonomous,
@@ -75,8 +75,9 @@ fn curve(templates: &BTreeMap<String, String>, name: &str, file: &str) -> Result
         return Err("--vctrl requires at least two strictly monotone voltages".into());
     }
     let source = flags.get("--source").map_or("Vctrl", String::as_str);
-    let mut deck = load_analysis_deck(Path::new(&file.replace("{corner}", name)), &flags, false)?;
-    let source = deck.name(source).to_owned();
+    let mut deck = load_transient_deck(Path::new(&file.replace("{corner}", name)), &flags)?;
+    crate::periodic::require_dc_start(&deck, "pvt pss")?;
+    let source = deck.element_name(source)?.to_owned();
     if !deck.elements().iter().any(|e| {
         e.kind == 'v'
             && e.name.eq_ignore_ascii_case(&source)

@@ -834,7 +834,7 @@ impl Circuit {
             let mut work = vec![Z::default(); x[0].len()];
             for (i, block) in x.iter_mut().enumerate().skip(1) {
                 block.copy_from_slice(&system.drive[i]);
-                blocks.factors[i].solve(block, &mut work);
+                blocks.factors[i].lu.solve(block, &mut work);
             }
         }
         let truncation_defect = system.verify(&x, [f1, f2])?;

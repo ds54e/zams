@@ -136,7 +136,7 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno")):
                              src["b4temp.c"])
     for name, text in src.items():
         (tmp / name).write_text(text)
-    (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; local: *; };")
+    (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; local: *; };")
     subprocess.run([os.getenv("CC", "cc"), "-std=c99", *optimize, "-ffp-contract=off",
                     "-shared", "-fPIC", "-Wl,-z,defs,--version-script=exports", "-I", tmp, HERE / "bsim4_ecl_osdi.c",
                     "-lm", "-o", tmp / "model.osdi"], cwd=tmp, check=True)

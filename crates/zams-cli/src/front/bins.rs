@@ -1,5 +1,6 @@
 //! Select MOS model bodies using final device geometry and lexical visibility.
 use super::*;
+use crate::cards::disk::{Decoder, Encoder};
 use std::sync::OnceLock;
 
 pub(crate) fn base(name: &str) -> Option<&str> {
@@ -14,11 +15,172 @@ pub(crate) fn base(name: &str) -> Option<&str> {
 type Parsed = std::result::Result<Option<Arc<Card>>, String>;
 pub(super) type CardCache = HashMap<usize, Arc<OnceLock<Parsed>>>;
 
-pub(super) struct Card {
+pub(crate) struct Card {
+    body: Option<Arc<LazyBody>>,
+    family: OnceLock<Arc<Family>>,
+    pub(crate) random: bool,
     line: SpiceLine,
     bounds: [String; 4],
     literals: [Option<f64>; 4],
+    level: OnceLock<Option<String>>,
     compiled: OnceLock<Option<Compiled>>,
+}
+
+// A physical range belongs to the immutable, already hashed source snapshot.
+// Even on a disk hit no file is reopened when the selected body is needed.
+pub(crate) type Index = BTreeMap<IncludeSite, Arc<Card>>;
+
+struct LazyBody {
+    source: Arc<String>,
+    range: std::ops::Range<usize>,
+    full: OnceLock<SpiceLine>,
+}
+
+impl LazyBody {
+    fn raw(&self) -> &str {
+        &self.source[self.range.clone()]
+    }
+}
+
+fn fold(raw: &str) -> String {
+    let mut lines = raw.lines();
+    let mut text = crate::cards::physical_card(lines.next().unwrap_or_default(), None).to_owned();
+    for line in lines {
+        if let Some(rest) = crate::cards::physical_card(line, Some(&text)).strip_prefix('+') {
+            crate::cards::append_continuation(&mut text, rest);
+        }
+    }
+    text
+}
+
+// Stop at the first parameter after all four bounds. Let the normal model
+// grammar decide whether a candidate is complete (including grouped values).
+fn header(raw: &str, origin: &SourceLine) -> Option<Card> {
+    let mut text = String::new();
+    let mut seen = 0u8;
+    for line in raw.lines() {
+        let part = crate::cards::physical_card(line, Some(&text));
+        let part = if text.is_empty() {
+            part
+        } else if let Some(rest) = part.strip_prefix('+') {
+            text.push(' ');
+            rest.trim()
+        } else {
+            continue;
+        };
+        let mut start = 0;
+        for (i, _) in part.match_indices(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            if i < start
+                || (i > 0
+                    && !part[..i].ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | ',')))
+            {
+                continue;
+            }
+            let word = part[i..]
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()?;
+            start = i + word.len();
+            if seen == 15 {
+                let mut prefix = text.clone();
+                prefix.push_str(&part[..i]);
+                prefix.truncate(
+                    prefix
+                        .trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+                        .len(),
+                );
+                if continues_operand(&prefix) || prefix.ends_with(['(', '{', '[']) {
+                    continue;
+                }
+                if model_parts(split(&prefix).1).1.starts_with('(') {
+                    prefix.push(')');
+                }
+                if let Ok(Some(card)) = Card::parse(&SpiceLine {
+                    text: prefix,
+                    source: Some(origin.clone()),
+                }) {
+                    return Some(card);
+                }
+                // A bare operand or a nested group can resemble a new
+                // parameter. Retry at the next token unless this was an
+                // unambiguous assignment, in which case use the full parser.
+                if part[start..].trim_start().starts_with('=') {
+                    return None;
+                }
+            }
+            if let Some(axis) = BIN_BOUNDS.iter().position(|k| word.eq_ignore_ascii_case(k)) {
+                seen |= 1 << axis;
+            }
+        }
+        text.push_str(part);
+    }
+    Card::parse(&SpiceLine {
+        text,
+        source: Some(origin.clone()),
+    })
+    .ok()?
+}
+
+impl Card {
+    pub(crate) fn index(
+        source: &Arc<String>,
+        range: std::ops::Range<usize>,
+        origin: SourceLine,
+    ) -> (SpiceLine, Option<Arc<Self>>) {
+        let raw = &source[range.clone()];
+        if let Some(mut card) = header(raw, &origin) {
+            // A continuation can separate the function name from '('. Scan
+            // the same logical card that selected() will evaluate, without
+            // retaining unselected bodies or folding cards with no calls.
+            card.random = raw.contains('(') && statistical_expression(&fold(raw));
+            card.body = Some(Arc::new(LazyBody {
+                source: source.clone(),
+                range,
+                full: OnceLock::new(),
+            }));
+            return (card.line.clone(), Some(Arc::new(card)));
+        }
+        (
+            SpiceLine {
+                text: fold(raw),
+                source: Some(origin),
+            },
+            None,
+        )
+    }
+
+    fn selected(&self) -> &SpiceLine {
+        match &self.body {
+            None => &self.line,
+            Some(body) => body.full.get_or_init(|| SpiceLine {
+                text: fold(body.raw()),
+                source: self.line.source.clone(),
+            }),
+        }
+    }
+
+    pub(super) fn slot(line: &SpiceLine, index: &Index) -> (Arc<OnceLock<Parsed>>, bool) {
+        let slot = OnceLock::new();
+        let mut random = false;
+        if let Some(origin) = &line.source {
+            if let Some(card) = index.get(&(origin.file.clone(), origin.line)) {
+                random = card.random;
+                // A lexical .func expansion can change the header. Recompute
+                // those bounds, keeping the same unexpanded physical body.
+                let indexed = if line.text == card.line.text {
+                    Some(card.clone())
+                } else {
+                    Self::parse(line).ok().flatten().map(|mut updated| {
+                        updated.body = card.body.clone();
+                        Arc::new(updated)
+                    })
+                };
+                if let Some(card) = indexed {
+                    let _ = slot.set(Ok(Some(card)));
+                }
+            }
+        }
+        (Arc::new(slot), random)
+    }
 }
 
 // Compile only unambiguous numeric foundry cards. Leave strings, unusual
@@ -166,9 +328,13 @@ impl Card {
             .each_ref()
             .map(|s| Expr::parse(s).and_then(|e| e.constant_value()).ok());
         Ok(Some(Self {
+            body: None,
+            family: OnceLock::new(),
+            random: false,
             line: line.clone(),
             bounds,
             literals,
+            level: OnceLock::new(),
             compiled: OnceLock::new(),
         }))
     }
@@ -196,6 +362,9 @@ pub(super) struct Table {
 }
 
 struct Declarations {
+    wnflag: Option<bool>,
+    emitted: OnceCell<std::ops::Range<usize>>,
+    functions: Option<Arc<Functions>>,
     scope: Scope,
     table: Arc<Table>,
     local: Vec<[f64; 4]>,
@@ -221,7 +390,11 @@ impl Declarations {
         } else {
             &self.geometry
         };
-        index.get_or_init(|| Geometry::new(self)).0.get(name)
+        index
+            .get_or_init(|| Geometry::new(self))
+            .0
+            .get(name)
+            .map(Arc::as_ref)
     }
 }
 
@@ -303,7 +476,9 @@ impl Table {
 
 #[derive(Default)]
 pub(super) struct Bins {
-    declarations: BTreeMap<String, Declarations>,
+    pub instance_wnflag: bool,
+    declarations: BTreeMap<String, Rc<Declarations>>,
+    repeated: HashMap<String, String>,
     selected: BTreeMap<String, Arc<Table>>,
 }
 
@@ -317,9 +492,138 @@ fn covers(x: f64, lo: f64, hi: f64) -> bool {
     (x >= lo || at(x, lo)) && (x <= hi || at(x, hi))
 }
 
-struct Geometry(HashMap<String, Family>);
+impl Card {
+    pub(crate) fn encode(&self, out: &mut Encoder) -> Option<()> {
+        let body = self.body.as_ref()?;
+        out.number(body.range.start);
+        out.number(body.range.end);
+        out.number(self.random as usize);
+        for (expr, literal) in self.bounds.iter().zip(self.literals) {
+            out.string(expr);
+            out.literal(literal);
+        }
+        Some(())
+    }
 
-#[derive(Default)]
+    pub(crate) fn decode(
+        input: &mut Decoder,
+        source: &Arc<String>,
+        line: &SpiceLine,
+    ) -> Option<Arc<Self>> {
+        let range = input.number()?..input.number()?;
+        let raw = source.get(range.clone())?;
+        let (cmd, args) = split(raw);
+        if !cmd.eq_ignore_ascii_case(".model")
+            || base(split(args).0).is_none()
+            || split(args).0 != split(split(&line.text).1).0
+        {
+            return None;
+        }
+        let random = input.boolean()?;
+        let mut bounds = [const { String::new() }; 4];
+        let mut literals = [None; 4];
+        for (expr, literal) in bounds.iter_mut().zip(&mut literals) {
+            *expr = input.string()?.into();
+            *literal = input.literal()?;
+        }
+        Some(Arc::new(Self {
+            line: line.clone(),
+            bounds,
+            literals,
+            random,
+            body: Some(Arc::new(LazyBody {
+                source: source.clone(),
+                range,
+                full: OnceLock::new(),
+            })),
+            level: OnceLock::new(),
+            compiled: OnceLock::new(),
+            family: OnceLock::new(),
+        }))
+    }
+}
+
+// Cache both interval permutations for literal families. A scope may combine
+// sections or shadow a subset. Geometry::new checks the actual lexical members
+// before reusing the bands, and dynamic bounds always use the local values.
+pub(crate) fn encode_geometry(index: &Index, out: &mut Encoder) {
+    let mut groups = BTreeMap::<String, Vec<_>>::new();
+    for (i, card) in index.values().enumerate() {
+        if let [Some(a), Some(b), Some(c), Some(d)] = card.literals {
+            let name = split(split(&card.line.text).1).0.to_ascii_lowercase();
+            if let Some(family) = base(&name) {
+                groups
+                    .entry(family.into())
+                    .or_default()
+                    .push((i, name, [a, b, c, d]));
+            }
+        }
+    }
+    out.number(groups.len());
+    let cards: Vec<_> = index.values().collect();
+    for mut group in groups.into_values() {
+        group.sort_by(|a, b| a.1.cmp(&b.1));
+        out.number(group.len());
+        for (i, ..) in &group {
+            out.number(*i);
+        }
+        let members = group.iter().map(|(_, n, b)| (n.clone(), *b)).collect();
+        let family = Arc::new(Family::new(members));
+        for bands in [&family.lengths, &family.widths] {
+            for &i in bands.iter().flat_map(|band| &band.indices) {
+                out.number(i);
+            }
+        }
+        for (i, ..) in group {
+            let _ = cards[i].family.set(family.clone());
+        }
+    }
+}
+
+pub(crate) fn decode_geometry(index: &Index, input: &mut Decoder) -> Option<()> {
+    let cards: Vec<_> = index.values().collect();
+    for _ in 0..input.number()? {
+        let n = input.number()?;
+        if n == 0 || n > cards.len() {
+            return None;
+        }
+        let mut group = Vec::new();
+        let mut members = Vec::new();
+        for _ in 0..n {
+            let card = *cards.get(input.number()?)?;
+            let name = split(split(&card.line.text).1).0.to_ascii_lowercase();
+            let [Some(a), Some(b), Some(c), Some(d)] = card.literals else {
+                return None;
+            };
+            members.push((name, [a, b, c, d]));
+            group.push(card);
+        }
+        let mut bands = |axis| {
+            let mut seen = vec![false; n];
+            let mut order = Vec::new();
+            for _ in 0..n {
+                let i = input.number()?;
+                if std::mem::replace(seen.get_mut(i)?, true) {
+                    return None;
+                }
+                order.push(i);
+            }
+            Some(Band::from_order(&members, axis, order))
+        };
+        let family = Arc::new(Family {
+            lengths: bands(0)?,
+            widths: bands(2)?,
+            members,
+        });
+        for card in group {
+            card.family.set(family.clone()).ok()?;
+        }
+    }
+    Some(())
+}
+
+struct Geometry(HashMap<String, Arc<Family>>);
+
 struct Family {
     // Positions follow the BTreeMap's lexical order, including .10 before .2.
     members: Vec<(String, [f64; 4])>,
@@ -327,22 +631,39 @@ struct Family {
     widths: Vec<Band>,
 }
 
+impl Family {
+    fn new(members: Vec<(String, [f64; 4])>) -> Self {
+        Self {
+            lengths: Band::index(&members, 0, 3),
+            widths: Band::index(&members, 2, 1),
+            members,
+        }
+    }
+}
+
 impl Geometry {
     fn new(frame: &Declarations) -> Self {
-        let mut families = HashMap::<String, Family>::new();
+        let mut families = HashMap::<String, Vec<_>>::new();
         for (name, bin) in &frame.table.bins {
             let family = base(name).expect("numbered bin");
             families
                 .entry(family.to_owned())
                 .or_default()
-                .members
                 .push((name.clone(), *frame.bounds(bin)));
         }
-        for family in families.values_mut() {
-            family.lengths = Band::index(&family.members, 0, 3);
-            family.widths = Band::index(&family.members, 2, 1);
-        }
-        Self(families)
+        Self(
+            families
+                .into_iter()
+                .map(|(name, members)| {
+                    let cached = frame.table.bins[&members[0].0].card.family.get();
+                    let family = cached
+                        .filter(|f| f.members == members)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(Family::new(members)));
+                    (name, family)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -365,6 +686,10 @@ impl Band {
                 .then_with(|| a[axis + 1].total_cmp(&b[axis + 1]))
                 .then_with(|| b[opposite_hi].total_cmp(&a[opposite_hi]))
         });
+        Self::from_order(members, axis, order)
+    }
+
+    fn from_order(members: &[(String, [f64; 4])], axis: usize, order: Vec<usize>) -> Vec<Self> {
         let mut bands = Vec::<Self>::new();
         let mut prefix_max = f64::NEG_INFINITY;
         for i in order {
@@ -459,11 +784,70 @@ type Layer<'a> = Option<(&'a str, &'a Declarations)>;
 
 struct VisibleFamily<'a, 's> {
     id: &'a str,
+    frame: &'a Declarations,
     family: &'a Family,
     inner: &'s [Layer<'a>],
 }
 
 impl VisibleFamily<'_, '_> {
+    // Width is needed before selecting a bin. Use per-finger width only
+    // when every candidate across the visible lexical scopes is BSIM4.
+    fn is_bsim4(families: &[Self], seed: DrawKey) -> Result<bool> {
+        let mut found = false;
+        for family in families {
+            for (i, (name, _)) in family.family.members.iter().enumerate() {
+                if family.visible(i) {
+                    if !family.member_is_bsim4(name, seed)? {
+                        return Ok(false);
+                    }
+                    found = true;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn member_is_bsim4(&self, name: &str, seed: DrawKey) -> Result<bool> {
+        let frame = self.frame;
+        let card = &frame.table.bins[name].card;
+        let (kind, params) = model_parts(split(&card.line.text).1);
+        if !kind.eq_ignore_ascii_case("nmos") && !kind.eq_ignore_ascii_case("pmos") {
+            return Ok(kind.eq_ignore_ascii_case("bsim4_ecl") || kind.eq_ignore_ascii_case("bsim4"));
+        }
+        // Cache only the expression. Its value belongs to the declaring
+        // scope, and the rest of the body need not be bound or expanded.
+        let level = if let Some(level) = card.level.get() {
+            level
+        } else {
+            let full;
+            let params = match &card.body {
+                Some(body) if !has_model_level(params) => {
+                    full = fold(body.raw());
+                    model_parts(split(&full).1).1
+                }
+                _ => params,
+            };
+            let mut level = None;
+            visit_model_params(params, |key, rhs| {
+                if key.eq_ignore_ascii_case("level") {
+                    level = Some(rhs.join(" "));
+                }
+                Ok(())
+            })?;
+            card.level.get_or_init(|| level)
+        };
+        let Some(expr) = level else {
+            return Ok(false);
+        };
+        let expr = match &frame.functions {
+            Some(functions) => functions.expression(expr)?,
+            None => Cow::Borrowed(expr.as_str()),
+        };
+        let scope = &frame.scope;
+        let level = model_level(name, &expr, &scope.env, seed.named(&scope.path).named(name))?;
+        Ok(matches!(level, 14. | 54.))
+    }
+
     fn visible(&self, i: usize) -> bool {
         let key = &self.family.members[i].0;
         !self.inner.iter().flatten().any(|(_, frame)| {
@@ -506,7 +890,14 @@ impl Bins {
         Some(table)
     }
 
-    pub fn register(&mut self, scope: Scope, table: Arc<Table>, local: Vec<[f64; 4]>) {
+    pub fn register(
+        &mut self,
+        scope: Scope,
+        table: Arc<Table>,
+        local: Vec<[f64; 4]>,
+        functions: Option<Arc<Functions>>,
+        wnflag: Option<bool>,
+    ) {
         let id = scope.definition;
         // Late binding needs lexical values and temperature, but never the
         // caller's pin maps, overrides or statistical bookkeeping.
@@ -514,6 +905,7 @@ impl Bins {
             Scope::default()
         } else {
             Scope {
+                definition: id.clone(),
                 path: scope.path,
                 env: scope.env,
                 tnom: scope.tnom,
@@ -523,13 +915,25 @@ impl Bins {
         };
         self.declarations.insert(
             id,
-            Declarations {
+            Rc::new(Declarations {
+                wnflag,
+                emitted: OnceCell::new(),
+                functions,
                 scope,
                 table,
                 local,
                 geometry: OnceLock::new(),
-            },
+            }),
         );
+    }
+
+    pub fn repeat(&mut self, first: &str, id: String, path: String) {
+        if let Some(frame) = self.declarations.get(first) {
+            if !frame.table.bins.is_empty() {
+                self.repeated.insert(id.clone(), path);
+            }
+            self.declarations.insert(id, frame.clone());
+        }
     }
 
     // Definitions were emitted under their lexical parent, even for a call from
@@ -539,6 +943,8 @@ impl Bins {
         name: &str,
         params: &[(String, String)],
         scale: f64,
+        per_finger: bool,
+        seed: DrawKey,
     ) -> Result<Option<(&'a str, &'a str)>> {
         let mut families = Vec::new();
         for (depth, &layer) in stack.iter().enumerate().rev() {
@@ -556,6 +962,7 @@ impl Bins {
             if let Some(family) = frame.family(name) {
                 families.push(VisibleFamily {
                     id,
+                    frame,
                     family,
                     inner: &stack[depth + 1..],
                 });
@@ -564,17 +971,29 @@ impl Bins {
         if families.is_empty() {
             return Ok(None);
         }
-        let dimension = |key| -> Result<f64> {
-            Ok(params
+        let param = |key| {
+            params
                 .iter()
                 .rev()
                 .find(|(k, _)| instance::dimension_key(k) == key)
-                .map(|(_, v)| v)
-                .ok_or_else(|| format!("missing {key} for bin family {name}"))?
-                .parse::<f64>()?
-                * scale)
+                .map(|(_, v)| v.parse::<f64>())
+                .transpose()
         };
-        let (l, w) = (dimension("l")?, dimension("w")?);
+        let l = param("l")?.ok_or_else(|| format!("missing l for bin family {name}"))? * scale;
+        let mut w = param("w")?.ok_or_else(|| format!("missing w for bin family {name}"))?;
+        // ngspice INPgetModBin divides before scaling. Leave total W, NF
+        // and the independent parallel multiplier M intact for stamping.
+        let nf = param("nf")?.unwrap_or(1.);
+        if !nf.is_finite() || nf <= 0. {
+            return Err(format!(
+                "invalid nf={nf} for bin family {name}: expected a positive finger count"
+            )
+            .into());
+        }
+        if per_finger && nf != 1. && VisibleFamily::is_bsim4(&families, seed)? {
+            w /= nf;
+        }
+        let w = w * scale;
         // The outer edge can depend on the other dimension. Resolve width
         // first so a longer bin ending at this width cannot mask the final
         // length of the bin that starts here.
@@ -640,13 +1059,13 @@ impl Bins {
         router: &mut ModelRouter,
         mut cache: Option<&mut ModelCache>,
     ) -> Result<()> {
-        if self.declarations.values().all(|d| d.table.bins.is_empty()) {
+        if !self.instance_wnflag && self.declarations.values().all(|d| d.table.bins.is_empty()) {
             return Ok(());
         }
         let layer = |id: &str| {
             self.declarations
                 .get_key_value(id)
-                .map(|(id, f)| (id.as_str(), f))
+                .map(|(id, f)| (id.as_str(), f.as_ref()))
         };
         let mut stack = vec![layer("")];
         let mut selected = BTreeMap::<&str, BTreeSet<&str>>::new();
@@ -660,23 +1079,39 @@ impl Bins {
                 _ if cmd.starts_with(['m', 'n']) => {
                     let (mut pos, params) = instance::device_header(args)?;
                     let model = pos.last_mut().ok_or("missing MOS model")?;
+                    let mut flag = None;
+                    for (_, value) in params.iter().filter(|(k, _)| k == "wnflag") {
+                        flag = Some(
+                            binary_flag(value.parse()?)
+                                .map_err(|e| located(line, format!("wnflag: {e}")))?,
+                        );
+                    }
+                    let mut rewrite = flag.is_some();
                     if let Some((id, bin)) = Self::select(
                         &stack,
                         model,
                         &params,
                         if cmd.starts_with('m') { scale } else { 1. },
+                        flag.or_else(|| stack.iter().rev().flatten().find_map(|(_, f)| f.wnflag))
+                            .unwrap_or(true),
+                        seed,
                     )
                     .map_err(|e| located(line, e))?
                     {
                         selected.entry(id).or_default().insert(bin);
                         if model != bin {
                             *model = bin.into();
-                            let mut text = format!("{cmd} {}", pos.join(" "));
-                            for (k, v) in params {
+                            rewrite = true;
+                        }
+                    }
+                    if rewrite {
+                        let mut text = format!("{cmd} {}", pos.join(" "));
+                        for (k, v) in params {
+                            if k != "wnflag" {
                                 write!(text, " {k}={v}")?;
                             }
-                            line.text = text;
                         }
+                        line.text = text;
                     }
                 }
                 _ => (),
@@ -689,17 +1124,47 @@ impl Bins {
                 return Ok(());
             };
             let frame = &self.declarations[id];
+            // Repeated leaf wrappers have identical rendered dimensions,
+            // lexical families and scale. The first occurrence precedes all
+            // its copies in the declaring frame's output.
+            if let Some(range) = frame.emitted.get() {
+                router.repeat_models(
+                    cache.as_deref_mut(),
+                    &frame.scope.definition,
+                    &frame.scope.path,
+                    id,
+                    &self.repeated[id],
+                    &out[range.clone()],
+                );
+                out.extend_from_within(range.clone());
+                return Ok(());
+            }
+            let start = out.len();
             for name in names {
+                #[cfg(test)]
+                {
+                    router.bin_bindings += 1;
+                }
                 let bin = &frame.table.bins[name];
                 let bounds = *frame.bounds(bin);
-                let line = &bin.card.line;
+                let mut line = bin.card.selected();
+                let mut expanded;
+                let functions = frame.functions.as_ref().filter(|_| bin.card.body.is_some());
+                if let Some(functions) = functions {
+                    expanded = line.clone();
+                    functions.lines(std::slice::from_mut(&mut expanded))?;
+                    line = &expanded;
+                }
+                if bin.card.body.is_some() {
+                    validate_model(line, split(&line.text).1)?;
+                }
                 if !id.is_empty() {
                     if let Some(cache) = &mut cache {
                         cache.record(id, &frame.scope, name, &line.text, false);
                     }
                 }
                 let key = seed.named(&frame.scope.path).named(name);
-                if !reference {
+                if !reference && functions.is_none() {
                     if let Some(compiled) = bin
                         .card
                         .compiled
@@ -761,6 +1226,7 @@ impl Bins {
                     source: line.source.clone(),
                 });
             }
+            frame.emitted.set(start..out.len()).unwrap();
             Ok(())
         };
         let original = std::mem::take(lines);
@@ -975,6 +1441,153 @@ M1 d d 0 0 nch l=1u w=1u
     }
 
     #[test]
+    fn bin_finger_count_must_be_positive_even_for_total_width_lookup() -> Result<()> {
+        for (level, nf, flag) in [(1, 0, 1), (72, -1, 1), (54, 0, 0)] {
+            let input = cards(&format!(
+                ".model nch.1 nmos level={level} lmin=0 lmax=2 wmin=0 wmax=5
+M1 d g 0 0 nch w=4 l=1 nf={nf} wnflag={flag}"
+            ));
+            let err = Template::new(&input, 0)?
+                .elaborate(0, &mut BTreeSet::new())
+                .err()
+                .ok_or("accepted invalid finger count")?;
+            assert!(
+                err.to_string().contains("expected a positive finger count"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multifinger_selection_matches_solver_with_lexical_width_flags() -> Result<()> {
+        let src = ".model nch.1 nmos level=54 lmin=0 lmax=2 wmin=0 wmax=2
+.model nch.2 nmos level=54 lmin=0 lmax=2 wmin=2 wmax=5
+.option wnflag=1
+.subckt sibling d
+M1 d d 0 0 nch w=4 l=1 nf=4
+.ends
+.subckt parent d fingers=4
+.option wnflag=0
+.subckt nested d
+M2 d d 0 0 nch w=4 l=1 nf={fingers}
+M3 d d 0 0 nch w=4 l=1 nf={fingers} m=3 wnflag=1
+.ends
+Xn d nested
+Xs d sibling
+.ends
+Xp d parent";
+        let solver = zams_solve::parse_spice_str(&format!("multifinger\n{src}"), None)?;
+        let cli = Template::new(&cards(src), 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        let bins = |deck: &zams_solve::SpiceDeck| {
+            deck.elements()
+                .iter()
+                .map(|e| e.args[0].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bins(&solver), ["nch%2e2", "nch%2e1", "nch%2e1"]);
+        assert_eq!(bins(&cli), bins(&solver));
+        Ok(())
+    }
+
+    #[test]
+    fn finger_width_only_affects_bsim4_family_lookup() -> Result<()> {
+        for (kind, bin) in [
+            ("pmos level={7*2}", "nch%2e1"),
+            ("bsim4_ecl", "nch%2e1"),
+            ("__cli_nmos1", "nch%2e2"),
+            ("nmos level=1", "nch%2e2"),
+            ("nmos level=72", "nch%2e2"),
+        ] {
+            let input = cards(&format!(
+                ".model nch.1 {kind} lmin=0 lmax=2 wmin=0 wmax=2
+.model nch.2 {kind} lmin=0 lmax=2 wmin=2 wmax=5
+M1 d g 0 0 nch w=4 l=1 nf=4 m=3 wnflag=1
+M2 d g 0 0 nch w=4 l=1 nf=4
+M3 d g 0 0 nch.2 w=4 l=1 nf=4 wnflag=1
+.option wnflag=0"
+            ));
+            let deck = Template::new(&input, 0)?
+                .elaborate(0, &mut BTreeSet::new())?
+                .0;
+            let devices = deck.elements();
+            assert_eq!(devices[0].args[0], bin, "{kind}");
+            assert_eq!(devices[1].args[0], "nch%2e2");
+            assert_eq!(devices[2].args[0], "nch%2e2");
+            for device in devices {
+                let params: Env = device.args[1..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[key, x]| (key.clone(), x.parse().unwrap()))
+                    .collect();
+                assert_eq!((params["w"], params["nf"]), (4., 4.));
+                assert!(!params.contains_key("wnflag"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finger_width_requires_all_visible_bins_to_be_bsim4() -> Result<()> {
+        let input = cards(
+            ".model nch.1 nmos level=54 lmin=0 lmax=2 wmin=0 wmax=2
+.model nch.2 nmos level=1 lmin=0 lmax=2 wmin=2 wmax=5
+Mtop d g 0 0 nch w=4 l=1 nf=4 wnflag=1
+.subckt mixed d
+.model nch.1 bsim4_ecl lmin=0 lmax=2 wmin=0 wmax=2
+M1 d g 0 0 nch w=4 l=1 nf=4 wnflag=1
+.ends
+.subckt uniform d
+.model nch.2 nmos level=14 lmin=0 lmax=2 wmin=2 wmax=5
+M2 d g 0 0 nch w=4 l=1 nf=4 wnflag=1
+.ends
+X1 d mixed
+X2 d uniform",
+        );
+        let deck = Template::new(&input, 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        let bins: Vec<_> = deck.elements().iter().map(|e| e.args[0].as_str()).collect();
+        assert_eq!(bins, ["nch%2e2", "nch%2e2", "nch%2e1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn wnflag_follows_the_declaring_scope_even_without_local_models() -> Result<()> {
+        let input = cards(
+            ".model nch.1 nmos level=54 lmin=0 lmax=2 wmin=0 wmax=2
+.model nch.2 nmos level=54 lmin=0 lmax=2 wmin=2 wmax=5
+.subckt sibling d
+M1 d d 0 0 nch w=4 l=1 nf=4
+.ends
+.subckt child d
+.subckt nested d
+M2 d d 0 0 nch w=4 l=1 nf=4
+.ends
+M3 d d 0 0 nch w=4 l=1 nf=4
+M4 d d 0 0 nch w=4 l=1 nf=4 wnflag=1
+Xn d nested
+Xs d sibling
+.options wnflag=0
+.ends
+Xc d child
+Xs d sibling
+M5 d d 0 0 nch w=4 l=1 nf=4",
+        );
+        let deck = Template::new(&input, 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        let bins: Vec<_> = deck.elements().iter().map(|e| e.args[0].as_str()).collect();
+        let finger = "nch%2e1";
+        let total = "nch%2e2";
+        assert_eq!(bins, [total, finger, total, finger, finger, finger]);
+        Ok(())
+    }
+
+    #[test]
     fn indexed_lexical_calls_match_unique_masters_and_diode_geometry() -> Result<()> {
         let src = ".model J.7 d(level=3 js=1p xw=1)
 .subckt Leaf p
@@ -1160,6 +1773,63 @@ M1 d g 0 0 dut l=1u w=2u";
             let card = slot.get().unwrap().as_ref().unwrap().as_ref().unwrap();
             assert!(matches!(card.compiled.get(), Some(Some(_))));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_statistics_follow_logical_cards() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("bins.sp");
+        for name in ["aGaUsS", "gauss", "aunif", "UNIF", "my_agauss"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "bins
+.model nch.1 nmos level=54 lmin=0 lmax=2u wmin=0 wmax=2u
++ vth0={{{name} ; trailing comment
+* agauss(.4,.01,1)
++ (.4,.01,1)}}"
+                ),
+            )?;
+            let cards = Cards::load(&path)?;
+            assert_eq!(cards.preloaded.bins.len(), 1);
+            assert_eq!(cards.has_spice_draws(), name != "my_agauss", "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_bin_tails_expand_only_after_selection_in_the_declaring_scope() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("test.sp");
+        std::fs::write(
+            &deck,
+            "bins
+.func adjust(x) {x + .125}
+.param delta=.25
+.model nch.1 nmos(level=54 lmin=0 lmax=2u
+* comment
++ WMIN=0 WMAX={1u + 1u}  ; last bound
++ vth0={adjust(delta)})
+.model nch.2 nmos level=54 lmin=0 lmax=2u wmin=2u wmax=4u vth0={adjust(1,2)}
+M1 d g 0 0 nch l=1u w=1u",
+        )?;
+        let cards = Cards::load(&deck)?;
+        let bodies: Vec<_> = cards
+            .preloaded
+            .bins
+            .values()
+            .map(|bin| bin.body.as_ref().unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().all(|b| b.full.get().is_none()));
+        let deck = Template::new(&cards, 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        let model = &deck.models[&deck.elements()[0].args[0]];
+        assert!(model.numeric.contains(&("vth0".into(), 0.375)));
+        assert!(bodies[0].full.get().is_some());
+        assert!(bodies[1].full.get().is_none());
         Ok(())
     }
 

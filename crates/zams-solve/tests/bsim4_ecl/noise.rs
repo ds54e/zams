@@ -796,6 +796,19 @@ R3 ptat b 1k
 Eamp ref 0 a ptat 10000";
     for (kind, body, nodes) in [
         (
+            "multifinger",
+            // Both devices have 1 um fingers. Probe the loaded drains to
+            // check the selected SKY130 model and the stamped total width.
+            ".options wnflag=1
+Vin in 0 0.9
+X4 d4 in 0 0 sky130_fd_pr__nfet_01v8 l=0.15u w=4u nf=4
+X10 d10 in 0 0 sky130_fd_pr__nfet_01v8 l=0.15u w=10u nf=10
+R4 dd d4 1k
+R10 dd d10 400"
+                .into(),
+            ["in", "d4", "d10"],
+        ),
+        (
             "Schmitt",
             format!("{inverters}\nVin in 0 1.12\nRi in gate 10k\nRf q gate 60k"),
             ["gate", "q", "qb"],

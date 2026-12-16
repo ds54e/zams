@@ -80,10 +80,16 @@ fn ramp_current_integrates_to_stored_charge_across_fc() -> Result<()> {
     let mut integrated = 0.;
     let q0 = sim.accepted_charge()[a.0];
     for i in 1..=100 {
-        let t0 = sim.time;
-        sim.advance(f64::from(i) * h)?;
-        let current = 1e-12 * (sim.voltage(a) / 0.02585).exp_m1();
-        integrated += (-sim.voltage(source) - current) * (sim.time - t0);
+        // Adjacent rounded sample times can be more than h apart. Integrate
+        // the backward Euler current over each accepted step in the sample.
+        let sample = f64::from(i) * h;
+        while sim.time < sample {
+            let (step, _) = sim.step(sample)?;
+            let dt = step.end - step.start;
+            assert!(dt <= h);
+            let current = 1e-12 * (sim.voltage(a) / 0.02585).exp_m1();
+            integrated += (-sim.voltage(source) - current) * dt;
+        }
     }
     close(sim.voltage(a), 0.5, 1e-10);
     // M=1 gives a logarithmic reverse-bias integral and a quadratic above 0.2 V.

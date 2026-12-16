@@ -249,6 +249,10 @@ impl QpOptions {
 
         let bands = lattice.retained_count();
         let (mut common, workers, slots) = Budget::common(circuit, coarse, bands, self.max_bytes)?;
+        // HB keeps one assembly buffer per harmonic and a shared mean
+        // Jacobian. Conversion uses bare sideband factors instead.
+        common.charge::<Vec<Z>>(&[2, bands])?;
+        common.charge::<Z>(&[bands + 1, slots])?;
         // hb_bias replaces the sources in a private copy before running DC.
         common.private_core(&circuit.core, 1)?;
         let mut verify = common;

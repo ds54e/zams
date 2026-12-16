@@ -1,6 +1,7 @@
 //! Verilog-AMS subset frontend, auto-connectmodule elaborator, `AmsManifest` / `ams.toml`
 //! generator, and lowered analog IR for zams.
 
+mod analog;
 pub mod ast;
 pub mod connect;
 pub mod elab;
@@ -12,11 +13,11 @@ mod range;
 pub mod typed;
 
 pub use ast::{
-    AccessKind, AnalogBlock, AnalogEvent, AnalogStmt, BinaryOp, BitRange, BranchAccess, BranchDecl,
-    ConnectMode, ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic, DisciplineDecl,
-    DomainKind, Expr, GenerateFor, InstanceDecl, ModuleDecl, NatureDecl, NetDecl, NumberLiteral,
-    NumericKind, ParamConstraint, ParamDecl, ParamRange, PortConnection, PortDecl, PortDir,
-    Severity, SourceFile, Span, Timescale, TopItem, UnaryOp,
+    AccessKind, AnalogBlock, AnalogEvent, AnalogFor, AnalogStmt, BinaryOp, BitRange, BranchAccess,
+    BranchDecl, ConnectMode, ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic,
+    DisciplineDecl, DomainKind, Expr, GenerateFor, InstanceDecl, ModuleDecl, NatureDecl, NetDecl,
+    NumberLiteral, NumericKind, ParamConstraint, ParamDecl, ParamRange, PortConnection, PortDecl,
+    PortDir, Severity, SourceFile, Span, Timescale, TopItem, UnaryOp,
 };
 pub use elab::{
     elaborate, emit_ams_toml, ElaborateOptions, ElaborationOutput, InsertedConnectModule,
@@ -74,6 +75,7 @@ fn compile_typed(
     let ast = parser::parse_typed_source(src)?;
     let mut typed = TypedAnalogIr::default();
     elab::elaborate_inner(&ast, opts, Some(&mut typed))?;
+    typed.resolve_contribution_kinds().map_err(|d| vec![d])?;
     typed.validate_voltage_branches().map_err(|d| vec![d])?;
     // A jump in an integrator input can also make its DC slope vanish.
     // Diagnose the offending switch before analyzing the feedback loop.

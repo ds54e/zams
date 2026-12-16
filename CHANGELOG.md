@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.1] - 2026-12-17
+
+### Performance
+- **DC Sweep Throughput & Startup**: Reduced 256-code SG13G2 Video DAC `.dc` sweep (`b02_s1_dac_dc`) runtime by `20.4×` on 20 threads (`112.43 s → 5.50 s`) and `30.8×` on 1 thread (`300.09 s → 9.75 s`) with `0 ULP` `{1, 20}`-thread determinism. Enabled thin-LTO release builds, disk-cached OSDI qualification and transitive PDK card caching, subcircuit expansion memoization, `0 ULP` parallel spin-pool execution, sticky `HelixLu`, and LU numeric reuse.
+- **Harmonic Balance Preconditioning**: Accelerated large-signal Harmonic Balance preconditioning and GMRES workspace reuse while preserving exact IEEE-754 `-0.0` and `{1, 20}`-thread determinism.
+
+### Added
+- **Opt-In Transient Acceleration CLI Flags (`zams sim`)**:
+  - `--condense on|off` (default `off`): passive RC mesh and OSDI/BSIM4 internal-node Schur condensation, achieving `1.99×` speedup (`7.94 s → 3.98 s` at 20T) on `b02_s1_dac_carry` with `{1, 20}`-thread `0 ULP` determinism under `--condense on --tral off`.
+  - `--step-ladder on|off` (default `off`): octave-quantized adaptive step ladder.
+  - `--chord-depth 1..4` (default `1`): Newton tangent chord reuse depth.
+  - `--tral-certify on|off` (default `off`): certified 3-tier `TRAL v2` residual and charge-defect verification, plus explicit `--restart` checkpoint parameter binding.
+- **OSDI 0.5 Operating-Point Diagnostics**: Added `--op-info` diagnostics and fixed `zams op` native `mos1` OSDI instance indexing (`#544`, with thanks to `@Beehtrix` in `#567` for the mixed SPICE/Spectre regression test).
+
+### Fixed
+- **Correctness & Verification**: Fixed BSIM3/BSIM4 mixed-family `scale` consistency and bidirectional dotted release `version` translation (`3.2.4`, `4.8.3`), Verilog-AMS 32-bit integer arithmetic wrapping and safe division/modulo (plus OpenVAF round-trip verification suite), IEEE 1481 SPEF `*CAP` / `*D_NET` total capacitance validation and 1 MiB record cap, Spectre structural `if`/`.step`/`.control`/Monte Carlo correlation sampling and `-0.0` single-axis `LIST` preservation, TABLE `Q(V)` reversing-knee slope projection, MOS1 transient gate capacitance blending, and behavioral `I(V)` source-corner retention.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

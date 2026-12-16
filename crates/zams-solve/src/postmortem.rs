@@ -13,6 +13,10 @@ pub(crate) struct TopFive {
 }
 
 impl TopFive {
+    pub(crate) fn peak(&self) -> f64 {
+        self.entries[0].1
+    }
+
     pub(crate) fn insert(&mut self, index: usize, magnitude: f64) {
         let score = if magnitude.is_nan() {
             f64::INFINITY

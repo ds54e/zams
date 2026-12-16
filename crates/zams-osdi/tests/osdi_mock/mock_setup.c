@@ -28,7 +28,9 @@ static void model_errors(void *h, void *m, OsdiSimParas *p, OsdiInitInfo *out) {
 static void instance_errors(void *h, void *i, void *m, double temp, uint32_t nt,
                             OsdiSimParas *p, OsdiInitInfo *out) {
     setup_instance(h, i, m, temp, nt, p, out);
-    report_errors(((Instance *)i)->label, out);
+    Instance *inst = i;
+    inst->collapsed = !strcmp(inst->label, "short");
+    report_errors(inst->label, out);
 }
 
 uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = OSDI_VERSION_MINOR_CURR;
@@ -37,6 +39,11 @@ OsdiDescriptor OSDI_DESCRIPTORS[1];
 
 __attribute__((constructor)) static void descriptor_init(void) {
     OSDI_DESCRIPTORS[0] = make_descriptor();
+    OSDI_DESCRIPTORS[0].num_collapsible = 1;
+#ifdef BAD_IS_FLOW
+    // Write the wire byte directly. Assignment to C bool would normalize it.
+    memset(&nodes[1].is_flow, BAD_IS_FLOW, sizeof(nodes[1].is_flow));
+#endif
     OSDI_DESCRIPTORS[0].setup_model = model_errors;
     OSDI_DESCRIPTORS[0].setup_instance = instance_errors;
 }

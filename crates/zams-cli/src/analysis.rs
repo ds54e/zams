@@ -21,8 +21,9 @@ pub(crate) use lti::fixed_grid;
 pub(crate) use lti::prepare_sweep;
 mod mc;
 mod network_file;
-mod op;
+pub(super) mod op;
 pub(crate) mod pz;
+mod screening;
 mod sens;
 mod sp;
 mod sweep;
@@ -124,6 +125,10 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
   --seed N              Seed for MC trials (default 0). --param-seed overrides the deck seed.
+  --report full|summary  Default full. Summary emits one row per corner with count, mean,
+                       population std, interpolated p05/p50/p95 and yield per numeric scalar.
+                       Yield is the fraction of trials with a finite value for that scalar.
+                       Exact quantiles retain the samples in memory.
   --threads N           Independent trial workers, 1 through 20 (default 20)";
 
 pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
@@ -172,7 +177,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).",
             &["--probe", "--start", "--stop", "--points", "--scale"],
         ),
-        "op" => (OP_HELP, &["--instance"]),
+        "op" => (OP_HELP, &["--instance", "--op-info"]),
         "tf" => (TF_HELP, &[]),
         "pz" => (pz::HELP, &["--source", "--probe", "--poles-only"]),
         "xf" => (
@@ -184,13 +189,21 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         ),
         "gm-id" => (
             GM_ID_HELP,
-            &["--instance", "--source", "--start", "--stop", "--step"],
+            &[
+                "--instance",
+                "--op-info",
+                "--source",
+                "--start",
+                "--stop",
+                "--step",
+            ],
         ),
         "dc" => (
             DC_HELP,
             &[
                 "--probe",
                 "--instance",
+                "--op-info",
                 "--source",
                 "--start",
                 "--stop",
@@ -266,16 +279,28 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--noise-scale",
                 "--analysis",
                 "--variation",
+                "--report",
                 "--seed",
                 "--threads",
             ],
         ),
         _ => unreachable!(),
     };
-    let sweep_analysis = mismatch(command)
+    let screening = mismatch(command) || command == "sens";
+    let sweep_analysis = screening
         || matches!(
             command,
-            "op" | "dc" | "ac" | "xf" | "pz" | "noise" | "stb" | "sp" | "tf" | "hb" | "rf"
+            "op" | "gm-id"
+                | "dc"
+                | "ac"
+                | "xf"
+                | "pz"
+                | "noise"
+                | "stb"
+                | "sp"
+                | "tf"
+                | "hb"
+                | "rf"
         );
     let typed_analysis = matches!(
         command,
@@ -300,6 +325,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
+        if screening { &["--top-k"][..] } else { &[] },
         if envelope && command == "rf" {
             &["--engine"][..]
         } else if envelope {
@@ -345,6 +371,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     .concat();
     let Some(flags) = parse_flags(args, &allowed)? else {
         println!("Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}");
+        if matches!(command, "op" | "gm-id" | "dc") {
+            println!("  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
+                       Selects the device table even with .option savecurrents.
+                       Use zams pdk inspect --osdi FILE to list declared outputs.");
+        }
         if matches!(command, "dc" | "mc") {
             println!("  --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
                        Counts DC iterations, HB corrections, transient OSDI Newton iterations and
@@ -353,6 +384,12 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         if !envelope && matches!(command, "hb" | "rf") {
             println!("{}", envelope::HELP);
+        }
+        if screening {
+            println!("  --top-k N             Show the N largest contributors per point in descending order.
+                       Rank by absolute variance share for scalar mismatch, sensitivity
+                       magnitude for complex mismatch, and derivative magnitude for sens.
+                       Ties keep the original order. Totals include all draws.");
         }
         if mismatch(command) {
             println!("  --threads N           Workers, 1 through 20. Parallelize sweep points first, then draw sites.");
@@ -371,6 +408,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     };
     if command == "dc" && flags.contains_key("--probe") && flags.contains_key("--instance") {
         return Err("dc cannot combine --probe and --instance".into());
+    }
+    if command == "dc" && flags.contains_key("--probe") && flags.contains_key("--op-info") {
+        return Err("dc cannot combine --probe and --op-info".into());
     }
     if command == "stb" {
         if flags.contains_key("--periodic") {
@@ -445,8 +485,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k")),
         match command {
             "mc" => mc_analysis.or(Some("dc")),
-            "op" | "gm-id" | "sens" => Some("dc"),
-            "acmatch" | "dcmatch" | "hbmatch" => Some(command),
+            "op" | "gm-id" => Some("dc"),
+            "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
             "tranmatch" | "four" | "fft" => Some("tran"),
             "stbmatch" => Some("stb"),
             "envlp" => Some("envlp"),
@@ -533,7 +573,7 @@ fn run_point(
         return sp::run(&deck, flags, table, frequency_workers);
     }
     if command == "sens" {
-        return sens::run(&deck, flags, table);
+        return sens::run(&deck, flags, table, frequency_workers);
     }
     if command == "tf" {
         return transfer_function(&deck, table);
@@ -553,7 +593,7 @@ fn run_point(
         } else {
             dc_sweep(&deck, flags)?
         };
-        if command == "gm-id" && sweep.is_none() {
+        if command == "gm-id" && sweep.is_none() && !deck.standalone_dc_table {
             return Err("gm-id requires a .dc card or source sweep options".into());
         }
         if command == "dc" && sweep.is_none() && !deck.op && !deck.save_currents() {
@@ -568,6 +608,7 @@ fn run_point(
             &deck,
             command,
             flags.get("--instance").map(String::as_str),
+            flags.contains_key("--op-info"),
             sweep,
             table,
         );
@@ -688,8 +729,10 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
 #[derive(Default)]
 pub(crate) struct Table {
     pub(crate) json: bool,
+    screening_limit: Option<usize>,
     counters: Option<PhaseCounters>,
     diagnostics: Vec<u8>,
+    osdi_warnings: Vec<String>,
     // A changed schema fails at the original position among point diagnostics.
     columns_at: usize,
     prefix: String,
@@ -977,6 +1020,33 @@ struct DcHistory {
 }
 
 impl DcHistory {
+    // Only single-axis sweeps have a continuation interval. Keep the secant
+    // in deck coordinates, but convert both endpoints to solver biases.
+    fn single_step<'a>(
+        &mut self,
+        value: f64,
+        damping: f64,
+        source_bias: impl Fn(f64) -> (&'a str, f64),
+        mut solve: impl FnMut(
+            Option<&[f64]>,
+            bool,
+            (&'a str, f64),
+            Option<f64>,
+        ) -> Result<Option<Vec<f64>>>,
+    ) -> Result<&[f64]> {
+        let target = source_bias(value);
+        let last = self.last.as_ref().map(|(v, _)| *v);
+        self.step(value, damping, |guess, speculative| {
+            // A prediction isn't a converged seed. Repeated biases retain
+            // the settled switch state but have no interval to subdivide.
+            let previous = last
+                .filter(|_| !speculative)
+                .map(|v| source_bias(v).1)
+                .filter(|&v| v != target.1);
+            solve(guess, speculative, target, previous)
+        })
+    }
+
     fn step(
         &mut self,
         value: f64,
@@ -1200,22 +1270,28 @@ pub(super) fn single_dc(
     let mut history = DcHistory::default();
     let damping = dc_prediction_damping(c);
     for &value in values {
-        let bias = deck.source_bias(source, value);
         let x = history
-            .step(value, damping, |guess, speculative| {
-                counted_dc(c, counters, |c| {
-                    if speculative {
-                        let trial = c.try_dc_prediction(guess.unwrap(), bias, &Backend::Auto)?;
-                        if let Some(x) = &trial {
-                            resistances.check(0., x)?;
+            .single_step(
+                value,
+                damping,
+                |v| deck.source_bias(source, v),
+                |guess, speculative, bias, previous| {
+                    counted_dc(c, counters, |c| {
+                        if speculative {
+                            let trial =
+                                c.try_dc_prediction(guess.unwrap(), bias, &Backend::Auto)?;
+                            if let Some(x) = &trial {
+                                resistances.check(0., x)?;
+                            }
+                            return Ok(trial);
                         }
-                        return Ok(trial);
-                    }
-                    resistances
-                        .operating_point(c, 0., guess, Some(bias))
-                        .map(Some)
-                })
-            })
+                        debug_assert!(previous.is_none() || guess.is_some());
+                        resistances
+                            .operating_point_with_prev_bias(c, 0., guess, Some(bias), previous)
+                            .map(Some)
+                    })
+                },
+            )
             .map_err(|e| format!("DC solve at {source}={value}: {e}"))?;
         deck.check_swept_bias(c, x)?;
         observe(value, x);
@@ -1261,6 +1337,81 @@ pub(super) fn threads(flags: &Flags) -> Result<usize> {
 #[cfg(test)]
 mod dc_tests {
     use super::*;
+
+    #[test]
+    fn ascending_and_descending_biases_follow_the_accepted_seed() -> Result<()> {
+        for sign in [1., -1.] {
+            let mut history = DcHistory::default();
+            let scale = |v| ("I1", 3. * v);
+            let mut calls = Vec::new();
+            for value in [sign, 3. * sign, 4. * sign, 5. * sign] {
+                history.single_step(value, 1., scale, |guess, speculative, bias, previous| {
+                    assert_eq!(bias, scale(value));
+                    calls.push((speculative, previous));
+                    if let Some(prev) = previous {
+                        assert_eq!(guess.unwrap(), [prev]);
+                    }
+                    // Accept one prediction, then retry from that solution.
+                    Ok((!speculative || value == 4. * sign).then(|| vec![bias.1]))
+                })?;
+            }
+            assert_eq!(
+                calls,
+                [
+                    (false, None),
+                    (false, Some(3. * sign)),
+                    (true, None),
+                    (true, None),
+                    (false, Some(12. * sign)),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_bias_switch_settling_keeps_the_seed_without_subdivision() -> Result<()> {
+        let cards = sweep_cards(
+            "Vgate gate 0 0\nVrail rail 0 1\nS1 rail out gate 0 contact\n\
+             .model contact sw(ron=1k roff=1meg vt=0.5 vh=0.2)\nR1 out 0 1k",
+        );
+        let deck = DeckPlan::new(&cards, &Flags::new(), None)?.point(0, &Default::default())?;
+        let run = |workers| -> Result<_> {
+            let mut circuit = deck.circuit()?;
+            circuit.set_osdi_workers(workers);
+            let damping = dc_prediction_damping(&circuit);
+            assert_eq!(damping, 0.);
+            let out = circuit.node("out").unwrap();
+            let mut history = DcHistory::default();
+            let mut bits = Vec::new();
+            for (value, expected) in [(0., None), (1., Some(0.)), (1., None), (0.5, Some(1.))] {
+                let x = history.single_step(
+                    value,
+                    damping,
+                    |v| deck.source_bias("Vgate", v),
+                    |guess, speculative, bias, previous| {
+                        assert!(!speculative);
+                        assert_eq!(previous, expected);
+                        if value == 1. && previous.is_none() {
+                            assert_eq!(voltage(guess.unwrap(), out), 0.5);
+                        }
+                        Ok(Some(circuit.operating_point(
+                            guess,
+                            Some(bias),
+                            &Backend::Auto,
+                        )?))
+                    },
+                )?;
+                if value != 0. {
+                    assert_eq!(voltage(x, out), 0.5);
+                }
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
 
     #[test]
     fn secant_uses_actual_spacing_and_retries_last_solution() -> Result<()> {

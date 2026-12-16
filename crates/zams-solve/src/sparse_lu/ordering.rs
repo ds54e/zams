@@ -282,10 +282,24 @@ impl PartialOrd for Distance {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Assignment {
     pub rows: Vec<usize>,
     pub row_scale: Vec<f64>,
     pub col_scale: Vec<f64>,
+}
+
+#[derive(Default)]
+pub(super) struct MatchingScratch {
+    pub assignment: Assignment,
+    maxima: Vec<f64>,
+    costs: Vec<f64>,
+    owner: Vec<usize>,
+    dist: Vec<f64>,
+    parent: Vec<usize>,
+    touched: Vec<usize>,
+    queue: BinaryHeap<Reverse<Distance>>,
+    scanned: Vec<usize>,
 }
 
 // Clamp only when the dual itself exceeds the representable scale range.
@@ -298,11 +312,41 @@ pub(super) fn dual_scale(log: f64) -> f64 {
 /// shortest augmenting paths on the alternating graph. Zero entries are
 /// structural slots but cannot be part of a numeric matching.
 pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
+    let mut scratch = MatchingScratch::default();
+    weighted_into(a, values, &mut scratch)?;
+    Some(scratch.assignment)
+}
+
+pub(super) fn weighted_into(
+    a: &CscPattern,
+    values: &[f64],
+    scratch: &mut MatchingScratch,
+) -> Option<()> {
     let n = a.n;
-    let mut maxima = Vec::with_capacity(n);
-    let mut costs = Vec::with_capacity(values.len());
-    let mut u = vec![0.; n];
-    let mut v = vec![f64::INFINITY; n];
+    let MatchingScratch {
+        assignment:
+            Assignment {
+                rows,
+                row_scale: v,
+                col_scale: u,
+            },
+        maxima,
+        costs,
+        owner,
+        dist,
+        parent,
+        touched,
+        queue,
+        scanned,
+    } = scratch;
+    maxima.clear();
+    maxima.reserve(n);
+    costs.clear();
+    costs.reserve(values.len());
+    u.clear();
+    u.resize(n, 0.);
+    v.clear();
+    v.resize(n, f64::INFINITY);
     for j in 0..n {
         let max = values[a.column(j)]
             .iter()
@@ -322,8 +366,10 @@ pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
     if !v.iter().all(|x| x.is_finite()) {
         return None;
     }
-    let mut rows = vec![NONE; n];
-    let mut owner = vec![NONE; n];
+    rows.clear();
+    rows.resize(n, NONE);
+    owner.clear();
+    owner.resize(n, NONE);
     for j in 0..n {
         // Prefer an original diagonal on ties.
         let s = a
@@ -338,11 +384,13 @@ pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
             owner[rows[j]] = j;
         }
     }
-    let mut dist = vec![f64::INFINITY; n];
-    let mut parent = vec![NONE; n];
-    let mut touched = Vec::new();
-    let mut queue = BinaryHeap::new();
-    let mut scanned = Vec::new();
+    // An unsuccessful augmenting path may leave partially explored rows.
+    dist.clear();
+    dist.resize(n, f64::INFINITY);
+    parent.resize(n, NONE); // Written whenever a distance becomes finite.
+    touched.clear();
+    queue.clear();
+    scanned.clear();
     for root in 0..n {
         if rows[root] != NONE {
             continue;
@@ -395,15 +443,13 @@ pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
         }
     }
     // Complementary slackness makes each matched scaled magnitude one.
-    Some(Assignment {
-        rows,
-        row_scale: v.into_iter().map(dual_scale).collect(),
-        col_scale: u
-            .into_iter()
-            .zip(maxima)
-            .map(|(u, m)| dual_scale(u - m))
-            .collect(),
-    })
+    for scale in v {
+        *scale = dual_scale(*scale);
+    }
+    for (scale, &max) in u.iter_mut().zip(maxima.iter()) {
+        *scale = dual_scale(*scale - max);
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -431,6 +477,52 @@ mod tests {
             .iter()
             .copied()
             .eq((2..n).step_by(4)));
+    }
+
+    #[test]
+    fn matching_reuses_numeric_and_path_buffers_after_failed_trial() {
+        let a = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 3, 6, 9],
+            row_idx: [0, 1, 2].repeat(3),
+        };
+        // The second column must displace the first from row zero.
+        let mut values = [1., 1., 0., 1., 0., 0., 0., 0., 1.];
+        let mut scratch = MatchingScratch::default();
+        weighted_into(&a, &values, &mut scratch).unwrap();
+        let buffers = |s: &MatchingScratch| {
+            (
+                s.maxima.as_ptr(),
+                s.costs.as_ptr(),
+                s.owner.as_ptr(),
+                s.dist.as_ptr(),
+                s.parent.as_ptr(),
+                s.touched.as_ptr(),
+                s.queue.as_slice().as_ptr(),
+                s.scanned.as_ptr(),
+            )
+        };
+        let original = buffers(&scratch);
+        // All rows remain live but the first two columns now compete for
+        // one row. Retrying must discard the unfinished alternating path.
+        let singular = [1., 0., 0., 1., 0., 0., 0., 1., 1.];
+        assert!(weighted_into(&a, &singular, &mut scratch).is_none());
+        for k in [0.75, 2., 1.] {
+            values[1] = k;
+            weighted_into(&a, &values, &mut scratch).unwrap();
+            assert_eq!(buffers(&scratch), original);
+            let fresh = weighted(&a, &values).unwrap();
+            let m = &scratch.assignment;
+            assert_eq!(m.rows, [1, 0, 2]);
+            for (x, y) in m
+                .row_scale
+                .iter()
+                .chain(&m.col_scale)
+                .zip(fresh.row_scale.iter().chain(&fresh.col_scale))
+            {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
     }
 
     #[test]

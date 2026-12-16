@@ -393,7 +393,8 @@ pub(crate) fn verify_blocks(
         // A one-way load outside this block can prevent restoring its
         // common voltage. Only exempt nodes verified on the full stamp.
         let grounded = pairs.iter().all(|&(i, j)| {
-            referenced[i] == Reference::Restored && referenced[j] == Reference::Restored
+            matches!(referenced[i], Reference::Restored { .. })
+                && matches!(referenced[j], Reference::Restored { .. })
         });
         // A weakly tied island can follow an erroneous active voltage
         // exactly, leaving no residual on the island itself. Propagate the
@@ -724,10 +725,27 @@ impl GpLu {
             for (slot, dst) in self.values.iter_mut().enumerate() {
                 *dst = value(slot);
             }
-            return self.factor_loaded();
+            if !self.valid {
+                return self.factor_loaded();
+            }
+            // Recompute every column, certifying the fresh pivot (including
+            // ties). While the prefix agrees, U already holds the exact DFS
+            // elimination order and L holds all remaining candidates.
+            let _stage = crate::profiling::Stage::Factor.enter();
+            self.valid = false;
+            let mut ratio = 1_f64;
+            for k in 0..self.symbolic.ordered.n {
+                let Some(r) = self.fixed_column::<false>(k, true) else {
+                    return self.factor_suffix::<false>(k, ratio);
+                };
+                ratio = ratio.min(r);
+            }
+            self.finish_factor(ratio);
+            return Ok(());
         }
         let mut ratio = 1_f64;
         let mut updated = 0;
+        let mut any_lower_changed = false;
         for k in 0..self.symbolic.ordered.n {
             // Compare the fully assembled matrix, so integration coefficient
             // changes, wakeups, and speculative branches are all visible.
@@ -739,7 +757,12 @@ impl GpLu {
             }
             // U's structural rows name every earlier L column read by k.
             // This is the dependency closure for the actual row permutation.
-            dirty |= self.u.column(k).iter().any(|&(p, _)| self.lower_changed[p]);
+            // Adjacent DC biases often change only the RHS or a few late
+            // columns. Skip the walk through fill until an L multiplier
+            // actually changes. Stage-entry pivot checks still apply.
+            if !dirty && any_lower_changed {
+                dirty = self.u.column(k).iter().any(|&(p, _)| self.lower_changed[p]);
+            }
             self.lower_changed[k] = false;
             if dirty {
                 if self.fixed_column::<true>(k, iter == 0).is_none() {
@@ -748,10 +771,18 @@ impl GpLu {
                     for slot in self.symbolic.ordered.col_ptr[k + 1]..self.values.len() {
                         self.values[slot] = value(slot);
                     }
-                    self.factor_loaded()?;
+                    if iter == 0 {
+                        // Stage entry certified the prefix. Inside Newton
+                        // a healthy locked pivot can differ from a fresh one.
+                        let _stage = crate::profiling::Stage::Factor.enter();
+                        self.factor_suffix::<false>(k, ratio)?;
+                    } else {
+                        self.factor_loaded()?;
+                    }
                     self.stats.repivots += 1;
                     return Ok(());
                 }
+                any_lower_changed |= self.lower_changed[k];
                 updated += 1;
             }
             ratio = ratio.min(self.pivot_ratio[k]);
@@ -770,17 +801,31 @@ impl<T: Scalar> GilbertPeierls<T> {
 
     fn factor_with_pivots<const REQUIRE_MAX: bool>(&mut self) -> Result<()> {
         let _stage = crate::profiling::Stage::Factor.enter();
+        self.factor_suffix::<REQUIRE_MAX>(0, 1.)
+    }
+
+    fn factor_suffix<const REQUIRE_MAX: bool>(
+        &mut self,
+        start: usize,
+        mut ratio: f64,
+    ) -> Result<()> {
         self.valid = false;
-        self.check_pivot.fill(false);
+        self.check_pivot[start..].fill(false);
         // Re-arm the diagnostic after a caller recovered from a failed factor.
         self.diagnostic.reserve(80);
-        self.l.entries.clear();
-        self.u.entries.clear();
-        self.inv_row_perm.fill(NONE);
+        self.l.entries.truncate(self.l.ptr[start]);
+        self.u.entries.truncate(self.u.ptr[start]);
+        if start == 0 {
+            self.inv_row_perm.fill(NONE);
+        } else {
+            for &i in &self.row_perm[start..] {
+                self.inv_row_perm[i] = NONE;
+            }
+        }
+        // A failed fixed column can leave scattered values behind.
         self.mark.fill(NONE);
         self.x.fill(T::default());
-        let mut ratio = 1_f64;
-        for k in 0..self.symbolic.ordered.n {
+        for k in start..self.symbolic.ordered.n {
             match self.factor_column::<REQUIRE_MAX>(k) {
                 Ok(r) => {
                     self.pivot_ratio[k] = r;
@@ -793,12 +838,16 @@ impl<T: Scalar> GilbertPeierls<T> {
                 }
             }
         }
+        self.finish_factor(ratio);
+        Ok(())
+    }
+
+    fn finish_factor(&mut self, ratio: f64) {
         self.valid = true;
         self.stats.factor_calls += 1;
         self.stats.min_pivot_ratio = ratio;
         self.stats.nnz_l = self.l.entries.len() + self.symbolic.ordered.n;
         self.stats.nnz_u = self.u.entries.len() + self.symbolic.ordered.n;
-        Ok(())
     }
 }
 
@@ -1044,6 +1093,22 @@ impl NoiseAdjointScratch {
 }
 
 impl ComplexGpLu {
+    // HB retains the unfactored stamp in permuted CSC order already. Check
+    // both words after wave and probe assembly, including signed zero. On
+    // any change repeat the full pivot search for fresh-factor rounding.
+    pub(crate) fn factor_if_changed(&mut self, values: &[Complex64]) -> Result<()> {
+        if self.valid
+            && values.len() == self.symbolic.scatter.len()
+            && values.iter().zip(&self.symbolic.scatter).all(|(z, &slot)| {
+                let old = self.values[slot];
+                z.re.to_bits() == old.re.to_bits() && z.im.to_bits() == old.im.to_bits()
+            })
+        {
+            return Ok(());
+        }
+        self.factor(values)
+    }
+
     // Refine against the stored, unfactored CSC columns. Noise readouts
     // need the correction even when adding it to a node would round it away.
     fn refined_adjoint_into(
@@ -1832,6 +1897,7 @@ mod tests {
         let mut fresh = GpLu::analyze(pattern).unwrap();
         fresh.factor(values).unwrap();
         assert_eq!(lu.row_perm, fresh.row_perm);
+        assert_eq!(lu.inv_row_perm, fresh.inv_row_perm);
         assert_eq!(lu.l.ptr, fresh.l.ptr);
         assert_eq!(lu.u.ptr, fresh.u.ptr);
         assert_eq!(bits(&lu.l), bits(&fresh.l));
@@ -1842,6 +1908,50 @@ mod tests {
             .zip(fresh.u_diag)
             .all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(lu.stats.min_pivot_ratio, fresh.stats.min_pivot_ratio);
+    }
+
+    #[test]
+    fn newton_search_reuses_elimination_order_until_first_changed_pivot() -> Result<()> {
+        let pattern = CscPattern {
+            n: 5,
+            col_ptr: vec![0, 2, 4, 7, 10, 13],
+            row_idx: vec![0, 1, 0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4],
+        };
+        let mut v = [4., -1., 2., 3., 1., 2., -2., 1., 3., 0., 1., 0., 4.];
+        let mut lu = GpLu::analyze(&pattern)?;
+        stage(&mut lu, 0, &v)?;
+        let buffers = |f: &GpLu| {
+            (
+                f.x.as_ptr(),
+                f.stack.as_ptr(),
+                f.reach.as_ptr(),
+                f.l.entries.as_ptr(),
+                f.u.entries.as_ptr(),
+            )
+        };
+        let original = buffers(&lu);
+        for (iter, diag, pivot) in [(4, 0.2, 2), (4, -0., 3), (0, 1., 2)] {
+            lu.mark.fill(NONE);
+            v[0] += 0.75;
+            v[4] = diag;
+            stage(&mut lu, iter, &v)?;
+            assert_fresh(&lu, &pattern, &v);
+            assert_eq!(lu.row_perm[2], pivot);
+            // No DFS for the independent prefix, or for a certified suffix.
+            assert_eq!(lu.mark[..2], [NONE; 2]);
+            assert_eq!(lu.mark[2] == NONE, diag == 0.2);
+            assert_eq!(buffers(&lu), original);
+        }
+        assert_eq!(lu.stats.factor_calls, 4);
+        assert_eq!(lu.stats.repivots, 1);
+        let mut bad = v;
+        bad[10..].fill(0.);
+        assert!(stage(&mut lu, 4, &bad).is_err());
+        assert!(!lu.valid);
+        stage(&mut lu, 0, &v)?;
+        assert_fresh(&lu, &pattern, &v);
+        assert_eq!(buffers(&lu), original);
+        Ok(())
     }
 
     #[test]

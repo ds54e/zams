@@ -978,8 +978,10 @@ fn legacy_deadband_words_and_checkpoint() -> Result<()> {
             "bf30624dd2f1a9fc"
         ]
     );
-    assert_eq!(checkpoint, 0x0b48e9a4233d3afd);
-    assert_eq!(event_log_hash(&batch), 0xc395070f04d13ae1);
+    // The realized step cap changes the checkpoint and event times while
+    // preserving the original published words above.
+    assert_eq!(checkpoint, 0x00bb7b75e7bba25f);
+    assert_eq!(event_log_hash(&batch), 0x716472487cc1cf2c);
     Ok(())
 }
 

@@ -10,6 +10,7 @@ const MAGIC: &[u8; 8] = b"XAMSCKP2";
 const HAS_BANKS: u64 = 1 << 63;
 const HAS_PARENT_DRAW: u64 = 1 << 62;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
+const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
 
 impl Encoder {
     fn sample(&mut self, s: &ChargeSample) {
@@ -105,6 +106,10 @@ impl Simulator {
         ] {
             w.word(v);
         }
+        if self.circuit.tral.is_some_and(|t| t.certify) {
+            w.word(ts.certify_evals);
+            w.word(ts.defect_wakes);
+        }
         let c = &cp.controller;
         if self.config.noise_fmax.is_some() {
             w.flag(c.noise_cell.is_some());
@@ -171,6 +176,12 @@ impl Simulator {
             self.circuit.encode_line_history(&mut w)?;
             let length = (w.0.len() - length_at - 8) as u64;
             w.0[length_at..length_at + 8].copy_from_slice(&length.to_le_bytes());
+        }
+        if cp.dense_promoted != [false; 2] {
+            w.0.extend_from_slice(DENSE_PROMOTION);
+            for flag in cp.dense_promoted {
+                w.flag(flag);
+            }
         }
         w.word(context.len() as u64);
         w.0.extend_from_slice(context);
@@ -301,12 +312,17 @@ impl Simulator {
             .flag()?
             .then(|| self.circuit.decode_tral(&mut r))
             .transpose()?;
-        let tral_stats = crate::TralStats {
+        let mut tral_stats = crate::TralStats {
             total_device_evals: r.word()?,
             active_evals: r.word()?,
             latent_hits: r.word()?,
             wake_events: r.word()?,
+            ..Default::default()
         };
+        if circuit.tral.is_some_and(|t| t.certify) {
+            tral_stats.certify_evals = r.word()?;
+            tral_stats.defect_wakes = r.word()?;
+        }
         let c = &mut cp.controller;
         c.noise_cell = None;
         c.freeze_next_cell = false;
@@ -422,6 +438,14 @@ impl Simulator {
                 return Err(invalid());
             }
         }
+        // Untagged images start with the context length, even when the
+        // destination has already promoted one of its Newton patterns.
+        cp.dense_promoted = if let Some(rest) = r.0.strip_prefix(DENSE_PROMOTION) {
+            r.0 = rest;
+            [r.flag()?, r.flag()?]
+        } else {
+            [false; 2]
+        };
         let context_len = r.size()?;
         if r.0.len() != context_len
             || !cp.time.is_finite()
@@ -465,6 +489,115 @@ fn delayed_modulation_rejects_legacy_pre_delay_checkpoint() -> Result<()> {
         assert!(err
             .to_string()
             .contains("circuit or configuration mismatch"));
+    }
+    Ok(())
+}
+
+#[test]
+fn promoted_newton_restart_is_bit_exact() -> Result<()> {
+    use crate::{
+        AnalyticWaveform, CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Source,
+        GROUND,
+    };
+
+    // B1 drive 0 V=V(in)*V(in)
+    struct Square([Node; 2]);
+    impl DeviceEval for Square {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn checkpoint_fingerprint(&self) -> Option<u64> {
+            Some(u64::from_le_bytes(*b"V_SQUARE"))
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = -p.x[1] * p.x[1];
+            s.jf[1] = -2. * p.x[1];
+            EvalFlags::default()
+        }
+    }
+
+    let build = |osdi_workers| {
+        let mut b = CircuitBuilder::new();
+        let (input, drive, out) = (b.node("in"), b.node("drive"), b.node("out"));
+        let sin = AnalyticWaveform::parse("sin", &[0., 1., 2e6], 1e-9, 400e-9)?;
+        b.voltage(input, GROUND, Source::Analytic(sin));
+        let branch = b.dependent_voltage("B1", drive, GROUND)?;
+        b.device(Box::new(Square([branch, input])));
+        b.resistor(drive, out, 0.3);
+        b.capacitor(out, GROUND, 1e-9);
+        let config = Config {
+            osdi_workers,
+            method: Method::SpiceTrap,
+            ..Default::default()
+        };
+        Simulator::new(b.build()?, config, vec![], true)
+    };
+
+    for at in [100e-9, 211e-9] {
+        let mut expected = None;
+        for workers in [1, 20] {
+            let mut reference = build(workers)?;
+            assert_eq!(reference.x.len(), 5);
+            assert_eq!(reference.circuit.dense_promoted(), [false; 2]);
+            let initial = reference.snapshot()?;
+            let mut speculative = reference.replay(&initial)?;
+            speculative.advance(at)?;
+            assert_eq!(speculative.circuit.dense_promoted(), [true, false]);
+            assert_eq!(reference.circuit.dense_promoted(), [false; 2]);
+            reference.advance(at)?;
+            assert_eq!(reference.trajectory_hash, speculative.trajectory_hash);
+            assert_eq!(reference.circuit.dense_promoted(), [true, false]);
+            let promoted = reference.snapshot()?;
+            let mut image = Vec::new();
+            reference.save_analog(&mut image)?;
+            let mut resumed = build(workers)?;
+            resumed.restart_analog(&image[..])?;
+            let mut portable = reference.worker_clone(&reference.checkpoint(&[])?)?;
+
+            reference.advance(400e-9)?;
+            let hash = *expected.get_or_insert(reference.trajectory_hash);
+            assert_eq!(reference.trajectory_hash, hash);
+            reference.restore(&initial)?;
+            assert_eq!(reference.circuit.dense_promoted(), [false; 2]);
+            let mut replay = reference.replay(&promoted)?;
+            assert_eq!(reference.circuit.dense_promoted(), [false; 2]);
+            reference.restore(&promoted)?;
+            for sim in [&mut resumed, &mut portable, &mut reference, &mut replay] {
+                assert_eq!(sim.circuit.dense_promoted(), [true, false]);
+                sim.advance(400e-9)?;
+                assert_eq!(sim.trajectory_hash, hash, "save at {at}, {workers} workers");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_promotion_tag_precedes_caller_context() -> Result<()> {
+    let mut sim = Simulator::new(
+        crate::parse_netlist("R1 x 0 1")?,
+        Config::default(),
+        vec![],
+        true,
+    )?;
+    let mut original = Vec::new();
+    sim.save_analog_with_context(&mut original, DENSE_PROMOTION)?;
+    sim.circuit.set_dense_promoted([false, true]);
+    let mut tagged = Vec::new();
+    sim.save_analog_with_context(&mut tagged, DENSE_PROMOTION)?;
+    assert_eq!(tagged.len(), original.len() + 10);
+    for (image, flags) in [(original, [false; 2]), (tagged, [false, true])] {
+        assert_eq!(
+            sim.restart_analog_with_context(&image[..])?,
+            DENSE_PROMOTION
+        );
+        assert_eq!(sim.circuit.dense_promoted(), flags);
     }
     Ok(())
 }

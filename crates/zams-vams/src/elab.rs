@@ -1,6 +1,7 @@
 //! Elaborator, Automatic Domain Inference, Connectmodule Insertion Engine, and `ams.toml` emitter.
 
 mod generate;
+pub(crate) use generate::MAX_GENERATED_ITEMS;
 #[cfg(test)]
 mod symbol_tests;
 
@@ -8,13 +9,13 @@ use crate::ast::*;
 use crate::connect::{canonical_discipline, LogicConnectModule};
 use crate::ir::{
     eval_with_params, lower_stmt, map_node, path_component, qualified, AnalogIr, EmitScope,
-    ResolvedBranch,
+    IntegerHelpers, Operand, ResolvedBranch,
 };
 use crate::lint::{
     lint_source_inner, ConnectModules, LintConfig, LintOutput, ModuleSymbols, Modules,
     NON_ELECTRICAL_DISCIPLINES,
 };
-use crate::typed::constant::{fold_constant, Number, Parameters};
+use crate::typed::constant::{check_constant, fold_constant, Number, Parameters};
 use crate::typed::{NodeIndex, TypedAnalogIr};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -184,6 +185,49 @@ impl Disciplines<'_> {
         self.domain(name) == SignalDomain::Logic
     }
 
+    fn continuous_natures(&self, name: &str) -> Option<(Option<&str>, Option<&str>)> {
+        if let Some(d) = self.declarations.get(name) {
+            return (d.resolved_domain() == Some(DomainKind::Continuous))
+                .then_some((d.potential.as_deref(), d.flow.as_deref()));
+        }
+        if name == "electrical" {
+            return Some((Some("Voltage"), Some("Current")));
+        }
+        NON_ELECTRICAL_DISCIPLINES
+            .iter()
+            .find(|&&(disc, _, _)| disc == name)
+            .map(|&(_, potential, flow)| (Some(potential), Some(flow)))
+    }
+
+    // Compare both roles, including an absent one. Discrete disciplines
+    // have no nature bindings, so their names still distinguish them.
+    pub(crate) fn same_discipline(&self, a: &str, b: &str) -> bool {
+        let (a, b) = (canonical_discipline(a), canonical_discipline(b));
+        a == b
+            || self.continuous_natures(a).is_some_and(|roles| {
+                self.continuous_natures(b) == Some(roles) && self.domain(a) == self.domain(b)
+            })
+    }
+
+    pub(crate) fn check_branch_pair(
+        &self,
+        (p, a, a_span): (&str, &str, Span),
+        (n, b, b_span): (&str, &str, Span),
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if self.same_discipline(a, b) {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            "VAMS-L002",
+            span,
+            format!(
+                "branch endpoints '{p}' and '{n}' have mismatched disciplines '{a}' and '{b}' \
+                 (expected at {a_span}, actual at {b_span})"
+            ),
+        ))
+    }
+
     /// Whether a terminal can be used for electrical branch access.
     pub fn is_electrical(&self, name: &str) -> bool {
         self.domain(name) == SignalDomain::Electrical
@@ -194,7 +238,7 @@ impl Disciplines<'_> {
         branch: &BranchAccess,
         declaration: Option<&BranchDecl>,
         terminal: &str,
-        disc: &str,
+        (disc, disc_span): (&str, Span),
         resolved: bool,
     ) -> Result<(), Diagnostic> {
         let accessor = branch.kind.accessor();
@@ -204,12 +248,19 @@ impl Disciplines<'_> {
                 branch.span,
                 format!(
                     "branch accessor {accessor} is incompatible with terminal '{terminal}' \
-                     of discipline '{disc}': {reason}"
+                     of discipline '{disc}' declared at {disc_span}: {reason}"
                 ),
             )
         };
         if !self.is_electrical(disc) {
-            return Err(mismatch("an electrical terminal is required"));
+            return Err(Diagnostic::error(
+                "VAMS-L002",
+                branch.span,
+                format!(
+                    "branch accessor {accessor} on terminal '{terminal}' expected an electrical \
+                     discipline, actual discipline '{disc}' declared at {disc_span}"
+                ),
+            ));
         }
         let (role, default) = match branch.kind {
             AccessKind::Voltage => ("potential", "Voltage"),
@@ -291,30 +342,26 @@ pub(crate) fn elaborate_inner(
         terminal_code(typed.is_some()),
         opts.top_module.as_deref(),
     );
+    // Event-driver lint may warn about a retained value. Neither continuous
+    // backend has an event driver to supply that value.
+    for d in &mut diagnostics {
+        if d.code == "VAMS-L006" {
+            d.severity = Severity::Error;
+        }
+    }
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(diagnostics);
     }
 
     let mut nature_tolerances = BTreeMap::new();
     let disciplines = file.disciplines();
-    let mut active_rules = None;
+    let mut blocks = Vec::new();
     let mut module_order: Vec<String> = Vec::new();
 
     for item in &file.items {
         match item {
             TopItem::Discipline(_) | TopItem::ConnectModule(_) => {}
-            TopItem::ConnectRules(cr) => {
-                // Visit declarations in source order. An explicit selector
-                // takes precedence over the first-declared default.
-                if active_rules.is_none()
-                    && opts
-                        .connectrules
-                        .as_ref()
-                        .is_none_or(|name| name == &cr.name)
-                {
-                    active_rules = Some(cr);
-                }
-            }
+            TopItem::ConnectRules(cr) => blocks.push(cr),
             TopItem::Module(m) => {
                 module_order.push(m.name.clone());
             }
@@ -324,14 +371,30 @@ pub(crate) fn elaborate_inner(
         }
     }
 
-    if let Some(name) = &opts.connectrules {
-        if active_rules.is_none() {
-            return Err(vec![Diagnostic::error(
-                "VAMS-ELAB010",
-                Span::default(),
-                format!("connectrules '{name}' not found"),
-            )]);
-        }
+    let active_rules = blocks.iter().copied().find(|cr| {
+        opts.connectrules
+            .as_ref()
+            .is_none_or(|name| &cr.name == name)
+    });
+    if let (Some(name), None) = (&opts.connectrules, active_rules) {
+        // The selector comes from the caller. Anchor the diagnostic at
+        // the first available block and list alternatives in source order.
+        let span = blocks.first().map(|cr| cr.span).unwrap_or_default();
+        let available = blocks
+            .iter()
+            .map(|cr| format!("'{}' at {}", cr.name, cr.span))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = if available.is_empty() {
+            "no connectrules declared".into()
+        } else {
+            format!("available connectrules: {available}")
+        };
+        return Err(vec![Diagnostic::error(
+            "VAMS-ELAB010",
+            span,
+            format!("connectrules '{name}' not found, {detail}"),
+        )]);
     }
 
     let top_name = match &opts.top_module {
@@ -369,26 +432,6 @@ pub(crate) fn elaborate_inner(
         ..Default::default()
     };
 
-    let mut ctx = ElabContext {
-        typed,
-        typed_nodes: NodeIndex::default(),
-        remaining_generated: generate::MAX_GENERATED_ITEMS,
-        modules: &modules,
-        disciplines: &disciplines,
-        nature_tolerances: &nature_tolerances,
-        active_rules,
-        connect_modules: &connect_modules,
-        opts,
-        ir_nodes: &mut ir_nodes,
-        boundary_nodes: &mut boundary_nodes,
-        analog_ir: &mut analog_ir,
-        diagnostics: &mut diagnostics,
-    };
-
-    if let Some(ir) = &mut ctx.typed {
-        ir.top_span = top_mod.span;
-        ir.top_ports = top_mod.ports.iter().map(|p| p.name.clone()).collect();
-    }
     let top_net_map: BTreeMap<String, String> = top_mod
         .ports
         .iter()
@@ -411,6 +454,29 @@ pub(crate) fn elaborate_inner(
         .any(|n| n.strip_prefix(&prefix).is_some_and(|s| s.starts_with('_')))
     {
         prefix.push('$');
+    }
+    let integers = IntegerHelpers::new(&prefix);
+    let mut ctx = ElabContext {
+        typed,
+        typed_nodes: NodeIndex::default(),
+        remaining_generated: MAX_GENERATED_ITEMS,
+        structure: generate::Structure::default(),
+        integers: &integers,
+        modules: &modules,
+        disciplines: &disciplines,
+        nature_tolerances: &nature_tolerances,
+        active_rules,
+        connect_modules: &connect_modules,
+        opts,
+        ir_nodes: &mut ir_nodes,
+        boundary_nodes: &mut boundary_nodes,
+        analog_ir: &mut analog_ir,
+        diagnostics: &mut diagnostics,
+    };
+
+    if let Some(ir) = &mut ctx.typed {
+        ir.top_span = top_mod.span;
+        ir.top_ports = top_mod.ports.iter().map(|p| p.name.clone()).collect();
     }
     let mut pending = vec![ElabStep::Visit(Instance {
         module: top_symbols,
@@ -444,6 +510,10 @@ pub(crate) fn elaborate_inner(
     if let Some(ir) = ctx.typed {
         ir.finish_nodes(ctx.typed_nodes);
     }
+
+    let parameters = ctx.structure.finish();
+    analog_ir.parameter_declarations = integers.declarations();
+    analog_ir.parameter_declarations.extend(parameters);
 
     boundaries.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -499,6 +569,31 @@ fn terminal_code(typed: bool) -> &'static str {
 pub(crate) type BranchResolver<'a> =
     dyn Fn(&BranchAccess) -> Result<(String, String, Option<usize>), Diagnostic> + 'a;
 
+// An unsupported event or event body can otherwise hide invalid operands.
+// Check constant inputs with the instance's actual parameters, leaving
+// time-varying expressions to the event backend.
+pub(crate) fn check_event_inputs(
+    event: &AnalogEvent,
+    params: &Parameters,
+) -> Result<(), Diagnostic> {
+    let input = match event {
+        AnalogEvent::Timer { start, .. } => {
+            Some((start, "timer start must be finite and nonnegative"))
+        }
+        AnalogEvent::Cross { expr, .. } => Some((expr, "cross expression must be finite")),
+        _ => None,
+    };
+    if let Some((expr, requirement)) = input.filter(|(e, _)| check_constant(e, params).is_ok()) {
+        let value =
+            fold_constant(expr, params).map_err(|e| e.diagnostic("VAMS-ELAB007", requirement))?;
+        if matches!(event, AnalogEvent::Timer { .. }) && value.value < 0. {
+            return Err(Diagnostic::error("VAMS-ELAB007", expr.span(), requirement));
+        }
+    }
+    event.resolve_arguments(Some(params))?;
+    Ok(())
+}
+
 // Once aliases and port connections are resolved, V(a,a) is identically
 // zero. Only a provably zero voltage contribution is safe to discard.
 pub(crate) fn check_shorted_branch(
@@ -518,7 +613,7 @@ pub(crate) fn check_shorted_branch(
 
 #[derive(Clone, Copy, Default)]
 struct NetType<'a> {
-    discipline: Option<&'a str>,
+    discipline: Option<(&'a str, Span)>,
     domain: SignalDomain,
     bit_range: Option<BitRange>,
     inherited_range: bool,
@@ -643,13 +738,26 @@ struct NetEndpoint<'a> {
     dir: PortDir,
 }
 
+struct ResolvedConnectModule {
+    name: String,
+    params: BTreeMap<String, f64>,
+    rule_span: Option<Span>,
+}
+
+struct Override {
+    value: Number,
+    expression: Operand,
+    span: Span,
+    dependencies: Vec<usize>,
+}
+
 struct Instance<'a> {
     module: &'a ModuleSymbols<'a>,
     hier_prefix: String,
     flat_prefix: String,
     port_map: BTreeMap<String, String>,
     nets: BTreeMap<String, NetType<'a>>,
-    overrides: BTreeMap<String, (Number, String, Span)>,
+    overrides: BTreeMap<String, Override>,
 }
 
 // Parameters and analog contributions follow preorder. Publish the local
@@ -663,6 +771,8 @@ struct ElabContext<'a> {
     typed: Option<&'a mut TypedAnalogIr>,
     typed_nodes: NodeIndex,
     remaining_generated: i64,
+    structure: generate::Structure,
+    integers: &'a IntegerHelpers,
     modules: &'a Modules<'a>,
     disciplines: &'a Disciplines<'a>,
     nature_tolerances: &'a BTreeMap<String, Option<f64>>,
@@ -704,7 +814,7 @@ impl<'a> ElabContext<'a> {
             flat_prefix,
             mut port_map,
             mut nets,
-            overrides,
+            mut overrides,
         } = instance;
         let m = module.decl;
         let flat_prefix = flat_prefix.as_str();
@@ -724,11 +834,13 @@ impl<'a> ElabContext<'a> {
         let parent_port_map = &port_map;
         // Resolve module parameters
         let mut mod_params = Parameters::new();
+        let mut wide_params = BTreeSet::new();
+        let mut param_bindings = generate::Bindings::new();
         let nature_tolerances = self.nature_tolerances;
         for p in &m.params {
-            let override_value = overrides.get(&p.name);
-            let resolved = match override_value {
-                Some((value, _, span)) => {
+            let override_value = overrides.remove(&p.name);
+            let resolved = match &override_value {
+                Some(Override { value, span, .. }) => {
                     crate::typed::constant::check_constant(&p.default, &mod_params)
                         .map_err(|bad| {
                             bad.diagnostic(
@@ -740,14 +852,19 @@ impl<'a> ElabContext<'a> {
                 }
                 None => p.resolve_default(&mod_params, self.typed.is_some()),
             };
-            let number = match resolved {
+            let mut number = match resolved {
                 Ok(value) => value,
                 Err(d) => {
                     self.diagnostics.push(d);
                     continue;
                 }
             };
-            let override_span = override_value.map(|(_, _, span)| *span);
+            number.given = if top && !p.local && self.typed.is_none() {
+                None
+            } else {
+                Some(override_value.is_some())
+            };
+            let override_span = override_value.as_ref().map(|o| o.span);
             if let Err(d) =
                 p.check_constraints(number.value, &mod_params, "VAMS-ELAB007", override_span)
             {
@@ -760,18 +877,14 @@ impl<'a> ElabContext<'a> {
                     qualified(flat_prefix, &p.name)
                 };
                 self.analog_ir.params.insert(name.clone(), number.value);
-                let keyword = if top && !p.local {
-                    "parameter"
-                } else {
-                    "localparam"
-                };
-                let ty = match number.kind {
-                    NumericKind::Integer => "integer",
-                    NumericKind::Real => "real",
-                };
                 // Instance overrides refer to the caller's parameters,
                 // while defaults refer to earlier declarations here.
                 let scope = EmitScope {
+                    integers: self.integers,
+                    variables: &Default::default(),
+                    wide_params: &wide_params,
+                    exponent_depth: 0,
+                    word_depth: 0,
                     conditional: false,
                     active: true,
                     prefix: local_prefix,
@@ -780,15 +893,34 @@ impl<'a> ElabContext<'a> {
                     params: &mod_params,
                     nature_tolerances,
                 };
-                let default = match override_value {
-                    Some((_, expr, _)) => Ok(expr.clone()),
-                    None => scope.constant(&p.default),
+                let (default, dependencies) = match override_value {
+                    Some(o) => (Ok(o.expression), o.dependencies),
+                    None => (
+                        scope.constant_operand(&p.default),
+                        generate::dependencies(&p.default, &param_bindings, None),
+                    ),
                 };
                 match default.and_then(|expr| {
                     let constraints = p.render_constraints(|e| scope.constant(e))?;
-                    Ok(format!("{keyword} {ty} {name} = {expr}{constraints};"))
+                    Ok((expr, constraints))
                 }) {
-                    Ok(declaration) => self.analog_ir.parameter_declarations.push(declaration),
+                    Ok((expr, constraints)) => {
+                        // Inferred integers can exceed 32 bits after a model override.
+                        // Preserve the expression's representation through the binding.
+                        let ty = match number.kind {
+                            NumericKind::Integer if expr.wide && p.ty.is_none() => {
+                                wide_params.insert(p.name.as_str());
+                                "real"
+                            }
+                            NumericKind::Integer => "integer",
+                            NumericKind::Real => "real",
+                        };
+                        let declaration = format!("{ty} {name} = {}{constraints};", expr.text);
+                        let index =
+                            self.structure
+                                .declare(declaration, dependencies, top && !p.local);
+                        param_bindings.insert(&p.name, index);
+                    }
                     Err(d) => self.diagnostics.push(d),
                 }
             }
@@ -801,7 +933,7 @@ impl<'a> ElabContext<'a> {
             let net = nets.entry(port.name.clone()).or_default();
             net.port_dir = port.endpoint_dir().or(net.port_dir);
             if let Some(disc) = &port.discipline {
-                net.discipline = Some(disc);
+                net.discipline = Some((disc, port.discipline_location()));
                 net.domain = self.disciplines.domain(disc);
             }
             net.inherited_range = port.bit_range.is_none() && net.bit_range.is_some();
@@ -811,7 +943,7 @@ impl<'a> ElabContext<'a> {
             let domain = self.disciplines.domain(&n.discipline);
             for name in &n.names {
                 let net = nets.entry(name.clone()).or_default();
-                net.discipline = Some(&n.discipline);
+                net.discipline = Some((&n.discipline, n.span));
                 net.domain = domain;
                 net.bit_range = n.bit_range.or(net.bit_range);
             }
@@ -824,7 +956,15 @@ impl<'a> ElabContext<'a> {
                 return;
             }
         };
+        if self.typed.is_none() {
+            self.structure.mark_bounds(m, &param_bindings);
+        }
         let emit_scope = EmitScope {
+            integers: self.integers,
+            variables: &module.variables,
+            wide_params: &wide_params,
+            exponent_depth: 0,
+            word_depth: 0,
             conditional: false,
             active: true,
             prefix: local_prefix,
@@ -834,6 +974,13 @@ impl<'a> ElabContext<'a> {
             nature_tolerances,
         };
         let typed = self.typed.is_some();
+        if !typed {
+            for (name, kind) in &module.variables {
+                self.analog_ir
+                    .variables
+                    .insert(emit_scope.variable_name(name), *kind);
+            }
+        }
         let code = terminal_code(typed);
         let resolve = |name: &str, span: Span| {
             // Check formals before ground aliases. An omitted child port
@@ -876,18 +1023,42 @@ impl<'a> ElabContext<'a> {
                 }
                 Ok(node)
             };
-            let p = node(p, spans.p)?;
-            let n = match n {
-                Some(n) => node(n, spans.n.unwrap_or(branch.span))?,
-                None => "0".into(),
+            let positive = node(p, spans.p)?;
+            let negative = if let Some(n) = n {
+                let span = spans.n.unwrap_or(branch.span);
+                let negative = node(n, span)?;
+                // Untyped formals only acquire their disciplines at binding.
+                // Check implicit pairs as well as named branches here.
+                if positive != "0" && negative != "0" {
+                    let discipline = |name: &str| nets.get(name)?.discipline;
+                    if let (Some((a, from)), Some((b, to))) = (discipline(p), discipline(n)) {
+                        self.disciplines
+                            .check_branch_pair((p, a, from), (n, b, to), span)?;
+                    }
+                }
+                negative
+            } else {
+                "0".into()
             };
-            Ok((p, n, binding.map(|(_, span)| span.start)))
+            Ok((positive, negative, binding.map(|(_, span)| span.start)))
         };
 
         // All blocks of an instance append their contributions contiguously.
         // Their starting offset identifies the instance even for repeated cells.
         let instance = self.typed.as_ref().map_or(0, |ir| ir.contributions().len());
         let mut iteration_params = Parameters::new();
+        // All analog blocks (including generate iterations) in this module
+        // share one unnamed branch per unoriented terminal pair.
+        let mut unnamed = BTreeMap::new();
+        // Preserve distinct formals even if the parent shorts them. Only
+        // local ground aliases are interchangeable with the reference here.
+        let local_terminal = |name: &str| {
+            if module.ports.contains_key(name) {
+                name.to_owned()
+            } else {
+                map_node(name, parent_port_map, "")
+            }
+        };
         for (ab, iteration) in generate::items(
             &m.analog_blocks,
             &iterations,
@@ -899,36 +1070,59 @@ impl<'a> ElabContext<'a> {
             if let Some(prefix) = &generated_prefix {
                 scope.instance = prefix;
             }
+            let mut body = ab.body.clone();
+            if let Err(d) = crate::analog::prepare(
+                &mut body,
+                &module.variables,
+                Some(scope.params),
+                &mut self.remaining_generated,
+            ) {
+                self.diagnostics.push(d);
+                continue;
+            }
             let result = if let Some(ir) = &mut self.typed {
-                ir.lower_stmt(
-                    &ab.body,
-                    instance,
-                    &analog_branch,
-                    &self.typed_nodes,
-                    scope.params,
-                    self.nature_tolerances,
-                )
+                ir.lower_stmt(&body, instance, &analog_branch, &self.typed_nodes, scope)
             } else {
                 lower_stmt(
                     scope,
-                    &ab.body,
+                    &body,
                     &mut |access| {
+                        let local_pair =
+                            (!top && access.binding(&module.branches).is_none()).then(|| {
+                                let p = local_terminal(&access.p);
+                                let n = local_terminal(access.n.as_deref().unwrap_or("0"));
+                                if p <= n {
+                                    ((p, n), false)
+                                } else {
+                                    ((n, p), true)
+                                }
+                            });
                         let (p, n, name_offset) = analog_branch(access)?;
-                        let name = name_offset.map(|_| {
-                            // A module-level branch is shared across generated
-                            // statements, but distinct in each flattened instance.
-                            let name = if top {
+                        let mut reversed = false;
+                        let name = if name_offset.is_some() {
+                            Some(if top {
                                 access.p.clone()
                             } else {
                                 qualified(local_prefix, &access.p)
-                            };
-                            self.analog_ir
-                                .branches
-                                .entry(name.clone())
-                                .or_insert_with(|| (p.clone(), n.clone()));
-                            name
-                        });
-                        Ok(ResolvedBranch { p, n, name })
+                            })
+                        } else if p == n && access.kind == AccessKind::Voltage {
+                            None
+                        } else if let Some((pair, direction)) = local_pair {
+                            let next = unnamed.len();
+                            let (index, first) = unnamed.entry(pair).or_insert((next, direction));
+                            reversed = direction != *first;
+                            // '$b' cannot occur in an escaped path component.
+                            Some(format!("{local_prefix}_$b{index}"))
+                        } else {
+                            None
+                        };
+                        Ok(ResolvedBranch::new(
+                            &mut self.analog_ir.branches,
+                            p,
+                            n,
+                            name,
+                            reversed,
+                        ))
                     },
                     self.ir_nodes,
                     &mut self.analog_ir.elements,
@@ -1027,8 +1221,28 @@ impl<'a> ElabContext<'a> {
                     continue;
                 }
                 if let Some(disc) = &pd.discipline {
-                    net.domain = self.disciplines.domain(disc);
-                    net.discipline = Some(disc);
+                    let domain = self.disciplines.domain(disc);
+                    if let Some((actual, location)) = net.discipline {
+                        // Only electrical/discrete crossings have an automatic
+                        // bridge. Do not erase a physical mismatch on binding.
+                        let physical = domain == SignalDomain::OtherContinuous
+                            || net.domain == SignalDomain::OtherContinuous
+                            || (domain == SignalDomain::Electrical
+                                && net.domain == SignalDomain::Electrical);
+                        if physical && !self.disciplines.compatible(disc, actual) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "VAMS-L002",
+                                span,
+                                format!(
+                                    "discipline mismatch on '{child_hier}.{}': expected '{disc}' from {}, actual '{actual}' from {location}",
+                                    pd.name, pd.discipline_location()
+                                ),
+                            ));
+                            continue;
+                        }
+                    }
+                    net.domain = domain;
+                    net.discipline = Some((disc, pd.discipline_location()));
                 }
                 net.bit_range = pd.bit_range.or(net.bit_range);
                 inherited.insert(pd.name.clone(), net);
@@ -1075,17 +1289,20 @@ impl<'a> ElabContext<'a> {
                         continue;
                     }
                 };
-                let rendered = match scope.constant(expr) {
+                let rendered = match scope.constant_operand(expr) {
                     Ok(expr) => expr,
                     Err(d) => {
                         self.diagnostics.push(d);
                         continue;
                     }
                 };
-                if overrides
-                    .insert(name.clone(), (v, rendered, expr.span()))
-                    .is_some()
-                {
+                let actual = Override {
+                    value: v,
+                    expression: rendered,
+                    span: expr.span(),
+                    dependencies: generate::dependencies(expr, &param_bindings, scope.genvar),
+                };
+                if overrides.insert(name.clone(), actual).is_some() {
                     self.diagnostics.push(Diagnostic::error(
                         "VAMS-ELAB007",
                         expr.span(),
@@ -1132,13 +1349,18 @@ impl<'a> ElabContext<'a> {
                 .or_else(|| discrete_eps.first().map(|e| &e.net));
             let Some(first) = first else { continue };
             if let Some(other) = discrete_eps.iter().find(|e| e.net.domain != first.domain) {
-                let a = first.discipline.unwrap_or_default();
-                let b = other.net.discipline.unwrap_or_default();
-                self.diagnostics.push(Diagnostic::error(
-                    "VAMS-L002",
-                    other.span,
-                    format!("conflicting discrete disciplines '{a}' and '{b}' on {hier_prefix}.{net_name}"),
-                ));
+                let (a, a_span) = first.discipline.unwrap_or_default();
+                let (b, b_span) = other.net.discipline.unwrap_or_default();
+                let mut message = format!(
+                    "conflicting discrete disciplines on {hier_prefix}.{net_name}: \
+                     expected '{a}' from {a_span}, actual '{b}' from {b_span}"
+                );
+                if let Some(rules) = self.active_rules {
+                    message.push_str(". ");
+                    message.push_str(&rules.candidate_rules());
+                }
+                self.diagnostics
+                    .push(Diagnostic::error("VAMS-L002", other.span, message));
                 continue;
             }
 
@@ -1181,7 +1403,7 @@ impl<'a> ElabContext<'a> {
                 _ => continue,
             };
 
-            // A custom discipline qualifies only its own crossings. Generic
+            // A custom discipline qualifies its aliases' crossings too. Generic
             // rules still match the corresponding domain in declaration order.
             let matches_discipline = |rule: &str, domain: &str| {
                 if canonical_discipline(rule) == domain {
@@ -1195,9 +1417,14 @@ impl<'a> ElabContext<'a> {
                 declared
                     .into_iter()
                     .chain(endpoints.iter().map(|e| &e.net))
-                    .any(|net| net.domain == expected && net.discipline == Some(rule))
+                    .any(|net| {
+                        net.domain == expected
+                            && net.discipline.is_some_and(|(name, _)| {
+                                self.disciplines.same_discipline(name, rule)
+                            })
+                    })
             };
-            let (cm_name, cm_params) =
+            let cm =
                 match self.resolve_connectmodule(direction, from_disc, to_disc, matches_discipline)
                 {
                     Ok(resolved) => resolved,
@@ -1208,9 +1435,15 @@ impl<'a> ElabContext<'a> {
                 };
 
             let logic_model = if discrete_dom == SignalDomain::Logic {
-                let Some(model) = LogicConnectModule::from_params(&cm_params) else {
-                    self.diagnostics.push(Diagnostic::error("VAMS-L004", m.span,
-                        format!("invalid resolved supply, thresholds or resistance on {hier_prefix}.{net_name} ({cm_name})")));
+                let Some(model) = LogicConnectModule::from_params(&cm.params) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "VAMS-L004",
+                        cm.rule_span.unwrap_or(m.span),
+                        format!(
+                            "invalid resolved supply, thresholds or resistance on {hier_prefix}.{net_name} \
+                             ({}) for {from_disc} -> {to_disc}", cm.name
+                        ),
+                    ));
                     continue;
                 };
                 Some(model)
@@ -1249,14 +1482,14 @@ impl<'a> ElabContext<'a> {
 
             let inserted = InsertedConnectModule {
                 instance_name: format!("__cm_{net_name}"),
-                connectmodule: cm_name,
+                connectmodule: cm.name,
                 logic_model,
                 net_hier_path: hier_path,
                 direction,
                 from_discipline: from_disc.to_string(),
                 to_discipline: to_disc.to_string(),
                 coupling,
-                params: cm_params,
+                params: cm.params,
             };
             connections.push((boundary, inserted));
         }
@@ -1274,7 +1507,7 @@ impl<'a> ElabContext<'a> {
         from_disc: &str,
         to_disc: &str,
         matches_discipline: impl Fn(&str, &str) -> bool,
-    ) -> Result<(String, BTreeMap<String, f64>), Diagnostic> {
+    ) -> Result<ResolvedConnectModule, Diagnostic> {
         // Check active connectrules first
         if let Some(cr) = self.active_rules {
             for rule in &cr.rules {
@@ -1283,6 +1516,7 @@ impl<'a> ElabContext<'a> {
                     params,
                     from_discipline,
                     to_discipline,
+                    span,
                     ..
                 } = rule
                 {
@@ -1303,8 +1537,11 @@ impl<'a> ElabContext<'a> {
                         Direction::L2e | Direction::E2l => forward && !bidirectional,
                     };
                     if matches {
-                        let merged = crate::connect::parameters(cm, params)?;
-                        return Ok((module_name.clone(), merged));
+                        return Ok(ResolvedConnectModule {
+                            name: module_name.clone(),
+                            params: crate::connect::parameters(cm, params)?,
+                            rule_span: Some(*span),
+                        });
                     }
                 }
             }
@@ -1328,7 +1565,11 @@ impl<'a> ElabContext<'a> {
         defaults.insert("tf".into(), 100e-12);
         defaults.insert("rout".into(), 50.0);
         defaults.insert("rz".into(), 1e9);
-        Ok((default_name.to_string(), defaults))
+        Ok(ResolvedConnectModule {
+            name: default_name.to_string(),
+            params: defaults,
+            rule_span: None,
+        })
     }
 }
 
@@ -1519,6 +1760,85 @@ mod tests {
     fn excess_positional_connections_include_empty_slots() {
         check_binding_error("a, b, 0", "0", "extra positional port 3");
         check_binding_error("a, b, ", ")", "extra positional port 3");
+    }
+
+    #[test]
+    fn inherited_branch_pairs_compare_actual_natures() {
+        for (decl, probe) in [("branch (p,n) path;", "V(path)"), ("", "V(p,n)")] {
+            let src = format!(
+                "discipline pad; potential Voltage; flow Current; enddiscipline
+                 discipline pin; potential Voltage; flow Current; enddiscipline
+                 module leaf(p,n); {decl} analog I(p) <+ {probe}; endmodule
+                 module top(input pad a, input pin b); leaf u(a,b); endmodule"
+            );
+            compile_vams(&src, &Default::default()).unwrap();
+            compile_typed_vams(&src, &Default::default()).unwrap();
+            let bad = src.replace("pin; potential Voltage", "pin; potential Flux");
+            let errors = port_errors(&bad, "VAMS-L002");
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0]
+                .message
+                .contains("mismatched disciplines 'pad' and 'pin'"));
+            assert_eq!(&bad[errors[0].span.start..errors[0].span.end], "n");
+        }
+    }
+
+    #[test]
+    fn invalid_delay_bounds_precede_native_arity_errors() {
+        for (bounds, token) in [("2n, 1n", "2n"), ("V(p), -1n", "-"), ("1n, 1/0", "/")] {
+            let src = format!(
+                "module m(input electrical p); analog I(p) <+ absdelay(V(p), {bounds}); endmodule"
+            );
+            let errors = port_errors(&src, "VAMS-TYPE001");
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].message.contains("maxdelay"));
+            assert_eq!(&src[errors[0].span.start..errors[0].span.end], token);
+        }
+    }
+
+    #[test]
+    fn invalid_event_inputs_use_instance_values_before_backend_errors() {
+        for (event, value, token, reason) in [
+            ("timer(t, 1n)", "-1n", "t", "timer start"),
+            ("timer(1/t)", "0", "/", "timer start"),
+            ("cross(sqrt(t), 1)", "-1", "sqrt", "cross expression"),
+        ] {
+            let src = format!(
+                "module leaf #(parameter real t=1)(); analog begin @({event}) ; end endmodule
+                 module top; leaf #(.t({value})) u(); endmodule"
+            );
+            let errors = port_errors(&src, "VAMS-ELAB007");
+            assert_eq!(errors.len(), 1);
+            let d = &errors[0];
+            assert_eq!(d.code, "VAMS-ELAB007");
+            assert_eq!(
+                d.span.start,
+                src.find(event).unwrap() + event.rfind(token).unwrap()
+            );
+            assert!(d.message.contains(reason), "{d}");
+        }
+    }
+
+    #[test]
+    fn port_binding_rejects_incompatible_continuous_domains() {
+        for binding in [
+            "potential Temperature; flow Power;",
+            "potential Voltage; flow Charge;",
+        ] {
+            let src = format!(
+                "discipline pin; potential Voltage; flow Current; enddiscipline
+                 discipline other; {binding} enddiscipline
+                 module leaf(input pin x); endmodule
+                 module top(input other y); leaf u(y); endmodule"
+            );
+            let errors = port_errors(&src, "VAMS-L002");
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].code, "VAMS-L002");
+            assert_eq!(errors[0].span.start, src.rfind('y').unwrap());
+            for detail in ["top.u.x", "expected 'pin'", "actual 'other'"] {
+                assert!(errors[0].message.contains(detail));
+            }
+        }
     }
 
     #[test]
