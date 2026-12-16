@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::{circuit, Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
+use crate::deck::osdi_instance;
 use std::fmt::Write;
 use zams_solve::MosOperatingPoint;
 
@@ -60,7 +61,7 @@ pub(super) fn table(
     let instances: Vec<_> = deck
         .elements()
         .iter()
-        .filter(|e| matches!(e.kind, 'n' | 'm'))
+        .filter(|e| osdi_instance(deck, e))
         .enumerate()
         .filter(|(_, e)| selected.is_none_or(|s| e.name.eq_ignore_ascii_case(deck.name(s))))
         .collect();

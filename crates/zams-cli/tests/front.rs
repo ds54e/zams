@@ -1396,6 +1396,61 @@ M2 out 0 0 0 bin rd=0
 }
 
 #[test]
+fn op_skips_spice_mos1_cards_in_osdi_instance_order() {
+    let d = Deck::new("");
+    compile_mock_mos(&d.0.join("mos.osdi"));
+    d.write(
+        "mixed.scs",
+        "simulator lang=spectre
+model nch mos1 type=n vto=0.5 kp=200u lambda=0.02
+simulator lang=spice
+.model mm mos4
+Vdd d 0 1.8
+Vgs g 0 1.2
+M1 d g 0 0 nch W=10u L=1u
+M2 d g 0 0 mm
+.end",
+    );
+    let table = output(d.run_netlist("mixed.scs", "op", &["--osdi", "mos.osdi"]));
+    let mut lines = table.lines();
+    assert!(
+        lines.next().unwrap().starts_with("instance,gm_S,gds_S,"),
+        "{table}"
+    );
+    assert!(lines.next().unwrap().starts_with("\"m2\","), "{table}");
+    assert_eq!(lines.next(), None);
+
+    // A deck with only the native mos1-bound SPICE card has no OSDI instances,
+    // matching the Spectre-syntax control.
+    d.write(
+        "native.scs",
+        "simulator lang=spectre
+model nch mos1 type=n vto=0.5 kp=200u lambda=0.02
+simulator lang=spice
+Vdd d 0 1.8
+Vgs g 0 1.2
+M1 d g 0 0 nch W=10u L=1u
+.end",
+    );
+    let native = d.run_netlist("native.scs", "op", &[]);
+    let err = String::from_utf8_lossy(&native.stderr);
+    assert!(
+        !native.status.success() && err.contains("no OSDI instances for operating-point table"),
+        "{err}"
+    );
+    let selected = d.run_netlist(
+        "mixed.scs",
+        "op",
+        &["--osdi", "mos.osdi", "--instance", "M1"],
+    );
+    let err = String::from_utf8_lossy(&selected.stderr);
+    assert!(
+        !selected.status.success() && err.contains("unknown OSDI instance M1"),
+        "{err}"
+    );
+}
+
+#[test]
 fn savecurrents_sweep_checks_the_wave_header_and_respects_disable() {
     let src = "saved wave
 .option savecurrents
