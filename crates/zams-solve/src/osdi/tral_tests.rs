@@ -3,19 +3,22 @@ use crate::{Config, Method, Simulator};
 
 #[test]
 fn tral_default_trace_and_disk() -> Result<()> {
-    // Recorded with the pre-certification four-counter disk format.
-    for (count, hash, len, checksum) in [
+    // Recorded with the pre-certification four-counter disk format. The
+    // static_params_hash slot (bytes 16..24) embeds the host-compiled mock
+    // .osdi file hash, so check it separately and hash all compiler-independent
+    // header and payload bytes.
+    for (count, hash, len, portable_checksum) in [
         (
             1,
             3880648133903247015,
             416,
-            [129, 84, 165, 83, 77, 239, 34, 84],
+            [82, 110, 239, 192, 135, 185, 224, 124],
         ),
         (
             32,
             11661718534949750861,
             5004,
-            [165, 114, 243, 15, 84, 26, 255, 29],
+            [179, 57, 23, 79, 72, 204, 9, 140],
         ),
     ] {
         let mut b = CircuitBuilder::with_mock_resistor()?;
@@ -42,7 +45,14 @@ fn tral_default_trace_and_disk() -> Result<()> {
         sim.save_analog(&mut disk)?;
         assert_eq!(sim.trajectory_hash, hash);
         assert_eq!(disk.len(), len);
-        assert_eq!(disk.last_chunk(), Some(&checksum));
+        let (body, tail) = disk.split_last_chunk::<8>().unwrap();
+        assert_eq!(*tail, crate::fnv1a(crate::FNV_OFFSET, body).to_le_bytes());
+        assert_eq!(
+            &body[16..24],
+            &sim.checkpoint(&[])?.static_params_hash().to_le_bytes()
+        );
+        let portable = crate::fnv1a(crate::fnv1a(crate::FNV_OFFSET, &body[..16]), &body[24..]);
+        assert_eq!(portable.to_le_bytes(), portable_checksum);
         let stats = sim.tral_stats();
         assert!(stats.latent_hits > 0);
         assert_eq!((stats.certify_evals, stats.defect_wakes), (0, 0));

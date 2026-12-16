@@ -58,7 +58,7 @@ echo "--- (b1) Live Closed-Loop KT-3 Sync Microbench (20,000 trips) ---"
 out="$(vvp -M . -m kt5b_vpi_oracle tb_sync.vvp +kt5b_mode=bridge +kt5b_case=sync +kt5b_depth=1 +kt5b_end=20000 +kt5b_driver_net=0)"
 echo "$out"
 check_contains "sync" "$out" "SV_SYNC trips=20000 received=20000 req=0 ack=0 complete=1"
-check_contains "sync" "$out" "traj_hash=b653ef0ad5936fc2 event_hash=dec20208449f1e25 boundary_events=40001"
+check_contains "sync" "$out" "traj_hash=acbb6ba1cbe64758 event_hash=dec20208449f1e25 boundary_events=40001"
 check_contains "sync" "$out" "error=0"
 
 echo "--- (b2) Live Closed-Loop KT-3 1,024-SAR ADC (depths {1, 8, 64}) ---"
@@ -66,7 +66,7 @@ for d in 1 8 64; do
   out="$(vvp -M . -m kt5b_vpi_oracle tb_sar.vvp +kt5b_mode=bridge +kt5b_case=sar +kt5b_depth=$d +kt5b_samples=1024 +kt5b_driver_net=0)"
   echo "$out"
   check_contains "sar-d$d" "$out" "SV_SAR samples=1024 conversions=1024 first=538 last=485 complete=1"
-  check_contains "sar-d$d" "$out" "traj_hash=49c5544b6fdbdef9 event_hash=0f36e00aa736a152 boundary_events=32263"
+  check_contains "sar-d$d" "$out" "traj_hash=f475ec728b714738 event_hash=478e2b6e742504c8 boundary_events=32263"
   check_contains "sar-d$d" "$out" "error=0"
 done
 
@@ -75,8 +75,8 @@ for d in 1 8 64; do
   out="$(vvp -M . -m kt5b_vpi_oracle tb_pll.vvp +kt5b_mode=bridge +kt5b_case=pll +kt5b_depth=$d +kt5b_end=10000000 +kt5b_driver_net=8)"
   echo "$out"
   check_contains "pll-d$d" "$out" "SV_PLL end_ps=10000000 rising=24000 divider=0 complete=1"
-  check_contains "pll-d$d" "$out" "traj_hash=d829489eee70c227 event_hash=1c6a5b4dc20730df boundary_events=48338 f_locked_hz=2399999838.105670452"
+  check_contains "pll-d$d" "$out" "traj_hash=affa7e871757af4c event_hash=d0f8f25970d33cb4 boundary_events=48338 f_locked_hz=2399999838.105866909"
   check_contains "pll-d$d" "$out" "error=0"
 done
 
-echo "=== KT-5b ALL CHECKS PASSED (BIT-EXACT MATCH TO ZAMS 0.4.1 REFERENCE HASHES) ==="
+echo "=== KT-5b ALL CHECKS PASSED (BIT-EXACT MATCH TO ZAMS 0.5.1 REFERENCE HASHES) ==="

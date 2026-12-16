@@ -23,19 +23,19 @@ Independent third-party IEEE 1800-2023 §38.36 VPI validation of Xezim's VPI mod
 
 ## 3. Live closed-loop KT-3 benchmarks
 
-### Zams 0.4.1 release baselines
+### Zams 0.5.1 release baselines
 
 `run_kt5b.sh` checks these Icarus 12.0 results at every listed queue depth. The reference run used Rust 1.100.0 on Linux x86_64.
 
 | Fixture | Depths | Trajectory hash | Event hash | Boundary events |
 | --- | --- | --- | --- | ---: |
-| Sync | 1 | `b653ef0ad5936fc2` | `dec20208449f1e25` | 40,001 |
-| SAR | 1, 8, 64 | `49c5544b6fdbdef9` | `0f36e00aa736a152` | 32,263 |
-| PLL | 1, 8, 64 | `d829489eee70c227` | `1c6a5b4dc20730df` | 48,338 |
+| Sync | 1 | `acbb6ba1cbe64758` | `dec20208449f1e25` | 40,001 |
+| SAR | 1, 8, 64 | `f475ec728b714738` | `478e2b6e742504c8` | 32,263 |
+| PLL | 1, 8, 64 | `affa7e871757af4c` | `d0f8f25970d33cb4` | 48,338 |
 
 At all three SAR depths, 1,024 of 1,024 conversions completed (first code 538, last code 485).
 
-At every PLL depth, the locked frequency was 2,399,999,838.105670452 Hz. The updated PLL event hash leaves the trajectory hash, boundary count and locked frequency unchanged.
+At every PLL depth, the locked frequency was 2,399,999,838.105866909 Hz. Enforcing the binary64 realized `max_step` bound in `v0.5.1` updated the trajectory and event hashes while preserving all boundary counts, SAR conversion codes, and bit-exact depth `{1, 8, 64}` parity.
 
 Earlier checks also exercised the solver without the Icarus scheduler. For sync, `replay_recorded_da` drove the request low at tick 0 and toggled it every nanosecond through tick 20,000. For the PLL, `run_cp_pll_standalone` with VCO driver net 8 reproduced the trajectory hash and locked frequency. Replaying its trace with the two initial low drives from the SV harness also reproduced the boundary count.
 
